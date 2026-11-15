@@ -177,6 +177,9 @@ cortex orchestrate \
 cortex doctor --json
 ```
 
+> [!TIP]
+> Boş bir klasörde (`~/cortex-gemini-demo`) sıfırdan örnek bir mikro-servis kurarak tüm CORTEX-OS katmanlarını ve çıkış kodlarını (`0`, `1`, `78`, `79`, `80`, `81`) **Gemini CLI (`gemini`)** ile adım adım canlı deneyimlemek için **[Uygulamalı Gemini CLI Demo ve Adım Adım Deneyim Rehberi (`docs/gemini-demo-reproduce-rehberi.md`)](docs/gemini-demo-reproduce-rehberi.md)** dokümanını izleyin.
+
 ---
 
 ## 6. Desteklenen Ajan ve IDE Ekosistem Matrisi (`cortex bootstrap`)
@@ -197,6 +200,7 @@ cortex doctor --json
 Teknik derinlik, tam CLI referansı ve entegrasyon/izolasyon sözleşmeleri için aşağıdaki Türkçe mühendislik rehberlerine başvurun:
 
 ### Ana Teknik ve Kullanım Rehberleri
+- **[Uygulamalı Gemini CLI Demo ve Adım Adım Deneyim Rehberi (`docs/gemini-demo-reproduce-rehberi.md`)](docs/gemini-demo-reproduce-rehberi.md):** Boş bir klasörde (`~/cortex-gemini-demo`) sıfırdan örnek bir `checkout-api` mikro-servisi kurarak **Gemini CLI (`gemini`)** üzerinde `BeforeAgent`, `BeforeTool`, `AfterAgent` (`session-*.json` su izi dahil), `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_socratic_explain`, `cortex_teach_rule` -> `cortex approve`), `cortex ci-check` (`EXIT 0 / 1 / 78 / 79`), `cortex critic` (`STRIDE-001`) ve `cortex orchestrate` (`EXIT 0 / 80 / 81`) katmanlarının tamamını adım adım yeniden üretme laboratuvarı.
 - **[Mimari ve Çalışma Prensibi (`docs/mimari-ve-calisma-prensibi.md`)](docs/mimari-ve-calisma-prensibi.md):** Çift-SQLite `4 PRAGMA` `WAL` şeması ve tetikleyiciler, `ArcSwap<ActiveSnapshot>` + `DeltaOverlay` kilitsiz `RCU` belleği, `CXSNAP33` `blake3` `SIGKILL` kurtarma protokolü, Fairseq `+1` `multilingual-e5-small` `pread` gömme motoru, tek-sorgulu `FTS5` `BOLA`/`egress_mode` izolasyonu + `2-Hop` graf + `RRF (k=60)`, iki dilli `LanguageProfile` **U-Gate** (`Step 0`, `6` polarite kuralı, kademeli `J_stem`) ve `cortex adr stamp --staged` ADR senkronizasyonu.
 - **[Özellikler ve Kullanım Rehberi (`docs/ozellikler-ve-kullanim-rehberi.md`)](docs/ozellikler-ve-kullanim-rehberi.md):** Kök bayraklar, `CommandInitPolicy` (`StatelessZeroModel` vs `LazyStatefulAllowed`), **22 alt komutun tamamı** için bayrak ve örnekler, kanonik çıkış kodları (`0`, `1`, `64..81`), `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`), `_genesis/constitution.yaml` (`DIL-01..DIL-12`), `.cortex-pack` `3-Hop` Satranç Eleştirmeni (`falsifiable_if`, `confidence >= 0.75`) ve Kör Çift-Ajanlı (`Blind Dual-Agent`) `AST` kural sentezi.
 - **[Entegrasyonlar ve İzolasyon (`docs/entegrasyonlar-ve-izolasyon.md`)](docs/entegrasyonlar-ve-izolasyon.md):** **Google Antigravity**, **Gemini CLI** (`session-*.json` ve `.jsonl` su izi senkronizasyonu, `agy plugin import gemini`), **Claude Code** ve **Cursor** kurulum/kanca şemaları; GitHub Actions `cortex ci-check` (`Tier 1` `4` kurallı rename mutabakatı ve `0.871` tuzağı + `Tier 2` `RISK-019-SCIP` + `SARIF 2.1.0` + `blob:none`), `SCIP` OS kum havuzları (`Seatbelt Mode A` ve `bwrap` + `OverlayFS`), `cortex orchestrate` durum makinesi (`EXIT 78/80/81`), `launchd`/`systemd` soket aktivasyonu ve `DOC-01..DOC-08` sorun giderme matrisi.
