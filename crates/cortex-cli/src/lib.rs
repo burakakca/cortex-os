@@ -1,6 +1,8 @@
 //! `cortex-cli` library surface exposing zero-`unsafe` runtime initialization,
 //! canonical exit codes (`64..81`), `128-bit` CSPRNG XML envelope escaping,
-//! `0600` UDS IPC transport, and `cortex serve` daemon handlers.
+//! `0600` UDS IPC transport, `cortex serve` daemon handlers, `+0 MB` RAM `mcp-stdio`
+//! JSON-RPC 2.0 Exocortex bridge, Antigravity `hook-agy` lifecycle hooks, 12-dilemma
+//! `calibrate`, `bootstrap` (`DOC-08`), `adr stamp --staged`, and Sprint 2 `eval`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -11,9 +13,15 @@ use ast_grep_core as _;
 use rusqlite as _;
 use serde_yaml as _;
 
+pub mod adr;
+pub mod bootstrap;
+pub mod calibrate;
 pub mod cli;
+pub mod eval_cmd;
 pub mod exit_codes;
+pub mod hook_agy;
 pub mod ipc;
+pub mod mcp_stdio;
 pub mod runtime_init;
 pub mod serve;
 pub mod xml_envelope;

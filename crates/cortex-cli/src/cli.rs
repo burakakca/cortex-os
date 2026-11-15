@@ -1,5 +1,8 @@
-//! `clap` command-line surface for `cortex` (`serve`, `recall`, `status`, plus
-//! subcommand-gated Sprint 2..5 entrypoints).
+//! `clap` command-line surface for `cortex` (`serve`, `recall`, `status`, `mcp-stdio`,
+//! `hook-agy`, `calibrate`, `bootstrap`, `decide`, `approve`, `adr stamp --staged`,
+//! `ingest-hook`, `eval`, `doctor`, `ci-check`, plus Sprint 3..5 entrypoints).
+
+#![forbid(unsafe_code)]
 
 use crate::runtime_init::CommandInitPolicy;
 use clap::{Args, Parser, Subcommand, ValueEnum};
@@ -39,9 +42,9 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Google Antigravity (`agy` CLI / IDE / 2.0) lifecycle hook bridge.
     HookAgy(HookAgyArgs),
-    /// Zero-extra-RAM stdio MCP Exocortex bridge to `cortex serve`.
+    /// Zero-extra-RAM (`+0 MB`) stdio MCP Exocortex bridge to `cortex serve`.
     McpStdio(McpStdioArgs),
-    /// Interactive 12-dilemma engineering constitution calibration (`_genesis/constitution.yaml`).
+    /// Interactive or deterministic 12-dilemma constitution calibration (`_genesis/constitution.yaml`).
     Calibrate(CalibrateArgs),
     /// Bootstrap repository decisions and native IDE/agent plugins (`.agents/plugins/cortex-os/`).
     Bootstrap(BootstrapArgs),
@@ -49,6 +52,12 @@ pub enum Commands {
     Decide(DecideArgs),
     /// Approve a pending HITL mutation (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `MODIFY_CONSTITUTIONAL`).
     Approve(ApproveArgs),
+    /// Architectural Decision Record (ADR) utilities (`cortex adr stamp --staged`).
+    Adr(AdrArgs),
+    /// Route candidate utterances, `.jsonl` transcripts, or `.md` files through `LanguageProfile` U-Gate.
+    IngestHook(IngestHookArgs),
+    /// Run quantitative `U-Gate` (`FP/FN <= 5%`) and `recall_context` (`MRR@5 >= 0.80`) benchmark gates.
+    Eval(EvalArgs),
     /// Thin meta-harness over external `srt` / `container-use` isolation.
     Orchestrate(OrchestrateArgs),
     /// Manage `SHA-256` pinned SCIP and model toolchains (`toolchains.lock.json`).
@@ -56,14 +65,24 @@ pub enum Commands {
 }
 
 impl Commands {
-    /// Enforce subcommand-gated lazy init policy (§2.3):
-    /// `ci-check`, `doctor`, and `hook-agy pre-tool-use` (plus `--self-test`)
-    /// touch `0` model files and `0` SQLite connections on startup and execution.
+    /// Enforce subcommand-gated lazy init policy (§2.3 & §5.2):
+    /// `ci-check`, `doctor`, `mcp-stdio` (`+0 MB` RAM), `calibrate`, `adr`, and
+    /// `hook-agy pre-tool-use` (plus `--self-test`) touch `0` model files and `0` SQLite
+    /// connections on startup and execution.
     pub fn init_policy(&self) -> CommandInitPolicy {
         match self {
-            Self::CiCheck(_) | Self::Doctor(_) => CommandInitPolicy::StatelessZeroModel,
+            Self::CiCheck(_)
+            | Self::Doctor(_)
+            | Self::McpStdio(_)
+            | Self::Calibrate(_)
+            | Self::Adr(_) => CommandInitPolicy::StatelessZeroModel,
             Self::HookAgy(args) => {
-                if args.self_test || matches!(args.event, Some(HookAgyEvent::PreToolUse)) {
+                if args.self_test
+                    || matches!(
+                        args.event,
+                        Some(HookAgyEvent::PreToolUse | HookAgyEvent::PreInvocation)
+                    )
+                {
                     CommandInitPolicy::StatelessZeroModel
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
@@ -72,11 +91,11 @@ impl Commands {
             Self::Serve(_)
             | Self::Recall(_)
             | Self::Status(_)
-            | Self::McpStdio(_)
-            | Self::Calibrate(_)
             | Self::Bootstrap(_)
             | Self::Decide(_)
             | Self::Approve(_)
+            | Self::IngestHook(_)
+            | Self::Eval(_)
             | Self::Orchestrate(_)
             | Self::Toolchain(_) => CommandInitPolicy::LazyStatefulAllowed,
         }
@@ -201,6 +220,10 @@ pub struct HookAgyArgs {
     pub event: Option<HookAgyEvent>,
     #[arg(long = "self-test")]
     pub self_test: bool,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -209,12 +232,20 @@ pub struct McpStdioArgs {
     pub socket: Option<PathBuf>,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    #[arg(long = "verify-local-endpoint")]
+    pub verify_local_endpoint: bool,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct CalibrateArgs {
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    /// Use principal-track defaults for all 12 engineering dilemmas without interactive stdin prompts.
+    #[arg(long)]
+    pub defaults: bool,
+    /// Comma-separated 12 answers (`A` or `B`, e.g. `A,A,A,A,A,A,A,A,A,A,A,A`).
+    #[arg(long)]
+    pub answers: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -231,6 +262,8 @@ pub struct BootstrapArgs {
     pub target: BootstrapTarget,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -241,11 +274,93 @@ pub struct DecideArgs {
     pub body: String,
     #[arg(long, default_value = "two_way_door")]
     pub reversibility: String,
+    #[arg(long, default_value = "shareable")]
+    pub sensitivity: String,
+    #[arg(long)]
+    pub uid: Option<String>,
+    #[arg(long)]
+    pub namespace: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
 pub struct ApproveArgs {
     pub mutation_id: String,
+    #[arg(long, default_value = "local_human_cli")]
+    pub reviewer: String,
+    #[arg(long)]
+    pub note: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AdrArgs {
+    #[command(subcommand)]
+    pub action: AdrSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AdrSubcommand {
+    /// Stamp staged `.md` ADR files with `O_NOFOLLOW` and partial-staging (`git add -p`) protection.
+    Stamp {
+        #[arg(long)]
+        staged: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct IngestHookArgs {
+    /// Single candidate utterance text to evaluate via `LanguageProfile` Step 0 + U-Gate.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// BCP-47 language tag (`tr`, `en`, or fallback ISO code).
+    #[arg(long, default_value = "tr")]
+    pub lang: String,
+    /// Read-only `.md` decision file to ingest without modifying the working-tree file.
+    #[arg(long)]
+    pub md: Option<PathBuf>,
+    /// Verified `.jsonl` session transcript file to sync via `transcript_watermarks`.
+    #[arg(long)]
+    pub transcript: Option<PathBuf>,
+    #[arg(long = "conversation-id")]
+    pub conversation_id: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long = "origin-trace-id")]
+    pub origin_trace_id: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EvalArgs {
+    /// Path to the U-Gate benchmark corpus JSON (`n >= 200`, `FP <= 5%`, `FN <= 5%`).
+    #[arg(long = "ugate-corpus", default_value = "eval/sprint2_ugate_corpus.json")]
+    pub ugate_corpus: PathBuf,
+    /// Path to the hybrid recall benchmark corpus JSON (`n >= 200`, `MRR@5 >= 0.80`).
+    #[arg(long = "recall-corpus", default_value = "eval/sprint2_recall_corpus.json")]
+    pub recall_corpus: PathBuf,
+    /// Emit structured JSON benchmark summary.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -291,10 +406,21 @@ mod tests {
             CommandInitPolicy::StatelessZeroModel
         );
 
-        let pre_tool =
-            Cli::try_parse_from(["cortex", "hook-agy", "pre-tool-use"]).unwrap();
+        let mcp = Cli::try_parse_from(["cortex", "mcp-stdio"]).unwrap();
+        assert_eq!(
+            mcp.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroModel
+        );
+
+        let pre_tool = Cli::try_parse_from(["cortex", "hook-agy", "pre-tool-use"]).unwrap();
         assert_eq!(
             pre_tool.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroModel
+        );
+
+        let adr = Cli::try_parse_from(["cortex", "adr", "stamp", "--staged"]).unwrap();
+        assert_eq!(
+            adr.command.unwrap().init_policy(),
             CommandInitPolicy::StatelessZeroModel
         );
 

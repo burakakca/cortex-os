@@ -1,16 +1,43 @@
+#![forbid(unsafe_code)]
+
 use clap::Parser;
-use cortex_cli::cli::{Cli, Commands, HookAgyEvent, ToolchainSubcommand};
-use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
-use cortex_cli::ipc::{
-    resolve_client_egress_mode, resolve_default_socket_path, ClientConnectOptions, IpcClient,
+use cortex_cli::adr::stamp_staged_adr_files;
+use cortex_cli::bootstrap::{generate_bootstrap_packages, verify_antigravity_plugin_layout};
+use cortex_cli::calibrate::{
+    build_constitution_from_choices, default_dilemma_choices, parse_dilemma_answers,
+    prompt_interactive_dilemmas, write_constitution_yaml,
 };
+use cortex_cli::cli::{
+    AdrSubcommand, ApproveArgs, BootstrapArgs, CalibrateArgs, Cli, Commands, DecideArgs, EvalArgs,
+    HookAgyArgs, HookAgyEvent, IngestHookArgs, McpStdioArgs, RecallArgs, ServeArgs, StatusArgs,
+    ToolchainSubcommand,
+};
+use cortex_cli::eval_cmd::run_sprint2_evaluation;
+use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
+use cortex_cli::hook_agy::{
+    decide_stop_action, effective_hook_workspace, evaluate_pre_tool_use_payload,
+    extract_transcript_utterances, format_pre_invocation_output,
+    open_verified_antigravity_transcript, read_bounded_transcript_delta, run_hook_agy_self_test,
+    snapshot_working_tree_tier1_violations,
+};
+use cortex_cli::ipc::{
+    ensure_ws_cap_token_at_path, resolve_client_egress_mode, resolve_default_socket_path,
+    workspace_namespace_from_token_path, ClientConnectOptions, IngestTranscriptRequest, IpcClient,
+};
+use cortex_cli::mcp_stdio::{run_mcp_stdio_loop, McpBridgeConfig};
 use cortex_cli::runtime_init::{
     active_quant_profile_id, build_tokio_runtime, init_cortex_runtimes,
     verify_in_process_ast_engine, CommandInitPolicy, SubcommandLazyResource,
 };
+use cortex_cli::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use cortex_core::ipc_auth::{ensure_ws_cap_token, resolve_cortex_git_token_path};
-use cortex_core::CortexEngine;
+use cortex_core::{
+    CortexEngine, HumanDecideRequest, IndexedNode, IngestOrigin, NodeType, Reversibility,
+    Sensitivity,
+};
+use serde_json::{json, Value};
 use std::fs;
+use std::io::{self, Read};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -24,16 +51,20 @@ fn resolve_workspace_or_cwd(explicit: Option<PathBuf>) -> Result<PathBuf, String
     }
 }
 
+fn resolve_home_dir_opt() -> Option<PathBuf> {
+    std::env::var_os("HOME")
+        .filter(|h| !h.is_empty())
+        .map(PathBuf::from)
+}
+
 fn resolve_cortex_home_dir() -> PathBuf {
     if let Some(ch) = std::env::var_os("CORTEX_HOME") {
         if !ch.is_empty() {
             return PathBuf::from(ch);
         }
     }
-    if let Some(home) = std::env::var_os("HOME") {
-        if !home.is_empty() {
-            return PathBuf::from(home).join(".cortex");
-        }
+    if let Some(home) = resolve_home_dir_opt() {
+        return home.join(".cortex");
     }
     PathBuf::from("/tmp/.cortex")
 }
@@ -57,6 +88,59 @@ fn check_not_shallow_repo(workspace: &Path) -> Result<(), CanonicalExitCode> {
         return Err(CanonicalExitCode::ShallowRepoOrUsage);
     }
     Ok(())
+}
+
+fn resolve_workspace_namespace(workspace: &Path, explicit_ns: Option<&str>) -> String {
+    if let Some(ns) = explicit_ns.map(str::trim).filter(|s| !s.is_empty()) {
+        return ns.to_string();
+    }
+    if let Ok((_canon_root, token_path)) = resolve_cortex_git_token_path(workspace) {
+        let _ = ensure_ws_cap_token_at_path(&token_path);
+        if let Ok(bound) = workspace_namespace_from_token_path(&token_path) {
+            return bound;
+        }
+    }
+    let canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cortex-ws-fallback-v3.3:");
+    hasher.update(canon.to_string_lossy().as_bytes());
+    let hex = hasher.finalize().to_hex();
+    format!("ws:{}", &hex.as_str()[..32])
+}
+
+fn open_local_cli_engine(explicit_db: Option<PathBuf>) -> Result<CortexEngine, String> {
+    let db_path = match explicit_db {
+        Some(p) => {
+            if let Some(parent) = p.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = ensure_private_dir(parent);
+                }
+            }
+            p
+        }
+        None => {
+            let home = resolve_cortex_home_dir();
+            ensure_private_dir(&home)
+                .map_err(|e| format!("failed creating {}: {e}", home.display()))?;
+            home.join("cortex.sqlite")
+        }
+    };
+    let parent_dir = db_path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(resolve_cortex_home_dir);
+    let code_db_path = parent_dir.join("cortex_code.sqlite");
+    let snap_path = parent_dir.join("snapshot.bin");
+    let snap_key_path = parent_dir.join("snapshot.key");
+
+    CortexEngine::open(
+        &db_path,
+        Some(&code_db_path),
+        Some(&snap_path),
+        Some(&snap_key_path),
+        4,
+    )
+    .map_err(|e| format!("failed opening CortexEngine at {}: {e}", db_path.display()))
 }
 
 fn main() -> ExitCode {
@@ -111,7 +195,7 @@ fn main() -> ExitCode {
 
     let init_policy = command.init_policy();
     // Subcommand-gated lazy resource guard: stateless commands (`ci-check`, `doctor`,
-    // `hook-agy pre-tool-use`) never initialize heavy runtimes, models, or SQLite pools.
+    // `mcp-stdio`, `calibrate`, `adr`, `hook-agy pre-tool-use`) touch `0` models and `0` SQLite pools.
     let heavy_gate: SubcommandLazyResource<()> = SubcommandLazyResource::new(init_policy);
 
     match command {
@@ -131,19 +215,35 @@ fn main() -> ExitCode {
                 eprintln!("DOC-02 failed: {err}");
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }
+            if let Err(err) = run_hook_agy_self_test() {
+                eprintln!("DOC-08 hook-agy self-test failed: {err}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            let agy_plugin_present = match verify_antigravity_plugin_layout(&ws) {
+                Ok(present) => present,
+                Err(err) => {
+                    eprintln!("{err}");
+                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                }
+            };
+
             let default_egress = resolve_client_egress_mode(None, false);
             if args.json {
-                println!(
-                    "{{\"status\":\"ok\",\"profile\":\"{}\",\"ast_grep\":\"in_process\",\"fail_closed_egress\":\"{}\",\"heavy_inits\":{}}}",
-                    active_quant_profile_id(),
-                    default_egress,
-                    heavy_gate.init_call_count()
-                );
+                let doc_json = json!({
+                    "status": "ok",
+                    "profile": active_quant_profile_id(),
+                    "ast_grep": "in_process",
+                    "fail_closed_egress": default_egress,
+                    "doc08_antigravity_plugin": if agy_plugin_present { "verified" } else { "absent" },
+                    "heavy_inits": heavy_gate.init_call_count()
+                });
+                println!("{doc_json}");
             } else {
                 println!(
-                    "cortex doctor: OK (profile={}, ast-grep=in-process, default_egress={}, heavy_inits={})",
+                    "cortex doctor: OK (profile={}, ast-grep=in-process, default_egress={}, doc08_agy_plugin={}, heavy_inits={})",
                     active_quant_profile_id(),
                     default_egress,
+                    if agy_plugin_present { "verified" } else { "absent" },
                     heavy_gate.init_call_count()
                 );
             }
@@ -171,37 +271,41 @@ fn main() -> ExitCode {
             );
             ExitCode::from(EXIT_OK)
         }
-        Commands::HookAgy(args) => {
-            if args.self_test {
-                let fallback = resolve_client_egress_mode(None, false);
-                let unverified = resolve_client_egress_mode(Some("strictly_local"), false);
-                if fallback != "cloud_llm" || unverified != "cloud_llm" {
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                println!(
-                    "{{\"selfTest\":\"ok\",\"failClosedEgress\":\"cloud_llm\",\"heavyInits\":{}}}",
-                    heavy_gate.init_call_count()
-                );
-                return ExitCode::from(EXIT_OK);
-            }
-            match args.event {
-                Some(HookAgyEvent::PreToolUse) => {
-                    println!("{{\"decision\":\"allow\"}}");
-                    ExitCode::from(EXIT_OK)
-                }
-                Some(HookAgyEvent::PreInvocation) => {
-                    println!("{{}}");
-                    ExitCode::from(EXIT_OK)
-                }
-                Some(HookAgyEvent::Stop) => {
-                    println!("{{\"decision\":\"stop\"}}");
-                    ExitCode::from(EXIT_OK)
-                }
-                None => {
-                    eprintln!("missing hook-agy event (`pre-invocation`, `pre-tool-use`, `stop`, or `--self-test`)");
-                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-                }
-            }
+        Commands::HookAgy(args) => run_hook_agy_cli(args, &heavy_gate),
+        Commands::McpStdio(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            run_mcp_stdio_cli(args, &heavy_gate)
+        }
+        Commands::Calibrate(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            run_calibrate_cli(args)
+        }
+        Commands::Bootstrap(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_bootstrap_cli(args)
+        }
+        Commands::Decide(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_decide_cli(args)
+        }
+        Commands::Approve(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_approve_cli(args)
+        }
+        Commands::Adr(adr_args) => match adr_args.action {
+            AdrSubcommand::Stamp {
+                staged,
+                workspace,
+                db,
+            } => run_adr_stamp_cli(staged, workspace, db),
+        },
+        Commands::IngestHook(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_ingest_hook_cli(args)
+        }
+        Commands::Eval(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_eval_cli(args)
         }
         Commands::Serve(args) => {
             if let Err(e) = heavy_gate.get_or_try_init(|| init_cortex_runtimes(args.workers)) {
@@ -217,26 +321,6 @@ fn main() -> ExitCode {
         Commands::Status(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
             run_status_cli(args)
-        }
-        Commands::McpStdio(_) => {
-            println!("cortex mcp-stdio: Sprint 2 (`EP-03`) subcommand stub");
-            ExitCode::from(EXIT_OK)
-        }
-        Commands::Calibrate(_) => {
-            println!("cortex calibrate: Sprint 2 (`EP-03`) subcommand stub");
-            ExitCode::from(EXIT_OK)
-        }
-        Commands::Bootstrap(_) => {
-            println!("cortex bootstrap: Sprint 2 (`EP-03`) subcommand stub");
-            ExitCode::from(EXIT_OK)
-        }
-        Commands::Decide(_) => {
-            println!("cortex decide: Sprint 2 (`EP-03`) subcommand stub");
-            ExitCode::from(EXIT_OK)
-        }
-        Commands::Approve(_) => {
-            println!("cortex approve: Sprint 2 (`EP-03`) subcommand stub");
-            ExitCode::from(EXIT_OK)
         }
         Commands::Orchestrate(_) => {
             println!("cortex orchestrate: Sprint 5 (`EP-06`) subcommand stub");
@@ -255,7 +339,1014 @@ fn main() -> ExitCode {
     }
 }
 
-fn run_serve_cli(args: cortex_cli::cli::ServeArgs) -> ExitCode {
+fn read_stdin_json_value() -> Value {
+    let mut raw = String::new();
+    if io::stdin().take(512 * 1024).read_to_string(&mut raw).is_err() {
+        return json!({});
+    }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        json!({})
+    } else {
+        serde_json::from_str(trimmed).unwrap_or_else(|_| json!({}))
+    }
+}
+
+fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    if args.self_test {
+        if let Err(err) = run_hook_agy_self_test() {
+            eprintln!("hook-agy self-test failed: {err}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        println!(
+            "{{\"selfTest\":\"ok\",\"failClosedEgress\":\"cloud_llm\",\"heavyInits\":{}}}",
+            heavy_gate.init_call_count()
+        );
+        return ExitCode::from(EXIT_OK);
+    }
+
+    match args.event {
+        Some(HookAgyEvent::PreToolUse) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            let payload = read_stdin_json_value();
+            let home_dir = resolve_home_dir_opt();
+            let decision = evaluate_pre_tool_use_payload(&payload, None, home_dir.as_deref());
+            if let Ok(line) = serde_json::to_string(&decision) {
+                println!("{line}");
+            } else {
+                println!("{{\"decision\":\"allow\"}}");
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookAgyEvent::PreInvocation) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            let payload = read_stdin_json_value();
+            let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+            let ws_paths: Vec<String> = payload
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let Some(effective_ws) = effective_hook_workspace(stdin_cwd, &ws_paths) else {
+                println!("{{}}");
+                return ExitCode::from(EXIT_OK);
+            };
+            let query = payload
+                .get("lastUserInput")
+                .or_else(|| payload.get("prompt"))
+                .or_else(|| payload.get("userInput"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                println!("{{}}");
+                return ExitCode::from(EXIT_OK);
+            }
+
+            let Ok(rt) = build_tokio_runtime(1) else {
+                println!("{{}}");
+                return ExitCode::from(EXIT_OK);
+            };
+
+            let socket_path = args.socket.unwrap_or_else(resolve_default_socket_path);
+            let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+            let effective_egress = resolve_client_egress_mode(env_egress.as_deref(), false);
+            let opts = ClientConnectOptions {
+                socket_path,
+                workspace_dir: effective_ws.to_path_buf(),
+                requested_egress_mode: Some(effective_egress.to_string()),
+                local_endpoint_verified: false,
+                origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+                timeout: Duration::from_millis(500),
+            };
+            let query_owned = query.to_string();
+
+            let recall_res = rt.block_on(async move {
+                let mut client =
+                    IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
+                client.recall_context(query_owned, None, 2048).await
+            });
+
+            match recall_res {
+                Ok(out)
+                    if out.matched_nodes > 0
+                        || out.revoked_count > 0
+                        || out.code_symbols_count > 0 =>
+                {
+                    println!("{}", format_pre_invocation_output(Some(&out.xml_context)));
+                }
+                _ => {
+                    println!("{{}}");
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookAgyEvent::Stop) => {
+            let payload = read_stdin_json_value();
+            let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+            let ws_paths: Vec<String> = payload
+                .get("workspacePaths")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let effective_ws_opt =
+                effective_hook_workspace(stdin_cwd, &ws_paths).map(Path::to_path_buf);
+            let home_dir_opt = resolve_home_dir_opt();
+
+            // 1. Bounded `64 KiB` verified transcript delta sync via `transcript_watermarks`.
+            if let (Some(ws), Some(home)) = (effective_ws_opt.as_deref(), home_dir_opt.as_deref()) {
+                if let Some(raw_tp) = payload
+                    .get("transcriptPath")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let conv_id = payload
+                        .get("conversationId")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("agy-default-session");
+
+                    let _ = sync_verified_transcript_turn(
+                        ws,
+                        home,
+                        Path::new(raw_tp),
+                        conv_id,
+                        args.socket.clone(),
+                        args.db.clone(),
+                        std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+                    );
+                }
+            }
+
+            // 2. Single-turn loop-free `GIT_INDEX_FILE` Tier 1 check on `NO_TOOL_CALL && !continuationActive`.
+            let termination_reason = payload
+                .get("terminationReason")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let continuation_active = payload
+                .get("continuationActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let violations = if !continuation_active && termination_reason == "NO_TOOL_CALL" {
+                if let Some(ws) = effective_ws_opt.as_deref() {
+                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let action = decide_stop_action(termination_reason, continuation_active, violations);
+            println!("{}", action.to_json_line());
+            ExitCode::from(EXIT_OK)
+        }
+        None => {
+            eprintln!(
+                "missing hook-agy event (`pre-invocation`, `pre-tool-use`, `stop`, or `--self-test`)"
+            );
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn sync_verified_transcript_turn(
+    workspace: &Path,
+    home_dir: &Path,
+    transcript_path: &Path,
+    conversation_id: &str,
+    explicit_socket: Option<PathBuf>,
+    explicit_db: Option<PathBuf>,
+    origin_trace_id: Option<String>,
+) -> Result<(usize, u64), String> {
+    let mut file = open_verified_antigravity_transcript(transcript_path, home_dir)
+        .map_err(|e| format!("transcript verification failed: {e}"))?;
+
+    // `[SMITH-S2-02]`: When `--db` is not forced, always try the live UDS daemon first
+    // (`explicit_socket.unwrap_or_else(resolve_default_socket_path)`), letting the server perform
+    // verified `open_verified_antigravity_transcript` + `transcript_watermarks` delta ingestion.
+    // Fall back to direct `open_local_cli_engine(None)` only when the daemon socket is offline.
+    if explicit_db.is_none() {
+        let sock = explicit_socket.unwrap_or_else(resolve_default_socket_path);
+        if let Ok(rt) = build_tokio_runtime(1) {
+            let opts = ClientConnectOptions {
+                socket_path: sock,
+                workspace_dir: workspace.to_path_buf(),
+                requested_egress_mode: Some("cloud_llm".to_string()),
+                local_endpoint_verified: false,
+                origin_trace_id: origin_trace_id.clone(),
+                timeout: Duration::from_secs(2),
+            };
+            let req = IngestTranscriptRequest {
+                conversation_id: conversation_id.to_string(),
+                transcript_path: transcript_path.to_string_lossy().into_owned(),
+                delta_text: String::new(),
+                new_byte_offset: 0,
+                content_prefix_blake3: String::new(),
+                namespace: None,
+            };
+            let ipc_outcome = rt.block_on(async move {
+                let mut client =
+                    IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
+                Ok::<_, std::io::Error>(client.ingest_transcript(req).await)
+            });
+            match ipc_outcome {
+                Ok(Ok(resp)) => return Ok((resp.accepted_count, resp.watermarked_offset)),
+                Ok(Err(rpc_err)) => return Err(rpc_err.to_string()),
+                Err(_daemon_offline) => {}
+            }
+        }
+    }
+
+    let engine = open_local_cli_engine(explicit_db)?;
+    let ns = resolve_workspace_namespace(workspace, None);
+    let saved_offset = {
+        let conn = engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("acquire failed: {e}"))?;
+        cortex_core::db::get_transcript_watermark(&conn, conversation_id, &ns)
+            .map_err(|e| format!("watermark lookup failed: {e}"))?
+            .unwrap_or(0)
+            .max(0) as u64
+    };
+
+    let (delta_text, next_offset) = read_bounded_transcript_delta(&mut file, saved_offset)
+        .map_err(|e| format!("bounded transcript read failed: {e}"))?;
+    let now_iso = monotonic_iso8601_utc();
+
+    let mut accepted = 0usize;
+    for utt in extract_transcript_utterances(&delta_text) {
+        let outcomes = engine
+            .ingest_ugate_text_block(
+                &ns,
+                &utt,
+                None,
+                IngestOrigin::AutoIngestHook,
+                Sensitivity::LocalOnly,
+                origin_trace_id.as_deref(),
+                &now_iso,
+            )
+            .map_err(|e| format!("U-Gate ingest failed: {e}"))?;
+        accepted += outcomes
+            .iter()
+            .filter(|o| {
+                !matches!(
+                    o.route,
+                    cortex_core::UGateRoute::DropNoise | cortex_core::UGateRoute::DropTentative
+                )
+            })
+            .count();
+    }
+
+    {
+        let conn = engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("acquire failed: {e}"))?;
+        cortex_core::db::upsert_transcript_watermark(
+            &conn,
+            conversation_id,
+            &ns,
+            &transcript_path.to_string_lossy(),
+            next_offset as i64,
+            &now_iso,
+        )
+        .map_err(|e| format!("watermark update failed: {e}"))?;
+    }
+    let _ = engine.persist_snapshot();
+    Ok((accepted, next_offset))
+}
+
+fn run_mcp_stdio_cli(args: McpStdioArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    debug_assert_eq!(heavy_gate.init_call_count(), 0);
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let rt = match build_tokio_runtime(1) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to build mcp-stdio tokio runtime: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let cfg = McpBridgeConfig {
+        socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
+        workspace_dir: ws,
+        env_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
+        local_endpoint_verified: args.verify_local_endpoint,
+        env_origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+        rpc_timeout: Duration::from_secs(5),
+    };
+
+    let res = rt.block_on(async move {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        run_mcp_stdio_loop(stdin.lock(), stdout.lock(), &cfg).await
+    });
+
+    debug_assert_eq!(heavy_gate.init_call_count(), 0);
+    match res {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(e) => {
+            eprintln!("cortex mcp-stdio error: {e}");
+            ExitCode::from(CanonicalExitCode::IpcProtocolError)
+        }
+    }
+}
+
+fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    let choices = if let Some(raw_answers) = args.answers.as_deref() {
+        match parse_dilemma_answers(raw_answers) {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("cortex calibrate error: {msg}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    } else if args.defaults {
+        default_dilemma_choices()
+    } else {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        match prompt_interactive_dilemmas(&mut stdin.lock(), &mut stdout.lock()) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("cortex calibrate interactive prompt failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    };
+
+    let doc = build_constitution_from_choices(&choices);
+    match write_constitution_yaml(&ws, &doc) {
+        Ok(written_path) => {
+            println!(
+                "cortex calibrate: wrote {} (primary_language={}, axioms={})",
+                written_path.display(),
+                doc.identity.primary_language,
+                doc.axioms.len()
+            );
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex calibrate write failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    let report = match generate_bootstrap_packages(&ws, args.target) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cortex bootstrap failed: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    // If `--db` is explicitly supplied, also bootstrap `_genesis/constitution.yaml` and existing ADR dirs.
+    let mut synced_nodes = 0usize;
+    if args.db.is_some() {
+        let engine = match open_local_cli_engine(args.db) {
+            Ok(eng) => eng,
+            Err(e) => {
+                eprintln!("cortex bootstrap DB open failed: {e}");
+                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            }
+        };
+        let _ = engine.reload_constitution_from_workspace(&ws);
+        let ns = resolve_workspace_namespace(&ws, None);
+        let now_iso = monotonic_iso8601_utc();
+        if let Ok(n) = engine.sync_constitution_axioms(&ns, &now_iso) {
+            synced_nodes += n;
+        }
+        for adr_rel in ["_cortex/decisions", "docs/adr"] {
+            let dir = ws.join(adr_rel);
+            if dir.is_dir() {
+                if let Ok(items) = engine.sync_markdown_dir(&dir, &ns, &now_iso) {
+                    synced_nodes += items.len();
+                }
+            }
+        }
+        let _ = engine.persist_snapshot();
+    }
+
+    println!(
+        "cortex bootstrap: generated {} files for target {:?} (synced_nodes={})",
+        report.written_files.len(),
+        report.target,
+        synced_nodes
+    );
+    ExitCode::from(EXIT_OK)
+}
+
+fn run_decide_cli(args: DecideArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let rev = match args.reversibility.parse::<Reversibility>() {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("invalid --reversibility: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let sens = match args.sensitivity.parse::<Sensitivity>() {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("invalid --sensitivity: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    let engine = match open_local_cli_engine(args.db) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let ns = resolve_workspace_namespace(&ws, args.namespace.as_deref());
+    let now_iso = monotonic_iso8601_utc();
+
+    let req = HumanDecideRequest {
+        uid_opt: args.uid.as_deref(),
+        node_type: NodeType::Decision,
+        title: &args.title,
+        body: &args.body,
+        reversibility: rev,
+        sensitivity: Some(sens),
+        namespace: &ns,
+        now_iso: &now_iso,
+        review_horizon_days: 180,
+    };
+
+    match engine.human_decide(&req) {
+        Ok(rec) => {
+            let _ = engine.persist_snapshot();
+            if args.json {
+                println!(
+                    "{}",
+                    json!({
+                        "uid": rec.uid,
+                        "namespace": rec.namespace,
+                        "epistemic_status": rec.epistemic_status.as_str(),
+                        "sensitivity": rec.sensitivity.as_str(),
+                        "reversibility": rec.reversibility.as_str()
+                    })
+                );
+            } else {
+                println!(
+                    "cortex decide: recorded {} ({}, namespace={})",
+                    rec.uid,
+                    rec.epistemic_status.as_str(),
+                    rec.namespace
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex decide failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn run_approve_cli(args: ApproveArgs) -> ExitCode {
+    let _ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let engine = match open_local_cli_engine(args.db) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let (target_uid, action_raw, existing_valid_from) = {
+        let conn = match engine.cortex_pool().acquire() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed acquiring DB connection: {e}");
+                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            }
+        };
+        let Some((t_uid, act)) = cortex_core::db::get_hitl_mutation_target_uid(&conn, &args.mutation_id)
+            .ok()
+            .flatten()
+        else {
+            eprintln!("cortex approve: unknown mutation_id '{}'", args.mutation_id);
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        };
+        let Some(existing) = cortex_core::db::get_node_by_uid(&conn, &t_uid)
+            .ok()
+            .flatten()
+        else {
+            eprintln!("cortex approve: target node '{t_uid}' not found");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        };
+        (t_uid, act, existing.valid_from)
+    };
+
+    let now_iso = monotonic_iso8601_after(&existing_valid_from);
+    let reason = args.note.unwrap_or_else(|| {
+        format!(
+            "approved via cortex approve by {} ({})",
+            args.reviewer, args.mutation_id
+        )
+    });
+
+    let result_rec = match action_raw.as_str() {
+        "PROMOTE_TEACH_RULE" => engine.approve_teach_rule(&args.mutation_id, &now_iso, &reason),
+        "DEPRECATE" => (|| -> rusqlite::Result<cortex_core::NodeRecord> {
+            let conn = engine.cortex_pool().acquire()?;
+            cortex_core::db::approve_hitl_mutation(&conn, &args.mutation_id, &now_iso)?;
+            let updated = cortex_core::db::deprecate_node(&conn, &target_uid, &now_iso, &reason)?;
+            engine.rcu().mark_deprecated(
+                Some(&conn),
+                &updated.uid,
+                updated.rowid_id,
+                updated.wal_seq.max(0) as u64,
+                &now_iso,
+            )?;
+            Ok(updated)
+        })(),
+        "MODIFY_CONSTITUTIONAL" => (|| -> rusqlite::Result<cortex_core::NodeRecord> {
+            let conn = engine.cortex_pool().acquire()?;
+            cortex_core::db::approve_hitl_mutation(&conn, &args.mutation_id, &now_iso)?;
+            let updated = cortex_core::db::get_node_by_uid(&conn, &target_uid)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
+            engine.rcu().upsert_node(
+                Some(&conn),
+                IndexedNode::from_record(&updated),
+                vec,
+                &now_iso,
+            )?;
+            Ok(updated)
+        })(),
+        other => {
+            eprintln!("cortex approve: unsupported HITL action '{other}'");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    match result_rec {
+        Ok(rec) => {
+            let _ = engine.persist_snapshot();
+            if args.json {
+                println!(
+                    "{}",
+                    json!({
+                        "mutation_id": args.mutation_id,
+                        "action": action_raw,
+                        "uid": rec.uid,
+                        "epistemic_status": rec.epistemic_status.as_str(),
+                        "stage_status": rec.stage_status.as_str()
+                    })
+                );
+            } else {
+                println!(
+                    "cortex approve: {} applied on {} -> epistemic={}, stage={}",
+                    action_raw,
+                    rec.uid,
+                    rec.epistemic_status.as_str(),
+                    rec.stage_status.as_str()
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex approve failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn run_adr_stamp_cli(
+    staged: bool,
+    workspace: Option<PathBuf>,
+    explicit_db: Option<PathBuf>,
+) -> ExitCode {
+    if !staged {
+        eprintln!("cortex adr stamp requires `--staged` (`cortex adr stamp --staged`)");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    let ws = match resolve_workspace_or_cwd(workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let now_iso = monotonic_iso8601_utc();
+    match stamp_staged_adr_files(&ws, &now_iso) {
+        Ok(report) => {
+            if explicit_db.is_some() {
+                let engine = match open_local_cli_engine(explicit_db) {
+                    Ok(eng) => eng,
+                    Err(e) => {
+                        eprintln!("cortex adr stamp --db open failed: {e}");
+                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                    }
+                };
+                let ns = resolve_workspace_namespace(&ws, None);
+                for item in &report.stamped {
+                    let md_full_path = ws.join(&item.relative_path);
+                    if let Err(e) = sync_and_approve_locally_stamped_adr(
+                        &engine,
+                        &md_full_path,
+                        &item.uid,
+                        &ns,
+                        &now_iso,
+                    ) {
+                        eprintln!("cortex adr stamp --db sync failed for {}: {e}", item.uid);
+                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                    }
+                }
+                let _ = engine.persist_snapshot();
+            }
+            println!(
+                "cortex adr stamp --staged: stamped {} ADR file(s)",
+                report.stamped.len()
+            );
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex adr stamp --staged aborted: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+/// `[SMITH-S2-03]` (`AC-02.3`): Synchronize a locally stamped ADR into `cortex.sqlite` + `RcuIndex`
+/// and record/approve a local HITL mutation row for `uid` in `pending_hitl_mutations` so that
+/// `sync_markdown_file_readonly` recognizes local human authorship (`HUMAN_VERIFIED`) while keeping
+/// unapproved external PR `.md` files quarantined as `PROVISIONAL`.
+fn sync_and_approve_locally_stamped_adr(
+    engine: &CortexEngine,
+    md_full_path: &Path,
+    uid: &str,
+    ns: &str,
+    now_iso: &str,
+) -> Result<(), String> {
+    let existing_opt = {
+        let conn = engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("SQLite acquire failed: {e}"))?;
+        cortex_core::db::get_node_by_uid(&conn, uid)
+            .map_err(|e| format!("get_node_by_uid failed: {e}"))?
+    };
+
+    let sync_ts = match existing_opt.as_ref() {
+        Some(existing) => monotonic_iso8601_after(&existing.valid_from),
+        None => now_iso.to_string(),
+    };
+
+    let synced = engine
+        .sync_markdown_file(md_full_path, ns, &sync_ts)
+        .map_err(|e| format!("sync_markdown_file failed: {e}"))?;
+
+    let nonce = cortex_cli::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
+    let short_hex = &nonce[..12];
+
+    if synced.node.epistemic_status == cortex_core::EpistemicStatus::Provisional {
+        let promo_ts = monotonic_iso8601_after(&synced.node.valid_from);
+        let mutation_id = format!("HITL-ADR-{short_hex}");
+        {
+            let conn = engine
+                .cortex_pool()
+                .acquire()
+                .map_err(|e| format!("SQLite acquire failed: {e}"))?;
+            cortex_core::db::request_hitl_mutation(
+                &conn,
+                &mutation_id,
+                &synced.node.uid,
+                synced.node.rev_seq,
+                cortex_core::HitlAction::PromoteTeachRule,
+                "local_human_adr_stamp",
+                "Local human developer stamped staged ADR via `cortex adr stamp --staged`",
+                &promo_ts,
+            )
+            .map_err(|e| format!("request_hitl_mutation failed: {e}"))?;
+        }
+        engine
+            .approve_teach_rule(
+                &mutation_id,
+                &promo_ts,
+                "Approved via local `cortex adr stamp --staged`",
+            )
+            .map_err(|e| format!("approve_teach_rule failed: {e}"))?;
+    } else {
+        // Node already exists as `HUMAN_VERIFIED` or `CONSTITUTIONAL`: ensure `pending_hitl_mutations`
+        // has an `APPROVED` row and apply any updated `title`/`body` from the newly stamped ADR.
+        let raw_md = {
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut opts = fs::OpenOptions::new();
+            opts.read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let mut f = opts
+                .open(md_full_path)
+                .map_err(|e| format!("open ADR nofollow failed: {e}"))?;
+            let mut s = String::new();
+            (&mut f)
+                .take(1024 * 1024)
+                .read_to_string(&mut s)
+                .map_err(|e| format!("read ADR failed: {e}"))?;
+            s
+        };
+        let parsed = cortex_core::parse_markdown_adr(&raw_md)
+            .map_err(|e| format!("parse_markdown_adr failed: {e}"))?;
+        let new_body = if parsed.body.is_empty() {
+            synced.node.body.clone()
+        } else {
+            parsed.body
+        };
+        let new_title = parsed
+            .frontmatter
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or_else(|| synced.node.title.clone());
+
+        let conn = engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("SQLite acquire failed: {e}"))?;
+        let has_hitl = cortex_core::db::has_approved_hitl_for_uid(&conn, &synced.node.uid)
+            .map_err(|e| format!("has_approved_hitl_for_uid failed: {e}"))?;
+        let content_changed = synced.node.title != new_title || synced.node.body != new_body;
+
+        if !has_hitl || content_changed {
+            let mod_ts = monotonic_iso8601_after(&synced.node.valid_from);
+            let mutation_id = format!("HITL-ADR-MOD-{short_hex}");
+            cortex_core::db::request_hitl_mutation(
+                &conn,
+                &mutation_id,
+                &synced.node.uid,
+                synced.node.rev_seq,
+                cortex_core::HitlAction::ModifyConstitutional,
+                "local_human_adr_stamp",
+                "Local human developer re-stamped staged ADR (`cortex adr stamp --staged`)",
+                &mod_ts,
+            )
+            .map_err(|e| format!("request_hitl_mutation failed: {e}"))?;
+            cortex_core::db::approve_hitl_mutation(&conn, &mutation_id, &mod_ts)
+                .map_err(|e| format!("approve_hitl_mutation failed: {e}"))?;
+
+            if content_changed {
+                conn.execute(
+                    "UPDATE nodes
+                     SET title = ?2, body = ?3, valid_from = ?4, updated_at = ?4,
+                         rev_seq = rev_seq + 1, change_reason = 'local_adr_stamp_refresh'
+                     WHERE uid = ?1",
+                    rusqlite::params![synced.node.uid, new_title, new_body, mod_ts],
+                )
+                .map_err(|e| format!("ADR node update failed: {e}"))?;
+                if let Ok(Some(updated)) = cortex_core::db::get_node_by_uid(&conn, &synced.node.uid)
+                {
+                    let vec = cortex_core::Embedder::embed_passage(
+                        &cortex_core::DeterministicEmbedder::default(),
+                        &updated.title,
+                        &updated.body,
+                    );
+                    let _ = engine.rcu().upsert_node(
+                        Some(&conn),
+                        IndexedNode::from_record(&updated),
+                        vec,
+                        &mod_ts,
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    if let Some(tp) = args.transcript.as_deref() {
+        let Some(home) = resolve_home_dir_opt() else {
+            eprintln!("HOME environment variable is required for verified transcript ingestion");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        };
+        let conv_id = args
+            .conversation_id
+            .as_deref()
+            .unwrap_or("cli-ingest-session");
+        match sync_verified_transcript_turn(
+            &ws,
+            &home,
+            tp,
+            conv_id,
+            args.socket,
+            args.db,
+            args.origin_trace_id,
+        ) {
+            Ok((accepted, offset)) => {
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({
+                            "mode": "transcript",
+                            "accepted": accepted,
+                            "watermarked_offset": offset
+                        })
+                    );
+                } else {
+                    println!(
+                        "cortex ingest-hook: synced transcript (accepted={accepted}, offset={offset})"
+                    );
+                }
+                return ExitCode::from(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("cortex ingest-hook transcript error: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
+    }
+
+    let engine = match open_local_cli_engine(args.db) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let _ = engine.reload_constitution_from_workspace(&ws);
+    let ns = resolve_workspace_namespace(&ws, None);
+    let now_iso = monotonic_iso8601_utc();
+
+    if let Some(md_path) = args.md.as_deref() {
+        let target = if md_path.is_absolute() {
+            md_path.to_path_buf()
+        } else {
+            ws.join(md_path)
+        };
+        match engine.sync_markdown_file(&target, &ns, &now_iso) {
+            Ok(res) => {
+                let _ = engine.persist_snapshot();
+                if args.json {
+                    println!(
+                        "{}",
+                        json!({
+                            "mode": "markdown_readonly",
+                            "uid": res.node.uid,
+                            "epistemic_status": res.node.epistemic_status.as_str(),
+                            "downgraded_from_unapproved_claim": res.downgraded_to_provisional
+                        })
+                    );
+                } else {
+                    println!(
+                        "cortex ingest-hook: synced {} -> {} (downgraded={})",
+                        target.display(),
+                        res.node.epistemic_status.as_str(),
+                        res.downgraded_to_provisional
+                    );
+                }
+                return ExitCode::from(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("cortex ingest-hook markdown sync failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    }
+
+    if let Some(text) = args.text.as_deref() {
+        match engine.ingest_ugate_text_block(
+            &ns,
+            text,
+            Some(&args.lang),
+            IngestOrigin::AutoIngestHook,
+            Sensitivity::LocalOnly,
+            args.origin_trace_id.as_deref(),
+            &now_iso,
+        ) {
+            Ok(outcomes) => {
+                let _ = engine.persist_snapshot();
+                if args.json {
+                    println!("{}", serde_json::to_string(&outcomes).unwrap_or_default());
+                } else {
+                    println!(
+                        "cortex ingest-hook: processed {} proposition(s)",
+                        outcomes.len()
+                    );
+                }
+                return ExitCode::from(EXIT_OK);
+            }
+            Err(e) => {
+                eprintln!("cortex ingest-hook text failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    }
+
+    eprintln!("cortex ingest-hook requires one of `--text`, `--md`, or `--transcript`");
+    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+}
+
+fn run_eval_cli(args: EvalArgs) -> ExitCode {
+    match run_sprint2_evaluation(&args.ugate_corpus, &args.recall_corpus) {
+        Ok(report) => {
+            if args.json {
+                if let Ok(s) = serde_json::to_string_pretty(&report) {
+                    println!("{s}");
+                }
+            } else {
+                println!(
+                    "cortex eval: U-Gate(n={}, FP={:.2}%, FN={:.2}%, NQ_Drop={:.2}%, stems={}/{}, routes={}/{}) | Recall(n={}, MRR@5={:.4}, dep_leak={:.2}, prov_leak={:.2}, egress_leak={:.2}, bola_leak={:.2}) -> {}",
+                    report.ugate.total_cases,
+                    report.ugate.fp_rate * 100.0,
+                    report.ugate.fn_rate * 100.0,
+                    report.ugate.normative_question_drop_rate * 100.0,
+                    report.ugate.stem_probes_passed,
+                    report.ugate.stem_probes_total,
+                    report.ugate.routing_pairs_passed,
+                    report.ugate.routing_pairs_total,
+                    report.recall.total_queries,
+                    report.recall.mrr_at_5,
+                    report.recall.deprecated_leakage,
+                    report.recall.provisional_leakage,
+                    report.recall.egress_leakage,
+                    report.recall.bola_leakage,
+                    if report.all_gates_passed { "PASS" } else { "FAIL" }
+                );
+            }
+            if report.all_gates_passed {
+                ExitCode::from(EXIT_OK)
+            } else {
+                for f in &report.failures {
+                    eprintln!("EVAL GATE FAILURE: {f}");
+                }
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            }
+        }
+        Err(e) => {
+            eprintln!("cortex eval failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn run_serve_cli(args: ServeArgs) -> ExitCode {
     let rt = match build_tokio_runtime(args.workers) {
         Ok(rt) => rt,
         Err(e) => {
@@ -276,8 +1367,14 @@ fn run_serve_cli(args: cortex_cli::cli::ServeArgs) -> ExitCode {
     let code_db_path = args
         .code_db
         .unwrap_or_else(|| cortex_home.join("cortex_code.sqlite"));
-    let snapshot_path = cortex_home.join("snapshot.bin");
-    let snapshot_key_path = cortex_home.join("snapshot.key");
+    let snapshot_path = db_path
+        .parent()
+        .map(|p| p.join("snapshot.bin"))
+        .unwrap_or_else(|| cortex_home.join("snapshot.bin"));
+    let snapshot_key_path = db_path
+        .parent()
+        .map(|p| p.join("snapshot.key"))
+        .unwrap_or_else(|| cortex_home.join("snapshot.key"));
 
     let engine = match CortexEngine::open(
         &db_path,
@@ -295,6 +1392,7 @@ fn run_serve_cli(args: cortex_cli::cli::ServeArgs) -> ExitCode {
 
     if let Ok(cwd) = std::env::current_dir() {
         let _ = ensure_ws_cap_token(&cwd);
+        let _ = engine.reload_constitution_from_workspace(&cwd);
     }
 
     let socket_path = args.socket.unwrap_or_else(resolve_default_socket_path);
@@ -331,7 +1429,7 @@ fn run_serve_cli(args: cortex_cli::cli::ServeArgs) -> ExitCode {
     }
 }
 
-fn run_recall_cli(args: cortex_cli::cli::RecallArgs) -> ExitCode {
+fn run_recall_cli(args: RecallArgs) -> ExitCode {
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
@@ -388,7 +1486,7 @@ fn run_recall_cli(args: cortex_cli::cli::RecallArgs) -> ExitCode {
     }
 }
 
-fn run_status_cli(args: cortex_cli::cli::StatusArgs) -> ExitCode {
+fn run_status_cli(args: StatusArgs) -> ExitCode {
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {

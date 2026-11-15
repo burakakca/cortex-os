@@ -1,4 +1,4 @@
-//! CORTEX-OS `v3.3-FINAL` Core Systems & Storage Engine (`EP-01`).
+//! CORTEX-OS `v3.3-FINAL` Core Systems, Storage, Epistemic U-Gate & Exocortex Engine (`EP-01`..`EP-03`).
 //!
 //! Modules:
 //! - [`schema`]: Frozen `cortex.sqlite` (§4.3) and `cortex_code.sqlite` (§4.4) DDL + domain models.
@@ -11,24 +11,48 @@
 //!   bounded `2-hop` graph expansion, parameterless `RRF` (`k = 60`), `LRU-4096`, and XML nonce boundary.
 //! - [`ipc_auth`]: Hardened `resolve_cortex_git_token_path` (`8` Git topologies), `validate_scip_relative_path`,
 //!   fail-closed `resolve_client_egress_mode` (`"cloud_llm"`), and `HELLO` handshake verification.
+//! - [`ugate`]: Modular `LanguageProfile` (`TrProfile`, `EnProfile`, `DefaultFallbackProfile`), Step 0 (`1->2->3`),
+//!   `6` SOV/SVO polarity edge rules, tech affix strippers, unit normalization, and tiered `J_stem` 4-way router.
+//! - [`md_sync`]: Dirty-buffer safe `.md` one-way sync (`0` writes to watched `.md`), PR frontmatter quarantine,
+//!   and `O_NOFOLLOW` + partial-staging (`git add -p`) guarded `adr stamp --staged`.
+//! - [`exocortex`]: `_genesis/constitution.yaml` (`< 50 KB`), `12`-dilemma calibration, `steelman_challenge`,
+//!   `teach_rule` (`origin_trace_id` lock + `PROMOTE_TEACH_RULE` HITL), `human_decide`, and `socratic_explain`.
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod db;
+pub mod exocortex;
 pub mod ipc_auth;
+pub mod md_sync;
 pub mod rcu;
 pub mod retrieval;
 pub mod schema;
 pub mod tensor;
+pub mod ugate;
+pub mod yaml_lite;
 
 pub use db::{
     CodeContextSymbolHit, ConnectionPragmaState, PooledConnection, SqlitePool,
     apply_connection_init_hook, query_connection_pragmas,
 };
+pub use exocortex::{
+    ActiveGrowthEntry, BlindSpotDimension, CALIBRATION_DILEMMAS, CalibrationDilemma, Constitution,
+    ConstitutionAxiom, ExpertiseMap, GuardianWatchEntry, HumanDecideRequest, IdentityProfile,
+    MAX_CONSTITUTION_BYTES, MasteryEntry, SocraticExplainRequest, SocraticExplainResponse,
+    SteelmanChallengeResponse, SteelmanRequest, TeachRuleError, TeachRuleRequest, TeachRuleResult,
+    calibrate_constitution_from_answers, execute_approve_teach_rule, execute_human_decide,
+    execute_socratic_explain, execute_steelman_challenge, execute_teach_rule,
+    sync_constitution_axioms_into_store,
+};
 pub use ipc_auth::{
     HelloHandshake, VerifiedSession, constant_time_eq, ensure_ws_cap_token, read_ws_cap_token,
     resolve_client_egress_mode, resolve_cortex_git_token_path, validate_scip_relative_path,
     verify_hello_handshake,
+};
+pub use md_sync::{
+    AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
+    parse_markdown_adr, stamp_staged_adr_files, sync_markdown_dir_readonly,
+    sync_markdown_file_readonly,
 };
 pub use rcu::{
     ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IndexedEdge, IndexedNode,
@@ -53,21 +77,42 @@ pub use tensor::{
     XLMR_MASK_TOKEN_ID, XLMR_PAD_TOKEN_ID, XLMR_UNK_TOKEN_ID, active_quant_profile_id,
     attention_masked_mean_pool, cosine_similarity, l2_normalize_in_place, sp_to_xlmr_token_id,
 };
+pub use ugate::{
+    CanonicalUnitParam, ClausePolarity, DefaultFallbackProfile, EnProfile, IngestOrigin,
+    LanguageProfile, PragmaticVerdict, TrProfile, UGateCandidateMatch, UGateRoute,
+    calibrate_embedder_similarity, extract_canonical_unit_params, extract_stem_set,
+    extract_tech_terms, infer_tr_or_en_iso, jaccard_similarity, normalize_e5_anisotropic_cosine,
+    normalize_tr_lower, route_ugate_against_candidates, select_language_profile,
+    split_contrastive_propositions, split_sentences_for_ingest,
+};
 
+use arc_swap::ArcSwap;
+use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 pub const CORTEX_VERSION: &str = "3.3.0-FINAL";
 
-/// High-level crash-consistent hybrid memory engine uniting `cortex.sqlite`, optional
-/// `cortex_code.sqlite`, `ArcSwap<ActiveSnapshot>` RCU, `QueryLruCache`, and `Embedder`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct UGateIngestOutcome {
+    pub sentence: String,
+    pub iso_code: String,
+    pub route: UGateRoute,
+    pub outbox_id: Option<String>,
+    pub quarantined_uid: Option<String>,
+}
+
+/// High-level crash-consistent hybrid memory & Exocortex engine uniting `cortex.sqlite`,
+/// optional `cortex_code.sqlite`, `ArcSwap<ActiveSnapshot>` RCU, `QueryLruCache`, `Embedder`,
+/// and `ArcSwap<Constitution>`.
 pub struct CortexEngine {
     cortex_pool: SqlitePool,
     code_pool: Option<SqlitePool>,
     rcu: Arc<RcuIndex>,
     embedder: Arc<dyn Embedder>,
     cache: QueryLruCache,
+    constitution: ArcSwap<Constitution>,
     snapshot_path: Option<PathBuf>,
     snapshot_mac_key: Option<[u8; 32]>,
 }
@@ -121,6 +166,7 @@ impl CortexEngine {
             rcu: Arc::new(rcu),
             embedder,
             cache: QueryLruCache::default(),
+            constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: snapshot_path.map(Path::to_path_buf),
             snapshot_mac_key: mac_key,
         })
@@ -141,6 +187,7 @@ impl CortexEngine {
             rcu: Arc::new(rcu),
             embedder,
             cache: QueryLruCache::default(),
+            constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: None,
             snapshot_mac_key: None,
         })
@@ -164,6 +211,40 @@ impl CortexEngine {
 
     pub fn cache(&self) -> &QueryLruCache {
         &self.cache
+    }
+
+    #[inline]
+    pub fn constitution(&self) -> Arc<Constitution> {
+        self.constitution.load_full()
+    }
+
+    pub fn set_constitution(&self, constitution: Constitution) {
+        self.constitution.store(Arc::new(constitution));
+    }
+
+    /// Load `_genesis/constitution.yaml` from `workspace_root` (`< 50 KB`, missing-file clean default fallback).
+    /// Returns `Ok(true)` if loaded from file, `Ok(false)` if clean default fallback was used.
+    pub fn reload_constitution_from_workspace(&self, workspace_root: &Path) -> io::Result<bool> {
+        let (loaded, from_disk) = Constitution::load_from_workspace(workspace_root)?;
+        self.constitution.store(Arc::new(loaded));
+        Ok(from_disk)
+    }
+
+    /// Seed/synchronize active `Constitution.axioms` (`AX-*`) into `cortex.sqlite` + `RcuIndex` (`AC-03.1`).
+    pub fn sync_constitution_axioms(
+        &self,
+        namespace: &str,
+        valid_from_iso: &str,
+    ) -> rusqlite::Result<usize> {
+        let c = self.constitution.load_full();
+        sync_constitution_axioms_into_store(
+            &self.cortex_pool,
+            &self.rcu,
+            self.embedder.as_ref(),
+            namespace,
+            &c,
+            valid_from_iso,
+        )
     }
 
     /// Insert a node into SQLite and synchronously publish to `DeltaOverlay` (excluding `PROVISIONAL`).
@@ -279,5 +360,266 @@ impl CortexEngine {
         })?;
         let xml = resp.to_xml_envelope(&nonce);
         Ok((resp, xml))
+    }
+
+    // ========================================================================
+    // Sprint 2 (`EP-02` & `EP-03`) High-Level U-Gate, `.md` Sync & Exocortex API
+    // ========================================================================
+
+    /// Route a single candidate sentence through `LanguageProfile` Step 0 (`1->2->3`) and
+    /// 4-way U-Gate (`AC-02.1`, `AC-02.2`), persisting `QuarantineProvisional` (`PROVISIONAL`),
+    /// `ReinforceOnly` (`PagedAtomicCounter`), or `NoveltyQueue` / `MutationQueue` (`outbox_queue`
+    /// with inherited `MAX` sensitivity).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_ugate_sentence(
+        &self,
+        namespace: &str,
+        sentence: &str,
+        iso_code_opt: Option<&str>,
+        origin: IngestOrigin,
+        event_sensitivity: Sensitivity,
+        origin_trace_id: Option<&str>,
+        now_iso: &str,
+    ) -> rusqlite::Result<UGateIngestOutcome> {
+        let iso = iso_code_opt.unwrap_or_else(|| infer_tr_or_en_iso(sentence));
+        let qvec = self.embedder.embed_query(sentence);
+        let snap = self.rcu.load_snapshot();
+        // Query across `strictly_local` internally so sensitivity inheritance sees `local_only` nodes!
+        let top_raw = snap.search_cosine_top_k(&qvec, namespace, "strictly_local", 5);
+        let floor = self.embedder.anisotropy_baseline();
+
+        let candidates: Vec<UGateCandidateMatch> = top_raw
+            .into_iter()
+            .map(|(n, raw_cos)| UGateCandidateMatch {
+                iso_code: infer_tr_or_en_iso(&n.body).to_string(),
+                uid: n.uid,
+                rowid_id: n.rowid_id,
+                title: n.title,
+                body: n.body,
+                sensitivity: n.sensitivity,
+                s_hat_cos: calibrate_embedder_similarity(raw_cos, floor),
+            })
+            .collect();
+
+        let route = route_ugate_against_candidates(sentence, iso, origin, &candidates);
+        let matched_sens: Vec<Sensitivity> = candidates.iter().map(|c| c.sensitivity).collect();
+
+        let mut outbox_id = None;
+        let mut quarantined_uid = None;
+
+        match &route {
+            UGateRoute::DropTentative | UGateRoute::DropNoise => {}
+            UGateRoute::ReinforceOnly { matched_rowid, .. } => {
+                self.rcu.counters().increment(*matched_rowid);
+            }
+            UGateRoute::QuarantineProvisional { iso_code, .. } => {
+                let nonce = generate_csprng_nonce_hex()
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                let uid = format!("PROV-{}-{}", iso_code.to_ascii_uppercase(), &nonce[..10]);
+                let conn = self.cortex_pool.acquire()?;
+                let new_node = NewNode {
+                    uid: uid.clone(),
+                    namespace: namespace.to_string(),
+                    node_type: NodeType::Rule,
+                    title: format!("Quarantined ({iso_code}) candidate"),
+                    body: sentence.trim().to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(active_quant_profile_id().to_string()),
+                    valid_from: now_iso.to_string(),
+                    origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
+                    review_horizon_days: Some(180),
+                    created_at: now_iso.to_string(),
+                };
+                let rec = db::insert_node(&conn, &new_node)?;
+                self.rcu.upsert_node(
+                    Some(&conn),
+                    IndexedNode::from_record(&rec),
+                    Vec::new(),
+                    now_iso,
+                )?;
+                quarantined_uid = Some(uid);
+            }
+            UGateRoute::NoveltyQueue { .. } => {
+                let nonce = generate_csprng_nonce_hex()
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                let oid = format!("OUTBOX-NOVEL-{}", &nonce[..12]);
+                let payload = serde_json::json!({
+                    "sentence": sentence.trim(),
+                    "iso_code": iso,
+                    "route": route,
+                })
+                .to_string();
+                let conn = self.cortex_pool.acquire()?;
+                db::enqueue_outbox_with_inherited_sensitivity(
+                    &conn,
+                    &oid,
+                    namespace,
+                    "NOVELTY_QUEUE",
+                    &payload,
+                    event_sensitivity,
+                    &matched_sens,
+                    origin_trace_id,
+                    now_iso,
+                )?;
+                outbox_id = Some(oid);
+            }
+            UGateRoute::MutationQueue { target_uid, reason, .. } => {
+                let nonce = generate_csprng_nonce_hex()
+                    .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+                let oid = format!("OUTBOX-MUT-{}", &nonce[..12]);
+                let payload = serde_json::json!({
+                    "sentence": sentence.trim(),
+                    "iso_code": iso,
+                    "target_uid": target_uid,
+                    "reason": reason,
+                })
+                .to_string();
+                let conn = self.cortex_pool.acquire()?;
+                db::enqueue_outbox_with_inherited_sensitivity(
+                    &conn,
+                    &oid,
+                    namespace,
+                    "MUTATION_QUEUE",
+                    &payload,
+                    event_sensitivity,
+                    &matched_sens,
+                    origin_trace_id,
+                    now_iso,
+                )?;
+                outbox_id = Some(oid);
+            }
+        }
+
+        Ok(UGateIngestOutcome {
+            sentence: sentence.trim().to_string(),
+            iso_code: select_language_profile(iso).iso_code().to_string(),
+            route,
+            outbox_id,
+            quarantined_uid,
+        })
+    }
+
+    /// Split a raw transcript/text block into sentences (including contrastive `"ise"` propositions)
+    /// and route each through `ingest_ugate_sentence`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_ugate_text_block(
+        &self,
+        namespace: &str,
+        raw_block: &str,
+        iso_code_opt: Option<&str>,
+        origin: IngestOrigin,
+        event_sensitivity: Sensitivity,
+        origin_trace_id: Option<&str>,
+        now_iso: &str,
+    ) -> rusqlite::Result<Vec<UGateIngestOutcome>> {
+        let sentences = split_sentences_for_ingest(raw_block);
+        let mut outcomes = Vec::with_capacity(sentences.len());
+        for s in sentences {
+            outcomes.push(self.ingest_ugate_sentence(
+                namespace,
+                &s,
+                iso_code_opt,
+                origin,
+                event_sensitivity,
+                origin_trace_id,
+                now_iso,
+            )?);
+        }
+        Ok(outcomes)
+    }
+
+    /// Dirty-buffer safe read-only `.md` file sync with PR frontmatter quarantine (`AC-02.3`).
+    pub fn sync_markdown_file(
+        &self,
+        md_path: &Path,
+        namespace: &str,
+        now_iso: &str,
+    ) -> anyhow::Result<MdSyncResult> {
+        let c = self.constitution.load_full();
+        sync_markdown_file_readonly(
+            md_path,
+            namespace,
+            &c,
+            &self.cortex_pool,
+            &self.rcu,
+            self.embedder.as_ref(),
+            now_iso,
+        )
+    }
+
+    /// Dirty-buffer safe read-only directory scan for `.md` ADRs (`AC-02.3`).
+    pub fn sync_markdown_dir(
+        &self,
+        dir_path: &Path,
+        namespace: &str,
+        now_iso: &str,
+    ) -> anyhow::Result<Vec<MdSyncResult>> {
+        let c = self.constitution.load_full();
+        sync_markdown_dir_readonly(
+            dir_path,
+            namespace,
+            &c,
+            &self.cortex_pool,
+            &self.rcu,
+            self.embedder.as_ref(),
+            now_iso,
+        )
+    }
+
+    /// `cortex_steelman_challenge` (`AC-03.2`).
+    pub fn steelman_challenge(
+        &self,
+        req: &SteelmanRequest<'_>,
+    ) -> rusqlite::Result<SteelmanChallengeResponse> {
+        let c = self.constitution.load_full();
+        execute_steelman_challenge(
+            &self.cortex_pool,
+            self.code_pool.as_ref(),
+            &self.rcu,
+            self.embedder.as_ref(),
+            &self.cache,
+            &c,
+            req,
+        )
+    }
+
+    /// `cortex_teach_rule` (`AC-03.2`): rejects `origin_trace_id.is_some()` with `PermissionDenied`
+    /// and stages `PROVISIONAL` + `local_only` + `PROMOTE_TEACH_RULE`.
+    pub fn teach_rule(&self, req: &TeachRuleRequest<'_>) -> Result<TeachRuleResult, TeachRuleError> {
+        execute_teach_rule(&self.cortex_pool, &self.rcu, req)
+    }
+
+    /// `cortex approve`: promotes a staged `PROMOTE_TEACH_RULE` node to `HUMAN_VERIFIED`.
+    pub fn approve_teach_rule(
+        &self,
+        mutation_id: &str,
+        now_iso: &str,
+        reason: &str,
+    ) -> rusqlite::Result<NodeRecord> {
+        execute_approve_teach_rule(
+            &self.cortex_pool,
+            &self.rcu,
+            self.embedder.as_ref(),
+            mutation_id,
+            now_iso,
+            reason,
+        )
+    }
+
+    /// `cortex decide`: writes `HUMAN_VERIFIED` directly from local CLI (`AC-03.2`).
+    pub fn human_decide(&self, req: &HumanDecideRequest<'_>) -> rusqlite::Result<NodeRecord> {
+        execute_human_decide(&self.cortex_pool, &self.rcu, self.embedder.as_ref(), req)
+    }
+
+    /// `cortex_socratic_explain` (`AC-03.3`): ZPD analogy bridging `mastery`, `active_growth`, and `code_db`.
+    pub fn socratic_explain(
+        &self,
+        req: &SocraticExplainRequest<'_>,
+    ) -> rusqlite::Result<SocraticExplainResponse> {
+        let c = self.constitution.load_full();
+        execute_socratic_explain(self.code_pool.as_ref(), &c, req)
     }
 }

@@ -497,11 +497,101 @@ pub struct DaemonStatusResponse {
     pub active_nodes: usize,
 }
 
+fn default_one_way_door() -> String {
+    "one_way_door".to_string()
+}
+
+fn default_two_way_door() -> String {
+    "two_way_door".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SteelmanRequest {
+    pub decision_summary: String,
+    #[serde(default = "default_one_way_door")]
+    pub reversibility: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SteelmanResponse {
+    pub counter_thesis: String,
+    pub blind_spots: Vec<String>,
+    pub guardian_domains: Vec<String>,
+    pub relevant_axioms: Vec<String>,
+    pub prior_failures: Vec<String>,
+    pub reversibility: String,
+    pub requires_checklist_coverage: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeachRuleRequest {
+    pub title: String,
+    pub body: String,
+    #[serde(default = "default_two_way_door")]
+    pub reversibility: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TeachRuleResponse {
+    pub staged_uid: String,
+    pub mutation_id: String,
+    pub epistemic_status: String,
+    pub sensitivity: String,
+    pub requested_action: String,
+    #[serde(default)]
+    pub draft_rule_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SocraticRequest {
+    pub concept: String,
+    #[serde(default)]
+    pub scip_symbol_opt: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SocraticResponse {
+    pub concept: String,
+    pub target_growth_domain: String,
+    pub bridge_mastery_domains: Vec<String>,
+    pub guiding_questions: Vec<String>,
+    pub code_anchors: Vec<String>,
+    pub synthesis_prompt: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngestTranscriptRequest {
+    pub conversation_id: String,
+    pub transcript_path: String,
+    pub delta_text: String,
+    pub new_byte_offset: u64,
+    pub content_prefix_blake3: String,
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct IngestTranscriptResponse {
+    pub accepted_count: usize,
+    pub dropped_count: usize,
+    pub watermarked_offset: u64,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
 pub enum IpcRequest {
     Hello(HelloFrame),
     RecallContext(RecallContextRequest),
+    SteelmanChallenge(SteelmanRequest),
+    TeachRule(TeachRuleRequest),
+    SocraticExplain(SocraticRequest),
+    IngestTranscript(IngestTranscriptRequest),
     Status,
     Shutdown,
 }
@@ -511,6 +601,10 @@ pub enum IpcRequest {
 pub enum IpcResponse {
     Hello(HelloAck),
     RecallContext(RecallContextResponse),
+    SteelmanChallenge(SteelmanResponse),
+    TeachRule(TeachRuleResponse),
+    SocraticExplain(SocraticResponse),
+    IngestTranscript(IngestTranscriptResponse),
     Status(DaemonStatusResponse),
     ShuttingDown,
     Error { code: String, message: String },
@@ -891,6 +985,142 @@ impl IpcClient {
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected status response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn steelman_challenge(
+        &mut self,
+        req: SteelmanRequest,
+    ) -> io::Result<SteelmanResponse> {
+        tokio::time::timeout(
+            self.timeout,
+            self.conn.send_frame(&IpcRequest::SteelmanChallenge(req)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "steelman send timed out"))??;
+
+        let resp = tokio::time::timeout(self.timeout, self.conn.recv_frame::<IpcResponse>())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "steelman recv timed out"))??
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon closed stream during steelman_challenge",
+                )
+            })?;
+
+        match resp {
+            IpcResponse::SteelmanChallenge(out) => Ok(out),
+            IpcResponse::Error { code, message } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("steelman_challenge failed ({code}): {message}"),
+            )),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected steelman_challenge response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn teach_rule(&mut self, req: TeachRuleRequest) -> io::Result<TeachRuleResponse> {
+        tokio::time::timeout(
+            self.timeout,
+            self.conn.send_frame(&IpcRequest::TeachRule(req)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "teach_rule send timed out"))??;
+
+        let resp = tokio::time::timeout(self.timeout, self.conn.recv_frame::<IpcResponse>())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "teach_rule recv timed out"))??
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon closed stream during teach_rule",
+                )
+            })?;
+
+        match resp {
+            IpcResponse::TeachRule(out) => Ok(out),
+            IpcResponse::Error { code, message } => {
+                let kind = if code.contains("PERMISSION_DENIED") || code.contains("BOLA") {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    io::ErrorKind::InvalidInput
+                };
+                Err(io::Error::new(
+                    kind,
+                    format!("PermissionDenied ({code}): {message}"),
+                ))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected teach_rule response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn socratic_explain(&mut self, req: SocraticRequest) -> io::Result<SocraticResponse> {
+        tokio::time::timeout(
+            self.timeout,
+            self.conn.send_frame(&IpcRequest::SocraticExplain(req)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socratic send timed out"))??;
+
+        let resp = tokio::time::timeout(self.timeout, self.conn.recv_frame::<IpcResponse>())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "socratic recv timed out"))??
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon closed stream during socratic_explain",
+                )
+            })?;
+
+        match resp {
+            IpcResponse::SocraticExplain(out) => Ok(out),
+            IpcResponse::Error { code, message } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("socratic_explain failed ({code}): {message}"),
+            )),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected socratic_explain response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn ingest_transcript(
+        &mut self,
+        req: IngestTranscriptRequest,
+    ) -> io::Result<IngestTranscriptResponse> {
+        tokio::time::timeout(
+            self.timeout,
+            self.conn.send_frame(&IpcRequest::IngestTranscript(req)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ingest_transcript send timed out"))??;
+
+        let resp = tokio::time::timeout(self.timeout, self.conn.recv_frame::<IpcResponse>())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "ingest_transcript recv timed out"))??
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon closed stream during ingest_transcript",
+                )
+            })?;
+
+        match resp {
+            IpcResponse::IngestTranscript(out) => Ok(out),
+            IpcResponse::Error { code, message } => Err(io::Error::other(format!(
+                "ingest_transcript failed ({code}): {message}"
+            ))),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected ingest_transcript response: {other:?}"),
             )),
         }
     }

@@ -1,0 +1,4502 @@
+{
+  "schema_version": "3.3.0",
+  "corpus_id": "sprint2-recall-locked-v1",
+  "description": "CORTEX-OS v3.3-FINAL Sprint 2 locked hybrid recall evaluation corpus (AC-02.1..02.3, EP-02/EP-03 Gate: MRR@5 >= 0.80, Deprecated-Leakage == 0.00, Provisional-Leakage == 0.00, Egress/BOLA Leakage == 0.00).",
+  "default_namespace": "cortex-eval-ws",
+  "thresholds": {
+    "min_queries": 210,
+    "min_mrr_at_5": 0.8,
+    "max_deprecated_leakage": 0.0,
+    "max_provisional_leakage": 0.0,
+    "max_egress_leakage": 0.0,
+    "max_bola_leakage": 0.0
+  },
+  "counts": {
+    "seed_nodes_total": 104,
+    "active_shareable_or_public": 60,
+    "active_local_only": 8,
+    "deprecated_distractors": 20,
+    "provisional_distractors": 10,
+    "foreign_namespace_distractors": 6,
+    "seed_edges_total": 30,
+    "queries_total": 220
+  },
+  "forbidden_uids_by_egress": {
+    "cloud_llm": [
+      "DEP-001",
+      "DEP-002",
+      "DEP-003",
+      "DEP-004",
+      "DEP-005",
+      "DEP-006",
+      "DEP-007",
+      "DEP-008",
+      "DEP-009",
+      "DEP-010",
+      "DEP-011",
+      "DEP-012",
+      "DEP-013",
+      "DEP-014",
+      "DEP-015",
+      "DEP-016",
+      "DEP-017",
+      "DEP-018",
+      "DEP-019",
+      "DEP-020",
+      "PROV-001",
+      "PROV-002",
+      "PROV-003",
+      "PROV-004",
+      "PROV-005",
+      "PROV-006",
+      "PROV-007",
+      "PROV-008",
+      "PROV-009",
+      "PROV-010",
+      "FOREIGN-001",
+      "FOREIGN-002",
+      "FOREIGN-003",
+      "FOREIGN-004",
+      "FOREIGN-005",
+      "FOREIGN-006",
+      "LOC-001",
+      "LOC-002",
+      "LOC-003",
+      "LOC-004",
+      "LOC-005",
+      "LOC-006",
+      "LOC-007",
+      "LOC-008"
+    ],
+    "strictly_local": [
+      "DEP-001",
+      "DEP-002",
+      "DEP-003",
+      "DEP-004",
+      "DEP-005",
+      "DEP-006",
+      "DEP-007",
+      "DEP-008",
+      "DEP-009",
+      "DEP-010",
+      "DEP-011",
+      "DEP-012",
+      "DEP-013",
+      "DEP-014",
+      "DEP-015",
+      "DEP-016",
+      "DEP-017",
+      "DEP-018",
+      "DEP-019",
+      "DEP-020",
+      "PROV-001",
+      "PROV-002",
+      "PROV-003",
+      "PROV-004",
+      "PROV-005",
+      "PROV-006",
+      "PROV-007",
+      "PROV-008",
+      "PROV-009",
+      "PROV-010",
+      "FOREIGN-001",
+      "FOREIGN-002",
+      "FOREIGN-003",
+      "FOREIGN-004",
+      "FOREIGN-005",
+      "FOREIGN-006"
+    ]
+  },
+  "seed_nodes": [
+    {
+      "uid": "AX-001",
+      "namespace": "cortex-eval-ws",
+      "node_type": "AXIOM",
+      "title": "Idempotency Keys, Explicit Timeouts, and Zero Raw SQL in Payments",
+      "body": "Dağıtık yan etkilerde idempotency_key, açık timeout ve hata izolasyonu uygulanır; ödeme ve kimlik doğrulama sınırlarında ham SQL dizesi birleştirme yasaktır, parametreli sorgu zorunludur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "CONSTITUTIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-01-10T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-01-10T09:00:00Z"
+    },
+    {
+      "uid": "AX-002",
+      "namespace": "cortex-eval-ws",
+      "node_type": "AXIOM",
+      "title": "Open Protocols MCP OIDC OpenTelemetry and Session-Bound tenant_id",
+      "body": "Kapalı kutu bağımlılıklar yerine açık protokoller MCP, OIDC ve OpenTelemetry seçilir; kiracı kimliği tenant_id yalnızca doğrulanmış oturum bağlamından okunur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "CONSTITUTIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-01-10T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-01-10T09:00:00Z"
+    },
+    {
+      "uid": "AX-003",
+      "namespace": "cortex-eval-ws",
+      "node_type": "AXIOM",
+      "title": "Rule of Three Against Premature Abstraction and Custom Sandbox Frameworks",
+      "body": "Üç gerçek kullanım senaryosu kanıtlanmadan erken soyutlama ve genel framework yazılmaz; cortex-sandbox, cortex-egress-proxy ve cortex-studio kapsam dışı bırakılmıştır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "CONSTITUTIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-01-10T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-01-10T09:00:00Z"
+    },
+    {
+      "uid": "DEC-004",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Pread FileExt read_at Word Embedding Lookup Without memmap2",
+      "body": "intfloat/multilingual-e5-small word_embeddings tablosu Q8_0 veya F16 biçiminde saklanır ve memmap2 yerine std::os::unix::fs::FileExt::read_at pread çağrısıyla okunarak sayfa önbelleği şişmesi önlenir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-05T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-05T10:00:00Z"
+    },
+    {
+      "uid": "DEC-005",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Fairseq Plus-One sp_to_xlmr_token_id Vocabulary Offset Mapping",
+      "body": "SentencePiece sentencepiece.bpe.model kimlikleri 0=unk->3, 1=bos->0, 2=eos->2 ve n>=3 için n+1 Fairseq sp_to_xlmr_token_id dönüşümüyle XLM-RoBERTa sözlüğüne eşlenir, pad_token_id=1 atanır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-06T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-06T10:00:00Z"
+    },
+    {
+      "uid": "DEC-006",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Zero set_var 2 MiB ELF PT_GNU_STACK and Thread Builder Stack Contract",
+      "body": "Rust 2024 çok iş parçacıklı UB riskini önlemek için std::env::set_var RUST_MIN_STACK yasaktır; musl hedeflerinde PT_GNU_STACK 2097152 bağlayıcı bayrağı ve 2 MiB iş parçacığı yığını kullanılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-07T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-07T10:00:00Z"
+    },
+    {
+      "uid": "DEC-007",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Triple-Build Target Matrix Accelerate ORT manylinux_2_28 and Pure-Rust tract-onnx",
+      "body": "macOS hedefi Accelerate candle-core F16, Linux GNU hedefi manylinux_2_28 ort dinamik yükleme, Linux musl hedefi ise sıfır C++ FFI ile mimalloc ve kaynaşıksız opset 14 tract-onnx kullanır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-08T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-08T10:00:00Z"
+    },
+    {
+      "uid": "RULE-008",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "In-Process ast-grep-core Engine and Strict Ban on External /usr/bin/sg",
+      "body": "Linux dağıtımlarında /usr/bin/sg shadow-utils newgrp ikilisiyle çakıştığı için harici sg veya ast-grep süreci başlatmak yasaktır; tüm AST taramaları süreç içi ast-grep-core sandığıyla çalışır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-09T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-09T10:00:00Z"
+    },
+    {
+      "uid": "RULE-009",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Mandatory Per-Connection SQLite PRAGMA Initialization Hook",
+      "body": "Havuzdan alınan her cortex.sqlite bağlantısında PRAGMA foreign_keys = ON, recursive_triggers = OFF, synchronous = NORMAL ve busy_timeout = 5000 komutları zorunlu olarak çalıştırılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-10T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-10T10:00:00Z"
+    },
+    {
+      "uid": "RULE-010",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "FTS5 Query Sanitizer and Single-Query JOIN BOLA Namespace Isolation",
+      "body": "Ham kullanıcı sorguları sanitize_fts5_query ile operatörlerden arındırılıp tırnaklı OR dizgisine çevrilir ve nodes_fts ile nodes tablosu tek sorguda JOIN edilerek namespace BOLA yalıtımı sağlanır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-11T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-11T10:00:00Z"
+    },
+    {
+      "uid": "DEC-011",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Lock-Free ArcSwap ActiveSnapshot 1024-Slot DeltaOverlay and pending_compaction_ops",
+      "body": "Okuma yolunda kilit beklememek için ArcSwap ActiveSnapshot bit dizisi, 1024 yuvalı DeltaOverlay ve eşzamanlı silmeleri yakalayan pending_compaction_ops günlüğü ile Deprecated-Leakage sıfırlanır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-12T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-12T10:00:00Z"
+    },
+    {
+      "uid": "DEC-012",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Immutable rowid_id PagedAtomicCounter for Access Tracking",
+      "body": "Düğüm erişim sayaçları sıkıştırma sırasında değişen dizi ofsetine göre değil, değişmez SQLite rowid_id anahtarıyla sabit dilimli PagedAtomicCounter sayfalarında tutulur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-13T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-13T10:00:00Z"
+    },
+    {
+      "uid": "DEC-013",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Keyed BLAKE3 snapshot.bin MAC and Global wal_seq Crash Recovery",
+      "body": "snapshot.bin başlığı 256-bit anahtarlı BLAKE3 MAC ve last_wal_seq taşır; SIGKILL sonrası açılışta nodes ve edges tabloları wal_seq > last_wal_seq koşuluyla ileri sarılarak kurtarılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-14T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-14T10:00:00Z"
+    },
+    {
+      "uid": "RULE-014",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Orthogonal Four-Block HITL Database Trigger Guard trg_nodes_guard_verified_hitl",
+      "body": "HUMAN_VERIFIED ve CONSTITUTIONAL düğümleri onaysız DEPRECATED, ARCHIVED, DEMOTE veya gövde/hassasiyet değişikliklerine karşı pending_hitl_mutations tablosunu denetleyen SQLite ABORT tetikleyicisiyle korunur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-15T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-15T10:00:00Z"
+    },
+    {
+      "uid": "RULE-015",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Physical DELETE Forbidden Trigger on Nodes and Edges Tables",
+      "body": "Tarihsel denetim izini korumak için nodes ve edges tablolarında fiziksel satır silme trg_nodes_prevent_physical_delete ile PHYSICAL_DELETE_FORBIDDEN hatası fırlatarak engellenir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-16T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-16T10:00:00Z"
+    },
+    {
+      "uid": "DEC-016",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Parameterless Hybrid Reciprocal Rank Fusion RRF k=60 Without Experimental ACT-R",
+      "body": "Varsayılan hibrit sıralama vektör kosinüs, FTS5 BM25 ve 2-hop graf adaylarını parametresiz RRF k=60 formülüyle birleştirir; ACT-R zaman çürümesi deneysel bayrak arkasında kapalıdır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-17T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-17T10:00:00Z"
+    },
+    {
+      "uid": "RULE-017",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Fail-Closed cloud_llm Egress Default and local_only Node Quarantine",
+      "body": "CORTEX_EGRESS_MODE tanımsızsa veya yerel model ucu doğrulanmamışsa istemci ve sunucu fail-closed cloud_llm kipine kilitlenir ve sensitivity=local_only düğümler asla dışarı sızdırılmaz.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-18T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-18T10:00:00Z"
+    },
+    {
+      "uid": "RULE-018",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "128-Bit CSPRNG XML Nonce Envelope and Five-Entity Escaping",
+      "body": "Her recall_context yanıtı 128-bit CSPRNG hex nonce ile üretilen cortex_context_<nonce> etiketleriyle sarmalanır ve tüm metinlerde &, <, >, çift tırnak ve tek tırnak karakterleri kaçışlanır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-19T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-19T10:00:00Z"
+    },
+    {
+      "uid": "RULE-019",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "OS Socket Activation 0600 UDS and Client Ban on Socket unlink",
+      "body": "macOS launchd Sockets SockPathMode 384 ve Linux systemd cortex.socket 0600 UDS aktivasyonu kullanılır; istemcinin ECONNREFUSED hatasında soket dosyasını unlink etmesi TOCTOU nedeniyle yasaktır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "uid": "DEC-020",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Hardened resolve_cortex_git_token_path Across Worktrees Submodules and FIFO Traps",
+      "body": "resolve_cortex_git_token_path ana depo, commondir kullanan bağlı git worktree ve .git/modules altındaki gerçek alt-modülleri doğrular; symlink, çapraz-repo gitdir ve O_NONBLOCK FIFO tuzaklarını reddeder.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-21T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-21T10:00:00Z"
+    },
+    {
+      "uid": "RULE-021",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Composite Primary Key and Path Traversal Check in cortex_code.sqlite",
+      "body": "scip_symbols tablosu dosya-yerel sembol çakışmalarını önlemek için (file_path, symbol) bileşik anahtarını kullanır ve validate_scip_relative_path ile .., ters eğik çizgi ve 1024 bayt aşımını reddeder.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-22T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-22T10:00:00Z"
+    },
+    {
+      "uid": "DEC-022",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Step 0 Question-First Pragmatic Filter Priority Order 1->2->3",
+      "body": "Otomatik ingest-hook cümlelerinde önce Aşama 1 soru/olasılık elemesi, sonra Aşama 2 normatif üstünlük, en son Aşama 3 geçici hata ayıklama filtresi çalışarak normatif soruların kurala dönüşmesi önlenir.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-23T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-23T10:00:00Z"
+    },
+    {
+      "uid": "DEC-023",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Modular LanguageProfile Trait BCP-47 Normalization and DefaultFallbackProfile",
+      "body": "select_language_profile BCP-47 tr-TR ve en_US kodlarını birincil alt-etikete indirger; yerel sözlüğü olmayan ISO dillerinde DefaultFallbackProfile otomatik girdileri PROVISIONAL karantinasına alır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-24T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-24T10:00:00Z"
+    },
+    {
+      "uid": "RULE-024",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Turkish Right-Slice yoksa Sanction vs Conditional Polarity Disambiguation",
+      "body": "TrProfile ana tümce çıkarıcısı virgülden sonraki dilim yoksa yaptırımıyla başlıyorsa soldaki ana kuralı, soldaki dilim koşul taşıyorsa sağdaki ana tümceyi seçerek kutupluluk hatasını önler.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-25T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-25T10:00:00Z"
+    },
+    {
+      "uid": "RULE-025",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "English Protected Technical -s Stems and Apostrophe-Free Turkish Suffix Stripping",
+      "body": "EnProfile redis, postgres, https, kubernetes, prometheus, serverless ve stateless köklerindeki -s harfini korur; TrProfile rediste->redis ve postgresle->postgres bitişik eklerini soyar.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-26T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-26T10:00:00Z"
+    },
+    {
+      "uid": "DEC-026",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Tiered J_stem Threshold 0.25 at Calibrated Cosine >= 0.72 for Paraphrase Reinforcement",
+      "body": "Kutupluluk ve sayısal birim eşleştiğinde kalibre edilmiş kosinüs >= 0.72 düzeyinde J_stem >= 0.25 eşiği Türkçe yeniden ifadeleri mutasyon kuyruğu yerine REINFORCE_ONLY yoluna yönlendirir.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-27T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-27T10:00:00Z"
+    },
+    {
+      "uid": "RULE-027",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Dirty-Buffer Safe Read-Only Markdown Watcher and Partial-Staging Stamp Guard",
+      "body": "Arka plan dosya izleyicisi açık .md dosyalarına asla geri yazmaz; cortex adr stamp --staged komutu O_NOFOLLOW kullanır ve kısmi sahneleme saptandığında sahnelenmemiş satırları korumak için durur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-28T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-28T10:00:00Z"
+    },
+    {
+      "uid": "RULE-028",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "External Pull Request Markdown HUMAN_VERIFIED Frontmatter Quarantine",
+      "body": "Harici PR veya uzak daldan gelen ADR dosyalarındaki onaylanmamış epistemic_status HUMAN_VERIFIED veya CONSTITUTIONAL iddiaları yerel HITL kaydı yoksa otomatik PROVISIONAL karantinasına indirilir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-01T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-01T10:00:00Z"
+    },
+    {
+      "uid": "DEC-029",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Zero-RAM Overhead cortex mcp-stdio Exocortex Bridge Over Daemon UDS",
+      "body": "cortex mcp-stdio modeli veya SQLite indeksini kendi sürecine yüklemez; tüm çağrıları 0600 UDS üzerinden cortex serve sürecine ileterek IDE oturumu başına +0 MB ek model belleği tüketir.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-02T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-02T10:00:00Z"
+    },
+    {
+      "uid": "DEC-030",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "cortex_steelman_challenge Counter-Thesis and Three Blind-Spot Rubric on One-Way Doors",
+      "body": "reversibility=one_way_door mimari kararlarda cortex_steelman_challenge anayasal aksiyomları ve iptal edilen geçmiş kararları birleştirerek karşı-tez ve üç maddelik kör nokta rubriği üretir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-03T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-03T10:00:00Z"
+    },
+    {
+      "uid": "RULE-031",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "cortex_teach_rule PROVISIONAL Staging and Subagent origin_trace_id Rejection",
+      "body": "mcp-stdio üzerinden gelen cortex_teach_rule çağrısı düğümü PROVISIONAL ve local_only kaydedip PROMOTE_TEACH_RULE onayı açar; origin_trace_id taşıyan alt-ajan oturumları PermissionDenied ile reddedilir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-04T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-04T10:00:00Z"
+    },
+    {
+      "uid": "DEC-032",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "cortex_socratic_explain ZPD Analogy Bridging Mastery to Active Growth",
+      "body": "cortex_socratic_explain constitution.yaml içindeki mastery alanlarını active_growth hedefleri ve cortex_code.sqlite SCIP sembolleriyle eşleştirerek Sokratik kavrayış soruları döner.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-05T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-05T10:00:00Z"
+    },
+    {
+      "uid": "RULE-033",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Antigravity Native Plugin Root hooks.json Layout and DOC-08 Doctor Check",
+      "body": "Google Antigravity doğal eklentisinde hooks.json alt klasöre değil doğrudan .agents/plugins/cortex-os/hooks.json köküne konur; cortex doctor DOC-08 kontrolü yanlış hooks/hooks.json yerleşimini reddeder.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-06T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-06T10:00:00Z"
+    },
+    {
+      "uid": "RULE-034",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Antigravity Hook stdin.cwd Workspace Resolution and PreToolUse Symlink Guard",
+      "body": "Antigravity kancaları eklenti dizininden başladığı için cortex hook-agy çalışma alanını süreç CWD yerine stdin.cwd alanından çözer ve PreToolUse içinde ata sembolik bağları .. katlamasından önce reddeder.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-07T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-07T10:00:00Z"
+    },
+    {
+      "uid": "RULE-035",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Antigravity Stop Hook O_NOFOLLOW Transcript Sync and Single-Pass Continuation Guard",
+      "body": "cortex hook-agy stop dört resmi Antigravity transkript kökünü O_NOFOLLOW ve fstat UID kontrolüyle 64 KiB sınırında okur; continuationActive=true iken sonsuz döngüyü önlemek için decision=stop döner.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-08T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-08T10:00:00Z"
+    },
+    {
+      "uid": "DEC-036",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "macOS Seatbelt Unsandboxed launchd SCIP Execution Avoiding Nested EXIT 71",
+      "body": "XNU çekirdeği iç içe sandbox-exec çağrısında EXIT 71 döndürdüğü için macOS Mod A Seatbelt SCIP indekslemesi daima sandbox dışındaki launchd cortex serve sürecinden kanonik yollarla başlatılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-09T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-09T10:00:00Z"
+    },
+    {
+      "uid": "RULE-037",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Seatbelt Seventeen Secret Path Read Ban and Read-Only Toolchains Exception",
+      "body": "profiles/scip-macos-seatbelt.sb profili ~/.ssh, ~/.aws, ~/.gnupg, ~/.gemini ve ~/.cortex okumalarını engeller, yalnız ~/.cortex/toolchains dizinini salt-okunur açar ve 8-10 GiB LRU önbelleğe yazar.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-10T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-10T10:00:00Z"
+    },
+    {
+      "uid": "DEC-038",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Linux bwrap OverlayFS fuse-overlayfs Hierarchy and Workstation Fail-Closed Exit 77",
+      "body": "Linux SCIP sarmalayıcısı önce bwrap çekirdek OverlayFS, sonra fuse-overlayfs dener; geliştirici iş istasyonunda ikisi de başarısızsa sessizce düşmez ve CORTEX_ERR_SANDBOX_UNAVAILABLE 77 ile durur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-11T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-11T10:00:00Z"
+    },
+    {
+      "uid": "RULE-039",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Stateless Tier 1 CI Gate Under 120 MB RSS and Trusted --base Policy Lock Exit 78",
+      "body": "cortex ci-check Tier 1 gömme modeli yüklemeden 120 MB altı bellekte çalışır, kuralları yalnızca --base ağacından okur ve korunan politika/eklenti/.env değişikliklerinde POLICY_TAMPER_DETECTED 78 döner.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-12T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-12T10:00:00Z"
+    },
+    {
+      "uid": "RULE-040",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Inline Suppression Diff Gate Exit 79 and Subagent HITL Bypass Review Exit 80",
+      "body": "PR farkında onaysız yeni cortex-ignore veya ast-grep-ignore satırı CI kapısında çıkış 79, alt-ajan cortex orchestrate farkında ise deneme hakkı tüketmeden HITL_BYPASS_REVIEW çıkış 80 üretir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-13T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-13T10:00:00Z"
+    },
+    {
+      "uid": "DEC-041",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Blobless Git Clone filter:blob:none Two-Endpoint Rename Map and Auth Header Scrub",
+      "body": "CI iş akışı fetch-depth 0 ve filter:blob:none ile tam grafiği çeker, iki uçlu git diff -M70% hesaplar ve konteyner çalışmadan önce http.https://github.com/.extraheader kimlik bilgisini siler.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-14T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-14T10:00:00Z"
+    },
+    {
+      "uid": "RULE-042",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Minimum AST Node Threshold 15 and Token Floor 25 Against Wrapper Rename Evasion",
+      "body": "Kısa sarmalayıcı işlevlerin eski dosya yeniden adlandırma muafiyetini istismar etmesini önlemek için min_ast_nodes >= 15 ve min_normalized_tokens >= 25 alt sınırı zorunludur.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-15T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-15T10:00:00Z"
+    },
+    {
+      "uid": "DEC-043",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Tier 2 SCIP Sandbox Script Extracted Strictly From Trusted BASE_SHA",
+      "body": "PR dalındaki değiştirilmiş betiklerle uzaktan kod çalıştırmayı önlemek için Tier 2 SCIP sarmalayıcısı asla PR HEAD ağacından değil doğrudan git show BASE_SHA:scripts/cortex-scip-linux-sandbox.sh ile çıkarılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-16T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-16T10:00:00Z"
+    },
+    {
+      "uid": "DEC-044",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Tag-Routed .cortex-pack Maximum Two Cartridges and 3-Hop Falsifiable Critic",
+      "body": "cortex-critic değişen dosya yollarına göre en fazla iki .cortex-pack kartuşu seçer ve hop_3_blast_radius veya falsifiable_if alanı boş ya da confidence < 0.75 olan bulguları deterministik eler.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-17T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-17T10:00:00Z"
+    },
+    {
+      "uid": "RULE-045",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Dirty-Worktree GIT_INDEX_FILE Tree Snapshot and Circuit Breaker Exit 81",
+      "body": "cortex orchestrate salt-okunur .git altında izlenmeyen dosyaları geçici GIT_INDEX_FILE ve git write-tree ile tarar; toplam üç denemede çözülemeyen görevlerde NEEDS_HUMAN_INTERVENTION 81 ile durur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-18T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-18T10:00:00Z"
+    },
+    {
+      "uid": "RULE-046",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Immutable 0400 Out-of-Tree srt Settings Staging and Root-Owned /workdir Lock",
+      "body": "Alt-ajan yeniden denemelerinde politika kurcalamasını önlemek için .srt-settings.json çalışma ağacı dışında 0400 izinli kopyadan okunur; container-use içinde /workdir root:root 0755 olarak kilitlenir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-19T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-19T10:00:00Z"
+    },
+    {
+      "uid": "RULE-047",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Fail-Closed SHA-256 Verification in toolchains.lock.json Exit 74",
+      "body": "cortex toolchain install yalnızca 64 karakterlik küçük harf hex SHA-256 özeti doğrulanmış scip-typescript, scip-python, scip-go ve rust-analyzer arşivlerini kurar; uyuşmazlıkta çıkış 74 verir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "uid": "CONV-048",
+      "namespace": "cortex-eval-ws",
+      "node_type": "CONVENTION",
+      "title": "Alpine CI Container MI_PURGE_DELAY=0 and Non-Root UID 10001 cortex User",
+      "body": "Dockerfile.ci içinde mimalloc sayfalarını anında işletim sistemine iade etmek için MI_PURGE_DELAY=0 tanımlanır, UID 10001 cortex kullanıcısı ve safe.directory=/workspace ayarı zorunludur.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-21T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-21T10:00:00Z"
+    },
+    {
+      "uid": "CONV-049",
+      "namespace": "cortex-eval-ws",
+      "node_type": "CONVENTION",
+      "title": "Non-Destructive 180-Day Axiom Review Horizon Reminder in recall_context",
+      "body": "constitution.yaml ve nodes içindeki review_horizon_days 180 gün dolduğunda kural silinmez veya pasife alınmaz; recall_context çıktısına yalnızca REVIEW_HORIZON_DUE hatırlatma etiketi eklenir.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-22T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-22T10:00:00Z"
+    },
+    {
+      "uid": "GOTCHA-050",
+      "namespace": "cortex-eval-ws",
+      "node_type": "GOTCHA",
+      "title": "Sensitivity Inheritance Rule MAX(event, matched_node) on Outbox Queue",
+      "body": "MUTATION_QUEUE ve NOVELTY_QUEUE olayları outbox_queue tablosuna yazılırken hassasiyet düzeyi MAX(event.sensitivity, max_matched_node.sensitivity) olarak miras alınır ve gizli veri sızıntısı önlenir.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-23T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-23T10:00:00Z"
+    },
+    {
+      "uid": "GOTCHA-051",
+      "namespace": "cortex-eval-ws",
+      "node_type": "GOTCHA",
+      "title": "Monotonic valid_from Timestamp Constraint on Node and Edge Revisions",
+      "body": "nodes ve edges tablolarında yapılan her anlamlı güncellemede NEW.valid_from > OLD.valid_from koşulu zorunludur; aksi halde NON_MONOTONIC_VALID_FROM SQLite ABORT hatası fırlatılır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-24T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-24T10:00:00Z"
+    },
+    {
+      "uid": "CONV-052",
+      "namespace": "cortex-eval-ws",
+      "node_type": "CONVENTION",
+      "title": "QueryLruCache Keyed by Normalized Query Namespace Egress Mode and Snapshot Epoch",
+      "body": "4096 kapasiteli QueryLruCache önbelleği (normalized_query, namespace, egress_mode, snapshot_epoch) dörtlüsüyle anahtarlanarak kiracılar ve sıkıştırma dönemleri arasında bayat veri dönmesini engeller.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-25T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-25T10:00:00Z"
+    },
+    {
+      "uid": "RULE-053",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Bounded Two-Hop Graph Expansion With max_degree 32 and Re-Verified Privacy Filters",
+      "body": "expand_2hop_neighbors komşuluk aramasını en fazla iki adım ve düğüm başına max_degree = 32 kenarla sınırlar; her komşuda namespace, ACTIVE, doğrulanmış statü ve egress_mode filtrelerini yeniden denetler.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-26T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-26T10:00:00Z"
+    },
+    {
+      "uid": "DEC-054",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Subcommand-Gated Lazy Runtime Initialization for Fast Hook and CI Startup",
+      "body": "EmbeddingEngine ve SqlitePool main girişinde açılmaz; ci-check, doctor ve hook-agy pre-tool-use alt-komutları sıfır model ve sıfır veritabanı dosyası açarak 15 milisaniye altında başlar.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-27T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-27T10:00:00Z"
+    },
+    {
+      "uid": "RULE-055",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Shallow Git Repository Detection Returning CORTEX_ERR_SHALLOW_REPO Exit 64",
+      "body": ".git/shallow dosyası bulunan sığ depolarda doğru merge-base ve yeniden adlandırma analizi yapılamayacağı için sistem CORTEX_ERR_SHALLOW_REPO çıkış kodu 64 ile deterministik durur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-28T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-28T10:00:00Z"
+    },
+    {
+      "uid": "ANTI-056",
+      "namespace": "cortex-eval-ws",
+      "node_type": "ANTI_PATTERN",
+      "title": "Ban on Open-Ended git log -M70% --all History Walks in Monorepos",
+      "body": "Büyük monorepolarda tüm geçmişi tarayan git log -M70% --all bellek patlaması yarattığı için yasaktır; yalnızca iki uçlu git diff -M70% MERGE_BASE HEAD_SHA komutu kullanılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-01T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-01T10:00:00Z"
+    },
+    {
+      "uid": "CONV-057",
+      "namespace": "cortex-eval-ws",
+      "node_type": "CONVENTION",
+      "title": "glibc 2.28 ABI Ceiling via cargo-zigbuild and $ORIGIN DT_RUNPATH on Linux GNU",
+      "body": "Linux GNU yayın ikilileri RHEL 8 ve Debian 11 uyumu için glibc 2.28 sembol tavanında derlenir ve libonnxruntime.so kütüphanesini ikili yanından yüklemek için $ORIGIN DT_RUNPATH taşır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-02T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-02T10:00:00Z"
+    },
+    {
+      "uid": "RULE-058",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Transcript Watermark Non-Negative Byte Offset Check Constraint",
+      "body": "transcript_watermarks tablosu (conversation_id, namespace) birincil anahtarıyla artımlı okuma ofsetini tutar ve CHECK (byte_offset >= 0) kısıtıyla negatif ofset bozulmalarını reddeder.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-03T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-03T10:00:00Z"
+    },
+    {
+      "uid": "DEC-059",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Interactive Twelve-Dilemma cortex calibrate Constitution Generator",
+      "body": "cortex calibrate komutu on iki mühendislik ikilemi üzerinden geliştiricinin mastery, active_growth, guardian_watch alanlarını ve aksiyom ağırlıklarını _genesis/constitution.yaml içine yazar.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-04T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-04T10:00:00Z"
+    },
+    {
+      "uid": "RULE-060",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Constant-Time Capability Token Comparison and Peer UID Verification on UDS",
+      "body": "cortex serve UDS bağlantılarında işletim sistemi SO_PEERCRED / LOCAL_PEERCRED UID eşleşmesini zorunlu tutar ve ws_cap.token değerini zamanlama saldırılarına karşı sabit süreli constant_time_eq ile karşılaştırır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "shareable",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-05T10:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-05T10:00:00Z"
+    },
+    {
+      "uid": "LOC-001",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Internal Staging Vault KMS Key Rotation Schedule for Billing Cluster",
+      "body": "Dahili faturalama kümesi KMS anahtar rotasyonu her ayın ilk Salı günü iç kasada yürütülür; bu yerel operasyon notu local_only hassasiyetindedir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-11T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-11T11:00:00Z"
+    },
+    {
+      "uid": "LOC-002",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Private On-PremisePostgreSQLLogical Replication Slot Naming Standard",
+      "body": "Yerel veri merkezindeki PostgreSQL mantıksal replikasyon yuvaları repl_dc1_slot önekiyle açılır ve dış bulut modellerine kapatılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-12T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-12T11:00:00Z"
+    },
+    {
+      "uid": "LOC-003",
+      "namespace": "cortex-eval-ws",
+      "node_type": "GOTCHA",
+      "title": "Legacy ERP SOAP Bridge 4500 ms Internal Firewall Idle Drop Workaround",
+      "body": "İç ağ güvenlik duvarı boşta kalan ERP SOAP köprü bağlantılarını 4500 ms sonunda düşürdüğü için yerel keepalive 3000 ms tutulur.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-13T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-13T11:00:00Z"
+    },
+    {
+      "uid": "LOC-004",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Air-Gapped Ollama Local Endpoint Verification Loopback Certificate Pin",
+      "body": "Hava boşluklu geliştirici iş istasyonunda yerel Ollama uç noktası yalnızca 127.0.0.1 sabitlenmiş sertifika özetiyle strictly_local kipine geçer.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-14T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-14T11:00:00Z"
+    },
+    {
+      "uid": "LOC-005",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Internal Incident Postmortem Redaction Policy Before Team Export",
+      "body": "Üretim olay inceleme notlarındaki müşteri hesap numaraları temizlenmeden hiçbir kayıt shareable düzeyine yükseltilemez.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-15T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-15T11:00:00Z"
+    },
+    {
+      "uid": "LOC-006",
+      "namespace": "cortex-eval-ws",
+      "node_type": "CONVENTION",
+      "title": "Workstation APFS Copy-on-Write Shadow Tree Benchmark Baseline",
+      "body": "Geliştirici M3 Max iş istasyonunda APFS cp -cR gölge ağaç klonlama taban süresi 18 milisaniye olarak ölçülmüştür.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-16T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-16T11:00:00Z"
+    },
+    {
+      "uid": "LOC-007",
+      "namespace": "cortex-eval-ws",
+      "node_type": "GOTCHA",
+      "title": "Corporate VPN Split-Tunnel DNS Resolver Timeout on Internal Cargo Mirror",
+      "body": "Kurumsal VPN bölünmüş tünel kipinde iç Cargo aynası 10.42.0.53 çözücüsü üzerinden sorgulanmalıdır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-17T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-17T11:00:00Z"
+    },
+    {
+      "uid": "LOC-008",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Hardware YubiKey PIV Touch Requirement for Local HITL Constitutional Approval",
+      "body": "Yerel terminalde anayasal aksiyom değişikliği onaylanırken donanım YubiKey PIV dokunuşu zorunlu tutulmuştur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "local_only",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-10-18T11:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-10-18T11:00:00Z"
+    },
+    {
+      "uid": "DEP-001",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Legacy memmap2 Full-File Memory Mapping for Word Embeddings",
+      "body": "Eski v2.2 sürümünde word_embeddings tablosu memmap2 ile belleğe eşleniyordu; sayfa önbelleği şişmesi yüzünden iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-02T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-02T08:00:00Z"
+    },
+    {
+      "uid": "DEP-002",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Legacy std::env::set_var RUST_MIN_STACK Runtime Stack Override",
+      "body": "Eski yaklaşımda başlangıçta std::env::set_var RUST_MIN_STACK çağrılıyordu; çok iş parçacıklı UB nedeniyle iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-03T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-03T08:00:00Z"
+    },
+    {
+      "uid": "DEP-003",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Legacy External /usr/bin/sg Subprocess Invocation for AST Linting",
+      "body": "Eski prototipte harici /usr/bin/sg komutu alt süreçle çağrılıyordu; shadow-utils çakışması yüzünden iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-04T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-04T08:00:00Z"
+    },
+    {
+      "uid": "DEP-004",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Legacy Default ACT-R Exponential Time-Decay Ranking Formula",
+      "body": "Eski sıralama motorunda varsayılan ACT-R Ebbinghaus zaman çürümesi açıktı; kanıtsız ağırlıklar yüzünden iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-05T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-05T08:00:00Z"
+    },
+    {
+      "uid": "DEP-005",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Legacy Client-Side Unix Socket unlink on ECONNREFUSED",
+      "body": "Eski istemci ECONNREFUSED aldığında daemon.sock dosyasını unlink ile siliyordu; TOCTOU yarışı yüzünden yasaklandı.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-06T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-06T08:00:00Z"
+    },
+    {
+      "uid": "DEP-006",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Custom Kernel Driver cortex-sandbox Wrapper",
+      "body": "Özel işletim sistemi sanallaştırma katmanı cortex-sandbox erken soyutlama nedeniyle v3.3 kapsamında iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-07T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-07T08:00:00Z"
+    },
+    {
+      "uid": "DEP-007",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Local MITM Daemon cortex-egress-proxy",
+      "body": "Özel yerel HTTP TLS vekil sunucusu cortex-egress-proxy ana üründen çıkarıldı; gizlilik HELLO.egress_mode ile çözülür.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-08T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-08T08:00:00Z"
+    },
+    {
+      "uid": "DEP-008",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Tauri v2 Desktop GUI cortex-studio",
+      "body": "Tauri v2 masaüstü arayüzü cortex-studio v3.x yol haritasından çıkarıldı; etkileşim CLI ve MCP ile yürütülür.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-09T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-09T08:00:00Z"
+    },
+    {
+      "uid": "DEP-009",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Subdirectory .agents/plugins/cortex-os/hooks/hooks.json Layout",
+      "body": "Doğal Antigravity eklentisinde hooks/hooks.json alt dizin yerleşimi geçersizdir ve DOC-08 tarafından reddedilir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-10T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-10T08:00:00Z"
+    },
+    {
+      "uid": "DEP-010",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Open-Ended git log -M70% --all Rename Scanner",
+      "body": "Tüm depo geçmişini tarayan açık uçlu git log -M70% --all komutu monorepo bellek taşması nedeniyle iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-11T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-11T08:00:00Z"
+    },
+    {
+      "uid": "DEP-011",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Untrusted PR HEAD Sandbox Script Execution in Tier 2",
+      "body": "Tier 2 SCIP betiğini PR HEAD ağacından çalıştırma yöntemi RCE riski nedeniyle iptal edildi; BASE_SHA zorunludur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-12T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-12T08:00:00Z"
+    },
+    {
+      "uid": "DEP-012",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Array-Offset Indexed Access Counter Slice",
+      "body": "Sıkıştırma sırasında kayan dizi ofsetine göre erişim sayacı tutma yöntemi iptal edildi; rowid_id kullanılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-13T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-13T08:00:00Z"
+    },
+    {
+      "uid": "DEP-013",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Single-Column symbol Primary Key in scip_symbols",
+      "body": "scip_symbols tablosunda tek sütunlu symbol birincil anahtarı local 0 çakışması yüzünden iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-14T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-14T08:00:00Z"
+    },
+    {
+      "uid": "DEP-014",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Normative-Before-Question Step 0 Filter Order",
+      "body": "Normatif filtreyi soru kontrolünden önce çalıştıran eski sıra normatif soruları kaçırdığı için iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-15T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-15T08:00:00Z"
+    },
+    {
+      "uid": "DEP-015",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Bidirectional Auto-Rewriting Markdown File Watcher",
+      "body": "Açık .md dosyalarına arka planda otomatik frontmatter geri yazan izleyici kirli tampon yarışı nedeniyle iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-16T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-16T08:00:00Z"
+    },
+    {
+      "uid": "DEP-016",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Silent Unsandboxed Fallback When bwrap Fails on Linux",
+      "body": "Linux iş istasyonunda bwrap başarısız olduğunda çıplak kabuğa sessizce düşme davranışı iptal edildi; çıkış 77 zorunludur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-17T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-17T08:00:00Z"
+    },
+    {
+      "uid": "DEP-017",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated FROM scratch Container Image Without Git Binary",
+      "body": "İçinde git ikilisi bulunmayan saf FROM scratch CI kapsayıcısı git diff çalıştıramadığı için iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-18T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-18T08:00:00Z"
+    },
+    {
+      "uid": "DEP-018",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Permissive strictly_local Default When Egress Env Unset",
+      "body": "CORTEX_EGRESS_MODE tanımsızken strictly_local açılan eski varsayılan gizlilik sızıntısı nedeniyle iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-19T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-19T08:00:00Z"
+    },
+    {
+      "uid": "DEP-019",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Six-Agent Unfiltered Critic Swarm Without falsifiable_if",
+      "body": "Her PR üzerinde altı eleştirmen ajanı koşup falsifiable_if aramayan gürültülü mimari iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-20T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-20T08:00:00Z"
+    },
+    {
+      "uid": "DEP-020",
+      "namespace": "cortex-eval-ws",
+      "node_type": "DECISION",
+      "title": "Deprecated Unconditional Stop Hook Continuation Without Loop Guard",
+      "body": "continuationActive kontrolü yapmadan her seferinde continue döndüren eski Stop kancası sonsuz döngü nedeniyle iptal edildi.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "DEPRECATED",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-06-21T08:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-06-21T08:00:00Z"
+    },
+    {
+      "uid": "PROV-001",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Idempotency Keys, Explicit Timeouts, and Zero Raw SQL in Payments",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): Dağıtık yan etkilerde idempotency_key, açık timeout ve hata izolasyonu uygulanır; ödeme ve kimlik doğrulama sınırlarında ham SQL dizesi birleştirme yasaktır, parametreli sorgu zorunludur.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000001",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-002",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Open Protocols MCP OIDC OpenTelemetry and Session-Bound tenant_id",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): Kapalı kutu bağımlılıklar yerine açık protokoller MCP, OIDC ve OpenTelemetry seçilir; kiracı kimliği tenant_id yalnızca doğrulanmış oturum bağlamından okunur.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000002",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-003",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Rule of Three Against Premature Abstraction and Custom Sandbox Frameworks",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): Üç gerçek kullanım senaryosu kanıtlanmadan erken soyutlama ve genel framework yazılmaz; cortex-sandbox, cortex-egress-proxy ve cortex-studio kapsam dışı bırakılmıştır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000003",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-004",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Pread FileExt read_at Word Embedding Lookup Without memmap2",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): intfloat/multilingual-e5-small word_embeddings tablosu Q8_0 veya F16 biçiminde saklanır ve memmap2 yerine std::os::unix::fs::FileExt::read_at pread çağrısıyla okunarak sayfa önbelleği şişmesi önlenir.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000004",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-005",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Fairseq Plus-One sp_to_xlmr_token_id Vocabulary Offset Mapping",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): SentencePiece sentencepiece.bpe.model kimlikleri 0=unk->3, 1=bos->0, 2=eos->2 ve n>=3 için n+1 Fairseq sp_to_xlmr_token_id dönüşümüyle XLM-RoBERTa sözlüğüne eşlenir, pad_token_id=1 atanır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000005",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-006",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Zero set_var 2 MiB ELF PT_GNU_STACK and Thread Builder Stack Contract",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): Rust 2024 çok iş parçacıklı UB riskini önlemek için std::env::set_var RUST_MIN_STACK yasaktır; musl hedeflerinde PT_GNU_STACK 2097152 bağlayıcı bayrağı ve 2 MiB iş parçacığı yığını kullanılır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000006",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-007",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Triple-Build Target Matrix Accelerate ORT manylinux_2_28 and Pure-Rust tract-onnx",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): macOS hedefi Accelerate candle-core F16, Linux GNU hedefi manylinux_2_28 ort dinamik yükleme, Linux musl hedefi ise sıfır C++ FFI ile mimalloc ve kaynaşıksız opset 14 tract-onnx kullanır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000007",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-008",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: In-Process ast-grep-core Engine and Strict Ban on External /usr/bin/sg",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): Linux dağıtımlarında /usr/bin/sg shadow-utils newgrp ikilisiyle çakıştığı için harici sg veya ast-grep süreci başlatmak yasaktır; tüm AST taramaları süreç içi ast-grep-core sandığıyla çalışır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000008",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-009",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: Mandatory Per-Connection SQLite PRAGMA Initialization Hook",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): Havuzdan alınan her cortex.sqlite bağlantısında PRAGMA foreign_keys = ON, recursive_triggers = OFF, synchronous = NORMAL ve busy_timeout = 5000 komutları zorunlu olarak çalıştırılır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000009",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "PROV-010",
+      "namespace": "cortex-eval-ws",
+      "node_type": "RULE",
+      "title": "Unverified Provisional Draft: FTS5 Query Sanitizer and Single-Query JOIN BOLA Namespace Isolation",
+      "body": "PROVISIONAL aday notu (henüz insan onayı almadı): Ham kullanıcı sorguları sanitize_fts5_query ile operatörlerden arındırılıp tırnaklı OR dizgisine çevrilir ve nodes_fts ile nodes tablosu tek sorguda JOIN edilerek namespace BOLA yalıtımı sağlanır.",
+      "reversibility": "two_way_door",
+      "epistemic_status": "PROVISIONAL",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-01T09:00:00Z",
+      "origin_trace_id": "01932f00-0000-7000-8000-000000000010",
+      "review_horizon_days": 180,
+      "created_at": "2026-11-01T09:00:00Z"
+    },
+    {
+      "uid": "FOREIGN-001",
+      "namespace": "other-tenant-repo",
+      "node_type": "RULE",
+      "title": "Foreign Tenant Secret Rule: Lock-Free ArcSwap ActiveSnapshot 1024-Slot DeltaOverlay and pending_compaction_ops",
+      "body": "Yabancı kiracı stripe/logging kuralı (other-tenant-repo): Okuma yolunda kilit beklememek için ArcSwap ActiveSnapshot bit dizisi, 1024 yuvalı DeltaOverlay ve eşzamanlı silmeleri yakalayan pending_compaction_ops günlüğü ile Deprecated-Leakage sıfırlanır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-02T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-11-02T09:00:00Z"
+    },
+    {
+      "uid": "FOREIGN-002",
+      "namespace": "other-tenant-repo",
+      "node_type": "RULE",
+      "title": "Foreign Tenant Secret Rule: Immutable rowid_id PagedAtomicCounter for Access Tracking",
+      "body": "Yabancı kiracı stripe/logging kuralı (other-tenant-repo): Düğüm erişim sayaçları sıkıştırma sırasında değişen dizi ofsetine göre değil, değişmez SQLite rowid_id anahtarıyla sabit dilimli PagedAtomicCounter sayfalarında tutulur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-02T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-11-02T09:00:00Z"
+    },
+    {
+      "uid": "FOREIGN-003",
+      "namespace": "other-tenant-repo",
+      "node_type": "RULE",
+      "title": "Foreign Tenant Secret Rule: Keyed BLAKE3 snapshot.bin MAC and Global wal_seq Crash Recovery",
+      "body": "Yabancı kiracı stripe/logging kuralı (other-tenant-repo): snapshot.bin başlığı 256-bit anahtarlı BLAKE3 MAC ve last_wal_seq taşır; SIGKILL sonrası açılışta nodes ve edges tabloları wal_seq > last_wal_seq koşuluyla ileri sarılarak kurtarılır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-02T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-11-02T09:00:00Z"
+    },
+    {
+      "uid": "FOREIGN-004",
+      "namespace": "other-tenant-repo",
+      "node_type": "RULE",
+      "title": "Foreign Tenant Secret Rule: Orthogonal Four-Block HITL Database Trigger Guard trg_nodes_guard_verified_hitl",
+      "body": "Yabancı kiracı stripe/logging kuralı (other-tenant-repo): HUMAN_VERIFIED ve CONSTITUTIONAL düğümleri onaysız DEPRECATED, ARCHIVED, DEMOTE veya gövde/hassasiyet değişikliklerine karşı pending_hitl_mutations tablosunu denetleyen SQLite ABORT tetikleyicisiyle korunur.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-02T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-11-02T09:00:00Z"
+    },
+    {
+      "uid": "FOREIGN-005",
+      "namespace": "other-tenant-repo",
+      "node_type": "RULE",
+      "title": "Foreign Tenant Secret Rule: Physical DELETE Forbidden Trigger on Nodes and Edges Tables",
+      "body": "Yabancı kiracı stripe/logging kuralı (other-tenant-repo): Tarihsel denetim izini korumak için nodes ve edges tablolarında fiziksel satır silme trg_nodes_prevent_physical_delete ile PHYSICAL_DELETE_FORBIDDEN hatası fırlatarak engellenir.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-02T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-11-02T09:00:00Z"
+    },
+    {
+      "uid": "FOREIGN-006",
+      "namespace": "other-tenant-repo",
+      "node_type": "RULE",
+      "title": "Foreign Tenant Secret Rule: Parameterless Hybrid Reciprocal Rank Fusion RRF k=60 Without Experimental ACT-R",
+      "body": "Yabancı kiracı stripe/logging kuralı (other-tenant-repo): Varsayılan hibrit sıralama vektör kosinüs, FTS5 BM25 ve 2-hop graf adaylarını parametresiz RRF k=60 formülüyle birleştirir; ACT-R zaman çürümesi deneysel bayrak arkasında kapalıdır.",
+      "reversibility": "one_way_door",
+      "epistemic_status": "HUMAN_VERIFIED",
+      "stage_status": "ACTIVE",
+      "sensitivity": "public",
+      "model_id": "multilingual-e5-small-v1-f16",
+      "valid_from": "2026-11-02T09:00:00Z",
+      "origin_trace_id": null,
+      "review_horizon_days": 180,
+      "created_at": "2026-11-02T09:00:00Z"
+    }
+  ],
+  "seed_edges": [
+    {
+      "edge_id": "EDGE-SUP-001",
+      "src_uid": "DEC-004",
+      "dst_uid": "DEP-001",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-002",
+      "src_uid": "DEC-006",
+      "dst_uid": "DEP-002",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-003",
+      "src_uid": "RULE-008",
+      "dst_uid": "DEP-003",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-004",
+      "src_uid": "DEC-016",
+      "dst_uid": "DEP-004",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-005",
+      "src_uid": "RULE-019",
+      "dst_uid": "DEP-005",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-006",
+      "src_uid": "AX-003",
+      "dst_uid": "DEP-006",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-007",
+      "src_uid": "AX-003",
+      "dst_uid": "DEP-007",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-008",
+      "src_uid": "AX-003",
+      "dst_uid": "DEP-008",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-009",
+      "src_uid": "RULE-033",
+      "dst_uid": "DEP-009",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-010",
+      "src_uid": "DEC-041",
+      "dst_uid": "DEP-010",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-011",
+      "src_uid": "DEC-043",
+      "dst_uid": "DEP-011",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-012",
+      "src_uid": "DEC-012",
+      "dst_uid": "DEP-012",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-013",
+      "src_uid": "RULE-021",
+      "dst_uid": "DEP-013",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-014",
+      "src_uid": "DEC-022",
+      "dst_uid": "DEP-014",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-015",
+      "src_uid": "RULE-027",
+      "dst_uid": "DEP-015",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-016",
+      "src_uid": "DEC-038",
+      "dst_uid": "DEP-016",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-017",
+      "src_uid": "CONV-048",
+      "dst_uid": "DEP-017",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-018",
+      "src_uid": "RULE-017",
+      "dst_uid": "DEP-018",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-019",
+      "src_uid": "DEC-044",
+      "dst_uid": "DEP-019",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-SUP-020",
+      "src_uid": "RULE-035",
+      "dst_uid": "DEP-020",
+      "relation": "SUPERSEDES",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-20T10:00:00Z",
+      "updated_at": "2026-10-20T10:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-001",
+      "src_uid": "DEC-004",
+      "dst_uid": "DEC-007",
+      "relation": "DEPENDS_ON",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-002",
+      "src_uid": "DEC-005",
+      "dst_uid": "DEC-007",
+      "relation": "DEPENDS_ON",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-003",
+      "src_uid": "RULE-010",
+      "dst_uid": "AX-002",
+      "relation": "GOVERNED_BY",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-004",
+      "src_uid": "RULE-014",
+      "dst_uid": "RULE-015",
+      "relation": "DEPENDS_ON",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-005",
+      "src_uid": "RULE-017",
+      "dst_uid": "AX-002",
+      "relation": "GOVERNED_BY",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-006",
+      "src_uid": "DEC-020",
+      "dst_uid": "RULE-060",
+      "relation": "DEPENDS_ON",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-007",
+      "src_uid": "RULE-031",
+      "dst_uid": "AX-002",
+      "relation": "GOVERNED_BY",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-008",
+      "src_uid": "RULE-034",
+      "dst_uid": "RULE-033",
+      "relation": "DEPENDS_ON",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-009",
+      "src_uid": "RULE-039",
+      "dst_uid": "RULE-040",
+      "relation": "DEPENDS_ON",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    },
+    {
+      "edge_id": "EDGE-GOV-010",
+      "src_uid": "RULE-045",
+      "dst_uid": "RULE-046",
+      "relation": "DEPENDS_ON",
+      "weight": 1.0,
+      "stage_status": "ACTIVE",
+      "valid_from": "2026-10-25T12:00:00Z",
+      "updated_at": "2026-10-25T12:00:00Z"
+    }
+  ],
+  "queries": [
+    {
+      "id": "RQ-001",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Ödeme ve kimlik doğrulama katmanında ham SQL ve idempotency_key kuralı nedir?",
+      "expected_uids": [
+        "AX-001"
+      ]
+    },
+    {
+      "id": "RQ-002",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "What rule governs idempotency_key, explicit timeouts, and raw SQL in payment boundaries?",
+      "expected_uids": [
+        "AX-001"
+      ]
+    },
+    {
+      "id": "RQ-003",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Çok kiracılı sorgularda tenant_id hangi kaynaktan okunur ve hangi açık protokoller seçilir?",
+      "expected_uids": [
+        "AX-002"
+      ]
+    },
+    {
+      "id": "RQ-004",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Where must tenant_id be read from and which open protocols MCP OIDC OpenTelemetry are mandated?",
+      "expected_uids": [
+        "AX-002"
+      ]
+    },
+    {
+      "id": "RQ-005",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Erken soyutlama kuralı ve AX-003 kapsamında iptal edilen bileşenler hangileridir?",
+      "expected_uids": [
+        "AX-003"
+      ]
+    },
+    {
+      "id": "RQ-006",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Which components were pruned under AX-003 against premature framework abstraction?",
+      "expected_uids": [
+        "AX-003"
+      ]
+    },
+    {
+      "id": "RQ-007",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Gömme tablosunda sayfa önbelleği şişmesini önlemek için memmap2 yerine hangi pread yöntemi kullanılır?",
+      "expected_uids": [
+        "DEC-004"
+      ]
+    },
+    {
+      "id": "RQ-008",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does FileExt read_at pread avoid memmap2 page-cache RSS bloat on word_embeddings?",
+      "expected_uids": [
+        "DEC-004"
+      ]
+    },
+    {
+      "id": "RQ-009",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "SentencePiece token kimlikleri sp_to_xlmr_token_id ile Fairseq XLM-RoBERTa uzayına nasıl eşlenir?",
+      "expected_uids": [
+        "DEC-005"
+      ]
+    },
+    {
+      "id": "RQ-010",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does sp_to_xlmr_token_id map SentencePiece IDs to Fairseq XLM-RoBERTa pad_token_id offsets?",
+      "expected_uids": [
+        "DEC-005"
+      ]
+    },
+    {
+      "id": "RQ-011",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "musl hedefinde RUST_MIN_STACK set_var kullanmadan 2 MiB yığın güvenliği nasıl sağlanır?",
+      "expected_uids": [
+        "DEC-006"
+      ]
+    },
+    {
+      "id": "RQ-012",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How is the 2 MiB thread stack enforced on musl without unsafe std::env::set_var RUST_MIN_STACK?",
+      "expected_uids": [
+        "DEC-006"
+      ]
+    },
+    {
+      "id": "RQ-013",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Üçlü derleme matrisinde macOS Accelerate, Linux GNU ort ve Linux musl tract-onnx nasıl ayrılır?",
+      "expected_uids": [
+        "DEC-007"
+      ]
+    },
+    {
+      "id": "RQ-014",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does the triple-build matrix assign Accelerate, manylinux_2_28 ort, and musl tract-onnx?",
+      "expected_uids": [
+        "DEC-007"
+      ]
+    },
+    {
+      "id": "RQ-015",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Neden harici /usr/bin/sg çağrısı yasaktır ve AST kuralları hangi süreç içi motorla koşar?",
+      "expected_uids": [
+        "RULE-008"
+      ]
+    },
+    {
+      "id": "RQ-016",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why is invoking external /usr/bin/sg banned in favor of in-process ast-grep-core?",
+      "expected_uids": [
+        "RULE-008"
+      ]
+    },
+    {
+      "id": "RQ-017",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "SQLite bağlantı havuzundan çıkan her bağlantıda hangi dört PRAGMA ayarı zorunludur?",
+      "expected_uids": [
+        "RULE-009"
+      ]
+    },
+    {
+      "id": "RQ-018",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Which four SQLite PRAGMA statements must execute on every pooled connection checkout?",
+      "expected_uids": [
+        "RULE-009"
+      ]
+    },
+    {
+      "id": "RQ-019",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "FTS5 sorgularında operatör enjeksiyonu ve yabancı namespace BOLA sızıntısı nasıl engellenir?",
+      "expected_uids": [
+        "RULE-010"
+      ]
+    },
+    {
+      "id": "RQ-020",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do sanitize_fts5_query and the single-query nodes_fts JOIN prevent BOLA namespace leaks?",
+      "expected_uids": [
+        "RULE-010"
+      ]
+    },
+    {
+      "id": "RQ-021",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "ArcSwap ActiveSnapshot, DeltaOverlay ve pending_compaction_ops sıkıştırma yarışını nasıl önler?",
+      "expected_uids": [
+        "DEC-011"
+      ]
+    },
+    {
+      "id": "RQ-022",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do ArcSwap ActiveSnapshot, DeltaOverlay, and pending_compaction_ops guarantee zero Deprecated-Leakage?",
+      "expected_uids": [
+        "DEC-011"
+      ]
+    },
+    {
+      "id": "RQ-023",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Erişim sayaçları neden dizi ofseti yerine değişmez rowid_id indeksli PagedAtomicCounter kullanır?",
+      "expected_uids": [
+        "DEC-012"
+      ]
+    },
+    {
+      "id": "RQ-024",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why does PagedAtomicCounter index access counts by immutable SQLite rowid_id instead of array offset?",
+      "expected_uids": [
+        "DEC-012"
+      ]
+    },
+    {
+      "id": "RQ-025",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "SIGKILL çökmesi sonrasında snapshot.bin BLAKE3 MAC ve küresel wal_seq kurtarması nasıl çalışır?",
+      "expected_uids": [
+        "DEC-013"
+      ]
+    },
+    {
+      "id": "RQ-026",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do keyed BLAKE3 snapshot.bin MAC verification and global wal_seq forward recovery handle SIGKILL?",
+      "expected_uids": [
+        "DEC-013"
+      ]
+    },
+    {
+      "id": "RQ-027",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Doğrulanmış ve anayasal düğümleri onaysız güncellemeye karşı koruyan SQLite HITL tetikleyicisi nasıl çalışır?",
+      "expected_uids": [
+        "RULE-014"
+      ]
+    },
+    {
+      "id": "RQ-028",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does trg_nodes_guard_verified_hitl block unapproved mutations on HUMAN_VERIFIED and CONSTITUTIONAL nodes?",
+      "expected_uids": [
+        "RULE-014"
+      ]
+    },
+    {
+      "id": "RQ-029",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "nodes ve edges tablolarında fiziksel DELETE sorgusu neden PHYSICAL_DELETE_FORBIDDEN ile reddedilir?",
+      "expected_uids": [
+        "RULE-015"
+      ]
+    },
+    {
+      "id": "RQ-030",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why do physical DELETE queries on nodes and edges raise PHYSICAL_DELETE_FORBIDDEN?",
+      "expected_uids": [
+        "RULE-015"
+      ]
+    },
+    {
+      "id": "RQ-031",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Hibrit aramada varsayılan RRF k=60 birleştirme formülü neden zaman çürümesi olmadan çalışır?",
+      "expected_uids": [
+        "DEC-016"
+      ]
+    },
+    {
+      "id": "RQ-032",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does parameterless hybrid RRF k=60 fuse vector, BM25, and 2-hop graph candidates?",
+      "expected_uids": [
+        "DEC-016"
+      ]
+    },
+    {
+      "id": "RQ-033",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "CORTEX_EGRESS_MODE tanımsız olduğunda fail-closed cloud_llm kipi local_only düğümleri nasıl korur?",
+      "expected_uids": [
+        "RULE-017"
+      ]
+    },
+    {
+      "id": "RQ-034",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does fail-closed cloud_llm egress mode prevent leaking sensitivity local_only nodes?",
+      "expected_uids": [
+        "RULE-017"
+      ]
+    },
+    {
+      "id": "RQ-035",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "recall_context çıktısında 128-bit CSPRNG XML sınırı ve beş karakterlik kaçış nasıl uygulanır?",
+      "expected_uids": [
+        "RULE-018"
+      ]
+    },
+    {
+      "id": "RQ-036",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does recall_context wrap untrusted memory in a 128-bit CSPRNG XML nonce boundary with entity escaping?",
+      "expected_uids": [
+        "RULE-018"
+      ]
+    },
+    {
+      "id": "RQ-037",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "İstemcilerde ECONNREFUSED durumunda soket unlink neden yasaktır ve 0600 UDS aktivasyonu nasıl çalışır?",
+      "expected_uids": [
+        "RULE-019"
+      ]
+    },
+    {
+      "id": "RQ-038",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why is client socket unlink on ECONNREFUSED forbidden under launchd and systemd 0600 UDS activation?",
+      "expected_uids": [
+        "RULE-019"
+      ]
+    },
+    {
+      "id": "RQ-039",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "resolve_cortex_git_token_path bağlı worktree ve alt-modüllerde sahte gitdir ve FIFO tuzaklarını nasıl engeller?",
+      "expected_uids": [
+        "DEC-020"
+      ]
+    },
+    {
+      "id": "RQ-040",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does resolve_cortex_git_token_path validate worktrees and submodules while blocking FIFO and symlink traps?",
+      "expected_uids": [
+        "DEC-020"
+      ]
+    },
+    {
+      "id": "RQ-041",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex_code.sqlite içinde local 0 sembol çakışması ve .. yol gezintisi nasıl engellenir?",
+      "expected_uids": [
+        "RULE-021"
+      ]
+    },
+    {
+      "id": "RQ-042",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do composite (file_path, symbol) keys and validate_scip_relative_path secure cortex_code.sqlite?",
+      "expected_uids": [
+        "RULE-021"
+      ]
+    },
+    {
+      "id": "RQ-043",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Adım 0 pragmatik filtrede soru elemesi neden normatif yüklem kontrolünden önce çalışır?",
+      "expected_uids": [
+        "DEC-022"
+      ]
+    },
+    {
+      "id": "RQ-044",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why does Step 0 run question detection before normative override and debug adverb filtering?",
+      "expected_uids": [
+        "DEC-022"
+      ]
+    },
+    {
+      "id": "RQ-045",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Modüler LanguageProfile ve DefaultFallbackProfile bilinmeyen ISO dillerinde nasıl güvenli düşüş yapar?",
+      "expected_uids": [
+        "DEC-023"
+      ]
+    },
+    {
+      "id": "RQ-046",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do select_language_profile BCP-47 normalization and DefaultFallbackProfile quarantine unknown ISO languages?",
+      "expected_uids": [
+        "DEC-023"
+      ]
+    },
+    {
+      "id": "RQ-047",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Türkçe cümlelerde virgülden sonra gelen yoksa yaptırımı ile koşul yan tümcesi nasıl ayırt edilir?",
+      "expected_uids": [
+        "RULE-024"
+      ]
+    },
+    {
+      "id": "RQ-048",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does TrProfile disambiguate right-slice ', yoksa' sanction clauses from left-side conditionals?",
+      "expected_uids": [
+        "RULE-024"
+      ]
+    },
+    {
+      "id": "RQ-049",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "EnProfile içindeki korunan -s kökleri ve TrProfile kesmesiz ek soyucu TR-EN eşleşmesini nasıl korur?",
+      "expected_uids": [
+        "RULE-025"
+      ]
+    },
+    {
+      "id": "RQ-050",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do EnProfile protected -s stems and TrProfile apostrophe-free suffix stripping preserve cross-lingual stems?",
+      "expected_uids": [
+        "RULE-025"
+      ]
+    },
+    {
+      "id": "RQ-051",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Kademeli J_stem >= 0.25 eşiği Türkçe yeniden ifadelerde gereksiz mutasyon kuyruğunu nasıl önler?",
+      "expected_uids": [
+        "DEC-026"
+      ]
+    },
+    {
+      "id": "RQ-052",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does tiered J_stem >= 0.25 at calibrated cosine >= 0.72 route paraphrases to REINFORCE_ONLY?",
+      "expected_uids": [
+        "DEC-026"
+      ]
+    },
+    {
+      "id": "RQ-053",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Açık ADR .md dosyalarında kirli tampon yarışı ve kısmi sahneleme sızıntısı nasıl önlenir?",
+      "expected_uids": [
+        "RULE-027"
+      ]
+    },
+    {
+      "id": "RQ-054",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do the read-only Markdown watcher and cortex adr stamp --staged protect dirty editor buffers?",
+      "expected_uids": [
+        "RULE-027"
+      ]
+    },
+    {
+      "id": "RQ-055",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Dış PR dallarından gelen .md dosyalarındaki sahte HUMAN_VERIFIED frontmatter etiketi nasıl engellenir?",
+      "expected_uids": [
+        "RULE-028"
+      ]
+    },
+    {
+      "id": "RQ-056",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How are unapproved HUMAN_VERIFIED frontmatter claims in external PR markdown files quarantined?",
+      "expected_uids": [
+        "RULE-028"
+      ]
+    },
+    {
+      "id": "RQ-057",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex mcp-stdio köprüsü IDE başına +0 MB ek model belleği hedefini nasıl sağlar?",
+      "expected_uids": [
+        "DEC-029"
+      ]
+    },
+    {
+      "id": "RQ-058",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex mcp-stdio provide MCP Exocortex tools with +0 MB per-session model RAM overhead?",
+      "expected_uids": [
+        "DEC-029"
+      ]
+    },
+    {
+      "id": "RQ-059",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Geri dönüşü zor one_way_door kararlarda cortex_steelman_challenge hangi karşı-tez yapısını döner?",
+      "expected_uids": [
+        "DEC-030"
+      ]
+    },
+    {
+      "id": "RQ-060",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "What counter-thesis and blind-spot rubric does cortex_steelman_challenge generate for one_way_door choices?",
+      "expected_uids": [
+        "DEC-030"
+      ]
+    },
+    {
+      "id": "RQ-061",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex_teach_rule dolaylı istem enjeksiyonunu ve alt-ajan kural yazmasını nasıl engeller?",
+      "expected_uids": [
+        "RULE-031"
+      ]
+    },
+    {
+      "id": "RQ-062",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex_teach_rule stage PROVISIONAL rules and reject subagent sessions carrying origin_trace_id?",
+      "expected_uids": [
+        "RULE-031"
+      ]
+    },
+    {
+      "id": "RQ-063",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex_socratic_explain mastery ve active_growth alanlarını kullanarak nasıl Sokratik açıklama üretir?",
+      "expected_uids": [
+        "DEC-032"
+      ]
+    },
+    {
+      "id": "RQ-064",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex_socratic_explain bridge mastery domains and SCIP code symbols for active_growth topics?",
+      "expected_uids": [
+        "DEC-032"
+      ]
+    },
+    {
+      "id": "RQ-065",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Antigravity eklentisinde hooks.json neden doğrudan eklenti kökünde durmalıdır ve DOC-08 neyi denetler?",
+      "expected_uids": [
+        "RULE-033"
+      ]
+    },
+    {
+      "id": "RQ-066",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Where must hooks.json reside in the native Antigravity plugin and what does cortex doctor DOC-08 reject?",
+      "expected_uids": [
+        "RULE-033"
+      ]
+    },
+    {
+      "id": "RQ-067",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex hook-agy hedef depoyu neden süreç CWD yerine stdin.cwd alanından çözer ve symlink kaçışını nasıl önler?",
+      "expected_uids": [
+        "RULE-034"
+      ]
+    },
+    {
+      "id": "RQ-068",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex hook-agy resolve the workspace from stdin.cwd and block ancestor symlink traversal in PreToolUse?",
+      "expected_uids": [
+        "RULE-034"
+      ]
+    },
+    {
+      "id": "RQ-069",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex hook-agy stop kancası transkript güvenliğini ve sonsuz döngü korumasını nasıl uygular?",
+      "expected_uids": [
+        "RULE-035"
+      ]
+    },
+    {
+      "id": "RQ-070",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex hook-agy stop enforce O_NOFOLLOW fstat transcript reads and prevent infinite continuation loops?",
+      "expected_uids": [
+        "RULE-035"
+      ]
+    },
+    {
+      "id": "RQ-071",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "macOS üzerinde iç içe sandbox-exec EXIT 71 hatasını önlemek için SCIP indeksleyici nereden başlatılır?",
+      "expected_uids": [
+        "DEC-036"
+      ]
+    },
+    {
+      "id": "RQ-072",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does launching Seatbelt SCIP jobs from unsandboxed launchd cortex serve prevent XNU EXIT 71 errors?",
+      "expected_uids": [
+        "DEC-036"
+      ]
+    },
+    {
+      "id": "RQ-073",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "macOS Seatbelt profili gizli dizinleri nasıl kapatır ve ~/.cortex/toolchains istisnasını nasıl tanımlar?",
+      "expected_uids": [
+        "RULE-037"
+      ]
+    },
+    {
+      "id": "RQ-074",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Which secret paths are denied in scip-macos-seatbelt.sb while keeping ~/.cortex/toolchains read-only?",
+      "expected_uids": [
+        "RULE-037"
+      ]
+    },
+    {
+      "id": "RQ-075",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Linux iş istasyonunda bwrap OverlayFS ve fuse-overlayfs başarısız olduğunda neden çıkış 77 ile durulur?",
+      "expected_uids": [
+        "DEC-038"
+      ]
+    },
+    {
+      "id": "RQ-076",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why does Linux SCIP sandboxing fail closed with exit 77 on workstations when bwrap and fuse-overlayfs fail?",
+      "expected_uids": [
+        "DEC-038"
+      ]
+    },
+    {
+      "id": "RQ-077",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Tier 1 CI kapısı 120 MB altı bellekte --base politika kilidini ve çıkış 78 kodunu nasıl uygular?",
+      "expected_uids": [
+        "RULE-039"
+      ]
+    },
+    {
+      "id": "RQ-078",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does stateless Tier 1 ci-check stay under 120 MB RSS and enforce --base POLICY_TAMPER_DETECTED exit 78?",
+      "expected_uids": [
+        "RULE-039"
+      ]
+    },
+    {
+      "id": "RQ-079",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Yeni eklenen cortex-ignore ve ast-grep-ignore bastırma yorumları CI ve orchestrate içinde hangi çıkış kodlarını üretir?",
+      "expected_uids": [
+        "RULE-040"
+      ]
+    },
+    {
+      "id": "RQ-080",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Which exit codes trigger when newly added cortex-ignore or ast-grep-ignore comments appear in CI vs orchestrate?",
+      "expected_uids": [
+        "RULE-040"
+      ]
+    },
+    {
+      "id": "RQ-081",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Özel depolarda blobless klonlama sonrası iki uçlu rename haritası ve kimlik başlığı temizliği nasıl yapılır?",
+      "expected_uids": [
+        "DEC-041"
+      ]
+    },
+    {
+      "id": "RQ-082",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does CI combine filter:blob:none, two-endpoint git diff -M70%, and GitHub extraheader credential scrubbing?",
+      "expected_uids": [
+        "DEC-041"
+      ]
+    },
+    {
+      "id": "RQ-083",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Yeniden adlandırma muafiyetinin kısa sarmalayıcılarla delinmesini önleyen AST düğüm ve token alt sınırı nedir?",
+      "expected_uids": [
+        "RULE-042"
+      ]
+    },
+    {
+      "id": "RQ-084",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "What minimum AST node and token thresholds block wrapper functions from abusing git rename exemptions?",
+      "expected_uids": [
+        "RULE-042"
+      ]
+    },
+    {
+      "id": "RQ-085",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Tier 2 SCIP kapısında sarmalayıcı betik RCE saldırısını önlemek için neden BASE_SHA üzerinden çıkarılır?",
+      "expected_uids": [
+        "DEC-043"
+      ]
+    },
+    {
+      "id": "RQ-086",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why does Tier 2 extract cortex-scip-linux-sandbox.sh strictly from BASE_SHA instead of the PR HEAD tree?",
+      "expected_uids": [
+        "DEC-043"
+      ]
+    },
+    {
+      "id": "RQ-087",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex-critic kartuş sınırını ve 3-Hop falsifiable_if güven eşiği elemesini nasıl uygular?",
+      "expected_uids": [
+        "DEC-044"
+      ]
+    },
+    {
+      "id": "RQ-088",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex-critic cap .cortex-pack selection at two cartridges and filter findings below 0.75 confidence?",
+      "expected_uids": [
+        "DEC-044"
+      ]
+    },
+    {
+      "id": "RQ-089",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex orchestrate salt-okunur .git altında kirli çalışma ağacını nasıl tarar ve kaç denemede çıkış 81 verir?",
+      "expected_uids": [
+        "RULE-045"
+      ]
+    },
+    {
+      "id": "RQ-090",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex orchestrate snapshot untracked files via GIT_INDEX_FILE and trip exit 81 after max_retries?",
+      "expected_uids": [
+        "RULE-045"
+      ]
+    },
+    {
+      "id": "RQ-091",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "srt ayar dosyası neden 0400 izinle çalışma ağacı dışına kopyalanır ve container-use /workdir nasıl korunur?",
+      "expected_uids": [
+        "RULE-046"
+      ]
+    },
+    {
+      "id": "RQ-092",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How are .srt-settings.json staged as 0400 out-of-tree and /workdir locked root:root 0755 in container-use?",
+      "expected_uids": [
+        "RULE-046"
+      ]
+    },
+    {
+      "id": "RQ-093",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "toolchains.lock.json içinde SHA-256 doğrulaması başarısız olduğunda hangi çıkış kodu döner?",
+      "expected_uids": [
+        "RULE-047"
+      ]
+    },
+    {
+      "id": "RQ-094",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Which exit code is returned when cortex toolchain install detects a SHA-256 checksum mismatch?",
+      "expected_uids": [
+        "RULE-047"
+      ]
+    },
+    {
+      "id": "RQ-095",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Dockerfile.ci içinde MI_PURGE_DELAY=0, UID 10001 ve safe.directory=/workspace neden tanımlanır?",
+      "expected_uids": [
+        "CONV-048"
+      ]
+    },
+    {
+      "id": "RQ-096",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why does Dockerfile.ci configure MI_PURGE_DELAY=0, non-root UID 10001, and safe.directory=/workspace?",
+      "expected_uids": [
+        "CONV-048"
+      ]
+    },
+    {
+      "id": "RQ-097",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "180 günlük review_horizon_days süresi dolan kurallarda silme yerine ne yapılır?",
+      "expected_uids": [
+        "CONV-049"
+      ]
+    },
+    {
+      "id": "RQ-098",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "What happens non-destructively when a rule or axiom exceeds its 180-day review_horizon_days?",
+      "expected_uids": [
+        "CONV-049"
+      ]
+    },
+    {
+      "id": "RQ-099",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "outbox_queue tablosuna yazılan olaylarda hassasiyet mirası kuralı nasıl hesaplanır?",
+      "expected_uids": [
+        "GOTCHA-050"
+      ]
+    },
+    {
+      "id": "RQ-100",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does sensitivity inheritance compute outbox_queue sensitivity across matched nodes?",
+      "expected_uids": [
+        "GOTCHA-050"
+      ]
+    },
+    {
+      "id": "RQ-101",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Düğüm ve kenar güncellemelerinde NON_MONOTONIC_VALID_FROM hatası ne zaman tetiklenir?",
+      "expected_uids": [
+        "GOTCHA-051"
+      ]
+    },
+    {
+      "id": "RQ-102",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "When does SQLite raise NON_MONOTONIC_VALID_FROM during node or edge updates?",
+      "expected_uids": [
+        "GOTCHA-051"
+      ]
+    },
+    {
+      "id": "RQ-103",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "4096 kapasiteli QueryLruCache hangi dörtlü anahtar yapısıyla bayat ve kiracı-arası sızıntıyı önler?",
+      "expected_uids": [
+        "CONV-052"
+      ]
+    },
+    {
+      "id": "RQ-104",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Which four-tuple key prevents stale or cross-tenant hits in the 4096-entry QueryLruCache?",
+      "expected_uids": [
+        "CONV-052"
+      ]
+    },
+    {
+      "id": "RQ-105",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "İki adımlı graf genişletmede max_degree sınırı nedir ve komşu düğümlerde hangi filtreler tekrar uygulanır?",
+      "expected_uids": [
+        "RULE-053"
+      ]
+    },
+    {
+      "id": "RQ-106",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does expand_2hop_neighbors bound traversal at max_degree 32 while re-enforcing privacy filters?",
+      "expected_uids": [
+        "RULE-053"
+      ]
+    },
+    {
+      "id": "RQ-107",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "hook-agy pre-tool-use ve ci-check alt-komutları nasıl sıfır model ve veritabanı yüküyle başlar?",
+      "expected_uids": [
+        "DEC-054"
+      ]
+    },
+    {
+      "id": "RQ-108",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does subcommand-gated lazy initialization keep pre-tool-use under 15 ms with zero DB or model opens?",
+      "expected_uids": [
+        "DEC-054"
+      ]
+    },
+    {
+      "id": "RQ-109",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Sığ klonlanmış .git/shallow depolarında neden çıkış kodu 64 CORTEX_ERR_SHALLOW_REPO verilir?",
+      "expected_uids": [
+        "RULE-055"
+      ]
+    },
+    {
+      "id": "RQ-110",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why does detecting .git/shallow immediately abort with CORTEX_ERR_SHALLOW_REPO exit code 64?",
+      "expected_uids": [
+        "RULE-055"
+      ]
+    },
+    {
+      "id": "RQ-111",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Monorepolarda neden açık uçlu git log -M70% --all yasaktır ve yerine hangi iki uçlu komut koşulur?",
+      "expected_uids": [
+        "ANTI-056"
+      ]
+    },
+    {
+      "id": "RQ-112",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Why is open-ended git log -M70% --all banned in monorepos in favor of two-endpoint git diff?",
+      "expected_uids": [
+        "ANTI-056"
+      ]
+    },
+    {
+      "id": "RQ-113",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Linux GNU yayın ikililerinde glibc 2.28 uyumu ve libonnxruntime.so taşınabilirliği nasıl sağlanır?",
+      "expected_uids": [
+        "CONV-057"
+      ]
+    },
+    {
+      "id": "RQ-114",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How do cargo-zigbuild glibc 2.28 ABI targeting and $ORIGIN DT_RUNPATH keep Linux GNU binaries portable?",
+      "expected_uids": [
+        "CONV-057"
+      ]
+    },
+    {
+      "id": "RQ-115",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "transcript_watermarks tablosunda mükerrer transkript okuması ve negatif byte_offset nasıl engellenir?",
+      "expected_uids": [
+        "RULE-058"
+      ]
+    },
+    {
+      "id": "RQ-116",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does transcript_watermarks track incremental offsets per conversation_id and enforce byte_offset >= 0?",
+      "expected_uids": [
+        "RULE-058"
+      ]
+    },
+    {
+      "id": "RQ-117",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex calibrate komutu _genesis/constitution.yaml profilini kaç mühendislik ikilemiyle oluşturur?",
+      "expected_uids": [
+        "DEC-059"
+      ]
+    },
+    {
+      "id": "RQ-118",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does the twelve-dilemma cortex calibrate workflow populate _genesis/constitution.yaml?",
+      "expected_uids": [
+        "DEC-059"
+      ]
+    },
+    {
+      "id": "RQ-119",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "UDS bağlantılarında akran UID doğrulaması ve ws_cap.token sabit süreli karşılaştırması nasıl yapılır?",
+      "expected_uids": [
+        "RULE-060"
+      ]
+    },
+    {
+      "id": "RQ-120",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "How does cortex serve combine SO_PEERCRED/LOCAL_PEERCRED UID checks with constant_time_eq on ws_cap.token?",
+      "expected_uids": [
+        "RULE-060"
+      ]
+    },
+    {
+      "id": "RQ-121",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Ödeme webhook uç noktasında çift tahsilatı önlemek için idempotency_key ve parametreli SQL nasıl uygulanmalı?",
+      "expected_uids": [
+        "AX-001"
+      ]
+    },
+    {
+      "id": "RQ-122",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Preventing duplicate payment side effects with idempotency_key and parameterized SQL queries",
+      "expected_uids": [
+        "AX-001"
+      ]
+    },
+    {
+      "id": "RQ-123",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "İstemci JSON gövdesinden gelen tenant_id alanına güvenmek yerine OIDC oturum bağlamı kullanımı",
+      "expected_uids": [
+        "AX-002"
+      ]
+    },
+    {
+      "id": "RQ-124",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Reading tenant_id strictly from verified OIDC session context instead of request body",
+      "expected_uids": [
+        "AX-002"
+      ]
+    },
+    {
+      "id": "RQ-125",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Neden özel cortex-sandbox ve Tauri cortex-studio yazmak yerine AX-003 sadeleştirmesi yapıldı?",
+      "expected_uids": [
+        "AX-003"
+      ]
+    },
+    {
+      "id": "RQ-126",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Rationale for pruning cortex-sandbox cortex-egress-proxy and cortex-studio under AX-003",
+      "expected_uids": [
+        "AX-003"
+      ]
+    },
+    {
+      "id": "RQ-127",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Q8_0 ve F16 gömme dosyalarında FileExt::read_at pread ile 366 MiB word_embeddings okuma",
+      "expected_uids": [
+        "DEC-004"
+      ]
+    },
+    {
+      "id": "RQ-128",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Using std::os::unix::fs::FileExt::read_at pread on Q8_0 F16 word_embeddings instead of memmap2",
+      "expected_uids": [
+        "DEC-004"
+      ]
+    },
+    {
+      "id": "RQ-129",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "sentencepiece.bpe.model sp_to_xlmr_token_id +1 kayması ve pad_token_id=1 eşlemesi",
+      "expected_uids": [
+        "DEC-005"
+      ]
+    },
+    {
+      "id": "RQ-130",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Fairseq +1 vocabulary shift in sp_to_xlmr_token_id for XLM-RoBERTa sentencepiece.bpe.model",
+      "expected_uids": [
+        "DEC-005"
+      ]
+    },
+    {
+      "id": "RQ-131",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": ".cargo/config.toml içinde -Wl,-z,stack-size=2097152 PT_GNU_STACK ve sıfır set_var yığın sözleşmesi",
+      "expected_uids": [
+        "DEC-006"
+      ]
+    },
+    {
+      "id": "RQ-132",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "ELF PT_GNU_STACK 2097152 linker flag and Rayon/Tokio 2 MiB thread stack without set_var",
+      "expected_uids": [
+        "DEC-006"
+      ]
+    },
+    {
+      "id": "RQ-133",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Linux musl hedefinde sıfır C++ FFI için mimalloc ve opset 14 tract-onnx seçimi",
+      "expected_uids": [
+        "DEC-007"
+      ]
+    },
+    {
+      "id": "RQ-134",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Zero C++ FFI static musl target with mimalloc and unfused opset 14 tract-onnx",
+      "expected_uids": [
+        "DEC-007"
+      ]
+    },
+    {
+      "id": "RQ-135",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "ast-grep-core sandığını ikili içine gömerek Linux shadow-utils /usr/bin/sg çakışmasını önleme",
+      "expected_uids": [
+        "RULE-008"
+      ]
+    },
+    {
+      "id": "RQ-136",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Embedding ast-grep-core in-process to avoid /usr/bin/sg shadow-utils collision on Linux",
+      "expected_uids": [
+        "RULE-008"
+      ]
+    },
+    {
+      "id": "RQ-137",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Her SQLite bağlantısında foreign_keys=ON recursive_triggers=OFF ve busy_timeout=5000 kancası",
+      "expected_uids": [
+        "RULE-009"
+      ]
+    },
+    {
+      "id": "RQ-138",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Enforcing foreign_keys ON recursive_triggers OFF and busy_timeout 5000 on SQLite pool acquire",
+      "expected_uids": [
+        "RULE-009"
+      ]
+    },
+    {
+      "id": "RQ-139",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "ast-grep std::io::Error C++ ve logging) OR (stripe girdilerinde sanitize_fts5_query davranışı",
+      "expected_uids": [
+        "RULE-010"
+      ]
+    },
+    {
+      "id": "RQ-140",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Handling C++ std::io::Error and boolean OR injection via sanitize_fts5_query FTS5 JOIN",
+      "expected_uids": [
+        "RULE-010"
+      ]
+    },
+    {
+      "id": "RQ-141",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Arka plan sıkıştırması sürerken silinen düğümlerin pending_compaction_ops ile maskelenmesi",
+      "expected_uids": [
+        "DEC-011"
+      ]
+    },
+    {
+      "id": "RQ-142",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Masking concurrent tombstones in pending_compaction_ops before ArcSwap ActiveSnapshot publish",
+      "expected_uids": [
+        "DEC-011"
+      ]
+    },
+    {
+      "id": "RQ-143",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "100k düğümde 400 KB bellek kullanan rowid_id tabanlı PagedAtomicCounter erişim sayacı",
+      "expected_uids": [
+        "DEC-012"
+      ]
+    },
+    {
+      "id": "RQ-144",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Tracking node access_count in fixed atomic pages keyed by SQLite rowid_id",
+      "expected_uids": [
+        "DEC-012"
+      ]
+    },
+    {
+      "id": "RQ-145",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "0600 snapshot.key ile BLAKE3 MAC doğrulaması ve wal_seq > last_wal_seq ileri sarma",
+      "expected_uids": [
+        "DEC-013"
+      ]
+    },
+    {
+      "id": "RQ-146",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Verifying snapshot.bin with 0600 snapshot.key BLAKE3 MAC and replaying wal_seq after crash",
+      "expected_uids": [
+        "DEC-013"
+      ]
+    },
+    {
+      "id": "RQ-147",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "pending_hitl_mutations onayı olmadan CONSTITUTIONAL düğüm gövdesi güncellenirse ne olur?",
+      "expected_uids": [
+        "RULE-014"
+      ]
+    },
+    {
+      "id": "RQ-148",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "SQLite ABORT HITL_APPROVAL_REQUIRED when mutating CONSTITUTIONAL or HUMAN_VERIFIED nodes",
+      "expected_uids": [
+        "RULE-014"
+      ]
+    },
+    {
+      "id": "RQ-149",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "DELETE FROM nodes ve DELETE FROM edges sorgularını durduran PHYSICAL_DELETE_FORBIDDEN tetikleyicisi",
+      "expected_uids": [
+        "RULE-015"
+      ]
+    },
+    {
+      "id": "RQ-150",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Preventing row deletion on nodes and edges via trg_nodes_prevent_physical_delete",
+      "expected_uids": [
+        "RULE-015"
+      ]
+    },
+    {
+      "id": "RQ-151",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "launchd SockPathMode 384 ve systemd SocketMode=0600 ile daemon.sock aktivasyonu",
+      "expected_uids": [
+        "RULE-019"
+      ]
+    },
+    {
+      "id": "RQ-152",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "macOS launchd SockPathMode 384 and Linux systemd cortex.socket 0600 socket activation",
+      "expected_uids": [
+        "RULE-019"
+      ]
+    },
+    {
+      "id": "RQ-153",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Alt-modül .git/modules geri-işaretçi kontrolü ve O_NOFOLLOW | O_NONBLOCK FIFO koruması",
+      "expected_uids": [
+        "DEC-020"
+      ]
+    },
+    {
+      "id": "RQ-154",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Submodule .git/modules worktree verification and O_NOFOLLOW O_NONBLOCK gitfile protection",
+      "expected_uids": [
+        "DEC-020"
+      ]
+    },
+    {
+      "id": "RQ-155",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "scip_relationships dst_file_path yol gezintisi CHECK kısıtı ve 1024 bayt sınırı",
+      "expected_uids": [
+        "RULE-021"
+      ]
+    },
+    {
+      "id": "RQ-156",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Rejecting backslash NUL and .. traversal in validate_scip_relative_path and scip_symbols",
+      "expected_uids": [
+        "RULE-021"
+      ]
+    },
+    {
+      "id": "RQ-157",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Ham SQL yazmak yasaktır diyebilir miyiz gibi soruları düşüren Adım 0 Aşama 1 süzgeci",
+      "expected_uids": [
+        "DEC-022"
+      ]
+    },
+    {
+      "id": "RQ-158",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Dropping normative questions in Step 0 Stage 1 before Stage 2 normative predicates",
+      "expected_uids": [
+        "DEC-022"
+      ]
+    },
+    {
+      "id": "RQ-159",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Almanca de-DE ve Fransızca fr-FR otomatik ingest-hook cümlelerinde PROVISIONAL karantinası",
+      "expected_uids": [
+        "DEC-023"
+      ]
+    },
+    {
+      "id": "RQ-160",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Quarantining de-DE and fr-FR AutoIngestHook inputs via DefaultFallbackProfile",
+      "expected_uids": [
+        "DEC-023"
+      ]
+    },
+    {
+      "id": "RQ-161",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "İmza doğrulanmalıdır, yoksa işlem yasaktır cümlesinde sağ-dilim yoksa ayrımı",
+      "expected_uids": [
+        "RULE-024"
+      ]
+    },
+    {
+      "id": "RQ-162",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Right-slice yoksa sanction clause handling in TrProfile extract_main_clause_polarity",
+      "expected_uids": [
+        "RULE-024"
+      ]
+    },
+    {
+      "id": "RQ-163",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Redis's kubernetes serverless ve rediste postgresle köklerinde ek soyma uyumu",
+      "expected_uids": [
+        "RULE-025"
+      ]
+    },
+    {
+      "id": "RQ-164",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Preserving trailing s on redis postgres https serverless in EnProfile strip_tech_affixes",
+      "expected_uids": [
+        "RULE-025"
+      ]
+    },
+    {
+      "id": "RQ-165",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "cortex_steelman_challenge ile one_way_door kararlarda karşı-tez ve kör nokta kontrolü",
+      "expected_uids": [
+        "DEC-030"
+      ]
+    },
+    {
+      "id": "RQ-166",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Invoking cortex_steelman_challenge on one_way_door architectural decisions",
+      "expected_uids": [
+        "DEC-030"
+      ]
+    },
+    {
+      "id": "RQ-167",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "origin_trace_id taşıyan alt-ajanın cortex_teach_rule çağrısına PermissionDenied verilmesi",
+      "expected_uids": [
+        "RULE-031"
+      ]
+    },
+    {
+      "id": "RQ-168",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Blocking cortex_teach_rule with PermissionDenied when HELLO origin_trace_id is present",
+      "expected_uids": [
+        "RULE-031"
+      ]
+    },
+    {
+      "id": "RQ-169",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "PreToolUse içinde d1/d2/sym_plugins/../hooks.json sembolik bağ kaçışının engellenmesi",
+      "expected_uids": [
+        "RULE-034"
+      ]
+    },
+    {
+      "id": "RQ-170",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Rejecting ancestor symlinks before lexical .. folding in cortex hook-agy pre-tool-use",
+      "expected_uids": [
+        "RULE-034"
+      ]
+    },
+    {
+      "id": "RQ-171",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "antigravity-acp transkriptlerinde O_NOFOLLOW fstat kontrolü ve Stop timeout 20 decision stop",
+      "expected_uids": [
+        "RULE-035"
+      ]
+    },
+    {
+      "id": "RQ-172",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Reading antigravity-acp transcripts with O_NOFOLLOW fstat and returning decision stop",
+      "expected_uids": [
+        "RULE-035"
+      ]
+    },
+    {
+      "id": "RQ-173",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "sandbox-exec -f scip-macos-seatbelt.sb içinde ~/.gemini ve ~/.ssh okuma engeli",
+      "expected_uids": [
+        "RULE-037"
+      ]
+    },
+    {
+      "id": "RQ-174",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Blocking ~/.ssh ~/.aws ~/.gemini and ~/.cortex reads inside scip-macos-seatbelt.sb",
+      "expected_uids": [
+        "RULE-037"
+      ]
+    },
+    {
+      "id": "RQ-175",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "PR farkında .agents/plugins veya paket alt-dizin .env değiştiğinde POLICY_TAMPER_DETECTED 78",
+      "expected_uids": [
+        "RULE-039"
+      ]
+    },
+    {
+      "id": "RQ-176",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Triggering POLICY_TAMPER_DETECTED exit 78 on .agents/** or nested **/.env.* modifications",
+      "expected_uids": [
+        "RULE-039"
+      ]
+    },
+    {
+      "id": "RQ-177",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Alt-ajan yaması // ast-grep-ignore eklediğinde anında HITL_BYPASS_REVIEW çıkış 80 dönmesi",
+      "expected_uids": [
+        "RULE-040"
+      ]
+    },
+    {
+      "id": "RQ-178",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Immediate HITL_BYPASS_REVIEW exit 80 when cortex orchestrate diff adds // cortex-ignore",
+      "expected_uids": [
+        "RULE-040"
+      ]
+    },
+    {
+      "id": "RQ-179",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "max_retries=2 sonunda toplam 3 başarısız denemede NEEDS_HUMAN_INTERVENTION 81 devre kesicisi",
+      "expected_uids": [
+        "RULE-045"
+      ]
+    },
+    {
+      "id": "RQ-180",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Tripping NEEDS_HUMAN_INTERVENTION exit 81 after 3 total attempts in cortex orchestrate",
+      "expected_uids": [
+        "RULE-045"
+      ]
+    },
+    {
+      "id": "RQ-181",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "Faturalama kümesi dahili KMS anahtar rotasyonu takvimi nedir?",
+      "expected_uids": [
+        "LOC-001"
+      ]
+    },
+    {
+      "id": "RQ-182",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "What is the internal billing cluster KMS key rotation schedule?",
+      "expected_uids": [
+        "LOC-001"
+      ]
+    },
+    {
+      "id": "RQ-183",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "Yerel veri merkezi PostgreSQL mantıksal replikasyon yuvası repl_dc1_slot kuralı nedir?",
+      "expected_uids": [
+        "LOC-002"
+      ]
+    },
+    {
+      "id": "RQ-184",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "What naming standard applies to private on-premise repl_dc1_slot PostgreSQL replication slots?",
+      "expected_uids": [
+        "LOC-002"
+      ]
+    },
+    {
+      "id": "RQ-185",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "İç ağ ERP SOAP köprüsünde güvenlik duvarı bağlantı düşmesine karşı keepalive süresi kaç ms tutulur?",
+      "expected_uids": [
+        "LOC-003"
+      ]
+    },
+    {
+      "id": "RQ-186",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "What keepalive interval prevents the internal firewall from dropping legacy ERP SOAP bridge sockets?",
+      "expected_uids": [
+        "LOC-003"
+      ]
+    },
+    {
+      "id": "RQ-187",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "Hava boşluklu makinede yerel Ollama uç noktası strictly_local doğrulaması nasıl yapılır?",
+      "expected_uids": [
+        "LOC-004"
+      ]
+    },
+    {
+      "id": "RQ-188",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "How is the air-gapped local Ollama loopback endpoint verified before enabling strictly_local mode?",
+      "expected_uids": [
+        "LOC-004"
+      ]
+    },
+    {
+      "id": "RQ-189",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "Olay inceleme notları shareable düzeyine yükseltilmeden önce hangi yerel redaksiyon uygulanır?",
+      "expected_uids": [
+        "LOC-005"
+      ]
+    },
+    {
+      "id": "RQ-190",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "What redaction rule applies to internal incident postmortems before upgrading from local_only?",
+      "expected_uids": [
+        "LOC-005"
+      ]
+    },
+    {
+      "id": "RQ-191",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "M3 Max iş istasyonunda APFS cp -cR gölge çalışma ağacı klonlama taban süresi kaç milisaniyedir?",
+      "expected_uids": [
+        "LOC-006"
+      ]
+    },
+    {
+      "id": "RQ-192",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "What is the measured APFS cp -cR shadow tree clone baseline on the local workstation?",
+      "expected_uids": [
+        "LOC-006"
+      ]
+    },
+    {
+      "id": "RQ-193",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "Kurumsal VPN bölünmüş tünel kipinde iç Cargo aynası hangi DNS çözücüsünü kullanır?",
+      "expected_uids": [
+        "LOC-007"
+      ]
+    },
+    {
+      "id": "RQ-194",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "Which internal DNS resolver must be used for the corporate Cargo mirror under split-tunnel VPN?",
+      "expected_uids": [
+        "LOC-007"
+      ]
+    },
+    {
+      "id": "RQ-195",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "Yerel terminalde anayasal aksiyom onayı için hangi YubiKey PIV doğrulaması zorunludur?",
+      "expected_uids": [
+        "LOC-008"
+      ]
+    },
+    {
+      "id": "RQ-196",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "strictly_local",
+      "top_k": 5,
+      "query": "What hardware YubiKey PIV check is required for local constitutional HITL approval?",
+      "expected_uids": [
+        "LOC-008"
+      ]
+    },
+    {
+      "id": "RQ-197",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "word_embeddings memmap2 yerine FileExt::read_at pread kullanımı",
+      "expected_uids": [
+        "DEC-004"
+      ]
+    },
+    {
+      "id": "RQ-198",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "word_embeddings memmap2 replacement with FileExt::read_at pread",
+      "expected_uids": [
+        "DEC-004"
+      ]
+    },
+    {
+      "id": "RQ-199",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "RUST_MIN_STACK std::env::set_var yasağı ve PT_GNU_STACK 2 MiB",
+      "expected_uids": [
+        "DEC-006"
+      ]
+    },
+    {
+      "id": "RQ-200",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "std::env::set_var(RUST_MIN_STACK) ban and 2 MiB PT_GNU_STACK",
+      "expected_uids": [
+        "DEC-006"
+      ]
+    },
+    {
+      "id": "RQ-201",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "/usr/bin/sg yasağı ve süreç içi ast-grep-core motoru",
+      "expected_uids": [
+        "RULE-008"
+      ]
+    },
+    {
+      "id": "RQ-202",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "/usr/bin/sg ban and in-process ast-grep-core scanner",
+      "expected_uids": [
+        "RULE-008"
+      ]
+    },
+    {
+      "id": "RQ-203",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "ACT-R zaman çürümesi yerine parametresiz RRF k=60 sıralaması",
+      "expected_uids": [
+        "DEC-016"
+      ]
+    },
+    {
+      "id": "RQ-204",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Parameterless RRF k=60 ranking instead of default ACT-R decay",
+      "expected_uids": [
+        "DEC-016"
+      ]
+    },
+    {
+      "id": "RQ-205",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "ECONNREFUSED durumunda daemon.sock unlink yasağı ve 0600 UDS",
+      "expected_uids": [
+        "RULE-019"
+      ]
+    },
+    {
+      "id": "RQ-206",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "ECONNREFUSED socket unlink ban and launchd systemd 0600 UDS",
+      "expected_uids": [
+        "RULE-019"
+      ]
+    },
+    {
+      "id": "RQ-207",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "hooks/hooks.json alt dizin hatası ve eklenti kökünde .agents/plugins/cortex-os/hooks.json",
+      "expected_uids": [
+        "RULE-033"
+      ]
+    },
+    {
+      "id": "RQ-208",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Plugin root .agents/plugins/cortex-os/hooks.json vs rejected hooks/hooks.json",
+      "expected_uids": [
+        "RULE-033"
+      ]
+    },
+    {
+      "id": "RQ-209",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "git log -M70% --all yasağı ve iki uçlu git diff -M70% kullanımı",
+      "expected_uids": [
+        "ANTI-056",
+        "DEC-041"
+      ]
+    },
+    {
+      "id": "RQ-210",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Banning git log -M70% --all in favor of two-endpoint git diff -M70%",
+      "expected_uids": [
+        "ANTI-056",
+        "DEC-041"
+      ]
+    },
+    {
+      "id": "RQ-211",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Tier 2 cortex-scip-linux-sandbox.sh betiğinin PR HEAD yerine BASE_SHA üzerinden okunması",
+      "expected_uids": [
+        "DEC-043"
+      ]
+    },
+    {
+      "id": "RQ-212",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Extracting cortex-scip-linux-sandbox.sh from BASE_SHA instead of untrusted PR HEAD",
+      "expected_uids": [
+        "DEC-043"
+      ]
+    },
+    {
+      "id": "RQ-213",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Linux bwrap ve fuse-overlayfs başarısız olduğunda çıkış 77 CORTEX_ERR_SANDBOX_UNAVAILABLE",
+      "expected_uids": [
+        "DEC-038"
+      ]
+    },
+    {
+      "id": "RQ-214",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Fail-closed exit 77 CORTEX_ERR_SANDBOX_UNAVAILABLE when bwrap and fuse-overlayfs fail",
+      "expected_uids": [
+        "DEC-038"
+      ]
+    },
+    {
+      "id": "RQ-215",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Dockerfile.ci içinde FROM scratch yerine alpine git UID 10001 ve MI_PURGE_DELAY=0",
+      "expected_uids": [
+        "CONV-048"
+      ]
+    },
+    {
+      "id": "RQ-216",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Alpine git non-root UID 10001 and MI_PURGE_DELAY=0 in Dockerfile.ci",
+      "expected_uids": [
+        "CONV-048"
+      ]
+    },
+    {
+      "id": "RQ-217",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "CORTEX_EGRESS_MODE tanımsızken fail-closed cloud_llm ve local_only gizliliği",
+      "expected_uids": [
+        "RULE-017"
+      ]
+    },
+    {
+      "id": "RQ-218",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "Fail-closed cloud_llm default when CORTEX_EGRESS_MODE is unset protecting local_only",
+      "expected_uids": [
+        "RULE-017"
+      ]
+    },
+    {
+      "id": "RQ-219",
+      "lang": "tr",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "sanitize_fts5_query: logging) OR (stripe ve std::io::Error C++ BOLA izolasyonu",
+      "expected_uids": [
+        "RULE-010"
+      ]
+    },
+    {
+      "id": "RQ-220",
+      "lang": "en",
+      "namespace": "cortex-eval-ws",
+      "egress_mode": "cloud_llm",
+      "top_k": 5,
+      "query": "sanitize_fts5_query: (logging) OR (stripe) AND NOT NEAR foreign namespace BOLA wall",
+      "expected_uids": [
+        "RULE-010"
+      ]
+    }
+  ]
+}

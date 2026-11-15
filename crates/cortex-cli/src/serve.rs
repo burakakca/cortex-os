@@ -7,7 +7,9 @@ use crate::ipc::{
     notify_systemd_ready, read_ws_cap_token_file, resolve_authorized_namespace,
     resolve_client_egress_mode, try_activate_systemd_listen_fds, verify_stream_peer_uid,
     workspace_namespace_from_token_path, DaemonStatusResponse, FramedUdsConn, HelloAck, HelloFrame,
-    IpcRequest, IpcResponse, RecallContextRequest, RecallContextResponse, PROTOCOL_VERSION,
+    IngestTranscriptRequest, IngestTranscriptResponse, IpcRequest, IpcResponse,
+    RecallContextRequest, RecallContextResponse, SocraticRequest, SocraticResponse,
+    SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse, PROTOCOL_VERSION,
     SCHEMA_VERSION,
 };
 use crate::runtime_init::active_quant_profile_id;
@@ -15,14 +17,116 @@ use crate::xml_envelope::{
     generate_csprng_nonce_128, render_cortex_context_xml, CodeSymbolItem, RecallEnvelopeData,
     RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
 };
-use cortex_core::{CortexEngine, RecallRequest};
-use std::fs;
-use std::io;
+use cortex_core::{
+    CortexEngine, IngestOrigin, RecallRequest, Reversibility, Sensitivity, SocraticExplainRequest,
+    SteelmanRequest as CoreSteelmanRequest, TeachRuleRequest as CoreTeachRuleRequest, UGateRoute,
+};
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
+
+static LAST_EPOCH_NANOS: AtomicU64 = AtomicU64::new(0);
+
+/// Generate a strictly monotonic UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`).
+pub fn monotonic_iso8601_utc() -> String {
+    let now_nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(1_794_748_800_000_000_000);
+
+    let mut prev = LAST_EPOCH_NANOS.load(Ordering::Relaxed);
+    let chosen = loop {
+        let next = now_nanos.max(prev.saturating_add(1));
+        match LAST_EPOCH_NANOS.compare_exchange_weak(
+            prev,
+            next,
+            Ordering::SeqCst,
+            Ordering::Relaxed,
+        ) {
+            Ok(_) => break next,
+            Err(actual) => prev = actual,
+        }
+    };
+
+    format_epoch_nanos_utc(chosen)
+}
+
+/// Ensure the returned ISO-8601 timestamp is strictly greater than `floor_iso` lexicographically.
+pub fn monotonic_iso8601_after(floor_iso: &str) -> String {
+    let cand = monotonic_iso8601_utc();
+    if cand.as_str() > floor_iso {
+        return cand;
+    }
+    // Advance past `floor_iso` deterministically while preserving valid ISO-8601 syntax.
+    if let Some(prefix) = floor_iso.strip_suffix('Z') {
+        format!("{prefix}1Z")
+    } else {
+        format!("{floor_iso}.000000001Z")
+    }
+}
+
+fn format_epoch_nanos_utc(epoch_nanos: u64) -> String {
+    let total_secs = (epoch_nanos / 1_000_000_000) as i64;
+    let nanos = (epoch_nanos % 1_000_000_000) as u32;
+    let days = total_secs.div_euclid(86_400);
+    let secs_of_day = total_secs.rem_euclid(86_400) as u32;
+
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    // Howard Hinnant's civil-from-days algorithm (proleptic Gregorian calendar).
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u32;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if m <= 2 { y + 1 } else { y };
+
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
+}
+
+/// Extract textual utterances from an Antigravity `.jsonl` transcript delta.
+pub fn extract_utterances_from_jsonl_delta(delta_text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw_line in delta_text.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(obj) = val.as_object() {
+                // Skip pure tool responses / system heartbeats if marked explicitly.
+                if let Some(src) = obj.get("source").and_then(|v| v.as_str()) {
+                    if src.eq_ignore_ascii_case("SYSTEM") {
+                        continue;
+                    }
+                }
+                for key in ["content", "text", "message", "userInput"] {
+                    if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
+                        let clean = s.trim();
+                        if !clean.is_empty() {
+                            out.push(clean.to_string());
+                            break;
+                        }
+                    }
+                }
+            }
+        } else {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
 
 /// Parameters passed to the storage/retrieval backend during `recall_context`.
 #[derive(Debug, Clone)]
@@ -45,6 +149,46 @@ pub struct BackendRecallOutput {
 pub trait RecallBackend: Send + Sync + 'static {
     fn recall(&self, params: &BackendRecallParams) -> Result<BackendRecallOutput, String>;
     fn active_node_count(&self, namespace: &str) -> Result<usize, String>;
+
+    fn steelman_challenge(
+        &self,
+        _workspace_root: &Path,
+        _authorized_namespace: &str,
+        _egress_mode: &'static str,
+        _req: &SteelmanRequest,
+    ) -> Result<SteelmanResponse, String> {
+        Err("steelman_challenge not implemented on this backend".to_string())
+    }
+
+    fn teach_rule(
+        &self,
+        _workspace_root: &Path,
+        _authorized_namespace: &str,
+        _origin_trace_id: Option<&str>,
+        _req: &TeachRuleRequest,
+    ) -> Result<TeachRuleResponse, String> {
+        Err("teach_rule not implemented on this backend".to_string())
+    }
+
+    fn socratic_explain(
+        &self,
+        _workspace_root: &Path,
+        _authorized_namespace: &str,
+        _egress_mode: &'static str,
+        _req: &SocraticRequest,
+    ) -> Result<SocraticResponse, String> {
+        Err("socratic_explain not implemented on this backend".to_string())
+    }
+
+    fn ingest_transcript(
+        &self,
+        _workspace_root: &Path,
+        _authorized_namespace: &str,
+        _origin_trace_id: Option<&str>,
+        _req: &IngestTranscriptRequest,
+    ) -> Result<IngestTranscriptResponse, String> {
+        Err("ingest_transcript not implemented on this backend".to_string())
+    }
 }
 
 /// Production `RecallBackend` wired directly to `cortex_core::CortexEngine`
@@ -53,6 +197,7 @@ pub trait RecallBackend: Send + Sync + 'static {
 pub struct CortexCoreBackend {
     engine: Arc<CortexEngine>,
     now_iso_override: Option<String>,
+    home_dir_override: Option<PathBuf>,
 }
 
 impl CortexCoreBackend {
@@ -60,6 +205,7 @@ impl CortexCoreBackend {
         Self {
             engine,
             now_iso_override: None,
+            home_dir_override: None,
         }
     }
 
@@ -67,7 +213,13 @@ impl CortexCoreBackend {
         Self {
             engine,
             now_iso_override: Some(now_iso.into()),
+            home_dir_override: None,
         }
+    }
+
+    pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
+        self.home_dir_override = Some(home_dir.into());
+        self
     }
 
     #[inline]
@@ -162,6 +314,296 @@ impl RecallBackend for CortexCoreBackend {
 
     fn active_node_count(&self, namespace: &str) -> Result<usize, String> {
         Ok(self.engine.active_node_count(namespace))
+    }
+
+    fn steelman_challenge(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+        egress_mode: &'static str,
+        req: &SteelmanRequest,
+    ) -> Result<SteelmanResponse, String> {
+        let _ = self.engine.reload_constitution_from_workspace(workspace_root);
+        let rev = req
+            .reversibility
+            .parse::<Reversibility>()
+            .unwrap_or(Reversibility::OneWayDoor);
+        let core_req = CoreSteelmanRequest {
+            decision_summary: &req.decision_summary,
+            reversibility: rev,
+            namespace: authorized_namespace,
+            egress_mode,
+        };
+        let out = self
+            .engine
+            .steelman_challenge(&core_req)
+            .map_err(|e| format!("steelman_challenge failed: {e}"))?;
+
+        let blind_spots = out
+            .blind_spot_rubric
+            .iter()
+            .map(|b| {
+                format!(
+                    "[{}: {}] {} (Anchor: {})",
+                    b.slot, b.category, b.challenge_question, b.anchored_evidence
+                )
+            })
+            .collect();
+        let guardian_domains = out
+            .guardian_alerts
+            .iter()
+            .map(|g| format!("{} ({})", g.domain, g.sensitivity))
+            .collect();
+        let relevant_axioms = out
+            .cited_axioms
+            .iter()
+            .map(|a| format!("[{}] {} (weight={:.2})", a.id, a.statement, a.weight))
+            .collect();
+        let prior_failures = out
+            .revoked_decisions
+            .iter()
+            .map(|r| format!("[{}] {}: {}", r.uid, r.title, r.body))
+            .collect();
+
+        Ok(SteelmanResponse {
+            counter_thesis: out.counter_thesis,
+            blind_spots,
+            guardian_domains,
+            relevant_axioms,
+            prior_failures,
+            reversibility: out.reversibility.as_str().to_string(),
+            requires_checklist_coverage: out.requires_explicit_rationale,
+        })
+    }
+
+    fn teach_rule(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+        origin_trace_id: Option<&str>,
+        req: &TeachRuleRequest,
+    ) -> Result<TeachRuleResponse, String> {
+        let rev = req
+            .reversibility
+            .parse::<Reversibility>()
+            .unwrap_or(Reversibility::TwoWayDoor);
+        let now_iso = self
+            .now_iso_override
+            .clone()
+            .unwrap_or_else(monotonic_iso8601_utc);
+        let core_req = CoreTeachRuleRequest {
+            uid_opt: None,
+            title: &req.title,
+            body: &req.body,
+            reversibility: rev,
+            namespace: authorized_namespace,
+            actor: "mcp_teach_rule",
+            origin_trace_id,
+            now_iso: &now_iso,
+        };
+        let res = self
+            .engine
+            .teach_rule(&core_req)
+            .map_err(|e| e.to_string())?;
+
+        // Materialize candidate draft rule `.cortex/rules/<slug>.yml` via O_NOFOLLOW when
+        // `workspace_root` is a real directory.
+        let mut written_draft_path = None;
+        let full_draft = workspace_root.join(&res.draft_rule_rel_path);
+        if let Some(rules_dir) = full_draft.parent() {
+            let cortex_parent = rules_dir.parent().unwrap_or(workspace_root);
+            let parent_ok = fs::symlink_metadata(cortex_parent)
+                .map(|m| !m.file_type().is_symlink())
+                .unwrap_or(true);
+            if parent_ok {
+                let _ = fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o755)
+                    .create(rules_dir);
+                if fs::symlink_metadata(rules_dir)
+                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
+                    .unwrap_or(false)
+                {
+                    let mut opts = OpenOptions::new();
+                    opts.write(true)
+                        .create(true)
+                        .truncate(true)
+                        .mode(0o644)
+                        .custom_flags(libc::O_NOFOLLOW);
+                    if let Ok(mut f) = opts.open(&full_draft) {
+                        if f.write_all(res.draft_rule_yaml.as_bytes()).is_ok() {
+                            written_draft_path = Some(res.draft_rule_rel_path.clone());
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(TeachRuleResponse {
+            staged_uid: res.node.uid,
+            mutation_id: res.mutation_id,
+            epistemic_status: res.node.epistemic_status.as_str().to_string(),
+            sensitivity: res.node.sensitivity.as_str().to_string(),
+            requested_action: "PROMOTE_TEACH_RULE".to_string(),
+            draft_rule_path: written_draft_path.or(Some(res.draft_rule_rel_path)),
+        })
+    }
+
+    fn socratic_explain(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+        egress_mode: &'static str,
+        req: &SocraticRequest,
+    ) -> Result<SocraticResponse, String> {
+        let _ = self.engine.reload_constitution_from_workspace(workspace_root);
+        let core_req = SocraticExplainRequest {
+            concept: &req.concept,
+            scip_symbol_opt: req.scip_symbol_opt.as_deref(),
+            namespace: authorized_namespace,
+            egress_mode,
+        };
+        let out = self
+            .engine
+            .socratic_explain(&core_req)
+            .map_err(|e| format!("socratic_explain failed: {e}"))?;
+
+        let target_growth_domain = out
+            .active_growth
+            .first()
+            .map(|g| format!("{} (target: {})", g.domain, g.target_level))
+            .unwrap_or_else(|| "Systems & Protocol Design (ARCHITECT)".to_string());
+        let bridge_mastery_domains = out
+            .mastery
+            .iter()
+            .map(|m| format!("{} ({})", m.domain, m.level))
+            .collect();
+        let code_anchors = out
+            .code_symbols
+            .iter()
+            .map(|s| {
+                if s.outgoing_relations.is_empty() {
+                    format!("{} ({}) @ {}", s.display_name, s.symbol, s.file_path)
+                } else {
+                    format!(
+                        "{} ({}) @ {} -> [{}]",
+                        s.display_name,
+                        s.symbol,
+                        s.file_path,
+                        s.outgoing_relations.join(", ")
+                    )
+                }
+            })
+            .collect();
+
+        Ok(SocraticResponse {
+            concept: out.concept,
+            target_growth_domain,
+            bridge_mastery_domains,
+            guiding_questions: out.guiding_questions,
+            code_anchors,
+            synthesis_prompt: out.analogy_bridge,
+        })
+    }
+
+    fn ingest_transcript(
+        &self,
+        _workspace_root: &Path,
+        authorized_namespace: &str,
+        origin_trace_id: Option<&str>,
+        req: &IngestTranscriptRequest,
+    ) -> Result<IngestTranscriptResponse, String> {
+        // `[SMITH-S2-02]` (`MF-V33-9a`): Never trust client-supplied `delta_text` or `new_byte_offset`.
+        // Verify and open the Antigravity `.jsonl` transcript directly on the server (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat`),
+        // read `transcript_watermarks`, advance at most `MAX_STOP_SYNC_BYTES` (`64 KiB`), and persist the new watermark.
+        let home_dir = self
+            .home_dir_override
+            .clone()
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .ok_or_else(|| {
+                "PermissionDenied: daemon HOME directory is unavailable for verified transcript open"
+                    .to_string()
+            })?;
+
+        let mut file = crate::hook_agy::open_verified_antigravity_transcript(
+            Path::new(&req.transcript_path),
+            &home_dir,
+        )
+        .map_err(|e| format!("PermissionDenied: verified server transcript open failed: {e}"))?;
+
+        let saved_offset = {
+            let conn = self
+                .engine
+                .cortex_pool()
+                .acquire()
+                .map_err(|e| format!("failed acquiring SQLite connection for watermark read: {e}"))?;
+            cortex_core::db::get_transcript_watermark(
+                &conn,
+                &req.conversation_id,
+                authorized_namespace,
+            )
+            .map_err(|e| format!("get_transcript_watermark failed: {e}"))?
+            .unwrap_or(0)
+            .max(0) as u64
+        };
+
+        let (delta_text, next_offset) =
+            crate::hook_agy::read_bounded_transcript_delta(&mut file, saved_offset)
+                .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
+
+        let now_iso = self
+            .now_iso_override
+            .clone()
+            .unwrap_or_else(monotonic_iso8601_utc);
+        let utterances = extract_utterances_from_jsonl_delta(&delta_text);
+        let mut accepted_count = 0usize;
+        let mut dropped_count = 0usize;
+
+        for utt in &utterances {
+            let outcomes = self
+                .engine
+                .ingest_ugate_text_block(
+                    authorized_namespace,
+                    utt,
+                    None,
+                    IngestOrigin::AutoIngestHook,
+                    Sensitivity::LocalOnly,
+                    origin_trace_id,
+                    &now_iso,
+                )
+                .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
+            for oc in outcomes {
+                match oc.route {
+                    UGateRoute::DropNoise | UGateRoute::DropTentative => dropped_count += 1,
+                    _ => accepted_count += 1,
+                }
+            }
+        }
+
+        let conn = self
+            .engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("failed acquiring SQLite connection for watermark: {e}"))?;
+        cortex_core::db::upsert_transcript_watermark(
+            &conn,
+            &req.conversation_id,
+            authorized_namespace,
+            &req.transcript_path,
+            next_offset as i64,
+            &now_iso,
+        )
+        .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
+
+        Ok(IngestTranscriptResponse {
+            accepted_count,
+            dropped_count,
+            watermarked_offset: next_offset,
+        })
     }
 }
 
@@ -492,6 +934,126 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 let resp = match execute_recall_context(&req, sess, &state) {
                     Ok(ok) => IpcResponse::RecallContext(ok),
                     Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::SteelmanChallenge(req)) => {
+                let resp = match resolve_authorized_namespace(
+                    &sess.bound_namespace,
+                    req.namespace.as_deref(),
+                ) {
+                    Ok(auth_ns) => match state.backend.steelman_challenge(
+                        &sess.canonical_workspace_root,
+                        &auth_ns,
+                        sess.effective_egress_mode,
+                        &req,
+                    ) {
+                        Ok(ok) => IpcResponse::SteelmanChallenge(ok),
+                        Err(message) => IpcResponse::Error {
+                            code: "STEELMAN_BACKEND_ERROR".to_string(),
+                            message,
+                        },
+                    },
+                    Err(msg) => IpcResponse::Error {
+                        code: "NAMESPACE_BOLA_DENIED".to_string(),
+                        message: msg.to_string(),
+                    },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::TeachRule(req)) => {
+                let resp = if sess.is_subagent() {
+                    IpcResponse::Error {
+                        code: "PERMISSION_DENIED".to_string(),
+                        message: "PermissionDenied: cortex_teach_rule is forbidden in subagent sessions (HELLO.origin_trace_id is non-null)".to_string(),
+                    }
+                } else {
+                    match resolve_authorized_namespace(
+                        &sess.bound_namespace,
+                        req.namespace.as_deref(),
+                    ) {
+                        Ok(auth_ns) => match state.backend.teach_rule(
+                            &sess.canonical_workspace_root,
+                            &auth_ns,
+                            sess.origin_trace_id.as_deref(),
+                            &req,
+                        ) {
+                            Ok(ok) => IpcResponse::TeachRule(ok),
+                            Err(message) => {
+                                let code = if message.contains("PermissionDenied")
+                                    || message.contains("PERMISSION_DENIED")
+                                {
+                                    "PERMISSION_DENIED"
+                                } else {
+                                    "TEACH_RULE_BACKEND_ERROR"
+                                };
+                                IpcResponse::Error {
+                                    code: code.to_string(),
+                                    message,
+                                }
+                            }
+                        },
+                        Err(msg) => IpcResponse::Error {
+                            code: "NAMESPACE_BOLA_DENIED".to_string(),
+                            message: msg.to_string(),
+                        },
+                    }
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::SocraticExplain(req)) => {
+                let resp = match resolve_authorized_namespace(
+                    &sess.bound_namespace,
+                    req.namespace.as_deref(),
+                ) {
+                    Ok(auth_ns) => match state.backend.socratic_explain(
+                        &sess.canonical_workspace_root,
+                        &auth_ns,
+                        sess.effective_egress_mode,
+                        &req,
+                    ) {
+                        Ok(ok) => IpcResponse::SocraticExplain(ok),
+                        Err(message) => IpcResponse::Error {
+                            code: "SOCRATIC_BACKEND_ERROR".to_string(),
+                            message,
+                        },
+                    },
+                    Err(msg) => IpcResponse::Error {
+                        code: "NAMESPACE_BOLA_DENIED".to_string(),
+                        message: msg.to_string(),
+                    },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::IngestTranscript(req)) => {
+                let resp = match resolve_authorized_namespace(
+                    &sess.bound_namespace,
+                    req.namespace.as_deref(),
+                ) {
+                    Ok(auth_ns) => match state.backend.ingest_transcript(
+                        &sess.canonical_workspace_root,
+                        &auth_ns,
+                        sess.origin_trace_id.as_deref(),
+                        &req,
+                    ) {
+                        Ok(ok) => IpcResponse::IngestTranscript(ok),
+                        Err(message) => IpcResponse::Error {
+                            code: "INGEST_TRANSCRIPT_ERROR".to_string(),
+                            message,
+                        },
+                    },
+                    Err(msg) => IpcResponse::Error {
+                        code: "NAMESPACE_BOLA_DENIED".to_string(),
+                        message: msg.to_string(),
+                    },
                 };
                 if conn.send_frame(&resp).await.is_err() {
                     return;

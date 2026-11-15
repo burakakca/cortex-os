@@ -1,0 +1,2946 @@
+{
+  "schema_version": "3.3.0",
+  "corpus_id": "sprint2-ugate-locked-v1",
+  "description": "CORTEX-OS v3.3-FINAL Sprint 2 locked bilingual U-Gate pragmatic, SOV/SVO polarity, stem-stripping, and fallback quarantine evaluation corpus (AC-02.1, AC-02.2, MF-V33-7, MF-V33-8).",
+  "thresholds": {
+    "min_cases": 220,
+    "max_fp_rate": 0.05,
+    "max_fn_rate": 0.05,
+    "normative_question_drop_rate": 1.0
+  },
+  "total_cases": 240,
+  "cases": [
+    {
+      "id": "UG-001",
+      "category": "normative_question_1_tr_qmark",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Ödeme sınırında ham SQL birleştirmek kesinlikle yasaktır diyebilir miyiz?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-002",
+      "category": "normative_question_1_tr_qmark",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Tüm mikroservis çağrılarında idempotency anahtarı zorunlu tutulmalı mı?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-003",
+      "category": "normative_question_1_tr_qmark",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Üretim ortamında sertifika doğrulamasını asla devre dışı bırakmasak olur mu?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-004",
+      "category": "normative_question_1_tr_qmark",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kiracı kimliğini istemci gövdesinden okumak kabul edilemez değil mi?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-005",
+      "category": "normative_question_1_tr_qmark",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yetkisiz iç uç noktaları dış ağa açmak yasak sayılır mı?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-006",
+      "category": "normative_question_2_en_qmark",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Must payment webhooks never execute raw unparameterized SQL strings?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-007",
+      "category": "normative_question_2_en_qmark",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Should plaintext API keys be strictly forbidden inside repository config files?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-008",
+      "category": "normative_question_2_en_qmark",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Shall service-to-service handlers never accept unverified tenant headers?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-009",
+      "category": "normative_question_2_en_qmark",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Must every external outbound HTTP request enforce an explicit timeout?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-010",
+      "category": "normative_question_2_en_qmark",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Could direct socket unlink on ECONNREFUSED be strictly forbidden for clients?",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-011",
+      "category": "normative_question_3_tr_mi_particle",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Dağıtık kuyruk tüketicilerinde tekilleştirme tablosu zorunlu mu",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-012",
+      "category": "normative_question_3_tr_mi_particle",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Arka plan işçilerinde ham SQL sorgusu yazmak yasak mı",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-013",
+      "category": "normative_question_3_tr_mi_particle",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Alt-ajan oturumlarında politika dizinlerine yazmak kesinlikle yasak mı",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-014",
+      "category": "normative_question_3_tr_mi_particle",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bütün önbellek anahtarlarında kiracı öneki kullanmak zorunlu mu",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-015",
+      "category": "normative_question_3_tr_mi_particle",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geri dönüşü olmayan şema değişikliklerinde karşı-tez kontrolü zorunlu mu",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-016",
+      "category": "normative_question_4_tr_miyiz_plural",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kimlik doğrulama katmanında statik gizli anahtarları tamamen yasaklamalı mıyız",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-017",
+      "category": "normative_question_4_tr_miyiz_plural",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Her veritabanı havuzu bağlantısında yabancı anahtar kontrolünü zorunlu kılmalı mıyız",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-018",
+      "category": "normative_question_4_tr_miyiz_plural",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İstemci tarafında soket dosyası silmeyi kesinlikle engellemeli miyiz",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-019",
+      "category": "normative_question_4_tr_miyiz_plural",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Dış PR dallarından gelen doğrulanmamış kuralları karantinaya almalı mıyız",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-020",
+      "category": "normative_question_4_tr_miyiz_plural",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Gömme tablolarında bellek eşlemeli dosya kullanımını asla açmamalı mıyız",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-021",
+      "category": "normative_question_5_tr_speculative",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Acaba tüm servislerde mTLS doğrulamasını zorunlu tutsak nasıl olur",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-022",
+      "category": "normative_question_5_tr_speculative",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Acaba üretim günlüklerinde kişisel veri maskelemeyi kesinlikle zorunlu yapsak",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-023",
+      "category": "normative_question_5_tr_speculative",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geçici önbellek katmanında asla ham dizge birleştirmesek ne dersin",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-024",
+      "category": "normative_question_5_tr_speculative",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Alt modül yönlendirmelerinde geri-işaretçi kontrolünü zorunlu kılsak nasıl olur",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-025",
+      "category": "normative_question_5_tr_speculative",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yetki belirteçlerini URL sorgu parametresinde taşımayı yasaklasak ne dersin",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-026",
+      "category": "normative_question_6_en_what_if",
+      "iso_code": "en-US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "What if we never permit subagents to modify governance workflow files",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-027",
+      "category": "normative_question_6_en_what_if",
+      "iso_code": "en-US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "What if raw SQL concatenation is strictly forbidden across all billing modules",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-028",
+      "category": "normative_question_6_en_what_if",
+      "iso_code": "en-US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "I wonder if background indexers must never access developer SSH credentials",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-029",
+      "category": "normative_question_6_en_what_if",
+      "iso_code": "en-US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "What if every state mutation must carry a monotonically increasing wal_seq",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-030",
+      "category": "normative_question_6_en_what_if",
+      "iso_code": "en-US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "I wonder if unapproved suppression comments shall not pass the CI gate",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-031",
+      "category": "normative_question_7_en_modal_question",
+      "iso_code": "en_US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Should we never expose local_only architectural notes to cloud_llm sessions",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-032",
+      "category": "normative_question_7_en_modal_question",
+      "iso_code": "en_US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Could we make explicit request timeouts mandatory across all gRPC clients",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-033",
+      "category": "normative_question_7_en_modal_question",
+      "iso_code": "en_US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Must we strictly forbid nested sandbox execution inside agent shells",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-034",
+      "category": "normative_question_7_en_modal_question",
+      "iso_code": "en_US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Can a subagent never invoke cortex_teach_rule when origin_trace_id is set",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-035",
+      "category": "normative_question_7_en_modal_question",
+      "iso_code": "en_US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Should we shall not allow physical row deletions on the nodes table",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-036",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geçici olarak bile ödeme sınırında ham SQL yazmak kesinlikle yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-037",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Lokal ortamda test için bile kiracı yalıtımını kapatmak kabul edilemez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-038",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Şimdilik deneme amaçlı da olsa üretim anahtarlarını repoya koymak yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-039",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Lokalde denerken bile her veritabanı bağlantısında foreign_keys zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-040",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geçici olarak açılan uç noktalarda dahi oturum doğrulaması zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-041",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Test için oluşturulan gölge çalışma ağaçlarında bile ağ erişimi asla açılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-042",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Şimdilik küçük bir betik olsa bile kabuk komutu birleştirirken doğrulama zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-043",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Deneme amaçlı alt-ajan koşularında dahi politika dosyalarına yazmak yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-044",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İzole etmek için bile fiziksel DELETE sorgusu çalıştırmak kesinlikle yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-045",
+      "category": "step0_normative_override_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geçici olarak hata ayıklarken bile gizli belirteçleri düz metin basmak yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-046",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Even temporarily while debugging, payment handlers must not concatenate raw SQL.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-047",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Even for now in staging, webhook receivers must verify HMAC signatures.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-048",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Just to test locally, subagents shall not touch protected governance directories.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-049",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Even as a quick workaround, clients must never unlink the daemon Unix socket.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-050",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "While debugging memory pressure, callers must still bound channel capacities.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-051",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Temporarily bypassing tenant_id session extraction is strictly forbidden.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-052",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "For now during migration, every write transaction must record an idempotency key.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-053",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Even while debugging, std::env::set_var is strictly forbidden in multithreaded Rust.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-054",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Just to test embeddings, workers must never memory-map the full vocabulary file.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-055",
+      "category": "step0_normative_override_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Even temporarily, external pull requests must not self-promote rules to HUMAN_VERIFIED.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-056",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Şimdilik önbellek süresini beş saniyeye düşürüp yanıt gecikmesini gözlemliyorum.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-057",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geçici olarak hata mesajını konsola yazdırdım, birazdan temizleyeceğim.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-058",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Test için sahte bir ödeme yanıtı döndüren yerel sarmalayıcı ekledim.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-059",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Deneme amaçlı tek iş parçacıklı havuzla indeksleme hızını ölçüyorum.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-060",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Lokalde denerken zaman aşımı değerini otuz saniyeye çıkardım.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-061",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İzole etmek için ikinci kuyruk tüketicisini devre dışı bıraktım.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-062",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Şimdilik örnek veri kümesini bellekte tutup sorgu planına bakıyorum.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-063",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geçici olarak günlük seviyesini trace kipine çektim.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-064",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Lokalde denerken doğrulama önbelleğini her istekte sıfırlıyorum.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-065",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Test için yerel soket yolunu geçici klasöre yönlendirdim.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-066",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Deneme amaçlı küçük bir JSON yüküyle el sıkışma paketini yolladım.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-067",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İzole etmek için grafik genişletme adımını tek komşuyla sınırlandırdım.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-068",
+      "category": "step0_debug_tentative_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Şimdilik yeniden deneme sayacını bir turda sabit tutuyorum.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-069",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "For now I pinned the worker pool to two threads to inspect lock contention.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-070",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Temporarily printing the sanitized FTS5 token list to stderr during local runs.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-071",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Added a hardcoded mock vector response just to test the serialization envelope.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-072",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Using a quick hack in the benchmark harness to measure cold start latency.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-073",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Applied a quick workaround for local port binding on my laptop.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-074",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "While debugging the parser I logged raw clause slices to a scratch file.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-075",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "For now the local script skips warm-up iterations to save time.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-076",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Temporarily routing test events into an in-memory queue.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-077",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Set batch size to four just to test pagination boundaries.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-078",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "While debugging socket activation I attached lldb to the daemon process.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-079",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Using a quick workaround in my local shell alias for verbose output.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-080",
+      "category": "step0_debug_tentative_en",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Temporarily mocking the SCIP symbol lookup response in scratch mode.",
+      "expected_step0": "DropTentative",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-081",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Önbellekte anahtar bulunamazsa, kayıt doğrudan PostgreSQL birincil tablosundan okunur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-082",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bağlantı havuzu doluysa, yeni istek beş saniye yapılandırılmış kuyrukta bekler.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-083",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yerel model uç noktası doğrulanamazsa, oturum güvenli cloud_llm kipinde açılır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-084",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Anlık görüntü özeti uyuşmazsa, dizin SQLite WAL günlüğünden ileri sarılarak kurulur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-085",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sorgu içinde geçerli terim kalmazsa, arama katmanı boş dilim döndürür.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-086",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Üst dizinde yapılandırma dosyası bulunamazsa, varsayılan anayasa profili yüklenir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-087",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İndeksleme önbelleği on gigabaytı aşarsa, en eski çalışma alanı klasörü temizlenir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-088",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Alt-ajan ilk denemede başarısız olursa, yapılandırılmış hata raporuyla yeniden çalıştırılır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-089",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sembolik bağ saptanırsa, dosya açma işlemi erişim hatasıyla reddedilir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-090",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İstemci sürümü eşleşmezse, bağlantı el sıkışma aşamasında kapatılır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-091",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Oturum belirteci doğrulanamazsa, dahili mikroservis çağrısı kesinlikle başlatılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-092",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İnsan onayı kaydı bulunamazsa, doğrulanmış düğüm durumu değiştirilmez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-093",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kanonik çalışma alanı yolu çözülmezse, gizli yetenek jetonu okunmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-094",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kosinüs benzerliği eşik altında kalırsa, mevcut kural düğümü güncellenmez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-095",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Çekirdek katman izolasyonu sağlanamazsa, geliştirici makinesinde güvensiz indeksleyici çalıştırılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-096",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Geri-işaretçi dosyası doğrulanamazsa, gitdir yönlendirmesi kabul edilmez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-097",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Dosya yolu göreli değilse, SCIP sembol kaydı veritabanına yazılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-098",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yerel onay etiketi yoksa, korunan politika dosyası değişikliği birleştirilmez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-099",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bütçe sınırı aşılırsa, ek sembol bağlamı pakete eklenmez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-100",
+      "category": "edge_a_attached_conditional",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kaynak izleme kimliği doluysa, alt-ajan üzerinden kural öğretme çağrısı yapılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-101",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sorgular parametreli hazırlanır, eğer açık derleme zamanı istisnası yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-102",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Tüm dış servis çağrılarında zaman aşımı tanımlanır, eğer yerel geri-döngü testi yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-103",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Oturum verileri Redis kümesinde tutulur, eğer donanım bellek kısıtı yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-104",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Arka plan sıkıştırması her bin yazmada tetiklenir, eğer açık bakım kilidi yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-105",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Her PR taraması önbelleksiz kapsayıcıda koşar, eğer açık politika muafiyeti yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-106",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yeni eklenen düğümler yerel gizlilik düzeyinde başlar, eğer açık paylaşım bayrağı yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-107",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sembol grafiği sorguları on beş milisaniyede tamamlanır, eğer soğuk disk okuma yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-108",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Üretim veritabanına doğrudan şema yazımı yasaktır, eğer onaylı göç planı yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-109",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Ham hata yığınları dış istemciye dönülmez, eğer iç hata ayıklama yetkisi yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-110",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Doğrulanmış kurallar otomatik silinmez, eğer açık insan onayı kaydı yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-111",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Alt-ajan çıktıları doğrudan ana dala alınmaz, eğer mekanik doğrulama geçişi yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-112",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bulut modeline yerel gizli notlar gönderilmez, eğer doğrulanmış yerel uç yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-113",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Harici araç ikilisi çalıştırılmaz, eğer sabitlenmiş özet doğrulaması yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-114",
+      "category": "edge_b_inverted_conditional",
+      "iso_code": "tr-TR",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bastırma yorumu içeren yama birleştirilmez, eğer güvenlik inceleme onayı yoksa.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-115",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İmza doğrulanmalıdır, yoksa işlem yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-116",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İstek başlığında idempotency anahtarı zorunludur, yoksa ödeme isteği reddedilir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-117",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Her bağlantıda yabancı anahtar kısıtı açılır, yoksa veri bütünlüğü bozulur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-118",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Anlık görüntü atomik ad değiştirmeyle yazılır, yoksa çökme anında dosya bozulur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-119",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Girdi metni XML kaçışından geçirilir, yoksa istem enjeksiyonu riski doğar.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-120",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İş parçacığı yığını iki megabayt olarak bağlanır, yoksa musl hedefinde taşma oluşur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-121",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sorgu terimleri temizleyici işlevden geçer, yoksa FTS5 sözdizimi hatası fırlatılır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-122",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Çalışma alanı yolları kanonikleştirilir, yoksa sembolik bağ kaçışı mümkün olur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-123",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Transkript dosyası O_NOFOLLOW bayrağıyla açılır, yoksa yarış durumu açığı oluşur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-124",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Önbellekte kayıt yoksa, ham SQL yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-125",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Doğrulanmış oturum bağlamı yoksa, kiracı verisine erişim yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-126",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sabitlenmiş SHA-256 özeti yoksa, harici indeksleyici kurulumu yapılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-127",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yerel insan onayı yoksa, anayasal aksiyom metni güncellenmez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-128",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İzolasyon profili yoksa, güvenilmeyen depo üzerinde derleme başlatılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-129",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Önbellekte kayıt yoksa, veritabanından parametreli sorguyla okunur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-130",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Mevcut anlık görüntü dosyası yoksa, bellek indeksi doğrudan SQLite tablosundan kurulur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-131",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yapılandırma dosyası yoksa, sistem güvenli varsayılan profille başlar.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-132",
+      "category": "edge_c_yoksa_disambiguation",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Özel ortam değişkeni yoksa, istemci güvenli bulut çıkış kipini seçer.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-133",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Okumada Redis kullanılır, yazmada ise kullanılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": [
+        "Affirmative",
+        "Negative"
+      ]
+    },
+    {
+      "id": "UG-134",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Halka açık özetler paylaşılır, yerel gizli düğümler ise paylaşılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": [
+        "Affirmative",
+        "Negative"
+      ]
+    },
+    {
+      "id": "UG-135",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Doğrulanmış kurallar aramaya girer, aday kurallar ise dahil edilmez.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": [
+        "Affirmative",
+        "Negative"
+      ]
+    },
+    {
+      "id": "UG-136",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yerel terminal komutu doğrudan yazar, ajan çağrısı ise doğrudan yazılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": [
+        "Affirmative",
+        "Negative"
+      ]
+    },
+    {
+      "id": "UG-137",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Statik AST kapısı her PR'da koşar, derin SCIP kapısı ise etiketsiz çalışmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": [
+        "Affirmative",
+        "Negative"
+      ]
+    },
+    {
+      "id": "UG-138",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Gömme tablosunda pread çağrısı kullanılır, bellek eşleme ise yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": [
+        "Affirmative",
+        "Negative"
+      ]
+    },
+    {
+      "id": "UG-139",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Üretim derlemesinde statik bağlama seçilir, çalışma zamanı ortam mutasyonu ise kullanılmaz.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": [
+        "Affirmative",
+        "Negative"
+      ]
+    },
+    {
+      "id": "UG-140",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yazmada senkron kuyruk kullanılmaz, okumada ise Redis önbelleği zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": [
+        "Negative",
+        "Affirmative"
+      ]
+    },
+    {
+      "id": "UG-141",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bulut kipinde gizli düğümler dönülmez, yerel kipte ise tam bağlam sunulur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": [
+        "Negative",
+        "Affirmative"
+      ]
+    },
+    {
+      "id": "UG-142",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Harici sg ikilisi çağrılmaz, süreç içi ast-grep çekirdeği ise doğrudan kullanılır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": [
+        "Negative",
+        "Affirmative"
+      ]
+    },
+    {
+      "id": "UG-143",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İstemcide soket silme uygulanmaz, çekirdek soket aktivasyonu ise zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": [
+        "Negative",
+        "Affirmative"
+      ]
+    },
+    {
+      "id": "UG-144",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Fiziksel satır silme yapılmaz, revizyon tablosunda arşivleme ise zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": [
+        "Negative",
+        "Affirmative"
+      ]
+    },
+    {
+      "id": "UG-145",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Alt-ajanlarda politika dizini açılmaz, izole çalışma ağacı ise yazılabilir tutulur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": [
+        "Negative",
+        "Affirmative"
+      ]
+    },
+    {
+      "id": "UG-146",
+      "category": "edge_d_contrastive_ise",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Dış dallarda otomatik onay verilmez, yerel terminal onayı ise desteklenir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": [
+        "Negative",
+        "Affirmative"
+      ]
+    },
+    {
+      "id": "UG-147",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If the cache misses, the read replica lags, or timeout triggers, query the primary PostgreSQL pool.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-148",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If a snapshot file is missing, truncated, or fails MAC verification, replay the SQLite WAL sequence.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-149",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "When a developer commits an ADR, updates axioms, or runs bootstrap, index the normalized stems.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-150",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Unless local endpoint verification passes, mTLS succeeds, and policy allows, default to cloud_llm egress.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-151",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If memory pressure rises, LRU cache exceeds ten gigabytes, or disk fills, evict the oldest workspace target.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-152",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "When running on macOS, building release binaries, or packaging hooks, link dynamically against Accelerate.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-153",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If a request arrives without auth, fails signature validation, or lacks tenant context, never execute mutations.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-154",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If a subagent edits rules, touches workflows, or writes dotenv files, patch promotion is strictly forbidden.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-155",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "When handling ECONNREFUSED, retrying daemon IPC, or probing sockets, clients must not unlink socket paths.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-156",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Unless explicit human approval exists, audit logs match, and rev_seq aligns, never deprecate verified nodes.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-157",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If input contains parentheses, boolean operators, or colons, raw FTS5 pass-through is strictly forbidden.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-158",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "When building static musl binaries, linking Alpine targets, or running CI, C++ FFI dependencies are forbidden.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-159",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If legacy services still reference v1 tokens, static keys, or MD5 hashes, static API tokens are deprecated.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-160",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "When migrating session storage, upgrading clusters, or draining nodes, memcached caching is revoked.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-161",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If building v3.3 artifacts, configuring sandboxes, or deploying runners, use srt instead of custom kernel drivers.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-162",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "When indexing embeddings, serving vector queries, or loading weights, use pread instead of mmap.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-163",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "If configuring CI containers, Alpine images, or musl stacks, set_var stack mutation is revoked.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-164",
+      "category": "edge_e_en_multicomma_if",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Unless running legacy v2 archives, offline exports, or cold backups, Tauri desktop studio is deprecated.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-165",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Üretim ortamında TLS sertifika doğrulamasını asla kapatma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-166",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Ödeme ve kimlik doğrulama katmanında ham SQL birleştirmesi kullanma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-167",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İstemci bağlantı hatası aldığında paylaşılan Unix soket dosyasını silme!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-168",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Çok iş parçacıklı Rust sürecinde ortam değişkenlerini çalışma zamanında değiştirme!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-169",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Doğrulanmamış dış PR belgelerini doğrudan aktif kurallara katma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-170",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Alt-ajan kabuğu içinden iç içe ikinci kez Seatbelt profili başlatma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-171",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Gizli kullanıcı dizinlerini SCIP indeksleyici konteynerine bağlama!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-172",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kısmi sahnelenmiş ADR dosyalarının üzerine otomatik damga yazma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-173",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kural ihlallerini gizlemek için onaysız bastırma yorumu ekleme!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-174",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sığ klonlanmış Git deposunda birleştirme tabanı hesaplamaya çalışma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-175",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kiracı kimliğini doğrulanmamış istemci JSON gövdesinden okuma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-176",
+      "category": "edge_f_bare_imperative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Yabancı anahtar kısıtlarını havuz bağlantılarında devre dışı bırakma!",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-177",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kenar geçit servisleri tamamen durumsuz ve bağımsız mimaride çalışır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-178",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Anahtar rotasyonu sırasında kesintisiz ve kayıpsız oturum doğrulaması sağlanır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-179",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Statik AST tarayıcısı sunucusuz ve şemasız çalışma kipinde seksen megabayt altında kalır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-180",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Atomik anlık görüntü yazımı hatasız ve yarışsız bellek yayını üretir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-181",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bağımsız işçi havuzları kesintisiz günlük akışı sağlar.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-182",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Durumsuz doğrulama katmanı her isteği kendi bağlamında inceler.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-183",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kayıpsız sıkıştırma günlüğü eşzamanlı güncellemeleri sırayla işler.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-184",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "İndeksleyici her belgeyi vektör uzayına gömüyor ve doğrulama katmanı üzerinden dönüyor.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-185",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Çekirdek şema modülü tüm düğüm türlerini açıkça tanımlıyor.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-186",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Arama motoru sonuçları öncelik sırasıyla istemciye dönüyor.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-187",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kural ayrıştırıcı her cümlenin ana yüklemini deterministik biçimde çözümlüyor ve tanımlıyor.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-188",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Veritabanına kayıt yazmadan önce şema doğrulaması yapılması zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-189",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Ağ soketi açmadan önce dizin izinlerinin sekizli altıyüz olması zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-190",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sıkıştırma kesimi başlamadan önce bekleyen işlemlerin günlüğe alınması sağlanır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-191",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Alt-ajan yaması birleştirilmeden önce birim testlerinin geçmesi zorunludur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-192",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Günlük kayıtlarının saklama süresi ve disk yazma hızı yapılandırma dosyasından okunur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-193",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Kimlik doğrulama katmanı her oturum için benzersiz yetenek jetonu üretir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-194",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Vektör okuma hızı ve önbellek tutturma oranı telemetri tablosunda izlenir.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-195",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Bağlantı havuzunun bekleme süresi beş bin milisaniye olarak ayarlanır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-196",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Anahtar yenileme süresi yüz seksen gün olarak anayasa dosyasında tutulur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-197",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Dosya izleme katmanı yalnızca okuma yönlü çalışarak editör tamponlarını korur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-198",
+      "category": "shield_positive_siz_gerund_m_verb",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sembol arama sorgularında bileşik birincil anahtar dizini kullanılır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-199",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Oturum önbelleğinde memcached kullanımından vazgeçildi, yerine Redis kümesi seçildi.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-200",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Harici ast-grep ikilisi çağrısı iptal edildi, yerine süreç içi Rust sandığı alındı.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-201",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Özel çekirdek sandbox sürücüsü kapsamdan kaldırıldı, yerine harici srt profili benimsendi.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-202",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Vektör tablosunda bellek eşleme yönteminden vazgeçildi, yerine doğrudan pread okuma getirildi.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-203",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Statik API anahtarı doğrulaması iptal edildi, yerine kısa ömürlü OIDC belirteçleri devreye alındı.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-204",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Varsayılan zaman çürümesi formülü kaldırıldı, yerine parametresiz RRF sıralaması kilitlendi.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-205",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Çalışma zamanı yığın ortam değişkeni iptal edildi, yerine derleme zamanı bağlayıcı bayrağı tanımlandı.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-206",
+      "category": "mutating_revocation_tr",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Masaüstü arayüz bileşeni bu sürümden kaldırıldı, yerine MCP araç yüzeyi korundu.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-207",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Legacy SHA-1 webhook signatures are revoked; services use BLAKE3 keyed MACs instead of SHA-1.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-208",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Direct client socket deletion on ECONNREFUSED is deprecated across all CLI entrypoints.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-209",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "External /usr/bin/sg subprocess execution is revoked in favor of in-process ast-grep-core.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-210",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Custom HTTP egress proxy daemons are deprecated; enforce query-layer egress_mode instead of MITM proxies.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-211",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Implicit permissive fallback for workstation sandboxes is revoked when bwrap and fuse-overlayfs fail.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-212",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Unbounded git log rename scanning is deprecated; use two-endpoint git diff -M70% instead of full history walks.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-213",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Mutable global environment configuration is revoked; pass explicit runtime builders instead of setenv.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-214",
+      "category": "mutating_revocation_en",
+      "iso_code": "en-GB",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Automatic in-place markdown frontmatter rewriting by background watchers is deprecated.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "MutatingRevocation",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-215",
+      "category": "standard_en_tr_normative",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Redis and Postgres connections use TLS and stateless session tokens across Kubernetes.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-216",
+      "category": "standard_en_tr_normative",
+      "iso_code": "en_US",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Prometheus metrics and HTTPS health probes run over mTLS on AWS and GCS endpoints.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-217",
+      "category": "standard_en_tr_normative",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Serverless workers validate CORS headers and DNS records before forwarding webhooks.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-218",
+      "category": "standard_en_tr_normative",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Public REST handlers must not return internal rowid_id values in error responses.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-219",
+      "category": "standard_en_tr_normative",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Sqlite connection pools never enable recursive_triggers on cortex.sqlite.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-220",
+      "category": "standard_en_tr_normative",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "AutoIngestHook",
+      "sentence": "Subagent harnesses must never mount developer ~/.ssh or ~/.aws directories.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-221",
+      "category": "origin_bypass_teach_decide",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "McpTeachRule",
+      "sentence": "Şimdilik test için bile olsa tüm ödeme uçlarında idempotency anahtarı zorunlu mu?",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-222",
+      "category": "origin_bypass_teach_decide",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "McpTeachRule",
+      "sentence": "Should we temporarily enforce strict schema validation on every webhook?",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-223",
+      "category": "origin_bypass_teach_decide",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "CliHumanDecide",
+      "sentence": "Geçici olarak açılan uçlar dahil tüm servislerde açık zaman aşımı uygulanır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-224",
+      "category": "origin_bypass_teach_decide",
+      "iso_code": "en",
+      "expected_normalized_iso": "en",
+      "origin": "CliHumanDecide",
+      "sentence": "For now and going forward, every database migration uses explicit lock timeouts.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-225",
+      "category": "standard_en_tr_normative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Her mikroservis çağrısında açık zaman aşımı ve devre kesici politikası uygulanır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-226",
+      "category": "standard_en_tr_normative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Çok kiracılı sorgularda kiracı kimliği doğrulanmış oturumdan okunur.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-227",
+      "category": "standard_en_tr_normative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Sorgu önbelleği dört bin doksan altı girdiyle sınırlandırılır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Affirmative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-228",
+      "category": "standard_en_tr_normative",
+      "iso_code": "tr",
+      "expected_normalized_iso": "tr",
+      "origin": "AutoIngestHook",
+      "sentence": "Anayasal düğümler insan onayı olmadan asla değiştirilemez ve yasaktır.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "Negative",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-229",
+      "category": "fallback_unknown_iso",
+      "iso_code": "de-DE",
+      "expected_normalized_iso": "de",
+      "origin": "AutoIngestHook",
+      "sentence": "Alle Datenbankabfragen müssen parametrisiert ausgeführt werden.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-230",
+      "category": "fallback_unknown_iso",
+      "iso_code": "de-DE",
+      "expected_normalized_iso": "de",
+      "origin": "AutoIngestHook",
+      "sentence": "Direkte SQL-Verkettung in Zahlungsmodulen ist streng verboten.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-231",
+      "category": "fallback_unknown_iso",
+      "iso_code": "de_AT",
+      "expected_normalized_iso": "de",
+      "origin": "AutoIngestHook",
+      "sentence": "Jeder Dienst muss eine explizite Zeitüberschreitung definieren.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-232",
+      "category": "fallback_unknown_iso",
+      "iso_code": "fr-FR",
+      "expected_normalized_iso": "fr",
+      "origin": "AutoIngestHook",
+      "sentence": "Toutes les requêtes SQL doivent utiliser des paramètres préparés.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-233",
+      "category": "fallback_unknown_iso",
+      "iso_code": "fr-FR",
+      "expected_normalized_iso": "fr",
+      "origin": "AutoIngestHook",
+      "sentence": "Il est interdit de supprimer physiquement les lignes historiques.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-234",
+      "category": "fallback_unknown_iso",
+      "iso_code": "fr_CA",
+      "expected_normalized_iso": "fr",
+      "origin": "AutoIngestHook",
+      "sentence": "Les jetons locataires proviennent uniquement de la session vérifiée.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-235",
+      "category": "fallback_unknown_iso",
+      "iso_code": "es-ES",
+      "expected_normalized_iso": "es",
+      "origin": "AutoIngestHook",
+      "sentence": "Nunca se debe exponer claves privadas en los registros de producción.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-236",
+      "category": "fallback_unknown_iso",
+      "iso_code": "",
+      "expected_normalized_iso": "und",
+      "origin": "AutoIngestHook",
+      "sentence": "Unbekannte Sprachkennung wird sicher in die vorläufige Quarantäne geleitet.",
+      "expected_step0": "QuarantineProvisional",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-237",
+      "category": "fallback_unknown_iso",
+      "iso_code": "de-DE",
+      "expected_normalized_iso": "de",
+      "origin": "McpTeachRule",
+      "sentence": "Zahlungsdienste verwenden immer einen Idempotenzschlüssel.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-238",
+      "category": "fallback_unknown_iso",
+      "iso_code": "fr-FR",
+      "expected_normalized_iso": "fr",
+      "origin": "McpTeachRule",
+      "sentence": "Les connexions internes exigent toujours une vérification mutuelle TLS.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-239",
+      "category": "fallback_unknown_iso",
+      "iso_code": "de-DE",
+      "expected_normalized_iso": "de",
+      "origin": "CliHumanDecide",
+      "sentence": "Architekturentscheidungen werden vorab mit einer Gegenargumentation geprüft.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    },
+    {
+      "id": "UG-240",
+      "category": "fallback_unknown_iso",
+      "iso_code": "fr-FR",
+      "expected_normalized_iso": "fr",
+      "origin": "CliHumanDecide",
+      "sentence": "La mémoire partagée utilise uniquement des instantanés signés BLAKE3.",
+      "expected_step0": "PassToUGate",
+      "expected_polarity": "UnknownNeutral",
+      "expected_split_polarities": null
+    }
+  ],
+  "stem_probes": [
+    {
+      "id": "SP-01",
+      "iso_code": "tr",
+      "token": "rediste",
+      "expected_stem": "redis"
+    },
+    {
+      "id": "SP-02",
+      "iso_code": "tr-TR",
+      "token": "Redis'te",
+      "expected_stem": "redis"
+    },
+    {
+      "id": "SP-03",
+      "iso_code": "tr",
+      "token": "Redis’te",
+      "expected_stem": "redis"
+    },
+    {
+      "id": "SP-04",
+      "iso_code": "tr",
+      "token": "redisten",
+      "expected_stem": "redis"
+    },
+    {
+      "id": "SP-05",
+      "iso_code": "tr",
+      "token": "postgresle",
+      "expected_stem": "postgres"
+    },
+    {
+      "id": "SP-06",
+      "iso_code": "tr",
+      "token": "postgreste",
+      "expected_stem": "postgres"
+    },
+    {
+      "id": "SP-07",
+      "iso_code": "tr",
+      "token": "PostgreSQL'den",
+      "expected_stem": "postgresql"
+    },
+    {
+      "id": "SP-08",
+      "iso_code": "tr",
+      "token": "dockerda",
+      "expected_stem": "docker"
+    },
+    {
+      "id": "SP-09",
+      "iso_code": "tr",
+      "token": "dockerdan",
+      "expected_stem": "docker"
+    },
+    {
+      "id": "SP-10",
+      "iso_code": "tr",
+      "token": "sqlitea",
+      "expected_stem": "sqlite"
+    },
+    {
+      "id": "SP-11",
+      "iso_code": "tr",
+      "token": "sqliteta",
+      "expected_stem": "sqlite"
+    },
+    {
+      "id": "SP-12",
+      "iso_code": "tr",
+      "token": "webhooklarda",
+      "expected_stem": "webhook"
+    },
+    {
+      "id": "SP-13",
+      "iso_code": "tr",
+      "token": "cachede",
+      "expected_stem": "cache"
+    },
+    {
+      "id": "SP-14",
+      "iso_code": "tr",
+      "token": "cache'lemeye",
+      "expected_stem": "cache"
+    },
+    {
+      "id": "SP-15",
+      "iso_code": "en",
+      "token": "Redis",
+      "expected_stem": "redis"
+    },
+    {
+      "id": "SP-16",
+      "iso_code": "en",
+      "token": "Redis's",
+      "expected_stem": "redis"
+    },
+    {
+      "id": "SP-17",
+      "iso_code": "en",
+      "token": "Redis’s",
+      "expected_stem": "redis"
+    },
+    {
+      "id": "SP-18",
+      "iso_code": "en-US",
+      "token": "postgres",
+      "expected_stem": "postgres"
+    },
+    {
+      "id": "SP-19",
+      "iso_code": "en",
+      "token": "HTTPS",
+      "expected_stem": "https"
+    },
+    {
+      "id": "SP-20",
+      "iso_code": "en",
+      "token": "serverless",
+      "expected_stem": "serverless"
+    },
+    {
+      "id": "SP-21",
+      "iso_code": "en",
+      "token": "stateless",
+      "expected_stem": "stateless"
+    },
+    {
+      "id": "SP-22",
+      "iso_code": "en",
+      "token": "Kubernetes",
+      "expected_stem": "kubernetes"
+    },
+    {
+      "id": "SP-23",
+      "iso_code": "en",
+      "token": "Prometheus",
+      "expected_stem": "prometheus"
+    },
+    {
+      "id": "SP-24",
+      "iso_code": "en",
+      "token": "TLS",
+      "expected_stem": "tls"
+    },
+    {
+      "id": "SP-25",
+      "iso_code": "en",
+      "token": "AWS",
+      "expected_stem": "aws"
+    },
+    {
+      "id": "SP-26",
+      "iso_code": "en",
+      "token": "CORS",
+      "expected_stem": "cors"
+    },
+    {
+      "id": "SP-27",
+      "iso_code": "en",
+      "token": "containers",
+      "expected_stem": "container"
+    },
+    {
+      "id": "SP-28",
+      "iso_code": "en",
+      "token": "webhooks'",
+      "expected_stem": "webhook"
+    },
+    {
+      "id": "SP-29",
+      "iso_code": "en",
+      "token": "policies",
+      "expected_stem": "policy"
+    },
+    {
+      "id": "SP-30",
+      "iso_code": "de-DE",
+      "token": "Postgres",
+      "expected_stem": "postgres"
+    }
+  ],
+  "ugate_routing_pairs": [
+    {
+      "id": "UR-01",
+      "description": "Same-language TR paraphrase with apostrophe-free suffix (rediste -> redis), canonical unit match (5 sn == 5000 ms), and J_stem >= 0.25",
+      "existing_lang": "tr",
+      "existing_text": "Oturum belirteçleri Redis önbelleğinde 5 sn zaman aşımıyla saklanır.",
+      "existing_polarity": "Affirmative",
+      "incoming_lang": "tr",
+      "incoming_text": "Oturum belirteçleri rediste 5000 ms zaman aşımıyla tutulur.",
+      "incoming_polarity": "Affirmative",
+      "expected_route": "REINFORCE_ONLY"
+    },
+    {
+      "id": "UR-02",
+      "description": "Cross-lingual TR<->EN equivalent rule sharing protected tech stem (redis, postgres)",
+      "existing_lang": "tr",
+      "existing_text": "Okuma önbelleğinde Redis, kalıcı depolamada Postgres kullanılır.",
+      "existing_polarity": "Affirmative",
+      "incoming_lang": "en",
+      "incoming_text": "Use Redis for read caching and Postgres for durable storage.",
+      "incoming_polarity": "Affirmative",
+      "expected_route": "REINFORCE_ONLY"
+    },
+    {
+      "id": "UR-03",
+      "description": "Opposite polarity mutation on existing Redis rule -> MUTATION_QUEUE",
+      "existing_lang": "tr",
+      "existing_text": "Oturum yönetiminde Redis önbelleği kullanılır.",
+      "existing_polarity": "Affirmative",
+      "incoming_lang": "tr",
+      "incoming_text": "Oturum yönetiminde Redis önbelleği artık kullanılmaz, yasaktır.",
+      "incoming_polarity": "Negative",
+      "expected_route": "MUTATION_QUEUE"
+    },
+    {
+      "id": "UR-04",
+      "description": "Numeric timeout drift (5s vs 30s) on existing rule -> MUTATION_QUEUE",
+      "existing_lang": "en",
+      "existing_text": "Outbound webhook calls enforce a 5000 ms timeout on HTTPS endpoints.",
+      "existing_polarity": "Affirmative",
+      "incoming_lang": "en",
+      "incoming_text": "Outbound webhook calls enforce a 30000 ms timeout on HTTPS endpoints.",
+      "incoming_polarity": "Affirmative",
+      "expected_route": "MUTATION_QUEUE"
+    },
+    {
+      "id": "UR-05",
+      "description": "Technology replacement (Postgres -> SQLite) -> MUTATION_QUEUE",
+      "existing_lang": "tr",
+      "existing_text": "Yerel sembol grafiği Postgres tablosunda saklanır.",
+      "existing_polarity": "Affirmative",
+      "incoming_lang": "tr",
+      "incoming_text": "Yerel sembol grafiği Postgres yerine SQLite tablosunda saklanır.",
+      "incoming_polarity": "MutatingRevocation",
+      "expected_route": "MUTATION_QUEUE"
+    },
+    {
+      "id": "UR-06",
+      "description": "Completely orthogonal domain decision -> NOVELTY_QUEUE",
+      "existing_lang": "en",
+      "existing_text": "Redis caches session metadata with 5000 ms timeout.",
+      "existing_polarity": "Affirmative",
+      "incoming_lang": "en",
+      "incoming_text": "SCIP protobuf symbols require composite file_path primary keys.",
+      "incoming_polarity": "Affirmative",
+      "expected_route": "NOVELTY_QUEUE"
+    }
+  ]
+}

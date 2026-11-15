@@ -517,6 +517,32 @@ pub fn approve_hitl_mutation(
     )
 }
 
+/// Check whether `target_uid` has at least one `APPROVED` record in local `pending_hitl_mutations`
+/// (used by `md_sync` PR frontmatter quarantine in `AC-02.3`).
+pub fn has_approved_hitl_for_uid(conn: &Connection, target_uid: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM pending_hitl_mutations
+            WHERE target_uid = ?1 AND status = 'APPROVED'
+        )",
+        params![target_uid],
+        |r| r.get(0),
+    )
+}
+
+/// Look up the target UID for a given `mutation_id` in `pending_hitl_mutations`.
+pub fn get_hitl_mutation_target_uid(
+    conn: &Connection,
+    mutation_id: &str,
+) -> rusqlite::Result<Option<(String, String)>> {
+    conn.query_row(
+        "SELECT target_uid, requested_action FROM pending_hitl_mutations WHERE mutation_id = ?1",
+        params![mutation_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .optional()
+}
+
 /// Transition a node to `DEPRECATED` (`valid_from` must be strictly monotonic `> OLD.valid_from`).
 /// If the node is `HUMAN_VERIFIED` or `CONSTITUTIONAL`, SQLite trigger `trg_nodes_guard_verified_hitl`
 /// enforces an `APPROVED` `'DEPRECATE'` row in `pending_hitl_mutations`.
@@ -945,6 +971,81 @@ pub fn search_code_symbols(
             });
             if hits.len() >= limit {
                 break;
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+/// Look up an exact SCIP symbol (`symbol` or `display_name`) if provided, supplemented up to `limit`
+/// by token search on `concept` (`cortex_socratic_explain`, `AC-03.3`).
+pub fn lookup_scip_symbol_exact_or_query(
+    conn: &Connection,
+    scip_symbol_opt: Option<&str>,
+    concept: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+
+    if let Some(exact_sym) = scip_symbol_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut exact_stmt = conn.prepare(
+            "SELECT file_path, symbol, kind, display_name, doc_summary
+             FROM scip_symbols
+             WHERE symbol = ?1 OR display_name = ?1
+             LIMIT ?2",
+        )?;
+        let mut rel_stmt = conn.prepare(
+            "SELECT rel_kind, dst_file_path, dst_symbol
+             FROM scip_relationships
+             WHERE src_file_path = ?1 AND src_symbol = ?2
+             LIMIT 8",
+        )?;
+        let rows = exact_stmt.query_map(params![exact_sym, limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (file_path, symbol, kind, display_name, doc_summary) = row?;
+            if !seen.insert((file_path.clone(), symbol.clone())) {
+                continue;
+            }
+            let rels: Vec<String> = rel_stmt
+                .query_map(params![&file_path, &symbol], |r| {
+                    let rk: String = r.get(0)?;
+                    let df: String = r.get(1)?;
+                    let ds: String = r.get(2)?;
+                    Ok(format!("{rk} -> {df}::{ds}"))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            hits.push(CodeContextSymbolHit {
+                file_path,
+                symbol,
+                kind,
+                display_name,
+                doc_summary,
+                outgoing_relations: rels,
+            });
+        }
+    }
+
+    if hits.len() < limit {
+        let extra = search_code_symbols(conn, concept, limit - hits.len())?;
+        for item in extra {
+            if seen.insert((item.file_path.clone(), item.symbol.clone())) {
+                hits.push(item);
+                if hits.len() >= limit {
+                    break;
+                }
             }
         }
     }
