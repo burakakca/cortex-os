@@ -3,6 +3,9 @@
 
 pub const EXIT_OK: u8 = 0;
 
+/// Blocking architectural, AST policy, route-guard, or SCIP reachability violation in `ci-check` / `synthesize-rule`.
+pub const EXIT_CI_VIOLATION: u8 = 1;
+
 /// `.git/shallow` detected or invalid CLI flag / architecture (`EX_USAGE`).
 pub const CORTEX_ERR_SHALLOW_REPO: u8 = 64;
 /// Alias for CLI argument / usage errors sharing canonical code `64`.

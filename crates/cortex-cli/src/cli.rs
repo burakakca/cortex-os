@@ -62,6 +62,9 @@ pub enum Commands {
     Scip(ScipArgs),
     /// `.cortex-pack` Tag Router (`<= 2` cartridges) & `3-Hop` `falsifiable_if` (`>= 0.75`) Chess Critic (`EP-04`).
     Critic(CriticArgs),
+    /// Blind Dual-Agent in-process `ast-grep-core` rule synthesis gate (`EXO-V33-03`, `EP-04`).
+    #[command(name = "synthesize-rule")]
+    SynthesizeRule(SynthesizeRuleArgs),
     /// Thin meta-harness over external `srt` / `container-use` isolation.
     Orchestrate(OrchestrateArgs),
     /// Manage `SHA-256` pinned SCIP and model toolchains (`toolchains.lock.json`).
@@ -70,12 +73,13 @@ pub enum Commands {
 
 impl Commands {
     /// Enforce subcommand-gated lazy init policy (§2.3 & §5.2):
-    /// `ci-check`, `doctor`, `mcp-stdio` (`+0 MB` RAM), `calibrate`, `adr`, `toolchain`, and
-    /// `hook-agy pre-tool-use` (plus `--self-test`) touch `0` model files and `0` SQLite
-    /// connections on startup and execution.
+    /// `ci-check`, `synthesize-rule`, `doctor`, `mcp-stdio` (`+0 MB` RAM), `calibrate`, `adr`,
+    /// `toolchain`, and `hook-agy pre-tool-use` (plus `--self-test`) touch `0` model files
+    /// and `0` SQLite connections on startup and execution.
     pub fn init_policy(&self) -> CommandInitPolicy {
         match self {
             Self::CiCheck(_)
+            | Self::SynthesizeRule(_)
             | Self::Doctor(_)
             | Self::McpStdio(_)
             | Self::Calibrate(_)
@@ -186,20 +190,81 @@ pub struct StatusArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct CiCheckArgs {
+    /// Gate tier (`1`: stateless AST + tamper + suppression + route-guard; `2`: Tier 1 + SCIP path assertions).
     #[arg(long, default_value_t = 1)]
     pub tier: u8,
+
+    /// Trusted `--base` Git commit/ref (rules are loaded strictly from `--policy-dir` or `git show <base>:<path>`).
     #[arg(long)]
     pub base: Option<String>,
+
+    /// Target `--head` Git commit/ref (defaults to `HEAD` when `--head-tree` is not set).
     #[arg(long)]
     pub head: Option<String>,
+
+    /// Target Git tree OID (e.g. from `GIT_INDEX_FILE` `git write-tree` snapshot).
     #[arg(long = "head-tree")]
     pub head_tree: Option<String>,
+
+    /// Materialized read-only `--base` policy directory (`<dir>/.cortex/rules` or `<dir>/*.yml`).
+    #[arg(long = "policy-dir")]
+    pub policy_dir: Option<PathBuf>,
+
+    /// Precomputed two-endpoint rename map TSV (`git diff -M70% --name-status --diff-filter=R <base> <head>`).
+    #[arg(long = "rename-map")]
+    pub rename_map: Option<PathBuf>,
+
+    /// Maximum route-guard / AST diff file fanout cap (`default = 200`).
+    #[arg(long = "max-fanout-files", default_value_t = 200)]
+    pub max_fanout_files: usize,
+
+    /// Minimum AST node floor required before Jaccard rename exemption (`default = 15`).
+    #[arg(long = "min-ast-nodes", default_value_t = 15)]
+    pub min_ast_nodes: usize,
+
+    /// Minimum normalized token floor required before Jaccard rename exemption (`default = 25`).
+    #[arg(long = "min-normalized-tokens", default_value_t = 25)]
+    pub min_normalized_tokens: usize,
+
+    /// Path to `BASE` SCIP index (`.scip` protobuf, `.json`, or `.sqlite`) for `--tier 2`.
+    #[arg(long = "base-scip")]
+    pub base_scip: Option<PathBuf>,
+
+    /// Path to `HEAD` SCIP index (`.scip` protobuf, `.json`, or `.sqlite`) for `--tier 2`.
+    #[arg(long = "head-scip")]
+    pub head_scip: Option<PathBuf>,
+
+    /// Ignore inline `// ast-grep-ignore` and `// cortex-ignore` comments during AST evaluation.
     #[arg(long = "no-ignore")]
     pub no_ignore: bool,
+
+    /// Explicit human/CI approval (`cortex:policy-approved`) permitting protected governance/policy changes.
+    #[arg(long = "policy-approved")]
+    pub policy_approved: bool,
+
+    /// Explicit human/CI approval (`cortex:suppression-approved`) permitting newly added suppression comments.
+    #[arg(long = "suppression-approved")]
+    pub suppression_approved: bool,
+
+    /// Output file path for SARIF `2.1.0` report (written via `O_NOFOLLOW`).
+    #[arg(long = "sarif-out")]
+    pub sarif_out: Option<PathBuf>,
+
+    /// Ephemeral CI container mode (`CI=true --offline`).
     #[arg(long = "ci-ephemeral")]
     pub ci_ephemeral: bool,
+
+    /// Offline execution mode (never trigger network or lazy remote fetches).
     #[arg(long)]
     pub offline: bool,
+
+    /// Workspace Git repository root (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Emit structured JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -481,6 +546,60 @@ pub struct CriticArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct SynthesizeRuleArgs {
+    /// Optional positional path to a Dual-Agent synthesis bundle JSON file.
+    pub bundle_pos: Option<PathBuf>,
+
+    /// Explicit path to a Dual-Agent synthesis bundle JSON file.
+    #[arg(long = "bundle")]
+    pub bundle: Option<PathBuf>,
+
+    /// Path to a draft `ast-grep` rule YAML file (or inline YAML when `--bundle` is omitted).
+    #[arg(long = "rule-yaml")]
+    pub rule_yaml: Option<String>,
+
+    /// Blind natural-language rule description shown to the adversarial tester (pattern hidden).
+    #[arg(long)]
+    pub description: Option<String>,
+
+    /// Producer / generator agent identifier (`generator_agent_id != blind_tester_agent_id`).
+    #[arg(long = "generator-id")]
+    pub generator_id: Option<String>,
+
+    /// Blind adversarial tester agent identifier (`blind_tester_agent_id != generator_agent_id`).
+    #[arg(long = "tester-id")]
+    pub tester_id: Option<String>,
+
+    /// Positive `must_catch` code snippets (`>= 3` structurally distinct AST variants).
+    #[arg(long = "must-catch")]
+    pub must_catch: Vec<String>,
+
+    /// Negative `must_pass` clean code snippets (`0` false positives allowed).
+    #[arg(long = "must-pass")]
+    pub must_pass: Vec<String>,
+
+    /// Optional directory of clean repository source files that must also produce `0` matches.
+    #[arg(long = "clean-dir")]
+    pub clean_dir: Option<PathBuf>,
+
+    /// Optional destination rules directory override (defaults to `<workspace>/.cortex/rules`).
+    #[arg(long = "out-dir")]
+    pub out_dir: Option<PathBuf>,
+
+    /// Validate only without writing `.cortex/rules/<id>.yml` to disk.
+    #[arg(long = "no-stage")]
+    pub no_stage: bool,
+
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Emit structured JSON synthesis report.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct OrchestrateArgs {
     #[arg(long)]
     pub runner: String,
@@ -519,9 +638,64 @@ mod tests {
 
     #[test]
     fn subcommand_policies_gate_stateless_commands() {
-        let ci = Cli::try_parse_from(["cortex", "ci-check", "--tier", "1", "--no-ignore"]).unwrap();
+        let ci = Cli::try_parse_from([
+            "cortex",
+            "ci-check",
+            "--tier",
+            "1",
+            "--base",
+            "abc1234",
+            "--head",
+            "def5678",
+            "--policy-dir",
+            "/policy-base",
+            "--rename-map",
+            "/run-meta/rename-map.tsv",
+            "--max-fanout-files",
+            "200",
+            "--min-ast-nodes",
+            "15",
+            "--min-normalized-tokens",
+            "25",
+            "--no-ignore",
+            "--sarif-out",
+            "/out/cortex-tier1.sarif",
+        ])
+        .unwrap();
         assert_eq!(
             ci.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroModel
+        );
+
+        let ci2 = Cli::try_parse_from([
+            "cortex",
+            "ci-check",
+            "--tier",
+            "2",
+            "--base",
+            "abc1234",
+            "--head",
+            "def5678",
+            "--policy-dir",
+            "/policy-base",
+            "--base-scip",
+            "/scip/base.scip",
+            "--head-scip",
+            "/scip/head.scip",
+            "--no-ignore",
+            "--sarif-out",
+            "/out/cortex-tier2.sarif",
+        ])
+        .unwrap();
+        assert_eq!(
+            ci2.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroModel
+        );
+
+        let synth = Cli::try_parse_from(["cortex", "synthesize-rule", "--bundle", "bundle.json"])
+            .unwrap();
+        assert_eq!(
+            synth.command.unwrap().init_policy(),
             CommandInitPolicy::StatelessZeroModel
         );
 

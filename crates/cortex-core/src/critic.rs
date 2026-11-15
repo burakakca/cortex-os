@@ -429,18 +429,21 @@ pub fn load_packs_from_dir_nofollow(packs_dir: &Path) -> Result<Vec<CortexPack>,
 // Deterministic Glob Matcher & `<= 2` Pack Tag Router (`AC-04.1`)
 // ============================================================================
 
-fn segment_wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
+fn segment_wildcard_match(pattern_str: &str, text_str: &str) -> bool {
+    let pattern: Vec<char> = pattern_str.chars().collect();
+    let text: Vec<char> = text_str.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
     let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
 
     while ti < text.len() {
         if pi < pattern.len()
-            && (pattern[pi] == b'?'
-                || pattern[pi].eq_ignore_ascii_case(&text[ti]))
+            && (pattern[pi] == '?'
+                || pattern[pi].eq_ignore_ascii_case(&text[ti])
+                || pattern[pi].to_lowercase().eq(text[ti].to_lowercase()))
         {
             pi += 1;
             ti += 1;
-        } else if pi < pattern.len() && pattern[pi] == b'*' {
+        } else if pi < pattern.len() && pattern[pi] == '*' {
             star_pi = Some(pi);
             pi += 1;
             star_ti = ti;
@@ -452,7 +455,7 @@ fn segment_wildcard_match(pattern: &[u8], text: &[u8]) -> bool {
             return false;
         }
     }
-    while pi < pattern.len() && pattern[pi] == b'*' {
+    while pi < pattern.len() && pattern[pi] == '*' {
         pi += 1;
     }
     pi == pattern.len()
@@ -475,7 +478,7 @@ fn match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
     if path_segs.is_empty() {
         return false;
     }
-    if segment_wildcard_match(pat_segs[0].as_bytes(), path_segs[0].as_bytes()) {
+    if segment_wildcard_match(pat_segs[0], path_segs[0]) {
         return match_segments(&pat_segs[1..], &path_segs[1..]);
     }
     false

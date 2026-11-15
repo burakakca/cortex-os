@@ -446,12 +446,16 @@ version = "3.3.0"
 dependencies = [
  "anyhow",
  "arc-swap",
+ "ast-grep-config",
+ "ast-grep-core",
+ "ast-grep-language",
  "blake3",
  "libc",
  "rayon",
  "rusqlite",
  "serde",
  "serde_json",
+ "serde_yaml",
 ]
 
 [[package]]

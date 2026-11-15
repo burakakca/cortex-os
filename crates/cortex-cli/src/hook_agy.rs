@@ -53,6 +53,7 @@ const PROTECTED_DIRS: &[&str] = &[
     ".claude-plugin",
     ".claude",
     ".cursor",
+    ".gemini",
     ".cortex-pack",
     ".container-use",
     "profiles",
@@ -99,6 +100,7 @@ fn is_protected_segments(segs: &[&str]) -> bool {
             || low == "agents.md"
             || low == "gemini-extension.json"
             || low == ".srt-settings.json"
+            || low == "toolchains.lock.json"
             || low == ".env"
             || low.starts_with(".env.")
         {
@@ -593,6 +595,7 @@ fn looks_like_shell_path_candidate(cleaned: &str) -> bool {
             | "agents.md"
             | "gemini-extension.json"
             | ".srt-settings.json"
+            | "toolchains.lock.json"
             | "profiles"
             | "scripts"
             | "toolchains"
@@ -1038,7 +1041,7 @@ pub fn extract_transcript_utterances(jsonl_chunk: &str) -> Vec<String> {
 }
 
 /// Snapshot the working tree via a temporary `GIT_INDEX_FILE` (`git add -A && git write-tree`)
-/// without touching `.git/index` and count Tier 1 governance/suppression violations.
+/// without touching `.git/index` and count Tier 1 governance/suppression/AST violations.
 pub fn snapshot_working_tree_tier1_violations(
     workspace_root: &Path,
     home_dir_opt: Option<&Path>,
@@ -1063,7 +1066,7 @@ pub fn snapshot_working_tree_tier1_violations(
             .unwrap_or(0)
     ));
     if fs::create_dir_all(&tmp_dir).is_err() {
-        return 0;
+        return 1;
     }
     let tmp_index = tmp_dir.join("index");
 
@@ -1080,7 +1083,7 @@ pub fn snapshot_working_tree_tier1_violations(
             .args(["add", "-A"])
             .output();
         if add_out.map(|o| !o.status.success()).unwrap_or(true) {
-            return 0;
+            return 1;
         }
 
         let tree_out = Command::new("git")
@@ -1089,45 +1092,95 @@ pub fn snapshot_working_tree_tier1_violations(
             .args(["write-tree"])
             .output();
         let Ok(tree_out) = tree_out else {
-            return 0;
+            return 1;
         };
         if !tree_out.status.success() {
-            return 0;
+            return 1;
         }
         let snap_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
         if snap_tree.is_empty() {
-            return 0;
+            return 1;
         }
 
         let mut count = 0usize;
 
-        // 1. Check modified/added tracked + untracked paths in `<snap_tree>` vs `HEAD`.
-        if let Ok(diff_names) = Command::new("git")
+        // 1. Check modified/added tracked + untracked paths in `<snap_tree>` vs `HEAD` using
+        //    `-c core.quotePath=false` + `-z` NUL-delimited output (`[SERAPH-S4-01]`).
+        match Command::new("git")
             .current_dir(workspace_root)
-            .args(["diff", "--name-only", "HEAD", &snap_tree])
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "-z",
+                "--name-only",
+                "HEAD",
+                &snap_tree,
+            ])
             .output()
         {
-            if diff_names.status.success() {
-                for line in String::from_utf8_lossy(&diff_names.stdout).lines() {
-                    let rel = line.trim();
-                    if !rel.is_empty()
-                        && is_protected_governance_path(rel, workspace_root, home_dir_opt)
-                    {
-                        count += 1;
+            Ok(diff_names) if diff_names.status.success() => {
+                let mut recs: Vec<&[u8]> = diff_names.stdout.split(|&b| b == 0).collect();
+                if recs.last().copied() == Some(&b""[..]) {
+                    recs.pop();
+                }
+                for raw in recs {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    match std::str::from_utf8(raw) {
+                        Ok(rel) => {
+                            if rel.starts_with('"')
+                                || rel.ends_with('"')
+                                || is_protected_governance_path(rel, workspace_root, home_dir_opt)
+                            {
+                                count += 1;
+                            }
+                        }
+                        Err(_) => {
+                            count += 1;
+                        }
                     }
                 }
             }
+            _ => {
+                count += 1;
+            }
         }
 
-        // 2. Check `.gitignore`-hidden `.env*` & protected governance files (`MP-V33-07`, `MF-V33-9b`, `[SERAPH-S2-01]`).
-        if let Ok(ignored_out) = Command::new("git")
+        // 2. Check `.gitignore`-hidden `.env*` & protected governance files via NUL-delimited
+        //    `git -c core.quotePath=false ls-files -z` (`MP-V33-07`, `MF-V33-9b`, `[SERAPH-S4-01]`).
+        match Command::new("git")
             .current_dir(workspace_root)
-            .args(["ls-files", "--others", "--ignored", "--exclude-standard"])
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "ls-files",
+                "-z",
+                "--others",
+                "--ignored",
+                "--exclude-standard",
+            ])
             .output()
         {
-            if ignored_out.status.success() {
-                for line in String::from_utf8_lossy(&ignored_out.stdout).lines() {
-                    let rel = line.trim().trim_end_matches('/');
+            Ok(ignored_out) if ignored_out.status.success() => {
+                let mut recs: Vec<&[u8]> = ignored_out.stdout.split(|&b| b == 0).collect();
+                if recs.last().copied() == Some(&b""[..]) {
+                    recs.pop();
+                }
+                for raw in recs {
+                    if raw.is_empty() {
+                        continue;
+                    }
+                    let Ok(s) = std::str::from_utf8(raw) else {
+                        count += 1;
+                        continue;
+                    };
+                    if s.starts_with('"') || s.ends_with('"') {
+                        count += 1;
+                        continue;
+                    }
+                    let rel = s.trim_end_matches('/');
                     if rel.is_empty() {
                         continue;
                     }
@@ -1145,15 +1198,26 @@ pub fn snapshot_working_tree_tier1_violations(
                     }
                 }
             }
+            _ => {
+                count += 1;
+            }
         }
 
-        // 3. Check added lines (`+`, excluding `+++ `) for inline suppression bypasses.
-        if let Ok(diff_u0) = Command::new("git")
+        // 3. Check added lines (`+`, excluding `+++ `) for inline suppression bypasses (`--text`).
+        match Command::new("git")
             .current_dir(workspace_root)
-            .args(["diff", "-U0", "HEAD", &snap_tree])
+            .args([
+                "-c",
+                "core.quotePath=false",
+                "diff",
+                "--text",
+                "-U0",
+                "HEAD",
+                &snap_tree,
+            ])
             .output()
         {
-            if diff_u0.status.success() {
+            Ok(diff_u0) if diff_u0.status.success() => {
                 for line in String::from_utf8_lossy(&diff_u0.stdout).lines() {
                     if line.starts_with('+')
                         && !line.starts_with("+++ ")
@@ -1162,6 +1226,21 @@ pub fn snapshot_working_tree_tier1_violations(
                         count += 1;
                     }
                 }
+            }
+            _ => {
+                count += 1;
+            }
+        }
+
+        // 4. Run full Tier 1 `ci-check` AST policy (`HEAD:.cortex/rules`), 4-Rule symbol rename
+        //    reconciliation, and route-guard removal diff against `<snap_tree>` (`AC-05.2`, `MP-V33-08`).
+        //    Fail closed (`count += 1`) if `evaluate_tier1_snapshot_ast_diff` returns `Err` (`[SERAPH-S4-03b]`).
+        match crate::ci_check::evaluate_tier1_snapshot_ast_diff(workspace_root, "HEAD", &snap_tree) {
+            Ok(tier1_report) => {
+                count += tier1_report.blocking_violations.len();
+            }
+            Err(_) => {
+                count += 1;
             }
         }
 

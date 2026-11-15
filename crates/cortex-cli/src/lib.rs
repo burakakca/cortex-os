@@ -16,6 +16,7 @@ use serde_yaml as _;
 pub mod adr;
 pub mod bootstrap;
 pub mod calibrate;
+pub mod ci_check;
 pub mod cli;
 pub mod eval_cmd;
 pub mod exit_codes;

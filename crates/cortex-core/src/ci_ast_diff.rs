@@ -1,0 +1,1072 @@
+//! 4-Rule AST Symbol Rename Reconciliation (`Jaccard >= 0.80`) & `Tier 1` Route-Guard AST
+//! Evaluator (`AC-05.2`, Mimari Plan §6.3).
+//!
+//! Enforces the four frozen rename-reconciliation invariants:
+//! 1. **Short-Wrapper Floor:** Functions/blocks with `ast_nodes < min_ast_nodes (15)` OR
+//!    `normalized_tokens < min_normalized_tokens (25)` are unconditionally excluded from Jaccard
+//!    rename exemption (deterministically blocking the `0.871` short-wrapper raw-SQL bypass).
+//! 2. **1-to-1 Maximum-Weight Bipartite Matching:** Exact Kuhn-Munkres (Hungarian) solver over
+//!    eligible `(BASE, HEAD)` function pairs with `Jaccard >= 0.80`.
+//! 3. **Taint Source & Dangerous Sink Class Preservation:** `req.*`, `ctx.request.*`, `env.*` and
+//!    `sql.*`, `exec.*`, `eval`, `query_raw` tokens are preserved as canonical class markers in
+//!    `normalized_ast_tokens` and never abstracted into generic `$ID` placeholders.
+//! 4. **Cross-File Moved Symbols:** Cross-file pairs with `Jaccard >= 0.95` and
+//!    `normalized_tokens >= 30` emit `[MOVED_SYMBOL_CANDIDATE]` telemetry warnings.
+
+use crate::ast_synthesis::{
+    AstRuleViolation, CompiledAstPolicyRule, detect_ast_language_from_path,
+    extract_function_name_from_node, scan_source_with_ast_rules,
+};
+use crate::critic::glob_matches_path;
+use ast_grep_core::{Doc, Node};
+use ast_grep_language::Language;
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+
+pub const DEFAULT_MIN_AST_NODES: usize = 15;
+pub const DEFAULT_MIN_NORMALIZED_TOKENS: usize = 25;
+pub const DEFAULT_MAX_FANOUT_FILES: usize = 200;
+pub const MIN_RENAME_JACCARD: f64 = 0.80;
+pub const MOVED_SYMBOL_MIN_JACCARD: f64 = 0.95;
+pub const MOVED_SYMBOL_MIN_TOKENS: usize = 30;
+pub const MOVED_SYMBOL_WARNING_TAG: &str = "[MOVED_SYMBOL_CANDIDATE]";
+
+/// Frozen `Tier 1` route-protection target file globs (§6.3).
+pub const ROUTE_GUARD_TARGET_GLOBS: &[&str] = &[
+    "*routes*",
+    "**/*routes*",
+    "*router*",
+    "**/*router*",
+    "*middleware*",
+    "**/*middleware*",
+    "*.module.*",
+    "**/*.module.*",
+    "app/api/**/route.*",
+    "**/app/api/**/route.*",
+];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tier1AstDiffConfig {
+    pub min_ast_nodes: usize,
+    pub min_normalized_tokens: usize,
+    pub max_fanout_files: usize,
+    pub min_rename_jaccard: f64,
+}
+
+impl Default for Tier1AstDiffConfig {
+    fn default() -> Self {
+        Self {
+            min_ast_nodes: DEFAULT_MIN_AST_NODES,
+            min_normalized_tokens: DEFAULT_MIN_NORMALIZED_TOKENS,
+            max_fanout_files: DEFAULT_MAX_FANOUT_FILES,
+            min_rename_jaccard: MIN_RENAME_JACCARD,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExtractedAstFunction {
+    pub file_path: String,
+    pub symbol_name: String,
+    pub start_line: usize,
+    pub end_line: usize,
+    pub ast_nodes: usize,
+    pub normalized_tokens: Vec<String>,
+    pub taint_and_sink_classes: BTreeSet<String>,
+}
+
+impl ExtractedAstFunction {
+    #[inline]
+    pub fn meets_short_wrapper_floor(&self, min_ast_nodes: usize, min_normalized_tokens: usize) -> bool {
+        self.ast_nodes >= min_ast_nodes && self.normalized_tokens.len() >= min_normalized_tokens
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MatchedFunctionRename {
+    pub base_file: String,
+    pub base_symbol: String,
+    pub head_file: String,
+    pub head_symbol: String,
+    pub jaccard: f64,
+    pub base_ast_nodes: usize,
+    pub head_ast_nodes: usize,
+    pub head_normalized_tokens: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MovedSymbolCandidate {
+    pub base_file: String,
+    pub base_symbol: String,
+    pub head_file: String,
+    pub head_symbol: String,
+    pub jaccard: f64,
+    pub normalized_tokens: usize,
+    pub warning_message: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Tier1ChangedFile {
+    pub head_path: String,
+    pub base_path: Option<String>,
+    pub base_source: Option<String>,
+    pub head_source: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tier1AstDiffReport {
+    pub blocking_violations: Vec<AstRuleViolation>,
+    pub exempted_legacy_violations: Vec<AstRuleViolation>,
+    pub matched_renames: Vec<MatchedFunctionRename>,
+    pub moved_symbol_candidates: Vec<MovedSymbolCandidate>,
+    pub short_wrapper_blocks: usize,
+    pub route_files_evaluated: Vec<String>,
+    pub skipped_unrelated_route_files: Vec<String>,
+    pub fanout_limit_reached: bool,
+}
+
+fn validate_rename_map_path(raw_path: &str, record_idx: usize) -> Result<&str, String> {
+    if raw_path.is_empty() || raw_path.trim().is_empty() {
+        return Err(format!(
+            "invalid rename-map at record {}: empty path column",
+            record_idx
+        ));
+    }
+    if raw_path.starts_with('"') || raw_path.ends_with('"') {
+        return Err(format!(
+            "invalid rename-map at record {}: quoted path `{raw_path}` rejected (generate with `git -c core.quotePath=false` or `-z`)",
+            record_idx
+        ));
+    }
+    if raw_path.chars().any(char::is_control) {
+        return Err(format!(
+            "invalid rename-map at record {}: control character in path `{raw_path}`",
+            record_idx
+        ));
+    }
+    Ok(raw_path)
+}
+
+fn is_valid_similarity_status(status: &str, prefix: char) -> bool {
+    status.starts_with(prefix) && status[1..].chars().all(|c| c.is_ascii_digit())
+}
+
+fn is_valid_single_path_status(status: &str) -> bool {
+    matches!(status, "A" | "M" | "D" | "T" | "U" | "X")
+}
+
+/// Parse two-endpoint `git -c core.quotePath=false diff -M70% --name-status --diff-filter=R <base> <head>`
+/// TSV (or `-z` NUL-delimited) output into a `head_path -> base_path` lookup map.
+///
+/// Fails closed (`Err`) if any record is C-quoted (`starts_with('"')`), has an unexpected status
+/// code, or has the wrong number of columns (`[SERAPH-S4-04]`).
+pub fn parse_git_rename_map_tsv(raw_tsv: &str) -> Result<BTreeMap<String, String>, String> {
+    let mut map = BTreeMap::new();
+    if raw_tsv.trim().is_empty() {
+        return Ok(map);
+    }
+
+    if raw_tsv.contains('\0') {
+        let mut fields: Vec<&str> = raw_tsv.split('\0').collect();
+        if fields.last().copied() == Some("") {
+            fields.pop();
+        }
+        let mut idx = 0usize;
+        let mut rec_no = 1usize;
+        while idx < fields.len() {
+            let status = fields[idx];
+            if status.starts_with('"') {
+                return Err(format!(
+                    "invalid rename-map (-z) at record {rec_no}: quoted status `{status}`"
+                ));
+            }
+            if is_valid_similarity_status(status, 'R') || is_valid_similarity_status(status, 'C') {
+                if idx + 2 >= fields.len() {
+                    return Err(format!(
+                        "invalid rename-map (-z) at record {rec_no}: `{status}` requires 2 path tokens"
+                    ));
+                }
+                let old_path = validate_rename_map_path(fields[idx + 1], rec_no)?;
+                let new_path = validate_rename_map_path(fields[idx + 2], rec_no)?;
+                if status.starts_with('R') {
+                    map.insert(new_path.to_string(), old_path.to_string());
+                }
+                idx += 3;
+            } else if is_valid_single_path_status(status) {
+                if idx + 1 >= fields.len() {
+                    return Err(format!(
+                        "invalid rename-map (-z) at record {rec_no}: `{status}` requires 1 path token"
+                    ));
+                }
+                let _ = validate_rename_map_path(fields[idx + 1], rec_no)?;
+                idx += 2;
+            } else {
+                return Err(format!(
+                    "invalid rename-map (-z) at record {rec_no}: unexpected status token `{status}`"
+                ));
+            }
+            rec_no += 1;
+        }
+        return Ok(map);
+    }
+
+    for (zero_idx, raw_line) in raw_tsv.split('\n').enumerate() {
+        let line_no = zero_idx + 1;
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+        if line.trim().is_empty() {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('\t').collect();
+        let status = cols[0];
+        if status.starts_with('"') {
+            return Err(format!(
+                "invalid rename-map TSV at line {line_no}: quoted token `{status}`"
+            ));
+        }
+        if is_valid_similarity_status(status, 'R') || is_valid_similarity_status(status, 'C') {
+            if cols.len() != 3 {
+                return Err(format!(
+                    "invalid rename-map TSV at line {line_no}: `{status}` entry requires exactly 3 tab-separated columns, got {}",
+                    cols.len()
+                ));
+            }
+            let old_path = validate_rename_map_path(cols[1], line_no)?;
+            let new_path = validate_rename_map_path(cols[2], line_no)?;
+            if status.starts_with('R') {
+                map.insert(new_path.to_string(), old_path.to_string());
+            }
+        } else if is_valid_single_path_status(status) {
+            if cols.len() != 2 {
+                return Err(format!(
+                    "invalid rename-map TSV at line {line_no}: `{status}` entry requires exactly 2 tab-separated columns, got {}",
+                    cols.len()
+                ));
+            }
+            let _ = validate_rename_map_path(cols[1], line_no)?;
+        } else {
+            return Err(format!(
+                "invalid rename-map TSV at line {line_no}: unexpected status or column layout in `{line}`"
+            ));
+        }
+    }
+
+    Ok(map)
+}
+
+/// Return `true` iff `file_path` matches one of the frozen `Tier 1` route-protection globs
+/// (`*routes*`, `*router*`, `*middleware*`, `*.module.*`, `app/api/**/route.*`).
+pub fn is_route_guard_target_path(file_path: &str) -> bool {
+    ROUTE_GUARD_TARGET_GLOBS
+        .iter()
+        .any(|glob| glob_matches_path(glob, file_path))
+}
+
+// ============================================================================
+// Rule 3: Taint Source & Dangerous Sink Preserving AST Tokenizer
+// ============================================================================
+
+fn is_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "fn" | "pub"
+            | "priv"
+            | "function"
+            | "async"
+            | "await"
+            | "const"
+            | "let"
+            | "var"
+            | "mut"
+            | "if"
+            | "else"
+            | "for"
+            | "while"
+            | "loop"
+            | "match"
+            | "switch"
+            | "case"
+            | "default"
+            | "return"
+            | "break"
+            | "continue"
+            | "try"
+            | "catch"
+            | "finally"
+            | "throw"
+            | "new"
+            | "class"
+            | "struct"
+            | "enum"
+            | "impl"
+            | "trait"
+            | "interface"
+            | "type"
+            | "import"
+            | "export"
+            | "from"
+            | "def"
+            | "func"
+            | "defer"
+            | "go"
+            | "select"
+            | "true"
+            | "false"
+            | "null"
+            | "None"
+            | "Some"
+            | "Ok"
+            | "Err"
+    )
+}
+
+fn classify_chain_taint_or_sink(chain: &str) -> Option<&'static str> {
+    let lower = chain.to_ascii_lowercase();
+
+    // Taint sources (`req.*`, `ctx.request.*`, `env.*`)
+    if lower.starts_with("ctx.request.") || lower == "ctx.request" {
+        return Some("TAINT_SOURCE:ctx.request.*");
+    }
+    if lower.starts_with("req.")
+        || lower.starts_with("request.")
+        || matches!(
+            lower.as_str(),
+            "req.body" | "req.query" | "req.params" | "req.headers"
+        )
+    {
+        return Some("TAINT_SOURCE:req.*");
+    }
+    if lower.starts_with("env.")
+        || lower.starts_with("process.env")
+        || lower.starts_with("std::env")
+        || lower.starts_with("os.environ")
+        || lower.starts_with("os.getenv")
+    {
+        return Some("TAINT_SOURCE:env.*");
+    }
+
+    // Dangerous sinks (`sql.*`, `exec.*`, `eval`, `query_raw`)
+    if lower == "eval" || lower.ends_with(".eval") {
+        return Some("DANGEROUS_SINK:eval");
+    }
+    if lower.contains("query_raw")
+        || lower.contains("queryraw")
+        || lower.contains("$queryraw")
+        || lower.contains("raw_sql")
+        || lower.contains("rawsql")
+        || lower.contains("execute_raw")
+        || lower.contains("executeraw")
+    {
+        return Some("DANGEROUS_SINK:query_raw");
+    }
+    if lower.starts_with("sql.") || lower.starts_with("sql::") {
+        return Some("DANGEROUS_SINK:sql.*");
+    }
+    if lower == "exec"
+        || lower == "execsync"
+        || lower.starts_with("exec.")
+        || lower.starts_with("exec::")
+        || lower.ends_with(".exec")
+        || lower.ends_with(".execsync")
+        || lower.starts_with("child_process.exec")
+        || lower.starts_with("subprocess.")
+        || lower == "os.system"
+    {
+        return Some("DANGEROUS_SINK:exec.*");
+    }
+
+    None
+}
+
+fn string_literal_looks_like_raw_sql(lit_inner: &str) -> bool {
+    let upper = lit_inner.to_ascii_uppercase();
+    (upper.contains("SELECT ") && upper.contains(" FROM "))
+        || upper.contains("INSERT INTO ")
+        || (upper.contains("UPDATE ") && upper.contains(" SET "))
+        || upper.contains("DELETE FROM ")
+        || upper.contains("DROP TABLE ")
+}
+
+/// Normalize a function body's lexical stream while preserving **taint source** (`req.*`,
+/// `ctx.request.*`, `env.*`) and **dangerous sink** (`sql.*`, `exec.*`, `eval`, `query_raw`)
+/// class tokens (`Rule 3`).
+pub fn normalize_ast_tokens_preserving_taint_sinks(
+    raw_code: &str,
+) -> (Vec<String>, BTreeSet<String>) {
+    let bytes = raw_code.as_bytes();
+    let mut i = 0usize;
+    let mut tokens = Vec::new();
+    let mut classes = BTreeSet::new();
+
+    while i < bytes.len() {
+        let ch_cur = raw_code[i..].chars().next().unwrap();
+        if ch_cur.is_whitespace() || ch_cur == '\u{feff}' {
+            i += ch_cur.len_utf8();
+            continue;
+        }
+        let b = bytes[i];
+        // Skip line comments (`// ...` or `# ...`) and block comments (`/* ... */`)
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            continue;
+        }
+
+        // String / template literals
+        if b == b'"' || b == b'\'' || b == b'`' {
+            let quote = b;
+            let start = i + 1;
+            i += 1;
+            let mut has_template_interp = false;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' {
+                    let esc_step = raw_code
+                        .get(i + 1..)
+                        .and_then(|s| s.chars().next())
+                        .map_or(1, |c| 1 + c.len_utf8());
+                    i = (i + esc_step).min(bytes.len());
+                    continue;
+                }
+                if quote == b'`' && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                    has_template_interp = true;
+                }
+                if bytes[i] == quote {
+                    break;
+                }
+                let step = raw_code[i..].chars().next().map_or(1, char::len_utf8);
+                i += step;
+            }
+            let end = i.min(bytes.len());
+            let inner = &raw_code[start..end];
+            i = (i + 1).min(bytes.len());
+
+            if string_literal_looks_like_raw_sql(inner) {
+                let cls = "DANGEROUS_SINK:sql.*".to_string();
+                classes.insert(cls.clone());
+                tokens.push(cls);
+                if has_template_interp {
+                    tokens.push("$TEMPLATE_INTERP".to_string());
+                }
+            } else {
+                tokens.push("$STR".to_string());
+            }
+            continue;
+        }
+
+        // Numeric literals
+        if b.is_ascii_digit() {
+            while i < bytes.len()
+                && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_' || bytes[i] == b'.')
+            {
+                i += 1;
+            }
+            tokens.push("$NUM".to_string());
+            continue;
+        }
+
+        // Identifiers and dotted/scoped member chains (`req.query.id`, `kullanıcı.id`, `sql::raw`, `$queryRaw`)
+        if ch_cur.is_alphabetic() || ch_cur == '_' || ch_cur == '$' {
+            let start = i;
+            while i < bytes.len() {
+                let c = raw_code[i..].chars().next().unwrap();
+                if c.is_alphanumeric() || c == '_' || c == '$' {
+                    i += c.len_utf8();
+                } else if c == '.'
+                    && raw_code
+                        .get(i + 1..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|nc| nc.is_alphabetic() || nc == '_' || nc == '$')
+                {
+                    i += 1;
+                } else if c == ':'
+                    && i + 2 < bytes.len()
+                    && bytes[i + 1] == b':'
+                    && raw_code
+                        .get(i + 2..)
+                        .and_then(|s| s.chars().next())
+                        .is_some_and(|nc| nc.is_alphabetic() || nc == '_')
+                {
+                    i += 2;
+                } else {
+                    break;
+                }
+            }
+            let raw_ident = &raw_code[start..i];
+            if let Some(cls) = classify_chain_taint_or_sink(raw_ident) {
+                let s = cls.to_string();
+                classes.insert(s.clone());
+                tokens.push(s);
+            } else if is_keyword(raw_ident) {
+                tokens.push(raw_ident.to_string());
+            } else {
+                // Preserve structural chain arity (`a.b` -> `$ID.$ID`) without leaking local names.
+                let depth = raw_ident.matches('.').count() + raw_ident.matches("::").count();
+                if depth == 0 {
+                    tokens.push("$ID".to_string());
+                } else {
+                    let mut chain_norm = String::from("$ID");
+                    for _ in 0..depth.min(3) {
+                        chain_norm.push_str(".$ID");
+                    }
+                    tokens.push(chain_norm);
+                }
+            }
+            continue;
+        }
+
+        // Two-char ASCII operators (`==`, `!=`, `<=`, `>=`, `=>`, `&&`, `||`, `->`)
+        if i + 1 < bytes.len()
+            && matches!(
+                &bytes[i..i + 2],
+                b"==" | b"!=" | b"<=" | b">=" | b"=>" | b"&&" | b"||" | b"->"
+            )
+        {
+            tokens.push(std::str::from_utf8(&bytes[i..i + 2]).unwrap().to_string());
+            i += 2;
+            continue;
+        }
+
+        // Single-char punctuation / operator (strictly UTF-8 char-boundary safe)
+        tokens.push(ch_cur.to_string());
+        i += ch_cur.len_utf8();
+    }
+
+    (tokens, classes)
+}
+
+fn count_named_ast_nodes<D: Doc>(node: &Node<'_, D>) -> usize {
+    let mut count = usize::from(node.is_named());
+    for child in node.children() {
+        count += count_named_ast_nodes(&child);
+    }
+    count
+}
+
+fn is_function_node_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "function_declaration"
+            | "function_item"
+            | "function_definition"
+            | "method_definition"
+            | "method_declaration"
+            | "arrow_function"
+            | "function_expression"
+            | "closure_expression"
+    )
+}
+
+fn collect_functions_recursive<D: Doc>(
+    node: &Node<'_, D>,
+    file_path: &str,
+    out: &mut Vec<ExtractedAstFunction>,
+) {
+    if is_function_node_kind(&node.kind()) {
+        let start_line = node.start_pos().line() + 1;
+        let end_line = (node.end_pos().line() + 1).max(start_line);
+        let symbol_name = extract_function_name_from_node(node)
+            .unwrap_or_else(|| format!("<anon@{start_line}>"));
+        let ast_nodes = count_named_ast_nodes(node);
+        let raw_text = node.text();
+        let (normalized_tokens, taint_and_sink_classes) =
+            normalize_ast_tokens_preserving_taint_sinks(&raw_text);
+        out.push(ExtractedAstFunction {
+            file_path: file_path.to_string(),
+            symbol_name,
+            start_line,
+            end_line,
+            ast_nodes,
+            normalized_tokens,
+            taint_and_sink_classes,
+        });
+    }
+    for child in node.children() {
+        collect_functions_recursive(&child, file_path, out);
+    }
+}
+
+/// Extract all AST function/method definitions from `(file_path, source)` along with their
+/// named AST node counts and taint/sink-preserving normalized token streams.
+pub fn extract_ast_functions_from_source(
+    file_path: &str,
+    source: &str,
+) -> Vec<ExtractedAstFunction> {
+    let Some(lang) = detect_ast_language_from_path(file_path) else {
+        return Vec::new();
+    };
+    let grep = lang.ast_grep(source);
+    let mut out = Vec::new();
+    collect_functions_recursive(&grep.root(), file_path, &mut out);
+    out
+}
+
+/// Compute multiset (bag) Jaccard similarity $\frac{\sum \min(c_A, c_B)}{\sum \max(c_A, c_B)} \in [0, 1]$.
+pub fn compute_token_multiset_jaccard(a: &[String], b: &[String]) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let mut counts_a: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut counts_b: BTreeMap<&str, usize> = BTreeMap::new();
+    for tok in a {
+        *counts_a.entry(tok.as_str()).or_insert(0) += 1;
+    }
+    for tok in b {
+        *counts_b.entry(tok.as_str()).or_insert(0) += 1;
+    }
+
+    let mut intersection = 0usize;
+    let mut union = 0usize;
+
+    for (&k, &ca) in &counts_a {
+        let cb = counts_b.get(k).copied().unwrap_or(0);
+        intersection += ca.min(cb);
+        union += ca.max(cb);
+    }
+    for (&k, &cb) in &counts_b {
+        if !counts_a.contains_key(k) {
+            union += cb;
+        }
+    }
+
+    if union == 0 {
+        0.0
+    } else {
+        (intersection as f64) / (union as f64)
+    }
+}
+
+// ============================================================================
+// Rule 2 & Rule 4: Exact Kuhn-Munkres (Hungarian) 1-to-1 Max-Weight Bipartite Matcher
+// ============================================================================
+
+/// Solve exact 1-to-1 maximum-weight bipartite matching over `(base_fns, head_fns)` enforcing:
+/// - Rule 1 (`min_ast_nodes >= 15`, `min_normalized_tokens >= 25`),
+/// - Rule 2 (`Jaccard >= min_rename_jaccard` (`0.80`)),
+/// - Rule 4 (`[MOVED_SYMBOL_CANDIDATE]` when cross-file `Jaccard >= 0.95` & `tokens >= 30`).
+pub fn match_renamed_functions_bipartite(
+    base_fns: &[ExtractedAstFunction],
+    head_fns: &[ExtractedAstFunction],
+    cfg: &Tier1AstDiffConfig,
+) -> (Vec<(usize, usize, f64)>, Vec<MovedSymbolCandidate>) {
+    let n_base = base_fns.len();
+    let n_head = head_fns.len();
+    if n_base == 0 || n_head == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let dim = n_base.max(n_head);
+    let mut sim_matrix = vec![vec![0.0f64; n_head]; n_base];
+    let mut weight_matrix = vec![vec![0i64; dim]; dim];
+
+    for (bi, bf) in base_fns.iter().enumerate() {
+        if !bf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens) {
+            continue;
+        }
+        for (hi, hf) in head_fns.iter().enumerate() {
+            if !hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens) {
+                continue;
+            }
+            let j = compute_token_multiset_jaccard(&bf.normalized_tokens, &hf.normalized_tokens);
+            sim_matrix[bi][hi] = j;
+            if j >= cfg.min_rename_jaccard {
+                // Slight tie-break bonus (+1) for same-file matches at identical Jaccard.
+                let same_file_bonus = i64::from(bf.file_path == hf.file_path);
+                weight_matrix[bi][hi] = ((j * 1_000_000.0).round() as i64) * 2 + same_file_bonus;
+            }
+        }
+    }
+
+    // Standard Hungarian algorithm minimizing `-weight` (1-indexed potentials `u`, `v`, `p`, `way`).
+    let mut u = vec![0i64; dim + 1];
+    let mut v = vec![0i64; dim + 1];
+    let mut p = vec![0usize; dim + 1];
+    let mut way = vec![0usize; dim + 1];
+
+    for i in 1..=dim {
+        p[0] = i;
+        let mut j0 = 0usize;
+        let mut minv = vec![i64::MAX / 4; dim + 1];
+        let mut used = vec![false; dim + 1];
+        loop {
+            used[j0] = true;
+            let i0 = p[j0];
+            let mut delta = i64::MAX / 4;
+            let mut j1 = 0usize;
+            for j in 1..=dim {
+                if !used[j] {
+                    let cost = -weight_matrix[i0 - 1][j - 1];
+                    let cur = cost - u[i0] - v[j];
+                    if cur < minv[j] {
+                        minv[j] = cur;
+                        way[j] = j0;
+                    }
+                    if minv[j] < delta {
+                        delta = minv[j];
+                        j1 = j;
+                    }
+                }
+            }
+            for j in 0..=dim {
+                if used[j] {
+                    u[p[j]] += delta;
+                    v[j] -= delta;
+                } else {
+                    minv[j] -= delta;
+                }
+            }
+            j0 = j1;
+            if p[j0] == 0 {
+                break;
+            }
+        }
+        loop {
+            let j1 = way[j0];
+            p[j0] = p[j1];
+            j0 = j1;
+            if j0 == 0 {
+                break;
+            }
+        }
+    }
+
+    // Extract valid pairs `(bi, hi, jaccard)` where `weight_matrix[bi][hi] > 0`.
+    let mut pairs = Vec::new();
+    let mut moved_candidates = Vec::new();
+    for j in 1..=dim {
+        let i = p[j];
+        if i >= 1 && i <= n_base && j <= n_head && weight_matrix[i - 1][j - 1] > 0 {
+            let bi = i - 1;
+            let hi = j - 1;
+            let jaccard = sim_matrix[bi][hi];
+            pairs.push((bi, hi, jaccard));
+
+            let bf = &base_fns[bi];
+            let hf = &head_fns[hi];
+            if bf.file_path != hf.file_path
+                && jaccard >= MOVED_SYMBOL_MIN_JACCARD
+                && bf.normalized_tokens.len() >= MOVED_SYMBOL_MIN_TOKENS
+                && hf.normalized_tokens.len() >= MOVED_SYMBOL_MIN_TOKENS
+            {
+                let tok_len = hf.normalized_tokens.len();
+                moved_candidates.push(MovedSymbolCandidate {
+                    base_file: bf.file_path.clone(),
+                    base_symbol: bf.symbol_name.clone(),
+                    head_file: hf.file_path.clone(),
+                    head_symbol: hf.symbol_name.clone(),
+                    jaccard,
+                    normalized_tokens: tok_len,
+                    warning_message: format!(
+                        "{MOVED_SYMBOL_WARNING_TAG} `{}` ({}) -> `{}` ({}) [Jaccard={jaccard:.3}, tokens={tok_len}]",
+                        bf.symbol_name, bf.file_path, hf.symbol_name, hf.file_path
+                    ),
+                });
+            }
+        }
+    }
+    pairs.sort_by(|a, b| a.1.cmp(&b.1));
+
+    (pairs, moved_candidates)
+}
+
+// ============================================================================
+// Route-Guard AST Structural Delta (`AC-05.2`, `max_fanout_files = 200`)
+// ============================================================================
+
+const KNOWN_AUTH_GUARD_IDENTIFIERS: &[&str] = &[
+    "requireauth",
+    "require_auth",
+    "verifysession",
+    "verify_session",
+    "authmiddleware",
+    "auth_middleware",
+    "authenticate",
+    "ensureauthenticated",
+    "withauth",
+    "useguards",
+    "authguard",
+    "jwtguard",
+];
+
+const HTTP_ROUTE_METHODS: &[&str] = &["get", "post", "put", "delete", "patch", "all", "use"];
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RouteCallSite {
+    line: usize,
+    col: usize,
+    snippet: String,
+    has_auth_guard: bool,
+}
+
+fn collect_route_calls_ast<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RouteCallSite>) {
+    let kind = node.kind();
+    if kind == "call_expression" || kind == "call" {
+        let full_text = node.text();
+        let lower = full_text.to_ascii_lowercase();
+        // Match `<router|app|r>.<get|post|put|delete|patch>(...)`
+        let is_route_reg = HTTP_ROUTE_METHODS.iter().any(|m| {
+            lower.starts_with(&format!("router.{m}("))
+                || lower.starts_with(&format!("app.{m}("))
+                || lower.starts_with(&format!("route.{m}("))
+                || lower.contains(&format!("router.{m}("))
+        });
+        if is_route_reg {
+            let has_auth_guard = KNOWN_AUTH_GUARD_IDENTIFIERS
+                .iter()
+                .any(|g| lower.contains(g));
+            let pos = node.start_pos();
+            out.push(RouteCallSite {
+                line: pos.line() + 1,
+                col: pos.column(node) + 1,
+                snippet: full_text.lines().next().unwrap_or(&full_text).trim().to_string(),
+                has_auth_guard,
+            });
+            return;
+        }
+    }
+    for child in node.children() {
+        collect_route_calls_ast(&child, out);
+    }
+}
+
+fn evaluate_route_guard_removal_on_file(
+    file_path: &str,
+    base_source_opt: Option<&str>,
+    head_source: &str,
+) -> Vec<AstRuleViolation> {
+    let Some(lang) = detect_ast_language_from_path(file_path) else {
+        return Vec::new();
+    };
+    let head_grep = lang.ast_grep(head_source);
+    let mut head_routes = Vec::new();
+    collect_route_calls_ast(&head_grep.root(), &mut head_routes);
+    if head_routes.is_empty() {
+        return Vec::new();
+    }
+
+    let base_guarded_count = match base_source_opt {
+        Some(bs) => {
+            let base_grep = lang.ast_grep(bs);
+            let mut base_routes = Vec::new();
+            collect_route_calls_ast(&base_grep.root(), &mut base_routes);
+            base_routes.iter().filter(|r| r.has_auth_guard).count()
+        }
+        None => 0,
+    };
+
+    let head_guarded_count = head_routes.iter().filter(|r| r.has_auth_guard).count();
+    let head_unguarded: Vec<&RouteCallSite> =
+        head_routes.iter().filter(|r| !r.has_auth_guard).collect();
+
+    // Flag route-guard removal when `HEAD` drops existing auth guards (`head_guarded < base_guarded`)
+    // OR introduces unguarded route registrations in a guarded route module!
+    let mut violations = Vec::new();
+    if head_guarded_count < base_guarded_count
+        || (base_guarded_count > 0 && !head_unguarded.is_empty())
+    {
+        for ug in head_unguarded {
+            violations.push(AstRuleViolation {
+                rule_id: "route-auth-guard-removed".to_string(),
+                severity: "error".to_string(),
+                message: format!(
+                    "Route registration in `{file_path}` is missing authentication/session guard middleware (`HEAD` guarded={head_guarded_count}, `BASE` guarded={base_guarded_count})"
+                ),
+                file_path: file_path.to_string(),
+                start_line: ug.line,
+                start_col: ug.col,
+                end_line: ug.line,
+                end_col: ug.col + ug.snippet.len().max(1),
+                matched_snippet: ug.snippet.clone(),
+                enclosing_function: None,
+            });
+        }
+    }
+
+    violations
+}
+
+/// Run `Tier 1` AST policy scanning, route-guard AST evaluation (`max_fanout_files`), and
+/// 4-rule function rename reconciliation across `changed_files` (`AC-05.2`).
+pub fn reconcile_tier1_ast_diff(
+    changed_files: &[Tier1ChangedFile],
+    policy_rules: &[CompiledAstPolicyRule],
+    cfg: &Tier1AstDiffConfig,
+) -> Tier1AstDiffReport {
+    let mut all_base_fns: Vec<ExtractedAstFunction> = Vec::new();
+    let mut all_head_fns: Vec<ExtractedAstFunction> = Vec::new();
+    // Key `(file_path, symbol_name, rule_id)` -> violation count in BASE
+    let mut base_fn_violation_counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    let mut raw_head_violations: Vec<AstRuleViolation> = Vec::new();
+
+    let mut route_files_evaluated = Vec::new();
+    let mut skipped_unrelated_route_files = Vec::new();
+    let mut fanout_limit_reached = false;
+
+    for cf in changed_files {
+        let Some(head_src) = cf.head_source.as_deref() else {
+            // Deleted file in HEAD -> extract BASE functions in case a symbol was moved to another file!
+            if let (Some(bp), Some(bs)) = (cf.base_path.as_deref(), cf.base_source.as_deref()) {
+                all_base_fns.extend(extract_ast_functions_from_source(bp, bs));
+                for v in scan_source_with_ast_rules(bp, bs, policy_rules) {
+                    if let Some(fn_name) = v.enclosing_function {
+                        *base_fn_violation_counts
+                            .entry((bp.to_string(), fn_name, v.rule_id))
+                            .or_insert(0) += 1;
+                    }
+                }
+            }
+            continue;
+        };
+
+        // Unchanged file guard (`count_HEAD - count_BASE == 0` on non-route files like `controller.ts`):
+        // never waste AST parse cycles on unchanged files!
+        if cf.base_source.as_deref() == Some(head_src)
+            && cf.base_path.as_deref().unwrap_or(&cf.head_path) == cf.head_path
+        {
+            skipped_unrelated_route_files.push(cf.head_path.clone());
+            continue;
+        }
+
+        let base_path = cf.base_path.as_deref().unwrap_or(&cf.head_path);
+        if let Some(bs) = cf.base_source.as_deref() {
+            all_base_fns.extend(extract_ast_functions_from_source(base_path, bs));
+            for v in scan_source_with_ast_rules(base_path, bs, policy_rules) {
+                if let Some(fn_name) = v.enclosing_function {
+                    *base_fn_violation_counts
+                        .entry((base_path.to_string(), fn_name, v.rule_id))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+
+        all_head_fns.extend(extract_ast_functions_from_source(&cf.head_path, head_src));
+        raw_head_violations.extend(scan_source_with_ast_rules(
+            &cf.head_path,
+            head_src,
+            policy_rules,
+        ));
+
+        // Route-guard AST evaluation strictly scoped to `ROUTE_GUARD_TARGET_GLOBS` and `max_fanout_files`.
+        if is_route_guard_target_path(&cf.head_path) {
+            if route_files_evaluated.len() < cfg.max_fanout_files {
+                route_files_evaluated.push(cf.head_path.clone());
+                raw_head_violations.extend(evaluate_route_guard_removal_on_file(
+                    &cf.head_path,
+                    cf.base_source.as_deref(),
+                    head_src,
+                ));
+            } else {
+                fanout_limit_reached = true;
+            }
+        } else {
+            skipped_unrelated_route_files.push(cf.head_path.clone());
+        }
+    }
+
+    let (bipartite_pairs, moved_symbol_candidates) =
+        match_renamed_functions_bipartite(&all_base_fns, &all_head_fns, cfg);
+
+    // Map `(head_file, head_symbol)` -> matched `(base_fn_idx, head_fn_idx, jaccard)`
+    let mut head_to_base_match: BTreeMap<(String, String), (usize, usize, f64)> = BTreeMap::new();
+    let mut matched_renames = Vec::new();
+    for (bi, hi, jaccard) in bipartite_pairs {
+        let bf = &all_base_fns[bi];
+        let hf = &all_head_fns[hi];
+        head_to_base_match.insert((hf.file_path.clone(), hf.symbol_name.clone()), (bi, hi, jaccard));
+        matched_renames.push(MatchedFunctionRename {
+            base_file: bf.file_path.clone(),
+            base_symbol: bf.symbol_name.clone(),
+            head_file: hf.file_path.clone(),
+            head_symbol: hf.symbol_name.clone(),
+            jaccard,
+            base_ast_nodes: bf.ast_nodes,
+            head_ast_nodes: hf.ast_nodes,
+            head_normalized_tokens: hf.normalized_tokens.len(),
+        });
+    }
+
+    // Lookup `(head_file, head_symbol)` -> `&ExtractedAstFunction` to count short-wrapper blocks.
+    let head_fn_lookup: BTreeMap<(&str, &str), &ExtractedAstFunction> = all_head_fns
+        .iter()
+        .map(|f| ((f.file_path.as_str(), f.symbol_name.as_str()), f))
+        .collect();
+
+    let mut remaining_exempt_budget = base_fn_violation_counts;
+    let mut blocking_violations = Vec::new();
+    let mut exempted_legacy_violations = Vec::new();
+    let mut short_wrapper_blocks = 0usize;
+
+    for v in raw_head_violations {
+        let Some(ref head_sym) = v.enclosing_function else {
+            blocking_violations.push(v);
+            continue;
+        };
+
+        if let Some(hf) = head_fn_lookup.get(&(v.file_path.as_str(), head_sym.as_str())) {
+            if !hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens) {
+                short_wrapper_blocks += 1;
+                blocking_violations.push(v);
+                continue;
+            }
+        }
+
+        let Some(&(bi, hi, _jaccard)) =
+            head_to_base_match.get(&(v.file_path.clone(), head_sym.clone()))
+        else {
+            blocking_violations.push(v);
+            continue;
+        };
+
+        let bf = &all_base_fns[bi];
+        let hf = &all_head_fns[hi];
+
+        // Rule 3 guard: if `HEAD` introduced any new taint source or dangerous sink class
+        // that did not exist in the matched `BASE` function, never exempt!
+        let introduced_new_taint_or_sink = hf
+            .taint_and_sink_classes
+            .iter()
+            .any(|cls| !bf.taint_and_sink_classes.contains(cls));
+        if introduced_new_taint_or_sink {
+            blocking_violations.push(v);
+            continue;
+        }
+
+        let budget_key = (bf.file_path.clone(), bf.symbol_name.clone(), v.rule_id.clone());
+        if let Some(rem) = remaining_exempt_budget.get_mut(&budget_key) {
+            if *rem > 0 {
+                *rem -= 1;
+                exempted_legacy_violations.push(v);
+                continue;
+            }
+        }
+
+        blocking_violations.push(v);
+    }
+
+    Tier1AstDiffReport {
+        blocking_violations,
+        exempted_legacy_violations,
+        matched_renames,
+        moved_symbol_candidates,
+        short_wrapper_blocks,
+        route_files_evaluated,
+        skipped_unrelated_route_files,
+        fanout_limit_reached,
+    }
+}

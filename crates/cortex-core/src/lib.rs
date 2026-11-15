@@ -1,4 +1,4 @@
-//! CORTEX-OS `v3.3-FINAL` Core Systems, Storage, Epistemic U-Gate & Exocortex Engine (`EP-01`..`EP-03`).
+//! CORTEX-OS `v3.3-FINAL` Core Systems, Storage, Epistemic U-Gate, Exocortex & Stateless CI Engine (`EP-01`..`EP-05`).
 //!
 //! Modules:
 //! - [`schema`]: Frozen `cortex.sqlite` (§4.3) and `cortex_code.sqlite` (§4.4) DDL + domain models.
@@ -22,9 +22,17 @@
 //!   `NODE_OPTIONS` memory budget selector, and `10s` debounce + `singleflight` coordinator (`AC-04.2`).
 //! - [`critic`]: `.cortex-pack` loader, deterministic `<= 2` pack Tag Router, and `3-Hop` Chess Critic
 //!   post-filter (`MIN_CRITIC_CONFIDENCE = 0.75`, `AC-04.1`).
+//! - [`ast_synthesis`]: In-process `ast-grep-core` `--no-ignore` scanner & Blind Dual-Agent rule synthesis
+//!   gate (`EXO-V33-03`, `AC-05.1`).
+//! - [`ci_ast_diff`]: 4-Rule AST symbol rename reconciliation (`Jaccard >= 0.80`, Kuhn-Munkres 1-to-1,
+//!   short-wrapper floor, taint/sink class preservation, `[MOVED_SYMBOL_CANDIDATE]`) & route-guard diff (`AC-05.2`).
+//! - [`scip_assertion`]: `Tier 2` `scip_path_assertion` (`RISK-019-SCIP`) multi-hop (`<= 5`) reachability (`AC-05.2`).
+//! - [`sarif`]: OASIS SARIF `2.1.0` report builder with `codeFlows` for `Tier 1` & `Tier 2` (`AC-05.1`, `AC-05.2`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ast_synthesis;
+pub mod ci_ast_diff;
 pub mod critic;
 pub mod db;
 pub mod exocortex;
@@ -32,12 +40,32 @@ pub mod ipc_auth;
 pub mod md_sync;
 pub mod rcu;
 pub mod retrieval;
+pub mod sarif;
 pub mod schema;
+pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_ingest;
 pub mod tensor;
 pub mod ugate;
 pub mod yaml_lite;
+
+pub use ast_synthesis::{
+    AstRuleViolation, BlindAdversarialTestSuite, BlindSynthesisGateReport, CompiledAstPolicyRule,
+    MAX_POLICY_RULE_YAML_BYTES, MIN_BLIND_MUST_CATCH_SHAPES, ProducerRuleDraft,
+    compute_ast_structural_shape_fingerprint, detect_ast_language_from_path,
+    load_ast_rules_from_dir_nofollow, load_ast_rules_from_yaml_str, parse_support_lang_name,
+    scan_files_with_ast_rules_parallel, scan_source_with_ast_rules,
+    verify_and_stage_blind_synthesized_rule, verify_blind_dual_agent_synthesis,
+};
+pub use ci_ast_diff::{
+    DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,
+    ExtractedAstFunction, MIN_RENAME_JACCARD, MOVED_SYMBOL_MIN_JACCARD, MOVED_SYMBOL_MIN_TOKENS,
+    MOVED_SYMBOL_WARNING_TAG, MatchedFunctionRename, MovedSymbolCandidate,
+    ROUTE_GUARD_TARGET_GLOBS, Tier1AstDiffConfig, Tier1AstDiffReport, Tier1ChangedFile,
+    compute_token_multiset_jaccard, extract_ast_functions_from_source, is_route_guard_target_path,
+    match_renamed_functions_bipartite, normalize_ast_tokens_preserving_taint_sinks,
+    parse_git_rename_map_tsv, reconcile_tier1_ast_diff,
+};
 
 pub use critic::{
     CortexPack, CriticDropReason, CriticEvaluationReport, CriticFilterOutcome, CriticFinding,
@@ -81,11 +109,27 @@ pub use retrieval::{
     RecallResponse, RevokedDecisionHit, execute_hybrid_recall, fts5_joined_search,
     generate_csprng_nonce_hex, rrf_fuse_ranked_lists, sanitize_fts5_query, xml_escape,
 };
+pub use sarif::{
+    CORTEX_INFORMATION_URI, MOVED_SYMBOL_SARIF_RULE_ID, SARIF_SCHEMA_URI, SARIF_VERSION,
+    SarifArtifactLocation, SarifCodeFlow, SarifDriver, SarifLocation, SarifLog, SarifMessage,
+    SarifPhysicalLocation, SarifRegion, SarifReportingConfiguration, SarifReportingDescriptor,
+    SarifResult, SarifRun, SarifThreadFlow, SarifThreadFlowLocation, SarifTool,
+    build_combined_sarif_log, build_tier1_sarif_log, build_tier2_sarif_log,
+    normalize_sarif_artifact_uri, normalize_sarif_level, render_sarif_json_pretty,
+    write_sarif_file_nofollow,
+};
 pub use schema::{
     CORTEX_CODE_SQLITE_DDL, CORTEX_SCHEMA_VERSION, CORTEX_SQLITE_DDL, CONNECTION_INIT_PRAGMAS,
     CortexMeta, EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, NewEdge, NewNode,
     NodeRecord, NodeType, Reversibility, ScipOccurrence, ScipRelationship, ScipSymbol, Sensitivity,
     StageStatus,
+};
+pub use scip_assertion::{
+    MAX_SCIP_ASSERTION_HOPS, ScipAssertionReport, ScipAssertionViolation,
+    ScipAssertionViolationKind, ScipCallGraph, ScipEntrypointSelector, ScipGraphEdge,
+    ScipGraphNode, ScipGraphOccurrence, ScipHopStep, ScipPathAssertionRule, ScipSymbolSelector,
+    evaluate_scip_assertions_diff, load_scip_assertions_from_dir_nofollow,
+    load_scip_assertions_from_yaml_str, scip_symbol_matches_glob,
 };
 pub use scip_cache::{
     SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES, SCIP_DEBOUNCE_WINDOW,
@@ -753,5 +797,31 @@ impl CortexEngine {
             diff_text,
             external_candidates,
         )
+    }
+
+    /// Evaluate `Tier 2` `scip_path_assertion` rules directly against `cortex_code.sqlite` (`AC-05.2`).
+    pub fn evaluate_scip_assertions_on_code_db(
+        &self,
+        rules: &[ScipPathAssertionRule],
+        base_graph_opt: Option<&ScipCallGraph>,
+        head_sources_opt: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> rusqlite::Result<ScipAssertionReport> {
+        let Some(pool) = self.code_pool.as_ref() else {
+            return Ok(ScipAssertionReport {
+                rules_evaluated: rules.len(),
+                entrypoints_checked: 0,
+                head_violations: Vec::new(),
+                base_preexisting_count: 0,
+            });
+        };
+        let conn = pool.acquire()?;
+        let head_graph = ScipCallGraph::from_code_db(&conn)?;
+        Ok(evaluate_scip_assertions_diff(
+            rules,
+            base_graph_opt,
+            &head_graph,
+            None,
+            head_sources_opt,
+        ))
     }
 }

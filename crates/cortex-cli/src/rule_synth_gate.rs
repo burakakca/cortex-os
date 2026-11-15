@@ -1,22 +1,28 @@
-//! Dual-agent in-process `ast-grep-core` rule synthesis gate (`§6.1`, `AC-04.1`).
+//! Blind Dual-Agent in-process `ast-grep-core` rule synthesis gate (`EXO-V33-03`, `§6.1`, `AC-04.1`, `AC-05.1`).
 //!
-//! Enforces strict separation between the rule generator agent and the blind adversarial
+//! Enforces strict separation between the rule producer/generator agent and the blind adversarial
 //! test agent:
-//! 1. `generator_agent_id` and `blind_tester_agent_id` must be non-empty and distinct.
-//! 2. `must_catch` must contain at least `3` distinct non-empty AST syntax variants, and
-//!    every variant must match (`100%` recall).
-//! 3. `must_pass` must contain at least `1` non-empty repository snippet, and every snippet
-//!    must produce `0` matches (`100%` precision / `0` false positives).
-//! 4. Validated candidate rules are staged into `.cortex/rules/<id>.yml` via `O_NOFOLLOW`.
+//! 1. `generator_agent_id` (`producer_agent_id`) and `blind_tester_agent_id` must be non-empty and distinct.
+//! 2. Pattern-blind natural-language `blind_rule_description` must not leak `$METAVAR` / `$$$` syntax or
+//!    the producer's literal `pattern:` string across the blind boundary.
+//! 3. `must_catch` must contain `>= 3` structurally distinct AST variants (`compute_ast_structural_shape_fingerprint`),
+//!    and `100%` of `must_catch` variants must match (`100%` recall).
+//! 4. `must_pass` (`>= 1` snippet) plus optional clean repository files must produce `0` matches (`0` false positives).
+//! 5. Validated candidate rules are staged into `.cortex/rules/<id>.yml` via `O_NOFOLLOW`.
 
 #![forbid(unsafe_code)]
 
-use ast_grep_config::{from_yaml_string, GlobalRules};
+use ast_grep_config::{GlobalRules, from_yaml_string};
 use ast_grep_language::{Language, SupportLang};
+use cortex_core::{
+    BlindAdversarialTestSuite, BlindSynthesisGateReport, ProducerRuleDraft,
+    compute_ast_structural_shape_fingerprint, detect_ast_language_from_path,
+    verify_and_stage_blind_synthesized_rule, verify_blind_dual_agent_synthesis,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -24,11 +30,57 @@ pub const MIN_MUST_CATCH_VARIANTS: usize = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DualAgentRuleBundle {
+    #[serde(alias = "producer_agent_id")]
     pub generator_agent_id: String,
     pub blind_tester_agent_id: String,
     pub rule_yaml: String,
+    #[serde(default, alias = "description")]
+    pub blind_rule_description: Option<String>,
+    #[serde(default)]
+    pub observed_description: Option<String>,
     pub must_catch: Vec<String>,
     pub must_pass: Vec<String>,
+}
+
+/// Flexible JSON envelope accepted by `cortex synthesize-rule --bundle <file>`:
+/// supports either `{ "draft": { ... }, "suite": { ... } }` or flat [`DualAgentRuleBundle`] fields.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum BlindSynthesisBundleEnvelope {
+    Nested {
+        draft: ProducerRuleDraft,
+        suite: BlindAdversarialTestSuite,
+    },
+    Flat(DualAgentRuleBundle),
+}
+
+impl BlindSynthesisBundleEnvelope {
+    pub fn into_draft_and_suite(
+        self,
+        fallback_description: Option<&str>,
+    ) -> (ProducerRuleDraft, BlindAdversarialTestSuite) {
+        match self {
+            Self::Nested { draft, suite } => (draft, suite),
+            Self::Flat(flat) => {
+                let desc = flat
+                    .blind_rule_description
+                    .or_else(|| fallback_description.map(str::to_string))
+                    .unwrap_or_default();
+                let draft = ProducerRuleDraft {
+                    producer_agent_id: flat.generator_agent_id,
+                    rule_yaml: flat.rule_yaml,
+                    blind_rule_description: desc,
+                };
+                let suite = BlindAdversarialTestSuite {
+                    blind_tester_agent_id: flat.blind_tester_agent_id,
+                    observed_description: flat.observed_description,
+                    must_catch: flat.must_catch,
+                    must_pass: flat.must_pass,
+                };
+                (draft, suite)
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -41,10 +93,6 @@ pub struct RuleSynthesisReport {
     pub must_pass_false_positives: usize,
     pub rejection_reasons: Vec<String>,
     pub staged_rule_path: Option<String>,
-}
-
-fn collapse_whitespace_fingerprint(code: &str) -> String {
-    code.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 fn sanitize_rule_slug(rule_id: &str) -> Result<String, String> {
@@ -65,8 +113,34 @@ fn sanitize_rule_slug(rule_id: &str) -> Result<String, String> {
     Ok(slug)
 }
 
-/// Validate a dual-agent `ast-grep` rule bundle strictly in-process (`0` subprocess calls).
+/// Validate a dual-agent `ast-grep` rule bundle strictly in-process (`0` subprocess calls),
+/// enforcing CST structural shape diversity (`compute_ast_structural_shape_fingerprint`).
 pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynthesisReport {
+    if let Some(ref desc) = bundle.blind_rule_description {
+        let draft = ProducerRuleDraft {
+            producer_agent_id: bundle.generator_agent_id.clone(),
+            rule_yaml: bundle.rule_yaml.clone(),
+            blind_rule_description: desc.clone(),
+        };
+        let suite = BlindAdversarialTestSuite {
+            blind_tester_agent_id: bundle.blind_tester_agent_id.clone(),
+            observed_description: bundle.observed_description.clone(),
+            must_catch: bundle.must_catch.clone(),
+            must_pass: bundle.must_pass.clone(),
+        };
+        let core_rep = verify_blind_dual_agent_synthesis(&draft, &suite, &[]);
+        return RuleSynthesisReport {
+            accepted: core_rep.accepted,
+            rule_id: core_rep.rule_id,
+            distinct_must_catch_count: core_rep.distinct_ast_shapes,
+            must_catch_matched: core_rep.must_catch_matched,
+            must_pass_total: core_rep.must_pass_total,
+            must_pass_false_positives: core_rep.must_pass_false_positives,
+            rejection_reasons: core_rep.rejection_reasons,
+            staged_rule_path: core_rep.staged_rule_path,
+        };
+    }
+
     let mut reasons = Vec::new();
     let gen_id = bundle.generator_agent_id.trim();
     let tester_id = bundle.blind_tester_agent_id.trim();
@@ -119,7 +193,7 @@ pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynt
         reasons.push(slug_err);
     }
 
-    let mut distinct_catch_fps = BTreeSet::new();
+    let mut distinct_catch_shapes = BTreeSet::new();
     let mut must_catch_matched = 0usize;
     for (idx, snippet) in bundle.must_catch.iter().enumerate() {
         let clean = snippet.trim();
@@ -127,7 +201,10 @@ pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynt
             reasons.push(format!("must_catch[{idx}] is empty"));
             continue;
         }
-        distinct_catch_fps.insert(collapse_whitespace_fingerprint(clean));
+        distinct_catch_shapes.insert(compute_ast_structural_shape_fingerprint(
+            cfg.language,
+            clean,
+        ));
         let grep = cfg.language.ast_grep(clean);
         let hit_count = grep.root().find_all(&cfg.matcher).count();
         if hit_count > 0 {
@@ -137,7 +214,7 @@ pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynt
         }
     }
 
-    let distinct_must_catch_count = distinct_catch_fps.len();
+    let distinct_must_catch_count = distinct_catch_shapes.len();
     if distinct_must_catch_count < MIN_MUST_CATCH_VARIANTS {
         reasons.push(format!(
             "blind tester must supply >= {MIN_MUST_CATCH_VARIANTS} distinct must_catch AST variants (got {distinct_must_catch_count})"
@@ -198,23 +275,37 @@ pub fn validate_and_stage_rule_bundle(
     let rel_path = format!(".cortex/rules/{slug}.yml");
     let full_path: PathBuf = workspace_root.join(&rel_path);
 
-    let cortex_dir = workspace_root.join(".cortex");
-    if let Ok(meta) = fs::symlink_metadata(&cortex_dir) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing to stage rule under symlinked .cortex directory".to_string());
+    stage_rule_yaml_nofollow(&workspace_root.join(".cortex").join("rules"), &full_path, &bundle.rule_yaml)?;
+    report.staged_rule_path = Some(rel_path);
+    Ok(report)
+}
+
+fn stage_rule_yaml_nofollow(rules_dir: &Path, full_path: &Path, rule_yaml: &str) -> Result<(), String> {
+    if let Some(parent) = rules_dir.parent() {
+        if !parent.as_os_str().is_empty() {
+            if let Ok(meta) = fs::symlink_metadata(parent) {
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: refusing to stage rule under symlinked `{}`",
+                        parent.display()
+                    ));
+                }
+            }
         }
     }
-    let rules_dir = cortex_dir.join("rules");
     fs::DirBuilder::new()
         .recursive(true)
         .mode(0o755)
-        .create(&rules_dir)
+        .create(rules_dir)
         .map_err(|e| format!("failed creating {}: {e}", rules_dir.display()))?;
 
-    let rules_meta = fs::symlink_metadata(&rules_dir)
+    let rules_meta = fs::symlink_metadata(rules_dir)
         .map_err(|e| format!("symlink_metadata failed on {}: {e}", rules_dir.display()))?;
     if !rules_meta.is_dir() || rules_meta.file_type().is_symlink() {
-        return Err("refusing to stage rule under symlinked .cortex/rules directory".to_string());
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing to stage rule under symlinked `{}`",
+            rules_dir.display()
+        ));
     }
 
     let mut opts = OpenOptions::new();
@@ -223,16 +314,141 @@ pub fn validate_and_stage_rule_bundle(
         .truncate(true)
         .mode(0o644)
         .custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts
-        .open(&full_path)
-        .map_err(|e| format!("failed opening {} with O_NOFOLLOW: {e}", full_path.display()))?;
-    f.write_all(bundle.rule_yaml.as_bytes())
+    let mut f = opts.open(full_path).map_err(|e| {
+        format!(
+            "POLICY_TAMPER_DETECTED: failed opening {} with O_NOFOLLOW: {e}",
+            full_path.display()
+        )
+    })?;
+    f.write_all(rule_yaml.as_bytes())
         .map_err(|e| format!("failed writing {}: {e}", full_path.display()))?;
     f.sync_all()
         .map_err(|e| format!("failed syncing {}: {e}", full_path.display()))?;
+    Ok(())
+}
 
-    report.staged_rule_path = Some(rel_path);
-    Ok(report)
+/// Collect regular AST source files under `clean_dir` via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`
+/// (capped at `256` files, `512 KiB` each) for `0`-false-positive corpus verification.
+pub fn collect_clean_corpus_files_nofollow(clean_dir: &Path) -> Result<Vec<(String, String)>, String> {
+    let meta = fs::symlink_metadata(clean_dir)
+        .map_err(|e| format!("failed inspecting `--clean-dir` `{}`: {e}", clean_dir.display()))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked `--clean-dir` `{}`",
+            clean_dir.display()
+        ));
+    }
+    if !meta.is_dir() {
+        return Err(format!(
+            "`--clean-dir` `{}` is not a directory",
+            clean_dir.display()
+        ));
+    }
+
+    let mut out = Vec::new();
+    collect_clean_recursive(clean_dir, clean_dir, 0, &mut out)?;
+    out.sort_by(|a, b| a.0.cmp(&b.0));
+    Ok(out)
+}
+
+fn collect_clean_recursive(
+    root: &Path,
+    cur: &Path,
+    depth: usize,
+    out: &mut Vec<(String, String)>,
+) -> Result<(), String> {
+    if depth > 8 || out.len() >= 256 {
+        return Ok(());
+    }
+    let entries =
+        fs::read_dir(cur).map_err(|e| format!("failed reading `{}`: {e}", cur.display()))?;
+    for entry_res in entries {
+        if out.len() >= 256 {
+            break;
+        }
+        let entry = entry_res.map_err(|e| format!("dir entry error: {e}"))?;
+        let name = entry.file_name();
+        let name_str = name.to_string_lossy();
+        if matches!(
+            name_str.as_ref(),
+            ".git" | "target" | "node_modules" | ".cortex"
+        ) {
+            continue;
+        }
+        let ft = entry
+            .file_type()
+            .map_err(|e| format!("file_type error: {e}"))?;
+        if ft.is_symlink() {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: refusing symlink `{}` inside `--clean-dir`",
+                entry.path().display()
+            ));
+        }
+        let path = entry.path();
+        if ft.is_dir() {
+            collect_clean_recursive(root, &path, depth + 1, out)?;
+        } else if ft.is_file() {
+            let rel = path
+                .strip_prefix(root)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            if detect_ast_language_from_path(&rel).is_none() {
+                continue;
+            }
+            let mut opts = OpenOptions::new();
+            opts.read(true)
+                .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+            let f = opts
+                .open(&path)
+                .map_err(|e| format!("failed opening `{}`: {e}", path.display()))?;
+            let mut buf = Vec::new();
+            f.take(512 * 1024 + 1)
+                .read_to_end(&mut buf)
+                .map_err(|e| format!("failed reading `{}`: {e}", path.display()))?;
+            if buf.len() <= 512 * 1024 {
+                if let Ok(text) = String::from_utf8(buf) {
+                    out.push((rel, text));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Execute the full Sprint 4 Blind Dual-Agent `cortex synthesize-rule` gate (`EXO-V33-03`).
+///
+/// When `no_stage` is `false` and `report.accepted == true`, stages `<slug>.yml` into `out_dir_opt`
+/// (if provided) or `<workspace_root>/.cortex/rules/<slug>.yml` via `O_NOFOLLOW`.
+pub fn execute_blind_rule_synthesis_gate(
+    workspace_root: &Path,
+    out_dir_opt: Option<&Path>,
+    no_stage: bool,
+    draft: &ProducerRuleDraft,
+    suite: &BlindAdversarialTestSuite,
+    clean_repo_files: &[(String, String)],
+) -> Result<BlindSynthesisGateReport, String> {
+    if no_stage {
+        return Ok(verify_blind_dual_agent_synthesis(
+            draft,
+            suite,
+            clean_repo_files,
+        ));
+    }
+
+    if let Some(custom_out_dir) = out_dir_opt {
+        let mut report = verify_blind_dual_agent_synthesis(draft, suite, clean_repo_files);
+        if !report.accepted {
+            return Ok(report);
+        }
+        let slug = sanitize_rule_slug(&report.rule_id)?;
+        let full_path = custom_out_dir.join(format!("{slug}.yml"));
+        stage_rule_yaml_nofollow(custom_out_dir, &full_path, &draft.rule_yaml)?;
+        report.staged_rule_path = Some(full_path.display().to_string());
+        return Ok(report);
+    }
+
+    verify_and_stage_blind_synthesized_rule(workspace_root, draft, suite, clean_repo_files)
 }
 
 #[cfg(test)]
@@ -253,6 +469,8 @@ message: Raw SQL execution is forbidden; use bound parameters.
             generator_agent_id: "rule-gen-alpha".to_string(),
             blind_tester_agent_id: "blind-adv-beta".to_string(),
             rule_yaml: yaml.to_string(),
+            blind_rule_description: None,
+            observed_description: None,
             must_catch: vec![
                 "fn a() { raw_sql_exec(q); }".to_string(),
                 "fn b() { let _ = raw_sql_exec(\"SELECT 1\"); }".to_string(),
@@ -267,6 +485,8 @@ message: Raw SQL execution is forbidden; use bound parameters.
             generator_agent_id: "agent-same".to_string(),
             blind_tester_agent_id: "agent-same".to_string(),
             rule_yaml: yaml.to_string(),
+            blind_rule_description: None,
+            observed_description: None,
             must_catch: vec![
                 "fn a() { raw_sql_exec(q); }".to_string(),
                 "fn b() { let _ = raw_sql_exec(\"SELECT 1\"); }".to_string(),
@@ -276,11 +496,16 @@ message: Raw SQL execution is forbidden; use bound parameters.
         };
         assert!(!validate_dual_agent_rule_bundle(&same_agent).accepted);
 
-        // 3. 3 distinct variants + clean must_pass -> accepted!
+        // 3. 3 distinct CST shapes + clean must_pass -> accepted!
         let valid = DualAgentRuleBundle {
             generator_agent_id: "rule-gen-alpha".to_string(),
             blind_tester_agent_id: "blind-adv-beta".to_string(),
             rule_yaml: yaml.to_string(),
+            blind_rule_description: Some(
+                "Forbid direct calls to raw_sql_exec in Rust database handlers; require parameterized queries."
+                    .to_string(),
+            ),
+            observed_description: None,
             must_catch: vec![
                 "fn a() { raw_sql_exec(q); }".to_string(),
                 "fn b() { let _ = raw_sql_exec(\"SELECT 1\"); }".to_string(),

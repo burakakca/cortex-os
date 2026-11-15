@@ -7,13 +7,15 @@ use cortex_cli::calibrate::{
     build_constitution_from_choices, default_dilemma_choices, parse_dilemma_answers,
     prompt_interactive_dilemmas, write_constitution_yaml,
 };
+use cortex_cli::ci_check::{CiCheckOptions, execute_ci_check};
 use cortex_cli::cli::{
-    AdrSubcommand, ApproveArgs, BootstrapArgs, CalibrateArgs, Cli, Commands, CriticArgs, DecideArgs,
-    EvalArgs, HookAgyArgs, HookAgyEvent, IngestHookArgs, McpStdioArgs, RecallArgs, ScipArgs,
-    ScipSubcommand, ServeArgs, StatusArgs, ToolchainSubcommand,
+    AdrSubcommand, ApproveArgs, BootstrapArgs, CalibrateArgs, CiCheckArgs, Cli, Commands,
+    CriticArgs, DecideArgs, EvalArgs, HookAgyArgs, HookAgyEvent, IngestHookArgs, McpStdioArgs,
+    RecallArgs, ScipArgs, ScipSubcommand, ServeArgs, StatusArgs, SynthesizeRuleArgs,
+    ToolchainSubcommand,
 };
 use cortex_cli::eval_cmd::run_sprint2_evaluation;
-use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
+use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use cortex_cli::hook_agy::{
     decide_stop_action, effective_hook_workspace, evaluate_pre_tool_use_payload,
     extract_transcript_utterances, format_pre_invocation_output,
@@ -26,7 +28,10 @@ use cortex_cli::ipc::{
     RunScipRequest,
 };
 use cortex_cli::mcp_stdio::{run_mcp_stdio_loop, McpBridgeConfig};
-use cortex_cli::rule_synth_gate::{DualAgentRuleBundle, validate_and_stage_rule_bundle};
+use cortex_cli::rule_synth_gate::{
+    BlindSynthesisBundleEnvelope, DualAgentRuleBundle, collect_clean_corpus_files_nofollow,
+    execute_blind_rule_synthesis_gate, validate_and_stage_rule_bundle,
+};
 use cortex_cli::runtime_init::{
     active_quant_profile_id, build_tokio_runtime, init_cortex_runtimes,
     verify_in_process_ast_engine, CommandInitPolicy, SubcommandLazyResource,
@@ -41,8 +46,9 @@ use cortex_core::ipc_auth::{
     ensure_ws_cap_token, resolve_cortex_git_token_path, validate_scip_relative_path,
 };
 use cortex_core::{
-    CortexEngine, CriticFinding, CriticPackError, HumanDecideRequest, IndexedNode, IngestOrigin,
-    NodeType, Reversibility, SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES, Sensitivity,
+    BlindAdversarialTestSuite, CortexEngine, CriticFinding, CriticPackError, HumanDecideRequest,
+    IndexedNode, IngestOrigin, NodeType, ProducerRuleDraft, Reversibility,
+    SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES, Sensitivity,
     load_packs_from_dir_nofollow,
 };
 use serde_json::{json, Value};
@@ -278,25 +284,11 @@ fn main() -> ExitCode {
         }
         Commands::CiCheck(args) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
-            if args.tier != 1 && args.tier != 2 {
-                eprintln!("invalid --tier {} (expected 1 or 2)", args.tier);
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
-            if let Ok(cwd) = std::env::current_dir() {
-                if let Err(code) = check_not_shallow_repo(&cwd) {
-                    return ExitCode::from(code);
-                }
-            }
-            if let Err(err) = verify_in_process_ast_engine() {
-                eprintln!("in-process AST engine error: {err}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-            }
-            println!(
-                "cortex ci-check (Sprint 4 stub): tier={} stateless gate ready (heavy_inits={})",
-                args.tier,
-                heavy_gate.init_call_count()
-            );
-            ExitCode::from(EXIT_OK)
+            run_ci_check_cli(args, &heavy_gate)
+        }
+        Commands::SynthesizeRule(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            run_synthesize_rule_cli(args, &heavy_gate)
         }
         Commands::HookAgy(args) => run_hook_agy_cli(args, &heavy_gate),
         Commands::McpStdio(args) => {
@@ -402,6 +394,250 @@ fn main() -> ExitCode {
                         }
                     }
                 }
+            }
+        }
+    }
+}
+
+fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    if let Err(err) = verify_in_process_ast_engine() {
+        eprintln!("in-process AST engine error: {err}");
+        return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+    }
+
+    let opts = CiCheckOptions {
+        workspace: ws,
+        tier: args.tier,
+        base: args.base,
+        head: args.head,
+        head_tree: args.head_tree,
+        policy_dir: args.policy_dir,
+        rename_map: args.rename_map,
+        max_fanout_files: args.max_fanout_files,
+        min_ast_nodes: args.min_ast_nodes,
+        min_normalized_tokens: args.min_normalized_tokens,
+        base_scip: args.base_scip,
+        head_scip: args.head_scip,
+        no_ignore: args.no_ignore,
+        policy_approved: args.policy_approved,
+        suppression_approved: args.suppression_approved,
+        sarif_out: args.sarif_out,
+        ci_ephemeral: args.ci_ephemeral,
+        offline: args.offline,
+        json: args.json,
+        heavy_inits: heavy_gate.init_call_count(),
+    };
+
+    let report = execute_ci_check(&opts);
+
+    for warn in &report.provisional_quarantine_warnings {
+        eprintln!("WARNING: {warn}");
+    }
+    for mv in &report.moved_symbol_candidates {
+        eprintln!("WARNING: {}", mv.warning_message);
+    }
+
+    if args.json {
+        if let Ok(s) = serde_json::to_string_pretty(&report) {
+            println!("{s}");
+        }
+    } else if report.exit_code == EXIT_OK {
+        println!(
+            "cortex ci-check: OK (tier={}, rules={}, changed_files={}, exempted_renames={}, moved_candidates={}, heavy_inits={})",
+            report.tier,
+            report.rules_loaded,
+            report.changed_files_count,
+            report.tier1_exempted_legacy_count,
+            report.moved_symbol_candidates.len(),
+            report.heavy_inits
+        );
+    } else {
+        if let Some(ref msg) = report.error_message {
+            eprintln!("{msg}");
+        }
+        for v in &report.tier1_blocking_violations {
+            eprintln!(
+                "  - [{} / {}] {}:{}:{}: {}",
+                v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message
+            );
+        }
+        for sv in &report.tier2_blocking_violations {
+            eprintln!(
+                "  - [{} / {}] {}:{}: {}",
+                sv.rule_id, sv.severity, sv.entrypoint_file, sv.entrypoint_line, sv.message
+            );
+        }
+    }
+
+    ExitCode::from(report.exit_code)
+}
+
+fn read_nofollow_utf8_with_tamper_code(path: &Path, max_bytes: u64) -> Result<String, (ExitCode, String)> {
+    if let Ok(meta) = fs::symlink_metadata(path) {
+        if meta.file_type().is_symlink() {
+            return Err((
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked input `{}`",
+                    path.display()
+                ),
+            ));
+        }
+    }
+    read_nofollow_utf8_bounded(path, max_bytes).map_err(|e| {
+        if e.contains("Symbolic link loop")
+            || e.contains("Too many levels of symbolic links")
+            || e.contains("not a regular file")
+            || e.contains("Permission denied")
+        {
+            (
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                format!("POLICY_TAMPER_DETECTED: {e}"),
+            )
+        } else {
+            (ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), e)
+        }
+    })
+}
+
+fn run_synthesize_rule_cli(
+    args: SynthesizeRuleArgs,
+    heavy_gate: &SubcommandLazyResource<()>,
+) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    if let Err(err) = verify_in_process_ast_engine() {
+        eprintln!("in-process AST engine error: {err}");
+        return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+    }
+
+    let bundle_path_opt = args.bundle.or(args.bundle_pos);
+    let (draft, suite) = if let Some(ref bp) = bundle_path_opt {
+        let raw = match read_nofollow_utf8_with_tamper_code(bp, 2 * 1024 * 1024) {
+            Ok(s) => s,
+            Err((code, msg)) => {
+                eprintln!("cortex synthesize-rule bundle error: {msg}");
+                return code;
+            }
+        };
+        let env: BlindSynthesisBundleEnvelope = match serde_json::from_str(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("invalid synthesis bundle JSON: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
+        env.into_draft_and_suite(args.description.as_deref())
+    } else {
+        let Some(raw_rule_spec) = args.rule_yaml.as_deref() else {
+            eprintln!(
+                "cortex synthesize-rule requires either `--bundle <json>` or `--rule-yaml <file_or_yaml>`"
+            );
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        };
+        let candidate_path = Path::new(raw_rule_spec);
+        let rule_yaml = if fs::symlink_metadata(candidate_path).is_ok() {
+            match read_nofollow_utf8_with_tamper_code(candidate_path, 256 * 1024) {
+                Ok(s) => s,
+                Err((code, msg)) => {
+                    eprintln!("cortex synthesize-rule --rule-yaml error: {msg}");
+                    return code;
+                }
+            }
+        } else {
+            raw_rule_spec.to_string()
+        };
+
+        let draft = ProducerRuleDraft {
+            producer_agent_id: args.generator_id.unwrap_or_default(),
+            rule_yaml,
+            blind_rule_description: args.description.unwrap_or_default(),
+        };
+        let suite = BlindAdversarialTestSuite {
+            blind_tester_agent_id: args.tester_id.unwrap_or_default(),
+            observed_description: None,
+            must_catch: args.must_catch,
+            must_pass: args.must_pass,
+        };
+        (draft, suite)
+    };
+
+    let clean_files = if let Some(ref clean_dir) = args.clean_dir {
+        match collect_clean_corpus_files_nofollow(clean_dir) {
+            Ok(files) => files,
+            Err(msg) => {
+                eprintln!("cortex synthesize-rule --clean-dir error: {msg}");
+                return if msg.contains("POLICY_TAMPER_DETECTED") {
+                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+                } else {
+                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+                };
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    match execute_blind_rule_synthesis_gate(
+        &ws,
+        args.out_dir.as_deref(),
+        args.no_stage,
+        &draft,
+        &suite,
+        &clean_files,
+    ) {
+        Ok(report) => {
+            if args.json {
+                let mut val = serde_json::to_value(&report).unwrap_or_else(|_| json!({}));
+                if let Some(obj) = val.as_object_mut() {
+                    obj.insert("heavy_inits".to_string(), json!(heavy_gate.init_call_count()));
+                }
+                if let Ok(s) = serde_json::to_string_pretty(&val) {
+                    println!("{s}");
+                }
+            } else if report.accepted {
+                println!(
+                    "cortex synthesize-rule: ACCEPTED rule='{}' (distinct_shapes={}, must_catch={}/{}, must_pass={}, clean_repo_files={}, staged={}, heavy_inits={})",
+                    report.rule_id,
+                    report.distinct_ast_shapes,
+                    report.must_catch_matched,
+                    report.total_must_catch,
+                    report.must_pass_total,
+                    report.repo_files_checked,
+                    report.staged_rule_path.as_deref().unwrap_or("<no-stage>"),
+                    heavy_gate.init_call_count()
+                );
+            } else {
+                eprintln!(
+                    "cortex synthesize-rule: REJECTED rule='{}': {}",
+                    report.rule_id,
+                    report.rejection_reasons.join("; ")
+                );
+            }
+            if report.accepted {
+                ExitCode::from(EXIT_OK)
+            } else {
+                ExitCode::from(EXIT_CI_VIOLATION)
+            }
+        }
+        Err(msg) => {
+            eprintln!("cortex synthesize-rule staging failed: {msg}");
+            if msg.contains("POLICY_TAMPER_DETECTED") || msg.contains("symlink") {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
             }
         }
     }
