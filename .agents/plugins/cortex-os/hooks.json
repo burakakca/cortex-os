@@ -1,0 +1,30 @@
+{
+  "cortex-os-governance": {
+    "PreInvocation": [
+      {
+        "command": "cortex hook-agy pre-invocation",
+        "timeout": 5,
+        "type": "command"
+      }
+    ],
+    "PreToolUse": [
+      {
+        "hooks": [
+          {
+            "command": "cortex hook-agy pre-tool-use",
+            "timeout": 5,
+            "type": "command"
+          }
+        ],
+        "matcher": "run_command|edit_file|write_file"
+      }
+    ],
+    "Stop": [
+      {
+        "command": "cortex hook-agy stop",
+        "timeout": 20,
+        "type": "command"
+      }
+    ]
+  }
+}

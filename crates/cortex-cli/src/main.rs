@@ -2,7 +2,7 @@
 
 use clap::Parser;
 use cortex_cli::adr::stamp_staged_adr_files;
-use cortex_cli::bootstrap::{generate_bootstrap_packages, verify_antigravity_plugin_layout};
+use cortex_cli::bootstrap::generate_bootstrap_packages;
 use cortex_cli::calibrate::{
     build_constitution_from_choices, default_dilemma_choices, parse_dilemma_answers,
     prompt_interactive_dilemmas, write_constitution_yaml,
@@ -11,10 +11,11 @@ use cortex_cli::ci_check::{CiCheckOptions, execute_ci_check};
 use cortex_cli::cli::{
     AdrSubcommand, ApproveArgs, BootstrapArgs, CalibrateArgs, CiCheckArgs, Cli, Commands,
     CriticArgs, DecideArgs, EvalArgs, HookAgyArgs, HookAgyEvent, IngestHookArgs, McpStdioArgs,
-    RecallArgs, ScipArgs, ScipSubcommand, ServeArgs, StatusArgs, SynthesizeRuleArgs,
-    ToolchainSubcommand,
+    OrchestrateArgs, RecallArgs, ScipArgs, ScipSubcommand, ServeArgs, StatusArgs,
+    SynthesizeRuleArgs, ToolchainSubcommand,
 };
-use cortex_cli::eval_cmd::run_sprint2_evaluation;
+use cortex_cli::doctor::{DoctorOptions, execute_doctor_checks};
+use cortex_cli::eval_cmd::run_full_evaluation;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use cortex_cli::hook_agy::{
     decide_stop_action, effective_hook_workspace, evaluate_pre_tool_use_payload,
@@ -28,6 +29,7 @@ use cortex_cli::ipc::{
     RunScipRequest,
 };
 use cortex_cli::mcp_stdio::{run_mcp_stdio_loop, McpBridgeConfig};
+use cortex_cli::orchestrate::{OrchestrateOptions, execute_orchestrate};
 use cortex_cli::rule_synth_gate::{
     BlindSynthesisBundleEnvelope, DualAgentRuleBundle, collect_clean_corpus_files_nofollow,
     execute_blind_rule_synthesis_gate, validate_and_stage_rule_bundle,
@@ -241,46 +243,46 @@ fn main() -> ExitCode {
                     return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
                 }
             };
-            if let Err(code) = check_not_shallow_repo(&ws) {
-                return ExitCode::from(code);
-            }
-            if let Err(err) = verify_in_process_ast_engine() {
-                eprintln!("DOC-02 failed: {err}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-            }
-            if let Err(err) = run_hook_agy_self_test() {
-                eprintln!("DOC-08 hook-agy self-test failed: {err}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            let agy_plugin_present = match verify_antigravity_plugin_layout(&ws) {
-                Ok(present) => present,
-                Err(err) => {
-                    eprintln!("{err}");
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
-            };
-
-            let default_egress = resolve_client_egress_mode(None, false);
+            let cortex_home = args.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
+            let report = execute_doctor_checks(&DoctorOptions {
+                workspace: ws,
+                cortex_home,
+                socket_override: args.socket,
+                heavy_inits: heavy_gate.init_call_count(),
+            });
             if args.json {
-                let doc_json = json!({
-                    "status": "ok",
-                    "profile": active_quant_profile_id(),
-                    "ast_grep": "in_process",
-                    "fail_closed_egress": default_egress,
-                    "doc08_antigravity_plugin": if agy_plugin_present { "verified" } else { "absent" },
-                    "heavy_inits": heavy_gate.init_call_count()
-                });
-                println!("{doc_json}");
+                if let Ok(compact) = serde_json::to_string(&report) {
+                    println!("{compact}");
+                }
+                if report.exit_code != EXIT_OK {
+                    if let Some(ref msg) = report.error_message {
+                        eprintln!("{msg}");
+                    }
+                }
             } else {
-                println!(
-                    "cortex doctor: OK (profile={}, ast-grep=in-process, default_egress={}, doc08_agy_plugin={}, heavy_inits={})",
-                    active_quant_profile_id(),
-                    default_egress,
-                    if agy_plugin_present { "verified" } else { "absent" },
-                    heavy_gate.init_call_count()
-                );
+                for chk in &report.checks {
+                    println!(
+                        "[{}] {} ({}): {}",
+                        chk.id, chk.title, chk.status, chk.detail
+                    );
+                    if let Some(ref rem) = chk.remediation {
+                        eprintln!("  remediation: {rem}");
+                    }
+                }
+                if report.exit_code == EXIT_OK {
+                    println!(
+                        "cortex doctor: OK (profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, heavy_inits={})",
+                        report.profile,
+                        report.ast_grep,
+                        report.fail_closed_egress,
+                        report.doc08_antigravity_plugin,
+                        report.heavy_inits
+                    );
+                } else if let Some(ref msg) = report.error_message {
+                    eprintln!("cortex doctor: FAILED — {msg}");
+                }
             }
-            ExitCode::from(EXIT_OK)
+            ExitCode::from(report.exit_code)
         }
         Commands::CiCheck(args) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
@@ -349,54 +351,154 @@ fn main() -> ExitCode {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
             run_critic_cli(args)
         }
-        Commands::Orchestrate(_) => {
-            println!("cortex orchestrate: Sprint 5 (`EP-06`) subcommand stub");
-            ExitCode::from(EXIT_OK)
+        Commands::Orchestrate(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_orchestrate_cli(args)
         }
         Commands::Toolchain(tc) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
             match tc.action {
                 ToolchainSubcommand::Install {
                     tool,
+                    all,
                     lockfile,
                     platform,
                     archive,
                     dest_root,
                     json,
                 } => {
-                    let opts = cortex_cli::toolchain::ToolchainInstallOptions {
-                        tool,
-                        lockfile_path: lockfile,
-                        platform_override: platform,
-                        archive_override: archive,
-                        dest_root_override: dest_root,
-                    };
-                    match cortex_cli::toolchain::install_toolchain_artifact(&opts) {
-                        Ok(receipt) => {
-                            if json {
-                                if let Ok(s) = serde_json::to_string_pretty(&receipt) {
-                                    println!("{s}");
+                    let target_tools: Vec<String> = match (tool, all) {
+                        (Some(t), false) => vec![t],
+                        (None, true) => {
+                            match cortex_cli::toolchain::load_toolchain_lockfile(&lockfile) {
+                                Ok(lock) => lock.tools.keys().cloned().collect(),
+                                Err(err) => {
+                                    eprintln!("{err}");
+                                    return ExitCode::from(err.exit_code());
                                 }
-                            } else {
-                                println!(
-                                    "OK: Verified {} ({}) sha256={} into {}",
-                                    receipt.tool,
-                                    receipt.platform,
-                                    receipt.sha256,
-                                    receipt.installed_dir.display()
-                                );
                             }
-                            ExitCode::from(EXIT_OK)
                         }
-                        Err(err) => {
-                            eprintln!("{err}");
-                            ExitCode::from(err.exit_code())
+                        _ => {
+                            eprintln!(
+                                "cortex toolchain install requires `<tool>` or `--all` (not both)"
+                            );
+                            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                        }
+                    };
+                    let mut receipts = Vec::new();
+                    for t_name in target_tools {
+                        let opts = cortex_cli::toolchain::ToolchainInstallOptions {
+                            tool: t_name,
+                            lockfile_path: lockfile.clone(),
+                            platform_override: platform.clone(),
+                            archive_override: archive.clone(),
+                            dest_root_override: dest_root.clone(),
+                        };
+                        match cortex_cli::toolchain::install_toolchain_artifact(&opts) {
+                            Ok(receipt) => receipts.push(receipt),
+                            Err(err) => {
+                                eprintln!("{err}");
+                                return ExitCode::from(err.exit_code());
+                            }
                         }
                     }
+                    if json {
+                        if receipts.len() == 1 {
+                            if let Ok(s) = serde_json::to_string_pretty(&receipts[0]) {
+                                println!("{s}");
+                            }
+                        } else if let Ok(s) = serde_json::to_string_pretty(&receipts) {
+                            println!("{s}");
+                        }
+                    } else {
+                        for receipt in &receipts {
+                            println!(
+                                "OK: Verified {} v{} ({}) sha256={} into {}",
+                                receipt.tool,
+                                receipt.version,
+                                receipt.platform,
+                                receipt.sha256,
+                                receipt.installed_dir.display()
+                            );
+                        }
+                    }
+                    ExitCode::from(EXIT_OK)
                 }
             }
         }
     }
+}
+
+fn resolve_strict_orchestrate_cortex_home(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
+    if let Some(p) = explicit {
+        return Ok(p);
+    }
+    if let Some(ch) = std::env::var_os("CORTEX_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(ch));
+    }
+    if let Some(home) = resolve_home_dir_opt() {
+        return Ok(home.join(".cortex"));
+    }
+    Err("neither `--cortex-home`, `CORTEX_HOME`, nor `HOME` is set (refusing `/tmp` fallback)".to_string())
+}
+
+fn run_orchestrate_cli(args: OrchestrateArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let cortex_home = match resolve_strict_orchestrate_cortex_home(args.cortex_home) {
+        Ok(h) => h,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let report = execute_orchestrate(&OrchestrateOptions {
+        workspace: ws,
+        cortex_home,
+        runner: args.runner,
+        cmd: args.cmd,
+        base: args.base,
+        base_scip: args.base_scip,
+        head_scip: args.head_scip,
+        max_retries: args.max_retries,
+        test_cmd: args.test_cmd,
+        srt_bin: args.srt_bin,
+        container_use_bin: args.container_use_bin,
+        srt_settings_override: args.srt_settings,
+        origin_trace_id: args.origin_trace_id,
+        db_path: args.db,
+        candidate_utterances: args.candidate_utterances,
+        candidate_lang: args.lang,
+        json: args.json,
+    });
+
+    if args.json {
+        if let Ok(s) = serde_json::to_string_pretty(&report) {
+            println!("{s}");
+        }
+        if report.exit_code != EXIT_OK {
+            if let Some(ref msg) = report.error_message {
+                eprintln!("{msg}");
+            }
+        }
+    } else if report.exit_code == EXIT_OK {
+        println!(
+            "STATE=VERIFIED_READY origin_trace_id={} attempts={} tree={}",
+            report.origin_trace_id,
+            report.attempts_used,
+            report.final_tree_oid.as_deref().unwrap_or("none")
+        );
+    } else if let Some(ref msg) = report.error_message {
+        eprintln!("{msg}");
+    }
+
+    ExitCode::from(report.exit_code)
 }
 
 fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
@@ -431,6 +533,7 @@ fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<()>) 
         sarif_out: args.sarif_out,
         ci_ephemeral: args.ci_ephemeral,
         offline: args.offline,
+        skip_worktree_ignored_probe: args.skip_worktree_ignored_probe,
         json: args.json,
         heavy_inits: heavy_gate.init_call_count(),
     };
@@ -2148,15 +2251,32 @@ fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
 }
 
 fn run_eval_cli(args: EvalArgs) -> ExitCode {
-    match run_sprint2_evaluation(&args.ugate_corpus, &args.recall_corpus) {
+    let pr_opt = if args.pr_corpus.exists() || fs::symlink_metadata(&args.pr_corpus).is_ok() {
+        Some(args.pr_corpus.as_path())
+    } else {
+        None
+    };
+    match run_full_evaluation(&args.ugate_corpus, &args.recall_corpus, pr_opt) {
         Ok(report) => {
             if args.json {
                 if let Ok(s) = serde_json::to_string_pretty(&report) {
                     println!("{s}");
                 }
             } else {
+                let pr_clause = match report.pr_benchmark.as_ref() {
+                    Some(pr) => format!(
+                        " | PilotPRs(n={}, teams={}, FP={:.2}%, FN={:.2}%, tamper={:.1}%, supp={:.1}%)",
+                        pr.total_prs,
+                        pr.distinct_teams,
+                        pr.false_positive_rate * 100.0,
+                        pr.false_negative_rate * 100.0,
+                        pr.tamper_catch_rate * 100.0,
+                        pr.suppression_catch_rate * 100.0,
+                    ),
+                    None => String::new(),
+                };
                 println!(
-                    "cortex eval: U-Gate(n={}, FP={:.2}%, FN={:.2}%, NQ_Drop={:.2}%, stems={}/{}, routes={}/{}) | Recall(n={}, MRR@5={:.4}, dep_leak={:.2}, prov_leak={:.2}, egress_leak={:.2}, bola_leak={:.2}) -> {}",
+                    "cortex eval: U-Gate(n={}, FP={:.2}%, FN={:.2}%, NQ_Drop={:.2}%, stems={}/{}, routes={}/{}) | Recall(n={}, MRR@5={:.4}, dep_leak={:.2}, prov_leak={:.2}, egress_leak={:.2}, bola_leak={:.2}){} -> {}",
                     report.ugate.total_cases,
                     report.ugate.fp_rate * 100.0,
                     report.ugate.fn_rate * 100.0,
@@ -2171,6 +2291,7 @@ fn run_eval_cli(args: EvalArgs) -> ExitCode {
                     report.recall.provisional_leakage,
                     report.recall.egress_leakage,
                     report.recall.bola_leakage,
+                    pr_clause,
                     if report.all_gates_passed { "PASS" } else { "FAIL" }
                 );
             }

@@ -70,6 +70,7 @@ pub struct CiCheckOptions {
     pub sarif_out: Option<PathBuf>,
     pub ci_ephemeral: bool,
     pub offline: bool,
+    pub skip_worktree_ignored_probe: bool,
     pub json: bool,
     pub heavy_inits: usize,
 }
@@ -95,6 +96,7 @@ impl Default for CiCheckOptions {
             sarif_out: None,
             ci_ephemeral: false,
             offline: false,
+            skip_worktree_ignored_probe: false,
             json: false,
             heavy_inits: 0,
         }
@@ -1812,7 +1814,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         .cloned()
         .collect();
 
-    if head_is_tree {
+    if head_is_tree && !opts.skip_worktree_ignored_probe {
         for ignored_hit in collect_gitignored_protected_paths_in_worktree(&opts.workspace) {
             tampered.insert(ignored_hit);
         }

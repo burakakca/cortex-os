@@ -1181,6 +1181,18 @@ fn build_toolchains_path(toolchains_dir: &Path, inherited_path: &str) -> String 
                 let p = entry.path();
                 if p.is_dir() {
                     parts.push(p.to_string_lossy().into_owned());
+                    if let Ok(ver_entries) = fs::read_dir(&p) {
+                        for ver_entry in ver_entries.flatten() {
+                            let vp = ver_entry.path();
+                            if vp.is_dir() {
+                                parts.push(vp.to_string_lossy().into_owned());
+                                let bin_sub = vp.join("bin");
+                                if bin_sub.is_dir() {
+                                    parts.push(bin_sub.to_string_lossy().into_owned());
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -797,6 +797,10 @@ const KNOWN_AUTH_GUARD_IDENTIFIERS: &[&str] = &[
     "authmiddleware",
     "auth_middleware",
     "authenticate",
+    "requirerole",
+    "require_role",
+    "verifytoken",
+    "verify_token",
     "ensureauthenticated",
     "withauth",
     "useguards",
@@ -805,6 +809,36 @@ const KNOWN_AUTH_GUARD_IDENTIFIERS: &[&str] = &[
 ];
 
 const HTTP_ROUTE_METHODS: &[&str] = &["get", "post", "put", "delete", "patch", "all", "use"];
+
+const PUBLIC_PROBE_ROUTE_PREFIXES: &[&str] = &["/health", "/ready", "/live", "/metrics", "/public"];
+
+fn is_exempt_public_probe_route_call(call_text: &str) -> bool {
+    let Some(open_paren) = call_text.find('(') else {
+        return false;
+    };
+    let rest = call_text[open_paren + 1..].trim_start();
+    let mut chars = rest.chars();
+    let Some(quote) = chars.next() else {
+        return false;
+    };
+    if !matches!(quote, '"' | '\'' | '`') {
+        return false;
+    }
+    let after_quote = &rest[quote.len_utf8()..];
+    let Some(end_quote) = after_quote.find(quote) else {
+        return false;
+    };
+    let route_path = after_quote[..end_quote].trim();
+    if route_path.contains("..") {
+        return false;
+    }
+    PUBLIC_PROBE_ROUTE_PREFIXES.iter().any(|prefix| {
+        route_path == *prefix
+            || route_path
+                .strip_prefix(prefix)
+                .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('?'))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RouteCallSite {
@@ -827,6 +861,9 @@ fn collect_route_calls_ast<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RouteCallSi
                 || lower.contains(&format!("router.{m}("))
         });
         if is_route_reg {
+            if is_exempt_public_probe_route_call(&full_text) {
+                return;
+            }
             let has_auth_guard = KNOWN_AUTH_GUARD_IDENTIFIERS
                 .iter()
                 .any(|g| lower.contains(g));

@@ -361,7 +361,11 @@ pub fn set_snapshot_epoch(conn: &Connection, epoch: u64) -> rusqlite::Result<()>
 /// Insert a node into `nodes` and return the stored `NodeRecord` (with trigger-assigned `wal_seq` and `rowid_id`).
 /// When `new_node.sensitivity` is `None`, omits `sensitivity` from the `INSERT` so SQLite's
 /// `DEFAULT 'local_only'` is exercised directly.
-pub fn insert_node(conn: &Connection, new_node: &NewNode) -> rusqlite::Result<NodeRecord> {
+/// When `new_node.origin_trace_id` is non-empty (`AC-06.1`), clamps `epistemic_status = PROVISIONAL`
+/// and `sensitivity = local_only` unconditionally.
+pub fn insert_node(conn: &Connection, raw_new_node: &NewNode) -> rusqlite::Result<NodeRecord> {
+    let clamped = crate::orchestrate_core::enforce_origin_trace_quarantine_on_node(raw_new_node.clone());
+    let new_node = &clamped;
     let model_id = new_node
         .model_id
         .as_deref()
@@ -787,10 +791,19 @@ pub fn enqueue_outbox_with_inherited_sensitivity(
     origin_trace_id: Option<&str>,
     now: &str,
 ) -> rusqlite::Result<Sensitivity> {
+    let base_sensitivity = if origin_trace_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some()
+    {
+        Sensitivity::LocalOnly
+    } else {
+        event_sensitivity
+    };
     let inherited = matched_sensitivities
         .iter()
         .copied()
-        .fold(event_sensitivity, Sensitivity::inherit_max);
+        .fold(base_sensitivity, Sensitivity::inherit_max);
     conn.execute(
         "INSERT INTO outbox_queue (
             outbox_id, namespace, event_type, payload_json, sensitivity,

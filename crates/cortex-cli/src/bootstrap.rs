@@ -6,7 +6,7 @@
 use crate::cli::BootstrapTarget;
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
@@ -230,17 +230,90 @@ pub fn generate_bootstrap_packages(
     })
 }
 
+fn read_regular_utf8_nofollow(path: &Path, max_bytes: u64, label: &str) -> Result<String, String> {
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("DOC-08 failed reading {label}: {e}"))?;
+    if meta.file_type().is_symlink() {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: DOC-08 refusing symlinked `{}`",
+            path.display()
+        ));
+    }
+    if !meta.file_type().is_file() {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: DOC-08 `{}` is not a regular file",
+            path.display()
+        ));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "DOC-08 {label} exceeds {max_bytes}-byte limit"
+        ));
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let file = opts
+        .open(path)
+        .map_err(|e| format!("DOC-08 failed opening {label}: {e}"))?;
+    let mut raw = String::new();
+    file.take(max_bytes + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| format!("DOC-08 failed reading UTF-8 from {label}: {e}"))?;
+    if raw.len() as u64 > max_bytes {
+        return Err(format!(
+            "DOC-08 {label} exceeds {max_bytes}-byte limit"
+        ));
+    }
+    Ok(raw)
+}
+
 /// `DOC-08` Antigravity native plugin verifier (`DevOps` §5.4 & `MP-V33-08`):
-/// If `.agents/plugins/cortex-os` exists, validates `plugin.json`, `mcp_config.json`
-/// (`env.CORTEX_EGRESS_MODE == "cloud_llm"`), root `hooks.json` (`Stop` `timeout == 20`),
-/// and rejects misplaced `hooks/hooks.json`.
+/// If `.agents/plugins/cortex-os` exists, validates `O_NOFOLLOW` directory/file integrity,
+/// `plugin.json`, `mcp_config.json` (`env.CORTEX_EGRESS_MODE == "cloud_llm"`), root `hooks.json`
+/// (`PreInvocation`, `PreToolUse` `run_command|edit_file|write_file`, `Stop` `timeout == 20`),
+/// `rules/AGENTS.md` (`< 24 KB`), and rejects misplaced `hooks/hooks.json`.
 pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, String> {
-    let plugin_root = workspace_root
-        .join(".agents")
-        .join("plugins")
-        .join("cortex-os");
-    if !plugin_root.exists() {
-        return Ok(false);
+    let agents_dir = workspace_root.join(".agents");
+    match fs::symlink_metadata(&agents_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("DOC-08 lstat `.agents` failed: {e}")),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err("POLICY_TAMPER_DETECTED: DOC-08 `.agents` is a symlink".to_string());
+        }
+        Ok(m) if !m.file_type().is_dir() => {
+            return Err("DOC-08 `.agents` must be a directory".to_string());
+        }
+        Ok(_) => {}
+    }
+
+    let plugins_dir = agents_dir.join("plugins");
+    match fs::symlink_metadata(&plugins_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("DOC-08 lstat `.agents/plugins` failed: {e}")),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err("POLICY_TAMPER_DETECTED: DOC-08 `.agents/plugins` is a symlink".to_string());
+        }
+        Ok(m) if !m.file_type().is_dir() => {
+            return Err("DOC-08 `.agents/plugins` must be a directory".to_string());
+        }
+        Ok(_) => {}
+    }
+
+    let plugin_root = plugins_dir.join("cortex-os");
+    match fs::symlink_metadata(&plugin_root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("DOC-08 lstat `.agents/plugins/cortex-os` failed: {e}")),
+        Ok(m) if m.file_type().is_symlink() => {
+            return Err(
+                "POLICY_TAMPER_DETECTED: DOC-08 `.agents/plugins/cortex-os` is a symlink"
+                    .to_string(),
+            );
+        }
+        Ok(m) if !m.file_type().is_dir() => {
+            return Err("DOC-08 `.agents/plugins/cortex-os` must be a directory".to_string());
+        }
+        Ok(_) => {}
     }
 
     let nested_hooks = plugin_root.join("hooks").join("hooks.json");
@@ -251,18 +324,30 @@ pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, S
         );
     }
 
-    let plugin_raw = fs::read_to_string(plugin_root.join("plugin.json"))
-        .map_err(|e| format!("DOC-08 failed reading plugin.json: {e}"))?;
+    let plugin_raw =
+        read_regular_utf8_nofollow(&plugin_root.join("plugin.json"), 64 * 1024, "plugin.json")?;
     let plugin_val: Value = serde_json::from_str(&plugin_raw)
         .map_err(|e| format!("DOC-08 invalid plugin.json syntax: {e}"))?;
     if plugin_val.get("name").and_then(Value::as_str) != Some("cortex-os") {
         return Err("DOC-08 plugin.json `name` must equal \"cortex-os\"".to_string());
     }
 
-    let mcp_raw = fs::read_to_string(plugin_root.join("mcp_config.json"))
-        .map_err(|e| format!("DOC-08 failed reading mcp_config.json: {e}"))?;
+    let mcp_raw = read_regular_utf8_nofollow(
+        &plugin_root.join("mcp_config.json"),
+        64 * 1024,
+        "mcp_config.json",
+    )?;
     let mcp_val: Value = serde_json::from_str(&mcp_raw)
         .map_err(|e| format!("DOC-08 invalid mcp_config.json syntax: {e}"))?;
+    let mcp_cmd = mcp_val
+        .pointer("/mcpServers/cortex-os/command")
+        .and_then(Value::as_str);
+    if mcp_cmd != Some("cortex") {
+        return Err(
+            "DOC-08 mcp_config.json must set `mcpServers.cortex-os.command` to \"cortex\""
+                .to_string(),
+        );
+    }
     let egress = mcp_val
         .pointer("/mcpServers/cortex-os/env/CORTEX_EGRESS_MODE")
         .and_then(Value::as_str);
@@ -273,10 +358,28 @@ pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, S
         );
     }
 
-    let hooks_raw = fs::read_to_string(plugin_root.join("hooks.json"))
-        .map_err(|e| format!("DOC-08 failed reading root hooks.json: {e}"))?;
+    let hooks_raw =
+        read_regular_utf8_nofollow(&plugin_root.join("hooks.json"), 64 * 1024, "hooks.json")?;
     let hooks_val: Value = serde_json::from_str(&hooks_raw)
         .map_err(|e| format!("DOC-08 invalid hooks.json syntax: {e}"))?;
+    let pre_inv_cmd = hooks_val
+        .pointer("/cortex-os-governance/PreInvocation/0/command")
+        .and_then(Value::as_str);
+    if pre_inv_cmd != Some("cortex hook-agy pre-invocation") {
+        return Err(
+            "DOC-08 hooks.json `PreInvocation[0].command` must equal \"cortex hook-agy pre-invocation\""
+                .to_string(),
+        );
+    }
+    let pre_tool_matcher = hooks_val
+        .pointer("/cortex-os-governance/PreToolUse/0/matcher")
+        .and_then(Value::as_str);
+    if pre_tool_matcher != Some("run_command|edit_file|write_file") {
+        return Err(
+            "DOC-08 hooks.json `PreToolUse[0].matcher` must equal \"run_command|edit_file|write_file\""
+                .to_string(),
+        );
+    }
     let stop_timeout = hooks_val
         .pointer("/cortex-os-governance/Stop/0/timeout")
         .and_then(Value::as_u64);
@@ -284,9 +387,18 @@ pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, S
         return Err("DOC-08 hooks.json `Stop[0].timeout` must equal 20".to_string());
     }
 
-    let rules_path = plugin_root.join("rules").join("AGENTS.md");
-    let rules_raw = fs::read_to_string(&rules_path)
-        .map_err(|e| format!("DOC-08 failed reading rules/AGENTS.md: {e}"))?;
+    let rules_dir = plugin_root.join("rules");
+    if let Ok(rmeta) = fs::symlink_metadata(&rules_dir) {
+        if rmeta.file_type().is_symlink() || !rmeta.file_type().is_dir() {
+            return Err(
+                "POLICY_TAMPER_DETECTED: DOC-08 `rules` directory must not be a symlink"
+                    .to_string(),
+            );
+        }
+    }
+    let rules_path = rules_dir.join("AGENTS.md");
+    let rules_raw =
+        read_regular_utf8_nofollow(&rules_path, 24 * 1024, "rules/AGENTS.md")?;
     if rules_raw.len() >= 24 * 1024 || rules_raw.starts_with("---") {
         return Err(
             "DOC-08 rules/AGENTS.md must be < 24 KB and contain no YAML frontmatter".to_string(),

@@ -1,4 +1,4 @@
-//! CORTEX-OS `v3.3-FINAL` Core Systems, Storage, Epistemic U-Gate, Exocortex & Stateless CI Engine (`EP-01`..`EP-05`).
+//! CORTEX-OS `v3.3-FINAL` Core Systems, Storage, Epistemic U-Gate, Exocortex, Stateless CI & Orchestrate Engine (`EP-01`..`EP-06`).
 //!
 //! Modules:
 //! - [`schema`]: Frozen `cortex.sqlite` (§4.3) and `cortex_code.sqlite` (§4.4) DDL + domain models.
@@ -28,6 +28,12 @@
 //!   short-wrapper floor, taint/sink class preservation, `[MOVED_SYMBOL_CANDIDATE]`) & route-guard diff (`AC-05.2`).
 //! - [`scip_assertion`]: `Tier 2` `scip_path_assertion` (`RISK-019-SCIP`) multi-hop (`<= 5`) reachability (`AC-05.2`).
 //! - [`sarif`]: OASIS SARIF `2.1.0` report builder with `codeFlows` for `Tier 1` & `Tier 2` (`AC-05.1`, `AC-05.2`).
+//! - [`orchestrate_core`]: Subagent `origin_trace_id` `PROVISIONAL` + `local_only` quarantine,
+//!   non-self-corroboration enforcement, pure-Rust FIPS 180-4 `SHA-256`, ignored-file baseline +
+//!   `GIT_INDEX_FILE` worktree snapshot tamper/suppression guards (`EXIT 78`/`80`), and `max_retries=2`
+//!   circuit breaker (`EXIT 81`, `AC-06.1`, `AC-06.2`).
+//! - [`pr_benchmark`]: Multi-team `>= 100` PR pilot benchmark evaluator (`14`-day `DISMISSED` survival
+//!   window, `FP < 5%`, `100%` tamper/suppression catch rate).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
@@ -38,6 +44,8 @@ pub mod db;
 pub mod exocortex;
 pub mod ipc_auth;
 pub mod md_sync;
+pub mod orchestrate_core;
+pub mod pr_benchmark;
 pub mod rcu;
 pub mod retrieval;
 pub mod sarif;
@@ -98,6 +106,28 @@ pub use md_sync::{
     AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
     parse_markdown_adr, stamp_staged_adr_files, sync_markdown_dir_readonly,
     sync_markdown_file_readonly,
+};
+pub use orchestrate_core::{
+    AddedSuppressionLine, DEFAULT_ORCHESTRATE_MAX_RETRIES, IgnoredFileFingerprint,
+    IgnoredProtectedBaseline, ORCHESTRATE_EXIT_CHECKSUM_MISMATCH, ORCHESTRATE_EXIT_CI_VIOLATION,
+    ORCHESTRATE_EXIT_HITL_BYPASS_REVIEW, ORCHESTRATE_EXIT_NEEDS_HUMAN, ORCHESTRATE_EXIT_OK,
+    ORCHESTRATE_EXIT_SANDBOX_UNAVAILABLE, ORCHESTRATE_EXIT_SUPPRESSION_CI, ORCHESTRATE_EXIT_TAMPER,
+    ORCHESTRATE_EXIT_USAGE, OrchestrateAttemptEvaluation, OrchestrateCircuitBreaker,
+    OrchestrateCoreError, OrchestrateLoopState, SubagentCandidateRequest,
+    SubagentQuarantineOutcome, WorktreeSnapshotGuardReport, capture_ignored_protected_baseline,
+    corroborate_and_promote_provisional_node, corroborate_reinforce_node_counter,
+    diff_ignored_protected_against_baseline, enforce_origin_trace_quarantine_on_node,
+    evaluate_worktree_snapshot_guards, is_protected_ci_tamper_path, is_protected_orchestrate_path,
+    scan_diff_for_added_suppressions, sha256_bytes, sha256_hex,
+    snapshot_worktree_via_temp_git_index, stage_subagent_provisional_candidate,
+    verify_non_self_corroboration, verify_sha256_hex_constant_time,
+};
+pub use pr_benchmark::{
+    DEFAULT_DISMISSED_SURVIVAL_DAYS, MAX_PR_BENCHMARK_JSON_BYTES, PrBenchmarkCase,
+    PrBenchmarkCorpus, PrBenchmarkFileChange, PrBenchmarkReport, PrBenchmarkScipPair,
+    PrBenchmarkThresholds, PrCaseEvaluation, evaluate_pr_benchmark_corpus,
+    evaluate_pr_benchmark_corpus_with_rules_dir, evaluate_pr_benchmark_file_nofollow,
+    evaluate_single_pr_case, load_pr_benchmark_corpus_nofollow, parse_pr_benchmark_corpus_str,
 };
 pub use rcu::{
     ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IndexedEdge, IndexedNode,
@@ -489,7 +519,15 @@ impl CortexEngine {
         match &route {
             UGateRoute::DropTentative | UGateRoute::DropNoise => {}
             UGateRoute::ReinforceOnly { matched_rowid, .. } => {
-                self.rcu.counters().increment(*matched_rowid);
+                // Non-self-corroboration (`AC-06.1`): subagent outputs carrying a non-empty
+                // `origin_trace_id` MUST NOT self-reinforce live node counters.
+                let is_subagent_trace = origin_trace_id
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_some();
+                if !is_subagent_trace {
+                    self.rcu.counters().increment(*matched_rowid);
+                }
             }
             UGateRoute::QuarantineProvisional { iso_code, .. } => {
                 let nonce = generate_csprng_nonce_hex()
@@ -823,5 +861,45 @@ impl CortexEngine {
             None,
             head_sources_opt,
         ))
+    }
+
+    // ========================================================================
+    // Sprint 5 (`EP-06`) Subagent Quarantine & Non-Self-Corroboration API
+    // ========================================================================
+
+    /// Stage a subagent candidate node (`origin_trace_id` non-empty) strictly as `PROVISIONAL` +
+    /// `local_only`, keeping it excluded from live `ActiveSnapshot` / `DeltaOverlay` (`AC-06.1`).
+    pub fn stage_subagent_candidate(
+        &self,
+        req: &SubagentCandidateRequest<'_>,
+    ) -> Result<SubagentQuarantineOutcome, OrchestrateCoreError> {
+        stage_subagent_provisional_candidate(self, req)
+    }
+
+    /// Promote a staged `PROVISIONAL` node to `HUMAN_VERIFIED` ONLY when `actor_origin_trace_id`
+    /// is `None` (human/CLI operator), rejecting any subagent self-corroboration (`AC-06.1`).
+    pub fn corroborate_promote_provisional(
+        &self,
+        actor_origin_trace_id: Option<&str>,
+        mutation_id: &str,
+        now_iso: &str,
+        reason: &str,
+    ) -> Result<NodeRecord, OrchestrateCoreError> {
+        corroborate_and_promote_provisional_node(
+            self,
+            actor_origin_trace_id,
+            mutation_id,
+            now_iso,
+            reason,
+        )
+    }
+
+    /// Reinforce a node's `PagedAtomicCounter` ONLY when `actor_origin_trace_id` is `None` (`AC-06.1`).
+    pub fn corroborate_reinforce_counter(
+        &self,
+        actor_origin_trace_id: Option<&str>,
+        target_uid: &str,
+    ) -> Result<u64, OrchestrateCoreError> {
+        corroborate_reinforce_node_counter(self, actor_origin_trace_id, target_uid)
     }
 }

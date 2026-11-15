@@ -1,0 +1,20 @@
+{
+  "workdir": "/workdir",
+  "base_image": "cgr.dev/chainguard/wolfi-base:latest",
+  "setup_commands": [
+    "apk add --no-cache git ca-certificates nodejs npm",
+    "id -u agent >/dev/null 2>&1 || adduser -D -u 1000 agent"
+  ],
+  "install_commands": [
+    "find /workdir -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.cortex' ! -name '_cortex' ! -name '_genesis' ! -name '.agents' ! -name '.agent' ! -name '_agents' ! -name '_agent' ! -name '.antigravity-plugin' ! -name '.gemini-plugin' ! -name '.claude-plugin' ! -name '.gemini' ! -name 'gemini-extension.json' ! -name 'GEMINI.md' ! -name 'AGENTS.md' ! -name 'CLAUDE.md' ! -name '.claude' ! -name '.cursor' ! -name '.github' ! -name '.container-use' ! -name '.srt-settings.json' ! -name 'profiles' ! -name 'scripts' ! -name '.cortex-pack' ! -name '*.cortex-pack' ! -name 'toolchains' ! -name 'toolchains.lock.json' ! -name '.env*' -exec chown -Rh agent:agent {} +",
+    "chown root:root /workdir && chmod 0755 /workdir",
+    "for p in .git .cortex/rules _cortex/decisions _genesis .agents .agent _agents _agent .antigravity-plugin .gemini-plugin .claude-plugin .gemini gemini-extension.json GEMINI.md AGENTS.md CLAUDE.md .claude .cursor .github .github/workflows .container-use .srt-settings.json profiles scripts .cortex-pack toolchains toolchains.lock.json; do [ -e \"/workdir/$p\" ] && chown -Rh root:root \"/workdir/$p\" && chmod -R a-w \"/workdir/$p\" || true; done; for p in /workdir/*.cortex-pack; do [ -e \"$p\" ] && chown -Rh root:root \"$p\" && chmod -R a-w \"$p\" || true; done",
+    "find /workdir -mindepth 1 \\( -name '.agents' -o -name '.agent' -o -name '_agents' -o -name '_agent' -o -name '.antigravity-plugin' -o -name '.gemini-plugin' -o -name '.claude-plugin' -o -name '.gemini' -o -name '.claude' -o -name '.cursor' -o -name 'gemini-extension.json' -o -name 'GEMINI.md' -o -name 'AGENTS.md' -o -name 'CLAUDE.md' -o -name '.srt-settings.json' -o -name 'toolchains.lock.json' -o -name '.cortex-pack' -o -name '*.cortex-pack' -o -name '.env' -o -name '.env.*' \\) -exec chown -Rh root:root {} + -exec chmod -R a-w {} +",
+    "mkdir -p /home/agent/.gemini && chown -Rh root:root /home/agent/.gemini && chmod 0500 /home/agent/.gemini"
+  ],
+  "env": [
+    "CORTEX_SUBAGENT_HARNESS=container-use",
+    "CORTEX_PROTECTED_RO_PATHS=.git:.cortex/rules:_cortex/decisions:_genesis:.agents:.agent:_agents:_agent:.antigravity-plugin:.gemini-plugin:.claude-plugin:.gemini:gemini-extension.json:GEMINI.md:AGENTS.md:CLAUDE.md:.claude:.cursor:.github:profiles:scripts:.cortex-pack:*.cortex-pack:toolchains:toolchains.lock.json:.container-use:.srt-settings.json:.env:/home/agent/.gemini",
+    "HOME=/home/agent"
+  ]
+}

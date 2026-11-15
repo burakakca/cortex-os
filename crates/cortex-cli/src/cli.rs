@@ -258,6 +258,10 @@ pub struct CiCheckArgs {
     #[arg(long)]
     pub offline: bool,
 
+    /// Skip standalone worktree gitignored scan when caller already verified stateful `(path, sha256)` baseline.
+    #[arg(long = "skip-worktree-ignored-probe")]
+    pub skip_worktree_ignored_probe: bool,
+
     /// Workspace Git repository root (defaults to current working directory).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
@@ -271,6 +275,10 @@ pub struct CiCheckArgs {
 pub struct DoctorArgs {
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
     #[arg(long)]
     pub json: bool,
 }
@@ -429,6 +437,9 @@ pub struct EvalArgs {
     /// Path to the hybrid recall benchmark corpus JSON (`n >= 200`, `MRR@5 >= 0.80`).
     #[arg(long = "recall-corpus", default_value = "eval/sprint2_recall_corpus.json")]
     pub recall_corpus: PathBuf,
+    /// Path to the Sprint 5 multi-team PR pilot benchmark corpus JSON (`n >= 100`, `>= 3` teams, `FP < 5%`).
+    #[arg(long = "pr-corpus", default_value = "eval/sprint5_pr_benchmark.json")]
+    pub pr_corpus: PathBuf,
     /// Emit structured JSON benchmark summary.
     #[arg(long)]
     pub json: bool,
@@ -601,12 +612,73 @@ pub struct SynthesizeRuleArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct OrchestrateArgs {
+    /// External isolation runner (`srt`, `container-use`, or `direct-test` for host test harnesses).
     #[arg(long)]
     pub runner: String,
+
+    /// Subagent command string executed inside the isolation boundary.
     #[arg(long)]
     pub cmd: String,
+
+    /// Trusted `--base` Git commit/ref (defaults to `HEAD`).
+    #[arg(long)]
+    pub base: Option<String>,
+
+    /// Optional `BASE` SCIP index path (enables Tier 2 reachability diff when paired with `--head-scip`).
+    #[arg(long = "base-scip")]
+    pub base_scip: Option<PathBuf>,
+
+    /// Optional `HEAD` SCIP index path for Tier 2 reachability diff.
+    #[arg(long = "head-scip")]
+    pub head_scip: Option<PathBuf>,
+
+    /// Maximum mechanical retry budget (`1 + max_retries` total attempts; default `2` -> `3` total attempts).
     #[arg(long = "max-retries", default_value_t = 2)]
     pub max_retries: u8,
+
+    /// Optional mechanical test command executed after `ci-check` passes.
+    #[arg(long = "test-cmd")]
+    pub test_cmd: Option<String>,
+
+    /// Workspace Git repository root (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Optional `$CORTEX_HOME` override (stages `0400` settings under `<cortex_home>/run/`).
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
+
+    /// Optional explicit `srt` executable path override.
+    #[arg(long = "srt-bin")]
+    pub srt_bin: Option<PathBuf>,
+
+    /// Optional explicit `container-use` executable path override.
+    #[arg(long = "container-use-bin")]
+    pub container_use_bin: Option<PathBuf>,
+
+    /// Optional explicit `.srt-settings.json` file override (`O_NOFOLLOW` validated).
+    #[arg(long = "srt-settings")]
+    pub srt_settings: Option<PathBuf>,
+
+    /// Explicit `origin_trace_id` tag injected into subagent env and quarantine metadata.
+    #[arg(long = "origin-trace-id")]
+    pub origin_trace_id: Option<String>,
+
+    /// Optional `cortex.sqlite` path for quarantining `--candidate-utterance` entries.
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Optional subagent candidate utterances to quarantine strictly as `PROVISIONAL` + `local_only`.
+    #[arg(long = "candidate-utterance")]
+    pub candidate_utterances: Vec<String>,
+
+    /// BCP-47 language tag for `--candidate-utterance` (`tr`, `en`, etc.).
+    #[arg(long, default_value = "tr")]
+    pub lang: String,
+
+    /// Emit structured JSON orchestration report.
+    #[arg(long)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -618,7 +690,9 @@ pub struct ToolchainArgs {
 #[derive(Debug, Clone, Subcommand)]
 pub enum ToolchainSubcommand {
     Install {
-        tool: String,
+        tool: Option<String>,
+        #[arg(long)]
+        all: bool,
         #[arg(long, default_value = "toolchains.lock.json")]
         lockfile: PathBuf,
         #[arg(long)]

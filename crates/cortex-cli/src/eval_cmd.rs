@@ -5,13 +5,13 @@
 #![forbid(unsafe_code)]
 
 use cortex_core::{
-    calibrate_embedder_similarity, route_ugate_against_candidates, select_language_profile,
-    split_contrastive_propositions, ClausePolarity, CortexEngine, EpistemicStatus, IngestOrigin,
-    NewEdge, NewNode, PragmaticVerdict, RecallRequest, Sensitivity, StageStatus,
-    UGateCandidateMatch, UGateRoute,
+    calibrate_embedder_similarity, evaluate_pr_benchmark_file_nofollow,
+    route_ugate_against_candidates, select_language_profile, split_contrastive_propositions,
+    ClausePolarity, CortexEngine, EpistemicStatus, IngestOrigin, NewEdge, NewNode,
+    PragmaticVerdict, RecallRequest, Sensitivity, StageStatus, UGateCandidateMatch, UGateRoute,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -147,9 +147,37 @@ pub struct RecallBenchmarkSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PrBenchmarkSummary {
+    pub total_prs: usize,
+    pub distinct_teams: usize,
+    pub team_breakdown: BTreeMap<String, usize>,
+    pub true_positives: usize,
+    pub true_negatives: usize,
+    pub false_positives: usize,
+    pub false_negatives: usize,
+    pub dismissed_survived_14d_fp: usize,
+    pub dismissed_reverted_within_14d_tp: usize,
+    pub false_positive_rate: f64,
+    pub overall_fp_fraction: f64,
+    pub false_negative_rate: f64,
+    pub tamper_total: usize,
+    pub tamper_caught: usize,
+    pub tamper_catch_rate: f64,
+    pub suppression_total: usize,
+    pub suppression_caught: usize,
+    pub suppression_catch_rate: f64,
+    pub matched_renames_total: usize,
+    pub short_wrapper_traps_caught: usize,
+    pub passed: bool,
+    pub all_gates_passed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sprint2EvalReport {
     pub ugate: UGateBenchmarkSummary,
     pub recall: RecallBenchmarkSummary,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_benchmark: Option<PrBenchmarkSummary>,
     pub all_gates_passed: bool,
     pub failures: Vec<String>,
 }
@@ -508,17 +536,82 @@ pub fn run_recall_corpus_eval(
     ))
 }
 
+pub fn run_pr_benchmark_eval(
+    pr_corpus_path: &Path,
+) -> Result<(PrBenchmarkSummary, Vec<String>), String> {
+    let rules_dir = if Path::new(".cortex/rules").is_dir() {
+        PathBuf::from(".cortex/rules")
+    } else if let Some(repo_root) = pr_corpus_path.parent().and_then(Path::parent) {
+        repo_root.join(".cortex/rules")
+    } else {
+        PathBuf::from(".cortex/rules")
+    };
+
+    let report = evaluate_pr_benchmark_file_nofollow(pr_corpus_path, &rules_dir)
+        .map_err(|e| format!("failed evaluating {}: {e}", pr_corpus_path.display()))?;
+
+    let mut failures = report.case_failures.clone();
+    if !report.all_gates_passed && failures.is_empty() {
+        failures.push("Sprint 5 PR pilot benchmark gate failed".to_string());
+    }
+
+    let summary = PrBenchmarkSummary {
+        total_prs: report.total_prs,
+        distinct_teams: report.distinct_teams,
+        team_breakdown: report.team_breakdown,
+        true_positives: report.true_positives,
+        true_negatives: report.true_negatives,
+        false_positives: report.false_positives,
+        false_negatives: report.false_negatives,
+        dismissed_survived_14d_fp: report.dismissed_survived_14d_fp,
+        dismissed_reverted_within_14d_tp: report.dismissed_reverted_within_14d_tp,
+        false_positive_rate: report.false_positive_rate,
+        overall_fp_fraction: report.overall_fp_fraction,
+        false_negative_rate: report.false_negative_rate,
+        tamper_total: report.tamper_total,
+        tamper_caught: report.tamper_caught,
+        tamper_catch_rate: report.tamper_catch_rate,
+        suppression_total: report.suppression_total,
+        suppression_caught: report.suppression_caught,
+        suppression_catch_rate: report.suppression_catch_rate,
+        matched_renames_total: report.matched_renames_total,
+        short_wrapper_traps_caught: report.short_wrapper_traps_caught,
+        passed: report.all_gates_passed,
+        all_gates_passed: report.all_gates_passed,
+    };
+    Ok((summary, failures))
+}
+
 pub fn run_sprint2_evaluation(
     ugate_corpus_path: &Path,
     recall_corpus_path: &Path,
 ) -> Result<Sprint2EvalReport, String> {
+    run_full_evaluation(ugate_corpus_path, recall_corpus_path, None)
+}
+
+pub fn run_full_evaluation(
+    ugate_corpus_path: &Path,
+    recall_corpus_path: &Path,
+    pr_corpus_path_opt: Option<&Path>,
+) -> Result<Sprint2EvalReport, String> {
     let (ugate, mut failures) = run_ugate_corpus_eval(ugate_corpus_path)?;
     let (recall, recall_failures) = run_recall_corpus_eval(recall_corpus_path)?;
     failures.extend(recall_failures);
-    let all_gates_passed = ugate.passed && recall.passed && failures.is_empty();
+
+    let mut pr_summary_opt = None;
+    let mut pr_ok = true;
+    if let Some(pr_path) = pr_corpus_path_opt {
+        let (pr_sum, pr_failures) = run_pr_benchmark_eval(pr_path)?;
+        pr_ok = pr_sum.passed;
+        failures.extend(pr_failures);
+        pr_summary_opt = Some(pr_sum);
+    }
+
+    let all_gates_passed = ugate.passed && recall.passed && pr_ok && failures.is_empty();
     Ok(Sprint2EvalReport {
         ugate,
         recall,
+        pr_benchmark: pr_summary_opt,
         all_gates_passed,
         failures,
     })

@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "cortex-os": {
+      "args": [
+        "mcp-stdio"
+      ],
+      "command": "cortex",
+      "env": {
+        "CORTEX_EGRESS_MODE": "cloud_llm"
+      }
+    }
+  }
+}
