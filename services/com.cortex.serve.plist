@@ -1,0 +1,60 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.cortex.serve</string>
+
+    <key>ProgramArguments</key>
+    <array>
+        <string>__CORTEX_BIN__</string>
+        <string>serve</string>
+        <string>--launchd-socket</string>
+        <string>Listeners</string>
+    </array>
+
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>HOME</key>
+        <string>__CORTEX_HOME__</string>
+        <key>CORTEX_HOME</key>
+        <string>__CORTEX_HOME__/.cortex</string>
+    </dict>
+
+    <key>Sockets</key>
+    <dict>
+        <key>Listeners</key>
+        <dict>
+            <key>SockPathName</key>
+            <string>__CORTEX_HOME__/.cortex/run/daemon.sock</string>
+            <key>SockPathMode</key>
+            <integer>384</integer>
+            <key>SockFamily</key>
+            <string>Unix</string>
+            <key>SockType</key>
+            <string>Stream</string>
+        </dict>
+    </dict>
+
+    <key>RunAtLoad</key>
+    <false/>
+
+    <key>KeepAlive</key>
+    <dict>
+        <key>SuccessfulExit</key>
+        <false/>
+    </dict>
+
+    <key>ProcessType</key>
+    <string>Background</string>
+
+    <key>WorkingDirectory</key>
+    <string>__CORTEX_HOME__/.cortex</string>
+
+    <key>StandardOutPath</key>
+    <string>__CORTEX_HOME__/.cortex/logs/serve.stdout.log</string>
+
+    <key>StandardErrorPath</key>
+    <string>__CORTEX_HOME__/.cortex/logs/serve.stderr.log</string>
+</dict>
+</plist>

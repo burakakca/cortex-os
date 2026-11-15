@@ -1,0 +1,14 @@
+# Install path: ~/.config/systemd/user/cortex.socket
+[Unit]
+Description=CORTEX-OS Local Memory & SCIP Broker Socket (0600 UDS)
+Documentation=https://github.com/cortex-os/cortex
+
+[Socket]
+ListenStream=%h/.cortex/run/daemon.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+Service=cortex.service
+
+[Install]
+WantedBy=sockets.target

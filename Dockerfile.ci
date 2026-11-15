@@ -1,0 +1,57 @@
+# syntax=docker/dockerfile:1.7
+
+FROM rust:1.100.0-alpine3.24 AS builder
+
+RUN apk add --no-cache \
+    binutils \
+    musl-dev \
+    pkgconf
+
+WORKDIR /build
+
+# Leverage BuildKit cache mounts for Cargo crates without polluting final image
+COPY .cargo/ .cargo/
+COPY Cargo.toml Cargo.lock ./
+COPY crates/ crates/
+
+ARG TARGETARCH
+RUN set -eux; \
+    case "${TARGETARCH}" in \
+      amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    esac; \
+    rustup target add "${RUST_TARGET}"; \
+    cargo build --release --locked --target "${RUST_TARGET}" --package cortex-cli --bin cortex; \
+    cp "target/${RUST_TARGET}/release/cortex" /usr/local/bin/cortex; \
+    strip /usr/local/bin/cortex; \
+    readelf -lW /usr/local/bin/cortex | grep -E 'GNU_STACK.*0x0*200000'; \
+    ldd /usr/local/bin/cortex 2>&1 | grep -Eq 'not a dynamic executable|statically linked'
+
+FROM alpine:3.24 AS runtime
+
+# Minimal git + TLS certs; ast-grep-core is statically compiled in-process inside /usr/local/bin/cortex
+RUN apk add --no-cache \
+    ca-certificates \
+    git \
+    && addgroup -g 10001 -S cortex \
+    && adduser -u 10001 -S -G cortex -h /home/cortex cortex \
+    && test ! -e /usr/bin/sg \
+    && ! command -v ast-grep >/dev/null 2>&1
+
+COPY --from=builder /usr/local/bin/cortex /usr/local/bin/cortex
+
+# Release freed mimalloc pages immediately in short-lived Tier 1 ci-check runs;
+# whitelist /workspace so --user "$(id -u):$(id -g)" or UID 10001 avoids Git dubious ownership errors.
+ENV MI_PURGE_DELAY=0 \
+    HOME=/tmp/cortex-home \
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=safe.directory \
+    GIT_CONFIG_VALUE_0=/workspace
+
+USER 10001:10001
+WORKDIR /workspace
+
+ENTRYPOINT ["/usr/local/bin/cortex"]
+CMD ["ci-check", "--help"]

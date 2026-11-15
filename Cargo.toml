@@ -1,0 +1,30 @@
+[workspace]
+resolver = "2"
+members = [
+  "crates/cortex-core",
+  "crates/cortex-cli",
+]
+
+[workspace.package]
+version = "3.3.0"
+edition = "2024"
+rust-version = "1.100"
+license = "Apache-2.0"
+
+[workspace.dependencies]
+anyhow = "1.0.104"
+arc-swap = "1.9.5"
+ast-grep-config = "0.35"
+ast-grep-core = "0.35"
+ast-grep-language = "0.35"
+blake3 = "1.8.7"
+clap = { version = "4.6.7", features = ["derive", "env"] }
+libc = "0.2.191"
+rayon = "1.12.0"
+rusqlite = { version = "0.33", features = ["bundled", "modern_sqlite"] }
+# Pure-Rust SentencePiece + Fairseq +1 tokenizer (`SpFairseqTokenizer`) is built directly
+# into `cortex-core::tensor` to guarantee strictly 0 C++/cmake FFI on `linux-musl`.
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+serde_yaml = "0.9.34"
+tokio = { version = "1.54.1", features = ["macros", "net", "process", "rt-multi-thread", "signal", "time"] }

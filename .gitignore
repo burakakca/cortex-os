@@ -1,0 +1,29 @@
+# Rust build artifacts
+/target
+**/*.rs.bk
+
+# macOS metadata
+.DS_Store
+**/.DS_Store
+docs/.DS_Store
+
+# CORTEX-OS local SQLite WAL databases & RCU vector snapshots
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+snapshot.bin*
+
+# Ephemeral CI / verification scratch directories
+.cortex-ci-tmp/
+.cortex-ci-out/
+.cortex-tier2-out/
+
+# Local mise overrides (mise.toml is tracked)
+mise.local.toml
+.mise.local.toml
+
+# Environment & local secrets
+.env
+.env.*
+**/.env
+**/.env.*

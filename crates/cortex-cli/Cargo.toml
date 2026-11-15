@@ -1,0 +1,51 @@
+[package]
+name = "cortex-cli"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+name = "cortex_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "cortex"
+path = "src/main.rs"
+
+[features]
+default = ["embed-runtime"]
+# Builds `ci-check` / `doctor` without tensor engines to minimize binary RSS (< 60 MB).
+embed-runtime = ["dep:candle-core", "dep:candle-nn", "dep:ort", "dep:tract-onnx"]
+ci-slim = []
+
+[dependencies]
+anyhow.workspace = true
+arc-swap.workspace = true
+ast-grep-config.workspace = true
+ast-grep-core.workspace = true
+ast-grep-language.workspace = true
+blake3.workspace = true
+clap.workspace = true
+libc.workspace = true
+rayon.workspace = true
+rusqlite.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_yaml.workspace = true
+tokio.workspace = true
+cortex-core = { path = "../cortex-core" }
+
+# macOS: native Accelerate F16/F32 path (dynamically linked to libSystem.B.dylib & Accelerate.framework per Apple QA1118)
+[target.'cfg(target_os = "macos")'.dependencies]
+candle-core = { version = "0.8.4", features = ["accelerate"], optional = true }
+candle-nn = { version = "0.8.4", optional = true }
+
+# Linux GNU: ONNX Runtime INT8 dynamic/shared-lib path built against manylinux_2_28 (strictly excluded from musl)
+[target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["ndarray", "load-dynamic"], optional = true }
+
+# Linux musl: mimalloc replaces contending mallocng + pure-Rust tract-onnx for unfused opset 13-14 INT8 graphs (0 C++ FFI)
+[target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]
+mimalloc = { version = "0.1.52", default-features = false }
+tract-onnx = { version = "0.21.10", optional = true }
