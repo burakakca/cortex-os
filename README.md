@@ -178,7 +178,7 @@ cortex doctor --json
 ```
 
 > [!TIP]
-> Boş bir klasörde (`~/cortex-gemini-demo`) sıfırdan örnek bir mikro-servis kurarak tüm CORTEX-OS katmanlarını ve çıkış kodlarını (`0`, `1`, `78`, `79`, `80`, `81`) **Gemini CLI (`gemini`)** ile adım adım canlı deneyimlemek için **[Uygulamalı Gemini CLI Demo ve Adım Adım Deneyim Rehberi (`docs/gemini-demo-reproduce-rehberi.md`)](docs/gemini-demo-reproduce-rehberi.md)** dokümanını izleyin.
+> Boş bir klasörde (`~/cortex-gemini-demo`) sıfırdan örnek bir mikro-servis kurarak tüm CORTEX-OS katmanlarını ve çıkış kodlarını (`0`, `1`, `78`, `79`, `80`, `81`) **Google Antigravity CLI (`agy`)** (veya bağımsız `gemini` CLI) ile `/mcp` üzerinden adım adım canlı deneyimlemek için **[Uygulamalı Antigravity (`agy`) & Gemini CLI Demo Rehberi (`docs/gemini-demo-reproduce-rehberi.md`)](docs/gemini-demo-reproduce-rehberi.md)** dokümanını izleyin.
 
 ---
 
@@ -186,12 +186,15 @@ cortex doctor --json
 
 `cortex bootstrap --target <hedef>` komutu, tüm yapılandırma dosyalarını `O_NOFOLLOW` sembolik bağ korumasıyla oluşturur ve `cortex doctor` (`DOC-08`) her birini salt-okunur olarak doğrular:
 
-| Ajan Ekosistemi | `--target` Değeri | Üretilen Dosya Düzeni | Kanca Alt Komutu | Zaman Aşımı Birimi | Yaşam Döngüsü Kancaları |
+| Ajan Ekosistemi ve İkili (`Binary`) | `--target` Değeri | Üretilen Dosya Düzeni | Kanca Alt Komutu | Zaman Aşımı Birimi | Yaşam Döngüsü Kancaları |
 | :--- | :--- | :--- | :--- | :--- | :--- |
-| **Google Antigravity** (`agy` CLI, IDE, 2.0) | `antigravity` | `.agents/plugins/cortex-os/{plugin.json, mcp_config.json, hooks.json, rules/AGENTS.md}` | `cortex hook-agy` | **Saniye** (`5` / `5` / `20`) | `PreInvocation`, `PreToolUse`, `Stop` |
-| **Gemini CLI** (`gemini` + Taşınabilir Uzantı) | `gemini` | `.gemini/{settings.json, GEMINI.md}` + `.gemini/extensions/cortex-os/{gemini-extension.json, GEMINI.md, hooks/hooks.json}` | `cortex hook-gemini` | **Milisaniye** (`5000` / `5000` / `20000`) | `BeforeAgent`, `BeforeTool`, `AfterAgent` |
-| **Claude Code** | `claude` | `.mcp.json` + `.claude/{settings.json, CLAUDE.md}` | `cortex hook-claude` | **Saniye** (`5` / `5` / `20`) | `UserPromptSubmit`, `PreToolUse`, `Stop` |
+| **Google Antigravity** (`agy` CLI `~/.gemini/antigravity-cli/`, IDE, 2.0) | `antigravity` | `.agents/plugins/cortex-os/{plugin.json, mcp_config.json, hooks.json, rules/AGENTS.md}` | `cortex hook-agy` | **Saniye** (`5` / `5` / `20`) | `PreInvocation`, `PreToolUse`, `Stop` |
+| **Bağımsız Gemini CLI** (`gemini` / `@google/gemini-cli` + Uzantı) | `gemini` | `.gemini/{settings.json, GEMINI.md}` + `.gemini/extensions/cortex-os/{gemini-extension.json, GEMINI.md, hooks/hooks.json}` | `cortex hook-gemini` | **Milisaniye** (`5000` / `5000` / `20000`) | `BeforeAgent`, `BeforeTool`, `AfterAgent` |
+| **Claude Code** (`claude`) | `claude` | `.mcp.json` + `.claude/{settings.json, CLAUDE.md}` | `cortex hook-claude` | **Saniye** (`5` / `5` / `20`) | `UserPromptSubmit`, `PreToolUse`, `Stop` |
 | **Cursor** | `cursor` | `.cursor/{mcp.json, hooks.json, rules/cortex-os.mdc}` | `cortex hook-cursor` | **Saniye** (`5` / `20`) | `beforeShellExecution`, `stop` |
+
+> [!IMPORTANT]
+> **`agy` CLI vs Bağımsız `gemini` CLI (`/mcp` Keşif Kuralı):** Google Antigravity ekosistemindeki terminal ikilisi **`agy`** (`~/.gemini/antigravity-cli/`), MCP sunucularını `.gemini/settings.json` dosyasından **değil**, `.agents/plugins/cortex-os/mcp_config.json` eklentisinden keşfeder. Terminalde **`agy`** kullanıyorsanız **`cortex bootstrap --target antigravity`** (veya hem `agy` hem bağımsız `gemini` dosyalarını birlikte üreten **`--target all`**) çalıştırın, üretilen `.agents/` dizinini `git add` + `git commit` ile `HEAD`'e kaydedin ve `agy` komutunu `cortex` ikilisinin `PATH` üzerinde (ve özel `CORTEX_HOME` kullanıyorsanız aynı kabukta export edilmiş) olduğu terminalde başlatın.
 
 ---
 
@@ -200,7 +203,7 @@ cortex doctor --json
 Teknik derinlik, tam CLI referansı ve entegrasyon/izolasyon sözleşmeleri için aşağıdaki Türkçe mühendislik rehberlerine başvurun:
 
 ### Ana Teknik ve Kullanım Rehberleri
-- **[Uygulamalı Gemini CLI Demo ve Adım Adım Deneyim Rehberi (`docs/gemini-demo-reproduce-rehberi.md`)](docs/gemini-demo-reproduce-rehberi.md):** Boş bir klasörde (`~/cortex-gemini-demo`) sıfırdan örnek bir `checkout-api` mikro-servisi kurarak **Gemini CLI (`gemini`)** üzerinde `BeforeAgent`, `BeforeTool`, `AfterAgent` (`session-*.json` su izi dahil), `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_socratic_explain`, `cortex_teach_rule` -> `cortex approve`), `cortex ci-check` (`EXIT 0 / 1 / 78 / 79`), `cortex critic` (`STRIDE-001`) ve `cortex orchestrate` (`EXIT 0 / 80 / 81`) katmanlarının tamamını adım adım yeniden üretme laboratuvarı.
+- **[Uygulamalı Antigravity (`agy`) & Gemini CLI Demo Rehberi (`docs/gemini-demo-reproduce-rehberi.md`)](docs/gemini-demo-reproduce-rehberi.md):** Boş bir klasörde (`~/cortex-gemini-demo`) sıfırdan örnek bir `checkout-api` mikro-servisi kurarak **`agy` CLI (`/mcp` yerel araç keşfi + `PreInvocation` / `PreToolUse` / `Stop` `.jsonl` su izi)** ve bağımsız `gemini` CLI üzerinde `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_socratic_explain`, `cortex_teach_rule` -> `cortex approve`), `cortex ci-check` (`EXIT 0 / 1 / 78 / 79`), `cortex critic` (`STRIDE-001`) ve `cortex orchestrate` (`EXIT 0 / 80 / 81`) katmanlarının tamamını adım adım yeniden üretme laboratuvarı.
 - **[Mimari ve Çalışma Prensibi (`docs/mimari-ve-calisma-prensibi.md`)](docs/mimari-ve-calisma-prensibi.md):** Çift-SQLite `4 PRAGMA` `WAL` şeması ve tetikleyiciler, `ArcSwap<ActiveSnapshot>` + `DeltaOverlay` kilitsiz `RCU` belleği, `CXSNAP33` `blake3` `SIGKILL` kurtarma protokolü, Fairseq `+1` `multilingual-e5-small` `pread` gömme motoru, tek-sorgulu `FTS5` `BOLA`/`egress_mode` izolasyonu + `2-Hop` graf + `RRF (k=60)`, iki dilli `LanguageProfile` **U-Gate** (`Step 0`, `6` polarite kuralı, kademeli `J_stem`) ve `cortex adr stamp --staged` ADR senkronizasyonu.
 - **[Özellikler ve Kullanım Rehberi (`docs/ozellikler-ve-kullanim-rehberi.md`)](docs/ozellikler-ve-kullanim-rehberi.md):** Kök bayraklar, `CommandInitPolicy` (`StatelessZeroModel` vs `LazyStatefulAllowed`), **22 alt komutun tamamı** için bayrak ve örnekler, kanonik çıkış kodları (`0`, `1`, `64..81`), `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`), `_genesis/constitution.yaml` (`DIL-01..DIL-12`), `.cortex-pack` `3-Hop` Satranç Eleştirmeni (`falsifiable_if`, `confidence >= 0.75`) ve Kör Çift-Ajanlı (`Blind Dual-Agent`) `AST` kural sentezi.
 - **[Entegrasyonlar ve İzolasyon (`docs/entegrasyonlar-ve-izolasyon.md`)](docs/entegrasyonlar-ve-izolasyon.md):** **Google Antigravity**, **Gemini CLI** (`session-*.json` ve `.jsonl` su izi senkronizasyonu, `agy plugin import gemini`), **Claude Code** ve **Cursor** kurulum/kanca şemaları; GitHub Actions `cortex ci-check` (`Tier 1` `4` kurallı rename mutabakatı ve `0.871` tuzağı + `Tier 2` `RISK-019-SCIP` + `SARIF 2.1.0` + `blob:none`), `SCIP` OS kum havuzları (`Seatbelt Mode A` ve `bwrap` + `OverlayFS`), `cortex orchestrate` durum makinesi (`EXIT 78/80/81`), `launchd`/`systemd` soket aktivasyonu ve `DOC-01..DOC-08` sorun giderme matrisi.

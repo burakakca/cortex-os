@@ -10,8 +10,21 @@
 
 `cortex bootstrap --target <antigravity|gemini|claude|cursor|all>` komutu, desteklenen dört ajan ortamının tamamı için resmi güncel şemalara birebir uyan yapılandırma dosyalarını `O_NOFOLLOW` sembolik bağ korumasıyla üretir.
 
+### Hangi CLI İçin Hangi `--target` Seçilmeli? (`agy` vs `gemini` ve `/mcp` Keşfi)
+
+Google ekosisteminde geliştirici makinelerinde iki farklı terminal ikilisi bulunabilir ve her biri kendi yerel eklenti dizinini okur:
+
+| Kullandığınız Terminal / IDE Aracı | İkili ve Veri Dizini | Zorunlu `bootstrap` Hedefi | `/mcp` ve Kancaların Okunduğu Konum |
+| :--- | :--- | :--- | :--- |
+| **Google Antigravity CLI / IDE / 2.0** | **`agy`** (`~/.gemini/antigravity-cli/`) | `--target antigravity` *(veya `--target all`)* | `.agents/plugins/cortex-os/{mcp_config.json, hooks.json, rules/AGENTS.md}` |
+| **Bağımsız Açık Kaynak Gemini CLI** | **`gemini`** (`@google/gemini-cli`) | `--target gemini` *(veya `--target all`)* | `.gemini/settings.json` ve `.gemini/extensions/cortex-os/` |
+
+- **`agy` içinde `/mcp` yazdığınızda `cortex-os` görünmüyorsa iki temel nedeni vardır:**
+  1. **Yanlış hedefle önyükleme (`--target gemini`):** Yalnızca `--target gemini` çalıştırıldığında `.agents/plugins/cortex-os/mcp_config.json` üretilmez; `agy` `.gemini/GEMINI.md` dosyasını bağlam olarak okuyabilse bile yerel `/mcp` listesinde `cortex-os` sunucusunu göremez. **Çözüm:** `cortex bootstrap --target antigravity` (veya `--target all`) çalıştırın, **`.agents/` dizinini mutlaka `git add .agents && git commit` ile `HEAD` commit'ine kaydedin** (`Stop` kancası `ci-check --base HEAD` koşturduğu için commit edilmemiş `.agents/` dosyalarını `EXIT 78` `POLICY_TAMPER_DETECTED` olarak reddeder!) ve `agy` oturumunu yeniden başlatın.
+  2. **`PATH` veya `CORTEX_HOME` ortamının `agy` sürecine aktarılmaması:** `mcp_config.json` içindeki `"command": "cortex"` çağrısının başarılı olması ve doğru `daemon.sock` soketine bağlanması için `agy` komutunu başlatmadan **önce aynı kabukta** `export PATH="/Users/burakakca/Documents/work/cortex-os/target/release:$PATH"` (veya kalıcı `ln -sf .../target/release/cortex ~/.local/bin/cortex`) ve özel bir dizin kullanıyorsanız `export CORTEX_HOME=...` tanımlanmış olmalıdır.
+
 > [!WARNING]
-> **Zaman Aşımı Birimi Farkı:** **Gemini CLI** kanca yapılandırmalarında `timeout` alanını **milisaniye (`5000`, `20000`)** cinsinden yorumlarken; **Google Antigravity**, **Claude Code** ve **Cursor** aynı alanı **saniye (`5`, `20`)** cinsinden yorumlar. `cortex bootstrap` bu birim ayrımını her hedef için otomatik ve hatasız uygular.
+> **Zaman Aşımı Birimi Farkı:** Bağımsız **Gemini CLI (`gemini`)** kanca yapılandırmalarında `timeout` alanını **milisaniye (`5000`, `20000`)** cinsinden yorumlarken; **Google Antigravity (`agy`)**, **Claude Code** ve **Cursor** aynı alanı **saniye (`5`, `20`)** cinsinden yorumlar. `cortex bootstrap` bu birim ayrımını her hedef için otomatik ve hatasız uygular.
 
 ---
 

@@ -112,8 +112,14 @@ cortex ingest-hook --text "Üretim konteynerlerinde root kullanıcı çalıştı
 #### `cortex bootstrap`
 Hedef ajan/IDE ortamı için yerel eklenti, MCP yapılandırması, yaşam döngüsü kancaları ve yönetişim kurallarını `O_NOFOLLOW` güvencesiyle oluşturur.
 - **Bayraklar:** `--target <antigravity|gemini|claude|cursor|all>` (varsayılan: `antigravity`), `--workspace <DIR>`, `--db <PATH>`
+- **`agy` vs `gemini` Seçim Kuralı (`/mcp` Keşfi):**
+  - **`agy` CLI (`Google Antigravity CLI`, `~/.gemini/antigravity-cli/`):** `.agents/plugins/cortex-os/mcp_config.json` ve `hooks.json` dosyalarını okur. `agy` içinde **`/mcp`** komutunun `cortex-os` sunucusunu görmesi ve `PreInvocation` / `PreToolUse` / `Stop` kancalarının çalışması için **`--target antigravity`** (veya `--target all`) kullanılmalı, üretilen `.agents/` dizini **`git add` + `git commit` ile `HEAD`'e kaydedilmeli** ve `agy` başlatılmadan önce aynı kabukta `cortex` `PATH` üzerinde (ve varsa `CORTEX_HOME` export edilmiş) olmalıdır.
+  - **Bağımsız `gemini` CLI (`@google/gemini-cli`):** `.gemini/settings.json` ve `.gemini/extensions/cortex-os/` düzenini okur; **`--target gemini`** (veya `--target all`) kullanılır.
 ```bash
-# Yalnızca Gemini CLI kurulumunu üret (.gemini/settings.json + .gemini/extensions/cortex-os/...)
+# Google Antigravity CLI (agy) ve IDE için yerel eklentiyi üret (.agents/plugins/cortex-os/...)
+cortex bootstrap --target antigravity
+
+# Bağımsız açık kaynak Gemini CLI (gemini) kurulumunu üret (.gemini/settings.json + .gemini/extensions/cortex-os/...)
 cortex bootstrap --target gemini
 
 # Dört ekosistemin tamamını tek seferde üret
