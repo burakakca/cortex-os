@@ -9,9 +9,15 @@
 
 #![forbid(unsafe_code)]
 
-use crate::bootstrap::verify_antigravity_plugin_layout;
+use crate::bootstrap::{
+    verify_antigravity_plugin_layout, verify_claude_code_layout, verify_cursor_layout,
+    verify_gemini_cli_layout,
+};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::hook_agy::run_hook_agy_self_test;
+use crate::hook_claude::run_hook_claude_self_test;
+use crate::hook_cursor::run_hook_cursor_self_test;
+use crate::hook_gemini::run_hook_gemini_self_test;
 use crate::ipc::{current_euid, resolve_client_egress_mode, resolve_default_socket_path};
 use crate::runtime_init::{active_quant_profile_id, verify_in_process_ast_engine};
 use crate::toolchain::{load_toolchain_lockfile, verify_installed_toolchains_dir};
@@ -42,6 +48,9 @@ pub struct DoctorReport {
     pub ast_grep: String,
     pub fail_closed_egress: String,
     pub doc08_antigravity_plugin: String,
+    pub doc08_gemini_cli: String,
+    pub doc08_claude_code: String,
+    pub doc08_cursor: String,
     pub heavy_inits: usize,
     pub checks: Vec<DoctorCheckResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1045,11 +1054,14 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         remediation: doc07_remediation,
     });
 
-    // --- DOC-08: `.agents/plugins/cortex-os/`, fail-closed `"cloud_llm"`, & `hook-agy --self-test` ---
+    // --- DOC-08: Multi-Harness Layouts (`antigravity | gemini | claude | cursor`), fail-closed `"cloud_llm"`, & Hook Self-Tests ---
     let mut doc08_ok = true;
     let mut doc08_parts = Vec::new();
     let mut doc08_remediation = None;
     let doc08_plugin_state;
+    let doc08_gemini_state;
+    let doc08_claude_state;
+    let doc08_cursor_state;
 
     let default_egress = resolve_client_egress_mode(None, false).to_string();
     let unverified_local_egress = resolve_client_egress_mode(Some("strictly_local"), false);
@@ -1074,6 +1086,39 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         record_failure(CanonicalExitCode::PolicyTamperDetected, msg);
     } else {
         doc08_parts.push("hook_agy_self_test=ok".to_string());
+    }
+
+    if let Err(err) = run_hook_gemini_self_test() {
+        doc08_ok = false;
+        let msg = format!("DOC-08 hook-gemini self-test failed: {err}");
+        doc08_parts.push(msg.clone());
+        doc08_remediation =
+            Some("Run `cortex hook-gemini --self-test` and inspect runtime integrity".to_string());
+        record_failure(CanonicalExitCode::PolicyTamperDetected, msg);
+    } else {
+        doc08_parts.push("hook_gemini_self_test=ok".to_string());
+    }
+
+    if let Err(err) = run_hook_claude_self_test() {
+        doc08_ok = false;
+        let msg = format!("DOC-08 hook-claude self-test failed: {err}");
+        doc08_parts.push(msg.clone());
+        doc08_remediation =
+            Some("Run `cortex hook-claude --self-test` and inspect runtime integrity".to_string());
+        record_failure(CanonicalExitCode::PolicyTamperDetected, msg);
+    } else {
+        doc08_parts.push("hook_claude_self_test=ok".to_string());
+    }
+
+    if let Err(err) = run_hook_cursor_self_test() {
+        doc08_ok = false;
+        let msg = format!("DOC-08 hook-cursor self-test failed: {err}");
+        doc08_parts.push(msg.clone());
+        doc08_remediation =
+            Some("Run `cortex hook-cursor --self-test` and inspect runtime integrity".to_string());
+        record_failure(CanonicalExitCode::PolicyTamperDetected, msg);
+    } else {
+        doc08_parts.push("hook_cursor_self_test=ok".to_string());
     }
 
     match verify_antigravity_plugin_layout(&opts.workspace) {
@@ -1102,9 +1147,87 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         }
     }
 
+    match verify_gemini_cli_layout(&opts.workspace) {
+        Ok(true) => {
+            doc08_gemini_state = "verified".to_string();
+            doc08_parts.push("gemini_cli=verified".to_string());
+        }
+        Ok(false) => {
+            doc08_gemini_state = "absent".to_string();
+            doc08_parts.push("gemini_cli=absent".to_string());
+        }
+        Err(err) => {
+            doc08_ok = false;
+            doc08_gemini_state = "invalid".to_string();
+            let code = if err.contains("POLICY_TAMPER_DETECTED") {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::ShallowRepoOrUsage
+            };
+            doc08_parts.push(err.clone());
+            doc08_remediation = Some(
+                "Run `cortex bootstrap --target gemini` and ensure `.gemini/settings.json` & `.gemini/extensions/cortex-os/` are regular non-symlink files"
+                    .to_string(),
+            );
+            record_failure(code, err);
+        }
+    }
+
+    match verify_claude_code_layout(&opts.workspace) {
+        Ok(true) => {
+            doc08_claude_state = "verified".to_string();
+            doc08_parts.push("claude_code=verified".to_string());
+        }
+        Ok(false) => {
+            doc08_claude_state = "absent".to_string();
+            doc08_parts.push("claude_code=absent".to_string());
+        }
+        Err(err) => {
+            doc08_ok = false;
+            doc08_claude_state = "invalid".to_string();
+            let code = if err.contains("POLICY_TAMPER_DETECTED") {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::ShallowRepoOrUsage
+            };
+            doc08_parts.push(err.clone());
+            doc08_remediation = Some(
+                "Run `cortex bootstrap --target claude` and ensure `.mcp.json` & `.claude/settings.json` are regular non-symlink files"
+                    .to_string(),
+            );
+            record_failure(code, err);
+        }
+    }
+
+    match verify_cursor_layout(&opts.workspace) {
+        Ok(true) => {
+            doc08_cursor_state = "verified".to_string();
+            doc08_parts.push("cursor=verified".to_string());
+        }
+        Ok(false) => {
+            doc08_cursor_state = "absent".to_string();
+            doc08_parts.push("cursor=absent".to_string());
+        }
+        Err(err) => {
+            doc08_ok = false;
+            doc08_cursor_state = "invalid".to_string();
+            let code = if err.contains("POLICY_TAMPER_DETECTED") {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::ShallowRepoOrUsage
+            };
+            doc08_parts.push(err.clone());
+            doc08_remediation = Some(
+                "Run `cortex bootstrap --target cursor` and ensure `.cursor/mcp.json`, `.cursor/hooks.json`, & `.cursor/rules/cortex-os.mdc` are regular non-symlink files"
+                    .to_string(),
+            );
+            record_failure(code, err);
+        }
+    }
+
     checks.push(DoctorCheckResult {
         id: "DOC-08".to_string(),
-        title: "Antigravity Native Plugin, Egress Fail-Closed & hook-agy Self-Test".to_string(),
+        title: "Multi-Harness Native Layouts, Egress Fail-Closed & Hook Self-Tests".to_string(),
         status: if doc08_ok { "ok" } else { "failed" }.to_string(),
         detail: doc08_parts.join("; "),
         remediation: doc08_remediation,
@@ -1118,6 +1241,9 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
             ast_grep: ast_grep_label,
             fail_closed_egress: default_egress,
             doc08_antigravity_plugin: doc08_plugin_state,
+            doc08_gemini_cli: doc08_gemini_state,
+            doc08_claude_code: doc08_claude_state,
+            doc08_cursor: doc08_cursor_state,
             heavy_inits: opts.heavy_inits,
             checks,
             error_symbol: Some(fail_code.symbol().to_string()),
@@ -1131,6 +1257,9 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
             ast_grep: ast_grep_label,
             fail_closed_egress: default_egress,
             doc08_antigravity_plugin: doc08_plugin_state,
+            doc08_gemini_cli: doc08_gemini_state,
+            doc08_claude_code: doc08_claude_state,
+            doc08_cursor: doc08_cursor_state,
             heavy_inits: opts.heavy_inits,
             checks,
             error_symbol: None,

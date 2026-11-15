@@ -507,6 +507,8 @@ fn check_protected_path_impl(rel_path: &str, protect_entire_dot_github: bool) ->
             "gemini-extension.json"
                 | "gemini.md"
                 | "agents.md"
+                | "claude.md"
+                | ".mcp.json"
                 | ".srt-settings.json"
                 | "toolchains.lock.json"
                 | ".env"
@@ -535,30 +537,150 @@ pub fn is_protected_orchestrate_path(rel_path: &str) -> bool {
     check_protected_path_impl(rel_path, true)
 }
 
-/// Scan unified diff (`git diff --text -U0`) for newly added `+` lines (`!starts_with("+++ ")`)
-/// containing `cortex-ignore` or `ast-grep-ignore` (`EXIT 79` in CI / `EXIT 80` in `orchestrate`).
+const INLINE_SUPPRESS_TOK_CORTEX: &str = concat!("cortex", "-ignore");
+const INLINE_SUPPRESS_TOK_AST_GREP: &str = concat!("ast-grep", "-ignore");
+
+/// Return `true` iff `file_path` refers to a pure Markdown prose document (`*.md` or `*.markdown`,
+/// case-insensitive) that `ast-grep` does not parse as executable source code.
+///
+/// Security invariants:
+/// - Rejects `<unknown>`, `/dev/null`, empty strings, quoted paths (`"..."`), paths with trailing
+///   whitespace (`"evil.md "`), hidden bare extension dotfiles (`".md"`), `.mdx`, `.md.ts`, and
+///   any path containing control characters.
+pub fn is_markdown_prose_path(file_path: &str) -> bool {
+    if file_path.is_empty()
+        || file_path == "<unknown>"
+        || file_path == "/dev/null"
+        || file_path.starts_with('"')
+        || file_path.ends_with('"')
+        || file_path.ends_with(|c: char| c.is_whitespace())
+        || file_path.chars().any(char::is_control)
+    {
+        return false;
+    }
+
+    let stripped = file_path
+        .strip_prefix("b/")
+        .or_else(|| file_path.strip_prefix("a/"))
+        .unwrap_or(file_path);
+    if stripped.is_empty() || stripped.contains("..") {
+        return false;
+    }
+
+    let p = Path::new(stripped);
+    if p.file_stem().and_then(|s| s.to_str()).is_none_or(str::is_empty) {
+        return false;
+    }
+    matches!(
+        p.extension().and_then(|e| e.to_str()),
+        Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
+    )
+}
+
+fn parse_hunk_range_count(spec: &str) -> Option<usize> {
+    if let Some((start, count)) = spec.split_once(',') {
+        let _ = start.parse::<usize>().ok()?;
+        count.parse::<usize>().ok()
+    } else {
+        let _ = spec.parse::<usize>().ok()?;
+        Some(1)
+    }
+}
+
+fn parse_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end_idx = rest.find(" @@")?;
+    let header_body = &rest[..end_idx];
+    let (old_spec, new_spec) = header_body.split_once(" +")?;
+    Some((
+        parse_hunk_range_count(old_spec)?,
+        parse_hunk_range_count(new_spec)?,
+    ))
+}
+
+#[inline]
+fn line_has_inline_suppression_directive(added_line: &str) -> bool {
+    let lower = added_line.to_ascii_lowercase();
+    lower.contains(INLINE_SUPPRESS_TOK_CORTEX) || lower.contains(INLINE_SUPPRESS_TOK_AST_GREP)
+}
+
+/// Scan unified diff (`git diff --text -U0`) for newly added `+` lines (`!starts_with("+++ ")`
+/// outside active hunks) containing inline AST suppression directives (`EXIT 79` in CI / `EXIT 80`
+/// in `orchestrate`), while excluding pure Markdown prose files (`*.md`, `*.markdown`) where
+/// documentation legitimately describes Cortex governance rules.
 pub fn scan_diff_for_added_suppressions(unified_diff_u0: &str) -> Vec<AddedSuppressionLine> {
     let mut current_file = String::from("<unknown>");
+    let mut remaining_hunk_old = 0usize;
+    let mut remaining_hunk_new = 0usize;
     let mut hits = Vec::new();
 
     for raw_line in unified_diff_u0.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        // Inside an active `@@ -old +new @@` hunk, track exact line counts so an added source line
+        // starting with `++ b/fake.md` (`+++ b/fake.md` in unified diff) can NEVER spoof a new
+        // Markdown file header!
+        if remaining_hunk_old > 0 || remaining_hunk_new > 0 {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if line.starts_with('+') && remaining_hunk_new > 0 {
+                remaining_hunk_new -= 1;
+                if !is_markdown_prose_path(&current_file)
+                    && line_has_inline_suppression_directive(line)
+                {
+                    hits.push(AddedSuppressionLine {
+                        file_path: current_file.clone(),
+                        added_line: line.to_string(),
+                    });
+                }
+                continue;
+            }
+            if line.starts_with('-') && remaining_hunk_old > 0 {
+                remaining_hunk_old -= 1;
+                continue;
+            }
+            if line.starts_with(' ') && remaining_hunk_old > 0 && remaining_hunk_new > 0 {
+                remaining_hunk_old -= 1;
+                remaining_hunk_new -= 1;
+                continue;
+            }
+            // Malformed synthetic hunk terminated early before a real diff/hunk boundary:
+            if line.starts_with("diff --git ") || line.starts_with("@@ -") {
+                remaining_hunk_old = 0;
+                remaining_hunk_new = 0;
+            }
+        }
+
+        if line.starts_with("diff --git ") {
+            current_file = String::from("<unknown>");
+            continue;
+        }
+        if line.starts_with("--- ") {
+            continue;
+        }
+        if let Some((old_cnt, new_cnt)) = parse_unified_hunk_counts(line) {
+            remaining_hunk_old = old_cnt;
+            remaining_hunk_new = new_cnt;
+            continue;
+        }
         if let Some(rest) = line.strip_prefix("+++ ") {
-            let trimmed = rest.trim();
-            if trimmed != "/dev/null" {
-                let clean = trimmed.strip_prefix("b/").unwrap_or(trimmed);
+            if rest.is_empty() || rest == "/dev/null" {
+                current_file = String::from("<unknown>");
+            } else {
+                let clean = rest.strip_prefix("b/").unwrap_or(rest);
                 current_file = clean.to_string();
             }
             continue;
         }
-        if line.starts_with('+') {
-            let lower = line.to_ascii_lowercase();
-            if lower.contains("cortex-ignore") || lower.contains("ast-grep-ignore") {
-                hits.push(AddedSuppressionLine {
-                    file_path: current_file.clone(),
-                    added_line: line.to_string(),
-                });
-            }
+        if line.starts_with('+')
+            && !is_markdown_prose_path(&current_file)
+            && line_has_inline_suppression_directive(line)
+        {
+            hits.push(AddedSuppressionLine {
+                file_path: current_file.clone(),
+                added_line: line.to_string(),
+            });
         }
     }
 

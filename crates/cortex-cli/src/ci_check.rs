@@ -207,6 +207,24 @@ fn is_ephemeral_ci_scratch_path(rel_path: &str) -> bool {
     )
 }
 
+/// Return `true` iff `raw_path` names a pure Markdown prose file (`*.md` or `*.markdown`,
+/// case-insensitive, with a non-empty stem and no trailing directory slash).
+///
+/// Protected governance Markdown files (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.agents/**`,
+/// `.gemini/**`, `.claude/**`) are still blocked independently by `is_ci_protected_tamper_path`
+/// and `is_protected_governance_path` (`EXIT 78`).
+pub fn is_markdown_prose_path(raw_path: &str) -> bool {
+    if raw_path.is_empty()
+        || raw_path.ends_with('/')
+        || raw_path.ends_with('\\')
+        || raw_path.ends_with(|c: char| c.is_whitespace())
+    {
+        return false;
+    }
+    let normalized = raw_path.replace('\\', "/");
+    cortex_core::is_markdown_prose_path(&normalized)
+}
+
 /// Return `true` iff `rel_path` matches any of the `40` frozen protected governance, plugin alias,
 /// workflow, sandbox, toolchain, or `.env*` pathspecs (`cortex-ci.yml` `TAMPER_FILES` + `.git` + `.gemini`).
 ///
@@ -280,6 +298,8 @@ pub fn is_ci_protected_tamper_path(rel_path: &str) -> bool {
             "gemini-extension.json"
                 | "gemini.md"
                 | "agents.md"
+                | "claude.md"
+                | ".mcp.json"
                 | ".srt-settings.json"
                 | "toolchains.lock.json"
                 | ".env"
@@ -940,46 +960,68 @@ fn scan_added_suppression_lines(
         ));
     }
 
-    let mut hits = Vec::new();
-    let mut current_file = String::new();
-    let mut skip_current_file = false;
-
-    for line in String::from_utf8_lossy(&out.stdout).lines() {
+    let diff_str = String::from_utf8_lossy(&out.stdout);
+    let mut in_hunk_new = 0usize;
+    let mut in_hunk_old = 0usize;
+    for raw_line in diff_str.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if in_hunk_new > 0 || in_hunk_old > 0 {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if line.starts_with('+') && in_hunk_new > 0 {
+                in_hunk_new -= 1;
+                continue;
+            }
+            if line.starts_with('-') && in_hunk_old > 0 {
+                in_hunk_old -= 1;
+                continue;
+            }
+            if line.starts_with(' ') && in_hunk_old > 0 && in_hunk_new > 0 {
+                in_hunk_old -= 1;
+                in_hunk_new -= 1;
+                continue;
+            }
+        }
+        if let Some(rest) = line.strip_prefix("@@ -") {
+            if let Some(end_idx) = rest.find(" @@") {
+                if let Some((old_s, new_s)) = rest[..end_idx].split_once(" +") {
+                    let parse_cnt = |s: &str| -> usize {
+                        s.split_once(',')
+                            .and_then(|(_, c)| c.parse().ok())
+                            .unwrap_or(1)
+                    };
+                    in_hunk_old = parse_cnt(old_s);
+                    in_hunk_new = parse_cnt(new_s);
+                    continue;
+                }
+            }
+        }
         if let Some(rest) = line.strip_prefix("+++ ") {
-            let path_part = rest.trim_end_matches('\r');
-            if path_part.starts_with('"') {
+            if rest.starts_with('"') {
                 return Err((
                     POLICY_TAMPER_DETECTED,
                     format!(
-                        "POLICY_TAMPER_DETECTED: quoted/control-character file path `{path_part}` in diff header"
+                        "POLICY_TAMPER_DETECTED: quoted/control-character file path `{rest}` in diff header"
                     ),
                 ));
             }
-            let clean = path_part.strip_prefix("b/").unwrap_or(path_part);
-            if clean == "/dev/null" {
-                current_file.clear();
-                skip_current_file = true;
-            } else {
-                current_file = clean.to_string();
-                skip_current_file = is_ephemeral_ci_scratch_path(&current_file);
-            }
-            continue;
-        }
-        if skip_current_file {
-            continue;
-        }
-        // Crucial: check `!line.starts_with("+++ ")` (with trailing space!) so added source lines
-        // starting with `++` (such as `++1; // ast-grep-ignore` -> `+++1; // ast-grep-ignore`) ARE caught!
-        if line.starts_with('+')
-            && !line.starts_with("+++ ")
-            && (line.contains("cortex-ignore") || line.contains("ast-grep-ignore"))
-        {
-            hits.push(AddedSuppressionHit {
-                file_path: current_file.clone(),
-                added_line: line[1..].trim().to_string(),
-            });
         }
     }
+
+    let hits = cortex_core::scan_diff_for_added_suppressions(&diff_str)
+        .into_iter()
+        .filter(|h| !is_ephemeral_ci_scratch_path(&h.file_path))
+        .map(|h| AddedSuppressionHit {
+            file_path: h.file_path,
+            added_line: h
+                .added_line
+                .strip_prefix('+')
+                .unwrap_or(&h.added_line)
+                .trim()
+                .to_string(),
+        })
+        .collect();
 
     Ok(hits)
 }
@@ -2169,5 +2211,18 @@ mod tests {
 
         let provisional = "---\nid: ADR-002\nepistemic_status: PROVISIONAL\n---\n# Title\n";
         assert!(!markdown_asserts_human_verified(provisional));
+    }
+
+    #[test]
+    fn markdown_prose_path_excludes_docs_and_spares_source_files() {
+        assert!(is_markdown_prose_path("README.md"));
+        assert!(is_markdown_prose_path("docs/mimari-ve-calisma-prensibi.md"));
+        assert!(is_markdown_prose_path("docs/GUIDE.MARKDOWN"));
+        assert!(!is_markdown_prose_path(".md"));
+        assert!(!is_markdown_prose_path("docs/.md"));
+        assert!(!is_markdown_prose_path("docs/readme.md/"));
+        assert!(!is_markdown_prose_path("crates/cortex-cli/src/main.rs"));
+        assert!(!is_markdown_prose_path("src/app.ts"));
+        assert!(!is_markdown_prose_path("scripts/deploy.sh"));
     }
 }

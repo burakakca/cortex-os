@@ -10,7 +10,8 @@ use cortex_cli::calibrate::{
 use cortex_cli::ci_check::{CiCheckOptions, execute_ci_check};
 use cortex_cli::cli::{
     AdrSubcommand, ApproveArgs, BootstrapArgs, CalibrateArgs, CiCheckArgs, Cli, Commands,
-    CriticArgs, DecideArgs, EvalArgs, HookAgyArgs, HookAgyEvent, IngestHookArgs, McpStdioArgs,
+    CriticArgs, DecideArgs, EvalArgs, HookAgyArgs, HookAgyEvent, HookClaudeArgs, HookClaudeEvent,
+    HookCursorArgs, HookCursorEvent, HookGeminiArgs, HookGeminiEvent, IngestHookArgs, McpStdioArgs,
     OrchestrateArgs, RecallArgs, ScipArgs, ScipSubcommand, ServeArgs, StatusArgs,
     SynthesizeRuleArgs, ToolchainSubcommand,
 };
@@ -22,6 +23,18 @@ use cortex_cli::hook_agy::{
     extract_transcript_utterances, format_pre_invocation_output,
     open_verified_antigravity_transcript, read_bounded_transcript_delta, run_hook_agy_self_test,
     snapshot_working_tree_tier1_violations,
+};
+use cortex_cli::hook_claude::{
+    effective_claude_workspace, evaluate_claude_pre_tool_use_json, format_claude_stop_output,
+    format_user_prompt_submit_output, run_hook_claude_self_test,
+};
+use cortex_cli::hook_cursor::{
+    effective_cursor_workspace, evaluate_cursor_before_shell_json, extract_cursor_workspace_roots,
+    format_cursor_stop_output, run_hook_cursor_self_test,
+};
+use cortex_cli::hook_gemini::{
+    decide_after_agent_action, effective_gemini_workspace, evaluate_before_tool_payload,
+    format_before_agent_output, open_verified_gemini_transcript, run_hook_gemini_self_test,
 };
 use cortex_cli::ipc::{
     ensure_ws_cap_token_at_path, resolve_client_egress_mode, resolve_default_socket_path,
@@ -271,11 +284,12 @@ fn main() -> ExitCode {
                 }
                 if report.exit_code == EXIT_OK {
                     println!(
-                        "cortex doctor: OK (profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, heavy_inits={})",
+                        "cortex doctor: OK (profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_gemini_cli={}, heavy_inits={})",
                         report.profile,
                         report.ast_grep,
                         report.fail_closed_egress,
                         report.doc08_antigravity_plugin,
+                        report.doc08_gemini_cli,
                         report.heavy_inits
                     );
                 } else if let Some(ref msg) = report.error_message {
@@ -293,6 +307,9 @@ fn main() -> ExitCode {
             run_synthesize_rule_cli(args, &heavy_gate)
         }
         Commands::HookAgy(args) => run_hook_agy_cli(args, &heavy_gate),
+        Commands::HookGemini(args) => run_hook_gemini_cli(args, &heavy_gate),
+        Commands::HookClaude(args) => run_hook_claude_cli(args, &heavy_gate),
+        Commands::HookCursor(args) => run_hook_cursor_cli(args, &heavy_gate),
         Commands::McpStdio(args) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
             run_mcp_stdio_cli(args, &heavy_gate)
@@ -1471,6 +1488,327 @@ fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<()>) 
     }
 }
 
+fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    if args.self_test {
+        if let Err(err) = run_hook_gemini_self_test() {
+            eprintln!("hook-gemini self-test failed: {err}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        println!(
+            "{{\"selfTest\":\"ok\",\"failClosedEgress\":\"cloud_llm\",\"heavyInits\":{}}}",
+            heavy_gate.init_call_count()
+        );
+        return ExitCode::from(EXIT_OK);
+    }
+
+    match args.event {
+        Some(HookGeminiEvent::BeforeTool) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            let payload = read_stdin_json_value();
+            let home_dir = resolve_home_dir_opt();
+            let decision = evaluate_before_tool_payload(&payload, None, home_dir.as_deref());
+            if let Ok(line) = serde_json::to_string(&decision) {
+                println!("{line}");
+            } else {
+                println!("{{\"decision\":\"allow\"}}");
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookGeminiEvent::BeforeAgent) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            let payload = read_stdin_json_value();
+            let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+            let Some(effective_ws) = effective_gemini_workspace(stdin_cwd) else {
+                println!("{}", format_before_agent_output(None));
+                return ExitCode::from(EXIT_OK);
+            };
+
+            let query = payload
+                .get("prompt")
+                .or_else(|| payload.get("lastUserInput"))
+                .or_else(|| payload.get("userInput"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                println!("{}", format_before_agent_output(None));
+                return ExitCode::from(EXIT_OK);
+            }
+
+            let Ok(rt) = build_tokio_runtime(1) else {
+                println!("{}", format_before_agent_output(None));
+                return ExitCode::from(EXIT_OK);
+            };
+
+            let socket_path = args.socket.unwrap_or_else(resolve_default_socket_path);
+            let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+            let effective_egress = resolve_client_egress_mode(env_egress.as_deref(), false);
+            let opts = ClientConnectOptions {
+                socket_path,
+                workspace_dir: effective_ws.to_path_buf(),
+                requested_egress_mode: Some(effective_egress.to_string()),
+                local_endpoint_verified: false,
+                origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+                timeout: Duration::from_millis(500),
+            };
+            let query_owned = query.to_string();
+
+            let recall_res = rt.block_on(async move {
+                let mut client =
+                    IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
+                client.recall_context(query_owned, None, 2048).await
+            });
+
+            match recall_res {
+                Ok(out)
+                    if out.matched_nodes > 0
+                        || out.revoked_count > 0
+                        || out.code_symbols_count > 0 =>
+                {
+                    println!("{}", format_before_agent_output(Some(&out.xml_context)));
+                }
+                _ => {
+                    println!("{}", format_before_agent_output(None));
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookGeminiEvent::AfterAgent) => {
+            let payload = read_stdin_json_value();
+            let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+            let effective_ws_opt = effective_gemini_workspace(stdin_cwd).map(Path::to_path_buf);
+            let home_dir_opt = resolve_home_dir_opt();
+
+            // 1. Verified `~/.gemini/**` session `.json` / `.jsonl` delta sync via `transcript_watermarks`.
+            if let (Some(ws), Some(home)) = (effective_ws_opt.as_deref(), home_dir_opt.as_deref()) {
+                if let Some(raw_tp) = payload
+                    .get("transcript_path")
+                    .or_else(|| payload.get("transcriptPath"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let session_id = payload
+                        .get("session_id")
+                        .or_else(|| payload.get("sessionId"))
+                        .or_else(|| payload.get("conversationId"))
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or("gemini-default-session");
+
+                    let _ = sync_verified_transcript_turn(
+                        ws,
+                        home,
+                        Path::new(raw_tp),
+                        session_id,
+                        args.socket.clone(),
+                        args.db.clone(),
+                        std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+                    );
+                }
+            }
+
+            // 2. Single-turn loop-free `GIT_INDEX_FILE` Tier 1 check when `!stop_hook_active && !continuationActive`.
+            let stop_hook_active = payload
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let continuation_active = payload
+                .get("continuationActive")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let violations = if !stop_hook_active && !continuation_active {
+                if let Some(ws) = effective_ws_opt.as_deref() {
+                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            let action = decide_after_agent_action(stop_hook_active, continuation_active, violations);
+            println!("{}", action.to_json_line());
+            ExitCode::from(EXIT_OK)
+        }
+        None => {
+            eprintln!(
+                "missing hook-gemini event (`before-agent`, `before-tool`, `after-agent`, or `--self-test`)"
+            );
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn run_hook_claude_cli(args: HookClaudeArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    if args.self_test {
+        if let Err(err) = run_hook_claude_self_test() {
+            eprintln!("hook-claude self-test failed: {err}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        println!(
+            "{{\"selfTest\":\"ok\",\"failClosedEgress\":\"cloud_llm\",\"heavyInits\":{}}}",
+            heavy_gate.init_call_count()
+        );
+        return ExitCode::from(EXIT_OK);
+    }
+
+    match args.event {
+        Some(HookClaudeEvent::PreToolUse) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            let payload = read_stdin_json_value();
+            let home_dir = resolve_home_dir_opt();
+            let out = evaluate_claude_pre_tool_use_json(&payload, None, home_dir.as_deref());
+            println!("{out}");
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookClaudeEvent::UserPromptSubmit) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            let payload = read_stdin_json_value();
+            let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+            let Some(effective_ws) = effective_claude_workspace(stdin_cwd) else {
+                println!("{}", format_user_prompt_submit_output(None));
+                return ExitCode::from(EXIT_OK);
+            };
+            let query = payload
+                .get("prompt")
+                .or_else(|| payload.get("userInput"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            if query.is_empty() {
+                println!("{}", format_user_prompt_submit_output(None));
+                return ExitCode::from(EXIT_OK);
+            }
+            let Ok(rt) = build_tokio_runtime(1) else {
+                println!("{}", format_user_prompt_submit_output(None));
+                return ExitCode::from(EXIT_OK);
+            };
+            let socket_path = args.socket.unwrap_or_else(resolve_default_socket_path);
+            let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+            let effective_egress = resolve_client_egress_mode(env_egress.as_deref(), false);
+            let opts = ClientConnectOptions {
+                socket_path,
+                workspace_dir: effective_ws.to_path_buf(),
+                requested_egress_mode: Some(effective_egress.to_string()),
+                local_endpoint_verified: false,
+                origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+                timeout: Duration::from_millis(500),
+            };
+            let query_owned = query.to_string();
+            let recall_res = rt.block_on(async move {
+                let mut client =
+                    IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
+                client.recall_context(query_owned, None, 2048).await
+            });
+            match recall_res {
+                Ok(out)
+                    if out.matched_nodes > 0
+                        || out.revoked_count > 0
+                        || out.code_symbols_count > 0 =>
+                {
+                    println!("{}", format_user_prompt_submit_output(Some(&out.xml_context)));
+                }
+                _ => {
+                    println!("{}", format_user_prompt_submit_output(None));
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookClaudeEvent::Stop) => {
+            let payload = read_stdin_json_value();
+            let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+            let effective_ws_opt = effective_claude_workspace(stdin_cwd).map(Path::to_path_buf);
+            let home_dir_opt = resolve_home_dir_opt();
+            let stop_hook_active = payload
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let violations = if !stop_hook_active {
+                if let Some(ws) = effective_ws_opt.as_deref() {
+                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            println!("{}", format_claude_stop_output(stop_hook_active, violations));
+            ExitCode::from(EXIT_OK)
+        }
+        None => {
+            eprintln!(
+                "missing hook-claude event (`user-prompt-submit`, `pre-tool-use`, `stop`, or `--self-test`)"
+            );
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    if args.self_test {
+        if let Err(err) = run_hook_cursor_self_test() {
+            eprintln!("hook-cursor self-test failed: {err}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        println!(
+            "{{\"selfTest\":\"ok\",\"failClosedEgress\":\"cloud_llm\",\"heavyInits\":{}}}",
+            heavy_gate.init_call_count()
+        );
+        return ExitCode::from(EXIT_OK);
+    }
+
+    match args.event {
+        Some(HookCursorEvent::BeforeShell) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            let payload = read_stdin_json_value();
+            let home_dir = resolve_home_dir_opt();
+            let out = evaluate_cursor_before_shell_json(&payload, None, home_dir.as_deref());
+            println!("{out}");
+            ExitCode::from(EXIT_OK)
+        }
+        Some(HookCursorEvent::Stop) => {
+            let payload = read_stdin_json_value();
+            let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+            let roots = extract_cursor_workspace_roots(&payload);
+            let effective_ws_opt =
+                effective_cursor_workspace(stdin_cwd, &roots).map(Path::to_path_buf);
+            let home_dir_opt = resolve_home_dir_opt();
+            let loop_count = payload
+                .get("loop_count")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            let stop_hook_active = payload
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+
+            let violations = if loop_count == 0 && !stop_hook_active {
+                if let Some(ws) = effective_ws_opt.as_deref() {
+                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                } else {
+                    0
+                }
+            } else {
+                0
+            };
+
+            println!(
+                "{}",
+                format_cursor_stop_output(loop_count, stop_hook_active, violations)
+            );
+            ExitCode::from(EXIT_OK)
+        }
+        None => {
+            eprintln!("missing hook-cursor event (`before-shell`, `stop`, or `--self-test`)");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
 fn sync_verified_transcript_turn(
     workspace: &Path,
     home_dir: &Path,
@@ -1480,8 +1818,17 @@ fn sync_verified_transcript_turn(
     explicit_db: Option<PathBuf>,
     origin_trace_id: Option<String>,
 ) -> Result<(usize, u64), String> {
-    let mut file = open_verified_antigravity_transcript(transcript_path, home_dir)
-        .map_err(|e| format!("transcript verification failed: {e}"))?;
+    let agy_file_opt = match open_verified_antigravity_transcript(transcript_path, home_dir) {
+        Ok(f) => Some(f),
+        Err(agy_err) => match open_verified_gemini_transcript(transcript_path, home_dir) {
+            Ok(_f) => None,
+            Err(gem_err) => {
+                return Err(format!(
+                    "transcript verification failed (agy: {agy_err}; gemini: {gem_err})"
+                ));
+            }
+        },
+    };
 
     // `[SMITH-S2-02]`: When `--db` is not forced, always try the live UDS daemon first
     // (`explicit_socket.unwrap_or_else(resolve_default_socket_path)`), letting the server perform
@@ -1521,6 +1868,34 @@ fn sync_verified_transcript_turn(
 
     let engine = open_local_cli_engine(explicit_db)?;
     let ns = resolve_workspace_namespace(workspace, None);
+    let now_iso = monotonic_iso8601_utc();
+
+    let Some(mut file) = agy_file_opt else {
+        let sid_opt = Some(conversation_id).filter(|s| !s.trim().is_empty());
+        let (delta, outcomes) = engine
+            .ingest_gemini_transcript_incremental(
+                transcript_path,
+                Some(home_dir),
+                sid_opt,
+                &ns,
+                Sensitivity::LocalOnly,
+                origin_trace_id.as_deref(),
+                &now_iso,
+            )
+            .map_err(|e| format!("Gemini transcript incremental ingest failed: {e}"))?;
+        let accepted = outcomes
+            .iter()
+            .filter(|o| {
+                !matches!(
+                    o.route,
+                    cortex_core::UGateRoute::DropNoise | cortex_core::UGateRoute::DropTentative
+                )
+            })
+            .count();
+        let _ = engine.persist_snapshot();
+        return Ok((accepted, delta.next_watermark));
+    };
+
     let saved_offset = {
         let conn = engine
             .cortex_pool()
@@ -1534,7 +1909,6 @@ fn sync_verified_transcript_turn(
 
     let (delta_text, next_offset) = read_bounded_transcript_delta(&mut file, saved_offset)
         .map_err(|e| format!("bounded transcript read failed: {e}"))?;
-    let now_iso = monotonic_iso8601_utc();
 
     let mut accepted = 0usize;
     for utt in extract_transcript_utterances(&delta_text) {

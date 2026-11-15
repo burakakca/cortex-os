@@ -684,8 +684,12 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     assert!(agy_root.join("hooks.json").is_file());
     assert!(agy_root.join("rules/AGENTS.md").is_file());
     assert!(!agy_root.join("hooks/hooks.json").exists());
-    assert!(repo_dir.join(".claude/mcp.json").is_file());
+    assert!(repo_dir.join(".mcp.json").is_file());
+    assert!(repo_dir.join(".claude/settings.json").is_file());
+    assert!(repo_dir.join(".claude/CLAUDE.md").is_file());
+    assert!(repo_dir.join(".gemini/settings.json").is_file());
     assert!(repo_dir.join(".cursor/mcp.json").is_file());
+    assert!(repo_dir.join(".cursor/hooks.json").is_file());
 
     // `cortex doctor --json` passes `DOC-08` with `0` heavy model/SQLite initializations.
     let doc_ok = Command::new(cortex_bin())
@@ -700,6 +704,9 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     assert!(doc_ok.status.success());
     let doc_val: Value = serde_json::from_slice(&doc_ok.stdout).expect("doctor json");
     assert_eq!(doc_val["doc08_antigravity_plugin"], "verified");
+    assert_eq!(doc_val["doc08_gemini_cli"], "verified");
+    assert_eq!(doc_val["doc08_claude_code"], "verified");
+    assert_eq!(doc_val["doc08_cursor"], "verified");
     assert_eq!(doc_val["heavy_inits"], 0);
 
     // Inject forbidden `hooks/hooks.json` and assert `cortex doctor` fails with canonical exit 64.

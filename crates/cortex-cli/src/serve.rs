@@ -589,11 +589,50 @@ impl RecallBackend for CortexCoreBackend {
                     .to_string()
             })?;
 
-        let mut file = crate::hook_agy::open_verified_antigravity_transcript(
-            Path::new(&req.transcript_path),
-            &home_dir,
-        )
-        .map_err(|e| format!("PermissionDenied: verified server transcript open failed: {e}"))?;
+        let raw_tp = Path::new(&req.transcript_path);
+        let now_iso = self
+            .now_iso_override
+            .clone()
+            .unwrap_or_else(monotonic_iso8601_utc);
+
+        let mut file = match crate::hook_agy::open_verified_antigravity_transcript(raw_tp, &home_dir)
+        {
+            Ok(f) => f,
+            Err(agy_err) => {
+                // Delegate Gemini CLI `.json` (`session-*.json`) & `.jsonl` transcripts directly to
+                // `cortex_core::CortexEngine::ingest_gemini_transcript_incremental` (`O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC`).
+                let sid_opt = Some(req.conversation_id.as_str()).filter(|s| !s.trim().is_empty());
+                let (delta, outcomes) = self
+                    .engine
+                    .ingest_gemini_transcript_incremental(
+                        raw_tp,
+                        Some(&home_dir),
+                        sid_opt,
+                        authorized_namespace,
+                        Sensitivity::LocalOnly,
+                        origin_trace_id,
+                        &now_iso,
+                    )
+                    .map_err(|gem_err| {
+                        format!(
+                            "PermissionDenied: verified server transcript open/ingest failed (agy: {agy_err}; gemini: {gem_err})"
+                        )
+                    })?;
+                let mut accepted_count = 0usize;
+                let mut dropped_count = 0usize;
+                for oc in outcomes {
+                    match oc.route {
+                        UGateRoute::DropNoise | UGateRoute::DropTentative => dropped_count += 1,
+                        _ => accepted_count += 1,
+                    }
+                }
+                return Ok(IngestTranscriptResponse {
+                    accepted_count,
+                    dropped_count,
+                    watermarked_offset: delta.next_watermark,
+                });
+            }
+        };
 
         let saved_offset = {
             let conn = self
@@ -614,11 +653,6 @@ impl RecallBackend for CortexCoreBackend {
         let (delta_text, next_offset) =
             crate::hook_agy::read_bounded_transcript_delta(&mut file, saved_offset)
                 .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
-
-        let now_iso = self
-            .now_iso_override
-            .clone()
-            .unwrap_or_else(monotonic_iso8601_utc);
         let utterances = extract_utterances_from_jsonl_delta(&delta_text);
         let mut accepted_count = 0usize;
         let mut dropped_count = 0usize;

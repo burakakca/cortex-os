@@ -42,6 +42,7 @@ pub mod ci_ast_diff;
 pub mod critic;
 pub mod db;
 pub mod exocortex;
+pub mod gemini_transcript;
 pub mod ipc_auth;
 pub mod md_sync;
 pub mod orchestrate_core;
@@ -97,6 +98,15 @@ pub use exocortex::{
     execute_socratic_explain, execute_steelman_challenge, execute_teach_rule,
     sync_constitution_axioms_into_store,
 };
+pub use gemini_transcript::{
+    ALLOWED_GEMINI_HOME_SUBDIRS, GeminiMessageRole, GeminiTranscriptDelta, GeminiTranscriptFormat,
+    GeminiTranscriptTurn, MAX_GEMINI_JSONL_DELTA_BYTES, MAX_GEMINI_SESSION_JSON_BYTES,
+    MAX_GEMINI_TURN_BATCH_BYTES, MAX_GEMINI_UTTERANCES_PER_SYNC, commit_gemini_transcript_watermark,
+    extract_gemini_jsonl_turns, open_verified_gemini_transcript,
+    open_verified_transcript_file_nofollow, parse_gemini_session_json_str,
+    peek_gemini_transcript_delta_with_watermark, read_gemini_transcript_delta,
+    sync_gemini_transcript_with_watermark,
+};
 pub use ipc_auth::{
     HelloHandshake, VerifiedSession, constant_time_eq, ensure_ws_cap_token, read_ws_cap_token,
     resolve_client_egress_mode, resolve_cortex_git_token_path, validate_scip_relative_path,
@@ -117,8 +127,8 @@ pub use orchestrate_core::{
     SubagentQuarantineOutcome, WorktreeSnapshotGuardReport, capture_ignored_protected_baseline,
     corroborate_and_promote_provisional_node, corroborate_reinforce_node_counter,
     diff_ignored_protected_against_baseline, enforce_origin_trace_quarantine_on_node,
-    evaluate_worktree_snapshot_guards, is_protected_ci_tamper_path, is_protected_orchestrate_path,
-    scan_diff_for_added_suppressions, sha256_bytes, sha256_hex,
+    evaluate_worktree_snapshot_guards, is_markdown_prose_path, is_protected_ci_tamper_path,
+    is_protected_orchestrate_path, scan_diff_for_added_suppressions, sha256_bytes, sha256_hex,
     snapshot_worktree_via_temp_git_index, stage_subagent_provisional_candidate,
     verify_non_self_corroboration, verify_sha256_hex_constant_time,
 };
@@ -901,5 +911,59 @@ impl CortexEngine {
         target_uid: &str,
     ) -> Result<u64, OrchestrateCoreError> {
         corroborate_reinforce_node_counter(self, actor_origin_trace_id, target_uid)
+    }
+
+    // ========================================================================
+    // Phase 6 (`v3.4` Gemini CLI Native Support) Incremental Transcript Sync
+    // ========================================================================
+
+    /// Incrementally extract newly appended conversational turns from a Gemini CLI transcript
+    /// (`session-*.json` or `.jsonl`), route every new utterance through the epistemic U-Gate
+    /// (`IngestOrigin::AutoIngestHook`), and commit `transcript_watermarks` ONLY after U-Gate
+    /// routing succeeds (`0` duplicate ingestion across repeated `after-agent` invocations).
+    #[allow(clippy::too_many_arguments)]
+    pub fn ingest_gemini_transcript_incremental(
+        &self,
+        transcript_path: &Path,
+        home_dir_opt: Option<&Path>,
+        session_id_override: Option<&str>,
+        namespace: &str,
+        event_sensitivity: Sensitivity,
+        origin_trace_id: Option<&str>,
+        now_iso: &str,
+    ) -> anyhow::Result<(GeminiTranscriptDelta, Vec<UGateIngestOutcome>)> {
+        let delta = {
+            let conn = self.cortex_pool.acquire()?;
+            peek_gemini_transcript_delta_with_watermark(
+                &conn,
+                transcript_path,
+                home_dir_opt,
+                session_id_override,
+                namespace,
+            )
+            .map_err(anyhow::Error::msg)?
+        };
+
+        let mut outcomes = Vec::new();
+        for utterance in &delta.utterances {
+            let mut batch = self.ingest_ugate_text_block(
+                namespace,
+                utterance,
+                None,
+                IngestOrigin::AutoIngestHook,
+                event_sensitivity,
+                origin_trace_id,
+                now_iso,
+            )?;
+            outcomes.append(&mut batch);
+        }
+
+        {
+            let conn = self.cortex_pool.acquire()?;
+            commit_gemini_transcript_watermark(&conn, transcript_path, &delta, namespace, now_iso)
+                .map_err(anyhow::Error::msg)?;
+        }
+
+        Ok((delta, outcomes))
     }
 }

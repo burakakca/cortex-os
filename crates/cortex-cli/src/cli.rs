@@ -42,6 +42,15 @@ pub enum Commands {
     Doctor(DoctorArgs),
     /// Google Antigravity (`agy` CLI / IDE / 2.0) lifecycle hook bridge.
     HookAgy(HookAgyArgs),
+    /// Google Gemini CLI (`gemini`) lifecycle hook bridge (`before-agent`, `before-tool`, `after-agent`).
+    #[command(name = "hook-gemini")]
+    HookGemini(HookGeminiArgs),
+    /// Claude Code (`claude`) lifecycle hook bridge (`user-prompt-submit`, `pre-tool-use`, `stop`).
+    #[command(name = "hook-claude")]
+    HookClaude(HookClaudeArgs),
+    /// Cursor (`cursor`) lifecycle hook bridge (`before-shell`, `stop`).
+    #[command(name = "hook-cursor")]
+    HookCursor(HookCursorArgs),
     /// Zero-extra-RAM (`+0 MB`) stdio MCP Exocortex bridge to `cortex serve`.
     McpStdio(McpStdioArgs),
     /// Interactive or deterministic 12-dilemma constitution calibration (`_genesis/constitution.yaml`).
@@ -92,6 +101,37 @@ impl Commands {
                         Some(HookAgyEvent::PreToolUse | HookAgyEvent::PreInvocation)
                     )
                 {
+                    CommandInitPolicy::StatelessZeroModel
+                } else {
+                    CommandInitPolicy::LazyStatefulAllowed
+                }
+            }
+            Self::HookGemini(args) => {
+                if args.self_test
+                    || matches!(
+                        args.event,
+                        Some(HookGeminiEvent::BeforeTool | HookGeminiEvent::BeforeAgent)
+                    )
+                {
+                    CommandInitPolicy::StatelessZeroModel
+                } else {
+                    CommandInitPolicy::LazyStatefulAllowed
+                }
+            }
+            Self::HookClaude(args) => {
+                if args.self_test
+                    || matches!(
+                        args.event,
+                        Some(HookClaudeEvent::PreToolUse | HookClaudeEvent::UserPromptSubmit)
+                    )
+                {
+                    CommandInitPolicy::StatelessZeroModel
+                } else {
+                    CommandInitPolicy::LazyStatefulAllowed
+                }
+            }
+            Self::HookCursor(args) => {
+                if args.self_test || matches!(args.event, Some(HookCursorEvent::BeforeShell)) {
                     CommandInitPolicy::StatelessZeroModel
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
@@ -305,6 +345,70 @@ pub struct HookAgyArgs {
     pub db: Option<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HookGeminiEvent {
+    #[value(name = "before-agent")]
+    BeforeAgent,
+    #[value(name = "before-tool")]
+    BeforeTool,
+    #[value(name = "after-agent")]
+    AfterAgent,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HookGeminiArgs {
+    #[arg(value_enum)]
+    pub event: Option<HookGeminiEvent>,
+    #[arg(long = "self-test")]
+    pub self_test: bool,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HookClaudeEvent {
+    #[value(name = "user-prompt-submit")]
+    UserPromptSubmit,
+    #[value(name = "pre-tool-use")]
+    PreToolUse,
+    #[value(name = "stop")]
+    Stop,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HookClaudeArgs {
+    #[arg(value_enum)]
+    pub event: Option<HookClaudeEvent>,
+    #[arg(long = "self-test")]
+    pub self_test: bool,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HookCursorEvent {
+    #[value(name = "before-shell")]
+    BeforeShell,
+    #[value(name = "stop")]
+    Stop,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct HookCursorArgs {
+    #[arg(value_enum)]
+    pub event: Option<HookCursorEvent>,
+    #[arg(long = "self-test")]
+    pub self_test: bool,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+}
+
 #[derive(Debug, Clone, Args)]
 pub struct McpStdioArgs {
     #[arg(long)]
@@ -330,6 +434,7 @@ pub struct CalibrateArgs {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum BootstrapTarget {
     Antigravity,
+    Gemini,
     Claude,
     Cursor,
     All,

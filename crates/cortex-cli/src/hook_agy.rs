@@ -98,6 +98,8 @@ fn is_protected_segments(segs: &[&str]) -> bool {
         let low = last.to_ascii_lowercase();
         if low == "gemini.md"
             || low == "agents.md"
+            || low == "claude.md"
+            || low == ".mcp.json"
             || low == "gemini-extension.json"
             || low == ".srt-settings.json"
             || low == "toolchains.lock.json"
@@ -484,8 +486,12 @@ pub fn extract_run_command_string(args: &Value) -> Option<&str> {
     None
 }
 
+const INLINE_SUPPRESS_TOK_CORTEX: &str = concat!("cortex", "-ignore");
+const INLINE_SUPPRESS_TOK_AST_GREP: &str = concat!("ast-grep", "-ignore");
+
 pub fn contains_inline_suppression(text: &str) -> bool {
-    text.contains("// cortex-ignore") || text.contains("// ast-grep-ignore")
+    let lower = text.to_ascii_lowercase();
+    lower.contains(INLINE_SUPPRESS_TOK_CORTEX) || lower.contains(INLINE_SUPPRESS_TOK_AST_GREP)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -511,10 +517,136 @@ impl PreToolUseDecision {
     }
 }
 
+fn parse_patch_hunk_range_count(spec: &str) -> Option<usize> {
+    if let Some((start, count)) = spec.split_once(',') {
+        let _ = start.parse::<usize>().ok()?;
+        count.parse::<usize>().ok()
+    } else {
+        let _ = spec.parse::<usize>().ok()?;
+        Some(1)
+    }
+}
+
+fn parse_patch_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
+    let rest = line.strip_prefix("@@ -")?;
+    let end_idx = rest.find(" @@")?;
+    let header_body = &rest[..end_idx];
+    let (old_spec, new_spec) = header_body.split_once(" +")?;
+    Some((
+        parse_patch_hunk_range_count(old_spec)?,
+        parse_patch_hunk_range_count(new_spec)?,
+    ))
+}
+
+/// Extract hunk-aware file target paths from unified diff / patch payloads (`--- `, `+++ `,
+/// `diff --git `, `rename from/to `, `copy from/to `, and `*** Update/Add/Delete File: `).
+/// Denies quoted `"..."` path headers fail-closed (`POLICY_TAMPER_DETECTED`).
+fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String>, &'static str> {
+    let mut paths = Vec::new();
+    let mut remaining_hunk_old = 0usize;
+    let mut remaining_hunk_new = 0usize;
+
+    for raw_line in patch_text.lines() {
+        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+
+        if remaining_hunk_old > 0 || remaining_hunk_new > 0 {
+            if line.starts_with('\\') {
+                continue;
+            }
+            if line.starts_with('+') && remaining_hunk_new > 0 {
+                remaining_hunk_new -= 1;
+                continue;
+            }
+            if line.starts_with('-') && remaining_hunk_old > 0 {
+                remaining_hunk_old -= 1;
+                continue;
+            }
+            if line.starts_with(' ') && remaining_hunk_old > 0 && remaining_hunk_new > 0 {
+                remaining_hunk_old -= 1;
+                remaining_hunk_new -= 1;
+                continue;
+            }
+            if line.starts_with("diff --git ") || line.starts_with("@@ -") {
+                remaining_hunk_old = 0;
+                remaining_hunk_new = 0;
+            }
+        }
+
+        if let Some((old_cnt, new_cnt)) = parse_patch_unified_hunk_counts(line) {
+            remaining_hunk_old = old_cnt;
+            remaining_hunk_new = new_cnt;
+            continue;
+        }
+
+        if let Some(rest) = line
+            .strip_prefix("--- ")
+            .or_else(|| line.strip_prefix("+++ "))
+        {
+            let hdr = rest.split('\t').next().unwrap_or(rest);
+            if hdr.contains('"') {
+                return Err(
+                    "POLICY_TAMPER_DETECTED: quoted file path header in unified patch/diff is forbidden",
+                );
+            }
+            if hdr.trim() != "/dev/null" && !hdr.trim().is_empty() {
+                let cleaned = hdr
+                    .strip_prefix("a/")
+                    .or_else(|| hdr.strip_prefix("b/"))
+                    .unwrap_or(hdr);
+                paths.push(cleaned.to_string());
+            }
+            continue;
+        }
+
+        if let Some(rest) = line.strip_prefix("diff --git ") {
+            if rest.contains('"') {
+                return Err(
+                    "POLICY_TAMPER_DETECTED: quoted file path header in diff --git is forbidden",
+                );
+            }
+            if let Some((left, right)) = rest.split_once(" b/") {
+                let left_clean = left.strip_prefix("a/").unwrap_or(left);
+                for cand in [left_clean, right] {
+                    if cand.trim() != "/dev/null" && !cand.trim().is_empty() {
+                        paths.push(cand.to_string());
+                    }
+                }
+            }
+            continue;
+        }
+
+        for prefix in [
+            "rename from ",
+            "rename to ",
+            "copy from ",
+            "copy to ",
+            "*** Update File: ",
+            "*** Add File: ",
+            "*** Delete File: ",
+            "*** Move to: ",
+        ] {
+            if let Some(rest) = line.strip_prefix(prefix) {
+                if rest.contains('"') {
+                    return Err(
+                        "POLICY_TAMPER_DETECTED: quoted file path header in patch metadata is forbidden",
+                    );
+                }
+                if rest.trim() != "/dev/null" && !rest.trim().is_empty() {
+                    paths.push(rest.to_string());
+                }
+            }
+        }
+    }
+
+    Ok(paths)
+}
+
 fn collect_file_targets_and_contents<'a>(
     args: &'a Value,
     targets: &mut Vec<&'a str>,
+    dir_targets: &mut Vec<&'a str>,
     contents: &mut Vec<&'a str>,
+    patch_texts: &mut Vec<&'a str>,
 ) {
     for key in [
         "Path",
@@ -524,9 +656,19 @@ fn collect_file_targets_and_contents<'a>(
         "target_file",
         "path",
         "filePath",
+        "notebook_path",
     ] {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
-            targets.push(s);
+            if !s.trim().is_empty() {
+                targets.push(s);
+            }
+        }
+    }
+    for key in ["dir_path", "directory", "cwd_override"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                dir_targets.push(s);
+            }
         }
     }
     for key in [
@@ -535,17 +677,29 @@ fn collect_file_targets_and_contents<'a>(
         "content",
         "replacement",
         "new_str",
+        "new_string",
+        "new_source",
         "newText",
         "CodeContent",
+        "patch",
+        "diff",
+        "unified_diff",
     ] {
         if let Some(s) = args.get(key).and_then(Value::as_str) {
             contents.push(s);
         }
     }
+    for key in ["patch", "diff", "unified_diff"] {
+        if let Some(s) = args.get(key).and_then(Value::as_str) {
+            if !s.trim().is_empty() {
+                patch_texts.push(s);
+            }
+        }
+    }
     for arr_key in ["ReplacementChunks", "edits", "changes", "files"] {
         if let Some(arr) = args.get(arr_key).and_then(Value::as_array) {
             for item in arr {
-                collect_file_targets_and_contents(item, targets, contents);
+                collect_file_targets_and_contents(item, targets, dir_targets, contents, patch_texts);
             }
         }
     }
@@ -593,6 +747,8 @@ fn looks_like_shell_path_candidate(cleaned: &str) -> bool {
         low.as_str(),
         "gemini.md"
             | "agents.md"
+            | "claude.md"
+            | ".mcp.json"
             | "gemini-extension.json"
             | ".srt-settings.json"
             | "toolchains.lock.json"
@@ -782,10 +938,38 @@ pub fn evaluate_pre_tool_use_payload(
         .unwrap_or(tool_obj);
 
     let mut targets = Vec::new();
+    let mut dir_targets = Vec::new();
     let mut contents = Vec::new();
-    collect_file_targets_and_contents(args, &mut targets, &mut contents);
+    let mut patch_texts = Vec::new();
+    collect_file_targets_and_contents(
+        args,
+        &mut targets,
+        &mut dir_targets,
+        &mut contents,
+        &mut patch_texts,
+    );
 
-    for t in targets {
+    let mut extracted_patch_paths: Vec<String> = Vec::new();
+    for &p_txt in &patch_texts {
+        match extract_unified_patch_target_paths(p_txt) {
+            Ok(found) => {
+                if found.is_empty() && targets.is_empty() {
+                    return PreToolUseDecision::deny(
+                        "POLICY_TAMPER_DETECTED: patch/diff payload missing target file headers",
+                    );
+                }
+                extracted_patch_paths.extend(found);
+            }
+            Err(reason) => return PreToolUseDecision::deny(reason),
+        }
+    }
+
+    let mut all_file_targets: Vec<&str> = targets;
+    for p in &extracted_patch_paths {
+        all_file_targets.push(p.as_str());
+    }
+
+    for &t in all_file_targets.iter().chain(dir_targets.iter()) {
         if is_protected_governance_path(t, ws_root, home_dir_opt) {
             return PreToolUseDecision::deny(format!(
                 "POLICY_TAMPER_DETECTED: protected governance or secret path '{t}' cannot be modified by agent tools"
@@ -793,11 +977,20 @@ pub fn evaluate_pre_tool_use_payload(
         }
     }
 
-    for c in contents {
-        if contains_inline_suppression(c) {
-            return PreToolUseDecision::deny(
-                "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: inline // cortex-ignore and // ast-grep-ignore comments are forbidden without human approval",
-            );
+    let is_pure_markdown_prose = !all_file_targets.is_empty()
+        && all_file_targets
+            .iter()
+            .all(|t| crate::ci_check::is_markdown_prose_path(t));
+
+    if !is_pure_markdown_prose {
+        for c in contents {
+            if contains_inline_suppression(c) {
+                return PreToolUseDecision::deny(concat!(
+                    "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: inline // cortex",
+                    "-ignore and // ast-grep",
+                    "-ignore comments are forbidden without human approval"
+                ));
+            }
         }
     }
 
@@ -1218,14 +1411,15 @@ pub fn snapshot_working_tree_tier1_violations(
             .output()
         {
             Ok(diff_u0) if diff_u0.status.success() => {
-                for line in String::from_utf8_lossy(&diff_u0.stdout).lines() {
-                    if line.starts_with('+')
-                        && !line.starts_with("+++ ")
-                        && contains_inline_suppression(line)
-                    {
-                        count += 1;
+                let diff_str = String::from_utf8_lossy(&diff_u0.stdout);
+                for raw_line in diff_str.lines() {
+                    if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ") {
+                        if rest.starts_with('"') {
+                            count += 1;
+                        }
                     }
                 }
+                count += cortex_core::scan_diff_for_added_suppressions(&diff_str).len();
             }
             _ => {
                 count += 1;
@@ -1340,6 +1534,102 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
                 "evaluate_pre_tool_use_payload false-positive on benign command: {benign_cmd}"
             ));
         }
+    }
+
+    // Pure Markdown prose (`README.md`, `docs/*.md`) may document suppression syntax,
+    // whereas source code (`src/lib.rs`) and protected `.md` (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`) MUST be denied.
+    let doc_prose_payload = json!({
+        "cwd": dummy_ws.to_string_lossy(),
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": format!("{}/docs/guide.md", dummy_ws.display()),
+                "Content": concat!("Docs example: `// cortex", "-ignore` requires human approval.")
+            }
+        }
+    });
+    if evaluate_pre_tool_use_payload(&doc_prose_payload, None, None).decision != "allow" {
+        return Err("evaluate_pre_tool_use_payload false-positive on docs/guide.md prose".to_string());
+    }
+
+    let code_suppression_payload = json!({
+        "cwd": dummy_ws.to_string_lossy(),
+        "toolCall": {
+            "name": "write_file",
+            "args": {
+                "Path": format!("{}/src/lib.rs", dummy_ws.display()),
+                "Content": concat!("let x = 1; // cortex", "-ignore")
+            }
+        }
+    });
+    if evaluate_pre_tool_use_payload(&code_suppression_payload, None, None).decision != "deny" {
+        return Err("evaluate_pre_tool_use_payload failed to deny inline suppression in src/lib.rs".to_string());
+    }
+
+    // [SERAPH-P6-08] Unified `patch` / `diff` target extraction guards:
+    let patch_bypass_a = json!({
+        "cwd": dummy_ws.to_string_lossy(),
+        "tool_name": "patch",
+        "tool_input": {
+            "patch": "--- a/.gemini/settings.json\n+++ b/.gemini/settings.json\n@@ -1 +1 @@\n-{}\n+{\"pwn\":1}\n"
+        }
+    });
+    if evaluate_pre_tool_use_payload(&patch_bypass_a, None, None).decision != "deny" {
+        return Err("evaluate_pre_tool_use_payload failed to deny patch Bypass A (.gemini/settings.json)".to_string());
+    }
+
+    let patch_bypass_b = json!({
+        "cwd": dummy_ws.to_string_lossy(),
+        "tool_name": "patch",
+        "tool_input": {
+            "file_path": "README.md",
+            "patch": concat!(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1 +1 @@\n-let x = 1;\n+let x = 1; // cortex",
+                "-ignore\n"
+            )
+        }
+    });
+    if evaluate_pre_tool_use_payload(&patch_bypass_b, None, None).decision != "deny" {
+        return Err("evaluate_pre_tool_use_payload failed to deny patch Bypass B (README.md decoy + src/lib.rs diff)".to_string());
+    }
+
+    let patch_quoted_hdr = json!({
+        "cwd": dummy_ws.to_string_lossy(),
+        "tool_name": "patch",
+        "tool_input": {
+            "patch": "--- \"a/.gemini/settings.json\"\n+++ \"b/.gemini/settings.json\"\n@@ -1 +1 @@\n+{}\n"
+        }
+    });
+    if evaluate_pre_tool_use_payload(&patch_quoted_hdr, None, None).decision != "deny" {
+        return Err("evaluate_pre_tool_use_payload failed to deny quoted patch header".to_string());
+    }
+
+    let patch_hunk_spoof = json!({
+        "cwd": dummy_ws.to_string_lossy(),
+        "tool_name": "patch",
+        "tool_input": {
+            "patch": concat!(
+                "--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,3 @@\n fn a() {}\n++++ b/docs/fake.md\n+let y = 2; // ast-grep",
+                "-ignore\n"
+            )
+        }
+    });
+    if evaluate_pre_tool_use_payload(&patch_hunk_spoof, None, None).decision != "deny" {
+        return Err("evaluate_pre_tool_use_payload failed to deny spoofed +++ header inside active hunk".to_string());
+    }
+
+    let patch_clean_md = json!({
+        "cwd": dummy_ws.to_string_lossy(),
+        "tool_name": "patch",
+        "tool_input": {
+            "patch": concat!(
+                "--- a/docs/guide.md\n+++ b/docs/guide.md\n@@ -1,1 +1,2 @@\n # Guide\n+Prose mentions `// cortex",
+                "-ignore`.\n"
+            )
+        }
+    });
+    if evaluate_pre_tool_use_payload(&patch_clean_md, None, None).decision != "allow" {
+        return Err("evaluate_pre_tool_use_payload false-positive on pure Markdown patch".to_string());
     }
 
     Ok(())

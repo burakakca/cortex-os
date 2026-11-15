@@ -646,9 +646,7 @@ fn synthesize_added_lines_diff(files: &[Tier1ChangedFile]) -> String {
         } else {
             f.head_path.as_str()
         };
-        out.push_str("+++ b/");
-        out.push_str(header_path);
-        out.push('\n');
+        let mut added_lines = Vec::new();
         for raw_line in head_src.lines() {
             let clean = raw_line.trim_end_matches('\r');
             if let Some(rem) = base_counts.get_mut(clean)
@@ -657,6 +655,19 @@ fn synthesize_added_lines_diff(files: &[Tier1ChangedFile]) -> String {
                 *rem -= 1;
                 continue;
             }
+            added_lines.push(clean);
+        }
+        if added_lines.is_empty() {
+            continue;
+        }
+        out.push_str("--- a/");
+        out.push_str(header_path);
+        out.push('\n');
+        out.push_str("+++ b/");
+        out.push_str(header_path);
+        out.push('\n');
+        out.push_str(&format!("@@ -0,0 +1,{} @@\n", added_lines.len()));
+        for clean in added_lines {
             out.push('+');
             out.push_str(clean);
             out.push('\n');
