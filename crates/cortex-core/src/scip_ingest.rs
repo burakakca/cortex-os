@@ -1,0 +1,1275 @@
+//! Pure-Rust SCIP Binary (`index.scip`) & JSON Ingester (`AC-04.2`, `MF-V32-04`).
+//!
+//! Decodes Sourcegraph SCIP protobuf wire-format (`scip.Index`) and JSON test fixtures
+//! without external `protoc` or C++ dependencies, enforces [`validate_scip_relative_path`]
+//! on every document and relationship path prior to SQLite mutation, and populates
+//! `cortex_code.sqlite` (`scip_meta`, `scip_symbols`, `scip_occurrences`, `scip_relationships`)
+//! with composite `(file_path, symbol)` primary keys so file-scoped `'local 0'` symbols
+//! across `src/a.rs` and `src/b.rs` never collide.
+
+use crate::ipc_auth::validate_scip_relative_path;
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::OpenOptions;
+use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+/// Upper bound (`256 MiB`) when reading an `index.scip` artifact from disk.
+pub const MAX_SCIP_INDEX_BYTES: usize = 256 * 1024 * 1024;
+
+/// Sentinel `dst_file_path` allowed by `cortex_code.sqlite` when a target symbol is external.
+pub const SCIP_EXTERNAL_FILE_SENTINEL: &str = "<external>";
+
+/// SCIP `Occurrence.symbol_roles` bitmask indicating a symbol definition (`0x1`).
+pub const SCIP_ROLE_DEFINITION: i32 = 0x1;
+/// SCIP `Occurrence.symbol_roles` bitmask indicating an import (`0x2`).
+pub const SCIP_ROLE_IMPORT: i32 = 0x2;
+/// SCIP `Occurrence.symbol_roles` bitmask indicating a write access (`0x4`).
+pub const SCIP_ROLE_WRITE_ACCESS: i32 = 0x4;
+/// SCIP `Occurrence.symbol_roles` bitmask indicating a read access (`0x8`).
+pub const SCIP_ROLE_READ_ACCESS: i32 = 0x8;
+
+#[derive(Debug)]
+pub enum ScipIngestError {
+    InvalidPath { path: String, reason: String },
+    WireFormat(String),
+    JsonFormat(String),
+    InvalidSymbol(String),
+    InvalidRelKind(String),
+    Io(io::Error),
+    Storage(rusqlite::Error),
+}
+
+impl std::fmt::Display for ScipIngestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidPath { path, reason } => {
+                write!(f, "SCIP path validation rejected `{path}`: {reason}")
+            }
+            Self::WireFormat(msg) => write!(f, "SCIP protobuf wire-format error: {msg}"),
+            Self::JsonFormat(msg) => write!(f, "SCIP JSON fixture parse error: {msg}"),
+            Self::InvalidSymbol(msg) => write!(f, "SCIP symbol validation error: {msg}"),
+            Self::InvalidRelKind(msg) => write!(f, "SCIP relationship kind invalid: {msg}"),
+            Self::Io(e) => write!(f, "SCIP I/O error: {e}"),
+            Self::Storage(e) => write!(f, "SCIP SQLite error: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for ScipIngestError {}
+
+impl From<io::Error> for ScipIngestError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<rusqlite::Error> for ScipIngestError {
+    fn from(value: rusqlite::Error) -> Self {
+        Self::Storage(value)
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipProtoRelationship {
+    #[serde(alias = "symbol")]
+    pub dst_symbol: String,
+    #[serde(default)]
+    pub is_reference: bool,
+    #[serde(default)]
+    pub is_implementation: bool,
+    #[serde(default)]
+    pub is_type_definition: bool,
+    #[serde(default)]
+    pub is_definition: bool,
+    /// Optional explicit SQLite `rel_kind` (`CALLS`, `IMPLEMENTS`, `REFERENCES`, `TYPE_DEF`, `EXPORTS`)
+    /// used by JSON test fixtures.
+    #[serde(default)]
+    pub rel_kind: Option<String>,
+    /// Optional explicit destination relative path (or `"<external>"`) used by JSON fixtures.
+    #[serde(default)]
+    pub dst_file_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipParsedSymbol {
+    pub symbol: String,
+    #[serde(default = "default_symbol_kind")]
+    pub kind: String,
+    #[serde(default)]
+    pub display_name: String,
+    #[serde(default)]
+    pub documentation: Vec<String>,
+    #[serde(default)]
+    pub enclosing_symbol: Option<String>,
+    #[serde(default)]
+    pub relationships: Vec<ScipProtoRelationship>,
+}
+
+fn default_symbol_kind() -> String {
+    "UnspecifiedKind".to_string()
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipParsedOccurrence {
+    #[serde(default)]
+    pub range: Vec<i32>,
+    #[serde(default)]
+    pub enclosing_range: Vec<i32>,
+    pub symbol: String,
+    #[serde(default, alias = "role_flags")]
+    pub symbol_roles: i32,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipExplicitRelationship {
+    pub src_symbol: String,
+    #[serde(default)]
+    pub dst_file_path: Option<String>,
+    pub dst_symbol: String,
+    pub rel_kind: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipParsedDocument {
+    #[serde(alias = "file_path")]
+    pub relative_path: String,
+    #[serde(default)]
+    pub language: String,
+    #[serde(default)]
+    pub symbols: Vec<ScipParsedSymbol>,
+    #[serde(default)]
+    pub occurrences: Vec<ScipParsedOccurrence>,
+    #[serde(default)]
+    pub relationships: Vec<ScipExplicitRelationship>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipParsedIndex {
+    #[serde(default)]
+    pub protocol_version: i32,
+    #[serde(default)]
+    pub scip_version: Option<String>,
+    #[serde(default)]
+    pub tool_name: Option<String>,
+    #[serde(default)]
+    pub tool_version: Option<String>,
+    #[serde(default)]
+    pub project_root: Option<String>,
+    #[serde(default)]
+    pub documents: Vec<ScipParsedDocument>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipIngestSummary {
+    pub scip_version: String,
+    pub commit_sha: String,
+    pub documents_ingested: usize,
+    pub symbols_upserted: usize,
+    pub occurrences_upserted: usize,
+    pub relationships_upserted: usize,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipNeighborHit {
+    pub changed_file: String,
+    pub changed_symbol: String,
+    pub neighbor_file: String,
+    pub neighbor_symbol: String,
+    pub neighbor_display_name: String,
+    pub rel_kind: String,
+    /// `"outgoing"`, `"incoming"`, or `"defined"`
+    pub direction: String,
+}
+
+// ============================================================================
+// Pure-Rust Protobuf Wire-Format Reader & Encoder (`scip.proto`)
+// ============================================================================
+
+fn read_varint(buf: &[u8], cursor: &mut usize) -> Result<u64, ScipIngestError> {
+    let mut result: u64 = 0;
+    let mut shift: u32 = 0;
+    for _ in 0..10 {
+        if *cursor >= buf.len() {
+            return Err(ScipIngestError::WireFormat(
+                "unexpected EOF while decoding protobuf varint".to_string(),
+            ));
+        }
+        let byte = buf[*cursor];
+        *cursor += 1;
+        if shift == 63 && byte > 1 {
+            return Err(ScipIngestError::WireFormat(
+                "protobuf varint overflow (> 64 bits)".to_string(),
+            ));
+        }
+        result |= u64::from(byte & 0x7F) << shift;
+        if (byte & 0x80) == 0 {
+            return Ok(result);
+        }
+        shift += 7;
+    }
+    Err(ScipIngestError::WireFormat(
+        "malformed protobuf varint (> 10 bytes)".to_string(),
+    ))
+}
+
+fn read_len_slice<'a>(buf: &'a [u8], cursor: &mut usize) -> Result<&'a [u8], ScipIngestError> {
+    let len_u64 = read_varint(buf, cursor)?;
+    let len = usize::try_from(len_u64)
+        .map_err(|_| ScipIngestError::WireFormat("length-delimited field overflow".to_string()))?;
+    let end = cursor
+        .checked_add(len)
+        .ok_or_else(|| ScipIngestError::WireFormat("cursor overflow".to_string()))?;
+    if end > buf.len() {
+        return Err(ScipIngestError::WireFormat(format!(
+            "truncated length-delimited field: needed {len} bytes, remaining {}",
+            buf.len().saturating_sub(*cursor)
+        )));
+    }
+    let slice = &buf[*cursor..end];
+    *cursor = end;
+    Ok(slice)
+}
+
+fn read_utf8_string(buf: &[u8], cursor: &mut usize) -> Result<String, ScipIngestError> {
+    let slice = read_len_slice(buf, cursor)?;
+    std::str::from_utf8(slice)
+        .map(str::to_owned)
+        .map_err(|_| ScipIngestError::WireFormat("invalid UTF-8 in protobuf string".to_string()))
+}
+
+fn skip_wire_field(wire_type: u32, buf: &[u8], cursor: &mut usize) -> Result<(), ScipIngestError> {
+    match wire_type {
+        0 => {
+            let _ = read_varint(buf, cursor)?;
+            Ok(())
+        }
+        1 => {
+            let end = cursor
+                .checked_add(8)
+                .ok_or_else(|| ScipIngestError::WireFormat("64-bit skip overflow".to_string()))?;
+            if end > buf.len() {
+                return Err(ScipIngestError::WireFormat(
+                    "truncated 64-bit wire field".to_string(),
+                ));
+            }
+            *cursor = end;
+            Ok(())
+        }
+        2 => {
+            let _ = read_len_slice(buf, cursor)?;
+            Ok(())
+        }
+        5 => {
+            let end = cursor
+                .checked_add(4)
+                .ok_or_else(|| ScipIngestError::WireFormat("32-bit skip overflow".to_string()))?;
+            if end > buf.len() {
+                return Err(ScipIngestError::WireFormat(
+                    "truncated 32-bit wire field".to_string(),
+                ));
+            }
+            *cursor = end;
+            Ok(())
+        }
+        other => Err(ScipIngestError::WireFormat(format!(
+            "unsupported protobuf wire type {other}"
+        ))),
+    }
+}
+
+fn read_tag(buf: &[u8], cursor: &mut usize) -> Result<(u32, u32), ScipIngestError> {
+    let raw = read_varint(buf, cursor)?;
+    let field_num = u32::try_from(raw >> 3)
+        .map_err(|_| ScipIngestError::WireFormat("protobuf field number overflow".to_string()))?;
+    if field_num == 0 {
+        return Err(ScipIngestError::WireFormat(
+            "protobuf field number 0 is invalid".to_string(),
+        ));
+    }
+    let wire_type = (raw & 0x07) as u32;
+    Ok((field_num, wire_type))
+}
+
+fn scip_kind_id_to_name(kind_id: i32) -> &'static str {
+    match kind_id {
+        0 => "UnspecifiedKind",
+        7 => "Class",
+        8 => "Constant",
+        9 => "Constructor",
+        11 => "Enum",
+        12 => "File",
+        15 => "Field",
+        17 => "Function",
+        21 => "Interface",
+        26 => "Method",
+        29 => "Module",
+        30 => "Namespace",
+        35 => "Package",
+        37 => "Parameter",
+        41 => "Property",
+        49 => "Struct",
+        53 => "Trait",
+        54 => "Type",
+        55 => "TypeAlias",
+        58 => "TypeParameter",
+        61 => "Variable",
+        _ => "Symbol",
+    }
+}
+
+fn scip_kind_name_to_id(kind: &str) -> u64 {
+    match kind {
+        "UnspecifiedKind" => 0,
+        "Class" => 7,
+        "Constant" => 8,
+        "Constructor" => 9,
+        "Enum" => 11,
+        "File" => 12,
+        "Field" => 15,
+        "Function" => 17,
+        "Interface" => 21,
+        "Method" => 26,
+        "Module" => 29,
+        "Namespace" => 30,
+        "Package" => 35,
+        "Parameter" => 37,
+        "Property" => 41,
+        "Struct" => 49,
+        "Trait" => 53,
+        "Type" => 54,
+        "TypeAlias" => 55,
+        "TypeParameter" => 58,
+        "Variable" | "Local" => 61,
+        _ => 0,
+    }
+}
+
+fn decode_tool_info(buf: &[u8]) -> Result<(Option<String>, Option<String>), ScipIngestError> {
+    let mut cursor = 0usize;
+    let mut name = None;
+    let mut version = None;
+    while cursor < buf.len() {
+        let (field_num, wire_type) = read_tag(buf, &mut cursor)?;
+        match (field_num, wire_type) {
+            (1, 2) => name = Some(read_utf8_string(buf, &mut cursor)?),
+            (2, 2) => version = Some(read_utf8_string(buf, &mut cursor)?),
+            _ => skip_wire_field(wire_type, buf, &mut cursor)?,
+        }
+    }
+    Ok((name, version))
+}
+
+fn decode_metadata(
+    buf: &[u8],
+    out: &mut ScipParsedIndex,
+) -> Result<(), ScipIngestError> {
+    let mut cursor = 0usize;
+    while cursor < buf.len() {
+        let (field_num, wire_type) = read_tag(buf, &mut cursor)?;
+        match (field_num, wire_type) {
+            (1, 0) => {
+                out.protocol_version = read_varint(buf, &mut cursor)? as i32;
+            }
+            (2, 2) => {
+                let ti_slice = read_len_slice(buf, &mut cursor)?;
+                let (name, version) = decode_tool_info(ti_slice)?;
+                out.tool_name = name;
+                out.tool_version = version;
+            }
+            (3, 2) => {
+                out.project_root = Some(read_utf8_string(buf, &mut cursor)?);
+            }
+            _ => skip_wire_field(wire_type, buf, &mut cursor)?,
+        }
+    }
+    Ok(())
+}
+
+fn decode_relationship(buf: &[u8]) -> Result<ScipProtoRelationship, ScipIngestError> {
+    let mut cursor = 0usize;
+    let mut rel = ScipProtoRelationship::default();
+    while cursor < buf.len() {
+        let (field_num, wire_type) = read_tag(buf, &mut cursor)?;
+        match (field_num, wire_type) {
+            (1, 2) => rel.dst_symbol = read_utf8_string(buf, &mut cursor)?,
+            (2, 0) => rel.is_reference = read_varint(buf, &mut cursor)? != 0,
+            (3, 0) => rel.is_implementation = read_varint(buf, &mut cursor)? != 0,
+            (4, 0) => rel.is_type_definition = read_varint(buf, &mut cursor)? != 0,
+            (5, 0) => rel.is_definition = read_varint(buf, &mut cursor)? != 0,
+            _ => skip_wire_field(wire_type, buf, &mut cursor)?,
+        }
+    }
+    Ok(rel)
+}
+
+fn decode_symbol_info(buf: &[u8]) -> Result<ScipParsedSymbol, ScipIngestError> {
+    let mut cursor = 0usize;
+    let mut sym = ScipParsedSymbol {
+        kind: default_symbol_kind(),
+        ..Default::default()
+    };
+    while cursor < buf.len() {
+        let (field_num, wire_type) = read_tag(buf, &mut cursor)?;
+        match (field_num, wire_type) {
+            (1, 2) => sym.symbol = read_utf8_string(buf, &mut cursor)?,
+            (3, 2) => sym.documentation.push(read_utf8_string(buf, &mut cursor)?),
+            (4, 2) => {
+                let rel_slice = read_len_slice(buf, &mut cursor)?;
+                sym.relationships.push(decode_relationship(rel_slice)?);
+            }
+            (5, 0) => {
+                let kind_id = read_varint(buf, &mut cursor)? as i32;
+                sym.kind = scip_kind_id_to_name(kind_id).to_string();
+            }
+            (6, 2) => sym.display_name = read_utf8_string(buf, &mut cursor)?,
+            (8, 2) => sym.enclosing_symbol = Some(read_utf8_string(buf, &mut cursor)?),
+            _ => skip_wire_field(wire_type, buf, &mut cursor)?,
+        }
+    }
+    if sym.symbol.starts_with("local ") && sym.kind == "UnspecifiedKind" {
+        sym.kind = "Local".to_string();
+    }
+    Ok(sym)
+}
+
+fn decode_packed_int32(slice: &[u8], dst: &mut Vec<i32>) -> Result<(), ScipIngestError> {
+    let mut c = 0usize;
+    while c < slice.len() {
+        let v = read_varint(slice, &mut c)? as i32;
+        dst.push(v);
+    }
+    Ok(())
+}
+
+fn decode_occurrence(buf: &[u8]) -> Result<ScipParsedOccurrence, ScipIngestError> {
+    let mut cursor = 0usize;
+    let mut occ = ScipParsedOccurrence::default();
+    while cursor < buf.len() {
+        let (field_num, wire_type) = read_tag(buf, &mut cursor)?;
+        match (field_num, wire_type) {
+            (1, 2) => {
+                let packed = read_len_slice(buf, &mut cursor)?;
+                decode_packed_int32(packed, &mut occ.range)?;
+            }
+            (1, 0) => {
+                let v = read_varint(buf, &mut cursor)? as i32;
+                occ.range.push(v);
+            }
+            (2, 2) => occ.symbol = read_utf8_string(buf, &mut cursor)?,
+            (3, 0) => occ.symbol_roles = read_varint(buf, &mut cursor)? as i32,
+            (7, 2) => {
+                let packed = read_len_slice(buf, &mut cursor)?;
+                decode_packed_int32(packed, &mut occ.enclosing_range)?;
+            }
+            (7, 0) => {
+                let v = read_varint(buf, &mut cursor)? as i32;
+                occ.enclosing_range.push(v);
+            }
+            _ => skip_wire_field(wire_type, buf, &mut cursor)?,
+        }
+    }
+    Ok(occ)
+}
+
+fn decode_document(buf: &[u8]) -> Result<ScipParsedDocument, ScipIngestError> {
+    let mut cursor = 0usize;
+    let mut doc = ScipParsedDocument::default();
+    while cursor < buf.len() {
+        let (field_num, wire_type) = read_tag(buf, &mut cursor)?;
+        match (field_num, wire_type) {
+            (1, 2) => doc.relative_path = read_utf8_string(buf, &mut cursor)?,
+            (2, 2) => {
+                let occ_slice = read_len_slice(buf, &mut cursor)?;
+                doc.occurrences.push(decode_occurrence(occ_slice)?);
+            }
+            (3, 2) => {
+                let sym_slice = read_len_slice(buf, &mut cursor)?;
+                doc.symbols.push(decode_symbol_info(sym_slice)?);
+            }
+            (4, 2) => doc.language = read_utf8_string(buf, &mut cursor)?,
+            _ => skip_wire_field(wire_type, buf, &mut cursor)?,
+        }
+    }
+    Ok(doc)
+}
+
+/// Pure-Rust wire-format decoder for Sourcegraph `scip.Index` (`index.scip`).
+pub fn decode_scip_index_protobuf(bytes: &[u8]) -> Result<ScipParsedIndex, ScipIngestError> {
+    if bytes.len() > MAX_SCIP_INDEX_BYTES {
+        return Err(ScipIngestError::WireFormat(format!(
+            "SCIP protobuf exceeds {} bytes limit",
+            MAX_SCIP_INDEX_BYTES
+        )));
+    }
+    let mut cursor = 0usize;
+    let mut index = ScipParsedIndex::default();
+    while cursor < bytes.len() {
+        let (field_num, wire_type) = read_tag(bytes, &mut cursor)?;
+        match (field_num, wire_type) {
+            (1, 2) => {
+                let meta_slice = read_len_slice(bytes, &mut cursor)?;
+                decode_metadata(meta_slice, &mut index)?;
+            }
+            (2, 2) => {
+                let doc_slice = read_len_slice(bytes, &mut cursor)?;
+                index.documents.push(decode_document(doc_slice)?);
+            }
+            _ => skip_wire_field(wire_type, bytes, &mut cursor)?,
+        }
+    }
+    Ok(index)
+}
+
+fn push_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        if v < 0x80 {
+            out.push(v as u8);
+            break;
+        }
+        out.push(((v & 0x7F) as u8) | 0x80);
+        v >>= 7;
+    }
+}
+
+fn push_tag(field_num: u32, wire_type: u32, out: &mut Vec<u8>) {
+    push_varint(u64::from(field_num << 3) | u64::from(wire_type), out);
+}
+
+fn push_bytes_field(field_num: u32, payload: &[u8], out: &mut Vec<u8>) {
+    push_tag(field_num, 2, out);
+    push_varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+fn push_string_field(field_num: u32, s: &str, out: &mut Vec<u8>) {
+    if !s.is_empty() {
+        push_bytes_field(field_num, s.as_bytes(), out);
+    }
+}
+
+/// Pure-Rust wire-format encoder for `scip.Index` (`index.scip`), enabling zero-`protoc`
+/// binary fixture generation in unit and CLI integration tests.
+pub fn encode_scip_index_protobuf(index: &ScipParsedIndex) -> Vec<u8> {
+    let mut out = Vec::new();
+
+    // 1: Metadata
+    let mut meta_buf = Vec::new();
+    if index.protocol_version != 0 {
+        push_tag(1, 0, &mut meta_buf);
+        push_varint(index.protocol_version as u32 as u64, &mut meta_buf);
+    }
+    if index.tool_name.is_some() || index.tool_version.is_some() {
+        let mut ti_buf = Vec::new();
+        if let Some(name) = &index.tool_name {
+            push_string_field(1, name, &mut ti_buf);
+        }
+        if let Some(ver) = &index.tool_version {
+            push_string_field(2, ver, &mut ti_buf);
+        }
+        push_bytes_field(2, &ti_buf, &mut meta_buf);
+    }
+    if let Some(root) = &index.project_root {
+        push_string_field(3, root, &mut meta_buf);
+    }
+    if !meta_buf.is_empty() {
+        push_bytes_field(1, &meta_buf, &mut out);
+    }
+
+    // 2: repeated Document
+    for doc in &index.documents {
+        let mut doc_buf = Vec::new();
+        // Always write field 1 (relative_path) even if empty so round-trip fidelity holds,
+        // and path validation tests can encode empty/traversal paths.
+        push_bytes_field(1, doc.relative_path.as_bytes(), &mut doc_buf);
+        push_string_field(4, &doc.language, &mut doc_buf);
+
+        for occ in &doc.occurrences {
+            let mut occ_buf = Vec::new();
+            if !occ.range.is_empty() {
+                let mut packed = Vec::new();
+                for &v in &occ.range {
+                    push_varint(v as i64 as u64, &mut packed);
+                }
+                push_bytes_field(1, &packed, &mut occ_buf);
+            }
+            push_string_field(2, &occ.symbol, &mut occ_buf);
+            if occ.symbol_roles != 0 {
+                push_tag(3, 0, &mut occ_buf);
+                push_varint(occ.symbol_roles as i64 as u64, &mut occ_buf);
+            }
+            if !occ.enclosing_range.is_empty() {
+                let mut packed = Vec::new();
+                for &v in &occ.enclosing_range {
+                    push_varint(v as i64 as u64, &mut packed);
+                }
+                push_bytes_field(7, &packed, &mut occ_buf);
+            }
+            push_bytes_field(2, &occ_buf, &mut doc_buf);
+        }
+
+        for sym in &doc.symbols {
+            let mut sym_buf = Vec::new();
+            push_string_field(1, &sym.symbol, &mut sym_buf);
+            for d in &sym.documentation {
+                push_string_field(3, d, &mut sym_buf);
+            }
+            for rel in &sym.relationships {
+                let mut rel_buf = Vec::new();
+                push_string_field(1, &rel.dst_symbol, &mut rel_buf);
+                if rel.is_reference {
+                    push_tag(2, 0, &mut rel_buf);
+                    push_varint(1, &mut rel_buf);
+                }
+                if rel.is_implementation {
+                    push_tag(3, 0, &mut rel_buf);
+                    push_varint(1, &mut rel_buf);
+                }
+                if rel.is_type_definition {
+                    push_tag(4, 0, &mut rel_buf);
+                    push_varint(1, &mut rel_buf);
+                }
+                if rel.is_definition {
+                    push_tag(5, 0, &mut rel_buf);
+                    push_varint(1, &mut rel_buf);
+                }
+                push_bytes_field(4, &rel_buf, &mut sym_buf);
+            }
+            let kind_id = scip_kind_name_to_id(&sym.kind);
+            if kind_id != 0 {
+                push_tag(5, 0, &mut sym_buf);
+                push_varint(kind_id, &mut sym_buf);
+            }
+            push_string_field(6, &sym.display_name, &mut sym_buf);
+            if let Some(enc) = &sym.enclosing_symbol {
+                push_string_field(8, enc, &mut sym_buf);
+            }
+            push_bytes_field(3, &sym_buf, &mut doc_buf);
+        }
+
+        push_bytes_field(2, &doc_buf, &mut out);
+    }
+
+    out
+}
+
+/// Parse a SCIP JSON test fixture into [`ScipParsedIndex`].
+pub fn parse_scip_json_index(raw_json: &str) -> Result<ScipParsedIndex, ScipIngestError> {
+    serde_json::from_str::<ScipParsedIndex>(raw_json)
+        .map_err(|e| ScipIngestError::JsonFormat(e.to_string()))
+}
+
+// ============================================================================
+// Validation & Atomic `cortex_code.sqlite` Ingestion (`AC-04.2`, `MF-V32-04`)
+// ============================================================================
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_string();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_string()
+}
+
+fn derive_display_name(symbol: &str, explicit_display: &str) -> String {
+    let trimmed = explicit_display.trim();
+    if !trimmed.is_empty() {
+        return truncate_utf8_bytes(trimmed, 512);
+    }
+    if symbol.starts_with("local ") {
+        return truncate_utf8_bytes(symbol, 512);
+    }
+    // Extract trailing identifier from SCIP descriptor e.g. `rust-analyzer cargo pkg 0.1.0 auth/verify_jwt().`
+    let cleaned = symbol.trim_end_matches(|c: char| matches!(c, '.' | '#' | '(' | ')' | '/' | '!'));
+    let tail = cleaned
+        .rsplit(|c: char| matches!(c, '/' | '#' | ':' | ' '))
+        .find(|seg| !seg.is_empty())
+        .unwrap_or(symbol);
+    truncate_utf8_bytes(tail, 512)
+}
+
+fn normalize_validated_rel_path(raw: &str) -> Result<String, ScipIngestError> {
+    validate_scip_relative_path(raw).map_err(|reason| ScipIngestError::InvalidPath {
+        path: raw.to_string(),
+        reason: reason.to_string(),
+    })?;
+    Ok(raw.to_string())
+}
+
+fn validate_dst_path(raw: &str) -> Result<String, ScipIngestError> {
+    if raw == SCIP_EXTERNAL_FILE_SENTINEL {
+        return Ok(SCIP_EXTERNAL_FILE_SENTINEL.to_string());
+    }
+    normalize_validated_rel_path(raw)
+}
+
+fn validate_symbol_len(sym: &str) -> Result<(), ScipIngestError> {
+    if sym.is_empty() || sym.len() > 2048 {
+        return Err(ScipIngestError::InvalidSymbol(format!(
+            "SCIP symbol length {} outside 1..=2048 bytes",
+            sym.len()
+        )));
+    }
+    Ok(())
+}
+
+fn validate_rel_kind_str(raw: &str) -> Result<&'static str, ScipIngestError> {
+    match raw.trim().to_ascii_uppercase().as_str() {
+        "CALLS" => Ok("CALLS"),
+        "IMPLEMENTS" => Ok("IMPLEMENTS"),
+        "REFERENCES" => Ok("REFERENCES"),
+        "TYPE_DEF" => Ok("TYPE_DEF"),
+        "EXPORTS" => Ok("EXPORTS"),
+        other => Err(ScipIngestError::InvalidRelKind(other.to_string())),
+    }
+}
+
+fn proto_rel_to_kinds(rel: &ScipProtoRelationship) -> Result<Vec<&'static str>, ScipIngestError> {
+    if let Some(explicit) = &rel.rel_kind {
+        return Ok(vec![validate_rel_kind_str(explicit)?]);
+    }
+    let mut kinds = Vec::new();
+    if rel.is_implementation {
+        kinds.push("IMPLEMENTS");
+    }
+    if rel.is_type_definition {
+        kinds.push("TYPE_DEF");
+    }
+    if rel.is_definition {
+        kinds.push("EXPORTS");
+    }
+    if rel.is_reference || kinds.is_empty() {
+        kinds.push("REFERENCES");
+    }
+    Ok(kinds)
+}
+
+fn normalize_occ_range(range: &[i32]) -> (i64, i64, i64, i64) {
+    match range {
+        [sl, sc, ec] => {
+            let s_line = i64::from((*sl).max(0));
+            let s_col = i64::from((*sc).max(0));
+            let e_col = i64::from((*ec).max(0));
+            (s_line, s_col, s_line, e_col)
+        }
+        [sl, sc, el, ec, ..] => {
+            let s_line = i64::from((*sl).max(0));
+            let s_col = i64::from((*sc).max(0));
+            let e_line = i64::from((*el).max(0)).max(s_line);
+            let e_col = i64::from((*ec).max(0));
+            (s_line, s_col, e_line, e_col)
+        }
+        _ => (0, 0, 0, 0),
+    }
+}
+
+fn range_contains(outer: &[i32], inner_start_line: i64, inner_start_col: i64) -> bool {
+    if outer.len() < 3 {
+        return false;
+    }
+    let (osl, osc, oel, oec) = normalize_occ_range(outer);
+    if inner_start_line < osl || inner_start_line > oel {
+        return false;
+    }
+    if inner_start_line == osl && inner_start_col < osc {
+        return false;
+    }
+    if inner_start_line == oel && inner_start_col > oec {
+        return false;
+    }
+    true
+}
+
+/// Atomically validate and ingest a parsed SCIP index into `cortex_code.sqlite`.
+///
+/// Pre-validates **every** document `relative_path` and explicit `dst_file_path` via
+/// [`validate_scip_relative_path`] before opening the write transaction, guaranteeing
+/// `0` partial rows if any poisoned path (`../`, `/abs`, `\`, NUL, `> 1024` B) is present.
+pub fn ingest_parsed_scip_index(
+    conn: &Connection,
+    index: &ScipParsedIndex,
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    // Pass 1: Strict path & schema pre-validation BEFORE touching SQLite.
+    let mut validated_doc_paths = Vec::with_capacity(index.documents.len());
+    let mut global_symbol_defs: HashMap<String, String> = HashMap::new();
+
+    for doc in &index.documents {
+        let rel_path = normalize_validated_rel_path(&doc.relative_path)?;
+        for sym in &doc.symbols {
+            validate_symbol_len(&sym.symbol)?;
+            if !sym.symbol.starts_with("local ") {
+                global_symbol_defs
+                    .entry(sym.symbol.clone())
+                    .or_insert_with(|| rel_path.clone());
+            }
+            for r in &sym.relationships {
+                validate_symbol_len(&r.dst_symbol)?;
+                let _ = proto_rel_to_kinds(r)?;
+                if let Some(dst_fp) = &r.dst_file_path {
+                    let _ = validate_dst_path(dst_fp)?;
+                }
+            }
+        }
+        for occ in &doc.occurrences {
+            if occ.symbol.is_empty() {
+                continue;
+            }
+            validate_symbol_len(&occ.symbol)?;
+            if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 && !occ.symbol.starts_with("local ") {
+                global_symbol_defs
+                    .entry(occ.symbol.clone())
+                    .or_insert_with(|| rel_path.clone());
+            }
+        }
+        for er in &doc.relationships {
+            validate_symbol_len(&er.src_symbol)?;
+            validate_symbol_len(&er.dst_symbol)?;
+            let _ = validate_rel_kind_str(&er.rel_kind)?;
+            if let Some(dst_fp) = &er.dst_file_path {
+                let _ = validate_dst_path(dst_fp)?;
+            }
+        }
+        validated_doc_paths.push(rel_path);
+    }
+
+    // Supplement `global_symbol_defs` with already-indexed non-reference definitions in `cortex_code.sqlite`.
+    {
+        let mut existing_stmt = conn.prepare(
+            "SELECT symbol, file_path FROM scip_symbols WHERE kind != 'Reference' AND symbol NOT LIKE 'local %'",
+        )?;
+        let rows = existing_stmt.query_map([], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+        })?;
+        for row in rows {
+            let (sym, fp) = row?;
+            global_symbol_defs.entry(sym).or_insert(fp);
+        }
+    }
+
+    let scip_version = index
+        .scip_version
+        .clone()
+        .or_else(|| {
+            index.tool_name.as_ref().map(|n| match &index.tool_version {
+                Some(v) => format!("{n}@{v} (proto:{})", index.protocol_version),
+                None => format!("{n} (proto:{})", index.protocol_version),
+            })
+        })
+        .unwrap_or_else(|| format!("scip-proto-{}", index.protocol_version));
+
+    // Pass 2: Atomic transaction upserting `scip_meta`, `scip_symbols`, `scip_occurrences`, `scip_relationships`.
+    let tx = conn.unchecked_transaction()?;
+
+    tx.execute(
+        "INSERT INTO scip_meta (id, scip_version, commit_sha, indexed_at)
+         VALUES (1, ?1, ?2, ?3)
+         ON CONFLICT(id) DO UPDATE SET
+             scip_version = excluded.scip_version,
+             commit_sha = excluded.commit_sha,
+             indexed_at = excluded.indexed_at",
+        params![&scip_version, commit_sha, indexed_at],
+    )?;
+
+    // Refresh each unique document path cleanly (`ON DELETE CASCADE` clears stale occurrences/edges).
+    let mut cleared_paths = HashSet::with_capacity(validated_doc_paths.len());
+    for rel_path in &validated_doc_paths {
+        if cleared_paths.insert(rel_path.as_str()) {
+            tx.execute(
+                "DELETE FROM scip_symbols WHERE file_path = ?1",
+                params![rel_path],
+            )?;
+        }
+    }
+
+    let mut symbols_upserted = 0usize;
+    let mut occurrences_upserted = 0usize;
+    let mut relationships_upserted = 0usize;
+
+    {
+        let mut upsert_sym = tx.prepare(
+            "INSERT INTO scip_symbols (file_path, symbol, kind, display_name, doc_summary)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(file_path, symbol) DO UPDATE SET
+                 kind = excluded.kind,
+                 display_name = excluded.display_name,
+                 doc_summary = COALESCE(excluded.doc_summary, scip_symbols.doc_summary)",
+        )?;
+        let mut ensure_stub_sym = tx.prepare(
+            "INSERT OR IGNORE INTO scip_symbols (file_path, symbol, kind, display_name, doc_summary)
+             VALUES (?1, ?2, ?3, ?4, NULL)",
+        )?;
+        let mut upsert_occ = tx.prepare(
+            "INSERT INTO scip_occurrences (file_path, symbol, start_line, start_col, end_line, end_col, role_flags)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(file_path, symbol, start_line, start_col) DO UPDATE SET
+                 end_line = excluded.end_line,
+                 end_col = excluded.end_col,
+                 role_flags = excluded.role_flags",
+        )?;
+        let mut upsert_rel = tx.prepare(
+            "INSERT INTO scip_relationships (src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind)
+             VALUES (?1, ?2, ?3, ?4, ?5)
+             ON CONFLICT(src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind) DO NOTHING",
+        )?;
+
+        let resolve_dst_file = |src_file: &str, dst_sym: &str, explicit_opt: Option<&String>| -> String {
+            if let Some(exp) = explicit_opt {
+                return exp.clone();
+            }
+            if dst_sym.starts_with("local ") {
+                return src_file.to_string();
+            }
+            global_symbol_defs
+                .get(dst_sym)
+                .cloned()
+                .unwrap_or_else(|| SCIP_EXTERNAL_FILE_SENTINEL.to_string())
+        };
+
+        for (doc, rel_path) in index.documents.iter().zip(validated_doc_paths.iter()) {
+            for sym in &doc.symbols {
+                let display = derive_display_name(&sym.symbol, &sym.display_name);
+                let doc_summary = if sym.documentation.is_empty() {
+                    None
+                } else {
+                    Some(truncate_utf8_bytes(&sym.documentation.join("\n"), 2048))
+                };
+                upsert_sym.execute(params![
+                    rel_path,
+                    &sym.symbol,
+                    &sym.kind,
+                    &display,
+                    doc_summary
+                ])?;
+                symbols_upserted += 1;
+            }
+
+            // Collect enclosing definitions so call/reference occurrences inside a function body
+            // also emit 1-hop `CALLS` edges when `enclosing_range` is present.
+            let enclosing_defs: Vec<(&str, &[i32])> = doc
+                .occurrences
+                .iter()
+                .filter(|o| {
+                    !o.symbol.is_empty()
+                        && (o.symbol_roles & SCIP_ROLE_DEFINITION) != 0
+                        && o.enclosing_range.len() >= 3
+                })
+                .map(|o| (o.symbol.as_str(), o.enclosing_range.as_slice()))
+                .collect();
+
+            for occ in &doc.occurrences {
+                if occ.symbol.is_empty() {
+                    continue;
+                }
+                let stub_kind = if occ.symbol.starts_with("local ") {
+                    "Local"
+                } else if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 {
+                    "Definition"
+                } else {
+                    "Reference"
+                };
+                let stub_display = derive_display_name(&occ.symbol, "");
+                let inserted_stub =
+                    ensure_stub_sym.execute(params![rel_path, &occ.symbol, stub_kind, &stub_display])?;
+                symbols_upserted += inserted_stub;
+
+                let (s_line, s_col, e_line, e_col) = normalize_occ_range(&occ.range);
+                upsert_occ.execute(params![
+                    rel_path,
+                    &occ.symbol,
+                    s_line,
+                    s_col,
+                    e_line,
+                    e_col,
+                    i64::from(occ.symbol_roles)
+                ])?;
+                occurrences_upserted += 1;
+
+                if (occ.symbol_roles & SCIP_ROLE_DEFINITION) == 0 && !occ.symbol.starts_with("local ") {
+                    for &(enc_sym, enc_range) in &enclosing_defs {
+                        if enc_sym != occ.symbol && range_contains(enc_range, s_line, s_col) {
+                            let dst_fp = resolve_dst_file(rel_path, &occ.symbol, None);
+                            relationships_upserted += upsert_rel.execute(params![
+                                rel_path,
+                                enc_sym,
+                                &dst_fp,
+                                &occ.symbol,
+                                "CALLS"
+                            ])?;
+                        }
+                    }
+                }
+            }
+
+            for sym in &doc.symbols {
+                for rel in &sym.relationships {
+                    let dst_fp =
+                        resolve_dst_file(rel_path, &rel.dst_symbol, rel.dst_file_path.as_ref());
+                    for rk in proto_rel_to_kinds(rel)? {
+                        relationships_upserted += upsert_rel.execute(params![
+                            rel_path,
+                            &sym.symbol,
+                            &dst_fp,
+                            &rel.dst_symbol,
+                            rk
+                        ])?;
+                    }
+                }
+            }
+
+            for er in &doc.relationships {
+                let stub_display = derive_display_name(&er.src_symbol, "");
+                symbols_upserted += ensure_stub_sym.execute(params![
+                    rel_path,
+                    &er.src_symbol,
+                    "Symbol",
+                    &stub_display
+                ])?;
+                let rk = validate_rel_kind_str(&er.rel_kind)?;
+                let dst_fp =
+                    resolve_dst_file(rel_path, &er.dst_symbol, er.dst_file_path.as_ref());
+                relationships_upserted += upsert_rel.execute(params![
+                    rel_path,
+                    &er.src_symbol,
+                    &dst_fp,
+                    &er.dst_symbol,
+                    rk
+                ])?;
+            }
+        }
+    }
+
+    tx.commit()?;
+
+    Ok(ScipIngestSummary {
+        scip_version,
+        commit_sha: commit_sha.to_string(),
+        documents_ingested: validated_doc_paths.len(),
+        symbols_upserted,
+        occurrences_upserted,
+        relationships_upserted,
+    })
+}
+
+/// Decode a binary `index.scip` protobuf payload and ingest it into `cortex_code.sqlite`.
+pub fn ingest_scip_protobuf_bytes(
+    conn: &Connection,
+    bytes: &[u8],
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    let parsed = decode_scip_index_protobuf(bytes)?;
+    ingest_parsed_scip_index(conn, &parsed, commit_sha, indexed_at)
+}
+
+/// Parse a JSON SCIP fixture string and ingest it into `cortex_code.sqlite`.
+pub fn ingest_scip_json_str(
+    conn: &Connection,
+    raw_json: &str,
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    let parsed = parse_scip_json_index(raw_json)?;
+    ingest_parsed_scip_index(conn, &parsed, commit_sha, indexed_at)
+}
+
+/// Read an `index.scip` (or `.json` SCIP fixture) file from disk with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
+/// auto-detect binary protobuf vs JSON fixture, validate all paths, and ingest into `cortex_code.sqlite`.
+pub fn ingest_scip_file_nofollow(
+    conn: &Connection,
+    scip_path: &Path,
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut file = opts.open(scip_path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(ScipIngestError::Io(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "refusing non-regular SCIP index artifact",
+        )));
+    }
+    if meta.len() > MAX_SCIP_INDEX_BYTES as u64 {
+        return Err(ScipIngestError::WireFormat(format!(
+            "SCIP file exceeds {} bytes limit",
+            MAX_SCIP_INDEX_BYTES
+        )));
+    }
+    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
+    (&mut file)
+        .take((MAX_SCIP_INDEX_BYTES + 1) as u64)
+        .read_to_end(&mut buf)?;
+    if buf.len() > MAX_SCIP_INDEX_BYTES {
+        return Err(ScipIngestError::WireFormat(format!(
+            "SCIP file read exceeded {} bytes limit",
+            MAX_SCIP_INDEX_BYTES
+        )));
+    }
+
+    let is_json = scip_path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
+        || buf
+            .iter()
+            .copied()
+            .find(|b| !b.is_ascii_whitespace())
+            .is_some_and(|b| b == b'{');
+
+    if is_json {
+        let raw_json = std::str::from_utf8(&buf)
+            .map_err(|_| ScipIngestError::JsonFormat("non-UTF8 JSON SCIP file".to_string()))?;
+        ingest_scip_json_str(conn, raw_json, commit_sha, indexed_at)
+    } else {
+        ingest_scip_protobuf_bytes(conn, &buf, commit_sha, indexed_at)
+    }
+}
+
+/// Fast (`<= 15 ms` sub-budget) 1-hop incoming & outgoing neighbor lookup on `cortex_code.sqlite`
+/// for a set of changed workspace relative paths (`AC-04.1` Tag Router & `AC-04.2`).
+pub fn query_one_hop_neighbors_for_files(
+    conn: &Connection,
+    changed_files: &[String],
+    limit: usize,
+) -> rusqlite::Result<Vec<ScipNeighborHit>> {
+    if changed_files.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+
+    let mut out_stmt = conn.prepare(
+        "SELECT r.src_file_path, r.src_symbol, r.dst_file_path, r.dst_symbol,
+                COALESCE(s.display_name, r.dst_symbol) AS dst_display, r.rel_kind
+         FROM scip_relationships r
+         LEFT JOIN scip_symbols s
+                ON s.file_path = r.dst_file_path AND s.symbol = r.dst_symbol
+         WHERE r.src_file_path = ?1
+         LIMIT ?2",
+    )?;
+
+    let mut in_stmt = conn.prepare(
+        "SELECT r.dst_file_path, r.dst_symbol, r.src_file_path, r.src_symbol,
+                COALESCE(s.display_name, r.src_symbol) AS src_display, r.rel_kind
+         FROM scip_relationships r
+         LEFT JOIN scip_symbols s
+                ON s.file_path = r.src_file_path AND s.symbol = r.src_symbol
+         WHERE r.dst_file_path = ?1
+         LIMIT ?2",
+    )?;
+
+    let mut def_stmt = conn.prepare(
+        "SELECT file_path, symbol, display_name, kind
+         FROM scip_symbols
+         WHERE file_path = ?1 AND kind != 'Reference' AND symbol NOT LIKE 'local %'
+         LIMIT ?2",
+    )?;
+
+    for raw_cf in changed_files {
+        if hits.len() >= limit {
+            break;
+        }
+        let Ok(_) = validate_scip_relative_path(raw_cf) else {
+            continue;
+        };
+        let rem = (limit - hits.len()) as i64;
+
+        for row in out_stmt.query_map(params![raw_cf, rem], |r| {
+            Ok(ScipNeighborHit {
+                changed_file: r.get(0)?,
+                changed_symbol: r.get(1)?,
+                neighbor_file: r.get(2)?,
+                neighbor_symbol: r.get(3)?,
+                neighbor_display_name: r.get(4)?,
+                rel_kind: r.get(5)?,
+                direction: "outgoing".to_string(),
+            })
+        })? {
+            let hit = row?;
+            let key = (
+                hit.changed_file.clone(),
+                hit.neighbor_file.clone(),
+                hit.neighbor_symbol.clone(),
+                hit.direction.clone(),
+            );
+            if seen.insert(key) {
+                hits.push(hit);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        if hits.len() >= limit {
+            break;
+        }
+        let rem_in = (limit - hits.len()) as i64;
+        for row in in_stmt.query_map(params![raw_cf, rem_in], |r| {
+            Ok(ScipNeighborHit {
+                changed_file: r.get(0)?,
+                changed_symbol: r.get(1)?,
+                neighbor_file: r.get(2)?,
+                neighbor_symbol: r.get(3)?,
+                neighbor_display_name: r.get(4)?,
+                rel_kind: r.get(5)?,
+                direction: "incoming".to_string(),
+            })
+        })? {
+            let hit = row?;
+            let key = (
+                hit.changed_file.clone(),
+                hit.neighbor_file.clone(),
+                hit.neighbor_symbol.clone(),
+                hit.direction.clone(),
+            );
+            if seen.insert(key) {
+                hits.push(hit);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+
+        if hits.len() >= limit {
+            break;
+        }
+        let rem_def = (limit - hits.len()) as i64;
+        for row in def_stmt.query_map(params![raw_cf, rem_def], |r| {
+            Ok(ScipNeighborHit {
+                changed_file: r.get(0)?,
+                changed_symbol: r.get(1)?,
+                neighbor_file: r.get(0)?,
+                neighbor_symbol: r.get(1)?,
+                neighbor_display_name: r.get(2)?,
+                rel_kind: r.get(3)?,
+                direction: "defined".to_string(),
+            })
+        })? {
+            let hit = row?;
+            let key = (
+                hit.changed_file.clone(),
+                hit.neighbor_file.clone(),
+                hit.neighbor_symbol.clone(),
+                hit.direction.clone(),
+            );
+            if seen.insert(key) {
+                hits.push(hit);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}

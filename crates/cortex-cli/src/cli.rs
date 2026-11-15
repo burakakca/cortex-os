@@ -58,6 +58,10 @@ pub enum Commands {
     IngestHook(IngestHookArgs),
     /// Run quantitative `U-Gate` (`FP/FN <= 5%`) and `recall_context` (`MRR@5 >= 0.80`) benchmark gates.
     Eval(EvalArgs),
+    /// Daemon-mediated secret-protected SCIP sandbox indexer & `cortex_code.sqlite` ingestor (`EP-04`).
+    Scip(ScipArgs),
+    /// `.cortex-pack` Tag Router (`<= 2` cartridges) & `3-Hop` `falsifiable_if` (`>= 0.75`) Chess Critic (`EP-04`).
+    Critic(CriticArgs),
     /// Thin meta-harness over external `srt` / `container-use` isolation.
     Orchestrate(OrchestrateArgs),
     /// Manage `SHA-256` pinned SCIP and model toolchains (`toolchains.lock.json`).
@@ -66,7 +70,7 @@ pub enum Commands {
 
 impl Commands {
     /// Enforce subcommand-gated lazy init policy (§2.3 & §5.2):
-    /// `ci-check`, `doctor`, `mcp-stdio` (`+0 MB` RAM), `calibrate`, `adr`, and
+    /// `ci-check`, `doctor`, `mcp-stdio` (`+0 MB` RAM), `calibrate`, `adr`, `toolchain`, and
     /// `hook-agy pre-tool-use` (plus `--self-test`) touch `0` model files and `0` SQLite
     /// connections on startup and execution.
     pub fn init_policy(&self) -> CommandInitPolicy {
@@ -75,7 +79,8 @@ impl Commands {
             | Self::Doctor(_)
             | Self::McpStdio(_)
             | Self::Calibrate(_)
-            | Self::Adr(_) => CommandInitPolicy::StatelessZeroModel,
+            | Self::Adr(_)
+            | Self::Toolchain(_) => CommandInitPolicy::StatelessZeroModel,
             Self::HookAgy(args) => {
                 if args.self_test
                     || matches!(
@@ -96,8 +101,9 @@ impl Commands {
             | Self::Approve(_)
             | Self::IngestHook(_)
             | Self::Eval(_)
-            | Self::Orchestrate(_)
-            | Self::Toolchain(_) => CommandInitPolicy::LazyStatefulAllowed,
+            | Self::Scip(_)
+            | Self::Critic(_)
+            | Self::Orchestrate(_) => CommandInitPolicy::LazyStatefulAllowed,
         }
     }
 }
@@ -364,6 +370,117 @@ pub struct EvalArgs {
 }
 
 #[derive(Debug, Clone, Args)]
+pub struct ScipArgs {
+    #[command(subcommand)]
+    pub action: Option<ScipSubcommand>,
+
+    #[command(flatten)]
+    pub opts: ScipCommonOpts,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ScipSubcommand {
+    /// Run SCIP indexing via `0600` UDS `cortex serve` (`run_scip`) or `--direct` OS sandbox.
+    Index(ScipCommonOpts),
+    /// Validate and ingest an existing `.scip` binary or `.json` SCIP index into `cortex_code.sqlite`.
+    Ingest(ScipCommonOpts),
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct ScipCommonOpts {
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Explicit `0600` UDS daemon socket path (`cortex serve`).
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+
+    /// Execute OS sandbox directly in-process instead of routing over `0600` UDS `cortex serve`.
+    #[arg(long)]
+    pub direct: bool,
+
+    /// Explicit `cortex_code.sqlite` path when running `--direct` or `ingest`.
+    #[arg(long = "code-db")]
+    pub code_db: Option<PathBuf>,
+
+    /// Explicit `$CORTEX_HOME` directory override for `--direct` mode.
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
+
+    /// Explicit macOS Seatbelt `.sb` profile override for `--direct` mode.
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+
+    /// Explicit Linux sandbox script override for `--direct` mode.
+    #[arg(long = "linux-sandbox-script")]
+    pub linux_sandbox_script: Option<PathBuf>,
+
+    /// Custom indexer command run strictly inside the OS sandbox.
+    #[arg(long)]
+    pub cmd: Option<String>,
+
+    /// Existing `.scip` protobuf or `.json` SCIP index file to validate and ingest.
+    #[arg(long = "scip-file")]
+    pub scip_file: Option<PathBuf>,
+
+    /// Bypass the 10-second per-workspace debounce window (still serialized under `singleflight`).
+    #[arg(long)]
+    pub force: bool,
+
+    /// Allow Tier-3 ephemeral container fallback ONLY when `CI=true` and `--offline` is set.
+    #[arg(long = "ci-ephemeral")]
+    pub ci_ephemeral: bool,
+
+    /// Enforce offline mode (`CARGO_NET_OFFLINE=true` / `--frozen-lockfile`).
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Emit structured JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CriticArgs {
+    /// Changed repository-relative file paths (comma-separated or repeated `--files`).
+    #[arg(long = "files", value_delimiter = ',')]
+    pub files: Vec<String>,
+
+    /// Optional git revision range (`BASE..HEAD`) to derive changed files from `git diff --name-only`.
+    #[arg(long)]
+    pub diff: Option<String>,
+
+    /// Directory containing `.cortex-pack/*.pack` domain cartridges (defaults to `<workspace>/.cortex-pack`).
+    #[arg(long = "packs-dir")]
+    pub packs_dir: Option<PathBuf>,
+
+    /// Inline JSON array or path to a JSON file of raw `3-Hop` critique candidates to post-filter.
+    #[arg(long = "candidates-json")]
+    pub candidates_json: Option<String>,
+
+    /// Optional dual-agent `ast-grep` rule synthesis bundle JSON path (`must_catch >= 3` & `must_pass` 100%).
+    #[arg(long = "synthesize-rule")]
+    pub synthesize_rule: Option<PathBuf>,
+
+    /// Workspace directory (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Optional `cortex.sqlite` path.
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+
+    /// Optional `cortex_code.sqlite` path for 1-hop symbol neighbor tag routing.
+    #[arg(long = "code-db")]
+    pub code_db: Option<PathBuf>,
+
+    /// Emit structured JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
 pub struct OrchestrateArgs {
     #[arg(long)]
     pub runner: String,
@@ -385,6 +502,14 @@ pub enum ToolchainSubcommand {
         tool: String,
         #[arg(long, default_value = "toolchains.lock.json")]
         lockfile: PathBuf,
+        #[arg(long)]
+        platform: Option<String>,
+        #[arg(long)]
+        archive: Option<PathBuf>,
+        #[arg(long = "dest-root")]
+        dest_root: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
     },
 }
 

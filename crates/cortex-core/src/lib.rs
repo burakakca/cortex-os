@@ -17,9 +17,15 @@
 //!   and `O_NOFOLLOW` + partial-staging (`git add -p`) guarded `adr stamp --staged`.
 //! - [`exocortex`]: `_genesis/constitution.yaml` (`< 50 KB`), `12`-dilemma calibration, `steelman_challenge`,
 //!   `teach_rule` (`origin_trace_id` lock + `PROMOTE_TEACH_RULE` HITL), `human_decide`, and `socratic_explain`.
+//! - [`scip_ingest`]: Pure-Rust `index.scip` protobuf reader/encoder & JSON ingester (`AC-04.2`, `MF-V32-04`).
+//! - [`scip_cache`]: `~/.cortex/scip-cache/<ws_hash>` `8–10 GiB` LRU evictor, lockfile digest tracker,
+//!   `NODE_OPTIONS` memory budget selector, and `10s` debounce + `singleflight` coordinator (`AC-04.2`).
+//! - [`critic`]: `.cortex-pack` loader, deterministic `<= 2` pack Tag Router, and `3-Hop` Chess Critic
+//!   post-filter (`MIN_CRITIC_CONFIDENCE = 0.75`, `AC-04.1`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod critic;
 pub mod db;
 pub mod exocortex;
 pub mod ipc_auth;
@@ -27,10 +33,21 @@ pub mod md_sync;
 pub mod rcu;
 pub mod retrieval;
 pub mod schema;
+pub mod scip_cache;
+pub mod scip_ingest;
 pub mod tensor;
 pub mod ugate;
 pub mod yaml_lite;
 
+pub use critic::{
+    CortexPack, CriticDropReason, CriticEvaluationReport, CriticFilterOutcome, CriticFinding,
+    CriticPackError, DroppedCriticCandidate, MAX_ACTIVE_PACKS, MAX_PACK_FILE_BYTES,
+    MIN_CRITIC_CONFIDENCE, PackRule, RoutedPackSelection, SynthesizedCriticRuleDraft,
+    compute_pack_blake3_digest, enrich_steelman_with_packs, evaluate_chess_critic,
+    filter_critic_candidates, glob_matches_path, load_pack_from_file_nofollow,
+    load_packs_from_dir_nofollow, parse_and_filter_candidates_json, parse_pack_str,
+    route_packs_for_context, synthesize_rule_drafts_from_findings, validate_critic_finding,
+};
 pub use db::{
     CodeContextSymbolHit, ConnectionPragmaState, PooledConnection, SqlitePool,
     apply_connection_init_hook, query_connection_pragmas,
@@ -69,6 +86,24 @@ pub use schema::{
     CortexMeta, EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, NewEdge, NewNode,
     NodeRecord, NodeType, Reversibility, ScipOccurrence, ScipRelationship, ScipSymbol, Sensitivity,
     StageStatus,
+};
+pub use scip_cache::{
+    SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES, SCIP_DEBOUNCE_WINDOW,
+    SCIP_INDEX_TIMEOUT_SECS, SCIP_RAM_16GIB_BYTES, ScipCachePruneReport,
+    ScipSingleflightCoordinator, ScipWorkspaceCachePaths, SingleflightOutcome, SingleflightRole,
+    TRACKED_LOCKFILES, check_lockfiles_changed, compute_lockfiles_digest,
+    compute_workspace_scip_hash, detect_host_total_ram_bytes, ensure_workspace_scip_cache_dirs,
+    prune_scip_cache_lru, prune_scip_cache_with_limits, record_cached_lockfiles_digest,
+    resolve_workspace_scip_cache_paths, scan_directory_bytes, select_scip_node_options,
+};
+pub use scip_ingest::{
+    MAX_SCIP_INDEX_BYTES, SCIP_EXTERNAL_FILE_SENTINEL, SCIP_ROLE_DEFINITION, SCIP_ROLE_IMPORT,
+    SCIP_ROLE_READ_ACCESS, SCIP_ROLE_WRITE_ACCESS, ScipExplicitRelationship, ScipIngestError,
+    ScipIngestSummary, ScipNeighborHit, ScipParsedDocument, ScipParsedIndex, ScipParsedOccurrence,
+    ScipParsedSymbol, ScipProtoRelationship, decode_scip_index_protobuf,
+    encode_scip_index_protobuf, ingest_parsed_scip_index, ingest_scip_file_nofollow,
+    ingest_scip_json_str, ingest_scip_protobuf_bytes, parse_scip_json_index,
+    query_one_hop_neighbors_for_files,
 };
 pub use tensor::{
     DeterministicEmbedder, E5_HIDDEN_SIZE, E5_MAX_LENGTH, E5_VOCAB_SIZE, Embedder,
@@ -621,5 +656,102 @@ impl CortexEngine {
     ) -> rusqlite::Result<SocraticExplainResponse> {
         let c = self.constitution.load_full();
         execute_socratic_explain(self.code_pool.as_ref(), &c, req)
+    }
+
+    /// `cortex_steelman_challenge` enriched with up to `<= 2` routed `.cortex-pack` cartridges (`AC-04.1`).
+    pub fn steelman_challenge_with_packs(
+        &self,
+        req: &SteelmanRequest<'_>,
+        packs: &[CortexPack],
+        changed_files: &[String],
+    ) -> rusqlite::Result<SteelmanChallengeResponse> {
+        let mut resp = self.steelman_challenge(req)?;
+        let c = self.constitution.load_full();
+        enrich_steelman_with_packs(&mut resp, packs, self.code_pool.as_ref(), &c, changed_files)?;
+        Ok(resp)
+    }
+
+    /// Ingest a binary `index.scip` protobuf byte buffer into `cortex_code.sqlite` (`AC-04.2`, `MF-V32-04`).
+    pub fn ingest_scip_protobuf(
+        &self,
+        bytes: &[u8],
+        commit_sha: &str,
+        indexed_at: &str,
+    ) -> Result<ScipIngestSummary, ScipIngestError> {
+        let pool = self.code_pool.as_ref().ok_or_else(|| {
+            ScipIngestError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cortex_code.sqlite pool is not configured on CortexEngine",
+            ))
+        })?;
+        let conn = pool.acquire()?;
+        ingest_scip_protobuf_bytes(&conn, bytes, commit_sha, indexed_at)
+    }
+
+    /// Ingest a JSON SCIP fixture string into `cortex_code.sqlite` (`AC-04.2`).
+    pub fn ingest_scip_json(
+        &self,
+        raw_json: &str,
+        commit_sha: &str,
+        indexed_at: &str,
+    ) -> Result<ScipIngestSummary, ScipIngestError> {
+        let pool = self.code_pool.as_ref().ok_or_else(|| {
+            ScipIngestError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cortex_code.sqlite pool is not configured on CortexEngine",
+            ))
+        })?;
+        let conn = pool.acquire()?;
+        ingest_scip_json_str(&conn, raw_json, commit_sha, indexed_at)
+    }
+
+    /// Read and ingest an `index.scip` or `.json` SCIP artifact via `O_RDONLY | O_NOFOLLOW` (`AC-04.2`).
+    pub fn ingest_scip_file(
+        &self,
+        scip_path: &Path,
+        commit_sha: &str,
+        indexed_at: &str,
+    ) -> Result<ScipIngestSummary, ScipIngestError> {
+        let pool = self.code_pool.as_ref().ok_or_else(|| {
+            ScipIngestError::Io(io::Error::new(
+                io::ErrorKind::NotConnected,
+                "cortex_code.sqlite pool is not configured on CortexEngine",
+            ))
+        })?;
+        let conn = pool.acquire()?;
+        ingest_scip_file_nofollow(&conn, scip_path, commit_sha, indexed_at)
+    }
+
+    /// Query 1-hop incoming & outgoing SCIP neighbor files/symbols for `changed_files` (`<= 15 ms`, `AC-04.1`).
+    pub fn query_scip_one_hop_neighbors(
+        &self,
+        changed_files: &[String],
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ScipNeighborHit>> {
+        let Some(pool) = self.code_pool.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let conn = pool.acquire()?;
+        query_one_hop_neighbors_for_files(&conn, changed_files, limit)
+    }
+
+    /// Execute the `3-Hop` Chess Critic (`AC-04.1`) across `packs` (`<= 2` active cartridges)
+    /// and apply the deterministic `MIN_CRITIC_CONFIDENCE = 0.75` post-filter.
+    pub fn run_chess_critic(
+        &self,
+        packs: &[CortexPack],
+        changed_files: &[String],
+        diff_text: Option<&str>,
+        external_candidates: Vec<CriticFinding>,
+    ) -> rusqlite::Result<CriticEvaluationReport> {
+        let c = self.constitution.load_full();
+        evaluate_chess_critic(
+            packs,
+            self.code_pool.as_ref(),
+            &c,
+            changed_files,
+            diff_text,
+            external_candidates,
+        )
     }
 }

@@ -1,0 +1,56 @@
+;; File: profiles/scip-macos-seatbelt.sb
+;; Precondition: caller (launchd cortex serve) MUST resolve HOME, SCIP_WORKTREE_DIR,
+;; SCIP_TARGET_DIR, and SCIP_TMP_DIR via std::fs::canonicalize() before exec.
+;; Invocation (ONLY from unsandboxed launchd cortex serve daemon — nested sandbox-exec fails with EXIT:71):
+;;   /usr/bin/sandbox-exec -f profiles/scip-macos-seatbelt.sb \
+;;     -D HOME="/Users/<user>" \
+;;     -D SCIP_WORKTREE_DIR="/Users/<user>/.cortex/scip-worktrees/<ws_hash>" \
+;;     -D SCIP_TARGET_DIR="/Users/<user>/.cortex/scip-cache/<ws_hash>/target" \
+;;     -D SCIP_TMP_DIR="/Users/<user>/.cortex/scip-tmp/<ws_hash>" \
+;;     <indexer_cmd>
+
+(version 1)
+(allow default)
+
+;; 1. Zero network egress during SCIP build.rs / proc-macro / TS indexing
+(deny network*)
+
+;; 2. Default-deny ALL file writes globally
+(deny file-write*)
+
+;; 3. Explicit secret directory/file read ban (prevents build.rs -> OUT_DIR -> index.scip secret exfiltration)
+;; ~/.cortex/cortex.sqlite, ~/.cortex/snapshot.key, ~/.cortex/run/daemon.sock, and ~/.gemini/** stay denied.
+(deny file-read*
+  (subpath (string-append (param "HOME") "/.ssh"))
+  (subpath (string-append (param "HOME") "/.aws"))
+  (subpath (string-append (param "HOME") "/.gnupg"))
+  (subpath (string-append (param "HOME") "/.kube"))
+  (subpath (string-append (param "HOME") "/.git-credentials"))
+  (subpath (string-append (param "HOME") "/.netrc"))
+  (subpath (string-append (param "HOME") "/.npmrc"))
+  (subpath (string-append (param "HOME") "/.pypirc"))
+  (subpath (string-append (param "HOME") "/.docker"))
+  (subpath (string-append (param "HOME") "/.azure"))
+  (subpath (string-append (param "HOME") "/.config/gh"))
+  (subpath (string-append (param "HOME") "/.config/gcloud"))
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/gcloud"))
+  (subpath (string-append (param "HOME") "/.gemini"))
+  (subpath (string-append (param "HOME") "/.cortex")))
+
+;; 3b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
+(allow file-read*
+  (subpath (string-append (param "HOME") "/.cortex/toolchains")))
+
+;; 4. Re-open read+write strictly on isolated per-workspace SCIP shadow tree, 8-10 GiB LRU target, and tmp dir
+(allow file-read* file-write*
+  (subpath (param "SCIP_WORKTREE_DIR"))
+  (subpath (param "SCIP_TARGET_DIR"))
+  (subpath (param "SCIP_TMP_DIR")))
+
+;; 5. Standard POSIX character devices needed by rustc / node / go compilers
+(allow file-write*
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/dtracehelper")
+  (literal "/dev/tty"))

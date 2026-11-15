@@ -8,9 +8,9 @@ use cortex_cli::calibrate::{
     prompt_interactive_dilemmas, write_constitution_yaml,
 };
 use cortex_cli::cli::{
-    AdrSubcommand, ApproveArgs, BootstrapArgs, CalibrateArgs, Cli, Commands, DecideArgs, EvalArgs,
-    HookAgyArgs, HookAgyEvent, IngestHookArgs, McpStdioArgs, RecallArgs, ServeArgs, StatusArgs,
-    ToolchainSubcommand,
+    AdrSubcommand, ApproveArgs, BootstrapArgs, CalibrateArgs, Cli, Commands, CriticArgs, DecideArgs,
+    EvalArgs, HookAgyArgs, HookAgyEvent, IngestHookArgs, McpStdioArgs, RecallArgs, ScipArgs,
+    ScipSubcommand, ServeArgs, StatusArgs, ToolchainSubcommand,
 };
 use cortex_cli::eval_cmd::run_sprint2_evaluation;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -23,17 +23,27 @@ use cortex_cli::hook_agy::{
 use cortex_cli::ipc::{
     ensure_ws_cap_token_at_path, resolve_client_egress_mode, resolve_default_socket_path,
     workspace_namespace_from_token_path, ClientConnectOptions, IngestTranscriptRequest, IpcClient,
+    RunScipRequest,
 };
 use cortex_cli::mcp_stdio::{run_mcp_stdio_loop, McpBridgeConfig};
+use cortex_cli::rule_synth_gate::{DualAgentRuleBundle, validate_and_stage_rule_bundle};
 use cortex_cli::runtime_init::{
     active_quant_profile_id, build_tokio_runtime, init_cortex_runtimes,
     verify_in_process_ast_engine, CommandInitPolicy, SubcommandLazyResource,
 };
+use cortex_cli::scip_runner::{
+    DEFAULT_DEBOUNCE_WINDOW, DEFAULT_SCIP_TIMEOUT, ScipPipelineContext, WorkspaceScipCoordinator,
+    materialize_trusted_sandbox_assets, resolve_git_head_sha, run_full_scip_pipeline,
+    verify_scip_regular_file_within_root,
+};
 use cortex_cli::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
-use cortex_core::ipc_auth::{ensure_ws_cap_token, resolve_cortex_git_token_path};
+use cortex_core::ipc_auth::{
+    ensure_ws_cap_token, resolve_cortex_git_token_path, validate_scip_relative_path,
+};
 use cortex_core::{
-    CortexEngine, HumanDecideRequest, IndexedNode, IngestOrigin, NodeType, Reversibility,
-    Sensitivity,
+    CortexEngine, CriticFinding, CriticPackError, HumanDecideRequest, IndexedNode, IngestOrigin,
+    NodeType, Reversibility, SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES, Sensitivity,
+    load_packs_from_dir_nofollow,
 };
 use serde_json::{json, Value};
 use std::fs;
@@ -109,6 +119,13 @@ fn resolve_workspace_namespace(workspace: &Path, explicit_ns: Option<&str>) -> S
 }
 
 fn open_local_cli_engine(explicit_db: Option<PathBuf>) -> Result<CortexEngine, String> {
+    open_local_cli_engine_with_code_db(explicit_db, None)
+}
+
+fn open_local_cli_engine_with_code_db(
+    explicit_db: Option<PathBuf>,
+    explicit_code_db: Option<PathBuf>,
+) -> Result<CortexEngine, String> {
     let db_path = match explicit_db {
         Some(p) => {
             if let Some(parent) = p.parent() {
@@ -129,7 +146,17 @@ fn open_local_cli_engine(explicit_db: Option<PathBuf>) -> Result<CortexEngine, S
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_else(resolve_cortex_home_dir);
-    let code_db_path = parent_dir.join("cortex_code.sqlite");
+    let code_db_path = match explicit_code_db {
+        Some(cp) => {
+            if let Some(parent) = cp.parent() {
+                if !parent.as_os_str().is_empty() {
+                    let _ = ensure_private_dir(parent);
+                }
+            }
+            cp
+        }
+        None => parent_dir.join("cortex_code.sqlite"),
+    };
     let snap_path = parent_dir.join("snapshot.bin");
     let snap_key_path = parent_dir.join("snapshot.key");
 
@@ -322,20 +349,601 @@ fn main() -> ExitCode {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
             run_status_cli(args)
         }
+        Commands::Scip(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_scip_cli(args)
+        }
+        Commands::Critic(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            run_critic_cli(args)
+        }
         Commands::Orchestrate(_) => {
             println!("cortex orchestrate: Sprint 5 (`EP-06`) subcommand stub");
             ExitCode::from(EXIT_OK)
         }
-        Commands::Toolchain(tc) => match tc.action {
-            ToolchainSubcommand::Install { tool, lockfile } => {
-                println!(
-                    "cortex toolchain install: Sprint 3 (`EP-04`) stub (tool={}, lockfile={})",
+        Commands::Toolchain(tc) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            match tc.action {
+                ToolchainSubcommand::Install {
                     tool,
-                    lockfile.display()
+                    lockfile,
+                    platform,
+                    archive,
+                    dest_root,
+                    json,
+                } => {
+                    let opts = cortex_cli::toolchain::ToolchainInstallOptions {
+                        tool,
+                        lockfile_path: lockfile,
+                        platform_override: platform,
+                        archive_override: archive,
+                        dest_root_override: dest_root,
+                    };
+                    match cortex_cli::toolchain::install_toolchain_artifact(&opts) {
+                        Ok(receipt) => {
+                            if json {
+                                if let Ok(s) = serde_json::to_string_pretty(&receipt) {
+                                    println!("{s}");
+                                }
+                            } else {
+                                println!(
+                                    "OK: Verified {} ({}) sha256={} into {}",
+                                    receipt.tool,
+                                    receipt.platform,
+                                    receipt.sha256,
+                                    receipt.installed_dir.display()
+                                );
+                            }
+                            ExitCode::from(EXIT_OK)
+                        }
+                        Err(err) => {
+                            eprintln!("{err}");
+                            ExitCode::from(err.exit_code())
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn run_scip_cli(args: ScipArgs) -> ExitCode {
+    let (is_ingest_only, opts) = match args.action {
+        Some(ScipSubcommand::Index(o)) => (false, o),
+        Some(ScipSubcommand::Ingest(o)) => (true, o),
+        None => (false, args.opts),
+    };
+
+    let ws = match resolve_workspace_or_cwd(opts.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    if let Err(code) = check_not_shallow_repo(&ws) {
+        return ExitCode::from(code);
+    }
+
+    if is_ingest_only {
+        let Some(scip_file) = opts.scip_file.as_deref() else {
+            eprintln!("cortex scip ingest requires `--scip-file <path>`");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        };
+        let canon_ws = match fs::canonicalize(&ws) {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed canonicalizing workspace {}: {e}", ws.display());
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
+        let raw_scip = if scip_file.is_absolute() {
+            scip_file.to_path_buf()
+        } else {
+            canon_ws.join(scip_file)
+        };
+        let target_scip = match verify_scip_regular_file_within_root(&raw_scip, &canon_ws) {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!(
+                    "{}: cortex scip ingest rejected '{}': {e}",
+                    CanonicalExitCode::PolicyTamperDetected.symbol(),
+                    raw_scip.display()
                 );
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            Err(e) => {
+                eprintln!("cortex scip ingest failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
+        let engine = match open_local_cli_engine_with_code_db(None, opts.code_db) {
+            Ok(eng) => eng,
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            }
+        };
+        let commit_sha = resolve_git_head_sha(&canon_ws);
+        let now_iso = monotonic_iso8601_utc();
+        return match engine.ingest_scip_file(&target_scip, &commit_sha, &now_iso) {
+            Ok(summary) => {
+                if opts.json {
+                    if let Ok(s) = serde_json::to_string_pretty(&summary) {
+                        println!("{s}");
+                    }
+                } else {
+                    println!(
+                        "cortex scip ingest: OK (docs={}, symbols={}, occurrences={}, relations={})",
+                        summary.documents_ingested,
+                        summary.symbols_upserted,
+                        summary.occurrences_upserted,
+                        summary.relationships_upserted
+                    );
+                }
                 ExitCode::from(EXIT_OK)
             }
+            Err(e) => {
+                eprintln!("cortex scip ingest failed: {e}");
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            }
+        };
+    }
+
+    // Resolve optional `--scip-file` relative to canonical workspace root when present.
+    let canon_ws = match fs::canonicalize(&ws) {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed canonicalizing workspace {}: {e}", ws.display());
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let scip_relative_path = if let Some(sf) = opts.scip_file.as_deref() {
+        let rel_str = if sf.is_absolute() {
+            match sf.strip_prefix(&canon_ws) {
+                Ok(rel) => rel.to_string_lossy().into_owned(),
+                Err(_) => {
+                    eprintln!(
+                        "cortex scip: --scip-file {} must reside inside workspace {}",
+                        sf.display(),
+                        canon_ws.display()
+                    );
+                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                }
+            }
+        } else {
+            sf.to_string_lossy().into_owned()
+        };
+        if let Err(e) = validate_scip_relative_path(&rel_str) {
+            eprintln!("cortex scip: invalid relative path '{rel_str}': {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+        Some(rel_str)
+    } else {
+        None
+    };
+
+    let rpc_req = RunScipRequest {
+        force: opts.force,
+        offline: opts.offline,
+        ci_ephemeral: opts.ci_ephemeral,
+        scip_relative_path,
+        custom_cmd: opts.cmd,
+        namespace: None,
+    };
+
+    if !opts.direct {
+        let _ = ensure_ws_cap_token(&canon_ws);
+        let rt = match build_tokio_runtime(2) {
+            Ok(rt) => rt,
+            Err(e) => {
+                eprintln!("failed building tokio runtime: {e}");
+                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            }
+        };
+        let socket_path = opts.socket.unwrap_or_else(resolve_default_socket_path);
+        let connect_opts = ClientConnectOptions {
+            socket_path,
+            workspace_dir: canon_ws,
+            requested_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
+            local_endpoint_verified: false,
+            origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+            timeout: Duration::from_secs(5),
+        };
+
+        let ipc_res = rt.block_on(async move {
+            let mut client =
+                IpcClient::connect_and_handshake(&connect_opts, resolve_cortex_git_token_path)
+                    .await?;
+            client.run_scip(rpc_req).await
+        });
+
+        return match ipc_res {
+            Ok(resp) => {
+                if opts.json {
+                    if let Ok(s) = serde_json::to_string_pretty(&resp) {
+                        println!("{s}");
+                    }
+                } else if resp.exit_code == EXIT_OK {
+                    println!(
+                        "cortex scip: OK (symbols={}, relations={}, singleflight={}, debounced={})",
+                        resp.ingested_symbols,
+                        resp.ingested_relations,
+                        resp.deduplicated_singleflight,
+                        resp.debounced_cached
+                    );
+                } else {
+                    eprintln!("cortex scip failed (exit={}): {}", resp.exit_code, resp.message);
+                }
+                ExitCode::from(resp.exit_code)
+            }
+            Err(e) => {
+                eprintln!("cortex scip UDS broker error: {e}");
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+                } else {
+                    ExitCode::from(CanonicalExitCode::IpcProtocolError)
+                }
+            }
+        };
+    }
+
+    // `--direct`: execute OS-sandboxed SCIP directly in-process (e.g. unsandboxed daemon / CI test).
+    let Some(home_dir) = resolve_home_dir_opt() else {
+        eprintln!("HOME environment variable is required for direct SCIP sandbox execution");
+        return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+    };
+    let cortex_home = opts.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
+    let engine = match open_local_cli_engine_with_code_db(None, opts.code_db) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let (seatbelt_profile, linux_script) = match (opts.profile, opts.linux_sandbox_script) {
+        (Some(sb), Some(lx)) => (sb, lx),
+        (sb_opt, lx_opt) => match materialize_trusted_sandbox_assets(&cortex_home) {
+            Ok((trusted_sb, trusted_lx)) => (
+                sb_opt.unwrap_or(trusted_sb),
+                lx_opt.unwrap_or(trusted_lx),
+            ),
+            Err(e) => {
+                eprintln!(
+                    "{}: failed materializing trusted sandbox assets in {}: {e}",
+                    CanonicalExitCode::PolicyTamperDetected.symbol(),
+                    cortex_home.display()
+                );
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
         },
+    };
+    let coordinator = WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW);
+    let now_iso = monotonic_iso8601_utc();
+    let ci_env_is_true = std::env::var("CI")
+        .map(|v| v.trim().eq_ignore_ascii_case("true"))
+        .unwrap_or(false);
+
+    let ctx = ScipPipelineContext {
+        engine: &engine,
+        workspace_root: &canon_ws,
+        home_dir: &home_dir,
+        cortex_home: &cortex_home,
+        seatbelt_profile_path: &seatbelt_profile,
+        linux_sandbox_script_path: &linux_script,
+        cache_watermarks: (SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES),
+        coordinator: &coordinator,
+        now_iso: &now_iso,
+        ci_env_is_true,
+        timeout: DEFAULT_SCIP_TIMEOUT,
+    };
+
+    match run_full_scip_pipeline(&ctx, &rpc_req) {
+        Ok(resp) => {
+            if opts.json {
+                if let Ok(s) = serde_json::to_string_pretty(&resp) {
+                    println!("{s}");
+                }
+            } else if resp.exit_code == EXIT_OK {
+                println!(
+                    "cortex scip --direct: OK (symbols={}, relations={})",
+                    resp.ingested_symbols, resp.ingested_relations
+                );
+            } else {
+                eprintln!(
+                    "cortex scip --direct failed (exit={}): {}",
+                    resp.exit_code, resp.message
+                );
+            }
+            ExitCode::from(resp.exit_code)
+        }
+        Err(e) => {
+            eprintln!("cortex scip --direct error: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn read_nofollow_utf8_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
+    use std::os::unix::fs::OpenOptionsExt;
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut f = opts
+        .open(path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    let meta = f
+        .metadata()
+        .map_err(|e| format!("metadata failed on {}: {e}", path.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("{} is not a regular file", path.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!(
+            "{} exceeds maximum size {} bytes",
+            path.display(),
+            max_bytes
+        ));
+    }
+    let mut s = String::new();
+    (&mut f)
+        .take(max_bytes + 1)
+        .read_to_string(&mut s)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
+    Ok(s)
+}
+
+fn parse_raw_critic_candidates(raw_json: &str) -> Result<Vec<CriticFinding>, String> {
+    let val: Value =
+        serde_json::from_str(raw_json).map_err(|e| format!("invalid candidates JSON: {e}"))?;
+    let arr_val = if val.is_array() {
+        val
+    } else if let Some(inner) = val.get("candidates").or_else(|| val.get("findings")) {
+        inner.clone()
+    } else {
+        Value::Array(vec![val])
+    };
+    serde_json::from_value::<Vec<CriticFinding>>(arr_val)
+        .map_err(|e| format!("invalid CriticFinding schema: {e}"))
+}
+
+fn resolve_default_packs_dir(ws: &Path) -> PathBuf {
+    ws.join(".cortex-pack")
+}
+
+fn run_critic_cli(args: CriticArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    if let Err(code) = check_not_shallow_repo(&ws) {
+        return ExitCode::from(code);
+    }
+
+    if let Some(bundle_path) = args.synthesize_rule.as_deref() {
+        let raw = match read_nofollow_utf8_bounded(bundle_path, 2 * 1024 * 1024) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cortex critic --synthesize-rule error: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
+        let bundle: DualAgentRuleBundle = match serde_json::from_str(&raw) {
+            Ok(b) => b,
+            Err(e) => {
+                eprintln!("invalid DualAgentRuleBundle JSON: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
+        return match validate_and_stage_rule_bundle(&ws, &bundle) {
+            Ok(report) => {
+                if args.json {
+                    if let Ok(s) = serde_json::to_string_pretty(&report) {
+                        println!("{s}");
+                    }
+                } else if report.accepted {
+                    println!(
+                        "cortex critic: dual-agent rule '{}' accepted and staged at {}",
+                        report.rule_id,
+                        report.staged_rule_path.as_deref().unwrap_or("<none>")
+                    );
+                } else {
+                    eprintln!(
+                        "cortex critic: dual-agent rule '{}' rejected: {}",
+                        report.rule_id,
+                        report.rejection_reasons.join("; ")
+                    );
+                }
+                if report.accepted {
+                    ExitCode::from(EXIT_OK)
+                } else {
+                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+                }
+            }
+            Err(e) => {
+                eprintln!("cortex critic rule staging failed: {e}");
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            }
+        };
+    }
+
+    let mut changed_files: Vec<String> = args
+        .files
+        .into_iter()
+        .map(|f| f.trim().trim_start_matches("./").to_string())
+        .filter(|f| !f.is_empty())
+        .collect();
+
+    let mut diff_text: Option<String> = None;
+    if let Some(diff_arg) = args.diff.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        let diff_path = Path::new(diff_arg);
+        if diff_path.is_file() {
+            match read_nofollow_utf8_bounded(diff_path, 4 * 1024 * 1024) {
+                Ok(patch) => {
+                    for line in patch.lines() {
+                        if let Some(rest) = line.strip_prefix("+++ b/") {
+                            let clean = rest.trim();
+                            if !clean.is_empty() && clean != "/dev/null" {
+                                changed_files.push(clean.to_string());
+                            }
+                        }
+                    }
+                    diff_text = Some(patch);
+                }
+                Err(e) => {
+                    eprintln!("cortex critic --diff read error: {e}");
+                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                }
+            }
+        } else {
+            let names_out = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args(["diff", "--name-only", diff_arg])
+                .output();
+            match names_out {
+                Ok(out) if out.status.success() => {
+                    for line in String::from_utf8_lossy(&out.stdout).lines() {
+                        let clean = line.trim();
+                        if !clean.is_empty() {
+                            changed_files.push(clean.to_string());
+                        }
+                    }
+                }
+                _ => {
+                    eprintln!(
+                        "{}: failed resolving git diff range '{diff_arg}'",
+                        CanonicalExitCode::ShallowRepoOrUsage.symbol()
+                    );
+                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                }
+            }
+            if let Ok(patch_out) = std::process::Command::new("git")
+                .arg("-C")
+                .arg(&ws)
+                .args(["diff", diff_arg])
+                .output()
+            {
+                if patch_out.status.success() {
+                    diff_text = Some(String::from_utf8_lossy(&patch_out.stdout).into_owned());
+                }
+            }
+        }
+    }
+    changed_files.sort();
+    changed_files.dedup();
+
+    let packs_dir = args
+        .packs_dir
+        .unwrap_or_else(|| resolve_default_packs_dir(&ws));
+    let packs = match load_packs_from_dir_nofollow(&packs_dir) {
+        Ok(p) => p,
+        Err(CriticPackError::DigestMismatch {
+            pack_id,
+            expected,
+            actual,
+        }) => {
+            eprintln!(
+                "{}: .cortex-pack '{}' BLAKE3 digest mismatch (expected={expected}, actual={actual})",
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                pack_id
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        Err(CriticPackError::Io(ref io_err))
+            if io_err.kind() == io::ErrorKind::PermissionDenied =>
+        {
+            eprintln!(
+                "{}: .cortex-pack access rejected ({}): {io_err}",
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                packs_dir.display()
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        Err(e) => {
+            eprintln!("cortex critic pack load error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    let external_candidates = if let Some(cand_spec) = args
+        .candidates_json
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let raw_json = if cand_spec.starts_with('[') || cand_spec.starts_with('{') {
+            cand_spec.to_string()
+        } else {
+            match read_nofollow_utf8_bounded(Path::new(cand_spec), 2 * 1024 * 1024) {
+                Ok(s) => s,
+                Err(e) => {
+                    eprintln!("cortex critic --candidates-json read error: {e}");
+                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                }
+            }
+        };
+        match parse_raw_critic_candidates(&raw_json) {
+            Ok(cands) => cands,
+            Err(e) => {
+                eprintln!("cortex critic --candidates-json parse error: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    } else {
+        Vec::new()
+    };
+
+    let engine = match open_local_cli_engine_with_code_db(args.db, args.code_db) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let _ = engine.reload_constitution_from_workspace(&ws);
+
+    match engine.run_chess_critic(&packs, &changed_files, diff_text.as_deref(), external_candidates)
+    {
+        Ok(report) => {
+            if args.json {
+                if let Ok(s) = serde_json::to_string_pretty(&report) {
+                    println!("{s}");
+                }
+            } else {
+                let pack_ids: Vec<&str> = report
+                    .selected_packs
+                    .iter()
+                    .map(|p| p.pack_id.as_str())
+                    .collect();
+                println!(
+                    "cortex critic: routed_packs={:?} (<=2), 1hop_neighbors={}, accepted_findings={}, dropped_candidates={}",
+                    pack_ids,
+                    report.one_hop_neighbors.len(),
+                    report.accepted_findings.len(),
+                    report.dropped_count
+                );
+                for finding in &report.accepted_findings {
+                    println!(
+                        "  - [{} / conf={:.2}] Hop1: {} | Hop2: {} | Hop3: {} | Falsifiable if: {}",
+                        finding.rule_id.as_deref().unwrap_or(&finding.pack_id),
+                        finding.confidence,
+                        finding.hop_1_trigger,
+                        finding.hop_2_propagation,
+                        finding.hop_3_blast_radius,
+                        finding.falsifiable_if
+                    );
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex critic failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
     }
 }
 

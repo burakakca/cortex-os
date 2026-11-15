@@ -597,6 +597,10 @@ pub struct SteelmanChallengeResponse {
     pub cited_axioms: Vec<ConstitutionAxiom>,
     pub guardian_alerts: Vec<GuardianWatchEntry>,
     pub revoked_decisions: Vec<RevokedDecisionHit>,
+    #[serde(default)]
+    pub active_pack_ids: Vec<String>,
+    #[serde(default)]
+    pub pack_blind_spots: Vec<String>,
 }
 
 fn rank_axioms_for_text(constitution: &Constitution, text: &str) -> Vec<ConstitutionAxiom> {
@@ -753,6 +757,8 @@ pub fn execute_steelman_challenge(
         cited_axioms: ranked_axioms,
         guardian_alerts: constitution.expertise_map.guardian_watch.clone(),
         revoked_decisions,
+        active_pack_ids: Vec::new(),
+        pack_blind_spots: Vec::new(),
     })
 }
 

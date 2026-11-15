@@ -583,6 +583,42 @@ pub struct IngestTranscriptResponse {
     pub watermarked_offset: u64,
 }
 
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunScipRequest {
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub offline: bool,
+    #[serde(default)]
+    pub ci_ephemeral: bool,
+    /// Optional workspace-relative SCIP artifact path (`.scip` binary or `.json` fixture)
+    /// validated via `validate_scip_relative_path` inside `canonical_workspace_root`.
+    #[serde(default)]
+    pub scip_relative_path: Option<String>,
+    /// Optional custom indexer command executed strictly inside the server-pinned OS sandbox
+    /// (rejected with `PERMISSION_DENIED` when `HELLO.origin_trace_id` is non-null).
+    #[serde(default)]
+    pub custom_cmd: Option<String>,
+    #[serde(default)]
+    pub namespace: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RunScipResponse {
+    pub status: String,
+    pub exit_code: u8,
+    pub deduplicated_singleflight: bool,
+    pub debounced_cached: bool,
+    pub ingested_symbols: usize,
+    pub ingested_relations: usize,
+    pub evicted_cache_entries: usize,
+    pub cache_bytes_after: u64,
+    pub node_options: String,
+    pub worktree_dir: String,
+    pub target_dir: String,
+    pub message: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -592,6 +628,7 @@ pub enum IpcRequest {
     TeachRule(TeachRuleRequest),
     SocraticExplain(SocraticRequest),
     IngestTranscript(IngestTranscriptRequest),
+    RunScip(RunScipRequest),
     Status,
     Shutdown,
 }
@@ -605,6 +642,7 @@ pub enum IpcResponse {
     TeachRule(TeachRuleResponse),
     SocraticExplain(SocraticResponse),
     IngestTranscript(IngestTranscriptResponse),
+    RunScip(RunScipResponse),
     Status(DaemonStatusResponse),
     ShuttingDown,
     Error { code: String, message: String },
@@ -1121,6 +1159,48 @@ impl IpcClient {
             other => Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 format!("unexpected ingest_transcript response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn run_scip(&mut self, req: RunScipRequest) -> io::Result<RunScipResponse> {
+        let scip_rpc_timeout = self.timeout.max(Duration::from_secs(185));
+        tokio::time::timeout(
+            self.timeout,
+            self.conn.send_frame(&IpcRequest::RunScip(req)),
+        )
+        .await
+        .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "run_scip send timed out"))??;
+
+        let resp = tokio::time::timeout(scip_rpc_timeout, self.conn.recv_frame::<IpcResponse>())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "run_scip recv timed out"))??
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "daemon closed stream during run_scip",
+                )
+            })?;
+
+        match resp {
+            IpcResponse::RunScip(out) => Ok(out),
+            IpcResponse::Error { code, message } => {
+                let kind = if code.contains("PERMISSION_DENIED")
+                    || code.contains("BOLA")
+                    || code.contains("TAMPER")
+                {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    io::ErrorKind::Other
+                };
+                Err(io::Error::new(
+                    kind,
+                    format!("run_scip failed ({code}): {message}"),
+                ))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected run_scip response: {other:?}"),
             )),
         }
     }

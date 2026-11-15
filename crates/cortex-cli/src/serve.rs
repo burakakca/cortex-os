@@ -8,18 +8,24 @@ use crate::ipc::{
     resolve_client_egress_mode, try_activate_systemd_listen_fds, verify_stream_peer_uid,
     workspace_namespace_from_token_path, DaemonStatusResponse, FramedUdsConn, HelloAck, HelloFrame,
     IngestTranscriptRequest, IngestTranscriptResponse, IpcRequest, IpcResponse,
-    RecallContextRequest, RecallContextResponse, SocraticRequest, SocraticResponse,
-    SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse, PROTOCOL_VERSION,
-    SCHEMA_VERSION,
+    RecallContextRequest, RecallContextResponse, RunScipRequest, RunScipResponse, SocraticRequest,
+    SocraticResponse, SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
+    PROTOCOL_VERSION, SCHEMA_VERSION,
 };
 use crate::runtime_init::active_quant_profile_id;
+use crate::scip_runner::{
+    DEFAULT_DEBOUNCE_WINDOW, DEFAULT_SCIP_TIMEOUT, ScipPipelineContext, WorkspaceScipCoordinator,
+    materialize_trusted_sandbox_assets, run_full_scip_pipeline,
+};
 use crate::xml_envelope::{
     generate_csprng_nonce_128, render_cortex_context_xml, CodeSymbolItem, RecallEnvelopeData,
     RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
 };
 use cortex_core::{
-    CortexEngine, IngestOrigin, RecallRequest, Reversibility, Sensitivity, SocraticExplainRequest,
+    CortexEngine, IngestOrigin, RecallRequest, Reversibility, SCIP_CACHE_HIGH_WATERMARK_BYTES,
+    SCIP_CACHE_TARGET_BYTES, Sensitivity, SocraticExplainRequest,
     SteelmanRequest as CoreSteelmanRequest, TeachRuleRequest as CoreTeachRuleRequest, UGateRoute,
+    load_packs_from_dir_nofollow,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -189,15 +195,30 @@ pub trait RecallBackend: Send + Sync + 'static {
     ) -> Result<IngestTranscriptResponse, String> {
         Err("ingest_transcript not implemented on this backend".to_string())
     }
+
+    fn run_scip(
+        &self,
+        _workspace_root: &Path,
+        _authorized_namespace: &str,
+        _origin_trace_id: Option<&str>,
+        _req: &RunScipRequest,
+    ) -> Result<RunScipResponse, String> {
+        Err("run_scip not implemented on this backend".to_string())
+    }
 }
 
 /// Production `RecallBackend` wired directly to `cortex_core::CortexEngine`
 /// (`ArcSwap` RCU cosine + single-query `FTS5 JOIN` BM25 + `2-hop` graph + `RRF k=60`
-/// + `<revoked_decisions>` + `cortex_code.sqlite` symbol context + `LRU-4096`).
+/// + `<revoked_decisions>` + `cortex_code.sqlite` symbol context + `LRU-4096` + SCIP broker).
 pub struct CortexCoreBackend {
     engine: Arc<CortexEngine>,
     now_iso_override: Option<String>,
     home_dir_override: Option<PathBuf>,
+    cortex_home_override: Option<PathBuf>,
+    seatbelt_profile_override: Option<PathBuf>,
+    linux_sandbox_script_override: Option<PathBuf>,
+    scip_cache_watermarks: (u64, u64),
+    scip_coordinator: Arc<WorkspaceScipCoordinator<RunScipResponse>>,
 }
 
 impl CortexCoreBackend {
@@ -206,19 +227,47 @@ impl CortexCoreBackend {
             engine,
             now_iso_override: None,
             home_dir_override: None,
+            cortex_home_override: None,
+            seatbelt_profile_override: None,
+            linux_sandbox_script_override: None,
+            scip_cache_watermarks: (SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES),
+            scip_coordinator: Arc::new(WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW)),
         }
     }
 
     pub fn with_now_iso(engine: Arc<CortexEngine>, now_iso: impl Into<String>) -> Self {
-        Self {
-            engine,
-            now_iso_override: Some(now_iso.into()),
-            home_dir_override: None,
-        }
+        let mut backend = Self::new(engine);
+        backend.now_iso_override = Some(now_iso.into());
+        backend
     }
 
     pub fn with_home_dir(mut self, home_dir: impl Into<PathBuf>) -> Self {
         self.home_dir_override = Some(home_dir.into());
+        self
+    }
+
+    pub fn with_cortex_home(mut self, cortex_home: impl Into<PathBuf>) -> Self {
+        self.cortex_home_override = Some(cortex_home.into());
+        self
+    }
+
+    pub fn with_seatbelt_profile(mut self, profile_path: impl Into<PathBuf>) -> Self {
+        self.seatbelt_profile_override = Some(profile_path.into());
+        self
+    }
+
+    pub fn with_linux_sandbox_script(mut self, script_path: impl Into<PathBuf>) -> Self {
+        self.linux_sandbox_script_override = Some(script_path.into());
+        self
+    }
+
+    pub fn with_scip_cache_watermarks(mut self, high_bytes: u64, target_bytes: u64) -> Self {
+        self.scip_cache_watermarks = (high_bytes, target_bytes);
+        self
+    }
+
+    pub fn with_scip_debounce(mut self, debounce_window: Duration) -> Self {
+        self.scip_coordinator = Arc::new(WorkspaceScipCoordinator::new(debounce_window));
         self
     }
 
@@ -334,12 +383,17 @@ impl RecallBackend for CortexCoreBackend {
             namespace: authorized_namespace,
             egress_mode,
         };
+
+        let packs_dir = workspace_root.join(".cortex-pack");
+        let packs = load_packs_from_dir_nofollow(&packs_dir)
+            .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
+
         let out = self
             .engine
-            .steelman_challenge(&core_req)
+            .steelman_challenge_with_packs(&core_req, &packs, &[])
             .map_err(|e| format!("steelman_challenge failed: {e}"))?;
 
-        let blind_spots = out
+        let mut blind_spots: Vec<String> = out
             .blind_spot_rubric
             .iter()
             .map(|b| {
@@ -349,11 +403,17 @@ impl RecallBackend for CortexCoreBackend {
                 )
             })
             .collect();
-        let guardian_domains = out
+        blind_spots.extend(out.pack_blind_spots.iter().cloned());
+
+        let mut guardian_domains: Vec<String> = out
             .guardian_alerts
             .iter()
             .map(|g| format!("{} ({})", g.domain, g.sensitivity))
             .collect();
+        for pid in &out.active_pack_ids {
+            guardian_domains.push(format!("cartridge:{pid}"));
+        }
+
         let relevant_axioms = out
             .cited_axioms
             .iter()
@@ -604,6 +664,79 @@ impl RecallBackend for CortexCoreBackend {
             dropped_count,
             watermarked_offset: next_offset,
         })
+    }
+
+    fn run_scip(
+        &self,
+        workspace_root: &Path,
+        _authorized_namespace: &str,
+        origin_trace_id: Option<&str>,
+        req: &RunScipRequest,
+    ) -> Result<RunScipResponse, String> {
+        if origin_trace_id.is_some_and(|s| !s.trim().is_empty()) && req.custom_cmd.is_some() {
+            return Err(
+                "PermissionDenied: custom SCIP commands are forbidden in subagent sessions"
+                    .to_string(),
+            );
+        }
+
+        let home_dir = self
+            .home_dir_override
+            .clone()
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .ok_or_else(|| "daemon HOME directory is unavailable for SCIP sandbox".to_string())?;
+
+        let cortex_home = self
+            .cortex_home_override
+            .clone()
+            .or_else(|| {
+                std::env::var_os("CORTEX_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            })
+            .unwrap_or_else(|| home_dir.join(".cortex"));
+
+        let (seatbelt_profile, linux_script) = match (
+            &self.seatbelt_profile_override,
+            &self.linux_sandbox_script_override,
+        ) {
+            (Some(sb), Some(lx)) => (sb.clone(), lx.clone()),
+            (sb_opt, lx_opt) => {
+                let (trusted_sb, trusted_lx) = materialize_trusted_sandbox_assets(&cortex_home)
+                    .map_err(|e| format!("POLICY_TAMPER_DETECTED: trusted sandbox asset error: {e}"))?;
+                (
+                    sb_opt.clone().unwrap_or(trusted_sb),
+                    lx_opt.clone().unwrap_or(trusted_lx),
+                )
+            }
+        };
+
+        let now_iso = self
+            .now_iso_override
+            .clone()
+            .unwrap_or_else(monotonic_iso8601_utc);
+        let ci_env_is_true = std::env::var("CI")
+            .map(|v| v.trim().eq_ignore_ascii_case("true"))
+            .unwrap_or(false);
+
+        let ctx = ScipPipelineContext {
+            engine: &self.engine,
+            workspace_root,
+            home_dir: &home_dir,
+            cortex_home: &cortex_home,
+            seatbelt_profile_path: &seatbelt_profile,
+            linux_sandbox_script_path: &linux_script,
+            cache_watermarks: self.scip_cache_watermarks,
+            coordinator: &self.scip_coordinator,
+            now_iso: &now_iso,
+            ci_env_is_true,
+            timeout: DEFAULT_SCIP_TIMEOUT,
+        };
+        run_full_scip_pipeline(&ctx, req)
     }
 }
 
@@ -951,10 +1084,17 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                         &req,
                     ) {
                         Ok(ok) => IpcResponse::SteelmanChallenge(ok),
-                        Err(message) => IpcResponse::Error {
-                            code: "STEELMAN_BACKEND_ERROR".to_string(),
-                            message,
-                        },
+                        Err(message) => {
+                            let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                                "POLICY_TAMPER_DETECTED"
+                            } else {
+                                "STEELMAN_BACKEND_ERROR"
+                            };
+                            IpcResponse::Error {
+                                code: code.to_string(),
+                                message,
+                            }
+                        }
                     },
                     Err(msg) => IpcResponse::Error {
                         code: "NAMESPACE_BOLA_DENIED".to_string(),
@@ -1054,6 +1194,50 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                         code: "NAMESPACE_BOLA_DENIED".to_string(),
                         message: msg.to_string(),
                     },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::RunScip(req)) => {
+                let resp = if sess.is_subagent() && req.custom_cmd.is_some() {
+                    IpcResponse::Error {
+                        code: "PERMISSION_DENIED".to_string(),
+                        message: "PermissionDenied: custom SCIP commands are forbidden in subagent sessions (HELLO.origin_trace_id is non-null)".to_string(),
+                    }
+                } else {
+                    match resolve_authorized_namespace(
+                        &sess.bound_namespace,
+                        req.namespace.as_deref(),
+                    ) {
+                        Ok(auth_ns) => match state.backend.run_scip(
+                            &sess.canonical_workspace_root,
+                            &auth_ns,
+                            sess.origin_trace_id.as_deref(),
+                            &req,
+                        ) {
+                            Ok(ok) => IpcResponse::RunScip(ok),
+                            Err(message) => {
+                                let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                                    "POLICY_TAMPER_DETECTED"
+                                } else if message.contains("PermissionDenied")
+                                    || message.contains("PERMISSION_DENIED")
+                                {
+                                    "PERMISSION_DENIED"
+                                } else {
+                                    "RUN_SCIP_BACKEND_ERROR"
+                                };
+                                IpcResponse::Error {
+                                    code: code.to_string(),
+                                    message,
+                                }
+                            }
+                        },
+                        Err(msg) => IpcResponse::Error {
+                            code: "NAMESPACE_BOLA_DENIED".to_string(),
+                            message: msg.to_string(),
+                        },
+                    }
                 };
                 if conn.send_frame(&resp).await.is_err() {
                     return;
