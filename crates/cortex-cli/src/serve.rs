@@ -27,12 +27,11 @@ use cortex_core::{
     SteelmanRequest as CoreSteelmanRequest, TeachRuleRequest as CoreTeachRuleRequest, UGateRoute,
     load_packs_from_dir_nofollow,
 };
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::net::{UnixListener, UnixStream};
 
@@ -212,6 +211,7 @@ pub trait RecallBackend: Send + Sync + 'static {
 /// + `<revoked_decisions>` + `cortex_code.sqlite` symbol context + `LRU-4096` + SCIP broker).
 pub struct CortexCoreBackend {
     engine: Arc<CortexEngine>,
+    synced_wal_seq: Mutex<u64>,
     now_iso_override: Option<String>,
     home_dir_override: Option<PathBuf>,
     cortex_home_override: Option<PathBuf>,
@@ -223,8 +223,10 @@ pub struct CortexCoreBackend {
 
 impl CortexCoreBackend {
     pub fn new(engine: Arc<CortexEngine>) -> Self {
+        let initial_wal = engine.rcu().load_snapshot().last_wal_seq;
         Self {
             engine,
+            synced_wal_seq: Mutex::new(initial_wal),
             now_iso_override: None,
             home_dir_override: None,
             cortex_home_override: None,
@@ -275,10 +277,92 @@ impl CortexCoreBackend {
     pub fn engine(&self) -> &Arc<CortexEngine> {
         &self.engine
     }
+
+    /// Incrementally catch up `RcuIndex` (`ArcSwap<ActiveSnapshot>`) whenever out-of-process CLI
+    /// commands (`cortex approve`, `cortex decide`, `cortex synthesize-rule`) commit new SQLite
+    /// `wal_seq` rows while `cortex serve` is running.
+    pub fn sync_external_sqlite_wal(&self) -> Result<(), String> {
+        let conn = self
+            .engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("sqlite pool acquire failed: {e}"))?;
+        let meta = cortex_core::db::read_cortex_meta(&conn)
+            .map_err(|e| format!("read_cortex_meta failed: {e}"))?;
+        let committed_head = (meta.next_wal_seq - 1).max(0) as u64;
+
+        let mut guard = self
+            .synced_wal_seq
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let prev_wal = (*guard).max(self.engine.rcu().load_snapshot().last_wal_seq);
+        if committed_head <= prev_wal {
+            *guard = prev_wal;
+            return Ok(());
+        }
+
+        let delta_nodes = cortex_core::db::list_nodes_since_wal_seq(&conn, prev_wal)
+            .map_err(|e| format!("list_nodes_since_wal_seq failed: {e}"))?;
+        let delta_edges = cortex_core::db::list_edges_since_wal_seq(&conn, prev_wal)
+            .map_err(|e| format!("list_edges_since_wal_seq failed: {e}"))?;
+
+        let mut need_compact = false;
+        for rec in delta_nodes {
+            let indexed = cortex_core::rcu::IndexedNode::from_record(&rec);
+            if indexed.is_live_recallable() {
+                let vec = self
+                    .engine
+                    .embedder()
+                    .embed_passage(&indexed.title, &indexed.body);
+                self.engine
+                    .rcu()
+                    .upsert_node(Some(&conn), indexed, vec, &rec.updated_at)
+                    .map_err(|e| format!("rcu upsert_node failed: {e}"))?;
+                need_compact = true;
+            } else {
+                let was_live = self
+                    .engine
+                    .rcu()
+                    .load_snapshot()
+                    .find_live_node(&rec.uid)
+                    .is_some();
+                self.engine
+                    .rcu()
+                    .mark_deprecated(
+                        Some(&conn),
+                        &rec.uid,
+                        rec.rowid_id,
+                        rec.wal_seq.max(0) as u64,
+                        &rec.updated_at,
+                    )
+                    .map_err(|e| format!("rcu mark_deprecated failed: {e}"))?;
+                if was_live {
+                    need_compact = true;
+                }
+            }
+        }
+
+        for edge_rec in delta_edges {
+            self.engine.rcu().apply_edge_mutation(&edge_rec);
+            need_compact = true;
+        }
+
+        if need_compact {
+            let _ = self
+                .engine
+                .rcu()
+                .compact(Some(&conn))
+                .map_err(|e| format!("rcu compact failed: {e}"))?;
+        }
+
+        *guard = committed_head;
+        Ok(())
+    }
 }
 
 impl RecallBackend for CortexCoreBackend {
     fn recall(&self, params: &BackendRecallParams) -> Result<BackendRecallOutput, String> {
+        self.sync_external_sqlite_wal()?;
         let core_req = RecallRequest {
             query: &params.query,
             namespace: &params.namespace,
@@ -362,6 +446,7 @@ impl RecallBackend for CortexCoreBackend {
     }
 
     fn active_node_count(&self, namespace: &str) -> Result<usize, String> {
+        self.sync_external_sqlite_wal()?;
         Ok(self.engine.active_node_count(namespace))
     }
 
@@ -372,6 +457,7 @@ impl RecallBackend for CortexCoreBackend {
         egress_mode: &'static str,
         req: &SteelmanRequest,
     ) -> Result<SteelmanResponse, String> {
+        self.sync_external_sqlite_wal()?;
         let _ = self.engine.reload_constitution_from_workspace(workspace_root);
         let rev = req
             .reversibility
@@ -438,7 +524,7 @@ impl RecallBackend for CortexCoreBackend {
 
     fn teach_rule(
         &self,
-        workspace_root: &Path,
+        _workspace_root: &Path,
         authorized_namespace: &str,
         origin_trace_id: Option<&str>,
         req: &TeachRuleRequest,
@@ -466,46 +552,17 @@ impl RecallBackend for CortexCoreBackend {
             .teach_rule(&core_req)
             .map_err(|e| e.to_string())?;
 
-        // Materialize candidate draft rule `.cortex/rules/<slug>.yml` via O_NOFOLLOW when
-        // `workspace_root` is a real directory.
-        let mut written_draft_path = None;
-        let full_draft = workspace_root.join(&res.draft_rule_rel_path);
-        if let Some(rules_dir) = full_draft.parent() {
-            let cortex_parent = rules_dir.parent().unwrap_or(workspace_root);
-            let parent_ok = fs::symlink_metadata(cortex_parent)
-                .map(|m| !m.file_type().is_symlink())
-                .unwrap_or(true);
-            if parent_ok {
-                let _ = fs::DirBuilder::new()
-                    .recursive(true)
-                    .mode(0o755)
-                    .create(rules_dir);
-                if fs::symlink_metadata(rules_dir)
-                    .map(|m| m.is_dir() && !m.file_type().is_symlink())
-                    .unwrap_or(false)
-                {
-                    let mut opts = OpenOptions::new();
-                    opts.write(true)
-                        .create(true)
-                        .truncate(true)
-                        .mode(0o644)
-                        .custom_flags(libc::O_NOFOLLOW);
-                    if let Ok(mut f) = opts.open(&full_draft) {
-                        if f.write_all(res.draft_rule_yaml.as_bytes()).is_ok() {
-                            written_draft_path = Some(res.draft_rule_rel_path.clone());
-                        }
-                    }
-                }
-            }
-        }
-
+        // Natural-language rules taught via `cortex_teach_rule` stage strictly in `cortex.sqlite`
+        // (`nodes` PROVISIONAL + `local_only`, `pending_hitl_mutations` PROMOTE_TEACH_RULE,
+        // `outbox_queue` RULE_CANDIDATE). Never write non-AST metadata YAML into `.cortex/rules/`,
+        // which belongs strictly to verified `ast-grep` AST rules (`cortex synthesize-rule`).
         Ok(TeachRuleResponse {
             staged_uid: res.node.uid,
             mutation_id: res.mutation_id,
             epistemic_status: res.node.epistemic_status.as_str().to_string(),
             sensitivity: res.node.sensitivity.as_str().to_string(),
             requested_action: "PROMOTE_TEACH_RULE".to_string(),
-            draft_rule_path: written_draft_path.or(Some(res.draft_rule_rel_path)),
+            draft_rule_path: None,
         })
     }
 
@@ -516,6 +573,7 @@ impl RecallBackend for CortexCoreBackend {
         egress_mode: &'static str,
         req: &SocraticRequest,
     ) -> Result<SocraticResponse, String> {
+        self.sync_external_sqlite_wal()?;
         let _ = self.engine.reload_constitution_from_workspace(workspace_root);
         let core_req = SocraticExplainRequest {
             concept: &req.concept,

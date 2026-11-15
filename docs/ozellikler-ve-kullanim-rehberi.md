@@ -84,11 +84,11 @@ cortex decide \
 ```
 
 #### `cortex approve`
-`pending_hitl_mutations` kuyruğunda bekleyen bir mutasyonu (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `MODIFY_CONSTITUTIONAL` veya çelişki çözümü) yerel insan onayıyla yürürlüğe alır.
+`pending_hitl_mutations` kuyruğunda bekleyen bir mutasyonu (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `MODIFY_CONSTITUTIONAL` veya çelişki çözümü) yerel insan onayıyla yürürlüğe alır. `PROMOTE_TEACH_RULE` eyleminde kuralı varsayılan olarak `(HUMAN_VERIFIED, shareable)` seviyesine yükseltir ve çalışan `cortex serve` süreci `wal_seq` artışını yeniden başlatma gerekmeden (`zero-restart`) anında `ArcSwap<ActiveSnapshot>` belleğine senkronize eder.
 - **Konumsal Argüman:** `<MUTATION_ID>`
-- **Bayraklar:** `--reviewer <STR=local_human_cli>`, `--note <STR>`, `--workspace <DIR>`, `--db <PATH>`, `--json`
+- **Bayraklar:** `--reviewer <STR=local_human_cli>`, `--note <STR>`, `--sensitivity <shareable|local_only|public>`, `--workspace <DIR>`, `--db <PATH>`, `--json`
 ```bash
-cortex approve mut_019a8c4e7f --reviewer "burak" --note "Takım mimari incelemesinde onaylandı" --json
+cortex approve mut_019a8c4e7f --reviewer "burak" --note "Takım mimari incelemesinde onaylandı" --sensitivity shareable --json
 ```
 
 #### `cortex adr stamp`
@@ -250,7 +250,7 @@ CI boru hatları ve meta-harness otomasyonları, metin ayrıştırmak yerine aş
 | :--- | :--- | :--- |
 | **`recall_context`** | `query` *(isteğe bağlı: `namespace`, `token_budget` `>= 64`, varsayılan `2048`)* | Hibrit `RRF` belleğini ve sınırlı `SCIP` sembol grafiğini sorgular; `<revoked_decisions>` ve gözden geçirme ufku (`review horizon`) uyarılarını `128-bit CSPRNG` XML zarfında döndürür. |
 | **`cortex_steelman_challenge`** | `decision_summary`, `reversibility` (`one_way_door` \| `two_way_door`) *(isteğe bağlı: `namespace`)* | Geri dönüşü zor (`one_way_door`) kararlar öncesinde `_genesis/constitution.yaml` aksiyomlarını ve geçmiş arıza kayıtlarını kullanarak **en güçlü karşı tezi (`steelman`)** ve **en az `3` kör noktayı (`blind spots`)** üretir. |
-| **`cortex_teach_rule`** | `title`, `body` *(isteğe bağlı: `reversibility`, `namespace`)* | Kullanıcının öğrettiği yeni bir mühendislik kuralını `PROVISIONAL` + `local_only` karantinasına yazar ve `PROMOTE_TEACH_RULE` `HITL` kaydı açar. Alt-ajan oturumlarında (`CORTEX_ORIGIN_TRACE_ID` doluysa) `JSONRPC_PERMISSION_DENIED (-32001)` ile kesin olarak reddedilir. |
+| **`cortex_teach_rule`** | `title`, `body` *(isteğe bağlı: `reversibility`, `namespace`)* | Kullanıcının öğrettiği doğal dil kuralını çalışma ağacına (`draft_rule_path: null`, `.cortex/rules/` dizinine `0` dosya yazımı) dokunmadan doğrudan `cortex.sqlite` içinde `PROVISIONAL` + `local_only` karantinasına yazar ve `PROMOTE_TEACH_RULE` `HITL` kaydı açar (`cortex approve` sonrası sıfır yeniden başlatma ile `(HUMAN_VERIFIED, shareable)` olarak yayınlanır). Alt-ajan oturumlarında (`CORTEX_ORIGIN_TRACE_ID` doluysa) `JSONRPC_PERMISSION_DENIED (-32001)` ile kesin olarak reddedilir. |
 | **`cortex_socratic_explain`** | `concept` *(isteğe bağlı: `scip_symbol_opt`, `namespace`)* | Geliştiricinin `active_growth` (aktif gelişim) alanlarında hazır şablon kod dökmek yerine mevcut `mastery` alanlarıyla ve `SCIP` sembolleriyle köprü kuran Sokratik yönlendirici sorular üretir. |
 
 > [!IMPORTANT]

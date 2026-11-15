@@ -2222,8 +2222,66 @@ fn run_approve_cli(args: ApproveArgs) -> ExitCode {
         )
     });
 
+    let Ok(target_sens) = args.sensitivity.parse::<cortex_core::Sensitivity>() else {
+        eprintln!("invalid --sensitivity: {}", args.sensitivity);
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    };
+
     let result_rec = match action_raw.as_str() {
-        "PROMOTE_TEACH_RULE" => engine.approve_teach_rule(&args.mutation_id, &now_iso, &reason),
+        "PROMOTE_TEACH_RULE" => {
+            if target_sens == cortex_core::Sensitivity::LocalOnly {
+                engine.approve_teach_rule(&args.mutation_id, &now_iso, &reason)
+            } else {
+                (|| -> rusqlite::Result<cortex_core::NodeRecord> {
+                    let conn = engine.cortex_pool().acquire()?;
+                    cortex_core::db::approve_hitl_mutation(&conn, &args.mutation_id, &now_iso)?;
+                    let approved_exists: bool = conn.query_row(
+                        "SELECT EXISTS(
+                            SELECT 1
+                            FROM nodes n
+                            JOIN pending_hitl_mutations m
+                              ON m.target_uid = n.uid
+                             AND m.target_rev_seq = n.rev_seq
+                            WHERE n.uid = ?1
+                              AND n.epistemic_status = 'PROVISIONAL'
+                              AND m.status = 'APPROVED'
+                              AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                        )",
+                        rusqlite::params![target_uid],
+                        |r| r.get(0),
+                    )?;
+                    if !approved_exists {
+                        return Err(rusqlite::Error::SqliteFailure(
+                            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
+                            Some(
+                                "HITL_APPROVAL_REQUIRED: missing APPROVED PROMOTE_TEACH_RULE"
+                                    .to_string(),
+                            ),
+                        ));
+                    }
+                    conn.execute(
+                        "UPDATE nodes
+                         SET epistemic_status = 'HUMAN_VERIFIED',
+                             sensitivity = ?2,
+                             valid_from = ?3,
+                             change_reason = ?4,
+                             updated_at = ?3
+                         WHERE uid = ?1 AND epistemic_status = 'PROVISIONAL'",
+                        rusqlite::params![target_uid, target_sens.as_str(), now_iso, reason],
+                    )?;
+                    let updated = cortex_core::db::get_node_by_uid(&conn, &target_uid)?
+                        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+                    let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
+                    engine.rcu().upsert_node(
+                        Some(&conn),
+                        IndexedNode::from_record(&updated),
+                        vec,
+                        &now_iso,
+                    )?;
+                    Ok(updated)
+                })()
+            }
+        }
         "DEPRECATE" => (|| -> rusqlite::Result<cortex_core::NodeRecord> {
             let conn = engine.cortex_pool().acquire()?;
             cortex_core::db::approve_hitl_mutation(&conn, &args.mutation_id, &now_iso)?;
@@ -2268,15 +2326,17 @@ fn run_approve_cli(args: ApproveArgs) -> ExitCode {
                         "action": action_raw,
                         "uid": rec.uid,
                         "epistemic_status": rec.epistemic_status.as_str(),
+                        "sensitivity": rec.sensitivity.as_str(),
                         "stage_status": rec.stage_status.as_str()
                     })
                 );
             } else {
                 println!(
-                    "cortex approve: {} applied on {} -> epistemic={}, stage={}",
+                    "cortex approve: {} applied on {} -> epistemic={}, sensitivity={}, stage={}",
                     action_raw,
                     rec.uid,
                     rec.epistemic_status.as_str(),
+                    rec.sensitivity.as_str(),
                     rec.stage_status.as_str()
                 );
             }

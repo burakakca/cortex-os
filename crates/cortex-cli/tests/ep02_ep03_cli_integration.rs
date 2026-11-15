@@ -168,7 +168,7 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     let bound_ns =
         cortex_cli::ipc::workspace_namespace_from_token_path(&token_path).expect("bound ns");
 
-    // Calibrate constitution inside temp repo.
+    // Calibrate constitution inside temp repo and commit it so working tree starts 100% clean.
     let cal_st = Command::new(cortex_bin())
         .args([
             "calibrate",
@@ -179,6 +179,27 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         .status()
         .expect("calibrate defaults");
     assert!(cal_st.success());
+    assert!(
+        Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["add", "-A"])
+            .status()
+            .expect("git add calibrated constitution")
+            .success()
+    );
+    assert!(
+        Command::new("git")
+            .current_dir(&repo_dir)
+            .args(["commit", "-q", "-m", "chore: calibrate constitution"])
+            .status()
+            .expect("git commit calibrated constitution")
+            .success()
+    );
+    assert_eq!(
+        cortex_cli::hook_agy::snapshot_working_tree_tier1_violations(&repo_dir, None),
+        0,
+        "calibrated repo working tree must start with 0 Tier 1 violations"
+    );
 
     let db_dir = tmp.path().join("db");
     fs::create_dir_all(&db_dir).expect("mkdir db");
@@ -450,8 +471,19 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     assert_eq!(teach_sc["sensitivity"], "local_only");
     assert_eq!(teach_sc["requested_action"], "PROMOTE_TEACH_RULE");
     let mutation_id = teach_sc["mutation_id"].as_str().unwrap().to_string();
-    let draft_rel = teach_sc["draft_rule_path"].as_str().unwrap();
-    assert!(repo_dir.join(draft_rel).is_file(), "draft .cortex/rules/*.yml must exist");
+    assert!(
+        teach_sc["draft_rule_path"].is_null(),
+        "natural-language cortex_teach_rule must NOT materialize .cortex/rules/*.yml into the working tree"
+    );
+    assert!(
+        !repo_dir.join(".cortex").exists(),
+        "teach_rule must leave workspace .cortex/ untouched (0 file materialization)"
+    );
+    assert_eq!(
+        cortex_cli::hook_agy::snapshot_working_tree_tier1_violations(&repo_dir, None),
+        0,
+        "teach_rule over IPC must leave working tree with 0 Stop-hook Tier 1 violations"
+    );
 
     // 4. `recall_context` MUST exclude both `PROVISIONAL` (`cortex_teach_rule`) AND `local_only` (`SEC-LOCAL-99`)
     // under fail-closed `"cloud_llm"`, while returning `DEC-HUMAN-01`, `<revoked_decisions>`, and 180-day review reminder!
@@ -628,11 +660,31 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         "{}"
     );
 
-    // Shut down daemon cleanly before running local `cortex approve` CLI against `cortex.sqlite`.
-    shutdown_flag.store(true, Ordering::SeqCst);
-    server_thread.join().expect("join daemon thread");
+    // 7. Live Zero-Restart Daemon `wal_seq` Catch-Up (`Phase 9`):
+    //    While `server_thread` (`cortex serve`) is STILL RUNNING, run out-of-process `cortex approve`
+    //    AND `cortex decide` against `cortex.sqlite` and prove that:
+    //    (a) `cortex approve` promotes `(PROVISIONAL, local_only) -> (HUMAN_VERIFIED, shareable)` with
+    //        0 working-tree Tier 1 violations (`Stop` hook stays 100% clean),
+    //    (b) `cortex recall` (using the EXACT same query cached in `QueryLruCache` in step 4!) and
+    //        `cortex hook-agy pre-invocation` (`cloud_llm`) IMMEDIATELY return BOTH the approved rule
+    //        (`X-Idempotency-Key`) and the new `cortex decide` ADR (`immutable audit row`) with ZERO
+    //        daemon restart, while still filtering `SEC-LOCAL-99` (`local_only`).
+    let pre_status_out = Command::new(cortex_bin())
+        .args([
+            "status",
+            "--workspace",
+            repo_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("pre-approve cortex status");
+    assert!(pre_status_out.status.success());
+    let pre_status_val: Value =
+        serde_json::from_slice(&pre_status_out.stdout).expect("parse pre status json");
+    let pre_active_nodes = pre_status_val["active_nodes"].as_u64().unwrap();
 
-    // 7. Approve `PROMOTE_TEACH_RULE` via `cortex approve` CLI and verify promotion to `HUMAN_VERIFIED`.
     let approve_out = Command::new(cortex_bin())
         .args([
             "approve",
@@ -644,7 +696,7 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
             "--json",
         ])
         .output()
-        .expect("run cortex approve");
+        .expect("run cortex approve while daemon is live");
     assert!(
         approve_out.status.success(),
         "cortex approve failed: {}",
@@ -653,7 +705,139 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     let approve_val: Value =
         serde_json::from_slice(&approve_out.stdout).expect("parse approve json");
     assert_eq!(approve_val["epistemic_status"], "HUMAN_VERIFIED");
+    assert_eq!(approve_val["sensitivity"], "shareable");
     assert_eq!(approve_val["action"], "PROMOTE_TEACH_RULE");
+    assert_eq!(
+        cortex_cli::hook_agy::snapshot_working_tree_tier1_violations(&repo_dir, None),
+        0,
+        "cortex approve must leave working tree with 0 Stop-hook Tier 1 violations"
+    );
+
+    let live_decide_out = Command::new(cortex_bin())
+        .args([
+            "decide",
+            "--workspace",
+            repo_dir.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--uid",
+            "DEC-LIVE-RELOAD-02",
+            "--title",
+            "Enforce Refund Audit Log",
+            "--body",
+            "Every payment webhook refund must append an immutable audit row.",
+            "--reversibility",
+            "one_way_door",
+            "--sensitivity",
+            "shareable",
+            "--json",
+        ])
+        .output()
+        .expect("run cortex decide while daemon is live");
+    assert!(
+        live_decide_out.status.success(),
+        "live decide failed: {}",
+        String::from_utf8_lossy(&live_decide_out.stderr)
+    );
+
+    // Exact same query string cached in `QueryLruCache` in step 4 before approval!
+    let live_recall_out = Command::new(cortex_bin())
+        .env_remove("CORTEX_EGRESS_MODE")
+        .args([
+            "recall",
+            "payment SQL bound parameters webhook idempotency",
+            "--workspace",
+            repo_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+        ])
+        .output()
+        .expect("live recall after external approve + decide");
+    assert!(
+        live_recall_out.status.success(),
+        "live recall failed: {}",
+        String::from_utf8_lossy(&live_recall_out.stderr)
+    );
+    let live_recall_xml = String::from_utf8_lossy(&live_recall_out.stdout);
+    assert!(
+        live_recall_xml.contains("X-Idempotency-Key"),
+        "live daemon must immediately serve newly approved rule without restart (QueryLruCache invalidated)"
+    );
+    assert!(
+        !live_recall_xml.contains("SEC-LOCAL-99"),
+        "local_only node must STILL be filtered under fail-closed cloud_llm"
+    );
+
+    // Next-turn `cortex hook-agy pre-invocation` (`cloud_llm`) against the STILL-RUNNING daemon!
+    let mut post_pre_inv = Command::new(cortex_bin())
+        .current_dir(&agy_cwd)
+        .env_remove("CORTEX_EGRESS_MODE")
+        .args([
+            "hook-agy",
+            "pre-invocation",
+            "--socket",
+            sock_path.to_str().unwrap(),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("spawn post-approve hook-agy pre-invocation");
+    post_pre_inv
+        .stdin
+        .as_mut()
+        .unwrap()
+        .write_all(
+            serde_json::to_string(&json!({
+                "cwd": "",
+                "workspacePaths": [repo_dir.to_str().unwrap()],
+                "lastUserInput": "payment webhook idempotency and refund audit row"
+            }))
+            .unwrap()
+            .as_bytes(),
+        )
+        .unwrap();
+    let post_pre_inv_out = post_pre_inv
+        .wait_with_output()
+        .expect("wait post-approve pre-invocation");
+    assert!(post_pre_inv_out.status.success());
+    let post_pre_inv_val: Value =
+        serde_json::from_slice(&post_pre_inv_out.stdout).expect("parse post pre-inv json");
+    let post_sys_msg = post_pre_inv_val["injectSteps"][0]["systemMessage"]["systemMessage"]
+        .as_str()
+        .expect("post-approve injectSteps[].systemMessage.systemMessage");
+    assert!(
+        post_sys_msg.contains("X-Idempotency-Key"),
+        "PreInvocation on next turn must immediately inject approved rule with zero daemon restart"
+    );
+    assert!(
+        post_sys_msg.contains("immutable audit row"),
+        "PreInvocation on next turn must immediately inject external `cortex decide` ADR with zero daemon restart"
+    );
+    assert!(!post_sys_msg.contains("SEC-LOCAL-99"));
+
+    let post_status_out = Command::new(cortex_bin())
+        .args([
+            "status",
+            "--workspace",
+            repo_dir.to_str().unwrap(),
+            "--socket",
+            sock_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("post-approve cortex status");
+    assert!(post_status_out.status.success());
+    let post_status_val: Value =
+        serde_json::from_slice(&post_status_out.stdout).expect("parse post status json");
+    assert_eq!(
+        post_status_val["active_nodes"].as_u64().unwrap(),
+        pre_active_nodes + 2,
+        "live daemon active_nodes must reflect both `cortex approve` promotion and `cortex decide` insertion without restart"
+    );
+
+    // Shut down daemon cleanly at the end of the lifecycle test.
+    shutdown_flag.store(true, Ordering::SeqCst);
+    server_thread.join().expect("join daemon thread");
 }
 
 #[test]

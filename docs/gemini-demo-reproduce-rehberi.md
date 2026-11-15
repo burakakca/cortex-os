@@ -545,7 +545,7 @@ cat << 'EOF' | CORTEX_EGRESS_MODE=cloud_llm cortex mcp-stdio --socket "$CORTEX_H
 EOF
 ```
 
-Dönen `TeachRuleResponse` çıktısındaki `mutation_id` değerini (`HITL-...` veya benzeri kimlik) ve üretilen taslak AST kural dosyasını (`draft_rule_path`: `.cortex/rules/...yml`) not edin:
+Dönen `TeachRuleResponse` çıktısındaki `mutation_id` değerini (`HITL-...` veya benzeri kimlik) not edin:
 
 ```json
 {
@@ -554,12 +554,12 @@ Dönen `TeachRuleResponse` çıktısındaki `mutation_id` değerini (`HITL-...` 
   "epistemic_status": "PROVISIONAL",
   "sensitivity": "local_only",
   "requested_action": "PROMOTE_TEACH_RULE",
-  "draft_rule_path": ".cortex/rules/..."
+  "draft_rule_path": null
 }
 ```
 
 > [!NOTE]
-> `cortex_teach_rule` çalışma dizininde `.cortex/rules/<slug>.yml` taslak dosyasını da oluşturur. Deney 6 ve Deney 7'de temiz bir Git çalışma ağacına sahip olmak için taslak YAML dosyasını inceledikten sonra `git clean -f .cortex/rules/` ile silebilir veya inceleyip insan olarak commit edebilirsiniz.
+> Doğal dilde öğretilen kurallar (`cortex_teach_rule`) çalışma ağacındaki `.cortex/rules/` dizinine **hiçbir dosya yazmaz** (`"draft_rule_path": null`; `.cortex/rules/*.yml` yalnızca `cortex synthesize-rule` ile doğrulanmış süreç içi `ast-grep` kurallarına aittir). Kural adayı yalnızca `cortex.sqlite` içinde (`nodes`: `PROVISIONAL` + `local_only`, `pending_hitl_mutations`: `PROMOTE_TEACH_RULE`, `outbox_queue`: `RULE_CANDIDATE`) evrelenir; böylece Git çalışma ağacı `%100` temiz kalır ve `Stop` / `AfterAgent` kancalarıyla öz-çarpışma yaşanmaz.
 
 #### Adım 4.2 — Karantina Kanıtı: Onay Öncesi `recall` Sorgusunda Görünmezlik!
 
@@ -571,16 +571,12 @@ cortex recall "Idempotency-Key iade işlemleri" --socket "$CORTEX_HOME/run/daemo
 
 `xml_context` alanına bakın: **`Idempotency-Key` kuralı sonuçlarda YOKTUR!** Çünkü düğüm hem `PROVISIONAL` karantinasındadır hem de `sensitivity = "local_only"` olduğu için `cloud_llm` çıkış duvarı tarafından çift katmanlı olarak filtrelenmektedir. (Ayrıca alt-ajan oturumlarında `CORTEX_ORIGIN_TRACE_ID` doluysa `cortex_teach_rule` çağrısı daha köprü katmanında `PermissionDenied` ile tamamen reddedilir.)
 
-#### Adım 4.3 — Yerel Geliştirici Terminalinde İnsan Onayı (`cortex approve`)
+#### Adım 4.3 — Yerel Geliştirici Terminalinde İnsan Onayı (`cortex approve`) ve Sıfır Yeniden Başlatma (`Zero-Restart`) ile Canlı Görünürlük
 
-Şimdi kopyaladığınız `<MUTATION_ID>` değeriyle yerel CLI üzerinden insan onayını verin (`agy` açıksa yeni bir sekmede veya `agy`'den çıkıp aynı `CORTEX_HOME` ile çalıştırın):
+Şimdi kopyaladığınız `<MUTATION_ID>` değeriyle yerel CLI üzerinden insan onayını verin (`PROMOTE_TEACH_RULE` varsayılan olarak kuralı `(HUMAN_VERIFIED, shareable)` seviyesine yükseltir; yalnızca yerel kalmasını istediğiniz kurallar için `--sensitivity local_only` geçebilirsiniz):
 
 ```bash
-# Taslak YAML dosyasını bir sonraki deneylerde çalışma ağacını kirletmemesi için temizleyin
-git status -s .cortex/rules/
-git clean -f .cortex/rules/
-
-# Yerel insan onayı ile kuralı HUMAN_VERIFIED seviyesine terfi ettirin
+# Yerel insan onayı ile kuralı (PROVISIONAL, local_only) -> (HUMAN_VERIFIED, shareable) seviyesine terfi ettirin
 cortex approve "<MUTATION_ID>" \
   --reviewer "lead-engineer" \
   --note "Mimari incelemede onaylandı" \
@@ -595,13 +591,16 @@ Beklenen çıktı:
   "action": "PROMOTE_TEACH_RULE",
   "epistemic_status": "HUMAN_VERIFIED",
   "mutation_id": "<MUTATION_ID>",
+  "sensitivity": "shareable",
   "stage_status": "ACTIVE",
   "uid": "RULE-..."
 }
 ```
 
 > [!TIP]
-> `cortex approve` güvenlik gereği `cortex serve` üzerinden değil doğrudan yerel SQLite veritabanı üzerinde çalışır (`WAL` güncellemesi). **Terminal 1**'de çalışan `cortex serve` sürecini `Ctrl+C` ile durdurup aynı `cortex serve ...` komutuyla yeniden başlattığınızda bellek içi kilitsiz `ArcSwap<ActiveSnapshot>` (`RcuIndex` kosinüs dizini ve `LRU` önbellek dönemi) yeni `HUMAN_VERIFIED` düğümü de anında yükler. `local_only` hassasiyeti korunduğu için kayıt `--verify-local-endpoint` + `CORTEX_EGRESS_MODE=strictly_local` yerel modunda görünür olurken bulut LLM'lere (`cloud_llm`) yine sızmaz:
+> **Canlı `wal_seq` Yakalama (`Zero-Restart RCU Sync`):** **Terminal 1**'de çalışan `cortex serve` sürecini yeniden başlatmanıza **gerek yoktur!** `cortex serve`, her `recall_context`, `status`, `steelman_challenge` ve `socratic_explain` çağrısı öncesinde `cortex_meta.next_wal_seq` sayacını kontrol eder; harici CLI (`cortex approve` veya `cortex decide`) tarafından yazılan yeni `WAL` kayıtlarını otomatik olarak kilitsiz `ArcSwap<ActiveSnapshot>` (`RcuIndex`) belleğine işler, `snapshot_epoch` değerini artırır ve `QueryLruCache` önbelleğini geçersiz kılar.
+
+Hemen ardından (`cortex serve`'ü yeniden başlatmadan!) tekrar `cortex recall` çalıştırın veya açık `agy` oturumunda bir sonraki isteminizi gönderin — onayladığınız **`Idempotency-Key` kuralının anında `<cortex_context_<nonce>>` zarfı içinde döndüğünü** göreceksiniz:
 
 ```bash
 cortex recall "Idempotency-Key iade işlemleri" --socket "$CORTEX_HOME/run/daemon.sock" --json
@@ -860,7 +859,7 @@ cortex orchestrate \
 | **`agy` içinde `/mcp` yazdığımda `cortex-os` görünmüyor** (veya ajan MCP yerine kabuktan `printf \| cortex mcp-stdio` çalıştırıyor) | 1) Yalnızca `--target gemini` çalıştırıldığı için `.agents/plugins/cortex-os/mcp_config.json` üretilmemiştir.<br>2) `agy` başlatılırken aynı kabukta `cortex` `PATH` üzerinde değildir veya `CORTEX_HOME` export edilmemiştir. | 1) `cortex bootstrap --target antigravity` (veya `--target all`) çalıştırın ve **`.agents/` dizinini mutlaka `git add .agents && git commit -m "chore: add agy plugin"` ile `HEAD`'e kaydedin**.<br>2) `ln -sf .../target/release/cortex ~/.local/bin/cortex` kurun, aynı kabukta `export PATH=...` ve `export CORTEX_HOME=...` tanımlayıp `agy` oturumunu yeniden başlatın. |
 | `UDS socket path already exists (refusing removal)` | Önceki `cortex serve` süreci beklenmedik şekilde sonlandığı için `daemon.sock` dosyası kalmıştır (TOCTOU güvenliği gereği istemciler soketi asla otomatik silmez). | `cortex serve` çalışmıyorken `rm -f "$CORTEX_HOME/run/daemon.sock"` çalıştırıp `cortex serve`'ü yeniden başlatın. |
 | `POLICY_TAMPER_DETECTED` (`EXIT 78`) `ci-check`, `Stop` veya `AfterAgent` sırasında tetikleniyor | `.agents/*`, `.gemini/*`, `.cortex/rules/*` veya `_genesis/constitution.yaml` üzerinde commit edilmemiş değişiklik vardır. | Kasıtlı kurulum değişikliklerini insan olarak commit edin veya `git checkout -- .agents .gemini .cortex _genesis` ile geri alın. |
-| `cortex decide` veya `cortex approve` sonrası yeni kayıt kosinüs aramasında hemen görünmüyor | Yerel CLI komutları doğrudan SQLite `WAL` dosyasına yazar; çalışan `cortex serve` bellek içi `ArcSwap<ActiveSnapshot>` önbelleğini tutar. | İlk `decide` tohumlamasını `cortex serve` başlatmadan önce yapın veya `approve` sonrası **Terminal 1**'de `cortex serve`'ü yeniden başlatın. |
+| `cortex approve` sonrası onaylanan kural `cloud_llm` modundaki `recall` sorgusunda görünmüyor | Onay sırasında açıkça `--sensitivity local_only` verilmiştir veya farklı bir `--db` / `CORTEX_HOME` yolu kullanılmıştır (`cortex serve` aynı `cortex.sqlite` üzerindeki `wal_seq` artışlarını yeniden başlatma gerekmeden otomatik yakalar). | Aynı `CORTEX_HOME` / `--db` yolunu kullandığınızı doğrulayın; bulut LLM ajanlarıyla paylaşılacak ekip kuralları için varsayılan `--sensitivity shareable` ile onaylayın (`local_only` kayıtlar yalnızca `--verify-local-endpoint` + `CORTEX_EGRESS_MODE=strictly_local` modunda döner). |
 | Bağımsız `gemini` CLI kancaları çok erken zaman aşımına uğruyor | `.gemini/settings.json` içindeki `timeout` değeri milisaniye yerine saniye (`5`) olarak elle düzenlenmiştir (`agy` saniye, `gemini` milisaniye kullanır). | `cortex bootstrap --target all` çalıştırarak `agy` için `5`/`20` sn ve `gemini` için `5000`/`20000` ms değerlerini geri yükleyin. |
 
 ### 4.2. Demo Ortamını Tamamen Temizleme

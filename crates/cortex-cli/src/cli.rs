@@ -479,6 +479,9 @@ pub struct ApproveArgs {
     pub reviewer: String,
     #[arg(long)]
     pub note: Option<String>,
+    /// Target sensitivity when promoting `PROMOTE_TEACH_RULE` (`shareable`, `local_only`, or `public`).
+    #[arg(long, default_value = "shareable")]
+    pub sensitivity: String,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]
