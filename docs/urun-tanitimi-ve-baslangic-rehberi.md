@@ -2,9 +2,9 @@
 
 **Unutkan, "evet-efendimci" ve kuralları esnetmeye meyilli yapay zeka ajanlarını; mimarinizi hatırlayan, yanlış kararlara kanıtla itiraz eden ve kod tabanınızı koruyan disiplinli kıdemli mühendislere dönüştürün.**
 
-- **Sürüm:** `v3.3.0-FINAL` (Çoklu-Harness `v3.4` Desteğiyle) | **Lisans:** `Apache-2.0` | **Mimari:** `%100` Yerel, Tek İkili (`Single-Binary`) Rust Çekirdeği
+- **Sürüm:** `v3.4.1` (`schema=3.3.0-FINAL` Geriye Dönük Uyumlu Depolama Sözleşmesi) | **Lisans:** `Apache-2.0` | **Mimari:** `%100` Yerel, Tek İkili (`Single-Binary`) Rust Çekirdeği
 - **Uyumlu Ekosistemler:** Google Antigravity (`agy` CLI, IDE, 2.0) · Claude Code · Cursor · Gemini CLI · GitHub Actions CI/CD
-- **Hızlı Gezinme:** [Ana Sayfa (`README.md`)](../README.md) · [Uygulamalı Canlı Demo](./gemini-demo-reproduce-rehberi.md) · [Özellikler ve CLI Rehberi](./ozellikler-ve-kullanim-rehberi.md) · [Entegrasyonlar ve İzolasyon](./entegrasyonlar-ve-izolasyon.md) · [Derin Mimari](./mimari-ve-calisma-prensibi.md)
+- **Hızlı Gezinme:** [Ana Sayfa (`README.md`)](../README.md) · [Değişiklik Günlüğü (`CHANGELOG.md`)](../CHANGELOG.md) · [Uygulamalı Canlı Demo](./gemini-demo-reproduce-rehberi.md) · [Özellikler ve CLI Rehberi](./ozellikler-ve-kullanim-rehberi.md) · [Entegrasyonlar ve İzolasyon](./entegrasyonlar-ve-izolasyon.md) · [Derin Mimari](./mimari-ve-calisma-prensibi.md) · [Sürümleme Mimarisi](./surumleme-ve-release-mimarisi.md)
 
 ---
 
@@ -333,4 +333,5 @@ CORTEX-OS'i hemen denemek veya iç mimarisini incelemek için aşağıdaki rehbe
 - **[Özellikler ve Tam CLI Kullanım Rehberi (`docs/ozellikler-ve-kullanim-rehberi.md`)](./ozellikler-ve-kullanim-rehberi.md):** `22` alt komutun tamamı, bayrakları, çıkış kodları (`0..81`) ve `.cortex-pack` `3-Hop` Satranç Eleştirmeni referansı.
 - **[Entegrasyonlar ve İzolasyon Rehberi (`docs/entegrasyonlar-ve-izolasyon.md`)](./entegrasyonlar-ve-izolasyon.md):** `agy`, Claude Code, Cursor, Gemini CLI kanca şemaları, GitHub Actions `SARIF` entegrasyonu ve işletim sistemi kum havuzları (`Seatbelt` / `bwrap` / `srt`).
 - **[Mimari ve Çalışma Prensibi (`docs/mimari-ve-calisma-prensibi.md`)](./mimari-ve-calisma-prensibi.md):** Çift-SQLite `WAL` motoru, `ArcSwap` `RCU` bellek mimarisi, `multilingual-e5-small` `pread` gömme katmanı ve iki dilli `U-Gate` matematiği.
+- **[4 Katmanlı Sürümleme ve Release Mimarisi (`docs/surumleme-ve-release-mimarisi.md`)](./surumleme-ve-release-mimarisi.md) & [Değişiklik Günlüğü (`CHANGELOG.md`)](../CHANGELOG.md):** İki eksenli `SemVer` (`v3.4.1`) vs depolama şeması (`3.3.0-FINAL`) garantisi ve sürüm geçmişi.
 - **[Proje Ana Sayfası (`README.md`)](../README.md):** Üçlü derleme matrisi (`macOS` / `Linux GNU` / `Linux musl`) ve mühendislik özeti.

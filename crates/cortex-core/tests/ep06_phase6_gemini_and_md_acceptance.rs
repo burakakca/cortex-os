@@ -652,3 +652,18 @@ fn seraph_p6_01_claude_md_and_root_mcp_json_protected_tracked_untracked_and_igno
     assert_eq!(eval.exit_code, ORCHESTRATE_EXIT_TAMPER);
     assert!(!eval.should_retry);
 }
+
+#[test]
+fn version_two_axis_ssot_core_and_sarif_driver_parity() {
+    use cortex_core::{CORTEX_SCHEMA_VERSION, CORTEX_VERSION, build_tier1_sarif_log};
+
+    assert_eq!(CORTEX_VERSION, env!("CARGO_PKG_VERSION"));
+    assert_eq!(CORTEX_VERSION, "3.4.1");
+    assert_eq!(
+        CORTEX_SCHEMA_VERSION, "3.3.0-FINAL",
+        "storage & wire schema contract must remain decoupled at 3.3.0-FINAL"
+    );
+
+    let sarif = build_tier1_sarif_log("cortex-ci-check", &[], &[]);
+    assert_eq!(sarif.runs[0].tool.driver.version, env!("CARGO_PKG_VERSION"));
+}

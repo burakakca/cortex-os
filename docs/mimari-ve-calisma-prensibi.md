@@ -1,8 +1,8 @@
 # CORTEX-OS Mimari ve Çalışma Prensibi
 
 - **Belge Kapsamı:** İç Veri Yapıları, Çift-SQLite Şeması, Kilitsiz `RCU` Bellek Motoru, `CXEMB33` / `CXSNAP33` İkili Protokolleri, Hibrit Arama ve İki Dilli `U-Gate` Yutma Hattı
-- **Uyumlu Çekirdek Sürümü:** `3.3.0-FINAL` (`crates/cortex-core` & `crates/cortex-cli`)
-- **Üst Dizin:** [Ana Sayfa (`README.md`)](../README.md) | [Özellikler ve Kullanım Rehberi](./ozellikler-ve-kullanim-rehberi.md) | [Entegrasyonlar ve İzolasyon](./entegrasyonlar-ve-izolasyon.md)
+- **Uyumlu Ürün / Şema Sürümü:** `v3.4.1` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"` — `crates/cortex-core` & `crates/cortex-cli`)
+- **Üst Dizin:** [Ana Sayfa (`README.md`)](../README.md) | [Özellikler ve Kullanım Rehberi](./ozellikler-ve-kullanim-rehberi.md) | [Entegrasyonlar ve İzolasyon](./entegrasyonlar-ve-izolasyon.md) | [Sürümleme Mimarisi](./surumleme-ve-release-mimarisi.md)
 
 ---
 

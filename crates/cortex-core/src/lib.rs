@@ -211,7 +211,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-pub const CORTEX_VERSION: &str = "3.3.0-FINAL";
+/// Canonical product & binary SemVer SSOT derived directly from `[workspace.package] version`
+/// in root `Cargo.toml` (`Axis 1`), intentionally decoupled from [`CORTEX_SCHEMA_VERSION`]
+/// (`"3.3.0-FINAL"`, `Axis 2` storage & wire schema contract).
+pub const CORTEX_VERSION: &str = env!("CARGO_PKG_VERSION");
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UGateIngestOutcome {

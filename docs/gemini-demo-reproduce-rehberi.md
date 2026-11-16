@@ -1,6 +1,6 @@
 # CORTEX-OS x Google Antigravity CLI (`agy`) & Gemini CLI — Sıfırdan Uygulamalı Demo Projesi ve Adım Adım Deneyim Rehberi
 
-Bu rehber, **CORTEX-OS (`v3.3.0-FINAL` / Çoklu-Harness `v3.4`)** sisteminin tüm katmanlarını **boş bir klasörde oluşturacağınız gerçekçi bir TypeScript mikro-servis projesi (`checkout-api`)** üzerinde bizzat çalıştırıp deneyimlemeniz için hazırlanmış uçtan uca bir mühendislik laboratuvarıdır.
+Bu rehber, **CORTEX-OS (`v3.4.1`, `schema=3.3.0-FINAL`)** sisteminin tüm katmanlarını **boş bir klasörde oluşturacağınız gerçekçi bir TypeScript mikro-servis projesi (`checkout-api`)** üzerinde bizzat çalıştırıp deneyimlemeniz için hazırlanmış uçtan uca bir mühendislik laboratuvarıdır.
 
 > [!IMPORTANT]
 > **Önce İkiliyi (`Binary`) Doğru Tanıyın — `agy` CLI vs Bağımsız `gemini` CLI:**
@@ -123,10 +123,10 @@ cortex --version --ast-grep
 agy --version
 ```
 
-Beklenen `cortex --version --ast-grep` çıktısı:
+Beklenen `cortex --version --ast-grep` çıktısı (etiketli temiz sürümde `build=3.4.1`, geliştirme ağacında `build=3.4.1+g<sha>` görünür):
 
 ```text
-cortex 3.3.0 (profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+cortex 3.4.1 (build=3.4.1, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 > [!TIP]
@@ -303,7 +303,7 @@ cortex bootstrap: generated 15 files for target All (synced_nodes=3)
 
 | Üretilen Dosya | Hangi CLI Okur? | Görevi ve Kanca / MCP Sözleşmesi |
 | :--- | :---: | :--- |
-| **`.agents/plugins/cortex-os/plugin.json`** | **`agy`** (CLI / IDE / 2.0) | Yerel Antigravity eklenti kimliği (`name: "cortex-os"`, `version: "3.3.0"`, `suggestedPrompts`). |
+| **`.agents/plugins/cortex-os/plugin.json`** | **`agy`** (CLI / IDE / 2.0) | Yerel Antigravity eklenti kimliği (`name: "cortex-os"`, `version: "3.4.1"`, `suggestedPrompts`). |
 | **`.agents/plugins/cortex-os/mcp_config.json`** | **`agy`** (CLI / IDE / 2.0) | **`/mcp` keşfinin kaynağıdır!** `mcpServers.cortex-os` (`command: "cortex"`, `args: ["mcp-stdio"]`, `CORTEX_EGRESS_MODE="cloud_llm"`) tanımını içerir. |
 | **`.agents/plugins/cortex-os/hooks.json`** | **`agy`** (CLI / IDE / 2.0) | **Saniye** cinsinden zaman aşımlarıyla `PreInvocation` (`5`), `PreToolUse` (`run_command\|edit_file\|write_file`, `5`) ve `Stop` (`20`) olaylarını `cortex hook-agy` ikilisine bağlar. |
 | **`.agents/plugins/cortex-os/rules/AGENTS.md`** | **`agy`** (CLI / IDE / 2.0) | `agy` oturumlarının otomatik okuduğu çalışma alanı yönetişim kuralları (`< 24 KB`, YAML önyüzsüz). |
@@ -327,7 +327,7 @@ cortex doctor --json
 ```
 
 Beklenen `cortex doctor --json` özeti:
-- `"status": "ok"`, `"exit_code": 0`
+- `"status": "ok"`, `"exit_code": 0`, `"version": "3.4.1"`, `"schema_version": "3.3.0-FINAL"` (ve derleme kökeni için `"build_version"` / `"git_sha"`)
 - `"doc08_antigravity_plugin": "verified"` ve `"doc08_gemini_cli": "verified"`
 - `DOC-01..DOC-08` kontrollerinin tamamı `ok` (macOS üzerinde `DOC-03` Linux Bubblewrap kontrolü beklenen şekilde `skipped_os` döner).
 
@@ -383,7 +383,10 @@ Beklenen çıktı (`3` anayasa aksiyomu + `2` ekip kararı = `5` aktif düğüm)
 
 ```json
 {
-  "version": "3.3.0-FINAL",
+  "version": "3.4.1",
+  "build_version": "3.4.1",
+  "git_sha": "afdb9694ef",
+  "protocol_version": "3.3.0-FINAL",
   "schema_version": "3.3.0-FINAL",
   "model_id": "multilingual-e5-small-v1-f16",
   "effective_egress_mode": "cloud_llm",

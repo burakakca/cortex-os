@@ -12,7 +12,7 @@ use std::path::PathBuf;
 #[command(
     name = "cortex",
     version = env!("CARGO_PKG_VERSION"),
-    about = "CORTEX-OS v3.3-FINAL Neuro-Symbolic Exocortex & Stateless PR Governance Kernel",
+    about = "CORTEX-OS Neuro-Symbolic Exocortex & Stateless PR Governance Kernel",
     disable_version_flag = true
 )]
 pub struct Cli {

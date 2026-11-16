@@ -1,0 +1,33 @@
+# CORTEX-OS Layer 3 Release Engineering: release-plz Workspace Configuration
+# Docs: https://release-plz.dev/docs/config
+
+[workspace]
+version_group = "cortex-os"
+changelog_path = "CHANGELOG.md"
+changelog_config = "cliff.toml"
+changelog_update = true
+publish = false
+allow_dirty = false
+semver_check = true
+git_tag_enable = false
+git_release_enable = false
+pr_branch_prefix = "release-plz-"
+pr_labels = ["release"]
+release_commits = "^(feat|fix|perf|security|sec)(\\(.+\\))?!?:"
+
+[[package]]
+name = "cortex-core"
+semver_check = true
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
+name = "cortex-cli"
+semver_check = false
+changelog_path = "CHANGELOG.md"
+changelog_update = true
+git_tag_enable = true
+git_tag_name = "v{{ version }}"
+git_release_enable = true
+git_release_name = "CORTEX-OS v{{ version }}"

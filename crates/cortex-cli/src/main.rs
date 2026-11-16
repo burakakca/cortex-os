@@ -211,8 +211,10 @@ fn main() -> ExitCode {
             match verify_in_process_ast_engine() {
                 Ok(matches) => {
                     println!(
-                        "cortex {} (profile={}, ast-grep-core=in-process-ok, smoke_matches={})",
-                        env!("CARGO_PKG_VERSION"),
+                        "cortex {} (build={}, schema={}, profile={}, ast-grep-core=in-process-ok, smoke_matches={})",
+                        cortex_cli::CORTEX_CLI_VERSION,
+                        cortex_cli::CORTEX_BUILD_VERSION,
+                        cortex_core::CORTEX_SCHEMA_VERSION,
                         active_quant_profile_id(),
                         matches
                     );
@@ -225,8 +227,10 @@ fn main() -> ExitCode {
             }
         }
         println!(
-            "cortex {} ({})",
-            env!("CARGO_PKG_VERSION"),
+            "cortex {} (build={}, schema={}, profile={})",
+            cortex_cli::CORTEX_CLI_VERSION,
+            cortex_cli::CORTEX_BUILD_VERSION,
+            cortex_core::CORTEX_SCHEMA_VERSION,
             active_quant_profile_id()
         );
         return ExitCode::from(EXIT_OK);
@@ -234,8 +238,10 @@ fn main() -> ExitCode {
 
     let Some(command) = cli.command else {
         println!(
-            "cortex {} ({}) — run `cortex --help` for usage",
-            env!("CARGO_PKG_VERSION"),
+            "cortex {} (build={}, schema={}, profile={}) — run `cortex --help` for usage",
+            cortex_cli::CORTEX_CLI_VERSION,
+            cortex_cli::CORTEX_BUILD_VERSION,
+            cortex_core::CORTEX_SCHEMA_VERSION,
             active_quant_profile_id()
         );
         return ExitCode::from(EXIT_OK);
@@ -284,7 +290,9 @@ fn main() -> ExitCode {
                 }
                 if report.exit_code == EXIT_OK {
                     println!(
-                        "cortex doctor: OK (profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_gemini_cli={}, heavy_inits={})",
+                        "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_gemini_cli={}, heavy_inits={})",
+                        report.version,
+                        report.schema_version,
                         report.profile,
                         report.ast_grep,
                         report.fail_closed_egress,
@@ -2925,8 +2933,10 @@ fn run_status_cli(args: StatusArgs) -> ExitCode {
                 }
             } else {
                 println!(
-                    "cortex serve: version={} schema={} model={} egress={} namespace={} active_nodes={} uptime={}s",
+                    "cortex serve: version={} build={} git_sha={} schema={} model={} egress={} namespace={} active_nodes={} uptime={}s",
                     st.version,
+                    st.build_version,
+                    st.git_sha,
                     st.schema_version,
                     st.model_id,
                     st.effective_egress_mode,

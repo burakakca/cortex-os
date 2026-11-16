@@ -1,0 +1,15 @@
+# CORTEX-OS Layer 4 Release Engineering: cargo-release Workspace Configuration
+# Docs: https://github.com/crate-ci/cargo-release/blob/master/docs/reference.md
+
+shared-version = true
+consolidate-commits = true
+tag-prefix = ""
+tag-name = "v{{version}}"
+tag-message = "CORTEX-OS v{{version}}"
+pre-release-commit-message = "chore(release): v{{version}}"
+publish = false
+push = false
+sign-commit = false
+sign-tag = false
+allow-branch = ["main"]
+dependent-version = "upgrade"

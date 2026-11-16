@@ -1,0 +1,56 @@
+# CORTEX-OS Layer 2 Release Engineering: git-cliff Conventional Commits Configuration
+# Docs: https://git-cliff.org/docs/configuration
+
+[changelog]
+header = """
+# Değişiklik Günlüğü (Changelog)
+
+Bu projedeki tüm dikkat çekici değişiklikler [Keep a Changelog 1.1.0](https://keepachangelog.com/tr/1.1.0/) ve [Semantic Versioning 2.0.0](https://semver.org/lang/tr/) standartlarına uygun olarak bu dosyada belgelenir.
+
+- **Eksen 1 — Ürün ve İkili Sürümü (`SemVer`):** Yalnızca kök `Cargo.toml` (`[workspace.package].version`) dosyasından okunur (`env!("CARGO_PKG_VERSION")`).
+- **Eksen 2 — Depolama ve Tel Şeması (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`):** Geriye dönük ikili yükseltmelerde mevcut `cortex.sqlite`, `cortex_code.sqlite` ve `snapshot.bin` verilerini kırmamak için ürün sürümünden bağımsız tutulur.
+
+"""
+body = """
+{% if version %}\
+    ## [{{ version | trim_start_matches(pat="v") }}] - {{ timestamp | date(format="%Y-%m-%d") }}
+{% else %}\
+    ## [Unreleased]
+{% endif %}\
+{% for group, commits in commits | group_by(attribute="group") %}
+    ### {{ group | striptags | trim }}
+    {% for commit in commits %}
+        - {% if commit.scope %}**{{ commit.scope }}:** {% endif %}\
+            {% if commit.breaking %}[**BREAKING**] {% endif %}\
+            {{ commit.message | upper_first }} (`{{ commit.id | truncate(length=7, end="") }}`)\
+    {% endfor %}
+{% endfor %}\n
+"""
+footer = ""
+trim = true
+
+[git]
+conventional_commits = true
+filter_unconventional = true
+split_commits = false
+protect_breaking_commits = true
+tag_pattern = "v[0-9].*"
+topo_order = false
+sort_commits = "newest"
+filter_commits = true
+commit_parsers = [
+  { message = "^chore\\(release\\):", skip = true },
+  { message = "^[a-zA-Z]+(\\(.*\\))?!:", group = "<!-- 0 -->Kırıcı Değişiklikler (Breaking)" },
+  { body = ".*BREAKING CHANGE.*", group = "<!-- 0 -->Kırıcı Değişiklikler (Breaking)" },
+  { message = "^(security|sec)|^fix\\(sec", group = "<!-- 1 -->Güvenlik (Security)" },
+  { message = "^feat", group = "<!-- 2 -->Eklenenler (Added)" },
+  { message = "^(fix|perf)", group = "<!-- 3 -->Düzeltilenler ve Performans (Fixed)" },
+  { message = "^refactor", group = "<!-- 4 -->Değişenler (Changed)" },
+  { message = "^docs", group = "<!-- 5 -->Dokümantasyon (Documentation)" },
+  { message = "^(test|ci|build|chore)", skip = true },
+]
+
+[bump]
+features_always_bump_minor = true
+breaking_always_bump_major = true
+initial_tag = "v3.3.0"

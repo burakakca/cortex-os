@@ -489,6 +489,9 @@ pub struct RecallContextResponse {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DaemonStatusResponse {
     pub version: String,
+    pub build_version: String,
+    pub git_sha: String,
+    pub protocol_version: String,
     pub schema_version: String,
     pub model_id: String,
     pub effective_egress_mode: String,

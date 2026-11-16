@@ -1,8 +1,8 @@
 # CORTEX-OS Özellikler ve Kullanım Rehberi
 
 - **Belge Kapsamı:** Tam CLI Komut Referansı (`22` Alt Komut + Kök Bayraklar), Kanonik Çıkış Kodları, `+0 MB` Exocortex MCP Araçları, `_genesis/constitution.yaml` Kalibrasyonu, `.cortex-pack` `3-Hop` Satranç Eleştirmeni ve Kör Çift-Ajanlı `AST` Kural Sentezi
-- **Uyumlu Çekirdek Sürümü:** `3.3.0-FINAL` (`v3.4` Çoklu-Harness Uzantısı Dahil)
-- **Üst Dizin:** [Ana Sayfa (`README.md`)](../README.md) | [Mimari ve Çalışma Prensibi](./mimari-ve-calisma-prensibi.md) | [Entegrasyonlar ve İzolasyon](./entegrasyonlar-ve-izolasyon.md)
+- **Uyumlu Ürün / Şema Sürümü:** `v3.4.1` (`schema=3.3.0-FINAL`)
+- **Üst Dizin:** [Ana Sayfa (`README.md`)](../README.md) | [Mimari ve Çalışma Prensibi](./mimari-ve-calisma-prensibi.md) | [Entegrasyonlar ve İzolasyon](./entegrasyonlar-ve-izolasyon.md) | [Sürümleme Mimarisi](./surumleme-ve-release-mimarisi.md)
 
 ---
 
@@ -11,12 +11,14 @@
 `cortex` ikilisi, alt komuta bağlı olarak ağır bileşenlerin (`multilingual-e5-small` gömme modeli ve SQLite bağlantıları) yüklenmesini kesin olarak kapılayan iki çalışma politikası uygular:
 
 ```bash
-# İkili sürümünü ve aktif kuantizasyon profilini yazdır
+# İkili sürümünü, derleme kökenini (build), şema sözleşmesini ve aktif kuantizasyon profilini yazdır
 cortex -V
 cortex --version
+# -> cortex 3.4.1 (build=3.4.1, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16)
 
 # Süreç içi ast-grep-core motorunun duman testini sürümle birlikte doğrula (DOC-02)
 cortex --version --ast-grep
+# -> cortex 3.4.1 (build=3.4.1, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 | Politika Sınıfı | Garanti | Kapsanan Alt Komutlar |

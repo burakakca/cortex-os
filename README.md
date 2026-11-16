@@ -2,9 +2,9 @@
 
 **Yerel-Öncelikli Hibrit Bilişsel Dış-Beyin (`MCP Exocortex`), Harici İzolasyon Üstü Meta-Harness ve İki Seviyeli Durumsuz PR Yönetişim Çekirdeği**
 
-- **Çekirdek / İkili Sürüm:** `3.3.0` (`PROTOCOL_VERSION = "3.3.0-FINAL"`, Çoklu-Harness `v3.4` Uzantısı Dahil)
+- **Ürün / İkili Sürümü (`SemVer`):** `3.4.1` (`Cargo.toml` Tek Doğruluk Kaynağı · [Değişiklik Günlüğü (`CHANGELOG.md`)](CHANGELOG.md) · Depolama ve Tel Şeması: `CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`)
 - **Rust Sürümü ve Araç Zinciri:** `rust-version = "1.100"` (`edition = "2024"`, `mise.toml`: `rust = "1.100.0"`, `node = "26.13.1"`, `pnpm = "10.26.0"`, `python = "3.15.2"`, `go = "1.27.4"`, `cortex-cli` genelinde `#![forbid(unsafe_code)]`)
-- **Doğrulanmış Test ve Kıyaslama Durumu:** `109/109` çalışma alanı testi yeşil (`70` `cortex-cli` + `39` `cortex-core`), `120` PR pilot kıyaslamasında `%1.64` yanlış pozitif oranı (`<= %5.0` tavanı) ve `%100` bastırma / kural yakalama oranı
+- **Doğrulanmış Test ve Kıyaslama Durumu:** `111/111` çalışma alanı testi yeşil (`71` `cortex-cli` + `40` `cortex-core`), `120` PR pilot kıyaslamasında `%1.64` yanlış pozitif oranı (`<= %5.0` tavanı) ve `%100` bastırma / kural yakalama oranı
 - **Lisans:** `Apache-2.0`
 
 > [!TIP]
@@ -211,6 +211,7 @@ Teknik derinlik, tam CLI referansı ve entegrasyon/izolasyon sözleşmeleri içi
 - **[Mimari ve Çalışma Prensibi (`docs/mimari-ve-calisma-prensibi.md`)](docs/mimari-ve-calisma-prensibi.md):** Çift-SQLite `4 PRAGMA` `WAL` şeması ve tetikleyiciler, `ArcSwap<ActiveSnapshot>` + `DeltaOverlay` kilitsiz `RCU` belleği, `CXSNAP33` `blake3` `SIGKILL` kurtarma protokolü, Fairseq `+1` `multilingual-e5-small` `pread` gömme motoru, tek-sorgulu `FTS5` `BOLA`/`egress_mode` izolasyonu + `2-Hop` graf + `RRF (k=60)`, iki dilli `LanguageProfile` **U-Gate** (`Step 0`, `6` polarite kuralı, kademeli `J_stem`) ve `cortex adr stamp --staged` ADR senkronizasyonu.
 - **[Özellikler ve Kullanım Rehberi (`docs/ozellikler-ve-kullanim-rehberi.md`)](docs/ozellikler-ve-kullanim-rehberi.md):** Kök bayraklar, `CommandInitPolicy` (`StatelessZeroModel` vs `LazyStatefulAllowed`), **22 alt komutun tamamı** için bayrak ve örnekler, kanonik çıkış kodları (`0`, `1`, `64..81`), `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`), `_genesis/constitution.yaml` (`DIL-01..DIL-12`), `.cortex-pack` `3-Hop` Satranç Eleştirmeni (`falsifiable_if`, `confidence >= 0.75`) ve Kör Çift-Ajanlı (`Blind Dual-Agent`) `AST` kural sentezi.
 - **[Entegrasyonlar ve İzolasyon (`docs/entegrasyonlar-ve-izolasyon.md`)](docs/entegrasyonlar-ve-izolasyon.md):** **Google Antigravity**, **Gemini CLI** (`session-*.json` ve `.jsonl` su izi senkronizasyonu, `agy plugin import gemini`), **Claude Code** ve **Cursor** kurulum/kanca şemaları; GitHub Actions `cortex ci-check` (`Tier 1` `4` kurallı rename mutabakatı ve `0.871` tuzağı + `Tier 2` `RISK-019-SCIP` + `SARIF 2.1.0` + `blob:none`), `SCIP` OS kum havuzları (`Seatbelt Mode A` ve `bwrap` + `OverlayFS`), `cortex orchestrate` durum makinesi (`EXIT 78/80/81`), `launchd`/`systemd` soket aktivasyonu ve `DOC-01..DOC-08` sorun giderme matrisi.
+- **[4 Katmanlı Sürümleme ve Release Mühendisliği Mimarisi (`docs/surumleme-ve-release-mimarisi.md`)](docs/surumleme-ve-release-mimarisi.md) & [Değişiklik Günlüğü (`CHANGELOG.md`)](CHANGELOG.md):** İki Eksenli Tek Doğruluk Kaynağı (`Cargo.toml` SemVer `3.4.1` vs `CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`), `build.rs` Git köken damgalaması (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`), `cliff.toml` Conventional Commits kuralları, `release-plz.toml` + `cargo-semver-checks` Release-PR otomasyonu ve `mise run version-check | next-version | release-prep` görevleri.
 
 ### Dondurulmuş Üretim Planları ve Denetim Spesifikasyonları (`docs/plans/`)
 - [Üretim Mimari Spesifikasyonu (`CORTEX-OS-v3.3-FINAL-Uretim-Mimari-Plani.md`)](docs/plans/CORTEX-OS-v3.3-FINAL-Uretim-Mimari-Plani.md)

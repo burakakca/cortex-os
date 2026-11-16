@@ -1341,8 +1341,11 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                     .active_node_count(&sess.bound_namespace)
                     .unwrap_or(0);
                 let resp = IpcResponse::Status(DaemonStatusResponse {
-                    version: state.config.expected_version.clone(),
-                    schema_version: SCHEMA_VERSION.to_string(),
+                    version: crate::CORTEX_CLI_VERSION.to_string(),
+                    build_version: crate::CORTEX_BUILD_VERSION.to_string(),
+                    git_sha: crate::CORTEX_GIT_SHA.to_string(),
+                    protocol_version: state.config.expected_version.clone(),
+                    schema_version: cortex_core::CORTEX_SCHEMA_VERSION.to_string(),
                     model_id: active_quant_profile_id().to_string(),
                     effective_egress_mode: sess.effective_egress_mode.to_string(),
                     bound_namespace: sess.bound_namespace.clone(),

@@ -206,7 +206,11 @@ fn ac01_4_inherited_socket_fd_activation_and_non_socket_rejection() {
         .expect("handshake over inherited socket FD");
 
         let st = client.status().await.expect("status RPC");
-        assert_eq!(st.version, PROTOCOL_VERSION);
+        assert_eq!(st.version, env!("CARGO_PKG_VERSION"));
+        assert!(!st.build_version.is_empty());
+        assert!(!st.git_sha.is_empty());
+        assert_eq!(st.protocol_version, PROTOCOL_VERSION);
+        assert_eq!(st.schema_version, SCHEMA_VERSION);
         assert_eq!(st.effective_egress_mode, "cloud_llm");
 
         client.request_shutdown().await.expect("shutdown");
@@ -855,9 +859,14 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         .output()
         .expect("run cortex --version --ast-grep");
     assert!(ver_out.status.success());
+    let ver_stdout = String::from_utf8_lossy(&ver_out.stdout);
     assert!(
-        String::from_utf8_lossy(&ver_out.stdout).contains("ast-grep-core=in-process-ok")
+        ver_stdout.contains(&format!("cortex {}", env!("CARGO_PKG_VERSION"))),
+        "unexpected --version output: {ver_stdout}"
     );
+    assert!(ver_stdout.contains("build="));
+    assert!(ver_stdout.contains("schema=3.3.0-FINAL"));
+    assert!(ver_stdout.contains("ast-grep-core=in-process-ok"));
 
     // 2. `doctor --json`, `ci-check`, `hook-agy pre-tool-use`, `hook-agy --self-test`
     let doc_out = Command::new(bin)
@@ -868,6 +877,10 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         .expect("run cortex doctor");
     assert!(doc_out.status.success());
     let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
+    assert!(doc_stdout.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
+    assert!(doc_stdout.contains("\"build_version\":\"3.4.1"));
+    assert!(doc_stdout.contains("\"git_sha\":\""));
+    assert!(doc_stdout.contains("\"schema_version\":\"3.3.0-FINAL\""));
     assert!(doc_stdout.contains("\"heavy_inits\":0"));
     assert!(doc_stdout.contains("\"fail_closed_egress\":\"cloud_llm\""));
 

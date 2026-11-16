@@ -1,8 +1,8 @@
 # CORTEX-OS Entegrasyonlar, CI Yönetişimi ve İzolasyon Rehberi
 
 - **Belge Kapsamı:** 4 Yerel Ajan/IDE Ekosistemi (`Google Antigravity`, `Gemini CLI`, `Claude Code`, `Cursor`), GitHub Actions `cortex ci-check` (`Tier 1` & `Tier 2`), `SCIP` İşletim Sistemi Kum Havuzları, `cortex orchestrate` Meta-Harness Durum Makinesi, Soket Aktivasyonu ve `DOC-01..DOC-08` Tanılama Matrisi
-- **Uyumlu Çekirdek Sürümü:** `3.3.0-FINAL` (`v3.4` Çoklu-Harness Uzantısı Dahil)
-- **Üst Dizin:** [Ana Sayfa (`README.md`)](../README.md) | [Mimari ve Çalışma Prensibi](./mimari-ve-calisma-prensibi.md) | [Özellikler ve Kullanım Rehberi](./ozellikler-ve-kullanim-rehberi.md)
+- **Uyumlu Ürün / Şema Sürümü:** `v3.4.1` (`schema=3.3.0-FINAL`)
+- **Üst Dizin:** [Ana Sayfa (`README.md`)](../README.md) | [Mimari ve Çalışma Prensibi](./mimari-ve-calisma-prensibi.md) | [Özellikler ve Kullanım Rehberi](./ozellikler-ve-kullanim-rehberi.md) | [Sürümleme Mimarisi](./surumleme-ve-release-mimarisi.md)
 
 ---
 
@@ -36,7 +36,7 @@ cortex bootstrap --target antigravity
 
 Üretilen yerel eklenti dizini (`.agents/plugins/cortex-os/`, `4` dosya):
 
-1. **`.agents/plugins/cortex-os/plugin.json`:** Eklenti kimliği (`name: "cortex-os"`, `displayName`, `version: "3.3.0"`, `description`, `author`, `repository`, `suggestedPrompts`).
+1. **`.agents/plugins/cortex-os/plugin.json`:** Eklenti kimliği (`name: "cortex-os"`, `displayName`, `version: "3.4.1"`, `description`, `author`, `repository`, `suggestedPrompts`).
 2. **`.agents/plugins/cortex-os/mcp_config.json`:** `mcpServers.cortex-os` (`command: "cortex"`, `args: ["mcp-stdio"]`, `env: {"CORTEX_EGRESS_MODE": "cloud_llm"}`).
 3. **`.agents/plugins/cortex-os/hooks.json`:** Doğrudan eklenti kökünde yer alır (**`hooks/hooks.json` alt dizini Antigravity eklentilerinde yasaktır**). Saniye cinsinden zaman aşımlarıyla üç olayı bağlar:
    - `PreInvocation` (`timeout: 5`) -> `cortex hook-agy pre-invocation`
@@ -64,7 +64,7 @@ Hem proje bazlı `.gemini/` kurulumunu hem de taşınabilir Gemini CLI uzantıs�
    - `BeforeTool` (`matcher: "run_shell_command|write_file|replace|edit_file|patch"`, `timeout: 5000`) -> `cortex hook-gemini before-tool`
    - `AfterAgent` (`matcher: "*"`, `timeout: 20000`) -> `cortex hook-gemini after-agent`
 2. **`.gemini/GEMINI.md`:** `< 24 KB` Gemini CLI çalışma alanı yönetişim kuralları.
-3. **`.gemini/extensions/cortex-os/gemini-extension.json`:** Resmi uzantı bildirimi (`name: "cortex-os"`, `version: "3.3.0"`, `contextFileName: "GEMINI.md"`, `mcpServers.cortex-os`).
+3. **`.gemini/extensions/cortex-os/gemini-extension.json`:** Resmi uzantı bildirimi (`name: "cortex-os"`, `version: "3.4.1"`, `contextFileName: "GEMINI.md"`, `mcpServers.cortex-os`).
 4. **`.gemini/extensions/cortex-os/GEMINI.md`:** Uzantı bağlam kuralları.
 5. **`.gemini/extensions/cortex-os/hooks/hooks.json`:** Resmi Gemini CLI uzantı standardı gereği iç içe `hooks/hooks.json` konumunda yer alan `{"hooks": {"BeforeAgent": [...], "BeforeTool": [...], "AfterAgent": [...]}}` tanımı.
 

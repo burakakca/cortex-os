@@ -44,6 +44,10 @@ pub struct DoctorCheckResult {
 pub struct DoctorReport {
     pub status: String,
     pub exit_code: u8,
+    pub version: String,
+    pub build_version: String,
+    pub git_sha: String,
+    pub schema_version: String,
     pub profile: String,
     pub ast_grep: String,
     pub fail_closed_egress: String,
@@ -1237,6 +1241,10 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         DoctorReport {
             status: "failed".to_string(),
             exit_code: fail_code.code(),
+            version: crate::CORTEX_CLI_VERSION.to_string(),
+            build_version: crate::CORTEX_BUILD_VERSION.to_string(),
+            git_sha: crate::CORTEX_GIT_SHA.to_string(),
+            schema_version: cortex_core::CORTEX_SCHEMA_VERSION.to_string(),
             profile: active_quant_profile_id().to_string(),
             ast_grep: ast_grep_label,
             fail_closed_egress: default_egress,
@@ -1253,6 +1261,10 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         DoctorReport {
             status: "ok".to_string(),
             exit_code: EXIT_OK,
+            version: crate::CORTEX_CLI_VERSION.to_string(),
+            build_version: crate::CORTEX_BUILD_VERSION.to_string(),
+            git_sha: crate::CORTEX_GIT_SHA.to_string(),
+            schema_version: cortex_core::CORTEX_SCHEMA_VERSION.to_string(),
             profile: active_quant_profile_id().to_string(),
             ast_grep: ast_grep_label,
             fail_closed_egress: default_egress,
