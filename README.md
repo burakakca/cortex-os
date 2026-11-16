@@ -7,6 +7,9 @@
 - **Doğrulanmış Test ve Kıyaslama Durumu:** `109/109` çalışma alanı testi yeşil (`70` `cortex-cli` + `39` `cortex-core`), `120` PR pilot kıyaslamasında `%1.64` yanlış pozitif oranı (`<= %5.0` tavanı) ve `%100` bastırma / kural yakalama oranı
 - **Lisans:** `Apache-2.0`
 
+> [!TIP]
+> **CORTEX-OS ile İlk Kez mi Tanışıyorsunuz?** Jargonsuz ürün özeti, karşılaştırma tablosu, sıfırdan yeni projelerde (`Greenfield`) 3 dakikada kurulum ve mevcut/eski kod tabanlarına (`Brownfield`) sıfır kesintiyle geçiş yol haritası için **[Ürün Tanıtımı ve Başlangıç Rehberi (`docs/urun-tanitimi-ve-baslangic-rehberi.md`)](docs/urun-tanitimi-ve-baslangic-rehberi.md)** sayfasından başlayın.
+
 ---
 
 ## 1. Yönetici ve Mühendislik Özeti
@@ -203,6 +206,7 @@ cortex doctor --json
 Teknik derinlik, tam CLI referansı ve entegrasyon/izolasyon sözleşmeleri için aşağıdaki Türkçe mühendislik rehberlerine başvurun:
 
 ### Ana Teknik ve Kullanım Rehberleri
+- **[Ürün Tanıtımı ve Başlangıç Rehberi (`docs/urun-tanitimi-ve-baslangic-rehberi.md`)](docs/urun-tanitimi-ve-baslangic-rehberi.md):** İlk kez tanışan geliştiriciler, takım liderleri ve CTO'lar için 30 saniyelik değer önerisi, "Önce vs. Sonra" günlük kriz senaryoları, 4 temel sütun, kapsamlı araç karşılaştırma tablosu, sıfırdan (`Greenfield`) ve mevcut/yıllanmış projelere (`Brownfield` / Monorepo) adım adım geçiş rehberi ve sıkça sorulan sorular.
 - **[Uygulamalı Antigravity (`agy`) & Gemini CLI Demo Rehberi (`docs/gemini-demo-reproduce-rehberi.md`)](docs/gemini-demo-reproduce-rehberi.md):** Boş bir klasörde (`~/cortex-gemini-demo`) sıfırdan örnek bir `checkout-api` mikro-servisi kurarak **`agy` CLI (`/mcp` yerel araç keşfi + `PreInvocation` / `PreToolUse` / `Stop` `.jsonl` su izi)** ve bağımsız `gemini` CLI üzerinde `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_socratic_explain`, `cortex_teach_rule` -> `cortex approve`), `cortex ci-check` (`EXIT 0 / 1 / 78 / 79`), `cortex critic` (`STRIDE-001`) ve `cortex orchestrate` (`EXIT 0 / 80 / 81`) katmanlarının tamamını adım adım yeniden üretme laboratuvarı.
 - **[Mimari ve Çalışma Prensibi (`docs/mimari-ve-calisma-prensibi.md`)](docs/mimari-ve-calisma-prensibi.md):** Çift-SQLite `4 PRAGMA` `WAL` şeması ve tetikleyiciler, `ArcSwap<ActiveSnapshot>` + `DeltaOverlay` kilitsiz `RCU` belleği, `CXSNAP33` `blake3` `SIGKILL` kurtarma protokolü, Fairseq `+1` `multilingual-e5-small` `pread` gömme motoru, tek-sorgulu `FTS5` `BOLA`/`egress_mode` izolasyonu + `2-Hop` graf + `RRF (k=60)`, iki dilli `LanguageProfile` **U-Gate** (`Step 0`, `6` polarite kuralı, kademeli `J_stem`) ve `cortex adr stamp --staged` ADR senkronizasyonu.
 - **[Özellikler ve Kullanım Rehberi (`docs/ozellikler-ve-kullanim-rehberi.md`)](docs/ozellikler-ve-kullanim-rehberi.md):** Kök bayraklar, `CommandInitPolicy` (`StatelessZeroModel` vs `LazyStatefulAllowed`), **22 alt komutun tamamı** için bayrak ve örnekler, kanonik çıkış kodları (`0`, `1`, `64..81`), `+0 MB` Exocortex MCP araçları (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`), `_genesis/constitution.yaml` (`DIL-01..DIL-12`), `.cortex-pack` `3-Hop` Satranç Eleştirmeni (`falsifiable_if`, `confidence >= 0.75`) ve Kör Çift-Ajanlı (`Blind Dual-Agent`) `AST` kural sentezi.
