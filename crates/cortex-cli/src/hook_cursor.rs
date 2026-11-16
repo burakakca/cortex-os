@@ -87,12 +87,22 @@ pub fn format_cursor_stop_output(
     stop_hook_active: bool,
     tier1_violation_count: usize,
 ) -> String {
+    format_cursor_stop_output_with_details(loop_count, stop_hook_active, tier1_violation_count, &[])
+}
+
+pub fn format_cursor_stop_output_with_details(
+    loop_count: u64,
+    stop_hook_active: bool,
+    tier1_violation_count: usize,
+    details: &[String],
+) -> String {
     if loop_count > 0 || stop_hook_active || tier1_violation_count == 0 {
         "{}".to_string()
     } else {
+        let suffix = crate::hook_agy::format_tier1_diagnostic_suffix(tier1_violation_count, details);
         json!({
             "followup_message": format!(
-                "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Please remediate all AST, protected-path tamper, or inline suppression issues before finishing."
+                "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Please remediate all AST, protected-path tamper, or inline suppression issues before finishing{suffix}"
             )
         })
         .to_string()

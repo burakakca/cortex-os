@@ -19,22 +19,24 @@ use cortex_cli::doctor::{DoctorOptions, execute_doctor_checks};
 use cortex_cli::eval_cmd::run_full_evaluation;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use cortex_cli::hook_agy::{
-    decide_stop_action, effective_hook_workspace, evaluate_pre_tool_use_payload,
+    decide_stop_action_with_details, effective_hook_workspace, evaluate_pre_tool_use_payload,
     extract_transcript_utterances, format_pre_invocation_output,
     open_verified_antigravity_transcript, read_bounded_transcript_delta, run_hook_agy_self_test,
-    snapshot_working_tree_tier1_violations,
+    snapshot_working_tree_tier1_violation_details,
 };
 use cortex_cli::hook_claude::{
-    effective_claude_workspace, evaluate_claude_pre_tool_use_json, format_claude_stop_output,
-    format_user_prompt_submit_output, run_hook_claude_self_test,
+    effective_claude_workspace, evaluate_claude_pre_tool_use_json,
+    format_claude_stop_output_with_details, format_user_prompt_submit_output,
+    run_hook_claude_self_test,
 };
 use cortex_cli::hook_cursor::{
     effective_cursor_workspace, evaluate_cursor_before_shell_json, extract_cursor_workspace_roots,
-    format_cursor_stop_output, run_hook_cursor_self_test,
+    format_cursor_stop_output_with_details, run_hook_cursor_self_test,
 };
 use cortex_cli::hook_gemini::{
-    decide_after_agent_action, effective_gemini_workspace, evaluate_before_tool_payload,
-    format_before_agent_output, open_verified_gemini_transcript, run_hook_gemini_self_test,
+    decide_after_agent_action_with_details, effective_gemini_workspace,
+    evaluate_before_tool_payload, format_before_agent_output, open_verified_gemini_transcript,
+    run_hook_gemini_self_test,
 };
 use cortex_cli::ipc::{
     ensure_ws_cap_token_at_path, resolve_client_egress_mode, resolve_default_socket_path,
@@ -1473,17 +1475,22 @@ fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<()>) 
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let violations = if !continuation_active && termination_reason == "NO_TOOL_CALL" {
+            let (violations, details) = if !continuation_active && termination_reason == "NO_TOOL_CALL" {
                 if let Some(ws) = effective_ws_opt.as_deref() {
-                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                    snapshot_working_tree_tier1_violation_details(ws, home_dir_opt.as_deref())
                 } else {
-                    0
+                    (0, Vec::new())
                 }
             } else {
-                0
+                (0, Vec::new())
             };
 
-            let action = decide_stop_action(termination_reason, continuation_active, violations);
+            let action = decide_stop_action_with_details(
+                termination_reason,
+                continuation_active,
+                violations,
+                &details,
+            );
             println!("{}", action.to_json_line());
             ExitCode::from(EXIT_OK)
         }
@@ -1626,17 +1633,22 @@ fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyResource
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let violations = if !stop_hook_active && !continuation_active {
+            let (violations, details) = if !stop_hook_active && !continuation_active {
                 if let Some(ws) = effective_ws_opt.as_deref() {
-                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                    snapshot_working_tree_tier1_violation_details(ws, home_dir_opt.as_deref())
                 } else {
-                    0
+                    (0, Vec::new())
                 }
             } else {
-                0
+                (0, Vec::new())
             };
 
-            let action = decide_after_agent_action(stop_hook_active, continuation_active, violations);
+            let action = decide_after_agent_action_with_details(
+                stop_hook_active,
+                continuation_active,
+                violations,
+                &details,
+            );
             println!("{}", action.to_json_line());
             ExitCode::from(EXIT_OK)
         }
@@ -1734,17 +1746,20 @@ fn run_hook_claude_cli(args: HookClaudeArgs, heavy_gate: &SubcommandLazyResource
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let violations = if !stop_hook_active {
+            let (violations, details) = if !stop_hook_active {
                 if let Some(ws) = effective_ws_opt.as_deref() {
-                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                    snapshot_working_tree_tier1_violation_details(ws, home_dir_opt.as_deref())
                 } else {
-                    0
+                    (0, Vec::new())
                 }
             } else {
-                0
+                (0, Vec::new())
             };
 
-            println!("{}", format_claude_stop_output(stop_hook_active, violations));
+            println!(
+                "{}",
+                format_claude_stop_output_with_details(stop_hook_active, violations, &details)
+            );
             ExitCode::from(EXIT_OK)
         }
         None => {
@@ -1794,19 +1809,24 @@ fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyResource
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
 
-            let violations = if loop_count == 0 && !stop_hook_active {
+            let (violations, details) = if loop_count == 0 && !stop_hook_active {
                 if let Some(ws) = effective_ws_opt.as_deref() {
-                    snapshot_working_tree_tier1_violations(ws, home_dir_opt.as_deref())
+                    snapshot_working_tree_tier1_violation_details(ws, home_dir_opt.as_deref())
                 } else {
-                    0
+                    (0, Vec::new())
                 }
             } else {
-                0
+                (0, Vec::new())
             };
 
             println!(
                 "{}",
-                format_cursor_stop_output(loop_count, stop_hook_active, violations)
+                format_cursor_stop_output_with_details(
+                    loop_count,
+                    stop_hook_active,
+                    violations,
+                    &details
+                )
             );
             ExitCode::from(EXIT_OK)
         }

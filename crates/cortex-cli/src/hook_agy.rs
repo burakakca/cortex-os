@@ -1060,6 +1060,29 @@ impl StopHookDecision {
     }
 }
 
+/// Maximum concise diagnostic items appended to a `Stop` / `AfterAgent` continuation reason.
+pub const MAX_STOP_DIAGNOSTIC_ITEMS: usize = 5;
+
+/// Format up to `MAX_STOP_DIAGNOSTIC_ITEMS` actionable `file:line` / `rule_id` items as a suffix
+/// (`"."` when `details` is empty, `": item1; item2 (+N more)."` when populated).
+pub fn format_tier1_diagnostic_suffix(total_violations: usize, details: &[String]) -> String {
+    let shown: Vec<&str> = details
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.trim().is_empty())
+        .take(MAX_STOP_DIAGNOSTIC_ITEMS)
+        .collect();
+    if shown.is_empty() {
+        return ".".to_string();
+    }
+    let rem = total_violations.saturating_sub(shown.len());
+    if rem > 0 {
+        format!(": {} (+{rem} more).", shown.join("; "))
+    } else {
+        format!(": {}.", shown.join("; "))
+    }
+}
+
 /// Loop-free `Stop` gate: allows at most ONE continuation turn ONLY when
 /// `termination_reason == "NO_TOOL_CALL"` AND `!continuation_active` AND `tier1_violations > 0`.
 pub fn decide_stop_action(
@@ -1067,12 +1090,23 @@ pub fn decide_stop_action(
     continuation_active: bool,
     tier1_violations: usize,
 ) -> StopHookDecision {
+    decide_stop_action_with_details(termination_reason, continuation_active, tier1_violations, &[])
+}
+
+/// Loop-free `Stop` gate including actionable `file:line` & `rule_id` diagnostics when present.
+pub fn decide_stop_action_with_details(
+    termination_reason: &str,
+    continuation_active: bool,
+    tier1_violations: usize,
+    details: &[String],
+) -> StopHookDecision {
     if continuation_active || termination_reason != "NO_TOOL_CALL" || tier1_violations == 0 {
         StopHookDecision::Stop
     } else {
+        let suffix = format_tier1_diagnostic_suffix(tier1_violations, details);
         StopHookDecision::Continue {
             reason: format!(
-                "Tier 1 cortex ci-check kapisi {tier1_violations} ihlal saptadi; lutfen temizle."
+                "Tier 1 cortex ci-check kapisi {tier1_violations} ihlal saptadi; lutfen temizle{suffix}"
             ),
         }
     }
@@ -1239,15 +1273,26 @@ pub fn snapshot_working_tree_tier1_violations(
     workspace_root: &Path,
     home_dir_opt: Option<&Path>,
 ) -> usize {
+    snapshot_working_tree_tier1_violation_details(workspace_root, home_dir_opt).0
+}
+
+/// Snapshot the working tree via a temporary `GIT_INDEX_FILE` (`git add -A && git write-tree`)
+/// without touching `.git/index` and return `(violation_count, concise_details)` (up to
+/// `MAX_STOP_DIAGNOSTIC_ITEMS` items formatted as `[<rule_id>] <file>:<line> (<message>)`,
+/// `[POLICY_TAMPER_DETECTED] <path>`, or `[SUPPRESSION_BYPASS] <file>`).
+pub fn snapshot_working_tree_tier1_violation_details(
+    workspace_root: &Path,
+    home_dir_opt: Option<&Path>,
+) -> (usize, Vec<String>) {
     let head_check = Command::new("git")
         .current_dir(workspace_root)
         .args(["rev-parse", "--verify", "HEAD"])
         .output();
     let Ok(hc) = head_check else {
-        return 0;
+        return (0, Vec::new());
     };
     if !hc.status.success() {
-        return 0;
+        return (0, Vec::new());
     }
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1259,11 +1304,11 @@ pub fn snapshot_working_tree_tier1_violations(
             .unwrap_or(0)
     ));
     if fs::create_dir_all(&tmp_dir).is_err() {
-        return 1;
+        return (1, vec!["[SNAPSHOT_ERROR] failed creating temporary index dir".to_string()]);
     }
     let tmp_index = tmp_dir.join("index");
 
-    let violations = (|| -> usize {
+    let out = (|| -> (usize, Vec<String>) {
         let _ = Command::new("git")
             .current_dir(workspace_root)
             .env("GIT_INDEX_FILE", &tmp_index)
@@ -1276,7 +1321,7 @@ pub fn snapshot_working_tree_tier1_violations(
             .args(["add", "-A"])
             .output();
         if add_out.map(|o| !o.status.success()).unwrap_or(true) {
-            return 1;
+            return (1, vec!["[SNAPSHOT_ERROR] git add -A failed".to_string()]);
         }
 
         let tree_out = Command::new("git")
@@ -1285,17 +1330,23 @@ pub fn snapshot_working_tree_tier1_violations(
             .args(["write-tree"])
             .output();
         let Ok(tree_out) = tree_out else {
-            return 1;
+            return (1, vec!["[SNAPSHOT_ERROR] git write-tree failed".to_string()]);
         };
         if !tree_out.status.success() {
-            return 1;
+            return (1, vec!["[SNAPSHOT_ERROR] git write-tree exited non-zero".to_string()]);
         }
         let snap_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
         if snap_tree.is_empty() {
-            return 1;
+            return (1, vec!["[SNAPSHOT_ERROR] empty git snapshot tree".to_string()]);
         }
 
         let mut count = 0usize;
+        let mut details: Vec<String> = Vec::new();
+        let mut push_detail = |item: String| {
+            if details.len() < MAX_STOP_DIAGNOSTIC_ITEMS {
+                details.push(item);
+            }
+        };
 
         // 1. Check modified/added tracked + untracked paths in `<snap_tree>` vs `HEAD` using
         //    `-c core.quotePath=false` + `-z` NUL-delimited output (`[SERAPH-S4-01]`).
@@ -1328,16 +1379,19 @@ pub fn snapshot_working_tree_tier1_violations(
                                 || is_protected_governance_path(rel, workspace_root, home_dir_opt)
                             {
                                 count += 1;
+                                push_detail(format!("[POLICY_TAMPER_DETECTED] {rel}"));
                             }
                         }
                         Err(_) => {
                             count += 1;
+                            push_detail("[POLICY_TAMPER_DETECTED] <non-utf8-path>".to_string());
                         }
                     }
                 }
             }
             _ => {
                 count += 1;
+                push_detail("[SNAPSHOT_ERROR] git diff --name-only failed".to_string());
             }
         }
 
@@ -1367,10 +1421,12 @@ pub fn snapshot_working_tree_tier1_violations(
                     }
                     let Ok(s) = std::str::from_utf8(raw) else {
                         count += 1;
+                        push_detail("[POLICY_TAMPER_DETECTED] <non-utf8-ignored-path>".to_string());
                         continue;
                     };
                     if s.starts_with('"') || s.ends_with('"') {
                         count += 1;
+                        push_detail(format!("[POLICY_TAMPER_DETECTED] {s}"));
                         continue;
                     }
                     let rel = s.trim_end_matches('/');
@@ -1388,11 +1444,13 @@ pub fn snapshot_working_tree_tier1_violations(
                         || is_protected_governance_path(rel, workspace_root, home_dir_opt)
                     {
                         count += 1;
+                        push_detail(format!("[POLICY_TAMPER_DETECTED] {rel}"));
                     }
                 }
             }
             _ => {
                 count += 1;
+                push_detail("[SNAPSHOT_ERROR] git ls-files --ignored failed".to_string());
             }
         }
 
@@ -1416,13 +1474,18 @@ pub fn snapshot_working_tree_tier1_violations(
                     if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ") {
                         if rest.starts_with('"') {
                             count += 1;
+                            push_detail(format!("[POLICY_TAMPER_DETECTED] {rest}"));
                         }
                     }
                 }
-                count += cortex_core::scan_diff_for_added_suppressions(&diff_str).len();
+                for sup in cortex_core::scan_diff_for_added_suppressions(&diff_str) {
+                    count += 1;
+                    push_detail(format!("[SUPPRESSION_BYPASS] {}", sup.file_path));
+                }
             }
             _ => {
                 count += 1;
+                push_detail("[SNAPSHOT_ERROR] git diff -U0 failed".to_string());
             }
         }
 
@@ -1431,18 +1494,26 @@ pub fn snapshot_working_tree_tier1_violations(
         //    Fail closed (`count += 1`) if `evaluate_tier1_snapshot_ast_diff` returns `Err` (`[SERAPH-S4-03b]`).
         match crate::ci_check::evaluate_tier1_snapshot_ast_diff(workspace_root, "HEAD", &snap_tree) {
             Ok(tier1_report) => {
-                count += tier1_report.blocking_violations.len();
+                for v in &tier1_report.blocking_violations {
+                    count += 1;
+                    let summary = v.message.lines().next().unwrap_or(&v.message).trim();
+                    push_detail(format!(
+                        "[{}] {}:{} ({})",
+                        v.rule_id, v.file_path, v.start_line, summary
+                    ));
+                }
             }
-            Err(_) => {
+            Err(err_msg) => {
                 count += 1;
+                push_detail(format!("[TIER1_EVAL_ERROR] {err_msg}"));
             }
         }
 
-        count
+        (count, details)
     })();
 
     let _ = fs::remove_dir_all(&tmp_dir);
-    violations
+    out
 }
 
 /// Run `cortex hook-agy --self-test` (`DOC-08` & `MP-V33-07..09`).
@@ -1800,6 +1871,65 @@ mod tests {
             evaluate_pre_tool_use_payload(&p_allow, None, None).decision,
             "allow"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn stop_action_and_snapshot_surface_actionable_file_line_and_rule_id() {
+        let tmp = std::env::temp_dir().join(format!(
+            "cx-stop-diag-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(tmp.join(".cortex/rules")).unwrap();
+        fs::create_dir_all(tmp.join("src")).unwrap();
+
+        fs::write(
+            tmp.join(".cortex/rules/raw-sql-concat-ban.yml"),
+            "id: raw-sql-concat-ban\nlanguage: TypeScript\nseverity: error\nmessage: Raw SQL concatenation is forbidden\nrule:\n  pattern: $DB.query($LEFT + $RIGHT)\n",
+        )
+        .unwrap();
+        fs::write(
+            tmp.join("src/routes.ts"),
+            "export function okLookup(db: any, id: string) {\n  return db.query(\"SELECT 1\", [id]);\n}\n",
+        )
+        .unwrap();
+
+        assert!(Command::new("git").current_dir(&tmp).args(["init", "-q"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&tmp).args(["config", "user.email", "t@cortex.local"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&tmp).args(["config", "user.name", "Cortex"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&tmp).args(["add", "-A"]).status().unwrap().success());
+        assert!(Command::new("git").current_dir(&tmp).args(["commit", "-q", "-m", "init"]).status().unwrap().success());
+
+        // Introduce an AST violation on line 5 of `src/routes.ts`.
+        fs::write(
+            tmp.join("src/routes.ts"),
+            "export function okLookup(db: any, id: string) {\n  return db.query(\"SELECT 1\", [id]);\n}\nexport function unsafeLookup(db: any, id: string) {\n  return db.query(\"SELECT * FROM orders WHERE id = \" + id);\n}\n",
+        )
+        .unwrap();
+
+        let (count, details) = snapshot_working_tree_tier1_violation_details(&tmp, None);
+        assert_eq!(count, 1);
+        assert_eq!(details.len(), 1);
+        assert!(
+            details[0].contains("[raw-sql-concat-ban]") && details[0].contains("src/routes.ts:5"),
+            "expected rule_id and file:line in diagnostic detail, got: {:?}",
+            details
+        );
+
+        let stop_dec = decide_stop_action_with_details("NO_TOOL_CALL", false, count, &details);
+        match stop_dec {
+            StopHookDecision::Continue { reason } => {
+                assert!(reason.contains("[raw-sql-concat-ban]"));
+                assert!(reason.contains("src/routes.ts:5"));
+                assert!(reason.contains("Raw SQL concatenation is forbidden"));
+            }
+            StopHookDecision::Stop => panic!("expected Continue on Tier 1 violation"),
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

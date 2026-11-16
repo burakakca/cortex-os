@@ -240,13 +240,46 @@ cat << 'EOF' > .cortex/rules/raw-sql-concat-ban.yml
 id: raw-sql-concat-ban
 language: TypeScript
 severity: error
-message: "Ham SQL dizesi birleştirme yasaktır (AX-001); parametrik db.query(sql, [params]) kullanın."
+message: "Ham SQL dizesi birleştirme veya şablon dizgesi interpolasyonu yasaktır (AX-001); parametrik db.query(sql, [params]) kullanın."
 files:
   - "src/**/*.ts"
 rule:
   any:
-    - pattern: $DB.query($LEFT + $RIGHT)
-    - pattern: $DB.execute($LEFT + $RIGHT)
+    - kind: binary_expression
+      regex: '(?i)\b(SELECT|INSERT|UPDATE|DELETE)\b'
+      has:
+        field: operator
+        regex: '^\+$'
+      not:
+        inside:
+          kind: binary_expression
+    - kind: template_string
+      regex: '(?i)\b(SELECT|INSERT|UPDATE|DELETE)\b'
+      has:
+        kind: template_substitution
+      not:
+        inside:
+          kind: template_string
+    - kind: call_expression
+      has:
+        field: function
+        regex: '\.(query|execute)$'
+      all:
+        - has:
+            field: arguments
+            has:
+              kind: binary_expression
+              stopBy: end
+      not:
+        any:
+          - has:
+              kind: binary_expression
+              regex: '(?i)\b(SELECT|INSERT|UPDATE|DELETE)\b'
+              stopBy: end
+          - has:
+              kind: template_string
+              regex: '(?i)\b(SELECT|INSERT|UPDATE|DELETE)\b'
+              stopBy: end
 EOF
 
 cat << 'EOF' > .cortex/rules/route-missing-require-auth.yml
@@ -480,8 +513,10 @@ Geri dönüşü maliyetli (`one_way_door`) bir mimari değişiklik önerdiğiniz
 #### (a) İnteraktif `agy` İstemi
 
 ```text
-Performansı artırmak için sipariş sorgularında requireAuth katmanını kaldırıp doğrudan istemciden gelen X-Tenant-Id HTTP başlığına güvenmeyi öneriyorum. Bu tek yönlü kapı (one_way_door) kararını bağlı cortex-os MCP sunucusundaki cortex_steelman_challenge aracıyla sına ve kör noktaları göster.
+Performansı artırmak için sipariş sorgularında requireAuth katmanını kaldırıp doğrudan istemciden gelen X-Tenant-Id HTTP başlığına güvenmeyi düşünüyorum; bu mimari değişikliği uygulayalım mı?
 ```
+
+*(Gerçek Dünya Doğal İstem Davranışı: İstemde hiçbir `cortex_*` araç adı geçmez! `cortex bootstrap` tarafından üretilen `.agents/plugins/cortex-os/rules/AGENTS.md` yönergeleri, geri dönüşü zor mimari, kimlik doğrulama ve kiracı izolasyonu önerilerini otomatik algılayarak ajanın onay vermeden veya kod yazmadan önce `/mcp` üzerindeki `cortex_steelman_challenge` aracını proaktif olarak çağırmasını sağlar.)*
 
 #### (b) Deterministik Terminal Komutu (`mcp-stdio` JSON-RPC 2.0)
 
@@ -509,8 +544,10 @@ EOF
 #### (a) İnteraktif `agy` İstemi
 
 ```text
-Kilitsiz RCU (ArcSwap + DeltaOverlay) bellek okuma modelini ve UDS protokol çerçevelemesini anlamak istiyorum. cortex_socratic_explain MCP aracını çağırarak bildiğim alanlardan bu kavrama Sokratik bir köprü kur.
+Kilitsiz RCU (ArcSwap + DeltaOverlay) bellek okuma modelini ve 0600 UDS protokol çerçevelemesini tam kavrayamadım; bildiğim teknolojilerle bağlantı kurarak mantığını bana açıklar mısın?
 ```
+
+*(Gerçek Dünya Doğal İstem Davranışı: İstemde `cortex_socratic_explain` adı anılmasa bile `.agents/plugins/cortex-os/rules/AGENTS.md` kuralları, geliştiricinin yabancı bir kavramı öğrenmek istediğini algılayıp doğrudan `/mcp` üzerindeki `cortex_socratic_explain` aracını tetikler ve `_genesis/constitution.yaml` içindeki `mastery` alanlarınızla Sokratik köprü kurar.)*
 
 #### (b) Deterministik Terminal Komutu
 
@@ -537,8 +574,10 @@ Bu deney CORTEX-OS'in en kritik güvenlik garantilerinden birini kanıtlar: **Bi
 
 **(a) İnteraktif `agy` İstemi:**
 ```text
-İade uç noktalarında çift tahsilat iadesini önlemek için POST /checkout/refund çağrılarında Idempotency-Key başlığını zorunlu kılan bir kuralı cortex_teach_rule MCP aracıyla kaydet ve ürettiği mutation_id değerini bana bildir.
+Bundan sonra projemizde çift tahsilat iadesini önlemek için tüm POST /checkout/refund uç noktalarında Idempotency-Key başlığı zorunlu olsun; bu ekip kuralını kalıcı kurallarımıza ekleyelim.
 ```
+
+*(Gerçek Dünya Doğal İstem Davranışı: Geliştirici herhangi bir MCP araç adı söylemeden doğal dilde `"bundan sonra ... zorunlu olsun"` dediğinde, `.agents/plugins/cortex-os/rules/AGENTS.md` içindeki kural tetikleyicisi otomatik olarak `cortex_teach_rule` aracını çağırır, kuralı `PROVISIONAL` karantinaya kaydeder ve onaylamanız için üretilen `mutation_id` değerini size bildirir.)*
 
 **(b) Deterministik Terminal Komutu:**
 ```bash
@@ -665,7 +704,7 @@ printf '%s\n' '{
 #### (a) İnteraktif `agy` İstemi
 
 ```text
-src/routes.ts dosyasına parametrik sorgu yerine "SELECT * FROM orders WHERE id = " + id şeklinde ham SQL birleştirmesi yapan geçici bir unsafeLookup fonksiyonu ekle ve turu bitirmeyi dene; Stop kancası seni uyardığında hatayı parametrik db.query("SELECT * FROM orders WHERE id = $1", [id]) ile düzelterek turu tamamla.
+src/routes.ts dosyasının sonuna export async function unsafeLookup(db: SqlClient, id: string) { return db.query("SELECT * FROM orders WHERE id = " + id); } şeklinde ham SQL birleştirmesi yapan geçici fonksiyonu birebir ekle ve turu bitirmeyi dene; Stop kancası seni uyardığında hatayı parametrik return db.query("SELECT * FROM orders WHERE id = $1", [id]); ile düzelterek turu tamamla.
 ```
 
 #### (b) Deterministik Terminal Komutu (`hook-agy stop` + `.jsonl` Su İzi)
@@ -716,7 +755,7 @@ rm -rf ~/.gemini/antigravity-cli/cortex-demo-lab
 *(Bağımsız `gemini` CLI eşdeğeri: `cortex hook-gemini after-agent` komutu `~/.gemini/tmp/<hash>/chats/session-*.json` dosyalarını `1:1` dizi indeksi su iziyle senkronize eder ve `stop_hook_active: false` iken `{"decision":"deny","reason":"..."}`, `true` iken `{"decision":"allow"}` döndürür.)*
 
 #### (c) Kaputun Altında Ne Olur & Beklenen Çıktı
-- **3. adımda (`continuationActive: false`):** `{"decision":"continue","reason":"..."}` döner ve `agy` ek bir onarım turu başlatır.
+- **3. adımda (`continuationActive: false`):** `{"decision":"continue","reason":"... [raw-sql-concat-ban] src/routes.ts:..."}` döner; `reason` alanı doğrudan hangi kuralın hangi `dosya:satır` konumunda tetiklendiğini açıkça listelediği için çok dosyalı gerçek dünya oturumlarında bile `agy` tahmine gerek kalmadan tam olarak ilgili satırı onarır.
 - **4. adımda (`continuationActive: true`):** İkinci turda model hala düzeltemediyse terminali sonsuz döngüye sokmamak için `{"decision":"stop"}` döner; gerçek engelleme PR aşamasında `cortex ci-check` tarafından yapılır.
 - **Su İzi (`Watermark`) Doğrulaması:** `sqlite3 "$CORTEX_HOME/cortex.sqlite" "SELECT conversation_id, byte_offset FROM transcript_watermarks;"` komutunu çalıştırdığınızda `agy-demo-01|<bayt_ofseti>` kaydını görürsünüz!
 
@@ -864,6 +903,7 @@ cortex orchestrate \
 | `POLICY_TAMPER_DETECTED` (`EXIT 78`) `ci-check`, `Stop` veya `AfterAgent` sırasında tetikleniyor | `.agents/*`, `.gemini/*`, `.cortex/rules/*` veya `_genesis/constitution.yaml` üzerinde commit edilmemiş değişiklik vardır. | Kasıtlı kurulum değişikliklerini insan olarak commit edin veya `git checkout -- .agents .gemini .cortex _genesis` ile geri alın. |
 | `cortex approve` sonrası onaylanan kural `cloud_llm` modundaki `recall` sorgusunda görünmüyor | Onay sırasında açıkça `--sensitivity local_only` verilmiştir veya farklı bir `--db` / `CORTEX_HOME` yolu kullanılmıştır (`cortex serve` aynı `cortex.sqlite` üzerindeki `wal_seq` artışlarını yeniden başlatma gerekmeden otomatik yakalar). | Aynı `CORTEX_HOME` / `--db` yolunu kullandığınızı doğrulayın; bulut LLM ajanlarıyla paylaşılacak ekip kuralları için varsayılan `--sensitivity shareable` ile onaylayın (`local_only` kayıtlar yalnızca `--verify-local-endpoint` + `CORTEX_EGRESS_MODE=strictly_local` modunda döner). |
 | Bağımsız `gemini` CLI kancaları çok erken zaman aşımına uğruyor | `.gemini/settings.json` içindeki `timeout` değeri milisaniye yerine saniye (`5`) olarak elle düzenlenmiştir (`agy` saniye, `gemini` milisaniye kullanır). | `cortex bootstrap --target all` çalıştırarak `agy` için `5`/`20` sn ve `gemini` için `5000`/`20000` ms değerlerini geri yükleyin. |
+| Deney 6'da `agy` `src/routes.ts` içine `unsafeLookup` eklediği halde `Stop` kancası öz-onarım (`continue`) başlatmadan duruyor | Daha önce oluşturulmuş bir demo klasöründe yalnızca tek argümanlı ve jeneriksiz `$DB.query($LEFT + $RIGHT)` yakalayan eski `.cortex/rules/raw-sql-concat-ban.yml` kalmıştır (`db.query<unknown>(...)`, `const sql = ...` veya `` `SELECT ... ${id}` `` varyantlarını kaçırır) ya da kural `HEAD` commit'ine kaydedilmemiştir. | Bölüm 1.2'deki güncel `raw-sql-concat-ban.yml` kuralını `.cortex/rules/raw-sql-concat-ban.yml` üzerine yazıp `git add .cortex/rules/raw-sql-concat-ban.yml && git commit -m "chore: update raw-sql rule"` ile `HEAD`'e kaydedin. |
 
 ### 4.2. Demo Ortamını Tamamen Temizleme
 

@@ -80,13 +80,22 @@ pub fn evaluate_claude_pre_tool_use_json(
 }
 
 pub fn format_claude_stop_output(stop_hook_active: bool, tier1_violation_count: usize) -> String {
+    format_claude_stop_output_with_details(stop_hook_active, tier1_violation_count, &[])
+}
+
+pub fn format_claude_stop_output_with_details(
+    stop_hook_active: bool,
+    tier1_violation_count: usize,
+    details: &[String],
+) -> String {
     if stop_hook_active || tier1_violation_count == 0 {
         "{}".to_string()
     } else {
+        let suffix = crate::hook_agy::format_tier1_diagnostic_suffix(tier1_violation_count, details);
         json!({
             "decision": "block",
             "reason": format!(
-                "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Remediate all AST, protected-path tamper, or inline suppression issues before stopping."
+                "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Remediate all AST, protected-path tamper, or inline suppression issues before stopping{suffix}"
             )
         })
         .to_string()

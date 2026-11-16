@@ -107,11 +107,26 @@ pub fn decide_after_agent_action(
     continuation_active: bool,
     tier1_violation_count: usize,
 ) -> GeminiAfterAgentOutput {
+    decide_after_agent_action_with_details(
+        stop_hook_active,
+        continuation_active,
+        tier1_violation_count,
+        &[],
+    )
+}
+
+pub fn decide_after_agent_action_with_details(
+    stop_hook_active: bool,
+    continuation_active: bool,
+    tier1_violation_count: usize,
+    details: &[String],
+) -> GeminiAfterAgentOutput {
     if stop_hook_active || continuation_active || tier1_violation_count == 0 {
         GeminiAfterAgentOutput::allow()
     } else {
+        let suffix = crate::hook_agy::format_tier1_diagnostic_suffix(tier1_violation_count, details);
         GeminiAfterAgentOutput::deny(format!(
-            "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Remediate all AST, protected-path tamper, or inline suppression issues before completing this turn."
+            "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Remediate all AST, protected-path tamper, or inline suppression issues before completing this turn{suffix}"
         ))
     }
 }
