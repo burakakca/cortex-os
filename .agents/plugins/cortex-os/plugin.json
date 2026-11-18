@@ -2,6 +2,14 @@
   "author": {
     "name": "Matrix Engineering Team"
   },
+  "description": "Neuro-Symbolic Exocortex, Hybrid Memory Broker & Stateless PR Governance Kernel for Google Antigravity (`agy` CLI, IDE & 2.0).",
+  "displayName": "CORTEX-OS Exocortex & Governance",
   "name": "cortex-os",
-  "repository": "https://github.com/cortex-os/cortex-os"
+  "repository": "https://github.com/cortex-os/cortex-os",
+  "suggestedPrompts": [
+    "Recall verified architectural decisions before modifying a core module",
+    "Run cortex_steelman_challenge on a proposed one-way-door schema change",
+    "Explain unfamiliar module invariants with cortex_socratic_explain"
+  ],
+  "version": "3.4.1"
 }

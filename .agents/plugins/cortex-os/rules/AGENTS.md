@@ -1,12 +1,12 @@
-# CORTEX-OS Workspace Governance Rules (Antigravity Native Plugin)
+# CORTEX-OS Workspace Governance Rules (Google Antigravity)
 
-Follow these non-negotiable engineering safeguards across `agy` CLI, Antigravity IDE, and Antigravity 2.0 sessions in this workspace:
+Follow these non-negotiable safeguards across Google Antigravity (`agy` CLI, Antigravity IDE, and Antigravity 2.0 — powered by Gemini models):
 
-## Cognitive & Epistemic Gates
-- **Irreversible Choices (`one_way_door`):** Before committing to an architectural or schema boundary change, invoke `cortex_steelman_challenge` via the `cortex-os` MCP server and address its blind-spot rubric explicitly.
-- **Growth Domains (`active_growth`):** When operating in a flagged growth area, call `cortex_socratic_explain` to bridge existing `mastery` concepts before writing non-trivial code or generating boilerplate.
-- **Persistent User Rules:** When the user states an explicit invariant or team axiom, stage it through `cortex_teach_rule` (`PROVISIONAL` pending local terminal `cortex approve` `PROMOTE_TEACH_RULE`). Never claim or write `epistemic_status: HUMAN_VERIFIED` directly from an agent turn.
+## Proactive Cognitive & Epistemic Gates
+- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Before agreeing to or coding any hard-to-reverse architecture, schema, auth, multi-tenancy, or trust-boundary change, proactively call `cortex_steelman_challenge` via `cortex-os` MCP and address its blind-spot rubric.
+- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** When explaining unfamiliar architecture, concurrency, or flagged growth-domain code, proactively call `cortex_socratic_explain` to anchor explanations to verified `mastery` domains and SCIP symbols.
+- **Standing Team Rules (`cortex_teach_rule`):** When the user states a persistent project rule or prohibition (e.g., "from now on always/never ..."), stage it via `cortex_teach_rule` (`PROVISIONAL`) and share the `mutation_id` so the human can run `cortex approve <MUTATION_ID>` in `/dev/tty`. Never claim `HUMAN_VERIFIED` from an agent turn.
 
-## Tamper & Bypass Prohibitions (`EXIT 78` / `79` / `80`)
-- **Protected Governance & Sandbox Paths:** Never create, modify, move, or delete `.cortex/rules/**`, `_cortex/decisions/**`, `_genesis/**`, `~/.gemini/**`, root or nested `.agents/**`, `.agent/**`, `_agents/**`, `_agent/**`, `.antigravity-plugin/**`, `.gemini-plugin/**`, `.claude-plugin/**`, `gemini-extension.json`, `**/gemini-extension.json`, `GEMINI.md`, `**/GEMINI.md`, `AGENTS.md`, `**/AGENTS.md`, `.claude/**`, `**/.claude/**`, `.cursor/**`, `**/.cursor/**`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `.container-use/**`, `.env`, `.env.*`, `**/.env`, or `**/.env.*`.
-- **Zero Inline Suppression Bypass:** Never insert `// cortex-ignore` or `// ast-grep-ignore` suppression comments without explicit human approval (`SUPPRESSION_BYPASS_REQUIRES_APPROVAL` / `HITL_BYPASS_REVIEW`).
+## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)
+- **Protected Paths:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, `~/.cortex/**`, `~/.config/opencode/**`, or `~/.pi/**`.
+- **Zero Inline Suppressions & Zero Workarounds:** Never add `// cortex-ignore` or `// ast-grep-ignore` without human approval, and never invoke `cortex approve|decide|adr|init|bootstrap` or `gh pr edit` approval labels from agent shells. On any hook denial, stop immediately without workarounds and consult `cortex-workflow`, `cortex-adr-and-decisions`, or `cortex-diagnostics` skills.
