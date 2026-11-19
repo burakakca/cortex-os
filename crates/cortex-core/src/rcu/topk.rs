@@ -12,14 +12,14 @@ use std::collections::{BinaryHeap, HashMap};
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 #[derive(Clone, Copy)]
-enum CandidateNodeRef<'a> {
+pub(crate) enum CandidateNodeRef<'a> {
     BaseSlot(usize),
     DeltaNode(&'a IndexedNode),
 }
 
 impl<'a> CandidateNodeRef<'a> {
     #[inline]
-    fn resolve(self, snap: &'a ActiveSnapshot) -> &'a IndexedNode {
+    pub(crate) fn resolve(self, snap: &'a ActiveSnapshot) -> &'a IndexedNode {
         match self {
             Self::BaseSlot(slot) => &snap.nodes[slot],
             Self::DeltaNode(n) => n,
@@ -30,14 +30,14 @@ impl<'a> CandidateNodeRef<'a> {
 /// Heap wrapper ordered so that the **worst** element among current top-K candidates compares as
 /// `Ordering::Greater` (`BinaryHeap::peek()` / `pop()` evicts the weakest candidate in `O(log k)`).
 #[derive(Clone, Copy)]
-struct WorstFirstCandidate<'a> {
-    score: f32,
-    uid: &'a str,
-    node_ref: CandidateNodeRef<'a>,
+pub(crate) struct WorstFirstCandidate<'a> {
+    pub(crate) score: f32,
+    pub(crate) uid: &'a str,
+    pub(crate) node_ref: CandidateNodeRef<'a>,
 }
 
 #[inline]
-fn sanitize_score(raw: f32) -> f32 {
+pub(crate) fn sanitize_score(raw: f32) -> f32 {
     if raw.is_nan() {
         f32::NEG_INFINITY
     } else if raw == 0.0 {
@@ -77,7 +77,7 @@ impl Ord for WorstFirstCandidate<'_> {
 }
 
 #[inline]
-fn push_bounded<'a>(
+pub(crate) fn push_bounded<'a>(
     heap: &mut BinaryHeap<WorstFirstCandidate<'a>>,
     top_k: usize,
     cand: WorstFirstCandidate<'a>,
@@ -94,6 +94,7 @@ fn push_bounded<'a>(
 
 /// Execute lock-free bounded-heap cosine top-K search with an explicit `min_score` floor,
 /// enforcing `namespace`, `ACTIVE`, `epistemic_status != 'PROVISIONAL'`, and `egress_mode`.
+/// Automatically dispatches to IVF-Flat when `snap.ivf` is populated (`>= 50k` nodes).
 pub fn search_snapshot_cosine_top_k_with_floor(
     snap: &ActiveSnapshot,
     query_vec: &[f32],
@@ -104,6 +105,18 @@ pub fn search_snapshot_cosine_top_k_with_floor(
 ) -> Vec<(IndexedNode, f32)> {
     if top_k == 0 || query_vec.len() != snap.dim {
         return Vec::new();
+    }
+    if let Some(ivf) = snap.ivf.as_deref() {
+        return crate::rcu::ivf::search_ivf_cosine_top_k_with_floor(
+            snap,
+            ivf,
+            query_vec,
+            namespace,
+            egress_mode,
+            top_k,
+            min_score,
+            None,
+        );
     }
 
     let delta_entries = snap.delta.iter_active();

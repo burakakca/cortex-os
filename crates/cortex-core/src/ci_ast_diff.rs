@@ -26,6 +26,7 @@ use std::collections::{BTreeMap, BTreeSet};
 pub const DEFAULT_MIN_AST_NODES: usize = 15;
 pub const DEFAULT_MIN_NORMALIZED_TOKENS: usize = 25;
 pub const DEFAULT_MAX_FANOUT_FILES: usize = 200;
+pub const MAX_BIPARTITE_DIM: usize = 1024;
 pub const MIN_RENAME_JACCARD: f64 = 0.80;
 pub const MOVED_SYMBOL_MIN_JACCARD: f64 = 0.95;
 pub const MOVED_SYMBOL_MIN_TOKENS: usize = 30;
@@ -656,39 +657,228 @@ pub fn compute_token_multiset_jaccard(a: &[String], b: &[String]) -> f64 {
 // Rule 2 & Rule 4: Exact Kuhn-Munkres (Hungarian) 1-to-1 Max-Weight Bipartite Matcher
 // ============================================================================
 
+struct PreparedTokenBag<'a> {
+    total_len: usize,
+    counts: Vec<(&'a str, usize)>,
+}
+
+fn prepare_token_bag(tokens: &[String]) -> PreparedTokenBag<'_> {
+    if tokens.is_empty() {
+        return PreparedTokenBag {
+            total_len: 0,
+            counts: Vec::new(),
+        };
+    }
+    let mut sorted: Vec<&str> = tokens.iter().map(String::as_str).collect();
+    sorted.sort_unstable();
+    let mut counts: Vec<(&str, usize)> = Vec::with_capacity(sorted.len().min(64));
+    for tok in sorted {
+        if let Some(last) = counts.last_mut() {
+            if last.0 == tok {
+                last.1 += 1;
+                continue;
+            }
+        }
+        counts.push((tok, 1));
+    }
+    PreparedTokenBag {
+        total_len: tokens.len(),
+        counts,
+    }
+}
+
+#[inline]
+fn bag_jaccard_with_threshold(
+    a: &PreparedTokenBag<'_>,
+    b: &PreparedTokenBag<'_>,
+    min_threshold: f64,
+) -> f64 {
+    if a.total_len == 0 && b.total_len == 0 {
+        return 1.0;
+    }
+    if a.total_len == 0 || b.total_len == 0 {
+        return 0.0;
+    }
+    let min_len = a.total_len.min(b.total_len) as f64;
+    let max_len = a.total_len.max(b.total_len) as f64;
+    if (min_len / max_len) + 1e-12 < min_threshold {
+        return 0.0;
+    }
+    let mut ia = 0usize;
+    let mut ib = 0usize;
+    let mut intersection = 0usize;
+    let mut union = 0usize;
+    while ia < a.counts.len() && ib < b.counts.len() {
+        match a.counts[ia].0.cmp(b.counts[ib].0) {
+            std::cmp::Ordering::Equal => {
+                let ca = a.counts[ia].1;
+                let cb = b.counts[ib].1;
+                intersection += ca.min(cb);
+                union += ca.max(cb);
+                ia += 1;
+                ib += 1;
+            }
+            std::cmp::Ordering::Less => {
+                union += a.counts[ia].1;
+                ia += 1;
+            }
+            std::cmp::Ordering::Greater => {
+                union += b.counts[ib].1;
+                ib += 1;
+            }
+        }
+    }
+    while ia < a.counts.len() {
+        union += a.counts[ia].1;
+        ia += 1;
+    }
+    while ib < b.counts.len() {
+        union += b.counts[ib].1;
+        ib += 1;
+    }
+    if union == 0 {
+        0.0
+    } else {
+        (intersection as f64) / (union as f64)
+    }
+}
+
+fn prefilter_bipartite_candidates(
+    base_fns: &[ExtractedAstFunction],
+    head_fns: &[ExtractedAstFunction],
+    base_bags: &[Option<PreparedTokenBag<'_>>],
+    head_bags: &[Option<PreparedTokenBag<'_>>],
+    min_jaccard: f64,
+) -> (Vec<usize>, Vec<usize>) {
+    let mut best_base = vec![-1.0f64; base_fns.len()];
+    let mut best_head = vec![-1.0f64; head_fns.len()];
+
+    for (bi, b_bag_opt) in base_bags.iter().enumerate() {
+        let Some(b_bag) = b_bag_opt.as_ref() else {
+            continue;
+        };
+        for (hi, h_bag_opt) in head_bags.iter().enumerate() {
+            let Some(h_bag) = h_bag_opt.as_ref() else {
+                continue;
+            };
+            let j = bag_jaccard_with_threshold(b_bag, h_bag, min_jaccard);
+            if j >= min_jaccard {
+                if j > best_base[bi] {
+                    best_base[bi] = j;
+                }
+                if j > best_head[hi] {
+                    best_head[hi] = j;
+                }
+            }
+        }
+    }
+
+    let mut ranked_base: Vec<(usize, f64)> = best_base
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, score)| score >= min_jaccard)
+        .collect();
+    ranked_base.sort_by(|&(ai, sa), &(bi, sb)| {
+        sb.total_cmp(&sa)
+            .then_with(|| base_fns[ai].file_path.cmp(&base_fns[bi].file_path))
+            .then_with(|| base_fns[ai].symbol_name.cmp(&base_fns[bi].symbol_name))
+            .then_with(|| ai.cmp(&bi))
+    });
+    ranked_base.truncate(MAX_BIPARTITE_DIM);
+
+    let mut ranked_head: Vec<(usize, f64)> = best_head
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, score)| score >= min_jaccard)
+        .collect();
+    ranked_head.sort_by(|&(ai, sa), &(bi, sb)| {
+        sb.total_cmp(&sa)
+            .then_with(|| head_fns[ai].file_path.cmp(&head_fns[bi].file_path))
+            .then_with(|| head_fns[ai].symbol_name.cmp(&head_fns[bi].symbol_name))
+            .then_with(|| ai.cmp(&bi))
+    });
+    ranked_head.truncate(MAX_BIPARTITE_DIM);
+
+    (
+        ranked_base.into_iter().map(|(i, _)| i).collect(),
+        ranked_head.into_iter().map(|(i, _)| i).collect(),
+    )
+}
+
 /// Solve exact 1-to-1 maximum-weight bipartite matching over `(base_fns, head_fns)` enforcing:
 /// - Rule 1 (`min_ast_nodes >= 15`, `min_normalized_tokens >= 25`),
 /// - Rule 2 (`Jaccard >= min_rename_jaccard` (`0.80`)),
 /// - Rule 4 (`[MOVED_SYMBOL_CANDIDATE]` when cross-file `Jaccard >= 0.95` & `tokens >= 30`).
+///
+/// When `base_fns.len().max(head_fns.len()) > MAX_BIPARTITE_DIM`, deterministically pre-filters
+/// each side to the top [`MAX_BIPARTITE_DIM`] candidates ranked by best-pair Jaccard
+/// (`>= min_rename_jaccard`) with `(file_path, symbol_name)` tie-breaking to bound the
+/// Kuhn-Munkres solver at `O(MAX_BIPARTITE_DIM^3)`.
 pub fn match_renamed_functions_bipartite(
     base_fns: &[ExtractedAstFunction],
     head_fns: &[ExtractedAstFunction],
     cfg: &Tier1AstDiffConfig,
 ) -> (Vec<(usize, usize, f64)>, Vec<MovedSymbolCandidate>) {
-    let n_base = base_fns.len();
-    let n_head = head_fns.len();
+    let n_base_total = base_fns.len();
+    let n_head_total = head_fns.len();
+    if n_base_total == 0 || n_head_total == 0 {
+        return (Vec::new(), Vec::new());
+    }
+
+    let base_bags: Vec<Option<PreparedTokenBag<'_>>> = base_fns
+        .iter()
+        .map(|bf| {
+            bf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens)
+                .then(|| prepare_token_bag(&bf.normalized_tokens))
+        })
+        .collect();
+    let head_bags: Vec<Option<PreparedTokenBag<'_>>> = head_fns
+        .iter()
+        .map(|hf| {
+            hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens)
+                .then(|| prepare_token_bag(&hf.normalized_tokens))
+        })
+        .collect();
+
+    let (selected_base, selected_head): (Vec<usize>, Vec<usize>) =
+        if n_base_total.max(n_head_total) > MAX_BIPARTITE_DIM {
+            prefilter_bipartite_candidates(
+                base_fns,
+                head_fns,
+                &base_bags,
+                &head_bags,
+                cfg.min_rename_jaccard,
+            )
+        } else {
+            ((0..n_base_total).collect(), (0..n_head_total).collect())
+        };
+
+    let n_base = selected_base.len();
+    let n_head = selected_head.len();
     if n_base == 0 || n_head == 0 {
         return (Vec::new(), Vec::new());
     }
 
     let dim = n_base.max(n_head);
-    let mut sim_matrix = vec![vec![0.0f64; n_head]; n_base];
-    let mut weight_matrix = vec![vec![0i64; dim]; dim];
+    let mut sim_matrix = vec![0.0f64; n_base * n_head];
+    let mut weight_matrix = vec![0i64; dim * dim];
 
-    for (bi, bf) in base_fns.iter().enumerate() {
-        if !bf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens) {
+    for (sub_bi, &orig_bi) in selected_base.iter().enumerate() {
+        let Some(b_bag) = base_bags[orig_bi].as_ref() else {
             continue;
-        }
-        for (hi, hf) in head_fns.iter().enumerate() {
-            if !hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens) {
+        };
+        let bf = &base_fns[orig_bi];
+        for (sub_hi, &orig_hi) in selected_head.iter().enumerate() {
+            let Some(h_bag) = head_bags[orig_hi].as_ref() else {
                 continue;
-            }
-            let j = compute_token_multiset_jaccard(&bf.normalized_tokens, &hf.normalized_tokens);
-            sim_matrix[bi][hi] = j;
+            };
+            let j = bag_jaccard_with_threshold(b_bag, h_bag, cfg.min_rename_jaccard);
+            sim_matrix[sub_bi * n_head + sub_hi] = j;
             if j >= cfg.min_rename_jaccard {
                 // Slight tie-break bonus (+1) for same-file matches at identical Jaccard.
-                let same_file_bonus = i64::from(bf.file_path == hf.file_path);
-                weight_matrix[bi][hi] = ((j * 1_000_000.0).round() as i64) * 2 + same_file_bonus;
+                let same_file_bonus = i64::from(bf.file_path == head_fns[orig_hi].file_path);
+                weight_matrix[sub_bi * dim + sub_hi] =
+                    ((j * 1_000_000.0).round() as i64) * 2 + same_file_bonus;
             }
         }
     }
@@ -698,20 +888,23 @@ pub fn match_renamed_functions_bipartite(
     let mut v = vec![0i64; dim + 1];
     let mut p = vec![0usize; dim + 1];
     let mut way = vec![0usize; dim + 1];
+    let mut minv = vec![0i64; dim + 1];
+    let mut used = vec![false; dim + 1];
 
     for i in 1..=dim {
         p[0] = i;
         let mut j0 = 0usize;
-        let mut minv = vec![i64::MAX / 4; dim + 1];
-        let mut used = vec![false; dim + 1];
+        minv.fill(i64::MAX / 4);
+        used.fill(false);
         loop {
             used[j0] = true;
             let i0 = p[j0];
+            let row_off = (i0 - 1) * dim;
             let mut delta = i64::MAX / 4;
             let mut j1 = 0usize;
             for j in 1..=dim {
                 if !used[j] {
-                    let cost = -weight_matrix[i0 - 1][j - 1];
+                    let cost = -weight_matrix[row_off + (j - 1)];
                     let cur = cost - u[i0] - v[j];
                     if cur < minv[j] {
                         minv[j] = cur;
@@ -746,19 +939,21 @@ pub fn match_renamed_functions_bipartite(
         }
     }
 
-    // Extract valid pairs `(bi, hi, jaccard)` where `weight_matrix[bi][hi] > 0`.
+    // Extract valid pairs `(orig_bi, orig_hi, jaccard)` where `weight_matrix[sub_bi][sub_hi] > 0`.
     let mut pairs = Vec::new();
     let mut moved_candidates = Vec::new();
     for j in 1..=dim {
         let i = p[j];
-        if i >= 1 && i <= n_base && j <= n_head && weight_matrix[i - 1][j - 1] > 0 {
-            let bi = i - 1;
-            let hi = j - 1;
-            let jaccard = sim_matrix[bi][hi];
-            pairs.push((bi, hi, jaccard));
+        if i >= 1 && i <= n_base && j <= n_head && weight_matrix[(i - 1) * dim + (j - 1)] > 0 {
+            let sub_bi = i - 1;
+            let sub_hi = j - 1;
+            let orig_bi = selected_base[sub_bi];
+            let orig_hi = selected_head[sub_hi];
+            let jaccard = sim_matrix[sub_bi * n_head + sub_hi];
+            pairs.push((orig_bi, orig_hi, jaccard));
 
-            let bf = &base_fns[bi];
-            let hf = &head_fns[hi];
+            let bf = &base_fns[orig_bi];
+            let hf = &head_fns[orig_hi];
             if bf.file_path != hf.file_path
                 && jaccard >= MOVED_SYMBOL_MIN_JACCARD
                 && bf.normalized_tokens.len() >= MOVED_SYMBOL_MIN_TOKENS
