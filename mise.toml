@@ -32,10 +32,10 @@ lock_versions: dict[str, str] = {}
 for pkg_block in cargo_lock.split("[[package]]"):
     m_name = re.search(r'^name\s*=\s*"([^"]+)"', pkg_block, re.M)
     m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pkg_block, re.M)
-    if m_name and m_ver and m_name.group(1) in {"cortex-core", "cortex-cli"}:
+    if m_name and m_ver and m_name.group(1) in {"cortex-core", "cortex-admin", "cortex-cli"}:
         lock_versions[m_name.group(1)] = m_ver.group(1)
 
-for crate_name in ("cortex-core", "cortex-cli"):
+for crate_name in ("cortex-core", "cortex-admin", "cortex-cli"):
     actual = lock_versions.get(crate_name)
     if actual != ws_ver:
         sys.exit(f"ERROR: Cargo.lock {crate_name} version ({actual}) != Cargo.toml ({ws_ver})")
@@ -73,7 +73,7 @@ if f"schema={schema_ver}" not in out:
 
 print("version-check: OK")
 print(f"  Cargo.toml [workspace.package] : {ws_ver}")
-print(f"  Cargo.lock (core / cli)        : {lock_versions['cortex-core']} / {lock_versions['cortex-cli']}")
+print(f"  Cargo.lock (core / admin / cli): {lock_versions['cortex-core']} / {lock_versions['cortex-admin']} / {lock_versions['cortex-cli']}")
 print(f"  CHANGELOG.md latest header     : {cl_ver}")
 print(f"  CORTEX_SCHEMA_VERSION          : {schema_ver}")
 print(f"  target/release/cortex          : {out}")
@@ -295,7 +295,7 @@ if len(sec_lines) == 2:
     sec_lines.extend(["### Değişenler (Changed)", f"- Bakım ve sürüm hazırlığı v{new_ver}.", ""])
 new_section = "\n".join(sec_lines) + "\n"
 
-m_first_rel = re.search(r"^## \[", cl_text, re.M)
+m_first_rel = re.search(r"^## \[[0-9]", cl_text, re.M)
 if m_first_rel:
     cl_updated = cl_text[: m_first_rel.start()] + new_section + cl_text[m_first_rel.start() :]
 else:

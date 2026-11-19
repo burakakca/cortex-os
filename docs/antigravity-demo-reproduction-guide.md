@@ -349,7 +349,7 @@ cd ~/cortex-antigravity-demo
 agy
 ```
 
-Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all 4 Exocortex tools (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`).
+Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all 4 Exocortex tools (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`) and 5 workflow prompts (`prompts/list` / `prompts/get`).
 
 ---
 
@@ -570,12 +570,41 @@ git checkout -- src/db.ts
 
 ---
 
+## Experiment 8 (Optional) — Phase P1 & P2 Spot-Checks (Prompts, Audit Ledger, Static Portal & Self-Hosted Relay)
+
+All commands below reuse your `$CORTEX_HOME` demo state safely without touching global `~/.cortex`:
+
+```bash
+# 1. Inspect the 5 MCP workflow prompts over stdio (prompts/list)
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26","capabilities":{}}}' \
+  '{"jsonrpc":"2.0","id":2,"method":"prompts/list"}' \
+  | cortex mcp-stdio --workspace "$PWD"
+
+# 2. Render an ANSI-free governance dashboard snapshot, FinOps report & read-only consolidation check
+cortex tui --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --events-db "$CORTEX_HOME/events.sqlite" --snapshot
+cortex stats tokens --workspace "$PWD" --events-db "$CORTEX_HOME/events.sqlite" --json
+cortex consolidate --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
+
+# 3. Verify the tamper-evident BLAKE3 audit chain & build the zero-CDN static ADR portal (`local_only` excluded)
+cortex audit verify --events-db "$CORTEX_HOME/events.sqlite" --json
+cortex adr site --out /tmp/cortex-demo-portal --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
+
+# 4. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`)
+OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
+  --runner direct-test \
+  --cmd 'printf "leaked=%s\n" "${OPENAI_API_KEY:-stripped}"' \
+  --redact-secrets \
+  --base HEAD --cortex-home "$CORTEX_HOME" --db "$CORTEX_HOME/cortex.sqlite" --json
+```
+
+---
+
 ## Section 4 — Cleanup & Troubleshooting
 
 ```bash
 # Stop cortex serve in Terminal 1 with Ctrl+C, then remove temporary demo files:
 cd ~
-rm -rf ~/cortex-antigravity-demo /tmp/cortex-demo-runtime
+rm -rf ~/cortex-antigravity-demo /tmp/cortex-demo-runtime /tmp/cortex-demo-portal
 ```
 
 ---

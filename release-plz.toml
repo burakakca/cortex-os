@@ -23,6 +23,13 @@ git_tag_enable = false
 git_release_enable = false
 
 [[package]]
+name = "cortex-admin"
+semver_check = true
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
+
+[[package]]
 name = "cortex-cli"
 semver_check = false
 changelog_path = "CHANGELOG.md"

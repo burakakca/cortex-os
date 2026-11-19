@@ -68,7 +68,7 @@ CORTEX-OS strictly separates **product release versioning** from **storage/wire 
 | **Axis 2: Storage & Wire Schema** | `crates/cortex-core/src/schema.rs` & `serve.rs` | **`3.3.0-FINAL`** *(lockfile `3.3.0`)* | `CORTEX_SCHEMA_VERSION`, `PROTOCOL_VERSION`, `SCHEMA_VERSION`, `cortex_meta.schema_version`, `CXSNAP34`/`CXSNAP33`/`CXEMB33` headers, `toolchains.lock.json` | **Only** when a backward-incompatible SQLite schema or `0600` UDS wire migration is required. |
 
 > [!IMPORTANT]
-> **Zero-Breakage Binary Upgrade Guarantee:** Because Axis 2 (`3.3.0-FINAL`) stays decoupled, upgrading `cortex` across `3.3.0 -> 3.4.0 -> 3.4.1` works seamlessly with existing `~/.cortex/cortex.sqlite`, `cortex_code.sqlite`, `events.sqlite`, and `snapshot.bin` files with zero data loss.
+> **Zero-Breakage Binary Upgrade Guarantee:** Because Axis 2 (`3.3.0-FINAL`) stays decoupled, upgrading `cortex` across `3.3.0 -> 3.4.0 -> 3.4.1` works seamlessly with existing `~/.cortex/cortex.sqlite`, `cortex_code.sqlite`, `events.sqlite` (including the `audit_ledger` table), `relay.sqlite`, and `snapshot.bin` files with zero data loss.
 
 ---
 
@@ -114,9 +114,9 @@ Root [`cliff.toml`](../cliff.toml) deterministically maps Git history into SemVe
 
 ### 3.3 Layer 3 — `release-plz.toml` & CI Release-PR Automation
 
-Root [`release-plz.toml`](../release-plz.toml) manages `cortex-core` and `cortex-cli` atomically:
-- **`version_group = "cortex-os"`:** Keeps `cortex-core` and `cortex-cli` locked to `[workspace.package].version`.
-- **AST-Level API Breaking Gate (`semver_check = true`):** `cargo-semver-checks` catches accidental `pub` API breakage in `cortex-core` before tagging a `PATCH`/`MINOR` release (`cortex-cli` sets `semver_check = false` as a binary crate).
+Root [`release-plz.toml`](../release-plz.toml) manages `cortex-core`, `cortex-admin`, and `cortex-cli` atomically:
+- **`version_group = "cortex-os"`:** Keeps `cortex-core`, `cortex-admin`, and `cortex-cli` locked to `[workspace.package].version`.
+- **AST-Level API Breaking Gate (`semver_check = true`):** `cargo-semver-checks` catches accidental `pub` API breakage in library crates `cortex-core` and `cortex-admin` before tagging a `PATCH`/`MINOR` release (`cortex-cli` sets `semver_check = false` as a binary crate).
 - **Unified Tagging (`git_tag_name = "v{{ version }}"`):** Emits clean workspace tags (`v3.4.1`).
 
 #### GitHub Actions Workflow Template (`.github/workflows/release-plz.yml`)
@@ -184,7 +184,7 @@ jobs:
 
 [`mise.toml`](../mise.toml) provides three deterministic local release tasks:
 
-1. **`mise run version-check` (5-Surface Parity Gate):** Verifies exact match across `Cargo.toml`, `Cargo.lock` (`cortex-core` + `cortex-cli`), top numbered `## [X.Y.Z]` header in `CHANGELOG.md`, `CORTEX_SCHEMA_VERSION` (`3.3.0-FINAL`), and `./target/release/cortex --version`.
+1. **`mise run version-check` (5-Surface Parity Gate):** Verifies exact match across `Cargo.toml`, `Cargo.lock` (`cortex-core` + `cortex-admin` + `cortex-cli`), top numbered `## [X.Y.Z]` header in `CHANGELOG.md`, `CORTEX_SCHEMA_VERSION` (`3.3.0-FINAL`), and `./target/release/cortex --version`.
 2. **`mise run next-version` (Read-Only SemVer Calculator):** Analyzes Conventional Commits since the latest `v*` tag without mutating any file.
 3. **`mise run release-prep [auto|patch|minor|major]` (Atomic Local Release Runner):**
    1. Verifies clean Git working tree (`git status --porcelain`).

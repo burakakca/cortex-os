@@ -1,6 +1,6 @@
 # CORTEX-OS Epistemic Acceptance Gates & Team ADR Governance
 
-- **Document Scope:** Epistemic Trust Tiers (`PROVISIONAL` -> `HUMAN_VERIFIED` -> `CONSTITUTIONAL`), `/dev/tty` 4-Digit Human Presence PIN, `_genesis/maintainers.toml` Ed25519/SSHSIG Team Verification, Bilingual `U-Gate` Acceptance Filtering, Hook & PR Enforcement Gates (`EXIT 78/79/80`), `DOC-09` MCP Scanning, and Quantitative `cortex eval` Benchmark Gates
+- **Document Scope:** Epistemic Trust Tiers (`PROVISIONAL` -> `HUMAN_VERIFIED` -> `CONSTITUTIONAL`), `/dev/tty` 4-Digit PIN & WebAuthn UV, M-of-N Quorum, `policy.lock.json` Strictness Ratchet, `_genesis/maintainers.toml` Ed25519/SSHSIG & External ADR Lock, Signed Rule/ADR Cartridges, Tamper-Evident `BLAKE3` `audit_ledger`, Self-Hosted E2EE Relay Quarantine, Bilingual `U-Gate`, Hook/PR Gates (`EXIT 78/79/80`), `DOC-09`, and `cortex eval` Benchmarks
 - **Product / Schema Version:** `v3.4.1` (`schema=3.3.0-FINAL`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Contributing](../CONTRIBUTING.md)
 
@@ -22,13 +22,13 @@ CORTEX-OS separates *candidate observations* from *authoritative team knowledge*
 
 ---
 
-## 2. `/dev/tty` 4-Digit Human Presence PIN (`tty_challenge.rs`)
+## 2. `/dev/tty` 4-Digit Human Presence PIN (`tty_challenge.rs`) & WebAuthn UV (`cortex ui`)
 
-Every mutating human-authority CLI command—`cortex approve`, `cortex decide`, and `cortex adr`—requires physical human presence at a controlling terminal (`/dev/tty`):
+Every mutating human-authority CLI command—`cortex approve`, `cortex reject`, `cortex decide`, and `cortex adr` (`stamp`/`adopt`/`revoke`/`add`)—plus sensitive team/maintenance mutations (`cortex rules pack install`, `cortex consolidate --stage`, `cortex sync push|shred`) blocks automated subagent sessions (`CORTEX_ORIGIN_TRACE_ID` non-empty -> `EXIT 78` / error), and local HITL promotion/rejection requires physical human presence at a controlling terminal (`/dev/tty`) or hardware-backed WebAuthn user verification (`cortex ui`):
 
-1. **Automated Subagent Rejection (`SelfCorroborationForbidden`):** If `CORTEX_ORIGIN_TRACE_ID` is non-empty in the environment, the command aborts immediately before opening `/dev/tty`.
-2. **4-Digit CSPRNG PIN Challenge:** `verify_human_tty_presence` opens `/dev/tty` (`O_RDWR | O_NOFOLLOW`), displays the action label and target summary alongside a freshly generated 4-digit CSPRNG code, and requires the human operator to echo the code from `/dev/tty`.
-3. **Channel Attestation (`hitl_approvals`):** Upon match, the approval is logged with `channel = "tty_pin_verified"` in `hitl_approvals` (`schema_migrations` `v1`).
+1. **Automated Subagent Rejection (`SelfCorroborationForbidden`):** If `CORTEX_ORIGIN_TRACE_ID` is non-empty in the environment, mutating approval, ADR import, rule-pack installation, consolidation staging, and relay push/shred commands abort immediately before opening `/dev/tty`.
+2. **4-Digit CSPRNG PIN Challenge & Loopback WebAuthn P-256 UV:** `verify_human_tty_presence` opens `/dev/tty` (`O_RDWR | O_NOFOLLOW`), displays the action label and target summary alongside a freshly generated 4-digit CSPRNG code, and requires the human operator to echo the code from `/dev/tty`. In `cortex ui` (loopback-only), `one_way_door` / `CONSTITUTIONAL` approvals accept WebAuthn P-256 user-verified assertions or `/dev/tty` PIN.
+3. **M-of-N Reviewer Quorum & Channel Attestation (`hitl_approvals`):** `_genesis/maintainers.toml` (plus optional `cortex approve --quorum <M>`) enforces M-of-N distinct human reviewers (`quorum_one_way_door` defaults to `2` when `>= 2` active maintainers exist); each distinct approval or `cortex reject --reason` records `channel` (`tty_pin_verified`, `webauthn_uv`) in `hitl_approvals` (`schema_migrations` `v1`).
 4. **Hermetic Test Isolation:** `CORTEX_INTERNAL_TEST_TTY_BYPASS=1` is honored **only** when the target SQLite path resides inside the OS temporary directory (`/tmp` / `std::env::temp_dir()`); real `$HOME/.cortex/cortex.sqlite` databases can never be bypassed by environment variables.
 
 ---
@@ -43,11 +43,14 @@ Maintainers register `ssh-ed25519` public keys in `_genesis/maintainers.toml` (`
 ### 3.2 `SSHSIG` Verification & Team Workflows
 - **`cortex adr stamp --staged`:** Verifies staged `docs/adr/*.md` files (`O_NOFOLLOW` + partial-staging `MM` check) and records canonical `SHA-256` / `BLAKE3` digests.
 - **Cryptographic Team Signature (`cortex_sig`):** `sync_markdown_file_readonly` verifies `cortex_sig` (`SSHSIG` via `ssh-keygen -Y verify` over canonical `(uid, stamped_blake3)`) against active keys in `_genesis/maintainers.toml`. Valid maintainer-signed ADRs are accepted directly as `HUMAN_VERIFIED`; unsigned or external PR modifications automatically downgrade to `PROVISIONAL`.
-- **Team Lifecycle Subcommands:**
+- **Team Lifecycle, Policy Ratchet & Registry Subcommands:**
+  - `cortex init --template <strict|balanced|startup> --parent-policy <PATH> --write-policy-lock`: Applies monotonic strictness inheritance (`PolicyControls` ratchet rejecting child relaxations) and seals `_genesis/constitution.yaml` + `.cortex/rules/*.yml` `BLAKE3` digests in `policy.lock.json` (`EXIT 78` on drift).
+  - `cortex adr add <SOURCE>`, `cortex adr lint [<PATH>]`, `cortex adr update`, `cortex adr audit`: Imports external/Git ADRs strictly into `PROVISIONAL` quarantine (`<= 64 KiB`, strips untrusted external stamps/signatures), checks for Trojan-Source Bidi controls and prompt injection, and verifies `_cortex/adr.lock` `BLAKE3` digests (`EXIT 78` on tamper).
   - `cortex adr adopt <PATH_OR_UID>`: Adopts a reviewed or maintainer-signed ADR into local `HUMAN_VERIFIED` memory.
   - `cortex adr revoke <UID_OR_PATH> --reason <STR>`: Deprecates an outdated decision cleanly (`ACTIVE -> DEPRECATED`) so agents receive `<revoked_decisions>` warnings instead of resurrecting it.
-  - `cortex export-rule <UID>` & `cortex rules lint`: Exports shareable rules for Git PR review and validates `.cortex/rules/*.yml` against `ast-grep-core` without mutating state.
-  - `cortex feedback <UID> --useful|--noisy`: Captures developer signal in `events.sqlite` to refine rule retrieval ranking.
+  - `cortex export-rule <UID>`, `cortex rules lint`, & `cortex rules pack verify|install <PACK>`: Exports shareable rules for Git PR review, validates `.cortex/rules/*.yml` cleanly, and verifies `<= 512 KiB` signed rule/ADR cartridges (`100%` `must_catch` + `0` `must_pass` false positives in `ast-grep-core`) while quarantining installed ADRs as `PROVISIONAL` (`CORTEX_ORIGIN_TRACE_ID` blocked with `EXIT 78`).
+  - `cortex feedback [<UID>] [--from-sarif <SARIF_PATH>] [--useful|--noisy]`: Captures developer signal in `events.sqlite` or ingests dismissed/flagged `SARIF 2.1.0` findings into `PROVISIONAL` rule candidates via `outbox_queue`.
+  - **Self-Hosted Sync, Audit & Consolidation Gates (`P2`):** `cortex audit verify|export` validates the contiguous `BLAKE3` hash chain in `events.sqlite` (`audit_ledger`, `EXIT 78` on gap/tamper; `O_NOFOLLOW` JSONL export); `cortex sync push|pull|shred` blocks `local_only` egress/ingress (`LOCAL_ONLY_EGRESS_FORBIDDEN`), enforces maintainer M-of-N signatures, branches split-brain edits to `<uid>::conflict::<8hex>` (`PROVISIONAL` + `pending_hitl_mutations`), and supports DEK crypto-shredding (`RedactedTombstone`); `cortex consolidate` defaults to read-only dry-run and gates `--stage` against subagents (`EXIT 78`).
 
 ---
 

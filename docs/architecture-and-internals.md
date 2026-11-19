@@ -1,7 +1,7 @@
 # CORTEX-OS Architecture and Internal Mechanics
 
 - **Document Scope:** Internal Data Structures, Dual-SQLite + `events.sqlite` + `relay.sqlite` Schema, Tamper-Evident `BLAKE3` `audit_ledger`, Lock-Free `RCU` Memory Engine (`CXEMB33` / `CXSNAP34` + `IVF`), Hybrid Retrieval (`1200`-token TR/EN BPE Budget, `path_globs` `1.25x` Boost & Delta Dedup), Bilingual `U-Gate`, `policy.lock.json` Strictness Ratchet, Self-Hosted `Cortex Relay` E2EE Sync & DEK Crypto-Shredding, Signed Rule/ADR Cartridges, and Maintainer-Verified ADR Sync
-- **Product / Schema Version:** `v3.4.1` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"` — `crates/cortex-core` & `crates/cortex-cli`)
+- **Product / Schema Version:** `v3.4.1` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"` — `crates/cortex-core`, `crates/cortex-admin` & `crates/cortex-cli`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
 
 ---

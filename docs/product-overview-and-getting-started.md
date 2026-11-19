@@ -65,19 +65,22 @@ Naive memory tools that save every chat sentence turn into noise within weeks: a
 - **Revoked Decision Memory:** Deprecated rules are never deleted (`PHYSICAL_DELETE_FORBIDDEN`); query-relevant revoked decisions surface in `<revoked_decisions>` (`<= 20%` of body budget) so agents do not resurrect retired anti-patterns.
 - **Stateless Offline Fallback:** Even if `cortex serve` is stopped, hooks fall back cleanly to **Stateless Read-Only** mode, reading `_genesis/constitution.yaml` and stamped `docs/adr/*.md` directly from Git.
 
-### Pillar 2 — Active Cognitive Partner (`Exocortex`: Steelman, Socratic Bridge & Teach Rule)
-CORTEX-OS equips your agent with four cognitive tools over `+0 MB` extra-RAM `cortex mcp-stdio`:
+### Pillar 2 — Active Cognitive Partner (`Exocortex`: Steelman, Socratic Bridge, Teach Rule & Prompts)
+CORTEX-OS equips your agent with **4 MCP tools** and **5 MCP workflow prompts** (`prompts/list` & `prompts/get`) over `+0 MB` extra-RAM `cortex mcp-stdio`:
 - **Devil's Advocate (`cortex_steelman_challenge`):** Challenges `one_way_door` designs (database schemas, auth boundaries, payment flows) with your constitution and past incidents before code is written.
 - **Proactive Socratic Bridge (`cortex_socratic_explain` — ON by default):** Guides developers through unfamiliar or `active_growth` domains using analogies anchored to their existing `mastery` skills and `SCIP` symbols (use `--profile lean` during bootstrap if you prefer minimal directive overhead).
-- **Zero-Clutter Rule Teaching (`cortex_teach_rule` -> `cortex approve`):** When you tell your agent *"Enforce idempotency keys on all payment webhooks,"* it stages the rule safely inside `cortex.sqlite` without dirtying `.cortex/rules/` (`draft_rule_path: null`). Approving with `cortex approve <MUTATION_ID>` propagates live via `wal_seq` into `ArcSwap<ActiveSnapshot>` with zero daemon restart.
+- **Zero-Clutter Rule Teaching (`cortex_teach_rule` -> `cortex approve`):** When you tell your agent *"Enforce idempotency keys on all payment webhooks,"* it stages the rule safely inside `cortex.sqlite` without dirtying `.cortex/rules/` (`draft_rule_path: null`). Approving with `cortex approve <MUTATION_ID>` (or M-of-N `--quorum` / `cortex reject --reason`) propagates live via `wal_seq` into `ArcSwap<ActiveSnapshot>` with zero daemon restart.
+- **5 Reusable MCP Prompt Workflows (`prompts/list` & `prompts/get`):** Exposes `cortex-steelman`, `cortex-teach-rule`, `cortex-adr-draft`, `cortex-socratic`, and `cortex-consolidate-review` for on-demand invocation across IDE/CLI clients.
 
 ### Pillar 3 — Smart PR & Code Gate (`ci-check` & `3-Hop` Chess Critic)
 - **Legacy-Friendly `Tier 1` Gate:** Uses a `git cat-file --batch` pipeline (`< 120 MB` RSS, `P95 <= 8s` local warm binary) to inspect only net-new AST patterns in the PR diff, tolerating legitimate refactors via Kuhn-Munkres reconciliation while blocking short-wrapper disguises.
-- **Multi-Hop Call Graph Verification (`Tier 2 SCIP` & `3-Hop` Critic):** Queries `scip_symbols_fts` and `cortex_code.sqlite` to prove whether a PR opens an unauthenticated `<= 5`-hop path (`RISK-019-SCIP`) from a public entrypoint to a sensitive sink, exporting `SARIF 2.1.0`.
+- **Multi-Hop Call Graph Verification (`Tier 2 SCIP` & `3-Hop` Critic):** Queries `scip_symbols_fts` and `cortex_code.sqlite` (supporting sharded SCIP call-graph merging via `--base-scip-shard` / `--head-scip-shard`) to prove whether a PR opens an unauthenticated `<= 5`-hop path (`RISK-019-SCIP`) from a public entrypoint to a sensitive sink, exporting `SARIF 2.1.0`.
 
-### Pillar 4 — Safe Autonomous Cage (`orchestrate` & Live Hooks)
-- **Sub-15 ms Live Hooks (`StatelessZeroModel`):** Inspect shell commands and file edits before execution—blocking touches to `.env*`, `.git`, harness plugins, symlink escapes, and agent governance bypasses (`EXIT 78`).
-- **Isolated Subagent Loop (`cortex orchestrate`):** Runs subagents (`agy`, `claude`, `codex`, `opencode run`, `pi -p`) inside `0400` `srt` or `UID 1000` `container-use` sandboxes, verifies diffs over a temporary `GIT_INDEX_FILE`, allows at most `2` mechanical repair loops, and trips `EXIT 81` (`NEEDS_HUMAN_INTERVENTION`) instead of burning tokens infinitely.
+### Pillar 4 — Safe Autonomous Cage, Admin Surfaces & Self-Hosted Team Sync
+- **Sub-15 ms Live Hooks (`StatelessZeroModel`):** Inspect shell commands and file edits before execution—blocking touches to `.env*`, `.git`, harness plugins, symlink escapes, and agent governance bypasses (`EXIT 78`). Initialized workspaces receive a once-per-session offline notice (`GAP-08`) when `cortex serve` is stopped and no local snapshot exists, while bare repositories stay silent (`{}`). Optional `--git-hooks` / `--force-git-hooks` install managed `pre-commit` and `pre-push` guards.
+- **Isolated Subagent Loop (`cortex orchestrate`):** Runs subagents (`agy`, `claude`, `codex`, `opencode run`, `pi -p`) inside `0400` `srt` or `UID 1000` `container-use` sandboxes (with optional detached `--worktree`, `--from-sarif` repair seeding, `--resume <TRACE_ID>` `0600` checkpoints, and `--redact-secrets` / `--allow-secret-env`), verifies diffs over a temporary `GIT_INDEX_FILE`, allows at most `--max-retries 2` mechanical repair loops, and trips `EXIT 81` (`NEEDS_HUMAN_INTERVENTION`) instead of burning tokens infinitely.
+- **Local Governance Consoles, Maintenance & Audit (`P1` / `P2`):** `cortex tui` (4-tab terminal dashboard + `--snapshot`/`--json`), loopback-only `cortex ui` (WebAuthn P-256 or `/dev/tty` PIN), `cortex stats tokens`, `cortex gc`, `cortex consolidate` (dry-run duplicate & stale review detector), `cortex adr site` (zero-CDN static HTML/JSON portal), `cortex rules pack verify|install`, and tamper-evident `BLAKE3` `audit verify|export`.
+- **Self-Hosted Team Relay & E2EE Sync (`cortex relay serve` & `cortex sync push|pull|shred`):** Loopback-first HTTP/1.1 `relay.sqlite` team server (`--allow-non-loopback` requires `--token`) with pure-Rust `BLAKE3` XOF + Encrypt-then-MAC E2EE envelopes, `0600` DEK crypto-shredding, strict `local_only` egress/ingress blocking, and split-brain `::conflict::` quarantine. Per **`AX-003`**, multi-tenant SaaS billing, external IdP/OIDC login, and commercial SaaS hosting remain excluded.
 
 ---
 
@@ -168,7 +171,7 @@ Existing 10-year-old repositories are never blocked by pre-existing technical de
    git add docs/adr/
    cortex adr stamp --staged
    ```
-   Teams using maintainer signing (`_genesis/maintainers.toml`) can adopt or revoke team ADRs via `cortex adr adopt` and `cortex adr revoke`.
+   Teams using maintainer signing (`_genesis/maintainers.toml`) can adopt, revoke, or import external team ADRs via `cortex adr adopt`, `cortex adr revoke`, `cortex adr add|lint|update|audit`, publish a static zero-CDN portal via `cortex adr site`, convert EARS specs via `cortex spec to-adr`, enforce hierarchical `policy.lock.json` ratchets via `cortex init --template <strict|balanced|startup> --parent-policy <PATH> --write-policy-lock`, generate SCIP devcontainers (`cortex devcontainer init`), and focus retrieval on active files via `cortex recall <QUERY> --active-path <GLOB>`.
 3. **Only Net-New Violations Fail `ci-check`:** `4`-rule Kuhn-Munkres AST reconciliation exempts moved/renamed legacy code while blocking short-wrapper evasions.
 4. **Partial-Clone CI (`filter: blob:none`):** Runs `Tier 1` in `< 15s` and `< 120 MB` RSS in GitHub Actions without downloading full Git blob history.
 
@@ -185,8 +188,8 @@ External contributors forking your repository do not need team maintainer keys, 
 | Developer Tool | Bootstrap Target | Integration & Protection |
 | :--- | :--- | :--- |
 | **Google Antigravity** (`agy` CLI · Antigravity IDE · Antigravity 2.0 — powered by Gemini models) | `--target antigravity` | Installs `.agents/plugins/cortex-os/` (`mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/`). Protects `PreInvocation`, `PreToolUse`, and `Stop`. *(Note: Consumer Gemini CLI retired June 18, 2026; enterprise/Vertex setups use isolated `--target gemini-legacy`.)* |
-| **Claude Code** (`claude`) | `--target claude` | Generates `.mcp.json`, `.claude/settings.json`, `.claude/CLAUDE.md`, and `.claude/skills/`. Hooks `UserPromptSubmit`, `PreToolUse`, and `Stop`. |
-| **Cursor** (`cursor`) | `--target cursor` | Generates `.cursor/mcp.json`, `.cursor/hooks.json` (`failClosed: true`), and `.cursor/rules/cortex-os.mdc`. |
+| **Claude Code** (`claude`) | `--target claude` | Generates `.mcp.json`, `.claude/settings.json`, `.claude/CLAUDE.md`, and `.claude/skills/`. Hooks `UserPromptSubmit`, `PreToolUse`, `Stop`, and `SubagentStop`. |
+| **Cursor** (`cursor`) | `--target cursor` | Generates `.cursor/mcp.json`, `.cursor/hooks.json` (`failClosed: true`), `.cursor/rules/cortex-os.mdc`, and path-scoped `.cursor/rules/cortex-adr.mdc`. |
 | **OpenCode** (`opencode`) | `--target opencode` | Generates `opencode.json`, `.opencode/plugins/cortex-os.ts` (`tool.execute.before`), and `.opencode/skills/`. |
 | **Pi Coding Agent** (`pi`) | `--target pi` | Generates `.pi/mcp.json`, `.pi/extensions/cortex-os.ts` (`before_agent_start`, `tool_call`, `agent_end`), and `.pi/skills/`. |
 | **CI/CD & Automation** | `cortex ci-check` / `orchestrate` | `StatelessZeroModel` (`< 120 MB` RSS) PR gate with `SARIF 2.1.0` and `0400` `srt` / `UID 1000` `container-use` subagent loops. |
@@ -213,7 +216,7 @@ External contributors forking your repository do not need team maintainer keys, 
 ### Frequently Asked Questions (FAQ)
 
 1. **Does my code or memory ever go to a CORTEX-OS cloud?**
-   **No.** `cortex.sqlite`, `cortex_code.sqlite`, `events.sqlite`, and `multilingual-e5-small` run `100%` locally (`$0`, zero telemetry). Decisions marked `--sensitivity local_only` are filtered out at the SQLite `FTS5 JOIN` query layer and never sent to `cloud_llm` agents.
+   **No.** `cortex.sqlite`, `cortex_code.sqlite`, `events.sqlite`, `multilingual-e5-small`, and optional self-hosted `cortex relay serve` (`relay.sqlite`) run under your full local/self-hosted control (`$0`, zero telemetry, zero multi-tenant SaaS billing/IdP per `AX-003`). Decisions marked `--sensitivity local_only` are filtered out at the SQLite `FTS5 JOIN` query layer and blocked from `cloud_llm` agents, `cortex ui`, `cortex adr site`, and `cortex relay` sync (`LOCAL_ONLY_EGRESS_FORBIDDEN`).
 2. **Do I need to download embedding weights to build or contribute?**
    **No.** Signed `multilingual-e5-small` weights (`toolchains.lock.json`) are supported via `pread`, and if weights are absent, `DeterministicEmbedder` activates automatically with zero network downloads.
 3. **Why can't an agent run `cortex decide` or `cortex approve` itself?**
