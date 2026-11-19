@@ -14,6 +14,12 @@ pub struct CiCheckArgs {
     /// Trusted `--base` Git commit/ref (rules are loaded strictly from `--policy-dir` or `git show <base>:<path>`).
     #[arg(long)]
     pub base: Option<String>,
+    /// Run isolated execution inside a temporary detached `git worktree` (RAII cleaned on exit).
+    #[arg(long)]
+    pub worktree: bool,
+    /// Seed attempt-1 repair feedback from an existing OASIS SARIF `2.1.0` report.
+    #[arg(long = "from-sarif")]
+    pub from_sarif: Option<PathBuf>,
 
     /// Target `--head` Git commit/ref (defaults to `HEAD` when `--head-tree` is not set).
     #[arg(long)]
@@ -47,9 +53,17 @@ pub struct CiCheckArgs {
     #[arg(long = "base-scip")]
     pub base_scip: Option<PathBuf>,
 
+    /// Additional sharded `BASE` `.scip`/`.json` index files merged into the base call graph.
+    #[arg(long = "base-scip-shard")]
+    pub base_scip_shards: Vec<PathBuf>,
+
     /// Path to `HEAD` SCIP index (`.scip` protobuf, `.json`, or `.sqlite`) for `--tier 2`.
     #[arg(long = "head-scip")]
     pub head_scip: Option<PathBuf>,
+
+    /// Additional sharded `HEAD` `.scip`/`.json` index files merged into the head call graph.
+    #[arg(long = "head-scip-shard")]
+    pub head_scip_shards: Vec<PathBuf>,
 
     /// Ignore inline suppression comments during AST evaluation.
     #[arg(long = "no-ignore")]
@@ -210,6 +224,12 @@ pub struct OrchestrateArgs {
     pub cmd: String,
     #[arg(long)]
     pub base: Option<String>,
+    /// Run isolated execution inside a temporary detached `git worktree` (RAII cleaned on exit).
+    #[arg(long)]
+    pub worktree: bool,
+    /// Seed attempt-1 repair feedback from an existing OASIS SARIF `2.1.0` report.
+    #[arg(long = "from-sarif")]
+    pub from_sarif: Option<PathBuf>,
     #[arg(long = "base-scip")]
     pub base_scip: Option<PathBuf>,
     #[arg(long = "head-scip")]

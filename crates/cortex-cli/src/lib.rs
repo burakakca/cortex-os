@@ -37,6 +37,8 @@ pub mod scip_runner;
 pub mod serve;
 pub mod toolchain;
 pub mod tty_challenge;
+pub mod tui;
+pub mod ui;
 pub mod xml_envelope;
 
 /// Axis 1 SSOT SemVer product version from root `[workspace.package].version`.

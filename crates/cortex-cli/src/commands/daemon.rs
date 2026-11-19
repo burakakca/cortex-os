@@ -249,7 +249,13 @@ pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
         let mut client =
             IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
         client
-            .recall_context(args.query, args.namespace, args.token_budget)
+            .recall_context_with_paths(
+                args.query,
+                args.namespace,
+                args.token_budget,
+                None,
+                args.active_paths,
+            )
             .await
     });
 

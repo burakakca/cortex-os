@@ -171,6 +171,7 @@ pub(crate) fn invoke_isolated_shell_cmd(
     origin_trace_id: &str,
     attempt: u8,
     last_feedback: &str,
+    sarif_feedback: Option<&str>,
 ) -> Result<SubprocessExecResult, (u8, String)> {
     let mut command = match runner {
         OrchestrateRunnerKind::Srt => {
@@ -213,7 +214,11 @@ pub(crate) fn invoke_isolated_shell_cmd(
         .env("CORTEX_EPISTEMIC_DEFAULT", "PROVISIONAL")
         .env("CORTEX_ORCHESTRATE_ATTEMPT", attempt.to_string())
         .env("CORTEX_ORCHESTRATE_LAST_FEEDBACK", last_feedback)
-        .env("CORTEX_SRT_SETTINGS_PATH", ro_srt_settings)
+        .env("CORTEX_SRT_SETTINGS_PATH", ro_srt_settings);
+    if let Some(sf) = sarif_feedback.filter(|s| !s.is_empty()) {
+        command.env("CORTEX_REPAIR_SARIF_FEEDBACK", sf);
+    }
+    command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());

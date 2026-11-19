@@ -31,6 +31,8 @@ pub mod repair_loop;
 pub mod runners;
 pub mod sandbox_container;
 pub mod sandbox_srt;
+pub mod sarif_repair;
+pub mod worktree;
 
 #[cfg(test)]
 mod tests;
@@ -42,6 +44,11 @@ pub use runners::{
     resolve_orchestrate_agent_cmd,
 };
 pub use sandbox_srt::CANONICAL_SRT_SETTINGS_JSON;
+pub use sarif_repair::{
+    MAX_SARIF_REPAIR_BYTES, SarifRepairFinding, format_sarif_repair_feedback,
+    parse_sarif_findings_for_repair,
+};
+pub use worktree::IsolatedWorktreeGuard;
 
 use crate::ci_check::CiCheckReport;
 use crate::exit_codes::{
@@ -79,6 +86,8 @@ pub struct OrchestrateOptions {
     pub runner: String,
     pub cmd: String,
     pub base: Option<String>,
+    pub worktree: bool,
+    pub from_sarif: Option<PathBuf>,
     pub base_scip: Option<PathBuf>,
     pub head_scip: Option<PathBuf>,
     pub max_retries: u8,
