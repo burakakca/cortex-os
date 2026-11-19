@@ -4,7 +4,7 @@
 
 - **Product / Binary Version (`SemVer`):** `3.4.1` (`Cargo.toml` Single Source of Truth · [Changelog](CHANGELOG.md) · Storage & Wire Schema: `CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`)
 - **Rust Toolchain:** `rust-version = "1.100"` (`edition = "2024"`, `mise.toml`: `rust = "1.100.0"`, `node = "26.13.1"`, `pnpm = "10.26.0"`, `python = "3.15.2"`, `go = "1.27.4"`, `#![forbid(unsafe_code)]` across `cortex-cli`)
-- **Verified Benchmark Baseline:** `111/111` workspace tests passing (`71` `cortex-cli` + `40` `cortex-core`), `1.64%` false-positive rate across the `120`-PR pilot benchmark (`<= 5.0%` ceiling) with `100%` suppression and policy-tamper capture
+- **Verified Benchmark Baseline:** Workspace test suite passing (`cortex-cli` + `cortex-core` + `cortex-admin`), `1.64%` false-positive rate across the `120`-PR pilot benchmark (`<= 5.0%` ceiling) with `100%` suppression and policy-tamper capture
 - **License:** `Apache-2.0` ([LICENSE](LICENSE)) · [Contributing Guide](CONTRIBUTING.md)
 
 > [!TIP]
@@ -16,9 +16,9 @@
 
 CORTEX-OS is built on an explicit, permanent open-core commitment:
 
-> **The local kernel, `HITL` epistemic safety, live lifecycle hooks (`EXIT 78` / `EXIT 79`), `cortex orchestrate`, and self-hosted CI `cortex ci-check` (both Tier 1 and Tier 2) are permanently free under `Apache-2.0` (`$0`, zero telemetry, zero cloud account required).**
+> **The local kernel, `HITL` epistemic safety, live lifecycle hooks (`EXIT 78` / `EXIT 79`), `cortex orchestrate`, self-hosted CI `cortex ci-check` (both Tier 1 and Tier 2), and the self-hosted `Cortex Relay` (`cortex relay serve` + `cortex sync`) are permanently free under `Apache-2.0` (`$0`, zero telemetry, zero cloud account required).**
 
-Your architecture, codebase, SQLite memory, and `SCIP` symbol graphs stay on your workstation and your own CI runners.
+Your architecture, codebase, SQLite memory, and `SCIP` symbol graphs stay on your workstation and your own infrastructure. Per Constitutional Axiom **`AX-003`** (local-first & self-hosted core/relay architecture), multi-tenant SaaS billing, external IdP/OIDC login, and commercial SaaS hosting remain excluded from the CORTEX-OS core and relay binary.
 
 ---
 
@@ -26,11 +26,12 @@ Your architecture, codebase, SQLite memory, and `SCIP` symbol graphs stay on you
 
 **CORTEX-OS** is a single-binary Rust engineering kernel that deterministically eliminates **context rot**, **architectural drift**, **subagent policy/secret tampering**, and **LLM self-corroboration hallucinations** in AI-assisted software engineering.
 
-Without requiring heavy server infrastructure or external vector databases, it operates across three complementary pillars:
+Without requiring heavy server infrastructure or external vector databases, it operates across four complementary pillars:
 
-1. **Local-First Hybrid Cognitive Exocortex (`cortex serve` + `cortex mcp-stdio`):** Combines your team's engineering constitution (`_genesis/constitution.yaml`), human-verified Architectural Decision Records (`ADR`), revoked decisions (`<revoked_decisions>`), and `SCIP` symbol graphs in dual-SQLite (`cortex.sqlite` + `cortex_code.sqlite` + separate `events.sqlite` queue) backed by lock-free `ArcSwap<ActiveSnapshot>` `RCU` memory (`CXSNAP34` binary snapshots). Connects to all 5 first-class agent harnesses over a `0600` Unix Domain Socket (`UDS`) and a `+0 MB` RAM `cortex mcp-stdio` bridge—with automatic **Stateless Read-Only** offline fallback from `_genesis/constitution.yaml` and stamped `docs/adr/*.md` when the daemon is offline.
-2. **Two-Tier Stateless Team PR Gate (`cortex ci-check`):** Pairs a zero-model, zero-SQLite **Tier 1** in-process `ast-grep-core` gate (`StatelessZeroModel`, `< 120 MB` RSS, `git cat-file --batch` pipeline, `P95 <= 8s` warm local binary / `< 15s` CI container) with a **Tier 2** semantic reachability gate (`RISK-019-SCIP` `<= 5`-hop path analysis, `P95 < 90s`, `SARIF 2.1.0`).
-3. **External-Isolation Meta-Harness (`cortex orchestrate`):** Executes subagent tasks (`agy`, `claude`, `codex`, `opencode run`, `pi -p`) inside read-only staged (`0400`) `srt` (Anthropic Sandbox Runtime) or `UID 1000` `container-use` sandboxes. Immediately upon completion, it runs closed-loop `Tier 1` verification and project tests over a temporary `GIT_INDEX_FILE` snapshot, tripping a circuit breaker (`EXIT 81`, `NEEDS_HUMAN_INTERVENTION`) after at most `2` automated repair retries.
+1. **Local-First Hybrid Cognitive Exocortex (`cortex serve` + `cortex mcp-stdio`):** Combines your team's engineering constitution (`_genesis/constitution.yaml` + hierarchical `policy.lock.json` strictness ratchet + personal `~/.cortex/profile.yaml` overlay), human-verified Architectural Decision Records (`ADR`), revoked decisions (`<revoked_decisions>`), and `SCIP` symbol graphs in dual-SQLite (`cortex.sqlite` + `cortex_code.sqlite` + separate `events.sqlite` queue & tamper-evident `BLAKE3` `audit_ledger`) backed by lock-free `ArcSwap<ActiveSnapshot>` `RCU` memory (`CXSNAP34` binary snapshots). Connects to all 5 first-class agent harnesses over a `0600` Unix Domain Socket (`UDS`) and a `+0 MB` RAM `cortex mcp-stdio` bridge (4 tools + 5 `prompts/list` workflow prompts)—with automatic **Stateless Read-Only** offline fallback from `_genesis/constitution.yaml` and stamped `docs/adr/*.md` (plus a once-per-session offline notice when no local snapshot exists).
+2. **Two-Tier Stateless Team PR Gate (`cortex ci-check`):** Pairs a zero-model, zero-SQLite **Tier 1** in-process `ast-grep-core` gate (`StatelessZeroModel`, `< 120 MB` RSS, `git cat-file --batch` pipeline, `P95 <= 8s` warm local binary / `< 15s` CI container) with a **Tier 2** semantic reachability gate (`RISK-019-SCIP` `<= 5`-hop path analysis, sharded SCIP graph merging via `--base-scip-shard`/`--head-scip-shard`, `P95 < 90s`, `SARIF 2.1.0`).
+3. **External-Isolation Meta-Harness (`cortex orchestrate`):** Executes subagent tasks (`agy`, `claude`, `codex`, `opencode run`, `pi -p`) inside read-only staged (`0400`) `srt` (Anthropic Sandbox Runtime) or `UID 1000` `container-use` sandboxes (with optional `--worktree` detached Git worktrees, `--from-sarif` repair seeding, `--resume` `0600` checkpoint continuation, and `--redact-secrets` / `--allow-secret-env` environment proxy). Immediately upon completion, it runs closed-loop `Tier 1` verification and project tests over a temporary `GIT_INDEX_FILE` snapshot, tripping a circuit breaker (`EXIT 81`, `NEEDS_HUMAN_INTERVENTION`) after at most `2` automated repair retries.
+4. **Self-Hosted E2EE Team Sync, Audit Ledger & Admin Surfaces (`cortex relay`, `sync`, `audit`, `rules pack`, `adr site`, `consolidate`, `tui`, `ui`):** Synchronizes `shareable`/`public` architectural memory across teammates via a self-hosted HTTP/1.1 `Cortex Relay` (`relay.sqlite`) with pure-Rust `BLAKE3` XOF + Encrypt-then-MAC E2EE envelopes, per-project DEK cryptographic shredding (`cortex sync shred`), M-of-N maintainer quorum verification, and split-brain conflict branching (`::conflict::`, never silent LWW)—complemented by a tamper-evident `BLAKE3` hash-chained `audit_ledger` (`cortex audit verify|export`), signed acceptance-tested rule/ADR cartridges (`cortex rules pack verify|install`), a zero-CDN static ADR portal (`cortex adr site`), memory consolidation analysis (`cortex consolidate`), a 4-tab terminal dashboard (`cortex tui`), and a loopback-only WebAuthn/PIN admin console (`cortex ui`).
 
 ---
 
@@ -38,10 +39,10 @@ Without requiring heavy server infrastructure or external vector databases, it o
 
 | Problem Class | Classic Agent Failure Mode | CORTEX-OS Deterministic Solution |
 | :--- | :--- | :--- |
-| **`/compact` Context Amnesia** | Long sessions compact the context window, causing agents to forget architectural constraints and re-implement revoked patterns. | Before prompts (`PreInvocation` / `UserPromptSubmit` / `before_agent_start`), `FTS5 BM25 + 384d multilingual-e5-small + 2-Hop Graph + RRF (k=60)` injects active and `<= 20%` query-relevant `<revoked_decisions>` inside a `1200`-token TR/EN-aware BPE budget with `(session_id, uid, wal_seq)` delta deduplication and a `128-bit CSPRNG` nonce XML envelope. |
-| **Architectural Drift & Short-Wrapper Trap** | Rule violations and regressions hidden behind file moves or small helper wrappers slip into `main`. | `Tier 1` applies `4`-rule Kuhn-Munkres `AST` rename reconciliation (`Jaccard >= 0.80`, `min_ast_nodes >= 15`, `min_normalized_tokens >= 25`) to tolerate legacy moves while blocking the `87.1%` short-wrapper trap; `Tier 2` verifies `SCIP` call paths. |
-| **Policy Tampering & Secret Leakage** | Agents edit their own rules (`AGENTS.md`, `.cortex/rules`), hooks, or `.env` files—or run `cortex approve` / `gh pr edit` label bypasses—to force green checks. | `< 15 ms` stateless `PreToolUse` / `tool.execute.before` / `tool_call` hooks (`POSIX namei` parent-symlink resolver + shell subtoken scanner) and `ci-check` / `orchestrate` enforce `EXIT 78` / `79` across protected governance paths, block agent-initiated governance mutations and label bypasses, and scan MCP configs via `DOC-09`. |
-| **LLM Self-Corroboration** | A subagent's flawed assumption is written directly as a permanent `HUMAN_VERIFIED` team rule, poisoning future sessions. | `origin_trace_id` locking and SQLite `trg_nodes_guard_verified_hitl` quarantine all agent outputs as `PROVISIONAL` + `local_only`. Promotion to `HUMAN_VERIFIED` requires a local human completing a `/dev/tty` 4-digit CSPRNG PIN challenge (`cortex approve` / `decide` / `adr`), or team verification via `_genesis/maintainers.toml` Ed25519/SSHSIG (`cortex_sig`). |
+| **`/compact` Context Amnesia** | Long sessions compact the context window, causing agents to forget architectural constraints and re-implement revoked patterns. | Before prompts (`PreInvocation` / `UserPromptSubmit` / `before_agent_start`), `FTS5 BM25 + 384d multilingual-e5-small + 2-Hop Graph + RRF (k=60)` (with `path_globs` `1.25x` active-path boosting and `IVF` cluster acceleration at `>= 10,000` nodes) injects active and `<= 20%` query-relevant `<revoked_decisions>` inside a `1200`-token TR/EN-aware BPE budget with `(session_id, uid, wal_seq)` delta deduplication and a `128-bit CSPRNG` nonce XML envelope. |
+| **Architectural Drift & Short-Wrapper Trap** | Rule violations and regressions hidden behind file moves or small helper wrappers slip into `main`. | `Tier 1` applies `4`-rule Kuhn-Munkres `AST` rename reconciliation (`Jaccard >= 0.80`, `min_ast_nodes >= 15`, `min_normalized_tokens >= 25`) to tolerate legacy moves while blocking the `87.1%` short-wrapper trap; `Tier 2` verifies `SCIP` call paths (including sharded monorepo `.scip` graphs). |
+| **Policy Tampering & Secret Leakage** | Agents edit their own rules (`AGENTS.md`, `.cortex/rules`), hooks, or `.env` files—or run `cortex approve` / `gh pr edit` label bypasses—to force green checks. | `< 15 ms` stateless `PreToolUse` / `tool.execute.before` / `tool_call` hooks (`POSIX namei` parent-symlink resolver + shell subtoken scanner), `policy.lock.json` `BLAKE3` strictness ratchets, and `ci-check` / `orchestrate --redact-secrets` enforce `EXIT 78` / `79` across protected governance paths, strip/redact child environment secrets, block agent-initiated governance mutations and label bypasses, and scan MCP configs via `DOC-09`. |
+| **LLM Self-Corroboration** | A subagent's flawed assumption is written directly as a permanent `HUMAN_VERIFIED` team rule, poisoning future sessions. | `origin_trace_id` locking and SQLite `trg_nodes_guard_verified_hitl` quarantine all agent outputs, external `cortex adr add|update` imports, EARS `spec to-adr` drafts, and `rules pack install` cartridges as `PROVISIONAL` + `local_only`. Promotion to `HUMAN_VERIFIED` requires a local human completing a `/dev/tty` 4-digit CSPRNG PIN challenge (`cortex approve --quorum` / `reject` / `decide` / `adr`) or WebAuthn hardware UV (`cortex ui`), or M-of-N team verification via `_genesis/maintainers.toml` Ed25519/SSHSIG (`cortex_sig`). |
 
 > [!IMPORTANT]
 > No AI agent in CORTEX-OS can ever directly create a `HUMAN_VERIFIED` or `CONSTITUTIONAL` node, physically delete records (`PHYSICAL_DELETE_FORBIDDEN`), or relax governance rules. Epistemic authority always remains at the local human terminal.
@@ -79,18 +80,20 @@ flowchart TD
         RET["1200-tok TR/EN BPE Budget + (session_id, uid, wal_seq) Dedup + CSPRNG XML"]
     end
 
-    subgraph Storage["Storage, Code Graph & Cryptographic Snapshots"]
+    subgraph Storage["Storage, Code Graph, Audit Ledger & Self-Hosted Relay"]
         DB1["cortex.sqlite (WAL + 4 PRAGMA + HITL & Maintainer Triggers)"]
         DB2["cortex_code.sqlite (SCIP Graph + scip_symbols_fts)"]
-        EVDB["events.sqlite (EventsStore + JSONL Queue)"]
+        EVDB["events.sqlite (EventsStore + BLAKE3 audit_ledger + JSONL Queue)"]
         SNAP["snapshot.bin (CXSNAP34 Binary + Keyed BLAKE3 MAC)"]
+        RELAY["relay.sqlite (cortex relay serve + E2EE sync push/pull/shred)"]
     end
 
-    subgraph Gates["Stateless Governance & Isolation Gates"]
-        ORCH["cortex orchestrate (srt 0400 / container-use UID 1000)"]
+    subgraph Gates["Stateless Governance, Isolation & Admin Surfaces"]
+        ORCH["cortex orchestrate (srt 0400 / container-use UID 1000 / worktree / resume)"]
         CI1["cortex ci-check --tier 1 (git cat-file --batch + AST + Rename)"]
-        CI2["cortex ci-check --tier 2 (RISK-019-SCIP <= 5 Hop + SARIF 2.1.0)"]
+        CI2["cortex ci-check --tier 2 (RISK-019-SCIP <= 5 Hop + Shards + SARIF 2.1.0)"]
         SCIPS["SCIP Indexer (macOS Seatbelt Mode A / Linux bwrap + OverlayFS)"]
+        ADMIN["cortex tui / ui / adr site / consolidate / audit / rules pack"]
     end
 
     AGY --> MCP & HAGY
@@ -105,6 +108,8 @@ flowchart TD
     DB1 --> RCU
     DB1 <--> SNAP
     DB1 --> EVDB
+    DB1 <--> RELAY
+    DB1 & EVDB --> ADMIN
     EMB --> RET
     RCU --> RET
     DB2 --> RET
@@ -124,7 +129,7 @@ The repository root `mise.toml` and `.cargo/config.toml` pin local development a
 # 1. Activate pinned toolchains (Rust 1.100.0, Node 26.13.1, pnpm 10.26.0, Python 3.15.2, Go 1.27.4)
 mise install
 
-# 2. Run workspace tests (cortex-core + cortex-cli)
+# 2. Run workspace tests (cortex-core + cortex-cli + cortex-admin)
 mise exec -- cargo test --workspace
 
 # 3. Build the release binary
@@ -152,14 +157,15 @@ install -m 0755 ./target/release/cortex ~/.local/bin/cortex
 Bootstrap CORTEX-OS in a new or existing Git repository:
 
 ```bash
-# 1. Calibrate the engineering constitution (_genesis/constitution.yaml) across 12 dilemmas
+# 1. Calibrate the engineering constitution (_genesis/constitution.yaml) or initialize from a template
 cortex calibrate --defaults
+# Or: cortex init --template balanced --write-policy-lock
 
 # 2. Start the local 0600 UDS memory daemon (or use launchd / systemd socket activation)
 cortex serve --verify-local-endpoint &
 
-# 3. Bootstrap all 5 first-class harnesses (or target antigravity | claude | cursor | opencode | pi)
-cortex bootstrap --target all
+# 3. Bootstrap all 5 first-class harnesses (+ optional managed .git/hooks/pre-commit & pre-push)
+cortex bootstrap --target all --git-hooks
 
 # 4. Record a human-verified architectural decision (prompts for 4-digit /dev/tty presence PIN)
 cortex decide \
@@ -171,14 +177,17 @@ cortex decide \
 # 5. Run the stateless Tier 1 PR governance gate (< 120 MB RSS)
 cortex ci-check --tier 1 --base HEAD~1 --head HEAD --json
 
-# 6. Execute a subagent task inside OS isolation with closed-loop verification
+# 6. Execute a subagent task inside OS isolation with secret redaction & closed-loop verification
 cortex orchestrate \
   --runner direct-test \
   --cmd "cargo test --workspace" \
   --base HEAD \
+  --redact-secrets \
   --json
 
-# 7. Audit environment, sandboxes, sockets, 5-harness layouts, and MCP configs (DOC-01..DOC-09)
+# 7. Inspect FinOps token savings, verify the BLAKE3 audit ledger, and run preflight diagnostics
+cortex stats tokens --days 30 --json
+cortex audit verify --json
 cortex doctor --json
 ```
 
@@ -186,13 +195,13 @@ cortex doctor --json
 
 ## 6. Supported Agent & IDE Harness Matrix (`cortex bootstrap`)
 
-`cortex bootstrap --target <target>` materializes native configs with `O_NOFOLLOW` symlink protection, generates a universal root `AGENTS.md` (`<= 2.4 KB`), and installs **3 progressive-disclosure `SKILL.md` bundles** (`cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`). `cortex doctor` (`DOC-08` & `DOC-09`) validates every harness and MCP config read-only:
+`cortex bootstrap --target <target> [--git-hooks] [--force-git-hooks]` materializes native configs with `O_NOFOLLOW` symlink protection, generates a universal root `AGENTS.md` (`<= 2.4 KB`), and installs **3 progressive-disclosure `SKILL.md` bundles** (`cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`). `cortex doctor` (`DOC-08` & `DOC-09`) validates every harness and MCP config read-only:
 
 | Agent Harness & Binary | `--target` Flag | Generated Layout | Hook Subcommand | Timeout Unit | Lifecycle Hooks |
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | **Google Antigravity** (`agy` CLI, Antigravity IDE, Antigravity 2.0) | `antigravity` *(default)* | `.agents/plugins/cortex-os/{plugin.json, mcp_config.json, hooks.json, rules/AGENTS.md, skills/*/SKILL.md}` | `cortex hook-agy` | **Seconds** (`5` / `5` / `20`) | `PreInvocation`, `PreToolUse`, `Stop` |
-| **Claude Code** (`claude`) | `claude` | `.mcp.json` + `.claude/{settings.json, CLAUDE.md, skills/*/SKILL.md}` | `cortex hook-claude` | **Seconds** (`5` / `5` / `20`) | `UserPromptSubmit`, `PreToolUse`, `Stop` |
-| **Cursor** (`cursor`) | `cursor` | `.cursor/{mcp.json, hooks.json, rules/cortex-os.mdc}` | `cortex hook-cursor` | **Seconds** (`5` / `20`) | `beforeShellExecution`, `stop` |
+| **Claude Code** (`claude`) | `claude` | `.mcp.json` + `.claude/{settings.json, CLAUDE.md, skills/*/SKILL.md}` | `cortex hook-claude` | **Seconds** (`5` / `5` / `20` / `20`) | `UserPromptSubmit`, `PreToolUse`, `Stop`, `SubagentStop` |
+| **Cursor** (`cursor`) | `cursor` | `.cursor/{mcp.json, hooks.json, rules/cortex-os.mdc, rules/cortex-adr.mdc}` | `cortex hook-cursor` | **Seconds** (`5` / `20`) | `beforeShellExecution`, `stop` |
 | **OpenCode** (`opencode`) | `opencode` | `opencode.json` + `.opencode/{plugins/cortex-os.ts, skills/*/SKILL.md}` | `cortex hook-opencode` | **Plugin runtime** | `pre-invocation`, `pre-tool-use` (`tool.execute.before`), `stop` |
 | **Pi Coding Agent** (`pi`) | `pi` | `.pi/{mcp.json, extensions/cortex-os.ts, skills/*/SKILL.md}` | `cortex hook-pi` | **Extension runtime** | `before-agent` (`before_agent_start`), `pre-tool-use` (`tool_call`), `stop` (`agent_end`) |
 | **Enterprise Gemini Legacy** *(Vertex/Classic)* | `gemini-legacy` *(isolated; excluded from `all`)* | `.gemini/{settings.json, GEMINI.md}` + `.gemini/extensions/cortex-os/` | `cortex hook-gemini` | **Milliseconds** (`5000` / `5000` / `20000`) | `BeforeAgent`, `BeforeTool`, `AfterAgent` |
@@ -205,9 +214,9 @@ cortex doctor --json
 ## 7. Documentation Map
 
 - **[Product Introduction & Getting Started Guide](docs/product-overview-and-getting-started.md):** 30-second pitch, Before vs. After daily crisis stories, 4 pillars, tool comparison matrix, **Greenfield** 3-minute setup, **Brownfield** monorepo zero-disruption onboarding, and FAQ.
-- **[Architecture & Internal Mechanics](docs/architecture-and-internals.md):** Dual-SQLite `4 PRAGMA` `WAL` schema (`cortex.sqlite` + `cortex_code.sqlite` with `scip_symbols_fts` & `schema_migrations`), `events.sqlite` queue, lock-free `ArcSwap<ActiveSnapshot>` + `DeltaOverlay` + bounded min-heap `topk`, `CXSNAP34` binary snapshots, `pread` `multilingual-e5-small` + `DeterministicEmbedder` fallback, `1200`-token TR/EN BPE budget with `(session_id, uid, wal_seq)` delta dedup, bilingual `U-Gate`, and `Stateless Read-Only` offline fallback.
-- **[Features & Full CLI Reference](docs/features-and-cli-guide.md):** `CommandInitPolicy` (`StatelessZeroModel` vs. `LazyStatefulAllowed`), complete subcommand and flag reference (`serve`, `recall`, `status`, `mcp-stdio`, `init --contributor`, `calibrate`, `decide`, `approve`, `adr stamp|adopt|revoke`, `export-rule`, `rules lint`, `feedback`, `bootstrap`, `hook-*`, `scip`, `critic`, `synthesize-rule`, `ci-check`, `orchestrate`, `toolchain`, `doctor`, `eval`), canonical exit codes (`0`, `1`, `64..81`), `+0 MB` Exocortex MCP tools (with proactive `Socratic` coaching ON by default & `--profile lean` optional), exact `DIL-01..12` calibration table, `.cortex-pack` `3-Hop` Chess Critic, and Blind Dual-Agent AST rule synthesis.
-- **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** Full 5-harness configuration & hook contracts (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent** + `--target gemini-legacy` note), universal `AGENTS.md` + 3 `SKILL.md` bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 + `4`-rule rename reconciliation + Tier 2 `RISK-019-SCIP` + `SARIF 2.1.0`), `SCIP` OS sandboxes (`Seatbelt Mode A`, `bwrap + OverlayFS`), `cortex orchestrate` (`srt 0400`, `container-use UID 1000`), `launchd`/`systemd`, and `DOC-01..DOC-09` diagnostics.
-- **[Epistemic Acceptance Gates & Team ADR Governance](docs/epistemic-acceptance-gates.md):** Trust hierarchy (`PROVISIONAL` -> `HUMAN_VERIFIED` -> `CONSTITUTIONAL`), `/dev/tty` 4-digit human presence PIN, `_genesis/maintainers.toml` Ed25519/SSHSIG team ADR verification, bilingual `U-Gate` acceptance thresholds, hook/PR enforcement gates (`EXIT 78/79/80`), and `cortex eval` benchmarks.
+- **[Architecture & Internal Mechanics](docs/architecture-and-internals.md):** Dual-SQLite `4 PRAGMA` `WAL` schema (`cortex.sqlite` + `cortex_code.sqlite` with `scip_symbols_fts` & `schema_migrations`), `events.sqlite` queue & `BLAKE3` hash-chained `audit_ledger`, lock-free `ArcSwap<ActiveSnapshot>` + `DeltaOverlay` + bounded min-heap `topk` + `IVF` (`>= 10k` nodes), `CXSNAP34` binary snapshots, `pread` `multilingual-e5-small` + `DeterministicEmbedder` fallback, `1200`-token TR/EN BPE budget with `path_globs` `1.25x` boost & `(session_id, uid, wal_seq)` delta dedup, bilingual `U-Gate`, `policy.lock.json` strictness ratchet, `Cortex Relay` E2EE sync & DEK crypto-shredding, and `Stateless Read-Only` offline fallback.
+- **[Features & Full CLI Reference](docs/features-and-cli-guide.md):** `CommandInitPolicy` (`StatelessZeroModel` vs. `LazyStatefulAllowed`), complete subcommand and flag reference (`serve`, `recall --active-path`, `status`, `mcp-stdio`, `init --contributor|--template|--parent-policy|--write-policy-lock`, `calibrate`, `decide`, `approve --quorum`, `reject`, `adr stamp|adopt|revoke|add|lint|update|audit|site`, `spec to-adr`, `devcontainer init`, `tui`, `ui`, `stats tokens`, `gc`, `relay serve`, `sync push|pull|shred`, `audit verify|export`, `consolidate`, `export-rule`, `rules lint|pack`, `outbox`, `feedback --from-sarif`, `bootstrap --git-hooks`, `hook-*`, `scip`, `critic`, `synthesize-rule`, `ci-check`, `orchestrate --worktree|--from-sarif|--resume|--redact-secrets`, `toolchain`, `doctor`, `eval`), canonical exit codes (`0`, `1`, `64..81`), `+0 MB` Exocortex MCP tools & 5 `prompts/list` workflow prompts, exact `DIL-01..12` calibration table, `.cortex-pack` `3-Hop` Chess Critic, and Blind Dual-Agent AST rule synthesis.
+- **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** Full 5-harness configuration & hook contracts (**Google Antigravity**, **Claude Code** with `SubagentStop`, **Cursor** with `cortex-adr.mdc`, **OpenCode**, **Pi Coding Agent** + `--target gemini-legacy` note), managed `.git/hooks/pre-commit` & `pre-push` (`--git-hooks`), universal `AGENTS.md` + 3 `SKILL.md` bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 + `4`-rule rename reconciliation + Tier 2 `RISK-019-SCIP` with `--base-scip-shard`/`--head-scip-shard` + `SARIF 2.1.0`), `SCIP` OS sandboxes & `cortex devcontainer init`, `cortex orchestrate` (`srt 0400`, `container-use UID 1000`, `--worktree`, `--from-sarif`, `--resume`, `--redact-secrets`), `launchd`/`systemd`, and `DOC-01..DOC-09` diagnostics.
+- **[Epistemic Acceptance Gates & Team ADR Governance](docs/epistemic-acceptance-gates.md):** Trust hierarchy (`PROVISIONAL` -> `HUMAN_VERIFIED` -> `CONSTITUTIONAL`), `/dev/tty` 4-digit human presence PIN, `_genesis/maintainers.toml` Ed25519/SSHSIG team ADR verification & M-of-N quorum, bilingual `U-Gate` acceptance thresholds, hook/PR enforcement gates (`EXIT 78/79/80`), and `cortex eval` benchmarks.
 - **[4-Layer Versioning & Release Engineering](docs/versioning-and-release-architecture.md) & [Changelog](CHANGELOG.md):** Two-Axis Single Source of Truth (`Cargo.toml` SemVer `3.4.1` vs. `CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`), `build.rs` Git provenance, `cliff.toml`, `release-plz.toml`, and `mise` release tasks.
 - **[Hands-On Antigravity (`agy`) Demo Lab](docs/antigravity-demo-reproduction-guide.md):** Step-by-step reproducible microservice sandbox exercising Exocortex MCP tools, hooks, `ci-check`, `critic`, and `orchestrate`.

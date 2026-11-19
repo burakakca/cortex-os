@@ -239,6 +239,7 @@ fn d12_d13_bootstrap_five_harnesses_pin_bin_lean_profile_and_gemini_dedup() {
         pin_bin: Some(pinned_cortex.clone()),
         oss_contributor: false,
         lean_profile: false,
+        ..BootstrapOptions::default()
     };
     assert!(render_root_agents_md(&opts).len() <= 2400);
     assert!(render_root_agents_md(&opts).contains("cortex_socratic_explain"));

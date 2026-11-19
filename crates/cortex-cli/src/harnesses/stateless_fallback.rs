@@ -15,12 +15,94 @@ use crate::xml_envelope::{
     generate_csprng_nonce_128, render_cortex_context_xml, RecallEnvelopeData, RecallNodeItem,
 };
 use cortex_core::{parse_markdown_adr, Constitution, EpistemicStatus, Sensitivity};
-use std::fs;
+use std::collections::HashSet;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 
 /// Canonical prefix banner emitted when `cortex serve` is offline and stateless fallback activates.
 pub const STATELESS_OFFLINE_BANNER: &str =
     "[CORTEX-OS: daemon offline — stateless Git snapshot active]";
+
+/// Once-per-session diagnostic emitted when `cortex serve` is offline and no local stamped fallback exists (`GAP-08`).
+pub const OFFLINE_DAEMON_SESSION_WARNING: &str =
+    "[CORTEX-OS WARNING: cortex serve offline — memory recall skipped; using stateless hooks only]";
+
+/// Return `true` only when `workspace_root` is initialized with at least one CORTEX-OS directory
+/// (`_genesis`, `_cortex`, `.cortex`, or `docs/adr`), avoiding spurious banners in bare repositories.
+pub fn workspace_has_cortex_markers(workspace_root: &Path) -> bool {
+    let Ok(ws_meta) = fs::symlink_metadata(workspace_root) else {
+        return false;
+    };
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return false;
+    }
+    for dir in ["_genesis", "_cortex", ".cortex"] {
+        if fs::symlink_metadata(workspace_root.join(dir))
+            .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink())
+        {
+            return true;
+        }
+    }
+    matches!(verify_dir_chain_nofollow(workspace_root, &["docs", "adr"]), Ok(true))
+}
+
+/// Emit [`OFFLINE_DAEMON_SESSION_WARNING`] at most once per `session_key` (bounded to `256` tracked sessions).
+pub fn format_offline_notice_once(session_key_opt: Option<&str>) -> Option<&'static str> {
+    static SEEN: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+    let key = session_key_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default-session")
+        .to_string();
+    let cell = SEEN.get_or_init(|| Mutex::new(HashSet::new()));
+    let mut guard = cell.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.contains(&key) {
+        return None;
+    }
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    guard.insert(key);
+    Some(OFFLINE_DAEMON_SESSION_WARNING)
+}
+
+/// Emit [`OFFLINE_DAEMON_SESSION_WARNING`] at most once per `(workspace, session)` even across
+/// separate short-lived CLI hook processes, and only when the workspace has CORTEX-OS markers.
+pub fn format_offline_notice_once_for_workspace(
+    workspace_root: &Path,
+    session_key_opt: Option<&str>,
+) -> Option<&'static str> {
+    if !workspace_has_cortex_markers(workspace_root) {
+        return None;
+    }
+    let session = session_key_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("default-session");
+    let canonical_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(canonical_ws.to_string_lossy().as_bytes());
+    hasher.update(b"\0");
+    hasher.update(session.as_bytes());
+    let scope_hex = hasher.finalize().to_hex();
+    format_offline_notice_once(Some(scope_hex.as_str()))?;
+
+    let marker = std::env::temp_dir().join(format!("cortex-offline-notice-{}.seen", &scope_hex[..24]));
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    match opts.open(&marker) {
+        Ok(_) => Some(OFFLINE_DAEMON_SESSION_WARNING),
+        Err(err) if err.kind() == ErrorKind::AlreadyExists => None,
+        Err(_) => Some(OFFLINE_DAEMON_SESSION_WARNING),
+    }
+}
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
     if s.len() <= max_bytes {

@@ -11,6 +11,7 @@ use super::sandbox_srt::{
     StagedReadOnlyFile, ensure_private_run_dir_0700, load_trusted_srt_settings_bytes,
     read_regular_nofollow_utf8,
 };
+use super::secret_proxy::{OrchestrateResumeCheckpoint, append_resume_hint_to_cmd};
 use super::worktree::IsolatedWorktreeGuard;
 use super::{OrchestrateOptions, OrchestrateReport, generate_origin_trace_id};
 use crate::doctor::validate_container_use_env_json_str;
@@ -91,26 +92,53 @@ pub(crate) struct PreparedSandboxSession {
     pub(crate) ci_tier: u8,
     #[allow(dead_code)]
     pub(crate) worktree_guard: Option<IsolatedWorktreeGuard>,
+    pub(crate) resume_checkpoint: Option<OrchestrateResumeCheckpoint>,
 }
 
 impl PreparedSandboxSession {
     pub(crate) fn prepare(opts: &OrchestrateOptions) -> Result<Self, OrchestrateReport> {
         let max_attempts = 1u8.saturating_add(opts.max_retries);
-        let trace_id = generate_origin_trace_id(opts.origin_trace_id.as_deref()).map_err(
-            |(code, msg)| {
+        let (trace_id, resume_checkpoint) = if let Some(ref rt_id) = opts.resume_trace_id {
+            let ckpt = OrchestrateResumeCheckpoint::load_nofollow(
+                &opts.cortex_home.join("run"),
+                rt_id,
+            )
+            .map_err(|(code, msg)| {
+                let sym = CanonicalExitCode::from_u8(code)
+                    .map(CanonicalExitCode::symbol)
+                    .unwrap_or("RESUME_CHECKPOINT_ERROR");
                 OrchestrateReport::fail(
                     &opts.runner,
-                    "invalid-trace".to_string(),
+                    rt_id.clone(),
                     String::new(),
                     max_attempts,
                     String::new(),
                     0,
                     code,
-                    "CLI_USAGE_ERROR",
+                    sym,
                     msg,
                 )
-            },
-        )?;
+            })?;
+            let id = ckpt.trace_id.clone();
+            (id, Some(ckpt))
+        } else {
+            let id = generate_origin_trace_id(opts.origin_trace_id.as_deref()).map_err(
+                |(code, msg)| {
+                    OrchestrateReport::fail(
+                        &opts.runner,
+                        "invalid-trace".to_string(),
+                        String::new(),
+                        max_attempts,
+                        String::new(),
+                        0,
+                        code,
+                        "CLI_USAGE_ERROR",
+                        msg,
+                    )
+                },
+            )?;
+            (id, None)
+        };
 
         let runner_kind = OrchestrateRunnerKind::parse(&opts.runner).map_err(|msg| {
             OrchestrateReport::fail(
@@ -126,7 +154,7 @@ impl PreparedSandboxSession {
             )
         })?;
 
-        let effective_cmd = resolve_orchestrate_agent_cmd(&opts.cmd).map_err(|msg| {
+        let mut effective_cmd = resolve_orchestrate_agent_cmd(&opts.cmd).map_err(|msg| {
             OrchestrateReport::fail(
                 runner_kind.as_str(),
                 trace_id.clone(),
@@ -139,6 +167,12 @@ impl PreparedSandboxSession {
                 msg,
             )
         })?;
+        if let Some(ref sid) = resume_checkpoint
+            .as_ref()
+            .and_then(|c| c.agent_session_id.as_deref())
+        {
+            effective_cmd = append_resume_hint_to_cmd(&effective_cmd, sid);
+        }
 
         let mut canon_workspace = fs::canonicalize(&opts.workspace).map_err(|e| {
             OrchestrateReport::fail(
@@ -370,6 +404,7 @@ impl PreparedSandboxSession {
             ignored_baseline,
             ci_tier,
             worktree_guard,
+            resume_checkpoint,
         })
     }
 }

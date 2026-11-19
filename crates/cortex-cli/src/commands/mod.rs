@@ -5,8 +5,11 @@
 pub mod admin_cmd;
 pub mod adr_cmd;
 pub mod adr_registry_cmd;
+pub mod adr_site_cmd;
 pub mod adr_sync;
+pub mod audit_pack_cmd;
 pub mod common;
+pub mod consolidate_cmd;
 pub mod daemon;
 pub mod governance;
 pub mod hooks;
@@ -14,6 +17,7 @@ pub mod hooks_ext;
 pub mod init_cmd;
 pub mod memory;
 pub mod outbox_cmd;
+pub mod relay_cmd;
 pub mod rules_cmd;
 pub mod scip_critic_cmd;
 pub mod scip_eval;
@@ -21,7 +25,8 @@ pub mod spec_cmd;
 pub mod synth_export_cmd;
 
 use crate::cli::{
-    Commands, DevcontainerSubcommand, SpecSubcommand, StatsSubcommand,
+    AuditSubcommand, Commands, DevcontainerSubcommand, RelaySubcommand, SpecSubcommand,
+    StatsSubcommand, SyncSubcommand,
 };
 use crate::exit_codes::CanonicalExitCode;
 use crate::runtime_init::{init_cortex_runtimes, CommandInitPolicy, SubcommandLazyResource};
@@ -39,7 +44,9 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             rules_cmd::run_synthesize_rule_cli(args, heavy_gate)
         }
         Commands::Rules(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
+                let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            }
             rules_cmd::run_rules_cli(args)
         }
         Commands::ExportRule(args) => {
@@ -165,6 +172,116 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         Commands::Gc(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
             admin_cmd::run_gc_cli_impl(args.db, args.events_db, args.days, args.json)
+        }
+        Commands::Relay(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            match args.action {
+                RelaySubcommand::Serve {
+                    host,
+                    port,
+                    db,
+                    allow_non_loopback,
+                    tokens,
+                    json,
+                } => relay_cmd::run_relay_serve_cli_impl(
+                    host,
+                    port,
+                    db,
+                    allow_non_loopback,
+                    tokens,
+                    json,
+                ),
+            }
+        }
+        Commands::Sync(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            match args.action {
+                SyncSubcommand::Push {
+                    relay_url,
+                    project_id,
+                    token,
+                    workspace,
+                    db,
+                    keyring,
+                    key_id,
+                    uid,
+                    json,
+                } => relay_cmd::run_sync_push_cli_impl(
+                    relay_url,
+                    project_id,
+                    token,
+                    workspace,
+                    db,
+                    keyring,
+                    key_id,
+                    uid,
+                    json,
+                ),
+                SyncSubcommand::Pull {
+                    relay_url,
+                    project_id,
+                    token,
+                    workspace,
+                    db,
+                    keyring,
+                    since,
+                    limit,
+                    json,
+                } => relay_cmd::run_sync_pull_cli_impl(
+                    relay_url,
+                    project_id,
+                    token,
+                    workspace,
+                    db,
+                    keyring,
+                    since,
+                    limit,
+                    json,
+                ),
+                SyncSubcommand::Shred {
+                    relay_url,
+                    project_id,
+                    token,
+                    workspace,
+                    keyring,
+                    key_id,
+                    uid,
+                    json,
+                } => relay_cmd::run_sync_shred_cli_impl(
+                    relay_url,
+                    project_id,
+                    token,
+                    workspace,
+                    keyring,
+                    key_id,
+                    uid,
+                    json,
+                ),
+            }
+        }
+        Commands::Audit(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            match args.action {
+                AuditSubcommand::Verify { events_db, json } => {
+                    audit_pack_cmd::run_audit_verify_cli_impl(events_db, json)
+                }
+                AuditSubcommand::Export {
+                    out,
+                    events_db,
+                    limit,
+                    json,
+                } => audit_pack_cmd::run_audit_export_cli_impl(out, events_db, limit, json),
+            }
+        }
+        Commands::Consolidate(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            consolidate_cmd::run_consolidate_cli_impl(
+                args.workspace,
+                args.db,
+                args.threshold,
+                args.stage,
+                args.json,
+            )
         }
         Commands::Outbox(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));

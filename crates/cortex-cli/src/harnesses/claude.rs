@@ -53,7 +53,8 @@ pub fn claude_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<
                 "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
                 "hooks": [{ "type": "command", "command": ptu_cmd, "timeout": 5 }]
             }],
-            "Stop": [{ "hooks": [{ "type": "command", "command": stop_cmd, "timeout": 20 }] }]
+            "Stop": [{ "hooks": [{ "type": "command", "command": stop_cmd.clone(), "timeout": 20 }] }],
+            "SubagentStop": [{ "hooks": [{ "type": "command", "command": stop_cmd, "timeout": 20 }] }]
         }
     }))
 }

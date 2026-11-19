@@ -343,6 +343,8 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
         pin_bin,
         oss_contributor: args.oss_contributor,
         lean_profile: args.profile == BootstrapProfile::Lean,
+        install_git_hooks: args.git_hooks,
+        force_git_hooks: args.force_git_hooks,
     };
 
     let report = match generate_bootstrap_packages_with_options(&ws, args.target, &boot_opts) {

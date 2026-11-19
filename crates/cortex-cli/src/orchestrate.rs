@@ -32,6 +32,7 @@ pub mod runners;
 pub mod sandbox_container;
 pub mod sandbox_srt;
 pub mod sarif_repair;
+pub mod secret_proxy;
 pub mod worktree;
 
 #[cfg(test)]
@@ -47,6 +48,10 @@ pub use sandbox_srt::CANONICAL_SRT_SETTINGS_JSON;
 pub use sarif_repair::{
     MAX_SARIF_REPAIR_BYTES, SarifRepairFinding, format_sarif_repair_feedback,
     parse_sarif_findings_for_repair,
+};
+pub use secret_proxy::{
+    OrchestrateResumeCheckpoint, REDACTED_SECRET_PLACEHOLDER, SecretEnvSanitizer,
+    append_resume_hint_to_cmd,
 };
 pub use worktree::IsolatedWorktreeGuard;
 
@@ -88,6 +93,9 @@ pub struct OrchestrateOptions {
     pub base: Option<String>,
     pub worktree: bool,
     pub from_sarif: Option<PathBuf>,
+    pub resume_trace_id: Option<String>,
+    pub redact_secrets: bool,
+    pub allow_secret_env: Vec<String>,
     pub base_scip: Option<PathBuf>,
     pub head_scip: Option<PathBuf>,
     pub max_retries: u8,

@@ -191,6 +191,17 @@ pub enum AdrSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Build a zero-server static HTML/JSON ADR portal (`shareable`/`public` only, `O_NOFOLLOW`).
+    Site {
+        #[arg(long = "out", default_value = "target/cortex-portal")]
+        out: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Args)]
@@ -264,6 +275,39 @@ pub enum RulesSubcommand {
         workspace: Option<PathBuf>,
         #[arg(long = "rules-dir")]
         rules_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify or install acceptance-tested rule/ADR cartridges (`PROVISIONAL` quarantine).
+    Pack {
+        #[command(subcommand)]
+        action: RulesPackSubcommand,
+    },
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RulesPackSubcommand {
+    /// Verify signature, run `must_catch`/`must_pass` `ast-grep` acceptance fixtures, and lint ADRs.
+    Verify {
+        pack: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long = "require-signature")]
+        require_signature: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify and install rules + `PROVISIONAL` quarantined ADRs (`CORTEX_ORIGIN_TRACE_ID` blocked).
+    Install {
+        pack: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long = "rules-dir")]
+        rules_dir: Option<PathBuf>,
+        #[arg(long = "adr-dir")]
+        adr_dir: Option<PathBuf>,
+        #[arg(long = "require-signature")]
+        require_signature: bool,
         #[arg(long)]
         json: bool,
     },
