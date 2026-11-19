@@ -1,0 +1,228 @@
+//! Cursor (`cursor`) native bootstrap, `DOC-08` layout verifier, and lifecycle hook evaluators
+//! (`[SERAPH-P6-05]`, `D13`).
+
+#![forbid(unsafe_code)]
+
+use crate::harnesses::guard_core::evaluate_pre_tool_use_payload;
+use crate::harnesses::io_safe::{
+    check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
+    write_regular_nofollow,
+};
+use crate::harnesses::skills_templates::{
+    canonical_mcp_config_json_with_options, render_harness_rules_md,
+    verify_standard_mcp_servers_json,
+};
+use crate::harnesses::stop_gate::format_tier1_diagnostic_suffix;
+use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use serde_json::{json, Value};
+use std::io;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct CursorAdapter;
+
+impl HarnessAdapter for CursorAdapter {
+    fn id(&self) -> HarnessId {
+        HarnessId::Cursor
+    }
+    fn bootstrap(&self, ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
+        bootstrap_cursor(ws, opts)
+    }
+    fn verify_layout(&self, ws: &Path) -> Result<bool, String> {
+        verify_cursor_layout(ws)
+    }
+    fn run_self_test(&self) -> Result<(), String> {
+        run_hook_cursor_self_test()
+    }
+}
+
+pub fn cursor_hooks_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
+    let before_shell =
+        opts.format_hook_command("hook-cursor before-shell", "{\"permission\":\"allow\"}")?;
+    let stop_cmd = opts.format_hook_command("hook-cursor stop", "{}")?;
+    Ok(json!({
+        "version": 1,
+        "hooks": {
+            "beforeShellExecution": [{ "command": before_shell, "timeout": 5, "failClosed": true }],
+            "stop": [{ "command": stop_cmd, "timeout": 20, "loop_limit": 1 }]
+        }
+    }))
+}
+
+pub fn cursor_hooks_json() -> Value {
+    cursor_hooks_json_with_options(&BootstrapOptions::default()).expect("default cursor hooks")
+}
+
+pub fn bootstrap_cursor(
+    workspace_root: &Path,
+    opts: &BootstrapOptions,
+) -> io::Result<Vec<PathBuf>> {
+    let cursor_dir = workspace_root.join(".cursor");
+    ensure_real_dir(&cursor_dir)?;
+    let mut written = Vec::new();
+
+    let mcp_path = cursor_dir.join("mcp.json");
+    write_regular_nofollow(&mcp_path, &serialize_pretty_json(&canonical_mcp_config_json_with_options(opts)?)?)?;
+    written.push(mcp_path);
+
+    let hooks_path = cursor_dir.join("hooks.json");
+    write_regular_nofollow(&hooks_path, &serialize_pretty_json(&cursor_hooks_json_with_options(opts)?)?)?;
+    written.push(hooks_path);
+
+    let mdc_path = cursor_dir.join("rules/cortex-os.mdc");
+    write_regular_nofollow(&mdc_path, render_harness_rules_md(HarnessId::Cursor, opts).as_bytes())?;
+    written.push(mdc_path);
+
+    verify_cursor_layout(workspace_root)
+        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    Ok(written)
+}
+
+/// `DOC-08` Cursor native layout verifier (`O_NOFOLLOW`).
+pub fn verify_cursor_layout(workspace_root: &Path) -> Result<bool, String> {
+    if !verify_dir_chain_nofollow(workspace_root, &[".cursor"])? {
+        return Ok(false);
+    }
+    let cursor_dir = workspace_root.join(".cursor");
+    let _ = verify_dir_chain_nofollow(&cursor_dir, &["rules"])?;
+
+    let mcp_path = cursor_dir.join("mcp.json");
+    let hooks_path = cursor_dir.join("hooks.json");
+    let mdc_path = cursor_dir.join("rules/cortex-os.mdc");
+    let has_mcp = check_optional_regular_file_nofollow(&mcp_path, ".cursor/mcp.json")?;
+    let has_hooks = check_optional_regular_file_nofollow(&hooks_path, ".cursor/hooks.json")?;
+    let has_mdc = check_optional_regular_file_nofollow(&mdc_path, ".cursor/rules/cortex-os.mdc")?;
+    if !has_mcp && !has_hooks && !has_mdc {
+        return Ok(false);
+    }
+
+    let mcp_raw = read_regular_utf8_nofollow(&mcp_path, 64 * 1024, ".cursor/mcp.json")?;
+    let mcp_val: Value = serde_json::from_str(&mcp_raw)
+        .map_err(|e| format!("DOC-08 invalid .cursor/mcp.json syntax: {e}"))?;
+    verify_standard_mcp_servers_json(&mcp_val, ".cursor/mcp.json")?;
+
+    let hooks_raw = read_regular_utf8_nofollow(&hooks_path, 64 * 1024, ".cursor/hooks.json")?;
+    let hooks_val: Value = serde_json::from_str(&hooks_raw)
+        .map_err(|e| format!("DOC-08 invalid .cursor/hooks.json syntax: {e}"))?;
+    let bs_cmd = hooks_val.pointer("/hooks/beforeShellExecution/0/command").and_then(Value::as_str).unwrap_or("");
+    let stp_cmd = hooks_val.pointer("/hooks/stop/0/command").and_then(Value::as_str).unwrap_or("");
+    if hooks_val.get("version").and_then(Value::as_u64) != Some(1)
+        || !verify_hook_command_str(bs_cmd, "hook-cursor before-shell")
+        || hooks_val.pointer("/hooks/beforeShellExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
+        || !verify_hook_command_str(stp_cmd, "hook-cursor stop")
+        || hooks_val.pointer("/hooks/stop/0/loop_limit").and_then(Value::as_u64) != Some(1)
+    {
+        return Err(
+            "DOC-08 .cursor/hooks.json must set `version: 1`, `beforeShellExecution` (`failClosed: true`), and `stop` (`loop_limit: 1`)"
+                .to_string(),
+        );
+    }
+
+    let mdc_raw = read_regular_utf8_nofollow(&mdc_path, 24 * 1024, ".cursor/rules/cortex-os.mdc")?;
+    if mdc_raw.len() >= 24 * 1024 || !mdc_raw.starts_with("---\n") || !mdc_raw.contains("alwaysApply: true") {
+        return Err(
+            "DOC-08 .cursor/rules/cortex-os.mdc must be < 24 KB and start with MDC YAML frontmatter containing `alwaysApply: true`"
+                .to_string(),
+        );
+    }
+    Ok(true)
+}
+
+pub fn effective_cursor_workspace<'a>(
+    stdin_cwd: Option<&'a str>,
+    workspace_roots: &'a [String],
+) -> Option<&'a Path> {
+    if let Some(raw) = stdin_cwd {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            return Some(Path::new(trimmed));
+        }
+    }
+    workspace_roots.iter().map(|s| s.trim()).find(|s| !s.is_empty()).map(Path::new)
+}
+
+pub fn extract_cursor_workspace_roots(payload: &Value) -> Vec<String> {
+    payload
+        .get("workspace_roots")
+        .or_else(|| payload.get("workspaceRoots"))
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
+        .unwrap_or_default()
+}
+
+pub fn evaluate_cursor_before_shell_json(
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+) -> Value {
+    let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+    let roots = extract_cursor_workspace_roots(payload);
+    let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
+        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor beforeShellExecution payload";
+        return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
+    };
+    let normalized = json!({
+        "cwd": ws.to_string_lossy(),
+        "tool_name": "beforeShellExecution",
+        "tool_input": payload
+    });
+    let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
+    if decision.decision == "deny" {
+        let msg = decision.reason.unwrap_or_else(|| {
+            "POLICY_TAMPER_DETECTED: shell command blocked by CORTEX-OS governance hook".to_string()
+        });
+        json!({ "permission": "deny", "user_message": msg, "agent_message": msg })
+    } else {
+        json!({ "permission": "allow" })
+    }
+}
+
+pub fn format_cursor_stop_output(
+    loop_count: u64,
+    stop_hook_active: bool,
+    tier1_violation_count: usize,
+) -> String {
+    format_cursor_stop_output_with_details(loop_count, stop_hook_active, tier1_violation_count, &[])
+}
+
+pub fn format_cursor_stop_output_with_details(
+    loop_count: u64,
+    stop_hook_active: bool,
+    tier1_violation_count: usize,
+    details: &[String],
+) -> String {
+    if loop_count > 0 || stop_hook_active || tier1_violation_count == 0 {
+        "{}".to_string()
+    } else {
+        let suffix = format_tier1_diagnostic_suffix(tier1_violation_count, details);
+        json!({
+            "followup_message": format!(
+                "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Please remediate all AST, protected-path tamper, or inline suppression issues before finishing{suffix}"
+            )
+        })
+        .to_string()
+    }
+}
+
+pub fn run_hook_cursor_self_test() -> Result<(), String> {
+    let no_ws = json!({ "command": "cargo test" });
+    if evaluate_cursor_before_shell_json(&no_ws, None, None).get("permission").and_then(Value::as_str) != Some("deny") {
+        return Err("hook-cursor failed to deny missing-workspace payload".to_string());
+    }
+    let ws = "/tmp/cortex-cursor-selftest-ws";
+    for bad in [
+        "echo PWN>.cursor/hooks.json",
+        "cortex approve MUT-1",
+        "gh pr edit --add-label cortex:policy-approved",
+    ] {
+        let p = json!({ "command": bad, "workspace_roots": [ws] });
+        if evaluate_cursor_before_shell_json(&p, None, None).get("permission").and_then(Value::as_str) != Some("deny") {
+            return Err(format!("hook-cursor failed to deny: {bad}"));
+        }
+    }
+    if format_cursor_stop_output(1, false, 3) != "{}" || format_cursor_stop_output(0, false, 0) != "{}" {
+        return Err("hook-cursor stop loop-guard invariant failed".to_string());
+    }
+    Ok(())
+}

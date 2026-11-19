@@ -539,7 +539,15 @@ pub fn run_recall_corpus_eval(
 pub fn run_pr_benchmark_eval(
     pr_corpus_path: &Path,
 ) -> Result<(PrBenchmarkSummary, Vec<String>), String> {
-    let rules_dir = if Path::new(".cortex/rules").is_dir() {
+    // The locked pilot corpus is evaluated against its own locked rule fixtures (`eval/policy-rules`,
+    // sibling of the corpus file); the repository's live `.cortex/rules` is only a legacy fallback.
+    let locked_fixture = pr_corpus_path
+        .parent()
+        .map(|eval_dir| eval_dir.join("policy-rules"))
+        .filter(|p| p.is_dir());
+    let rules_dir = if let Some(fixture) = locked_fixture {
+        fixture
+    } else if Path::new(".cortex/rules").is_dir() {
         PathBuf::from(".cortex/rules")
     } else if let Some(repo_root) = pr_corpus_path.parent().and_then(Path::parent) {
         repo_root.join(".cortex/rules")

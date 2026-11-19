@@ -132,7 +132,8 @@ fn ac_03_1_calibrate_cli_twelve_dilemmas_and_missing_constitution_fallback() {
     let (loaded, loaded_from_disk) =
         Constitution::load_from_workspace(&ws_det).expect("load calibrated constitution");
     assert!(loaded_from_disk);
-    assert_eq!(loaded.identity.primary_language, "en");
+    // DIL-09 option `B` selects the bilingual Turkish rendering (`D8`: English is the default `A`).
+    assert_eq!(loaded.identity.primary_language, "tr");
     assert_eq!(loaded.axioms.len(), 3);
 
     // 3. Interactive 12-dilemma stdin/stdout CLI flow.
@@ -156,7 +157,7 @@ fn ac_03_1_calibrate_cli_twelve_dilemmas_and_missing_constitution_fallback() {
     let (inter_loaded, inter_from_disk) =
         Constitution::load_from_workspace(&ws_inter).expect("load interactive constitution");
     assert!(inter_from_disk);
-    assert_eq!(inter_loaded.identity.primary_language, "tr");
+    assert_eq!(inter_loaded.identity.primary_language, "en");
 }
 
 #[test]
@@ -871,11 +872,16 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     assert!(repo_dir.join(".mcp.json").is_file());
     assert!(repo_dir.join(".claude/settings.json").is_file());
     assert!(repo_dir.join(".claude/CLAUDE.md").is_file());
-    assert!(repo_dir.join(".gemini/settings.json").is_file());
+    assert!(!repo_dir.join(".gemini/settings.json").exists());
     assert!(repo_dir.join(".cursor/mcp.json").is_file());
     assert!(repo_dir.join(".cursor/hooks.json").is_file());
+    assert!(repo_dir.join("AGENTS.md").is_file());
+    assert!(repo_dir.join("opencode.json").is_file());
+    assert!(repo_dir.join(".opencode/plugins/cortex-os.ts").is_file());
+    assert!(repo_dir.join(".pi/mcp.json").is_file());
+    assert!(repo_dir.join(".pi/extensions/cortex-os.ts").is_file());
 
-    // `cortex doctor --json` passes `DOC-08` with `0` heavy model/SQLite initializations.
+    // `cortex doctor --json` passes `DOC-08` & `DOC-09` with `0` heavy model/SQLite initializations.
     let doc_ok = Command::new(cortex_bin())
         .args([
             "doctor",
@@ -888,9 +894,12 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     assert!(doc_ok.status.success());
     let doc_val: Value = serde_json::from_slice(&doc_ok.stdout).expect("doctor json");
     assert_eq!(doc_val["doc08_antigravity_plugin"], "verified");
-    assert_eq!(doc_val["doc08_gemini_cli"], "verified");
+    assert_eq!(doc_val["doc08_gemini_cli"], "absent");
     assert_eq!(doc_val["doc08_claude_code"], "verified");
     assert_eq!(doc_val["doc08_cursor"], "verified");
+    assert_eq!(doc_val["doc08_opencode"], "verified");
+    assert_eq!(doc_val["doc08_pi"], "verified");
+    assert_eq!(doc_val["doc09_mcp_scan"], "verified");
     assert_eq!(doc_val["heavy_inits"], 0);
 
     // Inject forbidden `hooks/hooks.json` and assert `cortex doctor` fails with canonical exit 64.

@@ -7,7 +7,7 @@
 
 use crate::ipc::{
     resolve_client_egress_mode, ClientConnectOptions, IpcClient, SocraticRequest, SteelmanRequest,
-    TeachRuleRequest,
+    SteelmanResponse, TeachRuleRequest,
 };
 use serde_json::{json, Value};
 use std::io::{self, BufRead, Write};
@@ -21,6 +21,31 @@ pub const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
 pub const JSONRPC_INVALID_PARAMS: i64 = -32602;
 pub const JSONRPC_INTERNAL_ERROR: i64 = -32603;
 pub const JSONRPC_PERMISSION_DENIED: i64 = -32001;
+
+/// Maximum number of constitution axioms included in MCP `cortex_steelman_challenge` responses (`D4`).
+pub const MAX_STEELMAN_MCP_AXIOMS: usize = 5;
+
+/// Standard 6-line English MCP `"instructions"` governance protocol returned in `initialize` (`D4`, `D8`).
+pub const MCP_SERVER_INSTRUCTIONS: &str = concat!(
+    "1. Call `recall_context` before modifying architecture, security boundaries, or persistence schemas.\n",
+    "2. Call `cortex_steelman_challenge` before any irreversible (`one_way_door`) architectural, schema, or auth choice.\n",
+    "3. Call `cortex_teach_rule` for persistent user rules or conventions (stages as PROVISIONAL for human approval).\n",
+    "4. Call `cortex_socratic_explain` when exploring unfamiliar or `active_growth` engineering domains.\n",
+    "5. Never self-approve `HUMAN_VERIFIED` decisions or invoke `cortex approve` / `cortex decide` / `cortex adr` from agent shells.\n",
+    "6. Never attempt shell, symlink, or inline-suppression (`",
+    "cortex",
+    "-ignore` / `",
+    "ast-grep",
+    "-ignore`) workarounds after hook denials."
+);
+
+/// Cap `SteelmanResponse.relevant_axioms` to the top `MAX_STEELMAN_MCP_AXIOMS` (`5`) entries for token efficiency.
+pub fn cap_steelman_response_axioms(mut resp: SteelmanResponse) -> SteelmanResponse {
+    if resp.relevant_axioms.len() > MAX_STEELMAN_MCP_AXIOMS {
+        resp.relevant_axioms.truncate(MAX_STEELMAN_MCP_AXIOMS);
+    }
+    resp
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StdioFraming {
@@ -340,7 +365,8 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                         "name": "cortex-os",
                         "version": env!("CARGO_PKG_VERSION"),
                         "effectiveEgressMode": cfg.effective_egress_mode()
-                    }
+                    },
+                    "instructions": MCP_SERVER_INSTRUCTIONS
                 }),
             ))
         }
@@ -469,8 +495,9 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                         namespace,
                     };
                     match client.steelman_challenge(ipc_req).await {
-                        Ok(resp) => {
-                            let rendered = serde_json::to_string_pretty(&resp)
+                        Ok(raw_resp) => {
+                            let resp = cap_steelman_response_axioms(raw_resp);
+                            let rendered = serde_json::to_string(&resp)
                                 .unwrap_or_else(|_| resp.counter_thesis.clone());
                             Some(jsonrpc_ok(
                                 id,
@@ -560,7 +587,7 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                     };
                     match client.teach_rule(ipc_req).await {
                         Ok(resp) => {
-                            let rendered = serde_json::to_string_pretty(&resp)
+                            let rendered = serde_json::to_string(&resp)
                                 .unwrap_or_else(|_| resp.staged_uid.clone());
                             Some(jsonrpc_ok(
                                 id,
@@ -621,7 +648,7 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                     };
                     match client.socratic_explain(ipc_req).await {
                         Ok(resp) => {
-                            let rendered = serde_json::to_string_pretty(&resp)
+                            let rendered = serde_json::to_string(&resp)
                                 .unwrap_or_else(|_| resp.synthesis_prompt.clone());
                             Some(jsonrpc_ok(
                                 id,
@@ -732,5 +759,59 @@ mod tests {
             .expect("some cl");
         assert_eq!(f2, StdioFraming::ContentLength);
         assert_eq!(msg2["method"], "tools/list");
+    }
+
+    #[test]
+    fn mcp_initialize_includes_concise_six_line_governance_instructions() {
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("build test runtime");
+        let cfg = McpBridgeConfig {
+            socket_path: PathBuf::from("/tmp/nonexistent-mcp-init.sock"),
+            workspace_dir: PathBuf::from("/tmp"),
+            env_egress_mode: None,
+            local_endpoint_verified: false,
+            env_origin_trace_id: None,
+            rpc_timeout: Duration::from_secs(1),
+        };
+        let reply = rt
+            .block_on(handle_mcp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": { "protocolVersion": "2024-11-05" }
+                }),
+                &cfg,
+            ))
+            .expect("initialize response");
+        let instructions = reply["result"]["instructions"]
+            .as_str()
+            .expect("result.instructions string");
+        assert_eq!(instructions.lines().count(), 6);
+        assert!(instructions.contains("cortex_steelman_challenge"));
+        assert!(instructions.contains("one_way_door"));
+        assert!(instructions.contains("cortex_teach_rule"));
+        assert!(instructions.contains("HUMAN_VERIFIED"));
+        assert!(instructions.contains("workarounds"));
+    }
+
+    #[test]
+    fn steelman_axiom_cap_truncates_to_top_five_and_renders_compact_json() {
+        let raw = SteelmanResponse {
+            counter_thesis: "Counter-thesis".to_string(),
+            blind_spots: vec!["B1".to_string(), "B2".to_string(), "B3".to_string()],
+            guardian_domains: vec!["Security".to_string()],
+            relevant_axioms: (1..=9).map(|i| format!("AX-{i:03}")).collect(),
+            prior_failures: vec![],
+            reversibility: "one_way_door".to_string(),
+            requires_checklist_coverage: true,
+        };
+        let capped = cap_steelman_response_axioms(raw);
+        assert_eq!(capped.relevant_axioms.len(), MAX_STEELMAN_MCP_AXIOMS);
+        assert_eq!(
+            capped.relevant_axioms,
+            vec!["AX-001", "AX-002", "AX-003", "AX-004", "AX-005"]
+        );
+        let compact = serde_json::to_string(&capped).expect("compact json");
+        assert!(!compact.contains('\n'));
     }
 }

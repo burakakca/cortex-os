@@ -1,0 +1,87 @@
+# Benchmark/test fixture: eval/policy-rules/raw-sql-ban.yml
+# Locked rule set used by `eval/sprint5_pr_benchmark.json` and the EP-05 acceptance suite.
+# Decoupled from the repository's own live `.cortex/rules/` governance policy.
+id: "AX-001-RAW-SQL-BAN"
+axiom_ref: "AX-001"
+tier: 1
+rules:
+  - id: "AX-001-RAW-SQL-TS"
+    language: "TypeScript"
+    severity: "error"
+    message: "AX-001 violation: Raw SQL string concatenation or template interpolation is forbidden; use bound parameters."
+    files:
+      - "**/*.ts"
+      - "**/*.mts"
+      - "**/*.cts"
+    rule:
+      any:
+        - pattern: "rawSqlQuery($$$ARGS)"
+        - pattern: "query_raw($$$ARGS)"
+        - pattern: "$CLIENT.$queryRawUnsafe($$$ARGS)"
+        - pattern: "$CLIENT.$executeRawUnsafe($$$ARGS)"
+        - pattern: "$DB.query($LHS + $RHS)"
+        - pattern: "$DB.execute($LHS + $RHS)"
+        - all:
+            - any:
+                - pattern: "$DB.query($TPL)"
+                - pattern: "$DB.execute($TPL)"
+            - has:
+                kind: "template_substitution"
+                stopBy: "end"
+
+  - id: "AX-001-RAW-SQL-JS"
+    language: "JavaScript"
+    severity: "error"
+    message: "AX-001 violation: Raw SQL string concatenation or template interpolation is forbidden; use bound parameters."
+    files:
+      - "**/*.js"
+      - "**/*.mjs"
+      - "**/*.cjs"
+    rule:
+      any:
+        - pattern: "rawSqlQuery($$$ARGS)"
+        - pattern: "query_raw($$$ARGS)"
+        - pattern: "$DB.query($LHS + $RHS)"
+        - pattern: "$DB.execute($LHS + $RHS)"
+        - all:
+            - any:
+                - pattern: "$DB.query($TPL)"
+                - pattern: "$DB.execute($TPL)"
+            - has:
+                kind: "template_substitution"
+                stopBy: "end"
+
+  - id: "AX-001-RAW-SQL-RS"
+    language: "Rust"
+    severity: "error"
+    message: "AX-001 violation: Formatted raw SQL string is forbidden; use bound SQLite/SQLx parameters."
+    files:
+      - "**/*.rs"
+    rule:
+      any:
+        - pattern: "raw_sql_query($$$ARGS)"
+        - pattern: "query_raw($$$ARGS)"
+        - all:
+            - any:
+                - pattern: "sqlx::query($SQL)"
+                - pattern: "$DB.execute($SQL, $$$PARAMS)"
+                - pattern: "$DB.query_row($SQL, $$$PARAMS)"
+            - has:
+                pattern: "format!($$$FMT)"
+                stopBy: "end"
+
+  - id: "AX-001-RAW-SQL-PY"
+    language: "Python"
+    severity: "error"
+    message: "AX-001 violation: Raw SQL concatenation or f-string interpolation is forbidden; use parameterized queries."
+    files:
+      - "**/*.py"
+    rule:
+      any:
+        - pattern: "raw_sql_query($$$ARGS)"
+        - pattern: "$CUR.execute($LHS + $RHS)"
+        - all:
+            - pattern: "$CUR.execute($SQL)"
+            - has:
+                kind: "interpolation"
+                stopBy: "end"

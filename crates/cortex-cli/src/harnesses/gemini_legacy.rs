@@ -1,0 +1,259 @@
+//! Legacy Enterprise/Vertex Gemini CLI (`gemini-legacy`) adapter (`D12`).
+//!
+//! Consumer Gemini CLI retired June 18, 2026 in favor of Google Antigravity (`agy`).
+//! Eliminates duplicate `BeforeAgent` hook registration by writing `.gemini/{settings.json, GEMINI.md}`.
+
+#![forbid(unsafe_code)]
+
+use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, PreToolUseDecision};
+use crate::harnesses::io_safe::{
+    check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
+    write_regular_nofollow,
+};
+use crate::harnesses::skills_templates::{
+    render_harness_rules_md, verify_standard_mcp_servers_json,
+};
+use crate::harnesses::stop_gate::format_tier1_diagnostic_suffix;
+use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use crate::ipc::resolve_client_egress_mode;
+use crate::xml_envelope::{
+    generate_csprng_nonce_128, render_cortex_context_xml, RecallEnvelopeData, RecallNodeItem,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+pub use cortex_core::{
+    open_verified_gemini_transcript, parse_gemini_session_json_str, read_gemini_transcript_delta,
+    GeminiTranscriptDelta, GeminiTranscriptFormat,
+};
+
+#[derive(Debug, Default, Clone, Copy)]
+pub struct GeminiLegacyAdapter;
+
+impl HarnessAdapter for GeminiLegacyAdapter {
+    fn id(&self) -> HarnessId {
+        HarnessId::GeminiLegacy
+    }
+    fn bootstrap(&self, ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
+        bootstrap_gemini_legacy(ws, opts)
+    }
+    fn verify_layout(&self, ws: &Path) -> Result<bool, String> {
+        verify_gemini_cli_layout(ws)
+    }
+    fn run_self_test(&self) -> Result<(), String> {
+        run_hook_gemini_self_test()
+    }
+}
+
+pub fn gemini_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
+    let bin = opts.resolve_cortex_bin_string()?;
+    let ba_cmd = opts.format_hook_command("hook-gemini before-agent", "{\"decision\":\"allow\"}")?;
+    let bt_cmd = opts.format_hook_command("hook-gemini before-tool", "{\"decision\":\"allow\"}")?;
+    let aa_cmd = opts.format_hook_command("hook-gemini after-agent", "{\"decision\":\"allow\"}")?;
+    Ok(json!({
+        "mcpServers": {
+            "cortex-os": {
+                "command": bin,
+                "args": ["mcp-stdio"],
+                "env": { "CORTEX_EGRESS_MODE": "cloud_llm" }
+            }
+        },
+        "hooks": {
+            "BeforeAgent": [{
+                "matcher": "*",
+                "hooks": [{ "name": "cortex-before-agent", "type": "command", "command": ba_cmd, "timeout": 5000 }]
+            }],
+            "BeforeTool": [{
+                "matcher": "run_shell_command|write_file|replace|edit_file|patch",
+                "hooks": [{ "name": "cortex-before-tool", "type": "command", "command": bt_cmd, "timeout": 5000 }]
+            }],
+            "AfterAgent": [{
+                "matcher": "*",
+                "hooks": [{ "name": "cortex-after-agent", "type": "command", "command": aa_cmd, "timeout": 20000 }]
+            }]
+        }
+    }))
+}
+
+pub fn gemini_settings_json() -> Value {
+    gemini_settings_json_with_options(&BootstrapOptions::default()).expect("default gemini settings")
+}
+
+pub fn gemini_extension_json() -> Value {
+    json!({
+        "name": "cortex-os",
+        "version": env!("CARGO_PKG_VERSION"),
+        "description": "CORTEX-OS Legacy Enterprise/Vertex Gemini CLI Extension",
+        "contextFileName": "GEMINI.md",
+        "mcpServers": { "cortex-os": { "command": "cortex", "args": ["mcp-stdio"], "env": { "CORTEX_EGRESS_MODE": "cloud_llm" } } }
+    })
+}
+
+pub fn gemini_extension_hooks_json() -> Value {
+    json!({ "hooks": gemini_settings_json()["hooks"].clone() })
+}
+
+pub fn bootstrap_gemini_legacy(ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
+    let gemini_dir = ws.join(".gemini");
+    ensure_real_dir(&gemini_dir)?;
+    let settings_path = gemini_dir.join("settings.json");
+    write_regular_nofollow(&settings_path, &serialize_pretty_json(&gemini_settings_json_with_options(opts)?)?)?;
+    let gemini_md_path = gemini_dir.join("GEMINI.md");
+    write_regular_nofollow(&gemini_md_path, render_harness_rules_md(HarnessId::GeminiLegacy, opts).as_bytes())?;
+    verify_gemini_cli_layout(ws).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+    Ok(vec![settings_path, gemini_md_path])
+}
+
+/// `DOC-08` Gemini Legacy layout verifier (`O_NOFOLLOW`), rejecting duplicate `BeforeAgent` hooks.
+pub fn verify_gemini_cli_layout(workspace_root: &Path) -> Result<bool, String> {
+    if !verify_dir_chain_nofollow(workspace_root, &[".gemini"])? {
+        return Ok(false);
+    }
+    let gemini_dir = workspace_root.join(".gemini");
+    let _ = verify_dir_chain_nofollow(&gemini_dir, &["extensions", "cortex-os", "hooks"])?;
+
+    let settings_path = gemini_dir.join("settings.json");
+    let gemini_md_path = gemini_dir.join("GEMINI.md");
+    let has_settings = check_optional_regular_file_nofollow(&settings_path, ".gemini/settings.json")?;
+    let has_md = check_optional_regular_file_nofollow(&gemini_md_path, ".gemini/GEMINI.md")?;
+    if !has_settings && !has_md {
+        return Ok(false);
+    }
+    if fs::symlink_metadata(gemini_dir.join("extensions/cortex-os/hooks/hooks.json")).is_ok() {
+        return Err(
+            "DOC-08 violation: duplicate `BeforeAgent` hooks in both `.gemini/settings.json` and `.gemini/extensions/cortex-os/hooks/hooks.json`"
+                .to_string(),
+        );
+    }
+
+    let settings_raw = read_regular_utf8_nofollow(&settings_path, 64 * 1024, ".gemini/settings.json")?;
+    let val: Value = serde_json::from_str(&settings_raw)
+        .map_err(|e| format!("DOC-08 invalid .gemini/settings.json syntax: {e}"))?;
+    verify_standard_mcp_servers_json(&val, ".gemini/settings.json")?;
+
+    let ba = val.pointer("/hooks/BeforeAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let bt = val.pointer("/hooks/BeforeTool/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let aa = val.pointer("/hooks/AfterAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    if !verify_hook_command_str(ba, "hook-gemini before-agent")
+        || val.pointer("/hooks/BeforeTool/0/matcher").and_then(Value::as_str)
+            != Some("run_shell_command|write_file|replace|edit_file|patch")
+        || !verify_hook_command_str(bt, "hook-gemini before-tool")
+        || !verify_hook_command_str(aa, "hook-gemini after-agent")
+        || val.pointer("/hooks/AfterAgent/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20000)
+    {
+        return Err("DOC-08 .gemini/settings.json hook configuration mismatch".to_string());
+    }
+    let md_raw = read_regular_utf8_nofollow(&gemini_md_path, 24 * 1024, ".gemini/GEMINI.md")?;
+    if md_raw.len() >= 24 * 1024 {
+        return Err("DOC-08 .gemini/GEMINI.md must be < 24 KB".to_string());
+    }
+    Ok(true)
+}
+
+pub fn effective_gemini_workspace(stdin_cwd: Option<&str>) -> Option<&Path> {
+    let trimmed = stdin_cwd?.trim();
+    if trimmed.is_empty() { None } else { Some(Path::new(trimmed)) }
+}
+
+pub fn format_before_agent_output(xml_context_opt: Option<&str>) -> String {
+    match xml_context_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => json!({
+            "decision": "allow",
+            "hookSpecificOutput": { "hookEventName": "BeforeAgent", "additionalContext": ctx }
+        })
+        .to_string(),
+        None => "{\"decision\":\"allow\"}".to_string(),
+    }
+}
+
+pub fn evaluate_before_tool_payload(
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+) -> PreToolUseDecision {
+    let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+    if effective_gemini_workspace(stdin_cwd).or(fallback_workspace).is_none() {
+        return PreToolUseDecision::deny(
+            "POLICY_TAMPER_DETECTED: missing workspace `cwd` in Gemini CLI BeforeTool payload",
+        );
+    }
+    evaluate_pre_tool_use_payload(payload, fallback_workspace, home_dir_opt)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GeminiAfterAgentOutput {
+    pub decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl GeminiAfterAgentOutput {
+    pub fn allow() -> Self {
+        Self { decision: "allow".to_string(), reason: None }
+    }
+    pub fn deny(reason: impl Into<String>) -> Self {
+        Self { decision: "deny".to_string(), reason: Some(reason.into()) }
+    }
+    pub fn to_json_line(&self) -> String {
+        serde_json::to_string(self).unwrap_or_else(|_| "{\"decision\":\"allow\"}".to_string())
+    }
+}
+
+pub fn decide_after_agent_action(
+    stop_hook_active: bool,
+    continuation_active: bool,
+    tier1_violation_count: usize,
+) -> GeminiAfterAgentOutput {
+    decide_after_agent_action_with_details(stop_hook_active, continuation_active, tier1_violation_count, &[])
+}
+
+pub fn decide_after_agent_action_with_details(
+    stop_hook_active: bool,
+    continuation_active: bool,
+    tier1_violation_count: usize,
+    details: &[String],
+) -> GeminiAfterAgentOutput {
+    if stop_hook_active || continuation_active || tier1_violation_count == 0 {
+        GeminiAfterAgentOutput::allow()
+    } else {
+        let suffix = format_tier1_diagnostic_suffix(tier1_violation_count, details);
+        GeminiAfterAgentOutput::deny(format!(
+            "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Remediate all AST, protected-path tamper, or inline suppression issues before completing this turn{suffix}"
+        ))
+    }
+}
+
+pub fn run_hook_gemini_self_test() -> Result<(), String> {
+    if resolve_client_egress_mode(None, false) != "cloud_llm" || effective_gemini_workspace(None).is_some() {
+        return Err("hook-gemini egress/workspace invariant failed".to_string());
+    }
+    let nonce = generate_csprng_nonce_128().map_err(|e| format!("CSPRNG nonce failure: {e}"))?;
+    let sample = RecallEnvelopeData {
+        active_nodes: vec![RecallNodeItem {
+            uid: "DEC-GEM-01".to_string(),
+            node_type: "Decision".to_string(),
+            title: "Escape <&>\"'".to_string(),
+            body: "Use O_NOFOLLOW & \"0600\" <socket> 'always'".to_string(),
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "TWO_WAY_DOOR".to_string(),
+            sensitivity: "shareable".to_string(),
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let xml = render_cortex_context_xml(&nonce, &sample, 1200).map_err(|e| e.to_string())?;
+    if !xml.contains("&lt;socket&gt;") || format_before_agent_output(None) != "{\"decision\":\"allow\"}" {
+        return Err("hook-gemini BeforeAgent XML/JSON check failed".to_string());
+    }
+    let no_cwd = json!({ "tool_name": "write_file", "tool_input": { "file_path": "src/lib.rs", "content": "x" } });
+    if evaluate_before_tool_payload(&no_cwd, None, None).decision != "deny"
+        || decide_after_agent_action(true, false, 2).decision != "allow"
+        || decide_after_agent_action(false, false, 2).decision != "deny"
+    {
+        return Err("hook-gemini BeforeTool/AfterAgent invariant failed".to_string());
+    }
+    Ok(())
+}

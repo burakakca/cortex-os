@@ -87,10 +87,10 @@ fn init_repo_with_real_cortex_rules(repo: &Path) {
     run_git(repo, &["init", "-b", "main"]);
     run_git(repo, &["config", "commit.gpgsign", "false"]);
 
-    let ws_rules = workspace_root_dir().join(".cortex/rules");
+    let ws_rules = workspace_root_dir().join("eval/policy-rules");
     for name in ["raw-sql-ban.yml", "route-auth-guard.yml", "risk-019-scip.yml"] {
         let content = fs::read_to_string(ws_rules.join(name))
-            .unwrap_or_else(|e| panic!("missing workspace rule {name}: {e}"));
+            .unwrap_or_else(|e| panic!("missing locked policy fixture {name}: {e}"));
         fs::write(repo.join(".cortex/rules").join(name), content).expect("copy rule");
     }
 }

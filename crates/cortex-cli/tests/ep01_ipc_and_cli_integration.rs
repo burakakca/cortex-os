@@ -450,6 +450,7 @@ fn ac01_4_hello_gate_worktree_submodule_bola_egress_and_xml_escaping() {
                 query: "postgres".to_string(),
                 namespace: None,
                 token_budget: 1024,
+                session_id: None,
             }))
             .await
             .expect("send unauth recall");
@@ -900,9 +901,10 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         .output()
         .expect("run cortex hook-agy pre-tool-use");
     assert!(hook_out.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&hook_out.stdout).trim(),
-        "{\"decision\":\"allow\"}"
+    let hook_stdout = String::from_utf8_lossy(&hook_out.stdout);
+    assert!(
+        hook_stdout.contains("\"decision\":\"deny\""),
+        "GAP-03: missing cwd/workspacePaths on pre-tool-use must fail-closed with deny, got: {hook_stdout}"
     );
 
     // Confirm ZERO SQLite or snapshot files were created in `CORTEX_HOME`!
