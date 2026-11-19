@@ -18,9 +18,12 @@ pub mod bootstrap;
 pub mod calibrate;
 pub mod ci_check;
 pub mod cli;
+pub mod commands;
+#[path = "doctor.rs"]
 pub mod doctor;
 pub mod eval_cmd;
 pub mod exit_codes;
+pub mod harnesses;
 pub mod hook_agy;
 pub mod hook_claude;
 pub mod hook_cursor;
@@ -33,6 +36,7 @@ pub mod runtime_init;
 pub mod scip_runner;
 pub mod serve;
 pub mod toolchain;
+pub mod tty_challenge;
 pub mod xml_envelope;
 
 /// Axis 1 SSOT SemVer product version from root `[workspace.package].version`.

@@ -1,0 +1,248 @@
+//! `CortexCoreBackend` `RecallBackend` RPC implementations, privacy/quarantine wall,
+//! and session delta deduplication wiring (`D3`, `D4`).
+
+#![forbid(unsafe_code)]
+
+use super::{
+    AuthenticatedSession, BackendRecallOutput, BackendRecallParams, CortexCoreBackend, DaemonState,
+    RecallBackend,
+};
+use crate::ipc::{
+    resolve_authorized_namespace, IngestTranscriptRequest, IngestTranscriptResponse,
+    RecallContextRequest, RecallContextResponse, RunScipRequest, RunScipResponse, SocraticRequest,
+    SocraticResponse, SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
+};
+use crate::xml_envelope::{
+    generate_csprng_nonce_128, render_cortex_context_xml, CodeSymbolItem, RecallEnvelopeData,
+    RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
+};
+use cortex_core::RecallRequest;
+use std::collections::HashMap;
+use std::path::Path;
+use std::time::Instant;
+
+impl RecallBackend for CortexCoreBackend {
+    fn recall(&self, params: &BackendRecallParams) -> Result<BackendRecallOutput, String> {
+        self.sync_external_sqlite_wal()?;
+        let core_req = RecallRequest {
+            query: &params.query,
+            namespace: &params.namespace,
+            egress_mode: params.egress_mode,
+            top_k: 12,
+            token_budget: params.token_budget,
+            now_iso_opt: self.now_iso_override.as_deref(),
+        };
+
+        let resp = self
+            .engine
+            .recall_context(&core_req)
+            .map_err(|e| format!("cortex_core hybrid recall failed: {e}"))?;
+        let snap = self.engine.rcu().load_snapshot();
+
+        let revoked_decisions = resp
+            .revoked_decisions
+            .into_iter()
+            .map(|r| RevokedDecisionItem {
+                uid: r.uid,
+                title: r.title,
+                body: r.body,
+                sensitivity: r.sensitivity.as_str().to_string(),
+            })
+            .collect();
+
+        let mut review_reminders = Vec::new();
+        let mut node_wal_seqs = HashMap::with_capacity(resp.active_hits.len());
+        let active_nodes = resp
+            .active_hits
+            .into_iter()
+            .map(|h| {
+                if let Some(live) = snap.find_live_node(&h.uid) {
+                    node_wal_seqs.insert(h.uid.clone(), live.wal_seq.max(1));
+                }
+                if h.review_due {
+                    review_reminders.push(ReviewReminderItem {
+                        uid: h.uid.clone(),
+                        title: h.title.clone(),
+                        review_horizon_days: h.review_horizon_days,
+                    });
+                }
+                RecallNodeItem {
+                    uid: h.uid,
+                    node_type: h.node_type.as_str().to_string(),
+                    title: h.title,
+                    body: h.body,
+                    epistemic_status: h.epistemic_status.as_str().to_string(),
+                    reversibility: h.reversibility.as_str().to_string(),
+                    sensitivity: h.sensitivity.as_str().to_string(),
+                }
+            })
+            .collect();
+
+        let code_symbols = resp
+            .code_symbols
+            .into_iter()
+            .map(|sym| {
+                let summary = match (sym.doc_summary, sym.outgoing_relations.is_empty()) {
+                    (Some(doc), true) => Some(doc),
+                    (Some(doc), false) => Some(format!(
+                        "{doc} | relations: {}",
+                        sym.outgoing_relations.join(", ")
+                    )),
+                    (None, false) => {
+                        Some(format!("relations: {}", sym.outgoing_relations.join(", ")))
+                    }
+                    (None, true) => None,
+                };
+                CodeSymbolItem {
+                    file_path: sym.file_path,
+                    symbol: sym.symbol,
+                    kind: sym.kind,
+                    display_name: sym.display_name,
+                    doc_summary: summary,
+                }
+            })
+            .collect();
+
+        Ok(BackendRecallOutput {
+            envelope: RecallEnvelopeData {
+                revoked_decisions,
+                active_nodes,
+                code_symbols,
+                review_reminders,
+            },
+            code_db_latency_us: resp.code_db_latency_micros,
+            node_wal_seqs,
+        })
+    }
+
+    fn active_node_count(&self, namespace: &str) -> Result<usize, String> {
+        self.sync_external_sqlite_wal()?;
+        Ok(self.engine.active_node_count(namespace))
+    }
+
+    fn steelman_challenge(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+        egress_mode: &'static str,
+        req: &SteelmanRequest,
+    ) -> Result<SteelmanResponse, String> {
+        self.exec_steelman(workspace_root, authorized_namespace, egress_mode, req)
+    }
+
+    fn teach_rule(
+        &self,
+        _workspace_root: &Path,
+        authorized_namespace: &str,
+        origin_trace_id: Option<&str>,
+        req: &TeachRuleRequest,
+    ) -> Result<TeachRuleResponse, String> {
+        self.exec_teach_rule(authorized_namespace, origin_trace_id, req)
+    }
+
+    fn socratic_explain(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+        egress_mode: &'static str,
+        req: &SocraticRequest,
+    ) -> Result<SocraticResponse, String> {
+        self.exec_socratic(workspace_root, authorized_namespace, egress_mode, req)
+    }
+
+    fn ingest_transcript(
+        &self,
+        _workspace_root: &Path,
+        authorized_namespace: &str,
+        origin_trace_id: Option<&str>,
+        req: &IngestTranscriptRequest,
+    ) -> Result<IngestTranscriptResponse, String> {
+        self.exec_ingest_transcript(authorized_namespace, origin_trace_id, req)
+    }
+
+    fn run_scip(
+        &self,
+        workspace_root: &Path,
+        _authorized_namespace: &str,
+        origin_trace_id: Option<&str>,
+        req: &RunScipRequest,
+    ) -> Result<RunScipResponse, String> {
+        self.exec_run_scip(workspace_root, origin_trace_id, req)
+    }
+
+    fn on_graceful_shutdown(&self) -> Result<(), String> {
+        self.exec_graceful_shutdown()
+    }
+}
+
+/// Defense-in-depth post-filter guaranteeing `PROVISIONAL` nodes never leave `recall_context`
+/// and `local_only` records never leave when `effective_egress_mode != "strictly_local"`.
+pub(crate) fn enforce_epistemic_and_egress_wall(
+    mut envelope: RecallEnvelopeData,
+    effective_egress_mode: &str,
+) -> RecallEnvelopeData {
+    let allow_local_only = effective_egress_mode == "strictly_local";
+    envelope.active_nodes.retain(|n| {
+        let verified = matches!(
+            n.epistemic_status.as_str(),
+            "HUMAN_VERIFIED" | "CONSTITUTIONAL"
+        );
+        let sens_ok = allow_local_only || n.sensitivity != "local_only";
+        verified && sens_ok
+    });
+    if !allow_local_only {
+        envelope
+            .revoked_decisions
+            .retain(|r| r.sensitivity != "local_only");
+    }
+    envelope
+}
+
+pub(crate) fn execute_recall_context(
+    req: &RecallContextRequest,
+    session: &AuthenticatedSession,
+    state: &DaemonState,
+) -> Result<RecallContextResponse, (String, String)> {
+    let started = Instant::now();
+    let authorized_ns =
+        resolve_authorized_namespace(&session.bound_namespace, req.namespace.as_deref())
+            .map_err(|msg| ("NAMESPACE_BOLA_DENIED".to_string(), msg.to_string()))?;
+
+    let params = BackendRecallParams {
+        query: req.query.clone(),
+        namespace: authorized_ns,
+        egress_mode: session.effective_egress_mode,
+        token_budget: req.token_budget.max(64),
+        code_db_budget: state.config.code_db_sub_budget,
+    };
+
+    let raw_out = state
+        .backend
+        .recall(&params)
+        .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
+
+    let sanitized = enforce_epistemic_and_egress_wall(raw_out.envelope, session.effective_egress_mode);
+    let (deduped, session_nonce_opt, _saved_tokens) = state
+        .session_dedup
+        .filter_and_record_envelope(req.session_id.as_deref(), sanitized, &raw_out.node_wal_seqs);
+
+    let nonce = match session_nonce_opt {
+        Some(n) => n,
+        None => generate_csprng_nonce_128().map_err(|e| ("CSPRNG_ERROR".to_string(), e.to_string()))?,
+    };
+    let xml_context = render_cortex_context_xml(&nonce, &deduped, params.token_budget)
+        .map_err(|e| ("XML_ENVELOPE_ERROR".to_string(), e.to_string()))?;
+
+    let total_latency_us = started.elapsed().as_micros() as u64;
+    Ok(RecallContextResponse {
+        xml_context,
+        nonce,
+        effective_egress_mode: session.effective_egress_mode.to_string(),
+        bound_namespace: session.bound_namespace.clone(),
+        matched_nodes: deduped.active_nodes.len(),
+        revoked_count: deduped.revoked_decisions.len(),
+        code_symbols_count: deduped.code_symbols.len(),
+        total_latency_us,
+        code_db_latency_us: raw_out.code_db_latency_us,
+    })
+}

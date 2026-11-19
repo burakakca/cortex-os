@@ -1,0 +1,241 @@
+//! Stateless `ci-check`, `eval`, `scip`, `critic`, `synthesize-rule`, and `orchestrate` CLI argument structs.
+
+#![forbid(unsafe_code)]
+
+use clap::{Args, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Args)]
+pub struct CiCheckArgs {
+    /// Gate tier (`1`: stateless AST + tamper + suppression + route-guard; `2`: Tier 1 + SCIP path assertions).
+    #[arg(long, default_value_t = 1)]
+    pub tier: u8,
+
+    /// Trusted `--base` Git commit/ref (rules are loaded strictly from `--policy-dir` or `git show <base>:<path>`).
+    #[arg(long)]
+    pub base: Option<String>,
+
+    /// Target `--head` Git commit/ref (defaults to `HEAD` when `--head-tree` is not set).
+    #[arg(long)]
+    pub head: Option<String>,
+
+    /// Target Git tree OID (e.g. from `GIT_INDEX_FILE` `git write-tree` snapshot).
+    #[arg(long = "head-tree")]
+    pub head_tree: Option<String>,
+
+    /// Materialized read-only `--base` policy directory (`<dir>/.cortex/rules` or `<dir>/*.yml`).
+    #[arg(long = "policy-dir")]
+    pub policy_dir: Option<PathBuf>,
+
+    /// Precomputed two-endpoint rename map TSV (`git diff -M70% --name-status --diff-filter=R <base> <head>`).
+    #[arg(long = "rename-map")]
+    pub rename_map: Option<PathBuf>,
+
+    /// Maximum route-guard / AST diff file fanout cap (`default = 200`).
+    #[arg(long = "max-fanout-files", default_value_t = 200)]
+    pub max_fanout_files: usize,
+
+    /// Minimum AST node floor required before Jaccard rename exemption (`default = 15`).
+    #[arg(long = "min-ast-nodes", default_value_t = 15)]
+    pub min_ast_nodes: usize,
+
+    /// Minimum normalized token floor required before Jaccard rename exemption (`default = 25`).
+    #[arg(long = "min-normalized-tokens", default_value_t = 25)]
+    pub min_normalized_tokens: usize,
+
+    /// Path to `BASE` SCIP index (`.scip` protobuf, `.json`, or `.sqlite`) for `--tier 2`.
+    #[arg(long = "base-scip")]
+    pub base_scip: Option<PathBuf>,
+
+    /// Path to `HEAD` SCIP index (`.scip` protobuf, `.json`, or `.sqlite`) for `--tier 2`.
+    #[arg(long = "head-scip")]
+    pub head_scip: Option<PathBuf>,
+
+    /// Ignore inline suppression comments during AST evaluation.
+    #[arg(long = "no-ignore")]
+    pub no_ignore: bool,
+
+    /// Explicit human/CI approval (`cortex:policy-approved`) permitting protected governance/policy changes.
+    #[arg(long = "policy-approved")]
+    pub policy_approved: bool,
+
+    /// Explicit human/CI approval (`cortex:suppression-approved`) permitting newly added suppression comments.
+    #[arg(long = "suppression-approved")]
+    pub suppression_approved: bool,
+
+    /// Output file path for SARIF `2.1.0` report (written via `O_NOFOLLOW`).
+    #[arg(long = "sarif-out")]
+    pub sarif_out: Option<PathBuf>,
+
+    /// Ephemeral CI container mode (`CI=true --offline`).
+    #[arg(long = "ci-ephemeral")]
+    pub ci_ephemeral: bool,
+
+    /// Offline execution mode (never trigger network or lazy remote fetches).
+    #[arg(long)]
+    pub offline: bool,
+
+    /// Skip standalone worktree gitignored scan when caller already verified stateful `(path, sha256)` baseline.
+    #[arg(long = "skip-worktree-ignored-probe")]
+    pub skip_worktree_ignored_probe: bool,
+
+    /// Workspace Git repository root (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+
+    /// Emit structured JSON summary to stdout.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct EvalArgs {
+    /// Path to the U-Gate benchmark corpus JSON (`n >= 200`, `FP <= 5%`, `FN <= 5%`).
+    #[arg(long = "ugate-corpus", default_value = "eval/sprint2_ugate_corpus.json")]
+    pub ugate_corpus: PathBuf,
+    /// Path to the hybrid recall benchmark corpus JSON (`n >= 200`, `MRR@5 >= 0.80`).
+    #[arg(long = "recall-corpus", default_value = "eval/sprint2_recall_corpus.json")]
+    pub recall_corpus: PathBuf,
+    /// Path to the Sprint 5 multi-team PR pilot benchmark corpus JSON (`n >= 100`, `>= 3` teams, `FP < 5%`).
+    #[arg(long = "pr-corpus", default_value = "eval/sprint5_pr_benchmark.json")]
+    pub pr_corpus: PathBuf,
+    /// Emit structured JSON benchmark summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ScipArgs {
+    #[command(subcommand)]
+    pub action: Option<ScipSubcommand>,
+
+    #[command(flatten)]
+    pub opts: ScipCommonOpts,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ScipSubcommand {
+    /// Run SCIP indexing via `0600` UDS `cortex serve` (`run_scip`) or `--direct` OS sandbox.
+    Index(ScipCommonOpts),
+    /// Validate and ingest an existing `.scip` binary or `.json` SCIP index into `cortex_code.sqlite`.
+    Ingest(ScipCommonOpts),
+}
+
+#[derive(Debug, Clone, Default, Args)]
+pub struct ScipCommonOpts {
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long)]
+    pub direct: bool,
+    #[arg(long = "code-db")]
+    pub code_db: Option<PathBuf>,
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
+    #[arg(long)]
+    pub profile: Option<PathBuf>,
+    #[arg(long = "linux-sandbox-script")]
+    pub linux_sandbox_script: Option<PathBuf>,
+    #[arg(long)]
+    pub cmd: Option<String>,
+    #[arg(long = "scip-file")]
+    pub scip_file: Option<PathBuf>,
+    #[arg(long)]
+    pub force: bool,
+    #[arg(long = "ci-ephemeral")]
+    pub ci_ephemeral: bool,
+    #[arg(long)]
+    pub offline: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CriticArgs {
+    #[arg(long = "files", value_delimiter = ',')]
+    pub files: Vec<String>,
+    #[arg(long)]
+    pub diff: Option<String>,
+    #[arg(long = "packs-dir")]
+    pub packs_dir: Option<PathBuf>,
+    #[arg(long = "candidates-json")]
+    pub candidates_json: Option<String>,
+    #[arg(long = "synthesize-rule")]
+    pub synthesize_rule: Option<PathBuf>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long = "code-db")]
+    pub code_db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SynthesizeRuleArgs {
+    pub bundle_pos: Option<PathBuf>,
+    #[arg(long = "bundle")]
+    pub bundle: Option<PathBuf>,
+    #[arg(long = "rule-yaml")]
+    pub rule_yaml: Option<String>,
+    #[arg(long)]
+    pub description: Option<String>,
+    #[arg(long = "generator-id")]
+    pub generator_id: Option<String>,
+    #[arg(long = "tester-id")]
+    pub tester_id: Option<String>,
+    #[arg(long = "must-catch")]
+    pub must_catch: Vec<String>,
+    #[arg(long = "must-pass")]
+    pub must_pass: Vec<String>,
+    #[arg(long = "clean-dir")]
+    pub clean_dir: Option<PathBuf>,
+    #[arg(long = "out-dir")]
+    pub out_dir: Option<PathBuf>,
+    #[arg(long = "no-stage")]
+    pub no_stage: bool,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct OrchestrateArgs {
+    #[arg(long)]
+    pub runner: String,
+    #[arg(long)]
+    pub cmd: String,
+    #[arg(long)]
+    pub base: Option<String>,
+    #[arg(long = "base-scip")]
+    pub base_scip: Option<PathBuf>,
+    #[arg(long = "head-scip")]
+    pub head_scip: Option<PathBuf>,
+    #[arg(long = "max-retries", default_value_t = 2)]
+    pub max_retries: u8,
+    #[arg(long = "test-cmd")]
+    pub test_cmd: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
+    #[arg(long = "srt-bin")]
+    pub srt_bin: Option<PathBuf>,
+    #[arg(long = "container-use-bin")]
+    pub container_use_bin: Option<PathBuf>,
+    #[arg(long = "srt-settings")]
+    pub srt_settings: Option<PathBuf>,
+    #[arg(long = "origin-trace-id")]
+    pub origin_trace_id: Option<String>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long = "candidate-utterance")]
+    pub candidate_utterances: Vec<String>,
+    #[arg(long, default_value = "tr")]
+    pub lang: String,
+    #[arg(long)]
+    pub json: bool,
+}

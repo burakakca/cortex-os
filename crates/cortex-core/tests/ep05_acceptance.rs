@@ -32,18 +32,21 @@ fn make_temp_test_dir(prefix: &str) -> PathBuf {
     dir
 }
 
-fn workspace_root() -> PathBuf {
+/// Locked EP-05 / PR-benchmark policy fixtures (`eval/policy-rules`), decoupled from the
+/// repository's own live `.cortex/rules` governance policy.
+fn policy_rules_fixture_dir() -> PathBuf {
     fs::canonicalize(env!("CARGO_MANIFEST_DIR"))
         .unwrap_or_else(|_| PathBuf::from(env!("CARGO_MANIFEST_DIR")))
         .parent()
         .and_then(Path::parent)
         .expect("workspace root")
-        .to_path_buf()
+        .join("eval")
+        .join("policy-rules")
 }
 
 #[test]
 fn ac05_1_live_policy_rules_no_ignore_and_symlink_tamper_defense() {
-    let ws = workspace_root();
+    let ws = policy_rules_fixture_dir();
     let ast_rules =
         load_ast_rules_from_dir_nofollow(&ws).expect("load workspace .cortex/rules AST policies");
     assert_eq!(
@@ -274,7 +277,7 @@ rule:
 
 #[test]
 fn ac05_2_four_rule_rename_reconciliation_blocks_0871_short_wrapper_and_taint_escalation() {
-    let ws = workspace_root();
+    let ws = policy_rules_fixture_dir();
     let policy_rules = load_ast_rules_from_dir_nofollow(&ws).expect("load policy rules");
     let cfg = Tier1AstDiffConfig::default();
 
@@ -472,7 +475,7 @@ export async function loadTenantInvoicesTainted(req: any, dbClient: any, maxRows
 
 #[test]
 fn ac05_2_route_guard_ast_diff_catches_guard_removal_and_skips_unchanged_controllers() {
-    let ws = workspace_root();
+    let ws = policy_rules_fixture_dir();
     let policy_rules = load_ast_rules_from_dir_nofollow(&ws).expect("load policy rules");
     let cfg = Tier1AstDiffConfig::default();
 
@@ -543,7 +546,7 @@ export async function createOrder(req: any, res: any) {
 
 #[test]
 fn ac05_2_tier2_scip_path_assertion_multi_hop_implementations_and_sarif_2_1_0() {
-    let ws = workspace_root();
+    let ws = policy_rules_fixture_dir();
     let scip_rules = load_scip_assertions_from_dir_nofollow(&ws).expect("load RISK-019-SCIP");
     assert_eq!(scip_rules.len(), 1);
 
@@ -971,7 +974,7 @@ fn ac05_2_tier2_scip_path_assertion_multi_hop_implementations_and_sarif_2_1_0() 
 
 #[test]
 fn seraph_s4_04_rename_map_rejects_quoted_and_malformed_columns_and_scans_non_ascii_ts() {
-    let ws = workspace_root();
+    let ws = policy_rules_fixture_dir();
     let policy_rules = load_ast_rules_from_dir_nofollow(&ws).expect("load policy rules");
     let cfg = Tier1AstDiffConfig::default();
 

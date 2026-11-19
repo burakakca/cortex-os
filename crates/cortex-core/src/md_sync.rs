@@ -5,7 +5,8 @@
 
 use crate::db::{self, SqlitePool};
 use crate::exocortex::Constitution;
-use crate::ipc_auth::validate_scip_relative_path;
+use crate::ipc_auth::{constant_time_eq, validate_scip_relative_path};
+use crate::maintainers::{find_ancestor_maintainers_nofollow, verify_adr_signature};
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::schema::{
     EpistemicStatus, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
@@ -42,6 +43,14 @@ pub struct MarkdownFrontmatter {
     pub review_horizon_days: Option<i64>,
     #[serde(default)]
     pub cortex_stamp: Option<String>,
+    #[serde(default)]
+    pub stamped_blake3: Option<String>,
+    #[serde(default)]
+    pub stamped_at: Option<String>,
+    #[serde(default)]
+    pub cortex_sig: Option<String>,
+    #[serde(default)]
+    pub cortex_signer: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -214,6 +223,16 @@ pub fn sync_markdown_file_readonly(
         .unwrap_or_else(|| derive_fallback_title(&body, &uid));
 
     let claimed = fm.epistemic_status.unwrap_or(EpistemicStatus::Provisional);
+    let valid_from = fm
+        .valid_from
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| now_iso.to_string());
+    let sig_ref_iso = fm
+        .stamped_at
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&valid_from);
 
     let conn = cortex_pool.acquire()?;
     let has_approved_hitl = db::has_approved_hitl_for_uid(&conn, &uid)?;
@@ -222,10 +241,49 @@ pub fn sync_markdown_file_readonly(
         .iter()
         .any(|ax| ax.id == uid && ax.statement.trim() == body.trim());
 
+    let has_verified_maintainer_sig = if claimed == EpistemicStatus::HumanVerified && !has_approved_hitl {
+        let stamp_opt = fm
+            .stamped_blake3
+            .as_deref()
+            .or(fm.cortex_stamp.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let sig_opt = fm
+            .cortex_sig
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let (Some(stamp_hex), Some(sig_str)) = (stamp_opt, sig_opt) {
+            let actual_blake3 = blake3::hash(body.trim().as_bytes()).to_hex().to_string();
+            let stamp_lower = stamp_hex.to_ascii_lowercase();
+            if constant_time_eq(actual_blake3.as_bytes(), stamp_lower.as_bytes()) {
+                if let Some(reg) = find_ancestor_maintainers_nofollow(md_path)? {
+                    verify_adr_signature(
+                        &reg,
+                        &uid,
+                        &stamp_lower,
+                        sig_str,
+                        fm.cortex_signer.as_deref(),
+                        sig_ref_iso,
+                    )
+                    .is_some()
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+
     let (effective, downgraded) = match claimed {
         EpistemicStatus::Provisional => (EpistemicStatus::Provisional, false),
         EpistemicStatus::HumanVerified => {
-            if has_approved_hitl {
+            if has_approved_hitl || has_verified_maintainer_sig {
                 (EpistemicStatus::HumanVerified, false)
             } else {
                 (EpistemicStatus::Provisional, true)
@@ -246,14 +304,39 @@ pub fn sync_markdown_file_readonly(
         NodeType::Decision
     });
     let reversibility = fm.reversibility.unwrap_or(Reversibility::TwoWayDoor);
-    let valid_from = fm
-        .valid_from
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| now_iso.to_string());
     let review_horizon_days = fm.review_horizon_days.unwrap_or(180).max(1);
 
     let node_rec = if let Some(existing) = db::get_node_by_uid(&conn, &uid)? {
+        let promo_ts = if valid_from.as_str() > existing.valid_from.as_str() {
+            Some(valid_from.as_str())
+        } else if now_iso > existing.valid_from.as_str() {
+            Some(now_iso)
+        } else {
+            None
+        };
         if existing.epistemic_status == EpistemicStatus::Provisional
+            && effective == EpistemicStatus::HumanVerified
+            && let Some(ts) = promo_ts
+        {
+            conn.execute(
+                "UPDATE nodes
+                 SET title = ?2, body = ?3, epistemic_status = 'HUMAN_VERIFIED',
+                     valid_from = ?4, updated_at = ?4,
+                     change_reason = 'md_sync_maintainer_verified'
+                 WHERE uid = ?1",
+                rusqlite::params![uid, title, body, ts],
+            )?;
+            let promoted =
+                db::get_node_by_uid(&conn, &uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let vec = embedder.embed_passage(&promoted.title, &promoted.body);
+            rcu.upsert_node(
+                Some(&conn),
+                IndexedNode::from_record(&promoted),
+                vec,
+                &promoted.updated_at,
+            )?;
+            promoted
+        } else if existing.epistemic_status == EpistemicStatus::Provisional
             && effective == EpistemicStatus::Provisional
             && (existing.title != title || existing.body != body)
             && valid_from > existing.valid_from
@@ -599,4 +682,79 @@ pub fn stamp_staged_adr_files(
     }
 
     Ok(outcomes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::maintainers::{format_test_ring_pubkey, sign_adr_test_ring};
+    use crate::tensor::DeterministicEmbedder;
+
+    #[test]
+    fn accepts_maintainer_signed_adr_as_human_verified_and_quarantines_unsigned_pr_adr() {
+        let dir = std::env::temp_dir().join(format!("cx_md_maint_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("_genesis")).expect("mkdir _genesis");
+        fs::create_dir_all(dir.join("docs/adr")).expect("mkdir docs/adr");
+
+        let key_lead = [0x42u8; 32];
+        let maint_toml = format!(
+            "[[maintainers]]\nid = \"lead-eng\"\nname = \"Lead Eng\"\nrole = \"lead\"\npubkey = \"{}\"\n",
+            format_test_ring_pubkey(&key_lead),
+        );
+        fs::write(dir.join("_genesis/maintainers.toml"), maint_toml).expect("write maintainers");
+
+        let body_text = "All outbound RPC calls must propagate W3C traceparent headers.";
+        let stamp_hex = blake3::hash(body_text.as_bytes()).to_hex().to_string();
+        let sig = sign_adr_test_ring("lead-eng", &key_lead, "ADR-050", &stamp_hex);
+
+        let signed_md = dir.join("docs/adr/050-trace.md");
+        fs::write(
+            &signed_md,
+            format!(
+                "---\nuid: \"ADR-050\"\ntitle: \"W3C Traceparent\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp_hex}\"\ncortex_sig: \"{sig}\"\n---\n\n{body_text}\n"
+            ),
+        )
+        .expect("write signed adr");
+
+        let unsigned_md = dir.join("docs/adr/051-unsigned.md");
+        fs::write(
+            &unsigned_md,
+            "---\nuid: \"ADR-051\"\ntitle: \"Unsigned PR\"\nepistemic_status: \"HUMAN_VERIFIED\"\n---\n\nUnverified claim.\n",
+        )
+        .expect("write unsigned adr");
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(emb.model_id());
+        let constitution = Constitution::default_profile();
+
+        let res_signed = sync_markdown_file_readonly(
+            &signed_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T12:00:00Z",
+        )
+        .expect("sync signed");
+        assert_eq!(res_signed.effective_epistemic_status, EpistemicStatus::HumanVerified);
+        assert!(!res_signed.downgraded_to_provisional);
+
+        let res_unsigned = sync_markdown_file_readonly(
+            &unsigned_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T12:00:00Z",
+        )
+        .expect("sync unsigned");
+        assert_eq!(res_unsigned.effective_epistemic_status, EpistemicStatus::Provisional);
+        assert!(res_unsigned.downgraded_to_provisional);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -38,15 +38,19 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod ast_synthesis;
+pub mod bpe_budget;
 pub mod ci_ast_diff;
 pub mod critic;
 pub mod db;
 pub mod exocortex;
 pub mod gemini_transcript;
+pub mod governance_paths;
 pub mod ipc_auth;
+pub mod maintainers;
 pub mod md_sync;
 pub mod orchestrate_core;
 pub mod pr_benchmark;
+pub mod pread_embedder;
 pub mod rcu;
 pub mod retrieval;
 pub mod sarif;
@@ -65,6 +69,10 @@ pub use ast_synthesis::{
     load_ast_rules_from_dir_nofollow, load_ast_rules_from_yaml_str, parse_support_lang_name,
     scan_files_with_ast_rules_parallel, scan_source_with_ast_rules,
     verify_and_stage_blind_synthesized_rule, verify_blind_dual_agent_synthesis,
+};
+pub use bpe_budget::{
+    DEFAULT_HOOK_TOKEN_BUDGET, HEX_NONCE_PAIR_TOKENS, estimate_bpe_tokens,
+    estimate_envelope_bpe_tokens, max_utf8_bytes_for_token_budget, truncate_utf8_to_token_budget,
 };
 pub use ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,
@@ -86,8 +94,13 @@ pub use critic::{
     route_packs_for_context, synthesize_rule_drafts_from_findings, validate_critic_finding,
 };
 pub use db::{
-    CodeContextSymbolHit, ConnectionPragmaState, PooledConnection, SqlitePool,
-    apply_connection_init_hook, query_connection_pragmas,
+    CodeContextSymbolHit, ConnectionPragmaState, DEFAULT_EVENTS_RETENTION_DAYS,
+    DEFAULT_REVOKED_DECISIONS_LIMIT, EventsStore, GovernanceEventRecord, HitlApprovalRecord,
+    PooledConnection, QueuedEventEnvelope, SchemaMigrationRecord, SqlitePool, TokenStatsSummary,
+    TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
+    apply_connection_init_hook, count_hitl_approvals_for_mutation, ensure_scip_symbols_fts,
+    list_applied_migrations, list_hitl_approvals_for_mutation, query_connection_pragmas,
+    record_hitl_approval, run_cortex_migrations,
 };
 pub use exocortex::{
     ActiveGrowthEntry, BlindSpotDimension, CALIBRATION_DILEMMAS, CalibrationDilemma, Constitution,
@@ -107,10 +120,22 @@ pub use gemini_transcript::{
     peek_gemini_transcript_delta_with_watermark, read_gemini_transcript_delta,
     sync_gemini_transcript_with_watermark,
 };
+pub use governance_paths::{
+    EPHEMERAL_CI_SCRATCH_DIRS, PROTECTED_ANY_DEPTH_DIRS, PROTECTED_FILENAMES_LOWER,
+    PROTECTED_ROOT_DIRS, is_ci_protected_tamper_path, is_ephemeral_ci_scratch_path,
+    is_orchestrate_protected_path, is_pr_frontmatter_quarantine_md_path,
+    is_protected_rel_segments,
+};
 pub use ipc_auth::{
     HelloHandshake, VerifiedSession, constant_time_eq, ensure_ws_cap_token, read_ws_cap_token,
     resolve_client_egress_mode, resolve_cortex_git_token_path, validate_scip_relative_path,
     verify_hello_handshake,
+};
+pub use maintainers::{
+    CORTEX_SSHSIG_NAMESPACE, MAX_MAINTAINERS_TOML_BYTES, MaintainerEntry, MaintainersRegistry,
+    TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX, canonical_adr_signing_payload,
+    find_ancestor_maintainers_nofollow, format_test_ring_pubkey, sign_adr_ssh_keygen,
+    sign_adr_test_ring, verify_adr_signature,
 };
 pub use md_sync::{
     AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
@@ -139,10 +164,16 @@ pub use pr_benchmark::{
     evaluate_pr_benchmark_corpus_with_rules_dir, evaluate_pr_benchmark_file_nofollow,
     evaluate_single_pr_case, load_pr_benchmark_corpus_nofollow, parse_pr_benchmark_corpus_str,
 };
+pub use pread_embedder::{
+    CORTEX_EMBED_WEIGHTS_ENV, PreadTableEmbedder, load_sp_tokenizer_model_nofollow,
+    resolve_default_embedder_for_db_path,
+};
 pub use rcu::{
     ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IndexedEdge, IndexedNode,
-    PagedAtomicCounter, RcuIndex, load_or_create_snapshot_key, read_verified_snapshot,
-    recover_rcu_index_from_wal, write_snapshot_atomic,
+    PagedAtomicCounter, RcuIndex, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34,
+    load_or_create_snapshot_key, read_verified_snapshot, recover_rcu_index_from_wal,
+    search_snapshot_cosine_top_k_with_floor, write_legacy_cxsnap33_snapshot, write_snapshot_atomic,
+    write_verified_snapshot,
 };
 pub use retrieval::{
     MAX_GRAPH_DEGREE, QUERY_LRU_CAPACITY, QueryLruCache, RRF_K, RecallNodeHit, RecallRequest,
@@ -240,8 +271,9 @@ pub struct CortexEngine {
 }
 
 impl CortexEngine {
-    /// Open a persistent file-backed `CortexEngine`, performing keyed `snapshot.bin` verification
-    /// and global `wal_seq` forward recovery across `nodes` and `edges`.
+    /// Open a persistent file-backed `CortexEngine`, performing keyed `snapshot.bin` verification,
+    /// automatic `O_NOFOLLOW` `PreadTableEmbedder` (`word_embeddings.bin` + `tokenizer.model`)
+    /// resolution with `DeterministicEmbedder` fallback, and global `wal_seq` forward recovery.
     pub fn open(
         cortex_db_path: &Path,
         code_db_path: Option<&Path>,
@@ -249,13 +281,14 @@ impl CortexEngine {
         snapshot_key_path: Option<&Path>,
         pool_size: usize,
     ) -> anyhow::Result<Self> {
+        let embedder = resolve_default_embedder_for_db_path(cortex_db_path);
         Self::open_with_embedder(
             cortex_db_path,
             code_db_path,
             snapshot_path,
             snapshot_key_path,
             pool_size,
-            Arc::new(DeterministicEmbedder::default()),
+            embedder,
         )
     }
 

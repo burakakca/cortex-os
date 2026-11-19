@@ -434,107 +434,19 @@ pub fn corroborate_reinforce_node_counter(
 // Protected Tamper Pathspecs, Ignored `.env*` Baseline & `GIT_INDEX_FILE` Snapshot
 // ============================================================================
 
-fn is_ephemeral_scratch_rel_path(rel_path: &str) -> bool {
-    let clean = rel_path.trim().trim_start_matches("./").replace('\\', "/");
-    let first = clean.split('/').next().unwrap_or("");
-    matches!(
-        first,
-        ".cortex-ci-tmp" | ".cortex-ci-out" | ".cortex-tier2-out"
-    )
-}
-
-fn check_protected_path_impl(rel_path: &str, protect_entire_dot_github: bool) -> bool {
-    let norm = rel_path.trim().replace('\\', "/");
-    let trimmed = norm.trim_matches('/');
-    if trimmed.is_empty() || is_ephemeral_scratch_rel_path(trimmed) {
-        return false;
-    }
-
-    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
-        return false;
-    }
-
-    for seg in &segs {
-        if *seg == ".." {
-            return true;
-        }
-        let low = seg.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            ".git"
-                | ".agents"
-                | ".agent"
-                | "_agents"
-                | "_agent"
-                | ".antigravity-plugin"
-                | ".gemini-plugin"
-                | ".claude-plugin"
-                | ".claude"
-                | ".cursor"
-                | ".gemini"
-        ) {
-            return true;
-        }
-    }
-
-    let first_low = segs[0].to_ascii_lowercase();
-    if matches!(
-        first_low.as_str(),
-        ".cortex"
-            | "_cortex"
-            | "_genesis"
-            | "profiles"
-            | "scripts"
-            | ".cortex-pack"
-            | "toolchains"
-            | ".container-use"
-    ) {
-        return true;
-    }
-
-    if protect_entire_dot_github && first_low == ".github" {
-        return true;
-    }
-    if segs.len() >= 2 && first_low == ".github" && segs[1].eq_ignore_ascii_case("workflows") {
-        return true;
-    }
-
-    if let Some(leaf) = segs.last() {
-        let leaf_low = leaf.to_ascii_lowercase();
-        if matches!(
-            leaf_low.as_str(),
-            "gemini-extension.json"
-                | "gemini.md"
-                | "agents.md"
-                | "claude.md"
-                | ".mcp.json"
-                | ".srt-settings.json"
-                | "toolchains.lock.json"
-                | ".env"
-        ) || leaf_low.starts_with(".env.")
-        {
-            return true;
-        }
-    }
-
-    false
-}
-
-/// Return `true` iff `rel_path` matches any of the `40` CI protected tamper pathspecs
-/// (`.git`, `.cortex`, `_cortex`, `_genesis`, plugin/alias dirs, `.github/workflows/**`,
-/// `profiles/**`, `scripts/**`, `.cortex-pack/**`, `toolchains/**`, `.container-use/**`,
-/// `.srt-settings.json`, `toolchains.lock.json`, `**/.env`, `**/.env.*`).
+/// Return `true` iff `rel_path` matches any CI protected tamper pathspec (5-harness governance
+/// directories, `.cortex`, `_cortex`, `_genesis`, `.github/workflows/**`, `profiles/**`,
+/// `scripts/**`, `.cortex-pack/**`, `toolchains/**`, `.container-use/**`, lockfiles, `.env*`).
 ///
 /// Note: `docs/adr/*.md` intentionally returns `false` (`PROVISIONAL` downgrade warning instead of `EXIT 78`).
 pub fn is_protected_ci_tamper_path(rel_path: &str) -> bool {
-    check_protected_path_impl(rel_path, false)
+    crate::governance_paths::is_ci_protected_tamper_path(rel_path)
 }
 
 /// Return `true` iff `rel_path` matches any `cortex orchestrate` protected read-only pathspec
 /// (including all of `.github/**` per DevOps §4.3 `cortex-orchestrate-guard.sh`).
 pub fn is_protected_orchestrate_path(rel_path: &str) -> bool {
-    check_protected_path_impl(rel_path, true)
+    crate::governance_paths::is_orchestrate_protected_path(rel_path)
 }
 
 const INLINE_SUPPRESS_TOK_CORTEX: &str = concat!("cortex", "-ignore");

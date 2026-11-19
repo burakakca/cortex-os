@@ -799,11 +799,19 @@ Allow unauthenticated cross-tenant SQL queries for analytics speed.
 
 #[test]
 fn ac_03_1_to_03_3_constitution_calibration_steelman_teach_rule_and_socratic() {
-    // 1. Load verbatim `_genesis/constitution.yaml` from workspace (read-only!) and verify `< 50 KB` & fields.
-    let ws_root = workspace_root();
+    // 1. Materialize the locked Turkish-primary v3.3 fixture (`eval/fixtures/constitution-tr-v3.3.yaml`)
+    //    into a temporary workspace so this suite never depends on the repository's live constitution.
+    let fixture_ws = TempDirGuard::new("exocortex_fixture_ws");
+    let ws_root = fixture_ws.path().to_path_buf();
+    fs::create_dir_all(ws_root.join("_genesis")).expect("create fixture genesis dir");
+    fs::copy(
+        workspace_root().join("eval/fixtures/constitution-tr-v3.3.yaml"),
+        ws_root.join("_genesis").join("constitution.yaml"),
+    )
+    .expect("copy locked constitution fixture");
     let (loaded, existed) =
-        Constitution::load_from_workspace(&ws_root).expect("load _genesis/constitution.yaml");
-    assert!(existed, "_genesis/constitution.yaml must exist in workspace");
+        Constitution::load_from_workspace(&ws_root).expect("load fixture constitution");
+    assert!(existed, "fixture constitution must exist in temp workspace");
     assert_eq!(loaded.version, "3.3");
     assert_eq!(loaded.identity.primary_language, "tr");
     assert!(loaded.identity.preserve_english_terms);

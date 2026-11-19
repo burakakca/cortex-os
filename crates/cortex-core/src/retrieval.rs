@@ -2,7 +2,9 @@
 //! bounded `2-hop` graph expansion, parameterless Hybrid RRF (`k = 60`), `LRU-4096` cache,
 //! and CSPRNG XML envelope formatting (`AC-01.2`, `AC-01.4`).
 
-use crate::db::{CodeContextSymbolHit, SqlitePool, list_revoked_decisions, search_code_symbols};
+use crate::db::{
+    CodeContextSymbolHit, SqlitePool, search_code_symbols, search_revoked_decisions_relevant,
+};
 use crate::ipc_auth::fill_os_csprng_bytes;
 use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
 use crate::schema::{
@@ -499,7 +501,8 @@ pub fn execute_hybrid_recall(
             effective_egress,
             candidate_k,
         )?;
-        let revoked = list_revoked_decisions(&conn, req.namespace, effective_egress, 8)?;
+        let revoked =
+            search_revoked_decisions_relevant(&conn, req.namespace, req.query, effective_egress, 8)?;
         (fts, revoked)
     };
 
