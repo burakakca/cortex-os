@@ -1,5 +1,5 @@
-//! Human-in-the-loop governance commands (`calibrate`, `decide`, `approve`) wired to
-//! `/dev/tty` 4-digit CSPRNG human presence PIN (`GAP-02`, `D2`) and `hitl_approvals`.
+//! Human-in-the-loop governance commands (`calibrate`, `decide`, `approve`, `reject`) wired to
+//! `/dev/tty` 4-digit CSPRNG human presence PIN (`GAP-02`, `D2`) and M-of-N `hitl_approvals` quorum.
 
 #![forbid(unsafe_code)]
 
@@ -12,10 +12,15 @@ use crate::cli::{ApproveArgs, CalibrateArgs, DecideArgs};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use crate::tty_challenge::verify_human_tty_presence_for_db;
-use cortex_core::db::record_hitl_approval;
-use cortex_core::{HumanDecideRequest, IndexedNode, NodeType, Reversibility, Sensitivity};
+use cortex_core::db::nodes::{get_hitl_mutation_row, reject_hitl_mutation};
+use cortex_core::db::{count_hitl_approvals_for_mutation, record_hitl_approval};
+use cortex_core::{
+    EpistemicStatus, HumanDecideRequest, IndexedNode, MaintainersRegistry, NodeType, Reversibility,
+    Sensitivity,
+};
 use serde_json::json;
 use std::io;
+use std::path::PathBuf;
 use std::process::ExitCode;
 
 pub fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
@@ -168,6 +173,10 @@ pub fn run_decide_cli(args: DecideArgs) -> ExitCode {
 }
 
 pub fn run_approve_cli(args: ApproveArgs) -> ExitCode {
+    run_approve_cli_with_quorum(args, None)
+}
+
+pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<usize>) -> ExitCode {
     let verified_channel = match verify_human_tty_presence_for_db(
         "cortex approve",
         &args.mutation_id,
@@ -181,7 +190,17 @@ pub fn run_approve_cli(args: ApproveArgs) -> ExitCode {
         }
     };
 
-    let _ws = match resolve_workspace_or_cwd(args.workspace) {
+    let reviewer_trimmed = args.reviewer.trim();
+    if reviewer_trimmed.is_empty() {
+        eprintln!("cortex approve: `--reviewer` must not be empty");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    let Ok(target_sens) = args.sensitivity.parse::<Sensitivity>() else {
+        eprintln!("invalid --sensitivity: {}", args.sensitivity);
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    };
+
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("{e}");
@@ -196,7 +215,7 @@ pub fn run_approve_cli(args: ApproveArgs) -> ExitCode {
         }
     };
 
-    let (target_uid, action_raw, existing_valid_from) = {
+    let (target_uid, action_raw, existing) = {
         let conn = match engine.cortex_pool().acquire() {
             Ok(c) => c,
             Err(e) => {
@@ -204,35 +223,131 @@ pub fn run_approve_cli(args: ApproveArgs) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }
         };
-        let Some((t_uid, act)) = cortex_core::db::get_hitl_mutation_target_uid(&conn, &args.mutation_id)
+        let Some(row) = get_hitl_mutation_row(&conn, &args.mutation_id)
             .ok()
             .flatten()
         else {
             eprintln!("cortex approve: unknown mutation_id '{}'", args.mutation_id);
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
-        let Some(existing) = cortex_core::db::get_node_by_uid(&conn, &t_uid)
+        if row.status != "PENDING" {
+            eprintln!(
+                "cortex approve: mutation '{}' is not PENDING (status={})",
+                args.mutation_id, row.status
+            );
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+        let Some(existing) = cortex_core::db::get_node_by_uid(&conn, &row.target_uid)
             .ok()
             .flatten()
         else {
-            eprintln!("cortex approve: target node '{t_uid}' not found");
+            eprintln!("cortex approve: target node '{}' not found", row.target_uid);
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
-        (t_uid, act, existing.valid_from)
+        (row.target_uid, row.requested_action, existing)
     };
 
-    let now_iso = monotonic_iso8601_after(&existing_valid_from);
+    if !matches!(
+        action_raw.as_str(),
+        "PROMOTE_TEACH_RULE" | "DEPRECATE" | "MODIFY_CONSTITUTIONAL"
+    ) {
+        eprintln!("cortex approve: unsupported HITL action '{action_raw}'");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
+    let now_iso = monotonic_iso8601_after(&existing.valid_from);
+    let is_high_risk = existing.reversibility == Reversibility::OneWayDoor
+        || existing.epistemic_status == EpistemicStatus::Constitutional
+        || action_raw == "MODIFY_CONSTITUTIONAL";
+
+    let required_quorum = match quorum_override {
+        Some(0) => {
+            eprintln!("cortex approve: quorum override must be >= 1");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+        Some(q) => q,
+        None => match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+            Ok(Some(reg)) => reg.effective_quorum(is_high_risk, &now_iso),
+            Ok(None) => 1,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            Err(e) => {
+                eprintln!("cortex approve: failed reading maintainers.toml: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        },
+    };
+
+    let approvals = {
+        let conn = match engine.cortex_pool().acquire() {
+            Ok(c) => c,
+            Err(e) => {
+                eprintln!("failed acquiring DB connection: {e}");
+                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            }
+        };
+        match record_hitl_approval(
+            &conn,
+            &args.mutation_id,
+            reviewer_trimmed,
+            &verified_channel,
+            None,
+            &now_iso,
+        ) {
+            Ok(true) => {}
+            Ok(false) => {
+                eprintln!(
+                    "cortex approve: duplicate reviewer approval rejected (`{reviewer_trimmed}` already approved `{}`)",
+                    args.mutation_id
+                );
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+            Err(e) => {
+                eprintln!("cortex approve: failed recording approval: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+        match count_hitl_approvals_for_mutation(&conn, &args.mutation_id) {
+            Ok(n) => n,
+            Err(e) => {
+                eprintln!("cortex approve: failed counting approvals: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    };
+
+    if approvals < required_quorum {
+        if args.json {
+            println!(
+                "{}",
+                json!({
+                    "status": "quorum_pending",
+                    "mutation_id": args.mutation_id,
+                    "action": action_raw,
+                    "uid": target_uid,
+                    "reviewer": reviewer_trimmed,
+                    "approvals": approvals,
+                    "required_quorum": required_quorum,
+                    "verification_channel": verified_channel,
+                })
+            );
+        } else {
+            println!(
+                "cortex approve: quorum_pending for {} ({}) -> approvals={}/{}",
+                args.mutation_id, target_uid, approvals, required_quorum
+            );
+        }
+        return ExitCode::from(EXIT_OK);
+    }
+
     let reason = args.note.unwrap_or_else(|| {
         format!(
             "approved via cortex approve by {} ({})",
-            args.reviewer, args.mutation_id
+            reviewer_trimmed, args.mutation_id
         )
     });
-
-    let Ok(target_sens) = args.sensitivity.parse::<Sensitivity>() else {
-        eprintln!("invalid --sensitivity: {}", args.sensitivity);
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-    };
 
     let result_rec = match action_raw.as_str() {
         "PROMOTE_TEACH_RULE" => {
@@ -319,24 +434,17 @@ pub fn run_approve_cli(args: ApproveArgs) -> ExitCode {
 
     match result_rec {
         Ok(rec) => {
-            if let Ok(conn) = engine.cortex_pool().acquire() {
-                let _ = record_hitl_approval(
-                    &conn,
-                    &args.mutation_id,
-                    &args.reviewer,
-                    &verified_channel,
-                    None,
-                    &now_iso,
-                );
-            }
             let _ = engine.persist_snapshot();
             if args.json {
                 println!(
                     "{}",
                     json!({
+                        "status": "approved",
                         "mutation_id": args.mutation_id,
                         "action": action_raw,
                         "uid": rec.uid,
+                        "approvals": approvals,
+                        "required_quorum": required_quorum,
                         "epistemic_status": rec.epistemic_status.as_str(),
                         "sensitivity": rec.sensitivity.as_str(),
                         "stage_status": rec.stage_status.as_str(),
@@ -345,18 +453,102 @@ pub fn run_approve_cli(args: ApproveArgs) -> ExitCode {
                 );
             } else {
                 println!(
-                    "cortex approve: {} applied on {} -> epistemic={}, sensitivity={}, stage={}",
+                    "cortex approve: {} applied on {} -> epistemic={}, sensitivity={}, stage={} (approvals={}/{})",
                     action_raw,
                     rec.uid,
                     rec.epistemic_status.as_str(),
                     rec.sensitivity.as_str(),
-                    rec.stage_status.as_str()
+                    rec.stage_status.as_str(),
+                    approvals,
+                    required_quorum
                 );
             }
             ExitCode::from(EXIT_OK)
         }
         Err(e) => {
             eprintln!("cortex approve failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+pub fn run_reject_cli_impl(
+    mutation_id: String,
+    reviewer: String,
+    reason: String,
+    workspace: Option<PathBuf>,
+    db: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let verified_channel = match verify_human_tty_presence_for_db(
+        "cortex reject",
+        &mutation_id,
+        db.as_deref(),
+        false,
+    ) {
+        Ok(ch) => ch,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+
+    let mut_trimmed = mutation_id.trim();
+    let rev_trimmed = reviewer.trim();
+    let reason_trimmed = reason.trim();
+    if mut_trimmed.is_empty() || rev_trimmed.is_empty() || reason_trimmed.is_empty() {
+        eprintln!("cortex reject: `mutation_id`, `--reviewer`, and `--reason` must not be empty");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
+    if let Err(e) = resolve_workspace_or_cwd(workspace) {
+        eprintln!("{e}");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    let engine = match open_local_cli_engine(db) {
+        Ok(eng) => eng,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let conn = match engine.cortex_pool().acquire() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("failed acquiring DB connection: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let now_iso = monotonic_iso8601_utc();
+    match reject_hitl_mutation(&conn, mut_trimmed, &now_iso, reason_trimmed) {
+        Ok(true) => {
+            if emit_json {
+                println!(
+                    "{}",
+                    json!({
+                        "status": "rejected",
+                        "mutation_id": mut_trimmed,
+                        "reviewer": rev_trimmed,
+                        "reason": reason_trimmed,
+                        "resolved_at": now_iso,
+                        "verification_channel": verified_channel,
+                    })
+                );
+            } else {
+                println!(
+                    "cortex reject: rejected {} by {} ({})",
+                    mut_trimmed, rev_trimmed, reason_trimmed
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Ok(false) => {
+            eprintln!("cortex reject: mutation_id '{mut_trimmed}' not found or not PENDING");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+        Err(e) => {
+            eprintln!("cortex reject failed: {e}");
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
     }

@@ -9,6 +9,7 @@ use crate::schema::{
 };
 use crate::tensor::active_quant_profile_id;
 use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
 /// Default quota of revoked decisions recalled when backfilling (`D4` `<= 4` items).
@@ -341,6 +342,86 @@ pub fn get_hitl_mutation_target_uid(
         |r| Ok((r.get(0)?, r.get(1)?)),
     )
     .optional()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingHitlMutationRow {
+    pub mutation_id: String,
+    pub target_uid: String,
+    pub target_rev_seq: i64,
+    pub requested_action: String,
+    pub status: String,
+    pub actor: String,
+    pub reason: String,
+    pub created_at: String,
+    pub resolved_at: Option<String>,
+}
+
+fn map_pending_hitl_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingHitlMutationRow> {
+    Ok(PendingHitlMutationRow {
+        mutation_id: row.get(0)?,
+        target_uid: row.get(1)?,
+        target_rev_seq: row.get(2)?,
+        requested_action: row.get(3)?,
+        status: row.get(4)?,
+        actor: row.get(5)?,
+        reason: row.get(6)?,
+        created_at: row.get(7)?,
+        resolved_at: row.get(8)?,
+    })
+}
+
+/// Inspect a full `pending_hitl_mutations` row by `mutation_id`.
+pub fn get_hitl_mutation_row(
+    conn: &Connection,
+    mutation_id: &str,
+) -> rusqlite::Result<Option<PendingHitlMutationRow>> {
+    conn.query_row(
+        "SELECT mutation_id, target_uid, target_rev_seq, requested_action,
+                status, actor, reason, created_at, resolved_at
+         FROM pending_hitl_mutations
+         WHERE mutation_id = ?1",
+        params![mutation_id],
+        map_pending_hitl_row,
+    )
+    .optional()
+}
+
+/// List `PENDING` rows in `pending_hitl_mutations` ordered by `(created_at ASC, mutation_id ASC)`.
+pub fn list_pending_hitl_mutations(
+    conn: &Connection,
+    limit: usize,
+) -> rusqlite::Result<Vec<PendingHitlMutationRow>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut stmt = conn.prepare(
+        "SELECT mutation_id, target_uid, target_rev_seq, requested_action,
+                status, actor, reason, created_at, resolved_at
+         FROM pending_hitl_mutations
+         WHERE status = 'PENDING'
+         ORDER BY created_at ASC, mutation_id ASC
+         LIMIT ?1",
+    )?;
+    let rows = stmt.query_map(params![limit as i64], map_pending_hitl_row)?;
+    rows.collect()
+}
+
+/// Reject an existing `PENDING` HITL mutation request (`status = 'REJECTED'`), returning `Ok(true)`
+/// iff a `PENDING` row matched and transitioned to `REJECTED`.
+pub fn reject_hitl_mutation(
+    conn: &Connection,
+    mutation_id: &str,
+    resolved_at: &str,
+    reason: &str,
+) -> rusqlite::Result<bool> {
+    let updated = conn.execute(
+        "UPDATE pending_hitl_mutations
+         SET status = 'REJECTED', resolved_at = ?2, reason = ?3
+         WHERE mutation_id = ?1 AND status = 'PENDING'",
+        params![mutation_id, resolved_at, reason],
+    )?;
+    Ok(updated > 0)
 }
 
 /// Transition a node to `DEPRECATED` (`valid_from` must be strictly monotonic `> OLD.valid_from`).
