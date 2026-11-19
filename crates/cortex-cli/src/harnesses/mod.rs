@@ -8,6 +8,7 @@ pub mod antigravity;
 pub mod claude;
 pub mod cursor;
 pub mod gemini_legacy;
+pub mod git_hooks;
 pub mod guard_core;
 pub mod io_safe;
 pub mod opencode;
@@ -95,6 +96,10 @@ pub struct BootstrapOptions {
     pub oss_contributor: bool,
     /// When `true`, omits proactive `cortex_socratic_explain` triggers (`--profile lean`; default `false` = ON per `D4`).
     pub lean_profile: bool,
+    /// When `true`, installs managed `.git/hooks/pre-commit` and `pre-push` governance bridges (`GAP-05`).
+    pub install_git_hooks: bool,
+    /// When `true` alongside `install_git_hooks`, overwrites pre-existing non-CORTEX `.git/hooks/*`.
+    pub force_git_hooks: bool,
 }
 
 impl BootstrapOptions {
@@ -184,6 +189,12 @@ pub fn bootstrap_harnesses(
     for &id in harnesses {
         let adapter = adapter_for_harness(id);
         written.extend(adapter.bootstrap(workspace_root, opts)?);
+    }
+    if opts.install_git_hooks {
+        written.extend(git_hooks::install_managed_git_hooks(
+            workspace_root,
+            opts.force_git_hooks,
+        )?);
     }
     Ok(written)
 }

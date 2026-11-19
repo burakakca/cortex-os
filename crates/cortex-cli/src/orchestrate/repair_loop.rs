@@ -11,6 +11,7 @@ use super::runners::{OrchestrateRunnerKind, invoke_isolated_shell_cmd};
 use super::sandbox_container::PreparedSandboxSession;
 use super::sandbox_srt::StagedReadOnlyFile;
 use super::sarif_repair::{format_sarif_repair_feedback, parse_sarif_findings_for_repair};
+use super::secret_proxy::{OrchestrateResumeCheckpoint, SecretEnvSanitizer};
 use super::{
     OrchestrateAttemptRecord, OrchestrateOptions, OrchestrateReport, format_ci_feedback,
     quarantine_subagent_candidates,
@@ -312,9 +313,25 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
         String::new()
     };
 
+    let secret_sanitizer = opts
+        .redact_secrets
+        .then(|| SecretEnvSanitizer::from_process_env(&opts.allow_secret_env));
+
     let mut attempt_history = Vec::new();
-    let mut last_feedback = initial_sarif_feedback.clone();
-    let mut last_tree_oid: Option<String> = None;
+    let resume_prev_feedback = session
+        .resume_checkpoint
+        .as_ref()
+        .map(|c| c.last_feedback.as_str())
+        .filter(|s| !s.trim().is_empty());
+    let mut last_feedback = match (resume_prev_feedback, !initial_sarif_feedback.is_empty()) {
+        (Some(prev), true) => format!("{prev}\n{initial_sarif_feedback}"),
+        (Some(prev), false) => prev.to_string(),
+        (None, _) => initial_sarif_feedback.clone(),
+    };
+    let mut last_tree_oid: Option<String> = session
+        .resume_checkpoint
+        .as_ref()
+        .and_then(|c| c.last_tree_oid.clone());
 
     for attempt in 1..=session.max_attempts {
         if let Err(rep) = ctx.verify_staged_profiles(attempt, &last_tree_oid, &attempt_history) {
@@ -333,6 +350,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             attempt,
             &last_feedback,
             (!initial_sarif_feedback.is_empty()).then_some(initial_sarif_feedback.as_str()),
+            secret_sanitizer.as_ref(),
         ) {
             Ok(res) => res,
             Err((code, msg)) => {
@@ -382,6 +400,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
                     attempt,
                     &last_feedback,
                     None,
+                    secret_sanitizer.as_ref(),
                 ) {
                     Ok(tres) => {
                         test_exit_opt = Some(tres.exit_code);
@@ -455,7 +474,26 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             };
         }
 
-        last_feedback = mechanical_reasons.join("\n");
+        let joined_reasons = mechanical_reasons.join("\n");
+        last_feedback = if let Some(ref sanitizer) = secret_sanitizer {
+            sanitizer.redact_secrets_in_text(&joined_reasons)
+        } else {
+            joined_reasons
+        };
+        let resume_ckpt = OrchestrateResumeCheckpoint {
+            trace_id: session.trace_id.clone(),
+            task_base_oid: session.task_base_oid.clone(),
+            runner: session.runner_kind.as_str().to_string(),
+            attempt,
+            last_feedback: last_feedback.clone(),
+            last_tree_oid: Some(snap_tree_oid.clone()),
+            agent_session_id: session
+                .resume_checkpoint
+                .as_ref()
+                .and_then(|c| c.agent_session_id.clone()),
+            updated_at: crate::serve::monotonic_iso8601_utc(),
+        };
+        let _ = resume_ckpt.save_nofollow(&opts.cortex_home.join("run"));
         attempt_history.push(OrchestrateAttemptRecord {
             attempt,
             runner_exit_code: sub_exec.exit_code,

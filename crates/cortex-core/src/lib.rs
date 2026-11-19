@@ -39,6 +39,7 @@
 
 pub mod adr_registry;
 pub mod ast_synthesis;
+pub mod audit_ledger;
 pub mod bpe_budget;
 pub mod ci_ast_diff;
 pub mod critic;
@@ -56,7 +57,9 @@ pub mod policy_ratchet;
 pub mod pr_benchmark;
 pub mod pread_embedder;
 pub mod rcu;
+pub mod relay_sync;
 pub mod retrieval;
+pub mod rule_packs;
 pub mod sarif;
 pub mod schema;
 pub mod scip_assertion;
@@ -81,6 +84,11 @@ pub use ast_synthesis::{
     load_ast_rules_from_dir_nofollow, load_ast_rules_from_yaml_str, parse_support_lang_name,
     scan_files_with_ast_rules_parallel, scan_source_with_ast_rules,
     verify_and_stage_blind_synthesized_rule, verify_blind_dual_agent_synthesis,
+};
+pub use audit_ledger::{
+    AUDIT_ERR_CHAIN_LINK_MISMATCH, AUDIT_ERR_HASH_MISMATCH, AUDIT_ERR_SEQUENCE_GAP,
+    AuditLedgerEntry, AuditLedgerInput, AuditLedgerStore, AuditVerifyReport, GENESIS_AUDIT_HASH,
+    compute_audit_entry_hash,
 };
 pub use bpe_budget::{
     DEFAULT_HOOK_TOKEN_BUDGET, HEX_NONCE_PAIR_TOKENS, estimate_bpe_tokens,
@@ -204,11 +212,23 @@ pub use rcu::{
     search_ivf_cosine_top_k_with_floor, search_snapshot_cosine_top_k_with_floor,
     write_legacy_cxsnap33_snapshot, write_snapshot_atomic, write_verified_snapshot,
 };
+pub use relay_sync::{
+    DEK_SHREDDED_ERR, E2EE_MAC_MISMATCH_ERR, EncryptedPayloadEnvelope, LOCAL_ONLY_EGRESS_FORBIDDEN,
+    LocalDekKeyring, RelayApplyOutcome, RelayEventKind, RelayEventPayload, RelayEventSignature,
+    RelaySyncEvent, apply_relay_event_to_engine, build_redacted_tombstone_event,
+    canonical_relay_signing_payload, export_shareable_event_from_node, verify_relay_event_signatures,
+};
 pub use retrieval::{
     MAX_GRAPH_DEGREE, QUERY_LRU_CAPACITY, QueryLruCache, RRF_K, RecallNodeHit, RecallRequest,
     RecallResponse, RevokedDecisionHit, execute_hybrid_recall, execute_hybrid_recall_for_paths,
     fts5_joined_search, generate_csprng_nonce_hex, rrf_fuse_ranked_lists, sanitize_fts5_query,
     xml_escape,
+};
+pub use rule_packs::{
+    InstalledPackArtifact, MAX_RULE_PACK_BYTES, PackAdrEntry, PackAstFixture, PackAstRule,
+    PackInstallReceipt, RULE_PACK_SCHEMA_VERSION, RuleEvalSummary, RulePackError, RulePackManifest,
+    RulePackVerifyReport, canonical_pack_signing_payload, install_rule_pack_provisional,
+    load_rule_pack_nofollow, sign_rule_pack_test_ring, verify_rule_pack,
 };
 pub use sarif::{
     CORTEX_INFORMATION_URI, MOVED_SYMBOL_SARIF_RULE_ID, SARIF_SCHEMA_URI, SARIF_VERSION,

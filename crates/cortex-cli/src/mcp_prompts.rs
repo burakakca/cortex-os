@@ -1,0 +1,209 @@
+//! MCP `prompts/list` & `prompts/get` Exocortex Prompt Workflows (`07-P1-3`).
+
+#![forbid(unsafe_code)]
+
+use crate::mcp_stdio::JSONRPC_INVALID_PARAMS;
+use serde_json::{Value, json};
+
+/// Canonical MCP `prompts/list` manifest exposing the 5 CORTEX-OS Exocortex prompt workflows.
+pub fn mcp_prompts_manifest() -> Value {
+    json!({
+        "prompts": [
+            {
+                "name": "cortex-steelman",
+                "description": "Run a pre-decision steelman challenge against an irreversible (one_way_door) architecture, schema, or trust-boundary choice.",
+                "arguments": [
+                    {
+                        "name": "decision_summary",
+                        "description": "Proposed architectural, schema, or security decision to stress-test.",
+                        "required": true
+                    },
+                    {
+                        "name": "reversibility",
+                        "description": "one_way_door or two_way_door (defaults to one_way_door).",
+                        "required": false
+                    }
+                ]
+            },
+            {
+                "name": "cortex-teach-rule",
+                "description": "Stage a persistent engineering rule or prohibition in PROVISIONAL quarantine for human /dev/tty approval.",
+                "arguments": [
+                    {
+                        "name": "rule_title",
+                        "description": "Concise title of the normative engineering rule.",
+                        "required": true
+                    },
+                    {
+                        "name": "rule_body",
+                        "description": "Normative invariant statement and rationale.",
+                        "required": true
+                    }
+                ]
+            },
+            {
+                "name": "cortex-adr-draft",
+                "description": "Draft a PROVISIONAL Architecture Decision Record under docs/adr/ after querying recall_context and running steelman checks.",
+                "arguments": [
+                    {
+                        "name": "topic",
+                        "description": "Subsystem or architectural problem the ADR addresses.",
+                        "required": true
+                    },
+                    {
+                        "name": "uid",
+                        "description": "Optional ADR UID (e.g., ADR-0042).",
+                        "required": false
+                    }
+                ]
+            },
+            {
+                "name": "cortex-socratic",
+                "description": "Guide exploration of an active_growth engineering domain using Socratic questions anchored to mastery domains and SCIP symbols.",
+                "arguments": [
+                    {
+                        "name": "concept",
+                        "description": "Target architectural mechanism or domain concept.",
+                        "required": true
+                    },
+                    {
+                        "name": "scip_symbol",
+                        "description": "Optional SCIP symbol identifier to inspect.",
+                        "required": false
+                    }
+                ]
+            },
+            {
+                "name": "cortex-consolidate-review",
+                "description": "Review memory consolidation candidates (duplicate pairs, expired review horizons, stale provisional rules) before human HITL approval.",
+                "arguments": [
+                    {
+                        "name": "workspace",
+                        "description": "Optional workspace path.",
+                        "required": false
+                    },
+                    {
+                        "name": "similarity_threshold",
+                        "description": "Optional cosine similarity threshold (default 0.85).",
+                        "required": false
+                    }
+                ]
+            }
+        ]
+    })
+}
+
+fn require_str_arg<'a>(args: &'a Value, key: &str) -> Result<&'a str, (i64, String)> {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            (
+                JSONRPC_INVALID_PARAMS,
+                format!("prompt requires non-empty string argument `{key}`"),
+            )
+        })
+}
+
+fn opt_str_arg<'a>(args: &'a Value, key: &str, default_val: &'a str) -> &'a str {
+    args.get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(default_val)
+}
+
+/// Render a standard MCP `prompts/get` payload for `name` and `args`.
+pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String)> {
+    let (description, text) = match name {
+        "cortex-steelman" => {
+            let summary = require_str_arg(args, "decision_summary")?;
+            let rev = opt_str_arg(args, "reversibility", "one_way_door");
+            (
+                "Pre-decision steelman challenge workflow",
+                format!(
+                    "Evaluate the following {rev} architectural decision:\n\n{summary}\n\n\
+                     Steps:\n\
+                     1. Call `recall_context` for prior decisions, <revoked_decisions>, and constitution axioms.\n\
+                     2. Call `cortex_steelman_challenge` with `reversibility: \"{rev}\"`.\n\
+                     3. Address every blind spot, failure mode, and reversibility constraint before writing code."
+                ),
+            )
+        }
+        "cortex-teach-rule" => {
+            let title = require_str_arg(args, "rule_title")?;
+            let body = require_str_arg(args, "rule_body")?;
+            (
+                "Stage persistent rule in PROVISIONAL HITL quarantine",
+                format!(
+                    "Stage the following team invariant without self-approving:\n\
+                     - Title: {title}\n\
+                     - Body: {body}\n\n\
+                     Steps:\n\
+                     1. Call `cortex_teach_rule` to create a PROVISIONAL node and pending `PROMOTE_TEACH_RULE` record.\n\
+                     2. Return the `mutation_id` so the human operator can run `cortex approve <MUTATION_ID>` in `/dev/tty`."
+                ),
+            )
+        }
+        "cortex-adr-draft" => {
+            let topic = require_str_arg(args, "topic")?;
+            let uid = opt_str_arg(args, "uid", "ADR-XXXX");
+            (
+                "Draft a PROVISIONAL ADR under docs/adr/",
+                format!(
+                    "Draft a PROVISIONAL Architecture Decision Record (`{uid}`) for topic: {topic}.\n\n\
+                     Steps:\n\
+                     1. Call `recall_context` and `cortex_steelman_challenge` first.\n\
+                     2. Write `docs/adr/{uid}.md` with `epistemic_status: \"PROVISIONAL\"` (never modify `_cortex/decisions/**` directly).\n\
+                     3. Provide `cortex decide` and `cortex adr stamp --staged` commands for human `/dev/tty` sealing."
+                ),
+            )
+        }
+        "cortex-socratic" => {
+            let concept = require_str_arg(args, "concept")?;
+            let symbol = opt_str_arg(args, "scip_symbol", "(none)");
+            (
+                "Socratic active_growth exploration anchored to SCIP symbols",
+                format!(
+                    "Explore `{concept}` (SCIP anchor: `{symbol}`) through guided inquiry.\n\n\
+                     Steps:\n\
+                     1. Call `cortex_socratic_explain` with `concept: \"{concept}\"`.\n\
+                     2. Bridge the explanation to verified mastery domains and concrete repository symbols without boilerplate."
+                ),
+            )
+        }
+        "cortex-consolidate-review" => {
+            let ws = opt_str_arg(args, "workspace", ".");
+            let thresh = opt_str_arg(args, "similarity_threshold", "0.85");
+            (
+                "Review memory consolidation candidates for HITL approval",
+                format!(
+                    "Audit architectural memory hygiene for workspace `{ws}` (cosine threshold `{thresh}`).\n\n\
+                     Steps:\n\
+                     1. Run `cortex consolidate --json` (read-only dry-run) to inspect `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates.\n\
+                     2. Summarize recommended deprecations or merges for human review; never auto-promote or auto-mutate `HUMAN_VERIFIED` nodes."
+                ),
+            )
+        }
+        other => {
+            return Err((
+                JSONRPC_INVALID_PARAMS,
+                format!("unknown MCP prompt `{other}`"),
+            ));
+        }
+    };
+
+    Ok(json!({
+        "description": description,
+        "messages": [
+            {
+                "role": "user",
+                "content": {
+                    "type": "text",
+                    "text": text
+                }
+            }
+        ]
+    }))
+}

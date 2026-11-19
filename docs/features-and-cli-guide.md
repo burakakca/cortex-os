@@ -1,6 +1,6 @@
 # CORTEX-OS Features and Full CLI Reference
 
-- **Document Scope:** Root Flags, `CommandInitPolicy` (`StatelessZeroModel` vs. `LazyStatefulAllowed`), Complete CLI Command Reference, Canonical Exit Codes, `+0 MB` Exocortex MCP Tools, Exact `DIL-01..12` Calibration, `.cortex-pack` `3-Hop` Chess Critic, and Blind Dual-Agent AST Rule Synthesis
+- **Document Scope:** Root Flags, `CommandInitPolicy` (`StatelessZeroModel` vs. `LazyStatefulAllowed`), Complete CLI Command Reference (including P1 & P2 Subcommands), Canonical Exit Codes, `+0 MB` Exocortex MCP Tools & 5 Prompt Workflows, Exact `DIL-01..12` Calibration, `.cortex-pack` `3-Hop` Chess Critic, and Blind Dual-Agent AST Rule Synthesis
 - **Product / Schema Version:** `v3.4.1` (`schema=3.3.0-FINAL`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Architecture](./architecture-and-internals.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
 
@@ -8,7 +8,7 @@
 
 ## 1. Root Flags & Lazy Initialization Policy (`CommandInitPolicy`)
 
-The `cortex` binary enforces a strict two-tier initialization policy so lightweight hooks (`< 15 ms`) and CI gates (`< 120 MB` RSS) never load embedding weights or open SQLite handles unnecessarily:
+The `cortex` binary enforces a strict two-tier initialization policy so lightweight hooks (`< 15 ms`), audit/lint verifiers, and CI gates (`< 120 MB` RSS) never load embedding weights or open SQLite handles unnecessarily:
 
 ```bash
 # Print binary version, build provenance, schema contract, and active quantization profile
@@ -23,8 +23,8 @@ cortex --version --ast-grep
 
 | Policy Class | Guarantee | Subcommands Covered |
 | :--- | :--- | :--- |
-| **`StatelessZeroModel`** (`heavy_inits == 0`) | Opens **zero** embedding model files and **zero** SQLite connections; guarantees `< 15 ms` hook latency and `< 120 MB` CI RSS. | `ci-check`, `synthesize-rule`, `doctor`, `mcp-stdio`, `calibrate`, `adr`, `rules lint`, `export-rule`, `toolchain`, all `--self-test` flags, `hook-agy pre-invocation\|pre-tool-use`, `hook-claude user-prompt-submit\|pre-tool-use`, `hook-cursor before-shell`, `hook-opencode pre-invocation\|pre-tool-use`, `hook-pi before-agent\|pre-tool-use`, `hook-gemini before-agent\|before-tool` |
-| **`LazyStatefulAllowed`** | Lazily initializes only the SQLite / `RCU` / `SCIP` subsystems required for the invocation. | `serve`, `recall`, `status`, `init`, `bootstrap`, `decide`, `approve`, `feedback`, `ingest-hook`, `eval`, `scip`, `critic`, `orchestrate`, `hook-agy stop`, `hook-claude stop`, `hook-cursor stop`, `hook-opencode stop`, `hook-pi stop`, `hook-gemini after-agent` |
+| **`StatelessZeroModel`** (`heavy_inits == 0`) | Opens **zero** embedding model files and **zero** SQLite engine pools; guarantees `< 15 ms` hook latency and `< 120 MB` CI RSS. | `ci-check`, `synthesize-rule`, `doctor`, `mcp-stdio`, `calibrate`, `audit verify\|export`, `toolchain`, `stats tokens`, `spec to-adr`, `devcontainer init`, `tui --snapshot\|--json`, `adr stamp` (without `--db`), `adr add\|lint\|audit\|site`, `rules lint`, `rules pack verify`, all `--self-test` flags, `hook-agy pre-invocation\|pre-tool-use`, `hook-claude user-prompt-submit\|pre-tool-use`, `hook-cursor before-shell`, `hook-opencode pre-invocation\|pre-tool-use`, `hook-pi before-agent\|pre-tool-use`, `hook-gemini before-agent\|before-tool` |
+| **`LazyStatefulAllowed`** | Lazily initializes only the SQLite / `RCU` / `SCIP` subsystems required for the invocation. | `serve`, `recall`, `status`, `init`, `bootstrap`, `decide`, `approve`, `reject`, `adr stamp --db`, `adr adopt\|revoke\|update`, `tui` (interactive), `ui`, `gc`, `relay serve`, `sync push\|pull\|shred`, `consolidate`, `export-rule`, `rules pack install`, `outbox`, `feedback`, `ingest-hook`, `eval`, `scip`, `critic`, `orchestrate`, `hook-agy stop`, `hook-claude stop`, `hook-cursor stop`, `hook-opencode stop`, `hook-pi stop`, `hook-gemini after-agent` |
 
 ---
 
@@ -40,30 +40,34 @@ cortex serve --workers 2 --verify-local-endpoint
 ```
 
 #### `cortex recall`
-Queries hybrid `BM25 + e5-small + 2-Hop Graph + RRF (k=60)` memory over `0600` `UDS` with TR/EN-aware BPE token budgeting (`DEFAULT_HOOK_TOKEN_BUDGET = 1200` in hooks, `--token-budget <N=2048>` in CLI), returning a `<cortex_context_<nonce>>` XML envelope or `--json`.
+Queries hybrid `BM25 + e5-small + 2-Hop Graph + RRF (k=60)` memory over `0600` `UDS` with TR/EN-aware BPE token budgeting (`DEFAULT_HOOK_TOKEN_BUDGET = 1200` in hooks, `--token-budget <N=2048>` in CLI) and optional `--active-path` (`path_globs` `1.25x` RRF boost and out-of-scope filtering), returning a `<cortex_context_<nonce>>` XML envelope or `--json`.
 - **Positional Argument:** `<QUERY>`
-- **Flags:** `--workspace <DIR>`, `--namespace <NS>`, `--token-budget <N=2048>`, `--socket <PATH>`, `--json`, `--verify-local-endpoint`
+- **Flags:** `--workspace <DIR>`, `--namespace <NS>`, `--token-budget <N=2048>`, `--active-path <REL_PATH>` *(repeatable)*, `--socket <PATH>`, `--json`, `--verify-local-endpoint`
 ```bash
-cortex recall "SQLite physical delete and HITL approval rules" --token-budget 1200 --json
+cortex recall "SQLite physical delete and HITL approval rules" \
+  --active-path crates/cortex-core/src/db/nodes.rs \
+  --token-budget 1200 \
+  --json
 ```
 
 #### `cortex status`
 Reports authenticated `cortex serve` health, active `model_id`, `RCU` epoch, and workspace binding.
-- **Flags:** `--workspace <DIR>`, `--socket <PATH>`, `--json`
+- **Flags:** `--workspace <DIR>`, `--active-path <REL_PATH>` *(repeatable)*, `--socket <PATH>`, `--json`
 
 #### `cortex mcp-stdio`
-Zero-extra-RAM (`+0 MB`) `JSON-RPC 2.0` (`2024-11-05`) stdio MCP bridge forwarding calls to `cortex serve` (auto-detects newline-delimited and `Content-Length` framing, emits compact JSON responses and MCP `initialize` `instructions`).
+Zero-extra-RAM (`+0 MB`) `JSON-RPC 2.0` (`2024-11-05`) stdio MCP bridge forwarding tool calls to `cortex serve` and serving `prompts/list` & `prompts/get` (auto-detects newline-delimited and `Content-Length` framing, emits compact JSON responses and MCP `initialize` `instructions` + `"prompts": { "listChanged": false }`).
 - **Flags:** `--socket <PATH>`, `--workspace <DIR>`, `--verify-local-endpoint`
 
 ---
 
-### 2.2 Constitution, Contributor Init, Epistemic Decisions & Team ADRs
+### 2.2 Constitution, Policy Ratchet, Epistemic Decisions, Team ADRs & Specs
 
 #### `cortex init`
-Initializes a repository workspace; supports zero-friction OSS contributor setup (`--contributor`) without requiring maintainer keys or embedding downloads.
-- **Flags:** `--contributor`, `--workspace <DIR>`, `--json`
+Initializes a repository workspace; supports zero-friction OSS contributor setup (`--contributor` / `--oss-contributor`), governance constitution templates (`--template <strict|balanced|startup>`), hierarchical monotonic strictness ratchets (`--parent-policy <PATH>`), `BLAKE3`-sealed `policy.lock.json` generation (`--write-policy-lock`), and automatic `~/.cortex/profile.yaml` personal ZPD overlay.
+- **Flags:** `--contributor`, `--oss-contributor`, `--template <strict|balanced|startup>`, `--parent-policy <PATH>`, `--write-policy-lock`, `--workspace <DIR>`, `--db <PATH>`, `--json`
 ```bash
 cortex init --contributor
+cortex init --template balanced --parent-policy ../org-policy.yaml --write-policy-lock --json
 ```
 
 #### `cortex calibrate`
@@ -78,24 +82,37 @@ Records a `HUMAN_VERIFIED` architectural decision directly in `cortex.sqlite` af
 - **Required Flags:** `--title <STR>`, `--body <STR>`
 - **Optional Flags:** `--reversibility <two_way_door|one_way_door>` (default: `two_way_door`), `--sensitivity <shareable|public|local_only>` (default: `shareable`), `--uid <UID>`, `--namespace <NS>`, `--workspace <DIR>`, `--db <PATH>`, `--json`
 
-#### `cortex approve`
-Approves a queued HITL mutation (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `ARCHIVE`, `DEMOTE`, `MODIFY_CONSTITUTIONAL`) after verifying the **`/dev/tty` 4-digit human presence PIN** and recording the attestation in `hitl_approvals`. Updates sync live into `cortex serve`'s `ArcSwap<ActiveSnapshot>` via `wal_seq` with zero restart.
-- **Positional Argument:** `<MUTATION_ID>`
-- **Flags:** `--reviewer <STR=local_human_cli>`, `--note <STR>`, `--sensitivity <shareable|local_only|public>`, `--workspace <DIR>`, `--db <PATH>`, `--json`
+#### `cortex approve` & `cortex reject`
+Approves or rejects a queued HITL mutation (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `ARCHIVE`, `DEMOTE`, `MODIFY_CONSTITUTIONAL`) after verifying the **`/dev/tty` 4-digit human presence PIN** and recording the attestation in `hitl_approvals` (and the `BLAKE3` `audit_ledger`). Supports M-of-N distinct human reviewer quorum (`--quorum <M>` or derived from `_genesis/maintainers.toml`). Updates sync live into `cortex serve`'s `ArcSwap<ActiveSnapshot>` via `wal_seq` with zero restart.
+- **`cortex approve <MUTATION_ID>` Flags:** `--reviewer <STR=local_human_cli>`, `--quorum <M>`, `--note <STR>`, `--sensitivity <shareable|local_only|public>` (default: `shareable`), `--workspace <DIR>`, `--db <PATH>`, `--json`
+- **`cortex reject <MUTATION_ID>` Flags:** `--reviewer <STR=local_human_cli>`, `--reason <STR>` *(required)*, `--workspace <DIR>`, `--db <PATH>`, `--json`
 ```bash
-cortex approve mut_019a8c4e7f --reviewer "burak" --note "Approved in architecture review" --sensitivity shareable --json
+cortex approve mut_019a8c4e7f --reviewer "burak" --quorum 2 --note "Approved in architecture review" --sensitivity shareable --json
+cortex reject mut_019a8c4e80 --reviewer "burak" --reason "Speculative one-off experiment" --json
 ```
 
-#### `cortex adr` (`stamp`, `adopt`, `revoke`)
-Manages Markdown Architectural Decision Records (`docs/adr/*.md`) with `O_NOFOLLOW`, partial-staging (`git add -p` / `MM`) guards, `/dev/tty` PIN verification, and `_genesis/maintainers.toml` Ed25519/SSHSIG (`cortex_sig`) team verification:
-- `cortex adr stamp --staged [--workspace <DIR>] [--db <PATH>]`: Computes canonical digests for staged ADRs and writes frontmatter hashes atomically.
-- `cortex adr adopt <PATH_OR_UID>`: Adopts a maintainer-signed or reviewed team ADR into `HUMAN_VERIFIED` workspace memory.
-- `cortex adr revoke <UID_OR_PATH> --reason <STR>`: Transitions an obsolete ADR to `DEPRECATED` (never physically deleted), surfacing it in query-relevant `<revoked_decisions>`.
+#### `cortex adr` (`stamp`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`)
+Manages Markdown Architectural Decision Records (`docs/adr/*.md` and `_cortex/decisions/*.md`), external ADR registries (`_cortex/adr.lock`), and static ADR portals with `O_NOFOLLOW`, partial-staging (`git add -p` / `MM`) guards, `/dev/tty` PIN verification, and `_genesis/maintainers.toml` Ed25519/SSHSIG (`cortex_sig`) team verification:
+- `cortex adr stamp --staged [--signer <ID>] [--sign-key <PATH>] [--workspace <DIR>] [--db <PATH>]`: Computes canonical digests for staged ADRs and writes frontmatter hashes (and optional `cortex_sig`) atomically.
+- `cortex adr adopt <UID> [--sensitivity <shareable|public|local_only>] [--workspace <DIR>] [--db <PATH>] [--json]`: Promotes an external `PROVISIONAL` ADR (by UID or `.md` path) to `HUMAN_VERIFIED` after `/dev/tty` human presence check.
+- `cortex adr revoke <UID> --reason <STR> [--workspace <DIR>] [--db <PATH>] [--json]`: Transitions an obsolete ADR to `DEPRECATED` (never physically deleted), surfacing it in query-relevant `<revoked_decisions>`.
+- `cortex adr add <SOURCE> [--dest-dir <DIR>] [--lockfile <PATH>] [--workspace <DIR>] [--json]`: Imports an external ADR path or shallow Git URL strictly under `PROVISIONAL` quarantine (`<= 64 KiB`, strips untrusted external stamps/signatures, updates `_cortex/adr.lock`; blocked in `CORTEX_ORIGIN_TRACE_ID` subagent sessions).
+- `cortex adr lint [<PATH=docs/adr>] [--json]`: Statically lints ADR Markdown files for `<= 64 KiB` cap, Trojan-Source Bidi/zero-width Unicode characters, prompt-injection directives, valid UID format (`^[A-Z][A-Z0-9_-]{1,63}$`), and unapproved external `HUMAN_VERIFIED`/`CONSTITUTIONAL` claims.
+- `cortex adr update [--uid <UID>] [--dest-dir <DIR>] [--lockfile <PATH>] [--workspace <DIR>] [--json]`: Refreshes external ADRs tracked in `_cortex/adr.lock` under `PROVISIONAL` quarantine.
+- `cortex adr audit [--dest-dir <DIR>] [--lockfile <PATH>] [--workspace <DIR>] [--json]`: Verifies locked ADRs against `_cortex/adr.lock` `BLAKE3` digests and lint checks (`EXIT 78` on tamper).
+- `cortex adr site [--out <DIR=target/cortex-portal>] [--workspace <DIR>] [--db <PATH>] [--json]`: Builds a zero-server, zero-CDN static HTML/JSON ADR & constitution portal (`index.html` + `portal-data.json` with strict CSP, HTML/JSON XSS escaping, `O_NOFOLLOW` writes, and fail-closed `local_only` exclusion).
 
-#### `cortex export-rule`, `cortex rules lint`, `cortex feedback`
-- `cortex export-rule <UID>`: Exports a verified decision or rule into a shareable `.cortex/rules/*.yml` or ADR artifact for team Git review.
-- `cortex rules lint [--workspace <DIR>]`: Statically validates `.cortex/rules/*.yml` syntax, `ast-grep-core` pattern compilation, and metadata completeness without mutating files.
-- `cortex feedback <UID> --useful|--noisy [--note <STR>]`: Records human signal on recalled rules into `events.sqlite` / access scoring to calibrate retrieval relevance.
+#### `cortex spec to-adr` & `cortex devcontainer init`
+- `cortex spec to-adr <SPEC_MD> [--uid <UID>] [--out-dir <DIR=docs/adr>] [--path-glob <GLOB>...] [--json]`: Parses EARS (Easy Approach to Requirements Syntax — `Ubiquitous`, `EventDriven`, `StateDriven`, `UnwantedBehavior`, `OptionalFeature`) clauses from a specification Markdown file (ignoring fenced code blocks) and emits a `PROVISIONAL` ADR checklist with optional `path_globs`.
+- `cortex devcontainer init [--out-dir <DIR>] [--dry-run] [--json]`: Generates hardened non-root (`UID 1000`, `CORTEX_EGRESS_MODE=strictly_local`, read-only `.cortex` mount) `.devcontainer/devcontainer.json` and `.devcontainer/Dockerfile.scip` templates via `O_NOFOLLOW`.
+
+#### `cortex export-rule`, `cortex rules` (`lint`, `pack verify|install`), `cortex outbox`, `cortex feedback`
+- `cortex export-rule <UID> [--out <PATH>] [--workspace <DIR>] [--db <PATH>] [--json]`: Exports a verified decision or rule into a shareable `.cortex/rules/<slug>.yml` or `docs/adr/<uid>.md` artifact for team Git review.
+- `cortex rules lint [--workspace <DIR>] [--rules-dir <DIR>] [--json]`: Statically validates `.cortex/rules/*.yml` syntax, duplicate IDs, `ast-grep-core` pattern compilation, and Tier 2 targets without mutating files.
+- `cortex rules pack verify <PACK> [--workspace <DIR>] [--require-signature] [--json]`: Stateless (`StatelessZeroModel`) verifier for a signed/acceptance-tested rule & ADR cartridge (`<= 512 KiB`, verifies `_genesis/maintainers.toml` signature when present or required, runs in-process `ast-grep-core` against all `must_catch` and `must_pass` fixtures, and lints bundled ADRs).
+- `cortex rules pack install <PACK> [--workspace <DIR>] [--rules-dir <DIR>] [--adr-dir <DIR>] [--require-signature] [--json]`: Verifies and atomically installs rules into `.cortex/rules/`, normalizes bundled ADRs unconditionally to `PROVISIONAL` quarantine under `_cortex/decisions/`, and writes `_cortex/pack-receipt.json` (`EXIT 78` if invoked from a `CORTEX_ORIGIN_TRACE_ID` subagent session).
+- `cortex outbox list [--status <PENDING|PROCESSING|COMPLETED|FAILED|all>] [--limit <N=50>] [--workspace <DIR>] [--db <PATH>] [--json]` & `cortex outbox resolve <OUTBOX_ID> [--status <COMPLETED|FAILED>] [--note <STR>] [--db <PATH>] [--json]`: Inspects or resolves queued `outbox_queue` items.
+- `cortex feedback [<UID>] [--from-sarif <SARIF_PATH>] [--useful|--noisy] [--note <STR>] [--workspace <DIR>] [--db <PATH>] [--json]`: Records direct `--useful`/`--noisy` retrieval feedback or ingests dismissed/flagged `SARIF 2.1.0` findings into `PROVISIONAL` `outbox_queue` / rule candidates.
 
 #### `cortex ingest-hook`
 Routes single utterances, `.jsonl` transcripts, or read-only `.md` files through the bilingual (`EN`/`TR`) `LanguageProfile` **U-Gate** (`transcript_watermarks` tracking).
@@ -106,12 +123,14 @@ Routes single utterances, `.jsonl` transcripts, or read-only `.md` files through
 ### 2.3 Multi-Harness Bootstrap & Lifecycle Hooks
 
 #### `cortex bootstrap`
-Materializes `O_NOFOLLOW`-verified native layouts, universal root `AGENTS.md` (`<= 2.4 KB`), and 3 progressive-disclosure `SKILL.md` bundles (`cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`).
+Materializes `O_NOFOLLOW`-verified native layouts, universal root `AGENTS.md` (`<= 2.4 KB`), and 3 progressive-disclosure `SKILL.md` bundles (`cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`), plus optional managed `.git/hooks/{pre-commit,pre-push}` scripts.
 - **Flags:**
   - `--target <antigravity|claude|cursor|opencode|pi|all|gemini-legacy>` *(default: `antigravity`; `all` targets the 5 first-class harnesses `{Antigravity, Claude, Cursor, OpenCode, Pi}`; `gemini-legacy` is isolated for enterprise/Vertex Gemini CLI setups)*
   - `--pin-bin [PATH]` *(pins the active `cortex` binary automatically when passed bare, or an explicit `<PATH>`, in generated MCP/hook configs)*
   - `--oss-contributor` *(configures zero-friction POSIX contributor hook mode)*
   - `--profile <default|lean>` *(default enables proactive Socratic coaching; `lean` trims directive prompts)*
+  - `--git-hooks` *(installs managed `0755` `.git/hooks/pre-commit` and `.git/hooks/pre-push` containing `# CORTEX-OS MANAGED HOOK`; refuses to clobber foreign custom hooks unless `--force-git-hooks` is passed)*
+  - `--force-git-hooks` *(overwrites existing non-CORTEX `.git/hooks/pre-commit` and `pre-push` when combined with `--git-hooks`)*
   - `--workspace <DIR>`, `--db <PATH>`
 
 #### Harness Hook Bridges (`hook-agy`, `hook-claude`, `hook-cursor`, `hook-opencode`, `hook-pi`, `hook-gemini`)
@@ -120,7 +139,7 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 | Command | Event Arguments (`<EVENT>`) | Target Harness |
 | :--- | :--- | :--- |
 | `cortex hook-agy` | `pre-invocation` \| `pre-tool-use` \| `stop` | Google Antigravity (`agy` CLI / IDE / 2.0) |
-| `cortex hook-claude` | `user-prompt-submit` \| `pre-tool-use` \| `stop` | Claude Code (`claude`) |
+| `cortex hook-claude` | `user-prompt-submit` \| `pre-tool-use` \| `stop` | Claude Code (`claude` — wired for both `Stop` and `SubagentStop`) |
 | `cortex hook-cursor` | `before-shell` \| `stop` | Cursor (`cursor`) |
 | `cortex hook-opencode` | `pre-invocation` \| `pre-tool-use` \| `stop` | OpenCode (`opencode`) |
 | `cortex hook-pi` | `before-agent` \| `pre-tool-use` \| `stop` | Pi Coding Agent (`pi`) |
@@ -138,11 +157,35 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 
 ### 2.5 Stateless PR Gate, Meta-Harness, Toolchain & Diagnostics
 
-- **`cortex ci-check`:** Two-tier stateless (`StatelessZeroModel`, `< 120 MB` RSS) PR gate using `git ls-tree -r -z` + a persistent `git cat-file --batch` blob reader (`Tier 1`) and `RISK-019-SCIP` `<= 5`-hop reachability + `SARIF 2.1.0` (`Tier 2`). Flags: `--tier <1|2>`, `--base`, `--head`, `--head-tree`, `--policy-dir`, `--rename-map`, `--max-fanout-files <N=200>`, `--min-ast-nodes <N=15>`, `--min-normalized-tokens <N=25>`, `--base-scip`, `--head-scip`, `--no-ignore`, `--policy-approved`, `--suppression-approved`, `--sarif-out`, `--ci-ephemeral`, `--offline`, `--skip-worktree-ignored-probe`, `--workspace`, `--json`.
-- **`cortex orchestrate`:** Runs subagent commands (`--runner <srt|container-use|direct-test>`) under `0400` `srt` or `UID 1000` `container-use` isolation with temporary `GIT_INDEX_FILE` verification and up to `--max-retries 2` repair cycles. Flags: `--runner`, `--cmd`, `--base`, `--base-scip`, `--head-scip`, `--max-retries`, `--test-cmd`, `--workspace`, `--cortex-home`, `--srt-bin`, `--container-use-bin`, `--srt-settings`, `--origin-trace-id`, `--db`, `--candidate-utterance`, `--lang`, `--json`.
+- **`cortex ci-check`:** Two-tier stateless (`StatelessZeroModel`, `< 120 MB` RSS) PR gate using `git ls-tree -r -z` + a persistent `git cat-file --batch` blob reader (`Tier 1`) and `RISK-019-SCIP` `<= 5`-hop reachability + `SARIF 2.1.0` (`Tier 2`, supporting sharded SCIP call-graph merging via `--base-scip-shard` and `--head-scip-shard`). Flags: `--tier <1|2>`, `--base`, `--worktree`, `--from-sarif`, `--head`, `--head-tree`, `--policy-dir`, `--rename-map`, `--max-fanout-files <N=200>`, `--min-ast-nodes <N=15>`, `--min-normalized-tokens <N=25>`, `--base-scip`, `--base-scip-shard` *(repeatable)*, `--head-scip`, `--head-scip-shard` *(repeatable)*, `--no-ignore`, `--policy-approved`, `--suppression-approved`, `--sarif-out`, `--ci-ephemeral`, `--offline`, `--skip-worktree-ignored-probe`, `--workspace`, `--json`.
+- **`cortex orchestrate`:** Runs subagent commands (`--runner <srt|container-use|direct-test>`) under `0400` `srt` or `UID 1000` `container-use` isolation with temporary `GIT_INDEX_FILE` verification, optional detached `--worktree` execution, `--from-sarif` repair feedback seeding, `--resume <TRACE_ID>` `0600` checkpoint continuation, `--redact-secrets` / `--allow-secret-env` environment proxy, and up to `--max-retries 2` repair cycles. Flags: `--runner`, `--cmd`, `--base`, `--worktree`, `--from-sarif`, `--resume <TRACE_ID>`, `--redact-secrets`, `--allow-secret-env <KEY>` *(repeatable)*, `--base-scip`, `--head-scip`, `--max-retries <N=2>`, `--test-cmd`, `--workspace`, `--cortex-home`, `--srt-bin`, `--container-use-bin`, `--srt-settings`, `--origin-trace-id`, `--db`, `--candidate-utterance` *(repeatable)*, `--lang <ISO=tr>`, `--json`.
 - **`cortex toolchain install`:** Verifies and installs `SHA-256`-pinned SCIP indexers and signed `multilingual-e5-small` weights from `toolchains.lock.json` (`EXIT 74` on checksum mismatch). Flags: `[<TOOL>]`, `--all`, `--lockfile`, `--platform`, `--archive`, `--dest-root`, `--json`.
 - **`cortex doctor`:** Read-only preflight audit across `DOC-01..DOC-09` (including `PATH` checks, 5-harness layouts, and `DOC-09` MCP config poisoning/pinning scan). Flags: `--workspace`, `--cortex-home`, `--socket`, `--json`.
 - **`cortex eval`:** Runs quantitative `U-Gate` (`FP/FN <= 5%`), `recall_context` (`MRR@5 >= 0.80`), and `120`-PR pilot (`FPR <= 5.0%`, `100%` suppression capture) benchmarks. Flags: `--ugate-corpus`, `--recall-corpus`, `--pr-corpus`, `--json`.
+
+---
+
+### 2.6 Self-Hosted Relay, E2EE Team Sync, Audit Ledger, Memory Consolidation & Admin UI (`P1` / `P2`)
+
+> [!NOTE]
+> **Constitutional Axiom `AX-003` Boundary:** Multi-tenant SaaS billing, external IdP/OIDC login, and commercial SaaS hosting are explicitly excluded. `cortex relay serve`, `cortex ui`, and `cortex adr site` operate as self-hosted or local-loopback components under your team's full control.
+
+#### `cortex relay serve` & `cortex sync` (`push`, `pull`, `shred`)
+- `cortex relay serve [--host <HOST=127.0.0.1>] [--port <PORT=7744>] [--db <PATH>] [--allow-non-loopback] [--token <project_id=secret>...] [--json]`: Starts the self-hosted HTTP/1.1 append-only `Cortex Relay` server backed by `relay.sqlite` (`WAL` + `TransactionBehavior::Immediate`, `1 MiB` request body cap, idempotent `(project_id, event_id)` deduplication, strict `local_only` rejection). Refuses non-loopback bind addresses unless both `--allow-non-loopback` and at least one non-empty `--token <project_id=secret>` are provided; authenticates project tokens in constant time.
+- `cortex sync push --relay <URL> --project-id <ID> [--token <TOK>] [--workspace <DIR>] [--db <PATH>] [--keyring <PATH>] [--key-id <KID>] [--uid <UID>] [--json]`: Exports `shareable`/`public` nodes (`local_only` strictly forbidden; subagents with `CORTEX_ORIGIN_TRACE_ID` blocked with `EXIT 78`) as signed logical events or `BLAKE3` XOF + Encrypt-then-MAC E2EE envelopes (using a `0600` `O_NOFOLLOW` DEK keyring at `~/.cortex/dek_keyring.json` when `--key-id` is set) and pushes them to the relay.
+- `cortex sync pull --relay <URL> --project-id <ID> [--token <TOK>] [--workspace <DIR>] [--db <PATH>] [--keyring <PATH>] [--since <SEQ=0>] [--limit <N=100>] [--json]`: Pulls cursor events (`1..=500`), rejects any `local_only` payload, decrypts E2EE envelopes via the local DEK keyring, verifies M-of-N maintainer signatures against `_genesis/maintainers.toml`, branches concurrent divergent edits into `<uid>::conflict::<8hex>` + `pending_hitl_mutations` (never silent LWW), and re-embeds text locally.
+- `cortex sync shred --relay <URL> --project-id <ID> --key-id <KID> --uid <UID> [--token <TOK>] [--workspace <DIR>] [--keyring <PATH>] [--json]`: Irreversibly deletes `--key-id` from the local `0600` DEK keyring (`crypto-shredding`) and publishes a `RedactedTombstone` to `/v1/projects/<id>/shred` so pulling peers deprecate `<UID>` cleanly.
+
+#### `cortex audit` (`verify`, `export`) & `cortex consolidate`
+- `cortex audit verify [--events-db <PATH>] [--json]`: Stateless (`StatelessZeroModel`) verifier checking the contiguous `seq = 1..N` `BLAKE3` hash chain (`GENESIS_AUDIT_HASH = "0".repeat(64)`) of the `audit_ledger` table inside `events.sqlite` (`EXIT 78` on sequence gap, chain link mismatch, or entry hash tamper).
+- `cortex audit export --out <PATH> [--events-db <PATH>] [--limit <N>] [--json]`: Verifies the full `audit_ledger` hash chain first and exports verified entries as SIEM-ready `0600` JSONL via `O_NOFOLLOW` (refusing export with `EXIT 78` if any chain link is broken or output path is symlinked).
+- `cortex consolidate [--workspace <DIR>] [--db <PATH>] [--threshold <F64=0.85>] [--stage] [--json]`: Read-only dry-run by default (`0` writes to `cortex.sqlite`) detecting active semantic duplicate pairs (`cosine >= threshold`), expired `review_horizon_days`, and stale `PROVISIONAL` nodes (`> 30` days). Passing `--stage` queues `PENDING` review items into `pending_hitl_mutations` without auto-promoting or auto-mutating `HUMAN_VERIFIED` nodes (blocked with `EXIT 78` in `CORTEX_ORIGIN_TRACE_ID` subagent sessions).
+
+#### `cortex tui`, `cortex ui`, `cortex stats tokens` & `cortex gc`
+- `cortex tui [--workspace <DIR>] [--db <PATH>] [--events-db <PATH>] [--days <N=30>] [--snapshot] [--json]`: 4-tab terminal governance dashboard (`HITL Queue`, `Memory & ADRs`, `Rules & Health`, `FinOps & Events`) with `/dev/tty` 4-digit PIN approval/rejection in interactive mode, or zero-model ANSI-free output via `--snapshot` / `--json`.
+- `cortex ui [--host <HOST=127.0.0.1>] [--port <PORT=7733>] [--workspace <DIR>] [--db <PATH>] [--events-db <PATH>] [--webauthn-store <PATH>]`: Loopback-only embedded web admin console (rejects non-loopback bind hosts, enforces strict CSP & Origin/Host CSRF guards, excludes `local_only` nodes from read views, and requires WebAuthn P-256 hardware user verification or `/dev/tty` 4-digit PIN for HITL mutations).
+- `cortex stats tokens [--workspace <DIR>] [--db <PATH>] [--events-db <PATH>] [--days <N=30>] [--json]`: Stateless read-only FinOps token usage, `(session_id, uid, wal_seq)` deduplication savings, and estimated USD savings report from `events.sqlite`.
+- `cortex gc [--db <PATH>] [--events-db <PATH>] [--days <N=90>] [--json]`: Runs bounded `events.sqlite` retention cleanup (`DEFAULT_EVENTS_RETENTION_DAYS = 90`), SQLite `PRAGMA incremental_vacuum`, and FTS5 index optimization while preserving `HUMAN_VERIFIED` / `CONSTITUTIONAL` cognitive nodes (`PHYSICAL_DELETE_FORBIDDEN`).
 
 ---
 
@@ -165,9 +208,11 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 
 ---
 
-## 4. Cognitive Exocortex MCP Tools (`+0 MB` RAM)
+## 4. Cognitive Exocortex MCP Tools & Workflow Prompts (`+0 MB` RAM)
 
-`cortex mcp-stdio` exposes four tools (returning compact JSON payloads and including governance `instructions` in the MCP `initialize` response):
+`cortex mcp-stdio` exposes **4 MCP tools** and **5 MCP workflow prompts** (`prompts/list` & `prompts/get`), returning compact JSON payloads and advertising `"tools": { "listChanged": false }`, `"prompts": { "listChanged": false }`, and governance `instructions` in the MCP `initialize` response:
+
+### 4.1 MCP Tools (`tools/list` & `tools/call`)
 
 | MCP Tool | Required Parameters (`inputSchema`) | Cognitive Role & Safety Guarantee |
 | :--- | :--- | :--- |
@@ -175,6 +220,16 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 | **`cortex_steelman_challenge`** | `decision_summary`, `reversibility` (`one_way_door` \| `two_way_door`) *(optional: `namespace`)* | Generates the strongest counter-thesis (`steelman`) and at least `3` blind spots using up to the top `5` relevant `_genesis/constitution.yaml` axioms and prior failures. |
 | **`cortex_teach_rule`** | `title`, `body` *(optional: `reversibility`, `namespace`)* | Stages natural-language rules in `cortex.sqlite` as `PROVISIONAL` + `local_only` with zero workspace file pollution (`draft_rule_path: null`), opening a `PROMOTE_TEACH_RULE` HITL mutation. **Blocked (`-32001`)** in subagent sessions (`CORTEX_ORIGIN_TRACE_ID` set). |
 | **`cortex_socratic_explain`** | `concept` *(optional: `scip_symbol_opt`, `namespace`)* | **Enabled proactively by default** (disable directive prompting with `cortex bootstrap --profile lean`). Bridges `active_growth` areas to the developer's `mastery` domains and `SCIP` symbols via Socratic guiding questions. |
+
+### 4.2 MCP Workflow Prompts (`prompts/list` & `prompts/get`)
+
+| Prompt Name | Arguments (`required` in bold) | Workflow Role |
+| :--- | :--- | :--- |
+| **`cortex-steelman`** | **`decision_summary`**, `reversibility` *(default: `one_way_door`)* | Runs a pre-decision `recall_context` + `cortex_steelman_challenge` sequence before irreversible architecture, schema, or trust-boundary changes. |
+| **`cortex-teach-rule`** | **`rule_title`**, **`rule_body`** | Stages a persistent engineering rule in `PROVISIONAL` HITL quarantine via `cortex_teach_rule` and outputs the `/dev/tty` `cortex approve <MUTATION_ID>` handoff. |
+| **`cortex-adr-draft`** | **`topic`**, `uid` *(default: `ADR-XXXX`)* | Drafts a `PROVISIONAL` ADR under `docs/adr/` after querying `recall_context` and `cortex_steelman_challenge`, preparing human `cortex decide` and `cortex adr stamp --staged` commands. |
+| **`cortex-socratic`** | **`concept`**, `scip_symbol` | Guides exploration of an `active_growth` engineering domain using Socratic inquiry anchored to verified `mastery` domains and `SCIP` symbols. |
+| **`cortex-consolidate-review`** | `workspace` *(default: `.`)*, `similarity_threshold` *(default: `0.85`)* | Runs a read-only `cortex consolidate --json` audit of `duplicate_pair`, `expired_review_horizon`, and `stale_provisional` candidates for human HITL review. |
 
 ---
 

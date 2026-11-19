@@ -11,7 +11,9 @@ use crate::cli::{
     HookAgyArgs, HookAgyEvent, HookClaudeArgs, HookClaudeEvent, HookGeminiArgs, HookGeminiEvent,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
-use crate::harnesses::stateless_fallback::build_stateless_offline_xml_fallback;
+use crate::harnesses::stateless_fallback::{
+    build_stateless_offline_xml_fallback, format_offline_notice_once_for_workspace,
+};
 use crate::hook_agy::{
     decide_stop_action_with_details, effective_hook_workspace, evaluate_antigravity_pre_tool_strict,
     format_pre_invocation_output, run_hook_agy_self_test,
@@ -86,6 +88,7 @@ pub fn fetch_hook_recall_xml(
         timeout: Duration::from_millis(500),
     };
     let query_owned = query.to_string();
+    let session_key_for_offline = session_id.clone();
 
     let ipc_outcome = rt.block_on(async move {
         let mut client =
@@ -109,7 +112,14 @@ pub fn fetch_hook_recall_xml(
             Some(out.xml_context)
         }
         Ok(Ok(_)) | Ok(Err(_)) => None,
-        Err(_daemon_offline) => build_stateless_offline_xml_fallback(effective_ws, query),
+        Err(_daemon_offline) => build_stateless_offline_xml_fallback(effective_ws, query)
+            .or_else(|| {
+                format_offline_notice_once_for_workspace(
+                    effective_ws,
+                    session_key_for_offline.as_deref(),
+                )
+                .map(ToOwned::to_owned)
+            }),
     }
 }
 

@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::secret_proxy::SecretEnvSanitizer;
 use crate::exit_codes::CORTEX_ERR_SANDBOX_UNAVAILABLE;
 use serde::{Deserialize, Serialize};
 use std::io;
@@ -172,6 +173,7 @@ pub(crate) fn invoke_isolated_shell_cmd(
     attempt: u8,
     last_feedback: &str,
     sarif_feedback: Option<&str>,
+    secret_sanitizer: Option<&SecretEnvSanitizer>,
 ) -> Result<SubprocessExecResult, (u8, String)> {
     let mut command = match runner {
         OrchestrateRunnerKind::Srt => {
@@ -218,6 +220,9 @@ pub(crate) fn invoke_isolated_shell_cmd(
     if let Some(sf) = sarif_feedback.filter(|s| !s.is_empty()) {
         command.env("CORTEX_REPAIR_SARIF_FEEDBACK", sf);
     }
+    if let Some(sanitizer) = secret_sanitizer {
+        sanitizer.apply_to_command(&mut command);
+    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -248,6 +253,9 @@ pub(crate) fn invoke_isolated_shell_cmd(
             combined.push('\n');
         }
         combined.push_str(&err_s);
+    }
+    if let Some(sanitizer) = secret_sanitizer {
+        combined = sanitizer.redact_secrets_in_text(&combined);
     }
     if combined.len() > 8192 {
         combined.truncate(8192);

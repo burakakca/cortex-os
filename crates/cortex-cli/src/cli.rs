@@ -95,6 +95,14 @@ pub enum Commands {
     Stats(StatsArgs),
     /// Bounded 90-day event retention GC, SQLite `incremental_vacuum`, and FTS5 optimization.
     Gc(GcArgs),
+    /// Self-hosted HTTP/1.1 `Cortex Relay` append-only event server (`P2-A`).
+    Relay(RelayArgs),
+    /// Signed / E2EE logical event synchronization with a `Cortex Relay` (`push`, `pull`, `shred`).
+    Sync(SyncArgs),
+    /// Verify or export tamper-evident `BLAKE3` hash-chained `audit_ledger` (`verify`, `export`).
+    Audit(AuditArgs),
+    /// Analyze duplicate decisions, expired review horizons, and stale candidates (`consolidate`).
+    Consolidate(ConsolidateArgs),
     /// Export a `HUMAN_VERIFIED` rule or decision node to `.cortex/rules/<slug>.yml` or `docs/adr/<uid>.md`.
     #[command(name = "export-rule")]
     ExportRule(ExportRuleArgs),
@@ -133,17 +141,27 @@ impl Commands {
             | Self::Doctor(_)
             | Self::McpStdio(_)
             | Self::Calibrate(_)
-            | Self::Rules(_)
+            | Self::Audit(_)
             | Self::Toolchain(_)
             | Self::Stats(_)
             | Self::Spec(_)
             | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroModel,
+            Self::Rules(rules) => match &rules.action {
+                RulesSubcommand::Lint { .. }
+                | RulesSubcommand::Pack {
+                    action: RulesPackSubcommand::Verify { .. },
+                } => CommandInitPolicy::StatelessZeroModel,
+                RulesSubcommand::Pack {
+                    action: RulesPackSubcommand::Install { .. },
+                } => CommandInitPolicy::LazyStatefulAllowed,
+            },
             Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::StatelessZeroModel,
             Self::Adr(adr) => match &adr.action {
                 AdrSubcommand::Stamp { db: None, .. }
                 | AdrSubcommand::Add { .. }
                 | AdrSubcommand::Lint { .. }
-                | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroModel,
+                | AdrSubcommand::Audit { .. }
+                | AdrSubcommand::Site { .. } => CommandInitPolicy::StatelessZeroModel,
                 AdrSubcommand::Stamp { db: Some(_), .. }
                 | AdrSubcommand::Adopt { .. }
                 | AdrSubcommand::Revoke { .. }
@@ -227,6 +245,9 @@ impl Commands {
             | Self::Tui(_)
             | Self::Ui(_)
             | Self::Gc(_)
+            | Self::Relay(_)
+            | Self::Sync(_)
+            | Self::Consolidate(_)
             | Self::ExportRule(_)
             | Self::Outbox(_)
             | Self::Feedback(_)
@@ -394,6 +415,83 @@ mod tests {
         if let Some(Commands::Orchestrate(o)) = orch.command {
             assert!(o.worktree);
             assert_eq!(o.from_sarif, Some(PathBuf::from("in.sarif")));
+        } else {
+            panic!("expected Orchestrate subcommand");
+        }
+    }
+
+    #[test]
+    fn p2_subcommand_policies_and_flags_parse() {
+        for stateless_cmd in [
+            &["cortex", "adr", "site", "--out", "portal"][..],
+            &["cortex", "audit", "verify"][..],
+            &["cortex", "audit", "export", "--out", "audit.jsonl"][..],
+            &["cortex", "rules", "pack", "verify", "pack.yml"][..],
+        ] {
+            let parsed = Cli::try_parse_from(stateless_cmd).expect("parse P2 stateless cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::StatelessZeroModel,
+                "expected StatelessZeroModel for {stateless_cmd:?}"
+            );
+        }
+
+        for lazy_cmd in [
+            &["cortex", "relay", "serve", "--port", "7744"][..],
+            &[
+                "cortex",
+                "sync",
+                "pull",
+                "--relay",
+                "http://127.0.0.1:7744",
+                "--project-id",
+                "org/repo",
+            ][..],
+            &["cortex", "consolidate"][..],
+            &["cortex", "rules", "pack", "install", "pack.yml"][..],
+        ] {
+            let parsed = Cli::try_parse_from(lazy_cmd).expect("parse P2 lazy cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::LazyStatefulAllowed,
+                "expected LazyStatefulAllowed for {lazy_cmd:?}"
+            );
+        }
+
+        let boot = Cli::try_parse_from([
+            "cortex",
+            "bootstrap",
+            "--target",
+            "cursor",
+            "--git-hooks",
+            "--force-git-hooks",
+        ])
+        .expect("parse bootstrap --git-hooks");
+        if let Some(Commands::Bootstrap(b)) = boot.command {
+            assert!(b.git_hooks);
+            assert!(b.force_git_hooks);
+        } else {
+            panic!("expected Bootstrap subcommand");
+        }
+
+        let orch = Cli::try_parse_from([
+            "cortex",
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--cmd",
+            "true",
+            "--resume",
+            "trace-42",
+            "--redact-secrets",
+            "--allow-secret-env",
+            "MY_SAFE_TOKEN",
+        ])
+        .expect("parse orchestrate P2 flags");
+        if let Some(Commands::Orchestrate(o)) = orch.command {
+            assert_eq!(o.resume.as_deref(), Some("trace-42"));
+            assert!(o.redact_secrets);
+            assert_eq!(o.allow_secret_env, vec!["MY_SAFE_TOKEN".to_string()]);
         } else {
             panic!("expected Orchestrate subcommand");
         }

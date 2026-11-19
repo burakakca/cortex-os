@@ -230,6 +230,15 @@ pub struct OrchestrateArgs {
     /// Seed attempt-1 repair feedback from an existing OASIS SARIF `2.1.0` report.
     #[arg(long = "from-sarif")]
     pub from_sarif: Option<PathBuf>,
+    /// Resume an interrupted `cortex orchestrate` run from a `0600` checkpoint (`TRACE_ID`).
+    #[arg(long)]
+    pub resume: Option<String>,
+    /// Strip sensitive API key/token env vars from child subagent processes and redact leaked values (`F9`).
+    #[arg(long = "redact-secrets")]
+    pub redact_secrets: bool,
+    /// Explicit environment variable names permitted through `--redact-secrets` (repeatable).
+    #[arg(long = "allow-secret-env")]
+    pub allow_secret_env: Vec<String>,
     #[arg(long = "base-scip")]
     pub base_scip: Option<PathBuf>,
     #[arg(long = "head-scip")]

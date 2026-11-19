@@ -6,7 +6,7 @@
 pub use super::synth_export_cmd::{run_export_rule_cli, run_synthesize_rule_cli};
 
 use super::common::{read_nofollow_utf8_with_tamper_code, resolve_workspace_or_cwd};
-use crate::cli::{RulesArgs, RulesSubcommand};
+use crate::cli::{RulesArgs, RulesPackSubcommand, RulesSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use crate::runtime_init::verify_in_process_ast_engine;
 use ast_grep_config::{from_yaml_string, GlobalRules};
@@ -314,5 +314,33 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                 ExitCode::from(EXIT_CI_VIOLATION)
             }
         }
+        RulesSubcommand::Pack { action } => match action {
+            RulesPackSubcommand::Verify {
+                pack,
+                workspace,
+                require_signature,
+                json,
+            } => super::audit_pack_cmd::run_rules_pack_verify_cli_impl(
+                pack,
+                workspace,
+                require_signature,
+                json,
+            ),
+            RulesPackSubcommand::Install {
+                pack,
+                workspace,
+                rules_dir,
+                adr_dir,
+                require_signature,
+                json,
+            } => super::audit_pack_cmd::run_rules_pack_install_cli_impl(
+                pack,
+                workspace,
+                rules_dir,
+                adr_dir,
+                require_signature,
+                json,
+            ),
+        },
     }
 }

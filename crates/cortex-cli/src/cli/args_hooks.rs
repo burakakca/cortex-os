@@ -178,6 +178,12 @@ pub struct BootstrapArgs {
     /// Rule directive profile (`default` enables proactive Socratic coaching; `lean` omits it).
     #[arg(long, value_enum, default_value_t = BootstrapProfile::Default)]
     pub profile: BootstrapProfile,
+    /// Install managed `.git/hooks/pre-commit` and `pre-push` governance bridges (`GAP-05`).
+    #[arg(long = "git-hooks")]
+    pub git_hooks: bool,
+    /// Overwrite existing non-CORTEX `.git/hooks/*` scripts when `--git-hooks` is passed.
+    #[arg(long = "force-git-hooks")]
+    pub force_git_hooks: bool,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]

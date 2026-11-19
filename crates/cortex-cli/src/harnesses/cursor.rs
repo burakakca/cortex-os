@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::harnesses::git_hooks::render_cursor_adr_mdc;
 use crate::harnesses::guard_core::evaluate_pre_tool_use_payload;
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
@@ -73,6 +74,10 @@ pub fn bootstrap_cursor(
     let mdc_path = cursor_dir.join("rules/cortex-os.mdc");
     write_regular_nofollow(&mdc_path, render_harness_rules_md(HarnessId::Cursor, opts).as_bytes())?;
     written.push(mdc_path);
+
+    let adr_mdc_path = cursor_dir.join("rules/cortex-adr.mdc");
+    write_regular_nofollow(&adr_mdc_path, render_cursor_adr_mdc().as_bytes())?;
+    written.push(adr_mdc_path);
 
     verify_cursor_layout(workspace_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;

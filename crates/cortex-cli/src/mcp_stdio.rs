@@ -359,6 +359,9 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                     "capabilities": {
                         "tools": {
                             "listChanged": false
+                        },
+                        "prompts": {
+                            "listChanged": false
                         }
                     },
                     "serverInfo": {
@@ -372,6 +375,26 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
         }
         "ping" => Some(jsonrpc_ok(id, json!({}))),
         "tools/list" => Some(jsonrpc_ok(id, mcp_tools_manifest())),
+        "prompts/list" => Some(jsonrpc_ok(id, crate::mcp_prompts::mcp_prompts_manifest())),
+        "prompts/get" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(prompt_name) = params.get("name").and_then(Value::as_str) else {
+                return Some(jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    "missing params.name in prompts/get",
+                    None,
+                ));
+            };
+            let args = params
+                .get("arguments")
+                .cloned()
+                .unwrap_or_else(|| json!({}));
+            match crate::mcp_prompts::render_mcp_prompt(prompt_name, &args) {
+                Ok(val) => Some(jsonrpc_ok(id, val)),
+                Err((code, msg)) => Some(jsonrpc_err(id, code, msg, None)),
+            }
+        }
         "tools/call" => {
             let params = req.get("params").unwrap_or(&Value::Null);
             let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
@@ -759,6 +782,50 @@ mod tests {
             .expect("some cl");
         assert_eq!(f2, StdioFraming::ContentLength);
         assert_eq!(msg2["method"], "tools/list");
+    }
+
+    #[test]
+    fn mcp_prompts_list_and_get_roundtrip() {
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("build test runtime");
+        let cfg = McpBridgeConfig {
+            socket_path: PathBuf::from("/tmp/nonexistent-mcp-prompts.sock"),
+            workspace_dir: PathBuf::from("/tmp"),
+            env_egress_mode: None,
+            local_endpoint_verified: false,
+            env_origin_trace_id: None,
+            rpc_timeout: Duration::from_secs(1),
+        };
+        let init = rt
+            .block_on(handle_mcp_request(
+                &json!({"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}),
+                &cfg,
+            ))
+            .unwrap();
+        assert_eq!(init["result"]["capabilities"]["prompts"]["listChanged"], json!(false));
+
+        let plist = rt
+            .block_on(handle_mcp_request(
+                &json!({"jsonrpc":"2.0","id":2,"method":"prompts/list"}),
+                &cfg,
+            ))
+            .unwrap();
+        assert!(plist["result"]["prompts"].as_array().unwrap().len() >= 5);
+
+        let pget = rt
+            .block_on(handle_mcp_request(
+                &json!({
+                    "jsonrpc":"2.0",
+                    "id":3,
+                    "method":"prompts/get",
+                    "params":{"name":"cortex-steelman","arguments":{"decision_summary":"Use Postgres"}}
+                }),
+                &cfg,
+            ))
+            .unwrap();
+        assert!(pget["result"]["messages"][0]["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Use Postgres"));
     }
 
     #[test]

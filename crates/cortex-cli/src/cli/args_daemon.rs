@@ -203,3 +203,144 @@ pub struct GcArgs {
     #[arg(long)]
     pub json: bool,
 }
+
+#[derive(Debug, Clone, Args)]
+pub struct RelayArgs {
+    #[command(subcommand)]
+    pub action: RelaySubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RelaySubcommand {
+    /// Start the self-hosted HTTP/1.1 `Cortex Relay` append-only event server (`P2-A`).
+    Serve {
+        #[arg(long, default_value = "127.0.0.1")]
+        host: String,
+        #[arg(long, default_value_t = 7744)]
+        port: u16,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long = "allow-non-loopback")]
+        allow_non_loopback: bool,
+        /// Per-project bearer token spec (`project_id=secret`). May be repeated.
+        #[arg(long = "token")]
+        tokens: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SyncArgs {
+    #[command(subcommand)]
+    pub action: SyncSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum SyncSubcommand {
+    /// Push `shareable`/`public` nodes to a `Cortex Relay` as signed / E2EE events (`local_only` forbidden).
+    Push {
+        #[arg(long = "relay")]
+        relay_url: String,
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        keyring: Option<PathBuf>,
+        #[arg(long = "key-id")]
+        key_id: Option<String>,
+        #[arg(long)]
+        uid: Option<String>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Pull cursor events from `Cortex Relay`, verify signatures, and re-embed locally.
+    Pull {
+        #[arg(long = "relay")]
+        relay_url: String,
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        keyring: Option<PathBuf>,
+        #[arg(long, default_value_t = 0)]
+        since: i64,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Cryptographically shred a DEK (`crypto-shredding`) and publish a `RedactedTombstone`.
+    Shred {
+        #[arg(long = "relay")]
+        relay_url: String,
+        #[arg(long)]
+        project_id: String,
+        #[arg(long)]
+        token: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        keyring: Option<PathBuf>,
+        #[arg(long = "key-id")]
+        key_id: String,
+        #[arg(long)]
+        uid: String,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AuditArgs {
+    #[command(subcommand)]
+    pub action: AuditSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AuditSubcommand {
+    /// Verify `BLAKE3` hash-chained integrity of `audit_ledger` in `events.sqlite` (`EXIT 78` on tamper).
+    Verify {
+        #[arg(long = "events-db")]
+        events_db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify and export `audit_ledger` entries as SIEM-ready JSONL via `O_NOFOLLOW`.
+    Export {
+        #[arg(long = "out")]
+        out: PathBuf,
+        #[arg(long = "events-db")]
+        events_db: Option<PathBuf>,
+        #[arg(long)]
+        limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ConsolidateArgs {
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Minimum cosine similarity threshold for duplicate consolidation pairs (`0.0..=1.0`, default `0.85`).
+    #[arg(long)]
+    pub threshold: Option<f64>,
+    /// Queue consolidation proposals into `pending_hitl_mutations` (`PROVISIONAL` review; blocks subagents).
+    #[arg(long)]
+    pub stage: bool,
+    #[arg(long)]
+    pub json: bool,
+}
