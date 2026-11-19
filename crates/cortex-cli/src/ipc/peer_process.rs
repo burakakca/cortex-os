@@ -1,0 +1,157 @@
+//! Kernel-authenticated UDS peer process credentials (`UID` + `PID`) and
+//! non-subagent human peer verification (`SelfCorroborationForbidden`).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+use super::{current_euid, verify_peer_uid_raw_fd};
+use std::io;
+use std::os::fd::AsRawFd;
+use tokio::net::UnixStream;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PeerCredentials {
+    pub uid: u32,
+    pub pid: Option<u32>,
+}
+
+#[cfg(target_os = "macos")]
+fn read_kernel_peer_pid(fd: std::os::fd::RawFd) -> io::Result<Option<u32>> {
+    const SOL_LOCAL_LEVEL: libc::c_int = 0;
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: `getsockopt(LOCAL_PEERPID)` writes at most `sizeof(pid_t)` into `pid` on a valid UDS fd.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            SOL_LOCAL_LEVEL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if pid >= 0 {
+        Ok(Some(pid as u32))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn read_kernel_peer_pid(fd: std::os::fd::RawFd) -> io::Result<Option<u32>> {
+    // SAFETY: `ucred` is plain-old-data; zeroed initialization is valid.
+    let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `getsockopt(SO_PEERCRED)` writes `struct ucred` into `cred` on a valid UDS fd.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if cred.pid >= 0 {
+        Ok(Some(cred.pid as u32))
+    } else {
+        Ok(None)
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+fn read_kernel_peer_pid(_fd: std::os::fd::RawFd) -> io::Result<Option<u32>> {
+    Ok(None)
+}
+
+/// Verify UDS stream peer UID matches `geteuid()` via `verify_peer_uid_raw_fd` and
+/// extract the kernel-verified peer PID (`LOCAL_PEERPID` on macOS, `SO_PEERCRED.pid` on Linux).
+pub fn verify_stream_peer_credentials(stream: &UnixStream) -> io::Result<PeerCredentials> {
+    let fd = stream.as_raw_fd();
+    let uid = verify_peer_uid_raw_fd(fd)?;
+    let pid = read_kernel_peer_pid(fd)?;
+    Ok(PeerCredentials { uid, pid })
+}
+
+/// Enforce privileged human caller constraints:
+/// - rejects non-empty `origin_trace_id` (`SelfCorroborationForbidden`)
+/// - rejects `uid != geteuid()`
+/// - rejects `pid == Some(0)` or `kill(pid, 0)` failure
+pub fn verify_privileged_human_peer(
+    creds: &PeerCredentials,
+    origin_trace_id: Option<&str>,
+) -> Result<(), String> {
+    if origin_trace_id
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+    {
+        return Err(
+            "SelfCorroborationForbidden: subagent session carrying origin_trace_id cannot invoke privileged human operations"
+                .to_string(),
+        );
+    }
+
+    let expected_uid = current_euid();
+    if creds.uid != expected_uid {
+        return Err(format!(
+            "UDS peer UID {} does not match daemon EUID {}",
+            creds.uid, expected_uid
+        ));
+    }
+
+    if let Some(pid) = creds.pid {
+        if pid == 0 {
+            return Err("invalid peer PID 0 for privileged human operation".to_string());
+        }
+        if pid > i32::MAX as u32 {
+            return Err(format!("peer PID {pid} exceeds pid_t range"));
+        }
+        // SAFETY: `kill(pid, 0)` with signal `0` performs an existence/permission probe only
+        // and sends no signal.
+        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+        if rc != 0 {
+            return Err(format!(
+                "peer process {pid} liveness check failed: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn privileged_human_peer_enforces_subagent_and_pid_guards() {
+        let self_creds = PeerCredentials {
+            uid: current_euid(),
+            pid: Some(std::process::id()),
+        };
+        assert!(verify_privileged_human_peer(&self_creds, None).is_ok());
+        assert!(verify_privileged_human_peer(&self_creds, Some("   ")).is_ok());
+
+        let err_sub = verify_privileged_human_peer(&self_creds, Some("trace-sub-1"))
+            .expect_err("subagent must fail");
+        assert!(err_sub.contains("SelfCorroborationForbidden"));
+
+        let pid0 = PeerCredentials {
+            uid: current_euid(),
+            pid: Some(0),
+        };
+        assert!(verify_privileged_human_peer(&pid0, None).is_err());
+
+        let dead_pid = PeerCredentials {
+            uid: current_euid(),
+            pid: Some(i32::MAX as u32),
+        };
+        assert!(verify_privileged_human_peer(&dead_pid, None).is_err());
+    }
+}

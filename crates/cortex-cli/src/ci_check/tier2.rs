@@ -9,15 +9,15 @@ use super::protected::verify_policy_dir_no_intermediate_symlink;
 use super::tier1::load_git_policy_yaml_strict;
 use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, EXIT_CI_VIOLATION, POLICY_TAMPER_DETECTED};
 use cortex_core::{
-    MAX_SCIP_INDEX_BYTES, ScipCallGraph, ScipPathAssertionRule, decode_scip_index_protobuf,
-    glob_matches_path, load_scip_assertions_from_dir_nofollow,
+    MAX_SCIP_INDEX_BYTES, ScipCallGraph, ScipParsedIndex, ScipPathAssertionRule,
+    decode_scip_index_protobuf, glob_matches_path, load_scip_assertions_from_dir_nofollow,
     load_scip_assertions_from_yaml_str, parse_scip_json_index,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(crate) fn load_tier2_scip_policies(
     batch: &mut GitBatchBlobReader,
@@ -55,13 +55,13 @@ pub(crate) fn load_tier2_scip_policies(
     Ok((rules, format!("git-base:{base_oid}:.cortex/rules")))
 }
 
-/// Load a `.scip` binary or `.json` SCIP artifact via `O_NOFOLLOW | O_NONBLOCK`, enforcing a strict
+/// Parse a `.scip` binary or `.json` SCIP artifact via `O_NOFOLLOW | O_NONBLOCK`, enforcing a strict
 /// `max_bytes` ceiling (`MAX_SCIP_INDEX_BYTES = 256 MiB`) via both `fstat` and bounded `take()`
 /// before reading bytes into memory (`RISK-S11`).
-pub fn load_scip_graph_checked_with_limit(
+fn load_scip_parsed_checked_with_limit(
     path: &Path,
     max_bytes: usize,
-) -> Result<ScipCallGraph, (u8, String)> {
+) -> Result<ScipParsedIndex, (u8, String)> {
     if let Ok(meta) = fs::symlink_metadata(path) {
         if meta.file_type().is_symlink() {
             return Err((
@@ -179,11 +179,35 @@ pub fn load_scip_graph_checked_with_limit(
         })?
     };
 
-    Ok(ScipCallGraph::from_parsed_index(&parsed))
+    Ok(parsed)
+}
+
+/// Load a `.scip` binary or `.json` SCIP artifact via `O_NOFOLLOW | O_NONBLOCK`, enforcing a strict
+/// `max_bytes` ceiling (`MAX_SCIP_INDEX_BYTES = 256 MiB`) via both `fstat` and bounded `take()`
+/// before reading bytes into memory (`RISK-S11`).
+pub fn load_scip_graph_checked_with_limit(
+    path: &Path,
+    max_bytes: usize,
+) -> Result<ScipCallGraph, (u8, String)> {
+    Ok(ScipCallGraph::from_parsed_index(
+        &load_scip_parsed_checked_with_limit(path, max_bytes)?,
+    ))
 }
 
 pub(crate) fn load_scip_graph_checked(path: &Path) -> Result<ScipCallGraph, (u8, String)> {
     load_scip_graph_checked_with_limit(path, MAX_SCIP_INDEX_BYTES)
+}
+
+pub(crate) fn load_scip_graphs_merged_checked(
+    primary: &Path,
+    shards: &[PathBuf],
+) -> Result<ScipCallGraph, (u8, String)> {
+    let mut graph = load_scip_graph_checked(primary)?;
+    for shard in shards {
+        let parsed = load_scip_parsed_checked_with_limit(shard, MAX_SCIP_INDEX_BYTES)?;
+        graph.merge_parsed_index(&parsed);
+    }
+    Ok(graph)
 }
 
 pub(crate) fn collect_entrypoint_git_sources(

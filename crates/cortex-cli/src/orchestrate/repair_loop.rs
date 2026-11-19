@@ -10,6 +10,7 @@ use super::git_snapshot::{
 use super::runners::{OrchestrateRunnerKind, invoke_isolated_shell_cmd};
 use super::sandbox_container::PreparedSandboxSession;
 use super::sandbox_srt::StagedReadOnlyFile;
+use super::sarif_repair::{format_sarif_repair_feedback, parse_sarif_findings_for_repair};
 use super::{
     OrchestrateAttemptRecord, OrchestrateOptions, OrchestrateReport, format_ci_feedback,
     quarantine_subagent_candidates,
@@ -284,8 +285,35 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
         ignored_baseline: &session.ignored_baseline,
     };
 
+    let initial_sarif_feedback = if let Some(ref sarif_path) = opts.from_sarif {
+        let findings = match parse_sarif_findings_for_repair(sarif_path) {
+            Ok(f) => f,
+            Err(msg) => {
+                let code = if msg.contains("symlink") || msg.contains("POLICY_TAMPER") {
+                    POLICY_TAMPER_DETECTED
+                } else {
+                    CORTEX_ERR_SHALLOW_REPO
+                };
+                return OrchestrateReport::fail(
+                    session.runner_kind.as_str(),
+                    session.trace_id.clone(),
+                    session.task_base_oid.clone(),
+                    session.max_attempts,
+                    session.staged_srt.expected_sha256.clone(),
+                    0,
+                    code,
+                    "SARIF_REPAIR_INPUT_ERROR",
+                    msg,
+                );
+            }
+        };
+        format_sarif_repair_feedback(&findings)
+    } else {
+        String::new()
+    };
+
     let mut attempt_history = Vec::new();
-    let mut last_feedback = String::new();
+    let mut last_feedback = initial_sarif_feedback.clone();
     let mut last_tree_oid: Option<String> = None;
 
     for attempt in 1..=session.max_attempts {
@@ -304,6 +332,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
             &session.trace_id,
             attempt,
             &last_feedback,
+            (!initial_sarif_feedback.is_empty()).then_some(initial_sarif_feedback.as_str()),
         ) {
             Ok(res) => res,
             Err((code, msg)) => {
@@ -352,6 +381,7 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
                     &session.trace_id,
                     attempt,
                     &last_feedback,
+                    None,
                 ) {
                     Ok(tres) => {
                         test_exit_opt = Some(tres.exit_code);

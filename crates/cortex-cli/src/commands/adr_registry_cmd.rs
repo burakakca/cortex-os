@@ -1,0 +1,512 @@
+//! Git-native external ADR registry CLI commands (`add`, `lint`, `update`, `audit`) enforcing
+//! `O_NOFOLLOW`, `<= 64 KiB` cap, Trojan-Source/prompt-injection linting, `PROVISIONAL` quarantine,
+//! and `BLAKE3` `_cortex/adr.lock` tamper detection (`EXIT 78`).
+
+#![forbid(unsafe_code)]
+
+use super::common::resolve_workspace_or_cwd;
+use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
+use crate::serve::monotonic_iso8601_utc;
+use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
+use cortex_core::adr_registry::{
+    AdrLockEntry, AdrLockfile, AdrLintReport, AdrRegistryError, MAX_ADR_FILE_BYTES,
+    audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, lint_adr_markdown,
+    normalize_external_adr_to_provisional, read_adr_bytes_nofollow, write_adr_bytes_atomic_nofollow,
+};
+use serde_json::json;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CLONE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct ScopedCloneDir(PathBuf);
+impl Drop for ScopedCloneDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn is_git_clone_url(source: &str) -> bool {
+    let s = source.trim();
+    s.starts_with("https://")
+        || s.starts_with("file://")
+        || s.starts_with("ssh://")
+        || s.starts_with("git@")
+}
+
+fn clone_shallow_repo(url: &str) -> Result<(ScopedCloneDir, String), AdrRegistryError> {
+    let seq = CLONE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let clone_dir = std::env::temp_dir().join(format!("cx_adr_clone_{}_{seq}", std::process::id()));
+    let _ = fs::remove_dir_all(&clone_dir);
+    let guard = ScopedCloneDir(clone_dir.clone());
+
+    let out = Command::new("git")
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .args(["clone", "--depth=1", "--quiet", "--"])
+        .arg(url)
+        .arg(&clone_dir)
+        .output()
+        .map_err(|e| AdrRegistryError::Usage(format!("failed spawning `git clone`: {e}")))?;
+    if !out.status.success() {
+        return Err(AdrRegistryError::Usage(format!(
+            "`git clone --depth=1` failed for `{url}`: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        )));
+    }
+    let rev = Command::new("git")
+        .env("GIT_OPTIONAL_LOCKS", "0")
+        .arg("-C")
+        .arg(&clone_dir)
+        .args(["rev-parse", "HEAD"])
+        .output()
+        .map_err(|e| AdrRegistryError::Usage(format!("git rev-parse failed: {e}")))?;
+    let commit = String::from_utf8_lossy(&rev.stdout).trim().to_string();
+    Ok((guard, commit))
+}
+
+fn collect_md_recursive_nofollow(
+    base_dir: &Path,
+    cur_dir: &Path,
+    skip_plain_readme: bool,
+    out: &mut Vec<(String, PathBuf)>,
+) -> Result<(), AdrRegistryError> {
+    let entries = fs::read_dir(cur_dir)
+        .map_err(|e| AdrRegistryError::Usage(format!("read_dir {}: {e}", cur_dir.display())))?;
+    let mut items = Vec::new();
+    for res in entries {
+        let entry = res.map_err(|e| AdrRegistryError::Usage(e.to_string()))?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') {
+            continue;
+        }
+        let ft = entry.file_type().map_err(|e| AdrRegistryError::Usage(e.to_string()))?;
+        if ft.is_symlink() {
+            return Err(AdrRegistryError::Tamper(format!(
+                "refusing symlink `{}` inside ADR source",
+                entry.path().display()
+            )));
+        }
+        items.push((entry.path(), ft.is_dir(), ft.is_file(), name));
+    }
+    items.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (path, is_dir, is_file, name) in items {
+        if is_dir {
+            collect_md_recursive_nofollow(base_dir, &path, skip_plain_readme, out)?;
+        } else if is_file
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            if skip_plain_readme
+                && name.eq_ignore_ascii_case("readme.md")
+                && let Ok(bytes) = read_adr_bytes_nofollow(&path, MAX_ADR_FILE_BYTES)
+                && let Ok(txt) = String::from_utf8(bytes)
+                && !txt.trim_start_matches('\u{feff}').starts_with("---")
+            {
+                continue;
+            }
+            let rel = path
+                .strip_prefix(base_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            out.push((rel, path));
+        }
+    }
+    Ok(())
+}
+
+type SourceCandidateList = (
+    Option<ScopedCloneDir>,
+    Option<String>,
+    Vec<(Option<String>, PathBuf, String)>,
+);
+
+fn resolve_source_candidates(source: &str) -> Result<SourceCandidateList, AdrRegistryError> {
+    if is_git_clone_url(source) {
+        let (guard, commit) = clone_shallow_repo(source)?;
+        let mut raw_list = Vec::new();
+        collect_md_recursive_nofollow(&guard.0, &guard.0, true, &mut raw_list)?;
+        let items = raw_list
+            .into_iter()
+            .map(|(rel, p)| {
+                let hint = format!("{source}:{rel}");
+                (Some(rel), p, hint)
+            })
+            .collect();
+        return Ok((Some(guard), Some(commit), items));
+    }
+
+    let path = Path::new(source);
+    let sym = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Err(AdrRegistryError::NotFound(format!("ADR source not found: {source}")));
+        }
+        Err(e) => return Err(AdrRegistryError::Usage(e.to_string())),
+    };
+    if sym.file_type().is_symlink() {
+        return Err(AdrRegistryError::Tamper(format!("refusing symlinked ADR source `{source}`")));
+    }
+    if sym.is_file() {
+        Ok((None, None, vec![(None, path.to_path_buf(), source.to_string())]))
+    } else if sym.is_dir() {
+        let mut raw_list = Vec::new();
+        collect_md_recursive_nofollow(path, path, true, &mut raw_list)?;
+        let items = raw_list
+            .into_iter()
+            .map(|(rel, p)| {
+                let hint = format!("{source}/{rel}");
+                (Some(rel), p, hint)
+            })
+            .collect();
+        Ok((None, None, items))
+    } else {
+        Err(AdrRegistryError::Tamper(format!("`{source}` is not a regular file or directory")))
+    }
+}
+
+fn map_registry_err_to_exit(label: &str, err: AdrRegistryError, emit_json: bool) -> ExitCode {
+    match err {
+        AdrRegistryError::Tamper(msg) => {
+            if emit_json {
+                println!("{}", json!({ "ok": false, "error": "POLICY_TAMPER_DETECTED", "message": msg }));
+            } else {
+                eprintln!("{label}: POLICY_TAMPER_DETECTED: {msg}");
+            }
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        }
+        AdrRegistryError::LintViolation(reports) => {
+            if emit_json {
+                println!("{}", json!({ "ok": false, "error": "ADR_LINT_VIOLATION", "reports": reports }));
+            } else {
+                eprintln!("{label}: blocked by ADR security/schema lint:");
+                for r in &reports {
+                    for f in &r.findings {
+                        eprintln!("  - [{}] {}", f.code, f.message);
+                    }
+                }
+            }
+            ExitCode::from(EXIT_CI_VIOLATION)
+        }
+        AdrRegistryError::NotFound(msg) | AdrRegistryError::Usage(msg) => {
+            if emit_json {
+                println!("{}", json!({ "ok": false, "error": "USAGE_ERROR", "message": msg }));
+            } else {
+                eprintln!("{label}: {msg}");
+            }
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}
+
+fn resolve_dest_and_lock(
+    workspace: Option<PathBuf>,
+    dest_dir: Option<PathBuf>,
+    lockfile: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf), ExitCode> {
+    let ws = resolve_workspace_or_cwd(workspace).map_err(|e| {
+        eprintln!("{e}");
+        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+    })?;
+    let eff_dest = dest_dir.unwrap_or_else(|| ws.join("_cortex").join("decisions"));
+    let eff_lock = lockfile.unwrap_or_else(|| ws.join("_cortex").join("adr.lock"));
+    Ok((eff_dest, eff_lock))
+}
+
+pub fn run_adr_add_impl(
+    source: String,
+    dest_dir: Option<PathBuf>,
+    lockfile: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        eprintln!("SelfCorroborationForbidden: subagents cannot invoke `cortex adr add`.");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    let (eff_dest, eff_lock) = match resolve_dest_and_lock(workspace, dest_dir, lockfile) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let now_iso = monotonic_iso8601_utc();
+
+    let res = (|| -> Result<(Vec<String>, Option<String>), AdrRegistryError> {
+        let (_guard, commit, candidates) = resolve_source_candidates(&source)?;
+        if candidates.is_empty() {
+            return Err(AdrRegistryError::Usage(format!("no `.md` ADR files found in `{source}`")));
+        }
+        let mut prepared = Vec::with_capacity(candidates.len());
+        let mut failed = Vec::new();
+        for (rel_opt, path, hint) in candidates {
+            let bytes = read_adr_bytes_nofollow(&path, MAX_ADR_FILE_BYTES)?;
+            let raw = decode_adr_utf8_bounded(bytes, &hint)?;
+            match normalize_external_adr_to_provisional(&raw, &hint) {
+                Ok((norm, uid)) => prepared.push((uid, rel_opt, norm)),
+                Err(rep) => failed.push(rep),
+            }
+        }
+        if !failed.is_empty() {
+            return Err(AdrRegistryError::LintViolation(failed));
+        }
+
+        let mut lock = AdrLockfile::load_nofollow(&eff_lock)?.unwrap_or_default();
+        let mut uids = Vec::with_capacity(prepared.len());
+        for (uid, upstream_rel_path, normalized) in prepared {
+            let file_name = format!("{uid}.md");
+            write_adr_bytes_atomic_nofollow(&eff_dest.join(&file_name), normalized.as_bytes())?;
+            let blake3_hex = blake3::hash(normalized.as_bytes()).to_hex().to_string();
+            lock.entries.insert(
+                uid.clone(),
+                AdrLockEntry {
+                    uid: uid.clone(),
+                    file_name,
+                    source: source.clone(),
+                    source_commit: commit.clone(),
+                    upstream_rel_path,
+                    blake3_hex,
+                    byte_len: normalized.len(),
+                    epistemic_status: "PROVISIONAL".to_string(),
+                    imported_at: now_iso.clone(),
+                },
+            );
+            uids.push(uid);
+        }
+        lock.write_atomic_nofollow(&eff_lock)?;
+        Ok((uids, commit))
+    })();
+
+    match res {
+        Ok((uids, commit)) => {
+            if emit_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": true,
+                        "epistemic_status": "PROVISIONAL",
+                        "imported_uids": uids,
+                        "source_commit": commit,
+                        "dest_dir": eff_dest,
+                        "lockfile": eff_lock,
+                    })
+                );
+            } else {
+                println!(
+                    "cortex adr add: imported {} ADR(s) as PROVISIONAL -> {}",
+                    uids.len(),
+                    eff_dest.display()
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => map_registry_err_to_exit("cortex adr add", err, emit_json),
+    }
+}
+
+pub fn run_adr_lint_impl(target: PathBuf, emit_json: bool) -> ExitCode {
+    let res = (|| -> Result<Vec<AdrLintReport>, AdrRegistryError> {
+        let sym = match fs::symlink_metadata(&target) {
+            Ok(m) => m,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Err(AdrRegistryError::NotFound(format!(
+                    "ADR lint target not found: {}",
+                    target.display()
+                )));
+            }
+            Err(e) => return Err(AdrRegistryError::Usage(e.to_string())),
+        };
+        if sym.file_type().is_symlink() {
+            return Err(AdrRegistryError::Tamper(format!(
+                "refusing symlinked ADR target `{}`",
+                target.display()
+            )));
+        }
+        let mut files = Vec::new();
+        if sym.is_dir() {
+            collect_md_recursive_nofollow(&target, &target, false, &mut files)?;
+        } else if sym.is_file() {
+            files.push((target.display().to_string(), target.clone()));
+        } else {
+            return Err(AdrRegistryError::Tamper(format!("`{}` is not a regular file/dir", target.display())));
+        }
+        let mut reports = Vec::with_capacity(files.len());
+        for (hint, p) in files {
+            let bytes = read_adr_bytes_nofollow(&p, MAX_ADR_FILE_BYTES)?;
+            let raw = decode_adr_utf8_bounded(bytes, &hint)?;
+            reports.push(lint_adr_markdown(&raw, &hint));
+        }
+        Ok(reports)
+    })();
+
+    match res {
+        Ok(reports) => {
+            let all_ok = reports.iter().all(|r| r.ok);
+            if emit_json {
+                println!("{}", json!({ "ok": all_ok, "files_checked": reports.len(), "reports": reports }));
+            } else if all_ok {
+                println!("cortex adr lint: OK ({} ADR file(s) verified)", reports.len());
+            } else {
+                eprintln!("cortex adr lint: FAILED:");
+                for r in reports.iter().filter(|r| !r.ok) {
+                    for f in &r.findings {
+                        eprintln!("  - [{}] {}", f.code, f.message);
+                    }
+                }
+            }
+            if all_ok {
+                ExitCode::from(EXIT_OK)
+            } else {
+                ExitCode::from(EXIT_CI_VIOLATION)
+            }
+        }
+        Err(err) => map_registry_err_to_exit("cortex adr lint", err, emit_json),
+    }
+}
+
+pub fn run_adr_update_impl(
+    uid: Option<String>,
+    dest_dir: Option<PathBuf>,
+    lockfile: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        eprintln!("SelfCorroborationForbidden: subagents cannot invoke `cortex adr update`.");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    let (eff_dest, eff_lock) = match resolve_dest_and_lock(workspace, dest_dir, lockfile) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    let now_iso = monotonic_iso8601_utc();
+
+    let res = (|| -> Result<Vec<String>, AdrRegistryError> {
+        let mut lock = AdrLockfile::load_nofollow(&eff_lock)?.ok_or_else(|| {
+            AdrRegistryError::NotFound(format!("lockfile not found: {}", eff_lock.display()))
+        })?;
+        let target_uids: Vec<String> = match uid.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(u) => {
+                if !lock.entries.contains_key(u) {
+                    return Err(AdrRegistryError::Usage(format!("UID `{u}` not in {}", eff_lock.display())));
+                }
+                vec![u.to_string()]
+            }
+            None => lock.entries.keys().cloned().collect(),
+        };
+        let mut by_source: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for u in &target_uids {
+            if let Some(e) = lock.entries.get(u) {
+                by_source.entry(e.source.clone()).or_default().push(u.clone());
+            }
+        }
+        let mut updated = Vec::new();
+        let mut failed = Vec::new();
+        for (src, uids) in by_source {
+            let (_guard, commit, candidates) = resolve_source_candidates(&src)?;
+            for u in uids {
+                let entry = lock.entries.get(&u).expect("entry exists").clone();
+                let matched = candidates.iter().find(|(rel_opt, _, _)| {
+                    entry.upstream_rel_path.as_ref().is_none_or(|exp| rel_opt.as_ref() == Some(exp))
+                });
+                let Some((_, cand_path, hint)) = matched else {
+                    return Err(AdrRegistryError::Usage(format!("upstream file for `{u}` missing in `{src}`")));
+                };
+                let bytes = read_adr_bytes_nofollow(cand_path, MAX_ADR_FILE_BYTES)?;
+                let raw = decode_adr_utf8_bounded(bytes, hint)?;
+                match normalize_external_adr_to_provisional(&raw, hint) {
+                    Ok((normalized, parsed_uid)) => {
+                        if parsed_uid != u {
+                            return Err(AdrRegistryError::Tamper(format!(
+                                "upstream UID changed unexpectedly from `{u}` to `{parsed_uid}`"
+                            )));
+                        }
+                        write_adr_bytes_atomic_nofollow(&eff_dest.join(&entry.file_name), normalized.as_bytes())?;
+                        let blake3_hex = blake3::hash(normalized.as_bytes()).to_hex().to_string();
+                        lock.entries.insert(
+                            u.clone(),
+                            AdrLockEntry {
+                                blake3_hex,
+                                byte_len: normalized.len(),
+                                source_commit: commit.clone(),
+                                epistemic_status: "PROVISIONAL".to_string(),
+                                imported_at: now_iso.clone(),
+                                ..entry
+                            },
+                        );
+                        updated.push(u);
+                    }
+                    Err(rep) => failed.push(rep),
+                }
+            }
+        }
+        if !failed.is_empty() {
+            return Err(AdrRegistryError::LintViolation(failed));
+        }
+        lock.write_atomic_nofollow(&eff_lock)?;
+        Ok(updated)
+    })();
+
+    match res {
+        Ok(updated) => {
+            if emit_json {
+                println!("{}", json!({ "ok": true, "updated_uids": updated, "lockfile": eff_lock }));
+            } else {
+                println!("cortex adr update: refreshed {} ADR(s)", updated.len());
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(err) => map_registry_err_to_exit("cortex adr update", err, emit_json),
+    }
+}
+
+pub fn run_adr_audit_impl(
+    dest_dir: Option<PathBuf>,
+    lockfile: Option<PathBuf>,
+    workspace: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let (eff_dest, eff_lock) = match resolve_dest_and_lock(workspace, dest_dir, lockfile) {
+        Ok(pair) => pair,
+        Err(code) => return code,
+    };
+    match audit_adr_lockfile_nofollow(&eff_dest, &eff_lock) {
+        Ok(report) if report.ok => {
+            if emit_json {
+                println!("{}", json!({ "ok": true, "verified_count": report.verified_count, "mismatches": [] }));
+            } else {
+                println!("cortex adr audit: OK ({} locked ADR(s) verified)", report.verified_count);
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Ok(report) => {
+            if emit_json {
+                println!(
+                    "{}",
+                    json!({
+                        "ok": false,
+                        "error": "POLICY_TAMPER_DETECTED",
+                        "verified_count": report.verified_count,
+                        "mismatches": report.mismatches,
+                    })
+                );
+            } else {
+                eprintln!("cortex adr audit: POLICY_TAMPER_DETECTED ({} mismatch(es)):", report.mismatches.len());
+                for m in &report.mismatches {
+                    eprintln!("  - {} ({}): {}", m.uid, m.file_name, m.reason);
+                }
+            }
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        }
+        Err(err) => map_registry_err_to_exit("cortex adr audit", err, emit_json),
+    }
+}

@@ -47,8 +47,9 @@ use crate::exit_codes::{
 use cortex_core::{
     AstRuleViolation, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
     DEFAULT_MIN_NORMALIZED_TOKENS, MIN_RENAME_JACCARD, MovedSymbolCandidate,
-    ScipAssertionViolation, Tier1AstDiffConfig, build_tier1_sarif_log, build_tier2_sarif_log,
-    evaluate_scip_assertions_diff, parse_git_rename_map_tsv,
+    ScipAssertionViolation, ScipAssertionViolationKind, Tier1AstDiffConfig, build_tier1_sarif_log,
+    build_tier2_sarif_log, evaluate_scip_assertions_diff_with_changed_files,
+    evaluate_scip_assertions_single_graph, parse_git_rename_map_tsv, verify_policy_lock_nofollow,
 };
 use git_batch::{
     DiffFileKind, collect_diff_entries_and_renames, ensure_non_shallow_git_repo,
@@ -59,12 +60,14 @@ use protected::{
     scan_added_suppression_lines, write_sarif_checked,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use tier1::{
     build_tier1_changed_files_strict, load_tier1_ast_policies, reconcile_tier1_ast_diff_parallel,
 };
-use tier2::{collect_entrypoint_git_sources, load_scip_graph_checked, load_tier2_scip_policies};
+use tier2::{
+    collect_entrypoint_git_sources, load_scip_graphs_merged_checked, load_tier2_scip_policies,
+};
 
 /// Maximum UTF-8 source blob size (`4 MiB`) loaded into `ast-grep` per changed file so RSS stays `< 120 MB`.
 pub(crate) const MAX_CI_SOURCE_BLOB_BYTES: usize = 4 * 1024 * 1024;
@@ -85,7 +88,9 @@ pub struct CiCheckOptions {
     pub min_ast_nodes: usize,
     pub min_normalized_tokens: usize,
     pub base_scip: Option<PathBuf>,
+    pub base_scip_shards: Vec<PathBuf>,
     pub head_scip: Option<PathBuf>,
+    pub head_scip_shards: Vec<PathBuf>,
     pub no_ignore: bool,
     pub policy_approved: bool,
     pub suppression_approved: bool,
@@ -111,7 +116,9 @@ impl Default for CiCheckOptions {
             min_ast_nodes: DEFAULT_MIN_AST_NODES,
             min_normalized_tokens: DEFAULT_MIN_NORMALIZED_TOKENS,
             base_scip: None,
+            base_scip_shards: Vec::new(),
             head_scip: None,
+            head_scip_shards: Vec::new(),
             no_ignore: true,
             policy_approved: false,
             suppression_approved: false,
@@ -378,6 +385,16 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
+    if !opts.policy_approved {
+        if let Err(lock_err) = verify_policy_lock_nofollow(&opts.workspace) {
+            return report.fail_with(
+                POLICY_TAMPER_DETECTED,
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                format!("POLICY_TAMPER_DETECTED: {lock_err}"),
+            );
+        }
+    }
+
     if !report.tampered_paths.is_empty() && !opts.policy_approved {
         let joined = report.tampered_paths.join(", ");
         return report.fail_with(
@@ -513,50 +530,68 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         report.policy_source = policy_src;
         report.rules_loaded = scip_rules.len();
 
-        let head_graph = match load_scip_graph_checked(head_scip_path) {
-            Ok(g) => g,
-            Err((code, msg)) => {
-                let sym = CanonicalExitCode::from_u8(code)
-                    .map(CanonicalExitCode::symbol)
-                    .unwrap_or("CI_ERROR");
-                return report.fail_with(code, sym, msg);
-            }
-        };
-
-        let base_graph = if let Some(ref base_scip_path) = opts.base_scip {
-            match load_scip_graph_checked(base_scip_path) {
-                Ok(g) => Some(g),
-                Err((code, msg)) => {
-                    let sym = CanonicalExitCode::from_u8(code)
-                        .map(CanonicalExitCode::symbol)
-                        .unwrap_or("CI_ERROR");
-                    return report.fail_with(code, sym, msg);
-                }
-            }
-        } else {
-            None
-        };
-
-        let base_sources = match base_graph.as_ref() {
-            Some(bg) => {
-                match collect_entrypoint_git_sources(
+        let has_base_scip = opts.base_scip.is_some();
+        let base_signatures: BTreeSet<(String, String, String, String)> =
+            if let Some(ref base_scip_path) = opts.base_scip {
+                let base_graph =
+                    match load_scip_graphs_merged_checked(base_scip_path, &opts.base_scip_shards) {
+                        Ok(g) => g,
+                        Err((code, msg)) => {
+                            let sym = CanonicalExitCode::from_u8(code)
+                                .map(CanonicalExitCode::symbol)
+                                .unwrap_or("CI_ERROR");
+                            return report.fail_with(code, sym, msg);
+                        }
+                    };
+                let base_sources = match collect_entrypoint_git_sources(
                     &mut batch_reader,
                     &effective_base,
                     &scip_rules,
-                    bg,
+                    &base_graph,
                     None,
                 ) {
-                    Ok(m) => Some(m),
+                    Ok(m) => m,
                     Err((code, msg)) => {
                         let sym = CanonicalExitCode::from_u8(code)
                             .map(CanonicalExitCode::symbol)
                             .unwrap_or("CI_ERROR");
                         return report.fail_with(code, sym, msg);
                     }
+                };
+                let sigs: BTreeSet<(String, String, String, String)> =
+                    evaluate_scip_assertions_single_graph(&scip_rules, &base_graph, &base_sources)
+                        .into_iter()
+                        .map(|v| {
+                            let kind_tag = match v.kind {
+                                ScipAssertionViolationKind::MissingMustReachAny => "MISSING_GUARD",
+                                ScipAssertionViolationKind::ReachedForbiddenSink => "FORBIDDEN_SINK",
+                            };
+                            (
+                                v.rule_id,
+                                v.entrypoint_file,
+                                v.entrypoint_symbol,
+                                kind_tag.to_string(),
+                            )
+                        })
+                        .collect();
+                drop(base_sources);
+                drop(base_graph);
+                sigs
+            } else {
+                BTreeSet::new()
+            };
+
+        let head_graph =
+            match load_scip_graphs_merged_checked(head_scip_path, &opts.head_scip_shards) {
+                Ok(g) => g,
+                Err((code, msg)) => {
+                    let sym = CanonicalExitCode::from_u8(code)
+                        .map(CanonicalExitCode::symbol)
+                        .unwrap_or("CI_ERROR");
+                    return report.fail_with(code, sym, msg);
                 }
-            }
-            None => None,
-        };
+            };
+
         let head_sources = match collect_entrypoint_git_sources(
             &mut batch_reader,
             &head_oid,
@@ -573,16 +608,37 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
             }
         };
 
-        let scip_report = evaluate_scip_assertions_diff(
+        let empty_base_sources = BTreeMap::new();
+        let changed_filter = (!changed_head_paths.is_empty()).then_some(&changed_head_paths);
+        let mut scip_report = evaluate_scip_assertions_diff_with_changed_files(
             &scip_rules,
-            base_graph.as_ref(),
+            None,
             &head_graph,
-            base_sources.as_ref().filter(|m| !m.is_empty()),
-            Some(&head_sources).filter(|m| !m.is_empty()),
+            &empty_base_sources,
+            &head_sources,
+            changed_filter,
         );
+        if has_base_scip {
+            for v in &mut scip_report.head_violations {
+                let kind_tag = match v.kind {
+                    ScipAssertionViolationKind::MissingMustReachAny => "MISSING_GUARD",
+                    ScipAssertionViolationKind::ReachedForbiddenSink => "FORBIDDEN_SINK",
+                };
+                let sig = (
+                    v.rule_id.clone(),
+                    v.entrypoint_file.clone(),
+                    v.entrypoint_symbol.clone(),
+                    kind_tag.to_string(),
+                );
+                if base_signatures.contains(&sig) {
+                    v.is_new_in_head = false;
+                    scip_report.base_preexisting_count += 1;
+                }
+            }
+        }
         report.tier2_preexisting_count = scip_report.base_preexisting_count;
 
-        let blocking_scip: Vec<ScipAssertionViolation> = if base_graph.is_some() {
+        let blocking_scip: Vec<ScipAssertionViolation> = if has_base_scip {
             scip_report
                 .head_violations
                 .into_iter()

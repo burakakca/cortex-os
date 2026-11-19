@@ -2,7 +2,9 @@
 
 #![forbid(unsafe_code)]
 
+pub mod admin_cmd;
 pub mod adr_cmd;
+pub mod adr_registry_cmd;
 pub mod adr_sync;
 pub mod common;
 pub mod daemon;
@@ -15,9 +17,12 @@ pub mod outbox_cmd;
 pub mod rules_cmd;
 pub mod scip_critic_cmd;
 pub mod scip_eval;
+pub mod spec_cmd;
 pub mod synth_export_cmd;
 
-use crate::cli::Commands;
+use crate::cli::{
+    Commands, DevcontainerSubcommand, SpecSubcommand, StatsSubcommand,
+};
 use crate::exit_codes::CanonicalExitCode;
 use crate::runtime_init::{init_cortex_runtimes, CommandInitPolicy, SubcommandLazyResource};
 use std::process::ExitCode;
@@ -53,7 +58,17 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Init(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
-            init_cmd::run_init_cli(args)
+            let template = args.template.clone();
+            let parent_policy = args.parent_policy.clone();
+            let write_lock = args.write_policy_lock;
+            init_cmd::run_init_with_template(
+                args,
+                template.as_deref(),
+                parent_policy.as_deref(),
+                write_lock,
+                None,
+                None,
+            )
         }
         Commands::Calibrate(args) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
@@ -69,13 +84,87 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Approve(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
-            governance::run_approve_cli(args)
+            let q = args.quorum;
+            governance::run_approve_cli_with_quorum(args, q)
+        }
+        Commands::Reject(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            governance::run_reject_cli_impl(
+                args.mutation_id,
+                args.reviewer,
+                args.reason,
+                args.workspace,
+                args.db,
+                args.json,
+            )
         }
         Commands::Adr(args) => {
             if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
                 let _ = heavy_gate.get_or_try_init(|| Ok(()));
             }
             adr_cmd::run_adr_cli(args)
+        }
+        Commands::Spec(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            match args.action {
+                SpecSubcommand::ToAdr {
+                    spec,
+                    uid,
+                    out_dir,
+                    path_globs,
+                    json,
+                } => spec_cmd::run_spec_to_adr_cli_impl(spec, uid, out_dir, path_globs, json),
+            }
+        }
+        Commands::Devcontainer(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            match args.action {
+                DevcontainerSubcommand::Init {
+                    out_dir,
+                    dry_run,
+                    json,
+                } => spec_cmd::run_devcontainer_init_cli_impl(out_dir, dry_run, json),
+            }
+        }
+        Commands::Tui(args) => {
+            if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
+                let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            }
+            admin_cmd::run_tui_cli_impl(
+                args.workspace,
+                args.db,
+                args.events_db,
+                args.snapshot,
+                args.days,
+                args.json,
+            )
+        }
+        Commands::Ui(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            admin_cmd::run_ui_cli_impl(
+                args.host,
+                args.port,
+                args.workspace,
+                args.db,
+                args.events_db,
+                args.webauthn_store,
+            )
+        }
+        Commands::Stats(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            match args.action {
+                StatsSubcommand::Tokens {
+                    workspace,
+                    db,
+                    events_db,
+                    days,
+                    json,
+                } => admin_cmd::run_stats_tokens_cli_impl(workspace, db, events_db, days, json),
+            }
+        }
+        Commands::Gc(args) => {
+            let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            admin_cmd::run_gc_cli_impl(args.db, args.events_db, args.days, args.json)
         }
         Commands::Outbox(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));

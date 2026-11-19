@@ -6,6 +6,7 @@
 pub mod code_search;
 pub mod edges_ops;
 pub mod events_store;
+pub mod maintenance;
 pub mod migrations;
 pub mod nodes;
 
@@ -23,16 +24,18 @@ pub use events_store::{
     DEFAULT_EVENTS_RETENTION_DAYS, EventsStore, GovernanceEventRecord, QueuedEventEnvelope,
     TokenStatsSummary, TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
 };
+pub use maintenance::{GcMaintenanceReport, batch_insert_nodes_immediate, run_cortex_gc};
 pub use migrations::{
     HitlApprovalRecord, MIGRATION_001_HITL_APPROVALS_DDL, SCHEMA_MIGRATIONS_DDL,
     SchemaMigrationRecord, count_hitl_approvals_for_mutation, list_applied_migrations,
     list_hitl_approvals_for_mutation, record_hitl_approval, run_cortex_migrations,
 };
 pub use nodes::{
-    DEFAULT_REVOKED_DECISIONS_LIMIT, approve_hitl_mutation, deprecate_node,
-    get_hitl_mutation_target_uid, get_node_by_uid, has_approved_hitl_for_uid, insert_node,
-    list_active_recall_nodes, list_nodes_since_wal_seq, list_revoked_decisions,
-    promote_provisional_teach_rule, read_cortex_meta, request_hitl_mutation,
+    DEFAULT_REVOKED_DECISIONS_LIMIT, PendingHitlMutationRow, approve_hitl_mutation, deprecate_node,
+    get_hitl_mutation_row, get_hitl_mutation_target_uid, get_node_by_uid,
+    has_approved_hitl_for_uid, insert_node, list_active_recall_nodes, list_nodes_since_wal_seq,
+    list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,
+    read_cortex_meta, reject_hitl_mutation, request_hitl_mutation,
     search_revoked_decisions_relevant, set_snapshot_epoch,
 };
 
@@ -80,9 +83,15 @@ pub fn query_connection_pragmas(conn: &Connection) -> rusqlite::Result<Connectio
     })
 }
 
+const READONLY_CONNECTION_PRAGMAS: &str = "\
+PRAGMA query_only = ON;
+PRAGMA busy_timeout = 5000;
+";
+
 #[derive(Debug, Clone)]
 enum DbTarget {
     File(PathBuf),
+    ReadOnlyFile(PathBuf),
     SharedMemoryUri(String),
 }
 
@@ -135,23 +144,37 @@ impl Drop for PooledConnection {
 
 impl SqlitePool {
     fn open_raw_connection(target: &DbTarget) -> rusqlite::Result<Connection> {
-        let conn = match target {
-            DbTarget::File(path) => Connection::open_with_flags(
-                path,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_CREATE
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?,
-            DbTarget::SharedMemoryUri(uri) => Connection::open_with_flags(
-                uri,
-                OpenFlags::SQLITE_OPEN_READ_WRITE
-                    | OpenFlags::SQLITE_OPEN_CREATE
-                    | OpenFlags::SQLITE_OPEN_URI
-                    | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?,
-        };
-        apply_connection_init_hook(&conn)?;
-        Ok(conn)
+        match target {
+            DbTarget::File(path) => {
+                let conn = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_CREATE
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                apply_connection_init_hook(&conn)?;
+                Ok(conn)
+            }
+            DbTarget::ReadOnlyFile(path) => {
+                let conn = Connection::open_with_flags(
+                    path,
+                    OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                conn.execute_batch(READONLY_CONNECTION_PRAGMAS)?;
+                Ok(conn)
+            }
+            DbTarget::SharedMemoryUri(uri) => {
+                let conn = Connection::open_with_flags(
+                    uri,
+                    OpenFlags::SQLITE_OPEN_READ_WRITE
+                        | OpenFlags::SQLITE_OPEN_CREATE
+                        | OpenFlags::SQLITE_OPEN_URI
+                        | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+                )?;
+                apply_connection_init_hook(&conn)?;
+                Ok(conn)
+            }
+        }
     }
 
     fn init_cortex_schema(conn: &Connection, is_file: bool) -> rusqlite::Result<()> {
@@ -199,6 +222,28 @@ impl SqlitePool {
         let target = DbTarget::File(path.to_path_buf());
         let init_conn = Self::open_raw_connection(&target)?;
         Self::init_cortex_schema(&init_conn, true)?;
+
+        Ok(Self {
+            target,
+            state: Arc::new((
+                Mutex::new(PoolInner {
+                    idle: vec![init_conn],
+                    total_created: 1,
+                    max_size,
+                }),
+                Condvar::new(),
+            )),
+            _anchor: None,
+        })
+    }
+
+    /// Open a strictly read-only file-backed `cortex.sqlite` pool (`SQLITE_OPEN_READ_ONLY |
+    /// SQLITE_OPEN_NO_MUTEX` + `PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;`) for
+    /// zero-contention concurrent readers.
+    pub fn open_cortex_readonly(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
+        let max_size = max_connections.max(1);
+        let target = DbTarget::ReadOnlyFile(path.to_path_buf());
+        let init_conn = Self::open_raw_connection(&target)?;
 
         Ok(Self {
             target,
@@ -293,7 +338,14 @@ impl SqlitePool {
         loop {
             if let Some(conn) = guard.idle.pop() {
                 drop(guard);
-                apply_connection_init_hook(&conn)?;
+                match &self.target {
+                    DbTarget::ReadOnlyFile(_) => {
+                        conn.execute_batch(READONLY_CONNECTION_PRAGMAS)?;
+                    }
+                    DbTarget::File(_) | DbTarget::SharedMemoryUri(_) => {
+                        apply_connection_init_hook(&conn)?;
+                    }
+                }
                 return Ok(PooledConnection {
                     conn: Some(conn),
                     state: Arc::clone(&self.state),

@@ -79,8 +79,22 @@ pub enum Commands {
     Decide(DecideArgs),
     /// Approve a pending HITL mutation (`PROMOTE_TEACH_RULE`, `DEPRECATE`, `MODIFY_CONSTITUTIONAL`).
     Approve(ApproveArgs),
-    /// Architectural Decision Record (ADR) utilities (`stamp`, `adopt`, `revoke`).
+    /// Reject a pending HITL mutation (`REJECTED`) after `/dev/tty` human PIN presence check.
+    Reject(RejectArgs),
+    /// Architectural Decision Record (ADR) utilities (`stamp`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`).
     Adr(AdrArgs),
+    /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
+    Spec(SpecArgs),
+    /// Generate non-root SCIP devcontainer templates (`cortex devcontainer init`).
+    Devcontainer(DevcontainerArgs),
+    /// Interactive 4-tab terminal dashboard and HITL approval TUI (`cortex tui`).
+    Tui(TuiArgs),
+    /// Loopback-only embedded web admin console with WebAuthn / TTY PIN (`cortex ui`).
+    Ui(UiArgs),
+    /// Read-only FinOps token telemetry and savings summaries (`cortex stats tokens`).
+    Stats(StatsArgs),
+    /// Bounded 90-day event retention GC, SQLite `incremental_vacuum`, and FTS5 optimization.
+    Gc(GcArgs),
     /// Export a `HUMAN_VERIFIED` rule or decision node to `.cortex/rules/<slug>.yml` or `docs/adr/<uid>.md`.
     #[command(name = "export-rule")]
     ExportRule(ExportRuleArgs),
@@ -120,12 +134,20 @@ impl Commands {
             | Self::McpStdio(_)
             | Self::Calibrate(_)
             | Self::Rules(_)
-            | Self::Toolchain(_) => CommandInitPolicy::StatelessZeroModel,
+            | Self::Toolchain(_)
+            | Self::Stats(_)
+            | Self::Spec(_)
+            | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroModel,
+            Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::StatelessZeroModel,
             Self::Adr(adr) => match &adr.action {
-                AdrSubcommand::Stamp { db: None, .. } => CommandInitPolicy::StatelessZeroModel,
+                AdrSubcommand::Stamp { db: None, .. }
+                | AdrSubcommand::Add { .. }
+                | AdrSubcommand::Lint { .. }
+                | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroModel,
                 AdrSubcommand::Stamp { db: Some(_), .. }
                 | AdrSubcommand::Adopt { .. }
-                | AdrSubcommand::Revoke { .. } => CommandInitPolicy::LazyStatefulAllowed,
+                | AdrSubcommand::Revoke { .. }
+                | AdrSubcommand::Update { .. } => CommandInitPolicy::LazyStatefulAllowed,
             },
             Self::HookAgy(args) => {
                 if args.self_test
@@ -201,6 +223,10 @@ impl Commands {
             | Self::Bootstrap(_)
             | Self::Decide(_)
             | Self::Approve(_)
+            | Self::Reject(_)
+            | Self::Tui(_)
+            | Self::Ui(_)
+            | Self::Gc(_)
             | Self::ExportRule(_)
             | Self::Outbox(_)
             | Self::Feedback(_)
@@ -305,6 +331,71 @@ mod tests {
             assert_eq!(b.pin_bin, None);
         } else {
             panic!("expected Bootstrap subcommand");
+        }
+    }
+
+    #[test]
+    fn p1_subcommand_policies_and_flags_parse() {
+        for stateless_cmd in [
+            &["cortex", "adr", "lint"][..],
+            &["cortex", "adr", "audit"][..],
+            &["cortex", "spec", "to-adr", "spec.md", "--uid", "ADR-101"][..],
+            &["cortex", "devcontainer", "init"][..],
+            &["cortex", "tui", "--snapshot"][..],
+            &["cortex", "stats", "tokens"][..],
+        ] {
+            let parsed = Cli::try_parse_from(stateless_cmd).expect("parse P1 stateless cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::StatelessZeroModel,
+                "expected StatelessZeroModel for {stateless_cmd:?}"
+            );
+        }
+
+        for lazy_cmd in [
+            &["cortex", "reject", "mut-1", "--reason", "speculative"][..],
+            &["cortex", "gc"][..],
+            &["cortex", "ui", "--port", "0"][..],
+        ] {
+            let parsed = Cli::try_parse_from(lazy_cmd).expect("parse P1 lazy cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::LazyStatefulAllowed,
+                "expected LazyStatefulAllowed for {lazy_cmd:?}"
+            );
+        }
+
+        let recall = Cli::try_parse_from([
+            "cortex",
+            "recall",
+            "auth",
+            "--active-path",
+            "crates/api/src/lib.rs",
+        ])
+        .expect("parse recall --active-path");
+        if let Some(Commands::Recall(r)) = recall.command {
+            assert_eq!(r.active_paths, vec!["crates/api/src/lib.rs".to_string()]);
+        } else {
+            panic!("expected Recall subcommand");
+        }
+
+        let orch = Cli::try_parse_from([
+            "cortex",
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--worktree",
+            "--from-sarif",
+            "in.sarif",
+            "--cmd",
+            "true",
+        ])
+        .expect("parse orchestrate --worktree --from-sarif");
+        if let Some(Commands::Orchestrate(o)) = orch.command {
+            assert!(o.worktree);
+            assert_eq!(o.from_sarif, Some(PathBuf::from("in.sarif")));
+        } else {
+            panic!("expected Orchestrate subcommand");
         }
     }
 }

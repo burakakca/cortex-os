@@ -5,6 +5,7 @@
 
 mod backend_ops;
 pub mod lifecycle;
+pub mod rpc_admin;
 pub mod rpc_handlers;
 pub mod session_dedup;
 
@@ -130,6 +131,7 @@ pub struct BackendRecallParams {
     pub egress_mode: &'static str,
     pub token_budget: usize,
     pub code_db_budget: Duration,
+    pub active_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -191,6 +193,10 @@ pub trait RecallBackend: Send + Sync + 'static {
         _req: &RunScipRequest,
     ) -> Result<RunScipResponse, String> {
         Err("run_scip not implemented on this backend".to_string())
+    }
+
+    fn as_cortex_backend(&self) -> Option<&CortexCoreBackend> {
+        None
     }
 
     fn on_graceful_shutdown(&self) -> Result<(), String> {
@@ -289,7 +295,6 @@ impl CortexCoreBackend {
         let delta_edges = cortex_core::db::list_edges_since_wal_seq(&conn, prev_wal)
             .map_err(|e| format!("list_edges_since_wal_seq failed: {e}"))?;
 
-        let mut need_compact = false;
         for rec in delta_nodes {
             let indexed = cortex_core::rcu::IndexedNode::from_record(&rec);
             if indexed.is_live_recallable() {
@@ -298,9 +303,7 @@ impl CortexCoreBackend {
                     .rcu()
                     .upsert_node(Some(&conn), indexed, vec, &rec.updated_at)
                     .map_err(|e| format!("rcu upsert_node failed: {e}"))?;
-                need_compact = true;
             } else {
-                let was_live = self.engine.rcu().load_snapshot().find_live_node(&rec.uid).is_some();
                 self.engine
                     .rcu()
                     .mark_deprecated(
@@ -311,16 +314,15 @@ impl CortexCoreBackend {
                         &rec.updated_at,
                     )
                     .map_err(|e| format!("rcu mark_deprecated failed: {e}"))?;
-                if was_live {
-                    need_compact = true;
-                }
             }
         }
         for edge_rec in delta_edges {
             self.engine.rcu().apply_edge_mutation(&edge_rec);
-            need_compact = true;
         }
-        if need_compact {
+        self.engine.rcu().advance_wal_seq(committed_head);
+        if self.engine.rcu().load_snapshot().delta.active_count()
+            >= (cortex_core::DELTA_OVERLAY_CAPACITY * 3) / 4
+        {
             let _ = self
                 .engine
                 .rcu()
@@ -366,6 +368,7 @@ pub struct AuthenticatedSession {
     pub bound_namespace: String,
     pub effective_egress_mode: &'static str,
     pub origin_trace_id: Option<String>,
+    pub peer_pid: Option<u32>,
 }
 
 impl AuthenticatedSession {
@@ -385,6 +388,7 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub shutdown_flag: Arc<AtomicBool>,
     pub session_dedup: SessionDedupCache,
+    pub promote_challenges: rpc_admin::PromoteChallengeStore,
 }
 
 impl DaemonState {
@@ -400,6 +404,7 @@ impl DaemonState {
             started_at: Instant::now(),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             session_dedup: SessionDedupCache::new(),
+            promote_challenges: rpc_admin::PromoteChallengeStore::new(),
         }
     }
 

@@ -62,6 +62,10 @@ impl MaintainerEntry {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintainersRegistry {
     pub maintainers: Vec<MaintainerEntry>,
+    #[serde(default)]
+    pub quorum_two_way_door: Option<usize>,
+    #[serde(default)]
+    pub quorum_one_way_door: Option<usize>,
 }
 
 fn strip_toml_comment(line: &str) -> &str {
@@ -160,6 +164,8 @@ impl MaintainersRegistry {
         let mut seen_ids = HashSet::new();
         let mut cur: Option<(String, String, String, String, Option<String>)> = None;
         let mut in_entry = false;
+        let mut quorum_two_way_door = None;
+        let mut quorum_one_way_door = None;
 
         let flush = |cur_opt: &mut Option<(String, String, String, String, Option<String>)>,
                      out: &mut Vec<MaintainerEntry>,
@@ -198,32 +204,29 @@ impl MaintainersRegistry {
             }
             if clean == "[[maintainers]]" {
                 flush(&mut cur, &mut maintainers, &mut seen_ids)?;
-                cur = Some((
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    String::new(),
-                    None,
-                ));
+                cur = Some((String::new(), String::new(), String::new(), String::new(), None));
                 in_entry = true;
                 continue;
             }
             if clean.starts_with('[') {
-                return Err(format!(
-                    "unsupported TOML table header at line {}: `{clean}`",
-                    line_no + 1
-                ));
+                return Err(format!("unsupported TOML table header at line {}: `{clean}`", line_no + 1));
             }
             let Some((k_raw, v_raw)) = clean.split_once('=') else {
-                return Err(format!(
-                    "expected `key = value` at line {}: `{clean}`",
-                    line_no + 1
-                ));
+                return Err(format!("expected `key = value` at line {}: `{clean}`", line_no + 1));
             };
             let key = k_raw.trim();
             if !in_entry {
-                // Allow top-level metadata such as `version = "1"` or `quorum = 1`.
-                let _ = parse_toml_string_val(v_raw)?;
+                let val_str = parse_toml_string_val(v_raw)?;
+                if matches!(key, "quorum_two_way_door" | "quorum_one_way_door") {
+                    let q = val_str.parse::<usize>().map_err(|_| {
+                        format!("invalid `{key}` at line {}: `{val_str}`", line_no + 1)
+                    })?;
+                    if key == "quorum_two_way_door" {
+                        quorum_two_way_door = Some(q);
+                    } else {
+                        quorum_one_way_door = Some(q);
+                    }
+                }
                 continue;
             }
             let val = parse_toml_string_val(v_raw)?;
@@ -234,17 +237,30 @@ impl MaintainersRegistry {
                 "role" => entry.2 = val,
                 "pubkey" => entry.3 = val,
                 "revoked_after" => entry.4 = Some(val),
-                other => {
-                    return Err(format!(
-                        "unknown key `{other}` in [[maintainers]] at line {}",
-                        line_no + 1
-                    ));
-                }
+                other => return Err(format!("unknown key `{other}` in [[maintainers]] at line {}", line_no + 1)),
             }
         }
 
         flush(&mut cur, &mut maintainers, &mut seen_ids)?;
-        Ok(Self { maintainers })
+        Ok(Self {
+            maintainers,
+            quorum_two_way_door,
+            quorum_one_way_door,
+        })
+    }
+
+    /// Return the effective M-of-N HITL quorum required at `now_iso`.
+    pub fn effective_quorum(&self, is_high_risk: bool, now_iso: &str) -> usize {
+        let active = self.maintainers.iter().filter(|m| m.is_active_at(now_iso)).count();
+        if !is_high_risk {
+            self.quorum_two_way_door.unwrap_or(1).max(1)
+        } else if let Some(q) = self.quorum_one_way_door {
+            q.max(1)
+        } else if active >= 2 {
+            2
+        } else {
+            1
+        }
     }
 
     /// Load `<workspace_root>/_genesis/maintainers.toml` via `O_NOFOLLOW | O_NONBLOCK`.

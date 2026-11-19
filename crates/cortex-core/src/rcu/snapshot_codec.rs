@@ -665,6 +665,8 @@ mod tests {
         let r33 = read_verified_snapshot(&p33, &key, "m1").expect("read v33");
         assert_eq!(r34.active_node_count(), 1);
         assert_eq!(r33.active_node_count(), 1);
+        assert!(r34.ivf.is_none(), "IVF must remain disabled below 50k threshold");
+        assert!(r33.ivf.is_none(), "IVF must remain disabled below 50k threshold");
         assert!(read_verified_snapshot(&p34, &key, "wrong-model").is_err());
 
         let mut bytes = fs::read(&p34).unwrap();

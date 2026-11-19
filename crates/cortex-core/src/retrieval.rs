@@ -374,6 +374,7 @@ struct CacheKey {
     snapshot_epoch: u64,
     last_wal_seq: u64,
     top_k: usize,
+    active_paths: Vec<String>,
 }
 
 /// Bounded `LRU-4096` query response cache (§3.4).
@@ -466,6 +467,20 @@ pub fn execute_hybrid_recall(
     cache: &QueryLruCache,
     req: &RecallRequest<'_>,
 ) -> rusqlite::Result<RecallResponse> {
+    execute_hybrid_recall_for_paths(cortex_pool, code_pool_opt, rcu, embedder, cache, req, &[])
+}
+
+/// Path-aware variant of [`execute_hybrid_recall`] that filters out mismatched `path_globs`
+/// nodes and boosts active-path matches by `1.25x` (`P1-4`).
+pub fn execute_hybrid_recall_for_paths(
+    cortex_pool: &SqlitePool,
+    code_pool_opt: Option<&SqlitePool>,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    cache: &QueryLruCache,
+    req: &RecallRequest<'_>,
+    active_paths: &[String],
+) -> rusqlite::Result<RecallResponse> {
     let started = Instant::now();
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
     let normalized_query = req.query.trim().to_lowercase();
@@ -480,6 +495,7 @@ pub fn execute_hybrid_recall(
         snapshot_epoch: snap.snapshot_epoch,
         last_wal_seq: snap.last_wal_seq,
         top_k,
+        active_paths: active_paths.to_vec(),
     };
 
     if let Some(mut cached) = cache.get(&cache_key) {
@@ -550,14 +566,8 @@ pub fn execute_hybrid_recall(
     let lists: Vec<&[String]> = vec![&vec_ranked, &fts_ranked, &graph_ranked];
     let fused = rrf_fuse_ranked_lists(&lists, RRF_K);
 
-    let char_budget = req.token_budget.saturating_mul(4).max(512);
-    let mut used_chars = 0usize;
-    let mut active_hits = Vec::new();
-
+    let mut candidates = Vec::new();
     for (uid, score) in fused {
-        if active_hits.len() >= top_k {
-            break;
-        }
         let Some(node) = node_lookup.get(&uid) else {
             continue;
         };
@@ -568,19 +578,12 @@ pub fn execute_hybrid_recall(
         {
             continue;
         }
-        let est_chars = node.title.len() + node.body.len() + 32;
-        if !active_hits.is_empty() && used_chars + est_chars > char_budget {
-            break;
-        }
-        used_chars += est_chars;
-        rcu.counters().increment(node.rowid_id);
-
         let review_due = is_review_horizon_due(
             &node.valid_from,
             node.review_horizon_days,
             req.now_iso_opt,
         );
-        active_hits.push(RecallNodeHit {
+        candidates.push(RecallNodeHit {
             uid: node.uid.clone(),
             namespace: node.namespace.clone(),
             node_type: node.node_type,
@@ -593,6 +596,25 @@ pub fn execute_hybrid_recall(
             review_horizon_days: node.review_horizon_days,
             review_due,
         });
+    }
+
+    let filtered = crate::path_globs::apply_path_globs_filter_and_boost(candidates, active_paths);
+    let char_budget = req.token_budget.saturating_mul(4).max(512);
+    let mut used_chars = 0usize;
+    let mut active_hits = Vec::new();
+    for hit in filtered {
+        if active_hits.len() >= top_k {
+            break;
+        }
+        let est_chars = hit.title.len() + hit.body.len() + 32;
+        if !active_hits.is_empty() && used_chars + est_chars > char_budget {
+            break;
+        }
+        used_chars += est_chars;
+        if let Some(live) = snap.find_live_node(&hit.uid) {
+            rcu.counters().increment(live.rowid_id);
+        }
+        active_hits.push(hit);
     }
 
     let revoked_decisions: Vec<RevokedDecisionHit> = revoked_rows

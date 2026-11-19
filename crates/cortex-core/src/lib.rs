@@ -37,11 +37,13 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod adr_registry;
 pub mod ast_synthesis;
 pub mod bpe_budget;
 pub mod ci_ast_diff;
 pub mod critic;
 pub mod db;
+pub mod ears_spec;
 pub mod exocortex;
 pub mod gemini_transcript;
 pub mod governance_paths;
@@ -49,6 +51,8 @@ pub mod ipc_auth;
 pub mod maintainers;
 pub mod md_sync;
 pub mod orchestrate_core;
+pub mod path_globs;
+pub mod policy_ratchet;
 pub mod pr_benchmark;
 pub mod pread_embedder;
 pub mod rcu;
@@ -57,11 +61,19 @@ pub mod sarif;
 pub mod schema;
 pub mod scip_assertion;
 pub mod scip_cache;
+pub mod scip_graph_intern;
 pub mod scip_ingest;
 pub mod tensor;
 pub mod ugate;
 pub mod yaml_lite;
 
+pub use adr_registry::{
+    ADR_LOCKFILE_SCHEMA_VERSION, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
+    AdrLintSeverity, AdrLockEntry, AdrLockfile, AdrRegistryError, MAX_ADR_FILE_BYTES,
+    MAX_ADR_LOCKFILE_BYTES, audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, is_valid_adr_uid,
+    lint_adr_markdown, normalize_external_adr_to_provisional, read_adr_bytes_nofollow,
+    write_adr_bytes_atomic_nofollow,
+};
 pub use ast_synthesis::{
     AstRuleViolation, BlindAdversarialTestSuite, BlindSynthesisGateReport, CompiledAstPolicyRule,
     MAX_POLICY_RULE_YAML_BYTES, MIN_BLIND_MUST_CATCH_SHAPES, ProducerRuleDraft,
@@ -76,12 +88,13 @@ pub use bpe_budget::{
 };
 pub use ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,
-    ExtractedAstFunction, MIN_RENAME_JACCARD, MOVED_SYMBOL_MIN_JACCARD, MOVED_SYMBOL_MIN_TOKENS,
-    MOVED_SYMBOL_WARNING_TAG, MatchedFunctionRename, MovedSymbolCandidate,
-    ROUTE_GUARD_TARGET_GLOBS, Tier1AstDiffConfig, Tier1AstDiffReport, Tier1ChangedFile,
-    compute_token_multiset_jaccard, extract_ast_functions_from_source, is_route_guard_target_path,
-    match_renamed_functions_bipartite, normalize_ast_tokens_preserving_taint_sinks,
-    parse_git_rename_map_tsv, reconcile_tier1_ast_diff,
+    ExtractedAstFunction, MAX_BIPARTITE_DIM, MIN_RENAME_JACCARD, MOVED_SYMBOL_MIN_JACCARD,
+    MOVED_SYMBOL_MIN_TOKENS, MOVED_SYMBOL_WARNING_TAG, MatchedFunctionRename,
+    MovedSymbolCandidate, ROUTE_GUARD_TARGET_GLOBS, Tier1AstDiffConfig, Tier1AstDiffReport,
+    Tier1ChangedFile, compute_token_multiset_jaccard, extract_ast_functions_from_source,
+    is_route_guard_target_path, match_renamed_functions_bipartite,
+    normalize_ast_tokens_preserving_taint_sinks, parse_git_rename_map_tsv,
+    reconcile_tier1_ast_diff,
 };
 
 pub use critic::{
@@ -95,12 +108,17 @@ pub use critic::{
 };
 pub use db::{
     CodeContextSymbolHit, ConnectionPragmaState, DEFAULT_EVENTS_RETENTION_DAYS,
-    DEFAULT_REVOKED_DECISIONS_LIMIT, EventsStore, GovernanceEventRecord, HitlApprovalRecord,
-    PooledConnection, QueuedEventEnvelope, SchemaMigrationRecord, SqlitePool, TokenStatsSummary,
-    TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
-    apply_connection_init_hook, count_hitl_approvals_for_mutation, ensure_scip_symbols_fts,
-    list_applied_migrations, list_hitl_approvals_for_mutation, query_connection_pragmas,
-    record_hitl_approval, run_cortex_migrations,
+    DEFAULT_REVOKED_DECISIONS_LIMIT, EventsStore, GcMaintenanceReport, GovernanceEventRecord,
+    HitlApprovalRecord, PendingHitlMutationRow, PooledConnection, QueuedEventEnvelope,
+    SchemaMigrationRecord, SqlitePool, TokenStatsSummary, TokenSurfaceBreakdown,
+    TokenUsageEventRecord, append_event_jsonl_line, apply_connection_init_hook,
+    batch_insert_nodes_immediate, count_hitl_approvals_for_mutation, ensure_scip_symbols_fts,
+    get_hitl_mutation_row, list_applied_migrations, list_hitl_approvals_for_mutation,
+    list_pending_hitl_mutations, query_connection_pragmas, record_hitl_approval,
+    reject_hitl_mutation, run_cortex_gc, run_cortex_migrations,
+};
+pub use ears_spec::{
+    EarsPattern, EarsRequirement, parse_ears_spec_markdown, render_provisional_adr_from_ears,
 };
 pub use exocortex::{
     ActiveGrowthEntry, BlindSpotDimension, CALIBRATION_DILEMMAS, CalibrationDilemma, Constitution,
@@ -157,6 +175,17 @@ pub use orchestrate_core::{
     snapshot_worktree_via_temp_git_index, stage_subagent_provisional_candidate,
     verify_non_self_corroboration, verify_sha256_hex_constant_time,
 };
+pub use path_globs::{
+    PATH_GLOB_MATCH_BOOST, PathGlobMatch, apply_path_globs_filter_and_boost,
+    extract_path_globs_from_text, node_matches_active_paths,
+};
+pub use policy_ratchet::{
+    MAX_PERSONAL_PROFILE_BYTES, MAX_POLICY_CONTROLS_BYTES, MAX_POLICY_LOCK_BYTES,
+    POLICY_LOCK_FILENAME, POLICY_LOCK_SCHEMA_VERSION, PersonalProfile, PolicyControls,
+    PolicyLockfile, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+    merge_personal_profile_into_constitution, merge_policy_ratchet, verify_policy_lock_nofollow,
+    write_policy_lock_nofollow,
+};
 pub use pr_benchmark::{
     DEFAULT_DISMISSED_SURVIVAL_DAYS, MAX_PR_BENCHMARK_JSON_BYTES, PrBenchmarkCase,
     PrBenchmarkCorpus, PrBenchmarkFileChange, PrBenchmarkReport, PrBenchmarkScipPair,
@@ -169,16 +198,17 @@ pub use pread_embedder::{
     resolve_default_embedder_for_db_path,
 };
 pub use rcu::{
-    ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IndexedEdge, IndexedNode,
-    PagedAtomicCounter, RcuIndex, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34,
+    ActiveSnapshot, DELTA_OVERLAY_CAPACITY, DeltaOverlay, IVF_ACTIVATION_THRESHOLD, IndexedEdge,
+    IndexedNode, IvfIndex, PagedAtomicCounter, RcuIndex, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34,
     load_or_create_snapshot_key, read_verified_snapshot, recover_rcu_index_from_wal,
-    search_snapshot_cosine_top_k_with_floor, write_legacy_cxsnap33_snapshot, write_snapshot_atomic,
-    write_verified_snapshot,
+    search_ivf_cosine_top_k_with_floor, search_snapshot_cosine_top_k_with_floor,
+    write_legacy_cxsnap33_snapshot, write_snapshot_atomic, write_verified_snapshot,
 };
 pub use retrieval::{
     MAX_GRAPH_DEGREE, QUERY_LRU_CAPACITY, QueryLruCache, RRF_K, RecallNodeHit, RecallRequest,
-    RecallResponse, RevokedDecisionHit, execute_hybrid_recall, fts5_joined_search,
-    generate_csprng_nonce_hex, rrf_fuse_ranked_lists, sanitize_fts5_query, xml_escape,
+    RecallResponse, RevokedDecisionHit, execute_hybrid_recall, execute_hybrid_recall_for_paths,
+    fts5_joined_search, generate_csprng_nonce_hex, rrf_fuse_ranked_lists, sanitize_fts5_query,
+    xml_escape,
 };
 pub use sarif::{
     CORTEX_INFORMATION_URI, MOVED_SYMBOL_SARIF_RULE_ID, SARIF_SCHEMA_URI, SARIF_VERSION,
@@ -199,8 +229,12 @@ pub use scip_assertion::{
     MAX_SCIP_ASSERTION_HOPS, ScipAssertionReport, ScipAssertionViolation,
     ScipAssertionViolationKind, ScipCallGraph, ScipEntrypointSelector, ScipGraphEdge,
     ScipGraphNode, ScipGraphOccurrence, ScipHopStep, ScipPathAssertionRule, ScipSymbolSelector,
-    evaluate_scip_assertions_diff, load_scip_assertions_from_dir_nofollow,
+    evaluate_scip_assertions_diff, evaluate_scip_assertions_diff_with_changed_files,
+    evaluate_scip_assertions_single_graph, load_scip_assertions_from_dir_nofollow,
     load_scip_assertions_from_yaml_str, scip_symbol_matches_glob,
+};
+pub use scip_graph_intern::{
+    FileId, InternedGraphEdge, InternedOccurrence, InternedScipGraph, StringInterner, SymbolId,
 };
 pub use scip_cache::{
     SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES, SCIP_DEBOUNCE_WINDOW,
@@ -493,13 +527,22 @@ impl CortexEngine {
     }
 
     pub fn recall_context(&self, req: &RecallRequest<'_>) -> rusqlite::Result<RecallResponse> {
-        execute_hybrid_recall(
+        self.recall_context_for_paths(req, &[])
+    }
+
+    pub fn recall_context_for_paths(
+        &self,
+        req: &RecallRequest<'_>,
+        active_paths: &[String],
+    ) -> rusqlite::Result<RecallResponse> {
+        execute_hybrid_recall_for_paths(
             &self.cortex_pool,
             self.code_pool.as_ref(),
             &self.rcu,
             self.embedder.as_ref(),
             &self.cache,
             req,
+            active_paths,
         )
     }
 

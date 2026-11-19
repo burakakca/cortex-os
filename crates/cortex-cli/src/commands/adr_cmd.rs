@@ -46,6 +46,29 @@ pub fn run_adr_cli(adr_args: AdrArgs) -> ExitCode {
             db,
             json,
         } => run_adr_revoke_cli(uid, reason, workspace, db, json),
+        AdrSubcommand::Add {
+            source,
+            dest_dir,
+            lockfile,
+            workspace,
+            json,
+        } => super::adr_registry_cmd::run_adr_add_impl(source, dest_dir, lockfile, workspace, json),
+        AdrSubcommand::Lint { path, json } => super::adr_registry_cmd::run_adr_lint_impl(path, json),
+        AdrSubcommand::Update {
+            uid,
+            dest_dir,
+            lockfile,
+            workspace,
+            json,
+        } => super::adr_registry_cmd::run_adr_update_impl(
+            uid, dest_dir, lockfile, workspace, json,
+        ),
+        AdrSubcommand::Audit {
+            dest_dir,
+            lockfile,
+            workspace,
+            json,
+        } => super::adr_registry_cmd::run_adr_audit_impl(dest_dir, lockfile, workspace, json),
     }
 }
 

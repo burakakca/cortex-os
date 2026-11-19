@@ -11,10 +11,12 @@ use super::sandbox_srt::{
     StagedReadOnlyFile, ensure_private_run_dir_0700, load_trusted_srt_settings_bytes,
     read_regular_nofollow_utf8,
 };
+use super::worktree::IsolatedWorktreeGuard;
 use super::{OrchestrateOptions, OrchestrateReport, generate_origin_trace_id};
 use crate::doctor::validate_container_use_env_json_str;
 use crate::exit_codes::{
-    CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED,
+    CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode,
+    POLICY_TAMPER_DETECTED,
 };
 use crate::ipc::current_euid;
 use std::collections::BTreeMap;
@@ -87,6 +89,8 @@ pub(crate) struct PreparedSandboxSession {
     pub(crate) staged_cu_env: Option<StagedReadOnlyFile>,
     pub(crate) ignored_baseline: BTreeMap<String, String>,
     pub(crate) ci_tier: u8,
+    #[allow(dead_code)]
+    pub(crate) worktree_guard: Option<IsolatedWorktreeGuard>,
 }
 
 impl PreparedSandboxSession {
@@ -136,7 +140,7 @@ impl PreparedSandboxSession {
             )
         })?;
 
-        let canon_workspace = fs::canonicalize(&opts.workspace).map_err(|e| {
+        let mut canon_workspace = fs::canonicalize(&opts.workspace).map_err(|e| {
             OrchestrateReport::fail(
                 runner_kind.as_str(),
                 trace_id.clone(),
@@ -182,6 +186,47 @@ impl PreparedSandboxSession {
                 )
             },
         )?;
+
+        let worktree_guard = if opts.worktree {
+            let guard =
+                IsolatedWorktreeGuard::create(&canon_workspace, &task_base_oid, &trace_id).map_err(
+                    |(code, msg)| {
+                        let sym = CanonicalExitCode::from_u8(code)
+                            .map(CanonicalExitCode::symbol)
+                            .unwrap_or("WORKTREE_SETUP_FAILED");
+                        OrchestrateReport::fail(
+                            runner_kind.as_str(),
+                            trace_id.clone(),
+                            task_base_oid.clone(),
+                            max_attempts,
+                            String::new(),
+                            0,
+                            code,
+                            sym,
+                            msg,
+                        )
+                    },
+                )?;
+            canon_workspace = fs::canonicalize(&guard.worktree_path).map_err(|e| {
+                OrchestrateReport::fail(
+                    runner_kind.as_str(),
+                    trace_id.clone(),
+                    task_base_oid.clone(),
+                    max_attempts,
+                    String::new(),
+                    0,
+                    CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                    "WORKTREE_SETUP_FAILED",
+                    format!(
+                        "failed canonicalizing isolated worktree `{}`: {e}",
+                        guard.worktree_path.display()
+                    ),
+                )
+            })?;
+            Some(guard)
+        } else {
+            None
+        };
 
         let run_dir = opts.cortex_home.join("run");
         ensure_private_run_dir_0700(&run_dir, current_euid()).map_err(|(code, msg)| {
@@ -324,6 +369,7 @@ impl PreparedSandboxSession {
             staged_cu_env,
             ignored_baseline,
             ci_tier,
+            worktree_guard,
         })
     }
 }

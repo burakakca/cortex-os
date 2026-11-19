@@ -35,7 +35,7 @@ impl RecallBackend for CortexCoreBackend {
 
         let resp = self
             .engine
-            .recall_context(&core_req)
+            .recall_context_for_paths(&core_req, &params.active_paths)
             .map_err(|e| format!("cortex_core hybrid recall failed: {e}"))?;
         let snap = self.engine.rcu().load_snapshot();
 
@@ -170,6 +170,10 @@ impl RecallBackend for CortexCoreBackend {
         self.exec_run_scip(workspace_root, origin_trace_id, req)
     }
 
+    fn as_cortex_backend(&self) -> Option<&CortexCoreBackend> {
+        Some(self)
+    }
+
     fn on_graceful_shutdown(&self) -> Result<(), String> {
         self.exec_graceful_shutdown()
     }
@@ -214,6 +218,7 @@ pub(crate) fn execute_recall_context(
         egress_mode: session.effective_egress_mode,
         token_budget: req.token_budget.max(64),
         code_db_budget: state.config.code_db_sub_budget,
+        active_paths: req.active_paths.clone(),
     };
 
     let raw_out = state

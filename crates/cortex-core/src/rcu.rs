@@ -5,9 +5,11 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod ivf;
 pub mod snapshot_codec;
 pub mod topk;
 
+pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
     SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, load_or_create_snapshot_key, read_verified_snapshot,
     write_legacy_cxsnap33_snapshot, write_snapshot_atomic, write_verified_snapshot,
@@ -211,10 +213,11 @@ pub struct ActiveSnapshot {
     pub model_id: String,
     pub dim: usize,
     pub active_word_bitset: Box<[AtomicU64]>,
-    pub nodes: Box<[IndexedNode]>,
-    pub vectors: Box<[f32]>,
-    pub uid_to_slot: HashMap<String, usize>,
-    pub rowid_to_slot: HashMap<i64, usize>,
+    pub nodes: Arc<[IndexedNode]>,
+    pub vectors: Arc<[f32]>,
+    pub uid_to_slot: Arc<HashMap<String, usize>>,
+    pub rowid_to_slot: Arc<HashMap<i64, usize>>,
+    pub ivf: Option<Arc<IvfIndex>>,
     pub edges_by_id: HashMap<String, IndexedEdge>,
     pub adj_out: HashMap<String, Vec<IndexedEdge>>,
     pub adj_in: HashMap<String, Vec<IndexedEdge>>,
@@ -229,10 +232,11 @@ impl ActiveSnapshot {
             model_id: model_id.into(),
             dim: E5_HIDDEN_SIZE,
             active_word_bitset: Vec::new().into_boxed_slice(),
-            nodes: Vec::new().into_boxed_slice(),
-            vectors: Vec::new().into_boxed_slice(),
-            uid_to_slot: HashMap::new(),
-            rowid_to_slot: HashMap::new(),
+            nodes: Arc::from(Vec::new()),
+            vectors: Arc::from(Vec::new()),
+            uid_to_slot: Arc::new(HashMap::new()),
+            rowid_to_slot: Arc::new(HashMap::new()),
+            ivf: None,
             edges_by_id: HashMap::new(),
             adj_out: HashMap::new(),
             adj_in: HashMap::new(),
@@ -271,6 +275,12 @@ impl ActiveSnapshot {
             vectors.extend_from_slice(&vec);
         }
 
+        let ivf = if n >= IVF_ACTIVATION_THRESHOLD {
+            Some(Arc::new(IvfIndex::build(&vectors, dim, n)))
+        } else {
+            None
+        };
+
         let active_word_bitset: Box<[AtomicU64]> = raw_words
             .into_iter()
             .map(AtomicU64::new)
@@ -292,10 +302,11 @@ impl ActiveSnapshot {
             model_id,
             dim,
             active_word_bitset,
-            nodes: nodes.into_boxed_slice(),
-            vectors: vectors.into_boxed_slice(),
-            uid_to_slot,
-            rowid_to_slot,
+            nodes: Arc::from(nodes),
+            vectors: Arc::from(vectors),
+            uid_to_slot: Arc::new(uid_to_slot),
+            rowid_to_slot: Arc::new(rowid_to_slot),
+            ivf,
             edges_by_id,
             adj_out,
             adj_in,
@@ -644,10 +655,11 @@ impl RcuIndex {
                             .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
                             .collect::<Vec<_>>()
                             .into_boxed_slice(),
-                        nodes: snap.nodes.clone(),
-                        vectors: snap.vectors.clone(),
-                        uid_to_slot: snap.uid_to_slot.clone(),
-                        rowid_to_slot: snap.rowid_to_slot.clone(),
+                        nodes: Arc::clone(&snap.nodes),
+                        vectors: Arc::clone(&snap.vectors),
+                        uid_to_slot: Arc::clone(&snap.uid_to_slot),
+                        rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
+                        ivf: snap.ivf.as_ref().map(Arc::clone),
                         edges_by_id: snap.edges_by_id.clone(),
                         adj_out: snap.adj_out.clone(),
                         adj_in: snap.adj_in.clone(),
@@ -732,13 +744,48 @@ impl RcuIndex {
                 .map(|a| AtomicU64::new(a.load(Ordering::Acquire)))
                 .collect::<Vec<_>>()
                 .into_boxed_slice(),
-            nodes: snap.nodes.clone(),
-            vectors: snap.vectors.clone(),
-            uid_to_slot: snap.uid_to_slot.clone(),
-            rowid_to_slot: snap.rowid_to_slot.clone(),
+            nodes: Arc::clone(&snap.nodes),
+            vectors: Arc::clone(&snap.vectors),
+            uid_to_slot: Arc::clone(&snap.uid_to_slot),
+            rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
+            ivf: snap.ivf.as_ref().map(Arc::clone),
             edges_by_id: edges_map,
             adj_out,
             adj_in,
+            delta: Arc::clone(&snap.delta),
+        };
+        self.snapshot.store(Arc::new(updated));
+    }
+
+    /// Advance the tracked `last_wal_seq` without triggering a full snapshot compaction or
+    /// deep-cloning immutable node/vector buffers (`Arc::clone` shallow publish).
+    pub fn advance_wal_seq(&self, wal_seq: u64) {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        coord.last_wal_seq = coord.last_wal_seq.max(wal_seq);
+        let snap = self.snapshot.load_full();
+        let target_wal = coord.last_wal_seq.max(snap.last_wal_seq);
+        if target_wal <= snap.last_wal_seq {
+            return;
+        }
+        let updated = ActiveSnapshot {
+            snapshot_epoch: snap.snapshot_epoch,
+            last_wal_seq: target_wal,
+            model_id: snap.model_id.clone(),
+            dim: snap.dim,
+            active_word_bitset: snap
+                .active_word_bitset
+                .iter()
+                .map(|a| AtomicU64::new(a.load(Ordering::Acquire)))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            nodes: Arc::clone(&snap.nodes),
+            vectors: Arc::clone(&snap.vectors),
+            uid_to_slot: Arc::clone(&snap.uid_to_slot),
+            rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
+            ivf: snap.ivf.as_ref().map(Arc::clone),
+            edges_by_id: snap.edges_by_id.clone(),
+            adj_out: snap.adj_out.clone(),
+            adj_in: snap.adj_in.clone(),
             delta: Arc::clone(&snap.delta),
         };
         self.snapshot.store(Arc::new(updated));
@@ -768,34 +815,67 @@ impl RcuIndex {
             (self.snapshot.load_full(), coord.last_wal_seq, epoch)
         };
 
-        let mut merged_by_uid: HashMap<String, (IndexedNode, Vec<f32>)> = HashMap::new();
-        for (slot, node) in base_snap.nodes.iter().enumerate() {
-            if base_snap.is_slot_active(slot) && node.is_live_recallable() {
-                let v = base_snap.vectors[slot * base_snap.dim..(slot + 1) * base_snap.dim].to_vec();
-                merged_by_uid.insert(node.uid.clone(), (node.clone(), v));
-            }
-        }
-        for entry in base_snap.delta.iter_active() {
-            if entry.node.is_live_recallable() {
-                merged_by_uid.insert(
-                    entry.node.uid.clone(),
-                    (entry.node.clone(), entry.vector.to_vec()),
-                );
-            }
-        }
-
-        let packed_entries: Vec<(IndexedNode, Vec<f32>)> = merged_by_uid.into_values().collect();
-        let edges: Vec<IndexedEdge> = base_snap.edges_by_id.values().cloned().collect();
         let candidate_delta = Arc::new(DeltaOverlay::new());
-        let mut next_snap = ActiveSnapshot::build(
-            next_epoch,
-            base_cut_wal,
-            base_snap.model_id.clone(),
-            base_snap.dim,
-            packed_entries,
-            edges,
-            Arc::clone(&candidate_delta),
-        );
+        let base_active_count: usize = base_snap
+            .active_word_bitset
+            .iter()
+            .map(|w| w.load(Ordering::Acquire).count_ones() as usize)
+            .sum();
+
+        let mut next_snap = if base_snap.delta.active_count() == 0
+            && base_active_count == base_snap.nodes.len()
+        {
+            ActiveSnapshot {
+                snapshot_epoch: next_epoch,
+                last_wal_seq: base_cut_wal,
+                model_id: base_snap.model_id.clone(),
+                dim: base_snap.dim,
+                active_word_bitset: base_snap
+                    .active_word_bitset
+                    .iter()
+                    .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
+                    .collect::<Vec<_>>()
+                    .into_boxed_slice(),
+                nodes: Arc::clone(&base_snap.nodes),
+                vectors: Arc::clone(&base_snap.vectors),
+                uid_to_slot: Arc::clone(&base_snap.uid_to_slot),
+                rowid_to_slot: Arc::clone(&base_snap.rowid_to_slot),
+                ivf: base_snap.ivf.as_ref().map(Arc::clone),
+                edges_by_id: base_snap.edges_by_id.clone(),
+                adj_out: base_snap.adj_out.clone(),
+                adj_in: base_snap.adj_in.clone(),
+                delta: Arc::clone(&candidate_delta),
+            }
+        } else {
+            let mut merged_by_uid: HashMap<String, (IndexedNode, Vec<f32>)> = HashMap::new();
+            for (slot, node) in base_snap.nodes.iter().enumerate() {
+                if base_snap.is_slot_active(slot) && node.is_live_recallable() {
+                    let v =
+                        base_snap.vectors[slot * base_snap.dim..(slot + 1) * base_snap.dim].to_vec();
+                    merged_by_uid.insert(node.uid.clone(), (node.clone(), v));
+                }
+            }
+            for entry in base_snap.delta.iter_active() {
+                if entry.node.is_live_recallable() {
+                    merged_by_uid.insert(
+                        entry.node.uid.clone(),
+                        (entry.node.clone(), entry.vector.to_vec()),
+                    );
+                }
+            }
+
+            let packed_entries: Vec<(IndexedNode, Vec<f32>)> = merged_by_uid.into_values().collect();
+            let edges: Vec<IndexedEdge> = base_snap.edges_by_id.values().cloned().collect();
+            ActiveSnapshot::build(
+                next_epoch,
+                base_cut_wal,
+                base_snap.model_id.clone(),
+                base_snap.dim,
+                packed_entries,
+                edges,
+                Arc::clone(&candidate_delta),
+            )
+        };
 
         mid_build_hook();
 

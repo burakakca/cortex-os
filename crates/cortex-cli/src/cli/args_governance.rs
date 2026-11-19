@@ -6,7 +6,7 @@
 use clap::{Args, Subcommand};
 use std::path::PathBuf;
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct InitArgs {
     /// Zero-friction OSS contributor setup (`0` tracked-file modifications, `0` maintainer keys required).
     #[arg(long)]
@@ -14,6 +14,15 @@ pub struct InitArgs {
     /// Alias for `--contributor` (`--oss-contributor`).
     #[arg(long = "oss-contributor")]
     pub oss_contributor: bool,
+    /// Governance constitution preset (`strict`, `balanced`, or `startup`).
+    #[arg(long)]
+    pub template: Option<String>,
+    /// Parent policy file enforced via monotonic strictness ratchet (`PolicyControls`).
+    #[arg(long = "parent-policy")]
+    pub parent_policy: Option<PathBuf>,
+    /// Compute and write `policy.lock.json` (`BLAKE3`-sealed ratchet lockfile).
+    #[arg(long = "write-policy-lock")]
+    pub write_policy_lock: bool,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]
@@ -56,16 +65,34 @@ pub struct DecideArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Args)]
+#[derive(Debug, Clone, Default, Args)]
 pub struct ApproveArgs {
     pub mutation_id: String,
     #[arg(long, default_value = "local_human_cli")]
     pub reviewer: String,
+    /// Override required M-of-N distinct human quorum count for this approval.
+    #[arg(long)]
+    pub quorum: Option<usize>,
     #[arg(long)]
     pub note: Option<String>,
     /// Target sensitivity when promoting `PROMOTE_TEACH_RULE` (`shareable`, `local_only`, or `public`).
     #[arg(long, default_value = "shareable")]
     pub sensitivity: String,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RejectArgs {
+    pub mutation_id: String,
+    #[arg(long, default_value = "local_human_cli")]
+    pub reviewer: String,
+    #[arg(long)]
+    pub reason: String,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]
@@ -118,6 +145,91 @@ pub enum AdrSubcommand {
         workspace: Option<PathBuf>,
         #[arg(long)]
         db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Import an external ADR path or shallow Git URL strictly under `PROVISIONAL` quarantine.
+    Add {
+        source: String,
+        #[arg(long = "dest-dir")]
+        dest_dir: Option<PathBuf>,
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Lint ADR Markdown files for Trojan-Source Bidi chars, prompt injection, and UID format.
+    Lint {
+        #[arg(default_value = "docs/adr")]
+        path: PathBuf,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Refresh external ADRs tracked in `_cortex/adr.lock` under `PROVISIONAL` quarantine.
+    Update {
+        #[arg(long)]
+        uid: Option<String>,
+        #[arg(long = "dest-dir")]
+        dest_dir: Option<PathBuf>,
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Verify locked ADRs against `_cortex/adr.lock` BLAKE3 digests and lint checks (`EXIT 78`).
+    Audit {
+        #[arg(long = "dest-dir")]
+        dest_dir: Option<PathBuf>,
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct SpecArgs {
+    #[command(subcommand)]
+    pub action: SpecSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum SpecSubcommand {
+    /// Convert an EARS Markdown specification into a `PROVISIONAL` ADR (`P1-4`).
+    #[command(name = "to-adr")]
+    ToAdr {
+        spec: PathBuf,
+        #[arg(long)]
+        uid: Option<String>,
+        #[arg(long = "out-dir", default_value = "docs/adr")]
+        out_dir: PathBuf,
+        #[arg(long = "path-glob")]
+        path_globs: Vec<String>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DevcontainerArgs {
+    #[command(subcommand)]
+    pub action: DevcontainerSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum DevcontainerSubcommand {
+    /// Generate hardened non-root SCIP devcontainer templates.
+    Init {
+        #[arg(long = "out-dir")]
+        out_dir: Option<PathBuf>,
+        #[arg(long = "dry-run")]
+        dry_run: bool,
         #[arg(long)]
         json: bool,
     },

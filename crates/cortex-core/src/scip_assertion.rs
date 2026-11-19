@@ -373,8 +373,31 @@ impl ScipCallGraph {
 
     /// Build a [`ScipCallGraph`] directly in-memory from a [`ScipParsedIndex`] (`0` SQLite disk I/O).
     pub fn from_parsed_index(index: &ScipParsedIndex) -> Self {
-        let mut g = Self::default();
+        Self::from_parsed_indices(std::slice::from_ref(index))
+    }
 
+    /// Build a unified [`ScipCallGraph`] across multiple sharded [`ScipParsedIndex`] artifacts
+    /// (2-pass merge so cross-shard symbol definitions resolve cleanly before relationship wiring).
+    pub fn from_parsed_indices(indices: &[ScipParsedIndex]) -> Self {
+        let mut g = Self::default();
+        for index in indices {
+            g.ingest_parsed_index_pass1(index);
+        }
+        for index in indices {
+            g.ingest_parsed_index_pass2(index);
+        }
+        g
+    }
+
+    /// Incrementally merge a [`ScipParsedIndex`] shard into this [`ScipCallGraph`], upgrading any
+    /// previously unresolved `<external>` targets whose definitions appear in `index`.
+    pub fn merge_parsed_index(&mut self, index: &ScipParsedIndex) {
+        self.ingest_parsed_index_pass1(index);
+        self.ingest_parsed_index_pass2(index);
+        self.resolve_external_edges();
+    }
+
+    fn ingest_parsed_index_pass1(&mut self, index: &ScipParsedIndex) {
         for doc in &index.documents {
             let fp = &doc.relative_path;
             for sym in &doc.symbols {
@@ -384,12 +407,12 @@ impl ScipCallGraph {
                     sym.display_name.clone()
                 };
                 if !sym.symbol.starts_with("local ") {
-                    g.symbol_defs
-                        .entry(sym.symbol.clone())
-                        .or_default()
-                        .push((fp.clone(), sym.symbol.clone()));
+                    let defs = self.symbol_defs.entry(sym.symbol.clone()).or_default();
+                    if !defs.iter().any(|(f, _)| f == fp) {
+                        defs.push((fp.clone(), sym.symbol.clone()));
+                    }
                 }
-                g.nodes.insert(
+                self.nodes.insert(
                     (fp.clone(), sym.symbol.clone()),
                     ScipGraphNode {
                         file_path: fp.clone(),
@@ -411,12 +434,12 @@ impl ScipCallGraph {
                 };
                 if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 {
                     if !occ.symbol.starts_with("local ") {
-                        let defs = g.symbol_defs.entry(occ.symbol.clone()).or_default();
+                        let defs = self.symbol_defs.entry(occ.symbol.clone()).or_default();
                         if !defs.iter().any(|(f, _)| f == fp) {
                             defs.push((fp.clone(), occ.symbol.clone()));
                         }
                     }
-                    let entry = g
+                    let entry = self
                         .nodes
                         .entry((fp.clone(), occ.symbol.clone()))
                         .or_insert_with(|| ScipGraphNode {
@@ -428,7 +451,7 @@ impl ScipCallGraph {
                         });
                     entry.def_line = sl;
                 }
-                g.occurrences_by_file
+                self.occurrences_by_file
                     .entry(fp.clone())
                     .or_default()
                     .push(ScipGraphOccurrence {
@@ -439,8 +462,10 @@ impl ScipCallGraph {
                     });
             }
         }
+    }
 
-        // Second pass: wire relationships now that `symbol_defs` is complete across all documents.
+    fn ingest_parsed_index_pass2(&mut self, index: &ScipParsedIndex) {
+        // Wire relationships once `symbol_defs` is populated across all merged documents.
         for doc in &index.documents {
             let fp = &doc.relative_path;
 
@@ -472,8 +497,8 @@ impl ScipCallGraph {
                 let sl = occ.range.first().copied().unwrap_or(0).max(0) as usize + 1;
                 for &(enc_sym, es, ee) in &enc_defs {
                     if enc_sym != occ.symbol && sl >= es && sl <= ee {
-                        let dst_fp = g.resolve_dst_file(fp, &occ.symbol, None);
-                        g.insert_relationship(
+                        let dst_fp = self.resolve_dst_file(fp, &occ.symbol, None);
+                        self.insert_relationship(
                             fp.clone(),
                             enc_sym.to_string(),
                             dst_fp,
@@ -486,7 +511,7 @@ impl ScipCallGraph {
 
             for sym in &doc.symbols {
                 for r in &sym.relationships {
-                    let dst_fp = g.resolve_dst_file(fp, &r.dst_symbol, r.dst_file_path.as_deref());
+                    let dst_fp = self.resolve_dst_file(fp, &r.dst_symbol, r.dst_file_path.as_deref());
                     let rk = if let Some(exp) = &r.rel_kind {
                         exp.to_ascii_uppercase()
                     } else if r.is_implementation {
@@ -498,7 +523,7 @@ impl ScipCallGraph {
                     } else {
                         "REFERENCES".to_string()
                     };
-                    g.insert_relationship(
+                    self.insert_relationship(
                         fp.clone(),
                         sym.symbol.clone(),
                         dst_fp,
@@ -509,8 +534,8 @@ impl ScipCallGraph {
             }
 
             for er in &doc.relationships {
-                let dst_fp = g.resolve_dst_file(fp, &er.dst_symbol, er.dst_file_path.as_deref());
-                g.insert_relationship(
+                let dst_fp = self.resolve_dst_file(fp, &er.dst_symbol, er.dst_file_path.as_deref());
+                self.insert_relationship(
                     fp.clone(),
                     er.src_symbol.clone(),
                     dst_fp,
@@ -519,8 +544,36 @@ impl ScipCallGraph {
                 );
             }
         }
+    }
 
-        g
+    fn resolve_external_edges(&mut self) {
+        let mut new_impl_links: Vec<((String, String), (String, String))> = Vec::new();
+        for ((src_fp, src_sym), edges) in &mut self.outgoing {
+            for edge in edges.iter_mut() {
+                if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL {
+                    if let Some(resolved_fp) = self
+                        .symbol_defs
+                        .get(&edge.dst_symbol)
+                        .and_then(|v| v.first())
+                        .map(|(f, _)| f.clone())
+                    {
+                        edge.dst_file_path = resolved_fp.clone();
+                        if edge.rel_kind == "IMPLEMENTS" {
+                            new_impl_links.push((
+                                (resolved_fp, edge.dst_symbol.clone()),
+                                (src_fp.clone(), src_sym.clone()),
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+        for (iface, imp) in new_impl_links {
+            let entry = self.implementors_of.entry(iface).or_default();
+            if !entry.contains(&imp) {
+                entry.push(imp);
+            }
+        }
     }
 
     /// Load a binary `.scip` or `.json` SCIP artifact from disk (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`)
@@ -695,6 +748,7 @@ fn discover_entrypoints_for_rule(
     rule: &ScipPathAssertionRule,
     graph: &ScipCallGraph,
     sources_opt: Option<&BTreeMap<String, String>>,
+    affected_files_opt: Option<&BTreeSet<String>>,
 ) -> Vec<DiscoveredEntrypoint> {
     let mut entrypoints = Vec::new();
 
@@ -703,11 +757,14 @@ fn discover_entrypoints_for_rule(
         .nodes
         .keys()
         .filter(|(fp, _)| fp != SCIP_EXTERNAL_FILE_SENTINEL)
+        .filter(|(fp, _)| affected_files_opt.is_none_or(|aff| aff.contains(fp)))
         .map(|(fp, _)| fp.clone())
         .collect();
     if let Some(srcs) = sources_opt {
         for k in srcs.keys() {
-            candidate_files.insert(k.clone());
+            if affected_files_opt.is_none_or(|aff| aff.contains(k)) {
+                candidate_files.insert(k.clone());
+            }
         }
     }
 
@@ -996,19 +1053,176 @@ fn evaluate_single_entrypoint(
     out
 }
 
+fn compute_graph_reverse_diff_cone(
+    graph: &ScipCallGraph,
+    changed_files: &BTreeSet<String>,
+    max_hops: usize,
+) -> BTreeSet<(String, String)> {
+    if changed_files.is_empty() {
+        return BTreeSet::new();
+    }
+
+    let mut reverse_edges: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for (src_key, edges) in &graph.outgoing {
+        for edge in edges {
+            let dst_key = (edge.dst_file_path.clone(), edge.dst_symbol.clone());
+            reverse_edges
+                .entry(dst_key)
+                .or_default()
+                .push(src_key.clone());
+            if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL {
+                if let Some(defs) = graph.symbol_defs.get(&edge.dst_symbol) {
+                    for def_key in defs {
+                        reverse_edges
+                            .entry(def_key.clone())
+                            .or_default()
+                            .push(src_key.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    let mut impl_reverse: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
+    for (iface_key, impls) in &graph.implementors_of {
+        for imp_key in impls {
+            impl_reverse
+                .entry(imp_key.clone())
+                .or_default()
+                .push(iface_key.clone());
+        }
+    }
+
+    let mut visited: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut queue: VecDeque<((String, String), usize)> = VecDeque::new();
+    for key in graph.nodes.keys() {
+        if changed_files.contains(&key.0) && visited.insert(key.clone()) {
+            queue.push_back((key.clone(), 0));
+        }
+    }
+
+    while let Some((cur_key, hop)) = queue.pop_front() {
+        if hop >= max_hops {
+            continue;
+        }
+        if let Some(callers) = reverse_edges.get(&cur_key) {
+            for caller in callers {
+                if visited.insert(caller.clone()) {
+                    queue.push_back((caller.clone(), hop + 1));
+                }
+            }
+        }
+        if cur_key.0 != SCIP_EXTERNAL_FILE_SENTINEL {
+            let ext_key = (SCIP_EXTERNAL_FILE_SENTINEL.to_string(), cur_key.1.clone());
+            if let Some(ext_callers) = reverse_edges.get(&ext_key) {
+                for caller in ext_callers {
+                    if visited.insert(caller.clone()) {
+                        queue.push_back((caller.clone(), hop + 1));
+                    }
+                }
+            }
+        }
+        if let Some(interfaces) = impl_reverse.get(&cur_key) {
+            for iface in interfaces {
+                if visited.insert(iface.clone()) {
+                    queue.push_back((iface.clone(), hop + 1));
+                }
+            }
+        }
+    }
+
+    visited
+}
+
+fn collect_affected_files_for_cone(
+    graph: &ScipCallGraph,
+    changed_files: &BTreeSet<String>,
+    cone: &BTreeSet<(String, String)>,
+) -> BTreeSet<String> {
+    let mut files: BTreeSet<String> = changed_files.clone();
+    let mut cone_symbols: BTreeSet<&str> = BTreeSet::new();
+    for (fp, sym) in cone {
+        files.insert(fp.clone());
+        cone_symbols.insert(sym.as_str());
+    }
+    for (fp, occs) in &graph.occurrences_by_file {
+        if !files.contains(fp) && occs.iter().any(|o| cone_symbols.contains(o.symbol.as_str())) {
+            files.insert(fp.clone());
+        }
+    }
+    files
+}
+
+/// Evaluate `rules` (`RISK-019-SCIP` `scip_path_assertion`) against a single [`ScipCallGraph`].
+pub fn evaluate_scip_assertions_single_graph(
+    rules: &[ScipPathAssertionRule],
+    graph: &ScipCallGraph,
+    sources: &BTreeMap<String, String>,
+) -> Vec<ScipAssertionViolation> {
+    let sources_opt = (!sources.is_empty()).then_some(sources);
+    let mut violations = Vec::new();
+    for rule in rules {
+        for ep in discover_entrypoints_for_rule(rule, graph, sources_opt, None) {
+            violations.extend(evaluate_single_entrypoint(rule, &ep, graph));
+        }
+    }
+    violations
+}
+
 /// Evaluate `rules` (`RISK-019-SCIP` `scip_path_assertion`) across `head_graph` and optional
-/// `base_graph`, tagging whether each `HEAD` violation is newly introduced relative to `BASE`.
-pub fn evaluate_scip_assertions_diff(
+/// `base_graph`, optionally pruning evaluated entrypoints to the reverse diff-cone of
+/// `changed_files_opt` (within `max_hops`) to scale to large monorepos without missing
+/// caller regressions.
+pub fn evaluate_scip_assertions_diff_with_changed_files(
     rules: &[ScipPathAssertionRule],
     base_graph_opt: Option<&ScipCallGraph>,
     head_graph: &ScipCallGraph,
-    base_sources_opt: Option<&BTreeMap<String, String>>,
-    head_sources_opt: Option<&BTreeMap<String, String>>,
+    base_sources: &BTreeMap<String, String>,
+    head_sources: &BTreeMap<String, String>,
+    changed_files_opt: Option<&BTreeSet<String>>,
 ) -> ScipAssertionReport {
+    let base_sources_opt = (!base_sources.is_empty()).then_some(base_sources);
+    let head_sources_opt = (!head_sources.is_empty()).then_some(head_sources);
+
+    let active_changed = changed_files_opt.filter(|cf| !cf.is_empty());
+    let max_rule_hops = rules
+        .iter()
+        .map(|r| r.max_hops.clamp(1, MAX_SCIP_ASSERTION_HOPS))
+        .max()
+        .unwrap_or(MAX_SCIP_ASSERTION_HOPS);
+
+    let (cone_opt, head_files_opt, base_files_opt) = if let Some(cf) = active_changed {
+        let mut combined_cone = compute_graph_reverse_diff_cone(head_graph, cf, max_rule_hops);
+        if let Some(bg) = base_graph_opt {
+            combined_cone.extend(compute_graph_reverse_diff_cone(bg, cf, max_rule_hops));
+        }
+        let head_files = collect_affected_files_for_cone(head_graph, cf, &combined_cone);
+        let base_files = base_graph_opt
+            .map(|bg| collect_affected_files_for_cone(bg, cf, &combined_cone));
+        (Some(combined_cone), Some(head_files), base_files)
+    } else {
+        (None, None, None)
+    };
+
+    let entrypoint_in_cone = |ep: &DiscoveredEntrypoint| -> bool {
+        let (Some(cf), Some(cone)) = (active_changed, cone_opt.as_ref()) else {
+            return true;
+        };
+        cf.contains(&ep.file_path) || ep.seed_nodes.iter().any(|s| cone.contains(s))
+    };
+
     let mut base_signatures: BTreeSet<(String, String, String, String)> = BTreeSet::new();
     if let Some(bg) = base_graph_opt {
         for rule in rules {
-            for ep in discover_entrypoints_for_rule(rule, bg, base_sources_opt) {
+            for ep in discover_entrypoints_for_rule(
+                rule,
+                bg,
+                base_sources_opt,
+                base_files_opt.as_ref(),
+            ) {
+                if !entrypoint_in_cone(&ep) {
+                    continue;
+                }
                 for v in evaluate_single_entrypoint(rule, &ep, bg) {
                     let kind_tag = match v.kind {
                         ScipAssertionViolationKind::MissingMustReachAny => "MISSING_GUARD",
@@ -1030,7 +1244,15 @@ pub fn evaluate_scip_assertions_diff(
     let mut base_preexisting_count = 0usize;
 
     for rule in rules {
-        let eps = discover_entrypoints_for_rule(rule, head_graph, head_sources_opt);
+        let eps: Vec<DiscoveredEntrypoint> = discover_entrypoints_for_rule(
+            rule,
+            head_graph,
+            head_sources_opt,
+            head_files_opt.as_ref(),
+        )
+        .into_iter()
+        .filter(|ep| entrypoint_in_cone(ep))
+        .collect();
         entrypoints_checked += eps.len();
         for ep in eps {
             for mut v in evaluate_single_entrypoint(rule, &ep, head_graph) {
@@ -1059,4 +1281,24 @@ pub fn evaluate_scip_assertions_diff(
         head_violations,
         base_preexisting_count,
     }
+}
+
+/// Evaluate `rules` (`RISK-019-SCIP` `scip_path_assertion`) across `head_graph` and optional
+/// `base_graph`, tagging whether each `HEAD` violation is newly introduced relative to `BASE`.
+pub fn evaluate_scip_assertions_diff(
+    rules: &[ScipPathAssertionRule],
+    base_graph_opt: Option<&ScipCallGraph>,
+    head_graph: &ScipCallGraph,
+    base_sources_opt: Option<&BTreeMap<String, String>>,
+    head_sources_opt: Option<&BTreeMap<String, String>>,
+) -> ScipAssertionReport {
+    let empty = BTreeMap::new();
+    evaluate_scip_assertions_diff_with_changed_files(
+        rules,
+        base_graph_opt,
+        head_graph,
+        base_sources_opt.unwrap_or(&empty),
+        head_sources_opt.unwrap_or(&empty),
+        None,
+    )
 }

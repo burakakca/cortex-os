@@ -415,6 +415,20 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3d52eff69cd5e647efe296129160853a42795992097e8af39800e1060caeea9b"
 
 [[package]]
+name = "cortex-admin"
+version = "3.4.1"
+dependencies = [
+ "anyhow",
+ "blake3",
+ "cortex-core",
+ "libc",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "serde_yaml",
+]
+
+[[package]]
 name = "cortex-cli"
 version = "3.4.1"
 dependencies = [
@@ -427,6 +441,7 @@ dependencies = [
  "candle-core",
  "candle-nn",
  "clap",
+ "cortex-admin",
  "cortex-core",
  "libc",
  "mimalloc",

@@ -53,6 +53,10 @@ pub struct RecallArgs {
     #[arg(long = "token-budget", default_value_t = 2048)]
     pub token_budget: usize,
 
+    /// Filter and boost memories scoped to matching workspace relative path globs (`P1-4`).
+    #[arg(long = "active-path")]
+    pub active_paths: Vec<String>,
+
     /// Explicit UDS socket path override.
     #[arg(long)]
     pub socket: Option<PathBuf>,
@@ -71,6 +75,10 @@ pub struct StatusArgs {
     /// Workspace directory used to resolve `ws_cap.token` (defaults to current working directory).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+
+    /// Filter and boost memories scoped to matching workspace relative path globs (`P1-4`).
+    #[arg(long = "active-path")]
+    pub active_paths: Vec<String>,
 
     /// Explicit UDS socket path override.
     #[arg(long)]
@@ -126,4 +134,72 @@ pub enum ToolchainSubcommand {
         #[arg(long)]
         json: bool,
     },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct TuiArgs {
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long = "events-db")]
+    pub events_db: Option<PathBuf>,
+    #[arg(long, default_value_t = 30)]
+    pub days: u32,
+    /// Print single ANSI-free snapshot report and exit immediately.
+    #[arg(long)]
+    pub snapshot: bool,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct UiArgs {
+    #[arg(long, default_value = "127.0.0.1")]
+    pub host: String,
+    #[arg(long, default_value_t = 7733)]
+    pub port: u16,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long = "events-db")]
+    pub events_db: Option<PathBuf>,
+    #[arg(long = "webauthn-store")]
+    pub webauthn_store: Option<PathBuf>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct StatsArgs {
+    #[command(subcommand)]
+    pub action: StatsSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum StatsSubcommand {
+    /// Summarize FinOps token usage and deduplication savings from `events.sqlite`.
+    Tokens {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long = "events-db")]
+        events_db: Option<PathBuf>,
+        #[arg(long, default_value_t = 30)]
+        days: u32,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct GcArgs {
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long = "events-db")]
+    pub events_db: Option<PathBuf>,
+    #[arg(long, default_value_t = 90)]
+    pub days: u32,
+    #[arg(long)]
+    pub json: bool,
 }
