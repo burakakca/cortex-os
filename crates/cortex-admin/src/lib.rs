@@ -1,0 +1,13 @@
+//! Read-only administrative query layer for `cortex tui`, `cortex ui`, `cortex stats tokens`,
+//! and `cortex serve` admin IPC endpoints.
+
+#![forbid(unsafe_code)]
+
+pub mod dto;
+pub mod queries;
+
+pub use dto::{
+    AdminFinOpsReport, AdminGovernanceEventItem, AdminNodeItem, AdminOverviewSnapshot,
+    AdminPendingHitlItem, AdminRuleItem, AdminViolationHeatmapRow,
+};
+pub use queries::AdminReadStore;

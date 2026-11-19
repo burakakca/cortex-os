@@ -3,14 +3,19 @@
 
 #![forbid(unsafe_code)]
 
+use super::rpc_admin::{
+    handle_admin_events, handle_admin_nodes, handle_admin_overview, handle_admin_pending_hitl,
+    handle_admin_rules, handle_admin_token_stats, handle_promote_challenge,
+    handle_promote_commit,
+};
 use super::rpc_handlers::execute_recall_context;
 use super::{AuthenticatedSession, DaemonConfig, DaemonState};
 use crate::ipc::{
     activate_launchd_listener, bind_unix_socket_0600, constant_time_eq, notify_systemd_ready,
     read_ws_cap_token_file, resolve_authorized_namespace, resolve_client_egress_mode,
-    resolve_logical_workspace_namespace, try_activate_systemd_listen_fds, verify_stream_peer_uid,
-    DaemonStatusResponse, FramedUdsConn, HelloAck, HelloFrame, IpcRequest, IpcResponse,
-    SCHEMA_VERSION,
+    resolve_logical_workspace_namespace, try_activate_systemd_listen_fds,
+    verify_stream_peer_credentials, DaemonStatusResponse, FramedUdsConn, HelloAck, HelloFrame,
+    IpcRequest, IpcResponse, SCHEMA_VERSION,
 };
 use crate::runtime_init::active_quant_profile_id;
 use std::fs;
@@ -131,13 +136,14 @@ pub fn validate_hello_frame(
         bound_namespace,
         effective_egress_mode,
         origin_trace_id,
+        peer_pid: None,
     })
 }
 
 async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
-    if verify_stream_peer_uid(&stream).is_err() {
+    let Ok(peer_creds) = verify_stream_peer_credentials(&stream) else {
         return;
-    }
+    };
 
     let mut conn = FramedUdsConn::new(stream);
     let mut session: Option<AuthenticatedSession> = None;
@@ -150,7 +156,8 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
 
         match (&session, next_msg) {
             (None, IpcRequest::Hello(hello)) => match validate_hello_frame(&hello, &state) {
-                Ok(verified) => {
+                Ok(mut verified) => {
+                    verified.peer_pid = peer_creds.pid;
                     let ack = HelloAck {
                         ok: true,
                         effective_egress_mode: verified.effective_egress_mode.to_string(),
@@ -341,6 +348,92 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                             message: msg.to_string(),
                         },
                     }
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::AdminOverview) => {
+                let resp = match handle_admin_overview(&state, sess) {
+                    Ok(ok) => IpcResponse::AdminOverview(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::AdminPendingHitl { limit }) => {
+                let resp = match handle_admin_pending_hitl(&state, sess, limit.unwrap_or(50)) {
+                    Ok(ok) => IpcResponse::AdminPendingHitl(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::AdminNodes(req)) => {
+                let resp = match handle_admin_nodes(&state, sess, &req) {
+                    Ok(ok) => IpcResponse::AdminNodes(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::AdminRules) => {
+                let resp = match handle_admin_rules(&state, sess) {
+                    Ok(ok) => IpcResponse::AdminRules(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::AdminEvents(req)) => {
+                let resp = match handle_admin_events(&state, sess, &req) {
+                    Ok(ok) => IpcResponse::AdminEvents(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::AdminTokenStats(req)) => {
+                let resp = match handle_admin_token_stats(&state, sess, &req) {
+                    Ok(ok) => IpcResponse::AdminTokenStats(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::PromoteChallenge(req)) => {
+                let resp = match handle_promote_challenge(
+                    &state,
+                    sess,
+                    sess.peer_pid,
+                    &state.promote_challenges,
+                    &req,
+                ) {
+                    Ok(ok) => IpcResponse::PromoteChallenge(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
+                };
+                if conn.send_frame(&resp).await.is_err() {
+                    return;
+                }
+            }
+            (Some(sess), IpcRequest::PromoteCommit(req)) => {
+                let resp = match handle_promote_commit(
+                    &state,
+                    sess,
+                    sess.peer_pid,
+                    &state.promote_challenges,
+                    None,
+                    &[],
+                    &req,
+                ) {
+                    Ok(ok) => IpcResponse::PromoteCommit(ok),
+                    Err((code, message)) => IpcResponse::Error { code, message },
                 };
                 if conn.send_frame(&resp).await.is_err() {
                     return;

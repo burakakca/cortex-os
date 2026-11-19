@@ -451,6 +451,7 @@ fn ac01_4_hello_gate_worktree_submodule_bola_egress_and_xml_escaping() {
                 namespace: None,
                 token_budget: 1024,
                 session_id: None,
+                active_paths: Vec::new(),
             }))
             .await
             .expect("send unauth recall");

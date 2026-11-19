@@ -148,11 +148,24 @@ impl IpcClient {
         token_budget: usize,
         session_id: Option<String>,
     ) -> io::Result<RecallContextResponse> {
+        self.recall_context_with_paths(query, namespace, token_budget, session_id, Vec::new())
+            .await
+    }
+
+    pub async fn recall_context_with_paths(
+        &mut self,
+        query: impl Into<String>,
+        namespace: Option<String>,
+        token_budget: usize,
+        session_id: Option<String>,
+        active_paths: Vec<String>,
+    ) -> io::Result<RecallContextResponse> {
         let req = IpcRequest::RecallContext(RecallContextRequest {
             query: query.into(),
             namespace,
             token_budget,
             session_id,
+            active_paths,
         });
         match self.call_rpc(req, self.timeout).await? {
             IpcResponse::RecallContext(out) => Ok(out),

@@ -1,0 +1,268 @@
+//! Administrative CLI implementations for `cortex tui`, `cortex ui`, `cortex stats tokens`,
+//! and `cortex gc`.
+
+#![forbid(unsafe_code)]
+
+use super::common::{resolve_cortex_home_dir, resolve_workspace_or_cwd};
+use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::runtime_init::build_tokio_runtime;
+use crate::tui::{run_tui_interactive, run_tui_snapshot};
+use crate::ui::{start_ui_server, validate_loopback_bind_addr, UiServerConfig};
+use cortex_admin::AdminReadStore;
+use std::path::PathBuf;
+use std::process::ExitCode;
+
+fn resolve_read_paths(
+    workspace: Option<PathBuf>,
+    db: Option<PathBuf>,
+    events_db: Option<PathBuf>,
+) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    let ws = resolve_workspace_or_cwd(workspace)?;
+    let cortex_home = resolve_cortex_home_dir();
+    let cortex_db = db.unwrap_or_else(|| cortex_home.join("cortex.sqlite"));
+    let ev_db = events_db.unwrap_or_else(|| {
+        cortex_db
+            .parent()
+            .map(|p| p.join("events.sqlite"))
+            .filter(|p| p.exists())
+            .unwrap_or_else(|| cortex_home.join("events.sqlite"))
+    });
+    Ok((ws, cortex_db, ev_db))
+}
+
+pub fn run_tui_cli_impl(
+    workspace: Option<PathBuf>,
+    db: Option<PathBuf>,
+    events_db: Option<PathBuf>,
+    snapshot: bool,
+    days: u32,
+    emit_json: bool,
+) -> ExitCode {
+    let (ws, cortex_db, ev_db) = match resolve_read_paths(workspace, db, events_db) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cortex tui error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    if snapshot || emit_json {
+        let store = match AdminReadStore::open(&cortex_db, Some(&ev_db), Some(&ws)) {
+            Ok(s) => s,
+            Err(e) => {
+                eprintln!("cortex tui open failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
+        match run_tui_snapshot(&store, days, emit_json) {
+            Ok(rendered) => {
+                print!("{rendered}");
+                if !rendered.ends_with('\n') {
+                    println!();
+                }
+                ExitCode::from(EXIT_OK)
+            }
+            Err(e) => {
+                eprintln!("cortex tui snapshot failed: {e}");
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            }
+        }
+    } else {
+        match run_tui_interactive(&cortex_db, Some(&ev_db), Some(&ws), days) {
+            Ok(()) => ExitCode::from(EXIT_OK),
+            Err(e) => {
+                eprintln!("cortex tui failed: {e}");
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            }
+        }
+    }
+}
+
+pub fn run_ui_cli_impl(
+    host: String,
+    port: u16,
+    workspace: Option<PathBuf>,
+    db: Option<PathBuf>,
+    events_db: Option<PathBuf>,
+    webauthn_store: Option<PathBuf>,
+) -> ExitCode {
+    if let Err(msg) = validate_loopback_bind_addr(&host, port) {
+        eprintln!("cortex ui security error: {msg}");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
+    let (ws, cortex_db, ev_db) = match resolve_read_paths(workspace, db, events_db) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cortex ui error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    if !cortex_db.exists() {
+        eprintln!(
+            "cortex ui error: cortex.sqlite not found at {}",
+            cortex_db.display()
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
+    let webauthn_path = webauthn_store.unwrap_or_else(|| {
+        cortex_db
+            .parent()
+            .map(|p| p.join("webauthn_creds.json"))
+            .unwrap_or_else(|| resolve_cortex_home_dir().join("webauthn_creds.json"))
+    });
+
+    let rt = match build_tokio_runtime(2) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cortex ui tokio runtime failed: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let cfg = UiServerConfig {
+        host,
+        port,
+        cortex_db_path: cortex_db,
+        events_db_path: Some(ev_db),
+        workspace_root: ws,
+        webauthn_store_path: Some(webauthn_path),
+    };
+
+    let res = rt.block_on(async move {
+        let handle = start_ui_server(cfg, None).await?;
+        let _ = tokio::signal::ctrl_c().await;
+        handle.signal_shutdown();
+        handle.wait().await;
+        Ok::<(), String>(())
+    });
+
+    match res {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(e) => {
+            eprintln!("cortex ui server failed: {e}");
+            ExitCode::from(CanonicalExitCode::SandboxUnavailable)
+        }
+    }
+}
+
+pub fn run_stats_tokens_cli_impl(
+    workspace: Option<PathBuf>,
+    db: Option<PathBuf>,
+    events_db: Option<PathBuf>,
+    days: u32,
+    emit_json: bool,
+) -> ExitCode {
+    let (ws, cortex_db, ev_db) = match resolve_read_paths(workspace, db, events_db) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("cortex stats tokens error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    let store = match AdminReadStore::open(&cortex_db, Some(&ev_db), Some(&ws)) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("cortex stats tokens open failed: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    let report = match store.finops_report(days) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("cortex stats tokens query failed: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    if emit_json {
+        match serde_json::to_string(&report) {
+            Ok(j) => println!("{j}"),
+            Err(e) => {
+                eprintln!("cortex stats tokens JSON encode failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    } else {
+        let st = &report.token_stats;
+        println!(
+            "CORTEX-OS FinOps Token Report ({} days):\n  \
+             Invocations:        {}\n  \
+             Estimated tokens:   {}\n  \
+             Saved (dedup):      {}\n  \
+             Est. USD saved:     ${:.4} (@$3/1M)\n  \
+             Truncated calls:    {}\n  \
+             Governance denials: {}",
+            st.days,
+            st.total_invocations,
+            st.total_estimated_tokens,
+            st.total_saved_tokens_dedup,
+            report.estimated_usd_saved_at_3_per_m,
+            st.truncated_invocations,
+            st.governance_denials,
+        );
+        for s in &report.top_surfaces {
+            println!(
+                "  surface={:<24} calls={:<6} est_tok={:<8} saved_dedup={:<8} trunc={}",
+                s.surface,
+                s.invocations,
+                s.estimated_tokens,
+                s.saved_tokens_dedup,
+                s.truncated_count
+            );
+        }
+    }
+    ExitCode::from(EXIT_OK)
+}
+
+pub fn run_gc_cli_impl(
+    db: Option<PathBuf>,
+    events_db: Option<PathBuf>,
+    retention_days: u32,
+    emit_json: bool,
+) -> ExitCode {
+    let cortex_home = resolve_cortex_home_dir();
+    let cortex_db = db.unwrap_or_else(|| cortex_home.join("cortex.sqlite"));
+    let ev_db = events_db.or_else(|| {
+        let sibling = cortex_db
+            .parent()
+            .map(|p| p.join("events.sqlite"))
+            .filter(|p| p.exists());
+        sibling.or_else(|| {
+            let home_ev = cortex_home.join("events.sqlite");
+            if home_ev.exists() {
+                Some(home_ev)
+            } else {
+                None
+            }
+        })
+    });
+
+    match cortex_core::db::maintenance::run_cortex_gc(&cortex_db, ev_db.as_deref(), retention_days)
+    {
+        Ok(report) => {
+            if emit_json {
+                match serde_json::to_string(&report) {
+                    Ok(j) => println!("{j}"),
+                    Err(e) => {
+                        eprintln!("cortex gc JSON encode failed: {e}");
+                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                    }
+                }
+            } else {
+                println!(
+                    "cortex gc complete (retention_days={retention_days}): {report:?}"
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex gc failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+    }
+}

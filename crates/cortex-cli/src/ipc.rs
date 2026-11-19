@@ -4,10 +4,12 @@
 #![deny(unsafe_op_in_unsafe_fn)]
 
 pub mod client;
+pub mod peer_process;
 pub mod protocol;
 pub mod transport;
 
 pub use client::*;
+pub use peer_process::*;
 pub use protocol::*;
 pub use transport::*;
 

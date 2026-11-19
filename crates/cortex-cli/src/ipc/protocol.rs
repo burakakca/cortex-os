@@ -2,6 +2,13 @@
 
 #![forbid(unsafe_code)]
 
+use crate::serve::rpc_admin::{
+    AdminEventsPayload, AdminEventsRequest, AdminNodesRequest, AdminTokenStatsRequest,
+    PromoteChallengeRequest, PromoteChallengeResponse, PromoteCommitRequest, PromoteCommitResponse,
+};
+use cortex_admin::{
+    AdminFinOpsReport, AdminNodeItem, AdminOverviewSnapshot, AdminPendingHitlItem, AdminRuleItem,
+};
 use serde::{Deserialize, Serialize};
 
 const fn default_token_budget() -> usize {
@@ -48,6 +55,8 @@ pub struct RecallContextRequest {
     pub token_budget: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub session_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub active_paths: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -197,11 +206,22 @@ pub enum IpcRequest {
     SocraticExplain(SocraticRequest),
     IngestTranscript(IngestTranscriptRequest),
     RunScip(RunScipRequest),
+    AdminOverview,
+    AdminPendingHitl {
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    AdminNodes(AdminNodesRequest),
+    AdminRules,
+    AdminEvents(AdminEventsRequest),
+    AdminTokenStats(AdminTokenStatsRequest),
+    PromoteChallenge(PromoteChallengeRequest),
+    PromoteCommit(PromoteCommitRequest),
     Status,
     Shutdown,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "kind", content = "data", rename_all = "snake_case")]
 pub enum IpcResponse {
     Hello(HelloAck),
@@ -211,6 +231,14 @@ pub enum IpcResponse {
     SocraticExplain(SocraticResponse),
     IngestTranscript(IngestTranscriptResponse),
     RunScip(RunScipResponse),
+    AdminOverview(AdminOverviewSnapshot),
+    AdminPendingHitl(Vec<AdminPendingHitlItem>),
+    AdminNodes(Vec<AdminNodeItem>),
+    AdminRules(Vec<AdminRuleItem>),
+    AdminEvents(AdminEventsPayload),
+    AdminTokenStats(AdminFinOpsReport),
+    PromoteChallenge(PromoteChallengeResponse),
+    PromoteCommit(PromoteCommitResponse),
     Status(DaemonStatusResponse),
     ShuttingDown,
     Error { code: String, message: String },
