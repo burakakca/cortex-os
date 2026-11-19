@@ -1,0 +1,16 @@
+# Benchmark/test fixture: eval/policy-rules/risk-019-scip.yml
+# Demo Tier 2 SCIP reachability contract for a TypeScript web app, used by the EP-05 suite
+# and `eval/sprint5_pr_benchmark.json`. Not part of CORTEX-OS's own live governance policy.
+id: "RISK-019-SCIP"
+type: "scip_path_assertion"
+severity: "block"
+entrypoints:
+  - file_glob: "src/**/routes*.ts"
+    pattern: "router.$METHOD($PATH, $$$HANDLERS)"
+must_reach_any:
+  - symbol_glob: "*::requireAuth(*)"
+  - symbol_glob: "*::verifySession(*)"
+must_not_reach:
+  - symbol_glob: "*::rawSqlQuery(*)"
+follow_implementations: true
+max_hops: 5

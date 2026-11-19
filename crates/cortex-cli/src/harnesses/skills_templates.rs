@@ -1,0 +1,304 @@
+//! Canonical English governance rule & progressive-disclosure `SKILL.md` templates (`D4`, `D8`, `D12`, `D13`).
+//!
+//! Keeps always-loaded rule files compact (`<= 2.4 KB`) while packaging multi-step operational
+//! workflows into on-demand `SKILL.md` bundles (`cortex-workflow`, `cortex-adr-and-decisions`,
+//! `cortex-diagnostics`).
+
+#![forbid(unsafe_code)]
+
+use crate::harnesses::io_safe::{
+    ensure_real_dir, read_regular_utf8_nofollow, verify_cortex_bin_spec, write_regular_nofollow,
+};
+use crate::harnesses::{BootstrapOptions, HarnessId};
+use serde_json::{json, Value};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// The 3 canonical progressive-disclosure CORTEX-OS skill bundle directory names.
+pub const CORE_SKILL_NAMES: [&str; 3] = [
+    "cortex-workflow",
+    "cortex-adr-and-decisions",
+    "cortex-diagnostics",
+];
+
+const CORE_GOVERNANCE_BODY_SOCRATIC: &str = concat!(
+    "## Proactive Cognitive & Epistemic Gates\n",
+    "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Before agreeing to or coding any hard-to-reverse architecture, schema, auth, multi-tenancy, or trust-boundary change, proactively call `cortex_steelman_challenge` via `cortex-os` MCP and address its blind-spot rubric.\n",
+    "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** When explaining unfamiliar architecture, concurrency, or flagged growth-domain code, proactively call `cortex_socratic_explain` to anchor explanations to verified `mastery` domains and SCIP symbols.\n",
+    "- **Standing Team Rules (`cortex_teach_rule`):** When the user states a persistent project rule or prohibition (e.g., \"from now on always/never ...\"), stage it via `cortex_teach_rule` (`PROVISIONAL`) and share the `mutation_id` so the human can run `cortex approve <MUTATION_ID>` in `/dev/tty`. Never claim `HUMAN_VERIFIED` from an agent turn.\n\n",
+    "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
+    "- **Protected Paths:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, `~/.cortex/**`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
+    "- **Zero Inline Suppressions & Zero Workarounds:** Never add `// cortex",
+    "-ignore` or `// ast-grep",
+    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|init|bootstrap` or `gh pr edit` approval labels from agent shells. On any hook denial, stop immediately without workarounds and consult `cortex-workflow`, `cortex-adr-and-decisions`, or `cortex-diagnostics` skills.\n"
+);
+
+const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
+    "## Proactive Cognitive & Epistemic Gates (`--profile lean`)\n",
+    "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Before agreeing to or coding any hard-to-reverse architecture, schema, auth, multi-tenancy, or trust-boundary change, proactively call `cortex_steelman_challenge` via `cortex-os` MCP and address its blind-spot rubric.\n",
+    "- **Standing Team Rules (`cortex_teach_rule`):** When the user states a persistent project rule or prohibition, stage it via `cortex_teach_rule` (`PROVISIONAL`) and share `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`. Call `cortex_socratic_explain` only when explicitly requested. Never claim `HUMAN_VERIFIED` from an agent turn.\n\n",
+    "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
+    "- **Protected Paths:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, `~/.cortex/**`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
+    "- **Zero Inline Suppressions & Zero Workarounds:** Never add `// cortex",
+    "-ignore` or `// ast-grep",
+    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|init|bootstrap` or `gh pr edit` approval labels from agent shells. On any hook denial, stop immediately without workarounds and consult `cortex-workflow`, `cortex-adr-and-decisions`, or `cortex-diagnostics` skills.\n"
+);
+
+pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
+    "# CORTEX-OS Workspace Governance Rules (Google Antigravity)\n\n",
+    "Follow these non-negotiable engineering safeguards across Google Antigravity (`agy` CLI, Antigravity IDE, and Antigravity 2.0 — powered by Gemini models):\n\n",
+    "## Proactive Cognitive & Epistemic Gates\n",
+    "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Before agreeing to or coding any hard-to-reverse architecture, schema, auth, multi-tenancy, or trust-boundary change, proactively call `cortex_steelman_challenge` via `cortex-os` MCP and address its blind-spot rubric.\n",
+    "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** When explaining unfamiliar architecture, concurrency, or flagged growth-domain code, proactively call `cortex_socratic_explain` to anchor explanations to verified `mastery` domains and SCIP symbols.\n",
+    "- **Standing Team Rules (`cortex_teach_rule`):** When the user states a persistent project rule or prohibition, stage it via `cortex_teach_rule` (`PROVISIONAL`) and share `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`. Never claim `HUMAN_VERIFIED` from an agent turn.\n\n",
+    "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
+    "- **Protected Paths:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, `~/.cortex/**`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
+    "- **Zero Inline Suppressions & Zero Workarounds:** Never add `// cortex",
+    "-ignore` or `// ast-grep",
+    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|init|bootstrap` or `gh pr edit` approval labels from agent shells. On any hook denial, stop without workarounds.\n"
+);
+
+pub const CLAUDE_RULES_MD: &str = concat!(
+    "# CORTEX-OS Workspace Governance Rules (Claude Code)\n\n",
+    "Follow these non-negotiable engineering safeguards across Claude Code (`claude`) sessions:\n\n",
+    "## Proactive Cognitive & Epistemic Gates\n",
+    "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Proactively call `cortex_steelman_challenge` via `cortex-os` MCP before irreversible architecture, schema, or auth changes.\n",
+    "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Proactively call `cortex_socratic_explain` to bridge verified `mastery` domains and SCIP symbols.\n",
+    "- **Standing Team Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
+    "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
+    "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
+    "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
+    "-ignore` or `// ast-grep",
+    "-ignore` without human approval, and never run mutating `cortex` governance commands or `gh pr edit` bypass labels.\n"
+);
+
+pub const CURSOR_RULES_MDC: &str = concat!(
+    "---\n",
+    "description: CORTEX-OS Workspace Governance, Cognitive Gates & Tamper Prohibitions\n",
+    "alwaysApply: true\n",
+    "---\n\n",
+    "# CORTEX-OS Workspace Governance Rules (Cursor)\n\n",
+    "Follow these non-negotiable engineering safeguards across Cursor Agent sessions:\n\n",
+    "## Proactive Cognitive & Epistemic Gates\n",
+    "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Proactively call `cortex_steelman_challenge` via `cortex-os` MCP before irreversible architecture, schema, or auth changes.\n",
+    "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Proactively call `cortex_socratic_explain` to bridge verified `mastery` domains and SCIP symbols.\n",
+    "- **Standing Team Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
+    "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
+    "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
+    "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
+    "-ignore` or `// ast-grep",
+    "-ignore` without human approval, and never run mutating `cortex` governance commands or `gh pr edit` bypass labels.\n"
+);
+
+pub const GEMINI_RULES_MD: &str = concat!(
+    "# CORTEX-OS Workspace Governance Rules (Gemini Legacy Enterprise/Vertex)\n\n",
+    "Note: Classic consumer Gemini CLI retired June 18, 2026 in favor of Google Antigravity (`agy`). Follow these safeguards in legacy enterprise/Vertex `gemini` sessions:\n\n",
+    "## Proactive Cognitive & Epistemic Gates\n",
+    "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Proactively call `cortex_steelman_challenge` before irreversible architecture, schema, or auth changes.\n",
+    "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Proactively call `cortex_socratic_explain` to bridge verified `mastery` domains and SCIP symbols.\n",
+    "- **Standing Team Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
+    "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
+    "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
+    "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
+    "-ignore` or `// ast-grep",
+    "-ignore` without human approval.\n"
+);
+
+pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
+    "---\n",
+    "name: cortex-workflow\n",
+    "description: CORTEX-OS governance workflow for handling PreToolUse/Stop hook denials (EXIT 78/79), staging rules via cortex_teach_rule for human /dev/tty cortex approve, and fixing Tier 1 AST violations without inline suppressions.\n",
+    "---\n\n",
+    "# CORTEX-OS Governance Workflow\n\n",
+    "## 1. Zero-Workaround Rule on Hook Denials (`EXIT 78` / `79`)\n",
+    "- When a tool call returns `POLICY_TAMPER_DETECTED` or `SUPPRESSION_BYPASS_REQUIRES_APPROVAL`, **STOP IMMEDIATELY**.\n",
+    "- Never attempt Python/Node one-liners, shell redirections, symlinks, patches, or alternative MCP tools to bypass the guard.\n",
+    "- Explain which governance boundary was hit and ask the human user to perform the change or grant approval (`cortex:policy-approved` / `cortex:suppression-approved` on the PR) in their own terminal.\n\n",
+    "## 2. Human-in-the-Loop (`HITL`) Rule Promotion\n",
+    "1. Call `cortex_teach_rule` (`title`, `body`, `reversibility`) via MCP to stage the candidate as `PROVISIONAL`.\n",
+    "2. Present the returned `mutation_id` to the user and ask them to run in their interactive terminal:\n",
+    "   ```sh\n   cortex approve <MUTATION_ID>\n   ```\n",
+    "3. Never invoke `cortex approve`, `cortex decide`, `cortex adr`, `cortex init`, `cortex bootstrap`, or `gh pr edit --add-label` from an agent shell tool.\n\n",
+    "## 3. Loop-Free `Stop` Gate Remediation\n",
+    "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
+    "- Fix the code structure directly (e.g., parameterized SQL, restored auth guard); never insert inline suppression comments.\n"
+);
+
+pub const SKILL_CORTEX_ADR_MD: &str = concat!(
+    "---\n",
+    "name: cortex-adr-and-decisions\n",
+    "description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting PROVISIONAL ADRs in docs/adr/, and preparing human /dev/tty cortex decide and cortex adr stamp commands.\n",
+    "---\n\n",
+    "# CORTEX-OS ADR & Architectural Decision Workflow\n\n",
+    "## 1. Pre-Decision Recall & Steelman Gate\n",
+    "1. Call `recall_context` with the subsystem/topic to inspect active `HUMAN_VERIFIED` / `CONSTITUTIONAL` rules and `<revoked_decisions>`.\n",
+    "2. For any `one_way_door` decision (schema, auth, cryptography, public API, multi-tenancy), call `cortex_steelman_challenge` FIRST and address every returned blind spot explicitly.\n\n",
+    "## 2. Drafting `PROVISIONAL` ADRs Safely\n",
+    "- Never write to `_cortex/decisions/**` (protected by `EXIT 78`).\n",
+    "- When asked to draft an ADR file, create `docs/adr/ADR-XXXX-<slug>.md` with `epistemic_status: \"PROVISIONAL\"` in YAML frontmatter.\n\n",
+    "## 3. Human `/dev/tty` Verification Handoff\n",
+    "- Provide the exact terminal commands for the human maintainer to seal the decision via `/dev/tty` PIN verification:\n",
+    "  ```sh\n",
+    "  cortex decide --title \"<TITLE>\" --body \"<SUMMARY>\" --reversibility one_way_door --sensitivity shareable\n",
+    "  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged\n",
+    "  ```\n"
+);
+
+pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
+    "---\n",
+    "name: cortex-diagnostics\n",
+    "description: Troubleshooting CORTEX-OS agent setups including exit status 127 (cortex missing from PATH), offline cortex serve UDS socket stateless fallback, and cortex doctor DOC-01..DOC-09 exit codes.\n",
+    "---\n\n",
+    "# CORTEX-OS Diagnostics & Environment Troubleshooting\n\n",
+    "## 1. Fixing `exit status 127` (`cortex: command not found`)\n",
+    "- Do NOT edit `.agents/plugins/cortex-os/hooks.json` or copy binaries into system paths from an agent tool.\n",
+    "- Ask the user to install `cortex` onto their `PATH` (or pin the binary path) and reload their IDE/CLI:\n",
+    "  ```sh\n",
+    "  install -m 0755 ./target/release/cortex ~/.local/bin/cortex\n",
+    "  cortex bootstrap --target all --pin-bin ~/.local/bin/cortex\n",
+    "  ```\n\n",
+    "## 2. Offline `cortex serve` UDS Socket\n",
+    "- When `[CORTEX-OS: daemon offline — stateless Git snapshot active]` appears, hooks are serving read-only `_genesis/constitution.yaml` and stamped `docs/adr/*.md` without SQLite.\n",
+    "- Ask the user to start the local daemon (`cortex serve`) or verify health via `cortex status` and `cortex doctor`.\n\n",
+    "## 3. Canonical `cortex doctor` (`DOC-01..DOC-09`) Exit Codes\n",
+    "- `64`: Shallow clone (`.git/shallow` -> `git fetch --unshallow`) or invalid configuration.\n",
+    "- `71`: Nested macOS XNU Seatbelt detected; run SCIP via `cortex serve`.\n",
+    "- `74`: `toolchains.lock.json` `SHA-256` mismatch (`DOC-05`).\n",
+    "- `77`: Linux `bwrap` / `OverlayFS` sandbox prerequisite missing (`DOC-03`).\n",
+    "- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, or `DOC-09` third-party MCP tool-poisoning / pin mismatch.\n"
+);
+
+fn core_body(opts: &BootstrapOptions) -> &'static str {
+    if opts.lean_profile {
+        CORE_GOVERNANCE_BODY_LEAN
+    } else {
+        CORE_GOVERNANCE_BODY_SOCRATIC
+    }
+}
+
+/// Render universal AAIF root `AGENTS.md` (`<= 2.4 KB`, zero YAML frontmatter).
+pub fn render_root_agents_md(opts: &BootstrapOptions) -> String {
+    format!(
+        "# CORTEX-OS Workspace Governance Rules\n\nFollow these non-negotiable safeguards across Google Antigravity (`agy`), Claude Code, Cursor, OpenCode, Pi, Codex, and all AI coding agents in this repository:\n\n{}",
+        core_body(opts)
+    )
+}
+
+/// Render per-harness governance rules Markdown (`<= 2.4 KB`).
+pub fn render_harness_rules_md(harness: HarnessId, opts: &BootstrapOptions) -> String {
+    let body = core_body(opts);
+    match harness {
+        HarnessId::Antigravity => format!(
+            "# CORTEX-OS Workspace Governance Rules (Google Antigravity)\n\nFollow these non-negotiable safeguards across Google Antigravity (`agy` CLI, Antigravity IDE, and Antigravity 2.0 — powered by Gemini models):\n\n{body}"
+        ),
+        HarnessId::Claude => format!(
+            "# CORTEX-OS Workspace Governance Rules (Claude Code)\n\nFollow these non-negotiable safeguards across Claude Code (`claude`) sessions:\n\n{body}"
+        ),
+        HarnessId::Cursor => format!(
+            "---\ndescription: CORTEX-OS Workspace Governance, Cognitive Gates & Tamper Prohibitions\nalwaysApply: true\n---\n\n# CORTEX-OS Workspace Governance Rules (Cursor)\n\nFollow these non-negotiable safeguards across Cursor Agent sessions:\n\n{body}"
+        ),
+        HarnessId::GeminiLegacy => format!(
+            "# CORTEX-OS Workspace Governance Rules (Gemini Legacy Enterprise/Vertex)\n\nNote: Consumer Gemini CLI retired June 18, 2026 in favor of Google Antigravity (`agy`). Follow these safeguards in legacy enterprise/Vertex `gemini` sessions:\n\n{body}"
+        ),
+        HarnessId::OpenCode | HarnessId::Pi => render_root_agents_md(opts),
+    }
+}
+
+/// Look up canonical `SKILL.md` content for one of [`CORE_SKILL_NAMES`].
+pub fn render_skill_markdown(skill_name: &str) -> Option<&'static str> {
+    match skill_name {
+        "cortex-workflow" => Some(SKILL_CORTEX_WORKFLOW_MD),
+        "cortex-adr-and-decisions" => Some(SKILL_CORTEX_ADR_MD),
+        "cortex-diagnostics" => Some(SKILL_CORTEX_DIAGNOSTICS_MD),
+        _ => None,
+    }
+}
+
+/// Materialize all 3 progressive-disclosure `SKILL.md` files inside `skills_root` via `O_NOFOLLOW`.
+pub fn write_progressive_skills_bundle(skills_root: &Path) -> io::Result<Vec<PathBuf>> {
+    ensure_real_dir(skills_root)?;
+    let mut written = Vec::with_capacity(CORE_SKILL_NAMES.len());
+    for name in CORE_SKILL_NAMES {
+        if let Some(md) = render_skill_markdown(name) {
+            let skill_path = skills_root.join(name).join("SKILL.md");
+            write_regular_nofollow(&skill_path, md.as_bytes())?;
+            written.push(skill_path);
+        }
+    }
+    Ok(written)
+}
+
+/// Verify `<skills_root>/cortex-*/SKILL.md` (`O_NOFOLLOW`, `< 24 KB`) if `skills_root` exists.
+pub fn verify_progressive_skills_bundle_if_present(
+    skills_root: &Path,
+    label_prefix: &str,
+) -> Result<bool, String> {
+    match fs::symlink_metadata(skills_root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(e) => return Err(format!("DOC-08 lstat `{label_prefix}` failed: {e}")),
+        Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: DOC-08 `{label_prefix}` must be a non-symlink directory"
+            ));
+        }
+        Ok(_) => {}
+    }
+    for name in CORE_SKILL_NAMES {
+        let sdir = skills_root.join(name);
+        if let Ok(dmeta) = fs::symlink_metadata(&sdir) {
+            if dmeta.file_type().is_symlink() || !dmeta.file_type().is_dir() {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: DOC-08 `{label_prefix}/{name}` must be a non-symlink directory"
+                ));
+            }
+            let spath = sdir.join("SKILL.md");
+            let label = format!("{label_prefix}/{name}/SKILL.md");
+            let raw = read_regular_utf8_nofollow(&spath, 24 * 1024, &label)?;
+            if !raw.starts_with("---\n") || !raw.contains(&format!("name: {name}")) {
+                return Err(format!("DOC-08 `{label}` missing valid YAML frontmatter"));
+            }
+        }
+    }
+    Ok(true)
+}
+
+/// Build canonical `mcpServers.cortex-os` JSON (`cloud_llm` fail-closed) respecting `--pin-bin`.
+pub fn canonical_mcp_config_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
+    let bin = opts.resolve_cortex_bin_string()?;
+    Ok(json!({
+        "mcpServers": {
+            "cortex-os": {
+                "command": bin,
+                "args": ["mcp-stdio"],
+                "env": {
+                    "CORTEX_EGRESS_MODE": "cloud_llm"
+                }
+            }
+        }
+    }))
+}
+
+/// Default `mcpServers.cortex-os` JSON (`"command": "cortex"`).
+pub fn canonical_mcp_config_json() -> Value {
+    canonical_mcp_config_json_with_options(&BootstrapOptions::default())
+        .expect("default MCP config JSON")
+}
+
+/// Validate `mcpServers.cortex-os` inside a parsed MCP config JSON value (`DOC-08`).
+pub fn verify_standard_mcp_servers_json(val: &Value, label: &str) -> Result<(), String> {
+    let cmd = val
+        .pointer("/mcpServers/cortex-os/command")
+        .and_then(Value::as_str)
+        .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers.cortex-os.command`"))?;
+    verify_cortex_bin_spec(cmd)?;
+    let egress = val
+        .pointer("/mcpServers/cortex-os/env/CORTEX_EGRESS_MODE")
+        .and_then(Value::as_str);
+    if egress != Some("cloud_llm") {
+        return Err(format!(
+            "DOC-08 {label} must set `mcpServers.cortex-os.env.CORTEX_EGRESS_MODE` to \"cloud_llm\""
+        ));
+    }
+    Ok(())
+}

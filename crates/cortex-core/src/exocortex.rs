@@ -91,6 +91,8 @@ pub struct ConstitutionAxiom {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Constitution {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub identity: IdentityProfile,
     #[serde(default)]
     pub expertise_map: ExpertiseMap,
@@ -105,14 +107,34 @@ impl Default for Constitution {
 }
 
 impl Constitution {
-    /// Clean built-in default profile returned when `_genesis/constitution.yaml` is absent (§5.1, `AC-03.1`).
+    /// Canonical `AX-001..AX-003` statements for `lang` (`"tr"` keeps the bilingual Turkish
+    /// rendering; every other value yields the English default, `D8`).
+    pub fn default_axiom_statements(lang: &str) -> [&'static str; 3] {
+        if lang.eq_ignore_ascii_case("tr") {
+            [
+                "Dağıtık yan etkilerde idempotency key, açık timeout ve hata izolasyonu uygulanır; ödeme ve kimlik doğrulama sınırlarında ham SQL dizesi birleştirme yasaktır.",
+                "Kapalı kutu bağımlılıklar yerine açık protokoller (MCP, OIDC, OpenTelemetry) seçilir; kiracı kimliği (tenant_id) yalnızca doğrulanmış oturum bağlamından okunur.",
+                "Üç gerçek kullanım senaryosu kanıtlanmadan erken soyutlama ve genel framework yazılmaz.",
+            ]
+        } else {
+            [
+                "Distributed side effects must enforce idempotency keys, explicit timeouts, and fault isolation; raw SQL string concatenation at payment and auth boundaries is forbidden.",
+                "Prefer open protocols (MCP, OIDC, OpenTelemetry) over black-box dependencies; read tenant_id strictly from verified session context.",
+                "Do not introduce premature abstractions or generic frameworks before proving three concrete production use cases.",
+            ]
+        }
+    }
+
+    /// Clean built-in English default profile returned when `_genesis/constitution.yaml` is absent (§5.1, `AC-03.1`, `D8`).
     pub fn default_profile() -> Self {
+        let [ax1, ax2, ax3] = Self::default_axiom_statements("en");
         Self {
             version: "3.3".to_string(),
+            project_id: None,
             identity: IdentityProfile {
                 profile: "Principal-Track Full-Stack, Distributed Systems & DevOps Engineer"
                     .to_string(),
-                primary_language: "tr".to_string(),
+                primary_language: "en".to_string(),
                 preserve_english_terms: true,
             },
             expertise_map: ExpertiseMap {
@@ -144,21 +166,21 @@ impl Constitution {
             axioms: vec![
                 ConstitutionAxiom {
                     id: "AX-001".to_string(),
-                    statement: "Dağıtık yan etkilerde idempotency key, açık timeout ve hata izolasyonu uygulanır; ödeme ve kimlik doğrulama sınırlarında ham SQL dizesi birleştirme yasaktır.".to_string(),
+                    statement: ax1.to_string(),
                     reversibility: Reversibility::OneWayDoor,
                     weight: 0.98,
                     review_horizon_days: 180,
                 },
                 ConstitutionAxiom {
                     id: "AX-002".to_string(),
-                    statement: "Kapalı kutu bağımlılıklar yerine açık protokoller (MCP, OIDC, OpenTelemetry) seçilir; kiracı kimliği (tenant_id) yalnızca doğrulanmış oturum bağlamından okunur.".to_string(),
+                    statement: ax2.to_string(),
                     reversibility: Reversibility::OneWayDoor,
                     weight: 0.92,
                     review_horizon_days: 180,
                 },
                 ConstitutionAxiom {
                     id: "AX-003".to_string(),
-                    statement: "Üç gerçek kullanım senaryosu kanıtlanmadan erken soyutlama ve genel framework yazılmaz.".to_string(),
+                    statement: ax3.to_string(),
                     reversibility: Reversibility::OneWayDoor,
                     weight: 0.95,
                     review_horizon_days: 180,
@@ -188,6 +210,9 @@ impl Constitution {
         let mut out = String::with_capacity(2048);
         out.push_str("# _genesis/constitution.yaml\n");
         out.push_str(&format!("version: {}\n", yaml_quote_string(&self.version)));
+        if let Some(pid) = self.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            out.push_str(&format!("project_id: {}\n", yaml_quote_string(pid)));
+        }
         out.push_str("identity:\n");
         out.push_str(&format!(
             "  profile: {}\n",
@@ -492,8 +517,8 @@ pub const CALIBRATION_DILEMMAS: [CalibrationDilemma; 12] = [
         index: 12,
         code: "DIL-12-BILINGUAL-TERMS",
         prompt: "Primary engineering language & technical terminology:",
-        option_a: "Turkish primary narrative while preserving canonical English technical terms",
-        option_b: "English-only engineering narrative",
+        option_a: "English-only engineering narrative",
+        option_b: "Turkish primary narrative while preserving canonical English technical terms",
     },
 ];
 
@@ -504,9 +529,16 @@ pub fn calibrate_constitution_from_answers(
     profile_override: Option<&str>,
 ) -> Constitution {
     let mut base = Constitution::default_profile();
-    let lang = primary_language_override.unwrap_or(if answers[11] == 0 { "tr" } else { "en" });
+    let lang = primary_language_override.unwrap_or(if answers[11] == 0 { "en" } else { "tr" });
     base.identity.primary_language = lang.to_string();
     base.identity.preserve_english_terms = true;
+    for (axiom, statement) in base
+        .axioms
+        .iter_mut()
+        .zip(Constitution::default_axiom_statements(lang))
+    {
+        axiom.statement = statement.to_string();
+    }
     if let Some(prof) = profile_override.filter(|s| !s.trim().is_empty()) {
         base.identity.profile = prof.trim().to_string();
     }

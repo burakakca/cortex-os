@@ -1,0 +1,572 @@
+//! Dirty + Untracked Working Tree Snapshotting (`GIT_INDEX_FILE` without mutating `.git/index`)
+//! and Pre-Run `.gitignore`-Ignored Protected File Baseline Verification (`QA-Gate` `#L107`).
+
+#![forbid(unsafe_code)]
+
+use crate::ci_check::is_ci_protected_tamper_path;
+use crate::exit_codes::{
+    CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED,
+};
+use crate::ipc::constant_time_eq;
+use crate::toolchain::sha256_file;
+use crate::xml_envelope::generate_csprng_nonce_128;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+struct ScopedTempIndexFile {
+    path: PathBuf,
+}
+
+impl ScopedTempIndexFile {
+    fn prepare_from_workspace(workspace: &Path) -> Result<Self, (u8, String)> {
+        let nonce = generate_csprng_nonce_128()
+            .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
+        let idx_path = std::env::temp_dir().join(format!(
+            "cx-orch-idx-{}-{}.idx",
+            std::process::id(),
+            &nonce[..12]
+        ));
+        let _ = fs::remove_file(&idx_path);
+
+        if let Some(git_index) = resolve_git_index_file(workspace) {
+            if let Ok(meta) = fs::symlink_metadata(&git_index) {
+                if meta.file_type().is_file() {
+                    let bytes = fs::read(&git_index).map_err(|e| {
+                        (
+                            CORTEX_ERR_SHALLOW_REPO,
+                            format!("failed reading git index `{}`: {e}", git_index.display()),
+                        )
+                    })?;
+                    let mut opts = OpenOptions::new();
+                    opts.write(true)
+                        .create_new(true)
+                        .mode(0o600)
+                        .custom_flags(libc::O_NOFOLLOW);
+                    let mut f = opts.open(&idx_path).map_err(|e| {
+                        (
+                            CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                            format!("failed creating temporary GIT_INDEX_FILE: {e}"),
+                        )
+                    })?;
+                    f.write_all(&bytes).map_err(|e| {
+                        let _ = fs::remove_file(&idx_path);
+                        (
+                            CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                            format!("failed seeding temporary GIT_INDEX_FILE: {e}"),
+                        )
+                    })?;
+                }
+            }
+        }
+
+        Ok(Self { path: idx_path })
+    }
+}
+
+impl Drop for ScopedTempIndexFile {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.path);
+    }
+}
+
+fn resolve_git_index_file(workspace: &Path) -> Option<PathBuf> {
+    let dot_git = workspace.join(".git");
+    if dot_git.is_dir() {
+        return Some(dot_git.join("index"));
+    }
+    if dot_git.is_file() {
+        let raw = fs::read_to_string(&dot_git).ok()?;
+        let rest = raw.trim().strip_prefix("gitdir:")?.trim();
+        let gpath = Path::new(rest);
+        let resolved = if gpath.is_absolute() {
+            gpath.to_path_buf()
+        } else {
+            workspace.join(gpath)
+        };
+        return Some(resolved.join("index"));
+    }
+    None
+}
+
+pub(crate) fn resolve_git_meta_dir_nofollow(
+    workspace: &Path,
+    flag: &str,
+) -> Result<PathBuf, (u8, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", flag])
+        .output()
+        .map_err(|e| {
+            (
+                CORTEX_ERR_SHALLOW_REPO,
+                format!("git rev-parse {flag} failed in `{}`: {e}", workspace.display()),
+            )
+        })?;
+    if !out.status.success() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "git rev-parse {flag} failed in `{}`: {}",
+                workspace.display(),
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    let raw = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if raw.is_empty() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!("git rev-parse {flag} returned empty path"),
+        ));
+    }
+    let candidate = if Path::new(&raw).is_absolute() {
+        PathBuf::from(&raw)
+    } else {
+        workspace.join(&raw)
+    };
+    let meta = fs::symlink_metadata(&candidate).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: failed inspecting git metadata directory `{}`: {e}",
+                candidate.display()
+            ),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: git metadata path `{}` must be a real non-symlink directory",
+                candidate.display()
+            ),
+        ));
+    }
+    fs::canonicalize(&candidate).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: failed canonicalizing git metadata path `{}`: {e}",
+                candidate.display()
+            ),
+        )
+    })
+}
+
+pub(crate) fn check_not_shallow_workspace(workspace: &Path) -> Result<(), (u8, String)> {
+    let dot_git = workspace.join(".git");
+    if dot_git.join("shallow").exists() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            "CORTEX_ERR_SHALLOW_REPO: shallow repository (.git/shallow) rejected in cortex orchestrate; run `git fetch --unshallow`".to_string(),
+        ));
+    }
+    if let Ok(git_dir) = resolve_git_meta_dir_nofollow(workspace, "--git-dir") {
+        if git_dir.join("shallow").exists() {
+            return Err((
+                CORTEX_ERR_SHALLOW_REPO,
+                "CORTEX_ERR_SHALLOW_REPO: shallow linked worktree rejected".to_string(),
+            ));
+        }
+    }
+    if let Ok(common_dir) = resolve_git_meta_dir_nofollow(workspace, "--git-common-dir") {
+        if common_dir.join("shallow").exists() {
+            return Err((
+                CORTEX_ERR_SHALLOW_REPO,
+                "CORTEX_ERR_SHALLOW_REPO: shallow common git directory rejected".to_string(),
+            ));
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn resolve_task_base_oid(
+    workspace: &Path,
+    base_opt: Option<&str>,
+) -> Result<String, (u8, String)> {
+    let spec = base_opt
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD");
+    if spec.starts_with('-') || spec.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!("invalid `--base` revision `{spec}`"),
+        ));
+    }
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["rev-parse", "--verify", "--quiet", &format!("{spec}^{{commit}}")])
+        .output()
+        .map_err(|e| {
+            (
+                CORTEX_ERR_SHALLOW_REPO,
+                format!("git rev-parse failed in `{}`: {e}", workspace.display()),
+            )
+        })?;
+    if !out.status.success() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "CORTEX_ERR_SHALLOW_REPO: unable to resolve `--base` commit `{spec}` in `{}`",
+                workspace.display()
+            ),
+        ));
+    }
+    let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if oid.is_empty() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!("empty commit OID for `{spec}`"),
+        ));
+    }
+    Ok(oid)
+}
+
+fn split_nul_paths(stdout: &[u8]) -> Result<Vec<String>, (u8, String)> {
+    let mut out = Vec::new();
+    for part in stdout.split(|&b| b == 0) {
+        if part.is_empty() {
+            continue;
+        }
+        let s = std::str::from_utf8(part).map_err(|_| {
+            (
+                POLICY_TAMPER_DETECTED,
+                "POLICY_TAMPER_DETECTED: non-UTF-8 path encountered in workspace scan".to_string(),
+            )
+        })?;
+        if s.starts_with('"') || s.bytes().any(|b| b == b'\n' || b == b'\r') {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!("POLICY_TAMPER_DETECTED: malformed path `{s}` in workspace scan"),
+            ));
+        }
+        out.push(s.to_string());
+    }
+    Ok(out)
+}
+
+pub(crate) fn collect_ignored_protected_digests(
+    workspace: &Path,
+) -> Result<BTreeMap<String, String>, (u8, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "ls-files",
+            "-z",
+            "--others",
+            "-i",
+            "--exclude-standard",
+        ])
+        .output()
+        .map_err(|e| {
+            (
+                CORTEX_ERR_SHALLOW_REPO,
+                format!("git ls-files --ignored failed: {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "git ls-files --ignored failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+
+    let mut digests = BTreeMap::new();
+    for rel in split_nul_paths(&out.stdout)? {
+        let clean = rel.trim_end_matches('/').to_string();
+        if !is_ci_protected_tamper_path(&clean) {
+            continue;
+        }
+        let full = workspace.join(&clean);
+        record_protected_entry_digests_with_prefix(workspace, "", &full, &mut digests)?;
+    }
+
+    let dot_git = workspace.join(".git");
+    if let Ok(dot_meta) = fs::symlink_metadata(&dot_git) {
+        if dot_meta.file_type().is_symlink() {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                "POLICY_TAMPER_DETECTED: symlink detected at `.git`".to_string(),
+            ));
+        }
+        if dot_meta.file_type().is_file() {
+            let sha = sha256_file(&dot_git).map_err(|e| {
+                (
+                    POLICY_TAMPER_DETECTED,
+                    format!("POLICY_TAMPER_DETECTED: failed hashing `.git` file: {e}"),
+                )
+            })?;
+            digests.insert(".git".to_string(), sha);
+        }
+    }
+
+    const GIT_PROTECTED_ENTRIES: &[&str] = &[
+        "config",
+        "config.worktree",
+        "HEAD",
+        "commondir",
+        "gitdir",
+        "packed-refs",
+        "info/exclude",
+        "info/attributes",
+        "info/grafts",
+        "hooks",
+    ];
+
+    let canon_git_dir = resolve_git_meta_dir_nofollow(workspace, "--git-dir")?;
+    for meta_rel in GIT_PROTECTED_ENTRIES {
+        let target = canon_git_dir.join(meta_rel);
+        if fs::symlink_metadata(&target).is_ok() {
+            record_protected_entry_digests_with_prefix(
+                &canon_git_dir,
+                ".git-dir",
+                &target,
+                &mut digests,
+            )?;
+        }
+    }
+
+    let canon_common_dir = resolve_git_meta_dir_nofollow(workspace, "--git-common-dir")?;
+    if canon_common_dir != canon_git_dir {
+        for meta_rel in GIT_PROTECTED_ENTRIES {
+            let target = canon_common_dir.join(meta_rel);
+            if fs::symlink_metadata(&target).is_ok() {
+                record_protected_entry_digests_with_prefix(
+                    &canon_common_dir,
+                    ".git-common-dir",
+                    &target,
+                    &mut digests,
+                )?;
+            }
+        }
+    }
+
+    Ok(digests)
+}
+
+fn record_protected_entry_digests_with_prefix(
+    base_dir: &Path,
+    logical_prefix: &str,
+    target: &Path,
+    digests: &mut BTreeMap<String, String>,
+) -> Result<(), (u8, String)> {
+    let meta = match fs::symlink_metadata(target) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!(
+                    "POLICY_TAMPER_DETECTED: failed inspecting `{}`: {e}",
+                    target.display()
+                ),
+            ))
+        }
+        Ok(m) => m,
+    };
+    let sub_rel = target
+        .strip_prefix(base_dir)
+        .unwrap_or(target)
+        .to_string_lossy()
+        .replace('\\', "/");
+    let rel = if logical_prefix.is_empty() {
+        sub_rel
+    } else {
+        format!("{logical_prefix}/{sub_rel}")
+    };
+
+    if meta.file_type().is_symlink() {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: symlink detected at protected path `{rel}`"),
+        ));
+    }
+    if meta.file_type().is_file() {
+        let sha = sha256_file(target).map_err(|e| {
+            (
+                POLICY_TAMPER_DETECTED,
+                format!("POLICY_TAMPER_DETECTED: failed hashing `{rel}`: {e}"),
+            )
+        })?;
+        digests.insert(rel, sha);
+    } else if meta.file_type().is_dir() {
+        let entries = fs::read_dir(target).map_err(|e| {
+            (
+                POLICY_TAMPER_DETECTED,
+                format!("POLICY_TAMPER_DETECTED: failed reading `{rel}`: {e}"),
+            )
+        })?;
+        for entry_res in entries {
+            let entry = entry_res.map_err(|e| {
+                (
+                    POLICY_TAMPER_DETECTED,
+                    format!("POLICY_TAMPER_DETECTED: directory entry error in `{rel}`: {e}"),
+                )
+            })?;
+            record_protected_entry_digests_with_prefix(
+                base_dir,
+                logical_prefix,
+                &entry.path(),
+                digests,
+            )?;
+        }
+    } else {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: non-regular protected entry `{rel}`"),
+        ));
+    }
+    Ok(())
+}
+
+pub(crate) fn diff_ignored_baseline(
+    baseline: &BTreeMap<String, String>,
+    current: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut tampered = Vec::new();
+    for (path, base_sha) in baseline {
+        match current.get(path) {
+            None => tampered.push(format!("{path} (deleted)")),
+            Some(cur_sha) if !constant_time_eq(base_sha.as_bytes(), cur_sha.as_bytes()) => {
+                tampered.push(format!("{path} (modified)"));
+            }
+            Some(_) => {}
+        }
+    }
+    for path in current.keys() {
+        if !baseline.contains_key(path) {
+            tampered.push(format!("{path} (created)"));
+        }
+    }
+    tampered
+}
+
+pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths(
+    workspace: &Path,
+) -> Result<(), (u8, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "status",
+            "--porcelain=v1",
+            "-z",
+            "-uall",
+        ])
+        .output()
+        .map_err(|e| {
+            (
+                CORTEX_ERR_SHALLOW_REPO,
+                format!("git status -z failed: {e}"),
+            )
+        })?;
+    if !out.status.success() {
+        return Ok(());
+    }
+    for token in out.stdout.split(|&b| b == 0) {
+        if token.len() < 4 {
+            continue;
+        }
+        if let Ok(s) = std::str::from_utf8(token) {
+            let candidate = if s.len() > 3 && s.as_bytes().get(2) == Some(&b' ') {
+                &s[3..]
+            } else {
+                s
+            };
+            if is_ci_protected_tamper_path(candidate) {
+                let full = workspace.join(candidate);
+                if let Ok(meta) = fs::symlink_metadata(&full) {
+                    if meta.file_type().is_symlink() {
+                        return Err((
+                            POLICY_TAMPER_DETECTED,
+                            format!(
+                                "POLICY_TAMPER_DETECTED: symlink created at protected path `{candidate}`"
+                            ),
+                        ));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Snapshot tracked modifications + untracked files into a Git tree OID without touching `.git/index`.
+pub fn snapshot_working_tree_to_oid(workspace: &Path) -> Result<String, (u8, String)> {
+    let temp_idx = ScopedTempIndexFile::prepare_from_workspace(workspace)?;
+
+    let add_out = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .env("GIT_INDEX_FILE", &temp_idx.path)
+        .args([
+            "add",
+            "-A",
+            "--",
+            ".",
+            ":!.cortex-ci-tmp/**",
+            ":!.cortex-ci-out/**",
+            ":!.cortex-tier2-out/**",
+        ])
+        .output()
+        .map_err(|e| {
+            (
+                CORTEX_ERR_SHALLOW_REPO,
+                format!("GIT_INDEX_FILE git add -A failed: {e}"),
+            )
+        })?;
+    if !add_out.status.success() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "GIT_INDEX_FILE git add -A failed: {}",
+                String::from_utf8_lossy(&add_out.stderr).trim()
+            ),
+        ));
+    }
+
+    let tree_out = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .env("GIT_INDEX_FILE", &temp_idx.path)
+        .arg("write-tree")
+        .output()
+        .map_err(|e| {
+            (
+                CORTEX_ERR_SHALLOW_REPO,
+                format!("GIT_INDEX_FILE git write-tree failed: {e}"),
+            )
+        })?;
+    if !tree_out.status.success() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "GIT_INDEX_FILE git write-tree failed: {}",
+                String::from_utf8_lossy(&tree_out.stderr).trim()
+            ),
+        ));
+    }
+
+    let tree_oid = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if tree_oid.is_empty() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            "git write-tree returned empty OID".to_string(),
+        ));
+    }
+    Ok(tree_oid)
+}

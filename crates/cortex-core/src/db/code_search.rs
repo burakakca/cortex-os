@@ -1,0 +1,449 @@
+//! `cortex_code.sqlite` SCIP symbol storage, `scip_symbols_fts` (`FTS5 unicode61`) index,
+//! and sub-`15 ms` symbol + 1-hop relationship search (`D3`, `RISK-S06`).
+
+#![forbid(unsafe_code)]
+
+use crate::ipc_auth::validate_scip_relative_path;
+use crate::schema::{ScipOccurrence, ScipRelationship, ScipSymbol};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+
+/// Additive `FTS5` virtual table and synchronization triggers for `scip_symbols`.
+pub const SCIP_SYMBOLS_FTS_DDL: &str = r#"
+CREATE VIRTUAL TABLE IF NOT EXISTS scip_symbols_fts USING fts5(
+    symbol,
+    display_name,
+    file_path,
+    tokenize='unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_ai
+AFTER INSERT ON scip_symbols
+BEGIN
+    DELETE FROM scip_symbols_fts WHERE rowid = NEW.rowid;
+    INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
+    VALUES (NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path);
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_ad
+AFTER DELETE ON scip_symbols
+BEGIN
+    DELETE FROM scip_symbols_fts WHERE rowid = OLD.rowid;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_au
+AFTER UPDATE ON scip_symbols
+BEGIN
+    DELETE FROM scip_symbols_fts WHERE rowid = OLD.rowid;
+    INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
+    VALUES (NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path);
+END;
+"#;
+
+/// Threshold above which `search_code_symbols` strictly avoids `LIKE '%tok%'` fallback scans.
+const SMALL_REPO_LIKE_FALLBACK_MAX_ROWS: i64 = 5_000;
+
+/// Provision `scip_symbols_fts` + triggers and backfill existing `scip_symbols` rows if needed.
+pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
+    let has_symbols: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM scip_symbols LIMIT 1)",
+        [],
+        |r| r.get(0),
+    )?;
+    if has_symbols {
+        let has_fts_rows: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM scip_symbols_fts LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_fts_rows {
+            conn.execute_batch(
+                "INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
+                 SELECT rowid, symbol, display_name, file_path FROM scip_symbols;",
+            )?;
+        }
+    }
+    Ok(())
+}
+
+pub fn upsert_scip_symbol(conn: &Connection, sym: &ScipSymbol) -> rusqlite::Result<()> {
+    validate_scip_relative_path(&sym.file_path).map_err(|msg| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+            Some(msg.to_string()),
+        )
+    })?;
+    conn.execute(
+        "INSERT INTO scip_symbols (file_path, symbol, kind, display_name, doc_summary)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(file_path, symbol) DO UPDATE SET
+             kind = excluded.kind,
+             display_name = excluded.display_name,
+             doc_summary = excluded.doc_summary",
+        params![
+            sym.file_path,
+            sym.symbol,
+            sym.kind,
+            sym.display_name,
+            sym.doc_summary
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> rusqlite::Result<()> {
+    validate_scip_relative_path(&rel.src_file_path).map_err(|msg| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+            Some(msg.to_string()),
+        )
+    })?;
+    if rel.dst_file_path != "<external>" {
+        validate_scip_relative_path(&rel.dst_file_path).map_err(|msg| {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+                Some(msg.to_string()),
+            )
+        })?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO scip_relationships (
+            src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
+        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![
+            rel.src_file_path,
+            rel.src_symbol,
+            rel.dst_file_path,
+            rel.dst_symbol,
+            rel.rel_kind
+        ],
+    )?;
+    Ok(())
+}
+
+pub fn upsert_scip_occurrence(conn: &Connection, occ: &ScipOccurrence) -> rusqlite::Result<()> {
+    validate_scip_relative_path(&occ.file_path).map_err(|msg| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
+            Some(msg.to_string()),
+        )
+    })?;
+    conn.execute(
+        "INSERT OR REPLACE INTO scip_occurrences (
+            file_path, symbol, start_line, start_col, end_line, end_col, role_flags
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+        params![
+            occ.file_path,
+            occ.symbol,
+            occ.start_line,
+            occ.start_col,
+            occ.end_line,
+            occ.end_col,
+            occ.role_flags
+        ],
+    )?;
+    Ok(())
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CodeContextSymbolHit {
+    pub file_path: String,
+    pub symbol: String,
+    pub kind: String,
+    pub display_name: String,
+    pub doc_summary: Option<String>,
+    pub outgoing_relations: Vec<String>,
+}
+
+fn build_fts5_prefix_expr(token: &str) -> Option<String> {
+    let parts: Vec<&str> = token
+        .split('_')
+        .filter(|p| !p.is_empty() && p.chars().all(char::is_alphanumeric))
+        .collect();
+    if parts.is_empty() {
+        return None;
+    }
+    let clauses: Vec<String> = parts.iter().map(|p| format!("\"{p}\"*")).collect();
+    Some(clauses.join(" AND "))
+}
+
+fn collect_outgoing_rels(
+    rel_stmt: &mut rusqlite::Statement<'_>,
+    file_path: &str,
+    symbol: &str,
+) -> rusqlite::Result<Vec<String>> {
+    rel_stmt
+        .query_map(params![file_path, symbol], |r| {
+            let rk: String = r.get(0)?;
+            let df: String = r.get(1)?;
+            let ds: String = r.get(2)?;
+            Ok(format!("{rk} -> {df}::{ds}"))
+        })?
+        .collect()
+}
+
+/// Fast (`<= 15 ms` sub-budget) SCIP symbol + 1-hop relationship lookup on `cortex_code.sqlite`.
+///
+/// Uses `scip_symbols_fts` (`FTS5 unicode61`) first so `1M`-symbol repositories avoid full-table
+/// `LIKE '%tok%'` scans, with a bounded fallback on small (`<= 5,000`-row) symbol tables or raw
+/// connections lacking `scip_symbols_fts` to preserve CamelCase inner-substring matches.
+pub fn search_code_symbols(
+    conn: &Connection,
+    raw_query: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
+    let tokens: Vec<String> = raw_query
+        .split(|c: char| !c.is_alphanumeric() && c != '_')
+        .filter(|s| s.len() >= 2)
+        .take(6)
+        .map(|s| s.to_lowercase())
+        .collect();
+    if tokens.is_empty() || limit == 0 {
+        return Ok(Vec::new());
+    }
+
+    let mut seen: HashSet<(String, String)> = HashSet::with_capacity(limit);
+    let mut hits: Vec<CodeContextSymbolHit> = Vec::with_capacity(limit);
+
+    let has_fts: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'scip_symbols_fts')",
+        [],
+        |r| r.get(0),
+    )?;
+
+    let mut rel_stmt = conn.prepare(
+        "SELECT rel_kind, dst_file_path, dst_symbol
+         FROM scip_relationships
+         WHERE src_file_path = ?1 AND src_symbol = ?2
+         LIMIT 8",
+    )?;
+
+    if has_fts {
+        let mut fts_stmt = conn.prepare(
+            "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
+             FROM scip_symbols_fts f
+             JOIN scip_symbols s ON s.rowid = f.rowid
+             WHERE f.scip_symbols_fts MATCH ?1
+             ORDER BY s.rowid ASC
+             LIMIT ?2",
+        )?;
+
+        for tok in &tokens {
+            if hits.len() >= limit {
+                break;
+            }
+            let Some(fts_expr) = build_fts5_prefix_expr(tok) else {
+                continue;
+            };
+            let fetch_cap = ((limit - hits.len()) + seen.len()) as i64;
+            let rows = fts_stmt.query_map(params![fts_expr, fetch_cap], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+
+            for row in rows {
+                let (file_path, symbol, kind, display_name, doc_summary) = row?;
+                if !seen.insert((file_path.clone(), symbol.clone())) {
+                    continue;
+                }
+                let rels = collect_outgoing_rels(&mut rel_stmt, &file_path, &symbol)?;
+                hits.push(CodeContextSymbolHit {
+                    file_path,
+                    symbol,
+                    kind,
+                    display_name,
+                    doc_summary,
+                    outgoing_relations: rels,
+                });
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    if hits.len() < limit {
+        let exceeds_small_cap: bool = if has_fts {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM scip_symbols LIMIT 1 OFFSET ?1)",
+                params![SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
+                |r| r.get(0),
+            )?
+        } else {
+            false
+        };
+
+        if !exceeds_small_cap {
+            let mut sym_stmt = conn.prepare(
+                "SELECT file_path, symbol, kind, display_name, doc_summary
+                 FROM scip_symbols
+                 WHERE lower(display_name) LIKE ?1 OR lower(file_path) LIKE ?1
+                 ORDER BY rowid ASC
+                 LIMIT ?2",
+            )?;
+
+            for tok in &tokens {
+                if hits.len() >= limit {
+                    break;
+                }
+                let pattern = format!("%{tok}%");
+                let fetch_cap = ((limit - hits.len()) + seen.len()) as i64;
+                let rows = sym_stmt.query_map(params![pattern, fetch_cap], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                })?;
+
+                for row in rows {
+                    let (file_path, symbol, kind, display_name, doc_summary) = row?;
+                    if !seen.insert((file_path.clone(), symbol.clone())) {
+                        continue;
+                    }
+                    let rels = collect_outgoing_rels(&mut rel_stmt, &file_path, &symbol)?;
+                    hits.push(CodeContextSymbolHit {
+                        file_path,
+                        symbol,
+                        kind,
+                        display_name,
+                        doc_summary,
+                        outgoing_relations: rels,
+                    });
+                    if hits.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+/// Look up an exact SCIP symbol (`symbol` or `display_name`) if provided, supplemented up to `limit`
+/// by token search on `concept` (`cortex_socratic_explain`, `AC-03.3`).
+pub fn lookup_scip_symbol_exact_or_query(
+    conn: &Connection,
+    scip_symbol_opt: Option<&str>,
+    concept: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let mut hits = Vec::new();
+    let mut seen = HashSet::new();
+
+    if let Some(exact_sym) = scip_symbol_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        let mut exact_stmt = conn.prepare(
+            "SELECT file_path, symbol, kind, display_name, doc_summary
+             FROM scip_symbols
+             WHERE symbol = ?1 OR display_name = ?1
+             LIMIT ?2",
+        )?;
+        let mut rel_stmt = conn.prepare(
+            "SELECT rel_kind, dst_file_path, dst_symbol
+             FROM scip_relationships
+             WHERE src_file_path = ?1 AND src_symbol = ?2
+             LIMIT 8",
+        )?;
+        let rows = exact_stmt.query_map(params![exact_sym, limit as i64], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (file_path, symbol, kind, display_name, doc_summary) = row?;
+            if !seen.insert((file_path.clone(), symbol.clone())) {
+                continue;
+            }
+            let rels = collect_outgoing_rels(&mut rel_stmt, &file_path, &symbol)?;
+            hits.push(CodeContextSymbolHit {
+                file_path,
+                symbol,
+                kind,
+                display_name,
+                doc_summary,
+                outgoing_relations: rels,
+            });
+        }
+    }
+
+    if hits.len() < limit {
+        let extra = search_code_symbols(conn, concept, limit - hits.len())?;
+        for item in extra {
+            if seen.insert((item.file_path.clone(), item.symbol.clone())) {
+                hits.push(item);
+                if hits.len() >= limit {
+                    break;
+                }
+            }
+        }
+    }
+
+    Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::SqlitePool;
+
+    #[test]
+    fn scip_symbols_fts_syncs_upserts_updates_and_searches_cleanly() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+
+        upsert_scip_symbol(
+            &conn,
+            &ScipSymbol {
+                file_path: "crates/cortex-core/src/rcu.rs".to_string(),
+                symbol: "rust-analyzer cargo cortex-core 3.4.1 rcu/RcuIndex#".to_string(),
+                kind: "Struct".to_string(),
+                display_name: "RcuIndex".to_string(),
+                doc_summary: Some("Lock-free RCU index".to_string()),
+            },
+        )
+        .expect("upsert 1");
+
+        // Prefix FTS5 match on `rcu` AND CamelCase fallback on `Index`.
+        let by_prefix = search_code_symbols(&conn, "rcu", 4).expect("search rcu");
+        assert_eq!(by_prefix.len(), 1);
+        assert_eq!(by_prefix[0].display_name, "RcuIndex");
+
+        let by_inner = search_code_symbols(&conn, "Index", 4).expect("search Index");
+        assert_eq!(by_inner.len(), 1);
+        assert_eq!(by_inner[0].display_name, "RcuIndex");
+
+        // Update display_name and ensure FTS trigger updates cleanly without duplicate stale hits.
+        upsert_scip_symbol(
+            &conn,
+            &ScipSymbol {
+                file_path: "crates/cortex-core/src/rcu.rs".to_string(),
+                symbol: "rust-analyzer cargo cortex-core 3.4.1 rcu/RcuIndex#".to_string(),
+                kind: "Struct".to_string(),
+                display_name: "SnapshotRcuEngine".to_string(),
+                doc_summary: Some("Updated".to_string()),
+            },
+        )
+        .expect("upsert update");
+
+        let updated = search_code_symbols(&conn, "snapshotrcu", 4).expect("search updated");
+        assert_eq!(updated.len(), 1);
+        assert_eq!(updated[0].display_name, "SnapshotRcuEngine");
+    }
+}

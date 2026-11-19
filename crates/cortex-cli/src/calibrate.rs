@@ -97,8 +97,8 @@ pub const TWELVE_DILEMMAS: [EngineeringDilemma; DILEMMA_COUNT] = [
         id: "DIL-09",
         category: "Primary Engineering Language",
         prompt: "Which primary natural language should anchor team axioms and explanations?",
-        option_a: "Turkish ('tr') while preserving canonical English technical terms.",
-        option_b: "English ('en') across all architectural records and prompts.",
+        option_a: "English ('en') across all architectural records and prompts.",
+        option_b: "Turkish ('tr') while preserving canonical English technical terms.",
         default_choice: DilemmaChoice::A,
     },
     EngineeringDilemma {
@@ -272,8 +272,8 @@ pub fn build_constitution_from_choices(
     choices: &[DilemmaChoice; DILEMMA_COUNT],
 ) -> ConstitutionDoc {
     let primary_language = match choices[8] {
-        DilemmaChoice::A => "tr".to_string(),
-        DilemmaChoice::B => "en".to_string(),
+        DilemmaChoice::A => "en".to_string(),
+        DilemmaChoice::B => "tr".to_string(),
     };
     let horizon_days = match choices[11] {
         DilemmaChoice::A => 180,
@@ -354,19 +354,9 @@ pub fn build_constitution_from_choices(
         DilemmaChoice::B => 0.80,
     };
 
-    let (ax1_stmt, ax2_stmt, ax3_stmt) = if primary_language == "tr" {
-        (
-            "Dağıtık yan etkilerde idempotency key, açık timeout ve hata izolasyonu uygulanır; ödeme ve kimlik doğrulama sınırlarında ham SQL dizesi birleştirme yasaktır.".to_string(),
-            "Kapalı kutu bağımlılıklar yerine açık protokoller (MCP, OIDC, OpenTelemetry) seçilir; kiracı kimliği (tenant_id) yalnızca doğrulanmış oturum bağlamından okunur.".to_string(),
-            "Üç gerçek kullanım senaryosu kanıtlanmadan erken soyutlama ve genel framework yazılmaz.".to_string(),
-        )
-    } else {
-        (
-            "Distributed side effects must enforce idempotency keys, explicit timeouts, and fault isolation; raw SQL string concatenation at payment and auth boundaries is forbidden.".to_string(),
-            "Prefer open protocols (MCP, OIDC, OpenTelemetry) over black-box dependencies; read tenant_id strictly from verified session context.".to_string(),
-            "Do not introduce premature abstractions or generic frameworks before proving three concrete production use cases.".to_string(),
-        )
-    };
+    let [ax1_stmt, ax2_stmt, ax3_stmt] =
+        cortex_core::Constitution::default_axiom_statements(&primary_language)
+            .map(str::to_string);
 
     ConstitutionDoc {
         version: "3.3".to_string(),
@@ -495,7 +485,7 @@ mod tests {
 
         let doc = build_constitution_from_choices(&parsed);
         assert_eq!(doc.version, "3.3");
-        assert_eq!(doc.identity.primary_language, "tr");
+        assert_eq!(doc.identity.primary_language, "en");
         assert!(doc.identity.preserve_english_terms);
         assert_eq!(doc.expertise_map.mastery.len(), 2);
         assert_eq!(doc.expertise_map.active_growth.len(), 1);

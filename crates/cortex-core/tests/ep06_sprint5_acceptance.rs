@@ -570,10 +570,10 @@ fn ac_06_2_git_index_snapshot_ignored_baseline_tamper_78_bypass_80_and_circuit_b
 fn ep_05_and_06_locked_sprint5_120_pr_multi_team_pilot_benchmark_gate() {
     let ws = workspace_root();
     let corpus_path = ws.join("eval/sprint5_pr_benchmark.json");
-    let rules_dir = ws.join(".cortex/rules");
+    let rules_dir = ws.join("eval/policy-rules");
 
     let report = evaluate_pr_benchmark_file_nofollow(&corpus_path, &rules_dir)
-        .expect("evaluate eval/sprint5_pr_benchmark.json against .cortex/rules");
+        .expect("evaluate eval/sprint5_pr_benchmark.json against eval/policy-rules");
 
     println!(
         "[Sprint 5 Pilot PR Benchmark] total_prs={}, teams={} ({:?}), TP={}, TN={}, FP={} (14d_dismissed_fp={}), FN={}, 14d_reverted_tp={}, FPR={:.2}%, overall_FP={:.2}%, FNR={:.2}%, tamper={}/{} ({:.1}%), suppression={}/{} ({:.1}%), renames_matched={}, short_wrappers_caught={}",

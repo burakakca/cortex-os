@@ -215,7 +215,7 @@ fn phase6_markdown_prose_excluded_while_code_and_spoofed_hunk_headers_caught() {
     // 5. Re-verify live `eval/sprint5_pr_benchmark.json` (`120` PRs across `4` teams).
     let root = workspace_root();
     let bench_path = root.join("eval/sprint5_pr_benchmark.json");
-    let rules_dir = root.join(".cortex/rules");
+    let rules_dir = root.join("eval/policy-rules");
     let report = evaluate_pr_benchmark_file_nofollow(&bench_path, &rules_dir).unwrap();
     assert!(
         report.all_gates_passed,

@@ -1,0 +1,404 @@
+//! Daemon (`serve`), `recall`, `status`, `mcp-stdio`, `doctor`, and `toolchain` CLI handlers.
+
+#![forbid(unsafe_code)]
+
+use super::common::{ensure_private_dir, resolve_cortex_home_dir, resolve_workspace_or_cwd};
+use crate::cli::{
+    DoctorArgs, McpStdioArgs, RecallArgs, ServeArgs, StatusArgs, ToolchainArgs, ToolchainSubcommand,
+};
+use crate::doctor::{execute_doctor_checks, DoctorOptions};
+use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::{resolve_default_socket_path, ClientConnectOptions, IpcClient};
+use crate::mcp_stdio::{run_mcp_stdio_loop, McpBridgeConfig};
+use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazyResource};
+use crate::serve::{
+    acquire_daemon_listener, serve_with_listener, CortexCoreBackend, DaemonConfig, DaemonState,
+};
+use crate::toolchain::{install_toolchain_artifact, load_toolchain_lockfile, ToolchainInstallOptions};
+use cortex_core::ipc_auth::{ensure_ws_cap_token, resolve_cortex_git_token_path};
+use cortex_core::{CortexEngine, EventsStore};
+use std::io;
+use std::process::ExitCode;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::Duration;
+
+pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let cortex_home = args.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
+    let report = execute_doctor_checks(&DoctorOptions {
+        workspace: ws,
+        cortex_home,
+        socket_override: args.socket,
+        heavy_inits: heavy_gate.init_call_count(),
+    });
+    if args.json {
+        if let Ok(compact) = serde_json::to_string(&report) {
+            println!("{compact}");
+        }
+        if report.exit_code != EXIT_OK
+            && let Some(ref msg) = report.error_message
+        {
+            eprintln!("{msg}");
+        }
+    } else {
+        for chk in &report.checks {
+            println!("[{}] {} ({}): {}", chk.id, chk.title, chk.status, chk.detail);
+            if let Some(ref rem) = chk.remediation {
+                eprintln!("  remediation: {rem}");
+            }
+        }
+        if report.exit_code == EXIT_OK {
+            println!(
+                "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, heavy_inits={})",
+                report.version,
+                report.schema_version,
+                report.profile,
+                report.ast_grep,
+                report.fail_closed_egress,
+                report.doc08_antigravity_plugin,
+                report.doc08_opencode,
+                report.doc08_pi,
+                report.doc09_mcp_scan,
+                report.heavy_inits
+            );
+        } else if let Some(ref msg) = report.error_message {
+            eprintln!("cortex doctor: FAILED — {msg}");
+        }
+    }
+    ExitCode::from(report.exit_code)
+}
+
+pub fn run_mcp_stdio_cli(args: McpStdioArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
+    debug_assert_eq!(heavy_gate.init_call_count(), 0);
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let rt = match build_tokio_runtime(1) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to build mcp-stdio tokio runtime: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let cfg = McpBridgeConfig {
+        socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
+        workspace_dir: ws,
+        env_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
+        local_endpoint_verified: args.verify_local_endpoint,
+        env_origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+        rpc_timeout: Duration::from_secs(5),
+    };
+
+    let res = rt.block_on(async move {
+        let stdin = io::stdin();
+        let stdout = io::stdout();
+        run_mcp_stdio_loop(stdin.lock(), stdout.lock(), &cfg).await
+    });
+
+    debug_assert_eq!(heavy_gate.init_call_count(), 0);
+    match res {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(e) => {
+            eprintln!("cortex mcp-stdio error: {e}");
+            ExitCode::from(CanonicalExitCode::IpcProtocolError)
+        }
+    }
+}
+
+pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
+    let rt = match build_tokio_runtime(args.workers) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to build tokio runtime: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let cortex_home = resolve_cortex_home_dir();
+    if let Err(e) = ensure_private_dir(&cortex_home) {
+        eprintln!("failed to initialize {}: {e}", cortex_home.display());
+        return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+    }
+
+    let db_path = args.db.unwrap_or_else(|| cortex_home.join("cortex.sqlite"));
+    let code_db_path = args
+        .code_db
+        .unwrap_or_else(|| cortex_home.join("cortex_code.sqlite"));
+    let snapshot_path = db_path
+        .parent()
+        .map(|p| p.join("snapshot.bin"))
+        .unwrap_or_else(|| cortex_home.join("snapshot.bin"));
+    let snapshot_key_path = db_path
+        .parent()
+        .map(|p| p.join("snapshot.key"))
+        .unwrap_or_else(|| cortex_home.join("snapshot.key"));
+
+    let engine = match CortexEngine::open(
+        &db_path,
+        Some(&code_db_path),
+        Some(&snapshot_path),
+        Some(&snapshot_key_path),
+        args.workers.max(4),
+    ) {
+        Ok(eng) => Arc::new(eng),
+        Err(e) => {
+            eprintln!("failed to open CortexEngine: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    if let Ok(cwd) = std::env::current_dir() {
+        let _ = ensure_ws_cap_token(&cwd);
+        let _ = engine.reload_constitution_from_workspace(&cwd);
+    }
+
+    let queue_path = cortex_home.join("queue").join("events.jsonl");
+    if std::fs::symlink_metadata(&queue_path).is_ok()
+        && let Ok(store) = EventsStore::open(&cortex_home.join("events.sqlite"))
+    {
+        let _ = store.ingest_jsonl_queue(&queue_path);
+    }
+
+    let socket_path = args.socket.unwrap_or_else(resolve_default_socket_path);
+    let cfg = DaemonConfig {
+        socket_path,
+        launchd_socket_name: args.launchd_socket,
+        systemd_notify: args.systemd_notify,
+        local_endpoint_verified: args.verify_local_endpoint,
+        ..DaemonConfig::default()
+    };
+
+    let backend = Arc::new(CortexCoreBackend::new(engine).with_cortex_home(&cortex_home));
+    let state = Arc::new(DaemonState::new(
+        cfg.clone(),
+        backend,
+        Arc::new(resolve_cortex_git_token_path),
+    ));
+
+    let res = rt.block_on(async move {
+        let listener = acquire_daemon_listener(&cfg)?;
+        let shutdown_sigint = Arc::clone(&state.shutdown_flag);
+        tokio::spawn(async move {
+            if tokio::signal::ctrl_c().await.is_ok() {
+                shutdown_sigint.store(true, Ordering::SeqCst);
+            }
+        });
+        #[cfg(unix)]
+        {
+            let shutdown_sigterm = Arc::clone(&state.shutdown_flag);
+            tokio::spawn(async move {
+                if let Ok(mut sigterm) =
+                    tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+                    && sigterm.recv().await.is_some()
+                {
+                    shutdown_sigterm.store(true, Ordering::SeqCst);
+                }
+            });
+        }
+        serve_with_listener(listener, state).await
+    });
+
+    match res {
+        Ok(()) => ExitCode::from(EXIT_OK),
+        Err(e) => {
+            eprintln!("cortex serve failed: {e}");
+            ExitCode::from(CanonicalExitCode::IpcProtocolError)
+        }
+    }
+}
+
+pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let rt = match build_tokio_runtime(2) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to build tokio runtime: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let opts = ClientConnectOptions {
+        socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
+        workspace_dir: ws,
+        requested_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
+        local_endpoint_verified: args.verify_local_endpoint,
+        origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+        timeout: Duration::from_secs(5),
+    };
+
+    let res = rt.block_on(async move {
+        let mut client =
+            IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
+        client
+            .recall_context(args.query, args.namespace, args.token_budget)
+            .await
+    });
+
+    match res {
+        Ok(out) => {
+            if args.json {
+                match serde_json::to_string_pretty(&out) {
+                    Ok(s) => println!("{s}"),
+                    Err(e) => {
+                        eprintln!("json serialization error: {e}");
+                        return ExitCode::from(CanonicalExitCode::IpcProtocolError);
+                    }
+                }
+            } else {
+                println!("{}", out.xml_context);
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex recall error: {e}");
+            ExitCode::from(CanonicalExitCode::IpcProtocolError)
+        }
+    }
+}
+
+pub fn run_status_cli(args: StatusArgs) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(args.workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let rt = match build_tokio_runtime(2) {
+        Ok(rt) => rt,
+        Err(e) => {
+            eprintln!("failed to build tokio runtime: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let opts = ClientConnectOptions {
+        socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
+        workspace_dir: ws,
+        requested_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
+        local_endpoint_verified: false,
+        origin_trace_id: None,
+        timeout: Duration::from_secs(5),
+    };
+
+    let res = rt.block_on(async move {
+        let mut client =
+            IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
+        client.status().await
+    });
+
+    match res {
+        Ok(st) => {
+            if args.json {
+                if let Ok(s) = serde_json::to_string_pretty(&st) {
+                    println!("{s}");
+                }
+            } else {
+                println!(
+                    "cortex serve: version={} build={} git_sha={} schema={} model={} egress={} namespace={} active_nodes={} uptime={}s",
+                    st.version,
+                    st.build_version,
+                    st.git_sha,
+                    st.schema_version,
+                    st.model_id,
+                    st.effective_egress_mode,
+                    st.bound_namespace,
+                    st.active_nodes,
+                    st.uptime_secs
+                );
+            }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex status error: {e}");
+            ExitCode::from(CanonicalExitCode::IpcProtocolError)
+        }
+    }
+}
+
+pub fn run_toolchain_cli(tc: ToolchainArgs) -> ExitCode {
+    match tc.action {
+        ToolchainSubcommand::Install {
+            tool,
+            all,
+            lockfile,
+            platform,
+            archive,
+            dest_root,
+            json,
+        } => {
+            let target_tools: Vec<String> = match (tool, all) {
+                (Some(t), false) => vec![t],
+                (None, true) => match load_toolchain_lockfile(&lockfile) {
+                    Ok(lock) => lock.tools.keys().cloned().collect(),
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::from(err.exit_code());
+                    }
+                },
+                _ => {
+                    eprintln!("cortex toolchain install requires `<tool>` or `--all` (not both)");
+                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                }
+            };
+            let mut receipts = Vec::new();
+            for t_name in target_tools {
+                let opts = ToolchainInstallOptions {
+                    tool: t_name,
+                    lockfile_path: lockfile.clone(),
+                    platform_override: platform.clone(),
+                    archive_override: archive.clone(),
+                    dest_root_override: dest_root.clone(),
+                };
+                match install_toolchain_artifact(&opts) {
+                    Ok(receipt) => receipts.push(receipt),
+                    Err(err) => {
+                        eprintln!("{err}");
+                        return ExitCode::from(err.exit_code());
+                    }
+                }
+            }
+            if json {
+                let rendered = if receipts.len() == 1 {
+                    serde_json::to_string_pretty(&receipts[0])
+                } else {
+                    serde_json::to_string_pretty(&receipts)
+                };
+                if let Ok(s) = rendered {
+                    println!("{s}");
+                }
+            } else {
+                for r in &receipts {
+                    println!(
+                        "OK: Verified {} v{} ({}) sha256={} into {}",
+                        r.tool,
+                        r.version,
+                        r.platform,
+                        r.sha256,
+                        r.installed_dir.display()
+                    );
+                }
+            }
+            ExitCode::from(EXIT_OK)
+        }
+    }
+}

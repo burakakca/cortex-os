@@ -164,15 +164,10 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
     );
     assert!(ws_gem.join(".gemini/settings.json").is_file());
     assert!(ws_gem.join(".gemini/GEMINI.md").is_file());
-    assert!(ws_gem
-        .join(".gemini/extensions/cortex-os/gemini-extension.json")
-        .is_file());
-    assert!(ws_gem
-        .join(".gemini/extensions/cortex-os/GEMINI.md")
-        .is_file());
-    assert!(ws_gem
+    // Deduplicated legacy layout (`D12` / `P0-3`): no duplicate `.gemini/extensions/cortex-os` hooks!
+    assert!(!ws_gem
         .join(".gemini/extensions/cortex-os/hooks/hooks.json")
-        .is_file());
+        .exists());
 
     // Verify Gemini timeouts are in milliseconds (`5000` / `20000`).
     let gem_settings: Value =
@@ -191,7 +186,8 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
         Some(20000)
     );
 
-    // 2. `--target all` materializes Antigravity + Gemini CLI + Claude Code + Cursor.
+    // 2. `--target all` materializes the 5 modern harnesses (`Antigravity`, `Claude`, `Cursor`, `OpenCode`, `Pi`)
+    //    plus universal root `AGENTS.md`, excluding retired consumer Gemini CLI (`D12`/`D13`).
     let out_all = Command::new(cortex_bin())
         .args([
             "bootstrap",
@@ -207,18 +203,21 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
         "bootstrap all failed: {}",
         String::from_utf8_lossy(&out_all.stderr)
     );
+    assert!(ws_all.join("AGENTS.md").is_file());
     assert!(ws_all.join(".mcp.json").is_file());
     assert!(ws_all.join(".claude/settings.json").is_file());
     assert!(ws_all.join(".claude/CLAUDE.md").is_file());
     assert!(ws_all.join(".cursor/mcp.json").is_file());
     assert!(ws_all.join(".cursor/hooks.json").is_file());
     assert!(ws_all.join(".cursor/rules/cortex-os.mdc").is_file());
+    assert!(ws_all.join("opencode.json").is_file());
+    assert!(ws_all.join(".pi/mcp.json").is_file());
 
     let mdc_text = fs::read_to_string(ws_all.join(".cursor/rules/cortex-os.mdc")).unwrap();
     assert!(mdc_text.starts_with("---\n"));
     assert!(mdc_text.contains("alwaysApply: true"));
 
-    // 3. `cortex doctor --json` verifies all 4 harnesses with `heavy_inits == 0`.
+    // 3. `cortex doctor --json` verifies all 5 modern harnesses with `heavy_inits == 0`.
     let doc_out = Command::new(cortex_bin())
         .args([
             "doctor",
@@ -239,23 +238,25 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
     );
     let doc_val: Value = serde_json::from_slice(&doc_out.stdout).expect("parse doctor json");
     assert_eq!(doc_val["doc08_antigravity_plugin"], "verified");
-    assert_eq!(doc_val["doc08_gemini_cli"], "verified");
+    assert_eq!(doc_val["doc08_gemini_cli"], "absent");
     assert_eq!(doc_val["doc08_claude_code"], "verified");
     assert_eq!(doc_val["doc08_cursor"], "verified");
+    assert_eq!(doc_val["doc08_opencode"], "verified");
+    assert_eq!(doc_val["doc08_pi"], "verified");
     assert_eq!(doc_val["heavy_inits"], 0);
 
-    // 4. Symlink tampering on `.gemini/extensions/cortex-os/hooks/hooks.json` MUST trigger `EXIT 78`.
-    let ext_hooks = ws_all.join(".gemini/extensions/cortex-os/hooks/hooks.json");
+    // 4. Symlink tampering on `.gemini/settings.json` MUST trigger `EXIT 78`.
+    let gem_settings_path = ws_gem.join(".gemini/settings.json");
     let decoy = tmp.path().join("decoy.json");
     fs::write(&decoy, "{}").unwrap();
-    fs::remove_file(&ext_hooks).unwrap();
-    symlink(&decoy, &ext_hooks).unwrap();
+    fs::remove_file(&gem_settings_path).unwrap();
+    symlink(&decoy, &gem_settings_path).unwrap();
 
     let tampered_doc = Command::new(cortex_bin())
         .args([
             "doctor",
             "--workspace",
-            ws_all.to_str().unwrap(),
+            ws_gem.to_str().unwrap(),
             "--cortex-home",
             cortex_home.to_str().unwrap(),
             "--json",

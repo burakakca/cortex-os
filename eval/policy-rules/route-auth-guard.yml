@@ -1,0 +1,70 @@
+# Benchmark/test fixture: eval/policy-rules/route-auth-guard.yml
+# Demo TypeScript/JavaScript web-app route guard used by `eval/sprint5_pr_benchmark.json`
+# and the EP-05 acceptance suite. Not part of CORTEX-OS's own live governance policy.
+id: "ROUTE-AUTH-GUARD-001"
+axiom_ref: "AX-002"
+tier: 1
+rules:
+  - id: "ROUTE-AUTH-GUARD-TS"
+    language: "TypeScript"
+    severity: "error"
+    message: "AC-05.2 violation: Route handler is missing mandatory authentication middleware (requireAuth / verifySession)."
+    files:
+      - "**/*routes*"
+      - "**/*router*"
+      - "**/*middleware*"
+      - "**/*.module.*"
+      - "**/app/api/**/route.*"
+    rule:
+      all:
+        - any:
+            - pattern: "router.get($PATH, $$$HANDLERS)"
+            - pattern: "router.post($PATH, $$$HANDLERS)"
+            - pattern: "router.put($PATH, $$$HANDLERS)"
+            - pattern: "router.patch($PATH, $$$HANDLERS)"
+            - pattern: "router.delete($PATH, $$$HANDLERS)"
+            - pattern: "app.get($PATH, $$$HANDLERS)"
+            - pattern: "app.post($PATH, $$$HANDLERS)"
+            - pattern: "app.put($PATH, $$$HANDLERS)"
+            - pattern: "app.patch($PATH, $$$HANDLERS)"
+            - pattern: "app.delete($PATH, $$$HANDLERS)"
+        - not:
+            has:
+              regex: "^(requireAuth|verifySession|authenticate|authMiddleware|requireRole|verifyToken)$"
+              stopBy: "end"
+        - not:
+            has:
+              regex: "^['\"`](/health|/ready|/live|/metrics|/public)"
+              stopBy: "end"
+
+  - id: "ROUTE-AUTH-GUARD-JS"
+    language: "JavaScript"
+    severity: "error"
+    message: "AC-05.2 violation: Route handler is missing mandatory authentication middleware (requireAuth / verifySession)."
+    files:
+      - "**/*routes*"
+      - "**/*router*"
+      - "**/*middleware*"
+      - "**/*.module.*"
+      - "**/app/api/**/route.*"
+    rule:
+      all:
+        - any:
+            - pattern: "router.get($PATH, $$$HANDLERS)"
+            - pattern: "router.post($PATH, $$$HANDLERS)"
+            - pattern: "router.put($PATH, $$$HANDLERS)"
+            - pattern: "router.patch($PATH, $$$HANDLERS)"
+            - pattern: "router.delete($PATH, $$$HANDLERS)"
+            - pattern: "app.get($PATH, $$$HANDLERS)"
+            - pattern: "app.post($PATH, $$$HANDLERS)"
+            - pattern: "app.put($PATH, $$$HANDLERS)"
+            - pattern: "app.patch($PATH, $$$HANDLERS)"
+            - pattern: "app.delete($PATH, $$$HANDLERS)"
+        - not:
+            has:
+              regex: "^(requireAuth|verifySession|authenticate|authMiddleware|requireRole|verifyToken)$"
+              stopBy: "end"
+        - not:
+            has:
+              regex: "^['\"`](/health|/ready|/live|/metrics|/public)"
+              stopBy: "end"

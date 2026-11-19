@@ -1,0 +1,283 @@
+//! Authenticated `0600` UDS `IpcClient` RPC transport (`0` socket modifications on error).
+
+#![forbid(unsafe_code)]
+
+use super::{
+    compute_binary_build_hash, protocol::*, read_ws_cap_token_file, resolve_client_egress_mode,
+    transport::FramedUdsConn, verify_stream_peer_uid, PROTOCOL_VERSION, SCHEMA_VERSION,
+};
+use crate::runtime_init::active_quant_profile_id;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
+use tokio::net::UnixStream;
+
+#[derive(Debug, Clone)]
+pub struct ClientConnectOptions {
+    pub socket_path: PathBuf,
+    pub workspace_dir: PathBuf,
+    pub requested_egress_mode: Option<String>,
+    pub local_endpoint_verified: bool,
+    pub origin_trace_id: Option<String>,
+    pub timeout: Duration,
+}
+
+/// Authenticated UDS IPC client.
+/// Never deletes or alters `socket_path` on `ECONNREFUSED` or any failure.
+pub struct IpcClient {
+    conn: FramedUdsConn,
+    ack: HelloAck,
+    timeout: Duration,
+}
+
+impl IpcClient {
+    /// Connect to `cortex serve` over `0600` UDS and authenticate using
+    /// `cortex_core::ipc_auth::resolve_cortex_git_token_path`.
+    pub async fn connect(opts: &ClientConnectOptions) -> io::Result<Self> {
+        Self::connect_and_handshake(
+            opts,
+            cortex_core::ipc_auth::resolve_cortex_git_token_path,
+        )
+        .await
+    }
+
+    pub async fn connect_and_handshake<F>(
+        opts: &ClientConnectOptions,
+        resolve_git_token: F,
+    ) -> io::Result<Self>
+    where
+        F: FnOnce(&Path) -> io::Result<(PathBuf, PathBuf)>,
+    {
+        let (canon_repo_root, token_path) = resolve_git_token(&opts.workspace_dir)?;
+        let ws_cap_token = read_ws_cap_token_file(&token_path)?;
+        let effective_egress = resolve_client_egress_mode(
+            opts.requested_egress_mode.as_deref(),
+            opts.local_endpoint_verified,
+        );
+
+        let hello = HelloFrame {
+            version: PROTOCOL_VERSION.to_string(),
+            build_hash: compute_binary_build_hash().to_string(),
+            schema_version: SCHEMA_VERSION.to_string(),
+            model_id: active_quant_profile_id().to_string(),
+            canonical_workspace_root: canon_repo_root.to_string_lossy().into_owned(),
+            ws_cap_token,
+            egress_mode: Some(effective_egress.to_string()),
+            origin_trace_id: opts.origin_trace_id.clone(),
+        };
+
+        Self::connect_with_custom_hello(&opts.socket_path, hello, opts.timeout).await
+    }
+
+    pub async fn connect_with_custom_hello(
+        socket_path: &Path,
+        hello: HelloFrame,
+        timeout: Duration,
+    ) -> io::Result<Self> {
+        let stream = tokio::time::timeout(timeout, UnixStream::connect(socket_path))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDS connect timed out"))??;
+
+        verify_stream_peer_uid(&stream)?;
+
+        let mut conn = FramedUdsConn::new(stream);
+        tokio::time::timeout(timeout, conn.send_frame(&IpcRequest::Hello(hello)))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HELLO write timed out"))??;
+
+        let resp = tokio::time::timeout(timeout, conn.recv_frame::<IpcResponse>())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HELLO ack timed out"))??
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed stream on HELLO")
+            })?;
+
+        match resp {
+            IpcResponse::Hello(ack) if ack.ok => Ok(Self { conn, ack, timeout }),
+            IpcResponse::Hello(ack) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "HELLO rejected ({}): {}",
+                    ack.error_code.as_deref().unwrap_or("AUTH_FAILED"),
+                    ack.message.as_deref().unwrap_or("handshake failed")
+                ),
+            )),
+            IpcResponse::Error { code, message } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("HELLO error ({code}): {message}"),
+            )),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected response to HELLO: {other:?}"),
+            )),
+        }
+    }
+
+    #[inline]
+    pub fn hello_ack(&self) -> &HelloAck {
+        &self.ack
+    }
+
+    async fn call_rpc(&mut self, req: IpcRequest, recv_timeout: Duration) -> io::Result<IpcResponse> {
+        tokio::time::timeout(self.timeout, self.conn.send_frame(&req))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC send timed out"))??;
+
+        tokio::time::timeout(recv_timeout, self.conn.recv_frame::<IpcResponse>())
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC recv timed out"))??
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed stream during RPC")
+            })
+    }
+
+    pub async fn recall_context(
+        &mut self,
+        query: impl Into<String>,
+        namespace: Option<String>,
+        token_budget: usize,
+    ) -> io::Result<RecallContextResponse> {
+        self.recall_context_with_session(query, namespace, token_budget, None)
+            .await
+    }
+
+    pub async fn recall_context_with_session(
+        &mut self,
+        query: impl Into<String>,
+        namespace: Option<String>,
+        token_budget: usize,
+        session_id: Option<String>,
+    ) -> io::Result<RecallContextResponse> {
+        let req = IpcRequest::RecallContext(RecallContextRequest {
+            query: query.into(),
+            namespace,
+            token_budget,
+            session_id,
+        });
+        match self.call_rpc(req, self.timeout).await? {
+            IpcResponse::RecallContext(out) => Ok(out),
+            IpcResponse::Error { code, message } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("recall_context failed ({code}): {message}"),
+            )),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected recall_context response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn status(&mut self) -> io::Result<DaemonStatusResponse> {
+        match self.call_rpc(IpcRequest::Status, self.timeout).await? {
+            IpcResponse::Status(st) => Ok(st),
+            IpcResponse::Error { code, message } => {
+                Err(io::Error::other(format!("status failed ({code}): {message}")))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected status response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn steelman_challenge(
+        &mut self,
+        req: SteelmanRequest,
+    ) -> io::Result<SteelmanResponse> {
+        match self.call_rpc(IpcRequest::SteelmanChallenge(req), self.timeout).await? {
+            IpcResponse::SteelmanChallenge(out) => Ok(out),
+            IpcResponse::Error { code, message } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("steelman_challenge failed ({code}): {message}"),
+            )),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected steelman_challenge response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn teach_rule(&mut self, req: TeachRuleRequest) -> io::Result<TeachRuleResponse> {
+        match self.call_rpc(IpcRequest::TeachRule(req), self.timeout).await? {
+            IpcResponse::TeachRule(out) => Ok(out),
+            IpcResponse::Error { code, message } => {
+                let kind = if code.contains("PERMISSION_DENIED") || code.contains("BOLA") {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    io::ErrorKind::InvalidInput
+                };
+                Err(io::Error::new(
+                    kind,
+                    format!("PermissionDenied ({code}): {message}"),
+                ))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected teach_rule response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn socratic_explain(&mut self, req: SocraticRequest) -> io::Result<SocraticResponse> {
+        match self.call_rpc(IpcRequest::SocraticExplain(req), self.timeout).await? {
+            IpcResponse::SocraticExplain(out) => Ok(out),
+            IpcResponse::Error { code, message } => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("socratic_explain failed ({code}): {message}"),
+            )),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected socratic_explain response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn ingest_transcript(
+        &mut self,
+        req: IngestTranscriptRequest,
+    ) -> io::Result<IngestTranscriptResponse> {
+        match self.call_rpc(IpcRequest::IngestTranscript(req), self.timeout).await? {
+            IpcResponse::IngestTranscript(out) => Ok(out),
+            IpcResponse::Error { code, message } => Err(io::Error::other(format!(
+                "ingest_transcript failed ({code}): {message}"
+            ))),
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected ingest_transcript response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn run_scip(&mut self, req: RunScipRequest) -> io::Result<RunScipResponse> {
+        let scip_rpc_timeout = self.timeout.max(Duration::from_secs(185));
+        match self.call_rpc(IpcRequest::RunScip(req), scip_rpc_timeout).await? {
+            IpcResponse::RunScip(out) => Ok(out),
+            IpcResponse::Error { code, message } => {
+                let kind = if code.contains("PERMISSION_DENIED")
+                    || code.contains("BOLA")
+                    || code.contains("TAMPER")
+                {
+                    io::ErrorKind::PermissionDenied
+                } else {
+                    io::ErrorKind::Other
+                };
+                Err(io::Error::new(
+                    kind,
+                    format!("run_scip failed ({code}): {message}"),
+                ))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected run_scip response: {other:?}"),
+            )),
+        }
+    }
+
+    pub async fn request_shutdown(&mut self) -> io::Result<()> {
+        tokio::time::timeout(self.timeout, self.conn.send_frame(&IpcRequest::Shutdown))
+            .await
+            .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown send timed out"))??;
+        let _ = tokio::time::timeout(self.timeout, self.conn.recv_frame::<IpcResponse>()).await;
+        Ok(())
+    }
+}

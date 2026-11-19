@@ -1,26 +1,33 @@
 //! Crash-consistent `ArcSwap<ActiveSnapshot>` RCU index, `1024`-slot `DeltaOverlay`,
 //! `pending_compaction_ops` race-free compaction (`Deprecated-Leakage == 0.00`),
-//! `rowid_id`-indexed `PagedAtomicCounter`, keyed `blake3` `snapshot.bin`, and
-//! global `wal_seq` forward recovery across `nodes` and `edges` (`AC-01.3`).
+//! `rowid_id`-indexed `PagedAtomicCounter`, bounded min-heap `topk`, `CXSNAP34` binary snapshots,
+//! and global `wal_seq` forward recovery across `nodes` and `edges` (`AC-01.3`).
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod snapshot_codec;
+pub mod topk;
+
+pub use snapshot_codec::{
+    SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, load_or_create_snapshot_key, read_verified_snapshot,
+    write_legacy_cxsnap33_snapshot, write_snapshot_atomic, write_verified_snapshot,
+};
+pub use topk::search_snapshot_cosine_top_k_with_floor;
 
 use crate::db::{
     clear_pending_compaction_ops, list_active_edges, list_active_recall_nodes,
     list_edges_since_wal_seq, list_nodes_since_wal_seq, log_pending_compaction_op,
     set_snapshot_epoch,
 };
-use crate::ipc_auth::{constant_time_eq, fill_os_csprng_bytes};
 use crate::schema::{
-    CORTEX_SCHEMA_VERSION, EdgeRecord, EdgeRelation, EpistemicStatus, NodeRecord, NodeType,
-    Reversibility, Sensitivity, StageStatus,
+    EdgeRecord, EdgeRelation, EpistemicStatus, NodeRecord, NodeType, Reversibility, Sensitivity,
+    StageStatus,
 };
-use crate::tensor::{E5_HIDDEN_SIZE, Embedder, cosine_similarity};
+use crate::tensor::{E5_HIDDEN_SIZE, Embedder};
 use arc_swap::ArcSwap;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::{self, File, OpenOptions};
-use std::io::{self, BufWriter, Read, Write};
-use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::Path;
 use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -28,8 +35,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 pub const DELTA_OVERLAY_CAPACITY: usize = 1024;
 pub const DELTA_BITSET_WORDS: usize = 16; // 16 * 64 == 1024 slots
 pub const COUNTER_PAGE_SIZE: usize = 4096; // 4096 * 4 B == 16 KiB per page (~400 KB for 100k nodes)
-
-const SNAPSHOT_MAGIC: &[u8; 8] = b"CXSNAP33";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IndexedNode {
@@ -276,14 +281,8 @@ impl ActiveSnapshot {
         let mut adj_out: HashMap<String, Vec<IndexedEdge>> = HashMap::new();
         let mut adj_in: HashMap<String, Vec<IndexedEdge>> = HashMap::new();
         for edge in edges {
-            adj_out
-                .entry(edge.src_uid.clone())
-                .or_default()
-                .push(edge.clone());
-            adj_in
-                .entry(edge.dst_uid.clone())
-                .or_default()
-                .push(edge.clone());
+            adj_out.entry(edge.src_uid.clone()).or_default().push(edge.clone());
+            adj_in.entry(edge.dst_uid.clone()).or_default().push(edge.clone());
             edges_by_id.insert(edge.edge_id.clone(), edge);
         }
 
@@ -378,8 +377,9 @@ impl ActiveSnapshot {
         None
     }
 
-    /// Lock-free cosine top-K vector search enforcing `namespace`, `ACTIVE`,
-    /// `epistemic_status != 'PROVISIONAL'`, and `egress_mode` (`local_only` wall).
+    /// Lock-free bounded min-heap cosine top-K search (`min_score = -1.0`, preserving full
+    /// `sprint2_recall_corpus` ranking parity).
+    #[inline]
     pub fn search_cosine_top_k(
         &self,
         query_vec: &[f32],
@@ -387,60 +387,31 @@ impl ActiveSnapshot {
         egress_mode: &str,
         top_k: usize,
     ) -> Vec<(IndexedNode, f32)> {
-        if top_k == 0 || query_vec.len() != self.dim {
-            return Vec::new();
-        }
+        search_snapshot_cosine_top_k_with_floor(self, query_vec, namespace, egress_mode, top_k, -1.0)
+    }
 
-        let mut best_by_uid: HashMap<&str, (&IndexedNode, f32)> = HashMap::new();
-
-        for (word_idx, atom_word) in self.active_word_bitset.iter().enumerate() {
-            let mut word = atom_word.load(Ordering::Acquire);
-            while word != 0 {
-                let bit = word.trailing_zeros() as usize;
-                let slot = word_idx * 64 + bit;
-                if slot < self.nodes.len() {
-                    let node = &self.nodes[slot];
-                    if node.namespace == namespace
-                        && node.is_live_recallable()
-                        && node.sensitivity.is_allowed_for_egress(egress_mode)
-                    {
-                        let vec_slice = &self.vectors[slot * self.dim..(slot + 1) * self.dim];
-                        let sim = cosine_similarity(query_vec, vec_slice);
-                        best_by_uid.insert(node.uid.as_str(), (node, sim));
-                    }
-                }
-                word &= word - 1;
-            }
-        }
-
-        for entry in self.delta.iter_active() {
-            let node = &entry.node;
-            if node.namespace == namespace
-                && node.is_live_recallable()
-                && node.sensitivity.is_allowed_for_egress(egress_mode)
-                && entry.vector.len() == self.dim
-            {
-                let sim = cosine_similarity(query_vec, &entry.vector);
-                best_by_uid.insert(node.uid.as_str(), (node, sim));
-            }
-        }
-
-        let mut scored: Vec<(IndexedNode, f32)> = best_by_uid
-            .into_values()
-            .map(|(n, s)| (n.clone(), s))
-            .collect();
-        scored.sort_by(|a, b| {
-            b.1.partial_cmp(&a.1)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| a.0.uid.cmp(&b.0.uid))
-        });
-        scored.truncate(top_k);
-        scored
+    /// Lock-free bounded min-heap cosine top-K search discarding candidates below `min_score`.
+    #[inline]
+    pub fn search_cosine_top_k_with_floor(
+        &self,
+        query_vec: &[f32],
+        namespace: &str,
+        egress_mode: &str,
+        top_k: usize,
+        min_score: f32,
+    ) -> Vec<(IndexedNode, f32)> {
+        search_snapshot_cosine_top_k_with_floor(
+            self,
+            query_vec,
+            namespace,
+            egress_mode,
+            top_k,
+            min_score,
+        )
     }
 }
 
 /// `rowid_id`-indexed paged atomic access counter (§4.1).
-/// Never shifts across compactions because `rowid_id` is immutable.
 pub struct PagedAtomicCounter {
     pages: ArcSwap<Vec<Arc<[AtomicU32; COUNTER_PAGE_SIZE]>>>,
     grow_lock: Mutex<()>,
@@ -508,7 +479,6 @@ impl PagedAtomicCounter {
             .unwrap_or(0)
     }
 
-    /// Batch-flush non-zero access counts to `node_access_counts` in SQLite.
     pub fn flush_to_sqlite(&self, conn: &Connection, now: &str) -> rusqlite::Result<usize> {
         let pages = self.pages.load_full();
         let mut flushed = 0usize;
@@ -567,9 +537,8 @@ pub struct RcuIndex {
 
 impl RcuIndex {
     pub fn new(model_id: impl Into<String>) -> Self {
-        let m = model_id.into();
         Self {
-            snapshot: ArcSwap::from_pointee(ActiveSnapshot::empty(m)),
+            snapshot: ArcSwap::from_pointee(ActiveSnapshot::empty(model_id)),
             coord: Mutex::new(CompactionCoordinator {
                 compaction_in_progress: false,
                 pending_ops: Vec::new(),
@@ -595,8 +564,6 @@ impl RcuIndex {
         &self.counters
     }
 
-    /// Record a node insert/update in the RCU index (excluding `PROVISIONAL` and non-`ACTIVE` nodes).
-    /// Logs to `pending_compaction_ops` whenever background compaction is in flight.
     pub fn upsert_node(
         &self,
         conn_opt: Option<&Connection>,
@@ -661,7 +628,6 @@ impl RcuIndex {
 
             if snap.delta.insert(node.clone(), vector.clone()).is_err() {
                 if coord.compaction_in_progress {
-                    // Spill into a fresh chained delta on the live snapshot until compaction swaps.
                     let fresh_delta = DeltaOverlay::new();
                     for entry in snap.delta.iter_active() {
                         let _ = fresh_delta.insert(entry.node.clone(), entry.vector.to_vec());
@@ -700,8 +666,6 @@ impl RcuIndex {
         Ok(())
     }
 
-    /// Immediately tombstone a deprecated/archived/demoted node in `ActiveSnapshot` + `DeltaOverlay`
-    /// AND append a `TOMBSTONE_DEPRECATED` entry to `pending_compaction_ops` if compaction is running.
     pub fn mark_deprecated(
         &self,
         conn_opt: Option<&Connection>,
@@ -728,18 +692,15 @@ impl RcuIndex {
                 )?),
                 None => None,
             };
-            coord
-                .pending_ops
-                .push(PendingCompactionOp::TombstoneDeprecated {
-                    uid: uid.to_string(),
-                    wal_seq,
-                    sql_op_seq: sql_seq,
-                });
+            coord.pending_ops.push(PendingCompactionOp::TombstoneDeprecated {
+                uid: uid.to_string(),
+                wal_seq,
+                sql_op_seq: sql_seq,
+            });
         }
         Ok(())
     }
 
-    /// Upsert or deprecate a graph edge in the in-memory snapshot.
     pub fn apply_edge_mutation(&self, edge: &EdgeRecord) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
         let w = edge.wal_seq.max(0) as u64;
@@ -783,15 +744,10 @@ impl RcuIndex {
         self.snapshot.store(Arc::new(updated));
     }
 
-    /// Run race-free background compaction (`Snapshot_k + Delta_k -> Snapshot_{k+1}`),
-    /// reconciling `pending_compaction_ops` under the microsecond publish lock.
     pub fn compact(&self, conn_opt: Option<&Connection>) -> rusqlite::Result<bool> {
         self.compact_with_hook(conn_opt, || {})
     }
 
-    /// Race-free compaction with an optional deterministic mid-build callback (`mid_build_hook`)
-    /// used by stress tests to inject concurrent `DEPRECATED` + `INSERT` operations while
-    /// `Snapshot_{k+1}` is mid-flight.
     pub fn compact_with_hook<F>(
         &self,
         conn_opt: Option<&Connection>,
@@ -812,7 +768,6 @@ impl RcuIndex {
             (self.snapshot.load_full(), coord.last_wal_seq, epoch)
         };
 
-        // Unlocked heavy build phase: pack active base + delta entries into a dense matrix.
         let mut merged_by_uid: HashMap<String, (IndexedNode, Vec<f32>)> = HashMap::new();
         for (slot, node) in base_snap.nodes.iter().enumerate() {
             if base_snap.is_slot_active(slot) && node.is_live_recallable() {
@@ -842,10 +797,8 @@ impl RcuIndex {
             Arc::clone(&candidate_delta),
         );
 
-        // Allow stress tests to fire concurrent DEPRECATED / INSERT mutations mid-build!
         mid_build_hook();
 
-        // Microsecond publish lock: reconcile `pending_compaction_ops` before `ArcSwap::store`.
         let max_sql_op_seq = {
             let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
             let latest_live = self.snapshot.load_full();
@@ -901,220 +854,7 @@ impl RcuIndex {
     }
 }
 
-#[derive(Serialize, Deserialize)]
-struct PersistedSnapshotPayload {
-    schema_version: String,
-    model_id: String,
-    snapshot_epoch: u64,
-    last_wal_seq: u64,
-    dim: usize,
-    entries: Vec<(IndexedNode, Vec<f32>)>,
-    edges: Vec<IndexedEdge>,
-}
-
-/// Load or generate a `0600` 256-bit (`32`-byte) BLAKE3 MAC key for `snapshot.bin`.
-pub fn load_or_create_snapshot_key(key_path: &Path) -> io::Result<[u8; 32]> {
-    let euid = unsafe { libc::geteuid() };
-    if key_path.exists() {
-        let mut opts = OpenOptions::new();
-        opts.read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        let mut f = opts.open(key_path)?;
-        let meta = f.metadata()?;
-        if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "snapshot.key must be a 0600 regular file owned by current UID",
-            ));
-        }
-        let mut key = [0u8; 32];
-        f.read_exact(&mut key)?;
-        return Ok(key);
-    }
-
-    if let Some(parent) = key_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-    let mut key = [0u8; 32];
-    fill_os_csprng_bytes(&mut key)?;
-
-    let tmp_path = key_path.with_extension(format!("key.tmp.{}", std::process::id()));
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(&key)?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, key_path)?;
-    if let Some(parent) = key_path.parent() {
-        if let Ok(df) = File::open(parent) {
-            let _ = df.sync_all();
-        }
-    }
-    Ok(key)
-}
-
-/// Persist `ActiveSnapshot` + `DeltaOverlay` to `snapshot.bin` with keyed BLAKE3 MAC
-/// (`snapshot.bin.tmp` -> `sync_all` -> atomic `rename` -> parent dir `sync_all`).
-pub fn write_snapshot_atomic(
-    snapshot_path: &Path,
-    mac_key: &[u8; 32],
-    snap: &ActiveSnapshot,
-) -> io::Result<()> {
-    if let Some(parent) = snapshot_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
-    }
-
-    let mut merged: HashMap<String, (IndexedNode, Vec<f32>)> = HashMap::new();
-    for (slot, node) in snap.nodes.iter().enumerate() {
-        if snap.is_slot_active(slot) && node.is_live_recallable() {
-            let vec = snap.vectors[slot * snap.dim..(slot + 1) * snap.dim].to_vec();
-            merged.insert(node.uid.clone(), (node.clone(), vec));
-        }
-    }
-    for entry in snap.delta.iter_active() {
-        if entry.node.is_live_recallable() {
-            merged.insert(
-                entry.node.uid.clone(),
-                (entry.node.clone(), entry.vector.to_vec()),
-            );
-        }
-    }
-
-    let mut entries: Vec<(IndexedNode, Vec<f32>)> = merged.into_values().collect();
-    entries.sort_by_key(|(n, _)| n.rowid_id);
-
-    let mut edges: Vec<IndexedEdge> = snap.edges_by_id.values().cloned().collect();
-    edges.sort_by(|a, b| a.edge_id.cmp(&b.edge_id));
-
-    let payload = PersistedSnapshotPayload {
-        schema_version: CORTEX_SCHEMA_VERSION.to_string(),
-        model_id: snap.model_id.clone(),
-        snapshot_epoch: snap.snapshot_epoch,
-        last_wal_seq: snap.last_wal_seq,
-        dim: snap.dim,
-        entries,
-        edges,
-    };
-
-    let body_bytes =
-        serde_json::to_vec(&payload).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let mac = blake3::keyed_hash(mac_key, &body_bytes);
-
-    let tmp_name = format!(
-        "{}.tmp",
-        snapshot_path
-            .file_name()
-            .and_then(|s| s.to_str())
-            .unwrap_or("snapshot.bin")
-    );
-    let tmp_path = snapshot_path.with_file_name(tmp_name);
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        let raw_file = opts.open(&tmp_path)?;
-        let mut writer = BufWriter::new(raw_file);
-        writer.write_all(SNAPSHOT_MAGIC)?;
-        writer.write_all(mac.as_bytes())?;
-        writer.write_all(&(body_bytes.len() as u64).to_le_bytes())?;
-        writer.write_all(&body_bytes)?;
-        let inner = writer.into_inner().map_err(io::IntoInnerError::into_error)?;
-        inner.sync_all()?;
-    }
-
-    fs::rename(&tmp_path, snapshot_path)?;
-    if let Some(parent) = snapshot_path.parent() {
-        if let Ok(dir_file) = File::open(parent) {
-            let _ = dir_file.sync_all();
-        }
-    }
-    Ok(())
-}
-
-/// Read and authenticate `snapshot.bin` via keyed BLAKE3 MAC, `schema_version`, and `model_id`.
-pub fn read_verified_snapshot(
-    snapshot_path: &Path,
-    mac_key: &[u8; 32],
-    expected_model_id: &str,
-) -> io::Result<ActiveSnapshot> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(snapshot_path)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
-
-    if raw.len() < 48 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin truncated header",
-        ));
-    }
-    if &raw[0..8] != SNAPSHOT_MAGIC {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin magic mismatch",
-        ));
-    }
-    let stored_mac = &raw[8..40];
-    let body_len = u64::from_le_bytes(raw[40..48].try_into().unwrap()) as usize;
-    if raw.len() != 48 + body_len {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin length mismatch",
-        ));
-    }
-    let body = &raw[48..];
-    let computed_mac = blake3::keyed_hash(mac_key, body);
-    if !constant_time_eq(stored_mac, computed_mac.as_bytes()) {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin keyed BLAKE3 MAC verification failed",
-        ));
-    }
-
-    let payload: PersistedSnapshotPayload = serde_json::from_slice(body)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    if payload.schema_version != CORTEX_SCHEMA_VERSION {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin schema_version mismatch",
-        ));
-    }
-    if payload.model_id != expected_model_id {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "snapshot.bin model_id mismatch (re-embedding required)",
-        ));
-    }
-
-    Ok(ActiveSnapshot::build(
-        payload.snapshot_epoch,
-        payload.last_wal_seq,
-        payload.model_id,
-        payload.dim,
-        payload.entries,
-        payload.edges,
-        Arc::new(DeltaOverlay::new()),
-    ))
-}
-
-/// Crash-consistent `SIGKILL` recovery (§4.1):
-/// 1. Loads verified `snapshot.bin` if valid (or rebuilds from scratch if missing/tampered/model-mismatched).
-/// 2. Scans BOTH `nodes WHERE wal_seq > last_wal_seq` AND `edges WHERE wal_seq > last_wal_seq`
-///    so same-millisecond `INSERT`s and `UPDATE`s are 100% replayed without data loss or ghost rules.
+/// Crash-consistent `SIGKILL` recovery (§4.1) replaying both `nodes` and `edges` past `last_wal_seq`.
 pub fn recover_rcu_index_from_wal(
     conn: &Connection,
     embedder: &dyn Embedder,
@@ -1143,8 +883,7 @@ pub fn recover_rcu_index_from_wal(
                 coord.next_epoch = base_epoch + 1;
             }
 
-            let delta_nodes = list_nodes_since_wal_seq(conn, base_wal)?;
-            for rec in delta_nodes {
+            for rec in list_nodes_since_wal_seq(conn, base_wal)? {
                 let indexed = IndexedNode::from_record(&rec);
                 if indexed.is_live_recallable() {
                     let vec = embedder.embed_passage(&indexed.title, &indexed.body);
@@ -1160,8 +899,7 @@ pub fn recover_rcu_index_from_wal(
                 }
             }
 
-            let delta_edges = list_edges_since_wal_seq(conn, base_wal)?;
-            for edge_rec in delta_edges {
+            for edge_rec in list_edges_since_wal_seq(conn, base_wal)? {
                 rcu.apply_edge_mutation(&edge_rec);
             }
         }

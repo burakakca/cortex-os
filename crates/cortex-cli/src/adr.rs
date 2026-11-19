@@ -12,26 +12,7 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path};
 use std::process::Command;
 
-#[cfg(target_os = "macos")]
-const ADR_O_NOFOLLOW: i32 = 0x0100;
-#[cfg(target_os = "macos")]
-const ADR_O_NONBLOCK: i32 = 0x0004;
-
-#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-const ADR_O_NOFOLLOW: i32 = 0o400_000;
-#[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-const ADR_O_NOFOLLOW: i32 = 0o100_000;
-#[cfg(all(
-    target_os = "linux",
-    not(any(target_arch = "x86_64", target_arch = "aarch64"))
-))]
 const ADR_O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
-#[cfg(target_os = "linux")]
-const ADR_O_NONBLOCK: i32 = 0o4_000;
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-const ADR_O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
 const ADR_O_NONBLOCK: i32 = libc::O_NONBLOCK;
 
 pub const MAX_ADR_FILE_BYTES: usize = 512 * 1024;
@@ -224,8 +205,53 @@ fn derive_default_adr_uid(rel_path: &str) -> String {
     format!("ADR-{}", sanitized.trim_matches('-'))
 }
 
+fn compute_optional_adr_signature(
+    uid: &str,
+    body_hash: &str,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+) -> io::Result<Option<String>> {
+    let Some(key_path) = sign_key else {
+        return Ok(None);
+    };
+    let mut opts = OpenOptions::new();
+    opts.read(true).custom_flags(ADR_O_NOFOLLOW | ADR_O_NONBLOCK);
+    let mut f = opts.open(key_path)?;
+    let mut key_buf = String::new();
+    (&mut f).take(16 * 1024).read_to_string(&mut key_buf)?;
+    let trimmed = key_buf.trim();
+    let test_hex_opt = trimmed
+        .strip_prefix("test-blake3-key-v1:")
+        .or_else(|| trimmed.strip_prefix(cortex_core::TEST_RING_PUBKEY_PREFIX))
+        .or_else(|| (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())).then_some(trimmed));
+    if let Some(hex_str) = test_hex_opt
+        && hex_str.len() == 64
+        && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
+    {
+        let mut key_bytes = [0u8; 32];
+        for (i, chunk) in hex_str.as_bytes().chunks_exact(2).enumerate() {
+            let s = std::str::from_utf8(chunk).unwrap_or("00");
+            key_bytes[i] = u8::from_str_radix(s, 16).unwrap_or(0);
+        }
+        let signer_id = signer.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("maintainer");
+        return Ok(Some(cortex_core::sign_adr_test_ring(signer_id, &key_bytes, uid, body_hash)));
+    }
+    cortex_core::sign_adr_ssh_keygen(key_path, uid, body_hash).map(Some)
+}
+
 /// Apply or refresh deterministic `HUMAN_VERIFIED` ADR frontmatter and `stamped_blake3` digest.
 pub fn stamp_markdown_document(raw: &str, rel_path: &str, now_iso: &str) -> io::Result<(String, String, String)> {
+    stamp_markdown_document_with_sig(raw, rel_path, now_iso, None, None)
+}
+
+/// Apply or refresh `HUMAN_VERIFIED` ADR frontmatter, `stamped_blake3`, and optional `cortex_sig`.
+pub fn stamp_markdown_document_with_sig(
+    raw: &str,
+    rel_path: &str,
+    now_iso: &str,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+) -> io::Result<(String, String, String)> {
     let (fm_opt, body) = split_markdown_frontmatter(raw);
     let trimmed_body = body.trim_start_matches(['\r', '\n']);
     let body_hash = blake3::hash(trimmed_body.as_bytes()).to_hex().to_string();
@@ -277,6 +303,18 @@ pub fn stamp_markdown_document(raw: &str, rel_path: &str, now_iso: &str) -> io::
         serde_yaml::Value::String("stamped_at".to_string()),
         serde_yaml::Value::String(now_iso.to_string()),
     );
+    if let Some(s_id) = signer.map(str::trim).filter(|s| !s.is_empty()) {
+        map.insert(
+            serde_yaml::Value::String("cortex_signer".to_string()),
+            serde_yaml::Value::String(s_id.to_string()),
+        );
+    }
+    if let Some(sig) = compute_optional_adr_signature(&uid, &body_hash, signer, sign_key)? {
+        map.insert(
+            serde_yaml::Value::String("cortex_sig".to_string()),
+            serde_yaml::Value::String(sig),
+        );
+    }
 
     let yaml_str = serde_yaml::to_string(&map)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
@@ -294,6 +332,16 @@ pub fn stamp_markdown_document(raw: &str, rel_path: &str, now_iso: &str) -> io::
 /// Stamp staged `.md` ADR files inside `workspace_root`, aborting cleanly if ANY staged `.md`
 /// file also has unstaged working-tree edits (`git add -p` partial staging guard).
 pub fn stamp_staged_adr_files(workspace_root: &Path, now_iso: &str) -> io::Result<AdrStampReport> {
+    stamp_staged_adr_files_with_sig(workspace_root, now_iso, None, None)
+}
+
+/// Stamp staged `.md` ADR files with optional `--signer` / `--sign-key` signature attachment.
+pub fn stamp_staged_adr_files_with_sig(
+    workspace_root: &Path,
+    now_iso: &str,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+) -> io::Result<AdrStampReport> {
     let staged_all = run_git_lines(
         workspace_root,
         &["diff", "--cached", "--name-only", "--diff-filter=ACMR"],
@@ -335,7 +383,8 @@ pub fn stamp_staged_adr_files(workspace_root: &Path, now_iso: &str) -> io::Resul
     for rel_str in &staged_md {
         let rel_path = verify_safe_relative_md_path(rel_str)?;
         let raw = read_regular_file_nofollow(workspace_root, rel_path)?;
-        let (stamped_doc, uid, body_blake3) = stamp_markdown_document(&raw, rel_str, now_iso)?;
+        let (stamped_doc, uid, body_blake3) =
+            stamp_markdown_document_with_sig(&raw, rel_str, now_iso, signer, sign_key)?;
         write_regular_file_atomic_nofollow(workspace_root, rel_path, &stamped_doc)?;
         let _ = run_git_lines(workspace_root, &["add", "--", rel_str])?;
         items.push(StampedAdrItem {
@@ -358,19 +407,13 @@ mod tests {
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(tmp.join("_cortex/decisions")).expect("mkdir");
 
-        let _ = Command::new("git")
-            .current_dir(&tmp)
-            .args(["init", "-q"])
-            .status()
-            .expect("git init");
-        let _ = Command::new("git")
-            .current_dir(&tmp)
-            .args(["config", "user.email", "test@cortex.local"])
-            .status();
-        let _ = Command::new("git")
-            .current_dir(&tmp)
-            .args(["config", "user.name", "Cortex Test"])
-            .status();
+        for g in [
+            &["init", "-q"][..],
+            &["config", "user.email", "test@cortex.local"][..],
+            &["config", "user.name", "Cortex Test"][..],
+        ] {
+            let _ = Command::new("git").current_dir(&tmp).args(g).status();
+        }
 
         let adr_file = tmp.join("_cortex/decisions/001-sqlite-wal.md");
         fs::write(&adr_file, "# Use WAL mode\n\nAll pools enforce WAL.\n").expect("write v1");

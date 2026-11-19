@@ -1,0 +1,242 @@
+//! Governance, contributor `init`, calibration, HITL `decide`/`approve`, team `adr`, `rules`,
+//! `export-rule`, `outbox`, `feedback`, and `ingest-hook` CLI argument structs.
+
+#![forbid(unsafe_code)]
+
+use clap::{Args, Subcommand};
+use std::path::PathBuf;
+
+#[derive(Debug, Clone, Args)]
+pub struct InitArgs {
+    /// Zero-friction OSS contributor setup (`0` tracked-file modifications, `0` maintainer keys required).
+    #[arg(long)]
+    pub contributor: bool,
+    /// Alias for `--contributor` (`--oss-contributor`).
+    #[arg(long = "oss-contributor")]
+    pub oss_contributor: bool,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct CalibrateArgs {
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Use principal-track defaults for all 12 engineering dilemmas without interactive stdin prompts.
+    #[arg(long)]
+    pub defaults: bool,
+    /// Comma-separated 12 answers (`A` or `B`, e.g. `A,A,A,A,A,A,A,A,A,A,A,A`).
+    #[arg(long)]
+    pub answers: Option<String>,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct DecideArgs {
+    #[arg(long)]
+    pub title: String,
+    #[arg(long)]
+    pub body: String,
+    #[arg(long, default_value = "two_way_door")]
+    pub reversibility: String,
+    #[arg(long, default_value = "shareable")]
+    pub sensitivity: String,
+    #[arg(long)]
+    pub uid: Option<String>,
+    #[arg(long)]
+    pub namespace: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ApproveArgs {
+    pub mutation_id: String,
+    #[arg(long, default_value = "local_human_cli")]
+    pub reviewer: String,
+    #[arg(long)]
+    pub note: Option<String>,
+    /// Target sensitivity when promoting `PROMOTE_TEACH_RULE` (`shareable`, `local_only`, or `public`).
+    #[arg(long, default_value = "shareable")]
+    pub sensitivity: String,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct AdrArgs {
+    #[command(subcommand)]
+    pub action: AdrSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum AdrSubcommand {
+    /// Stamp staged `.md` ADR files with `O_NOFOLLOW` and partial-staging (`git add -p`) protection.
+    Stamp {
+        #[arg(long)]
+        staged: bool,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key (or test-ring key) path to attach `cortex_sig`.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+    },
+    /// Promote an external `PROVISIONAL` ADR (by UID or `.md` path) to `HUMAN_VERIFIED` after human presence check.
+    Adopt {
+        uid: String,
+        #[arg(long, default_value = "shareable")]
+        sensitivity: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Revoke (`DEPRECATE`) an active ADR (by UID or `.md` path) after human presence check.
+    Revoke {
+        uid: String,
+        #[arg(long)]
+        reason: String,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ExportRuleArgs {
+    /// Verified rule or decision UID in `cortex.sqlite`.
+    pub uid: String,
+    /// Optional explicit output file path (`.cortex/rules/<slug>.yml` or `docs/adr/<uid>.md`).
+    #[arg(long)]
+    pub out: Option<PathBuf>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct RulesArgs {
+    #[command(subcommand)]
+    pub action: RulesSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum RulesSubcommand {
+    /// Statically lint `.cortex/rules/*.yml` for duplicate IDs, invalid `ast-grep` YAML, and conflicting Tier 2 targets.
+    Lint {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long = "rules-dir")]
+        rules_dir: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct OutboxArgs {
+    #[command(subcommand)]
+    pub action: OutboxSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum OutboxSubcommand {
+    /// List queued items in `outbox_queue` (`PENDING`, `PROCESSING`, `COMPLETED`, `FAILED`, or `all`).
+    List {
+        #[arg(long, default_value = "PENDING")]
+        status: String,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Mark an `outbox_queue` item resolved (`COMPLETED` or `FAILED`).
+    Resolve {
+        outbox_id: String,
+        #[arg(long, default_value = "COMPLETED")]
+        status: String,
+        #[arg(long)]
+        note: Option<String>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct FeedbackArgs {
+    /// Optional node/rule UID when recording direct `--useful` / `--noisy` signal.
+    pub uid: Option<String>,
+    /// Ingest dismissed/flagged SARIF `2.1.0` findings into `PROVISIONAL` `outbox_queue` / rule candidates.
+    #[arg(long = "from-sarif")]
+    pub from_sarif: Option<PathBuf>,
+    #[arg(long)]
+    pub useful: bool,
+    #[arg(long)]
+    pub noisy: bool,
+    #[arg(long)]
+    pub note: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct IngestHookArgs {
+    /// Single candidate utterance text to evaluate via `LanguageProfile` Step 0 + U-Gate.
+    #[arg(long)]
+    pub text: Option<String>,
+    /// BCP-47 language tag (`tr`, `en`, or fallback ISO code).
+    #[arg(long, default_value = "tr")]
+    pub lang: String,
+    /// Read-only `.md` decision file to ingest without modifying the working-tree file.
+    #[arg(long)]
+    pub md: Option<PathBuf>,
+    /// Verified `.jsonl` session transcript file to sync via `transcript_watermarks`.
+    #[arg(long)]
+    pub transcript: Option<PathBuf>,
+    #[arg(long = "conversation-id")]
+    pub conversation_id: Option<String>,
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    #[arg(long = "origin-trace-id")]
+    pub origin_trace_id: Option<String>,
+    #[arg(long)]
+    pub json: bool,
+}

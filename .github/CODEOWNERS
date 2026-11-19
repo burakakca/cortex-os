@@ -1,0 +1,18 @@
+# CORTEX-OS Protected Governance & Harness Ownership
+# Changes to these paths require maintainer approval and `cortex:policy-approved` in CI.
+
+/_genesis/              @burakakca
+/.cortex/               @burakakca
+/_cortex/               @burakakca
+/.cortex-pack/          @burakakca
+/.agents/               @burakakca
+/.claude/               @burakakca
+/.cursor/               @burakakca
+/.opencode/             @burakakca
+/.pi/                   @burakakca
+/profiles/              @burakakca
+/scripts/               @burakakca
+/.github/workflows/     @burakakca
+/toolchains.lock.json   @burakakca
+/AGENTS.md              @burakakca
+/opencode.json          @burakakca
