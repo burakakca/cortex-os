@@ -186,3 +186,293 @@ fn diff_ignored_baseline_detects_create_modify_and_delete() {
         ]
     );
 }
+
+#[test]
+fn secret_proxy_enforces_strict_allowlist_and_redacts_high_entropy_patterns() {
+    use super::secret_proxy::{REDACTED_SECRET_PLACEHOLDER, SecretEnvSanitizer};
+
+    let env_pairs = [
+        ("PATH", "/usr/bin:/bin"),
+        ("HOME", "/tmp/home"),
+        ("PGPASSWORD", "pg-super-secret-99"),
+        ("MYSQL_PWD", "mysql-super-secret-88"),
+        ("AWS_ACCESS_KEY_ID", "AKIAIOSFODNN7EXAMPLE"),
+        ("GOOGLE_APPLICATION_CREDENTIALS", "/secrets/gcp-sa.json"),
+        ("REDIS_URL", "redis://admin:redispass99@127.0.0.1:6379/0"),
+        ("SSH_AUTH_SOCK", "/tmp/ssh-agent-socket-1234"),
+        ("API_KEYS", "k1,k2,secret-key-bundle"),
+        ("AUTH_TOKENS", "tok-secret-bundle-77"),
+        ("ALLOWED_CUSTOM", "safe-custom-value"),
+    ];
+    let sanitizer =
+        SecretEnvSanitizer::capture_and_filter_env(env_pairs, &["ALLOWED_CUSTOM".to_string()]);
+    for stripped in [
+        "PGPASSWORD",
+        "MYSQL_PWD",
+        "AWS_ACCESS_KEY_ID",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "REDIS_URL",
+        "SSH_AUTH_SOCK",
+        "API_KEYS",
+        "AUTH_TOKENS",
+    ] {
+        assert!(
+            sanitizer.vars_to_remove.contains(&stripped.to_string()),
+            "strict allowlist must strip {stripped}"
+        );
+    }
+    let allowed_keys: Vec<&str> = sanitizer
+        .allowed_env_pairs()
+        .iter()
+        .map(|(k, _)| k.as_str())
+        .collect();
+    assert_eq!(allowed_keys, vec!["PATH", "HOME", "ALLOWED_CUSTOM"]);
+
+    let raw_log = "err pg-super-secret-99 aws=AKIAIOSFODNN7EXAMPLE tok=sk-ant-api03-abcdefghijklmnop \
+                   gh=ghp_1234567890abcdef1234 auth=Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.abc \
+                   db=postgres://user:pass@db.internal/app sha=deadbeef0123456789abcdef0123456789abcdef ok=12345";
+    let clean = sanitizer.redact_secrets_in_text(raw_log);
+    for leaked in [
+        "pg-super-secret-99",
+        "AKIAIOSFODNN7EXAMPLE",
+        "sk-ant-api03-abcdefghijklmnop",
+        "ghp_1234567890abcdef1234",
+        "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9",
+        "user:pass",
+    ] {
+        assert!(!clean.contains(leaked), "leaked secret `{leaked}` in: {clean}");
+    }
+    assert!(clean.contains(REDACTED_SECRET_PLACEHOLDER));
+    assert!(clean.contains("deadbeef0123456789abcdef0123456789abcdef"));
+    assert!(clean.contains("ok=12345"));
+}
+
+#[test]
+fn runners_utf8_truncation_timeout_and_bounded_output_prevent_panics_and_hangs() {
+    use super::runners::{
+        OrchestrateRunnerKind, invoke_isolated_shell_cmd_with_timeout, truncate_utf8_bytes,
+    };
+    use std::time::Duration;
+
+    // 8191 ASCII bytes + 2-byte UTF-8 'ğ' spans bytes 8191..8193 -> MUST NOT panic (#65).
+    let mut s = "a".repeat(8191);
+    s.push('ğ');
+    s.push_str("tail");
+    let truncated = truncate_utf8_bytes(&s, 8192);
+    assert_eq!(truncated.len(), 8191);
+    assert!(truncated.is_char_boundary(truncated.len()));
+
+    let tmp = std::env::temp_dir().join(format!("cx-runner-65-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+    let dummy_srt = tmp.join("srt.json");
+    fs::write(&dummy_srt, "{}").unwrap();
+
+    // Runaway child must be killed on timeout (#65).
+    let err = invoke_isolated_shell_cmd_with_timeout(
+        OrchestrateRunnerKind::DirectTest,
+        &tmp,
+        "sleep 10",
+        None,
+        None,
+        &dummy_srt,
+        None,
+        "trace-timeout",
+        1,
+        "",
+        None,
+        None,
+        Duration::from_millis(200),
+    )
+    .err()
+    .expect("runaway command must time out");
+    assert_eq!(err.0, crate::exit_codes::CORTEX_ERR_SANDBOX_UNAVAILABLE);
+    assert!(err.1.contains("timed out"));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn checkpoint_and_container_use_validators_reject_tampering_and_comment_smuggling() {
+    use super::checkpoint::OrchestrateResumeCheckpoint;
+    use super::sandbox_container::{
+        CANONICAL_CONTAINER_USE_ENV_JSON, load_trusted_container_use_env_bytes,
+    };
+    use crate::doctor::validate_container_use_env_json_str;
+
+    // 1. Canonical container-use env validates cleanly, while commented-out commands are rejected (#66).
+    validate_container_use_env_json_str(CANONICAL_CONTAINER_USE_ENV_JSON)
+        .expect("canonical container-use env must validate");
+    let commented_smuggle = serde_json::json!({
+        "workdir": "/workdir",
+        "setup_commands": ["# adduser -D -u 1000 agent"],
+        "install_commands": [
+            "true # find /workdir ! -name '.gemini' chown -Rh agent:agent chown root:root /workdir chmod 0755 /workdir /home/agent/.gemini 0500"
+        ]
+    })
+    .to_string();
+    assert!(
+        validate_container_use_env_json_str(&commented_smuggle).is_err(),
+        "commented-out container-use commands MUST be rejected (#66)"
+    );
+
+    // 2. Untracked working-tree `.container-use/environment.json` without committed HEAD blob MUST fail closed (#66).
+    let tmp = std::env::temp_dir().join(format!("cx-cu66-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    fs::create_dir_all(repo.join(".container-use")).unwrap();
+    fs::write(repo.join("README.md"), "# demo\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@cortex.local"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "README.md"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+    }
+    let head_oid = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+    fs::write(repo.join(".container-use/environment.json"), CANONICAL_CONTAINER_USE_ENV_JSON)
+        .unwrap();
+    let cu_err = load_trusted_container_use_env_bytes(&repo, &head_oid)
+        .expect_err("uncommitted working-tree container-use/environment.json MUST fail closed");
+    assert_eq!(cu_err.0, crate::exit_codes::CORTEX_ERR_SANDBOX_UNAVAILABLE);
+
+    // 3. Checkpoint loader rejects 0755 run_dir and tampered mismatched trace_id (#64).
+    let run_dir = tmp.join("run");
+    let cp = OrchestrateResumeCheckpoint {
+        trace_id: "orch-trace-64".to_string(),
+        task_base_oid: head_oid.clone(),
+        runner: "direct-test".to_string(),
+        attempt: 1,
+        last_feedback: "fix".to_string(),
+        last_tree_oid: None,
+        agent_session_id: None,
+        updated_at: "2026-11-24T00:00:00Z".to_string(),
+    };
+    let saved = cp.save_nofollow(&run_dir).expect("save ckpt");
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let mode_err = OrchestrateResumeCheckpoint::load_nofollow(&run_dir, "orch-trace-64")
+        .expect_err("0755 run_dir MUST be rejected");
+    assert_eq!(mode_err.0, crate::exit_codes::POLICY_TAMPER_DETECTED);
+
+    fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+    let tampered = fs::read_to_string(&saved)
+        .unwrap()
+        .replace("orch-trace-64", "different-trace");
+    fs::write(&saved, tampered).unwrap();
+    let tid_err = OrchestrateResumeCheckpoint::load_nofollow(&run_dir, "orch-trace-64")
+        .expect_err("mismatched checkpoint trace_id MUST be rejected");
+    assert_eq!(tid_err.0, crate::exit_codes::POLICY_TAMPER_DETECTED);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn execute_orchestrate_resume_enforces_boundaries_bindings_and_attempt_budget() {
+    use super::checkpoint::OrchestrateResumeCheckpoint;
+    use super::{OrchestrateOptions, execute_orchestrate};
+
+    let tmp = std::env::temp_dir().join(format!("cx-resume-e2e-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    let repo = tmp.join("repo");
+    let ch = tmp.join("cortex-home");
+    fs::create_dir_all(repo.join("src")).unwrap();
+    fs::write(repo.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "t@cortex.local"][..],
+        &["config", "user.name", "Test"][..],
+        &["add", "-A"][..],
+        &["commit", "-q", "-m", "init"][..],
+    ] {
+        assert!(std::process::Command::new("git").arg("-C").arg(&repo).args(args).status().unwrap().success());
+    }
+    let head_oid = String::from_utf8_lossy(
+        &std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo)
+            .args(["rev-parse", "HEAD"])
+            .output()
+            .unwrap()
+            .stdout,
+    )
+    .trim()
+    .to_string();
+
+    let base_opts = |ch_dir: std::path::PathBuf, runner: &str, cmd: &str, resume: Option<&str>| {
+        OrchestrateOptions {
+            workspace: repo.clone(),
+            cortex_home: ch_dir,
+            runner: runner.to_string(),
+            cmd: cmd.to_string(),
+            base: Some(head_oid.clone()),
+            worktree: false,
+            from_sarif: None,
+            resume_trace_id: resume.map(str::to_string),
+            redact_secrets: false, // Even false MUST remain fail-closed ON (#17)
+            allow_secret_env: Vec::new(),
+            base_scip: None,
+            head_scip: None,
+            max_retries: 1, // max_attempts = 2
+            test_cmd: None,
+            srt_bin: None,
+            container_use_bin: None,
+            srt_settings_override: None,
+            origin_trace_id: None,
+            db_path: None,
+            candidate_utterances: Vec::new(),
+            candidate_lang: "en".to_string(),
+            json: true,
+        }
+    };
+
+    // Seed a valid attempt=1 checkpoint inside private `ch/run`.
+    let cp = OrchestrateResumeCheckpoint {
+        trace_id: "orch-trace-res-1".to_string(),
+        task_base_oid: head_oid.clone(),
+        runner: "direct-test".to_string(),
+        attempt: 1,
+        last_feedback: "previous failure".to_string(),
+        last_tree_oid: None,
+        agent_session_id: None,
+        updated_at: "2026-11-24T00:00:00Z".to_string(),
+    };
+    cp.save_nofollow(&ch.join("run")).expect("save ckpt");
+
+    // 1. Runner mismatch on `--resume` MUST fail closed with POLICY_TAMPER_DETECTED (78).
+    let bad_runner = execute_orchestrate(&base_opts(ch.clone(), "srt", "true", Some("orch-trace-res-1")));
+    assert_eq!(bad_runner.exit_code, crate::exit_codes::POLICY_TAMPER_DETECTED);
+
+    // 2. Resuming from a checkpoint inside workspace MUST fail closed with POLICY_TAMPER_DETECTED (78).
+    let in_ws_ch = repo.join(".evil-ch");
+    cp.save_nofollow(&in_ws_ch.join("run")).expect("save in-ws ckpt");
+    let bad_dir = execute_orchestrate(&base_opts(in_ws_ch, "direct-test", "true", Some("orch-trace-res-1")));
+    assert_eq!(bad_dir.exit_code, crate::exit_codes::POLICY_TAMPER_DETECTED);
+
+    // 3. Valid `--resume` preserves attempt=1 -> executes ONLY attempt 2 and exhausts budget on failure!
+    let marker = tmp.join("attempts.log");
+    let fail_cmd = format!("echo $CORTEX_ORCHESTRATE_ATTEMPT >> '{}'; exit 1", marker.display());
+    let res2 = execute_orchestrate(&base_opts(ch.clone(), "direct-test", &fail_cmd, Some("orch-trace-res-1")));
+    assert_eq!(res2.exit_code, crate::exit_codes::NEEDS_HUMAN_INTERVENTION);
+    assert_eq!(res2.attempts_used, 2);
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "2");
+
+    // 4. Resuming again when attempt=2 >= max_attempts=2 fails closed immediately without executing!
+    let res3 = execute_orchestrate(&base_opts(ch, "direct-test", &fail_cmd, Some("orch-trace-res-1")));
+    assert_eq!(res3.exit_code, crate::exit_codes::NEEDS_HUMAN_INTERVENTION);
+    assert_eq!(res3.attempts_used, 2);
+    assert_eq!(fs::read_to_string(&marker).unwrap().trim(), "2");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

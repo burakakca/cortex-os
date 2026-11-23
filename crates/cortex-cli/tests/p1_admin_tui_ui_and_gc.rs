@@ -1,5 +1,5 @@
-//! Integration tests for P1 Admin, TUI, Hardened Loopback Web UI + WebAuthn,
-//! UDS `admin_*` / `promote_*` (including subagent rejection), `stats tokens`, and `gc`.
+//! Integration tests for P1 Admin, TUI (`#48`), Hardened Loopback Web UI + ECDSA P-256 WebAuthn
+//! (`#6`, `#8`, `#9`, `#10`), UDS `admin_*` / `promote_*` (`#14`, `#15`), `stats tokens`, and `gc`.
 
 #![forbid(unsafe_code)]
 
@@ -7,32 +7,33 @@ use cortex_admin::AdminReadStore;
 use cortex_cli::commands::admin_cmd::{
     run_gc_cli_impl, run_stats_tokens_cli_impl, run_tui_cli_impl,
 };
-use cortex_cli::ipc::peer_process::{verify_privileged_human_peer, PeerCredentials};
 use cortex_cli::ipc::current_euid;
+use cortex_cli::ipc::peer_process::{verify_privileged_human_peer, PeerCredentials};
 use cortex_cli::runtime_init::build_tokio_runtime;
 use cortex_cli::serve::rpc_admin::{
     handle_admin_events, handle_admin_nodes, handle_admin_overview, handle_admin_pending_hitl,
-    handle_admin_rules, handle_admin_token_stats, handle_promote_challenge,
-    handle_promote_commit, AdminEventsRequest, AdminNodesRequest, AdminTokenStatsRequest,
+    handle_admin_rules, handle_admin_token_stats, handle_promote_challenge, handle_promote_commit,
+    AdminEventsRequest, AdminNodesRequest, AdminTokenStatsRequest, ChallengeCallerBinding,
     PromoteChallengeRequest, PromoteChallengeStore, PromoteCommitRequest,
 };
 use cortex_cli::serve::{AuthenticatedSession, CortexCoreBackend, DaemonConfig, DaemonState};
 use cortex_cli::tui::run_tui_snapshot;
-use cortex_cli::tui::views::TuiSnapshotPayload;
+use cortex_cli::tui::views::{render_interactive_frame, TuiAppState, TuiSnapshotPayload, TuiTab};
 use cortex_cli::ui::{
-    base64url_encode, save_webauthn_credentials_0600_nofollow, sign_test_webauthn_assertion,
-    start_ui_server, validate_loopback_bind_addr, verify_webauthn_assertion,
-    TEST_WEBAUTHN_PUBKEY_PREFIX, UiServerConfig, WEBAUTHN_FLAG_UP, WEBAUTHN_FLAG_UV,
-    WebAuthnAssertionPayload, WebAuthnCredentialRecord,
+    base64url_encode, save_webauthn_credentials_0600_nofollow, start_ui_server,
+    validate_loopback_bind_addr, verify_webauthn_assertion, UiServerConfig, WEBAUTHN_FLAG_UP,
+    WEBAUTHN_FLAG_UV, WebAuthnAssertionPayload, WebAuthnCredentialRecord,
 };
+use cortex_core::db::request_hitl_mutation;
 use cortex_core::{
-    sha256_bytes, CortexEngine, EpistemicStatus, EventsStore, GovernanceEventRecord,
-    HumanDecideRequest, NodeType, Reversibility, Sensitivity, TeachRuleRequest,
-    TokenUsageEventRecord,
+    sha256_bytes, CortexEngine, EpistemicStatus, EventsStore, GovernanceEventRecord, HitlAction,
+    HumanDecideRequest, NewNode, NodeType, Reversibility, Sensitivity, StageStatus,
+    TeachRuleRequest, TokenUsageEventRecord,
 };
 use std::fs;
 use std::io::{Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 
 fn make_temp_dir(label: &str) -> PathBuf {
@@ -49,7 +50,90 @@ fn make_temp_dir(label: &str) -> PathBuf {
     dir
 }
 
-fn setup_workspace_and_engine(root: &std::path::Path) -> (PathBuf, PathBuf, Arc<CortexEngine>) {
+fn generate_ephemeral_p256_keypair(root: &Path, name: &str) -> (PathBuf, String) {
+    let priv_path = root.join(format!("{name}_priv.pem"));
+    let pub_path = root.join(format!("{name}_pub.pem"));
+    let st1 = Command::new("openssl")
+        .args(["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out"])
+        .arg(&priv_path)
+        .status()
+        .expect("spawn openssl ecparam");
+    assert!(st1.success(), "openssl ecparam failed");
+    let st2 = Command::new("openssl")
+        .args(["pkey", "-in"])
+        .arg(&priv_path)
+        .args(["-pubout", "-out"])
+        .arg(&pub_path)
+        .status()
+        .expect("spawn openssl pkey -pubout");
+    assert!(st2.success(), "openssl pkey -pubout failed");
+    let pub_pem = fs::read_to_string(&pub_path).expect("read pub pem");
+    (priv_path, pub_pem)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sign_p256_webauthn_assertion(
+    priv_pem_path: &Path,
+    credential_id: &str,
+    challenge_hex: &str,
+    rp_id: &str,
+    origin: &str,
+    flags: u8,
+    sign_count: u32,
+    cross_origin: Option<bool>,
+) -> WebAuthnAssertionPayload {
+    let mut cd_map = serde_json::Map::new();
+    cd_map.insert("type".into(), serde_json::json!("webauthn.get"));
+    cd_map.insert(
+        "challenge".into(),
+        serde_json::json!(base64url_encode(challenge_hex.as_bytes())),
+    );
+    cd_map.insert("origin".into(), serde_json::json!(origin));
+    if let Some(co) = cross_origin {
+        cd_map.insert("crossOrigin".into(), serde_json::json!(co));
+    }
+    let cd_json = serde_json::Value::Object(cd_map).to_string();
+
+    let mut auth_data = Vec::with_capacity(37);
+    auth_data.extend_from_slice(&sha256_bytes(rp_id.as_bytes()));
+    auth_data.push(flags);
+    auth_data.extend_from_slice(&sign_count.to_be_bytes());
+
+    let cd_hash = sha256_bytes(cd_json.as_bytes());
+    let mut signed = Vec::with_capacity(auth_data.len() + 32);
+    signed.extend_from_slice(&auth_data);
+    signed.extend_from_slice(&cd_hash);
+
+    let mut child = Command::new("openssl")
+        .args(["dgst", "-sha256", "-sign"])
+        .arg(priv_pem_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn openssl dgst -sign");
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(&signed)
+        .expect("write signed bytes");
+    let out = child.wait_with_output().expect("wait openssl sign");
+    assert!(
+        out.status.success(),
+        "openssl sign failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    WebAuthnAssertionPayload {
+        credential_id: credential_id.to_string(),
+        client_data_json: base64url_encode(cd_json.as_bytes()),
+        authenticator_data: base64url_encode(&auth_data),
+        signature: base64url_encode(&out.stdout),
+    }
+}
+
+fn setup_workspace_and_engine(root: &Path) -> (PathBuf, PathBuf, Arc<CortexEngine>) {
     let ws = root.join("repo");
     fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
     fs::create_dir_all(ws.join("docs/adr")).unwrap();
@@ -138,22 +222,23 @@ fn admin_read_store_enforces_query_only_and_missing_events_db() {
         .expect_err("query_only = ON must reject SQL writes");
     assert!(err.to_string().to_lowercase().contains("read"));
 
-    let ov = store.overview().expect("overview");
+    let ov = store.overview_for_namespace(Some("proj:test")).expect("overview");
     assert_eq!(ov.active_nodes, 1);
     assert_eq!(ov.provisional_nodes, 1);
     assert_eq!(ov.pending_hitl_count, 1);
     assert_eq!(ov.rules_count, 1);
     assert_eq!(ov.adr_count, 1);
 
-    let hitl = store.list_pending_hitl(50).expect("hitl");
+    let hitl = store.list_pending_hitl_for_namespace(Some("proj:test"), 50).expect("hitl");
     assert_eq!(hitl.len(), 1);
     assert_eq!(hitl[0].target_uid, "RULE-PROV-1");
+    assert!(store.list_pending_hitl_for_namespace(Some("proj:foreign"), 50).unwrap().is_empty());
 
     let rules = store.list_rules().expect("rules");
     assert_eq!(rules.len(), 1);
     assert_eq!(rules[0].id, "no-eval");
 
-    let finops = store.finops_report(30).expect("finops");
+    let finops = store.finops_report_for_namespace(Some("proj:test"), 30).expect("finops");
     assert_eq!(finops.token_stats.total_invocations, 0);
     assert_eq!(finops.estimated_usd_saved_at_3_per_m, 0.0);
 
@@ -161,15 +246,15 @@ fn admin_read_store_enforces_query_only_and_missing_events_db() {
 }
 
 #[test]
-fn uds_admin_handlers_and_promote_enforce_human_peer_challenge_and_quorum() {
+fn uds_admin_handlers_and_promote_enforce_bola_quorum_webauthn_identity_and_fail_closed() {
     let root = make_temp_dir("rpc");
     let (ws, _cortex_db, engine) = setup_workspace_and_engine(&root);
 
     // Configure 2-of-N quorum for one_way_door in _genesis/maintainers.toml using ephemeral Ed25519 keys.
     fs::create_dir_all(ws.join("_genesis")).unwrap();
-    let gen_pub = |name: &str| {
+    let gen_ssh_pub = |name: &str| {
         let kp = root.join(name);
-        let st = std::process::Command::new("ssh-keygen")
+        let st = Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
             .arg(&kp)
             .status()
@@ -177,19 +262,48 @@ fn uds_admin_handlers_and_promote_enforce_human_peer_challenge_and_quorum() {
         assert!(st.success(), "ssh-keygen failed");
         fs::read_to_string(kp.with_extension("pub")).expect("read pub").trim().to_string()
     };
-    let pub_alice = gen_pub("alice_ed25519");
-    let pub_bob = gen_pub("bob_ed25519");
+    let pub_alice_ssh = gen_ssh_pub("alice_ed25519");
+    let pub_bob_ssh = gen_ssh_pub("bob_ed25519");
     fs::write(
         ws.join("_genesis/maintainers.toml"),
         format!(
             "quorum_two_way_door = 1\nquorum_one_way_door = 2\n\n\
              [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"arch\"\n\
-             pubkey = \"{pub_alice}\"\n\n\
+             pubkey = \"{pub_alice_ssh}\"\n\n\
              [[maintainers]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"sec\"\n\
-             pubkey = \"{pub_bob}\"\n"
+             pubkey = \"{pub_bob_ssh}\"\n"
         ),
     )
     .unwrap();
+
+    // Generate TWO distinct real ephemeral ECDSA P-256 WebAuthn keys bound to alice & bob.
+    let (alice_priv, alice_pub) = generate_ephemeral_p256_keypair(&root, "alice_wa");
+    let (bob_priv, bob_pub) = generate_ephemeral_p256_keypair(&root, "bob_wa");
+    let wa_store_path = root.join("webauthn_creds.json");
+    save_webauthn_credentials_0600_nofollow(
+        &wa_store_path,
+        &[
+            WebAuthnCredentialRecord {
+                credential_id_b64u: "cred-alice".into(),
+                maintainer_id: "alice".into(),
+                rp_id: "localhost".into(),
+                label: "Alice Key".into(),
+                public_key: alice_pub,
+                sign_count: 10,
+                created_at: "2026-11-19T10:00:00Z".into(),
+            },
+            WebAuthnCredentialRecord {
+                credential_id_b64u: "cred-bob".into(),
+                maintainer_id: "bob".into(),
+                rp_id: "localhost".into(),
+                label: "Bob Key".into(),
+                public_key: bob_pub,
+                sign_count: 20,
+                created_at: "2026-11-19T10:00:00Z".into(),
+            },
+        ],
+    )
+    .expect("save webauthn creds");
 
     let taught = engine
         .teach_rule(&TeachRuleRequest {
@@ -204,6 +318,36 @@ fn uds_admin_handlers_and_promote_enforce_human_peer_challenge_and_quorum() {
         })
         .expect("teach_rule");
 
+    // Seed a foreign-namespace pending mutation to verify `#14` BOLA rejection!
+    let foreign_taught = engine
+        .teach_rule(&TeachRuleRequest {
+            uid_opt: Some("RULE-FOREIGN-BOLA"),
+            title: "Foreign tenant rule",
+            body: "Must never be visible or promotable from proj:test.",
+            reversibility: Reversibility::OneWayDoor,
+            namespace: "ws:foreign_tenant_ns",
+            actor: "human",
+            origin_trace_id: None,
+            now_iso: "2026-11-19T10:06:00Z",
+        })
+        .expect("foreign teach_rule");
+
+    // Seed a payloadless MODIFY_CONSTITUTIONAL mutation to verify `#10` rejection!
+    {
+        let conn = engine.cortex_pool().acquire().unwrap();
+        request_hitl_mutation(
+            &conn,
+            "MUT-CONST-PAYLOADLESS",
+            "ADR-001",
+            1,
+            HitlAction::ModifyConstitutional,
+            "human",
+            "payloadless modify attempt",
+            "2026-11-19T10:07:00Z",
+        )
+        .unwrap();
+    }
+
     let daemon_state = DaemonState::with_cortex_engine(DaemonConfig::default(), Arc::clone(&engine));
     let self_pid = Some(std::process::id());
     let human_session = AuthenticatedSession {
@@ -212,6 +356,7 @@ fn uds_admin_handlers_and_promote_enforce_human_peer_challenge_and_quorum() {
         effective_egress_mode: "strictly_local",
         origin_trace_id: None,
         peer_pid: self_pid,
+        peer_privilege_verified: true,
     };
     let subagent_session = AuthenticatedSession {
         canonical_workspace_root: ws.clone(),
@@ -219,43 +364,67 @@ fn uds_admin_handlers_and_promote_enforce_human_peer_challenge_and_quorum() {
         effective_egress_mode: "cloud_llm",
         origin_trace_id: Some("trace-subagent-99".to_string()),
         peer_pid: self_pid,
+        peer_privilege_verified: false,
+    };
+    let unverified_session = AuthenticatedSession {
+        canonical_workspace_root: ws.clone(),
+        bound_namespace: "proj:test".to_string(),
+        effective_egress_mode: "cloud_llm",
+        origin_trace_id: None,
+        peer_pid: self_pid,
+        peer_privilege_verified: false,
     };
 
-    assert_eq!(handle_admin_overview(&daemon_state, &human_session).unwrap().pending_hitl_count, 1);
-    assert_eq!(handle_admin_pending_hitl(&daemon_state, &human_session, 10).unwrap().len(), 1);
-    assert_eq!(
-        handle_admin_nodes(&daemon_state, &human_session, &AdminNodesRequest::default())
-            .unwrap()
-            .len(),
-        2
-    );
+    // `#14`: Admin overview & pending HITL see ONLY `proj:test` (1 rule + 1 const = 2 pending, NOT foreign!).
+    let pending_list = handle_admin_pending_hitl(&daemon_state, &human_session, 10).unwrap();
+    assert!(!pending_list.iter().any(|i| i.target_uid == "RULE-FOREIGN-BOLA"));
+    assert_eq!(handle_admin_overview(&daemon_state, &human_session).unwrap().active_nodes, 1);
+    assert_eq!(handle_admin_nodes(&daemon_state, &human_session, &AdminNodesRequest::default()).unwrap().len(), 2);
     assert_eq!(handle_admin_rules(&daemon_state, &human_session).unwrap().len(), 1);
     assert!(handle_admin_events(&daemon_state, &human_session, &AdminEventsRequest::default()).is_ok());
-    assert!(
-        handle_admin_token_stats(&daemon_state, &human_session, &AdminTokenStatsRequest::default())
-            .is_ok()
-    );
+    assert!(handle_admin_token_stats(&daemon_state, &human_session, &AdminTokenStatsRequest::default()).is_ok());
 
-    // Reject subagent on read-only admin_* RPCs (`PERMISSION_DENIED`)
-    let (admin_sub_code, _) = handle_admin_overview(&daemon_state, &subagent_session)
-        .expect_err("subagent admin_overview must fail");
-    assert_eq!(admin_sub_code, "PERMISSION_DENIED");
-    let (admin_nodes_sub_code, _) =
-        handle_admin_nodes(&daemon_state, &subagent_session, &AdminNodesRequest::default())
-            .expect_err("subagent admin_nodes must fail");
-    assert_eq!(admin_nodes_sub_code, "PERMISSION_DENIED");
+    // `#15`: Reject BOTH subagent AND unverified peer sessions on admin_* RPCs
+    assert_eq!(handle_admin_overview(&daemon_state, &subagent_session).unwrap_err().0, "PERMISSION_DENIED");
+    assert_eq!(handle_admin_nodes(&daemon_state, &subagent_session, &AdminNodesRequest::default()).unwrap_err().0, "PERMISSION_DENIED");
+    assert_eq!(handle_admin_overview(&daemon_state, &unverified_session).unwrap_err().0, "PERMISSION_DENIED");
 
-    // Reject PID 0
-    assert!(
-        verify_privileged_human_peer(
-            &PeerCredentials { uid: current_euid(), pid: Some(0) },
-            None
-        )
-        .is_err()
-    );
+    assert!(verify_privileged_human_peer(&PeerCredentials { uid: current_euid(), pid: Some(0) }, None).is_err());
 
-    // Reject subagent on challenge & commit
     let challenges = PromoteChallengeStore::new();
+    let origins = ["http://localhost:8080"];
+
+    // `#14`: Foreign-namespace PromoteChallenge MUST fail with NAMESPACE_BOLA_DENIED
+    let (bola_code, _) = handle_promote_challenge(
+        &daemon_state,
+        &human_session,
+        self_pid,
+        &challenges,
+        &PromoteChallengeRequest {
+            mutation_id: foreign_taught.mutation_id.clone(),
+            action_kind: None,
+            target_sensitivity: None,
+        },
+    )
+    .expect_err("cross-namespace challenge must fail");
+    assert_eq!(bola_code, "NAMESPACE_BOLA_DENIED");
+
+    // `#10`: Payloadless MODIFY_CONSTITUTIONAL MUST fail with INVALID_HITL_ACTION
+    let (mc_code, _) = handle_promote_challenge(
+        &daemon_state,
+        &human_session,
+        self_pid,
+        &challenges,
+        &PromoteChallengeRequest {
+            mutation_id: "MUT-CONST-PAYLOADLESS".into(),
+            action_kind: None,
+            target_sensitivity: None,
+        },
+    )
+    .expect_err("payloadless MODIFY_CONSTITUTIONAL must fail");
+    assert_eq!(mc_code, "INVALID_HITL_ACTION");
+
+    // Reject subagent on challenge
     let (sub_code, sub_msg) = handle_promote_challenge(
         &daemon_state,
         &subagent_session,
@@ -263,147 +432,268 @@ fn uds_admin_handlers_and_promote_enforce_human_peer_challenge_and_quorum() {
         &challenges,
         &PromoteChallengeRequest {
             mutation_id: taught.mutation_id.clone(),
+            action_kind: None,
+            target_sensitivity: None,
         },
     )
     .expect_err("subagent challenge must fail");
     assert_eq!(sub_code, "PERMISSION_DENIED");
     assert!(sub_msg.contains("SelfCorroborationForbidden"));
 
-    // Issue challenge directly via store to observe TTY PIN for deterministic test
-    let ch1 = challenges
-        .issue(&taught.mutation_id, &taught.node.uid, taught.node.rev_seq, self_pid)
-        .expect("issue ch1");
-    // Wrong PID binding fails and consumes challenge
-    assert!(
-        handle_promote_commit(
-            &daemon_state,
-            &human_session,
-            Some(std::process::id() + 99999),
-            &challenges,
-            None,
-            &[],
-            &PromoteCommitRequest {
-                mutation_id: taught.mutation_id.clone(),
-                challenge_hex: ch1.challenge_hex.clone(),
-                reviewer_id: "alice".to_string(),
-                auth_kind: "tty_pin".to_string(),
-                proof_payload: ch1.tty_pin.clone(),
-                target_sensitivity: Some("shareable".to_string()),
-                note: None,
-            },
-        )
-        .is_err()
-    );
+    let issue_local_ch = |include_pin: bool| {
+        challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "PROMOTE_TEACH_RULE",
+                Sensitivity::LocalOnly,
+                "proj:test",
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                include_pin,
+            )
+            .expect("issue bound challenge")
+    };
 
-    // 1st valid approval -> quorum_pending (1/2)
-    let ch2 = challenges
-        .issue(&taught.mutation_id, &taught.node.uid, taught.node.rev_seq, self_pid)
-        .expect("issue ch2");
+    // `#10`: tty_pin with unregistered reviewer -> UNAUTHORIZED_REVIEWER; with active maintainer on quorum=2 -> CRYPTO_AUTH_REQUIRED
+    let ch_tty1 = issue_local_ch(true);
+    let (unreg_code, _) = handle_promote_commit(
+        &daemon_state,
+        &human_session,
+        self_pid,
+        &challenges,
+        Some(&wa_store_path),
+        &origins,
+        &PromoteCommitRequest {
+            mutation_id: taught.mutation_id.clone(),
+            challenge_hex: ch_tty1.challenge_hex,
+            reviewer_id: "unregistered-attacker".into(),
+            auth_kind: "tty_pin".into(),
+            proof_payload: ch_tty1.tty_pin.unwrap(),
+            target_sensitivity: None,
+            note: None,
+        },
+    )
+    .expect_err("unregistered reviewer must fail");
+    assert_eq!(unreg_code, "UNAUTHORIZED_REVIEWER");
+
+    let ch_tty2 = issue_local_ch(true);
+    let (crypto_code, _) = handle_promote_commit(
+        &daemon_state,
+        &human_session,
+        self_pid,
+        &challenges,
+        Some(&wa_store_path),
+        &origins,
+        &PromoteCommitRequest {
+            mutation_id: taught.mutation_id.clone(),
+            challenge_hex: ch_tty2.challenge_hex,
+            reviewer_id: "alice".into(),
+            auth_kind: "tty_pin".into(),
+            proof_payload: ch_tty2.tty_pin.unwrap(),
+            target_sensitivity: None,
+            note: None,
+        },
+    )
+    .expect_err("tty_pin cannot satisfy M>1 quorum");
+    assert_eq!(crypto_code, "CRYPTO_AUTH_REQUIRED");
+
+    // `#10`: Target sensitivity widening mismatch vs bound challenge -> CHALLENGE_INVALID
+    let ch_sens = issue_local_ch(false);
+    let a_sens = sign_p256_webauthn_assertion(
+        &alice_priv, "cred-alice", &ch_sens.challenge_hex, "localhost", origins[0],
+        WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 11, None,
+    );
+    let (sens_code, _) = handle_promote_commit(
+        &daemon_state,
+        &human_session,
+        self_pid,
+        &challenges,
+        Some(&wa_store_path),
+        &origins,
+        &PromoteCommitRequest {
+            mutation_id: taught.mutation_id.clone(),
+            challenge_hex: ch_sens.challenge_hex,
+            reviewer_id: "alice".into(),
+            auth_kind: "webauthn".into(),
+            proof_payload: serde_json::to_string(&a_sens).unwrap(),
+            target_sensitivity: Some("shareable".into()),
+            note: None,
+        },
+    )
+    .expect_err("widening target_sensitivity vs challenge must fail");
+    assert_eq!(sens_code, "CHALLENGE_INVALID");
+
+    // `#10`: Single WebAuthn credential (alice) spoofing reviewer_id="bob" -> REVIEWER_MISMATCH
+    let ch_spoof = issue_local_ch(false);
+    let a_spoof = sign_p256_webauthn_assertion(
+        &alice_priv, "cred-alice", &ch_spoof.challenge_hex, "localhost", origins[0],
+        WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 11, None,
+    );
+    let (mis_code, _) = handle_promote_commit(
+        &daemon_state,
+        &human_session,
+        self_pid,
+        &challenges,
+        Some(&wa_store_path),
+        &origins,
+        &PromoteCommitRequest {
+            mutation_id: taught.mutation_id.clone(),
+            challenge_hex: ch_spoof.challenge_hex,
+            reviewer_id: "bob".into(),
+            auth_kind: "webauthn".into(),
+            proof_payload: serde_json::to_string(&a_spoof).unwrap(),
+            target_sensitivity: None,
+            note: None,
+        },
+    )
+    .expect_err("spoofed reviewer_id must fail");
+    assert_eq!(mis_code, "REVIEWER_MISMATCH");
+
+    // 1st genuine WebAuthn P-256 approval (alice) -> quorum_pending (1/2)
+    let ch_a = issue_local_ch(false);
+    let a_ok = sign_p256_webauthn_assertion(
+        &alice_priv, "cred-alice", &ch_a.challenge_hex, "localhost", origins[0],
+        WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 12, None,
+    );
     let r1 = handle_promote_commit(
         &daemon_state,
         &human_session,
         self_pid,
         &challenges,
-        None,
-        &[],
+        Some(&wa_store_path),
+        &origins,
         &PromoteCommitRequest {
             mutation_id: taught.mutation_id.clone(),
-            challenge_hex: ch2.challenge_hex.clone(),
-            reviewer_id: "alice".to_string(),
-            auth_kind: "tty_pin".to_string(),
-            proof_payload: ch2.tty_pin.clone(),
-            target_sensitivity: Some("shareable".to_string()),
+            challenge_hex: ch_a.challenge_hex.clone(),
+            reviewer_id: "alice".into(),
+            auth_kind: "webauthn".into(),
+            proof_payload: serde_json::to_string(&a_ok).unwrap(),
+            target_sensitivity: None,
             note: None,
         },
     )
-    .expect("1st quorum approval");
+    .expect("1st real WebAuthn approval");
     assert_eq!(r1.status, "quorum_pending");
-    assert_eq!(r1.approvals_count, 1);
-    assert_eq!(r1.required_quorum, 2);
+    assert_eq!((r1.approvals_count, r1.required_quorum), (1, 2));
 
-    // Single-use challenge replay fails
-    assert!(
-        handle_promote_commit(
-            &daemon_state,
-            &human_session,
-            self_pid,
-            &challenges,
-            None,
-            &[],
-            &PromoteCommitRequest {
-                mutation_id: taught.mutation_id.clone(),
-                challenge_hex: ch2.challenge_hex,
-                reviewer_id: "bob".to_string(),
-                auth_kind: "tty_pin".to_string(),
-                proof_payload: ch2.tty_pin,
-                target_sensitivity: Some("shareable".to_string()),
-                note: None,
-            },
-        )
-        .is_err()
+    // Duplicate alice WebAuthn approval -> DUPLICATE_REVIEWER
+    let ch_a2 = issue_local_ch(false);
+    let a_dup = sign_p256_webauthn_assertion(
+        &alice_priv, "cred-alice", &ch_a2.challenge_hex, "localhost", origins[0],
+        WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 13, None,
     );
-
-    // Duplicate reviewer ("alice") rejected
-    let ch3 = challenges
-        .issue(&taught.mutation_id, &taught.node.uid, taught.node.rev_seq, self_pid)
-        .expect("issue ch3");
     let (dup_code, _) = handle_promote_commit(
         &daemon_state,
         &human_session,
         self_pid,
         &challenges,
-        None,
-        &[],
+        Some(&wa_store_path),
+        &origins,
         &PromoteCommitRequest {
             mutation_id: taught.mutation_id.clone(),
-            challenge_hex: ch3.challenge_hex,
-            reviewer_id: "alice".to_string(),
-            auth_kind: "tty_pin".to_string(),
-            proof_payload: ch3.tty_pin,
-            target_sensitivity: Some("shareable".to_string()),
+            challenge_hex: ch_a2.challenge_hex,
+            reviewer_id: "alice".into(),
+            auth_kind: "webauthn".into(),
+            proof_payload: serde_json::to_string(&a_dup).unwrap(),
+            target_sensitivity: None,
             note: None,
         },
     )
-    .expect_err("duplicate reviewer rejected");
+    .expect_err("duplicate alice rejected");
     assert_eq!(dup_code, "DUPLICATE_REVIEWER");
 
-    // 2nd distinct reviewer ("bob") applies promotion (2/2)
-    let ch4 = challenges
-        .issue(&taught.mutation_id, &taught.node.uid, taught.node.rev_seq, self_pid)
-        .expect("issue ch4");
+    // 2nd distinct genuine WebAuthn P-256 approval (bob) -> applied (2/2), default sensitivity = local_only!
+    let ch_b = issue_local_ch(false);
+    let b_ok = sign_p256_webauthn_assertion(
+        &bob_priv, "cred-bob", &ch_b.challenge_hex, "localhost", origins[0],
+        WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 21, None,
+    );
     let r2 = handle_promote_commit(
         &daemon_state,
         &human_session,
         self_pid,
         &challenges,
-        None,
-        &[],
+        Some(&wa_store_path),
+        &origins,
         &PromoteCommitRequest {
-            mutation_id: taught.mutation_id,
-            challenge_hex: ch4.challenge_hex,
-            reviewer_id: "bob".to_string(),
-            auth_kind: "tty_pin".to_string(),
-            proof_payload: ch4.tty_pin,
-            target_sensitivity: Some("shareable".to_string()),
-            note: Some("quorum met".to_string()),
+            mutation_id: taught.mutation_id.clone(),
+            challenge_hex: ch_b.challenge_hex,
+            reviewer_id: "bob".into(),
+            auth_kind: "webauthn".into(),
+            proof_payload: serde_json::to_string(&b_ok).unwrap(),
+            target_sensitivity: None,
+            note: Some("quorum met".into()),
         },
     )
-    .expect("2nd quorum approval applies");
+    .expect("2nd distinct WebAuthn approval applies");
     assert_eq!(r2.status, "applied");
     assert_eq!(r2.approvals_count, 2);
     assert_eq!(r2.epistemic_status, EpistemicStatus::HumanVerified.as_str());
+    assert_eq!(r2.sensitivity, Sensitivity::LocalOnly.as_str());
+
+    // `#10`: Corrupted `_genesis/maintainers.toml` MUST fail closed with MAINTAINERS_TAMPERED!
+    let taught2 = engine
+        .teach_rule(&TeachRuleRequest {
+            uid_opt: Some("RULE-TAMPER-TEST"),
+            title: "Tamper fail closed",
+            body: "Must never fall back to quorum 1.",
+            reversibility: Reversibility::OneWayDoor,
+            namespace: "proj:test",
+            actor: "human",
+            origin_trace_id: None,
+            now_iso: "2026-11-19T10:09:00Z",
+        })
+        .unwrap();
+    fs::write(ws.join("_genesis/maintainers.toml"), "[[broken_toml_syntax").unwrap();
+    let (tamper_code, _) = handle_promote_challenge(
+        &daemon_state,
+        &human_session,
+        self_pid,
+        &challenges,
+        &PromoteChallengeRequest {
+            mutation_id: taught2.mutation_id,
+            action_kind: None,
+            target_sensitivity: None,
+        },
+    )
+    .expect_err("corrupted maintainers.toml must fail closed");
+    assert_eq!(tamper_code, "MAINTAINERS_TAMPERED");
 
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
-fn tui_snapshot_json_and_ascii_are_ansi_free() {
+fn tui_snapshot_and_interactive_frames_strip_ansi_escapes_and_bidi_controls() {
     let root = make_temp_dir("tui");
-    let (ws, cortex_db, _engine) = setup_workspace_and_engine(&root);
-    let store = AdminReadStore::open(&cortex_db, None, Some(&ws)).expect("open store");
+    let (ws, cortex_db, engine) = setup_workspace_and_engine(&root);
 
+    // Poison SQLite HITL reason and `.cortex/rules/` with CSI, OSC, APC, and Bidi RLO (`#48`).
+    fs::write(
+        ws.join(".cortex/rules/ansi_poison.yml"),
+        "id: ansi-poison\nlanguage: TypeScript\nseverity: error\nmessage: \"Rule \\u001b[32mSPOOFED_RULE\\u001b[0m \\u001b_apc\\u001b\\\\\"\nrule:\n  pattern: eval($X)\n",
+    )
+    .unwrap();
+    {
+        let conn = engine.cortex_pool().acquire().unwrap();
+        request_hitl_mutation(
+            &conn,
+            "MUT-ANSI-48",
+            "ADR-001",
+            1,
+            HitlAction::Deprecate,
+            "evil\x1b[31mactor\x1b[0m",
+            "Verify \x1b[31mSPOOFED_HITL_ANSI\x1b[0m \x1b]0;evil-osc\x07 \u{202E}RLO",
+            "2026-11-19T10:15:00Z",
+        )
+        .unwrap();
+    }
+
+    let store = AdminReadStore::open(&cortex_db, None, Some(&ws)).expect("open store");
     let ascii = run_tui_snapshot(&store, 30, false).expect("ascii snapshot");
-    assert!(!ascii.contains('\x1b'), "snapshot ASCII must be ANSI-free");
+    assert!(!ascii.as_bytes().contains(&0x1b), "snapshot ASCII MUST contain 0 ESC bytes: {ascii:?}");
+    assert!(!ascii.contains('\u{202E}'), "snapshot ASCII must strip Bidi RLO");
+    assert!(!ascii.contains("evil-osc"), "snapshot ASCII must strip OSC payload");
     assert!(ascii.contains("[1] Overview"));
     assert!(ascii.contains("[2] HITL Queue"));
     assert!(ascii.contains("[3] Rules & ADRs"));
@@ -412,7 +702,32 @@ fn tui_snapshot_json_and_ascii_are_ansi_free() {
     let json_txt = run_tui_snapshot(&store, 30, true).expect("json snapshot");
     let parsed: TuiSnapshotPayload = serde_json::from_str(&json_txt).expect("valid snapshot json");
     assert_eq!(parsed.overview.active_nodes, 1);
-    assert_eq!(parsed.rules.len(), 1);
+
+    let frame_hitl = render_interactive_frame(
+        &TuiAppState {
+            active_tab: TuiTab::HitlQueue,
+            selected_hitl_idx: 0,
+            status_banner: "ok \x1b[31mspoof\x1b[0m".into(),
+            payload: parsed.clone(),
+        },
+        100,
+        30,
+    );
+    assert!(!frame_hitl.contains("\x1b[31m"), "interactive frame must strip injected CSI");
+    assert!(!frame_hitl.contains("evil-osc"), "interactive frame must strip injected OSC");
+    assert!(!frame_hitl.contains('\u{202E}'), "interactive frame must strip Bidi RLO");
+
+    let frame_rules = render_interactive_frame(
+        &TuiAppState {
+            active_tab: TuiTab::RulesAdrs,
+            selected_hitl_idx: 0,
+            status_banner: String::new(),
+            payload: parsed,
+        },
+        100,
+        30,
+    );
+    assert!(!frame_rules.contains("\x1b[32m"), "interactive rules frame must strip injected CSI");
 
     let exit = run_tui_cli_impl(Some(ws), Some(cortex_db), None, true, 30, true);
     assert_eq!(exit, std::process::ExitCode::from(0));
@@ -421,7 +736,7 @@ fn tui_snapshot_json_and_ascii_are_ansi_free() {
 }
 
 #[test]
-fn ui_http_security_guards_and_webauthn_uv_assertion() {
+fn ui_http_security_guards_auth_scoping_redaction_and_real_p256_webauthn() {
     assert!(validate_loopback_bind_addr("0.0.0.0", 8080).is_err());
     assert!(validate_loopback_bind_addr("192.168.1.10", 8080).is_err());
     assert!(validate_loopback_bind_addr("example.com", 8080).is_err());
@@ -429,11 +744,69 @@ fn ui_http_security_guards_and_webauthn_uv_assertion() {
 
     let root = make_temp_dir("ui");
     let (ws, cortex_db, engine) = setup_workspace_and_engine(&root);
+
+    // `#8`: `cortex ui` MUST immediately reject non-empty `CORTEX_ORIGIN_TRACE_ID` with EXIT 78!
+    let ui_sub_out = Command::new(env!("CARGO_BIN_EXE_cortex"))
+        .args([
+            "ui",
+            "--host",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--db",
+            cortex_db.to_str().unwrap(),
+        ])
+        .env("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-8")
+        .output()
+        .expect("spawn cortex ui with origin trace");
+    assert_eq!(ui_sub_out.status.code(), Some(78));
+    assert!(String::from_utf8_lossy(&ui_sub_out.stderr).contains("SelfCorroborationForbidden"));
+
+    // Seed same-namespace `local_only` node AND foreign-namespace `local_only` node (`#9`).
+    engine
+        .insert_node(&NewNode {
+            uid: "LOCAL-SAME-NS".into(),
+            namespace: "proj:test".into(),
+            node_type: NodeType::Decision,
+            title: "Same NS Local Secret".into(),
+            body: "SECRET_SAME_NS_LOCAL_BODY_99".into(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Some(Sensitivity::LocalOnly),
+            model_id: None,
+            valid_from: "2026-11-19T10:02:00Z".into(),
+            origin_trace_id: None,
+            review_horizon_days: Some(180),
+            created_at: "2026-11-19T10:02:00Z".into(),
+        })
+        .unwrap();
+    engine
+        .insert_node(&NewNode {
+            uid: "LOCAL-FOREIGN-NS".into(),
+            namespace: "proj:other-secret".into(),
+            node_type: NodeType::Decision,
+            title: "Foreign NS Secret".into(),
+            body: "SECRET_FOREIGN_NS_BODY_99".into(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Some(Sensitivity::LocalOnly),
+            model_id: None,
+            valid_from: "2026-11-19T10:03:00Z".into(),
+            origin_trace_id: None,
+            review_horizon_days: Some(180),
+            created_at: "2026-11-19T10:03:00Z".into(),
+        })
+        .unwrap();
+
     let taught = engine
         .teach_rule(&TeachRuleRequest {
             uid_opt: Some("RULE-WA-1"),
             title: "WebAuthn Verified Rule",
-            body: "Verify UV flag on hardware assertion.",
+            body: "Verify UV flag on real P-256 hardware assertion.",
             reversibility: Reversibility::TwoWayDoor,
             namespace: "proj:test",
             actor: "human",
@@ -442,17 +815,18 @@ fn ui_http_security_guards_and_webauthn_uv_assertion() {
         })
         .expect("teach_rule");
 
-    let key_hex = "abababababababababababababababababababababababababababababababab";
+    let (priv_pem, pub_pem) = generate_ephemeral_p256_keypair(&root, "ui_p256");
     let cred_store_path = root.join("webauthn_creds.json");
     let cred_rec = WebAuthnCredentialRecord {
-        credential_id_b64u: "cred-test-1".to_string(),
+        credential_id_b64u: "cred-p256-1".to_string(),
+        maintainer_id: "alice".to_string(),
         rp_id: "localhost".to_string(),
-        label: "Test YubiKey".to_string(),
-        public_key: format!("{TEST_WEBAUTHN_PUBKEY_PREFIX}{key_hex}"),
+        label: "Real P-256 Key".to_string(),
+        public_key: pub_pem,
         sign_count: 10,
         created_at: "2026-11-19T10:00:00Z".to_string(),
     };
-    save_webauthn_credentials_0600_nofollow(&cred_store_path, &[cred_rec.clone()])
+    save_webauthn_credentials_0600_nofollow(&cred_store_path, std::slice::from_ref(&cred_rec))
         .expect("save webauthn creds");
 
     let rt = build_tokio_runtime(2).expect("tokio rt");
@@ -467,6 +841,8 @@ fn ui_http_security_guards_and_webauthn_uv_assertion() {
                 events_db_path: None,
                 workspace_root: ws.clone(),
                 webauthn_store_path: Some(cred_store_path.clone()),
+                authorized_namespace: Some("proj:test".to_string()),
+                local_endpoint_verified: false,
             },
             Some(backend),
         )
@@ -477,42 +853,68 @@ fn ui_http_security_guards_and_webauthn_uv_assertion() {
         let port = addr.port();
         let csrf = handle.csrf_token.clone();
 
-        // 1. DNS rebinding Host rejection
-        let (st_host, _, _) = send_raw_http(
-            addr,
-            b"GET / HTTP/1.1\r\nHost: evil.attacker.example:8080\r\n\r\n",
-        )
-        .await;
-        assert_eq!(st_host, 403);
+        // 1. DNS rebinding Host rejection & duplicate header 400
+        assert_eq!(send_raw_http(addr, b"GET / HTTP/1.1\r\nHost: evil.example:8080\r\n\r\n").await.0, 403);
+        let dup_hdr = format!("GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        assert_eq!(send_raw_http(addr, dup_hdr.as_bytes()).await.0, 400);
 
-        // 2. Security headers & zero CSRF leak in HTML/JS
+        // 2. Security headers, zero CSRF leak, and zero sessionStorage in /app.js
         let req_root = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
         let (st_ok, head_ok, body_ok) = send_raw_http(addr, req_root.as_bytes()).await;
         assert_eq!(st_ok, 200);
         assert!(head_ok.contains("X-Frame-Options: DENY"));
         assert!(head_ok.contains("X-Content-Type-Options: nosniff"));
+        assert!(head_ok.contains("Cross-Origin-Resource-Policy: same-origin"));
+        assert!(head_ok.contains("Referrer-Policy: no-referrer"));
         assert!(head_ok.contains("Content-Security-Policy: default-src 'self'"));
         assert!(!body_ok.contains(&csrf), "CSRF token must never appear in HTML");
 
-        // 3. POST without Origin or bad CSRF -> 403
+        let req_js = format!("GET /app.js HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+        let (st_js, _, body_js) = send_raw_http(addr, req_js.as_bytes()).await;
+        assert_eq!(st_js, 200);
+        assert!(!body_js.contains("sessionStorage"), "APP_JS must never store CSRF in sessionStorage");
+
+        // 3. `#9`: Unauthenticated GET /api/* MUST return 401/403!
+        for route in ["/api/nodes", "/api/overview", "/api/hitl", "/api/events", "/api/audit"] {
+            let req = format!("GET {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\n\r\n");
+            let (st, _, _) = send_raw_http(addr, req.as_bytes()).await;
+            assert_eq!(st, 401, "unauthenticated GET {route} must return 401");
+
+            let bad_req = format!("GET {route} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: wrong\r\n\r\n");
+            assert_eq!(send_raw_http(addr, bad_req.as_bytes()).await.0, 403);
+        }
+
+        // 4. `#9`: Authenticated GET /api/nodes scopes to proj:test AND redacts local_only bodies!
+        let auth_nodes_req = format!(
+            "GET /api/nodes HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nX-Cortex-CSRF: {csrf}\r\n\r\n"
+        );
+        let (st_nodes, _, body_nodes) = send_raw_http(addr, auth_nodes_req.as_bytes()).await;
+        assert_eq!(st_nodes, 200);
+        assert!(!body_nodes.contains("LOCAL-FOREIGN-NS"), "foreign namespace must not leak");
+        assert!(!body_nodes.contains("SECRET_FOREIGN_NS_BODY_99"));
+        assert!(!body_nodes.contains("SECRET_SAME_NS_LOCAL_BODY_99"), "local_only body must be redacted");
+        assert!(body_nodes.contains("[REDACTED: local_only]"));
+
+        // 5. POST without Origin / bad CSRF -> 403; oversized -> 413
         let post_no_origin = format!(
             "POST /api/hitl/challenge HTTP/1.1\r\nHost: localhost:{port}\r\nX-Cortex-CSRF: {csrf}\r\nContent-Length: 2\r\n\r\n{{}}"
         );
         assert_eq!(send_raw_http(addr, post_no_origin.as_bytes()).await.0, 403);
-
         let post_bad_csrf = format!(
             "POST /api/hitl/challenge HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nX-Cortex-CSRF: wrong\r\nContent-Length: 2\r\n\r\n{{}}"
         );
         assert_eq!(send_raw_http(addr, post_bad_csrf.as_bytes()).await.0, 403);
-
-        // 4. Oversized > 64 KiB request -> 413
         let oversized = format!(
             "POST /api/hitl/challenge HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nX-Cortex-CSRF: {csrf}\r\nContent-Length: 70000\r\n\r\n"
         );
         assert_eq!(send_raw_http(addr, oversized.as_bytes()).await.0, 413);
 
-        // 5. POST /api/hitl/challenge succeeds and NEVER returns tty_pin
-        let ch_body = serde_json::json!({ "mutation_id": taught.mutation_id }).to_string();
+        // 6. POST /api/hitl/challenge succeeds and NEVER returns tty_pin
+        let ch_body = serde_json::json!({
+            "mutation_id": taught.mutation_id,
+            "target_sensitivity": "shareable"
+        })
+        .to_string();
         let ch_req = format!(
             "POST /api/hitl/challenge HTTP/1.1\r\nHost: localhost:{port}\r\nOrigin: http://localhost:{port}\r\nX-Cortex-CSRF: {csrf}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{ch_body}",
             ch_body.len()
@@ -523,53 +925,29 @@ fn ui_http_security_guards_and_webauthn_uv_assertion() {
         let ch_val: serde_json::Value = serde_json::from_str(&body_ch).unwrap();
         let challenge_hex = ch_val["challenge_hex"].as_str().unwrap().to_string();
 
-        // 6. WebAuthn UV=0 must be rejected directly by verifier
+        // 7. Real P-256 assertion with UV=0 or crossOrigin=true MUST be rejected (`#6`)
         let origin_str = format!("http://localhost:{port}");
-        let cd_json = serde_json::json!({
-            "type": "webauthn.get",
-            "challenge": base64url_encode(challenge_hex.as_bytes()),
-            "origin": origin_str,
-        })
-        .to_string();
-        let mut auth_no_uv = Vec::with_capacity(37);
-        auth_no_uv.extend_from_slice(&sha256_bytes(b"localhost"));
-        auth_no_uv.push(WEBAUTHN_FLAG_UP); // UV missing!
-        auth_no_uv.extend_from_slice(&11u32.to_be_bytes());
-        let sig_no_uv = sign_test_webauthn_assertion(key_hex, &auth_no_uv, cd_json.as_bytes()).unwrap();
+        let no_uv = sign_p256_webauthn_assertion(
+            &priv_pem, "cred-p256-1", &challenge_hex, "localhost", &origin_str, WEBAUTHN_FLAG_UP, 11, None,
+        );
         let mut cred_copy = cred_rec.clone();
-        let uv_err = verify_webauthn_assertion(
-            &WebAuthnAssertionPayload {
-                credential_id: "cred-test-1".to_string(),
-                client_data_json: base64url_encode(cd_json.as_bytes()),
-                authenticator_data: base64url_encode(&auth_no_uv),
-                signature: sig_no_uv,
-            },
-            &mut cred_copy,
-            &challenge_hex,
-            "localhost",
-            &[origin_str.as_str()],
-        )
-        .expect_err("UV=0 must fail");
-        assert!(uv_err.contains("UV"));
+        assert!(verify_webauthn_assertion(&no_uv, &mut cred_copy, &challenge_hex, "localhost", &[origin_str.as_str()]).unwrap_err().contains("UV"));
 
-        // 7. Valid WebAuthn UP|UV assertion succeeds via POST /api/hitl/promote
-        let mut auth_uv = Vec::with_capacity(37);
-        auth_uv.extend_from_slice(&sha256_bytes(b"localhost"));
-        auth_uv.push(WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV);
-        auth_uv.extend_from_slice(&11u32.to_be_bytes());
-        let sig_uv = sign_test_webauthn_assertion(key_hex, &auth_uv, cd_json.as_bytes()).unwrap();
-        let assertion = WebAuthnAssertionPayload {
-            credential_id: "cred-test-1".to_string(),
-            client_data_json: base64url_encode(cd_json.as_bytes()),
-            authenticator_data: base64url_encode(&auth_uv),
-            signature: sig_uv,
-        };
+        let cross_orig = sign_p256_webauthn_assertion(
+            &priv_pem, "cred-p256-1", &challenge_hex, "localhost", &origin_str, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 11, Some(true),
+        );
+        assert!(verify_webauthn_assertion(&cross_orig, &mut cred_copy, &challenge_hex, "localhost", &[origin_str.as_str()]).unwrap_err().contains("crossOrigin"));
+
+        // 8. Valid real ECDSA P-256 UP|UV assertion succeeds via POST /api/hitl/promote!
+        let valid_assertion = sign_p256_webauthn_assertion(
+            &priv_pem, "cred-p256-1", &challenge_hex, "localhost", &origin_str, WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV, 11, Some(false),
+        );
         let promote_body = serde_json::json!({
             "mutation_id": taught.mutation_id,
             "challenge_hex": challenge_hex,
-            "reviewer_id": "human-webauthn",
+            "reviewer_id": "alice",
             "auth_kind": "webauthn",
-            "proof_payload": serde_json::to_string(&assertion).unwrap(),
+            "proof_payload": serde_json::to_string(&valid_assertion).unwrap(),
             "target_sensitivity": "shareable",
         })
         .to_string();

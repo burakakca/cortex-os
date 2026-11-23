@@ -7,7 +7,9 @@
 //!   `export-rule`, `outbox list|resolve`, and `feedback --from-sarif`
 //! - `GAP-02` shell `PreToolUse` + `CORTEX_ORIGIN_TRACE_ID` HITL lock & `GAP-09` `artifactDirectoryPath`
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod pty_helper;
 
 use cortex_cli::ipc::{ClientConnectOptions, IpcClient};
 use cortex_cli::runtime_init::build_tokio_runtime;
@@ -229,11 +231,9 @@ fn p0_b_hook_opencode_and_pi_self_test_and_stateless_offline_fallback() {
     assert_eq!(bare_reply, json!({}));
 
     // Calibrated repo with `_genesis/constitution.yaml` emits stateless offline XML snapshot (`D3`)!
-    assert!(Command::new(cortex_bin())
-        .args(["calibrate", "--defaults", "--workspace", cal_repo.to_str().unwrap()])
-        .status()
-        .unwrap()
-        .success());
+    let mut cal_cmd = Command::new(cortex_bin());
+    cal_cmd.args(["calibrate", "--defaults", "--workspace", cal_repo.to_str().unwrap()]);
+    assert!(pty_helper::run_with_pty_pin(&mut cal_cmd).status.success());
 
     let oc_offline = run_hook_json(
         &["hook-opencode", "pre-invocation", "--socket", missing_sock.to_str().unwrap()],
@@ -471,11 +471,9 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
 
     // 2. Calibrate + add an external `PROVISIONAL` ADR in `docs/adr/`, commit everything, then run
     //    `cortex init --contributor` -> 0 tracked/untracked worktree changes!
-    assert!(Command::new(cortex_bin())
-        .args(["calibrate", "--defaults", "--workspace", repo.to_str().unwrap()])
-        .status()
-        .unwrap()
-        .success());
+    let mut cal2 = Command::new(cortex_bin());
+    cal2.args(["calibrate", "--defaults", "--workspace", repo.to_str().unwrap()]);
+    assert!(pty_helper::run_with_pty_pin(&mut cal2).status.success());
     fs::create_dir_all(repo.join("docs/adr")).unwrap();
     fs::write(
         repo.join("docs/adr/010-ext-pr.md"),
@@ -510,57 +508,71 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
         .unwrap();
     assert!(String::from_utf8_lossy(&git_st.stdout).trim().is_empty());
 
-    // 3. `adr adopt` (`PROVISIONAL -> HUMAN_VERIFIED`), `export-rule`, `adr revoke`, & `feedback --from-sarif`.
-    let adopt_out = Command::new(cortex_bin())
-        .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
-        .args([
-            "adr",
-            "adopt",
-            "ADR-EXT-010",
-            "--workspace",
-            repo.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert!(adopt_out.status.success());
+    // 3. `adr adopt` (`PROVISIONAL -> HUMAN_VERIFIED` with explicit `--sensitivity shareable` for export),
+    //    `export-rule`, `adr revoke`, & `feedback --from-sarif` over real PTY `/dev/tty`.
+    let mut adopt_cmd = Command::new(cortex_bin());
+    adopt_cmd.args([
+        "adr",
+        "adopt",
+        "ADR-EXT-010",
+        "--sensitivity",
+        "shareable",
+        "--workspace",
+        repo.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
+    let adopt_out = pty_helper::run_with_pty_pin(&mut adopt_cmd);
+    assert!(
+        adopt_out.status.success(),
+        "adr adopt failed: {}",
+        String::from_utf8_lossy(&adopt_out.stderr)
+    );
     let adopt_val: Value = serde_json::from_slice(&adopt_out.stdout).unwrap();
     assert_eq!(adopt_val["epistemic_status"], "HUMAN_VERIFIED");
+    assert_eq!(adopt_val["sensitivity"], "shareable");
 
     let exported_md = tmp.path().join("exported-adr.md");
-    assert!(Command::new(cortex_bin())
+    let exp_out = Command::new(cortex_bin())
         .args([
             "export-rule",
             "ADR-EXT-010",
+            "--workspace",
+            repo.to_str().unwrap(),
             "--out",
             exported_md.to_str().unwrap(),
             "--db",
             db_path.to_str().unwrap(),
         ])
-        .status()
-        .unwrap()
-        .success());
-    assert!(fs::read_to_string(&exported_md).unwrap().contains("ADR-EXT-010"));
-
-    let revoke_out = Command::new(cortex_bin())
-        .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
-        .args([
-            "adr",
-            "revoke",
-            "ADR-EXT-010",
-            "--reason",
-            "Superseded by v2 retry spec",
-            "--workspace",
-            repo.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
         .output()
         .unwrap();
-    assert!(revoke_out.status.success());
+    assert!(
+        exp_out.status.success(),
+        "export-rule failed: {}",
+        String::from_utf8_lossy(&exp_out.stderr)
+    );
+    assert!(fs::read_to_string(&exported_md).unwrap().contains("ADR-EXT-010"));
+
+    let mut revoke_cmd = Command::new(cortex_bin());
+    revoke_cmd.args([
+        "adr",
+        "revoke",
+        "ADR-EXT-010",
+        "--reason",
+        "Superseded by v2 retry spec",
+        "--workspace",
+        repo.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
+    let revoke_out = pty_helper::run_with_pty_pin(&mut revoke_cmd);
+    assert!(
+        revoke_out.status.success(),
+        "adr revoke failed: {}",
+        String::from_utf8_lossy(&revoke_out.stderr)
+    );
     let revoke_val: Value = serde_json::from_slice(&revoke_out.stdout).unwrap();
     assert_eq!(revoke_val["stage_status"], "DEPRECATED");
 
@@ -596,17 +608,52 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
         .success());
 
     let outbox_out = Command::new(cortex_bin())
-        .args(["outbox", "list", "--db", db_path.to_str().unwrap(), "--json"])
+        .args([
+            "outbox",
+            "list",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
         .output()
         .unwrap();
+    assert!(outbox_out.status.success());
     let outbox_items: Vec<Value> = serde_json::from_slice(&outbox_out.stdout).unwrap();
     assert!(!outbox_items.is_empty());
+    // `#37`: `local_only` outbox payloads are redacted under fail-closed cloud_llm egress.
+    assert_eq!(outbox_items[0]["payload_redacted"], true);
+    assert!(!outbox_items[0]["payload_json"].as_str().unwrap().contains("dismissed legacy migration helper"));
     let oid = outbox_items[0]["outbox_id"].as_str().unwrap();
     assert!(Command::new(cortex_bin())
-        .args(["outbox", "resolve", oid, "--db", db_path.to_str().unwrap()])
+        .args([
+            "outbox",
+            "resolve",
+            oid,
+            "--note",
+            "reviewed-and-dismissed-p0",
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
         .status()
         .unwrap()
         .success());
+    {
+        let pool = cortex_core::SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+        let conn = pool.acquire().unwrap();
+        let saved_payload: String = conn
+            .query_row(
+                "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1",
+                rusqlite::params![oid],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            saved_payload.contains("reviewed-and-dismissed-p0"),
+            "outbox resolve --note must be persisted in SQLite, got: {saved_payload}"
+        );
+    }
 
     // `.git/shallow` triggers exit `64` on `cortex init`.
     fs::write(repo.join(".git/shallow"), "deadbeef\n").unwrap();
@@ -657,13 +704,12 @@ fn p0_e_gap02_blocks_shell_governance_bypass_and_gap09_allows_verified_artifact_
         assert_eq!(pi["decision"], "deny", "hook-pi must block `{bad_cmd}`");
     }
 
-    // `CORTEX_ORIGIN_TRACE_ID` unconditionally blocks `cortex approve` with exit `78`.
-    let sub_approve = Command::new(cortex_bin())
+    // `CORTEX_ORIGIN_TRACE_ID` unconditionally blocks `cortex approve` with exit `78` even on a real PTY.
+    let mut sub_approve_cmd = Command::new(cortex_bin());
+    sub_approve_cmd
         .env("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-p0")
-        .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
-        .args(["approve", "MUT-1", "--db", tmp.path().join("x.sqlite").to_str().unwrap()])
-        .output()
-        .unwrap();
+        .args(["approve", "MUT-1", "--db", tmp.path().join("x.sqlite").to_str().unwrap()]);
+    let sub_approve = pty_helper::run_with_pty_pin(&mut sub_approve_cmd);
     assert_eq!(sub_approve.status.code(), Some(78));
 
     // 2. `GAP-09`: Verified Antigravity `artifactDirectoryPath` (`~/.gemini/antigravity/brain/<conv>`)
@@ -709,4 +755,195 @@ fn p0_e_gap02_blocks_shell_governance_bypass_and_gap09_allows_verified_artifact_
         None,
     );
     assert_eq!(deny_sysgen["decision"], "deny");
+}
+
+#[test]
+fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rule() {
+    let tmp = ScopedShortTempDir::new("secb2");
+    let home = tmp.path().join("home");
+    let repo = tmp.path().join("repo");
+    let db_path = tmp.path().join("db/cortex.sqlite");
+    fs::create_dir_all(&home).unwrap();
+    init_git_repo(&repo);
+
+    // 1. `#5`: Headless non-TTY `decide`, `approve`, `calibrate`, and `adr stamp --staged --db`
+    // MUST fail closed with exit `78` even when `CORTEX_INTERNAL_TEST_TTY_BYPASS=1` + `--db /tmp/...`
+    // + `CORTEX_DB_PATH=/tmp/...` are supplied!
+    let mut hl_decide = Command::new(cortex_bin());
+    hl_decide
+        .env("HOME", &home)
+        .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
+        .env("CORTEX_DB_PATH", "/tmp/decoy-bypass.sqlite")
+        .args([
+            "decide",
+            "--title",
+            "Headless Bypass Attempt",
+            "--body",
+            "Must fail closed",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ]);
+    assert_eq!(pty_helper::run_headless_no_tty(&mut hl_decide).status.code(), Some(78));
+    assert!(!home.join(".cortex/cortex.sqlite").exists());
+
+    let mut hl_approve = Command::new(cortex_bin());
+    hl_approve
+        .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
+        .args(["approve", "MUT-NONE", "--db", db_path.to_str().unwrap()]);
+    assert_eq!(pty_helper::run_headless_no_tty(&mut hl_approve).status.code(), Some(78));
+
+    // `#35`: `cortex calibrate --defaults` and `--answers` fail closed without TTY AND under `CORTEX_ORIGIN_TRACE_ID`!
+    fs::create_dir_all(repo.join("_genesis")).unwrap();
+    fs::write(repo.join("_genesis/constitution.yaml"), "# LOCKED_SENTINEL\n").unwrap();
+    let mut hl_cal = Command::new(cortex_bin());
+    hl_cal.args(["calibrate", "--defaults", "--workspace", repo.to_str().unwrap()]);
+    assert_eq!(pty_helper::run_headless_no_tty(&mut hl_cal).status.code(), Some(78));
+
+    let mut sub_cal = Command::new(cortex_bin());
+    sub_cal
+        .env("CORTEX_ORIGIN_TRACE_ID", "subagent-cal-35")
+        .args(["calibrate", "--answers", "A,A,A,A,A,A,A,A,A,A,A,A", "--workspace", repo.to_str().unwrap()]);
+    assert_eq!(pty_helper::run_with_pty_pin(&mut sub_cal).status.code(), Some(78));
+    assert_eq!(
+        fs::read_to_string(repo.join("_genesis/constitution.yaml")).unwrap(),
+        "# LOCKED_SENTINEL\n"
+    );
+    fs::remove_file(repo.join("_genesis/constitution.yaml")).unwrap();
+
+    // `#2` + `#5`: `adr stamp --staged --db` fails closed without TTY (`EXIT 78`)!
+    fs::create_dir_all(repo.join("docs/adr")).unwrap();
+    fs::write(repo.join("docs/adr/001-headless.md"), "# Headless\n\nBody.\n").unwrap();
+    assert!(Command::new("git").current_dir(&repo).args(["add", "docs/adr/001-headless.md"]).status().unwrap().success());
+    let mut hl_stamp = Command::new(cortex_bin());
+    hl_stamp
+        .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
+        .args([
+            "adr",
+            "stamp",
+            "--staged",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ]);
+    assert_eq!(pty_helper::run_headless_no_tty(&mut hl_stamp).status.code(), Some(78));
+
+    // 2. `#36`: `synthesize-rule` & `export-rule` reject `CORTEX_ORIGIN_TRACE_ID` (`EXIT 78`),
+    // and `export-rule` enforces `local_only`, `PROVISIONAL`, foreign namespace, and protected `--out`.
+    let ns = cortex_cli::commands::common::resolve_workspace_namespace(&repo, None);
+    {
+        let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
+        eng.insert_node(&NewNode {
+            uid: "DEC-LOCAL-36".to_string(),
+            namespace: ns.clone(),
+            node_type: NodeType::Decision,
+            title: "Local Secret".to_string(),
+            body: "LOCAL_ONLY_CANARY_36".to_string(),
+            reversibility: Reversibility::TwoWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Some(Sensitivity::LocalOnly),
+            model_id: None,
+            valid_from: "2026-06-01T00:00:00Z".to_string(),
+            origin_trace_id: None,
+            review_horizon_days: Some(180),
+            created_at: "2026-06-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+        eng.insert_node(&NewNode {
+            uid: "DEC-FOREIGN-36".to_string(),
+            namespace: "ws:foreign-other-ns".to_string(),
+            node_type: NodeType::Decision,
+            title: "Foreign Shareable".to_string(),
+            body: "FOREIGN_CANARY_36".to_string(),
+            reversibility: Reversibility::TwoWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Some(Sensitivity::Shareable),
+            model_id: None,
+            valid_from: "2026-06-01T00:00:00Z".to_string(),
+            origin_trace_id: None,
+            review_horizon_days: Some(180),
+            created_at: "2026-06-01T00:00:00Z".to_string(),
+        })
+        .unwrap();
+        let conn = eng.cortex_pool().acquire().unwrap();
+        conn.execute(
+            "INSERT INTO outbox_queue (outbox_id, namespace, event_type, payload_json, sensitivity, status, attempts, created_at, updated_at)
+             VALUES ('OB-FOREIGN-37', 'ws:foreign-other-ns', 'RULE_CANDIDATE', '{\"secret\":\"FOREIGN_OUTBOX_37\"}', 'local_only', 'PENDING', 0, '2026-06-01T00:00:00Z', '2026-06-01T00:00:00Z')",
+            [],
+        )
+        .unwrap();
+    }
+
+    let sub_export = Command::new(cortex_bin())
+        .env("CORTEX_ORIGIN_TRACE_ID", "subagent-36")
+        .args(["export-rule", "DEC-LOCAL-36", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(sub_export.status.code(), Some(78));
+
+    let local_export = Command::new(cortex_bin())
+        .env_remove("CORTEX_EGRESS_MODE")
+        .args([
+            "export-rule",
+            "DEC-LOCAL-36",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--out",
+            tmp.path().join("leak.md").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(local_export.status.code(), Some(78));
+
+    let foreign_export = Command::new(cortex_bin())
+        .args([
+            "export-rule",
+            "DEC-FOREIGN-36",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--out",
+            tmp.path().join("foreign.md").to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(foreign_export.status.code(), Some(78));
+
+    let sub_synth = Command::new(cortex_bin())
+        .env("CORTEX_ORIGIN_TRACE_ID", "subagent-36")
+        .args(["synthesize-rule", "--workspace", repo.to_str().unwrap(), "--no-stage"])
+        .output()
+        .unwrap();
+    assert_eq!(sub_synth.status.code(), Some(78));
+
+    // 3. `#37`: `outbox list`, `outbox resolve`, and `feedback` reject `CORTEX_ORIGIN_TRACE_ID` (`EXIT 78`),
+    // and `outbox list` isolates workspace namespace (never exposing `OB-FOREIGN-37`).
+    for sub_args in [
+        &["outbox", "list", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap()][..],
+        &["outbox", "resolve", "OB-FOREIGN-37", "--db", db_path.to_str().unwrap()][..],
+        &["feedback", "DEC-LOCAL-36", "--useful", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap()][..],
+    ] {
+        let out = Command::new(cortex_bin())
+            .env("CORTEX_ORIGIN_TRACE_ID", "subagent-37")
+            .args(sub_args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(78), "subagent must be blocked on {sub_args:?}");
+    }
+
+    let scoped_outbox = Command::new(cortex_bin())
+        .args(["outbox", "list", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap(), "--json"])
+        .output()
+        .unwrap();
+    assert!(scoped_outbox.status.success());
+    let stdout = String::from_utf8_lossy(&scoped_outbox.stdout);
+    assert!(!stdout.contains("OB-FOREIGN-37"));
+    assert!(!stdout.contains("FOREIGN_OUTBOX_37"));
 }

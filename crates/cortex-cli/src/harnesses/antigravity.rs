@@ -71,7 +71,7 @@ pub fn antigravity_plugin_json() -> Value {
 }
 
 const AGY_PRE_TOOL_MATCHER: &str =
-    "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch";
+    "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp__.*|mcp_.*";
 
 pub fn antigravity_hooks_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
     let pre_inv = opts.format_hook_command("hook-agy pre-invocation", "{}")?;
@@ -97,6 +97,8 @@ pub fn bootstrap_antigravity(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    verify_dir_chain_nofollow(workspace_root, &[".agents", "plugins", "cortex-os"])
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let plugin_root = workspace_root.join(".agents/plugins/cortex-os");
     ensure_real_dir(&plugin_root)?;
     if fs::symlink_metadata(plugin_root.join("hooks/hooks.json")).is_ok() {

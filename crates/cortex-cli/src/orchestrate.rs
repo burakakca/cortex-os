@@ -26,33 +26,38 @@
 
 #![forbid(unsafe_code)]
 
+pub mod agent_presets;
+pub mod barrier;
+pub mod checkpoint;
 pub mod git_snapshot;
+pub mod redactor;
 pub mod repair_loop;
 pub mod runners;
 pub mod sandbox_container;
 pub mod sandbox_srt;
 pub mod sarif_repair;
 pub mod secret_proxy;
+pub mod session_prepare;
+pub mod srt_profile;
 pub mod worktree;
 
 #[cfg(test)]
 mod tests;
 
+pub use checkpoint::{OrchestrateResumeCheckpoint, append_resume_hint_to_cmd};
 pub use git_snapshot::snapshot_working_tree_to_oid;
 pub use runners::{
     OrchestrateAgentHarness, OrchestrateRunnerKind, build_agy_agent_cmd, build_claude_agent_cmd,
     build_codex_agent_cmd, build_opencode_agent_cmd, build_pi_agent_cmd,
     resolve_orchestrate_agent_cmd,
 };
+pub use sandbox_container::CANONICAL_CONTAINER_USE_ENV_JSON;
 pub use sandbox_srt::CANONICAL_SRT_SETTINGS_JSON;
 pub use sarif_repair::{
     MAX_SARIF_REPAIR_BYTES, SarifRepairFinding, format_sarif_repair_feedback,
     parse_sarif_findings_for_repair,
 };
-pub use secret_proxy::{
-    OrchestrateResumeCheckpoint, REDACTED_SECRET_PLACEHOLDER, SecretEnvSanitizer,
-    append_resume_hint_to_cmd,
-};
+pub use secret_proxy::{REDACTED_SECRET_PLACEHOLDER, SecretEnvSanitizer};
 pub use worktree::IsolatedWorktreeGuard;
 
 use crate::ci_check::CiCheckReport;
@@ -223,19 +228,20 @@ pub(crate) fn quarantine_subagent_candidates(
         Some(p) => p.to_path_buf(),
         None => cortex_home.join("cortex.sqlite"),
     };
-    if let Some(parent) = db_path.parent() {
-        if !parent.as_os_str().is_empty() && !parent.exists() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o700)
-                .create(parent)
-                .map_err(|e| {
-                    (
-                        CORTEX_ERR_SANDBOX_UNAVAILABLE,
-                        format!("failed creating DB parent `{}`: {e}", parent.display()),
-                    )
-                })?;
-        }
+    if let Some(parent) = db_path.parent()
+        && !parent.as_os_str().is_empty()
+        && !parent.exists()
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)
+            .map_err(|e| {
+                (
+                    CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                    format!("failed creating DB parent `{}`: {e}", parent.display()),
+                )
+            })?;
     }
     let parent_dir = db_path.parent().unwrap_or(cortex_home);
     let code_db = parent_dir.join("cortex_code.sqlite");

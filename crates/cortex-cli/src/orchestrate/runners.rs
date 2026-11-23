@@ -1,158 +1,60 @@
-//! External Isolation Runners (`srt`, `container-use`, `direct-test`) and Post-June-2026
-//! 5-Harness Agent Command Builders (`agy`, `claude`, `codex`, `opencode`, `pi`) (`D12`, `D13`).
+//! Isolated Subprocess Execution (`srt`, `container-use`, `direct-test`) with Strict Env
+//! Allowlist (`#17`), Execution Timeout, Bounded Output Streaming, and UTF-8 Safe Truncation (`#65`).
 
 #![forbid(unsafe_code)]
 
+pub use super::agent_presets::{
+    OrchestrateAgentHarness, OrchestrateRunnerKind, build_agy_agent_cmd, build_claude_agent_cmd,
+    build_codex_agent_cmd, build_opencode_agent_cmd, build_pi_agent_cmd,
+    resolve_orchestrate_agent_cmd,
+};
+
 use super::secret_proxy::SecretEnvSanitizer;
 use crate::exit_codes::CORTEX_ERR_SANDBOX_UNAVAILABLE;
-use serde::{Deserialize, Serialize};
-use std::io;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::thread;
+use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OrchestrateRunnerKind {
-    Srt,
-    ContainerUse,
-    DirectTest,
+/// Maximum bytes retained per child output stream (`stdout` / `stderr`) before draining (`#65`).
+pub(crate) const MAX_CHILD_OUTPUT_BYTES: usize = 1024 * 1024;
+const MAX_COMBINED_OUTPUT_BYTES: usize = 8192;
+const DEFAULT_ORCHESTRATE_CMD_TIMEOUT_SECS: u64 = 180;
+
+/// Truncate UTF-8 text to at most `max_bytes` strictly on a valid Unicode scalar boundary (`#65`).
+pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
 }
 
-impl OrchestrateRunnerKind {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "srt" => Ok(Self::Srt),
-            "container-use" => Ok(Self::ContainerUse),
-            "direct-test" => Ok(Self::DirectTest),
-            other => Err(format!(
-                "unsupported `--runner {other}` (expected `srt`, `container-use`, or `direct-test`)"
-            )),
+fn read_pipe_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
+    let mut kept = Vec::new();
+    let _ = (&mut reader).take(cap as u64).read_to_end(&mut kept);
+    if kept.len() >= cap {
+        let mut sink = [0u8; 8192];
+        while let Ok(n) = reader.read(&mut sink) {
+            if n == 0 {
+                break;
+            }
         }
     }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Srt => "srt",
-            Self::ContainerUse => "container-use",
-            Self::DirectTest => "direct-test",
-        }
-    }
+    kept
 }
 
-/// Post-June-2026 first-class agent CLI harness presets for `cortex orchestrate` (`D12`, `D13`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "kebab-case")]
-pub enum OrchestrateAgentHarness {
-    /// Google Antigravity CLI (`agy`).
-    Agy,
-    /// Anthropic Claude Code CLI (`claude`).
-    Claude,
-    /// OpenAI Codex CLI (`codex`).
-    Codex,
-    /// OpenCode CLI (`opencode run "<task>" --format json`).
-    OpenCode,
-    /// Pi Coding Agent CLI (`pi -p "<task>"`).
-    Pi,
-}
-
-impl OrchestrateAgentHarness {
-    pub fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "agy" | "antigravity" => Ok(Self::Agy),
-            "claude" | "claude-code" => Ok(Self::Claude),
-            "codex" => Ok(Self::Codex),
-            "opencode" => Ok(Self::OpenCode),
-            "pi" => Ok(Self::Pi),
-            other => Err(format!(
-                "unsupported agent harness preset `{other}` (expected `agy`, `claude`, `codex`, `opencode`, or `pi`)"
-            )),
-        }
-    }
-
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Agy => "agy",
-            Self::Claude => "claude",
-            Self::Codex => "codex",
-            Self::OpenCode => "opencode",
-            Self::Pi => "pi",
-        }
-    }
-
-    /// Build a non-interactive shell command for the selected agent harness.
-    pub fn build_command(self, task: &str) -> Result<String, String> {
-        let quoted = quote_shell_double_arg(task)?;
-        Ok(match self {
-            Self::Agy => format!("agy -p {quoted}"),
-            Self::Claude => format!("claude -p {quoted} --output-format json"),
-            Self::Codex => format!("codex exec {quoted}"),
-            Self::OpenCode => format!("opencode run {quoted} --format json"),
-            Self::Pi => format!("pi -p {quoted}"),
-        })
-    }
-}
-
-fn quote_shell_double_arg(task: &str) -> Result<String, String> {
-    let trimmed = task.trim();
-    if trimmed.is_empty() {
-        return Err("agent task prompt must not be empty".to_string());
-    }
-    if trimmed.bytes().any(|b| b == 0 || b == b'\n' || b == b'\r') {
-        return Err("agent task prompt must not contain NUL or raw newline bytes".to_string());
-    }
-    let mut out = String::with_capacity(trimmed.len() + 4);
-    out.push('"');
-    for ch in trimmed.chars() {
-        match ch {
-            '\\' => out.push_str("\\\\"),
-            '"' => out.push_str("\\\""),
-            '$' => out.push_str("\\$"),
-            '`' => out.push_str("\\`"),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    Ok(out)
-}
-
-pub fn build_agy_agent_cmd(task: &str) -> Result<String, String> {
-    OrchestrateAgentHarness::Agy.build_command(task)
-}
-
-pub fn build_claude_agent_cmd(task: &str) -> Result<String, String> {
-    OrchestrateAgentHarness::Claude.build_command(task)
-}
-
-pub fn build_codex_agent_cmd(task: &str) -> Result<String, String> {
-    OrchestrateAgentHarness::Codex.build_command(task)
-}
-
-pub fn build_opencode_agent_cmd(task: &str) -> Result<String, String> {
-    OrchestrateAgentHarness::OpenCode.build_command(task)
-}
-
-pub fn build_pi_agent_cmd(task: &str) -> Result<String, String> {
-    OrchestrateAgentHarness::Pi.build_command(task)
-}
-
-/// Resolve an `orchestrate --cmd` specification: expands optional `preset:<harness>:<task>`
-/// shorthand while preserving arbitrary raw `--cmd` shell strings 100% unchanged.
-pub fn resolve_orchestrate_agent_cmd(raw_cmd: &str) -> Result<String, String> {
-    let trimmed = raw_cmd.trim();
-    if trimmed.is_empty() {
-        return Err("`--cmd` must not be empty".to_string());
-    }
-    if let Some(rest) = trimmed.strip_prefix("preset:") {
-        let Some((harness_str, task_str)) = rest.split_once(':') else {
-            return Err(
-                "invalid `preset:` syntax in `--cmd` (expected `preset:<agy|claude|codex|opencode|pi>:<task>`)"
-                    .to_string(),
-            );
-        };
-        let harness = OrchestrateAgentHarness::parse(harness_str)?;
-        return harness.build_command(task_str);
-    }
-    Ok(raw_cmd.to_string())
+fn resolve_orchestrate_cmd_timeout() -> Duration {
+    let secs = std::env::var("CORTEX_ORCHESTRATE_CMD_TIMEOUT_SECS")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(1, 3600))
+        .unwrap_or(DEFAULT_ORCHESTRATE_CMD_TIMEOUT_SECS);
+    Duration::from_secs(secs)
 }
 
 pub(crate) struct SubprocessExecResult {
@@ -174,6 +76,39 @@ pub(crate) fn invoke_isolated_shell_cmd(
     last_feedback: &str,
     sarif_feedback: Option<&str>,
     secret_sanitizer: Option<&SecretEnvSanitizer>,
+) -> Result<SubprocessExecResult, (u8, String)> {
+    invoke_isolated_shell_cmd_with_timeout(
+        runner,
+        workspace,
+        shell_cmd,
+        srt_bin_override,
+        cu_bin_override,
+        ro_srt_settings,
+        ro_cu_env,
+        origin_trace_id,
+        attempt,
+        last_feedback,
+        sarif_feedback,
+        secret_sanitizer,
+        resolve_orchestrate_cmd_timeout(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
+    runner: OrchestrateRunnerKind,
+    workspace: &Path,
+    shell_cmd: &str,
+    srt_bin_override: Option<&Path>,
+    cu_bin_override: Option<&Path>,
+    ro_srt_settings: &Path,
+    ro_cu_env: Option<&Path>,
+    origin_trace_id: &str,
+    attempt: u8,
+    last_feedback: &str,
+    sarif_feedback: Option<&str>,
+    secret_sanitizer: Option<&SecretEnvSanitizer>,
+    timeout: Duration,
 ) -> Result<SubprocessExecResult, (u8, String)> {
     let mut command = match runner {
         OrchestrateRunnerKind::Srt => {
@@ -210,6 +145,11 @@ pub(crate) fn invoke_isolated_shell_cmd(
         }
     };
 
+    // Apply strict child-env allowlist (`env_clear()` + safe keys) BEFORE injecting CORTEX_* vars (`#17`).
+    if let Some(sanitizer) = secret_sanitizer {
+        sanitizer.apply_to_command(&mut command);
+    }
+
     command
         .current_dir(workspace)
         .env("CORTEX_ORIGIN_TRACE_ID", origin_trace_id)
@@ -220,15 +160,12 @@ pub(crate) fn invoke_isolated_shell_cmd(
     if let Some(sf) = sarif_feedback.filter(|s| !s.is_empty()) {
         command.env("CORTEX_REPAIR_SARIF_FEEDBACK", sf);
     }
-    if let Some(sanitizer) = secret_sanitizer {
-        sanitizer.apply_to_command(&mut command);
-    }
     command
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    let out = command.output().map_err(|e| {
+    let mut child = command.spawn().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
             (
                 CORTEX_ERR_SANDBOX_UNAVAILABLE,
@@ -245,9 +182,56 @@ pub(crate) fn invoke_isolated_shell_cmd(
         }
     })?;
 
-    let code = out.status.code().unwrap_or(1);
-    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-    let err_s = String::from_utf8_lossy(&out.stderr);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_handle = thread::spawn(move || {
+        stdout_pipe
+            .map(|p| read_pipe_bounded(p, MAX_CHILD_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+    let err_handle = thread::spawn(move || {
+        stderr_pipe
+            .map(|p| read_pipe_bounded(p, MAX_CHILD_OUTPUT_BYTES))
+            .unwrap_or_default()
+    });
+
+    let started = Instant::now();
+    let status_opt = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    let stdout_bytes = out_handle.join().unwrap_or_default();
+    let stderr_bytes = err_handle.join().unwrap_or_default();
+
+    let Some(status) = status_opt else {
+        return Err((
+            CORTEX_ERR_SANDBOX_UNAVAILABLE,
+            format!(
+                "orchestrate `{}` command timed out after {}s and was terminated",
+                runner.as_str(),
+                timeout.as_secs()
+            ),
+        ));
+    };
+
+    let code = status.code().unwrap_or(1);
+    let mut combined = String::from_utf8_lossy(&stdout_bytes).into_owned();
+    let err_s = String::from_utf8_lossy(&stderr_bytes);
     if !err_s.is_empty() {
         if !combined.is_empty() && !combined.ends_with('\n') {
             combined.push('\n');
@@ -257,11 +241,11 @@ pub(crate) fn invoke_isolated_shell_cmd(
     if let Some(sanitizer) = secret_sanitizer {
         combined = sanitizer.redact_secrets_in_text(&combined);
     }
-    if combined.len() > 8192 {
-        combined.truncate(8192);
-    }
+    let truncated = truncate_utf8_bytes(&combined, MAX_COMBINED_OUTPUT_BYTES)
+        .trim()
+        .to_string();
     Ok(SubprocessExecResult {
         exit_code: code,
-        combined_output: combined.trim().to_string(),
+        combined_output: truncated,
     })
 }

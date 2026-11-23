@@ -113,6 +113,7 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     .expect("write local_only adr");
 
     let db_path = tmp.path().join("cortex.sqlite");
+    let ws_ns = cortex_cli::commands::common::resolve_workspace_namespace(&ws, None);
     {
         let pool = SqlitePool::open_cortex(&db_path, 1).expect("open db");
         let conn = pool.acquire().expect("conn");
@@ -120,7 +121,7 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
             &conn,
             &NewNode {
                 uid: "DB-LOCAL-01".to_string(),
-                namespace: "ns-p2".to_string(),
+                namespace: ws_ns.clone(),
                 node_type: NodeType::Gotcha,
                 title: "Private SQLite LocalOnly".to_string(),
                 body: "SQLITE_LOCAL_ONLY_DO_NOT_EXPORT".to_string(),
@@ -140,7 +141,7 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
             &conn,
             &NewNode {
                 uid: "DB-SHARE-01".to_string(),
-                namespace: "ns-p2".to_string(),
+                namespace: ws_ns.clone(),
                 node_type: NodeType::Rule,
                 title: "Shareable SQLite Rule".to_string(),
                 body: "Enforce O_NOFOLLOW across all file writes.".to_string(),
@@ -156,7 +157,61 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
             },
         )
         .expect("insert shareable");
+        // `#38`: Foreign-namespace & PROVISIONAL nodes MUST NEVER leak into static portal!
+        insert_node(
+            &conn,
+            &NewNode {
+                uid: "DB-FOREIGN-01".to_string(),
+                namespace: "proj:unrelated-foreign-ws".to_string(),
+                node_type: NodeType::Decision,
+                title: "Foreign Workspace Secret".to_string(),
+                body: "FOREIGN_WORKSPACE_CROSS_NS_LEAK".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-05-05T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-05-05T00:00:00Z".to_string(),
+            },
+        )
+        .expect("insert foreign");
+        insert_node(
+            &conn,
+            &NewNode {
+                uid: "DB-PROV-01".to_string(),
+                namespace: ws_ns,
+                node_type: NodeType::Decision,
+                title: "Unverified Draft Decision".to_string(),
+                body: "PROVISIONAL_NODE_MUST_NOT_EXPORT".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-05-06T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-05-06T00:00:00Z".to_string(),
+            },
+        )
+        .expect("insert provisional");
     }
+
+    // `#38`: local_only / PROVISIONAL rules in `.cortex/rules/` MUST be excluded; normal rules kept.
+    fs::create_dir_all(ws.join(".cortex/rules")).expect("mkdir rules");
+    fs::write(
+        ws.join(".cortex/rules/draft-local.yml"),
+        "id: draft-local-rule\nstatus: PROVISIONAL\nsensitivity: local_only\nseverity: error\nmessage: LOCAL_ONLY_PROVISIONAL_RULE_LEAK\n",
+    )
+    .expect("write local rule");
+    fs::write(
+        ws.join(".cortex/rules/public-rule.yml"),
+        "id: team-public-rule\nseverity: error\nmessage: Enforce parameterized SQL\n",
+    )
+    .expect("write public rule");
 
     let out_dir = ws.join("site");
     let code = run_adr_site_cli_impl(out_dir.clone(), Some(ws.clone()), Some(db_path.clone()), true);
@@ -165,17 +220,27 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     let html = fs::read_to_string(out_dir.join("index.html")).expect("read index.html");
     let json_raw = fs::read_to_string(out_dir.join("portal-data.json")).expect("read portal-data.json");
 
-    // Privacy wall: local_only excluded from both HTML and JSON.
-    assert!(!html.contains("ADR-0002"));
-    assert!(!html.contains("PRIVATE_LOCAL_ONLY_SECRET_PAYLOAD"));
-    assert!(!html.contains("SQLITE_LOCAL_ONLY_DO_NOT_EXPORT"));
-    assert!(!json_raw.contains("ADR-0002"));
-    assert!(!json_raw.contains("DB-LOCAL-01"));
-    assert!(!json_raw.contains("PRIVATE_LOCAL_ONLY_SECRET_PAYLOAD"));
+    // Privacy, namespace, and epistemic walls: local_only, foreign namespace, PROVISIONAL excluded.
+    for forbidden in [
+        "ADR-0002",
+        "DB-LOCAL-01",
+        "PRIVATE_LOCAL_ONLY_SECRET_PAYLOAD",
+        "SQLITE_LOCAL_ONLY_DO_NOT_EXPORT",
+        "DB-FOREIGN-01",
+        "FOREIGN_WORKSPACE_CROSS_NS_LEAK",
+        "DB-PROV-01",
+        "PROVISIONAL_NODE_MUST_NOT_EXPORT",
+        "draft-local-rule",
+        "LOCAL_ONLY_PROVISIONAL_RULE_LEAK",
+    ] {
+        assert!(!html.contains(forbidden), "HTML leaked forbidden token: {forbidden}");
+        assert!(!json_raw.contains(forbidden), "JSON leaked forbidden token: {forbidden}");
+    }
 
-    // Shareable items included.
+    // Shareable verified workspace items & public rules included.
     assert!(html.contains("ADR-0001"));
     assert!(html.contains("DB-SHARE-01"));
+    assert!(json_raw.contains("team-public-rule"));
 
     // Stored XSS escaped.
     assert!(!html.contains("<script>alert(1)</script>"));
@@ -184,6 +249,24 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
 
     let parsed: Value = serde_json::from_str(&json_raw).expect("valid JSON");
     assert_eq!(parsed["adrs"].as_array().map(Vec::len), Some(2));
+    assert_eq!(parsed["rules"].as_array().map(Vec::len), Some(1));
+
+    // `#72`: Protected governance output directories MUST fail closed with EXIT 78!
+    for bad_out in [
+        ws.join("_genesis"),
+        ws.join(".cortex"),
+        ws.join("profiles"),
+        ws.join("scripts"),
+        ws.join(".github/workflows"),
+        ws.join("../escape"),
+    ] {
+        assert_eq!(
+            run_adr_site_cli_impl(bad_out.clone(), Some(ws.clone()), None, false),
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "adr site must reject protected output dir {}",
+            bad_out.display()
+        );
+    }
 
     // Symlinked out_dir must fail closed with EXIT 78.
     let real_target = tmp.path().join("real_target");

@@ -49,6 +49,9 @@ impl HarnessAdapter for GeminiLegacyAdapter {
     }
 }
 
+const GEMINI_BEFORE_TOOL_MATCHER: &str =
+    "run_shell_command|write_file|replace|edit_file|patch|mcp__.*|mcp_.*";
+
 pub fn gemini_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
     let bin = opts.resolve_cortex_bin_string()?;
     let ba_cmd = opts.format_hook_command("hook-gemini before-agent", "{\"decision\":\"allow\"}")?;
@@ -68,7 +71,7 @@ pub fn gemini_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<
                 "hooks": [{ "name": "cortex-before-agent", "type": "command", "command": ba_cmd, "timeout": 5000 }]
             }],
             "BeforeTool": [{
-                "matcher": "run_shell_command|write_file|replace|edit_file|patch",
+                "matcher": GEMINI_BEFORE_TOOL_MATCHER,
                 "hooks": [{ "name": "cortex-before-tool", "type": "command", "command": bt_cmd, "timeout": 5000 }]
             }],
             "AfterAgent": [{
@@ -98,6 +101,8 @@ pub fn gemini_extension_hooks_json() -> Value {
 }
 
 pub fn bootstrap_gemini_legacy(ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
+    verify_dir_chain_nofollow(ws, &[".gemini"])
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let gemini_dir = ws.join(".gemini");
     ensure_real_dir(&gemini_dir)?;
     let settings_path = gemini_dir.join("settings.json");
@@ -140,7 +145,7 @@ pub fn verify_gemini_cli_layout(workspace_root: &Path) -> Result<bool, String> {
     let aa = val.pointer("/hooks/AfterAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
     if !verify_hook_command_str(ba, "hook-gemini before-agent")
         || val.pointer("/hooks/BeforeTool/0/matcher").and_then(Value::as_str)
-            != Some("run_shell_command|write_file|replace|edit_file|patch")
+            != Some(GEMINI_BEFORE_TOOL_MATCHER)
         || !verify_hook_command_str(bt, "hook-gemini before-tool")
         || !verify_hook_command_str(aa, "hook-gemini after-agent")
         || val.pointer("/hooks/AfterAgent/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20000)

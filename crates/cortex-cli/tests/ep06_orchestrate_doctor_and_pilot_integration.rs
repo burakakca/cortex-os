@@ -8,6 +8,7 @@ use cortex_cli::exit_codes::{
     CORTEX_ERR_CHECKSUM_MISMATCH, CORTEX_ERR_SHALLOW_REPO, EXIT_OK, HITL_BYPASS_REVIEW,
     NEEDS_HUMAN_INTERVENTION, POLICY_TAMPER_DETECTED,
 };
+use cortex_cli::orchestrate::{CANONICAL_CONTAINER_USE_ENV_JSON, CANONICAL_SRT_SETTINGS_JSON};
 use cortex_cli::toolchain::sha256_file;
 use cortex_core::{CortexEngine, EpistemicStatus, RecallRequest, Sensitivity};
 use serde_json::{Value, json};
@@ -81,9 +82,8 @@ fn init_governed_git_repo(repo: &Path) {
     fs::create_dir_all(repo.join("profiles")).unwrap();
     fs::create_dir_all(repo.join("src")).unwrap();
 
-    // Copy the canonical `.srt-settings.json` and `scip-macos-seatbelt.sb` from the live workspace.
-    let src_srt = workspace_root_dir().join("profiles/.srt-settings.json");
-    fs::copy(&src_srt, repo.join("profiles/.srt-settings.json")).unwrap();
+    // Seed canonical `.srt-settings.json` and `scip-macos-seatbelt.sb` into temp test repo.
+    fs::write(repo.join("profiles/.srt-settings.json"), CANONICAL_SRT_SETTINGS_JSON).unwrap();
     let src_sb = workspace_root_dir().join("profiles/scip-macos-seatbelt.sb");
     fs::copy(&src_sb, repo.join("profiles/scip-macos-seatbelt.sb")).unwrap();
 
@@ -545,11 +545,11 @@ fn ac06_2_subagent_quarantine_origin_trace_id_and_container_use_runner() {
     fs::create_dir_all(&bin_dir).unwrap();
     init_governed_git_repo(&repo);
 
-    // Copy `.container-use/environment.json` into `repo` and commit so `--runner container-use` verifies it.
+    // Seed canonical `.container-use/environment.json` into `repo` and commit so `--runner container-use` verifies it.
     fs::create_dir_all(repo.join(".container-use")).unwrap();
-    fs::copy(
-        workspace_root_dir().join(".container-use/environment.json"),
+    fs::write(
         repo.join(".container-use/environment.json"),
+        CANONICAL_CONTAINER_USE_ENV_JSON,
     )
     .unwrap();
     run_git(&repo, &["add", ".container-use/environment.json"]);
@@ -1485,9 +1485,7 @@ fn seraph_s5_05_doc07_rejects_weakened_srt_settings_and_container_use_env() {
     // Restore canonical `.srt-settings.json` and test weakened `.container-use/environment.json` missing `'.gemini'` -> `EXIT 78`
     fs::write(repo.join("profiles/.srt-settings.json"), &orig_srt).unwrap();
     fs::create_dir_all(repo.join(".container-use")).unwrap();
-    let orig_cu =
-        fs::read_to_string(workspace_root_dir().join(".container-use/environment.json")).unwrap();
-    let weakened_cu = orig_cu.replace("'.gemini'", "'_removed_gemini_'");
+    let weakened_cu = CANONICAL_CONTAINER_USE_ENV_JSON.replace("'.gemini'", "'_removed_gemini_'");
     fs::write(repo.join(".container-use/environment.json"), weakened_cu).unwrap();
     let r4 = Command::new(cortex_bin())
         .args([

@@ -2,18 +2,25 @@
 //! `policy.lock.json`, Ready-Made Governance Templates & `~/.cortex/profile.yaml` ZPD Overlay,
 //! and Git-Native ADR Registry (`add`, `lint`, `update`, `audit` `EXIT 78`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod pty_helper;
 
 use cortex_cli::cli::InitArgs;
 use cortex_cli::commands::adr_registry_cmd::{
     run_adr_add_impl, run_adr_audit_impl, run_adr_lint_impl, run_adr_update_impl,
+};
+use cortex_cli::commands::governance::sig_verify::{
+    canonical_hitl_approve_payload, sign_hitl_approval_ssh_keygen,
 };
 use cortex_cli::commands::init_cmd::run_init_with_template;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use cortex_core::adr_registry::{
     AdrLockfile, MAX_ADR_FILE_BYTES, is_valid_adr_uid, lint_adr_markdown,
 };
-use cortex_core::db::nodes::{get_hitl_mutation_row, list_pending_hitl_mutations};
+use cortex_core::db::nodes::{
+    get_hitl_mutation_row, list_pending_hitl_mutations, request_hitl_mutation,
+};
 use cortex_core::policy_ratchet::{
     MAX_PERSONAL_PROFILE_BYTES, PersonalProfile, PolicyControls, PolicyTemplateKind,
     build_constitution_from_template, compute_policy_lock,
@@ -21,9 +28,10 @@ use cortex_core::policy_ratchet::{
     write_policy_lock_nofollow,
 };
 use cortex_core::{
-    Constitution, CortexEngine, EpistemicStatus, MaintainersRegistry, Reversibility,
-    TeachRuleRequest,
+    Constitution, CortexEngine, EpistemicStatus, HitlAction, MaintainersRegistry, NewNode,
+    NodeType, Reversibility, Sensitivity, StageStatus, TeachRuleRequest,
 };
+use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -55,14 +63,14 @@ impl Drop for ScopedTempDir {
     }
 }
 
-fn run_cortex_tty_bypass(args: &[&str]) -> ExitCode {
-    let out = Command::new(env!("CARGO_BIN_EXE_cortex"))
-        .args(args)
-        .env("CORTEX_INTERNAL_TEST_TTY_BYPASS", "1")
-        .env_remove("CORTEX_ORIGIN_TRACE_ID")
-        .stdin(std::process::Stdio::null())
-        .output()
-        .expect("spawn cortex bin");
+fn run_cortex_pty_output(args: &[&str]) -> std::process::Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_cortex"));
+    cmd.args(args).env_remove("CORTEX_ORIGIN_TRACE_ID");
+    pty_helper::run_with_pty_pin(&mut cmd)
+}
+
+fn run_cortex_pty(args: &[&str]) -> ExitCode {
+    let out = run_cortex_pty_output(args);
     ExitCode::from(out.status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(255))
 }
 
@@ -72,7 +80,7 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
     let ws = tmp.path().join("repo");
     fs::create_dir_all(ws.join("_genesis")).expect("mkdir _genesis");
 
-    let gen_pub = |name: &str| {
+    let gen_keypair = |name: &str| -> (PathBuf, String) {
         let kp = tmp.path().join(name);
         let st = Command::new("ssh-keygen")
             .args(["-q", "-t", "ed25519", "-N", "", "-f"])
@@ -80,11 +88,15 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
             .status()
             .expect("spawn ssh-keygen");
         assert!(st.success(), "ssh-keygen failed");
-        fs::read_to_string(kp.with_extension("pub")).expect("read pub").trim().to_string()
+        let pub_s = fs::read_to_string(kp.with_extension("pub"))
+            .expect("read pub")
+            .trim()
+            .to_string();
+        (kp, pub_s)
     };
-    let pub_alice = gen_pub("alice_ed25519");
-    let pub_bob = gen_pub("bob_ed25519");
-    let pub_charlie = gen_pub("charlie_ed25519");
+    let (priv_alice, pub_alice) = gen_keypair("alice_ed25519");
+    let (priv_bob, pub_bob) = gen_keypair("bob_ed25519");
+    let (priv_charlie, pub_charlie) = gen_keypair("charlie_ed25519");
     let maintainers_toml = format!(
         "version = \"1\"\n\n\
          [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"lead\"\npubkey = \"{pub_alice}\"\n\n\
@@ -140,13 +152,20 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
 
     let ws_str = ws.to_string_lossy().into_owned();
     let db_str = db_path.to_string_lossy().into_owned();
+    let alice_key_str = priv_alice.to_string_lossy().into_owned();
+    let charlie_key_str = priv_charlie.to_string_lossy().into_owned();
 
-    // 1st approval (`alice`): 1/2 -> `quorum_pending` (`EXIT_OK`), still `PROVISIONAL` + `PENDING`.
-    let code_first = run_cortex_tty_bypass(&[
+    // 1st approval (`alice` with real Ed25519 `--sign-key`, plus `--quorum 1` attempt `#3`!):
+    // `--quorum 1` MUST NOT weaken `quorum_one_way_door = 2` -> `quorum_pending` (1/2)!
+    let out_first = run_cortex_pty_output(&[
         "approve",
         &taught.mutation_id,
         "--reviewer",
         "alice",
+        "--sign-key",
+        &alice_key_str,
+        "--quorum",
+        "1",
         "--note",
         "LGTM from Alice",
         "--sensitivity",
@@ -157,7 +176,16 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
         &db_str,
         "--json",
     ]);
-    assert_eq!(code_first, ExitCode::from(EXIT_OK));
+    assert!(
+        out_first.status.success(),
+        "alice approve failed: {}",
+        String::from_utf8_lossy(&out_first.stderr)
+    );
+    let first_val: Value = serde_json::from_slice(&out_first.stdout).expect("parse 1st approve json");
+    assert_eq!(first_val["status"], "quorum_pending");
+    assert_eq!(first_val["approvals"], 1);
+    assert_eq!(first_val["required_quorum"], 2);
+    assert_eq!(first_val["verification_channel"], "maintainer_sshsig");
 
     {
         let pool = cortex_core::SqlitePool::open_cortex(&db_path, 1).expect("pool");
@@ -173,11 +201,13 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
     }
 
     // Duplicate reviewer (`alice` again) must fail closed (`ShallowRepoOrUsage`).
-    let code_dup = run_cortex_tty_bypass(&[
+    let code_dup = run_cortex_pty(&[
         "approve",
         &taught.mutation_id,
         "--reviewer",
         "alice",
+        "--sign-key",
+        &alice_key_str,
         "--sensitivity",
         "shareable",
         "--workspace",
@@ -187,12 +217,65 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
     ]);
     assert_eq!(code_dup, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
 
-    // 2nd distinct reviewer (`bob`): 2/2 -> quorum satisfied, promoted to `HUMAN_VERIFIED`!
-    let code_second = run_cortex_tty_bypass(&[
+    // Revoked maintainer (`charlie` revoked_after 2025-01-01) must fail closed (`EXIT 78`).
+    let code_revoked = run_cortex_pty(&[
+        "approve",
+        &taught.mutation_id,
+        "--reviewer",
+        "charlie",
+        "--sign-key",
+        &charlie_key_str,
+        "--sensitivity",
+        "shareable",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+    ]);
+    assert_eq!(code_revoked, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+
+    // Unauthenticated `/dev/tty` call (`--reviewer bob` without `--sig`/`--sign-key`) CANNOT
+    // satisfy the 2nd maintainer seat on `required_quorum = 2`!
+    let out_unauth_2nd = run_cortex_pty_output(&[
         "approve",
         &taught.mutation_id,
         "--reviewer",
         "bob",
+        "--sensitivity",
+        "shareable",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert!(out_unauth_2nd.status.success());
+    let unauth_2nd_val: Value =
+        serde_json::from_slice(&out_unauth_2nd.stdout).expect("parse unauth 2nd json");
+    assert_eq!(unauth_2nd_val["status"], "quorum_pending");
+    assert_eq!(unauth_2nd_val["reviewer"], "local_human_tty");
+    assert_eq!(unauth_2nd_val["approvals"], 1);
+
+    // 2nd distinct verified maintainer (`bob` via pre-computed `--sig <sig_file>`):
+    // 2/2 verified maintainers -> quorum satisfied, promoted to `HUMAN_VERIFIED`!
+    let bob_payload = canonical_hitl_approve_payload(
+        &taught.mutation_id,
+        &taught.node.uid,
+        taught.node.rev_seq,
+        "PROMOTE_TEACH_RULE",
+    );
+    let bob_sig = sign_hitl_approval_ssh_keygen(&priv_bob, &bob_payload).expect("sign bob sshsig");
+    let bob_sig_path = tmp.path().join("bob.sig");
+    fs::write(&bob_sig_path, &bob_sig).expect("write bob.sig");
+    let bob_sig_str = bob_sig_path.to_string_lossy().into_owned();
+
+    let out_second = run_cortex_pty_output(&[
+        "approve",
+        &taught.mutation_id,
+        "--reviewer",
+        "bob",
+        "--sig",
+        &bob_sig_str,
         "--note",
         "LGTM from Bob",
         "--sensitivity",
@@ -203,9 +286,17 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
         &db_str,
         "--json",
     ]);
-    assert_eq!(code_second, ExitCode::from(EXIT_OK));
+    assert!(
+        out_second.status.success(),
+        "bob approve failed: {}",
+        String::from_utf8_lossy(&out_second.stderr)
+    );
+    let second_val: Value = serde_json::from_slice(&out_second.stdout).expect("parse bob json");
+    assert_eq!(second_val["status"], "approved");
+    assert_eq!(second_val["approvals"], 2);
+    assert_eq!(second_val["required_quorum"], 2);
 
-    // Stage a 2nd rule and reject it via `run_reject_cli_impl`.
+    // Stage a 2nd rule and reject it via `cortex reject` over PTY.
     let to_reject = {
         let engine = CortexEngine::open(
             &db_path,
@@ -236,7 +327,7 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
             .expect("stage second rule")
     };
 
-    let rej_code = run_cortex_tty_bypass(&[
+    let rej_code = run_cortex_pty(&[
         "reject",
         &to_reject.mutation_id,
         "--reviewer",
@@ -264,7 +355,7 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
     }
 
     // Approving an already-rejected mutation must fail cleanly.
-    let post_rej_approve = run_cortex_tty_bypass(&[
+    let post_rej_approve = run_cortex_pty(&[
         "approve",
         &to_reject.mutation_id,
         "--reviewer",
@@ -279,6 +370,292 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
     assert_eq!(
         post_rej_approve,
         ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+    );
+}
+
+#[test]
+fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_stamp_quorum() {
+    let tmp = ScopedTempDir::new("hitl_hardening");
+    let ws = tmp.path().join("repo");
+    fs::create_dir_all(ws.join("_genesis")).expect("mkdir _genesis");
+    for g in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@cortex.local"][..],
+        &["config", "user.name", "Cortex Test"][..],
+    ] {
+        assert!(Command::new("git").current_dir(&ws).args(g).status().unwrap().success());
+    }
+
+    let gen_pub = |name: &str| {
+        let kp = tmp.path().join(name);
+        assert!(Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&kp)
+            .status()
+            .unwrap()
+            .success());
+        fs::read_to_string(kp.with_extension("pub")).unwrap().trim().to_string()
+    };
+    let maintainers_toml = format!(
+        "quorum_one_way_door = 2\n\n\
+         [[maintainers]]\nid = \"alice\"\npubkey = \"{}\"\n\n\
+         [[maintainers]]\nid = \"bob\"\npubkey = \"{}\"\n",
+        gen_pub("a2_ed25519"),
+        gen_pub("b2_ed25519"),
+    );
+    fs::write(ws.join("_genesis/maintainers.toml"), &maintainers_toml).unwrap();
+
+    let db_path = tmp.path().join("db/cortex.sqlite");
+    fs::create_dir_all(tmp.path().join("db")).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+    let db_str = db_path.to_string_lossy().into_owned();
+
+    // 1. `#4` negative: unauthenticated `--reviewer alice` + `--reviewer bob` CANNOT forge 2-of-N quorum!
+    let mut_forgery = {
+        let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
+        eng.teach_rule(&TeachRuleRequest {
+            uid_opt: None,
+            title: "One-way door payment rail",
+            body: "Immutable settlement rule.",
+            reversibility: Reversibility::OneWayDoor,
+            namespace: "ns-sec",
+            actor: "agent",
+            now_iso: "2026-11-19T10:00:00Z",
+            origin_trace_id: None,
+        })
+        .unwrap()
+    };
+    let forge1 = run_cortex_pty_output(&[
+        "approve",
+        &mut_forgery.mutation_id,
+        "--reviewer",
+        "alice",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert!(forge1.status.success());
+    let f1_val: Value = serde_json::from_slice(&forge1.stdout).unwrap();
+    assert_eq!(f1_val["status"], "quorum_pending");
+    assert_eq!(f1_val["reviewer"], "local_human_tty");
+
+    let forge2 = run_cortex_pty(&[
+        "approve",
+        &mut_forgery.mutation_id,
+        "--reviewer",
+        "bob",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert_eq!(forge2, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+    {
+        let pool = cortex_core::SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+        let conn = pool.acquire().unwrap();
+        let node = cortex_core::db::get_node_by_uid(&conn, &mut_forgery.node.uid)
+            .unwrap()
+            .unwrap();
+        assert_eq!(node.epistemic_status, EpistemicStatus::Provisional);
+    }
+
+    // 2. `#40`: Default `--sensitivity` on `decide` and `approve` MUST be `local_only`!
+    let dec_out = run_cortex_pty_output(&[
+        "decide",
+        "--uid",
+        "DEC-DEFAULT-LOCAL",
+        "--title",
+        "Default Sensitivity Check",
+        "--body",
+        "Should default to local_only.",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert!(dec_out.status.success());
+    let dec_val: Value = serde_json::from_slice(&dec_out.stdout).unwrap();
+    assert_eq!(dec_val["sensitivity"], "local_only");
+
+    let mut_two_way = {
+        let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
+        eng.teach_rule(&TeachRuleRequest {
+            uid_opt: None,
+            title: "Two-way default local rule",
+            body: "Must remain local_only unless --sensitivity shareable is passed.",
+            reversibility: Reversibility::TwoWayDoor,
+            namespace: "ns-sec",
+            actor: "agent",
+            now_iso: "2026-11-19T10:05:00Z",
+            origin_trace_id: None,
+        })
+        .unwrap()
+    };
+    let app_def_out = run_cortex_pty_output(&[
+        "approve",
+        &mut_two_way.mutation_id,
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert!(app_def_out.status.success());
+    let app_def_val: Value = serde_json::from_slice(&app_def_out.stdout).unwrap();
+    assert_eq!(app_def_val["sensitivity"], "local_only");
+
+    // 3. `#41`: Payloadless `MODIFY_CONSTITUTIONAL` rejected, stale `target_rev_seq` rejected,
+    //    and `HitlAction::Archive` cleanly archives node!
+    {
+        let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
+        let conn = eng.cortex_pool().acquire().unwrap();
+        cortex_core::db::insert_node(
+            &conn,
+            &NewNode {
+                uid: "AX-CONST-41".to_string(),
+                namespace: "ns-sec".to_string(),
+                node_type: NodeType::Axiom,
+                title: "Immutable Axiom".to_string(),
+                body: "Original constitutional body.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Constitutional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-01-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        )
+        .unwrap();
+        request_hitl_mutation(
+            &conn,
+            "MUT-MOD-CONST-41",
+            "AX-CONST-41",
+            1,
+            HitlAction::ModifyConstitutional,
+            "tester",
+            "payloadless attempt",
+            "2026-11-19T10:10:00Z",
+        )
+        .unwrap();
+        cortex_core::db::insert_node(
+            &conn,
+            &NewNode {
+                uid: "PROV-ARCH-41".to_string(),
+                namespace: "ns-sec".to_string(),
+                node_type: NodeType::Rule,
+                title: "Stale provisional".to_string(),
+                body: "Candidate for archive.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-01-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+        )
+        .unwrap();
+        request_hitl_mutation(
+            &conn,
+            "MUT-ARCH-41",
+            "PROV-ARCH-41",
+            1,
+            HitlAction::Archive,
+            "cortex_consolidate",
+            "stale provisional",
+            "2026-11-19T10:11:00Z",
+        )
+        .unwrap();
+        request_hitl_mutation(
+            &conn,
+            "MUT-STALE-41",
+            "PROV-ARCH-41",
+            99,
+            HitlAction::Deprecate,
+            "tester",
+            "stale rev_seq",
+            "2026-11-19T10:12:00Z",
+        )
+        .unwrap();
+    }
+
+    assert_eq!(
+        run_cortex_pty(&["approve", "MUT-MOD-CONST-41", "--workspace", &ws_str, "--db", &db_str]),
+        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+    );
+    assert_eq!(
+        run_cortex_pty(&["approve", "MUT-STALE-41", "--workspace", &ws_str, "--db", &db_str]),
+        ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+    );
+    let arch_out = run_cortex_pty_output(&[
+        "approve",
+        "MUT-ARCH-41",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert!(
+        arch_out.status.success(),
+        "ARCHIVE approve failed: {}",
+        String::from_utf8_lossy(&arch_out.stderr)
+    );
+    let arch_val: Value = serde_json::from_slice(&arch_out.stdout).unwrap();
+    assert_eq!(arch_val["stage_status"], "ARCHIVED");
+
+    // 4. `#2`: `adr stamp --staged --db` respects `quorum_one_way_door = 2` (stages PENDING, does NOT
+    //    unilaterally promote to HUMAN_VERIFIED) and fails closed (`EXIT 78`) on tampered `maintainers.toml`!
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::write(
+        ws.join("docs/adr/001-quorum-adr.md"),
+        "---\nuid: \"ADR-Q2-001\"\ntitle: \"One Way Quorum ADR\"\nreversibility: \"one_way_door\"\nsensitivity: \"local_only\"\n---\n\nRequires 2 maintainers.\n",
+    )
+    .unwrap();
+    assert!(Command::new("git").current_dir(&ws).args(["add", "docs/adr/001-quorum-adr.md"]).status().unwrap().success());
+    let stamp_out = run_cortex_pty_output(&[
+        "adr",
+        "stamp",
+        "--staged",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+    ]);
+    assert!(
+        stamp_out.status.success(),
+        "adr stamp failed: {}",
+        String::from_utf8_lossy(&stamp_out.stderr)
+    );
+    {
+        let pool = cortex_core::SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+        let conn = pool.acquire().unwrap();
+        let node = cortex_core::db::get_node_by_uid(&conn, "ADR-Q2-001").unwrap().unwrap();
+        assert_eq!(
+            node.epistemic_status,
+            EpistemicStatus::Provisional,
+            "single-user adr stamp --staged --db must NOT unilaterally promote when quorum_one_way_door=2"
+        );
+    }
+
+    // Tampered `_genesis/maintainers.toml` MUST fail closed with `EXIT 78` on BOTH `approve` and `adr stamp --staged --db`!
+    fs::write(ws.join("_genesis/maintainers.toml"), "[[broken_toml\n").unwrap();
+    assert_eq!(
+        run_cortex_pty(&["approve", &mut_forgery.mutation_id, "--workspace", &ws_str, "--db", &db_str]),
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+    );
+    assert_eq!(
+        run_cortex_pty(&["adr", "stamp", "--staged", "--workspace", &ws_str, "--db", &db_str]),
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
     );
 }
 

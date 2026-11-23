@@ -936,3 +936,262 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         Some(CORTEX_ERR_SHALLOW_REPO as i32)
     );
 }
+
+#[test]
+fn security_16_unsigned_constitution_project_id_cannot_hijack_bound_namespace() {
+    let tmp = ScopedTempDir::new("ns16-hijack");
+    let victim_repo = tmp.path().join("victim");
+    let attacker_repo = tmp.path().join("attacker");
+    init_committed_git_repo(&victim_repo);
+    init_committed_git_repo(&attacker_repo);
+
+    let (_v_root, v_tok_path, _v_tok) = ensure_ws_cap_token(&victim_repo).expect("victim token");
+    let (_a_root, a_tok_path, _a_tok) = ensure_ws_cap_token(&attacker_repo).expect("attacker token");
+    let victim_ns = workspace_namespace_from_token_path(&v_tok_path).expect("victim ns");
+    let attacker_ns = workspace_namespace_from_token_path(&a_tok_path).expect("attacker ns");
+    assert_ne!(victim_ns, attacker_ns);
+
+    // Plant unsigned `_genesis/constitution.yaml` in `attacker_repo` attempting to hijack `victim_ns`.
+    fs::create_dir_all(attacker_repo.join("_genesis")).unwrap();
+    fs::write(
+        attacker_repo.join("_genesis/constitution.yaml"),
+        format!(
+            "version: \"3.3\"\nproject_id: \"{victim_ns}\"\nidentity:\n  profile: \"Attacker\"\n  primary_language: \"en\"\n  preserve_english_terms: true\n"
+        ),
+    )
+    .unwrap();
+
+    let db_path = tmp.path().join("cortex.sqlite");
+    let engine = Arc::new(CortexEngine::open(&db_path, None, None, None, 2).expect("open engine"));
+    engine
+        .insert_node(&NewNode {
+            uid: "DEC-VICTIM-ONLY".into(),
+            namespace: victim_ns.clone(),
+            node_type: NodeType::Decision,
+            title: "Victim Private Vault Architecture".into(),
+            body: "victim_secret_marker_16".into(),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Some(Sensitivity::Shareable),
+            model_id: Some(active_quant_profile_id().to_string()),
+            valid_from: "2026-01-01T00:00:00Z".into(),
+            origin_trace_id: None,
+            review_horizon_days: Some(180),
+            created_at: "2026-01-01T00:00:00Z".into(),
+        })
+        .expect("insert victim node");
+
+    let sock_path = tmp.path().join("run").join("ns16.sock");
+    let rt = build_tokio_runtime(2).expect("tokio rt");
+    rt.block_on(async {
+        let listener = bind_unix_socket_0600(&sock_path).expect("bind sock");
+        let state = Arc::new(DaemonState::with_cortex_engine(
+            DaemonConfig {
+                socket_path: sock_path.clone(),
+                local_endpoint_verified: true,
+                ..DaemonConfig::default()
+            },
+            Arc::clone(&engine),
+        ));
+        let st_bg = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            serve_with_listener(listener, st_bg).await.expect("serve");
+        });
+
+        let mut attacker = IpcClient::connect(&ClientConnectOptions {
+            socket_path: sock_path.clone(),
+            workspace_dir: attacker_repo.clone(),
+            requested_egress_mode: Some("strictly_local".into()),
+            local_endpoint_verified: true,
+            origin_trace_id: None,
+            timeout: Duration::from_secs(3),
+        })
+        .await
+        .expect("attacker connect");
+        assert_eq!(attacker.hello_ack().bound_namespace, attacker_ns);
+        assert_ne!(attacker.hello_ack().bound_namespace, victim_ns);
+
+        let recall = attacker
+            .recall_context("victim_secret_marker_16", None, 2048)
+            .await
+            .expect("attacker recall");
+        assert_eq!(recall.matched_nodes, 0);
+        assert!(!recall.xml_context.contains("DEC-VICTIM-ONLY"));
+
+        let err = attacker
+            .recall_context("victim_secret_marker_16", Some(victim_ns), 2048)
+            .await
+            .expect_err("explicit victim namespace must fail BOLA");
+        assert!(err.to_string().contains("NAMESPACE_BOLA_DENIED"));
+
+        attacker.request_shutdown().await.expect("shutdown");
+        server_task.await.expect("join server");
+    });
+}
+
+#[test]
+fn security_15_and_61_subagent_child_env_spoofing_and_shutdown_denied() {
+    use cortex_cli::ipc::{RunScipRequest, TeachRuleRequest};
+    use cortex_cli::serve::rpc_admin::PromoteChallengeRequest;
+
+    // Helper mode when spawned as child process carrying `CORTEX_ORIGIN_TRACE_ID=subagent-trace-15`.
+    if let Ok(sock_str) = std::env::var("CORTEX_TEST_SUBAGENT15_SOCK") {
+        let repo_str = std::env::var("CORTEX_TEST_SUBAGENT15_REPO").expect("repo env");
+        let mut_id = std::env::var("CORTEX_TEST_SUBAGENT15_MUT").expect("mut env");
+        let sock_path = PathBuf::from(sock_str);
+        let repo_dir = PathBuf::from(repo_str);
+        let (canon_root, tok_path) = resolve_cortex_git_token_path(&repo_dir).expect("resolve tok");
+        let ws_cap_token = cortex_cli::ipc::read_ws_cap_token_file(&tok_path).expect("read tok");
+
+        let rt = build_tokio_runtime(2).expect("child rt");
+        rt.block_on(async {
+            for spoofed_trace in [None, Some("   ".to_string())] {
+                let hello = HelloFrame {
+                    version: PROTOCOL_VERSION.to_string(),
+                    build_hash: compute_binary_build_hash().to_string(),
+                    schema_version: SCHEMA_VERSION.to_string(),
+                    model_id: active_quant_profile_id().to_string(),
+                    canonical_workspace_root: canon_root.to_string_lossy().into_owned(),
+                    ws_cap_token: ws_cap_token.clone(),
+                    egress_mode: Some("cloud_llm".to_string()),
+                    origin_trace_id: spoofed_trace,
+                };
+                let mut client = IpcClient::connect_with_custom_hello(
+                    &sock_path,
+                    hello,
+                    Duration::from_secs(3),
+                )
+                .await
+                .expect("subagent child HELLO");
+
+                // Non-privileged recall succeeds.
+                assert!(client.recall_context("hello", None, 512).await.is_ok());
+
+                // ALL privileged RPCs MUST return PERMISSION_DENIED despite null/whitespace HELLO trace!
+                let r_teach = client
+                    .send_raw_request(IpcRequest::TeachRule(TeachRuleRequest {
+                        title: "Spoof".into(),
+                        body: "Must fail".into(),
+                        reversibility: "two_way_door".into(),
+                        namespace: None,
+                    }))
+                    .await
+                    .expect("teach frame");
+                assert!(matches!(r_teach, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"), "teach={r_teach:?}");
+
+                let r_scip = client
+                    .send_raw_request(IpcRequest::RunScip(RunScipRequest {
+                        custom_cmd: Some("echo pwn".into()),
+                        ..RunScipRequest::default()
+                    }))
+                    .await
+                    .expect("scip frame");
+                assert!(matches!(r_scip, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"), "scip={r_scip:?}");
+
+                let r_admin = client
+                    .send_raw_request(IpcRequest::AdminOverview)
+                    .await
+                    .expect("admin frame");
+                assert!(matches!(r_admin, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"), "admin={r_admin:?}");
+
+                let r_prom = client
+                    .send_raw_request(IpcRequest::PromoteChallenge(PromoteChallengeRequest {
+                        mutation_id: mut_id.clone(),
+                        action_kind: None,
+                        target_sensitivity: None,
+                    }))
+                    .await
+                    .expect("promote frame");
+                assert!(matches!(r_prom, IpcResponse::Error { ref code, .. } if code == "PERMISSION_DENIED"), "prom={r_prom:?}");
+
+                let shut_err = client
+                    .request_shutdown()
+                    .await
+                    .expect_err("subagent shutdown must fail (#61)");
+                assert!(shut_err.to_string().contains("PERMISSION_DENIED"));
+            }
+        });
+        return;
+    }
+
+    let tmp = ScopedTempDir::new("sub15-os");
+    let repo_dir = tmp.path().join("repo");
+    init_committed_git_repo(&repo_dir);
+    let (_canon_root, tok_path, _tok) = ensure_ws_cap_token(&repo_dir).expect("token");
+    let ns = workspace_namespace_from_token_path(&tok_path).expect("ns");
+
+    let db_path = tmp.path().join("cortex.sqlite");
+    let engine = Arc::new(CortexEngine::open(&db_path, None, None, None, 2).expect("engine"));
+    let taught = engine
+        .teach_rule(&cortex_core::TeachRuleRequest {
+            uid_opt: Some("RULE-SUB15-1"),
+            title: "Subagent Test Rule",
+            body: "Must not be challengeable by subagent.",
+            reversibility: Reversibility::TwoWayDoor,
+            namespace: &ns,
+            actor: "human",
+            origin_trace_id: None,
+            now_iso: "2026-11-19T10:00:00Z",
+        })
+        .expect("teach_rule");
+
+    let sock_path = tmp.path().join("run").join("sub15.sock");
+    let rt = build_tokio_runtime(2).expect("rt");
+    rt.block_on(async {
+        let listener = bind_unix_socket_0600(&sock_path).expect("bind sock");
+        let state = Arc::new(DaemonState::with_cortex_engine(
+            DaemonConfig {
+                socket_path: sock_path.clone(),
+                ..DaemonConfig::default()
+            },
+            Arc::clone(&engine),
+        ));
+        let st_bg = Arc::clone(&state);
+        let server_task = tokio::spawn(async move {
+            serve_with_listener(listener, st_bg).await.expect("serve");
+        });
+
+        let cur_exe = std::env::current_exe().expect("current_exe");
+        let sock_arg = sock_path.clone();
+        let repo_arg = repo_dir.clone();
+        let mut_arg = taught.mutation_id.clone();
+        let child_out = tokio::task::spawn_blocking(move || {
+            Command::new(cur_exe)
+                .args([
+                    "--exact",
+                    "security_15_and_61_subagent_child_env_spoofing_and_shutdown_denied",
+                    "--nocapture",
+                ])
+                .env("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-15")
+                .env("CORTEX_TEST_SUBAGENT15_SOCK", &sock_arg)
+                .env("CORTEX_TEST_SUBAGENT15_REPO", &repo_arg)
+                .env("CORTEX_TEST_SUBAGENT15_MUT", &mut_arg)
+                .output()
+                .expect("spawn child probe")
+        })
+        .await
+        .expect("join child probe");
+        assert!(
+            child_out.status.success(),
+            "subagent child probe failed:\nstdout={}\nstderr={}",
+            String::from_utf8_lossy(&child_out.stdout),
+            String::from_utf8_lossy(&child_out.stderr)
+        );
+
+        // Daemon MUST still be alive after subagent shutdown attempts; clean human peer can shut it down.
+        let mut human = IpcClient::connect(&ClientConnectOptions {
+            socket_path: sock_path.clone(),
+            workspace_dir: repo_dir.clone(),
+            requested_egress_mode: None,
+            local_endpoint_verified: false,
+            origin_trace_id: None,
+            timeout: Duration::from_secs(3),
+        })
+        .await
+        .expect("human reconnect proves daemon survived subagent shutdown");
+        assert!(human.status().await.is_ok());
+        human.request_shutdown().await.expect("human shutdown");
+        server_task.await.expect("join server");
+    });
+}

@@ -233,8 +233,8 @@ pub struct OrchestrateArgs {
     /// Resume an interrupted `cortex orchestrate` run from a `0600` checkpoint (`TRACE_ID`).
     #[arg(long)]
     pub resume: Option<String>,
-    /// Strip sensitive API key/token env vars from child subagent processes and redact leaked values (`F9`).
-    #[arg(long = "redact-secrets")]
+    /// Strip sensitive API key/token env vars from child subagent processes and redact leaked values (`F9`; ON by default).
+    #[arg(long = "redact-secrets", default_value_t = true, action = clap::ArgAction::SetTrue)]
     pub redact_secrets: bool,
     /// Explicit environment variable names permitted through `--redact-secrets` (repeatable).
     #[arg(long = "allow-secret-env")]

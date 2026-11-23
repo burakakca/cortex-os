@@ -328,12 +328,21 @@ impl IpcClient {
         }
     }
 
+    pub async fn send_raw_request(&mut self, req: IpcRequest) -> io::Result<IpcResponse> {
+        self.call_rpc(req, self.timeout).await
+    }
+
     pub async fn request_shutdown(&mut self) -> io::Result<()> {
         let deadline = tokio::time::Instant::now() + self.timeout;
         tokio::time::timeout_at(deadline, self.conn.send_frame(&IpcRequest::Shutdown))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown send timed out"))??;
-        let _ = tokio::time::timeout_at(deadline, self.conn.recv_frame::<IpcResponse>()).await;
-        Ok(())
+        match tokio::time::timeout_at(deadline, self.conn.recv_frame::<IpcResponse>()).await {
+            Ok(Ok(Some(IpcResponse::Error { code, message }))) => Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("shutdown failed ({code}): {message}"),
+            )),
+            _ => Ok(()),
+        }
     }
 }

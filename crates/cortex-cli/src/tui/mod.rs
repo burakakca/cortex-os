@@ -2,10 +2,14 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod sanitize;
 pub mod term;
 pub mod views;
 
+pub use sanitize::sanitize_terminal_text;
+
 use crate::commands::common::open_local_cli_engine;
+use crate::ipc::peer_process::inspect_current_process_origin_trace;
 use crate::serve::monotonic_iso8601_after;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_admin::AdminReadStore;
@@ -50,6 +54,9 @@ fn handle_interactive_hitl_approve(
     workspace_root: Option<&Path>,
     mutation_id: &str,
 ) -> Result<String, String> {
+    if inspect_current_process_origin_trace().is_some() {
+        return Err("SelfCorroborationForbidden: subagent sessions cannot approve HITL mutations".to_string());
+    }
     let channel = verify_human_tty_presence_for_db(
         "cortex tui approve",
         mutation_id,
@@ -57,34 +64,47 @@ fn handle_interactive_hitl_approve(
         false,
     )?;
     let engine = open_local_cli_engine(Some(cortex_db.to_path_buf()))?;
-    let conn = engine
+    let mut conn = engine
         .cortex_pool()
         .acquire()
         .map_err(|e| format!("sqlite acquire failed: {e}"))?;
+    let tx = conn
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|e| format!("sqlite BEGIN IMMEDIATE failed: {e}"))?;
+
     let Some((target_uid, action_raw)) =
-        cortex_core::db::get_hitl_mutation_target_uid(&conn, mutation_id)
+        cortex_core::db::get_hitl_mutation_target_uid(&tx, mutation_id)
             .ok()
             .flatten()
     else {
         return Err(format!("unknown mutation_id '{mutation_id}'"));
     };
-    let Some(existing) = get_node_by_uid(&conn, &target_uid).ok().flatten() else {
+    if action_raw == "MODIFY_CONSTITUTIONAL" {
+        return Err("payloadless MODIFY_CONSTITUTIONAL approval is forbidden".to_string());
+    }
+    let Some(existing) = get_node_by_uid(&tx, &target_uid).ok().flatten() else {
         return Err(format!("target node '{target_uid}' missing"));
     };
 
     let now_iso = monotonic_iso8601_after(&existing.valid_from);
     let is_high_risk = existing.reversibility == Reversibility::OneWayDoor
-        || existing.epistemic_status == EpistemicStatus::Constitutional
-        || action_raw == "MODIFY_CONSTITUTIONAL";
-    let required_quorum = workspace_root
-        .and_then(|ws| MaintainersRegistry::load_from_workspace_nofollow(ws).ok().flatten())
-        .map(|reg| reg.effective_quorum(is_high_risk, &now_iso))
-        .unwrap_or(1);
+        || existing.epistemic_status == EpistemicStatus::Constitutional;
+    let required_quorum = match workspace_root {
+        Some(ws) => match MaintainersRegistry::load_from_workspace_nofollow(ws) {
+            Ok(Some(reg)) => reg.effective_quorum(is_high_risk, &now_iso),
+            Ok(None) => 1,
+            Err(e) => return Err(format!("MAINTAINERS_TAMPERED: {e}")),
+        },
+        None => 1,
+    };
+    if required_quorum > 1 {
+        return Err("M-of-N quorum (> 1) requires cryptographic maintainer signature (`cortex approve --sign-key` or WebAuthn UI)".to_string());
+    }
 
     let inserted = record_hitl_approval(
-        &conn,
+        &tx,
         mutation_id,
-        "local_human_tui",
+        "local_human_tty",
         &channel,
         None,
         &now_iso,
@@ -93,43 +113,56 @@ fn handle_interactive_hitl_approve(
     if !inserted {
         return Err(format!("duplicate approval for '{mutation_id}'"));
     }
-    let approvals = count_hitl_approvals_for_mutation(&conn, mutation_id)
+    let approvals = count_hitl_approvals_for_mutation(&tx, mutation_id)
         .map_err(|e| format!("count approvals failed: {e}"))?;
     if approvals < required_quorum {
+        tx.commit().map_err(|e| format!("commit failed: {e}"))?;
         return Ok(format!(
             "quorum pending for {mutation_id}: {approvals}/{required_quorum}"
         ));
     }
-    drop(conn);
 
     let reason = format!("approved via cortex tui ({mutation_id})");
-    if action_raw == "PROMOTE_TEACH_RULE" {
-        let conn = engine
-            .cortex_pool()
-            .acquire()
-            .map_err(|e| format!("sqlite acquire failed: {e}"))?;
-        approve_hitl_mutation(&conn, mutation_id, &now_iso).map_err(|e| e.to_string())?;
-        conn.execute(
-            "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?2,
-             valid_from = ?3, change_reason = ?4, updated_at = ?3
-             WHERE uid = ?1 AND epistemic_status = 'PROVISIONAL'",
-            rusqlite::params![target_uid, Sensitivity::Shareable.as_str(), now_iso, reason],
-        )
-        .map_err(|e| e.to_string())?;
-        if let Ok(Some(updated)) = get_node_by_uid(&conn, &target_uid) {
-            let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
-            let _ = engine
-                .rcu()
-                .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &now_iso);
+    let approved_rows = approve_hitl_mutation(&tx, mutation_id, &now_iso).map_err(|e| e.to_string())?;
+    if approved_rows != 1 {
+        return Err(format!("mutation '{mutation_id}' was not PENDING (updated {approved_rows} rows)"));
+    }
+
+    let updated = match action_raw.as_str() {
+        "PROMOTE_TEACH_RULE" => {
+            let rows = tx
+                .execute(
+                    "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?2,
+                     valid_from = ?3, change_reason = ?4, updated_at = ?3
+                     WHERE uid = ?1 AND epistemic_status = 'PROVISIONAL' AND rev_seq = ?5",
+                    rusqlite::params![
+                        target_uid,
+                        Sensitivity::LocalOnly.as_str(),
+                        now_iso,
+                        reason,
+                        existing.rev_seq
+                    ],
+                )
+                .map_err(|e| e.to_string())?;
+            if rows != 1 {
+                return Err("target node changed before promotion commit".to_string());
+            }
+            get_node_by_uid(&tx, &target_uid)
+                .map_err(|e| e.to_string())?
+                .ok_or_else(|| "promoted node missing".to_string())?
         }
+        "DEPRECATE" => cortex_core::db::deprecate_node(&tx, &target_uid, &now_iso, &reason)
+            .map_err(|e| e.to_string())?,
+        other => return Err(format!("unsupported HITL action '{other}'")),
+    };
+    tx.commit().map_err(|e| format!("sqlite commit failed: {e}"))?;
+
+    if action_raw == "PROMOTE_TEACH_RULE" {
+        let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
+        let _ = engine
+            .rcu()
+            .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &now_iso);
     } else if action_raw == "DEPRECATE" {
-        let conn = engine
-            .cortex_pool()
-            .acquire()
-            .map_err(|e| format!("sqlite acquire failed: {e}"))?;
-        approve_hitl_mutation(&conn, mutation_id, &now_iso).map_err(|e| e.to_string())?;
-        let updated = cortex_core::db::deprecate_node(&conn, &target_uid, &now_iso, &reason)
-            .map_err(|e| e.to_string())?;
         let _ = engine.rcu().mark_deprecated(
             Some(&conn),
             &updated.uid,
@@ -143,6 +176,9 @@ fn handle_interactive_hitl_approve(
 }
 
 fn handle_interactive_hitl_reject(cortex_db: &Path, mutation_id: &str) -> Result<String, String> {
+    if inspect_current_process_origin_trace().is_some() {
+        return Err("SelfCorroborationForbidden: subagent sessions cannot reject HITL mutations".to_string());
+    }
     let _channel = verify_human_tty_presence_for_db(
         "cortex tui reject",
         mutation_id,
@@ -170,6 +206,9 @@ pub fn run_tui_interactive(
     workspace_root: Option<&Path>,
     days: u32,
 ) -> anyhow::Result<()> {
+    if inspect_current_process_origin_trace().is_some() {
+        anyhow::bail!("SelfCorroborationForbidden: subagent sessions cannot launch interactive cortex tui");
+    }
     let store = AdminReadStore::open(cortex_db, events_db, workspace_root)?;
     let payload = build_snapshot_payload(&store, days)?;
     let mut state = TuiAppState {

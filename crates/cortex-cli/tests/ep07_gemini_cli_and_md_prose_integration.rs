@@ -10,6 +10,7 @@
 use cortex_cli::exit_codes::{
     EXIT_OK, POLICY_TAMPER_DETECTED, SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
 };
+use cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON;
 use cortex_cli::runtime_init::build_tokio_runtime;
 use cortex_cli::serve::{
     acquire_daemon_listener, serve_with_listener, CortexCoreBackend, DaemonConfig, DaemonState,
@@ -72,8 +73,8 @@ fn init_governed_git_repo(dir: &Path) -> String {
     fs::create_dir_all(dir.join("src")).expect("mkdir src");
     fs::create_dir_all(dir.join("docs")).expect("mkdir docs");
 
-    let src_srt = repo_workspace_root().join("profiles/.srt-settings.json");
-    fs::copy(&src_srt, dir.join("profiles/.srt-settings.json")).expect("copy .srt-settings.json");
+    fs::write(dir.join("profiles/.srt-settings.json"), CANONICAL_SRT_SETTINGS_JSON)
+        .expect("write canonical .srt-settings.json");
     let src_sb = repo_workspace_root().join("profiles/scip-macos-seatbelt.sb");
     fs::copy(&src_sb, dir.join("profiles/scip-macos-seatbelt.sb")).expect("copy seatbelt.sb");
 

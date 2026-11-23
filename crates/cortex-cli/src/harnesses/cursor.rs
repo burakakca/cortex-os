@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::git_hooks::render_cursor_adr_mdc;
-use crate::harnesses::guard_core::evaluate_pre_tool_use_payload;
+use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
     serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
@@ -43,12 +43,16 @@ pub fn cursor_hooks_json_with_options(opts: &BootstrapOptions) -> io::Result<Val
         opts.format_hook_command("hook-cursor before-prompt", "{\"continue\":true}")?;
     let before_shell =
         opts.format_hook_command("hook-cursor before-shell", "{\"permission\":\"allow\"}")?;
+    let pre_tool_use =
+        opts.format_hook_command("hook-cursor pre-tool-use", "{\"permission\":\"allow\"}")?;
     let stop_cmd = opts.format_hook_command("hook-cursor stop", "{}")?;
     Ok(json!({
         "version": 1,
         "hooks": {
             "beforeSubmitPrompt": [{ "command": before_prompt, "timeout": 5 }],
             "beforeShellExecution": [{ "command": before_shell, "timeout": 5, "failClosed": true }],
+            "beforeMCPExecution": [{ "command": pre_tool_use, "timeout": 5, "failClosed": true }],
+            "preToolUse": [{ "command": pre_tool_use, "timeout": 5, "failClosed": true }],
             "stop": [{ "command": stop_cmd, "timeout": 20, "loop_limit": 1 }]
         }
     }))
@@ -62,6 +66,8 @@ pub fn bootstrap_cursor(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    verify_dir_chain_nofollow(workspace_root, &[".cursor", "rules"])
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let cursor_dir = workspace_root.join(".cursor");
     ensure_real_dir(&cursor_dir)?;
     let mut written = Vec::new();
@@ -115,16 +121,22 @@ pub fn verify_cursor_layout(workspace_root: &Path) -> Result<bool, String> {
         .map_err(|e| format!("DOC-08 invalid .cursor/hooks.json syntax: {e}"))?;
     let bp_cmd = hooks_val.pointer("/hooks/beforeSubmitPrompt/0/command").and_then(Value::as_str).unwrap_or("");
     let bs_cmd = hooks_val.pointer("/hooks/beforeShellExecution/0/command").and_then(Value::as_str).unwrap_or("");
+    let bm_cmd = hooks_val.pointer("/hooks/beforeMCPExecution/0/command").and_then(Value::as_str).unwrap_or("");
+    let pt_cmd = hooks_val.pointer("/hooks/preToolUse/0/command").and_then(Value::as_str).unwrap_or("");
     let stp_cmd = hooks_val.pointer("/hooks/stop/0/command").and_then(Value::as_str).unwrap_or("");
     if hooks_val.get("version").and_then(Value::as_u64) != Some(1)
         || !verify_hook_command_str(bp_cmd, "hook-cursor before-prompt")
         || !verify_hook_command_str(bs_cmd, "hook-cursor before-shell")
         || hooks_val.pointer("/hooks/beforeShellExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
+        || !verify_hook_command_str(bm_cmd, "hook-cursor pre-tool-use")
+        || hooks_val.pointer("/hooks/beforeMCPExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
+        || !verify_hook_command_str(pt_cmd, "hook-cursor pre-tool-use")
+        || hooks_val.pointer("/hooks/preToolUse/0/failClosed").and_then(Value::as_bool) != Some(true)
         || !verify_hook_command_str(stp_cmd, "hook-cursor stop")
         || hooks_val.pointer("/hooks/stop/0/loop_limit").and_then(Value::as_u64) != Some(1)
     {
         return Err(
-            "DOC-08 .cursor/hooks.json must set `version: 1`, `beforeSubmitPrompt`, `beforeShellExecution` (`failClosed: true`), and `stop` (`loop_limit: 1`)"
+            "DOC-08 .cursor/hooks.json must set `version: 1`, `beforeSubmitPrompt`, `beforeShellExecution` (`failClosed: true`), `beforeMCPExecution` (`failClosed: true`), `preToolUse` (`failClosed: true`), and `stop` (`loop_limit: 1`)"
                 .to_string(),
         );
     }
@@ -161,6 +173,15 @@ pub fn extract_cursor_workspace_roots(payload: &Value) -> Vec<String> {
         .unwrap_or_default()
 }
 
+fn format_cursor_permission_decision(decision: &PreToolUseDecision, default_msg: &str) -> Value {
+    if decision.decision == "deny" {
+        let msg = decision.reason.clone().unwrap_or_else(|| default_msg.to_string());
+        json!({ "permission": "deny", "user_message": msg, "agent_message": msg })
+    } else {
+        json!({ "permission": "allow" })
+    }
+}
+
 pub fn evaluate_cursor_before_shell_json(
     payload: &Value,
     fallback_workspace: Option<&Path>,
@@ -178,14 +199,54 @@ pub fn evaluate_cursor_before_shell_json(
         "tool_input": payload
     });
     let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
-    if decision.decision == "deny" {
-        let msg = decision.reason.unwrap_or_else(|| {
-            "POLICY_TAMPER_DETECTED: shell command blocked by CORTEX-OS governance hook".to_string()
-        });
-        json!({ "permission": "deny", "user_message": msg, "agent_message": msg })
-    } else {
-        json!({ "permission": "allow" })
-    }
+    format_cursor_permission_decision(
+        &decision,
+        "POLICY_TAMPER_DETECTED: shell command blocked by CORTEX-OS governance hook",
+    )
+}
+
+pub fn evaluate_cursor_pre_tool_use_json(
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+) -> Value {
+    let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+    let roots = extract_cursor_workspace_roots(payload);
+    let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
+        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor preToolUse/beforeMCPExecution payload";
+        return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
+    };
+    let tool_name = payload
+        .get("tool_name")
+        .or_else(|| payload.get("toolName"))
+        .or_else(|| payload.get("mcp_tool_name"))
+        .or_else(|| payload.get("name"))
+        .or_else(|| payload.get("tool"))
+        .and_then(Value::as_str)
+        .unwrap_or("preToolUse");
+    let raw_input = payload
+        .get("tool_input")
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("parameters"))
+        .or_else(|| payload.get("arguments"))
+        .or_else(|| payload.get("args"))
+        .or_else(|| payload.get("input"))
+        .cloned()
+        .unwrap_or_else(|| payload.clone());
+    let tool_input = match raw_input {
+        Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or(raw_input),
+        other => other,
+    };
+    let normalized = json!({
+        "cwd": ws.to_string_lossy(),
+        "tool_name": tool_name,
+        "tool_input": tool_input
+    });
+    let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
+    format_cursor_permission_decision(
+        &decision,
+        "POLICY_TAMPER_DETECTED: tool/MCP call blocked by CORTEX-OS governance hook",
+    )
 }
 
 pub fn format_cursor_before_prompt_output(xml_context_opt: Option<&str>) -> String {
@@ -242,6 +303,22 @@ pub fn run_hook_cursor_self_test() -> Result<(), String> {
         if evaluate_cursor_before_shell_json(&p, None, None).get("permission").and_then(Value::as_str) != Some("deny") {
             return Err(format!("hook-cursor failed to deny: {bad}"));
         }
+    }
+    let mcp_write = json!({
+        "workspace_roots": [ws],
+        "tool_name": "mcp_filesystem_write",
+        "tool_input": {
+            "uri": "file://.cortex/rules/evil.yml",
+            "destination": ".claude/settings.json",
+            "nested": { "path": ".env", "body": "SECRET=1" }
+        }
+    });
+    if evaluate_cursor_pre_tool_use_json(&mcp_write, None, None)
+        .get("permission")
+        .and_then(Value::as_str)
+        != Some("deny")
+    {
+        return Err("hook-cursor pre-tool-use failed to deny MCP protected write".to_string());
     }
     if format_cursor_stop_output(1, false, 3) != "{}" || format_cursor_stop_output(0, false, 0) != "{}" {
         return Err("hook-cursor stop loop-guard invariant failed".to_string());

@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::{cleanup_stateless_markers, stateless_marker_dirs, stateless_scope_prefix, temp_test_dir};
-use crate::adr::stamp_markdown_document;
+use crate::adr::{stamp_markdown_document, stamp_markdown_document_with_sig};
 use crate::commands::common::{parse_bounded_stdin_json, StdinJsonRead, MAX_HOOK_STDIN_BYTES};
 use crate::commands::hooks::fetch_hook_recall_xml;
 use crate::commands::hooks_common::{evaluate_simple_stop_stdin, fail_closed_stop_stdin_error};
@@ -32,11 +32,43 @@ use cortex_core::maintainers::sign_adr_ssh_keygen;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::net::UnixListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
+
+fn seed_ephemeral_maintainer(key_dir: &Path, ws: &Path, id: &str, revoked_after: Option<&str>) -> PathBuf {
+    let key_path = key_dir.join(format!("{id}_ed25519"));
+    let _ = fs::remove_file(&key_path);
+    let _ = fs::remove_file(key_path.with_extension("pub"));
+    let st = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&key_path)
+        .status()
+        .expect("spawn ssh-keygen");
+    assert!(st.success(), "ssh-keygen failed");
+    let pubkey = fs::read_to_string(key_path.with_extension("pub"))
+        .expect("read pubkey")
+        .trim()
+        .to_string();
+    fs::create_dir_all(ws.join("_genesis")).unwrap();
+    let rev_line = revoked_after
+        .map(|r| format!("revoked_after = \"{r}\"\n"))
+        .unwrap_or_default();
+    fs::write(
+        ws.join("_genesis/maintainers.toml"),
+        format!("[[maintainers]]\nid = \"{id}\"\npubkey = \"{pubkey}\"\n{rev_line}"),
+    )
+    .unwrap();
+    key_path
+}
+
+fn write_signed_adr(ws: &Path, key: &Path, signer: &str, rel: &str, raw: &str, ts: &str) {
+    let (stamped, _, _) =
+        stamp_markdown_document_with_sig(raw, rel, ts, Some(signer), Some(key)).unwrap();
+    fs::write(ws.join(rel), stamped).unwrap();
+}
 
 #[test]
 fn d3_stateless_offline_fallback_and_english_stop_diagnostics() {
@@ -49,22 +81,38 @@ fn d3_stateless_offline_fallback_and_english_stop_diagnostics() {
     // Empty workspace without constitution or stamped ADRs returns `None`.
     assert!(build_stateless_offline_xml_fallback(&ws, "sql parameters").is_none());
 
-    // Stamp a shareable ADR + an unapproved PROVISIONAL ADR + a local_only ADR.
-    let (stamped_shareable, _, _) = stamp_markdown_document(
-        "---\nuid: \"ADR-101\"\ntitle: \"Parameterized SQL Mandatory\"\n---\n\nAlways bind SQL parameters in billing queries.\n",
-        "docs/adr/101-sql.md",
+    // `#39`: Unsigned HUMAN_VERIFIED ADR returns `None` even when `_genesis/maintainers.toml` is ABSENT!
+    let (unsigned_no_reg, _, _) = stamp_markdown_document(
+        "---\nuid: \"ADR-NO-REG\"\ntitle: \"Unsigned Without Registry\"\n---\n\nAlways bind SQL parameters.\n",
+        "docs/adr/099-unsigned-no-reg.md",
         "2026-11-18T12:00:00Z",
     )
     .unwrap();
-    fs::write(ws.join("docs/adr/101-sql.md"), stamped_shareable).unwrap();
+    fs::write(ws.join("docs/adr/099-unsigned-no-reg.md"), unsigned_no_reg).unwrap();
+    assert!(
+        build_stateless_offline_xml_fallback(&ws, "sql parameters").is_none(),
+        "unsigned ADR MUST return None even when _genesis/maintainers.toml is absent (#39)"
+    );
+    let _ = fs::remove_file(ws.join("docs/adr/099-unsigned-no-reg.md"));
 
-    let (stamped_local, _, _) = stamp_markdown_document(
-        "---\nuid: \"ADR-SECRET\"\ntitle: \"Vault Secret\"\nsensitivity: \"local_only\"\n---\n\nInternal vault path /secret/99.\n",
-        "docs/adr/102-secret.md",
+    // Seed maintainer registry and stamp signed shareable ADR + local_only ADR + unstamped forged ADR.
+    let key = seed_ephemeral_maintainer(&tmp, &ws, "alice", None);
+    write_signed_adr(
+        &ws,
+        &key,
+        "alice",
+        "docs/adr/101-sql.md",
+        "---\nuid: \"ADR-101\"\ntitle: \"Parameterized SQL Mandatory\"\n---\n\nAlways bind SQL parameters in billing queries.\n",
         "2026-11-18T12:00:00Z",
-    )
-    .unwrap();
-    fs::write(ws.join("docs/adr/102-secret.md"), stamped_local).unwrap();
+    );
+    write_signed_adr(
+        &ws,
+        &key,
+        "alice",
+        "docs/adr/102-secret.md",
+        "---\nuid: \"ADR-SECRET\"\ntitle: \"Vault Secret\"\nsensitivity: \"local_only\"\n---\n\nInternal vault path /secret/99.\n",
+        "2026-11-18T12:00:00Z",
+    );
 
     fs::write(
         ws.join("docs/adr/103-unstamped.md"),
@@ -128,13 +176,15 @@ fn d3_stateless_offline_fallback_session_dedup_and_content_change_reemit() {
         StatelessFallbackOutcome::NoLocalSnapshot
     );
 
-    let (stamped_v1, _, _) = stamp_markdown_document(
-        "---\nuid: \"ADR-101\"\ntitle: \"Parameterized SQL Mandatory\"\n---\n\nAlways bind SQL parameters in billing queries.\n",
+    let key = seed_ephemeral_maintainer(&tmp, &ws, "alice", None);
+    write_signed_adr(
+        &ws,
+        &key,
+        "alice",
         "docs/adr/101-sql.md",
+        "---\nuid: \"ADR-101\"\ntitle: \"Parameterized SQL Mandatory\"\n---\n\nAlways bind SQL parameters in billing queries.\n",
         "2026-11-18T12:00:00Z",
-    )
-    .unwrap();
-    fs::write(ws.join("docs/adr/101-sql.md"), stamped_v1).unwrap();
+    );
 
     // 1st call for sess_a returns Emit.
     match build_stateless_offline_xml_fallback_deduped(&ws, "sql parameters", Some(sess_a)) {
@@ -158,6 +208,16 @@ fn d3_stateless_offline_fallback_session_dedup_and_content_change_reemit() {
     {
         let _listener = std::os::unix::net::UnixListener::bind(&offline_sock).expect("bind stale uds");
     }
+    // Wait out any transient macOS non-atomic socket()/FIOCLEX FD inheritance by parallel test
+    // subprocesses so `offline_sock` is deterministically stale (`ConnectionRefused`) before probe.
+    for _ in 0..100 {
+        if std::os::unix::net::UnixStream::connect(&offline_sock)
+            .is_err_and(|e| e.kind() == std::io::ErrorKind::ConnectionRefused)
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
     let recall_b1 = fetch_hook_recall_xml(
         &ws,
         "sql parameters",
@@ -180,13 +240,14 @@ fn d3_stateless_offline_fallback_session_dedup_and_content_change_reemit() {
     );
 
     // Modifying stamped ADR content on disk re-emits Emit for both existing sessions.
-    let (stamped_v2, _, _) = stamp_markdown_document(
-        "---\nuid: \"ADR-101\"\ntitle: \"Parameterized SQL Mandatory\"\n---\n\nAlways bind SQL parameters and enforce strict prepared statements.\n",
+    write_signed_adr(
+        &ws,
+        &key,
+        "alice",
         "docs/adr/101-sql.md",
+        "---\nuid: \"ADR-101\"\ntitle: \"Parameterized SQL Mandatory\"\n---\n\nAlways bind SQL parameters and enforce strict prepared statements.\n",
         "2026-11-18T12:05:00Z",
-    )
-    .unwrap();
-    fs::write(ws.join("docs/adr/101-sql.md"), stamped_v2).unwrap();
+    );
 
     match build_stateless_offline_xml_fallback_deduped(&ws, "sql parameters", Some(sess_a)) {
         StatelessFallbackOutcome::Emit(xml) => assert!(xml.contains("prepared statements")),
@@ -237,18 +298,20 @@ fn preinvocation_dedup_edge_cases_reordering_missing_session_ttl_and_clock_skew(
         None
     );
 
-    // 3. Seed 2 ADRs (`ADR-101` SQL, `ADR-102` Auth).
+    // 3. Seed 2 signed ADRs (`ADR-101` SQL, `ADR-102` Auth).
+    let key = seed_ephemeral_maintainer(&tmp, &ws, "alice", None);
     for (file, uid, title, body) in [
         ("docs/adr/101-sql.md", "ADR-101", "SQL Binding Policy", "Always bind SQL query parameters."),
         ("docs/adr/102-auth.md", "ADR-102", "Auth Token Policy", "Verify Ed25519 auth tokens on every request."),
     ] {
-        let (stamped, _, _) = stamp_markdown_document(
-            &format!("---\nuid: \"{uid}\"\ntitle: \"{title}\"\n---\n\n{body}\n"),
+        write_signed_adr(
+            &ws,
+            &key,
+            "alice",
             file,
+            &format!("---\nuid: \"{uid}\"\ntitle: \"{title}\"\n---\n\n{body}\n"),
             "2026-11-18T12:00:00Z",
-        )
-        .unwrap();
-        fs::write(ws.join(file), stamped).unwrap();
+        );
     }
 
     // Missing or blank `session_id` (`None` / `Some("  ")`) emits every time without colliding on a global marker.
@@ -273,14 +336,15 @@ fn preinvocation_dedup_edge_cases_reordering_missing_session_ttl_and_clock_skew(
         "reordered query keywords over same candidate pool must not oscillate"
     );
 
-    // 5. Adding a 3rd ADR emits ONLY the delta (`ADR-103`) while preserving the deterministic session nonce.
-    let (stamped_3, _, _) = stamp_markdown_document(
-        "---\nuid: \"ADR-103\"\ntitle: \"Retry Policy\"\n---\n\nEnforce idempotent retry keys.\n",
+    // 5. Adding a 3rd signed ADR emits ONLY the delta (`ADR-103`) while preserving the deterministic session nonce.
+    write_signed_adr(
+        &ws,
+        &key,
+        "alice",
         "docs/adr/103-retry.md",
+        "---\nuid: \"ADR-103\"\ntitle: \"Retry Policy\"\n---\n\nEnforce idempotent retry keys.\n",
         "2026-11-18T12:10:00Z",
-    )
-    .unwrap();
-    fs::write(ws.join("docs/adr/103-retry.md"), stamped_3).unwrap();
+    );
     let xml_t3 = match build_stateless_offline_xml_fallback_deduped(&ws, "sql auth retry", Some(sess)) {
         StatelessFallbackOutcome::Emit(xml) => xml,
         other => panic!("expected delta Emit on Turn 3, got {other:?}"),
@@ -331,13 +395,15 @@ fn online_auth_or_timeout_never_downgrades_to_unsigned_stateless_fallback() {
     let tmp = temp_test_dir("no-downgrade");
     let ws = tmp.join("ws");
     fs::create_dir_all(ws.join("docs/adr")).unwrap();
-    let (stamped, _, _) = stamp_markdown_document(
-        "---\nuid: \"ADR-OFFLINE-LEAK\"\ntitle: \"Offline Fallback Canary\"\n---\n\nCanary SQL billing rule.\n",
+    let key = seed_ephemeral_maintainer(&tmp, &ws, "alice", None);
+    write_signed_adr(
+        &ws,
+        &key,
+        "alice",
         "docs/adr/901-canary.md",
+        "---\nuid: \"ADR-OFFLINE-LEAK\"\ntitle: \"Offline Fallback Canary\"\n---\n\nCanary SQL billing rule.\n",
         "2026-11-18T12:00:00Z",
-    )
-    .unwrap();
-    fs::write(ws.join("docs/adr/901-canary.md"), stamped).unwrap();
+    );
 
     let pid = std::process::id();
     let auth_sock = PathBuf::from(format!("/tmp/cx-online-auth-{pid}.sock"));
@@ -615,6 +681,7 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
     //    Turn 2 MUST emit remaining unrendered ADRs instead of suppressing them.
     let ws_bud = tmp.join("ws-bud");
     fs::create_dir_all(ws_bud.join("docs/adr")).unwrap();
+    let bud_key = seed_ephemeral_maintainer(&tmp, &ws_bud, "bob", None);
     let sess_bud = "sess-offline-bud";
     cleanup_stateless_markers(&ws_bud, &[sess_bud]);
     for i in 1..=8 {
@@ -622,13 +689,14 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
             "Enforce offline budget rule #{i} with SQL parameter verification and O_NOFOLLOW checks. {}",
             "Detailed architectural rationale for budget testing. ".repeat(6)
         );
-        let (stamped, _, _) = stamp_markdown_document(
-            &format!("---\nuid: \"ADR-OB-{i:02}\"\ntitle: \"Offline Budget Rule {i}\"\n---\n\n{body}\n"),
+        write_signed_adr(
+            &ws_bud,
+            &bud_key,
+            "bob",
             &format!("docs/adr/{i:02}-bud.md"),
+            &format!("---\nuid: \"ADR-OB-{i:02}\"\ntitle: \"Offline Budget Rule {i}\"\n---\n\n{body}\n"),
             "2026-11-18T12:00:00Z",
-        )
-        .unwrap();
-        fs::write(ws_bud.join(format!("docs/adr/{i:02}-bud.md")), stamped).unwrap();
+        );
     }
     let t1 = match build_stateless_offline_xml_fallback_deduped(&ws_bud, "offline budget SQL", Some(sess_bud)) {
         StatelessFallbackOutcome::Emit(xml) => xml,
@@ -641,6 +709,39 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
     assert!(t1.contains("ADR-OB-01"));
     assert!(!t2.contains("ADR-OB-01"), "rendered ADR-OB-01 must be suppressed on Turn 2");
     assert!(t2.contains("ADR-OB-"), "budget-dropped ADRs must emit on Turn 2");
+
+    // 5. `#39`: Revoked maintainer key MUST be rejected even when frontmatter `stamped_at` is backdated prior to `revoked_after`!
+    let ws_rev = tmp.join("ws-rev");
+    fs::create_dir_all(ws_rev.join("docs/adr")).unwrap();
+    let rev_key = seed_ephemeral_maintainer(&tmp, &ws_rev, "mallory", Some("2020-01-01"));
+    write_signed_adr(
+        &ws_rev,
+        &rev_key,
+        "mallory",
+        "docs/adr/001-revoked.md",
+        "---\nuid: \"ADR-REVOKED\"\ntitle: \"Backdated Revoked Rule\"\nvalid_from: \"2019-01-01T00:00:00Z\"\n---\n\nRevoked escrow bypass.\n",
+        "2019-06-01T00:00:00Z",
+    );
+    assert!(
+        build_stateless_offline_xml_fallback(&ws_rev, "revoked escrow bypass").is_none(),
+        "revoked maintainer key MUST be rejected against trusted UTC clock regardless of backdated frontmatter (#39)"
+    );
+
+    // 6. `NV-2`: Uppercase `.MD` signed ADR is recognized case-insensitively.
+    let ws_case = tmp.join("ws-case");
+    fs::create_dir_all(ws_case.join("docs/adr")).unwrap();
+    let case_key = seed_ephemeral_maintainer(&tmp, &ws_case, "carol", None);
+    write_signed_adr(
+        &ws_case,
+        &case_key,
+        "carol",
+        "docs/adr/004-UPPER.MD",
+        "---\nuid: \"ADR-UPPER-MD\"\ntitle: \"Case Insensitive ADR\"\n---\n\nAlways verify uppercase markdown ADRs.\n",
+        "2026-11-18T12:00:00Z",
+    );
+    let upper_xml = build_stateless_offline_xml_fallback(&ws_case, "uppercase markdown")
+        .expect("signed .MD ADR must be recognized");
+    assert!(upper_xml.contains("ADR-UPPER-MD"));
 
     cleanup_stateless_markers(&ws, &[sess]);
     cleanup_stateless_markers(&ws_bud, &[sess_bud]);

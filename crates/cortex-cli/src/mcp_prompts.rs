@@ -1,8 +1,9 @@
-//! MCP `prompts/list` & `prompts/get` Exocortex Prompt Workflows (`07-P1-3`).
+//! MCP `prompts/list` & `prompts/get` Exocortex Prompt Workflows (`07-P1-3`, `#62`).
 
 #![forbid(unsafe_code)]
 
 use crate::mcp_stdio::JSONRPC_INVALID_PARAMS;
+use cortex_core::is_valid_adr_uid;
 use serde_json::{Value, json};
 
 /// Canonical MCP `prompts/list` manifest exposing the 5 CORTEX-OS Exocortex prompt workflows.
@@ -114,6 +115,21 @@ fn opt_str_arg<'a>(args: &'a Value, key: &str, default_val: &'a str) -> &'a str 
         .unwrap_or(default_val)
 }
 
+fn validate_prompt_adr_uid(raw_uid: &str) -> Result<&str, (i64, String)> {
+    if raw_uid.contains("..")
+        || raw_uid.contains('/')
+        || raw_uid.contains('\\')
+        || raw_uid.chars().any(char::is_control)
+        || !is_valid_adr_uid(raw_uid)
+    {
+        return Err((
+            JSONRPC_INVALID_PARAMS,
+            format!("invalid ADR uid `{raw_uid}`; must match ^[A-Z][A-Z0-9_-]{{1,63}}$ with no path separators or control chars"),
+        ));
+    }
+    Ok(raw_uid)
+}
+
 /// Render a standard MCP `prompts/get` payload for `name` and `args`.
 pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String)> {
     let (description, text) = match name {
@@ -148,7 +164,8 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
         }
         "cortex-adr-draft" => {
             let topic = require_str_arg(args, "topic")?;
-            let uid = opt_str_arg(args, "uid", "ADR-XXXX");
+            let uid_raw = opt_str_arg(args, "uid", "ADR-XXXX");
+            let uid = validate_prompt_adr_uid(uid_raw)?;
             (
                 "Draft a PROVISIONAL ADR under docs/adr/",
                 format!(
@@ -206,4 +223,23 @@ pub fn render_mcp_prompt(name: &str, args: &Value) -> Result<Value, (i64, String
             }
         ]
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn adr_draft_prompt_validates_adr_uid_strictly() {
+        assert!(render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth" })).is_ok());
+        assert!(render_mcp_prompt("cortex-adr-draft", &json!({ "topic": "Auth", "uid": "ADR-0042" })).is_ok());
+        for bad in ["../etc/passwd", "ADR/001", "ADR\\001", "ADR-001\nINJECT", "adr-lower", ".."] {
+            let (code, _) = render_mcp_prompt(
+                "cortex-adr-draft",
+                &json!({ "topic": "Auth", "uid": bad }),
+            )
+            .expect_err("hostile uid must fail");
+            assert_eq!(code, JSONRPC_INVALID_PARAMS);
+        }
+    }
 }

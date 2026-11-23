@@ -369,6 +369,7 @@ pub struct AuthenticatedSession {
     pub effective_egress_mode: &'static str,
     pub origin_trace_id: Option<String>,
     pub peer_pid: Option<u32>,
+    pub peer_privilege_verified: bool,
 }
 
 impl AuthenticatedSession {

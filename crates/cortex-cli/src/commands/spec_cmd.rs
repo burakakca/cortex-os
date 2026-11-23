@@ -4,11 +4,11 @@
 
 #![forbid(unsafe_code)]
 
+use super::common::validate_safe_cli_output_path;
 use cortex_core::ears_spec::{parse_ears_spec_markdown, render_provisional_adr_from_ears};
 use cortex_core::path_globs::extract_path_globs_from_text;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
-use cortex_core::is_ci_protected_tamper_path;
 use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
@@ -53,13 +53,13 @@ fn read_regular_nofollow_capped(path: &Path, max_bytes: usize) -> io::Result<Str
 }
 
 fn write_regular_nofollow(path: &Path, content: &str) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("refusing to write through symlink `{}`", path.display()),
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("refusing to write through symlink `{}`", path.display()),
+        ));
     }
     let mut opts = OpenOptions::new();
     opts.write(true)
@@ -73,29 +73,12 @@ fn write_regular_nofollow(path: &Path, content: &str) -> io::Result<()> {
 }
 
 fn is_protected_target_path(target: &Path) -> bool {
-    let raw = target.to_string_lossy();
-    if is_ci_protected_tamper_path(&raw) {
-        return true;
-    }
-    if let Ok(cwd) = std::env::current_dir() {
-        if let Ok(rel) = target.strip_prefix(&cwd) {
-            if is_ci_protected_tamper_path(&rel.to_string_lossy()) {
-                return true;
-            }
-        }
-    }
-    false
+    validate_safe_cli_output_path(target, None).is_err()
 }
 
 fn ensure_safe_output_dir(dir: &Path) -> Result<(), (CanonicalExitCode, String)> {
-    if is_protected_target_path(dir) {
-        return Err((
-            CanonicalExitCode::PolicyTamperDetected,
-            format!(
-                "POLICY_TAMPER_DETECTED: refusing to write into protected path `{}`",
-                dir.display()
-            ),
-        ));
+    if let Err((_, msg)) = validate_safe_cli_output_path(dir, None) {
+        return Err((CanonicalExitCode::PolicyTamperDetected, msg));
     }
     if let Ok(meta) = fs::symlink_metadata(dir) {
         if meta.file_type().is_symlink() {

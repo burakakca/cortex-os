@@ -402,6 +402,14 @@ pub fn write_constitution_yaml(
     workspace_root: &Path,
     doc: &ConstitutionDoc,
 ) -> io::Result<PathBuf> {
+    if std::env::var_os(crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "SelfCorroborationForbidden: subagent sessions cannot write _genesis/constitution.yaml",
+        ));
+    }
     let json_val = serde_json::to_value(doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     let core_const: cortex_core::Constitution = serde_json::from_value(json_val)
@@ -444,16 +452,18 @@ pub fn write_constitution_yaml(
     }
 
     let out_path = genesis_dir.join("constitution.yaml");
-    if let Ok(meta) = fs::symlink_metadata(&out_path) {
-        if meta.file_type().is_symlink() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                "_genesis/constitution.yaml must not be a symlink",
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "_genesis/constitution.yaml must not be a symlink",
+        ));
     }
 
-    let tmp_path = genesis_dir.join(format!(".constitution.yaml.tmp.{}", std::process::id()));
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
+    let tmp_path = genesis_dir.join(format!(".constitution.yaml.tmp.{}.{}", std::process::id(), &nonce[..12]));
     {
         let mut opts = OpenOptions::new();
         opts.write(true)

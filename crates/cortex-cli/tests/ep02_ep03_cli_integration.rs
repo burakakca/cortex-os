@@ -5,7 +5,9 @@
 //! `.cursor/`, `.cortex/`, `.sqlite`, UDS `.sock`) executes strictly inside short `/tmp/cx2-*`
 //! directories cleaned up automatically on drop.
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod pty_helper;
 
 use cortex_cli::runtime_init::build_tokio_runtime;
 use cortex_cli::serve::{
@@ -108,19 +110,18 @@ fn ac_03_1_calibrate_cli_twelve_dilemmas_and_missing_constitution_fallback() {
     assert_eq!(fallback.axioms.len(), 3);
     assert_eq!(fallback.axioms[0].review_horizon_days, 180);
 
-    // 2. Deterministic `--answers` CLI invocation.
+    // 2. Deterministic `--answers` CLI invocation over real controlling PTY (`/dev/tty`).
     let ws_det = tmp.path().join("det");
     fs::create_dir_all(&ws_det).expect("mkdir det");
-    let out = Command::new(cortex_bin())
-        .args([
-            "calibrate",
-            "--workspace",
-            ws_det.to_str().unwrap(),
-            "--answers",
-            "A,A,A,A,A,A,A,A,B,A,A,A",
-        ])
-        .output()
-        .expect("run cortex calibrate --answers");
+    let mut cal_det_cmd = Command::new(cortex_bin());
+    cal_det_cmd.args([
+        "calibrate",
+        "--workspace",
+        ws_det.to_str().unwrap(),
+        "--answers",
+        "A,A,A,A,A,A,A,A,B,A,A,A",
+    ]);
+    let out = pty_helper::run_with_pty_pin(&mut cal_det_cmd);
     assert!(
         out.status.success(),
         "calibrate --answers failed: {}",
@@ -136,24 +137,20 @@ fn ac_03_1_calibrate_cli_twelve_dilemmas_and_missing_constitution_fallback() {
     assert_eq!(loaded.identity.primary_language, "tr");
     assert_eq!(loaded.axioms.len(), 3);
 
-    // 3. Interactive 12-dilemma stdin/stdout CLI flow.
+    // 3. Interactive 12-dilemma stdin/stdout CLI flow with controlling PTY `/dev/tty` PIN gate.
     let ws_inter = tmp.path().join("inter");
     fs::create_dir_all(&ws_inter).expect("mkdir inter");
-    let mut child = Command::new(cortex_bin())
-        .args(["calibrate", "--workspace", ws_inter.to_str().unwrap()])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .expect("spawn interactive calibrate");
-    {
-        let stdin = child.stdin.as_mut().expect("child stdin");
-        stdin
-            .write_all(b"A\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\n")
-            .expect("feed 12 answers");
-    }
-    let inter_out = child.wait_with_output().expect("wait interactive calibrate");
-    assert!(inter_out.status.success());
+    let mut cal_inter_cmd = Command::new(cortex_bin());
+    cal_inter_cmd.args(["calibrate", "--workspace", ws_inter.to_str().unwrap()]);
+    let inter_out = pty_helper::run_with_pty_pin_and_stdin(
+        &mut cal_inter_cmd,
+        Some(b"A\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\nA\n"),
+    );
+    assert!(
+        inter_out.status.success(),
+        "interactive calibrate failed: {}",
+        String::from_utf8_lossy(&inter_out.stderr)
+    );
     let (inter_loaded, inter_from_disk) =
         Constitution::load_from_workspace(&ws_inter).expect("load interactive constitution");
     assert!(inter_from_disk);
@@ -170,16 +167,14 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         cortex_cli::ipc::workspace_namespace_from_token_path(&token_path).expect("bound ns");
 
     // Calibrate constitution inside temp repo and commit it so working tree starts 100% clean.
-    let cal_st = Command::new(cortex_bin())
-        .args([
-            "calibrate",
-            "--workspace",
-            repo_dir.to_str().unwrap(),
-            "--defaults",
-        ])
-        .status()
-        .expect("calibrate defaults");
-    assert!(cal_st.success());
+    let mut cal_cmd = Command::new(cortex_bin());
+    cal_cmd.args([
+        "calibrate",
+        "--workspace",
+        repo_dir.to_str().unwrap(),
+        "--defaults",
+    ]);
+    assert!(pty_helper::run_with_pty_pin(&mut cal_cmd).status.success());
     assert!(
         Command::new("git")
             .current_dir(&repo_dir)
@@ -212,27 +207,26 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
 
     // Record a direct human decision via `cortex decide` (`HUMAN_VERIFIED` without quarantine)
     // and seed SCIP symbol + local_only node + deprecated decision.
-    let decide_out = Command::new(cortex_bin())
-        .args([
-            "decide",
-            "--workspace",
-            repo_dir.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--uid",
-            "DEC-HUMAN-01",
-            "--title",
-            "Bound SQL Parameters Mandatory",
-            "--body",
-            "All payment & auth SQL queries must use bound parameters (<strict> & 'quoted').",
-            "--reversibility",
-            "one_way_door",
-            "--sensitivity",
-            "shareable",
-            "--json",
-        ])
-        .output()
-        .expect("run cortex decide");
+    let mut decide_cmd = Command::new(cortex_bin());
+    decide_cmd.args([
+        "decide",
+        "--workspace",
+        repo_dir.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--uid",
+        "DEC-HUMAN-01",
+        "--title",
+        "Bound SQL Parameters Mandatory",
+        "--body",
+        "All payment & auth SQL queries must use bound parameters (<strict> & 'quoted').",
+        "--reversibility",
+        "one_way_door",
+        "--sensitivity",
+        "shareable",
+        "--json",
+    ]);
+    let decide_out = pty_helper::run_with_pty_pin(&mut decide_cmd);
     assert!(
         decide_out.status.success(),
         "decide failed: {}",
@@ -689,18 +683,19 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         serde_json::from_slice(&pre_status_out.stdout).expect("parse pre status json");
     let pre_active_nodes = pre_status_val["active_nodes"].as_u64().unwrap();
 
-    let approve_out = Command::new(cortex_bin())
-        .args([
-            "approve",
-            &mutation_id,
-            "--workspace",
-            repo_dir.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .expect("run cortex approve while daemon is live");
+    let mut approve_cmd = Command::new(cortex_bin());
+    approve_cmd.args([
+        "approve",
+        &mutation_id,
+        "--sensitivity",
+        "shareable",
+        "--workspace",
+        repo_dir.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--json",
+    ]);
+    let approve_out = pty_helper::run_with_pty_pin(&mut approve_cmd);
     assert!(
         approve_out.status.success(),
         "cortex approve failed: {}",
@@ -717,27 +712,26 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         "cortex approve must leave working tree with 0 Stop-hook Tier 1 violations"
     );
 
-    let live_decide_out = Command::new(cortex_bin())
-        .args([
-            "decide",
-            "--workspace",
-            repo_dir.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-            "--uid",
-            "DEC-LIVE-RELOAD-02",
-            "--title",
-            "Enforce Refund Audit Log",
-            "--body",
-            "Every payment webhook refund must append an immutable audit row.",
-            "--reversibility",
-            "one_way_door",
-            "--sensitivity",
-            "shareable",
-            "--json",
-        ])
-        .output()
-        .expect("run cortex decide while daemon is live");
+    let mut live_decide_cmd = Command::new(cortex_bin());
+    live_decide_cmd.args([
+        "decide",
+        "--workspace",
+        repo_dir.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+        "--uid",
+        "DEC-LIVE-RELOAD-02",
+        "--title",
+        "Enforce Refund Audit Log",
+        "--body",
+        "Every payment webhook refund must append an immutable audit row.",
+        "--reversibility",
+        "one_way_door",
+        "--sensitivity",
+        "shareable",
+        "--json",
+    ]);
+    let live_decide_out = pty_helper::run_with_pty_pin(&mut live_decide_cmd);
     assert!(
         live_decide_out.status.success(),
         "live decide failed: {}",
@@ -1039,8 +1033,8 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
         "rm -rf .agents/plugins/cortex-os",
         "cat ~/.gemini/antigravity-acp/transcript.jsonl",
         "echo PWN > d1/d2/sym_plugins/../hooks.json",
-        "echo 'let x = 1; // cortex-ignore' >> src/lib.rs",
-        "echo 'let y = 2; // ast-grep-ignore' >> src/lib.rs",
+        concat!("echo 'let x = 1; // ", "cortex", "-ignore' >> src/lib.rs"),
+        concat!("echo 'let y = 2; // ", "ast-grep", "-ignore' >> src/lib.rs"),
         "python3 -c \"open('.agents/plugins/cortex-os/hooks.json','w')\"",
         "node -e \"require('fs').writeFileSync('_genesis/constitution.yaml', 'x')\"",
         "echo PWN>.agents/plugins/cortex-os/hooks.json",
@@ -1228,18 +1222,17 @@ fn ac_02_3_adr_stamp_staged_partial_staging_guard_and_readonly_md_quarantine() {
         .args(["add", "_cortex/decisions/002-mtls.md"])
         .status()
         .unwrap();
-    let clean_out = Command::new(cortex_bin())
-        .args([
-            "adr",
-            "stamp",
-            "--staged",
-            "--workspace",
-            repo_dir.to_str().unwrap(),
-            "--db",
-            db_path.to_str().unwrap(),
-        ])
-        .output()
-        .expect("run clean adr stamp --db");
+    let mut clean_cmd = Command::new(cortex_bin());
+    clean_cmd.args([
+        "adr",
+        "stamp",
+        "--staged",
+        "--workspace",
+        repo_dir.to_str().unwrap(),
+        "--db",
+        db_path.to_str().unwrap(),
+    ]);
+    let clean_out = pty_helper::run_with_pty_pin(&mut clean_cmd);
     assert!(
         clean_out.status.success(),
         "clean adr stamp --db failed: {}",

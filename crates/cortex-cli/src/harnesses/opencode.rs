@@ -183,6 +183,8 @@ pub fn bootstrap_opencode(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    verify_dir_chain_nofollow(workspace_root, &[".opencode", "plugins"])
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let mut written = Vec::new();
     let cfg_path = workspace_root.join("opencode.json");
     write_regular_nofollow(

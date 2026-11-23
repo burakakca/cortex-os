@@ -1,7 +1,8 @@
-//! Zero-dependency 4-tab TUI view models and ANSI-free `--snapshot` / `--json` renderers.
+//! Zero-dependency 4-tab TUI view models and ANSI-free `--snapshot` / `--json` renderers (`#48`).
 
 #![forbid(unsafe_code)]
 
+use super::sanitize::sanitize_terminal_text;
 use cortex_admin::{
     AdminFinOpsReport, AdminGovernanceEventItem, AdminOverviewSnapshot, AdminPendingHitlItem,
     AdminReadStore, AdminRuleItem, AdminViolationHeatmapRow,
@@ -70,7 +71,7 @@ pub fn build_snapshot_payload(
     })
 }
 
-/// Deterministic ANSI-free plain ASCII snapshot across all 4 admin tabs.
+/// Deterministic ANSI-free plain ASCII snapshot across all 4 admin tabs (`#48`).
 pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
     let mut out = String::new();
     let ov = &payload.overview;
@@ -78,8 +79,8 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
     let _ = writeln!(
         out,
         "[1] Overview | schema={} model={} wal={} epoch={} active={} provisional={} deprecated={} pending_hitl={} migrations={} rules={} adrs={}",
-        ov.schema_version,
-        ov.model_id,
+        sanitize_terminal_text(&ov.schema_version),
+        sanitize_terminal_text(&ov.model_id),
         ov.next_wal_seq,
         ov.snapshot_epoch,
         ov.active_nodes,
@@ -99,14 +100,14 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
             let _ = writeln!(
                 out,
                 "  - {} | uid={} (rev {}) | action={} | risk={} | approvals={} | actor={} | reason={}",
-                item.mutation_id,
-                item.target_uid,
+                sanitize_terminal_text(&item.mutation_id),
+                sanitize_terminal_text(&item.target_uid),
                 item.target_rev_seq,
-                item.requested_action,
-                item.target_reversibility,
+                sanitize_terminal_text(&item.requested_action),
+                sanitize_terminal_text(&item.target_reversibility),
                 item.approvals_count,
-                item.actor,
-                item.reason,
+                sanitize_terminal_text(&item.actor),
+                sanitize_terminal_text(&item.reason),
             );
         }
     }
@@ -124,7 +125,11 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
             let _ = writeln!(
                 out,
                 "  - {} [{} / {}] ({}) {}",
-                r.id, r.kind, r.severity, r.source_path, r.summary
+                sanitize_terminal_text(&r.id),
+                sanitize_terminal_text(&r.kind),
+                sanitize_terminal_text(&r.severity),
+                sanitize_terminal_text(&r.source_path),
+                sanitize_terminal_text(&r.summary),
             );
         }
     }
@@ -145,7 +150,10 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
             let _ = writeln!(
                 out,
                 "  heatmap: target={} harness={} denials={}/{}",
-                row.rule_or_uid, row.harness, row.denials, row.total_events
+                sanitize_terminal_text(&row.rule_or_uid),
+                sanitize_terminal_text(&row.harness),
+                row.denials,
+                row.total_events
             );
         }
     }
@@ -187,8 +195,8 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
                 "Schema: {}  Model: {}\r\nWAL Seq: {}  Snapshot Epoch: {}  Migrations: {}\r\n\
                  Active Nodes: {}  Provisional: {}  Deprecated: {}\r\n\
                  Pending HITL: {}  Rules: {}  ADRs: {}\r\n",
-                ov.schema_version,
-                ov.model_id,
+                sanitize_terminal_text(&ov.schema_version),
+                sanitize_terminal_text(&ov.model_id),
                 ov.next_wal_seq,
                 ov.snapshot_epoch,
                 ov.applied_migrations,
@@ -209,13 +217,13 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
                     let _ = write!(
                         out,
                         "{mark} {} | {} (rev {}) | {} | {} | approvals={} | {}\r\n",
-                        item.mutation_id,
-                        item.target_uid,
+                        sanitize_terminal_text(&item.mutation_id),
+                        sanitize_terminal_text(&item.target_uid),
                         item.target_rev_seq,
-                        item.requested_action,
-                        item.target_reversibility,
+                        sanitize_terminal_text(&item.requested_action),
+                        sanitize_terminal_text(&item.target_reversibility),
                         item.approvals_count,
-                        item.reason
+                        sanitize_terminal_text(&item.reason),
                     );
                 }
             }
@@ -231,7 +239,11 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
                 let _ = write!(
                     out,
                     " - {} [{} / {}] ({}): {}\r\n",
-                    r.id, r.kind, r.severity, r.source_path, r.summary
+                    sanitize_terminal_text(&r.id),
+                    sanitize_terminal_text(&r.kind),
+                    sanitize_terminal_text(&r.severity),
+                    sanitize_terminal_text(&r.source_path),
+                    sanitize_terminal_text(&r.summary),
                 );
             }
         }
@@ -251,7 +263,10 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
                 let _ = write!(
                     out,
                     "  heatmap: {} [{}] denials={}/{}\r\n",
-                    h.rule_or_uid, h.harness, h.denials, h.total_events
+                    sanitize_terminal_text(&h.rule_or_uid),
+                    sanitize_terminal_text(&h.harness),
+                    h.denials,
+                    h.total_events
                 );
             }
         }
@@ -259,7 +274,7 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
 
     let _ = write!(out, "{bar}\r\n");
     if !state.status_banner.is_empty() {
-        let _ = write!(out, "Status: {}\r\n", state.status_banner);
+        let _ = write!(out, "Status: {}\r\n", sanitize_terminal_text(&state.status_banner));
     }
     let _ = write!(
         out,

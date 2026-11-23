@@ -254,6 +254,73 @@ IF inside a tilde fenced block THEN THE tilde-system SHALL also be ignored.
 }
 
 #[test]
+fn p1_spec_and_devcontainer_block_subdir_cwd_and_symlink_alias_protected_targets() {
+    let tmp = TempTestDir::new("tamper-72");
+    let ws = tmp.path().join("repo");
+    let sub = ws.join("sub");
+    fs::create_dir_all(&sub).expect("mkdir sub");
+    fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+    let spec_file = sub.join("feature.md");
+    fs::write(
+        &spec_file,
+        "# Auth Spec\n\nWHEN a client connects, THE SYSTEM SHALL verify peer credentials.\n",
+    )
+    .expect("write feature spec");
+
+    let alias_ws = tmp.path().join("alias_ws");
+    symlink(&ws, &alias_ws).expect("symlink alias_ws");
+
+    let bin = PathBuf::from(env!("CARGO_BIN_EXE_cortex"));
+
+    // Running from subdirectory `cwd = ws/sub` MUST still reject root-anchored protected dirs (`EXIT 78`).
+    for bad_dir in [
+        ws.join("profiles"),
+        ws.join("scripts"),
+        ws.join(".github/workflows"),
+        ws.join("_genesis"),
+        alias_ws.join("scripts"),
+    ] {
+        let out = Command::new(&bin)
+            .current_dir(&sub)
+            .args([
+                "spec",
+                "to-adr",
+                "feature.md",
+                "--out-dir",
+                bad_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("run spec to-adr");
+        assert_eq!(
+            out.status.code(),
+            Some(78),
+            "spec to-adr from subdir must reject {} with EXIT 78 (stderr={})",
+            bad_dir.display(),
+            String::from_utf8_lossy(&out.stderr)
+        );
+
+        let dev_out = Command::new(&bin)
+            .current_dir(&sub)
+            .args([
+                "devcontainer",
+                "init",
+                "--out-dir",
+                bad_dir.to_str().unwrap(),
+                "--json",
+            ])
+            .output()
+            .expect("run devcontainer init");
+        assert_eq!(
+            dev_out.status.code(),
+            Some(78),
+            "devcontainer init from subdir must reject {} with EXIT 78",
+            bad_dir.display()
+        );
+    }
+}
+
+#[test]
 fn p1_isolated_worktree_guard_creates_detached_worktree_and_cleans_up_on_drop() {
     let tmp = TempTestDir::new("git-worktree");
     let repo_root = tmp.path().join("repo");

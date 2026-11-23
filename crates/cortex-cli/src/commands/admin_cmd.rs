@@ -5,6 +5,7 @@
 
 use super::common::{resolve_cortex_home_dir, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::peer_process::inspect_current_process_origin_trace;
 use crate::runtime_init::build_tokio_runtime;
 use crate::tui::{run_tui_interactive, run_tui_snapshot};
 use crate::ui::{start_ui_server, validate_loopback_bind_addr, UiServerConfig};
@@ -68,6 +69,12 @@ pub fn run_tui_cli_impl(
             }
         }
     } else {
+        if inspect_current_process_origin_trace().is_some() {
+            eprintln!(
+                "SelfCorroborationForbidden: subagent sessions carrying CORTEX_ORIGIN_TRACE_ID cannot launch interactive cortex tui"
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
         match run_tui_interactive(&cortex_db, Some(&ev_db), Some(&ws), days) {
             Ok(()) => ExitCode::from(EXIT_OK),
             Err(e) => {
@@ -86,6 +93,12 @@ pub fn run_ui_cli_impl(
     events_db: Option<PathBuf>,
     webauthn_store: Option<PathBuf>,
 ) -> ExitCode {
+    if inspect_current_process_origin_trace().is_some() {
+        eprintln!(
+            "SelfCorroborationForbidden: subagent sessions carrying CORTEX_ORIGIN_TRACE_ID cannot launch cortex ui"
+        );
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     if let Err(msg) = validate_loopback_bind_addr(&host, port) {
         eprintln!("cortex ui security error: {msg}");
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
@@ -129,6 +142,8 @@ pub fn run_ui_cli_impl(
         events_db_path: Some(ev_db),
         workspace_root: ws,
         webauthn_store_path: Some(webauthn_path),
+        authorized_namespace: None,
+        local_endpoint_verified: false,
     };
 
     let res = rt.block_on(async move {

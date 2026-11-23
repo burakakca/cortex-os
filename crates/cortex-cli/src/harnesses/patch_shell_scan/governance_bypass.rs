@@ -19,8 +19,13 @@ use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtoken
 
 const MUTATING_CORTEX_SUBCOMMANDS: &[&str] = &[
     "approve", "decide", "adr", "init", "bootstrap", "calibrate",
-    "synthesize-rule", "critic", "export-rule", "outbox", "feedback", "ui",
+    "synthesize-rule", "export-rule", "outbox", "feedback", "ui",
 ];
+
+fn is_critic_synthesize_flag(tok: &str) -> bool {
+    let low = tok.to_ascii_lowercase();
+    low == "--synthesize-rule" || low.starts_with("--synthesize-rule=")
+}
 
 #[derive(Debug, Clone)]
 pub(crate) struct GovBypassHit {
@@ -54,12 +59,20 @@ fn detect_cortex_bypass_in_subtokens(subtokens: &[(String, bool)], force_interp:
         let base_low = cmd_base_lower(tok);
         if is_cmd && is_bypass_interpreter(&base_low) { saw_interp = true; }
         if base_low == "cortex" && (is_cmd || saw_interp) {
-            for (next_tok, next_is_cmd) in &subtokens[idx + 1..] {
+            for (offset, (next_tok, next_is_cmd)) in subtokens[idx + 1..].iter().enumerate() {
                 if *next_is_cmd { break; }
                 if next_tok.starts_with('-') { continue; }
                 let sub_low = next_tok.to_ascii_lowercase();
                 if MUTATING_CORTEX_SUBCOMMANDS.contains(&sub_low.as_str()) {
                     return Some(mutating_cortex_hit(&sub_low));
+                }
+                if sub_low == "critic" {
+                    for (flag_tok, flag_is_cmd) in &subtokens[idx + 1 + offset + 1..] {
+                        if *flag_is_cmd { break; }
+                        if is_critic_synthesize_flag(flag_tok) {
+                            return Some(mutating_cortex_hit("critic --synthesize-rule"));
+                        }
+                    }
                 }
                 break;
             }
@@ -142,17 +155,36 @@ fn scan_nested_shell(code: &str, depth: usize) -> Option<GovBypassHit> {
 
 fn check_cortex_subcmd(words: &[ShellWord], idx: usize) -> Option<GovBypassHit> {
     let word = &words[idx];
-    for next in &words[idx + 1..] {
+    for (offset, next) in words[idx + 1..].iter().enumerate() {
         if next.is_cmd_pos || next.cmd_idx != word.cmd_idx { break; }
         if next.is_redir_target || next.assembled.starts_with('-') { continue; }
         let sub_low = next.assembled.to_ascii_lowercase();
         if MUTATING_CORTEX_SUBCOMMANDS.contains(&sub_low.as_str()) {
             return Some(mutating_cortex_hit(&sub_low));
         }
+        let mut is_critic = sub_low == "critic";
         for v in deobfuscate_variants(&next.assembled).variants {
             let v_low = v.to_ascii_lowercase();
             if MUTATING_CORTEX_SUBCOMMANDS.contains(&v_low.as_str()) {
                 return Some(mutating_cortex_hit(&v_low));
+            }
+            if v_low == "critic" {
+                is_critic = true;
+            }
+        }
+        if is_critic {
+            for arg in &words[idx + 1 + offset + 1..] {
+                if arg.is_cmd_pos || arg.cmd_idx != word.cmd_idx { break; }
+                if arg.is_redir_target { continue; }
+                if is_critic_synthesize_flag(&arg.assembled)
+                    || is_critic_synthesize_flag(&arg.raw)
+                    || deobfuscate_variants(&arg.assembled)
+                        .variants
+                        .iter()
+                        .any(|v| is_critic_synthesize_flag(v))
+                {
+                    return Some(mutating_cortex_hit("critic --synthesize-rule"));
+                }
             }
         }
         break;
@@ -212,8 +244,10 @@ fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: us
         let is_cortex = base_low == "cortex"
             || (word.is_cmd_pos
                 && ((word.had_cmd_subst
-                    && resolve_simple_echo_subst_word(&word.assembled)
-                        .is_some_and(|s| cmd_base_lower(&s) == "cortex"))
+                    && (word.nested_cmds.iter().any(|n| n.to_ascii_lowercase().contains("cortex"))
+                        || resolve_simple_echo_subst_word(&word.assembled)
+                            .is_some_and(|s| cmd_base_lower(&s) == "cortex")
+                        || check_cortex_subcmd(&parsed.words, idx).is_some()))
                     || (word.has_unquoted_glob && glob_matches_cortex(&word.assembled))
                     || deobfuscate_variants(&word.assembled).variants.iter().any(|v| {
                         cmd_base_lower(v) == "cortex" || (word.has_unquoted_glob && glob_matches_cortex(v))

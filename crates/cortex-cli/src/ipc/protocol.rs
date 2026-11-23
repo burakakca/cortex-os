@@ -5,6 +5,7 @@
 use crate::serve::rpc_admin::{
     AdminEventsPayload, AdminEventsRequest, AdminNodesRequest, AdminTokenStatsRequest,
     PromoteChallengeRequest, PromoteChallengeResponse, PromoteCommitRequest, PromoteCommitResponse,
+    PromoteRejectRequest,
 };
 use cortex_admin::{
     AdminFinOpsReport, AdminNodeItem, AdminOverviewSnapshot, AdminPendingHitlItem, AdminRuleItem,
@@ -217,6 +218,7 @@ pub enum IpcRequest {
     AdminTokenStats(AdminTokenStatsRequest),
     PromoteChallenge(PromoteChallengeRequest),
     PromoteCommit(PromoteCommitRequest),
+    PromoteReject(PromoteRejectRequest),
     Status,
     Shutdown,
 }

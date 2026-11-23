@@ -13,8 +13,9 @@ use crate::scip_runner::{
     DEFAULT_SCIP_TIMEOUT,
 };
 use cortex_core::{
-    load_packs_from_dir_nofollow, EventsStore, IngestOrigin, Reversibility, Sensitivity,
-    SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest,
+    enrich_steelman_with_packs, execute_socratic_explain, execute_steelman_challenge,
+    load_packs_from_dir_nofollow, Constitution, EventsStore, IngestOrigin, Reversibility,
+    Sensitivity, SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest,
     TeachRuleRequest as CoreTeachRuleRequest, UGateRoute, DEFAULT_EVENTS_RETENTION_DAYS,
 };
 use std::fs;
@@ -45,7 +46,9 @@ impl CortexCoreBackend {
         req: &SteelmanRequest,
     ) -> Result<SteelmanResponse, String> {
         self.sync_external_sqlite_wal()?;
-        let _ = self.engine.reload_constitution_from_workspace(workspace_root);
+        // Load per-workspace Constitution locally without mutating shared `ArcSwap<Constitution>` (`#100`).
+        let (constitution, _) = Constitution::load_from_workspace(workspace_root)
+            .map_err(|e| format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"))?;
         let rev = req
             .reversibility
             .parse::<Reversibility>()
@@ -58,10 +61,24 @@ impl CortexCoreBackend {
         };
         let packs = load_packs_from_dir_nofollow(&workspace_root.join(".cortex-pack"))
             .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
-        let out = self
-            .engine
-            .steelman_challenge_with_packs(&core_req, &packs, &[])
-            .map_err(|e| format!("steelman_challenge failed: {e}"))?;
+        let mut out = execute_steelman_challenge(
+            self.engine.cortex_pool(),
+            self.engine.code_pool(),
+            self.engine.rcu(),
+            self.engine.embedder().as_ref(),
+            self.engine.cache(),
+            &constitution,
+            &core_req,
+        )
+        .map_err(|e| format!("steelman_challenge failed: {e}"))?;
+        enrich_steelman_with_packs(
+            &mut out,
+            &packs,
+            self.engine.code_pool(),
+            &constitution,
+            &[],
+        )
+        .map_err(|e| format!("steelman_challenge pack enrichment failed: {e}"))?;
 
         let mut blind_spots: Vec<String> = out
             .blind_spot_rubric
@@ -138,16 +155,16 @@ impl CortexCoreBackend {
         req: &SocraticRequest,
     ) -> Result<SocraticResponse, String> {
         self.sync_external_sqlite_wal()?;
-        let _ = self.engine.reload_constitution_from_workspace(workspace_root);
+        // Load per-workspace Constitution locally without mutating shared `ArcSwap<Constitution>` (`#100`).
+        let (constitution, _) = Constitution::load_from_workspace(workspace_root)
+            .map_err(|e| format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"))?;
         let core_req = SocraticExplainRequest {
             concept: &req.concept,
             scip_symbol_opt: req.scip_symbol_opt.as_deref(),
             namespace: authorized_namespace,
             egress_mode,
         };
-        let out = self
-            .engine
-            .socratic_explain(&core_req)
+        let out = execute_socratic_explain(self.engine.code_pool(), &constitution, &core_req)
             .map_err(|e| format!("socratic_explain failed: {e}"))?;
         let target_growth_domain = out
             .active_growth

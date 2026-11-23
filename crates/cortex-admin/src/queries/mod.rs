@@ -1,0 +1,331 @@
+//! Read-only SQLite queries for CORTEX-OS administrative surfaces (`cortex-admin`, `#9`, `#14`).
+
+#![forbid(unsafe_code)]
+
+mod events;
+
+use events::sqlite_table_exists;
+pub use crate::dto::{
+    AdminFinOpsReport, AdminGovernanceEventItem, AdminNodeItem, AdminOverviewSnapshot,
+    AdminPendingHitlItem, AdminRuleItem, AdminViolationHeatmapRow,
+};
+use crate::dto::{count_workspace_adrs, list_rules_nofollow};
+use anyhow::Context;
+use rusqlite::{params, Connection, OpenFlags};
+use std::fs;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard};
+
+const READONLY_FLAGS: OpenFlags =
+    OpenFlags::SQLITE_OPEN_READ_ONLY.union(OpenFlags::SQLITE_OPEN_NO_MUTEX);
+
+/// Redaction placeholder used when `local_only` node bodies are omitted from non-verified-local UI responses.
+pub const REDACTED_LOCAL_ONLY_BODY: &str = "[REDACTED: local_only]";
+
+/// Strictly read-only administrative store (`SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`).
+pub struct AdminReadStore {
+    pub(crate) cortex_conn: Mutex<Connection>,
+    pub(crate) events_conn: Option<Mutex<Connection>>,
+    workspace_root: Option<PathBuf>,
+}
+
+impl AdminReadStore {
+    /// Open `cortex.sqlite` (mandatory) and optional `events.sqlite` strictly read-only.
+    /// If `events_db` is `None` or missing on disk, returns empty telemetry/stats
+    /// without ever creating any files or initializing any embedder.
+    pub fn open(
+        cortex_db: &Path,
+        events_db: Option<&Path>,
+        workspace_root: Option<&Path>,
+    ) -> anyhow::Result<Self> {
+        let cortex_conn = open_readonly_sqlite(cortex_db)
+            .with_context(|| format!("failed opening read-only cortex db: {}", cortex_db.display()))?;
+
+        let events_conn = match events_db {
+            Some(ep) => match fs::symlink_metadata(ep) {
+                Ok(meta) if !meta.file_type().is_symlink() && meta.file_type().is_file() => {
+                    let conn = open_readonly_sqlite(ep).with_context(|| {
+                        format!("failed opening read-only events db: {}", ep.display())
+                    })?;
+                    Some(Mutex::new(conn))
+                }
+                Ok(_) => {
+                    anyhow::bail!("refusing non-regular or symlinked events.sqlite: {}", ep.display());
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => None,
+                Err(e) => return Err(e).context("failed inspecting events.sqlite path"),
+            },
+            None => None,
+        };
+
+        Ok(Self {
+            cortex_conn: Mutex::new(cortex_conn),
+            events_conn,
+            workspace_root: workspace_root.map(Path::to_path_buf),
+        })
+    }
+
+    pub fn cortex_conn(&self) -> MutexGuard<'_, Connection> {
+        self.cortex_conn.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn has_events_db(&self) -> bool {
+        self.events_conn.is_some()
+    }
+
+    pub fn workspace_root(&self) -> Option<&Path> {
+        self.workspace_root.as_deref()
+    }
+
+    pub fn overview(&self) -> anyhow::Result<AdminOverviewSnapshot> {
+        self.overview_for_namespace(None)
+    }
+
+    pub fn overview_for_namespace(
+        &self,
+        namespace: Option<&str>,
+    ) -> anyhow::Result<AdminOverviewSnapshot> {
+        let conn = self.cortex_conn();
+        let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
+        let (schema_version, model_id, next_wal_seq, snapshot_epoch): (String, String, i64, i64) =
+            conn.query_row(
+                "SELECT schema_version, model_id, next_wal_seq, snapshot_epoch FROM cortex_meta WHERE id = 1",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )?;
+        let active_nodes: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM nodes
+             WHERE stage_status = 'ACTIVE'
+               AND epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+               AND (?1 IS NULL OR namespace = ?1
+                    OR (LENGTH(namespace) > LENGTH(?1) + 2
+                        AND SUBSTR(namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))",
+            params![ns_opt],
+            |r| r.get(0),
+        )?;
+        let provisional_nodes: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM nodes
+             WHERE stage_status = 'ACTIVE'
+               AND epistemic_status = 'PROVISIONAL'
+               AND (?1 IS NULL OR namespace = ?1
+                    OR (LENGTH(namespace) > LENGTH(?1) + 2
+                        AND SUBSTR(namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))",
+            params![ns_opt],
+            |r| r.get(0),
+        )?;
+        let deprecated_nodes: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM nodes
+             WHERE stage_status = 'DEPRECATED'
+               AND (?1 IS NULL OR namespace = ?1
+                    OR (LENGTH(namespace) > LENGTH(?1) + 2
+                        AND SUBSTR(namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))",
+            params![ns_opt],
+            |r| r.get(0),
+        )?;
+        let pending_hitl_count: i64 = if ns_opt.is_some() {
+            conn.query_row(
+                "SELECT COUNT(*)
+                 FROM pending_hitl_mutations m
+                 INNER JOIN nodes n ON n.uid = m.target_uid
+                 WHERE m.status = 'PENDING'
+                   AND (n.namespace = ?1
+                        OR (LENGTH(n.namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(n.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))",
+                params![ns_opt],
+                |r| r.get(0),
+            )?
+        } else {
+            conn.query_row(
+                "SELECT COUNT(*) FROM pending_hitl_mutations WHERE status = 'PENDING'",
+                [],
+                |r| r.get(0),
+            )?
+        };
+        let applied_migrations = if sqlite_table_exists(&conn, "schema_migrations")? {
+            conn.query_row("SELECT COUNT(*) FROM schema_migrations", [], |r| r.get::<_, i64>(0))?
+        } else {
+            0
+        };
+        drop(conn);
+
+        let rules_count = self.list_rules().map(|r| r.len()).unwrap_or(0);
+        let adr_count = self.workspace_root.as_deref().map(count_workspace_adrs).unwrap_or(0);
+
+        Ok(AdminOverviewSnapshot {
+            schema_version,
+            model_id,
+            next_wal_seq: next_wal_seq.max(0) as u64,
+            snapshot_epoch: snapshot_epoch.max(0) as u64,
+            active_nodes: active_nodes.max(0) as usize,
+            provisional_nodes: provisional_nodes.max(0) as usize,
+            deprecated_nodes: deprecated_nodes.max(0) as usize,
+            pending_hitl_count: pending_hitl_count.max(0) as usize,
+            applied_migrations: applied_migrations.max(0) as usize,
+            rules_count,
+            adr_count,
+        })
+    }
+
+    pub fn list_pending_hitl(&self, limit: usize) -> anyhow::Result<Vec<AdminPendingHitlItem>> {
+        self.list_pending_hitl_for_namespace(None, limit)
+    }
+
+    pub fn list_pending_hitl_for_namespace(
+        &self,
+        namespace: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AdminPendingHitlItem>> {
+        let cap = limit.clamp(1, 500) as i64;
+        let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.cortex_conn();
+        let has_approvals = sqlite_table_exists(&conn, "hitl_approvals")?;
+        let mut stmt = if ns_opt.is_some() {
+            conn.prepare(
+                "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
+                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        m.requested_action, m.status, m.actor, m.reason, m.created_at
+                 FROM pending_hitl_mutations m
+                 INNER JOIN nodes n ON n.uid = m.target_uid
+                 WHERE m.status = 'PENDING'
+                   AND (n.namespace = ?1
+                        OR (LENGTH(n.namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(n.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                 ORDER BY m.created_at DESC, m.mutation_id ASC
+                 LIMIT ?2",
+            )?
+        } else {
+            conn.prepare(
+                "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
+                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        m.requested_action, m.status, m.actor, m.reason, m.created_at
+                 FROM pending_hitl_mutations m
+                 LEFT JOIN nodes n ON n.uid = m.target_uid
+                 WHERE m.status = 'PENDING' AND (?1 IS NULL OR 1 = 1)
+                 ORDER BY m.created_at DESC, m.mutation_id ASC
+                 LIMIT ?2",
+            )?
+        };
+
+        let mut rows = stmt
+            .query_map(params![ns_opt, cap], |r| {
+                Ok(AdminPendingHitlItem {
+                    mutation_id: r.get(0)?,
+                    target_uid: r.get(1)?,
+                    target_rev_seq: r.get(2)?,
+                    target_title: r.get(3)?,
+                    target_reversibility: r.get(4)?,
+                    requested_action: r.get(5)?,
+                    status: r.get(6)?,
+                    actor: r.get(7)?,
+                    reason: r.get(8)?,
+                    approvals_count: 0,
+                    created_at: r.get(9)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+
+        if has_approvals {
+            for item in &mut rows {
+                let cnt: i64 = conn.query_row(
+                    "SELECT COUNT(*) FROM hitl_approvals WHERE mutation_id = ?1",
+                    params![item.mutation_id],
+                    |r| r.get(0),
+                )?;
+                item.approvals_count = cnt.max(0) as usize;
+            }
+        }
+        Ok(rows)
+    }
+
+    pub fn list_nodes(
+        &self,
+        namespace: Option<&str>,
+        epistemic_status: Option<&str>,
+        stage_status: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AdminNodeItem>> {
+        self.list_nodes_scoped(namespace, epistemic_status, stage_status, false, limit)
+    }
+
+    pub fn list_nodes_scoped(
+        &self,
+        namespace: Option<&str>,
+        epistemic_status: Option<&str>,
+        stage_status: Option<&str>,
+        redact_local_only_body: bool,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AdminNodeItem>> {
+        let cap = limit.clamp(1, 1000) as i64;
+        let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.cortex_conn();
+        let mut stmt = conn.prepare(
+            "SELECT uid, namespace, node_type, title, body, epistemic_status,
+                    stage_status, reversibility, sensitivity, rev_seq, wal_seq,
+                    valid_from, updated_at
+             FROM nodes
+             WHERE (?1 IS NULL OR namespace = ?1
+                    OR (LENGTH(namespace) > LENGTH(?1) + 2
+                        AND SUBSTR(namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+               AND (?2 IS NULL OR epistemic_status = ?2)
+               AND (?3 IS NULL OR stage_status = ?3)
+             ORDER BY wal_seq DESC, rowid_id DESC
+             LIMIT ?4",
+        )?;
+        let rows = stmt
+            .query_map(params![ns_opt, epistemic_status, stage_status, cap], |r| {
+                let sensitivity: String = r.get(8)?;
+                let raw_body: String = r.get(4)?;
+                let body = if redact_local_only_body && sensitivity == "local_only" {
+                    REDACTED_LOCAL_ONLY_BODY.to_string()
+                } else {
+                    raw_body
+                };
+                Ok(AdminNodeItem {
+                    uid: r.get(0)?,
+                    namespace: r.get(1)?,
+                    node_type: r.get(2)?,
+                    title: r.get(3)?,
+                    body,
+                    epistemic_status: r.get(5)?,
+                    stage_status: r.get(6)?,
+                    reversibility: r.get(7)?,
+                    sensitivity,
+                    rev_seq: r.get(9)?,
+                    wal_seq: r.get(10)?,
+                    valid_from: r.get(11)?,
+                    updated_at: r.get(12)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub fn list_rules(&self) -> anyhow::Result<Vec<AdminRuleItem>> {
+        match self.workspace_root.as_deref() {
+            Some(ws) => list_rules_nofollow(ws),
+            None => Ok(Vec::new()),
+        }
+    }
+}
+
+fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<Connection> {
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some(e.to_string()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CANTOPEN),
+            Some("refusing symlink or non-regular sqlite path".to_string()),
+        ));
+    }
+    let conn = Connection::open_with_flags(path, READONLY_FLAGS)?;
+    conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+    Ok(conn)
+}
+
+#[cfg(test)]
+mod tests;

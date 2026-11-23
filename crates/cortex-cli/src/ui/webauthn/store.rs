@@ -1,29 +1,23 @@
-//! Pure-Rust WebAuthn Level 2 assertion verifier (`UP & UV`, `rpIdHash`, monotonic `signCount`,
-//! `clientDataJSON`), RFC 4648 base64url codec, and `0600` `O_NOFOLLOW` credential store.
+//! RFC 4648 base64url codec and hardened `0600` `O_NOFOLLOW` WebAuthn credential store (`#6`, `#10`).
 
 #![forbid(unsafe_code)]
 
-use crate::ipc::{constant_time_eq, current_euid};
-use cortex_core::sha256_bytes;
+use crate::ipc::current_euid;
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAX_WEBAUTHN_STORE_BYTES: usize = 256 * 1024;
 const MAX_PEM_KEY_BYTES: usize = 16 * 1024;
-pub const TEST_WEBAUTHN_PUBKEY_PREFIX: &str = "test-blake3-webauthn-v1:";
-pub const WEBAUTHN_FLAG_UP: u8 = 0x01;
-pub const WEBAUTHN_FLAG_UV: u8 = 0x04;
-
-static OPENSSL_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebAuthnCredentialRecord {
     pub credential_id_b64u: String,
+    #[serde(default)]
+    pub maintainer_id: String,
     pub rp_id: String,
     pub label: String,
     pub public_key: String,
@@ -31,20 +25,20 @@ pub struct WebAuthnCredentialRecord {
     pub created_at: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WebAuthnAssertionPayload {
-    pub credential_id: String,
-    pub client_data_json: String,
-    pub authenticator_data: String,
-    pub signature: String,
-}
-
-#[derive(Debug, Clone, Deserialize)]
-struct ClientDataJson {
-    #[serde(rename = "type")]
-    kind: String,
-    challenge: String,
-    origin: String,
+pub(crate) fn generate_csprng_128_hex() -> io::Result<String> {
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open("/dev/urandom")?;
+    let mut bytes = [0u8; 16];
+    f.read_exact(&mut bytes)?;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(32);
+    for b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    Ok(out)
 }
 
 /// Encode bytes as unpadded RFC 4648 base64url (`-` and `_`).
@@ -160,6 +154,12 @@ pub fn load_webauthn_credentials_nofollow(path: &Path) -> io::Result<Vec<WebAuth
     (&mut file)
         .take((MAX_WEBAUTHN_STORE_BYTES + 1) as u64)
         .read_to_string(&mut raw)?;
+    if raw.len() > MAX_WEBAUTHN_STORE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "WebAuthn credential store exceeds 256 KiB cap",
+        ));
+    }
     if raw.trim().is_empty() {
         return Ok(Vec::new());
     }
@@ -170,21 +170,58 @@ pub fn save_webauthn_credentials_0600_nofollow(
     path: &Path,
     creds: &[WebAuthnCredentialRecord],
 ) -> io::Result<()> {
+    let euid = current_euid();
     let parent = path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "credential store missing parent")
     })?;
-    if !parent.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(parent)?;
+    match fs::symlink_metadata(parent) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "WebAuthn store parent must be a real directory (not a symlink)",
+                ));
+            }
+            if meta.uid() != euid {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    "WebAuthn store parent UID mismatch",
+                ));
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)?;
+        }
+        Err(e) => return Err(e),
+    }
+    // Verify parent is still non-symlink before tightening permissions (`#6`).
+    let post_parent = fs::symlink_metadata(parent)?;
+    if post_parent.file_type().is_symlink() || !post_parent.is_dir() || post_parent.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WebAuthn store parent failed non-symlink verification",
+        ));
     }
     fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
 
+    if let Ok(target_meta) = fs::symlink_metadata(path)
+        && (target_meta.file_type().is_symlink()
+            || !target_meta.file_type().is_file()
+            || target_meta.uid() != euid)
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "refusing symlinked or foreign-owned WebAuthn store target",
+        ));
+    }
+
     let json = serde_json::to_vec_pretty(creds)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-    let seq = OPENSSL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_path = parent.join(format!(".webauthn.tmp.{}.{seq}", std::process::id()));
+    let nonce = generate_csprng_128_hex()?;
+    let tmp_path = parent.join(format!(".webauthn.tmp.{nonce}"));
     {
         let mut f = OpenOptions::new()
             .write(true)
@@ -199,34 +236,6 @@ pub fn save_webauthn_credentials_0600_nofollow(
     Ok(())
 }
 
-fn parse_32_hex_key(hex_str: &str) -> Result<[u8; 32], String> {
-    let t = hex_str.trim();
-    if t.len() != 64 || !t.bytes().all(|b| b.is_ascii_hexdigit()) {
-        return Err("test-blake3-webauthn-v1 key must be 64 hex characters".to_string());
-    }
-    let mut out = [0u8; 32];
-    for (idx, chunk) in t.as_bytes().chunks_exact(2).enumerate() {
-        let s = std::str::from_utf8(chunk).map_err(|e| e.to_string())?;
-        out[idx] = u8::from_str_radix(s, 16).map_err(|e| e.to_string())?;
-    }
-    Ok(out)
-}
-
-/// Deterministic `test-blake3-webauthn-v1` assertion signer for hermetic unit/integration tests.
-pub fn sign_test_webauthn_assertion(
-    key_hex: &str,
-    authenticator_data: &[u8],
-    client_data_json: &[u8],
-) -> Result<String, String> {
-    let key = parse_32_hex_key(key_hex)?;
-    let cd_hash = sha256_bytes(client_data_json);
-    let mut signed = Vec::with_capacity(authenticator_data.len() + 32);
-    signed.extend_from_slice(authenticator_data);
-    signed.extend_from_slice(&cd_hash);
-    let mac = blake3::keyed_hash(&key, &signed);
-    Ok(base64url_encode(mac.as_bytes()))
-}
-
 struct TempFileGuard(PathBuf);
 impl Drop for TempFileGuard {
     fn drop(&mut self) {
@@ -234,7 +243,7 @@ impl Drop for TempFileGuard {
     }
 }
 
-fn verify_openssl_pem_signature(
+pub(crate) fn verify_openssl_pem_signature(
     pem_pubkey: &str,
     signed_data: &[u8],
     sig_bytes: &[u8],
@@ -242,10 +251,13 @@ fn verify_openssl_pem_signature(
     if pem_pubkey.len() > MAX_PEM_KEY_BYTES || !pem_pubkey.contains("-----BEGIN PUBLIC KEY-----") {
         return Err("malformed PEM public key".to_string());
     }
-    let seq = OPENSSL_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let pid = std::process::id();
-    let pem_path = std::env::temp_dir().join(format!("cx_wa_pem_{pid}_{seq}.pem"));
-    let sig_path = std::env::temp_dir().join(format!("cx_wa_sig_{pid}_{seq}.bin"));
+    let nonce_a = generate_csprng_128_hex()
+        .map_err(|e| format!("failed generating CSPRNG temp filename: {e}"))?;
+    let nonce_b = generate_csprng_128_hex()
+        .map_err(|e| format!("failed generating CSPRNG temp filename: {e}"))?;
+    let tmp_dir = std::env::temp_dir();
+    let pem_path = tmp_dir.join(format!("cx_wa_pem_{nonce_a}.pem"));
+    let sig_path = tmp_dir.join(format!("cx_wa_sig_{nonce_b}.bin"));
     let _g1 = TempFileGuard(pem_path.clone());
     let _g2 = TempFileGuard(sig_path.clone());
 
@@ -285,125 +297,10 @@ fn verify_openssl_pem_signature(
         .map_err(|e| format!("openssl wait failed: {e}"))?;
     if !out.status.success() {
         let err_txt = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("WebAuthn OpenSSL signature verification failed: {}", err_txt.trim()));
+        return Err(format!(
+            "WebAuthn OpenSSL signature verification failed: {}",
+            err_txt.trim()
+        ));
     }
     Ok(())
-}
-
-/// Verify a WebAuthn Level 2 `navigator.credentials.get` assertion against `cred`, checking:
-/// - `clientDataJSON`: `type == "webauthn.get"`, `challenge`, and `origin`
-/// - `authenticatorData`: `rpIdHash == SHA-256(rpId)`, `UP (0x01)` & `UV (0x04)`, monotonic `signCount`
-/// - signature over `authenticatorData || SHA-256(clientDataJSON)`
-pub fn verify_webauthn_assertion(
-    assertion: &WebAuthnAssertionPayload,
-    cred: &mut WebAuthnCredentialRecord,
-    expected_challenge: &str,
-    expected_rp_id: &str,
-    expected_origins: &[&str],
-) -> Result<u32, String> {
-    if assertion.credential_id.trim() != cred.credential_id_b64u {
-        return Err("WebAuthn credential_id mismatch".to_string());
-    }
-    if cred.rp_id != expected_rp_id {
-        return Err("WebAuthn credential rp_id mismatch".to_string());
-    }
-
-    let client_data_bytes = base64url_decode(&assertion.client_data_json)?;
-    let client_data: ClientDataJson = serde_json::from_slice(&client_data_bytes)
-        .map_err(|e| format!("invalid clientDataJSON: {e}"))?;
-    if client_data.kind != "webauthn.get" {
-        return Err(format!("unexpected WebAuthn clientData.type: {}", client_data.kind));
-    }
-
-    let expected_b64u = base64url_encode(expected_challenge.as_bytes());
-    let challenge_ok = constant_time_eq(client_data.challenge.as_bytes(), expected_challenge.as_bytes())
-        || constant_time_eq(client_data.challenge.as_bytes(), expected_b64u.as_bytes());
-    if expected_challenge.trim().is_empty() || !challenge_ok {
-        return Err("WebAuthn clientData.challenge mismatch".to_string());
-    }
-
-    if !expected_origins.iter().any(|o| *o == client_data.origin) {
-        return Err(format!("WebAuthn origin '{}' rejected", client_data.origin));
-    }
-
-    let auth_data = base64url_decode(&assertion.authenticator_data)?;
-    if auth_data.len() < 37 {
-        return Err(format!(
-            "WebAuthn authenticatorData too short ({} < 37)",
-            auth_data.len()
-        ));
-    }
-    let expected_rp_hash = sha256_bytes(expected_rp_id.as_bytes());
-    if !constant_time_eq(&auth_data[..32], &expected_rp_hash) {
-        return Err("WebAuthn rpIdHash mismatch".to_string());
-    }
-
-    let flags = auth_data[32];
-    if (flags & WEBAUTHN_FLAG_UP) == 0 {
-        return Err("WebAuthn UP (User Present) flag missing".to_string());
-    }
-    if (flags & WEBAUTHN_FLAG_UV) == 0 {
-        return Err("WebAuthn UV (User Verified) flag missing".to_string());
-    }
-
-    let sign_count = u32::from_be_bytes([auth_data[33], auth_data[34], auth_data[35], auth_data[36]]);
-    if (cred.sign_count > 0 || sign_count > 0) && sign_count <= cred.sign_count {
-        return Err(format!(
-            "WebAuthn non-monotonic signCount ({} <= {})",
-            sign_count, cred.sign_count
-        ));
-    }
-
-    let cd_hash = sha256_bytes(&client_data_bytes);
-    let mut signed_data = Vec::with_capacity(auth_data.len() + 32);
-    signed_data.extend_from_slice(&auth_data);
-    signed_data.extend_from_slice(&cd_hash);
-
-    let sig_bytes = base64url_decode(&assertion.signature)?;
-    if let Some(hex_key) = cred.public_key.strip_prefix(TEST_WEBAUTHN_PUBKEY_PREFIX) {
-        let key = parse_32_hex_key(hex_key)?;
-        let expected_mac = blake3::keyed_hash(&key, &signed_data);
-        if !constant_time_eq(&sig_bytes, expected_mac.as_bytes()) {
-            return Err("WebAuthn test-blake3 signature verification failed".to_string());
-        }
-    } else if cred.public_key.contains("-----BEGIN PUBLIC KEY-----") {
-        verify_openssl_pem_signature(&cred.public_key, &signed_data, &sig_bytes)?;
-    } else {
-        return Err("unsupported WebAuthn public_key format".to_string());
-    }
-
-    cred.sign_count = sign_count;
-    Ok(sign_count)
-}
-
-/// Load `0600` credential store, verify the assertion against matching `credential_id`,
-/// and persist the updated monotonic `signCount`.
-pub fn verify_webauthn_against_store(
-    store_path: &Path,
-    assertion_json: &str,
-    expected_challenge: &str,
-    expected_rp_id: &str,
-    expected_origins: &[&str],
-) -> Result<(String, u32), String> {
-    let assertion: WebAuthnAssertionPayload = serde_json::from_str(assertion_json)
-        .map_err(|e| format!("invalid WebAuthn assertion JSON: {e}"))?;
-    let mut creds = load_webauthn_credentials_nofollow(store_path)
-        .map_err(|e| format!("failed loading WebAuthn credential store: {e}"))?;
-    let Some(cred) = creds
-        .iter_mut()
-        .find(|c| c.credential_id_b64u == assertion.credential_id.trim())
-    else {
-        return Err("unknown WebAuthn credential_id".to_string());
-    };
-    let new_count = verify_webauthn_assertion(
-        &assertion,
-        cred,
-        expected_challenge,
-        expected_rp_id,
-        expected_origins,
-    )?;
-    let label = cred.label.clone();
-    save_webauthn_credentials_0600_nofollow(store_path, &creds)
-        .map_err(|e| format!("failed saving WebAuthn signCount: {e}"))?;
-    Ok((label, new_count))
 }

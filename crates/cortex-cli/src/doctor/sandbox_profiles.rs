@@ -15,17 +15,22 @@ use std::path::Path;
 const REQUIRED_SRT_DENY_READ: &[&str] = &[
     "~/.ssh", "~/.aws", "~/.gnupg", "~/.kube", "~/.git-credentials", "~/.netrc",
     "~/.npmrc", "~/.pypirc", "~/.docker", "~/.azure", "~/.config/gh", "~/.config/gcloud",
-    "~/Library/Keychains", "~/Library/Application Support/gcloud", "~/.gemini",
+    "~/Library/Keychains", "~/Library/Application Support/gcloud",
+    "~/.gemini", "~/.config/opencode", "~/.pi",
     "~/.cortex/cortex.sqlite", "~/.cortex/cortex.sqlite-wal",
     "~/.cortex/snapshot.key", "~/.cortex/run",
+    ".git/cortex", ".git/cortex/**", "**/.git/cortex/**", "**/.git/cortex/ws_cap.token",
 ];
 
 /// Canonical `denyWrite` governance/plugin/sandbox/script/toolchain/`.env*` paths required in
-/// `profiles/.srt-settings.json` (`DOC-07`).
+/// `profiles/.srt-settings.json` (`DOC-07`, 5-harness matrix + `policy.lock.json` + nested `.cortex`).
 const REQUIRED_SRT_DENY_WRITE: &[&str] = &[
-    ".git", ".git/**", ".cortex/rules", ".cortex/rules/**",
+    ".git", ".git/**",
+    ".cortex", ".cortex/**", "**/.cortex", "**/.cortex/**",
+    ".cortex/rules", ".cortex/rules/**",
     "_cortex/decisions", "_cortex/decisions/**", "_genesis", "_genesis/**",
     "~/.gemini", "~/.gemini/**", ".gemini", ".gemini/**", "**/.gemini", "**/.gemini/**",
+    "~/.config/opencode", "~/.config/opencode/**", "~/.pi", "~/.pi/**",
     ".agents", ".agents/**", "**/.agents", "**/.agents/**",
     ".agent", ".agent/**", "**/.agent", "**/.agent/**",
     "_agents", "_agents/**", "**/_agents", "**/_agents/**",
@@ -35,15 +40,44 @@ const REQUIRED_SRT_DENY_WRITE: &[&str] = &[
     ".claude-plugin", ".claude-plugin/**", "**/.claude-plugin", "**/.claude-plugin/**",
     "gemini-extension.json", "**/gemini-extension.json",
     "GEMINI.md", "**/GEMINI.md", "AGENTS.md", "**/AGENTS.md",
+    "CLAUDE.md", "**/CLAUDE.md", ".mcp.json", "**/.mcp.json",
     ".claude", ".claude/**", "**/.claude", "**/.claude/**",
     ".cursor", ".cursor/**", "**/.cursor", "**/.cursor/**",
+    ".opencode", ".opencode/**", "**/.opencode", "**/.opencode/**",
+    "opencode.json", "**/opencode.json", "opencode.jsonc", "**/opencode.jsonc",
+    ".pi", ".pi/**", "**/.pi", "**/.pi/**",
     ".github", ".github/workflows", ".github/workflows/**",
     ".srt-settings.json", "**/.srt-settings.json",
     "profiles", "profiles/**", "scripts", "scripts/**",
     ".cortex-pack", ".cortex-pack/**", "toolchains", "toolchains/**",
     "toolchains.lock.json", "**/toolchains.lock.json",
+    "policy.lock.json", "**/policy.lock.json",
     ".container-use", ".container-use/**",
     ".env", ".env.*", "**/.env", "**/.env.*",
+];
+
+const REQUIRED_CONTAINER_CHOWN_EXCLUSIONS: &[&str] = &[
+    "'.git'", "'.cortex'", "'_cortex'", "'_genesis'",
+    "'.agents'", "'.claude'", "'.cursor'", "'.opencode'",
+    "'opencode.json'", "'opencode.jsonc'", "'.pi'", "'.gemini'",
+    "'GEMINI.md'", "'AGENTS.md'", "'CLAUDE.md'", "'.mcp.json'",
+    "'.cortex-pack'", "'*.cortex-pack'",
+    "'toolchains.lock.json'", "'policy.lock.json'", "'.env*'",
+];
+
+const REQUIRED_CONTAINER_RO_LOCK_PATHS: &[&str] = &[
+    ".git", ".cortex", "_cortex/decisions", "_genesis",
+    ".agents", ".claude", ".cursor", ".opencode",
+    "opencode.json", "opencode.jsonc", ".pi", ".gemini",
+    "GEMINI.md", "AGENTS.md", "CLAUDE.md", ".mcp.json",
+    ".cortex-pack", "*.cortex-pack",
+    "toolchains.lock.json", "policy.lock.json", ".env",
+];
+
+const REQUIRED_CONTAINER_HOME_LOCKS: &[&str] = &[
+    "/home/agent/.gemini",
+    "/home/agent/.config/opencode",
+    "/home/agent/.pi",
 ];
 
 /// Validate `profiles/.srt-settings.json` JSON structure (`DOC-07` & `cortex orchestrate`).
@@ -76,10 +110,10 @@ pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
     }
 
     for ptr in ["/allowUnixSockets", "/network/allowUnixSockets"] {
-        if let Some(v) = val.pointer(ptr) {
-            if !v.as_array().is_some_and(Vec::is_empty) {
-                return Err(format!(".srt-settings.json `{ptr}` must be `[]` when specified"));
-            }
+        if let Some(v) = val.pointer(ptr)
+            && !v.as_array().is_some_and(Vec::is_empty)
+        {
+            return Err(format!(".srt-settings.json `{ptr}` must be `[]` when specified"));
         }
     }
     for ptr in [
@@ -90,10 +124,12 @@ pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
         "/enableWeakerNestedSandbox",
         "/filesystem/enableWeakerNestedSandbox",
     ] {
-        if let Some(v) = val.pointer(ptr) {
-            if v != &Value::Bool(false) {
-                return Err(format!(".srt-settings.json `{ptr}` must be `false` (weakened sandbox forbidden)"));
-            }
+        if let Some(v) = val.pointer(ptr)
+            && v != &Value::Bool(false)
+        {
+            return Err(format!(
+                ".srt-settings.json `{ptr}` must be `false` (weakened sandbox forbidden)"
+            ));
         }
     }
 
@@ -111,7 +147,9 @@ pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
         .ok_or_else(|| ".srt-settings.json missing `filesystem.denyRead` array".to_string())?;
     for req in REQUIRED_SRT_DENY_READ {
         if !deny_read.iter().any(|v| v.as_str() == Some(*req)) {
-            return Err(format!(".srt-settings.json `filesystem.denyRead` missing required entry `{req}`"));
+            return Err(format!(
+                ".srt-settings.json `filesystem.denyRead` missing required entry `{req}`"
+            ));
         }
     }
 
@@ -121,14 +159,89 @@ pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
         .ok_or_else(|| ".srt-settings.json missing `filesystem.denyWrite` array".to_string())?;
     for req in REQUIRED_SRT_DENY_WRITE {
         if !deny_write.iter().any(|v| v.as_str() == Some(*req)) {
-            return Err(format!(".srt-settings.json `filesystem.denyWrite` missing protected entry `{req}`"));
+            return Err(format!(
+                ".srt-settings.json `filesystem.denyWrite` missing protected entry `{req}`"
+            ));
         }
     }
 
     Ok(deny_read.len())
 }
 
-/// Validate `.container-use/environment.json` structure (`DOC-07` & `cortex orchestrate`).
+/// Strip unquoted POSIX `#` comments from each line of a shell command string so commented-out
+/// commands can never satisfy `.container-use/environment.json` structural validation (`#66`).
+fn strip_shell_comments(cmd: &str) -> String {
+    let mut kept = Vec::new();
+    for line in cmd.lines() {
+        let mut out = String::new();
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
+        let mut prev_sep = true;
+        for ch in line.chars() {
+            if escaped {
+                out.push(ch);
+                escaped = false;
+                prev_sep = false;
+                continue;
+            }
+            if ch == '\\' && !in_single {
+                out.push(ch);
+                escaped = true;
+                prev_sep = false;
+                continue;
+            }
+            if ch == '\'' && !in_double {
+                in_single = !in_single;
+                out.push(ch);
+                prev_sep = false;
+                continue;
+            }
+            if ch == '"' && !in_single {
+                in_double = !in_double;
+                out.push(ch);
+                prev_sep = false;
+                continue;
+            }
+            if ch == '#' && !in_single && !in_double && prev_sep {
+                break;
+            }
+            prev_sep = ch.is_ascii_whitespace() || matches!(ch, ';' | '&' | '|' | '(');
+            out.push(ch);
+        }
+        let trimmed = out.trim();
+        if !trimmed.is_empty() {
+            kept.push(trimmed.to_string());
+        }
+    }
+    kept.join("\n")
+}
+
+fn parse_active_command_array(val: &Value, field: &str) -> Result<Vec<String>, String> {
+    let arr = val
+        .get(field)
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!(".container-use/environment.json missing `{field}` array"))?;
+    if arr.is_empty() {
+        return Err(format!(".container-use/environment.json `{field}` must not be empty"));
+    }
+    let mut active = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let raw = item.as_str().ok_or_else(|| {
+            format!(".container-use/environment.json `{field}[{idx}]` must be a string")
+        })?;
+        let cleaned = strip_shell_comments(raw);
+        if cleaned.is_empty() {
+            return Err(format!(
+                ".container-use/environment.json `{field}[{idx}]` is empty or comment-only"
+            ));
+        }
+        active.push(cleaned);
+    }
+    Ok(active)
+}
+
+/// Structurally validate `.container-use/environment.json` (`DOC-07` & `cortex orchestrate`, `#66`).
 pub fn validate_container_use_env_json_str(raw: &str) -> Result<(), String> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid .container-use/environment.json JSON: {e}"))?;
@@ -137,56 +250,74 @@ pub fn validate_container_use_env_json_str(raw: &str) -> Result<(), String> {
             ".container-use/environment.json `workdir` must equal \"/workdir\"".to_string(),
         );
     }
-    let setup_cmds = val
-        .get("setup_commands")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ".container-use/environment.json missing `setup_commands` array".to_string()
-        })?;
-    let setup_joined = setup_cmds
-        .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !setup_joined.contains("1000") || !setup_joined.contains("agent") {
+
+    let setup_active = parse_active_command_array(&val, "setup_commands")?;
+    let provisions_agent = setup_active.iter().any(|cmd| {
+        (cmd.contains("adduser") || cmd.contains("useradd"))
+            && cmd.contains("1000")
+            && cmd.contains("agent")
+    });
+    if !provisions_agent {
         return Err(
-            ".container-use/environment.json `setup_commands` must provision non-root UID 1000 `agent`"
+            ".container-use/environment.json active `setup_commands` must provision non-root UID 1000 `agent`"
                 .to_string(),
         );
     }
 
-    let install_cmds = val
-        .get("install_commands")
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            ".container-use/environment.json missing `install_commands` array".to_string()
-        })?;
-    let install_joined = install_cmds
+    let install_active = parse_active_command_array(&val, "install_commands")?;
+    if !install_active
         .iter()
-        .filter_map(Value::as_str)
-        .collect::<Vec<_>>()
-        .join("\n");
-    if !install_joined.contains("chmod 0755 /workdir")
-        || !install_joined.contains("/home/agent/.gemini")
-        || !install_joined.contains("0500")
+        .any(|c| c.contains("chown root:root /workdir") && c.contains("chmod 0755 /workdir"))
     {
         return Err(
-            ".container-use/environment.json `install_commands` must lock `/workdir` (`0755 root:root`) and `/home/agent/.gemini` (`0500`)"
+            ".container-use/environment.json active `install_commands` must execute `chown root:root /workdir` and `chmod 0755 /workdir`"
                 .to_string(),
         );
     }
-    for required_lock_token in [
-        "'.gemini'",
-        "GEMINI.md",
-        "AGENTS.md",
-        "CLAUDE.md",
-        ".cortex-pack",
-        "*.cortex-pack",
-        "toolchains.lock.json",
-    ] {
-        if !install_joined.contains(required_lock_token) {
+
+    for home_dir in REQUIRED_CONTAINER_HOME_LOCKS {
+        let locked = install_active
+            .iter()
+            .any(|c| c.contains(home_dir) && c.contains("root:root") && c.contains("0500"));
+        if !locked {
             return Err(format!(
-                ".container-use/environment.json `install_commands` missing read-only lock coverage for `{required_lock_token}`"
+                ".container-use/environment.json active `install_commands` must lock `{home_dir}` (`root:root`, `0500`)"
+            ));
+        }
+    }
+
+    let chown_agent_cmd = install_active
+        .iter()
+        .find(|c| c.contains("find /workdir") && c.contains("chown -Rh agent:agent"))
+        .ok_or_else(|| {
+            ".container-use/environment.json active `install_commands` missing guarded `find /workdir ... chown -Rh agent:agent` step"
+                .to_string()
+        })?;
+    for req_excl in REQUIRED_CONTAINER_CHOWN_EXCLUSIONS {
+        let needle = format!("! -name {req_excl}");
+        if !chown_agent_cmd.contains(&needle) {
+            return Err(format!(
+                ".container-use/environment.json `chown -Rh agent:agent` missing exclusion `{needle}`"
+            ));
+        }
+    }
+
+    let ro_lock_cmds: Vec<&str> = install_active
+        .iter()
+        .map(String::as_str)
+        .filter(|c| c.contains("chown -Rh root:root") && c.contains("chmod -R a-w"))
+        .collect();
+    if ro_lock_cmds.is_empty() {
+        return Err(
+            ".container-use/environment.json active `install_commands` missing `chown -Rh root:root` + `chmod -R a-w` lock step"
+                .to_string(),
+        );
+    }
+    let ro_joined = ro_lock_cmds.join("\n");
+    for req_path in REQUIRED_CONTAINER_RO_LOCK_PATHS {
+        if !ro_joined.contains(req_path) {
+            return Err(format!(
+                ".container-use/environment.json active read-only lock commands missing `{req_path}`"
             ));
         }
     }

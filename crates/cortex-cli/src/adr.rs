@@ -67,7 +67,11 @@ fn verify_safe_relative_md_path(rel: &str) -> io::Result<&Path> {
             format!("ADR path contains forbidden traversal component: {rel}"),
         ));
     }
-    if p.extension().and_then(|e| e.to_str()) != Some("md") {
+    if !p
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+    {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             format!("ADR path is not a .md file: {rel}"),
@@ -242,8 +246,8 @@ pub fn stamp_markdown_document_with_sig(
     sign_key: Option<&Path>,
 ) -> io::Result<(String, String, String)> {
     let (fm_opt, body) = split_markdown_frontmatter(raw);
-    let trimmed_body = body.trim_start_matches(['\r', '\n']);
-    let body_hash = blake3::hash(trimmed_body.as_bytes()).to_hex().to_string();
+    let canonical_body = body.trim();
+    let body_hash = blake3::hash(canonical_body.as_bytes()).to_hex().to_string();
 
     let mut map: serde_yaml::Mapping = match fm_opt {
         Some(fm_str) if !fm_str.trim().is_empty() => serde_yaml::from_str(fm_str).map_err(|e| {
@@ -312,7 +316,7 @@ pub fn stamp_markdown_document_with_sig(
         .unwrap_or(&yaml_str)
         .trim_end();
 
-    let rendered = format!("---\n{clean_yaml}\n---\n\n{trimmed_body}");
+    let rendered = format!("---\n{clean_yaml}\n---\n\n{canonical_body}\n");
     cortex_core::parse_markdown_adr(&rendered)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok((rendered, uid, body_hash))
@@ -342,7 +346,12 @@ pub fn stamp_staged_adr_files_with_sig(
 
     let staged_md: Vec<String> = staged_all
         .into_iter()
-        .filter(|p| p.ends_with(".md"))
+        .filter(|p| {
+            Path::new(p)
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
         .collect();
 
     if staged_md.is_empty() {
@@ -437,6 +446,26 @@ mod tests {
         let stamped_text = fs::read_to_string(&adr_file).expect("read stamped");
         assert!(stamped_text.contains("epistemic_status: HUMAN_VERIFIED"));
         assert!(stamped_text.contains(&report.stamped[0].body_blake3));
+        assert!(stamped_text.ends_with('\n') && !stamped_text.ends_with("\n\n"));
+
+        // Verify `#39` + `NV-2`: canonical `body.trim()` digest and uppercase `.MD` extension support.
+        let expected_hash = blake3::hash(
+            "# Use WAL mode\n\nAll pools enforce WAL.\nUnstaged draft line.".as_bytes(),
+        )
+        .to_hex()
+        .to_string();
+        assert_eq!(report.stamped[0].body_blake3, expected_hash);
+
+        let upper_adr = tmp.join("_cortex/decisions/002-UPPER.MD");
+        fs::write(&upper_adr, "# Uppercase ADR\n\nCanonical body.\n\n").expect("write .MD");
+        let _ = Command::new("git")
+            .current_dir(&tmp)
+            .args(["add", "_cortex/decisions/002-UPPER.MD"])
+            .status()
+            .expect("git add .MD");
+        let upper_rep =
+            stamp_staged_adr_files(&tmp, "2026-11-15T12:05:00Z").expect("stamp uppercase .MD");
+        assert!(upper_rep.stamped.iter().any(|i| i.relative_path.ends_with("002-UPPER.MD")));
 
         let _ = fs::remove_dir_all(&tmp);
     }

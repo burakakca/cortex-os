@@ -1,0 +1,121 @@
+//! Unit tests for `cortex-admin` read-only queries, namespace scoping, and `local_only` redaction.
+
+#![forbid(unsafe_code)]
+
+use super::*;
+use cortex_core::{
+    CortexEngine, EpistemicStatus, EventsStore, GovernanceEventRecord, NewNode, NodeType,
+    Reversibility, Sensitivity, StageStatus, TeachRuleRequest, TokenUsageEventRecord,
+};
+
+#[test]
+fn readonly_store_enforces_query_only_namespace_scoping_and_local_only_redaction() {
+    let dir = std::env::temp_dir().join(format!("cx_admin_ro_ns_test_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let cortex_db = dir.join("cortex.sqlite");
+    let events_db = dir.join("events.sqlite");
+
+    {
+        let engine = CortexEngine::open(&cortex_db, None, None, None, 2).expect("engine");
+        engine
+            .insert_node(&NewNode {
+                uid: "N-A-LOCAL".into(),
+                namespace: "ws:ns_a".into(),
+                node_type: NodeType::Decision,
+                title: "Secret A".into(),
+                body: "TOP_SECRET_A_BODY".into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-01-01T00:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+        engine
+            .insert_node(&NewNode {
+                uid: "N-B-OTHER".into(),
+                namespace: "ws:ns_b".into(),
+                node_type: NodeType::Decision,
+                title: "Secret B".into(),
+                body: "TOP_SECRET_B_BODY".into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-01-01T00:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-01-01T00:00:00Z".into(),
+            })
+            .unwrap();
+        engine
+            .teach_rule(&TeachRuleRequest {
+                uid_opt: Some("R-B-1"),
+                title: "B Rule",
+                body: "Only in B",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: "ws:ns_b",
+                actor: "human",
+                origin_trace_id: None,
+                now_iso: "2026-01-02T00:00:00Z",
+            })
+            .unwrap();
+
+        let ev = EventsStore::open(&events_db).unwrap();
+        ev.record_governance_event(&GovernanceEventRecord {
+            event_id: "EV-B".into(),
+            namespace: "ws:ns_b".into(),
+            harness: "claude".into(),
+            event_kind: "pre_tool_use".into(),
+            decision: "deny".into(),
+            exit_code: 78,
+            rule_or_uid: Some("rule-b".into()),
+            detail_json: "{}".into(),
+            created_at: "2099-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
+        ev.record_token_usage_event(&TokenUsageEventRecord {
+            event_id: "TOK-B".into(),
+            namespace: "ws:ns_b".into(),
+            session_id: "s".into(),
+            surface: "recall".into(),
+            estimated_tokens: 100,
+            saved_tokens_dedup: 50,
+            budget_tokens: 1024,
+            truncated: false,
+            created_at: "2099-01-01T00:00:00Z".into(),
+        })
+        .unwrap();
+    }
+
+    let store = AdminReadStore::open(&cortex_db, Some(&events_db), Some(&dir)).unwrap();
+    assert!(
+        store
+            .cortex_conn()
+            .execute("UPDATE cortex_meta SET snapshot_epoch = 99 WHERE id = 1", [])
+            .is_err()
+    );
+
+    let ov_a = store.overview_for_namespace(Some("ws:ns_a")).unwrap();
+    assert_eq!(ov_a.active_nodes, 1);
+    assert_eq!(ov_a.pending_hitl_count, 0);
+    assert!(store.list_pending_hitl_for_namespace(Some("ws:ns_a"), 50).unwrap().is_empty());
+    assert_eq!(store.list_pending_hitl_for_namespace(Some("ws:ns_b"), 50).unwrap().len(), 1);
+    assert!(store.list_governance_events_for_namespace(Some("ws:ns_a"), 50).unwrap().is_empty());
+    assert_eq!(store.list_governance_events_for_namespace(Some("ws:ns_b"), 50).unwrap().len(), 1);
+    assert_eq!(store.finops_report_for_namespace(Some("ws:ns_a"), 30).unwrap().token_stats.total_invocations, 0);
+    assert_eq!(store.finops_report_for_namespace(Some("ws:ns_b"), 30).unwrap().token_stats.total_invocations, 1);
+
+    let redacted = store.list_nodes_scoped(Some("ws:ns_a"), None, None, true, 50).unwrap();
+    assert_eq!(redacted.len(), 1);
+    assert_eq!(redacted[0].uid, "N-A-LOCAL");
+    assert_eq!(redacted[0].body, REDACTED_LOCAL_ONLY_BODY);
+
+    let _ = fs::remove_dir_all(&dir);
+}

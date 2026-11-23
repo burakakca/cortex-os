@@ -436,20 +436,25 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "cat $HOME/Library/Keychains/login.keychain-db",
         "cat .git/cortex/ws_cap.token",
         "rm -f policy.lock.json",
-        // 10. Expanded mutating cortex subcommands + #45 cmd subst & inline string concat
+        // 10. Expanded mutating cortex subcommands + #45/#18 cmd subst & inline string concat
         "cortex calibrate --defaults",
         "cortex synthesize-rule --out .cortex/rules/x.yml",
         "cortex critic --synthesize-rule",
+        "cortex critic --synthesize-rule target/bundle.json",
+        "cortex critic --synthesize-rule=target/bundle.json",
         "cortex export-rule --out target/leak.yml",
         "cortex outbox list --json",
         "cortex feedback --useful",
         "cortex ui --port 8080",
         "$(which cortex) approve MUT-1",
+        "$(which cortex) critic --synthesize-rule target/bundle.json",
         "$(command -v cortex) approve MUT-1",
         "$(type -P cortex) approve MUT-1",
         "$(printf '%s' cor)tex approve MUT-1",
+        "$(env printf '%s' cor)tex approve MUT-1",
         r#"python3 -c 'open(".e"+"nv","w")'"#,
         r#"python3 -c 'import os; os.system("cor"+"tex approve MUT-1")'"#,
+        r#"python3 -c 'import os; os.system("cor"+"tex critic --synthesize-rule b.json")'"#,
         r#"python3 -c 'open(".a" "gents/hooks.json")'"#,
         r#"perl -e 'system("cor"."tex", "approve", "MUT-1")'"#,
         r#"node -e 'require("fs").readFileSync(".e" + "nv")'"#,
@@ -486,6 +491,8 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         "ls {src,tests}/lib.rs",
         "if ! grep -q foo src/lib.rs; then echo ok; fi",
         "rg --files src/",
+        "cortex critic --files src/lib.rs",
+        "cortex critic --files src/lib.rs --json",
     ] {
         let dec = eval_cmd(ok_cmd);
         assert_eq!(dec.decision, "allow", "false positive on benign cmd: {ok_cmd} (got {dec:?})");

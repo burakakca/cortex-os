@@ -1,7 +1,14 @@
-//! Kernel-authenticated UDS peer process credentials (`UID` + `PID`) and
-//! non-subagent human peer verification (`SelfCorroborationForbidden`).
+//! Kernel-authenticated UDS peer process credentials (`UID` + `PID`), OS peer/ancestor
+//! `CORTEX_ORIGIN_TRACE_ID` inspection (`#15`), and non-subagent human peer verification.
 
 #![deny(unsafe_op_in_unsafe_fn)]
+
+pub mod ancestry;
+
+pub use ancestry::{
+    inspect_current_process_origin_trace, inspect_peer_process_origin_trace, PeerTraceInspection,
+    MAX_PEER_ANCESTOR_HOPS, MAX_PEER_ENV_BYTES,
+};
 
 use super::{current_euid, verify_peer_uid_raw_fd};
 use std::io;
@@ -32,11 +39,7 @@ fn read_kernel_peer_pid(fd: std::os::fd::RawFd) -> io::Result<Option<u32>> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    if pid >= 0 {
-        Ok(Some(pid as u32))
-    } else {
-        Ok(None)
-    }
+    if pid >= 0 { Ok(Some(pid as u32)) } else { Ok(None) }
 }
 
 #[cfg(target_os = "linux")]
@@ -57,11 +60,7 @@ fn read_kernel_peer_pid(fd: std::os::fd::RawFd) -> io::Result<Option<u32>> {
     if rc != 0 {
         return Err(io::Error::last_os_error());
     }
-    if cred.pid >= 0 {
-        Ok(Some(cred.pid as u32))
-    } else {
-        Ok(None)
-    }
+    if cred.pid >= 0 { Ok(Some(cred.pid as u32)) } else { Ok(None) }
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -81,21 +80,17 @@ pub fn verify_stream_peer_credentials(stream: &UnixStream) -> io::Result<PeerCre
 /// Enforce privileged human caller constraints:
 /// - rejects non-empty `origin_trace_id` (`SelfCorroborationForbidden`)
 /// - rejects `uid != geteuid()`
-/// - rejects `pid == Some(0)` or `kill(pid, 0)` failure
+/// - rejects missing/zero PID or `kill(pid, 0)` failure
 pub fn verify_privileged_human_peer(
     creds: &PeerCredentials,
     origin_trace_id: Option<&str>,
 ) -> Result<(), String> {
-    if origin_trace_id
-        .map(str::trim)
-        .is_some_and(|s| !s.is_empty())
-    {
+    if origin_trace_id.map(str::trim).is_some_and(|s| !s.is_empty()) {
         return Err(
             "SelfCorroborationForbidden: subagent session carrying origin_trace_id cannot invoke privileged human operations"
                 .to_string(),
         );
     }
-
     let expected_uid = current_euid();
     if creds.uid != expected_uid {
         return Err(format!(
@@ -103,31 +98,53 @@ pub fn verify_privileged_human_peer(
             creds.uid, expected_uid
         ));
     }
-
-    if let Some(pid) = creds.pid {
-        if pid == 0 {
-            return Err("invalid peer PID 0 for privileged human operation".to_string());
-        }
-        if pid > i32::MAX as u32 {
-            return Err(format!("peer PID {pid} exceeds pid_t range"));
-        }
-        // SAFETY: `kill(pid, 0)` with signal `0` performs an existence/permission probe only
-        // and sends no signal.
-        let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
-        if rc != 0 {
-            return Err(format!(
-                "peer process {pid} liveness check failed: {}",
-                io::Error::last_os_error()
-            ));
-        }
+    let Some(pid) = creds.pid else {
+        return Err("missing kernel peer PID for privileged human operation".to_string());
+    };
+    if pid == 0 {
+        return Err("invalid peer PID 0 for privileged human operation".to_string());
     }
-
+    if pid > i32::MAX as u32 {
+        return Err(format!("peer PID {pid} exceeds pid_t range"));
+    }
+    // SAFETY: `kill(pid, 0)` with signal `0` performs an existence/permission probe only.
+    let rc = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    if rc != 0 {
+        return Err(format!(
+            "peer process {pid} liveness check failed: {}",
+            io::Error::last_os_error()
+        ));
+    }
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
+    use super::ancestry::{
+        extract_origin_trace_from_nul_env, parse_linux_proc_stat_ppid,
+        parse_macos_procargs2_origin_trace,
+    };
     use super::*;
+
+    #[test]
+    fn parsers_extract_origin_trace_and_linux_ppid() {
+        let env = b"PATH=/usr/bin\0CORTEX_ORIGIN_TRACE_ID=subagent-42\0HOME=/tmp\0";
+        assert_eq!(extract_origin_trace_from_nul_env(env).as_deref(), Some("subagent-42"));
+        assert_eq!(extract_origin_trace_from_nul_env(b"CORTEX_ORIGIN_TRACE_ID=   \0"), None);
+
+        let mut procargs = Vec::new();
+        procargs.extend_from_slice(&2i32.to_ne_bytes());
+        procargs.extend_from_slice(
+            b"/usr/bin/cortex\0\0\0cortex\0serve\0\0FOO=1\0CORTEX_ORIGIN_TRACE_ID=mac-trace-15\0\0",
+        );
+        assert_eq!(
+            parse_macos_procargs2_origin_trace(&procargs).unwrap().as_deref(),
+            Some("mac-trace-15")
+        );
+
+        let stat = "12345 (weird (proc) name) S 9876 12345 12345 0 -1";
+        assert_eq!(parse_linux_proc_stat_ppid(stat), Some(9876));
+    }
 
     #[test]
     fn privileged_human_peer_enforces_subagent_and_pid_guards() {
@@ -137,21 +154,11 @@ mod tests {
         };
         assert!(verify_privileged_human_peer(&self_creds, None).is_ok());
         assert!(verify_privileged_human_peer(&self_creds, Some("   ")).is_ok());
-
-        let err_sub = verify_privileged_human_peer(&self_creds, Some("trace-sub-1"))
-            .expect_err("subagent must fail");
+        let err_sub = verify_privileged_human_peer(&self_creds, Some("trace-sub-1")).unwrap_err();
         assert!(err_sub.contains("SelfCorroborationForbidden"));
-
-        let pid0 = PeerCredentials {
-            uid: current_euid(),
-            pid: Some(0),
-        };
-        assert!(verify_privileged_human_peer(&pid0, None).is_err());
-
-        let dead_pid = PeerCredentials {
-            uid: current_euid(),
-            pid: Some(i32::MAX as u32),
-        };
-        assert!(verify_privileged_human_peer(&dead_pid, None).is_err());
+        assert!(verify_privileged_human_peer(&PeerCredentials { uid: current_euid(), pid: None }, None).is_err());
+        assert!(verify_privileged_human_peer(&PeerCredentials { uid: current_euid(), pid: Some(0) }, None).is_err());
+        assert!(verify_privileged_human_peer(&PeerCredentials { uid: current_euid(), pid: Some(i32::MAX as u32) }, None).is_err());
+        assert_eq!(inspect_peer_process_origin_trace(std::process::id()), PeerTraceInspection::Clean);
     }
 }

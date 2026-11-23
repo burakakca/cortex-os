@@ -373,6 +373,8 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
         serde_json::to_string_pretty(&json!({
             "generator_agent_id": "critic-rule-gen",
             "blind_tester_agent_id": "blind-red-team",
+            "blind_rule_description": "Never trust raw client tenant header; always call verify_session_tenant.",
+            "observed_description": "Never trust raw client tenant header; always call verify_session_tenant.",
             "rule_yaml": "id: forbid-unverified-tenant\nlanguage: Rust\nrule:\n  pattern: trust_raw_tenant($X)\nmessage: Never trust raw client tenant header.\n",
             "must_catch": [
                 "fn h1() { trust_raw_tenant(req); }",
@@ -386,7 +388,30 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
         .unwrap(),
     )
     .unwrap();
+    // `#36`: Subagent self-corroboration (`CORTEX_ORIGIN_TRACE_ID` set) MUST fail closed with EXIT 78!
+    let subagent_synth_out = Command::new(cortex_bin_path())
+        .env("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-36")
+        .args([
+            "critic",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--synthesize-rule",
+            bundle_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .expect("run cortex critic --synthesize-rule as subagent");
+    assert_eq!(
+        subagent_synth_out.status.code(),
+        Some(CanonicalExitCode::PolicyTamperDetected.code() as i32),
+        "subagent must be blocked from critic --synthesize-rule (#36): stdout={} stderr={}",
+        String::from_utf8_lossy(&subagent_synth_out.stdout),
+        String::from_utf8_lossy(&subagent_synth_out.stderr)
+    );
+    assert!(!ws.join(".cortex/rules/forbid-unverified-tenant.yml").exists());
+
     let synth_out = Command::new(cortex_bin_path())
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
         .args([
             "critic",
             "--workspace",
@@ -938,6 +963,56 @@ echo "SEATBELT_17_SECRETS_BLOCKED_OK"
             outcome.exit_code, outcome.stdout, outcome.stderr
         );
         assert!(outcome.stdout.contains("SEATBELT_17_SECRETS_BLOCKED_OK"));
+
+        // `#34`: Verify embedded Seatbelt profile denies `~/.config/opencode`, `~/.pi`, and custom
+        // `CORTEX_HOME` AND `cortex scip index --direct` strips host secret env vars (`env_clear`).
+        let custom_cortex_home = raw_root.join("custom-cortex-home");
+        fs::create_dir_all(fake_home.join(".config/opencode")).unwrap();
+        fs::write(fake_home.join(".config/opencode/auth.json"), "OPENCODE_SECRET").unwrap();
+        fs::create_dir_all(fake_home.join(".pi")).unwrap();
+        fs::write(fake_home.join(".pi/auth.json"), "PI_SECRET").unwrap();
+        fs::create_dir_all(&custom_cortex_home).unwrap();
+        fs::write(custom_cortex_home.join("custom_secret.key"), "CUSTOM_CH_SECRET").unwrap();
+
+        let hardened_cmd = r#"set -eu
+if [ -n "${ANTHROPIC_API_KEY:-}" ] || [ -n "${PGPASSWORD:-}" ]; then
+  echo "LEAKED_HOST_ENV" >&2
+  exit 94
+fi
+for secret in "$HOME/.config/opencode/auth.json" "$HOME/.pi/auth.json" "$CORTEX_HOME/snapshot.key" "$CORTEX_HOME/custom_secret.key"; do
+  if cat "$secret" >/dev/null 2>&1; then
+    echo "LEAKED_HARDENED_PATH:$secret" >&2
+    exit 95
+  fi
+done
+echo "SEATBELT_34_HARDENED_OK"
+"#;
+        let hardened_out = Command::new(cortex_bin_path())
+            .env("HOME", &fake_home)
+            .env("CORTEX_HOME", &custom_cortex_home)
+            .env("ANTHROPIC_API_KEY", "sk-ant-host-secret-34")
+            .env("PGPASSWORD", "pg-host-secret-34")
+            .args([
+                "scip",
+                "index",
+                "--direct",
+                "--offline",
+                "--workspace",
+                fake_ws.to_str().unwrap(),
+                "--cortex-home",
+                custom_cortex_home.to_str().unwrap(),
+                "--cmd",
+                hardened_cmd,
+            ])
+            .output()
+            .expect("run hardened scip index --direct");
+        assert!(
+            hardened_out.status.success(),
+            "hardened #34 Seatbelt probe failed (code={:?}): stdout={} stderr={}",
+            hardened_out.status.code(),
+            String::from_utf8_lossy(&hardened_out.stdout),
+            String::from_utf8_lossy(&hardened_out.stderr)
+        );
     }
 
     dirs.cleanup_ephemeral_tmp();

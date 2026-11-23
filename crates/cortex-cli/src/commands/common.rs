@@ -5,16 +5,16 @@
 
 use crate::exit_codes::CanonicalExitCode;
 use crate::ipc::{
-    ensure_ws_cap_token_at_path, normalize_constitution_project_namespace,
+    current_euid, ensure_ws_cap_token_at_path, normalize_constitution_project_namespace,
     workspace_namespace_from_token_path,
 };
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
-use cortex_core::{Constitution, CortexEngine};
+use cortex_core::{Constitution, CortexEngine, is_ci_protected_tamper_path};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
 pub fn resolve_workspace_or_cwd(explicit: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -31,10 +31,10 @@ pub fn resolve_home_dir_opt() -> Option<PathBuf> {
 }
 
 pub fn resolve_cortex_home_dir() -> PathBuf {
-    if let Some(ch) = std::env::var_os("CORTEX_HOME") {
-        if !ch.is_empty() {
-            return PathBuf::from(ch);
-        }
+    if let Some(ch) = std::env::var_os("CORTEX_HOME")
+        && !ch.is_empty()
+    {
+        return PathBuf::from(ch);
     }
     if let Some(home) = resolve_home_dir_opt() {
         return home.join(".cortex");
@@ -43,13 +43,322 @@ pub fn resolve_cortex_home_dir() -> PathBuf {
 }
 
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
-    if !dir.exists() {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
+    match fs::symlink_metadata(dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(dir)?;
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        }
+        Err(e) => Err(e),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!("refusing symlink or non-directory path: {}", dir.display()),
+                ));
+            }
+            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+        }
     }
-    fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+}
+
+fn ensure_private_dir_for_db_parent(parent: &Path) -> io::Result<()> {
+    if let Ok(meta) = fs::metadata(parent) {
+        if !meta.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("database parent is not a directory: {}", parent.display()),
+            ));
+        }
+        // Allow shared root-owned sticky temp roots (`/tmp`, `/private/tmp`) without `chmod`.
+        if meta.uid() == 0 && (meta.mode() & 0o1000) != 0 {
+            return Ok(());
+        }
+        if meta.uid() != current_euid() {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!("database parent owned by foreign UID: {}", parent.display()),
+            ));
+        }
+    }
+    ensure_private_dir(parent)
+}
+
+pub fn resolve_cortex_db_path_no_create(explicit_db: Option<&Path>) -> PathBuf {
+    match explicit_db {
+        Some(p) => p.to_path_buf(),
+        None => resolve_cortex_home_dir().join("cortex.sqlite"),
+    }
+}
+
+pub fn resolve_canonical_preserving_tail(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty()
+        || path.to_string_lossy().contains('\0')
+        || path.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return None;
+    }
+    let mut cur = path;
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        if let Ok(canon) = fs::canonicalize(cur) {
+            let mut out = canon;
+            for seg in tail.into_iter().rev() {
+                out.push(seg);
+            }
+            return Some(out);
+        }
+        tail.push(cur.file_name()?);
+        cur = cur.parent()?;
+    }
+}
+
+fn find_enclosing_project_roots(start: &Path) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut cur = start.to_path_buf();
+    for _ in 0..32 {
+        let has_marker = [".git", "_genesis", ".cortex"].iter().any(|m| {
+            fs::symlink_metadata(cur.join(m)).is_ok_and(|meta| !meta.file_type().is_symlink())
+        });
+        if has_marker {
+            roots.push(cur.clone());
+            if let Ok(c) = fs::canonicalize(&cur)
+                && !roots.contains(&c)
+            {
+                roots.push(c);
+            }
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    roots
+}
+
+fn is_system_temp_root(p: &Path) -> bool {
+    let s = p.to_string_lossy();
+    if matches!(
+        s.as_ref(),
+        "/" | "/tmp" | "/private" | "/private/tmp" | "/var" | "/var/folders" | "/private/var" | "/private/var/folders"
+    ) {
+        return true;
+    }
+    let sys_tmp = std::env::temp_dir();
+    p == sys_tmp || fs::canonicalize(&sys_tmp).is_ok_and(|ct| p == ct)
+}
+
+fn common_path_ancestor(a: &Path, b: &Path) -> Option<PathBuf> {
+    let mut out = PathBuf::new();
+    for (ca, cb) in a.components().zip(b.components()) {
+        if ca == cb {
+            out.push(ca.as_os_str());
+        } else {
+            break;
+        }
+    }
+    (!out.as_os_str().is_empty()).then_some(out)
+}
+
+fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
+    let p_comps: Vec<String> = path
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    let pre_comps: Vec<String> = prefix
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+        .collect();
+    !pre_comps.is_empty() && p_comps.len() >= pre_comps.len() && p_comps[..pre_comps.len()] == pre_comps[..]
+}
+
+fn is_protected_home_output_path(canon_target: &Path) -> bool {
+    let Some(home) = resolve_home_dir_opt() else {
+        return false;
+    };
+    let mut home_roots = vec![home.clone()];
+    if let Ok(ch) = fs::canonicalize(&home)
+        && !home_roots.contains(&ch)
+    {
+        home_roots.push(ch);
+    }
+    for hr in &home_roots {
+        if !path_starts_with_ci(canon_target, hr) {
+            continue;
+        }
+        let hr_len = hr.components().count();
+        let rest: Vec<String> = canon_target
+            .components()
+            .skip(hr_len)
+            .map(|c| c.as_os_str().to_string_lossy().to_ascii_lowercase())
+            .collect();
+        let Some(first) = rest.first() else {
+            return true;
+        };
+        if matches!(
+            first.as_str(),
+            ".cortex" | ".gemini" | ".pi" | ".ssh" | ".aws" | ".gnupg" | ".kube"
+                | ".netrc" | ".npmrc" | ".docker" | ".env" | ".git-credentials" | ".pypirc"
+        ) || (first.starts_with(".env.") && !cortex_core::is_env_template_filename(first))
+            || (first == ".config"
+                && rest.get(1).is_some_and(|s| matches!(s.as_str(), "opencode" | "gh" | "gcloud")))
+            || (first == "library" && rest.get(1).is_some_and(|s| s == "keychains"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Validate a CLI output path against traversal (`..`), symlinked components, `$HOME` secrets,
+/// and SSOT `cortex_core::governance_paths` relative to workspace / Git / cwd roots (`EXIT 78`).
+pub fn validate_safe_cli_output_path(
+    target: &Path,
+    ws_opt: Option<&Path>,
+) -> Result<PathBuf, (ExitCode, String)> {
+    let tamper = |msg: String| (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), msg);
+    if target.as_os_str().is_empty()
+        || target.to_string_lossy().contains('\0')
+        || target.components().any(|c| matches!(c, Component::ParentDir))
+    {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: unsafe output path `{}`",
+            target.display()
+        )));
+    }
+    let cwd = std::env::current_dir().map_err(|e| {
+        (
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
+            format!("failed reading current_dir: {e}"),
+        )
+    })?;
+    let abs_raw = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        cwd.join(target)
+    };
+
+    // Reject any symlinked ancestor or leaf component (excluding macOS `/tmp`, `/var`, `/private` OS mounts).
+    let mut ancestors = Vec::new();
+    let mut cur = Some(abs_raw.as_path());
+    while let Some(p) = cur {
+        if matches!(p.to_str(), Some("/" | "/tmp" | "/var" | "/private")) {
+            break;
+        }
+        ancestors.push(p.to_path_buf());
+        cur = p.parent();
+    }
+    ancestors.reverse();
+    for anc in &ancestors {
+        match fs::symlink_metadata(anc) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(tamper(format!(
+                    "POLICY_TAMPER_DETECTED: failed lstat on `{}`: {e}",
+                    anc.display()
+                )));
+            }
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(tamper(format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlink component `{}`",
+                    anc.display()
+                )));
+            }
+            Ok(meta) if anc != &abs_raw && !meta.is_dir() => {
+                return Err(tamper(format!(
+                    "POLICY_TAMPER_DETECTED: non-directory ancestor `{}`",
+                    anc.display()
+                )));
+            }
+            Ok(_) => {}
+        }
+    }
+
+    let canon_target = resolve_canonical_preserving_tail(&abs_raw).ok_or_else(|| {
+        tamper(format!(
+            "POLICY_TAMPER_DETECTED: failed canonicalizing output path `{}`",
+            target.display()
+        ))
+    })?;
+
+    let raw_str = target.to_string_lossy();
+    let canon_str = canon_target.to_string_lossy();
+    if is_ci_protected_tamper_path(&raw_str)
+        || is_ci_protected_tamper_path(&canon_str)
+        || is_protected_home_output_path(&canon_target)
+    {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: refusing protected output path `{}`",
+            target.display()
+        )));
+    }
+
+    let canon_comps: Vec<String> = canon_target
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if canon_comps
+        .windows(2)
+        .any(|w| w[0] == ".github" && w[1] == "workflows")
+    {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: refusing `.github/workflows` output path `{}`",
+            target.display()
+        )));
+    }
+
+    let mut roots: Vec<PathBuf> = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if !roots.contains(&p) {
+            roots.push(p);
+        }
+    };
+    if let Some(ws) = ws_opt {
+        push_root(ws.to_path_buf());
+        if let Ok(c) = fs::canonicalize(ws) {
+            push_root(c.clone());
+            for r in find_enclosing_project_roots(&c) {
+                push_root(r);
+            }
+        }
+        for r in find_enclosing_project_roots(ws) {
+            push_root(r);
+        }
+    }
+    push_root(cwd.clone());
+    if let Ok(canon_cwd) = fs::canonicalize(&cwd) {
+        push_root(canon_cwd.clone());
+        for r in find_enclosing_project_roots(&canon_cwd) {
+            push_root(r);
+        }
+        if let Some(anc) = common_path_ancestor(&canon_cwd, &canon_target)
+            && !is_system_temp_root(&anc)
+            && anc.components().count() >= 3
+        {
+            push_root(anc);
+        }
+    }
+    for r in find_enclosing_project_roots(&canon_target) {
+        push_root(r);
+    }
+
+    for root in &roots {
+        if let Ok(rel) = canon_target.strip_prefix(root) {
+            let rel_s = rel.to_string_lossy();
+            if !rel_s.is_empty() && is_ci_protected_tamper_path(&rel_s) {
+                return Err(tamper(format!(
+                    "POLICY_TAMPER_DETECTED: refusing protected workspace output path `{}`",
+                    target.display()
+                )));
+            }
+        }
+    }
+
+    Ok(canon_target)
 }
 
 pub fn check_not_shallow_repo(workspace: &Path) -> Result<(), CanonicalExitCode> {
@@ -69,12 +378,11 @@ pub fn resolve_workspace_namespace(workspace: &Path, explicit_ns: Option<&str>) 
     if let Some(ns) = explicit_ns.map(str::trim).filter(|s| !s.is_empty()) {
         return ns.to_string();
     }
-    if let Ok((doc, true)) = Constitution::load_from_workspace(workspace) {
-        if let Some(ref pid) = doc.project_id {
-            if let Some(logical) = normalize_constitution_project_namespace(pid) {
-                return logical;
-            }
-        }
+    if let Ok((doc, true)) = Constitution::load_from_workspace(workspace)
+        && let Some(ref pid) = doc.project_id
+        && let Some(logical) = normalize_constitution_project_namespace(pid)
+    {
+        return logical;
     }
     if let Ok((_canon_root, token_path)) = resolve_cortex_git_token_path(workspace) {
         let _ = ensure_ws_cap_token_at_path(&token_path);
@@ -93,10 +401,11 @@ pub fn resolve_workspace_namespace(workspace: &Path, explicit_ns: Option<&str>) 
 pub fn resolve_cortex_db_path(explicit_db: Option<PathBuf>) -> Result<PathBuf, String> {
     match explicit_db {
         Some(p) => {
-            if let Some(parent) = p.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = ensure_private_dir(parent);
-                }
+            if let Some(parent) = p.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                ensure_private_dir_for_db_parent(parent)
+                    .map_err(|e| format!("failed preparing DB directory {}: {e}", parent.display()))?;
             }
             Ok(p)
         }
@@ -124,10 +433,12 @@ pub fn open_local_cli_engine_with_code_db(
         .unwrap_or_else(resolve_cortex_home_dir);
     let code_db_path = match explicit_code_db {
         Some(cp) => {
-            if let Some(parent) = cp.parent() {
-                if !parent.as_os_str().is_empty() {
-                    let _ = ensure_private_dir(parent);
-                }
+            if let Some(parent) = cp.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                ensure_private_dir_for_db_parent(parent).map_err(|e| {
+                    format!("failed preparing code DB directory {}: {e}", parent.display())
+                })?;
             }
             cp
         }

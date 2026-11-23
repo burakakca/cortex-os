@@ -502,7 +502,11 @@ pub fn sync_markdown_dir_readonly(
         if meta.file_type().is_symlink() || !meta.file_type().is_file() {
             continue;
         }
-        if path.extension().and_then(|e| e.to_str()) == Some("md") {
+        if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        {
             md_paths.push(path);
         }
     }
@@ -680,7 +684,10 @@ pub fn stamp_staged_adr_files(
         _ => staged
             .iter()
             .filter(|p| {
-                p.ends_with(".md")
+                Path::new(p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
                     && (p.starts_with("_cortex/")
                         || p.starts_with("docs/adr/")
                         || p.starts_with("adr/"))

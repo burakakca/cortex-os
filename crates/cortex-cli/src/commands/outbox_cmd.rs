@@ -1,4 +1,8 @@
-//! `cortex outbox list|resolve` and `cortex feedback --from-sarif` CLI handlers.
+//! `cortex outbox list|resolve` and `cortex feedback --from-sarif` CLI handlers (`#37`).
+//!
+//! Enforces `SelfCorroborationForbidden` (`CORTEX_ORIGIN_TRACE_ID` -> `EXIT 78`) across all
+//! `outbox` and `feedback` subcommands, workspace namespace scoping + `local_only` payload
+//! redaction on `outbox list`, and transactional `--note` persistence on `outbox resolve`.
 
 #![forbid(unsafe_code)]
 
@@ -8,161 +12,289 @@ use super::common::{
 };
 use crate::cli::{FeedbackArgs, OutboxArgs, OutboxSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::resolve_client_egress_mode;
 use crate::runtime_init::active_quant_profile_id;
 use crate::serve::monotonic_iso8601_utc;
+use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use cortex_core::db::enqueue_outbox_with_inherited_sensitivity;
 use cortex_core::{
     EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, SqlitePool, StageStatus,
 };
-use rusqlite::params;
+use rusqlite::{params, OptionalExtension, TransactionBehavior};
 use serde_json::{json, Value};
 use std::process::ExitCode;
 
+fn reject_if_origin_trace_set(cmd_label: &str) -> Option<ExitCode> {
+    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
+        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    {
+        eprintln!(
+            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is non-empty; subagent sessions cannot run `{cmd_label}`."
+        );
+        return Some(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    }
+    None
+}
+
 pub fn run_outbox_cli(args: OutboxArgs) -> ExitCode {
+    if let Some(code) = reject_if_origin_trace_set("cortex outbox") {
+        return code;
+    }
     match args.action {
         OutboxSubcommand::List {
             status,
             limit,
-            workspace: _,
+            workspace,
             db,
             json,
-        } => {
-            let db_path = match resolve_cortex_db_path(db) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-                }
-            };
-            let pool = match SqlitePool::open_cortex(&db_path, 1) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("failed opening {}: {e}", db_path.display());
-                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-                }
-            };
-            let conn = match pool.acquire() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("pool acquire failed: {e}");
-                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-                }
-            };
-            let status_norm = status.trim().to_ascii_uppercase();
-            let lim = limit.clamp(1, 500) as i64;
-            let sql = if status_norm == "ALL" {
-                "SELECT outbox_id, namespace, event_type, status, sensitivity, payload_json, created_at FROM outbox_queue ORDER BY created_at DESC LIMIT ?1"
-            } else {
-                "SELECT outbox_id, namespace, event_type, status, sensitivity, payload_json, created_at FROM outbox_queue WHERE status = ?2 ORDER BY created_at DESC LIMIT ?1"
-            };
-            let mut stmt = match conn.prepare(sql) {
-                Ok(s) => s,
-                Err(e) => {
-                    eprintln!("outbox query failed: {e}");
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
-            };
-            let map_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
-                Ok(json!({
-                    "outbox_id": r.get::<_, String>(0)?,
-                    "namespace": r.get::<_, String>(1)?,
-                    "event_type": r.get::<_, String>(2)?,
-                    "status": r.get::<_, String>(3)?,
-                    "sensitivity": r.get::<_, String>(4)?,
-                    "payload_json": r.get::<_, String>(5)?,
-                    "created_at": r.get::<_, String>(6)?,
-                }))
-            };
-            let items: Vec<Value> = if status_norm == "ALL" {
-                stmt.query_map(params![lim], map_fn)
-                    .and_then(Iterator::collect)
-                    .unwrap_or_default()
-            } else {
-                stmt.query_map(params![lim, status_norm], map_fn)
-                    .and_then(Iterator::collect)
-                    .unwrap_or_default()
-            };
-            if json {
-                println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
-            } else {
-                println!("cortex outbox list: {} item(s)", items.len());
-                for item in &items {
-                    println!(
-                        "  - [{} / {}] {} ({})",
-                        item["outbox_id"].as_str().unwrap_or(""),
-                        item["status"].as_str().unwrap_or(""),
-                        item["event_type"].as_str().unwrap_or(""),
-                        item["created_at"].as_str().unwrap_or("")
-                    );
-                }
-            }
-            ExitCode::from(EXIT_OK)
-        }
+        } => run_outbox_list(status, limit, workspace, db, json),
         OutboxSubcommand::Resolve {
             outbox_id,
             status,
-            note: _,
+            note,
             db,
             json,
-        } => {
-            let db_path = match resolve_cortex_db_path(db) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("{e}");
-                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        } => run_outbox_resolve(outbox_id, status, note, db, json),
+    }
+}
+
+fn run_outbox_list(
+    status: String,
+    limit: usize,
+    workspace: Option<std::path::PathBuf>,
+    db: Option<std::path::PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let ns = resolve_workspace_namespace(&ws, None);
+    let egress = resolve_client_egress_mode(
+        std::env::var("CORTEX_EGRESS_MODE").ok().as_deref(),
+        false,
+    );
+
+    let db_path = match resolve_cortex_db_path(db) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let pool = match SqlitePool::open_cortex(&db_path, 1) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("failed opening {}: {e}", db_path.display());
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let conn = match pool.acquire() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("pool acquire failed: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+
+    let status_norm = status.trim().to_ascii_uppercase();
+    let lim = limit.clamp(1, 500) as i64;
+    let sql = if status_norm == "ALL" {
+        "SELECT outbox_id, namespace, event_type, status, sensitivity, payload_json, created_at
+         FROM outbox_queue
+         WHERE namespace = ?1
+         ORDER BY created_at DESC
+         LIMIT ?2"
+    } else {
+        "SELECT outbox_id, namespace, event_type, status, sensitivity, payload_json, created_at
+         FROM outbox_queue
+         WHERE namespace = ?1 AND status = ?3
+         ORDER BY created_at DESC
+         LIMIT ?2"
+    };
+    let mut stmt = match conn.prepare(sql) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("outbox query failed: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    let map_fn = |r: &rusqlite::Row<'_>| -> rusqlite::Result<Value> {
+        let sens_raw: String = r.get(4)?;
+        let raw_payload: String = r.get(5)?;
+        let parsed_sens = sens_raw.parse::<Sensitivity>().unwrap_or(Sensitivity::LocalOnly);
+        let allowed = parsed_sens.is_allowed_for_egress(egress);
+        let safe_payload = if allowed {
+            raw_payload
+        } else {
+            json!({ "redacted": true, "reason": "local_only" }).to_string()
+        };
+        Ok(json!({
+            "outbox_id": r.get::<_, String>(0)?,
+            "namespace": r.get::<_, String>(1)?,
+            "event_type": r.get::<_, String>(2)?,
+            "status": r.get::<_, String>(3)?,
+            "sensitivity": sens_raw,
+            "payload_json": safe_payload,
+            "payload_redacted": !allowed,
+            "created_at": r.get::<_, String>(6)?,
+        }))
+    };
+
+    let items: Vec<Value> = if status_norm == "ALL" {
+        stmt.query_map(params![ns, lim], map_fn)
+            .and_then(Iterator::collect)
+            .unwrap_or_default()
+    } else {
+        stmt.query_map(params![ns, lim, status_norm], map_fn)
+            .and_then(Iterator::collect)
+            .unwrap_or_default()
+    };
+
+    if emit_json {
+        println!("{}", serde_json::to_string_pretty(&items).unwrap_or_default());
+    } else {
+        println!("cortex outbox list: {} item(s)", items.len());
+        for item in &items {
+            println!(
+                "  - [{} / {}] {} ({})",
+                item["outbox_id"].as_str().unwrap_or(""),
+                item["status"].as_str().unwrap_or(""),
+                item["event_type"].as_str().unwrap_or(""),
+                item["created_at"].as_str().unwrap_or("")
+            );
+        }
+    }
+    ExitCode::from(EXIT_OK)
+}
+
+fn run_outbox_resolve(
+    outbox_id: String,
+    status: String,
+    note: Option<String>,
+    db: Option<std::path::PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let db_path = match resolve_cortex_db_path(db) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let pool = match SqlitePool::open_cortex(&db_path, 1) {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("failed opening {}: {e}", db_path.display());
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let mut conn = match pool.acquire() {
+        Ok(c) => c,
+        Err(e) => {
+            eprintln!("pool acquire failed: {e}");
+            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        }
+    };
+    let target_status = match status.trim().to_ascii_uppercase().as_str() {
+        "COMPLETED" | "RESOLVED" | "ACCEPTED" => "COMPLETED",
+        "FAILED" | "REJECTED" | "DISMISSED" => "FAILED",
+        other => {
+            eprintln!(
+                "invalid outbox resolution status '{other}' (expected COMPLETED or FAILED)"
+            );
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let note_clean = note
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+    let now_iso = monotonic_iso8601_utc();
+
+    let res = (|| -> rusqlite::Result<bool> {
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let existing_payload: Option<String> = tx
+            .query_row(
+                "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1",
+                params![outbox_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let Some(raw_payload) = existing_payload else {
+            return Ok(false);
+        };
+        let updated = if let Some(ref note_text) = note_clean {
+            let new_payload = match serde_json::from_str::<Value>(&raw_payload) {
+                Ok(Value::Object(mut obj)) => {
+                    obj.insert("resolution_note".to_string(), json!(note_text));
+                    obj.insert("resolved_at".to_string(), json!(now_iso));
+                    Value::Object(obj).to_string()
                 }
+                Ok(other) => json!({
+                    "original_payload": other,
+                    "resolution_note": note_text,
+                    "resolved_at": now_iso,
+                })
+                .to_string(),
+                Err(_) => json!({
+                    "original_payload": raw_payload,
+                    "resolution_note": note_text,
+                    "resolved_at": now_iso,
+                })
+                .to_string(),
             };
-            let pool = match SqlitePool::open_cortex(&db_path, 1) {
-                Ok(p) => p,
-                Err(e) => {
-                    eprintln!("failed opening {}: {e}", db_path.display());
-                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-                }
-            };
-            let conn = match pool.acquire() {
-                Ok(c) => c,
-                Err(e) => {
-                    eprintln!("pool acquire failed: {e}");
-                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-                }
-            };
-            let target_status = match status.trim().to_ascii_uppercase().as_str() {
-                "COMPLETED" | "RESOLVED" | "ACCEPTED" => "COMPLETED",
-                "FAILED" | "REJECTED" | "DISMISSED" => "FAILED",
-                other => {
-                    eprintln!(
-                        "invalid outbox resolution status '{other}' (expected COMPLETED or FAILED)"
-                    );
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
-            };
-            let now_iso = monotonic_iso8601_utc();
-            match conn.execute(
+            tx.execute(
+                "UPDATE outbox_queue SET status = ?2, payload_json = ?3, updated_at = ?4 WHERE outbox_id = ?1",
+                params![outbox_id, target_status, new_payload, now_iso],
+            )?
+        } else {
+            tx.execute(
                 "UPDATE outbox_queue SET status = ?2, updated_at = ?3 WHERE outbox_id = ?1",
                 params![outbox_id, target_status, now_iso],
-            ) {
-                Ok(0) => {
-                    eprintln!("cortex outbox resolve: unknown outbox_id '{outbox_id}'");
-                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-                }
-                Ok(_) => {
-                    if json {
-                        println!("{}", json!({ "outbox_id": outbox_id, "status": target_status }));
-                    } else {
-                        println!("cortex outbox resolve: {outbox_id} -> {target_status}");
-                    }
-                    ExitCode::from(EXIT_OK)
-                }
-                Err(e) => {
-                    eprintln!("cortex outbox resolve failed: {e}");
-                    ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-                }
+            )?
+        };
+        tx.commit()?;
+        Ok(updated > 0)
+    })();
+
+    match res {
+        Ok(false) => {
+            eprintln!("cortex outbox resolve: unknown outbox_id '{outbox_id}'");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        }
+        Ok(true) => {
+            if emit_json {
+                println!(
+                    "{}",
+                    json!({
+                        "outbox_id": outbox_id,
+                        "status": target_status,
+                        "note": note_clean,
+                        "updated_at": now_iso,
+                    })
+                );
+            } else {
+                println!("cortex outbox resolve: {outbox_id} -> {target_status}");
             }
+            ExitCode::from(EXIT_OK)
+        }
+        Err(e) => {
+            eprintln!("cortex outbox resolve failed: {e}");
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
     }
 }
 
 pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
+    if let Some(code) = reject_if_origin_trace_set("cortex feedback") {
+        return code;
+    }
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {

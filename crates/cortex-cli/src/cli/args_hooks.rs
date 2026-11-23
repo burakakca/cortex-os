@@ -77,6 +77,8 @@ pub enum HookCursorEvent {
     BeforePrompt,
     #[value(name = "before-shell")]
     BeforeShell,
+    #[value(name = "pre-tool-use")]
+    PreToolUse,
     #[value(name = "stop")]
     Stop,
 }

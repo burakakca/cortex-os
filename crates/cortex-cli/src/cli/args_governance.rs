@@ -51,7 +51,7 @@ pub struct DecideArgs {
     pub body: String,
     #[arg(long, default_value = "two_way_door")]
     pub reversibility: String,
-    #[arg(long, default_value = "shareable")]
+    #[arg(long, default_value = "local_only")]
     pub sensitivity: String,
     #[arg(long)]
     pub uid: Option<String>,
@@ -70,13 +70,19 @@ pub struct ApproveArgs {
     pub mutation_id: String,
     #[arg(long, default_value = "local_human_cli")]
     pub reviewer: String,
-    /// Override required M-of-N distinct human quorum count for this approval.
+    /// Optional Ed25519 SSHSIG armor string or path to a `.sig` file over canonical HITL approval payload.
+    #[arg(long)]
+    pub sig: Option<String>,
+    /// Optional Ed25519 SSH private key path used to sign the canonical HITL approval payload via `ssh-keygen -Y sign`.
+    #[arg(long = "sign-key")]
+    pub sign_key: Option<PathBuf>,
+    /// Optional minimum M-of-N distinct human quorum count (can ONLY raise, never lower, `_genesis/maintainers.toml` quorum).
     #[arg(long)]
     pub quorum: Option<usize>,
     #[arg(long)]
     pub note: Option<String>,
-    /// Target sensitivity when promoting `PROMOTE_TEACH_RULE` (`shareable`, `local_only`, or `public`).
-    #[arg(long, default_value = "shareable")]
+    /// Target sensitivity when promoting `PROMOTE_TEACH_RULE` (`local_only` default, `shareable`, or `public`).
+    #[arg(long, default_value = "local_only")]
     pub sensitivity: String,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
@@ -127,7 +133,7 @@ pub enum AdrSubcommand {
     /// Promote an external `PROVISIONAL` ADR (by UID or `.md` path) to `HUMAN_VERIFIED` after human presence check.
     Adopt {
         uid: String,
-        #[arg(long, default_value = "shareable")]
+        #[arg(long, default_value = "local_only")]
         sensitivity: String,
         #[arg(long)]
         workspace: Option<PathBuf>,

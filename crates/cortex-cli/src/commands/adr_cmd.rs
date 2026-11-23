@@ -5,6 +5,7 @@
 
 pub use super::adr_sync::sync_and_approve_locally_stamped_adr;
 
+use super::adr_sync::sync_and_approve_locally_stamped_adr_with_policy;
 use super::common::{open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd};
 use crate::adr::stamp_staged_adr_files_with_sig;
 use crate::cli::{AdrArgs, AdrSubcommand};
@@ -13,7 +14,11 @@ use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use crate::tty_challenge::{verify_human_tty_presence_for_db, CORTEX_ORIGIN_TRACE_ENV};
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::record_hitl_approval;
-use cortex_core::{CortexEngine, EpistemicStatus, HitlAction, IndexedNode, Sensitivity};
+use cortex_core::{
+    CortexEngine, EpistemicStatus, HitlAction, IndexedNode, MaintainersRegistry, Reversibility,
+    Sensitivity,
+};
+use rusqlite::TransactionBehavior;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -104,10 +109,40 @@ fn run_adr_stamp_cli(
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+
+    // `#2`: When `--db` is supplied, enforce `/dev/tty` 4-digit PIN AND fail-closed
+    // `_genesis/maintainers.toml` loading BEFORE mutating staged Markdown files or SQLite.
+    let db_gate: Option<(String, Option<MaintainersRegistry>)> = if explicit_db.is_some() {
+        let verified_channel = match verify_human_tty_presence_for_db(
+            "cortex adr stamp --staged --db",
+            &ws.display().to_string(),
+            explicit_db.as_deref(),
+            false,
+        ) {
+            Ok(ch) => ch,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+        let reg_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+            Ok(r) => r,
+            Err(e) => {
+                eprintln!(
+                    "POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}"
+                );
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+        Some((verified_channel, reg_opt))
+    } else {
+        None
+    };
+
     let now_iso = monotonic_iso8601_utc();
     match stamp_staged_adr_files_with_sig(&ws, &now_iso, signer.as_deref(), sign_key.as_deref()) {
         Ok(report) => {
-            if explicit_db.is_some() {
+            if let Some((verified_channel, reg_opt)) = db_gate {
                 let engine = match open_local_cli_engine(explicit_db) {
                     Ok(eng) => eng,
                     Err(e) => {
@@ -118,15 +153,21 @@ fn run_adr_stamp_cli(
                 let ns = resolve_workspace_namespace(&ws, None);
                 for item in &report.stamped {
                     let md_full_path = ws.join(&item.relative_path);
-                    if let Err(e) = sync_and_approve_locally_stamped_adr(
+                    if let Err(e) = sync_and_approve_locally_stamped_adr_with_policy(
                         &engine,
                         &md_full_path,
                         &item.uid,
                         &ns,
                         &now_iso,
+                        &verified_channel,
+                        reg_opt.as_ref(),
                     ) {
                         eprintln!("cortex adr stamp --db sync failed for {}: {e}", item.uid);
-                        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                        return if e.contains("POLICY_TAMPER_DETECTED") {
+                            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+                        } else {
+                            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+                        };
                     }
                 }
                 let _ = engine.persist_snapshot();
@@ -198,6 +239,13 @@ fn run_adr_adopt_cli(
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    let reg_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
     let engine = match open_local_cli_engine(explicit_db) {
         Ok(eng) => eng,
         Err(e) => {
@@ -217,52 +265,99 @@ fn run_adr_adopt_cli(
     };
 
     let adopt_res = (|| -> Result<cortex_core::NodeRecord, String> {
-        let conn = engine.cortex_pool().acquire().map_err(|e| e.to_string())?;
-        let existing = cortex_core::db::get_node_by_uid(&conn, &target_uid)
-            .map_err(|e| e.to_string())?
-            .ok_or_else(|| format!("ADR node '{target_uid}' not found"))?;
-        let promo_ts = monotonic_iso8601_after(&existing.valid_from);
-        let mut_id = format!("HITL-ADOPT-{}", short_nonce_hex());
-
-        if existing.epistemic_status == EpistemicStatus::Provisional {
-            cortex_core::db::request_hitl_mutation(
-                &conn,
-                &mut_id,
-                &existing.uid,
-                existing.rev_seq,
-                HitlAction::PromoteTeachRule,
-                "local_human_adr_adopt",
-                "Adopted external ADR via `cortex adr adopt`",
-                &promo_ts,
-            )
-            .map_err(|e| e.to_string())?;
-            cortex_core::db::approve_hitl_mutation(&conn, &mut_id, &promo_ts)
+        let mut conn = engine.cortex_pool().acquire().map_err(|e| e.to_string())?;
+        let (rec, promo_ts, promoted) = {
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            conn.execute(
-                "UPDATE nodes
-                 SET epistemic_status = 'HUMAN_VERIFIED',
-                     sensitivity = ?2,
-                     valid_from = ?3,
-                     change_reason = 'adr_adopted_by_human',
-                     updated_at = ?3
-                 WHERE uid = ?1 AND epistemic_status = 'PROVISIONAL'",
-                rusqlite::params![target_uid, target_sens.as_str(), promo_ts],
-            )
-            .map_err(|e| e.to_string())?;
-            let _ = record_hitl_approval(&conn, &mut_id, "local_human_cli", &verified_channel, None, &promo_ts);
-            let updated = cortex_core::db::get_node_by_uid(&conn, &target_uid)
+            let existing = cortex_core::db::get_node_by_uid(&tx, &target_uid)
                 .map_err(|e| e.to_string())?
-                .ok_or_else(|| "adopted node vanished".to_string())?;
-            let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
+                .ok_or_else(|| format!("ADR node '{target_uid}' not found"))?;
+            let promo_ts = monotonic_iso8601_after(&existing.valid_from);
+            let mut_id = format!("HITL-ADOPT-{}", short_nonce_hex());
+
+            if existing.epistemic_status == EpistemicStatus::Provisional {
+                let is_high_risk = existing.reversibility == Reversibility::OneWayDoor;
+                let req_quorum = reg_opt
+                    .as_ref()
+                    .map(|r| r.effective_quorum(is_high_risk, &now_iso))
+                    .unwrap_or(1);
+                cortex_core::db::request_hitl_mutation(
+                    &tx,
+                    &mut_id,
+                    &existing.uid,
+                    existing.rev_seq,
+                    HitlAction::PromoteTeachRule,
+                    "local_human_adr_adopt",
+                    "Adopted external ADR via `cortex adr adopt`",
+                    &promo_ts,
+                )
+                .map_err(|e| e.to_string())?;
+                let _ = record_hitl_approval(
+                    &tx,
+                    &mut_id,
+                    "local_human_tty",
+                    &verified_channel,
+                    None,
+                    &promo_ts,
+                )
+                .map_err(|e| e.to_string())?;
+                if req_quorum > 1 {
+                    tx.commit().map_err(|e| e.to_string())?;
+                    (existing, promo_ts, false)
+                } else {
+                    let changed = cortex_core::db::approve_hitl_mutation(&tx, &mut_id, &promo_ts)
+                        .map_err(|e| e.to_string())?;
+                    if changed != 1 {
+                        return Err(format!("approve_hitl_mutation affected {changed} rows"));
+                    }
+                    let rows = tx
+                        .execute(
+                            "UPDATE nodes
+                             SET epistemic_status = 'HUMAN_VERIFIED',
+                                 sensitivity = ?2,
+                                 valid_from = ?3,
+                                 change_reason = 'adr_adopted_by_human',
+                                 updated_at = ?3
+                             WHERE uid = ?1 AND rev_seq = ?4 AND epistemic_status = 'PROVISIONAL'",
+                            rusqlite::params![
+                                target_uid,
+                                target_sens.as_str(),
+                                promo_ts,
+                                existing.rev_seq
+                            ],
+                        )
+                        .map_err(|e| e.to_string())?;
+                    if rows != 1 {
+                        return Err(format!("adopt UPDATE affected {rows} rows"));
+                    }
+                    let updated = cortex_core::db::get_node_by_uid(&tx, &target_uid)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "adopted node vanished".to_string())?;
+                    tx.commit().map_err(|e| e.to_string())?;
+                    (updated, promo_ts, true)
+                }
+            } else {
+                let _ = record_hitl_approval(
+                    &tx,
+                    &mut_id,
+                    "local_human_tty",
+                    &verified_channel,
+                    None,
+                    &promo_ts,
+                );
+                tx.commit().map_err(|e| e.to_string())?;
+                (existing, promo_ts, false)
+            }
+        };
+        if promoted {
+            let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
             engine
                 .rcu()
-                .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &promo_ts)
+                .upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &promo_ts)
                 .map_err(|e| e.to_string())?;
-            Ok(updated)
-        } else {
-            let _ = record_hitl_approval(&conn, &mut_id, "local_human_cli", &verified_channel, None, &promo_ts);
-            Ok(existing)
         }
+        Ok(rec)
     })();
 
     match adopt_res {

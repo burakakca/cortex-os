@@ -1,4 +1,4 @@
-//! Zero-CDN embedded dark-mode HTML/CSS/JS SPA assets for `cortex ui`.
+//! Zero-CDN embedded dark-mode HTML/CSS/JS SPA assets for `cortex ui` (`#9`, `#10`).
 
 #![forbid(unsafe_code)]
 
@@ -40,7 +40,7 @@ th{color:var(--muted);font-size:12px}
   <div class="brand">CORTEX-OS Local Admin Console (127.0.0.1)</div>
   <div class="csrf-box">
     <label for="csrfInput" class="k">X-Cortex-CSRF:</label>
-    <input id="csrfInput" type="password" size="34" placeholder="Paste stdout CSRF token">
+    <input id="csrfInput" type="password" size="34" placeholder="Paste stdout CSRF token" autocomplete="off">
     <button id="saveCsrfBtn">Set Token</button>
     <button id="refreshBtn">Refresh</button>
   </div>
@@ -64,11 +64,11 @@ th{color:var(--muted);font-size:12px}
 
 pub const APP_JS: &str = r##"(() => {
   let activeTab = "overview";
-  let csrfToken = sessionStorage.getItem("cortex_csrf") || "";
+  // Keep CSRF token strictly in ephemeral JS closure memory (never Web Storage).
+  let csrfToken = "";
   const csrfInput = document.getElementById("csrfInput");
   const statusBar = document.getElementById("statusBar");
   const view = document.getElementById("view");
-  if (csrfToken) csrfInput.value = csrfToken;
 
   function showStatus(msg, isErr) {
     statusBar.textContent = msg;
@@ -106,7 +106,12 @@ pub const APP_JS: &str = r##"(() => {
   }
 
   async function apiGet(path) {
-    const res = await fetch(path, { headers: { "X-Cortex-CSRF": csrfToken } });
+    if (!csrfToken) throw new Error("Set X-Cortex-CSRF token from terminal stdout first.");
+    const res = await fetch(path, {
+      method: "GET",
+      credentials: "same-origin",
+      headers: { "X-Cortex-CSRF": csrfToken },
+    });
     if (!res.ok) throw new Error(await res.text());
     return res.json();
   }
@@ -115,6 +120,7 @@ pub const APP_JS: &str = r##"(() => {
     if (!csrfToken) throw new Error("Set X-Cortex-CSRF token from terminal stdout first.");
     const res = await fetch(path, {
       method: "POST",
+      credentials: "same-origin",
       headers: {
         "Content-Type": "application/json",
         "X-Cortex-CSRF": csrfToken,
@@ -128,10 +134,16 @@ pub const APP_JS: &str = r##"(() => {
 
   async function handleHitlAction(mutationId, isReject) {
     try {
-      const ch = await apiPost("/api/hitl/challenge", { mutation_id: mutationId });
-      const reviewer = window.prompt("Reviewer ID:", "local_human_ui") || "local_human_ui";
+      const actionKind = isReject ? "reject" : "approve";
+      const targetSensitivity = "local_only";
+      const ch = await apiPost("/api/hitl/challenge", {
+        mutation_id: mutationId,
+        action_kind: actionKind,
+        target_sensitivity: targetSensitivity,
+      });
+      const reviewer = window.prompt("Reviewer ID:", "local_human_tty") || "local_human_tty";
       const pin = window.prompt(
-        "Enter the 4-digit PIN printed to the cortex ui terminal (challenge " +
+        "Enter the 4-digit PIN printed to controlling /dev/tty (challenge " +
           ch.challenge_hex.slice(0, 12) +
           "...):",
         ""
@@ -155,6 +167,7 @@ pub const APP_JS: &str = r##"(() => {
           reviewer_id: reviewer,
           auth_kind: "tty_pin",
           proof_payload: pin.trim(),
+          target_sensitivity: targetSensitivity,
         });
         showStatus(
           "Mutation " + out.mutation_id + ": " + out.status + " (" + out.approvals_count + "/" + out.required_quorum + ")",
@@ -169,6 +182,10 @@ pub const APP_JS: &str = r##"(() => {
 
   async function render() {
     view.replaceChildren();
+    if (!csrfToken) {
+      showStatus("Paste X-Cortex-CSRF token from terminal stdout and click Set Token.", false);
+      return;
+    }
     try {
       if (activeTab === "overview") {
         const ov = await apiGet("/api/overview");
@@ -300,8 +317,9 @@ pub const APP_JS: &str = r##"(() => {
 
   document.getElementById("saveCsrfBtn").onclick = () => {
     csrfToken = csrfInput.value.trim();
-    sessionStorage.setItem("cortex_csrf", csrfToken);
-    showStatus("X-Cortex-CSRF token saved in sessionStorage.", false);
+    csrfInput.value = "";
+    showStatus("X-Cortex-CSRF token loaded into page memory.", false);
+    render();
   };
   document.getElementById("refreshBtn").onclick = render;
   document.querySelectorAll("#tabs button").forEach((btn) => {

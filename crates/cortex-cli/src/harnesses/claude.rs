@@ -39,6 +39,8 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 }
 
+const CLAUDE_PRE_TOOL_MATCHER: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*";
+
 pub fn claude_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
     let ups_cmd = opts.format_hook_command("hook-claude user-prompt-submit", "{}")?;
     let ptu_cmd = opts.format_hook_command(
@@ -50,7 +52,7 @@ pub fn claude_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<
         "hooks": {
             "UserPromptSubmit": [{ "hooks": [{ "type": "command", "command": ups_cmd, "timeout": 5 }] }],
             "PreToolUse": [{
-                "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+                "matcher": CLAUDE_PRE_TOOL_MATCHER,
                 "hooks": [{ "type": "command", "command": ptu_cmd, "timeout": 5 }]
             }],
             "Stop": [{ "hooks": [{ "type": "command", "command": stop_cmd, "timeout": 20 }] }]
@@ -66,6 +68,8 @@ pub fn bootstrap_claude(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    verify_dir_chain_nofollow(workspace_root, &[".claude"])
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let mut written = Vec::new();
     let root_mcp = workspace_root.join(".mcp.json");
     write_regular_nofollow(&root_mcp, &serialize_pretty_json(&canonical_mcp_config_json_with_options(opts)?)?)?;
@@ -119,7 +123,7 @@ pub fn verify_claude_code_layout(workspace_root: &Path) -> Result<bool, String> 
     let stp = settings_val.pointer("/hooks/Stop/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
     if !verify_hook_command_str(ups, "hook-claude user-prompt-submit")
         || settings_val.pointer("/hooks/PreToolUse/0/matcher").and_then(Value::as_str)
-            != Some("Bash|Edit|Write|MultiEdit|NotebookEdit")
+            != Some(CLAUDE_PRE_TOOL_MATCHER)
         || !verify_hook_command_str(ptu, "hook-claude pre-tool-use")
         || !verify_hook_command_str(stp, "hook-claude stop")
         || settings_val.pointer("/hooks/Stop/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20)

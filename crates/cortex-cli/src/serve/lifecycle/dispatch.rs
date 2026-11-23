@@ -1,0 +1,246 @@
+//! Authenticated UDS RPC request dispatcher enforcing subagent/peer privilege gates (`#15`, `#61`)
+//! and workspace namespace BOLA boundaries (`#14`, `#16`).
+
+#![forbid(unsafe_code)]
+
+use crate::ipc::peer_process::{verify_privileged_human_peer, PeerCredentials};
+use crate::ipc::{resolve_authorized_namespace, DaemonStatusResponse, IpcRequest, IpcResponse};
+use crate::runtime_init::active_quant_profile_id;
+use crate::serve::rpc_admin::{
+    handle_admin_events, handle_admin_nodes, handle_admin_overview, handle_admin_pending_hitl,
+    handle_admin_rules, handle_admin_token_stats, handle_promote_challenge, handle_promote_commit,
+    handle_promote_reject,
+};
+use crate::serve::rpc_handlers::execute_recall_context;
+use crate::serve::{AuthenticatedSession, DaemonState};
+use std::sync::atomic::Ordering;
+
+fn err_resp(code: &str, message: impl Into<String>) -> IpcResponse {
+    IpcResponse::Error {
+        code: code.to_string(),
+        message: message.into(),
+    }
+}
+
+fn require_verified_human_session(
+    sess: &AuthenticatedSession,
+    peer_creds: &PeerCredentials,
+    op_label: &str,
+) -> Option<IpcResponse> {
+    if sess.is_subagent() || !sess.peer_privilege_verified {
+        return Some(err_resp(
+            "PERMISSION_DENIED",
+            format!(
+                "SelfCorroborationForbidden: {op_label} is forbidden for subagent or unverified peer sessions"
+            ),
+        ));
+    }
+    if let Err(msg) = verify_privileged_human_peer(peer_creds, sess.origin_trace_id.as_deref()) {
+        return Some(err_resp("PERMISSION_DENIED", msg));
+    }
+    None
+}
+
+/// Dispatch one authenticated `IpcRequest`, returning `(response, close_connection)`.
+pub(crate) fn dispatch_authenticated_request(
+    sess: &AuthenticatedSession,
+    peer_creds: &PeerCredentials,
+    req: IpcRequest,
+    state: &DaemonState,
+) -> (IpcResponse, bool) {
+    match req {
+        IpcRequest::Hello(_) => (
+            err_resp("DUPLICATE_HELLO", "HELLO already completed on this connection"),
+            true,
+        ),
+        IpcRequest::RecallContext(r) => match execute_recall_context(&r, sess, state) {
+            Ok(ok) => (IpcResponse::RecallContext(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::SteelmanChallenge(r) => {
+            let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
+                Ok(auth_ns) => match state.backend.steelman_challenge(
+                    &sess.canonical_workspace_root,
+                    &auth_ns,
+                    sess.effective_egress_mode,
+                    &r,
+                ) {
+                    Ok(ok) => IpcResponse::SteelmanChallenge(ok),
+                    Err(message) => {
+                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                            "POLICY_TAMPER_DETECTED"
+                        } else {
+                            "STEELMAN_BACKEND_ERROR"
+                        };
+                        err_resp(code, message)
+                    }
+                },
+                Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
+            };
+            (resp, false)
+        }
+        IpcRequest::TeachRule(r) => {
+            if let Some(denied) = require_verified_human_session(sess, peer_creds, "cortex_teach_rule") {
+                return (denied, false);
+            }
+            let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
+                Ok(auth_ns) => match state.backend.teach_rule(
+                    &sess.canonical_workspace_root,
+                    &auth_ns,
+                    sess.origin_trace_id.as_deref(),
+                    &r,
+                ) {
+                    Ok(ok) => IpcResponse::TeachRule(ok),
+                    Err(message) => {
+                        let code = if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
+                            "PERMISSION_DENIED"
+                        } else {
+                            "TEACH_RULE_BACKEND_ERROR"
+                        };
+                        err_resp(code, message)
+                    }
+                },
+                Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
+            };
+            (resp, false)
+        }
+        IpcRequest::SocraticExplain(r) => {
+            let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
+                Ok(auth_ns) => match state.backend.socratic_explain(
+                    &sess.canonical_workspace_root,
+                    &auth_ns,
+                    sess.effective_egress_mode,
+                    &r,
+                ) {
+                    Ok(ok) => IpcResponse::SocraticExplain(ok),
+                    Err(message) => err_resp("SOCRATIC_BACKEND_ERROR", message),
+                },
+                Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
+            };
+            (resp, false)
+        }
+        IpcRequest::IngestTranscript(r) => {
+            let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
+                Ok(auth_ns) => match state.backend.ingest_transcript(
+                    &sess.canonical_workspace_root,
+                    &auth_ns,
+                    sess.origin_trace_id.as_deref(),
+                    &r,
+                ) {
+                    Ok(ok) => IpcResponse::IngestTranscript(ok),
+                    Err(message) => err_resp("INGEST_TRANSCRIPT_ERROR", message),
+                },
+                Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
+            };
+            (resp, false)
+        }
+        IpcRequest::RunScip(r) => {
+            if r.custom_cmd.is_some()
+                && let Some(denied) = require_verified_human_session(sess, peer_creds, "run_scip(custom_cmd)")
+            {
+                return (denied, false);
+            }
+            let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
+                Ok(auth_ns) => match state.backend.run_scip(
+                    &sess.canonical_workspace_root,
+                    &auth_ns,
+                    sess.origin_trace_id.as_deref(),
+                    &r,
+                ) {
+                    Ok(ok) => IpcResponse::RunScip(ok),
+                    Err(message) => {
+                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                            "POLICY_TAMPER_DETECTED"
+                        } else if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
+                            "PERMISSION_DENIED"
+                        } else {
+                            "RUN_SCIP_BACKEND_ERROR"
+                        };
+                        err_resp(code, message)
+                    }
+                },
+                Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
+            };
+            (resp, false)
+        }
+        IpcRequest::AdminOverview => match handle_admin_overview(state, sess) {
+            Ok(ok) => (IpcResponse::AdminOverview(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::AdminPendingHitl { limit } => {
+            match handle_admin_pending_hitl(state, sess, limit.unwrap_or(50)) {
+                Ok(ok) => (IpcResponse::AdminPendingHitl(ok), false),
+                Err((code, message)) => (IpcResponse::Error { code, message }, false),
+            }
+        }
+        IpcRequest::AdminNodes(r) => match handle_admin_nodes(state, sess, &r) {
+            Ok(ok) => (IpcResponse::AdminNodes(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::AdminRules => match handle_admin_rules(state, sess) {
+            Ok(ok) => (IpcResponse::AdminRules(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::AdminEvents(r) => match handle_admin_events(state, sess, &r) {
+            Ok(ok) => (IpcResponse::AdminEvents(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::AdminTokenStats(r) => match handle_admin_token_stats(state, sess, &r) {
+            Ok(ok) => (IpcResponse::AdminTokenStats(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::PromoteChallenge(r) => {
+            match handle_promote_challenge(state, sess, sess.peer_pid, &state.promote_challenges, &r) {
+                Ok(ok) => (IpcResponse::PromoteChallenge(ok), false),
+                Err((code, message)) => (IpcResponse::Error { code, message }, false),
+            }
+        }
+        IpcRequest::PromoteCommit(r) => match handle_promote_commit(
+            state,
+            sess,
+            sess.peer_pid,
+            &state.promote_challenges,
+            None,
+            &[],
+            &r,
+        ) {
+            Ok(ok) => (IpcResponse::PromoteCommit(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::PromoteReject(r) => match handle_promote_reject(
+            state,
+            sess,
+            sess.peer_pid,
+            &state.promote_challenges,
+            None,
+            &[],
+            &r,
+        ) {
+            Ok(ok) => (IpcResponse::PromoteCommit(ok), false),
+            Err((code, message)) => (IpcResponse::Error { code, message }, false),
+        },
+        IpcRequest::Status => {
+            let active_nodes = state.backend.active_node_count(&sess.bound_namespace).unwrap_or(0);
+            let resp = IpcResponse::Status(DaemonStatusResponse {
+                version: crate::CORTEX_CLI_VERSION.to_string(),
+                build_version: crate::CORTEX_BUILD_VERSION.to_string(),
+                git_sha: crate::CORTEX_GIT_SHA.to_string(),
+                protocol_version: state.config.expected_version.clone(),
+                schema_version: cortex_core::CORTEX_SCHEMA_VERSION.to_string(),
+                model_id: active_quant_profile_id().to_string(),
+                effective_egress_mode: sess.effective_egress_mode.to_string(),
+                bound_namespace: sess.bound_namespace.clone(),
+                uptime_secs: state.started_at.elapsed().as_secs(),
+                active_nodes,
+            });
+            (resp, false)
+        }
+        IpcRequest::Shutdown => {
+            if let Some(denied) = require_verified_human_session(sess, peer_creds, "shutdown") {
+                return (denied, false);
+            }
+            state.shutdown_flag.store(true, Ordering::SeqCst);
+            (IpcResponse::ShuttingDown, true)
+        }
+    }
+}

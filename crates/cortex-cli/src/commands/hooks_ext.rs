@@ -13,8 +13,9 @@ use crate::cli::{
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::cursor::{
     effective_cursor_workspace, evaluate_cursor_before_shell_json,
-    extract_cursor_workspace_roots, format_cursor_before_prompt_output,
-    format_cursor_stop_output_with_details, run_hook_cursor_self_test,
+    evaluate_cursor_pre_tool_use_json, extract_cursor_workspace_roots,
+    format_cursor_before_prompt_output, format_cursor_stop_output_with_details,
+    run_hook_cursor_self_test,
 };
 use crate::harnesses::opencode::{
     effective_opencode_workspace, evaluate_opencode_pre_tool_use,
@@ -63,6 +64,11 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
             "{\"permission\":\"deny\"}",
             evaluate_cursor_before_shell_json,
         ),
+        Some(HookCursorEvent::PreToolUse) => emit_pre_tool_decision(
+            heavy_gate,
+            "{\"permission\":\"deny\"}",
+            evaluate_cursor_pre_tool_use_json,
+        ),
         Some(HookCursorEvent::Stop) => {
             let home_opt = resolve_home_dir_opt();
             let out = match read_stdin_json_checked() {
@@ -88,7 +94,7 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
             ExitCode::from(EXIT_OK)
         }
         None => {
-            eprintln!("missing hook-cursor event (`before-prompt`, `before-shell`, `stop`, or `--self-test`)");
+            eprintln!("missing hook-cursor event (`before-prompt`, `before-shell`, `pre-tool-use`, `stop`, or `--self-test`)");
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
     }

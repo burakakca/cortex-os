@@ -135,6 +135,49 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
     Ok(paths)
 }
 
+fn strip_file_uri_prefix(s: &str) -> &str {
+    let trimmed = s.trim();
+    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
+        &trimmed[7..]
+    } else {
+        trimmed
+    }
+}
+
+fn looks_like_leaf_path(s: &str) -> bool {
+    if s.is_empty() || s.len() > 512 || s.contains(['\n', '\r']) {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return false;
+    }
+    low.starts_with("file://")
+        || s.starts_with(['/', '~', '.'])
+        || s.contains(['/', '\\'])
+        || matches!(
+            low.as_str(),
+            "agents.md" | "claude.md" | "gemini.md" | "opencode.json" | "opencode.jsonc"
+                | "policy.lock.json" | "toolchains.lock.json" | "gemini-extension.json"
+                | "ws_cap.token" | "snapshot.key" | "dek_keyring.json" | "webauthn_creds.json"
+        )
+}
+
+fn is_skipped_leaf_key(ks: &str) -> bool {
+    matches!(
+        ks,
+        "CommandLine" | "command" | "cmd" | "script" | "cwd" | "worktree"
+            | "workspacePaths" | "workspace_roots" | "workspaceRoots"
+            | "conversationId" | "conversation_id" | "artifactDirectoryPath"
+            | "session_id" | "sessionId" | "sessionID" | "thread_id"
+            | "tool_name" | "toolName" | "name" | "tool" | "event"
+            | "hook_event_name" | "hookEventName" | "pattern" | "regex"
+            | "query" | "Query" | "SearchTerm" | "old_str" | "old_string"
+            | "oldString" | "oldText" | "TargetContent" | "description"
+            | "message" | "summary" | "reason" | "Instruction"
+    )
+}
+
 fn collect_inner<'a>(
     val: &'a Value,
     depth: usize,
@@ -149,38 +192,60 @@ fn collect_inner<'a>(
     match val {
         Value::Array(arr) => {
             for item in arr {
-                collect_inner(item, depth + 1, targets, dir_targets, contents, patch_texts);
+                if let Some(s) = item.as_str() {
+                    let trimmed = s.trim();
+                    if looks_like_leaf_path(trimmed) {
+                        targets.push(strip_file_uri_prefix(trimmed));
+                    }
+                    if contains_inline_suppression_comment(s) {
+                        contents.push(s);
+                    }
+                } else {
+                    collect_inner(item, depth + 1, targets, dir_targets, contents, patch_texts);
+                }
             }
         }
         Value::Object(map) => {
             for (k, v) in map {
                 let ks = k.as_str();
                 if let Some(s) = v.as_str() {
+                    let mut matched_known = false;
                     if matches!(
                         ks,
                         "Path" | "TargetFile" | "FilePath" | "file_path" | "target_file" | "path"
-                            | "filePath" | "filename" | "file" | "notebook_path" | "AbsolutePath"
-                            | "TargetPath" | "source" | "destination" | "dest" | "src_path"
-                            | "dest_path" | "old_path" | "new_path" | "uri"
-                    ) && !s.trim().is_empty()
-                    {
-                        targets.push(s);
+                            | "filePath" | "filename" | "file_name" | "fileName" | "file"
+                            | "notebook_path" | "AbsolutePath" | "TargetPath" | "targetPath"
+                            | "target" | "source" | "src" | "from" | "to" | "destination" | "dest"
+                            | "src_path" | "sourcePath" | "dest_path" | "destPath" | "old_path"
+                            | "new_path" | "output" | "output_path" | "outputPath" | "out_path"
+                            | "outPath" | "uri"
+                    ) {
+                        matched_known = true;
+                        let cleaned = strip_file_uri_prefix(s);
+                        if !cleaned.is_empty() {
+                            targets.push(cleaned);
+                        }
                     }
                     if matches!(
                         ks,
                         "dir_path" | "directory" | "cwd_override" | "dirPath" | "folder"
                             | "SearchPath" | "DirectoryPath"
-                    ) && !s.trim().is_empty()
-                    {
-                        dir_targets.push(s);
+                    ) {
+                        matched_known = true;
+                        let cleaned = strip_file_uri_prefix(s);
+                        if !cleaned.is_empty() {
+                            dir_targets.push(cleaned);
+                        }
                     }
                     if matches!(
                         ks,
                         "Content" | "Replacement" | "ReplacementContent" | "content"
                             | "replacement" | "new_str" | "new_string" | "newString"
-                            | "new_source" | "newText" | "CodeContent" | "patch" | "patchText"
+                            | "new_source" | "newText" | "CodeContent" | "body" | "text"
+                            | "contents" | "data" | "code" | "patch" | "patchText"
                             | "diff" | "unified_diff"
                     ) {
+                        matched_known = true;
                         contents.push(s);
                     }
                     if matches!(ks, "patch" | "patchText" | "diff" | "unified_diff")
@@ -188,15 +253,37 @@ fn collect_inner<'a>(
                     {
                         patch_texts.push(s);
                     }
-                } else if let Value::Array(arr) = v {
-                    if matches!(ks, "paths" | "files" | "file_paths" | "target_files") {
-                        for item in arr {
-                            if let Some(s) = item.as_str() && !s.trim().is_empty() {
-                                targets.push(s);
-                            }
+                    if !matched_known && !is_skipped_leaf_key(ks) {
+                        let trimmed = s.trim();
+                        if looks_like_leaf_path(trimmed) {
+                            targets.push(strip_file_uri_prefix(trimmed));
+                        }
+                        if contains_inline_suppression_comment(s) {
+                            contents.push(s);
                         }
                     }
-                    collect_inner(v, depth + 1, targets, dir_targets, contents, patch_texts);
+                } else if let Value::Array(arr) = v {
+                    if is_skipped_leaf_key(ks) {
+                        continue;
+                    }
+                    if matches!(
+                        ks,
+                        "paths" | "files" | "file_paths" | "target_files" | "targets" | "uris"
+                            | "destinations"
+                    ) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let cleaned = strip_file_uri_prefix(s);
+                                if !cleaned.is_empty() {
+                                    targets.push(cleaned);
+                                }
+                            } else {
+                                collect_inner(item, depth + 1, targets, dir_targets, contents, patch_texts);
+                            }
+                        }
+                    } else {
+                        collect_inner(v, depth + 1, targets, dir_targets, contents, patch_texts);
+                    }
                 } else if v.is_object() {
                     collect_inner(v, depth + 1, targets, dir_targets, contents, patch_texts);
                 }

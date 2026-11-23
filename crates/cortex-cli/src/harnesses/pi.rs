@@ -164,6 +164,8 @@ export default function cortexOsExtension(pi: any) {{
 }
 
 pub fn bootstrap_pi(workspace_root: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
+    verify_dir_chain_nofollow(workspace_root, &[".pi", "extensions"])
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let pi_dir = workspace_root.join(".pi");
     ensure_real_dir(&pi_dir)?;
     let mut written = Vec::new();

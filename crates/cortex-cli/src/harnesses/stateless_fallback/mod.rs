@@ -27,7 +27,6 @@ use cortex_core::{
 };
 use std::collections::HashSet;
 use std::fs;
-use std::io::ErrorKind;
 use std::path::Path;
 
 /// Canonical prefix banner emitted when `cortex serve` is offline and stateless fallback activates.
@@ -102,11 +101,13 @@ fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Opt
         .filter(|s| s.len() == 64)?;
     let stamp_lower = stamp.to_ascii_lowercase();
 
-    let trimmed_body = raw_body_after_fm.trim_start_matches(['\r', '\n']);
-    let hash_trimmed = blake3::hash(trimmed_body.as_bytes()).to_hex();
-    let hash_parsed = blake3::hash(parsed.body.as_bytes()).to_hex();
-    if !constant_time_eq(stamp_lower.as_bytes(), hash_trimmed.as_str().as_bytes())
+    let canonical_body = raw_body_after_fm.trim();
+    let hash_canonical = blake3::hash(canonical_body.as_bytes()).to_hex();
+    let hash_parsed = blake3::hash(parsed.body.trim().as_bytes()).to_hex();
+    let hash_trimmed_start = blake3::hash(raw_body_after_fm.trim_start_matches(['\r', '\n']).as_bytes()).to_hex();
+    if !constant_time_eq(stamp_lower.as_bytes(), hash_canonical.as_str().as_bytes())
         && !constant_time_eq(stamp_lower.as_bytes(), hash_parsed.as_str().as_bytes())
+        && !constant_time_eq(stamp_lower.as_bytes(), hash_trimmed_start.as_str().as_bytes())
     {
         return None;
     }
@@ -122,42 +123,30 @@ fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Opt
     let uid = parsed.frontmatter.uid.filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("ADR-{}", fallback_stem.to_ascii_uppercase()));
 
-    // When `_genesis/maintainers.toml` exists (or `_genesis` is tampered), require a valid maintainer signature fail-closed.
-    match verify_dir_chain_nofollow(ws, &["_genesis"]) {
-        Err(_) => return None,
-        Ok(false) => {}
-        Ok(true) => match fs::symlink_metadata(ws.join("_genesis").join("maintainers.toml")) {
-            Err(e) if e.kind() == ErrorKind::NotFound => {}
-            _ => {
-                let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws) else {
-                    return None;
-                };
-                let sig = parsed
-                    .frontmatter
-                    .cortex_sig
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())?;
-                let now_iso = monotonic_iso8601_utc();
-                let ref_iso = parsed
-                    .frontmatter
-                    .stamped_at
-                    .as_deref()
-                    .or(parsed.frontmatter.valid_from.as_deref())
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(now_iso.as_str());
-                verify_adr_signature(
-                    &reg,
-                    &uid,
-                    &stamp_lower,
-                    sig,
-                    parsed.frontmatter.cortex_signer.as_deref(),
-                    ref_iso,
-                )?;
-            }
-        },
+    // Fail closed (`#39`): EVERY `HUMAN_VERIFIED` Markdown ADR in stateless offline recall MUST
+    // carry a valid maintainer signature verified against `_genesis/maintainers.toml` at the
+    // trusted UTC clock (unsigned ADRs return `None` even when `_genesis/maintainers.toml` is absent).
+    if !matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true)) {
+        return None;
     }
+    let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws) else {
+        return None;
+    };
+    let sig = parsed
+        .frontmatter
+        .cortex_sig
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    let now_iso = monotonic_iso8601_utc();
+    verify_adr_signature(
+        &reg,
+        &uid,
+        &stamp_lower,
+        sig,
+        parsed.frontmatter.cortex_signer.as_deref(),
+        &now_iso,
+    )?;
 
     let title = parsed.frontmatter.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
         parsed.body.lines().find_map(|l| l.trim().strip_prefix("# ")).unwrap_or(&uid).to_string()
@@ -181,8 +170,14 @@ fn collect_stamped_adrs_in_dir(ws: &Path, rel: &[&str], out: &mut Vec<RecallNode
     if !matches!(verify_dir_chain_nofollow(ws, rel), Ok(true)) { return; }
     let dir = rel.iter().fold(ws.to_path_buf(), |p, seg| p.join(seg));
     let Ok(entries) = fs::read_dir(&dir) else { return };
-    let mut md_paths: Vec<_> = entries.flatten().map(|e| e.path())
-        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("md"))
+    let mut md_paths: Vec<_> = entries
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+        })
         .collect();
     md_paths.sort();
 

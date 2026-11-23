@@ -1,0 +1,324 @@
+//! MCP JSON-RPC 2.0 manifest and request dispatch with fail-closed `origin_trace_id` combination (`#62`).
+
+#![forbid(unsafe_code)]
+
+use super::framing::{jsonrpc_err, jsonrpc_ok};
+use super::{
+    cap_steelman_response_axioms, McpBridgeConfig, JSONRPC_INTERNAL_ERROR, JSONRPC_INVALID_PARAMS,
+    JSONRPC_INVALID_REQUEST, JSONRPC_METHOD_NOT_FOUND, JSONRPC_PERMISSION_DENIED,
+    MCP_PROTOCOL_VERSION_DEFAULT, MCP_SERVER_INSTRUCTIONS,
+};
+use crate::ipc::{
+    ClientConnectOptions, IpcClient, SocraticRequest, SteelmanRequest, TeachRuleRequest,
+};
+use serde_json::{json, Value};
+use std::io;
+
+/// Canonical MCP `tools/list` schema for the 4 CORTEX-OS Exocortex tools (§5.2).
+pub fn mcp_tools_manifest() -> Value {
+    json!({
+        "tools": [
+            {
+                "name": "recall_context",
+                "description": "Query CORTEX-OS hybrid RRF architectural memory and bounded SCIP symbol graph; returns 128-bit CSPRNG XML-escaped <cortex_context_<nonce>> envelope with <revoked_decisions> and review horizon reminders.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "query": { "type": "string", "description": "Natural-language architectural question or symbol query." },
+                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace (<bound_ns> or <bound_ns>::<sub>)." },
+                        "token_budget": { "type": "integer", "minimum": 64, "default": 2048, "description": "Maximum token budget for the returned XML context envelope." }
+                    },
+                    "required": ["query"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "cortex_steelman_challenge",
+                "description": "Synthesize the strongest counter-thesis and >= 3 blind spots against a proposed irreversible (one_way_door) architectural decision using _genesis/constitution.yaml axioms and prior failure records.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "decision_summary": { "type": "string", "description": "Summary of the proposed architectural, schema, or protocol decision." },
+                        "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "default": "one_way_door" },
+                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." }
+                    },
+                    "required": ["decision_summary", "reversibility"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "cortex_teach_rule",
+                "description": "Stage an explicit user-taught engineering rule in PROVISIONAL + local_only quarantine with a pending PROMOTE_TEACH_RULE HITL record. Rejected with PermissionDenied in subagent (origin_trace_id != null) sessions.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "title": { "type": "string", "description": "Concise rule or invariant title." },
+                        "body": { "type": "string", "description": "Normative engineering rule statement." },
+                        "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "default": "two_way_door" },
+                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." }
+                    },
+                    "required": ["title", "body"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "cortex_socratic_explain",
+                "description": "Generate Socratic guiding questions bridging existing mastery domains and SCIP code symbols for active_growth engineering topics instead of emitting boilerplate.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "concept": { "type": "string", "description": "Target concept or architectural mechanism to explore." },
+                        "scip_symbol_opt": { "type": "string", "description": "Optional SCIP symbol anchor in cortex_code.sqlite." },
+                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." }
+                    },
+                    "required": ["concept"],
+                    "additionalProperties": false
+                }
+            }
+        ]
+    })
+}
+
+/// Resolve `origin_trace_id` across env (`CORTEX_ORIGIN_TRACE_ID` always takes precedence),
+/// `_meta.origin_trace_id`, and `arguments.origin_trace_id` without empty `_meta` shadowing `args` (`#62`).
+pub fn resolve_request_origin_trace_id(
+    cfg: &McpBridgeConfig,
+    params: &Value,
+    args: &Value,
+) -> Result<Option<String>, String> {
+    if let Some(env_id) = cfg
+        .env_origin_trace_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Ok(Some(env_id.to_string()));
+    }
+    let meta_id = params
+        .pointer("/_meta/origin_trace_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let arg_id = args
+        .get("origin_trace_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match (meta_id, arg_id) {
+        (Some(m), Some(a)) if m != a => Err(format!(
+            "PermissionDenied: conflicting origin_trace_id between _meta (`{m}`) and arguments (`{a}`)"
+        )),
+        (Some(m), _) => Ok(Some(m.to_string())),
+        (None, Some(a)) => Ok(Some(a.to_string())),
+        (None, None) => Ok(None),
+    }
+}
+
+async fn connect_uds_for_call(
+    cfg: &McpBridgeConfig,
+    req_origin_trace: Option<&str>,
+) -> io::Result<IpcClient> {
+    let opts = ClientConnectOptions {
+        socket_path: cfg.socket_path.clone(),
+        workspace_dir: cfg.workspace_dir.clone(),
+        requested_egress_mode: Some(cfg.effective_egress_mode().to_string()),
+        local_endpoint_verified: cfg.local_endpoint_verified,
+        origin_trace_id: cfg.effective_origin_trace_id(req_origin_trace),
+        timeout: cfg.rpc_timeout,
+    };
+    IpcClient::connect(&opts).await
+}
+
+fn tool_ok(id: Value, text: String, structured: Value) -> Value {
+    jsonrpc_ok(
+        id,
+        json!({
+            "content": [{ "type": "text", "text": text }],
+            "structuredContent": structured,
+            "isError": false
+        }),
+    )
+}
+
+async fn dispatch_tool_call(
+    id: Value,
+    tool_name: &str,
+    args: &Value,
+    effective_trace: Option<&str>,
+    cfg: &McpBridgeConfig,
+) -> Value {
+    match tool_name {
+        "recall_context" => {
+            let Some(query) = args.get("query").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "recall_context requires string `query`", None);
+            };
+            let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
+            let token_budget = args.get("token_budget").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(2048);
+            let mut client = match connect_uds_for_call(cfg, effective_trace).await {
+                Ok(c) => c,
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+            };
+            match client.recall_context(query, namespace, token_budget).await {
+                Ok(resp) => tool_ok(
+                    id,
+                    resp.xml_context,
+                    json!({
+                        "nonce": resp.nonce,
+                        "effective_egress_mode": resp.effective_egress_mode,
+                        "bound_namespace": resp.bound_namespace,
+                        "matched_nodes": resp.matched_nodes,
+                        "revoked_count": resp.revoked_count,
+                        "code_symbols_count": resp.code_symbols_count,
+                        "total_latency_us": resp.total_latency_us,
+                        "code_db_latency_us": resp.code_db_latency_us
+                    }),
+                ),
+                Err(e) => jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, format!("recall_context failed: {e}"), None),
+            }
+        }
+        "cortex_steelman_challenge" => {
+            let Some(decision_summary) = args.get("decision_summary").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_steelman_challenge requires `decision_summary`", None);
+            };
+            let reversibility = args.get("reversibility").and_then(Value::as_str).unwrap_or("one_way_door").to_string();
+            let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
+            let mut client = match connect_uds_for_call(cfg, effective_trace).await {
+                Ok(c) => c,
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+            };
+            let req = SteelmanRequest { decision_summary: decision_summary.to_string(), reversibility, namespace };
+            match client.steelman_challenge(req).await {
+                Ok(raw_resp) => {
+                    let resp = cap_steelman_response_axioms(raw_resp);
+                    let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.counter_thesis.clone());
+                    tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
+                }
+                Err(e) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_steelman_challenge failed: {e}"), None),
+            }
+        }
+        "cortex_teach_rule" => {
+            if let Some(trace_id) = effective_trace {
+                let _ = connect_uds_for_call(cfg, Some(trace_id)).await;
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_PERMISSION_DENIED,
+                    format!("PermissionDenied: cortex_teach_rule is forbidden for subagent sessions (origin_trace_id={trace_id})"),
+                    Some(json!({ "code": "PermissionDenied", "origin_trace_id": trace_id })),
+                );
+            }
+            let Some(title) = args.get("title").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule requires `title`", None);
+            };
+            let Some(body) = args.get("body").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule requires `body`", None);
+            };
+            let reversibility = args.get("reversibility").and_then(Value::as_str).unwrap_or("two_way_door").to_string();
+            let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
+            let mut client = match connect_uds_for_call(cfg, None).await {
+                Ok(c) => c,
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+            };
+            let req = TeachRuleRequest { title: title.to_string(), body: body.to_string(), reversibility, namespace };
+            match client.teach_rule(req).await {
+                Ok(resp) => {
+                    let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.staged_uid.clone());
+                    tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
+                }
+                Err(e) => jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, format!("{e}"), Some(json!({ "code": "PermissionDenied" }))),
+            }
+        }
+        "cortex_socratic_explain" => {
+            let Some(concept) = args.get("concept").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_socratic_explain requires `concept`", None);
+            };
+            let scip_symbol_opt = args.get("scip_symbol_opt").and_then(Value::as_str).map(ToOwned::to_owned);
+            let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
+            let mut client = match connect_uds_for_call(cfg, effective_trace).await {
+                Ok(c) => c,
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+            };
+            let req = SocraticRequest { concept: concept.to_string(), scip_symbol_opt, namespace };
+            match client.socratic_explain(req).await {
+                Ok(resp) => {
+                    let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.synthesis_prompt.clone());
+                    tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
+                }
+                Err(e) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_socratic_explain failed: {e}"), None),
+            }
+        }
+        unknown => jsonrpc_err(id, JSONRPC_METHOD_NOT_FOUND, format!("unknown MCP tool: {unknown}"), None),
+    }
+}
+
+/// Handle a single decoded JSON-RPC 2.0 message (`None` for notifications that require no reply).
+pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Value> {
+    let method = req.get("method").and_then(Value::as_str);
+    let has_id = req.get("id").is_some_and(|v| !v.is_null());
+    let id = req.get("id").cloned().unwrap_or(Value::Null);
+
+    let Some(method_name) = method else {
+        return has_id.then(|| jsonrpc_err(id, JSONRPC_INVALID_REQUEST, "missing JSON-RPC method field", None));
+    };
+    if !has_id && (method_name.starts_with("notifications/") || method_name == "initialized") {
+        return None;
+    }
+
+    match method_name {
+        "initialize" => {
+            let client_proto = req
+                .pointer("/params/protocolVersion")
+                .and_then(Value::as_str)
+                .unwrap_or(MCP_PROTOCOL_VERSION_DEFAULT);
+            Some(jsonrpc_ok(
+                id,
+                json!({
+                    "protocolVersion": client_proto,
+                    "capabilities": {
+                        "tools": { "listChanged": false },
+                        "prompts": { "listChanged": false }
+                    },
+                    "serverInfo": {
+                        "name": "cortex-os",
+                        "version": env!("CARGO_PKG_VERSION"),
+                        "effectiveEgressMode": cfg.effective_egress_mode()
+                    },
+                    "instructions": MCP_SERVER_INSTRUCTIONS
+                }),
+            ))
+        }
+        "ping" => Some(jsonrpc_ok(id, json!({}))),
+        "tools/list" => Some(jsonrpc_ok(id, mcp_tools_manifest())),
+        "prompts/list" => Some(jsonrpc_ok(id, crate::mcp_prompts::mcp_prompts_manifest())),
+        "prompts/get" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(prompt_name) = params.get("name").and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "missing params.name in prompts/get", None));
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            match crate::mcp_prompts::render_mcp_prompt(prompt_name, &args) {
+                Ok(val) => Some(jsonrpc_ok(id, val)),
+                Err((code, msg)) => Some(jsonrpc_err(id, code, msg, None)),
+            }
+        }
+        "tools/call" => {
+            let params = req.get("params").unwrap_or(&Value::Null);
+            let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
+                return Some(jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "missing params.name in tools/call", None));
+            };
+            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let effective_trace = match resolve_request_origin_trace_id(cfg, params, &args) {
+                Ok(t) => t,
+                Err(msg) => {
+                    return Some(jsonrpc_err(
+                        id,
+                        JSONRPC_PERMISSION_DENIED,
+                        msg,
+                        Some(json!({ "code": "PermissionDenied" })),
+                    ));
+                }
+            };
+            Some(dispatch_tool_call(id, tool_name, &args, effective_trace.as_deref(), cfg).await)
+        }
+        other => Some(jsonrpc_err(id, JSONRPC_METHOD_NOT_FOUND, format!("unsupported JSON-RPC method: {other}"), None)),
+    }
+}
