@@ -632,7 +632,7 @@ pub fn execute_hybrid_recall_for_paths(
     let code_symbols = match code_pool_opt {
         Some(cp) => {
             let code_conn = cp.acquire()?;
-            search_code_symbols(&code_conn, req.query, 8)?
+            search_code_symbols(&code_conn, req.namespace, effective_egress, req.query, 8)?
         }
         None => Vec::new(),
     };

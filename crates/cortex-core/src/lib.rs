@@ -111,7 +111,7 @@ pub use critic::{
     CriticPackError, DroppedCriticCandidate, MAX_ACTIVE_PACKS, MAX_PACK_FILE_BYTES,
     MIN_CRITIC_CONFIDENCE, PackRule, RoutedPackSelection, SynthesizedCriticRuleDraft,
     compute_pack_blake3_digest, enrich_steelman_with_packs, evaluate_chess_critic,
-    filter_critic_candidates, glob_matches_path, load_pack_from_file_nofollow,
+    evaluate_chess_critic_for_namespace, filter_critic_candidates, glob_matches_path, load_pack_from_file_nofollow,
     load_packs_from_dir_nofollow, parse_and_filter_candidates_json, parse_pack_str,
     route_packs_for_context, synthesize_rule_drafts_from_findings, validate_critic_finding,
 };
@@ -160,9 +160,12 @@ pub use ipc_auth::{
 };
 pub use maintainers::{
     CORTEX_SSHSIG_NAMESPACE, MAX_MAINTAINERS_TOML_BYTES, MaintainerEntry, MaintainersRegistry,
-    TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX, canonical_adr_signing_payload,
-    find_ancestor_maintainers_nofollow, format_test_ring_pubkey, sign_adr_ssh_keygen,
-    sign_adr_test_ring, verify_adr_signature,
+    canonical_adr_signing_payload, find_ancestor_maintainers_nofollow, sign_adr_ssh_keygen,
+    verify_adr_signature,
+};
+#[cfg(test)]
+pub use maintainers::{
+    TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX, format_test_ring_pubkey, sign_adr_test_ring,
 };
 pub use md_sync::{
     AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
@@ -233,8 +236,10 @@ pub use rule_packs::{
     InstalledPackArtifact, MAX_RULE_PACK_BYTES, PackAdrEntry, PackAstFixture, PackAstRule,
     PackInstallReceipt, RULE_PACK_SCHEMA_VERSION, RuleEvalSummary, RulePackError, RulePackManifest,
     RulePackVerifyReport, canonical_pack_signing_payload, install_rule_pack_provisional,
-    load_rule_pack_nofollow, sign_rule_pack_test_ring, verify_rule_pack,
+    load_rule_pack_nofollow, sign_rule_pack_ssh_keygen, verify_rule_pack,
 };
+#[cfg(test)]
+pub use rule_packs::sign_rule_pack_test_ring;
 pub use sarif::{
     CORTEX_INFORMATION_URI, MOVED_SYMBOL_SARIF_RULE_ID, SARIF_SCHEMA_URI, SARIF_VERSION,
     SarifArtifactLocation, SarifCodeFlow, SarifDriver, SarifLocation, SarifLog, SarifMessage,
@@ -475,8 +480,8 @@ impl CortexEngine {
         Ok(rec)
     }
 
-    /// Approve a HITL mutation and deprecate a node, immediately tombstoning it across SQLite,
-    /// `ActiveSnapshot`, `DeltaOverlay`, and `pending_compaction_ops`.
+    /// Approve a HITL mutation and deprecate a node atomically, immediately tombstoning it
+    /// across SQLite, `ActiveSnapshot`, `DeltaOverlay`, and `pending_compaction_ops` (`#15`, `#67`).
     pub fn deprecate_node_with_approval(
         &self,
         mutation_id: &str,
@@ -485,15 +490,16 @@ impl CortexEngine {
         reason: &str,
         timestamp: &str,
     ) -> rusqlite::Result<NodeRecord> {
-        let conn = self.cortex_pool.acquire()?;
-        let existing = db::get_node_by_uid(&conn, uid)?
+        let mut conn = self.cortex_pool.acquire()?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let existing = db::get_node_by_uid(&tx, uid)?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if matches!(
             existing.epistemic_status,
             EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
         ) {
             db::request_hitl_mutation(
-                &conn,
+                &tx,
                 mutation_id,
                 uid,
                 existing.rev_seq,
@@ -502,9 +508,10 @@ impl CortexEngine {
                 reason,
                 timestamp,
             )?;
-            db::approve_hitl_mutation(&conn, mutation_id, timestamp)?;
+            db::approve_hitl_mutation(&tx, mutation_id, timestamp)?;
         }
-        let updated = db::deprecate_node(&conn, uid, timestamp, reason)?;
+        let updated = db::deprecate_node(&tx, uid, timestamp, reason)?;
+        tx.commit()?;
         self.rcu.mark_deprecated(
             Some(&conn),
             &updated.uid,
@@ -513,6 +520,38 @@ impl CortexEngine {
             timestamp,
         )?;
         Ok(updated)
+    }
+
+    /// Replay any SQLite `nodes` and `edges` mutations with `wal_seq > ActiveSnapshot.last_wal_seq`
+    /// into the in-memory `RcuIndex`, advancing `ActiveSnapshot.last_wal_seq` (`#15`).
+    pub fn sync_rcu_from_wal(&self) -> rusqlite::Result<usize> {
+        let conn = self.cortex_pool.acquire()?;
+        let base_wal = self.rcu.load_snapshot().last_wal_seq;
+        let mut applied = 0usize;
+
+        for rec in db::list_nodes_since_wal_seq(&conn, base_wal)? {
+            let indexed = IndexedNode::from_record(&rec);
+            if indexed.is_live_recallable() {
+                let vec = self.embedder.embed_passage(&indexed.title, &indexed.body);
+                self.rcu.upsert_node(Some(&conn), indexed, vec, &rec.updated_at)?;
+            } else {
+                self.rcu.mark_deprecated(
+                    Some(&conn),
+                    &rec.uid,
+                    rec.rowid_id,
+                    rec.wal_seq.max(0) as u64,
+                    &rec.updated_at,
+                )?;
+            }
+            applied += 1;
+        }
+
+        for edge_rec in db::list_edges_since_wal_seq(&conn, base_wal)? {
+            self.rcu.apply_edge_mutation(&edge_rec);
+            applied += 1;
+        }
+
+        Ok(applied)
     }
 
     pub fn insert_edge(&self, new_edge: &NewEdge) -> rusqlite::Result<EdgeRecord> {
@@ -867,9 +906,11 @@ impl CortexEngine {
         Ok(resp)
     }
 
-    /// Ingest a binary `index.scip` protobuf byte buffer into `cortex_code.sqlite` (`AC-04.2`, `MF-V32-04`).
-    pub fn ingest_scip_protobuf(
+    /// Ingest a binary `index.scip` protobuf byte buffer scoped to `namespace` + `sensitivity` (`#11`).
+    pub fn ingest_scip_protobuf_for_namespace(
         &self,
+        namespace: &str,
+        sensitivity: Sensitivity,
         bytes: &[u8],
         commit_sha: &str,
         indexed_at: &str,
@@ -881,12 +922,37 @@ impl CortexEngine {
             ))
         })?;
         let conn = pool.acquire()?;
-        ingest_scip_protobuf_bytes(&conn, bytes, commit_sha, indexed_at)
+        scip_ingest::ingest_scip_protobuf_bytes_for_namespace(
+            &conn,
+            namespace,
+            sensitivity,
+            bytes,
+            commit_sha,
+            indexed_at,
+        )
     }
 
-    /// Ingest a JSON SCIP fixture string into `cortex_code.sqlite` (`AC-04.2`).
-    pub fn ingest_scip_json(
+    /// Ingest a binary `index.scip` protobuf byte buffer into `cortex_code.sqlite` (`AC-04.2`, `MF-V32-04`).
+    pub fn ingest_scip_protobuf(
         &self,
+        bytes: &[u8],
+        commit_sha: &str,
+        indexed_at: &str,
+    ) -> Result<ScipIngestSummary, ScipIngestError> {
+        self.ingest_scip_protobuf_for_namespace(
+            "",
+            Sensitivity::LocalOnly,
+            bytes,
+            commit_sha,
+            indexed_at,
+        )
+    }
+
+    /// Ingest a JSON SCIP fixture string scoped to `namespace` + `sensitivity` (`#11`).
+    pub fn ingest_scip_json_for_namespace(
+        &self,
+        namespace: &str,
+        sensitivity: Sensitivity,
         raw_json: &str,
         commit_sha: &str,
         indexed_at: &str,
@@ -898,12 +964,38 @@ impl CortexEngine {
             ))
         })?;
         let conn = pool.acquire()?;
-        ingest_scip_json_str(&conn, raw_json, commit_sha, indexed_at)
+        scip_ingest::ingest_scip_json_str_for_namespace(
+            &conn,
+            namespace,
+            sensitivity,
+            raw_json,
+            commit_sha,
+            indexed_at,
+        )
     }
 
-    /// Read and ingest an `index.scip` or `.json` SCIP artifact via `O_RDONLY | O_NOFOLLOW` (`AC-04.2`).
-    pub fn ingest_scip_file(
+    /// Ingest a JSON SCIP fixture string into `cortex_code.sqlite` (`AC-04.2`).
+    pub fn ingest_scip_json(
         &self,
+        raw_json: &str,
+        commit_sha: &str,
+        indexed_at: &str,
+    ) -> Result<ScipIngestSummary, ScipIngestError> {
+        self.ingest_scip_json_for_namespace(
+            "",
+            Sensitivity::LocalOnly,
+            raw_json,
+            commit_sha,
+            indexed_at,
+        )
+    }
+
+    /// Read and ingest an `index.scip` or `.json` SCIP artifact via `O_RDONLY | O_NOFOLLOW`
+    /// scoped to `namespace` + `sensitivity` (`#11`).
+    pub fn ingest_scip_file_for_namespace(
+        &self,
+        namespace: &str,
+        sensitivity: Sensitivity,
         scip_path: &Path,
         commit_sha: &str,
         indexed_at: &str,
@@ -915,7 +1007,52 @@ impl CortexEngine {
             ))
         })?;
         let conn = pool.acquire()?;
-        ingest_scip_file_nofollow(&conn, scip_path, commit_sha, indexed_at)
+        scip_ingest::ingest_scip_file_nofollow_for_namespace(
+            &conn,
+            namespace,
+            sensitivity,
+            scip_path,
+            commit_sha,
+            indexed_at,
+        )
+    }
+
+    /// Read and ingest an `index.scip` or `.json` SCIP artifact via `O_RDONLY | O_NOFOLLOW` (`AC-04.2`).
+    pub fn ingest_scip_file(
+        &self,
+        scip_path: &Path,
+        commit_sha: &str,
+        indexed_at: &str,
+    ) -> Result<ScipIngestSummary, ScipIngestError> {
+        self.ingest_scip_file_for_namespace(
+            "",
+            Sensitivity::LocalOnly,
+            scip_path,
+            commit_sha,
+            indexed_at,
+        )
+    }
+
+    /// Query 1-hop incoming & outgoing SCIP neighbor files/symbols scoped to `namespace` and
+    /// `egress_mode` (`#11`).
+    pub fn query_scip_one_hop_neighbors_for_namespace(
+        &self,
+        namespace: &str,
+        egress_mode: &str,
+        changed_files: &[String],
+        limit: usize,
+    ) -> rusqlite::Result<Vec<ScipNeighborHit>> {
+        let Some(pool) = self.code_pool.as_ref() else {
+            return Ok(Vec::new());
+        };
+        let conn = pool.acquire()?;
+        scip_ingest::query_one_hop_neighbors_for_files_scoped(
+            &conn,
+            namespace,
+            egress_mode,
+            changed_files,
+            limit,
+        )
     }
 
     /// Query 1-hop incoming & outgoing SCIP neighbor files/symbols for `changed_files` (`<= 15 ms`, `AC-04.1`).
@@ -924,11 +1061,28 @@ impl CortexEngine {
         changed_files: &[String],
         limit: usize,
     ) -> rusqlite::Result<Vec<ScipNeighborHit>> {
-        let Some(pool) = self.code_pool.as_ref() else {
-            return Ok(Vec::new());
-        };
-        let conn = pool.acquire()?;
-        query_one_hop_neighbors_for_files(&conn, changed_files, limit)
+        self.query_scip_one_hop_neighbors_for_namespace("", "strictly_local", changed_files, limit)
+    }
+
+    /// Execute the namespace-scoped `3-Hop` Chess Critic (`#11`, `AC-04.1`).
+    pub fn run_chess_critic_for_namespace(
+        &self,
+        namespace: &str,
+        packs: &[CortexPack],
+        changed_files: &[String],
+        diff_text: Option<&str>,
+        external_candidates: Vec<CriticFinding>,
+    ) -> rusqlite::Result<CriticEvaluationReport> {
+        let c = self.constitution.load_full();
+        evaluate_chess_critic_for_namespace(
+            namespace,
+            packs,
+            self.code_pool.as_ref(),
+            &c,
+            changed_files,
+            diff_text,
+            external_candidates,
+        )
     }
 
     /// Execute the `3-Hop` Chess Critic (`AC-04.1`) across `packs` (`<= 2` active cartridges)
@@ -951,9 +1105,10 @@ impl CortexEngine {
         )
     }
 
-    /// Evaluate `Tier 2` `scip_path_assertion` rules directly against `cortex_code.sqlite` (`AC-05.2`).
-    pub fn evaluate_scip_assertions_on_code_db(
+    /// Evaluate `Tier 2` `scip_path_assertion` rules against a specific `namespace` in `cortex_code.sqlite` (`#11`).
+    pub fn evaluate_scip_assertions_on_code_db_for_namespace(
         &self,
+        namespace: &str,
         rules: &[ScipPathAssertionRule],
         base_graph_opt: Option<&ScipCallGraph>,
         head_sources_opt: Option<&std::collections::BTreeMap<String, String>>,
@@ -967,7 +1122,7 @@ impl CortexEngine {
             });
         };
         let conn = pool.acquire()?;
-        let head_graph = ScipCallGraph::from_code_db(&conn)?;
+        let head_graph = ScipCallGraph::from_code_db_for_namespace(&conn, namespace)?;
         Ok(evaluate_scip_assertions_diff(
             rules,
             base_graph_opt,
@@ -975,6 +1130,21 @@ impl CortexEngine {
             None,
             head_sources_opt,
         ))
+    }
+
+    /// Evaluate `Tier 2` `scip_path_assertion` rules directly against `cortex_code.sqlite` (`AC-05.2`).
+    pub fn evaluate_scip_assertions_on_code_db(
+        &self,
+        rules: &[ScipPathAssertionRule],
+        base_graph_opt: Option<&ScipCallGraph>,
+        head_sources_opt: Option<&std::collections::BTreeMap<String, String>>,
+    ) -> rusqlite::Result<ScipAssertionReport> {
+        self.evaluate_scip_assertions_on_code_db_for_namespace(
+            "",
+            rules,
+            base_graph_opt,
+            head_sources_opt,
+        )
     }
 
     // ========================================================================

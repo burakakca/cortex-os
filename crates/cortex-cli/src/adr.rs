@@ -208,7 +208,7 @@ fn derive_default_adr_uid(rel_path: &str) -> String {
 fn compute_optional_adr_signature(
     uid: &str,
     body_hash: &str,
-    signer: Option<&str>,
+    _signer: Option<&str>,
     sign_key: Option<&Path>,
 ) -> io::Result<Option<String>> {
     let Some(key_path) = sign_key else {
@@ -216,26 +216,15 @@ fn compute_optional_adr_signature(
     };
     let mut opts = OpenOptions::new();
     opts.read(true).custom_flags(ADR_O_NOFOLLOW | ADR_O_NONBLOCK);
-    let mut f = opts.open(key_path)?;
-    let mut key_buf = String::new();
-    (&mut f).take(16 * 1024).read_to_string(&mut key_buf)?;
-    let trimmed = key_buf.trim();
-    let test_hex_opt = trimmed
-        .strip_prefix("test-blake3-key-v1:")
-        .or_else(|| trimmed.strip_prefix(cortex_core::TEST_RING_PUBKEY_PREFIX))
-        .or_else(|| (trimmed.len() == 64 && trimmed.bytes().all(|b| b.is_ascii_hexdigit())).then_some(trimmed));
-    if let Some(hex_str) = test_hex_opt
-        && hex_str.len() == 64
-        && hex_str.bytes().all(|b| b.is_ascii_hexdigit())
-    {
-        let mut key_bytes = [0u8; 32];
-        for (i, chunk) in hex_str.as_bytes().chunks_exact(2).enumerate() {
-            let s = std::str::from_utf8(chunk).unwrap_or("00");
-            key_bytes[i] = u8::from_str_radix(s, 16).unwrap_or(0);
-        }
-        let signer_id = signer.map(str::trim).filter(|s| !s.is_empty()).unwrap_or("maintainer");
-        return Ok(Some(cortex_core::sign_adr_test_ring(signer_id, &key_bytes, uid, body_hash)));
+    let f = opts.open(key_path)?;
+    let meta = f.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("signing key path is not a regular file: {}", key_path.display()),
+        ));
     }
+    drop(f);
     cortex_core::sign_adr_ssh_keygen(key_path, uid, body_hash).map(Some)
 }
 

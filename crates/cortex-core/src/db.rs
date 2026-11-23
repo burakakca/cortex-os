@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod code_migrations;
 pub mod code_search;
 pub mod edges_ops;
 pub mod events_store;
@@ -10,10 +11,12 @@ pub mod maintenance;
 pub mod migrations;
 pub mod nodes;
 
+pub use code_migrations::migrate_code_db_namespace_isolation;
 pub use code_search::{
     CodeContextSymbolHit, SCIP_SYMBOLS_FTS_DDL, ensure_scip_symbols_fts,
     lookup_scip_symbol_exact_or_query, search_code_symbols, upsert_scip_occurrence,
-    upsert_scip_relationship, upsert_scip_symbol,
+    upsert_scip_occurrence_for_namespace, upsert_scip_relationship,
+    upsert_scip_relationship_for_namespace, upsert_scip_symbol, upsert_scip_symbol_for_namespace,
 };
 pub use edges_ops::{
     clear_pending_compaction_ops, deprecate_edge, enqueue_outbox_with_inherited_sensitivity,
@@ -26,17 +29,19 @@ pub use events_store::{
 };
 pub use maintenance::{GcMaintenanceReport, batch_insert_nodes_immediate, run_cortex_gc};
 pub use migrations::{
-    HitlApprovalRecord, MIGRATION_001_HITL_APPROVALS_DDL, SCHEMA_MIGRATIONS_DDL,
-    SchemaMigrationRecord, count_hitl_approvals_for_mutation, list_applied_migrations,
-    list_hitl_approvals_for_mutation, record_hitl_approval, run_cortex_migrations,
+    HitlApprovalRecord, MIGRATION_001_HITL_APPROVALS_DDL,
+    MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL, SCHEMA_MIGRATIONS_DDL, SchemaMigrationRecord,
+    count_hitl_approvals_for_mutation, list_applied_migrations, list_hitl_approvals_for_mutation,
+    record_hitl_approval, run_cortex_migrations,
 };
 pub use nodes::{
     DEFAULT_REVOKED_DECISIONS_LIMIT, PendingHitlMutationRow, approve_hitl_mutation, deprecate_node,
     get_hitl_mutation_row, get_hitl_mutation_target_uid, get_node_by_uid,
-    has_approved_hitl_for_uid, insert_node, list_active_recall_nodes, list_nodes_since_wal_seq,
-    list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,
-    read_cortex_meta, reject_hitl_mutation, request_hitl_mutation,
-    search_revoked_decisions_relevant, set_snapshot_epoch,
+    has_approved_hitl_for_uid, has_verified_hitl_lineage_for_uid, insert_node,
+    list_active_recall_nodes, list_nodes_since_wal_seq, list_pending_hitl_mutations,
+    list_revoked_decisions, promote_provisional_teach_rule, read_cortex_meta,
+    reject_hitl_mutation, request_hitl_mutation, search_revoked_decisions_relevant,
+    set_snapshot_epoch,
 };
 
 use crate::schema::{
@@ -206,6 +211,7 @@ impl SqlitePool {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
         }
         apply_connection_init_hook(conn)?;
+        let _ = migrate_code_db_namespace_isolation(conn)?;
         conn.execute_batch(CORTEX_CODE_SQLITE_DDL)?;
         ensure_scip_symbols_fts(conn)?;
         Ok(())

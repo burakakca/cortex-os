@@ -1468,8 +1468,10 @@ fn ac_01_4_fail_closed_egress_hello_worktree_token_xml_and_p95_latency() {
 
     {
         let code_conn = engine.code_pool().unwrap().acquire().unwrap();
-        db::upsert_scip_symbol(
+        db::upsert_scip_symbol_for_namespace(
             &code_conn,
+            "ns_prod",
+            Sensitivity::Shareable,
             &ScipSymbol {
                 file_path: "src/auth/verify.rs".to_string(),
                 symbol: "rust-analyzer cargo auth 0.1 verifySession().".to_string(),

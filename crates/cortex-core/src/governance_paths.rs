@@ -44,6 +44,7 @@ pub const PROTECTED_FILENAMES_LOWER: &[&str] = &[
     "opencode.jsonc",
     ".srt-settings.json",
     "toolchains.lock.json",
+    "policy.lock.json",
     ".env",
 ];
 
@@ -96,7 +97,10 @@ pub fn is_protected_rel_segments(segs: &[&str]) -> bool {
 
     if let Some(leaf) = clean.last() {
         let leaf_low = leaf.to_ascii_lowercase();
-        if PROTECTED_FILENAMES_LOWER.contains(&leaf_low.as_str()) || leaf_low.starts_with(".env.") {
+        if PROTECTED_FILENAMES_LOWER.contains(&leaf_low.as_str())
+            || (leaf_low.starts_with(".env.")
+                && !crate::orchestrate_core::is_env_template_filename(&leaf_low))
+        {
             return true;
         }
     }
@@ -248,8 +252,31 @@ mod tests {
     fn identifies_pr_frontmatter_quarantine_markdown_paths() {
         assert!(is_pr_frontmatter_quarantine_md_path("_cortex/decisions/001-sql.md"));
         assert!(is_pr_frontmatter_quarantine_md_path("./docs/adr/004-cache.md"));
+        assert!(is_pr_frontmatter_quarantine_md_path("Docs/ADR/005-APFS.MD"));
+        assert!(is_pr_frontmatter_quarantine_md_path("_CORTEX/Decisions/006.Md"));
         assert!(!is_pr_frontmatter_quarantine_md_path("docs/adr/README.txt"));
         assert!(!is_pr_frontmatter_quarantine_md_path("README.md"));
         assert!(!is_pr_frontmatter_quarantine_md_path("docs/adr/../AGENTS.md"));
+    }
+
+    #[test]
+    fn protects_policy_lock_nested_governance_and_case_insensitive_paths() {
+        for blocked in [
+            "policy.lock.json",
+            "POLICY.LOCK.JSON",
+            "packages/svc/policy.lock.json",
+            "docs/_genesis/maintainers.toml",
+            "packages/svc/_cortex/decisions/001.md",
+            ".CORTEX/Rules/raw-sql.yml",
+            ".CORTEX-CI-TMP/../.agents/hooks.json",
+            "packages/app/.ENV.PRODUCTION",
+        ] {
+            assert!(
+                is_ci_protected_tamper_path(blocked),
+                "expected protected tamper path: {blocked}"
+            );
+        }
+        assert!(!is_ci_protected_tamper_path(".env.example"));
+        assert!(!is_ci_protected_tamper_path("packages/app/.env.sample"));
     }
 }

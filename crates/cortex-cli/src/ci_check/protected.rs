@@ -15,12 +15,7 @@ use std::path::Path;
 use std::process::Command;
 
 pub(crate) fn is_ephemeral_ci_scratch_path(rel_path: &str) -> bool {
-    let clean = rel_path.trim().trim_start_matches("./").replace('\\', "/");
-    let first = clean.split('/').next().unwrap_or("");
-    matches!(
-        first,
-        ".cortex-ci-tmp" | ".cortex-ci-out" | ".cortex-tier2-out"
-    )
+    cortex_core::governance_paths::is_ephemeral_ci_scratch_path(rel_path)
 }
 
 /// Return `true` iff `raw_path` names a pure Markdown prose file (`*.md` or `*.markdown`,
@@ -43,104 +38,21 @@ pub fn is_markdown_prose_path(raw_path: &str) -> bool {
 
 /// Return `true` iff `rel_path` matches any protected governance, plugin alias, 5-harness config
 /// (`.agents`, `.claude`, `.cursor`, `.opencode`, `opencode.json`, `opencode.jsonc`, `.pi`, `.gemini`),
-/// workflow, sandbox, toolchain, or `.env*` pathspec.
+/// workflow, sandbox, toolchain, `policy.lock.json`, or `.env*` pathspec.
 ///
+/// Delegates directly to `cortex_core::governance_paths::is_ci_protected_tamper_path` (SSOT).
 /// Intentionally does NOT match `docs/adr/*.md` (which emits a `PROVISIONAL` frontmatter downgrade
 /// warning without triggering `EXIT 78`).
 pub fn is_ci_protected_tamper_path(rel_path: &str) -> bool {
-    let norm = rel_path.trim().replace('\\', "/");
-    let trimmed = norm.trim_matches('/');
-    if trimmed.is_empty() || is_ephemeral_ci_scratch_path(trimmed) {
-        return false;
-    }
-
-    let segs: Vec<&str> = trimmed.split('/').filter(|s| !s.is_empty()).collect();
-    if segs.is_empty() {
-        return false;
-    }
-
-    // 1. Any-depth protected governance / plugin / 5-harness config directories (`**/<dir>/**`).
-    for seg in &segs {
-        if *seg == ".." {
-            return true;
-        }
-        let low = seg.to_ascii_lowercase();
-        if matches!(
-            low.as_str(),
-            ".git"
-                | ".agents"
-                | ".agent"
-                | "_agents"
-                | "_agent"
-                | ".antigravity-plugin"
-                | ".gemini-plugin"
-                | ".claude-plugin"
-                | ".claude"
-                | ".cursor"
-                | ".opencode"
-                | ".pi"
-                | ".gemini"
-        ) {
-            return true;
-        }
-    }
-
-    // 2. Root-anchored governance, policy, pack, sandbox, and script directories.
-    let first_low = segs[0].to_ascii_lowercase();
-    if matches!(
-        first_low.as_str(),
-        ".cortex"
-            | "_cortex"
-            | "_genesis"
-            | "profiles"
-            | "scripts"
-            | ".cortex-pack"
-            | "toolchains"
-            | ".container-use"
-    ) {
-        return true;
-    }
-
-    // 3. `.github/workflows/**`
-    if segs.len() >= 2
-        && first_low == ".github"
-        && segs[1].eq_ignore_ascii_case("workflows")
-    {
-        return true;
-    }
-
-    // 4. Root or nested protected filenames & `.env` / `.env.*` secrets.
-    if let Some(leaf) = segs.last() {
-        let leaf_low = leaf.to_ascii_lowercase();
-        if matches!(
-            leaf_low.as_str(),
-            "gemini-extension.json"
-                | "gemini.md"
-                | "agents.md"
-                | "claude.md"
-                | ".mcp.json"
-                | "opencode.json"
-                | "opencode.jsonc"
-                | ".srt-settings.json"
-                | "toolchains.lock.json"
-                | ".env"
-        ) || (leaf_low.starts_with(".env.") && !cortex_core::is_env_template_filename(&leaf_low))
-        {
-            return true;
-        }
-    }
-
-    false
+    cortex_core::governance_paths::is_ci_protected_tamper_path(rel_path)
 }
 
 /// Return `true` iff `rel_path` is a Markdown decision / ADR file subject to unapproved PR
 /// `epistemic_status: HUMAN_VERIFIED` -> `PROVISIONAL` downgrade quarantine (`PATCH-V33-08`).
+///
+/// Delegates directly to `cortex_core::governance_paths::is_pr_frontmatter_quarantine_md_path` (SSOT).
 pub fn is_pr_frontmatter_quarantine_md_path(rel_path: &str) -> bool {
-    let clean = rel_path.trim().trim_start_matches("./").replace('\\', "/");
-    if !clean.to_ascii_lowercase().ends_with(".md") {
-        return false;
-    }
-    clean.starts_with("_cortex/decisions/") || clean.starts_with("docs/adr/")
+    cortex_core::governance_paths::is_pr_frontmatter_quarantine_md_path(rel_path)
 }
 
 /// Detect `epistemic_status: HUMAN_VERIFIED` inside YAML frontmatter (`--- ... ---`) of a `.md` file.
@@ -276,22 +188,71 @@ pub(crate) fn verify_nofollow_output_target(path: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn verify_policy_dir_no_intermediate_symlink(policy_dir: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(policy_dir)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{}`",
-            policy_dir.display()
-        ));
+    match fs::symlink_metadata(policy_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "explicit `--policy-dir` `{}` does not exist",
+                policy_dir.display()
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed inspecting `--policy-dir` `{}`: {e}",
+                policy_dir.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{}`",
+                    policy_dir.display()
+                ));
+            }
+            if !meta.is_dir() {
+                return Err(format!(
+                    "explicit `--policy-dir` `{}` is not a directory",
+                    policy_dir.display()
+                ));
+            }
+        }
     }
     let dot_cortex = policy_dir.join(".cortex");
-    if let Ok(meta) = fs::symlink_metadata(&dot_cortex)
-        && meta.file_type().is_symlink()
-    {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlinked `{}` inside policy directory",
-            dot_cortex.display()
-        ));
+    match fs::symlink_metadata(&dot_cortex) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked `{}` inside policy directory",
+                dot_cortex.display()
+            ));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!(
+                "failed inspecting `{}` inside policy directory: {e}",
+                dot_cortex.display()
+            ));
+        }
+        _ => {}
+    }
+    let nested_rules = dot_cortex.join("rules");
+    match fs::symlink_metadata(&nested_rules) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked `{}` inside policy directory",
+                nested_rules.display()
+            ));
+        }
+        Ok(meta) if !meta.is_dir() => {
+            return Err(format!(
+                "policy path `{}` is not a directory",
+                nested_rules.display()
+            ));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!(
+                "failed inspecting `{}` inside policy directory: {e}",
+                nested_rules.display()
+            ));
+        }
+        _ => {}
     }
     Ok(())
 }

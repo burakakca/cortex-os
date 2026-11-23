@@ -11,26 +11,16 @@ use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use cortex_core::audit_ledger::{AuditLedgerStore, AuditVerifyReport, GENESIS_AUDIT_HASH};
 use cortex_core::maintainers::MaintainersRegistry;
 use cortex_core::rule_packs::{
-    RulePackError, RulePackManifest, install_rule_pack_provisional, load_rule_pack_nofollow,
-    verify_rule_pack,
+    RulePackError, RulePackManifest, install_rule_pack_provisional_with_policy,
+    load_rule_pack_nofollow, verify_no_symlink_chain, verify_rule_pack_with_policy,
 };
 use serde_json::json;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::{fs, io};
 
 fn has_symlink_target_or_ancestor(path: &Path) -> bool {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return true;
-    }
-    let mut cur = path.parent();
-    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(m) = fs::symlink_metadata(p) {
-            return m.file_type().is_symlink();
-        }
-        cur = p.parent();
-    }
-    false
+    verify_no_symlink_chain(path).is_err()
 }
 
 fn emit_tamper(label: &str, msg: &str, emit_json: bool) -> ExitCode {
@@ -228,11 +218,12 @@ pub fn run_rules_pack_verify_cli_impl(
             Ok(t) => t,
             Err(code) => return code,
         };
-    let mut report = verify_rule_pack(&pack, maintainers_opt.as_ref(), &monotonic_iso8601_utc());
-    if require_signature && !report.signature_verified {
-        report.ok = false;
-        report.errors.push("SIGNATURE_REQUIRED: pack lacks a verified active maintainer signature".to_string());
-    }
+    let report = verify_rule_pack_with_policy(
+        &pack,
+        maintainers_opt.as_ref(),
+        require_signature,
+        &monotonic_iso8601_utc(),
+    );
     if emit_json {
         println!("{}", serde_json::to_string(&report).unwrap_or_default());
     } else if report.ok {
@@ -284,16 +275,12 @@ pub fn run_rules_pack_install_cli_with_origin(
         };
 
     let now_iso = monotonic_iso8601_utc();
-    let pre = verify_rule_pack(&pack, maintainers_opt.as_ref(), &now_iso);
-    if !pre.ok || (require_signature && !pre.signature_verified) {
-        let mut errs = pre.errors;
-        if require_signature && !pre.signature_verified {
-            errs.push("SIGNATURE_REQUIRED: pack lacks a verified active maintainer signature".to_string());
-        }
+    let pre = verify_rule_pack_with_policy(&pack, maintainers_opt.as_ref(), require_signature, &now_iso);
+    if !pre.ok {
         if emit_json {
-            println!("{}", json!({ "ok": false, "error": "RULE_PACK_VERIFY_FAILED", "errors": errs }));
+            println!("{}", json!({ "ok": false, "error": "RULE_PACK_VERIFY_FAILED", "errors": pre.errors }));
         } else {
-            eprintln!("cortex rules pack install: verification failed: {}", errs.join("; "));
+            eprintln!("cortex rules pack install: verification failed: {}", pre.errors.join("; "));
         }
         return ExitCode::from(EXIT_CI_VIOLATION);
     }
@@ -306,7 +293,15 @@ pub fn run_rules_pack_install_cli_with_origin(
     let dest_rules = rules_dir_opt.unwrap_or_else(|| ws.join(".cortex").join("rules"));
     let dest_adrs = adr_dir_opt.unwrap_or_else(|| ws.join("_cortex").join("decisions"));
 
-    match install_rule_pack_provisional(&pack, &dest_rules, &dest_adrs, &receipt_path, maintainers_opt.as_ref(), &now_iso) {
+    match install_rule_pack_provisional_with_policy(
+        &pack,
+        &dest_rules,
+        &dest_adrs,
+        &receipt_path,
+        maintainers_opt.as_ref(),
+        require_signature,
+        &now_iso,
+    ) {
         Ok(receipt) => {
             if emit_json {
                 println!("{}", json!({ "ok": true, "epistemic_status": "PROVISIONAL", "receipt": receipt }));

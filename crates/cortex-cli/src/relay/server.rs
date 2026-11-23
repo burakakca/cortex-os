@@ -8,6 +8,7 @@ use super::client::{
     PullEventsResponse, PushEventResponse, ShredNoticeRequest, ShredNoticeResponse,
     StoredRelayEvent,
 };
+use super::http_framing::{has_bare_lf, parse_strict_http_request_head};
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::db::apply_connection_init_hook;
 use cortex_core::ipc_auth::constant_time_eq;
@@ -127,6 +128,12 @@ fn open_relay_sqlite(db_path: &Path) -> Result<Connection, String> {
 
 pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServerHandle, String> {
     let bind_addr = validate_relay_bind_addr(&config.host, config.port, config.allow_non_loopback, &config.project_tokens)?;
+    if !bind_addr.ip().is_loopback() {
+        eprintln!(
+            "WARNING: cortex relay listening on non-loopback address `{bind_addr}` over cleartext HTTP; \
+             place a TLS-terminating HTTPS reverse proxy in front of this server before exposing it on any network."
+        );
+    }
     let conn = open_relay_sqlite(&config.db_path)?;
     let listener = TcpListener::bind(bind_addr).await.map_err(|e| format!("bind {bind_addr} failed: {e}"))?;
     let bound_addr = listener.local_addr().map_err(|e| format!("local_addr failed: {e}"))?;
@@ -201,6 +208,9 @@ async fn read_bounded_http_request(
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
             break pos + 4;
         }
+        if has_bare_lf(&buf) {
+            return Err((400, "Bad Request", "bare LF forbidden in HTTP headers"));
+        }
         if buf.len() >= MAX_RELAY_HEADER_BYTES {
             return Err((413, "Payload Too Large", "HTTP headers exceed 16 KiB cap"));
         }
@@ -220,30 +230,9 @@ async fn read_bounded_http_request(
     if header_end > MAX_RELAY_HEADER_BYTES {
         return Err((413, "Payload Too Large", "HTTP headers exceed 16 KiB cap"));
     }
-    let head_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| (400, "Bad Request", "non-UTF8 headers"))?;
-    let mut lines = head_str.split("\r\n");
-    let mut parts = lines.next().unwrap_or("").split_whitespace();
-    let method = parts.next().ok_or((400, "Bad Request", "missing method"))?.to_string();
-    let target = parts.next().ok_or((400, "Bad Request", "missing target"))?.to_string();
-    let _version = parts.next().ok_or((400, "Bad Request", "missing HTTP version"))?;
+    let head = parse_strict_http_request_head(&buf[..header_end - 4], MAX_RELAY_REQUEST_BYTES)?;
 
-    let mut headers = HashMap::new();
-    for line in lines {
-        if let Some((k, v)) = line.split_once(':') {
-            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
-        }
-    }
-    if headers.get("transfer-encoding").is_some_and(|te| te.to_ascii_lowercase().contains("chunked")) {
-        return Err((400, "Bad Request", "chunked transfer-encoding unsupported"));
-    }
-    let content_len: usize = match headers.get("content-length") {
-        Some(raw) => raw.parse::<usize>().map_err(|_| (400, "Bad Request", "invalid Content-Length"))?,
-        None => 0,
-    };
-    if content_len > MAX_RELAY_REQUEST_BYTES {
-        return Err((413, "Payload Too Large", "HTTP body exceeds 1 MiB cap"));
-    }
-    while buf.len() < header_end + content_len {
+    while buf.len() < header_end + head.content_len {
         let n = tokio::time::timeout(Duration::from_secs(10), tcp_read_some(stream, &mut tmp))
             .await
             .map_err(|_| (408, "Request Timeout", "HTTP body read timed out"))?
@@ -256,7 +245,12 @@ async fn read_bounded_http_request(
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    Ok((method, target, headers, buf[header_end..header_end + content_len].to_vec()))
+    Ok((
+        head.method,
+        head.target,
+        head.headers,
+        buf[header_end..header_end + head.content_len].to_vec(),
+    ))
 }
 
 fn is_valid_project_id(pid: &str) -> bool {
@@ -423,6 +417,9 @@ async fn handle_post_shred(stream: &mut TcpStream, shared: &RelaySharedState, pr
     let mut tombstone = build_redacted_tombstone_event(project_id, req.uid.trim(), req.rev_seq.unwrap_or(1), req.key_id.trim(), &now_iso);
     if let Some(custom_id) = req.event_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         tombstone.event_id = custom_id.to_string();
+    }
+    if !req.signatures.is_empty() {
+        tombstone.signatures = req.signatures;
     }
     let event_json = match serde_json::to_string(&tombstone) {
         Ok(s) => s,

@@ -4,7 +4,8 @@
 
 use super::common::{
     check_not_shallow_repo, open_local_cli_engine_with_code_db, read_nofollow_utf8_bounded,
-    resolve_cortex_home_dir, resolve_home_dir_opt, resolve_workspace_or_cwd,
+    resolve_cortex_home_dir, resolve_home_dir_opt, resolve_workspace_namespace,
+    resolve_workspace_or_cwd,
 };
 use crate::cli::{CriticArgs, ScipArgs, ScipSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -79,9 +80,16 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }
         };
+        let ns = resolve_workspace_namespace(&canon_ws, None);
         let commit_sha = resolve_git_head_sha(&canon_ws);
         let now_iso = monotonic_iso8601_utc();
-        return match engine.ingest_scip_file(&target_scip, &commit_sha, &now_iso) {
+        return match engine.ingest_scip_file_for_namespace(
+            &ns,
+            cortex_core::Sensitivity::LocalOnly,
+            &target_scip,
+            &commit_sha,
+            &now_iso,
+        ) {
             Ok(summary) => {
                 if opts.json {
                     if let Ok(s) = serde_json::to_string_pretty(&summary) {
@@ -202,8 +210,11 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
     let coordinator = WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW);
     let now_iso = monotonic_iso8601_utc();
     let ci_env_is_true = std::env::var("CI").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+    let ns = resolve_workspace_namespace(&canon_ws, None);
     let ctx = ScipPipelineContext {
         engine: &engine,
+        namespace: &ns,
+        sensitivity: cortex_core::Sensitivity::LocalOnly,
         workspace_root: &canon_ws,
         home_dir: &home_dir,
         cortex_home: &cortex_home,
@@ -368,7 +379,14 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
         return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
     };
     let _ = engine.reload_constitution_from_workspace(&ws);
-    match engine.run_chess_critic(&packs, &changed_files, diff_text.as_deref(), external_candidates) {
+    let ns = resolve_workspace_namespace(&ws, None);
+    match engine.run_chess_critic_for_namespace(
+        &ns,
+        &packs,
+        &changed_files,
+        diff_text.as_deref(),
+        external_candidates,
+    ) {
         Ok(report) => {
             if args.json {
                 if let Ok(s) = serde_json::to_string_pretty(&report) {

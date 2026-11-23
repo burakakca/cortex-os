@@ -22,7 +22,7 @@ use cortex_core::policy_ratchet::{
 };
 use cortex_core::{
     Constitution, CortexEngine, EpistemicStatus, MaintainersRegistry, Reversibility,
-    TeachRuleRequest, format_test_ring_pubkey,
+    TeachRuleRequest,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -72,17 +72,24 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
     let ws = tmp.path().join("repo");
     fs::create_dir_all(ws.join("_genesis")).expect("mkdir _genesis");
 
-    let k1 = [0x11u8; 32];
-    let k2 = [0x22u8; 32];
-    let k3 = [0x33u8; 32];
+    let gen_pub = |name: &str| {
+        let kp = tmp.path().join(name);
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&kp)
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(st.success(), "ssh-keygen failed");
+        fs::read_to_string(kp.with_extension("pub")).expect("read pub").trim().to_string()
+    };
+    let pub_alice = gen_pub("alice_ed25519");
+    let pub_bob = gen_pub("bob_ed25519");
+    let pub_charlie = gen_pub("charlie_ed25519");
     let maintainers_toml = format!(
         "version = \"1\"\n\n\
-         [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"lead\"\npubkey = \"{}\"\n\n\
-         [[maintainers]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"staff\"\npubkey = \"{}\"\n\n\
-         [[maintainers]]\nid = \"charlie\"\nname = \"Charlie\"\nrole = \"maintainer\"\npubkey = \"{}\"\nrevoked_after = \"2025-01-01\"\n",
-        format_test_ring_pubkey(&k1),
-        format_test_ring_pubkey(&k2),
-        format_test_ring_pubkey(&k3),
+         [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"lead\"\npubkey = \"{pub_alice}\"\n\n\
+         [[maintainers]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"staff\"\npubkey = \"{pub_bob}\"\n\n\
+         [[maintainers]]\nid = \"charlie\"\nname = \"Charlie\"\nrole = \"maintainer\"\npubkey = \"{pub_charlie}\"\nrevoked_after = \"2025-01-01\"\n",
     );
     fs::write(ws.join("_genesis/maintainers.toml"), &maintainers_toml).expect("write maintainers");
 

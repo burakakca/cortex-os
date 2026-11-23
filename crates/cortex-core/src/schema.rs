@@ -74,6 +74,19 @@ CREATE TABLE IF NOT EXISTS pending_hitl_mutations (
 CREATE INDEX IF NOT EXISTS idx_hitl_lookup
     ON pending_hitl_mutations(target_uid, target_rev_seq, status);
 
+CREATE TABLE IF NOT EXISTS hitl_approvals (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    mutation_id TEXT NOT NULL,
+    reviewer_id TEXT NOT NULL,
+    channel TEXT NOT NULL,
+    signature TEXT,
+    approved_at TEXT NOT NULL,
+    UNIQUE(mutation_id, reviewer_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_hitl_approvals_mutation
+    ON hitl_approvals(mutation_id);
+
 CREATE TABLE IF NOT EXISTS pending_compaction_ops (
     op_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     snapshot_epoch INTEGER NOT NULL,
@@ -99,12 +112,55 @@ BEGIN
     SELECT RAISE(ABORT, 'PHYSICAL_DELETE_FORBIDDEN');
 END;
 
-CREATE TRIGGER IF NOT EXISTS trg_nodes_guard_verified_hitl
-BEFORE UPDATE OF title, body, reversibility, sensitivity, stage_status, epistemic_status ON nodes
-WHEN OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+CREATE TRIGGER IF NOT EXISTS trg_nodes_guard_verified_insert
+BEFORE INSERT ON nodes
+WHEN NEW.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
 BEGIN
     SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
-    WHERE OLD.stage_status = 'ACTIVE'
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM hitl_approvals a
+        WHERE a.mutation_id = 'INSERT:' || NEW.uid
+          AND a.channel IN (
+              'tty_pin_verified',
+              'webauthn_verified',
+              'maintainer_sshsig',
+              'constitution_seed',
+              'relay_quorum_verified'
+          )
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_nodes_guard_verified_hitl
+BEFORE UPDATE OF namespace, node_type, rev_seq, title, body, reversibility, sensitivity, stage_status, epistemic_status ON nodes
+BEGIN
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status = 'PROVISIONAL'
+      AND NEW.epistemic_status = 'HUMAN_VERIFIED'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'PROMOTE_TEACH_RULE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status = 'PROVISIONAL'
+      AND NEW.epistemic_status = 'CONSTITUTIONAL'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'MODIFY_CONSTITUTIONAL'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND OLD.stage_status IN ('ACTIVE', 'ARCHIVED')
       AND NEW.stage_status = 'DEPRECATED'
       AND NOT EXISTS (
           SELECT 1
@@ -116,7 +172,8 @@ BEGIN
       );
 
     SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
-    WHERE OLD.stage_status = 'ACTIVE'
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND OLD.stage_status IN ('ACTIVE', 'DEPRECATED')
       AND NEW.stage_status = 'ARCHIVED'
       AND NOT EXISTS (
           SELECT 1
@@ -128,7 +185,8 @@ BEGIN
       );
 
     SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
-    WHERE (
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND (
             (OLD.epistemic_status = 'CONSTITUTIONAL' AND NEW.epistemic_status != 'CONSTITUTIONAL')
          OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND NEW.epistemic_status = 'PROVISIONAL')
       )
@@ -142,10 +200,24 @@ BEGIN
       );
 
     SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
-    WHERE (
-            OLD.title IS NOT NEW.title
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND (
+            OLD.namespace IS NOT NEW.namespace
+         OR OLD.node_type IS NOT NEW.node_type
+         OR OLD.title IS NOT NEW.title
          OR OLD.body IS NOT NEW.body
          OR OLD.reversibility IS NOT NEW.reversibility
+         OR (OLD.rev_seq IS NOT NEW.rev_seq AND NOT (
+                NEW.rev_seq = OLD.rev_seq + 1
+            AND OLD.wal_seq IS NOT NEW.wal_seq
+            AND NEW.wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
+            AND EXISTS (
+                SELECT 1
+                FROM node_revisions r
+                WHERE r.node_uid = OLD.uid
+                  AND r.rev_seq = OLD.rev_seq
+            )
+         ))
          OR (OLD.stage_status IN ('DEPRECATED', 'ARCHIVED') AND NEW.stage_status = 'ACTIVE')
          OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND NEW.epistemic_status = 'CONSTITUTIONAL')
          OR (OLD.epistemic_status = 'CONSTITUTIONAL' AND OLD.sensitivity IS NOT NEW.sensitivity)
@@ -165,9 +237,11 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_nodes_monotonic_valid_from
-BEFORE UPDATE OF title, body, reversibility, epistemic_status, stage_status, sensitivity, model_id ON nodes
+BEFORE UPDATE OF namespace, node_type, title, body, reversibility, epistemic_status, stage_status, sensitivity, model_id ON nodes
 WHEN (
-    OLD.title IS NOT NEW.title
+    OLD.namespace IS NOT NEW.namespace
+    OR OLD.node_type IS NOT NEW.node_type
+    OR OLD.title IS NOT NEW.title
     OR OLD.body IS NOT NEW.body
     OR OLD.reversibility IS NOT NEW.reversibility
     OR OLD.epistemic_status IS NOT NEW.epistemic_status
@@ -212,9 +286,11 @@ CREATE TABLE IF NOT EXISTS node_revisions (
 );
 
 CREATE TRIGGER IF NOT EXISTS trg_nodes_archive_revision
-AFTER UPDATE OF title, body, reversibility, epistemic_status, stage_status, sensitivity, model_id ON nodes
+AFTER UPDATE OF namespace, node_type, title, body, reversibility, epistemic_status, stage_status, sensitivity, model_id ON nodes
 WHEN (
-    OLD.title IS NOT NEW.title
+    OLD.namespace IS NOT NEW.namespace
+    OR OLD.node_type IS NOT NEW.node_type
+    OR OLD.title IS NOT NEW.title
     OR OLD.body IS NOT NEW.body
     OR OLD.reversibility IS NOT NEW.reversibility
     OR OLD.epistemic_status IS NOT NEW.epistemic_status
@@ -392,7 +468,7 @@ CREATE TABLE IF NOT EXISTS transcript_watermarks (
 );
 "#;
 
-/// Frozen `cortex_code.sqlite` DDL (§4.4).
+/// Frozen `cortex_code.sqlite` DDL (§4.4) with namespace & egress sensitivity isolation (`#11`).
 pub const CORTEX_CODE_SQLITE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS scip_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -402,6 +478,7 @@ CREATE TABLE IF NOT EXISTS scip_meta (
 );
 
 CREATE TABLE IF NOT EXISTS scip_symbols (
+    namespace TEXT NOT NULL DEFAULT '',
     file_path TEXT NOT NULL CHECK (
         length(file_path) > 0
         AND length(file_path) <= 1024
@@ -417,10 +494,15 @@ CREATE TABLE IF NOT EXISTS scip_symbols (
     kind TEXT NOT NULL,
     display_name TEXT NOT NULL CHECK (length(display_name) <= 512),
     doc_summary TEXT,
-    PRIMARY KEY (file_path, symbol)
+    sensitivity TEXT NOT NULL DEFAULT 'local_only' CHECK (sensitivity IN ('public','shareable','local_only')),
+    PRIMARY KEY (namespace, file_path, symbol)
 );
 
+CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_sens
+    ON scip_symbols(namespace, sensitivity, file_path);
+
 CREATE TABLE IF NOT EXISTS scip_relationships (
+    namespace TEXT NOT NULL DEFAULT '',
     src_file_path TEXT NOT NULL CHECK (
         length(src_file_path) > 0
         AND length(src_file_path) <= 1024
@@ -449,18 +531,19 @@ CREATE TABLE IF NOT EXISTS scip_relationships (
     ),
     dst_symbol TEXT NOT NULL CHECK (length(dst_symbol) > 0 AND length(dst_symbol) <= 2048),
     rel_kind TEXT NOT NULL CHECK (rel_kind IN ('CALLS','IMPLEMENTS','REFERENCES','TYPE_DEF','EXPORTS')),
-    PRIMARY KEY (src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind),
-    FOREIGN KEY (src_file_path, src_symbol)
-        REFERENCES scip_symbols(file_path, symbol)
+    PRIMARY KEY (namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind),
+    FOREIGN KEY (namespace, src_file_path, src_symbol)
+        REFERENCES scip_symbols(namespace, file_path, symbol)
         ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_scip_rel_src
-    ON scip_relationships(src_file_path, src_symbol);
+    ON scip_relationships(namespace, src_file_path, src_symbol);
 CREATE INDEX IF NOT EXISTS idx_scip_rel_dst
-    ON scip_relationships(dst_file_path, dst_symbol);
+    ON scip_relationships(namespace, dst_file_path, dst_symbol);
 
 CREATE TABLE IF NOT EXISTS scip_occurrences (
+    namespace TEXT NOT NULL DEFAULT '',
     file_path TEXT NOT NULL CHECK (
         length(file_path) > 0
         AND length(file_path) <= 1024
@@ -478,14 +561,14 @@ CREATE TABLE IF NOT EXISTS scip_occurrences (
     end_line INTEGER NOT NULL CHECK (end_line >= start_line),
     end_col INTEGER NOT NULL CHECK (end_col >= 0),
     role_flags INTEGER NOT NULL,
-    PRIMARY KEY (file_path, symbol, start_line, start_col),
-    FOREIGN KEY (file_path, symbol)
-        REFERENCES scip_symbols(file_path, symbol)
+    PRIMARY KEY (namespace, file_path, symbol, start_line, start_col),
+    FOREIGN KEY (namespace, file_path, symbol)
+        REFERENCES scip_symbols(namespace, file_path, symbol)
         ON DELETE CASCADE
 );
 
 CREATE INDEX IF NOT EXISTS idx_scip_occ_sym
-    ON scip_occurrences(symbol, file_path);
+    ON scip_occurrences(namespace, symbol, file_path);
 "#;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

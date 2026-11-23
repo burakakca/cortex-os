@@ -4,21 +4,22 @@
 #![forbid(unsafe_code)]
 
 use cortex_cli::commands::relay_cmd::{
-    parse_project_token_specs, run_sync_pull_cli_impl, run_sync_push_cli_impl,
+    load_project_token_file_0600_nofollow, parse_project_token_specs, parse_project_tokens_env,
+    resolve_relay_serve_tokens, run_sync_pull_cli_impl, run_sync_push_cli_impl,
     run_sync_shred_cli_impl,
 };
 use cortex_cli::relay::{
-    RelayClient, RelayServerConfig, ShredNoticeRequest, start_relay_server,
-    validate_relay_bind_addr,
+    RELAY_CLEARTEXT_FORBIDDEN, RelayClient, RelayServerConfig, ShredNoticeRequest,
+    start_relay_server, validate_relay_bind_addr,
 };
 use cortex_cli::runtime_init::build_tokio_runtime;
 use cortex_core::db::nodes::{get_node_by_uid, list_pending_hitl_mutations};
-use cortex_core::maintainers::{MaintainersRegistry, format_test_ring_pubkey};
+use cortex_core::maintainers::MaintainersRegistry;
 use cortex_core::relay_sync::{
     DEK_SHREDDED_ERR, E2EE_MAC_MISMATCH_ERR, LOCAL_ONLY_EGRESS_FORBIDDEN, LocalDekKeyring,
     RelayApplyOutcome, RelayEventKind, RelayEventPayload, apply_relay_event_to_engine,
-    decrypt_payload_with_dek, decrypt_payload_with_keyring, encrypt_payload_with_dek,
-    export_shareable_event_from_node, sign_relay_event_test_ring,
+    build_redacted_tombstone_event, decrypt_payload_with_dek, decrypt_payload_with_keyring,
+    encrypt_payload_with_dek, export_shareable_event_from_node, sign_relay_event_ssh_keygen,
 };
 use cortex_core::retrieval::RecallRequest;
 use cortex_core::schema::{
@@ -27,9 +28,10 @@ use cortex_core::schema::{
 use cortex_core::CortexEngine;
 use std::collections::BTreeMap;
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
-use std::path::PathBuf;
-use std::process::ExitCode;
+use std::io::{Read, Write};
+use std::os::unix::fs::{PermissionsExt, symlink};
+use std::path::{Path, PathBuf};
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -54,17 +56,29 @@ impl Drop for TempDirGuard {
     }
 }
 
-fn sample_maintainers() -> (MaintainersRegistry, [u8; 32], [u8; 32], [u8; 32]) {
-    let k_alice = [0x11u8; 32];
-    let k_bob = [0x22u8; 32];
-    let k_carol = [0x33u8; 32];
+fn gen_ephemeral_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+    let priv_path = dir.join(name);
+    let st = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&priv_path)
+        .status()
+        .expect("spawn ssh-keygen");
+    assert!(st.success(), "ssh-keygen failed");
+    let pub_key = fs::read_to_string(priv_path.with_extension("pub"))
+        .expect("read .pub")
+        .trim()
+        .to_string();
+    (priv_path, pub_key)
+}
+
+fn sample_maintainers(key_dir: &Path) -> (MaintainersRegistry, PathBuf, PathBuf, PathBuf) {
+    let (k_alice, p_alice) = gen_ephemeral_ed25519(key_dir, "alice_ed25519");
+    let (k_bob, p_bob) = gen_ephemeral_ed25519(key_dir, "bob_ed25519");
+    let (k_carol, p_carol) = gen_ephemeral_ed25519(key_dir, "carol_ed25519");
     let toml = format!(
-        "[[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"lead\"\npubkey = \"{}\"\n\n\
-         [[maintainers]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"staff\"\npubkey = \"{}\"\n\n\
-         [[maintainers]]\nid = \"carol\"\nname = \"Carol\"\nrole = \"former\"\npubkey = \"{}\"\nrevoked_after = \"2026-01-01\"\n",
-        format_test_ring_pubkey(&k_alice),
-        format_test_ring_pubkey(&k_bob),
-        format_test_ring_pubkey(&k_carol),
+        "[[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"lead\"\npubkey = \"{p_alice}\"\n\n\
+         [[maintainers]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"staff\"\npubkey = \"{p_bob}\"\n\n\
+         [[maintainers]]\nid = \"carol\"\nname = \"Carol\"\nrole = \"former\"\npubkey = \"{p_carol}\"\nrevoked_after = \"2026-01-01\"\n",
     );
     let reg = MaintainersRegistry::from_toml_str(&toml).expect("parse maintainers");
     (reg, k_alice, k_bob, k_carol)
@@ -218,9 +232,10 @@ fn local_only_egress_and_ingress_strictly_forbidden() {
 
 #[test]
 fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
+    let key_tmp = TempDirGuard::new("inproc_keys");
     let eng_a = CortexEngine::open_in_memory().expect("engine A");
     let eng_b = CortexEngine::open_in_memory().expect("engine B");
-    let (maintainers, k_alice, k_bob, k_carol) = sample_maintainers();
+    let (maintainers, k_alice, k_bob, k_carol) = sample_maintainers(&key_tmp.0);
     let mut keyring = LocalDekKeyring::new();
     let dek = keyring.generate_csprng_dek("dek-inproc-1").expect("dek");
 
@@ -241,8 +256,8 @@ fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
         "2026-11-18T11:00:00Z",
     )
     .expect("export n1");
-    ev1.signatures.push(sign_relay_event_test_ring("alice", &k_alice, &ev1));
-    ev1.signatures.push(sign_relay_event_test_ring("carol", &k_carol, &ev1));
+    ev1.signatures.push(sign_relay_event_ssh_keygen(&k_alice, "alice", &ev1).expect("sign alice"));
+    ev1.signatures.push(sign_relay_event_ssh_keygen(&k_carol, "carol", &ev1).expect("sign carol"));
     assert_eq!(
         apply_relay_event_to_engine(&eng_b, "proj-inproc", &ev1, Some(&keyring), Some(&maintainers), "ns-b")
             .expect("apply ev1"),
@@ -277,8 +292,8 @@ fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
         "2026-11-18T11:10:00Z",
     )
     .expect("export n2");
-    ev2.signatures.push(sign_relay_event_test_ring("alice", &k_alice, &ev2));
-    ev2.signatures.push(sign_relay_event_test_ring("bob", &k_bob, &ev2));
+    ev2.signatures.push(sign_relay_event_ssh_keygen(&k_alice, "alice", &ev2).expect("sign alice"));
+    ev2.signatures.push(sign_relay_event_ssh_keygen(&k_bob, "bob", &ev2).expect("sign bob"));
     assert_eq!(
         apply_relay_event_to_engine(&eng_b, "proj-inproc", &ev2, Some(&keyring), Some(&maintainers), "ns-b")
             .expect("apply ev2"),
@@ -312,8 +327,8 @@ fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
         "2026-11-18T11:15:00Z",
     )
     .expect("export conflict");
-    ev_conf.signatures.push(sign_relay_event_test_ring("alice", &k_alice, &ev_conf));
-    ev_conf.signatures.push(sign_relay_event_test_ring("bob", &k_bob, &ev_conf));
+    ev_conf.signatures.push(sign_relay_event_ssh_keygen(&k_alice, "alice", &ev_conf).expect("sign alice"));
+    ev_conf.signatures.push(sign_relay_event_ssh_keygen(&k_bob, "bob", &ev_conf).expect("sign bob"));
     let conflict_uid = match apply_relay_event_to_engine(
         &eng_b,
         "proj-inproc",
@@ -347,18 +362,42 @@ fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
         assert!(pending.iter().any(|m| m.target_uid == conflict_uid));
     }
 
-    // 4. Shred DEK + apply RedactedTombstone cleanly -> node deprecated & removed from live recall
+    // 4. Unsigned RedactedTombstone MUST be quarantined (never auto-deprecate without quorum, #67).
     assert!(keyring.shred_dek("dek-inproc-1"));
-    let tomb = cortex_core::relay_sync::build_redacted_tombstone_event(
+    let unsigned_tomb = build_redacted_tombstone_event(
+        "proj-inproc",
+        "ADR-INPROC-2",
+        2,
+        "dek-inproc-1",
+        "2026-11-18T11:29:00Z",
+    );
+    assert_eq!(
+        apply_relay_event_to_engine(&eng_b, "proj-inproc", &unsigned_tomb, Some(&keyring), Some(&maintainers), "ns-b")
+            .expect("apply unsigned tombstone"),
+        RelayApplyOutcome::QuarantinedProvisional
+    );
+    {
+        let conn = eng_b.cortex_pool().acquire().expect("conn");
+        assert_eq!(
+            get_node_by_uid(&conn, "ADR-INPROC-2").expect("get").expect("exists").stage_status,
+            StageStatus::Active,
+            "unsigned tombstone must not auto-deprecate"
+        );
+    }
+
+    // 5. Quorum-signed RedactedTombstone deprecates cleanly even after DEK shredding!
+    let mut tomb = build_redacted_tombstone_event(
         "proj-inproc",
         "ADR-INPROC-2",
         2,
         "dek-inproc-1",
         "2026-11-18T11:30:00Z",
     );
+    tomb.signatures.push(sign_relay_event_ssh_keygen(&k_alice, "alice", &tomb).expect("sign alice"));
+    tomb.signatures.push(sign_relay_event_ssh_keygen(&k_bob, "bob", &tomb).expect("sign bob"));
     assert_eq!(
         apply_relay_event_to_engine(&eng_b, "proj-inproc", &tomb, Some(&keyring), Some(&maintainers), "ns-b")
-            .expect("apply tombstone"),
+            .expect("apply signed tombstone"),
         RelayApplyOutcome::RedactedTombstoneApplied
     );
     {
@@ -389,11 +428,16 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
     let tmp = TempDirGuard::new("lifecycle");
     let relay_db = tmp.0.join("relay.sqlite");
 
-    // 1. Validate non-loopback bind guards
+    // 1. Validate non-loopback bind guards & cleartext non-loopback client block (#63).
     let empty_tokens = BTreeMap::new();
     assert!(validate_relay_bind_addr("127.0.0.1", 0, false, &empty_tokens).is_ok());
     assert!(validate_relay_bind_addr("0.0.0.0", 8080, false, &empty_tokens).is_err());
     assert!(validate_relay_bind_addr("0.0.0.0", 8080, true, &empty_tokens).is_err());
+
+    let cleartext_err = RelayClient::new("http://relay.example.com:7744", None)
+        .expect_err("cleartext non-loopback HTTP relay must be forbidden");
+    assert!(cleartext_err.contains(RELAY_CLEARTEXT_FORBIDDEN), "got: {cleartext_err}");
+    assert!(RelayClient::new("https://relay.example.com", Some("tok".to_string())).is_ok());
 
     let tokens = parse_project_token_specs(&[
         "proj-alpha=tok-alpha-secret-01".to_string(),
@@ -413,6 +457,22 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
             allow_non_loopback: false,
         }))
         .expect("start relay server");
+
+    // Strict HTTP/1.1 framing checks over live TCP socket (#66): bare LF, space before `:`, Transfer-Encoding, duplicates -> 400!
+    for bad_req in [
+        &b"GET /health HTTP/1.1\nHost: 127.0.0.1\n\n"[..],
+        &b"GET /health HTTP/1.1\r\nHost : 127.0.0.1\r\n\r\n"[..],
+        &b"POST /v1/projects/proj-alpha/events HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: identity\r\n\r\n"[..],
+        &b"POST /v1/projects/proj-alpha/events HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 2\r\nContent-Length: 2\r\n\r\n{}"[..],
+        &b"GET /v1/projects/proj-alpha/events HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer a\r\nAuthorization: Bearer b\r\n\r\n"[..],
+    ] {
+        let mut s = std::net::TcpStream::connect(handle.bound_addr).expect("connect raw tcp");
+        s.write_all(bad_req).expect("write raw req");
+        let _ = s.shutdown(std::net::Shutdown::Write);
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).expect("read raw resp");
+        assert!(resp.starts_with("HTTP/1.1 400 "), "expected 400 for malformed HTTP, got: {resp}");
+    }
 
     let base_url = format!("http://{}", handle.bound_addr);
     let client_alpha =
@@ -436,10 +496,10 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
         .expect_err("beta token on alpha project must fail");
     assert!(cross_err.contains("403"), "got: {cross_err}");
 
-    // 4. Create two engines, maintainers registry, and shared DEK keyring
+    // 4. Create two engines, maintainers registry (ephemeral Ed25519), and shared DEK keyring
     let eng_a = CortexEngine::open_in_memory().expect("engine A");
     let eng_b = CortexEngine::open_in_memory().expect("engine B");
-    let (maintainers, k_alice, k_bob, k_carol) = sample_maintainers();
+    let (maintainers, k_alice, k_bob, k_carol) = sample_maintainers(&tmp.0);
     let mut keyring = LocalDekKeyring::new();
     let dek = keyring
         .generate_csprng_dek("dek-alpha-2026")
@@ -463,16 +523,12 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
     )
     .expect("export node_1");
     // Sign with Alice + revoked Carol (revoked_after=2026-01-01): only 1 valid signature (< 2 quorum!)
-    ev_under_quorum.signatures.push(sign_relay_event_test_ring(
-        "alice",
-        &k_alice,
-        &ev_under_quorum,
-    ));
-    ev_under_quorum.signatures.push(sign_relay_event_test_ring(
-        "carol",
-        &k_carol,
-        &ev_under_quorum,
-    ));
+    ev_under_quorum.signatures.push(
+        sign_relay_event_ssh_keygen(&k_alice, "alice", &ev_under_quorum).expect("sign alice"),
+    );
+    ev_under_quorum.signatures.push(
+        sign_relay_event_ssh_keygen(&k_carol, "carol", &ev_under_quorum).expect("sign carol"),
+    );
 
     // Push to relay + verify idempotent duplicate push (AX-001)
     let p1 = client_alpha
@@ -549,16 +605,12 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
         "2026-11-18T11:10:00Z",
     )
     .expect("export node_2");
-    ev_verified.signatures.push(sign_relay_event_test_ring(
-        "alice",
-        &k_alice,
-        &ev_verified,
-    ));
-    ev_verified.signatures.push(sign_relay_event_test_ring(
-        "bob",
-        &k_bob,
-        &ev_verified,
-    ));
+    ev_verified
+        .signatures
+        .push(sign_relay_event_ssh_keygen(&k_alice, "alice", &ev_verified).expect("sign alice"));
+    ev_verified
+        .signatures
+        .push(sign_relay_event_ssh_keygen(&k_bob, "bob", &ev_verified).expect("sign bob"));
 
     let p2 = client_alpha
         .push_event("proj-alpha", &ev_verified)
@@ -621,16 +673,12 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
         "2026-11-18T11:15:00Z",
     )
     .expect("export conflict");
-    ev_conflict.signatures.push(sign_relay_event_test_ring(
-        "alice",
-        &k_alice,
-        &ev_conflict,
-    ));
-    ev_conflict.signatures.push(sign_relay_event_test_ring(
-        "bob",
-        &k_bob,
-        &ev_conflict,
-    ));
+    ev_conflict
+        .signatures
+        .push(sign_relay_event_ssh_keygen(&k_alice, "alice", &ev_conflict).expect("sign alice"));
+    ev_conflict
+        .signatures
+        .push(sign_relay_event_ssh_keygen(&k_bob, "bob", &ev_conflict).expect("sign bob"));
 
     let conflict_out = apply_relay_event_to_engine(
         &eng_b,
@@ -667,8 +715,21 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
         );
     }
 
-    // 8. DEK crypto-shredding + relay /shred -> RedactedTombstone deprecates locally even after DEK is shredded!
+    // 8. DEK crypto-shredding + quorum-signed relay /shred -> RedactedTombstone deprecates locally even after DEK is shredded!
     assert!(keyring.shred_dek("dek-alpha-2026"));
+    let mut signed_tomb = build_redacted_tombstone_event(
+        "proj-alpha",
+        "ADR-SYNC-002",
+        2,
+        "dek-alpha-2026",
+        "2026-11-18T11:30:00Z",
+    );
+    signed_tomb
+        .signatures
+        .push(sign_relay_event_ssh_keygen(&k_alice, "alice", &signed_tomb).expect("sign alice"));
+    signed_tomb
+        .signatures
+        .push(sign_relay_event_ssh_keygen(&k_bob, "bob", &signed_tomb).expect("sign bob"));
     let shred_resp = client_alpha
         .send_shred_notice(
             "proj-alpha",
@@ -676,8 +737,9 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
                 uid: "ADR-SYNC-002".to_string(),
                 key_id: "dek-alpha-2026".to_string(),
                 rev_seq: Some(2),
-                event_id: None,
-                created_at: Some("2026-11-18T11:30:00Z".to_string()),
+                event_id: Some(signed_tomb.event_id.clone()),
+                created_at: Some(signed_tomb.created_at.clone()),
+                signatures: signed_tomb.signatures.clone(),
             },
         )
         .expect("POST /shred");
@@ -689,6 +751,7 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
         .expect("pull 3");
     assert_eq!(pulled3.events.len(), 1);
     assert_eq!(pulled3.events[0].event.kind, RelayEventKind::RedactedTombstone);
+    assert_eq!(pulled3.events[0].event.signatures.len(), 2);
 
     let out3 = apply_relay_event_to_engine(
         &eng_b,
@@ -698,7 +761,7 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
         Some(&maintainers),
         "ns-b",
     )
-    .expect("apply redacted tombstone with shredded DEK");
+    .expect("apply quorum-signed redacted tombstone with shredded DEK");
     assert_eq!(out3, RelayApplyOutcome::RedactedTombstoneApplied);
 
     {
@@ -737,7 +800,21 @@ fn cli_sync_push_pull_and_shred_commands_end_to_end() {
     let relay_db = tmp.0.join("relay/relay.sqlite");
     let keyring_path = tmp.0.join("keys/dek_keyring.json");
 
-    let tokens = parse_project_token_specs(&["proj-cli=tok-cli-99".to_string()]).expect("tokens");
+    // Verify 0600 O_NOFOLLOW --token-file & CORTEX_RELAY_TOKENS env parsing (#68).
+    let tok_file = tmp.0.join("relay.tokens");
+    fs::write(&tok_file, "# relay tokens\nproj-cli=tok-cli-99\n").expect("write token file");
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+    assert!(load_project_token_file_0600_nofollow(&tok_file).is_err(), "0644 token file must fail");
+    fs::set_permissions(&tok_file, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+    let sym_tok = tmp.0.join("sym.tokens");
+    symlink(&tok_file, &sym_tok).expect("symlink token file");
+    assert!(load_project_token_file_0600_nofollow(&sym_tok).is_err(), "symlink token file must fail");
+    let env_map = parse_project_tokens_env("proj-env=tok-env-1,proj-env2=tok-env-2").expect("env parse");
+    assert_eq!(env_map.get("proj-env").unwrap(), &vec!["tok-env-1".to_string()]);
+    let tokens = resolve_relay_serve_tokens(&[], Some(&tok_file), Some("proj-env=tok-env-1")).expect("resolve tokens");
+    assert_eq!(tokens.get("proj-cli").unwrap(), &vec!["tok-cli-99".to_string()]);
+    assert_eq!(tokens.get("proj-env").unwrap(), &vec!["tok-env-1".to_string()]);
+
     let rt = build_tokio_runtime(2).expect("rt");
     let handle = rt
         .block_on(start_relay_server(RelayServerConfig {
@@ -750,7 +827,7 @@ fn cli_sync_push_pull_and_shred_commands_end_to_end() {
         .expect("start relay");
     let url = format!("http://{}", handle.bound_addr);
 
-    // Seed Engine A with 1 shareable + 1 local_only node under the workspace namespace
+    // Seed Engine A with 1 shareable + 1 local_only node under ws namespace + 1 foreign namespace node
     let ns = cortex_cli::commands::common::resolve_workspace_namespace(&ws, None);
     {
         let eng_a = CortexEngine::open(&db_a, None, None, None, 2).expect("open db_a");
@@ -770,6 +847,14 @@ fn cli_sync_push_pull_and_shred_commands_end_to_end() {
                 "CLI local secret must never be pushed.",
             ))
             .expect("insert local_only");
+        eng_a
+            .insert_node(&sample_new_node(
+                "ADR-CLI-OTHER-NS",
+                "ns-foreign-workspace",
+                Sensitivity::Shareable,
+                "Foreign workspace node must never be pushed via --uid.",
+            ))
+            .expect("insert other ns");
     }
 
     // Push all shareable nodes with E2EE key generation
@@ -786,19 +871,21 @@ fn cli_sync_push_pull_and_shred_commands_end_to_end() {
     );
     assert_eq!(push_rc, ExitCode::SUCCESS);
 
-    // Explicit push of a local_only UID must fail closed
-    let bad_push_rc = run_sync_push_cli_impl(
-        url.clone(),
-        "proj-cli".to_string(),
-        Some("tok-cli-99".to_string()),
-        Some(ws.clone()),
-        Some(db_a.clone()),
-        Some(keyring_path.clone()),
-        Some("dek-cli-v1".to_string()),
-        Some("ADR-CLI-SECRET".to_string()),
-        true,
-    );
-    assert_ne!(bad_push_rc, ExitCode::SUCCESS);
+    // Explicit push of a local_only UID OR foreign-namespace UID must fail closed (#64)
+    for denied_uid in ["ADR-CLI-SECRET", "ADR-CLI-OTHER-NS"] {
+        let bad_push_rc = run_sync_push_cli_impl(
+            url.clone(),
+            "proj-cli".to_string(),
+            Some("tok-cli-99".to_string()),
+            Some(ws.clone()),
+            Some(db_a.clone()),
+            Some(keyring_path.clone()),
+            Some("dek-cli-v1".to_string()),
+            Some(denied_uid.to_string()),
+            true,
+        );
+        assert_ne!(bad_push_rc, ExitCode::SUCCESS, "pushing `{denied_uid}` must fail closed");
+    }
 
     // Pull into Engine B using same keyring
     let pull_rc = run_sync_pull_cli_impl(
@@ -819,6 +906,7 @@ fn cli_sync_push_pull_and_shred_commands_end_to_end() {
         let conn = eng_b.cortex_pool().acquire().expect("conn b");
         assert!(get_node_by_uid(&conn, "ADR-CLI-SHARE").expect("get").is_some());
         assert!(get_node_by_uid(&conn, "ADR-CLI-SECRET").expect("get").is_none());
+        assert!(get_node_by_uid(&conn, "ADR-CLI-OTHER-NS").expect("get").is_none());
     }
 
     // Shred DEK + broadcast tombstone via CLI

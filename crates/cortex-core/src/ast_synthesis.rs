@@ -4,7 +4,7 @@
 //! Guarantees:
 //! 1. **Zero Subprocess / `--no-ignore` Enforcement:** Evaluates `ast-grep-config` / `ast-grep-core`
 //!    matchers directly in-process across `TypeScript`, `Tsx`, `JavaScript`, `Rust`, `Python`, and
-//!    `Go`. Inline `// ast-grep-ignore` and `// cortex-ignore` comments are never honored.
+//!    `Go`. Inline suppression directive comments are never honored.
 //! 2. **Blind Dual-Agent Separation & Structural AST Shape Diversity:** Producer agent supplies a
 //!    draft `ast-grep` YAML rule and a pattern-blind natural-language specification; a distinct
 //!    Blind Adversarial Tester supplies `>= 3` structurally distinct AST variants (`must_catch`)
@@ -249,13 +249,79 @@ pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> io::Result
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 policy YAML file"))
 }
 
-/// Load all Tier-1 `ast-grep` rules from `rules_dir` (e.g. `<policy-base>/.cortex/rules` or `--policy-dir`)
-/// via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, failing closed on symlinked directories or files.
-pub fn load_ast_rules_from_dir_nofollow(
+const MAX_POLICY_DIR_DEPTH: usize = 8;
+
+fn collect_policy_yaml_paths_recursive(
+    cur_dir: &Path,
+    depth: usize,
+    yaml_paths: &mut Vec<PathBuf>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(cur_dir)
+        .map_err(|e| format!("failed reading `{}`: {e}", cur_dir.display()))?;
+    let mut children = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| format!("dir entry error: {e}"))?;
+        children.push(entry.path());
+    }
+    children.sort();
+
+    for p in children {
+        let meta = fs::symlink_metadata(&p).map_err(|e| {
+            format!("failed inspecting policy path `{}`: {e}", p.display())
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked policy rule `{}`",
+                p.display()
+            ));
+        }
+        if meta.is_dir() {
+            if depth >= MAX_POLICY_DIR_DEPTH {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: policy directory recursion depth exceeds max {MAX_POLICY_DIR_DEPTH} at `{}`",
+                    p.display()
+                ));
+            }
+            collect_policy_yaml_paths_recursive(&p, depth + 1, yaml_paths)?;
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let is_yaml = p
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"));
+        if is_yaml {
+            yaml_paths.push(p);
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn read_policy_yaml_nofollow(path: &Path) -> Result<String, String> {
+    read_regular_nofollow(path, MAX_POLICY_RULE_YAML_BYTES).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked policy rule `{}`: {e}",
+                path.display()
+            )
+        } else {
+            format!("failed reading `{}`: {e}", path.display())
+        }
+    })
+}
+
+pub(crate) fn resolve_policy_rules_dir_and_collect_yaml_nofollow(
     rules_dir: &Path,
-) -> Result<Vec<CompiledAstPolicyRule>, String> {
+) -> Result<Vec<PathBuf>, String> {
     match fs::symlink_metadata(rules_dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(format!(
+                "policy directory `{}` does not exist",
+                rules_dir.display()
+            ));
+        }
         Err(e) => {
             return Err(format!(
                 "failed inspecting policy directory `{}`: {e}",
@@ -278,8 +344,25 @@ pub fn load_ast_rules_from_dir_nofollow(
         }
     }
 
-    // Support passing either `<policy-base>` (containing `.cortex/rules`) or `.cortex/rules` directly.
-    let nested_rules = rules_dir.join(".cortex").join("rules");
+    let dot_cortex = rules_dir.join(".cortex");
+    match fs::symlink_metadata(&dot_cortex) {
+        Ok(cm) if cm.file_type().is_symlink() => {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked `{}`",
+                dot_cortex.display()
+            ));
+        }
+        Err(e) if e.kind() != io::ErrorKind::NotFound => {
+            return Err(format!(
+                "failed inspecting `{}`: {e}",
+                dot_cortex.display()
+            ));
+        }
+        _ => {}
+    }
+
+    // Support passing either `<policy-base>` (containing `.cortex/rules`) or a direct rules directory.
+    let nested_rules = dot_cortex.join("rules");
     let target_dir = match fs::symlink_metadata(&nested_rules) {
         Ok(m) => {
             if m.file_type().is_symlink() {
@@ -288,47 +371,39 @@ pub fn load_ast_rules_from_dir_nofollow(
                     nested_rules.display()
                 ));
             }
-            if m.is_dir() {
-                nested_rules
-            } else {
-                rules_dir.to_path_buf()
+            if !m.is_dir() {
+                return Err(format!(
+                    "policy path `{}` is not a directory",
+                    nested_rules.display()
+                ));
             }
+            nested_rules
         }
-        Err(_) => rules_dir.to_path_buf(),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => rules_dir.to_path_buf(),
+        Err(e) => {
+            return Err(format!(
+                "failed inspecting `{}`: {e}",
+                nested_rules.display()
+            ));
+        }
     };
 
     let mut yaml_paths: Vec<PathBuf> = Vec::new();
-    let entries = fs::read_dir(&target_dir)
-        .map_err(|e| format!("failed reading `{}`: {e}", target_dir.display()))?;
-    for entry_res in entries {
-        let entry = entry_res.map_err(|e| format!("dir entry error: {e}"))?;
-        let ft = entry
-            .file_type()
-            .map_err(|e| format!("file_type error: {e}"))?;
-        if ft.is_symlink() {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked policy rule `{}`",
-                entry.path().display()
-            ));
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        let p = entry.path();
-        let is_yaml = p
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"));
-        if is_yaml {
-            yaml_paths.push(p);
-        }
-    }
+    collect_policy_yaml_paths_recursive(&target_dir, 0, &mut yaml_paths)?;
     yaml_paths.sort();
+    Ok(yaml_paths)
+}
 
+/// Load all Tier-1 `ast-grep` rules from `rules_dir` (e.g. `<policy-base>/.cortex/rules` or `--policy-dir`)
+/// via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, failing closed on missing, non-directory, or symlinked
+/// directories/files and recursively walking subdirectories up to depth 8.
+pub fn load_ast_rules_from_dir_nofollow(
+    rules_dir: &Path,
+) -> Result<Vec<CompiledAstPolicyRule>, String> {
+    let yaml_paths = resolve_policy_rules_dir_and_collect_yaml_nofollow(rules_dir)?;
     let mut out = Vec::new();
     for p in yaml_paths {
-        let raw = read_regular_nofollow(&p, MAX_POLICY_RULE_YAML_BYTES)
-            .map_err(|e| format!("failed reading `{}`: {e}", p.display()))?;
+        let raw = read_policy_yaml_nofollow(&p)?;
         let mut parsed = load_ast_rules_from_yaml_str(&raw, &p.display().to_string())?;
         out.append(&mut parsed);
     }
@@ -407,7 +482,7 @@ fn rule_applies_to_path(rule: &CompiledAstPolicyRule, file_path: &str, file_lang
 }
 
 /// Evaluate `rules` in-process against `(file_path, source)` with strict `--no-ignore` semantics
-/// (inline `// ast-grep-ignore` and `// cortex-ignore` comments never suppress findings).
+/// (inline suppression directive comments never suppress findings).
 pub fn scan_source_with_ast_rules(
     file_path: &str,
     source: &str,
@@ -845,4 +920,54 @@ pub fn verify_and_stage_blind_synthesized_rule(
 
     report.staged_rule_path = Some(rel_path);
     Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn policy_dir_fails_closed_on_missing_and_walks_subdirs_recursively() {
+        let tmp = std::env::temp_dir().join(format!("cx-ast-pdir-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("nested/security")).unwrap();
+
+        // 1. Missing directory fails closed (`Err`), never silently returns 0 rules.
+        let missing = tmp.join("does-not-exist");
+        assert!(load_ast_rules_from_dir_nofollow(&missing).is_err());
+
+        // 2. Non-directory file fails closed (`Err`).
+        let not_dir = tmp.join("plain.yml");
+        fs::write(&not_dir, "id: x\nlanguage: Rust\nrule:\n  pattern: todo!()\n").unwrap();
+        assert!(load_ast_rules_from_dir_nofollow(&not_dir).is_err());
+
+        // 3. Recursive subdirectory `.yml` files are discovered deterministically.
+        fs::write(
+            tmp.join("nested/security/ban-todo.yml"),
+            "id: ban-todo-nested\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n",
+        )
+        .unwrap();
+        let loaded = load_ast_rules_from_dir_nofollow(&tmp.join("nested")).expect("load nested");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "ban-todo-nested");
+
+        // 4. Symlink inside subdirectory fails closed with POLICY_TAMPER_DETECTED.
+        let sym_sub = tmp.join("nested/security/evil-link");
+        symlink(tmp.join("nested/security/ban-todo.yml"), &sym_sub).unwrap();
+        let err = load_ast_rules_from_dir_nofollow(&tmp.join("nested")).unwrap_err();
+        assert!(err.contains("POLICY_TAMPER_DETECTED"), "got: {err}");
+        fs::remove_file(&sym_sub).unwrap();
+
+        // 5. Depth > 8 fails closed.
+        let mut deep = tmp.join("nested");
+        for i in 0..=9 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let deep_err = load_ast_rules_from_dir_nofollow(&tmp.join("nested")).unwrap_err();
+        assert!(deep_err.contains("depth"), "got: {deep_err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

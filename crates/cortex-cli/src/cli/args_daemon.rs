@@ -222,9 +222,13 @@ pub enum RelaySubcommand {
         db: Option<PathBuf>,
         #[arg(long = "allow-non-loopback")]
         allow_non_loopback: bool,
-        /// Per-project bearer token spec (`project_id=secret`). May be repeated.
+        /// Deprecated: per-project bearer token spec (`project_id=secret`) on CLI argv.
+        /// Prefer `--token-file` (0600) or `CORTEX_RELAY_TOKENS`.
         #[arg(long = "token")]
         tokens: Vec<String>,
+        /// Path to a `0600` non-symlink file with newline-separated `project_id=secret` specs.
+        #[arg(long = "token-file")]
+        token_file: Option<PathBuf>,
         #[arg(long)]
         json: bool,
     },

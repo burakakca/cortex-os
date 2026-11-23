@@ -106,7 +106,7 @@ fn pb_skip_field(wire_type: u32, buf: &[u8], cursor: &mut usize) -> Option<()> {
             (*cursor <= buf.len()).then_some(())
         }
         2 => {
-            let len = pb_read_varint(buf, cursor)? as usize;
+            let len = usize::try_from(pb_read_varint(buf, cursor)?).ok()?;
             *cursor = cursor.checked_add(len)?;
             (*cursor <= buf.len()).then_some(())
         }
@@ -157,9 +157,12 @@ pub fn load_sp_tokenizer_model_nofollow(model_path: &Path) -> io::Result<SpFairs
         let field_num = (tag >> 3) as u32;
         let wire_type = (tag & 0x07) as u32;
         if field_num == 1 && wire_type == 2 {
-            let len = pb_read_varint(&raw, &mut cursor).ok_or_else(|| {
+            let len_raw = pb_read_varint(&raw, &mut cursor).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "malformed SentencePiece piece len")
-            })? as usize;
+            })?;
+            let len = usize::try_from(len_raw).map_err(|_| {
+                io::Error::new(io::ErrorKind::InvalidData, "SentencePiece piece len overflow")
+            })?;
             let end = cursor.checked_add(len).filter(|&e| e <= raw.len()).ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidData, "truncated SentencePiece entry")
             })?;
@@ -175,9 +178,12 @@ pub fn load_sp_tokenizer_model_nofollow(model_path: &Path) -> io::Result<SpFairs
                 let sf = (stag >> 3) as u32;
                 let sw = (stag & 0x07) as u32;
                 if sf == 1 && sw == 2 {
-                    let slen = pb_read_varint(sub, &mut sc).ok_or_else(|| {
+                    let slen_raw = pb_read_varint(sub, &mut sc).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "malformed piece string len")
-                    })? as usize;
+                    })?;
+                    let slen = usize::try_from(slen_raw).map_err(|_| {
+                        io::Error::new(io::ErrorKind::InvalidData, "piece string len overflow")
+                    })?;
                     let send = sc.checked_add(slen).filter(|&e| e <= sub.len()).ok_or_else(|| {
                         io::Error::new(io::ErrorKind::InvalidData, "truncated piece string")
                     })?;
@@ -364,6 +370,19 @@ mod tests {
         assert_eq!(wired.anisotropy_baseline(), 0.72, "must wire PreadTableEmbedder");
         let qv = wired.embed_query("sql safe");
         assert_eq!(qv.len(), E5_HIDDEN_SIZE);
+
+        // `#18`: Crafted overflowing / misaligned Q8_0 weights file is rejected cleanly by `open_nofollow`.
+        let bad_weights = e5_dir.join("bad_q8.bin");
+        let mut hdr = vec![0u8; 32];
+        hdr[0..8].copy_from_slice(b"CXEMB33\0");
+        hdr[8] = QuantFormat::Q8_0 as u8;
+        hdr[12..16].copy_from_slice(&8u32.to_le_bytes());
+        hdr[16..20].copy_from_slice(&33u32.to_le_bytes()); // not divisible by 32
+        fs::write(&bad_weights, &hdr).expect("write bad weights");
+        assert!(
+            PreadTableEmbedder::open_nofollow(&bad_weights, &e5_dir.join("tokenizer.model"))
+                .is_err()
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

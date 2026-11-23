@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(test)]
 use crate::ipc_auth::constant_time_eq;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -16,13 +17,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 /// Upper bound (`64 KiB`) on `_genesis/maintainers.toml`.
 pub const MAX_MAINTAINERS_TOML_BYTES: usize = 64 * 1024;
 
+/// Maximum allowed length of the base64 public-key blob in `maintainers.toml`.
+pub const MAX_SSH_PUBKEY_BLOB_LEN: usize = 4096;
+
+/// Allowed OpenSSH public-key algorithms for `allowed_signers` verification.
+const ALLOWED_SSH_KEY_TYPES: &[&str] = &[
+    "ssh-ed25519",
+    "sk-ssh-ed25519@openssh.com",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "sk-ecdsa-sha2-nistp256@openssh.com",
+];
+
 /// Canonical OpenSSH `SSHSIG` namespace (`ssh-keygen -Y sign/verify -n cortex-adr-v1`).
 pub const CORTEX_SSHSIG_NAMESPACE: &str = "cortex-adr-v1";
 
 /// Hermetic deterministic keyed-BLAKE3 test-ring public-key prefix for sandboxed unit tests.
+#[cfg(test)]
 pub const TEST_RING_PUBKEY_PREFIX: &str = "test-blake3-v1:";
 
 /// Hermetic deterministic keyed-BLAKE3 signature prefix (`test-blake3-sig-v1:<id>:<64-hex>`).
+#[cfg(test)]
 pub const TEST_RING_SIG_PREFIX: &str = "test-blake3-sig-v1:";
 
 static SSHSIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -138,17 +154,66 @@ fn is_valid_maintainer_id(id: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@'))
 }
 
+fn has_forbidden_key_chars(pk: &str) -> bool {
+    pk.chars().any(|c| {
+        c.is_control()
+            || matches!(c, '\u{2028}' | '\u{2029}')
+            || (c.is_whitespace() && c != ' ')
+    })
+}
+
+fn is_valid_base64_blob(blob: &str) -> bool {
+    if blob.is_empty() || blob.len() > MAX_SSH_PUBKEY_BLOB_LEN {
+        return false;
+    }
+    if !blob
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    let without_pad = blob.trim_end_matches('=');
+    let pad_len = blob.len() - without_pad.len();
+    !without_pad.is_empty() && pad_len <= 2 && !without_pad.contains('=')
+}
+
+/// Strictly parse an OpenSSH public key into canonical `(<key_type>, <base64_blob>)`,
+/// rejecting newlines, NULs, tabs, control chars, OpenSSH options, unsupported key types,
+/// and stripping any trailing comment field.
+pub fn parse_canonical_ssh_pubkey(pk: &str) -> Option<(&str, &str)> {
+    if has_forbidden_key_chars(pk) {
+        return None;
+    }
+    let trimmed = pk.trim();
+    let mut parts = trimmed.split(' ').filter(|s| !s.is_empty());
+    let key_type = parts.next()?;
+    let key_blob = parts.next()?;
+    if !ALLOWED_SSH_KEY_TYPES.contains(&key_type) {
+        return None;
+    }
+    if !is_valid_base64_blob(key_blob) {
+        return None;
+    }
+    Some((key_type, key_blob))
+}
+
 fn is_valid_pubkey(pk: &str) -> bool {
-    let t = pk.trim();
-    t.starts_with("ssh-ed25519 ")
-        || t.starts_with("sk-ssh-ed25519@openssh.com ")
-        || t.starts_with("ecdsa-sha2-")
-        || t.starts_with("sk-ecdsa-sha2-")
-        || (t.starts_with(TEST_RING_PUBKEY_PREFIX)
-            && t[TEST_RING_PUBKEY_PREFIX.len()..].len() == 64
-            && t[TEST_RING_PUBKEY_PREFIX.len()..]
-                .bytes()
-                .all(|b| b.is_ascii_hexdigit()))
+    #[cfg(test)]
+    {
+        if parse_canonical_ssh_pubkey(pk).is_some() {
+            return true;
+        }
+        if !has_forbidden_key_chars(pk)
+            && let Some(hex) = pk.trim().strip_prefix(TEST_RING_PUBKEY_PREFIX)
+        {
+            return hex.len() == 64 && hex.bytes().all(|b| b.is_ascii_hexdigit());
+        }
+        false
+    }
+    #[cfg(not(test))]
+    {
+        parse_canonical_ssh_pubkey(pk).is_some()
+    }
 }
 
 impl MaintainersRegistry {
@@ -183,6 +248,10 @@ impl MaintainersRegistry {
             if !is_valid_pubkey(&pubkey) {
                 return Err(format!("unsupported or malformed `pubkey` for maintainer `{id}`"));
             }
+            let canonical_pk = match parse_canonical_ssh_pubkey(&pubkey) {
+                Some((kt, kb)) => format!("{kt} {kb}"),
+                None => pubkey.trim().to_string(),
+            };
             out.push(MaintainerEntry {
                 name: if name.is_empty() { id.clone() } else { name },
                 role: if role.is_empty() {
@@ -191,7 +260,7 @@ impl MaintainersRegistry {
                     role
                 },
                 id,
-                pubkey: pubkey.trim().to_string(),
+                pubkey: canonical_pk,
                 revoked_after: revoked_after.filter(|s| !s.trim().is_empty()),
             });
             Ok(())
@@ -320,7 +389,10 @@ impl MaintainersRegistry {
     }
 }
 
-/// Walk up from `md_path.parent()` (stopping at the enclosing `.git` root) to locate `_genesis/maintainers.toml`.
+/// Walk up from `md_path.parent()` (up to 32 ancestors) to locate the enclosing Git repository
+/// root (non-symlink `.git`), then load `_genesis/maintainers.toml` STRICTLY from that Git root.
+/// Nested subdirectory `_genesis/maintainers.toml` files are never loaded, and paths outside any
+/// Git repository return `Ok(None)`.
 pub fn find_ancestor_maintainers_nofollow(md_path: &Path) -> io::Result<Option<MaintainersRegistry>> {
     let start = md_path.parent().unwrap_or_else(|| Path::new("."));
     let mut cursor: PathBuf = if start.as_os_str().is_empty() {
@@ -329,21 +401,28 @@ pub fn find_ancestor_maintainers_nofollow(md_path: &Path) -> io::Result<Option<M
         start.to_path_buf()
     };
 
+    let mut git_root: Option<PathBuf> = None;
     for _ in 0..32 {
-        if let Some(reg) = MaintainersRegistry::load_from_workspace_nofollow(&cursor)? {
-            return Ok(Some(reg));
-        }
-        if fs::symlink_metadata(cursor.join(".git")).is_ok() {
+        let dot_git = cursor.join(".git");
+        if let Ok(meta) = fs::symlink_metadata(&dot_git)
+            && !meta.file_type().is_symlink()
+            && (meta.file_type().is_dir() || meta.file_type().is_file())
+        {
+            git_root = Some(cursor);
             break;
         }
         if !cursor.pop() {
             break;
         }
     }
-    Ok(None)
+
+    let Some(root) = git_root else {
+        return Ok(None);
+    };
+    MaintainersRegistry::load_from_workspace_nofollow(&root)
 }
 
-/// Canonical byte payload signed by `SSHSIG` (`ssh-keygen -Y sign`) and the hermetic test ring.
+/// Canonical byte payload signed by `SSHSIG` (`ssh-keygen -Y sign`).
 pub fn canonical_adr_signing_payload(uid: &str, stamped_blake3: &str) -> String {
     format!(
         "{CORTEX_SSHSIG_NAMESPACE}\nuid:{}\nstamped_blake3:{}\n",
@@ -352,6 +431,7 @@ pub fn canonical_adr_signing_payload(uid: &str, stamped_blake3: &str) -> String 
     )
 }
 
+#[cfg(test)]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -362,6 +442,7 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+#[cfg(test)]
 fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
@@ -374,11 +455,13 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
     Some(out)
 }
 
+#[cfg(test)]
 pub fn format_test_ring_pubkey(key: &[u8; 32]) -> String {
     format!("{TEST_RING_PUBKEY_PREFIX}{}", hex_encode(key))
 }
 
-/// Deterministic keyed-BLAKE3 test-ring signer for hermetic unit tests without `ssh-keygen`.
+/// Deterministic keyed-BLAKE3 test-ring signer for hermetic `cortex-core` unit tests only.
+#[cfg(test)]
 pub fn sign_adr_test_ring(
     maintainer_id: &str,
     key: &[u8; 32],
@@ -453,6 +536,7 @@ pub fn verify_adr_signature(
     let hint_opt = signer_hint.map(str::trim).filter(|s| !s.is_empty());
     let sig_trimmed = cortex_sig.trim();
 
+    #[cfg(test)]
     if let Some(rest) = sig_trimmed.strip_prefix(TEST_RING_SIG_PREFIX) {
         let (sig_id, mac_hex) = rest.split_once(':')?;
         if let Some(h) = hint_opt {
@@ -483,13 +567,18 @@ pub fn verify_adr_signature(
     }
 
     let effective_hint = embedded_id_opt.or(hint_opt);
-    let candidates: Vec<&MaintainerEntry> = registry
+    let candidates: Vec<(&MaintainerEntry, &str, &str)> = registry
         .maintainers
         .iter()
-        .filter(|m| {
-            m.is_active_at(reference_iso)
-                && !m.pubkey.starts_with(TEST_RING_PUBKEY_PREFIX)
-                && effective_hint.is_none_or(|h| m.id == h)
+        .filter_map(|m| {
+            if !m.is_active_at(reference_iso)
+                || !is_valid_maintainer_id(&m.id)
+                || effective_hint.is_some_and(|h| m.id != h)
+            {
+                return None;
+            }
+            let (key_type, key_blob) = parse_canonical_ssh_pubkey(&m.pubkey)?;
+            Some((m, key_type, key_blob))
         })
         .collect();
     if candidates.is_empty() {
@@ -508,10 +597,10 @@ pub fn verify_adr_signature(
     let allowed_path = tmp_dir.join("allowed_signers");
     let sig_path = tmp_dir.join("adr.sig");
     let mut allowed_body = String::new();
-    for m in &candidates {
+    for (m, key_type, key_blob) in &candidates {
         allowed_body.push_str(&format!(
-            "{} namespaces=\"{CORTEX_SSHSIG_NAMESPACE}\" {}\n",
-            m.id, m.pubkey
+            "{} namespaces=\"{CORTEX_SSHSIG_NAMESPACE}\" {key_type} {key_blob}\n",
+            m.id
         ));
     }
     OpenOptions::new()
@@ -534,7 +623,7 @@ pub fn verify_adr_signature(
         })
         .ok()?;
 
-    for m in candidates {
+    for (m, _, _) in candidates {
         let child_res = Command::new("ssh-keygen")
             .args(["-Y", "verify", "-f"])
             .arg(&allowed_path)
@@ -562,6 +651,18 @@ pub fn verify_adr_signature(
 mod tests {
     use super::*;
 
+    fn gen_ephemeral_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+        let priv_path = dir.join(name);
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-C", "alice@example.com", "-f"])
+            .arg(&priv_path)
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(st.success(), "ssh-keygen failed");
+        let pub_raw = fs::read_to_string(priv_path.with_extension("pub")).expect("read .pub");
+        (priv_path, pub_raw.trim().to_string())
+    }
+
     #[test]
     fn parses_maintainers_toml_and_enforces_signature_and_revocation() {
         let k_alice = [0x11u8; 32];
@@ -582,16 +683,126 @@ mod tests {
             verify_adr_signature(&reg, "ADR-010", &stamp, &sig_alice, None, "2026-11-18T00:00:00Z"),
             Some("alice".to_string())
         );
-        // UID tamper rejected:
         assert_eq!(
             verify_adr_signature(&reg, "ADR-999", &stamp, &sig_alice, None, "2026-11-18T00:00:00Z"),
             None
         );
-        // Revoked key rejected after `revoked_after`:
         let sig_bob = sign_adr_test_ring("bob", &k_bob, "ADR-010", &stamp);
         assert_eq!(
             verify_adr_signature(&reg, "ADR-010", &stamp, &sig_bob, None, "2026-06-01T00:00:00Z"),
             None
         );
+    }
+
+    #[test]
+    fn rejects_allowed_signers_injection_and_verifies_real_ed25519_with_comment_stripped() {
+        let tmp = std::env::temp_dir().join(format!("cx_maint_31_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let (priv_path, pub_with_comment) = gen_ephemeral_ed25519(&tmp, "id_ed25519");
+
+        // Canonical parser strips trailing comment cleanly.
+        let (kt, kb) = parse_canonical_ssh_pubkey(&pub_with_comment).expect("valid ed25519");
+        assert_eq!(kt, "ssh-ed25519");
+        assert!(!kb.contains(' '));
+
+        // Reject newline, CR, NUL, tab, option-prefix, unsupported alg, invalid base64, oversized blob.
+        let oversized = format!("ssh-ed25519 {}", "A".repeat(MAX_SSH_PUBKEY_BLOB_LEN + 4));
+        for bad in [
+            format!("{kt} {kb}\nattacker namespaces=\"cortex-adr-v1\" {kt} {kb}"),
+            format!("{kt} {kb}\rattacker"),
+            format!("{kt} {kb}\0evil"),
+            format!("{kt}\t{kb}"),
+            format!("cert-authority {kt} {kb}"),
+            format!("namespaces=\"*\" {kt} {kb}"),
+            format!("ssh-rsa {kb}"),
+            format!("ecdsa-sha2-evil {kb}"),
+            "ssh-ed25519 not!valid*base64".to_string(),
+            "ssh-ed25519 AAAA===bad".to_string(),
+            "ssh-ed25519".to_string(),
+            oversized,
+        ] {
+            assert!(
+                parse_canonical_ssh_pubkey(&bad).is_none(),
+                "must reject malformed/injected pubkey: `{bad:?}`"
+            );
+            let escaped = bad.replace('\\', "\\\\").replace('"', "\\\"").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t");
+            let toml = format!("[[maintainers]]\nid = \"mallory\"\npubkey = \"{escaped}\"\n");
+            assert!(
+                MaintainersRegistry::from_toml_str(&toml).is_err(),
+                "from_toml_str must reject `{bad:?}`"
+            );
+        }
+
+        // Valid real Ed25519 key with comment parses canonically (comment stripped) & verifies SSHSIG.
+        let toml = format!("[[maintainers]]\nid = \"alice\"\npubkey = \"{pub_with_comment}\"\n");
+        let reg = MaintainersRegistry::from_toml_str(&toml).expect("valid registry");
+        assert_eq!(reg.maintainers[0].pubkey, format!("{kt} {kb}"));
+
+        let stamp = blake3::hash(b"Real Ed25519 ADR").to_hex().to_string();
+        let sig = sign_adr_ssh_keygen(&priv_path, "ADR-031", &stamp).expect("ssh-keygen sign");
+        assert_eq!(
+            verify_adr_signature(&reg, "ADR-031", &stamp, &sig, Some("alice"), "2026-11-23T00:00:00Z"),
+            Some("alice".to_string())
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn find_ancestor_maintainers_loads_strictly_from_git_root_only() {
+        let tmp = std::env::temp_dir().join(format!("cx_maint_24_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let repo = tmp.join("repo");
+        fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(repo.join("docs/_genesis")).expect("mkdir nested _genesis");
+        fs::create_dir_all(repo.join("docs/adr")).expect("mkdir docs/adr");
+
+        let k_root = [0x11u8; 32];
+        let k_nested = [0x99u8; 32];
+        fs::write(
+            repo.join("docs/_genesis/maintainers.toml"),
+            format!("[[maintainers]]\nid = \"evil-nested\"\npubkey = \"{}\"\n", format_test_ring_pubkey(&k_nested)),
+        )
+        .expect("write nested");
+        let md_path = repo.join("docs/adr/001.md");
+        fs::write(&md_path, "# ADR\n").expect("write md");
+
+        // Without root _genesis/maintainers.toml, nested docs/_genesis/maintainers.toml MUST be ignored!
+        assert!(
+            find_ancestor_maintainers_nofollow(&md_path)
+                .expect("lookup without root")
+                .is_none()
+        );
+
+        // With root _genesis/maintainers.toml, strictly root is returned (never nested).
+        fs::create_dir_all(repo.join("_genesis")).expect("mkdir root _genesis");
+        fs::write(
+            repo.join("_genesis/maintainers.toml"),
+            format!("[[maintainers]]\nid = \"root-lead\"\npubkey = \"{}\"\n", format_test_ring_pubkey(&k_root)),
+        )
+        .expect("write root");
+        let reg = find_ancestor_maintainers_nofollow(&md_path)
+            .expect("lookup with root")
+            .expect("root registry");
+        assert_eq!(reg.maintainers.len(), 1);
+        assert_eq!(reg.maintainers[0].id, "root-lead");
+
+        // Outside any Git repository, return Ok(None).
+        let non_git = tmp.join("non_git");
+        fs::create_dir_all(non_git.join("_genesis")).expect("mkdir non_git _genesis");
+        fs::create_dir_all(non_git.join("docs")).expect("mkdir non_git docs");
+        fs::write(
+            non_git.join("_genesis/maintainers.toml"),
+            format!("[[maintainers]]\nid = \"stray\"\npubkey = \"{}\"\n", format_test_ring_pubkey(&k_nested)),
+        )
+        .expect("write stray");
+        assert!(
+            find_ancestor_maintainers_nofollow(&non_git.join("docs/001.md"))
+                .expect("non-git lookup")
+                .is_none()
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

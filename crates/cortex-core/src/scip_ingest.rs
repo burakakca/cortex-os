@@ -8,6 +8,8 @@
 //! across `src/a.rs` and `src/b.rs` never collide.
 
 use crate::ipc_auth::validate_scip_relative_path;
+use crate::retrieval::normalize_retrieval_egress;
+use crate::schema::Sensitivity;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -655,8 +657,14 @@ pub fn encode_scip_index_protobuf(index: &ScipParsedIndex) -> Vec<u8> {
     out
 }
 
-/// Parse a SCIP JSON test fixture into [`ScipParsedIndex`].
+/// Parse a SCIP JSON test fixture into [`ScipParsedIndex`], enforcing `MAX_SCIP_INDEX_BYTES` (`#17`).
 pub fn parse_scip_json_index(raw_json: &str) -> Result<ScipParsedIndex, ScipIngestError> {
+    if raw_json.len() > MAX_SCIP_INDEX_BYTES {
+        return Err(ScipIngestError::JsonFormat(format!(
+            "SCIP JSON exceeds {} bytes limit",
+            MAX_SCIP_INDEX_BYTES
+        )));
+    }
     serde_json::from_str::<ScipParsedIndex>(raw_json)
         .map_err(|e| ScipIngestError::JsonFormat(e.to_string()))
 }
@@ -785,13 +793,18 @@ fn range_contains(outer: &[i32], inner_start_line: i64, inner_start_col: i64) ->
     true
 }
 
-/// Atomically validate and ingest a parsed SCIP index into `cortex_code.sqlite`.
+/// Atomically validate and ingest a parsed SCIP index into `cortex_code.sqlite` scoped to
+/// `namespace` and tagged with `sensitivity` (`AC-04.2`, `MF-V32-04`, `#11`).
 ///
 /// Pre-validates **every** document `relative_path` and explicit `dst_file_path` via
 /// [`validate_scip_relative_path`] before opening the write transaction, guaranteeing
 /// `0` partial rows if any poisoned path (`../`, `/abs`, `\`, NUL, `> 1024` B) is present.
-pub fn ingest_parsed_scip_index(
+/// Scopes stale-file deletion strictly to `(namespace, file_path)` so Repo B never overwrites
+/// Repo A's symbols.
+pub fn ingest_parsed_scip_index_for_namespace(
     conn: &Connection,
+    namespace: &str,
+    sensitivity: Sensitivity,
     index: &ScipParsedIndex,
     commit_sha: &str,
     indexed_at: &str,
@@ -839,12 +852,14 @@ pub fn ingest_parsed_scip_index(
         validated_doc_paths.push(rel_path);
     }
 
-    // Supplement `global_symbol_defs` with already-indexed non-reference definitions in `cortex_code.sqlite`.
+    // Supplement `global_symbol_defs` with already-indexed non-reference definitions strictly in `namespace`.
     {
         let mut existing_stmt = conn.prepare(
-            "SELECT symbol, file_path FROM scip_symbols WHERE kind != 'Reference' AND symbol NOT LIKE 'local %'",
+            "SELECT symbol, file_path
+             FROM scip_symbols
+             WHERE namespace = ?1 AND kind != 'Reference' AND symbol NOT LIKE 'local %'",
         )?;
-        let rows = existing_stmt.query_map([], |r| {
+        let rows = existing_stmt.query_map(params![namespace], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
         for row in rows {
@@ -864,6 +879,8 @@ pub fn ingest_parsed_scip_index(
         })
         .unwrap_or_else(|| format!("scip-proto-{}", index.protocol_version));
 
+    let sens_str = sensitivity.as_str();
+
     // Pass 2: Atomic transaction upserting `scip_meta`, `scip_symbols`, `scip_occurrences`, `scip_relationships`.
     let tx = conn.unchecked_transaction()?;
 
@@ -877,13 +894,13 @@ pub fn ingest_parsed_scip_index(
         params![&scip_version, commit_sha, indexed_at],
     )?;
 
-    // Refresh each unique document path cleanly (`ON DELETE CASCADE` clears stale occurrences/edges).
+    // Refresh each unique document path strictly within `namespace` (`ON DELETE CASCADE` clears stale occurrences/edges).
     let mut cleared_paths = HashSet::with_capacity(validated_doc_paths.len());
     for rel_path in &validated_doc_paths {
         if cleared_paths.insert(rel_path.as_str()) {
             tx.execute(
-                "DELETE FROM scip_symbols WHERE file_path = ?1",
-                params![rel_path],
+                "DELETE FROM scip_symbols WHERE namespace = ?1 AND file_path = ?2",
+                params![namespace, rel_path],
             )?;
         }
     }
@@ -894,29 +911,34 @@ pub fn ingest_parsed_scip_index(
 
     {
         let mut upsert_sym = tx.prepare(
-            "INSERT INTO scip_symbols (file_path, symbol, kind, display_name, doc_summary)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(file_path, symbol) DO UPDATE SET
+            "INSERT INTO scip_symbols (
+                 namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+             ON CONFLICT(namespace, file_path, symbol) DO UPDATE SET
                  kind = excluded.kind,
                  display_name = excluded.display_name,
-                 doc_summary = COALESCE(excluded.doc_summary, scip_symbols.doc_summary)",
+                 doc_summary = COALESCE(excluded.doc_summary, scip_symbols.doc_summary),
+                 sensitivity = excluded.sensitivity",
         )?;
         let mut ensure_stub_sym = tx.prepare(
-            "INSERT OR IGNORE INTO scip_symbols (file_path, symbol, kind, display_name, doc_summary)
-             VALUES (?1, ?2, ?3, ?4, NULL)",
+            "INSERT OR IGNORE INTO scip_symbols (
+                 namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity
+             ) VALUES (?1, ?2, ?3, ?4, ?5, NULL, ?6)",
         )?;
         let mut upsert_occ = tx.prepare(
-            "INSERT INTO scip_occurrences (file_path, symbol, start_line, start_col, end_line, end_col, role_flags)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-             ON CONFLICT(file_path, symbol, start_line, start_col) DO UPDATE SET
+            "INSERT INTO scip_occurrences (
+                 namespace, file_path, symbol, start_line, start_col, end_line, end_col, role_flags
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+             ON CONFLICT(namespace, file_path, symbol, start_line, start_col) DO UPDATE SET
                  end_line = excluded.end_line,
                  end_col = excluded.end_col,
                  role_flags = excluded.role_flags",
         )?;
         let mut upsert_rel = tx.prepare(
-            "INSERT INTO scip_relationships (src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind)
-             VALUES (?1, ?2, ?3, ?4, ?5)
-             ON CONFLICT(src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind) DO NOTHING",
+            "INSERT INTO scip_relationships (
+                 namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind) DO NOTHING",
         )?;
 
         let resolve_dst_file = |src_file: &str, dst_sym: &str, explicit_opt: Option<&String>| -> String {
@@ -941,11 +963,13 @@ pub fn ingest_parsed_scip_index(
                     Some(truncate_utf8_bytes(&sym.documentation.join("\n"), 2048))
                 };
                 upsert_sym.execute(params![
+                    namespace,
                     rel_path,
                     &sym.symbol,
                     &sym.kind,
                     &display,
-                    doc_summary
+                    doc_summary,
+                    sens_str,
                 ])?;
                 symbols_upserted += 1;
             }
@@ -975,12 +999,19 @@ pub fn ingest_parsed_scip_index(
                     "Reference"
                 };
                 let stub_display = derive_display_name(&occ.symbol, "");
-                let inserted_stub =
-                    ensure_stub_sym.execute(params![rel_path, &occ.symbol, stub_kind, &stub_display])?;
+                let inserted_stub = ensure_stub_sym.execute(params![
+                    namespace,
+                    rel_path,
+                    &occ.symbol,
+                    stub_kind,
+                    &stub_display,
+                    sens_str,
+                ])?;
                 symbols_upserted += inserted_stub;
 
                 let (s_line, s_col, e_line, e_col) = normalize_occ_range(&occ.range);
                 upsert_occ.execute(params![
+                    namespace,
                     rel_path,
                     &occ.symbol,
                     s_line,
@@ -996,6 +1027,7 @@ pub fn ingest_parsed_scip_index(
                         if enc_sym != occ.symbol && range_contains(enc_range, s_line, s_col) {
                             let dst_fp = resolve_dst_file(rel_path, &occ.symbol, None);
                             relationships_upserted += upsert_rel.execute(params![
+                                namespace,
                                 rel_path,
                                 enc_sym,
                                 &dst_fp,
@@ -1013,6 +1045,7 @@ pub fn ingest_parsed_scip_index(
                         resolve_dst_file(rel_path, &rel.dst_symbol, rel.dst_file_path.as_ref());
                     for rk in proto_rel_to_kinds(rel)? {
                         relationships_upserted += upsert_rel.execute(params![
+                            namespace,
                             rel_path,
                             &sym.symbol,
                             &dst_fp,
@@ -1026,15 +1059,18 @@ pub fn ingest_parsed_scip_index(
             for er in &doc.relationships {
                 let stub_display = derive_display_name(&er.src_symbol, "");
                 symbols_upserted += ensure_stub_sym.execute(params![
+                    namespace,
                     rel_path,
                     &er.src_symbol,
                     "Symbol",
-                    &stub_display
+                    &stub_display,
+                    sens_str,
                 ])?;
                 let rk = validate_rel_kind_str(&er.rel_kind)?;
                 let dst_fp =
                     resolve_dst_file(rel_path, &er.dst_symbol, er.dst_file_path.as_ref());
                 relationships_upserted += upsert_rel.execute(params![
+                    namespace,
                     rel_path,
                     &er.src_symbol,
                     &dst_fp,
@@ -1057,6 +1093,44 @@ pub fn ingest_parsed_scip_index(
     })
 }
 
+/// Legacy compatibility wrapper ingesting under default `namespace = ""` and fail-closed
+/// `Sensitivity::LocalOnly`. Prefer [`ingest_parsed_scip_index_for_namespace`].
+pub fn ingest_parsed_scip_index(
+    conn: &Connection,
+    index: &ScipParsedIndex,
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    ingest_parsed_scip_index_for_namespace(
+        conn,
+        "",
+        Sensitivity::LocalOnly,
+        index,
+        commit_sha,
+        indexed_at,
+    )
+}
+
+/// Decode a binary `index.scip` protobuf payload and ingest it scoped to `namespace` + `sensitivity`.
+pub fn ingest_scip_protobuf_bytes_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+    sensitivity: Sensitivity,
+    bytes: &[u8],
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    let parsed = decode_scip_index_protobuf(bytes)?;
+    ingest_parsed_scip_index_for_namespace(
+        conn,
+        namespace,
+        sensitivity,
+        &parsed,
+        commit_sha,
+        indexed_at,
+    )
+}
+
 /// Decode a binary `index.scip` protobuf payload and ingest it into `cortex_code.sqlite`.
 pub fn ingest_scip_protobuf_bytes(
     conn: &Connection,
@@ -1064,8 +1138,34 @@ pub fn ingest_scip_protobuf_bytes(
     commit_sha: &str,
     indexed_at: &str,
 ) -> Result<ScipIngestSummary, ScipIngestError> {
-    let parsed = decode_scip_index_protobuf(bytes)?;
-    ingest_parsed_scip_index(conn, &parsed, commit_sha, indexed_at)
+    ingest_scip_protobuf_bytes_for_namespace(
+        conn,
+        "",
+        Sensitivity::LocalOnly,
+        bytes,
+        commit_sha,
+        indexed_at,
+    )
+}
+
+/// Parse a JSON SCIP fixture string and ingest it scoped to `namespace` + `sensitivity`.
+pub fn ingest_scip_json_str_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+    sensitivity: Sensitivity,
+    raw_json: &str,
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    let parsed = parse_scip_json_index(raw_json)?;
+    ingest_parsed_scip_index_for_namespace(
+        conn,
+        namespace,
+        sensitivity,
+        &parsed,
+        commit_sha,
+        indexed_at,
+    )
 }
 
 /// Parse a JSON SCIP fixture string and ingest it into `cortex_code.sqlite`.
@@ -1075,14 +1175,22 @@ pub fn ingest_scip_json_str(
     commit_sha: &str,
     indexed_at: &str,
 ) -> Result<ScipIngestSummary, ScipIngestError> {
-    let parsed = parse_scip_json_index(raw_json)?;
-    ingest_parsed_scip_index(conn, &parsed, commit_sha, indexed_at)
+    ingest_scip_json_str_for_namespace(
+        conn,
+        "",
+        Sensitivity::LocalOnly,
+        raw_json,
+        commit_sha,
+        indexed_at,
+    )
 }
 
 /// Read an `index.scip` (or `.json` SCIP fixture) file from disk with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
-/// auto-detect binary protobuf vs JSON fixture, validate all paths, and ingest into `cortex_code.sqlite`.
-pub fn ingest_scip_file_nofollow(
+/// auto-detect binary protobuf vs JSON fixture, validate all paths, and ingest scoped to `namespace` + `sensitivity`.
+pub fn ingest_scip_file_nofollow_for_namespace(
     conn: &Connection,
+    namespace: &str,
+    sensitivity: Sensitivity,
     scip_path: &Path,
     commit_sha: &str,
     indexed_at: &str,
@@ -1128,16 +1236,50 @@ pub fn ingest_scip_file_nofollow(
     if is_json {
         let raw_json = std::str::from_utf8(&buf)
             .map_err(|_| ScipIngestError::JsonFormat("non-UTF8 JSON SCIP file".to_string()))?;
-        ingest_scip_json_str(conn, raw_json, commit_sha, indexed_at)
+        ingest_scip_json_str_for_namespace(
+            conn,
+            namespace,
+            sensitivity,
+            raw_json,
+            commit_sha,
+            indexed_at,
+        )
     } else {
-        ingest_scip_protobuf_bytes(conn, &buf, commit_sha, indexed_at)
+        ingest_scip_protobuf_bytes_for_namespace(
+            conn,
+            namespace,
+            sensitivity,
+            &buf,
+            commit_sha,
+            indexed_at,
+        )
     }
 }
 
-/// Fast (`<= 15 ms` sub-budget) 1-hop incoming & outgoing neighbor lookup on `cortex_code.sqlite`
-/// for a set of changed workspace relative paths (`AC-04.1` Tag Router & `AC-04.2`).
-pub fn query_one_hop_neighbors_for_files(
+/// Read an `index.scip` (or `.json` SCIP fixture) file from disk with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
+/// auto-detect binary protobuf vs JSON fixture, validate all paths, and ingest into `cortex_code.sqlite`.
+pub fn ingest_scip_file_nofollow(
     conn: &Connection,
+    scip_path: &Path,
+    commit_sha: &str,
+    indexed_at: &str,
+) -> Result<ScipIngestSummary, ScipIngestError> {
+    ingest_scip_file_nofollow_for_namespace(
+        conn,
+        "",
+        Sensitivity::LocalOnly,
+        scip_path,
+        commit_sha,
+        indexed_at,
+    )
+}
+
+/// Fast (`<= 15 ms` sub-budget) namespace- & egress-scoped 1-hop incoming & outgoing neighbor lookup
+/// on `cortex_code.sqlite` for a set of changed workspace relative paths (`AC-04.1`, `#11`).
+pub fn query_one_hop_neighbors_for_files_scoped(
+    conn: &Connection,
+    namespace: &str,
+    egress_mode: &str,
     changed_files: &[String],
     limit: usize,
 ) -> rusqlite::Result<Vec<ScipNeighborHit>> {
@@ -1145,34 +1287,61 @@ pub fn query_one_hop_neighbors_for_files(
         return Ok(Vec::new());
     }
 
+    let effective_egress = normalize_retrieval_egress(egress_mode);
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
 
     let mut out_stmt = conn.prepare(
         "SELECT r.src_file_path, r.src_symbol, r.dst_file_path, r.dst_symbol,
-                COALESCE(s.display_name, r.dst_symbol) AS dst_display, r.rel_kind
+                COALESCE(dst.display_name, r.dst_symbol) AS dst_display, r.rel_kind
          FROM scip_relationships r
-         LEFT JOIN scip_symbols s
-                ON s.file_path = r.dst_file_path AND s.symbol = r.dst_symbol
-         WHERE r.src_file_path = ?1
-         LIMIT ?2",
+         JOIN scip_symbols src
+           ON src.namespace = r.namespace
+          AND src.file_path = r.src_file_path
+          AND src.symbol = r.src_symbol
+         LEFT JOIN scip_symbols dst
+           ON dst.namespace = r.namespace
+          AND dst.file_path = r.dst_file_path
+          AND dst.symbol = r.dst_symbol
+         WHERE r.namespace = ?1
+           AND r.src_file_path = ?2
+           AND (?3 = 'strictly_local' OR (
+               src.sensitivity != 'local_only'
+               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+           ))
+         LIMIT ?4",
     )?;
 
     let mut in_stmt = conn.prepare(
         "SELECT r.dst_file_path, r.dst_symbol, r.src_file_path, r.src_symbol,
-                COALESCE(s.display_name, r.src_symbol) AS src_display, r.rel_kind
+                COALESCE(src.display_name, r.src_symbol) AS src_display, r.rel_kind
          FROM scip_relationships r
-         LEFT JOIN scip_symbols s
-                ON s.file_path = r.src_file_path AND s.symbol = r.src_symbol
-         WHERE r.dst_file_path = ?1
-         LIMIT ?2",
+         JOIN scip_symbols src
+           ON src.namespace = r.namespace
+          AND src.file_path = r.src_file_path
+          AND src.symbol = r.src_symbol
+         LEFT JOIN scip_symbols dst
+           ON dst.namespace = r.namespace
+          AND dst.file_path = r.dst_file_path
+          AND dst.symbol = r.dst_symbol
+         WHERE r.namespace = ?1
+           AND r.dst_file_path = ?2
+           AND (?3 = 'strictly_local' OR (
+               src.sensitivity != 'local_only'
+               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+           ))
+         LIMIT ?4",
     )?;
 
     let mut def_stmt = conn.prepare(
         "SELECT file_path, symbol, display_name, kind
          FROM scip_symbols
-         WHERE file_path = ?1 AND kind != 'Reference' AND symbol NOT LIKE 'local %'
-         LIMIT ?2",
+         WHERE namespace = ?1
+           AND file_path = ?2
+           AND (?3 = 'strictly_local' OR sensitivity != 'local_only')
+           AND kind != 'Reference'
+           AND symbol NOT LIKE 'local %'
+         LIMIT ?4",
     )?;
 
     for raw_cf in changed_files {
@@ -1184,7 +1353,7 @@ pub fn query_one_hop_neighbors_for_files(
         };
         let rem = (limit - hits.len()) as i64;
 
-        for row in out_stmt.query_map(params![raw_cf, rem], |r| {
+        for row in out_stmt.query_map(params![namespace, raw_cf, effective_egress, rem], |r| {
             Ok(ScipNeighborHit {
                 changed_file: r.get(0)?,
                 changed_symbol: r.get(1)?,
@@ -1214,7 +1383,7 @@ pub fn query_one_hop_neighbors_for_files(
             break;
         }
         let rem_in = (limit - hits.len()) as i64;
-        for row in in_stmt.query_map(params![raw_cf, rem_in], |r| {
+        for row in in_stmt.query_map(params![namespace, raw_cf, effective_egress, rem_in], |r| {
             Ok(ScipNeighborHit {
                 changed_file: r.get(0)?,
                 changed_symbol: r.get(1)?,
@@ -1244,7 +1413,7 @@ pub fn query_one_hop_neighbors_for_files(
             break;
         }
         let rem_def = (limit - hits.len()) as i64;
-        for row in def_stmt.query_map(params![raw_cf, rem_def], |r| {
+        for row in def_stmt.query_map(params![namespace, raw_cf, effective_egress, rem_def], |r| {
             Ok(ScipNeighborHit {
                 changed_file: r.get(0)?,
                 changed_symbol: r.get(1)?,
@@ -1272,4 +1441,132 @@ pub fn query_one_hop_neighbors_for_files(
     }
 
     Ok(hits)
+}
+
+/// Fast (`<= 15 ms` sub-budget) 1-hop incoming & outgoing neighbor lookup on `cortex_code.sqlite`
+/// for a set of changed workspace relative paths (`AC-04.1` Tag Router & `AC-04.2`).
+pub fn query_one_hop_neighbors_for_files(
+    conn: &Connection,
+    changed_files: &[String],
+    limit: usize,
+) -> rusqlite::Result<Vec<ScipNeighborHit>> {
+    query_one_hop_neighbors_for_files_scoped(conn, "", "strictly_local", changed_files, limit)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{SqlitePool, search_code_symbols};
+
+    #[test]
+    fn scip_ingest_isolates_namespaces_same_file_path_and_egress_sensitivity() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let conn = pool.acquire().expect("conn");
+
+        let idx_a = ScipParsedIndex {
+            documents: vec![ScipParsedDocument {
+                relative_path: "src/lib.rs".to_string(),
+                language: "rust".to_string(),
+                symbols: vec![ScipParsedSymbol {
+                    symbol: "cargo repo_a 0.1 alpha_secret_handler().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "alpha_secret_handler".to_string(),
+                    documentation: vec!["Repo A local-only handler".to_string()],
+                    ..Default::default()
+                }],
+                occurrences: vec![ScipParsedOccurrence {
+                    range: vec![10, 0, 20],
+                    enclosing_range: vec![10, 0, 20, 1],
+                    symbol: "cargo repo_a 0.1 alpha_secret_handler().".to_string(),
+                    symbol_roles: SCIP_ROLE_DEFINITION,
+                }],
+                relationships: vec![ScipExplicitRelationship {
+                    src_symbol: "cargo repo_a 0.1 alpha_secret_handler().".to_string(),
+                    dst_file_path: Some("<external>".to_string()),
+                    dst_symbol: "std::env::var".to_string(),
+                    rel_kind: "CALLS".to_string(),
+                }],
+            }],
+            ..Default::default()
+        };
+
+        let idx_b = ScipParsedIndex {
+            documents: vec![ScipParsedDocument {
+                relative_path: "src/lib.rs".to_string(),
+                language: "rust".to_string(),
+                symbols: vec![ScipParsedSymbol {
+                    symbol: "cargo repo_b 0.1 beta_public_handler().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "beta_public_handler".to_string(),
+                    documentation: vec!["Repo B shareable handler".to_string()],
+                    ..Default::default()
+                }],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+
+        ingest_parsed_scip_index_for_namespace(
+            &conn,
+            "ns-repo-a",
+            Sensitivity::LocalOnly,
+            &idx_a,
+            "aaa111",
+            "2026-11-18T00:00:00Z",
+        )
+        .expect("ingest repo A");
+
+        // Ingesting Repo B with identical `src/lib.rs` MUST NOT wipe Repo A's symbols (`#11`)!
+        ingest_parsed_scip_index_for_namespace(
+            &conn,
+            "ns-repo-b",
+            Sensitivity::Shareable,
+            &idx_b,
+            "bbb222",
+            "2026-11-18T00:01:00Z",
+        )
+        .expect("ingest repo B");
+
+        let a_local =
+            search_code_symbols(&conn, "ns-repo-a", "strictly_local", "alpha_secret_handler", 4)
+                .expect("a local");
+        assert_eq!(a_local.len(), 1);
+        assert_eq!(a_local[0].display_name, "alpha_secret_handler");
+
+        let a_cloud =
+            search_code_symbols(&conn, "ns-repo-a", "cloud_llm", "alpha_secret_handler", 4)
+                .expect("a cloud");
+        assert!(a_cloud.is_empty(), "local_only SCIP symbol must not leak to cloud_llm");
+
+        let b_cloud =
+            search_code_symbols(&conn, "ns-repo-b", "cloud_llm", "beta_public_handler", 4)
+                .expect("b cloud");
+        assert_eq!(b_cloud.len(), 1);
+        assert_eq!(b_cloud[0].display_name, "beta_public_handler");
+
+        // Cross-namespace search returns empty.
+        let b_cannot_see_a =
+            search_code_symbols(&conn, "ns-repo-b", "strictly_local", "alpha_secret_handler", 4)
+                .expect("cross ns");
+        assert!(b_cannot_see_a.is_empty());
+
+        // One-hop neighbor lookup also enforces namespace & egress_mode.
+        let files = vec!["src/lib.rs".to_string()];
+        assert!(
+            query_one_hop_neighbors_for_files_scoped(&conn, "ns-repo-a", "cloud_llm", &files, 8)
+                .expect("a cloud neigh")
+                .is_empty()
+        );
+        assert!(
+            !query_one_hop_neighbors_for_files_scoped(
+                &conn,
+                "ns-repo-a",
+                "strictly_local",
+                &files,
+                8
+            )
+            .expect("a local neigh")
+            .is_empty()
+        );
+    }
 }

@@ -11,7 +11,9 @@ use crate::ast_synthesis::{
     MAX_POLICY_RULE_YAML_BYTES, detect_ast_language_from_path, load_ast_rules_from_yaml_str,
     parse_support_lang_name, scan_source_with_ast_rules,
 };
-use crate::maintainers::{MaintainersRegistry, TEST_RING_SIG_PREFIX, sign_adr_test_ring, verify_adr_signature};
+#[cfg(test)]
+use crate::maintainers::sign_adr_test_ring;
+use crate::maintainers::{MaintainersRegistry, sign_adr_ssh_keygen, verify_adr_signature};
 use ast_grep_config::{GlobalRules, from_yaml_string};
 use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
@@ -19,7 +21,7 @@ use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::{fmt, io};
 
 pub const MAX_RULE_PACK_BYTES: usize = 512 * 1024;
@@ -151,7 +153,24 @@ pub fn canonical_pack_signing_payload(pack: &RulePackManifest) -> String {
     hasher.finalize().to_hex().to_string()
 }
 
-/// Sign `pack` in-place using the deterministic keyed-`BLAKE3` test ring.
+/// Sign `pack` in-place using an Ed25519 SSH private key via `ssh-keygen -Y sign`.
+pub fn sign_rule_pack_ssh_keygen(
+    pack: &mut RulePackManifest,
+    privkey_path: &Path,
+    maintainer_id: &str,
+) -> io::Result<String> {
+    let sig = sign_adr_ssh_keygen(
+        privkey_path,
+        &pack.pack_id,
+        &canonical_pack_signing_payload(pack),
+    )?;
+    pack.signer_id = Some(maintainer_id.trim().to_string());
+    pack.signature = Some(sig.clone());
+    Ok(sig)
+}
+
+/// Sign `pack` in-place using the deterministic keyed-`BLAKE3` test ring (unit tests only).
+#[cfg(test)]
 pub fn sign_rule_pack_test_ring(pack: &mut RulePackManifest, maintainer_id: &str, key: &[u8; 32]) -> String {
     let sig = sign_adr_test_ring(maintainer_id, key, &pack.pack_id, &canonical_pack_signing_payload(pack));
     pack.signer_id = Some(maintainer_id.trim().to_string());
@@ -190,19 +209,47 @@ fn fallback_fixture_path_for_lang(lang: SupportLang) -> &'static str {
     }
 }
 
-fn verify_no_symlink_chain(path: &Path) -> Result<(), String> {
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!("POLICY_TAMPER_DETECTED: refusing symlinked path `{}`", path.display()));
-    }
-    let mut cur = path.parent();
-    while let Some(p) = cur.filter(|p| !p.as_os_str().is_empty()) {
-        if let Ok(meta) = fs::symlink_metadata(p) {
-            if meta.file_type().is_symlink() {
-                return Err(format!("POLICY_TAMPER_DETECTED: refusing symlinked dir `{}`", p.display()));
-            }
-            break;
+fn is_macos_system_root_symlink(p: &Path) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        if p == Path::new("/var") {
+            return fs::read_link(p)
+                .is_ok_and(|t| t == Path::new("private/var") || t == Path::new("/private/var"));
         }
-        cur = p.parent();
+        if p == Path::new("/tmp") {
+            return fs::read_link(p)
+                .is_ok_and(|t| t == Path::new("private/tmp") || t == Path::new("/private/tmp"));
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    let _ = p;
+    false
+}
+
+/// Verify the FULL ancestor directory chain (grandparent, parent, and leaf) via `symlink_metadata`
+/// so symlinked grandparent or parent directories cannot escape workspace boundaries.
+pub fn verify_no_symlink_chain(path: &Path) -> Result<(), String> {
+    let mut acc = PathBuf::new();
+    for comp in path.components() {
+        acc.push(comp);
+        if matches!(comp, Component::RootDir | Component::Prefix(_) | Component::CurDir) {
+            continue;
+        }
+        if let Ok(meta) = fs::symlink_metadata(&acc)
+            && meta.file_type().is_symlink()
+            && !is_macos_system_root_symlink(&acc)
+        {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked path component `{}`",
+                acc.display()
+            ));
+        }
+    }
+    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked path `{}`",
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -352,6 +399,17 @@ pub fn verify_rule_pack(
     maintainers_opt: Option<&MaintainersRegistry>,
     now_iso: &str,
 ) -> RulePackVerifyReport {
+    verify_rule_pack_with_policy(pack, maintainers_opt, false, now_iso)
+}
+
+/// Verify signature authenticity (optionally requiring a verified active maintainer signature
+/// fail-closed), execute `ast-grep` acceptance fixtures, and lint bundled ADRs.
+pub fn verify_rule_pack_with_policy(
+    pack: &RulePackManifest,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    require_signature: bool,
+    now_iso: &str,
+) -> RulePackVerifyReport {
     let mut errors = Vec::new();
     let canonical_digest = canonical_pack_signing_payload(pack);
     if !is_safe_slug(pack.pack_id.trim(), true) { errors.push(format!("invalid `pack_id` `{}`", pack.pack_id)); }
@@ -362,18 +420,23 @@ pub fn verify_rule_pack(
 
     let sig_opt = pack.signature.as_deref().map(str::trim).filter(|s| !s.is_empty());
     let signature_present = sig_opt.is_some();
+    let active_reg = maintainers_opt.filter(|r| !r.maintainers.is_empty());
     let (mut signature_verified, mut verified_signer_id) = (false, None);
     if let Some(sig) = sig_opt {
-        if let Some(reg) = maintainers_opt {
+        if let Some(reg) = active_reg {
             match verify_adr_signature(reg, pack.pack_id.trim(), &canonical_digest, sig, pack.signer_id.as_deref(), now_iso) {
                 Some(signer) => { signature_verified = true; verified_signer_id = Some(signer); }
                 None => errors.push("PACK_SIGNATURE_INVALID: signature failed or signer revoked".to_string()),
             }
-        } else if !sig.starts_with(TEST_RING_SIG_PREFIX)
-            && !sig.starts_with("sshsig:")
-            && !sig.contains("-----BEGIN SSH SIGNATURE-----")
-        {
-            errors.push("PACK_SIGNATURE_INVALID: malformed signature format".to_string());
+        } else {
+            errors.push("PACK_SIGNATURE_UNVERIFIABLE: signature present but _genesis/maintainers.toml is missing or empty".to_string());
+        }
+    }
+    if require_signature {
+        if active_reg.is_none() {
+            errors.push("SIGNATURE_REQUIRED: _genesis/maintainers.toml is missing or contains no maintainers".to_string());
+        } else if !signature_verified {
+            errors.push("SIGNATURE_REQUIRED: pack lacks a verified active maintainer signature".to_string());
         }
     }
 
@@ -428,13 +491,37 @@ fn write_artifact_nofollow(dest_dir: &Path, id_or_uid: String, rel_filename: Str
     })
 }
 
-/// Verify `pack` and atomically install rules, `PROVISIONAL`-normalized ADRs, and `pack-receipt.json`.
+/// Verify `pack` (requiring a valid maintainer signature by default) and atomically install rules,
+/// `PROVISIONAL`-normalized ADRs, and `pack-receipt.json`.
 pub fn install_rule_pack_provisional(
     pack: &RulePackManifest,
     dest_rules_dir: &Path,
     dest_adr_dir: &Path,
     receipt_path: &Path,
     maintainers_opt: Option<&MaintainersRegistry>,
+    now_iso: &str,
+) -> Result<PackInstallReceipt, RulePackError> {
+    install_rule_pack_provisional_with_policy(
+        pack,
+        dest_rules_dir,
+        dest_adr_dir,
+        receipt_path,
+        maintainers_opt,
+        true,
+        now_iso,
+    )
+}
+
+/// Verify `pack` with explicit signature policy and atomically install rules, `PROVISIONAL` ADRs,
+/// and `pack-receipt.json` after full ancestor symlink validation.
+#[allow(clippy::result_large_err)]
+pub fn install_rule_pack_provisional_with_policy(
+    pack: &RulePackManifest,
+    dest_rules_dir: &Path,
+    dest_adr_dir: &Path,
+    receipt_path: &Path,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    require_signature: bool,
     now_iso: &str,
 ) -> Result<PackInstallReceipt, RulePackError> {
     for target in [dest_rules_dir, dest_adr_dir, receipt_path] {
@@ -446,7 +533,7 @@ pub fn install_rule_pack_provisional(
     if let Some(bad) = pack.adrs.iter().find(|a| !is_valid_adr_uid(&a.uid) || !is_safe_adr_filename(&a.filename)) {
         return Err(RulePackError::Tamper(format!("unsafe ADR `{}` / `{}`", bad.uid, bad.filename)));
     }
-    let report = verify_rule_pack(pack, maintainers_opt, now_iso);
+    let report = verify_rule_pack_with_policy(pack, maintainers_opt, require_signature, now_iso);
     if !report.ok {
         return Err(RulePackError::VerificationFailed(report));
     }
@@ -491,6 +578,62 @@ pub fn install_rule_pack_provisional(
     let mut receipt_json = serde_json::to_string_pretty(&receipt)
         .map_err(|e| RulePackError::IoOrUsage(format!("serialize receipt failed: {e}")))?;
     receipt_json.push('\n');
+    verify_no_symlink_chain(receipt_path).map_err(RulePackError::Tamper)?;
     write_adr_bytes_atomic_nofollow(receipt_path, receipt_json.as_bytes()).map_err(map_adr_write_err)?;
     Ok(receipt)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn rejects_symlinked_grandparent_and_missing_maintainers_fail_closed() {
+        let tmp = std::env::temp_dir().join(format!("cx_rule_pack_34_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let outside = tmp.join("outside");
+        fs::create_dir_all(outside.join("real_child")).expect("mkdir outside");
+        let sym_gp = tmp.join("sym_gp");
+        symlink(&outside, &sym_gp).expect("symlink grandparent");
+
+        // Symlinked grandparent with real existing child dir MUST be caught!
+        let escaped_file = sym_gp.join("real_child/pack.yaml");
+        fs::write(outside.join("real_child/pack.yaml"), "pack_id: x\n").expect("write");
+        let err = load_rule_pack_nofollow(&escaped_file).expect_err("grandparent symlink must fail");
+        assert!(err.contains("POLICY_TAMPER_DETECTED"), "got: {err}");
+
+        // Signature required + missing or empty maintainers.toml fails closed!
+        let pack = RulePackManifest {
+            schema_version: RULE_PACK_SCHEMA_VERSION.to_string(),
+            pack_id: "unsigned-pack".to_string(),
+            version: "1.0.0".to_string(),
+            description: String::new(),
+            signer_id: None,
+            signature: None,
+            rules: vec![],
+            adrs: vec![PackAdrEntry {
+                uid: "ADR-034".to_string(),
+                filename: "ADR-034.md".to_string(),
+                markdown: "---\nuid: ADR-034\nepistemic_status: PROVISIONAL\n---\n\nSafe ADR.\n".to_string(),
+            }],
+        };
+        let rep_none = verify_rule_pack_with_policy(&pack, None, true, "2026-11-23T00:00:00Z");
+        assert!(!rep_none.ok);
+        assert!(rep_none.errors.iter().any(|e| e.contains("SIGNATURE_REQUIRED")));
+
+        let empty_reg = MaintainersRegistry::default();
+        let rep_empty = verify_rule_pack_with_policy(&pack, Some(&empty_reg), true, "2026-11-23T00:00:00Z");
+        assert!(!rep_empty.ok);
+        assert!(rep_empty.errors.iter().any(|e| e.contains("SIGNATURE_REQUIRED")));
+
+        // Fake signature with missing maintainers.toml fails closed even without require_signature!
+        let mut fake_signed = pack.clone();
+        fake_signed.signature = Some("-----BEGIN SSH SIGNATURE-----\nFAKE\n-----END SSH SIGNATURE-----".to_string());
+        let rep_fake = verify_rule_pack(&fake_signed, None, "2026-11-23T00:00:00Z");
+        assert!(!rep_fake.ok);
+        assert!(rep_fake.errors.iter().any(|e| e.contains("PACK_SIGNATURE_UNVERIFIABLE")));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

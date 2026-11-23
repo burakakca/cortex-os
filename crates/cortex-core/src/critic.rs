@@ -13,7 +13,9 @@
 use crate::db::SqlitePool;
 use crate::exocortex::{Constitution, SteelmanChallengeResponse};
 use crate::ipc_auth::constant_time_eq;
-use crate::scip_ingest::{ScipNeighborHit, query_one_hop_neighbors_for_files};
+use crate::scip_ingest::{
+    ScipNeighborHit, query_one_hop_neighbors_for_files, query_one_hop_neighbors_for_files_scoped,
+};
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -867,6 +869,39 @@ fn rule_matches_changes(
 ///    any `external_candidates`,
 /// 4. Applies [`filter_critic_candidates`] (`confidence >= 0.75` and non-empty `hop_1..3` + `falsifiable_if`),
 /// 5. Produces `PROVISIONAL` rule drafts strictly from accepted findings (`0` rejected leakage).
+/// Namespace-scoped `3-Hop` Chess Critic (`#11`, `AC-04.1`).
+pub fn evaluate_chess_critic_for_namespace(
+    namespace: &str,
+    packs: &[CortexPack],
+    code_pool: Option<&SqlitePool>,
+    constitution: &Constitution,
+    changed_files: &[String],
+    diff_text: Option<&str>,
+    external_candidates: Vec<CriticFinding>,
+) -> rusqlite::Result<CriticEvaluationReport> {
+    let one_hop_neighbors = match code_pool {
+        Some(pool) if !changed_files.is_empty() => {
+            let conn = pool.acquire()?;
+            query_one_hop_neighbors_for_files_scoped(
+                &conn,
+                namespace,
+                "strictly_local",
+                changed_files,
+                32,
+            )?
+        }
+        _ => Vec::new(),
+    };
+    evaluate_chess_critic_with_neighbors(
+        packs,
+        constitution,
+        changed_files,
+        diff_text,
+        external_candidates,
+        one_hop_neighbors,
+    )
+}
+
 pub fn evaluate_chess_critic(
     packs: &[CortexPack],
     code_pool: Option<&SqlitePool>,
@@ -882,6 +917,24 @@ pub fn evaluate_chess_critic(
         }
         _ => Vec::new(),
     };
+    evaluate_chess_critic_with_neighbors(
+        packs,
+        constitution,
+        changed_files,
+        diff_text,
+        external_candidates,
+        one_hop_neighbors,
+    )
+}
+
+fn evaluate_chess_critic_with_neighbors(
+    packs: &[CortexPack],
+    constitution: &Constitution,
+    changed_files: &[String],
+    diff_text: Option<&str>,
+    external_candidates: Vec<CriticFinding>,
+    one_hop_neighbors: Vec<ScipNeighborHit>,
+) -> rusqlite::Result<CriticEvaluationReport> {
 
     let selected_packs = route_packs_for_context(
         packs,

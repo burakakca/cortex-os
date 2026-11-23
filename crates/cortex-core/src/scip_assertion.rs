@@ -6,21 +6,22 @@
 //! or binary/JSON `index.scip` artifacts (`--base-scip` vs `--head-scip`).
 
 use crate::ast_synthesis::{
-    MAX_POLICY_RULE_YAML_BYTES, detect_ast_language_from_path, read_regular_nofollow,
+    MAX_POLICY_RULE_YAML_BYTES, detect_ast_language_from_path, read_policy_yaml_nofollow,
+    resolve_policy_rules_dir_and_collect_yaml_nofollow,
 };
 use crate::critic::glob_matches_path;
 use crate::scip_ingest::{
-    SCIP_EXTERNAL_FILE_SENTINEL, SCIP_ROLE_DEFINITION, ScipIngestError, ScipParsedIndex,
-    decode_scip_index_protobuf, parse_scip_json_index,
+    MAX_SCIP_INDEX_BYTES, SCIP_EXTERNAL_FILE_SENTINEL, SCIP_ROLE_DEFINITION, ScipIngestError,
+    ScipParsedIndex, decode_scip_index_protobuf, parse_scip_json_index,
 };
 use ast_grep_language::Language;
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 /// Hard ceiling (`5`) on multi-hop SCIP reachability traversal (`§6.3`).
 pub const MAX_SCIP_ASSERTION_HOPS: usize = 5;
@@ -150,78 +151,15 @@ pub fn load_scip_assertions_from_yaml_str(
 }
 
 /// Load all `type: "scip_path_assertion"` YAML contracts from `rules_dir` (or `<rules_dir>/.cortex/rules`)
-/// via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, failing closed on symlinks.
+/// via `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, failing closed on missing, non-directory, or symlinked
+/// directories/files and recursively walking subdirectories up to depth 8.
 pub fn load_scip_assertions_from_dir_nofollow(
     rules_dir: &Path,
 ) -> Result<Vec<ScipPathAssertionRule>, String> {
-    match fs::symlink_metadata(rules_dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => {
-            return Err(format!(
-                "failed inspecting policy directory `{}`: {e}",
-                rules_dir.display()
-            ));
-        }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{}`",
-                    rules_dir.display()
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(format!("policy path `{}` is not a directory", rules_dir.display()));
-            }
-        }
-    }
-
-    let nested = rules_dir.join(".cortex").join("rules");
-    let target_dir = match fs::symlink_metadata(&nested) {
-        Ok(m) => {
-            if m.file_type().is_symlink() {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: refusing symlinked `{}`",
-                    nested.display()
-                ));
-            }
-            if m.is_dir() {
-                nested
-            } else {
-                rules_dir.to_path_buf()
-            }
-        }
-        Err(_) => rules_dir.to_path_buf(),
-    };
-
-    let mut yaml_paths: Vec<PathBuf> = Vec::new();
-    let entries = fs::read_dir(&target_dir)
-        .map_err(|e| format!("failed reading `{}`: {e}", target_dir.display()))?;
-    for entry_res in entries {
-        let entry = entry_res.map_err(|e| format!("dir entry error: {e}"))?;
-        let ft = entry.file_type().map_err(|e| format!("file_type error: {e}"))?;
-        if ft.is_symlink() {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked policy rule `{}`",
-                entry.path().display()
-            ));
-        }
-        if !ft.is_file() {
-            continue;
-        }
-        let p = entry.path();
-        if p.extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
-        {
-            yaml_paths.push(p);
-        }
-    }
-    yaml_paths.sort();
-
+    let yaml_paths = resolve_policy_rules_dir_and_collect_yaml_nofollow(rules_dir)?;
     let mut out = Vec::new();
     for p in yaml_paths {
-        let raw = read_regular_nofollow(&p, MAX_POLICY_RULE_YAML_BYTES)
-            .map_err(|e| format!("failed reading `{}`: {e}", p.display()))?;
+        let raw = read_policy_yaml_nofollow(&p)?;
         out.extend(load_scip_assertions_from_yaml_str(
             &raw,
             &p.display().to_string(),
@@ -281,15 +219,20 @@ fn short_display_from_symbol(symbol: &str) -> String {
 }
 
 impl ScipCallGraph {
-    /// Load a [`ScipCallGraph`] from an open `cortex_code.sqlite` connection.
-    pub fn from_code_db(conn: &Connection) -> rusqlite::Result<Self> {
+    /// Load a [`ScipCallGraph`] from an open `cortex_code.sqlite` connection scoped to `namespace` (`#11`).
+    pub fn from_code_db_for_namespace(
+        conn: &Connection,
+        namespace: &str,
+    ) -> rusqlite::Result<Self> {
         let mut g = Self::default();
 
         {
             let mut sym_stmt = conn.prepare(
-                "SELECT file_path, symbol, kind, display_name FROM scip_symbols",
+                "SELECT file_path, symbol, kind, display_name
+                 FROM scip_symbols
+                 WHERE namespace = ?1",
             )?;
-            for row in sym_stmt.query_map([], |r| {
+            for row in sym_stmt.query_map(params![namespace], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -319,9 +262,11 @@ impl ScipCallGraph {
 
         {
             let mut occ_stmt = conn.prepare(
-                "SELECT file_path, symbol, start_line, end_line, role_flags FROM scip_occurrences",
+                "SELECT file_path, symbol, start_line, end_line, role_flags
+                 FROM scip_occurrences
+                 WHERE namespace = ?1",
             )?;
-            for row in occ_stmt.query_map([], |r| {
+            for row in occ_stmt.query_map(params![namespace], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -352,9 +297,11 @@ impl ScipCallGraph {
 
         {
             let mut rel_stmt = conn.prepare(
-                "SELECT src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind FROM scip_relationships",
+                "SELECT src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
+                 FROM scip_relationships
+                 WHERE namespace = ?1",
             )?;
-            for row in rel_stmt.query_map([], |r| {
+            for row in rel_stmt.query_map(params![namespace], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, String>(1)?,
@@ -369,6 +316,11 @@ impl ScipCallGraph {
         }
 
         Ok(g)
+    }
+
+    /// Load a [`ScipCallGraph`] from an open `cortex_code.sqlite` connection.
+    pub fn from_code_db(conn: &Connection) -> rusqlite::Result<Self> {
+        Self::from_code_db_for_namespace(conn, "")
     }
 
     /// Build a [`ScipCallGraph`] directly in-memory from a [`ScipParsedIndex`] (`0` SQLite disk I/O).
@@ -577,7 +529,7 @@ impl ScipCallGraph {
     }
 
     /// Load a binary `.scip` or `.json` SCIP artifact from disk (`O_RDONLY | O_NOFOLLOW | O_NONBLOCK`)
-    /// directly into an in-memory [`ScipCallGraph`].
+    /// directly into an in-memory [`ScipCallGraph`], enforcing `MAX_SCIP_INDEX_BYTES` (`#17`).
     pub fn from_scip_file_nofollow(path: &Path) -> Result<Self, ScipIngestError> {
         let mut opts = OpenOptions::new();
         opts.read(true)
@@ -590,8 +542,23 @@ impl ScipCallGraph {
                 format!("refusing non-regular SCIP file: {}", path.display()),
             )));
         }
-        let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-        file.read_to_end(&mut buf)?;
+        if meta.len() > MAX_SCIP_INDEX_BYTES as u64 {
+            return Err(ScipIngestError::WireFormat(format!(
+                "SCIP file exceeds {} bytes limit",
+                MAX_SCIP_INDEX_BYTES
+            )));
+        }
+        let initial_cap = (meta.len() as usize).min(1024 * 1024);
+        let mut buf = Vec::with_capacity(initial_cap);
+        (&mut file)
+            .take((MAX_SCIP_INDEX_BYTES + 1) as u64)
+            .read_to_end(&mut buf)?;
+        if buf.len() > MAX_SCIP_INDEX_BYTES {
+            return Err(ScipIngestError::WireFormat(format!(
+                "SCIP file read exceeded {} bytes limit",
+                MAX_SCIP_INDEX_BYTES
+            )));
+        }
         let is_json = path
             .extension()
             .and_then(|e| e.to_str())
@@ -1301,4 +1268,93 @@ pub fn evaluate_scip_assertions_diff(
         head_sources_opt.unwrap_or(&empty),
         None,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs::{self, File};
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn from_scip_file_nofollow_rejects_oversized_file_before_allocating() {
+        let dir = std::env::temp_dir().join(format!("cx_scip_bounds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let huge_scip = dir.join("huge.scip");
+        {
+            let f = File::create(&huge_scip).expect("create sparse scip");
+            f.set_len((MAX_SCIP_INDEX_BYTES + 4096) as u64)
+                .expect("set_len sparse");
+        }
+        let err = ScipCallGraph::from_scip_file_nofollow(&huge_scip)
+            .expect_err("oversized scip file must be rejected");
+        assert!(matches!(err, ScipIngestError::WireFormat(_)));
+        assert!(err.to_string().contains("exceeds"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn scip_policy_dir_fails_closed_on_missing_symlinks_nondir_and_walks_subdirs_recursively() {
+        let tmp = std::env::temp_dir().join(format!("cx_scip_pdir_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("nested/security")).unwrap();
+
+        let scip_yaml = "id: SCIP-NESTED-1\ntype: scip_path_assertion\nentrypoints:\n  - file_glob: \"src/**\"\nmust_reach_any:\n  - symbol_glob: \"*::requireAuth*\"\n";
+
+        // 1. Missing directory fails closed (`Err`), never silently returns empty Vec.
+        let missing_err = load_scip_assertions_from_dir_nofollow(&tmp.join("does-not-exist"))
+            .expect_err("missing dir must fail closed");
+        assert!(!missing_err.contains("POLICY_TAMPER_DETECTED"));
+
+        // 2. Non-directory file fails closed (`Err`).
+        let not_dir = tmp.join("plain.yml");
+        fs::write(&not_dir, scip_yaml).unwrap();
+        let nondir_err = load_scip_assertions_from_dir_nofollow(&not_dir)
+            .expect_err("non-directory must fail closed");
+        assert!(!nondir_err.contains("POLICY_TAMPER_DETECTED"));
+
+        // 3. Intermediate `.cortex` symlink fails closed with POLICY_TAMPER_DETECTED (no fallback).
+        let base_sym_cortex = tmp.join("base_sym_cortex");
+        fs::create_dir_all(&base_sym_cortex).unwrap();
+        symlink(tmp.join("nested"), base_sym_cortex.join(".cortex")).unwrap();
+        let sym_cortex_err = load_scip_assertions_from_dir_nofollow(&base_sym_cortex).unwrap_err();
+        assert!(
+            sym_cortex_err.contains("POLICY_TAMPER_DETECTED"),
+            "got: {sym_cortex_err}"
+        );
+
+        // 4. Non-directory `.cortex/rules` file fails closed (no fallback to `rules_dir`).
+        let base_nondir_rules = tmp.join("base_nondir_rules");
+        fs::create_dir_all(base_nondir_rules.join(".cortex")).unwrap();
+        fs::write(base_nondir_rules.join(".cortex/rules"), "not a dir").unwrap();
+        assert!(load_scip_assertions_from_dir_nofollow(&base_nondir_rules).is_err());
+
+        // 5. Recursive subdirectory `.yml` SCIP assertions are discovered deterministically.
+        fs::write(tmp.join("nested/security/auth-path.yml"), scip_yaml).unwrap();
+        let loaded =
+            load_scip_assertions_from_dir_nofollow(&tmp.join("nested")).expect("load nested scip");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].id, "SCIP-NESTED-1");
+
+        // 6. Symlink inside subdirectory fails closed with POLICY_TAMPER_DETECTED.
+        let sym_sub = tmp.join("nested/security/evil-link.yml");
+        symlink(tmp.join("nested/security/auth-path.yml"), &sym_sub).unwrap();
+        let sym_err = load_scip_assertions_from_dir_nofollow(&tmp.join("nested")).unwrap_err();
+        assert!(sym_err.contains("POLICY_TAMPER_DETECTED"), "got: {sym_err}");
+        fs::remove_file(&sym_sub).unwrap();
+
+        // 7. Recursion depth > 8 fails closed.
+        let mut deep = tmp.join("nested");
+        for i in 0..=9 {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let deep_err = load_scip_assertions_from_dir_nofollow(&tmp.join("nested")).unwrap_err();
+        assert!(deep_err.contains("depth"), "got: {deep_err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

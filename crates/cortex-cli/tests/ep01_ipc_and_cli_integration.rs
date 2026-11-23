@@ -15,7 +15,7 @@ use cortex_cli::ipc::{
 };
 use cortex_cli::runtime_init::{active_quant_profile_id, build_tokio_runtime};
 use cortex_cli::serve::{serve_with_listener, DaemonConfig, DaemonState};
-use cortex_core::db::{upsert_scip_relationship, upsert_scip_symbol};
+use cortex_core::db::{upsert_scip_relationship_for_namespace, upsert_scip_symbol_for_namespace};
 use cortex_core::ipc_auth::{ensure_ws_cap_token, resolve_cortex_git_token_path};
 use cortex_core::{
     CortexEngine, EdgeRelation, EpistemicStatus, NewEdge, NewNode, NodeType, Reversibility,
@@ -394,8 +394,10 @@ fn ac01_4_hello_gate_worktree_submodule_bola_egress_and_xml_escaping() {
             .expect("code pool")
             .acquire()
             .expect("acquire code conn");
-        upsert_scip_symbol(
+        upsert_scip_symbol_for_namespace(
             &code_conn,
+            &main_ns,
+            Sensitivity::Shareable,
             &ScipSymbol {
                 file_path: "src/db/postgres_guard.rs".to_string(),
                 symbol: "rust-analyzer cargo app 0.1.0 db::verify_postgres_query().".to_string(),
@@ -405,8 +407,9 @@ fn ac01_4_hello_gate_worktree_submodule_bola_egress_and_xml_escaping() {
             },
         )
         .expect("upsert scip symbol");
-        upsert_scip_relationship(
+        upsert_scip_relationship_for_namespace(
             &code_conn,
+            &main_ns,
             &ScipRelationship {
                 src_file_path: "src/db/postgres_guard.rs".to_string(),
                 src_symbol: "rust-analyzer cargo app 0.1.0 db::verify_postgres_query()."
@@ -752,8 +755,10 @@ fn ac01_4_recall_context_uds_slo_p95_under_50ms_and_code_db_under_15ms() {
             .acquire()
             .expect("code conn");
         for i in 0..40usize {
-            upsert_scip_symbol(
+            upsert_scip_symbol_for_namespace(
                 &code_conn,
+                &ns,
+                Sensitivity::Shareable,
                 &ScipSymbol {
                     file_path: format!("src/mod_{i}/handler.rs"),
                     symbol: format!("rust-analyzer cargo perf 0.1.0 mod_{i}::handle_req_{i}()."),

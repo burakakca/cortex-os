@@ -263,3 +263,151 @@ fn ci_check_blocks_all_five_comment_suppression_bypasses_with_exit_79() {
         "legitimate string/URL/flag literals must pass with EXIT 0, got: {clean_report:?}"
     );
 }
+
+#[test]
+fn tier2_policy_dir_fails_closed_rejects_symlinks_and_loads_subdir_scip_rules() {
+    use crate::exit_codes::{EXIT_CI_VIOLATION, POLICY_TAMPER_DETECTED};
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir().join(format!(
+        "cortex-ci-t2-pdir-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join("src/api")).expect("mkdir src/api");
+
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "ci-test@cortex.local"]);
+    run_git(&["config", "user.name", "CI Test"]);
+    fs::write(dir.join("src/api/routes.ts"), "export const ok = true;\n").unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "base"]);
+    let base_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    fs::write(
+        dir.join("src/api/routes.ts"),
+        "export function handler() { return createOrder(); }\n",
+    )
+    .unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "head"]);
+    let head_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    let head_scip = dir.join("head.scip.json");
+    fs::write(
+        &head_scip,
+        r#"{
+          "documents": [
+            {
+              "relative_path": "src/api/routes.ts",
+              "language": "TypeScript",
+              "symbols": [
+                {
+                  "symbol": "ts . app 1.0 `routes.ts`/handler().",
+                  "kind": "Function",
+                  "display_name": "handler",
+                  "relationships": [
+                    {
+                      "dst_symbol": "ts . app 1.0 `orders.ts`/createOrder().",
+                      "dst_file_path": "src/orders.ts",
+                      "rel_kind": "CALLS"
+                    }
+                  ]
+                }
+              ],
+              "occurrences": []
+            }
+          ]
+        }"#,
+    )
+    .unwrap();
+
+    let run_t2 = |pdir: std::path::PathBuf| -> CiCheckReport {
+        execute_ci_check(&CiCheckOptions {
+            workspace: dir.clone(),
+            tier: 2,
+            base: Some(base_oid.clone()),
+            head: Some(head_oid.clone()),
+            policy_dir: Some(pdir),
+            head_scip: Some(head_scip.clone()),
+            skip_worktree_ignored_probe: true,
+            ..Default::default()
+        })
+    };
+
+    // 1. Missing explicit `--policy-dir` fails closed with EXIT 64 (`CORTEX_ERR_SHALLOW_REPO`).
+    let missing_rep = run_t2(dir.join("missing-policy-dir"));
+    assert_eq!(missing_rep.exit_code, CORTEX_ERR_SHALLOW_REPO);
+
+    // 2. Non-directory file passed as `--policy-dir` fails closed with EXIT 64.
+    let plain_file = dir.join("not-a-dir.yml");
+    fs::write(&plain_file, "type: scip_path_assertion\n").unwrap();
+    let nondir_rep = run_t2(plain_file);
+    assert_eq!(nondir_rep.exit_code, CORTEX_ERR_SHALLOW_REPO);
+
+    // 3. Symlinked `--policy-dir` and symlinked `.cortex` intermediate segment reject with EXIT 78.
+    let real_policy = dir.join("real-policy");
+    fs::create_dir_all(real_policy.join("security")).unwrap();
+    let scip_rule_yaml = r#"id: T2-NESTED-AUTH
+type: scip_path_assertion
+severity: block
+entrypoints:
+  - file_glob: "src/api/**"
+    symbol_glob: "*::handler*"
+must_reach_any:
+  - symbol_glob: "*::requireAuth*"
+max_hops: 3
+"#;
+    let nested_rule = real_policy.join("security/t2-auth.yml");
+    fs::write(&nested_rule, scip_rule_yaml).unwrap();
+
+    let sym_pdir = dir.join("sym-policy-dir");
+    symlink(&real_policy, &sym_pdir).unwrap();
+    assert_eq!(run_t2(sym_pdir).exit_code, POLICY_TAMPER_DETECTED);
+
+    let base_with_sym_dot_cortex = dir.join("base-sym-dot-cortex");
+    fs::create_dir_all(&base_with_sym_dot_cortex).unwrap();
+    symlink(&real_policy, base_with_sym_dot_cortex.join(".cortex")).unwrap();
+    assert_eq!(
+        run_t2(base_with_sym_dot_cortex).exit_code,
+        POLICY_TAMPER_DETECTED
+    );
+
+    // 4. Valid nested subdirectory SCIP rule loads via `--policy-dir` and blocks missing guard.
+    let nested_rep = run_t2(real_policy.clone());
+    assert_eq!(nested_rep.rules_loaded, 1);
+    assert_eq!(nested_rep.exit_code, EXIT_CI_VIOLATION);
+    assert!(
+        nested_rep
+            .tier2_blocking_violations
+            .iter()
+            .any(|v| v.rule_id == "T2-NESTED-AUTH"),
+        "expected T2-NESTED-AUTH violation, got: {:?}",
+        nested_rep.tier2_blocking_violations
+    );
+
+    // 5. Symlinked rule inside subdirectory rejects with EXIT 78 (`POLICY_TAMPER_DETECTED`).
+    symlink(&nested_rule, real_policy.join("security/evil-link.yml")).unwrap();
+    assert_eq!(run_t2(real_policy).exit_code, POLICY_TAMPER_DETECTED);
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -28,7 +28,7 @@ use crate::serve::session_dedup::{compute_scoped_session_key, SessionDedupCache}
 use crate::xml_envelope::{
     render_cortex_context_xml_with_report, CodeSymbolItem, RecallEnvelopeData, RecallNodeItem,
 };
-use cortex_core::maintainers::{format_test_ring_pubkey, sign_adr_test_ring};
+use cortex_core::maintainers::sign_adr_ssh_keygen;
 use std::collections::HashMap;
 use std::fs;
 use std::os::unix::net::UnixListener;
@@ -525,9 +525,18 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
     .unwrap();
     assert!(build_stateless_offline_xml_fallback(&ws, "forged constitutional axiom").is_none());
 
-    // 2. When `_genesis/maintainers.toml` exists, unsigned HUMAN_VERIFIED ADR is rejected; valid sig accepted.
-    let key = [0xA5u8; 32];
-    let pubkey = format_test_ring_pubkey(&key);
+    // 2. When `_genesis/maintainers.toml` exists, unsigned HUMAN_VERIFIED ADR is rejected; valid Ed25519 sig accepted.
+    let alice_key = tmp.join("alice_ed25519");
+    let kg_st = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&alice_key)
+        .status()
+        .expect("spawn ssh-keygen");
+    assert!(kg_st.success(), "ssh-keygen failed");
+    let pubkey = fs::read_to_string(alice_key.with_extension("pub"))
+        .expect("read pubkey")
+        .trim()
+        .to_string();
     fs::write(
         ws.join("_genesis/maintainers.toml"),
         format!("[[maintainers]]\nid = \"alice\"\npubkey = \"{pubkey}\"\n"),
@@ -548,7 +557,9 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
 
     let signed_body = "Signed payment escrow rule.\n";
     let signed_stamp = blake3::hash(signed_body.as_bytes()).to_hex().to_string();
-    let valid_sig = sign_adr_test_ring("alice", &key, "ADR-SIGNED", &signed_stamp);
+    let valid_sig = sign_adr_ssh_keygen(&alice_key, "ADR-SIGNED", &signed_stamp)
+        .expect("ssh-keygen sign")
+        .replace('\n', "\\n");
     fs::write(
         ws.join("docs/adr/003-signed.md"),
         format!(

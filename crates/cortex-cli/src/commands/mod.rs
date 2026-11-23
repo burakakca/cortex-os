@@ -183,6 +183,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     db,
                     allow_non_loopback,
                     tokens,
+                    token_file,
                     json,
                 } => relay_cmd::run_relay_serve_cli_impl(
                     host,
@@ -190,6 +191,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     db,
                     allow_non_loopback,
                     tokens,
+                    token_file,
                     json,
                 ),
             }

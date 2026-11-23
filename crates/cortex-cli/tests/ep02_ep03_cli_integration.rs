@@ -11,7 +11,7 @@ use cortex_cli::runtime_init::build_tokio_runtime;
 use cortex_cli::serve::{
     acquire_daemon_listener, serve_with_listener, DaemonConfig, DaemonState,
 };
-use cortex_core::db::{upsert_scip_relationship, upsert_scip_symbol};
+use cortex_core::db::{upsert_scip_relationship_for_namespace, upsert_scip_symbol_for_namespace};
 use cortex_core::ipc_auth::ensure_ws_cap_token;
 use cortex_core::{
     Constitution, CortexEngine, EpistemicStatus, NewNode, NodeType, Reversibility,
@@ -297,8 +297,10 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
 
     if let Some(code_pool) = engine.code_pool() {
         let cconn = code_pool.acquire().expect("code_db conn");
-        upsert_scip_symbol(
+        upsert_scip_symbol_for_namespace(
             &cconn,
+            &bound_ns,
+            Sensitivity::Shareable,
             &ScipSymbol {
                 file_path: "crates/cortex-core/src/rcu.rs".to_string(),
                 symbol: "rust-analyzer cargo cortex-core 3.3.0 rcu/RcuIndex#".to_string(),
@@ -308,8 +310,9 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
             },
         )
         .expect("seed scip symbol");
-        upsert_scip_relationship(
+        upsert_scip_relationship_for_namespace(
             &cconn,
+            &bound_ns,
             &ScipRelationship {
                 src_file_path: "crates/cortex-core/src/rcu.rs".to_string(),
                 src_symbol: "rust-analyzer cargo cortex-core 3.3.0 rcu/RcuIndex#".to_string(),

@@ -287,17 +287,21 @@ pub enum RulesSubcommand {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum RulesPackSubcommand {
-    /// Verify signature, run `must_catch`/`must_pass` `ast-grep` acceptance fixtures, and lint ADRs.
+    /// Verify signature (required by default), run `must_catch`/`must_pass` `ast-grep` acceptance fixtures, and lint ADRs.
     Verify {
         pack: PathBuf,
         #[arg(long)]
         workspace: Option<PathBuf>,
+        /// Explicitly require a verified active maintainer signature (default behavior).
         #[arg(long = "require-signature")]
         require_signature: bool,
+        /// Explicitly opt into verifying an unsigned rule pack without `_genesis/maintainers.toml` signature verification.
+        #[arg(long = "allow-unsigned", conflicts_with = "require_signature")]
+        allow_unsigned: bool,
         #[arg(long)]
         json: bool,
     },
-    /// Verify and install rules + `PROVISIONAL` quarantined ADRs (`CORTEX_ORIGIN_TRACE_ID` blocked).
+    /// Verify (signature required by default) and install rules + `PROVISIONAL` quarantined ADRs (`CORTEX_ORIGIN_TRACE_ID` blocked).
     Install {
         pack: PathBuf,
         #[arg(long)]
@@ -306,8 +310,12 @@ pub enum RulesPackSubcommand {
         rules_dir: Option<PathBuf>,
         #[arg(long = "adr-dir")]
         adr_dir: Option<PathBuf>,
+        /// Explicitly require a verified active maintainer signature (default behavior).
         #[arg(long = "require-signature")]
         require_signature: bool,
+        /// Explicitly opt into installing an unsigned rule pack without `_genesis/maintainers.toml` signature verification.
+        #[arg(long = "allow-unsigned", conflicts_with = "require_signature")]
+        allow_unsigned: bool,
         #[arg(long)]
         json: bool,
     },

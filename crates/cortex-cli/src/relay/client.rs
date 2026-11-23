@@ -2,11 +2,16 @@
 
 #![forbid(unsafe_code)]
 
-use cortex_core::relay_sync::RelaySyncEvent;
+use super::http_framing::{
+    RelayScheme, curl_config_escape, parse_http_response, parse_relay_base_url, reject_ctl_or_crlf,
+    validate_client_project_id,
+};
+use cortex_core::relay_sync::{RelayEventSignature, RelaySyncEvent};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::process::{Command, Stdio};
 use std::time::Duration;
 
 pub const DEFAULT_RELAY_HTTP_TIMEOUT: Duration = Duration::from_secs(10);
@@ -43,6 +48,8 @@ pub struct ShredNoticeRequest {
     pub event_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub signatures: Vec<RelayEventSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -57,51 +64,29 @@ pub struct ShredNoticeResponse {
 
 #[derive(Debug, Clone)]
 pub struct RelayClient {
+    scheme: RelayScheme,
     host_port: String,
     base_path: String,
     token: Option<String>,
     timeout: Duration,
 }
 
-fn parse_http_base_url(raw: &str) -> Result<(String, String), String> {
-    let trimmed = raw.trim().trim_end_matches('/');
-    let rest = trimmed
-        .strip_prefix("http://")
-        .ok_or_else(|| format!("relay URL must start with http:// (got `{raw}`)"))?;
-    if rest.is_empty() {
-        return Err("relay URL missing host".to_string());
-    }
-    let (authority, path) = match rest.find('/') {
-        Some(idx) => (&rest[..idx], rest[idx..].trim_end_matches('/').to_string()),
-        None => (rest, String::new()),
-    };
-    if authority.is_empty() {
-        return Err("relay URL missing authority".to_string());
-    }
-    let host_port = if authority.starts_with('[') {
-        if authority.contains("]:") {
-            authority.to_string()
-        } else {
-            format!("{authority}:80")
-        }
-    } else if authority.contains(':') {
-        authority.to_string()
-    } else {
-        format!("{authority}:80")
-    };
-    Ok((host_port, path))
-}
-
 impl RelayClient {
     pub fn new(base_url: impl Into<String>, token: Option<String>) -> Result<Self, String> {
         let raw = base_url.into();
-        let (host_port, base_path) = parse_http_base_url(&raw)?;
-        let clean_token = token
-            .map(|t| t.trim().to_string())
-            .filter(|t| !t.is_empty());
+        let parsed = parse_relay_base_url(&raw)?;
+        let clean_token = match token {
+            Some(t) => {
+                reject_ctl_or_crlf("relay token", &t)?;
+                let trimmed = t.trim().to_string();
+                (!trimmed.is_empty()).then_some(trimmed)
+            }
+            None => None,
+        };
         Ok(Self {
-            host_port,
-            base_path,
+            scheme: parsed.scheme,
+            host_port: parsed.host_port,
+            base_path: parsed.base_path,
             token: clean_token,
             timeout: DEFAULT_RELAY_HTTP_TIMEOUT,
         })
@@ -128,6 +113,7 @@ impl RelayClient {
         project_id: &str,
         event: &RelaySyncEvent,
     ) -> Result<PushEventResponse, String> {
+        validate_client_project_id(project_id)?;
         let payload =
             serde_json::to_vec(event).map_err(|e| format!("encode RelaySyncEvent failed: {e}"))?;
         let path = format!("/v1/projects/{project_id}/events");
@@ -147,6 +133,7 @@ impl RelayClient {
         since_seq: i64,
         limit: usize,
     ) -> Result<PullEventsResponse, String> {
+        validate_client_project_id(project_id)?;
         let path = format!(
             "/v1/projects/{project_id}/events?since={}&limit={}",
             since_seq.max(0),
@@ -167,6 +154,7 @@ impl RelayClient {
         project_id: &str,
         req: &ShredNoticeRequest,
     ) -> Result<ShredNoticeResponse, String> {
+        validate_client_project_id(project_id)?;
         let payload =
             serde_json::to_vec(req).map_err(|e| format!("encode ShredNoticeRequest failed: {e}"))?;
         let path = format!("/v1/projects/{project_id}/shred");
@@ -219,6 +207,19 @@ impl RelayClient {
         rel_path: &str,
         body_opt: Option<&[u8]>,
     ) -> Result<(u16, Vec<u8>), String> {
+        reject_ctl_or_crlf("relay request path", rel_path)?;
+        match self.scheme {
+            RelayScheme::Http => self.request_http_loopback(method, rel_path, body_opt),
+            RelayScheme::Https => self.request_https_curl(method, rel_path, body_opt),
+        }
+    }
+
+    fn request_http_loopback(
+        &self,
+        method: &str,
+        rel_path: &str,
+        body_opt: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
         let mut stream = self.connect_with_timeout()?;
         let body = body_opt.unwrap_or(&[]);
         let target = format!("{}{}", self.base_path, rel_path);
@@ -255,36 +256,95 @@ impl RelayClient {
         if raw.len() > MAX_RELAY_RESPONSE_BYTES {
             return Err("relay HTTP response exceeded 4 MiB cap".to_string());
         }
+        parse_http_response(&raw)
+    }
 
-        let header_end = raw
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| "malformed HTTP response from relay (missing header terminator)".to_string())?;
-        let head_str = std::str::from_utf8(&raw[..header_end])
-            .map_err(|_| "non-UTF8 HTTP response headers from relay".to_string())?;
-        let status_line = head_str
-            .lines()
-            .next()
-            .ok_or_else(|| "empty HTTP response from relay".to_string())?;
-        let status: u16 = status_line
-            .split_whitespace()
-            .nth(1)
-            .and_then(|s| s.parse::<u16>().ok())
-            .ok_or_else(|| format!("malformed HTTP status line: `{status_line}`"))?;
+    /// Perform TLS >= 1.2 HTTPS transport via `curl --config -` (`stdin`), keeping URL, auth
+    /// headers, and request body completely off CLI argv.
+    fn request_https_curl(
+        &self,
+        method: &str,
+        rel_path: &str,
+        body_opt: Option<&[u8]>,
+    ) -> Result<(u16, Vec<u8>), String> {
+        let full_url = format!("https://{}{}{}", self.host_port, self.base_path, rel_path);
+        let max_secs = self.timeout.as_secs().max(1).to_string();
+        let max_size = MAX_RELAY_RESPONSE_BYTES.to_string();
 
-        let mut content_len: Option<usize> = None;
-        for line in head_str.lines().skip(1) {
-            if let Some((k, v)) = line.split_once(':') {
-                if k.trim().eq_ignore_ascii_case("content-length") {
-                    content_len = v.trim().parse::<usize>().ok();
-                }
-            }
+        let mut cfg = format!(
+            "url = \"{}\"\nrequest = \"{}\"\nheader = \"Accept: application/json\"\n",
+            curl_config_escape(&full_url),
+            curl_config_escape(method),
+        );
+        if let Some(ref tok) = self.token {
+            cfg.push_str(&format!(
+                "header = \"Authorization: Bearer {}\"\n",
+                curl_config_escape(tok)
+            ));
+            cfg.push_str(&format!(
+                "header = \"X-Cortex-Relay-Token: {}\"\n",
+                curl_config_escape(tok)
+            ));
         }
-        let body_slice = &raw[header_end + 4..];
-        let resp_body = match content_len {
-            Some(cl) if cl <= body_slice.len() => body_slice[..cl].to_vec(),
-            _ => body_slice.to_vec(),
-        };
-        Ok((status, resp_body))
+        if let Some(body) = body_opt {
+            let body_utf8 = std::str::from_utf8(body)
+                .map_err(|_| "HTTPS relay payload must be valid UTF-8 JSON".to_string())?;
+            cfg.push_str("header = \"Content-Type: application/json\"\n");
+            cfg.push_str(&format!("data-raw = \"{}\"\n", curl_config_escape(body_utf8)));
+        }
+
+        let mut child = Command::new("curl")
+            .args([
+                "--proto",
+                "=https",
+                "--tlsv1.2",
+                "--http1.1",
+                "-sS",
+                "--max-time",
+                &max_secs,
+                "--max-filesize",
+                &max_size,
+                "-i",
+                "-K",
+                "-",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(|e| format!("failed spawning curl for HTTPS relay: {e}"))?;
+
+        if let Some(mut sin) = child.stdin.take() {
+            sin.write_all(cfg.as_bytes())
+                .map_err(|e| format!("failed writing curl HTTPS config: {e}"))?;
+        }
+
+        let mut raw = Vec::with_capacity(4096);
+        if let Some(mut sout) = child.stdout.take() {
+            (&mut sout)
+                .take((MAX_RELAY_RESPONSE_BYTES + 1) as u64)
+                .read_to_end(&mut raw)
+                .map_err(|e| format!("failed reading curl HTTPS response: {e}"))?;
+        }
+        if raw.len() > MAX_RELAY_RESPONSE_BYTES {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("relay HTTPS response exceeded 4 MiB cap".to_string());
+        }
+        let mut err_buf = Vec::new();
+        if let Some(mut serr) = child.stderr.take() {
+            let _ = (&mut serr).take(8192).read_to_end(&mut err_buf);
+        }
+        let status = child
+            .wait()
+            .map_err(|e| format!("curl wait failed: {e}"))?;
+        if !status.success() {
+            return Err(format!(
+                "relay HTTPS request failed (curl exit {:?}): {}",
+                status.code(),
+                String::from_utf8_lossy(&err_buf).trim()
+            ));
+        }
+        parse_http_response(&raw)
     }
 }

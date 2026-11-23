@@ -290,6 +290,54 @@ fn read_regular_utf8_nofollow(path: &Path, max_bytes: usize) -> io::Result<Strin
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
+const MAX_POLICY_RULES_WALK_DEPTH: usize = 8;
+
+fn collect_rule_digests_recursive(
+    root_dir: &Path,
+    cur_dir: &Path,
+    depth: usize,
+    rules_blake3: &mut BTreeMap<String, String>,
+) -> Result<(), String> {
+    let entries = fs::read_dir(cur_dir).map_err(|e| e.to_string())?;
+    let mut paths = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| e.to_string())?;
+        paths.push(entry.path());
+    }
+    paths.sort();
+
+    for path in paths {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| format!("POLICY_TAMPER_DETECTED: lstat `{}` failed: {e}", path.display()))?;
+        if meta.file_type().is_symlink() {
+            return Err(format!("POLICY_TAMPER_DETECTED: symlink rule `{}`", path.display()));
+        }
+        if meta.is_dir() {
+            if depth >= MAX_POLICY_RULES_WALK_DEPTH {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: `.cortex/rules` recursion depth exceeds {MAX_POLICY_RULES_WALK_DEPTH} at `{}`",
+                    path.display()
+                ));
+            }
+            collect_rule_digests_recursive(root_dir, &path, depth + 1, rules_blake3)?;
+        } else if meta.file_type().is_file()
+            && path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
+            })
+        {
+            let bytes = read_regular_bytes_nofollow(&path, crate::ast_synthesis::MAX_POLICY_RULE_YAML_BYTES)
+                .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
+            let rel = path
+                .strip_prefix(root_dir)
+                .unwrap_or(&path)
+                .to_string_lossy()
+                .replace('\\', "/");
+            rules_blake3.insert(rel, blake3::hash(&bytes).to_hex().to_string());
+        }
+    }
+    Ok(())
+}
+
 fn snapshot_workspace_policy_digests(
     workspace_root: &Path,
 ) -> Result<(Option<String>, BTreeMap<String, String>), String> {
@@ -318,26 +366,7 @@ fn snapshot_workspace_policy_digests(
                 return Err("POLICY_TAMPER_DETECTED: `.cortex/rules` is a symlink".to_string());
             }
             if rmeta.is_dir() {
-                for entry_res in fs::read_dir(&rules_dir).map_err(|e| e.to_string())? {
-                    let entry = entry_res.map_err(|e| e.to_string())?;
-                    let ft = entry.file_type().map_err(|e| e.to_string())?;
-                    if ft.is_symlink() {
-                        return Err(format!("POLICY_TAMPER_DETECTED: symlink rule `{}`", entry.path().display()));
-                    }
-                    let path = entry.path();
-                    if ft.is_file()
-                        && path.extension().and_then(|s| s.to_str()).is_some_and(|ext| {
-                            ext.eq_ignore_ascii_case("yml") || ext.eq_ignore_ascii_case("yaml")
-                        })
-                    {
-                        let bytes = read_regular_bytes_nofollow(&path, crate::ast_synthesis::MAX_POLICY_RULE_YAML_BYTES)
-                            .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
-                        rules_blake3.insert(
-                            entry.file_name().to_string_lossy().into_owned(),
-                            blake3::hash(&bytes).to_hex().to_string(),
-                        );
-                    }
-                }
+                collect_rule_digests_recursive(&rules_dir, &rules_dir, 0, &mut rules_blake3)?;
             }
         }
     }

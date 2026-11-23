@@ -164,11 +164,11 @@ impl RecallBackend for CortexCoreBackend {
     fn run_scip(
         &self,
         workspace_root: &Path,
-        _authorized_namespace: &str,
+        authorized_namespace: &str,
         origin_trace_id: Option<&str>,
         req: &RunScipRequest,
     ) -> Result<RunScipResponse, String> {
-        self.exec_run_scip(workspace_root, origin_trace_id, req)
+        self.exec_run_scip(workspace_root, authorized_namespace, origin_trace_id, req)
     }
 
     fn as_cortex_backend(&self) -> Option<&CortexCoreBackend> {

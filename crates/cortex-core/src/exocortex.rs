@@ -1121,10 +1121,18 @@ pub fn execute_socratic_explain(
             .any(|w| dom.contains(w))
     }) || !constitution.expertise_map.active_growth.is_empty();
 
+    let effective_egress = normalize_retrieval_egress(req.egress_mode);
     let code_symbols = match code_pool_opt {
         Some(pool) => {
             let conn = pool.acquire()?;
-            lookup_scip_symbol_exact_or_query(&conn, req.scip_symbol_opt, req.concept, 8)?
+            lookup_scip_symbol_exact_or_query(
+                &conn,
+                req.namespace,
+                effective_egress,
+                req.scip_symbol_opt,
+                req.concept,
+                8,
+            )?
         }
         None => Vec::new(),
     };

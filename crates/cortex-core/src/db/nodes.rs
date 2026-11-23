@@ -101,55 +101,89 @@ pub fn insert_node(conn: &Connection, raw_new_node: &NewNode) -> rusqlite::Resul
         .unwrap_or(default_mid.as_ref());
     let horizon = new_node.review_horizon_days.unwrap_or(180);
 
-    match new_node.sensitivity {
-        None => {
+    let needs_verified_insert_auth =
+        new_node.epistemic_status != EpistemicStatus::Provisional && new_node.origin_trace_id.is_none();
+
+    conn.execute_batch("SAVEPOINT cortex_insert_node;")?;
+    let step_res = (|| -> rusqlite::Result<()> {
+        if needs_verified_insert_auth {
+            let (reviewer_id, channel) = match new_node.epistemic_status {
+                EpistemicStatus::Constitutional => ("cortex_engine_seed", "constitution_seed"),
+                EpistemicStatus::HumanVerified => ("cortex_engine_verified", "tty_pin_verified"),
+                EpistemicStatus::Provisional => unreachable!(),
+            };
+            let auth_mut_id = format!("INSERT:{}", new_node.uid);
             conn.execute(
-                "INSERT INTO nodes (
-                    uid, namespace, node_type, title, body, reversibility,
-                    epistemic_status, stage_status, model_id, valid_from,
-                    origin_trace_id, review_horizon_days, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
-                params![
-                    new_node.uid,
-                    new_node.namespace,
-                    new_node.node_type.as_str(),
-                    new_node.title,
-                    new_node.body,
-                    new_node.reversibility.as_str(),
-                    new_node.epistemic_status.as_str(),
-                    new_node.stage_status.as_str(),
-                    model_id,
-                    new_node.valid_from,
-                    new_node.origin_trace_id,
-                    horizon,
-                    new_node.created_at,
-                ],
+                "INSERT OR IGNORE INTO hitl_approvals (
+                    mutation_id, reviewer_id, channel, signature, approved_at
+                ) VALUES (?1, ?2, ?3, NULL, ?4)",
+                params![auth_mut_id, reviewer_id, channel, new_node.created_at],
             )?;
         }
-        Some(sens) => {
-            conn.execute(
-                "INSERT INTO nodes (
-                    uid, namespace, node_type, title, body, reversibility,
-                    epistemic_status, stage_status, sensitivity, model_id, valid_from,
-                    origin_trace_id, review_horizon_days, created_at, updated_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
-                params![
-                    new_node.uid,
-                    new_node.namespace,
-                    new_node.node_type.as_str(),
-                    new_node.title,
-                    new_node.body,
-                    new_node.reversibility.as_str(),
-                    new_node.epistemic_status.as_str(),
-                    new_node.stage_status.as_str(),
-                    sens.as_str(),
-                    model_id,
-                    new_node.valid_from,
-                    new_node.origin_trace_id,
-                    horizon,
-                    new_node.created_at,
-                ],
-            )?;
+
+        match new_node.sensitivity {
+            None => {
+                conn.execute(
+                    "INSERT INTO nodes (
+                        uid, namespace, node_type, title, body, reversibility,
+                        epistemic_status, stage_status, model_id, valid_from,
+                        origin_trace_id, review_horizon_days, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?13)",
+                    params![
+                        new_node.uid,
+                        new_node.namespace,
+                        new_node.node_type.as_str(),
+                        new_node.title,
+                        new_node.body,
+                        new_node.reversibility.as_str(),
+                        new_node.epistemic_status.as_str(),
+                        new_node.stage_status.as_str(),
+                        model_id,
+                        new_node.valid_from,
+                        new_node.origin_trace_id,
+                        horizon,
+                        new_node.created_at,
+                    ],
+                )?;
+            }
+            Some(sens) => {
+                conn.execute(
+                    "INSERT INTO nodes (
+                        uid, namespace, node_type, title, body, reversibility,
+                        epistemic_status, stage_status, sensitivity, model_id, valid_from,
+                        origin_trace_id, review_horizon_days, created_at, updated_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                    params![
+                        new_node.uid,
+                        new_node.namespace,
+                        new_node.node_type.as_str(),
+                        new_node.title,
+                        new_node.body,
+                        new_node.reversibility.as_str(),
+                        new_node.epistemic_status.as_str(),
+                        new_node.stage_status.as_str(),
+                        sens.as_str(),
+                        model_id,
+                        new_node.valid_from,
+                        new_node.origin_trace_id,
+                        horizon,
+                        new_node.created_at,
+                    ],
+                )?;
+            }
+        }
+        Ok(())
+    })();
+
+    match step_res {
+        Ok(()) => {
+            conn.execute_batch("RELEASE SAVEPOINT cortex_insert_node;")?;
+        }
+        Err(err) => {
+            let _ = conn.execute_batch(
+                "ROLLBACK TO SAVEPOINT cortex_insert_node; RELEASE SAVEPOINT cortex_insert_node;",
+            );
+            return Err(err);
         }
     }
 
@@ -210,7 +244,7 @@ pub fn list_revoked_decisions(
     rows.collect()
 }
 
-/// Search `DEPRECATED` verified decisions matching `query` via `nodes_fts` BM25 first,
+/// Search `DEPRECATED` verified decisions matching `query` via `nodes_fts` first,
 /// backfilling up to `limit` with the most recent `DEPRECATED` decisions (`wal_seq DESC`)
 /// so older revoked decisions (`#9+`) remain recallable when relevant to the active prompt.
 pub fn search_revoked_decisions_relevant(
@@ -319,12 +353,63 @@ pub fn approve_hitl_mutation(
     )
 }
 
-/// Check whether `target_uid` has at least one `APPROVED` record in local `pending_hitl_mutations`.
+/// Check whether `target_uid` currently has an `ACTIVE` node whose exact `rev_seq` is backed by
+/// an `APPROVED` `'PROMOTE_TEACH_RULE'` row in local `pending_hitl_mutations` (`#12`).
 pub fn has_approved_hitl_for_uid(conn: &Connection, target_uid: &str) -> rusqlite::Result<bool> {
     conn.query_row(
         "SELECT EXISTS(
-            SELECT 1 FROM pending_hitl_mutations
-            WHERE target_uid = ?1 AND status = 'APPROVED'
+            SELECT 1
+            FROM pending_hitl_mutations m
+            JOIN nodes n
+              ON n.uid = m.target_uid
+             AND n.rev_seq = m.target_rev_seq
+            WHERE m.target_uid = ?1
+              AND m.status = 'APPROVED'
+              AND m.requested_action = 'PROMOTE_TEACH_RULE'
+              AND n.stage_status = 'ACTIVE'
+        )",
+        params![target_uid],
+        |r| r.get(0),
+    )
+}
+
+/// Check whether an already-`HUMAN_VERIFIED` `ACTIVE` node has valid local HITL lineage
+/// (either an `APPROVED` `PROMOTE_TEACH_RULE`/`MODIFY_CONSTITUTIONAL` mutation at the pre-promotion
+/// or current `rev_seq`, or a verified `'INSERT:<uid>'` approval record) so re-ingesting identical
+/// stamped Markdown preserves `HUMAN_VERIFIED` without false downgrades.
+pub fn has_verified_hitl_lineage_for_uid(
+    conn: &Connection,
+    target_uid: &str,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM nodes n
+            WHERE n.uid = ?1
+              AND n.epistemic_status = 'HUMAN_VERIFIED'
+              AND n.stage_status = 'ACTIVE'
+              AND (
+                  EXISTS (
+                      SELECT 1
+                      FROM pending_hitl_mutations m
+                      WHERE m.target_uid = n.uid
+                        AND m.status = 'APPROVED'
+                        AND m.requested_action IN ('PROMOTE_TEACH_RULE', 'MODIFY_CONSTITUTIONAL')
+                        AND m.target_rev_seq IN (n.rev_seq, n.rev_seq - 1)
+                  )
+                  OR EXISTS (
+                      SELECT 1
+                      FROM hitl_approvals a
+                      WHERE a.mutation_id = 'INSERT:' || n.uid
+                        AND a.channel IN (
+                            'tty_pin_verified',
+                            'webauthn_verified',
+                            'maintainer_sshsig',
+                            'constitution_seed',
+                            'relay_quorum_verified'
+                        )
+                  )
+              )
         )",
         params![target_uid],
         |r| r.get(0),
@@ -535,5 +620,158 @@ mod tests {
         assert_eq!(hits[1].uid, "REV-12");
         assert_eq!(hits[2].uid, "REV-11");
         assert_eq!(hits[3].uid, "REV-10");
+    }
+
+    #[test]
+    fn hardened_hitl_triggers_block_raw_verified_insert_and_unapproved_mutations() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+
+        // `#16`: Raw SQL `INSERT` of `CONSTITUTIONAL` or `HUMAN_VERIFIED` without `hitl_approvals` aborts.
+        for ep in ["CONSTITUTIONAL", "HUMAN_VERIFIED"] {
+            let err = conn
+                .execute(
+                    "INSERT INTO nodes (
+                        uid, namespace, node_type, title, body, reversibility,
+                        epistemic_status, stage_status, sensitivity, model_id,
+                        valid_from, created_at, updated_at
+                    ) VALUES (
+                        ?1, 'ns', 'RULE', 'Raw', 'Bypass', 'one_way_door',
+                        ?2, 'ACTIVE', 'public', 'm1',
+                        '2026-11-18T00:00:00Z', '2026-11-18T00:00:00Z', '2026-11-18T00:00:00Z'
+                    )",
+                    params![format!("RAW-{ep}"), ep],
+                )
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("HITL_APPROVAL_REQUIRED"), "{ep}: {err}");
+        }
+
+        // Raw SQL `INSERT` of `PROVISIONAL` succeeds, but raw self-promotion to `HUMAN_VERIFIED` or
+        // `CONSTITUTIONAL` without matching `APPROVED` mutation aborts with `HITL_APPROVAL_REQUIRED`.
+        conn.execute(
+            "INSERT INTO nodes (
+                uid, namespace, node_type, title, body, reversibility,
+                epistemic_status, stage_status, sensitivity, model_id,
+                valid_from, created_at, updated_at
+            ) VALUES (
+                'RAW-PROV-1', 'ns', 'RULE', 'Prov', 'Body', 'two_way_door',
+                'PROVISIONAL', 'ACTIVE', 'local_only', 'm1',
+                '2026-11-18T00:00:00Z', '2026-11-18T00:00:00Z', '2026-11-18T00:00:00Z'
+            )",
+            [],
+        )
+        .expect("raw provisional insert allowed");
+
+        let promo_err = conn
+            .execute(
+                "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', valid_from = '2026-11-18T00:01:00Z', updated_at = '2026-11-18T00:01:00Z' WHERE uid = 'RAW-PROV-1'",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(promo_err.contains("HITL_APPROVAL_REQUIRED"), "{promo_err}");
+
+        // Even WITH `APPROVED PROMOTE_TEACH_RULE`, escalating `PROVISIONAL -> CONSTITUTIONAL` is blocked!
+        request_hitl_mutation(
+            &conn,
+            "MUT-P1",
+            "RAW-PROV-1",
+            1,
+            HitlAction::PromoteTeachRule,
+            "lead",
+            "promote to HV only",
+            "2026-11-18T00:01:00Z",
+        )
+        .expect("req");
+        approve_hitl_mutation(&conn, "MUT-P1", "2026-11-18T00:01:01Z").expect("app");
+
+        let esc_err = conn
+            .execute(
+                "UPDATE nodes SET epistemic_status = 'CONSTITUTIONAL', valid_from = '2026-11-18T00:02:00Z', updated_at = '2026-11-18T00:02:00Z' WHERE uid = 'RAW-PROV-1'",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(esc_err.contains("HITL_APPROVAL_REQUIRED"), "{esc_err}");
+
+        // Promoting `PROVISIONAL -> HUMAN_VERIFIED` succeeds and increments `rev_seq` via `trg_nodes_archive_revision`.
+        let hv = promote_provisional_teach_rule(
+            &conn,
+            "RAW-PROV-1",
+            "2026-11-18T00:02:00Z",
+            "approved",
+        )
+        .expect("promote to HV");
+        assert_eq!(hv.epistemic_status, EpistemicStatus::HumanVerified);
+        assert_eq!(hv.rev_seq, 2);
+
+        // `#16`: Guard `namespace`, `node_type`, `rev_seq` on `HUMAN_VERIFIED`.
+        for sql in [
+            "UPDATE nodes SET namespace = 'evil-ns', valid_from = '2026-11-18T00:03:00Z', updated_at = '2026-11-18T00:03:00Z' WHERE uid = 'RAW-PROV-1'",
+            "UPDATE nodes SET node_type = 'AXIOM', valid_from = '2026-11-18T00:03:00Z', updated_at = '2026-11-18T00:03:00Z' WHERE uid = 'RAW-PROV-1'",
+            "UPDATE nodes SET rev_seq = 1 WHERE uid = 'RAW-PROV-1'",
+            "UPDATE nodes SET rev_seq = 99 WHERE uid = 'RAW-PROV-1'",
+        ] {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("HITL_APPROVAL_REQUIRED"), "sql `{sql}`: {err}");
+        }
+
+        // Deprecate `ACTIVE -> DEPRECATED` with `APPROVED DEPRECATE`, then guard `DEPRECATED -> ARCHIVED`
+        // and `ARCHIVED -> DEPRECATED` transitions.
+        request_hitl_mutation(
+            &conn,
+            "MUT-DEP-HV",
+            "RAW-PROV-1",
+            hv.rev_seq,
+            HitlAction::Deprecate,
+            "lead",
+            "deprecate",
+            "2026-11-18T00:04:00Z",
+        )
+        .expect("req dep");
+        approve_hitl_mutation(&conn, "MUT-DEP-HV", "2026-11-18T00:04:01Z").expect("app dep");
+        let dep = deprecate_node(&conn, "RAW-PROV-1", "2026-11-18T00:04:02Z", "deprecated")
+            .expect("deprecate");
+        assert_eq!(dep.stage_status, StageStatus::Deprecated);
+        assert_eq!(dep.rev_seq, 3);
+
+        // `DEPRECATED -> ARCHIVED` without `APPROVED ARCHIVE` aborts.
+        let arch_err = conn
+            .execute(
+                "UPDATE nodes SET stage_status = 'ARCHIVED', valid_from = '2026-11-18T00:05:00Z', updated_at = '2026-11-18T00:05:00Z' WHERE uid = 'RAW-PROV-1'",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(arch_err.contains("HITL_APPROVAL_REQUIRED"), "{arch_err}");
+
+        request_hitl_mutation(
+            &conn,
+            "MUT-ARCH-HV",
+            "RAW-PROV-1",
+            dep.rev_seq,
+            HitlAction::Archive,
+            "lead",
+            "archive",
+            "2026-11-18T00:05:00Z",
+        )
+        .expect("req arch");
+        approve_hitl_mutation(&conn, "MUT-ARCH-HV", "2026-11-18T00:05:01Z").expect("app arch");
+        conn.execute(
+            "UPDATE nodes SET stage_status = 'ARCHIVED', valid_from = '2026-11-18T00:05:02Z', updated_at = '2026-11-18T00:05:02Z' WHERE uid = 'RAW-PROV-1'",
+            [],
+        )
+        .expect("archive succeeds with approval");
+
+        // `ARCHIVED -> DEPRECATED` without `APPROVED DEPRECATE` aborts.
+        let unarch_err = conn
+            .execute(
+                "UPDATE nodes SET stage_status = 'DEPRECATED', valid_from = '2026-11-18T00:06:00Z', updated_at = '2026-11-18T00:06:00Z' WHERE uid = 'RAW-PROV-1'",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(unarch_err.contains("HITL_APPROVAL_REQUIRED"), "{unarch_err}");
     }
 }

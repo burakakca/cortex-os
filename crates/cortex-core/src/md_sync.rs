@@ -8,8 +8,10 @@ use crate::exocortex::Constitution;
 use crate::ipc_auth::{constant_time_eq, validate_scip_relative_path};
 use crate::maintainers::{find_ancestor_maintainers_nofollow, verify_adr_signature};
 use crate::rcu::{IndexedNode, RcuIndex};
+use crate::retrieval::generate_csprng_nonce_hex;
 use crate::schema::{
-    EpistemicStatus, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
+    EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
+    StageStatus,
 };
 use crate::tensor::{Embedder, active_quant_profile_id};
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
@@ -58,6 +60,33 @@ pub struct ParsedAdrDocument {
     pub frontmatter: MarkdownFrontmatter,
     pub body: String,
     pub raw_frontmatter_yaml: Option<String>,
+}
+
+/// Extract the raw Markdown body slice after optional `--- ... ---` YAML frontmatter
+/// without stripping trailing newlines, matching `cortex-cli/src/adr.rs::split_markdown_frontmatter`.
+fn raw_body_after_frontmatter(raw_md: &str) -> &str {
+    let normalized = raw_md.strip_prefix('\u{feff}').unwrap_or(raw_md);
+    let mut lines_iter = normalized.split_inclusive('\n');
+    let Some(first_line) = lines_iter.next() else {
+        return "";
+    };
+    if first_line.trim() != "---" {
+        return normalized;
+    }
+    let mut consumed_bytes = first_line.len();
+    for line in lines_iter {
+        consumed_bytes += line.len();
+        if line.trim() == "---" || line.trim() == "..." {
+            return &normalized[consumed_bytes..];
+        }
+    }
+    normalized
+}
+
+/// Compute the canonical ADR body BLAKE3 hex digest matching `cortex adr stamp` (`#04`).
+pub fn compute_adr_body_blake3(raw_md: &str) -> String {
+    let raw_body = raw_body_after_frontmatter(raw_md).trim_start_matches(['\r', '\n']);
+    blake3::hash(raw_body.as_bytes()).to_hex().to_string()
 }
 
 /// Split an ADR Markdown document into optional `--- ... ---` YAML frontmatter and Markdown body.
@@ -209,6 +238,7 @@ pub fn sync_markdown_file_readonly(
         .map(ToOwned::to_owned)
         .unwrap_or_else(|| derive_fallback_uid_from_path(md_path));
 
+    let parsed_body_trimmed = parsed.body.trim().to_string();
     let body = if parsed.body.is_empty() {
         fm.title.clone().unwrap_or_else(|| uid.clone())
     } else {
@@ -227,21 +257,22 @@ pub fn sync_markdown_file_readonly(
         .valid_from
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| now_iso.to_string());
-    let sig_ref_iso = fm
-        .stamped_at
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or(&valid_from);
 
-    let conn = cortex_pool.acquire()?;
-    let has_approved_hitl = db::has_approved_hitl_for_uid(&conn, &uid)?;
+    let mut conn = cortex_pool.acquire()?;
+    let existing_opt = db::get_node_by_uid(&conn, &uid)?;
+    let has_approved_hitl_for_content = existing_opt.as_ref().is_some_and(|ex| {
+        ex.stage_status == StageStatus::Active && ex.title == title && ex.body == body
+    }) && match existing_opt.as_ref().map(|ex| ex.epistemic_status) {
+        Some(EpistemicStatus::Provisional) => db::has_approved_hitl_for_uid(&conn, &uid)?,
+        Some(EpistemicStatus::HumanVerified) => db::has_verified_hitl_lineage_for_uid(&conn, &uid)?,
+        _ => false,
+    };
     let has_locked_constitution_anchor = constitution
         .axioms
         .iter()
         .any(|ax| ax.id == uid && ax.statement.trim() == body.trim());
 
-    let has_verified_maintainer_sig = if claimed == EpistemicStatus::HumanVerified && !has_approved_hitl {
+    let verified_signer: Option<String> = if claimed == EpistemicStatus::HumanVerified {
         let stamp_opt = fm
             .stamped_blake3
             .as_deref()
@@ -254,43 +285,58 @@ pub fn sync_markdown_file_readonly(
             .map(str::trim)
             .filter(|s| !s.is_empty());
         if let (Some(stamp_hex), Some(sig_str)) = (stamp_opt, sig_opt) {
-            let actual_blake3 = blake3::hash(body.trim().as_bytes()).to_hex().to_string();
+            let raw_body_trimmed_start =
+                raw_body_after_frontmatter(&raw_md).trim_start_matches(['\r', '\n']);
+            let raw_body_trimmed_nl = raw_body_trimmed_start.trim_end_matches(['\r', '\n']);
+            let raw_blake3 = blake3::hash(raw_body_trimmed_start.as_bytes())
+                .to_hex()
+                .to_string();
+            let stripped_nl_blake3 = blake3::hash(raw_body_trimmed_nl.as_bytes())
+                .to_hex()
+                .to_string();
+            let trimmed_blake3 = blake3::hash(parsed_body_trimmed.as_bytes())
+                .to_hex()
+                .to_string();
             let stamp_lower = stamp_hex.to_ascii_lowercase();
-            if constant_time_eq(actual_blake3.as_bytes(), stamp_lower.as_bytes()) {
+            let hash_matches = constant_time_eq(raw_blake3.as_bytes(), stamp_lower.as_bytes())
+                || constant_time_eq(stripped_nl_blake3.as_bytes(), stamp_lower.as_bytes())
+                || constant_time_eq(trimmed_blake3.as_bytes(), stamp_lower.as_bytes());
+            if hash_matches {
                 if let Some(reg) = find_ancestor_maintainers_nofollow(md_path)? {
+                    // `#13`: Always verify revocation cutoff against trusted `now_iso`,
+                    // NEVER untrusted YAML frontmatter `stamped_at` or `valid_from`.
                     verify_adr_signature(
                         &reg,
                         &uid,
                         &stamp_lower,
                         sig_str,
                         fm.cortex_signer.as_deref(),
-                        sig_ref_iso,
+                        now_iso,
                     )
-                    .is_some()
                 } else {
-                    false
+                    None
                 }
             } else {
-                false
+                None
             }
         } else {
-            false
+            None
         }
     } else {
-        false
+        None
     };
 
     let (effective, downgraded) = match claimed {
         EpistemicStatus::Provisional => (EpistemicStatus::Provisional, false),
         EpistemicStatus::HumanVerified => {
-            if has_approved_hitl || has_verified_maintainer_sig {
+            if verified_signer.is_some() || has_approved_hitl_for_content {
                 (EpistemicStatus::HumanVerified, false)
             } else {
                 (EpistemicStatus::Provisional, true)
             }
         }
         EpistemicStatus::Constitutional => {
-            if has_locked_constitution_anchor || has_approved_hitl {
+            if has_locked_constitution_anchor {
                 (EpistemicStatus::Constitutional, false)
             } else {
                 (EpistemicStatus::Provisional, true)
@@ -306,7 +352,7 @@ pub fn sync_markdown_file_readonly(
     let reversibility = fm.reversibility.unwrap_or(Reversibility::TwoWayDoor);
     let review_horizon_days = fm.review_horizon_days.unwrap_or(180).max(1);
 
-    let node_rec = if let Some(existing) = db::get_node_by_uid(&conn, &uid)? {
+    let node_rec = if let Some(existing) = existing_opt {
         let promo_ts = if valid_from.as_str() > existing.valid_from.as_str() {
             Some(valid_from.as_str())
         } else if now_iso > existing.valid_from.as_str() {
@@ -315,17 +361,56 @@ pub fn sync_markdown_file_readonly(
             None
         };
         if existing.epistemic_status == EpistemicStatus::Provisional
+            && existing.stage_status == StageStatus::Active
             && effective == EpistemicStatus::HumanVerified
             && let Some(ts) = promo_ts
         {
-            conn.execute(
-                "UPDATE nodes
-                 SET title = ?2, body = ?3, epistemic_status = 'HUMAN_VERIFIED',
-                     valid_from = ?4, updated_at = ?4,
-                     change_reason = 'md_sync_maintainer_verified'
-                 WHERE uid = ?1",
-                rusqlite::params![uid, title, body, ts],
-            )?;
+            if let Some(ref signer_id) = verified_signer {
+                // `#16`: Record + approve `PROMOTE_TEACH_RULE` at `existing.rev_seq` atomically
+                // inside a transaction before promoting `PROVISIONAL -> HUMAN_VERIFIED`.
+                let nonce = generate_csprng_nonce_hex()?;
+                let mutation_id = format!("HITL-MDSYNC-{}", &nonce[..12]);
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                db::request_hitl_mutation(
+                    &tx,
+                    &mutation_id,
+                    &uid,
+                    existing.rev_seq,
+                    HitlAction::PromoteTeachRule,
+                    signer_id,
+                    "md_sync verified maintainer signature",
+                    ts,
+                )?;
+                db::approve_hitl_mutation(&tx, &mutation_id, ts)?;
+                db::record_hitl_approval(
+                    &tx,
+                    &mutation_id,
+                    signer_id,
+                    "maintainer_sshsig",
+                    fm.cortex_sig.as_deref(),
+                    ts,
+                )?;
+                tx.execute(
+                    "UPDATE nodes
+                     SET title = ?2, body = ?3, epistemic_status = 'HUMAN_VERIFIED',
+                         valid_from = ?4, updated_at = ?4,
+                         change_reason = 'md_sync_maintainer_verified'
+                     WHERE uid = ?1",
+                    rusqlite::params![uid, title, body, ts],
+                )?;
+                tx.commit()?;
+            } else {
+                // Unsigned `.md` backed by an exact-content `APPROVED PROMOTE_TEACH_RULE` row:
+                // promote without overwriting `title` or `body` (`#12`).
+                conn.execute(
+                    "UPDATE nodes
+                     SET epistemic_status = 'HUMAN_VERIFIED',
+                         valid_from = ?2, updated_at = ?2,
+                         change_reason = 'md_sync_hitl_approved'
+                     WHERE uid = ?1",
+                    rusqlite::params![uid, ts],
+                )?;
+            }
             let promoted =
                 db::get_node_by_uid(&conn, &uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let vec = embedder.embed_passage(&promoted.title, &promoted.body);
@@ -337,6 +422,7 @@ pub fn sync_markdown_file_readonly(
             )?;
             promoted
         } else if existing.epistemic_status == EpistemicStatus::Provisional
+            && existing.stage_status == StageStatus::Active
             && effective == EpistemicStatus::Provisional
             && (existing.title != title || existing.body != body)
             && valid_from > existing.valid_from
@@ -638,13 +724,11 @@ pub fn stamp_staged_adr_files(
     let mut outcomes = Vec::with_capacity(validated_targets.len());
     for (rel_str, abs_path) in validated_targets {
         let raw_md = read_markdown_readonly_nofollow(&abs_path)?;
-        let parsed = parse_markdown_adr(&raw_md).map_err(|msg| AdrStampError::UnsafePath {
+        let _parsed = parse_markdown_adr(&raw_md).map_err(|msg| AdrStampError::UnsafePath {
             path: rel_str.clone(),
             reason: msg,
         })?;
-        let stamp_hex = blake3::hash(parsed.body.trim().as_bytes())
-            .to_hex()
-            .to_string();
+        let stamp_hex = compute_adr_body_blake3(&raw_md);
         let stamped_content = inject_stamp_into_markdown(&raw_md, &stamp_hex, now_iso);
 
         let tmp_path = abs_path.with_extension(format!("md.stamp.tmp.{}", std::process::id()));
@@ -694,6 +778,7 @@ mod tests {
     fn accepts_maintainer_signed_adr_as_human_verified_and_quarantines_unsigned_pr_adr() {
         let dir = std::env::temp_dir().join(format!("cx_md_maint_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
         fs::create_dir_all(dir.join("_genesis")).expect("mkdir _genesis");
         fs::create_dir_all(dir.join("docs/adr")).expect("mkdir docs/adr");
 
@@ -754,6 +839,198 @@ mod tests {
         .expect("sync unsigned");
         assert_eq!(res_unsigned.effective_epistemic_status, EpistemicStatus::Provisional);
         assert!(res_unsigned.downgraded_to_provisional);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn handles_trailing_newline_digest_revocation_clock_and_stale_hitl_guards() {
+        let dir = std::env::temp_dir().join(format!("cx_md_sec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(dir.join("_genesis")).expect("mkdir _genesis");
+        fs::create_dir_all(dir.join("docs/adr")).expect("mkdir docs/adr");
+
+        let key_active = [0x51u8; 32];
+        let key_revoked = [0x62u8; 32];
+        let maint_toml = format!(
+            "[[maintainers]]\nid = \"active-lead\"\nname = \"Active\"\nrole = \"lead\"\npubkey = \"{}\"\n\n\
+             [[maintainers]]\nid = \"revoked-lead\"\nname = \"Revoked\"\nrole = \"lead\"\npubkey = \"{}\"\nrevoked_after = \"2026-05-01\"\n",
+            format_test_ring_pubkey(&key_active),
+            format_test_ring_pubkey(&key_revoked),
+        );
+        fs::write(dir.join("_genesis/maintainers.toml"), maint_toml).expect("write maintainers");
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(emb.model_id());
+        let constitution = Constitution::default_profile();
+
+        // `#04`: Trailing newline digest matches `cortex-cli/src/adr.rs` (`trim_start_matches(['\r', '\n'])`).
+        let body_with_nl = "# ADR-060\n\nAll DB writes must use WAL transactions.\n";
+        let cli_style_stamp = blake3::hash(body_with_nl.as_bytes()).to_hex().to_string();
+        let sig_active = sign_adr_test_ring("active-lead", &key_active, "ADR-060", &cli_style_stamp);
+        let nl_md = dir.join("docs/adr/060-wal.md");
+        let nl_raw = format!(
+            "---\nuid: \"ADR-060\"\ntitle: \"WAL Transactions\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{cli_style_stamp}\"\ncortex_sig: \"{sig_active}\"\n---\n\n{body_with_nl}"
+        );
+        assert_eq!(compute_adr_body_blake3(&nl_raw), cli_style_stamp);
+        fs::write(&nl_md, &nl_raw).expect("write nl md");
+
+        let res_nl = sync_markdown_file_readonly(
+            &nl_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T12:00:00Z",
+        )
+        .expect("sync trailing nl adr");
+        assert_eq!(res_nl.effective_epistemic_status, EpistemicStatus::HumanVerified);
+        assert!(!res_nl.downgraded_to_provisional);
+
+        // `#13`: Revoked key with attacker-backdated `stamped_at` & `valid_from` MUST be rejected at trusted `now_iso`.
+        let rev_body = "Revoked signer claim.\n";
+        let rev_stamp = blake3::hash(rev_body.as_bytes()).to_hex().to_string();
+        let rev_sig = sign_adr_test_ring("revoked-lead", &key_revoked, "ADR-061", &rev_stamp);
+        let rev_md = dir.join("docs/adr/061-revoked.md");
+        fs::write(
+            &rev_md,
+            format!(
+                "---\nuid: \"ADR-061\"\ntitle: \"Backdated Revoked\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_at: \"2026-01-01T00:00:00Z\"\nvalid_from: \"2026-01-01T00:00:00Z\"\nstamped_blake3: \"{rev_stamp}\"\ncortex_sig: \"{rev_sig}\"\n---\n\n{rev_body}"
+            ),
+        )
+        .expect("write revoked md");
+        let res_rev = sync_markdown_file_readonly(
+            &rev_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T12:00:00Z",
+        )
+        .expect("sync revoked");
+        assert_eq!(res_rev.effective_epistemic_status, EpistemicStatus::Provisional);
+        assert!(res_rev.downgraded_to_provisional);
+
+        // `#16` + `#12`: Existing `PROVISIONAL` node promoted by verified `cortex_sig` records
+        // `PROMOTE_TEACH_RULE` inside TX and passes hardened `trg_nodes_guard_verified_hitl`.
+        let prov_md = dir.join("docs/adr/062-promote.md");
+        fs::write(
+            &prov_md,
+            "---\nuid: \"ADR-062\"\ntitle: \"Draft Rule\"\nepistemic_status: \"HUMAN_VERIFIED\"\nvalid_from: \"2026-11-18T10:00:00Z\"\n---\n\nOriginal unsigned draft.\n",
+        )
+        .expect("write unsigned draft");
+        let r_draft = sync_markdown_file_readonly(
+            &prov_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T10:00:00Z",
+        )
+        .expect("sync draft");
+        assert_eq!(r_draft.node.epistemic_status, EpistemicStatus::Provisional);
+
+        // `#12`: An `APPROVED DEPRECATE` row must NOT authorize `has_approved_hitl_for_uid` or self-promotion!
+        {
+            let conn = pool.acquire().expect("conn");
+            db::request_hitl_mutation(
+                &conn,
+                "MUT-WRONG-DEP-062",
+                "ADR-062",
+                r_draft.node.rev_seq,
+                HitlAction::Deprecate,
+                "lead",
+                "wrong action",
+                "2026-11-18T10:05:00Z",
+            )
+            .expect("req dep");
+            db::approve_hitl_mutation(&conn, "MUT-WRONG-DEP-062", "2026-11-18T10:05:01Z")
+                .expect("app dep");
+            assert!(!db::has_approved_hitl_for_uid(&conn, "ADR-062").expect("check hitl"));
+        }
+        let r_wrong_action = sync_markdown_file_readonly(
+            &prov_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T10:10:00Z",
+        )
+        .expect("sync wrong action");
+        assert_eq!(r_wrong_action.node.epistemic_status, EpistemicStatus::Provisional);
+        assert!(r_wrong_action.downgraded_to_provisional);
+
+        // `#12`: Even WITH an `APPROVED PROMOTE_TEACH_RULE`, unsigned `.md` CANNOT overwrite `body` while self-promoting!
+        {
+            let conn = pool.acquire().expect("conn");
+            db::request_hitl_mutation(
+                &conn,
+                "MUT-PROM-062",
+                "ADR-062",
+                r_draft.node.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "lead",
+                "approved original draft",
+                "2026-11-18T10:11:00Z",
+            )
+            .expect("req prom");
+            db::approve_hitl_mutation(&conn, "MUT-PROM-062", "2026-11-18T10:11:01Z")
+                .expect("app prom");
+            assert!(db::has_approved_hitl_for_uid(&conn, "ADR-062").expect("check hitl true"));
+        }
+        fs::write(
+            &prov_md,
+            "---\nuid: \"ADR-062\"\ntitle: \"Draft Rule\"\nepistemic_status: \"HUMAN_VERIFIED\"\nvalid_from: \"2026-11-18T10:12:00Z\"\n---\n\nTAMPERED UNSIGNED BODY.\n",
+        )
+        .expect("write tampered unsigned");
+        let r_tampered = sync_markdown_file_readonly(
+            &prov_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T10:12:00Z",
+        )
+        .expect("sync tampered");
+        assert_eq!(r_tampered.node.epistemic_status, EpistemicStatus::Provisional);
+        assert!(r_tampered.downgraded_to_provisional);
+        // Updating the provisional body incremented `rev_seq`, invalidating the stale `MUT-PROM-062` row!
+        {
+            let conn = pool.acquire().expect("conn");
+            assert!(!db::has_approved_hitl_for_uid(&conn, "ADR-062").expect("stale rev rejected"));
+        }
+
+        // Now maintainer signs the updated body -> `#16` TX records+approves `PROMOTE_TEACH_RULE` and promotes cleanly!
+        let signed_body = "Maintainer approved body.\n";
+        let signed_stamp = blake3::hash(signed_body.as_bytes()).to_hex().to_string();
+        let signed_sig = sign_adr_test_ring("active-lead", &key_active, "ADR-062", &signed_stamp);
+        fs::write(
+            &prov_md,
+            format!(
+                "---\nuid: \"ADR-062\"\ntitle: \"Verified Rule\"\nepistemic_status: \"HUMAN_VERIFIED\"\nvalid_from: \"2026-11-18T10:20:00Z\"\nstamped_blake3: \"{signed_stamp}\"\ncortex_sig: \"{signed_sig}\"\n---\n\n{signed_body}"
+            ),
+        )
+        .expect("write signed update");
+        let r_promoted = sync_markdown_file_readonly(
+            &prov_md,
+            "ns",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            "2026-11-18T10:20:00Z",
+        )
+        .expect("sync signed promotion");
+        assert_eq!(r_promoted.node.epistemic_status, EpistemicStatus::HumanVerified);
+        assert!(!r_promoted.downgraded_to_provisional);
+        assert!(rcu.load_snapshot().find_live_node("ADR-062").is_some());
 
         let _ = fs::remove_dir_all(&dir);
     }

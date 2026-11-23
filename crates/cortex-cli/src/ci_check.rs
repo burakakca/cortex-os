@@ -46,10 +46,11 @@ use crate::exit_codes::{
 };
 use cortex_core::{
     AstRuleViolation, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
-    DEFAULT_MIN_NORMALIZED_TOKENS, MIN_RENAME_JACCARD, MovedSymbolCandidate,
-    ScipAssertionViolation, ScipAssertionViolationKind, Tier1AstDiffConfig, build_tier1_sarif_log,
-    build_tier2_sarif_log, evaluate_scip_assertions_diff_with_changed_files,
-    evaluate_scip_assertions_single_graph, parse_git_rename_map_tsv, verify_policy_lock_nofollow,
+    DEFAULT_MIN_NORMALIZED_TOKENS, MAX_POLICY_LOCK_BYTES, MIN_RENAME_JACCARD,
+    MovedSymbolCandidate, POLICY_LOCK_FILENAME, PolicyLockfile, ScipAssertionViolation,
+    ScipAssertionViolationKind, Tier1AstDiffConfig, build_tier1_sarif_log, build_tier2_sarif_log,
+    evaluate_scip_assertions_diff_with_changed_files, evaluate_scip_assertions_single_graph,
+    parse_git_rename_map_tsv, verify_policy_lock_nofollow,
 };
 use git_batch::{
     DiffFileKind, collect_diff_entries_and_renames, ensure_non_shallow_git_repo,
@@ -57,7 +58,7 @@ use git_batch::{
 };
 use protected::{
     collect_gitignored_protected_paths_in_worktree, read_nofollow_utf8_file,
-    scan_added_suppression_lines, write_sarif_checked,
+    scan_added_suppression_lines, verify_policy_dir_no_intermediate_symlink, write_sarif_checked,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -299,12 +300,27 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
                 report.sarif_out_path = Some(sarif_path.display().to_string());
             }
             return report;
-        } else if opts.head_scip.is_none() {
-            return report.fail_with(
-                CORTEX_ERR_SHALLOW_REPO,
-                CanonicalExitCode::ShallowRepoOrUsage.symbol(),
-                "Tier 2 `cortex ci-check --tier 2` requires `--head-scip <path>`",
-            );
+        } else {
+            if let Some(ref policy_dir) = opts.policy_dir
+                && let Err(msg) = verify_policy_dir_no_intermediate_symlink(policy_dir)
+            {
+                let code = if msg.contains("POLICY_TAMPER_DETECTED") {
+                    POLICY_TAMPER_DETECTED
+                } else {
+                    CORTEX_ERR_SHALLOW_REPO
+                };
+                let sym = CanonicalExitCode::from_u8(code)
+                    .map(CanonicalExitCode::symbol)
+                    .unwrap_or("CI_ERROR");
+                return report.fail_with(code, sym, msg);
+            }
+            if opts.head_scip.is_none() {
+                return report.fail_with(
+                    CORTEX_ERR_SHALLOW_REPO,
+                    CanonicalExitCode::ShallowRepoOrUsage.symbol(),
+                    "Tier 2 `cortex ci-check --tier 2` requires `--head-scip <path>`",
+                );
+            }
         }
         return report;
     };
@@ -359,6 +375,45 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
             tampered.insert(ignored_hit);
         }
     }
+
+    // 1b. Verify `policy.lock.json` presence/immutability against `effective_base` (fail closed if
+    //     deleted or tampered in HEAD or working tree) and load verified `effective_controls` (`#24`, `#33`).
+    let mut base_had_policy_lock = false;
+    let mut base_policy_lock: Option<PolicyLockfile> = None;
+    match batch_reader.inspect_blob(&effective_base, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
+        GitTreeBlobOutcome::RegularUtf8(base_lock_raw) => {
+            base_had_policy_lock = true;
+            base_policy_lock = serde_json::from_str::<PolicyLockfile>(&base_lock_raw).ok();
+            match batch_reader.inspect_blob(&head_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
+                GitTreeBlobOutcome::RegularUtf8(head_lock_raw) if head_lock_raw == base_lock_raw => {}
+                _ => {
+                    tampered.insert(POLICY_LOCK_FILENAME.to_string());
+                }
+            }
+        }
+        GitTreeBlobOutcome::Missing => {}
+        _ => {
+            tampered.insert(POLICY_LOCK_FILENAME.to_string());
+        }
+    }
+
+    let mut active_policy_lock: Option<PolicyLockfile> = None;
+    let mut workspace_lock_err: Option<String> = None;
+    match verify_policy_lock_nofollow(&opts.workspace) {
+        Ok(Some(lock)) => {
+            active_policy_lock = Some(lock);
+        }
+        Ok(None) => {
+            if base_had_policy_lock {
+                tampered.insert(POLICY_LOCK_FILENAME.to_string());
+            }
+        }
+        Err(lock_err) => {
+            tampered.insert(POLICY_LOCK_FILENAME.to_string());
+            workspace_lock_err = Some(lock_err);
+        }
+    }
+
     report.tampered_paths = tampered.into_iter().collect();
 
     // 2. Check unapproved PR `.md` (`_cortex/decisions/*.md`, `docs/adr/*.md`) asserting
@@ -385,15 +440,17 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
-    if !opts.policy_approved {
-        if let Err(lock_err) = verify_policy_lock_nofollow(&opts.workspace) {
-            return report.fail_with(
-                POLICY_TAMPER_DETECTED,
-                CanonicalExitCode::PolicyTamperDetected.symbol(),
-                format!("POLICY_TAMPER_DETECTED: {lock_err}"),
-            );
-        }
+    if !opts.policy_approved
+        && let Some(lock_err) = workspace_lock_err
+    {
+        return report.fail_with(
+            POLICY_TAMPER_DETECTED,
+            CanonicalExitCode::PolicyTamperDetected.symbol(),
+            format!("POLICY_TAMPER_DETECTED: {lock_err}"),
+        );
     }
+
+    let effective_policy_lock = active_policy_lock.or(base_policy_lock);
 
     if !report.tampered_paths.is_empty() && !opts.policy_approved {
         let joined = report.tampered_paths.join(", ");
@@ -465,15 +522,50 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
             &head_oid,
             &diff_entries,
         );
-        let diff_cfg = Tier1AstDiffConfig {
+        let mut diff_cfg = Tier1AstDiffConfig {
             min_ast_nodes: opts.min_ast_nodes.max(1),
             min_normalized_tokens: opts.min_normalized_tokens.max(1),
             max_fanout_files: opts.max_fanout_files.max(1),
             min_rename_jaccard: MIN_RENAME_JACCARD,
         };
+        if let Some(ref lock) = effective_policy_lock {
+            let ec = &lock.effective_controls;
+            diff_cfg.min_ast_nodes = diff_cfg.min_ast_nodes.max(ec.min_ast_nodes).max(1);
+            diff_cfg.min_normalized_tokens = diff_cfg
+                .min_normalized_tokens
+                .max(ec.min_normalized_tokens)
+                .max(1);
+            diff_cfg.max_fanout_files = diff_cfg
+                .max_fanout_files
+                .min(ec.max_fanout_files.max(1))
+                .max(1);
+        }
 
         let mut tier1_out = reconcile_tier1_ast_diff_parallel(&tier1_files, &ast_rules, &diff_cfg);
         tier1_out.blocking_violations.extend(unscannable_violations);
+        if tier1_out.fanout_limit_reached {
+            let anchor_file = tier1_out
+                .route_files_evaluated
+                .last()
+                .cloned()
+                .unwrap_or_else(|| "<route-fanout>".to_string());
+            tier1_out.blocking_violations.push(AstRuleViolation {
+                rule_id: "ROUTE_FANOUT_LIMIT_EXCEEDED".to_string(),
+                severity: "error".to_string(),
+                message: format!(
+                    "Route-guard AST fanout cap exceeded (evaluated {} of max {} route file(s)); failing closed so uninspected route modules cannot bypass auth-guard checks",
+                    tier1_out.route_files_evaluated.len(),
+                    diff_cfg.max_fanout_files
+                ),
+                file_path: anchor_file,
+                start_line: 1,
+                start_col: 1,
+                end_line: 1,
+                end_col: 1,
+                matched_snippet: format!("max_fanout_files={}", diff_cfg.max_fanout_files),
+                enclosing_function: None,
+            });
+        }
 
         report.tier1_exempted_legacy_count = tier1_out.exempted_legacy_violations.len();
         report.tier1_short_wrapper_blocks = tier1_out.short_wrapper_blocks;
@@ -672,4 +764,141 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     }
 
     report
+}
+
+#[cfg(test)]
+mod hardening_tests {
+    use super::*;
+    use cortex_core::policy_ratchet::{
+        PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+    };
+    use std::fs;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn ci_check_enforces_policy_lock_policy_dir_fail_closed_and_route_fanout_limit() {
+        static SEQ: AtomicU64 = AtomicU64::new(100);
+        let dir = std::env::temp_dir().join(format!(
+            "cortex-ci-b1-hardening-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::create_dir_all(dir.join(".cortex/rules/security")).unwrap();
+
+        let run_git = |args: &[&str]| -> String {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+
+        run_git(&["init", "-q"]);
+        run_git(&["config", "user.email", "ci-test@cortex.local"]);
+        run_git(&["config", "user.name", "CI Test"]);
+
+        fs::write(
+            dir.join(".cortex/rules/security/ban-todo.yml"),
+            "id: ban-todo\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n",
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        controls.max_fanout_files = 1;
+        let lock = compute_policy_lock(&dir, &controls, &["repo:strict".to_string()]);
+        write_policy_lock_nofollow(&dir, &lock).unwrap();
+
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "base-with-lock"]);
+        let base_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+
+        // 1. Deleting `policy.lock.json` in HEAD -> EXIT 78 with `policy.lock.json` in `tampered_paths`.
+        fs::remove_file(dir.join("policy.lock.json")).unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "delete-lock"]);
+        let del_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        let del_rep = execute_ci_check(&CiCheckOptions {
+            workspace: dir.clone(),
+            base: Some(base_oid.clone()),
+            head: Some(del_oid),
+            skip_worktree_ignored_probe: true,
+            ..Default::default()
+        });
+        assert_eq!(del_rep.exit_code, POLICY_TAMPER_DETECTED);
+        assert!(del_rep.tampered_paths.iter().any(|p| p == "policy.lock.json"));
+
+        // 2. Stricter `policy.lock.json` `max_fanout_files = 1` overrides CLI `200` and blocks with `ROUTE_FANOUT_LIMIT_EXCEEDED`.
+        run_git(&["checkout", "-q", "--force", &base_oid]);
+        fs::write(dir.join("src/a_routes.ts"), "router.post('/a', requireAuth, handleA);\n").unwrap();
+        fs::write(dir.join("src/b_routes.ts"), "router.post('/b', requireAuth, handleB);\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "two-routes"]);
+        let routes_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        let fanout_rep = execute_ci_check(&CiCheckOptions {
+            workspace: dir.clone(),
+            base: Some(base_oid.clone()),
+            head: Some(routes_oid),
+            max_fanout_files: 200,
+            skip_worktree_ignored_probe: true,
+            ..Default::default()
+        });
+        assert_eq!(fanout_rep.exit_code, EXIT_CI_VIOLATION);
+        assert!(
+            fanout_rep
+                .tier1_blocking_violations
+                .iter()
+                .any(|v| v.rule_id == "ROUTE_FANOUT_LIMIT_EXCEEDED"),
+            "expected ROUTE_FANOUT_LIMIT_EXCEEDED, got: {:?}",
+            fanout_rep.tier1_blocking_violations
+        );
+
+        // 3. Nonexistent explicit `--policy-dir` fails closed (EXIT 64).
+        let missing_pdir_rep = execute_ci_check(&CiCheckOptions {
+            workspace: dir.clone(),
+            base: Some(base_oid.clone()),
+            head: Some(base_oid.clone()),
+            policy_dir: Some(dir.join("no-such-policy-dir")),
+            skip_worktree_ignored_probe: true,
+            ..Default::default()
+        });
+        assert_eq!(missing_pdir_rep.exit_code, CORTEX_ERR_SHALLOW_REPO);
+
+        // 4. Explicit `--policy-dir` recursively loads `.cortex/rules/security/ban-todo.yml`.
+        run_git(&["checkout", "-q", "--force", &base_oid]);
+        fs::write(dir.join("src/lib.rs"), "pub fn bad() { todo!() }\n").unwrap();
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", "add-todo"]);
+        let todo_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        let nested_rep = execute_ci_check(&CiCheckOptions {
+            workspace: dir.clone(),
+            base: Some(base_oid),
+            head: Some(todo_oid),
+            policy_dir: Some(dir.join(".cortex/rules")),
+            skip_worktree_ignored_probe: true,
+            ..Default::default()
+        });
+        assert_eq!(nested_rep.exit_code, EXIT_CI_VIOLATION);
+        assert_eq!(nested_rep.rules_loaded, 1);
+        assert!(nested_rep.tier1_blocking_violations.iter().any(|v| v.rule_id == "ban-todo"));
+
+        // 5. SSOT delegation catches nested `_genesis`, traversal-before-scratch, and APFS case variants.
+        assert!(is_ci_protected_tamper_path("docs/_genesis/maintainers.toml"));
+        assert!(is_ci_protected_tamper_path(".cortex-ci-tmp/../.agents/hooks.json"));
+        assert!(is_ci_protected_tamper_path("policy.lock.json"));
+        assert!(is_ci_protected_tamper_path("POLICY.LOCK.JSON"));
+        assert!(is_pr_frontmatter_quarantine_md_path("Docs/ADR/001.MD"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

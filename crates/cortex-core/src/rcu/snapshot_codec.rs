@@ -23,6 +23,9 @@ pub const SNAPSHOT_MAGIC_V33: &[u8; 8] = b"CXSNAP33";
 /// Compact `v3.4+` little-endian binary snapshot magic written by `write_verified_snapshot`.
 pub const SNAPSHOT_MAGIC_V34: &[u8; 8] = b"CXSNAP34";
 
+/// Hard upper bound (`256 MiB`) on `snapshot.bin` reads (`#14`).
+pub const MAX_SNAPSHOT_BYTES: usize = 256 * 1024 * 1024;
+const SNAPSHOT_HEADER_BYTES: usize = 48;
 const MAX_SNAPSHOT_STR_BYTES: usize = 4 * 1024 * 1024;
 const MAX_SNAPSHOT_DIM: usize = 4096;
 
@@ -285,6 +288,21 @@ fn decode_cxsnap34_body(body: &[u8], expected_model_id: &str) -> io::Result<Acti
     let node_count = read_u32(body, &mut cursor)? as usize;
     let edge_count = read_u32(body, &mut cursor)? as usize;
 
+    let remaining = body.len().saturating_sub(cursor);
+    let min_matrix_bytes = node_count
+        .checked_mul(dim)
+        .and_then(|elems| elems.checked_mul(4))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "matrix byte size overflow"))?;
+    let min_edge_bytes = edge_count
+        .checked_mul(29)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "edge byte size overflow"))?;
+    if min_matrix_bytes.saturating_add(min_edge_bytes) > remaining {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot.bin declared node/edge counts exceed payload length",
+        ));
+    }
+
     let mut nodes_only = Vec::with_capacity(node_count.min(4096));
     for _ in 0..node_count {
         let rowid_id = read_i64(body, &mut cursor)?;
@@ -535,7 +553,8 @@ pub fn write_legacy_cxsnap33_snapshot(
 }
 
 /// Read and authenticate `snapshot.bin`, transparently accepting BOTH legacy `CXSNAP33` JSON
-/// and compact `CXSNAP34` binary formats while enforcing keyed BLAKE3 MAC, `schema_version`, and `model_id`.
+/// and compact `CXSNAP34` binary formats while enforcing `MAX_SNAPSHOT_BYTES` bounded reads (`#14`),
+/// keyed BLAKE3 MAC, `schema_version`, and `model_id`.
 pub fn read_verified_snapshot(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
@@ -545,50 +564,91 @@ pub fn read_verified_snapshot(
     opts.read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut file = opts.open(snapshot_path)?;
-    let mut raw = Vec::new();
-    file.read_to_end(&mut raw)?;
-
-    if raw.len() < 48 {
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot.bin must be a regular file",
+        ));
+    }
+    if meta.len() < SNAPSHOT_HEADER_BYTES as u64 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot.bin truncated header",
         ));
     }
-    let magic = &raw[0..8];
+    if meta.len() > MAX_SNAPSHOT_BYTES as u64 {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot.bin exceeds {} bytes limit", MAX_SNAPSHOT_BYTES),
+        ));
+    }
+
+    let mut header = [0u8; SNAPSHOT_HEADER_BYTES];
+    file.read_exact(&mut header)?;
+    let magic = &header[0..8];
     if magic != SNAPSHOT_MAGIC_V34 && magic != SNAPSHOT_MAGIC_V33 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot.bin magic mismatch",
         ));
     }
-    let stored_mac = &raw[8..40];
-    let body_len = u64::from_le_bytes(raw[40..48].try_into().unwrap()) as usize;
-    if raw.len() != 48usize.saturating_add(body_len) {
+    let stored_mac = &header[8..40];
+    let body_len_u64 = u64::from_le_bytes(header[40..48].try_into().unwrap());
+    let max_body_bytes = (MAX_SNAPSHOT_BYTES - SNAPSHOT_HEADER_BYTES) as u64;
+    if body_len_u64 > max_body_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot.bin declared body exceeds {} bytes limit", max_body_bytes),
+        ));
+    }
+    let expected_total = (SNAPSHOT_HEADER_BYTES as u64)
+        .checked_add(body_len_u64)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "snapshot.bin size overflow"))?;
+    if meta.len() != expected_total {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot.bin length mismatch",
         ));
     }
-    let body = &raw[48..];
+    let body_len = usize::try_from(body_len_u64)
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "snapshot.bin body_len overflow"))?;
+
+    let mut body = Vec::with_capacity(body_len.min(1024 * 1024));
+    (&mut file)
+        .take(max_body_bytes + 1)
+        .read_to_end(&mut body)?;
+    if body.len() as u64 > max_body_bytes {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("snapshot.bin read exceeded {} bytes limit", MAX_SNAPSHOT_BYTES),
+        ));
+    }
+    if body.len() != body_len {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot.bin length mismatch",
+        ));
+    }
 
     if magic == SNAPSHOT_MAGIC_V34 {
-        let computed = compute_cxsnap34_mac(mac_key, body);
+        let computed = compute_cxsnap34_mac(mac_key, &body);
         if !constant_time_eq(stored_mac, computed.as_bytes()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot.bin keyed BLAKE3 MAC verification failed",
             ));
         }
-        decode_cxsnap34_body(body, expected_model_id)
+        decode_cxsnap34_body(&body, expected_model_id)
     } else {
-        let computed = blake3::keyed_hash(mac_key, body);
+        let computed = blake3::keyed_hash(mac_key, &body);
         if !constant_time_eq(stored_mac, computed.as_bytes()) {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
                 "snapshot.bin keyed BLAKE3 MAC verification failed",
             ));
         }
-        let payload: LegacySnapshotPayloadV33 = serde_json::from_slice(body)
+        let payload: LegacySnapshotPayloadV33 = serde_json::from_slice(&body)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if payload.schema_version != CORTEX_SCHEMA_VERSION {
             return Err(io::Error::new(
@@ -674,6 +734,58 @@ mod tests {
         bytes[last] ^= 0x55;
         fs::write(&p34, bytes).unwrap();
         assert!(read_verified_snapshot(&p34, &key, "m1").is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rejects_oversized_and_malformed_snapshot_bounds_before_allocating() {
+        let dir = std::env::temp_dir().join(format!("cx_snap_bounds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let key = [0x99u8; 32];
+
+        // 1. Oversized sparse file (> MAX_SNAPSHOT_BYTES) rejected via metadata BEFORE reading/allocating.
+        let huge_path = dir.join("huge.bin");
+        {
+            let f = File::create(&huge_path).expect("create sparse");
+            f.set_len((MAX_SNAPSHOT_BYTES + 4096) as u64).expect("set_len sparse");
+        }
+        let huge_err = read_verified_snapshot(&huge_path, &key, "m1")
+            .err()
+            .expect("oversized snapshot must fail");
+        assert_eq!(huge_err.kind(), io::ErrorKind::InvalidData);
+        assert!(huge_err.to_string().contains("exceeds"));
+
+        // 2. Declared `body_len = u64::MAX` in 48-byte header rejected cleanly without overflow.
+        let bad_len_path = dir.join("bad_len.bin");
+        let mut hdr = Vec::with_capacity(48);
+        hdr.extend_from_slice(SNAPSHOT_MAGIC_V34);
+        hdr.extend_from_slice(&[0u8; 32]);
+        hdr.extend_from_slice(&u64::MAX.to_le_bytes());
+        fs::write(&bad_len_path, &hdr).expect("write bad hdr");
+        let bad_len_err = read_verified_snapshot(&bad_len_path, &key, "m1")
+            .err()
+            .expect("overflowing body_len must fail");
+        assert_eq!(bad_len_err.kind(), io::ErrorKind::InvalidData);
+
+        // 3. Valid-MAC CXSNAP34 payload claiming `node_count = u32::MAX` rejected before allocating.
+        let mut forged_body = Vec::new();
+        put_str(&mut forged_body, CORTEX_SCHEMA_VERSION).unwrap();
+        put_str(&mut forged_body, "m1").unwrap();
+        forged_body.extend_from_slice(&1u64.to_le_bytes()); // epoch
+        forged_body.extend_from_slice(&1u64.to_le_bytes()); // wal_seq
+        forged_body.extend_from_slice(&384u32.to_le_bytes()); // dim
+        forged_body.extend_from_slice(&u32::MAX.to_le_bytes()); // node_count
+        forged_body.extend_from_slice(&0u32.to_le_bytes()); // edge_count
+        let mac = compute_cxsnap34_mac(&key, &forged_body);
+        let forged_path = dir.join("forged_counts.bin");
+        write_framed_atomic(&forged_path, SNAPSHOT_MAGIC_V34, mac.as_bytes(), &forged_body)
+            .expect("write forged");
+        let count_err = read_verified_snapshot(&forged_path, &key, "m1")
+            .err()
+            .expect("forged node_count must fail");
+        assert_eq!(count_err.kind(), io::ErrorKind::InvalidData);
 
         let _ = fs::remove_dir_all(&dir);
     }

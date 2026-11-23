@@ -292,6 +292,15 @@ pub fn verify_standard_mcp_servers_json(val: &Value, label: &str) -> Result<(), 
         .and_then(Value::as_str)
         .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers.cortex-os.command`"))?;
     verify_cortex_bin_spec(cmd)?;
+    let args = val
+        .pointer("/mcpServers/cortex-os/args")
+        .and_then(Value::as_array)
+        .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers.cortex-os.args` array"))?;
+    if args.len() != 1 || args[0].as_str() != Some("mcp-stdio") {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: DOC-08 {label} `mcpServers.cortex-os.args` must be exactly [\"mcp-stdio\"]"
+        ));
+    }
     let egress = val
         .pointer("/mcpServers/cortex-os/env/CORTEX_EGRESS_MODE")
         .and_then(Value::as_str);

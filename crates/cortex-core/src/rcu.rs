@@ -11,8 +11,9 @@ pub mod topk;
 
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
-    SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, load_or_create_snapshot_key, read_verified_snapshot,
-    write_legacy_cxsnap33_snapshot, write_snapshot_atomic, write_verified_snapshot,
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, load_or_create_snapshot_key,
+    read_verified_snapshot, write_legacy_cxsnap33_snapshot, write_snapshot_atomic,
+    write_verified_snapshot,
 };
 pub use topk::search_snapshot_cosine_top_k_with_floor;
 
@@ -583,7 +584,7 @@ impl RcuIndex {
         now: &str,
     ) -> rusqlite::Result<()> {
         let mut need_compact = false;
-        {
+        let new_wal_seq = {
             let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
             coord.last_wal_seq = coord.last_wal_seq.max(node.wal_seq);
             let snap = self.snapshot.load_full();
@@ -609,71 +610,77 @@ impl RcuIndex {
                         sql_op_seq: sql_seq,
                     });
                 }
-                return Ok(());
-            }
-
-            let sql_seq = if coord.compaction_in_progress {
-                match conn_opt {
-                    Some(c) => Some(log_pending_compaction_op(
-                        c,
-                        snap.snapshot_epoch,
-                        "UPSERT_ACTIVE",
-                        node.rowid_id,
-                        &node.uid,
-                        node.wal_seq,
-                        now,
-                    )?),
-                    None => None,
-                }
+                coord.last_wal_seq
             } else {
-                None
-            };
-
-            if coord.compaction_in_progress {
-                coord.pending_ops.push(PendingCompactionOp::UpsertActive {
-                    node: node.clone(),
-                    vector: vector.clone(),
-                    sql_op_seq: sql_seq,
-                });
-            }
-
-            if snap.delta.insert(node.clone(), vector.clone()).is_err() {
-                if coord.compaction_in_progress {
-                    let fresh_delta = DeltaOverlay::new();
-                    for entry in snap.delta.iter_active() {
-                        let _ = fresh_delta.insert(entry.node.clone(), entry.vector.to_vec());
+                let sql_seq = if coord.compaction_in_progress {
+                    match conn_opt {
+                        Some(c) => Some(log_pending_compaction_op(
+                            c,
+                            snap.snapshot_epoch,
+                            "UPSERT_ACTIVE",
+                            node.rowid_id,
+                            &node.uid,
+                            node.wal_seq,
+                            now,
+                        )?),
+                        None => None,
                     }
-                    let _ = fresh_delta.insert(node, vector);
-                    let updated = ActiveSnapshot {
-                        snapshot_epoch: snap.snapshot_epoch,
-                        last_wal_seq: coord.last_wal_seq,
-                        model_id: snap.model_id.clone(),
-                        dim: snap.dim,
-                        active_word_bitset: snap
-                            .active_word_bitset
-                            .iter()
-                            .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
-                            .collect::<Vec<_>>()
-                            .into_boxed_slice(),
-                        nodes: Arc::clone(&snap.nodes),
-                        vectors: Arc::clone(&snap.vectors),
-                        uid_to_slot: Arc::clone(&snap.uid_to_slot),
-                        rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
-                        ivf: snap.ivf.as_ref().map(Arc::clone),
-                        edges_by_id: snap.edges_by_id.clone(),
-                        adj_out: snap.adj_out.clone(),
-                        adj_in: snap.adj_in.clone(),
-                        delta: Arc::new(fresh_delta),
-                    };
-                    self.snapshot.store(Arc::new(updated));
                 } else {
-                    need_compact = true;
+                    None
+                };
+
+                if coord.compaction_in_progress {
+                    coord.pending_ops.push(PendingCompactionOp::UpsertActive {
+                        node: node.clone(),
+                        vector: vector.clone(),
+                        sql_op_seq: sql_seq,
+                    });
                 }
+
+                if snap.delta.insert(node.clone(), vector.clone()).is_err() {
+                    if coord.compaction_in_progress {
+                        let fresh_delta = DeltaOverlay::new();
+                        for entry in snap.delta.iter_active() {
+                            let _ = fresh_delta.insert(entry.node.clone(), entry.vector.to_vec());
+                        }
+                        let _ = fresh_delta.insert(node, vector);
+                        let updated = ActiveSnapshot {
+                            snapshot_epoch: snap.snapshot_epoch,
+                            last_wal_seq: coord.last_wal_seq.max(snap.last_wal_seq),
+                            model_id: snap.model_id.clone(),
+                            dim: snap.dim,
+                            active_word_bitset: snap
+                                .active_word_bitset
+                                .iter()
+                                .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
+                                .collect::<Vec<_>>()
+                                .into_boxed_slice(),
+                            nodes: Arc::clone(&snap.nodes),
+                            vectors: Arc::clone(&snap.vectors),
+                            uid_to_slot: Arc::clone(&snap.uid_to_slot),
+                            rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
+                            ivf: snap.ivf.as_ref().map(Arc::clone),
+                            edges_by_id: snap.edges_by_id.clone(),
+                            adj_out: snap.adj_out.clone(),
+                            adj_in: snap.adj_in.clone(),
+                            delta: Arc::new(fresh_delta),
+                        };
+                        self.snapshot.store(Arc::new(updated));
+                    } else {
+                        need_compact = true;
+                    }
+                }
+                coord.last_wal_seq
             }
-        }
+        };
 
         if need_compact {
-            let _ = self.compact(conn_opt)?;
+            let compacted = self.compact(conn_opt)?;
+            if !compacted {
+                self.advance_wal_seq(new_wal_seq);
+            }
+        } else {
+            self.advance_wal_seq(new_wal_seq);
         }
         Ok(())
     }
@@ -686,30 +693,34 @@ impl RcuIndex {
         wal_seq: u64,
         now: &str,
     ) -> rusqlite::Result<()> {
-        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        coord.last_wal_seq = coord.last_wal_seq.max(wal_seq);
-        let snap = self.snapshot.load_full();
-        snap.deactivate_uid(uid);
+        let new_wal_seq = {
+            let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+            coord.last_wal_seq = coord.last_wal_seq.max(wal_seq);
+            let snap = self.snapshot.load_full();
+            snap.deactivate_uid(uid);
 
-        if coord.compaction_in_progress {
-            let sql_seq = match conn_opt {
-                Some(c) => Some(log_pending_compaction_op(
-                    c,
-                    snap.snapshot_epoch,
-                    "TOMBSTONE_DEPRECATED",
-                    rowid_id,
-                    uid,
+            if coord.compaction_in_progress {
+                let sql_seq = match conn_opt {
+                    Some(c) => Some(log_pending_compaction_op(
+                        c,
+                        snap.snapshot_epoch,
+                        "TOMBSTONE_DEPRECATED",
+                        rowid_id,
+                        uid,
+                        wal_seq,
+                        now,
+                    )?),
+                    None => None,
+                };
+                coord.pending_ops.push(PendingCompactionOp::TombstoneDeprecated {
+                    uid: uid.to_string(),
                     wal_seq,
-                    now,
-                )?),
-                None => None,
-            };
-            coord.pending_ops.push(PendingCompactionOp::TombstoneDeprecated {
-                uid: uid.to_string(),
-                wal_seq,
-                sql_op_seq: sql_seq,
-            });
-        }
+                    sql_op_seq: sql_seq,
+                });
+            }
+            coord.last_wal_seq
+        };
+        self.advance_wal_seq(new_wal_seq);
         Ok(())
     }
 
@@ -1017,4 +1028,113 @@ pub fn recover_rcu_index_from_wal(
     }
 
     Ok(rcu)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{SqlitePool, approve_hitl_mutation, deprecate_node, insert_node, request_hitl_mutation};
+    use crate::retrieval::{QueryLruCache, RecallRequest, execute_hybrid_recall};
+    use crate::schema::{HitlAction, NewNode};
+    use crate::tensor::DeterministicEmbedder;
+
+    #[test]
+    fn rcu_upsert_and_mark_deprecated_immediately_advance_last_wal_seq_and_bust_lru_cache() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+
+        let initial_wal = rcu.load_snapshot().last_wal_seq;
+        assert_eq!(initial_wal, 0);
+
+        // Warm cache with empty query result.
+        let req = RecallRequest {
+            query: "idempotency webhook payment timeout",
+            namespace: "ns-rcu",
+            egress_mode: "strictly_local",
+            top_k: 5,
+            token_budget: 1024,
+            now_iso_opt: None,
+        };
+        let r0 = execute_hybrid_recall(&pool, None, &rcu, &embedder, &cache, &req).expect("r0");
+        assert!(r0.active_hits.is_empty());
+        assert!(!r0.cache_hit);
+
+        // Insert live node via `upsert_node` (WITHOUT calling `compact()`) -> `last_wal_seq` advances!
+        let inserted = {
+            let conn = pool.acquire().expect("conn");
+            let rec = insert_node(
+                &conn,
+                &NewNode {
+                    uid: "DEC-RCU-15".to_string(),
+                    namespace: "ns-rcu".to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Webhook Idempotency".to_string(),
+                    body: "Every payment webhook requires an idempotency key and strict timeout.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-11-18T10:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-18T10:00:00Z".to_string(),
+                },
+            )
+            .expect("insert");
+            let vec = embedder.embed_passage(&rec.title, &rec.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &rec.updated_at)
+                .expect("upsert");
+            rec
+        };
+        assert_eq!(rcu.load_snapshot().last_wal_seq, inserted.wal_seq as u64);
+
+        // Query hits fresh snapshot (`cache_hit == false`), then second identical query hits cache.
+        let r1 = execute_hybrid_recall(&pool, None, &rcu, &embedder, &cache, &req).expect("r1");
+        assert!(!r1.cache_hit);
+        assert!(r1.active_hits.iter().any(|h| h.uid == "DEC-RCU-15"));
+
+        let r2 = execute_hybrid_recall(&pool, None, &rcu, &embedder, &cache, &req).expect("r2");
+        assert!(r2.cache_hit);
+        assert!(r2.active_hits.iter().any(|h| h.uid == "DEC-RCU-15"));
+
+        // Deprecate node & call `mark_deprecated` (WITHOUT `compact()`) -> `last_wal_seq` advances
+        // immediately so `QueryLruCache` NEVER serves the stale tombstoned node (`#15`)!
+        let deprecated = {
+            let conn = pool.acquire().expect("conn");
+            request_hitl_mutation(
+                &conn,
+                "MUT-RCU-15",
+                "DEC-RCU-15",
+                inserted.rev_seq,
+                HitlAction::Deprecate,
+                "lead",
+                "superseded",
+                "2026-11-18T11:00:00Z",
+            )
+            .expect("req");
+            approve_hitl_mutation(&conn, "MUT-RCU-15", "2026-11-18T11:00:01Z").expect("app");
+            let dep = deprecate_node(&conn, "DEC-RCU-15", "2026-11-18T11:00:02Z", "superseded")
+                .expect("dep");
+            rcu.mark_deprecated(
+                Some(&conn),
+                &dep.uid,
+                dep.rowid_id,
+                dep.wal_seq as u64,
+                &dep.updated_at,
+            )
+            .expect("mark_deprecated");
+            dep
+        };
+        assert_eq!(rcu.load_snapshot().last_wal_seq, deprecated.wal_seq as u64);
+
+        let r3 = execute_hybrid_recall(&pool, None, &rcu, &embedder, &cache, &req).expect("r3");
+        assert!(!r3.cache_hit, "mark_deprecated must invalidate QueryLruCache via last_wal_seq");
+        assert!(
+            r3.active_hits.iter().all(|h| h.uid != "DEC-RCU-15"),
+            "tombstoned node must never leak from cache"
+        );
+    }
 }

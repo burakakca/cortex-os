@@ -6,9 +6,9 @@
 
 use crate::db::nodes::{approve_hitl_mutation, get_node_by_uid, request_hitl_mutation};
 use crate::ipc_auth::{constant_time_eq, fill_os_csprng_bytes};
-use crate::maintainers::{
-    MaintainersRegistry, sign_adr_ssh_keygen, sign_adr_test_ring, verify_adr_signature,
-};
+#[cfg(test)]
+use crate::maintainers::sign_adr_test_ring;
+use crate::maintainers::{MaintainersRegistry, sign_adr_ssh_keygen, verify_adr_signature};
 use crate::rcu::IndexedNode;
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
@@ -22,8 +22,10 @@ use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LOCAL_ONLY_EGRESS_FORBIDDEN: &str = "LOCAL_ONLY_EGRESS_FORBIDDEN";
+pub const RELAY_ISOLATION_DENIED_ERR: &str = "RELAY_ISOLATION_DENIED";
 pub const DEK_SHREDDED_ERR: &str = "DEK_SHREDDED";
 pub const E2EE_MAC_MISMATCH_ERR: &str = "E2EE_MAC_MISMATCH";
 pub const MAX_KEYRING_BYTES: usize = 512 * 1024;
@@ -212,23 +214,69 @@ impl LocalDekKeyring {
     }
 }
 
-fn hash_logical_content(nt: NodeType, title: &str, body: &str, rev: Reversibility, sens: Sensitivity, horizon: i64) -> String {
+#[allow(clippy::too_many_arguments)]
+fn hash_logical_content(
+    nt: NodeType,
+    title: &str,
+    body: &str,
+    rev: Reversibility,
+    sens: Sensitivity,
+    tags: &[String],
+    valid_from: &str,
+    valid_until: Option<&str>,
+    horizon: i64,
+) -> String {
     let mut h = blake3::Hasher::new();
-    h.update(b"cortex-relay-node-content-v1\0");
-    for field in [nt.as_str(), title, body, rev.as_str(), sens.as_str()] {
+    h.update(b"cortex-relay-node-content-v2\0");
+    for field in [nt.as_str(), title, body, rev.as_str(), sens.as_str(), valid_from] {
         h.update(&(field.len() as u64).to_le_bytes());
         h.update(field.as_bytes());
+    }
+    match valid_until {
+        Some(vu) => {
+            h.update(&[1u8]);
+            h.update(&(vu.len() as u64).to_le_bytes());
+            h.update(vu.as_bytes());
+        }
+        None => {
+            h.update(&[0u8]);
+        }
+    }
+    h.update(&(tags.len() as u64).to_le_bytes());
+    for tag in tags {
+        h.update(&(tag.len() as u64).to_le_bytes());
+        h.update(tag.as_bytes());
     }
     h.update(&horizon.to_le_bytes());
     h.finalize().to_hex().to_string()
 }
 
 pub fn compute_relay_payload_blake3(p: &RelayEventPayload) -> String {
-    hash_logical_content(p.node_type, &p.title, &p.body, p.reversibility, p.sensitivity, p.review_horizon_days)
+    hash_logical_content(
+        p.node_type,
+        &p.title,
+        &p.body,
+        p.reversibility,
+        p.sensitivity,
+        &p.tags,
+        &p.valid_from,
+        p.valid_until.as_deref(),
+        p.review_horizon_days,
+    )
 }
 
 pub fn compute_node_content_blake3(n: &NodeRecord) -> String {
-    hash_logical_content(n.node_type, &n.title, &n.body, n.reversibility, n.sensitivity, n.review_horizon_days)
+    hash_logical_content(
+        n.node_type,
+        &n.title,
+        &n.body,
+        n.reversibility,
+        n.sensitivity,
+        &[],
+        &n.valid_from,
+        n.valid_until.as_deref(),
+        n.review_horizon_days,
+    )
 }
 
 pub fn compute_e2ee_aad(project_id: &str, event_id: &str, key_id: &str) -> String {
@@ -362,11 +410,32 @@ pub fn build_redacted_tombstone_event(project_id: &str, uid: &str, rev_seq: i64,
     }
 }
 
-/// Canonical signing payload binding `(project_id, event_id, uid, rev_seq, content_blake3)`.
+fn relay_event_kind_str(kind: RelayEventKind) -> &'static str {
+    match kind {
+        RelayEventKind::UpsertNode => "upsert_node",
+        RelayEventKind::DeprecateNode => "deprecate_node",
+        RelayEventKind::RedactedTombstone => "redacted_tombstone",
+    }
+}
+
+/// Canonical signing payload binding `(project_id, event_id, uid, rev_seq, kind, sensitivity,
+/// created_at, encrypted.key_id, content_blake3)`.
 pub fn canonical_relay_signing_payload(event: &RelaySyncEvent) -> String {
+    let key_id = event
+        .encrypted
+        .as_ref()
+        .map(|e| e.key_id.trim())
+        .unwrap_or("");
     format!(
-        "{RELAY_SIGNING_NAMESPACE}\nproject_id:{}\nevent_id:{}\nuid:{}\nrev_seq:{}\ncontent_blake3:{}\n",
-        event.project_id.trim(), event.event_id.trim(), event.uid.trim(), event.rev_seq,
+        "{RELAY_SIGNING_NAMESPACE}\nproject_id:{}\nevent_id:{}\nuid:{}\nrev_seq:{}\nkind:{}\nsensitivity:{}\ncreated_at:{}\nkey_id:{}\ncontent_blake3:{}\n",
+        event.project_id.trim(),
+        event.event_id.trim(),
+        event.uid.trim(),
+        event.rev_seq,
+        relay_event_kind_str(event.kind),
+        event.sensitivity.as_str(),
+        event.created_at.trim(),
+        key_id,
         event.content_blake3.trim().to_ascii_lowercase(),
     )
 }
@@ -375,6 +444,7 @@ pub fn relay_signing_digest_hex(event: &RelaySyncEvent) -> String {
     blake3::hash(canonical_relay_signing_payload(event).as_bytes()).to_hex().to_string()
 }
 
+#[cfg(test)]
 pub fn sign_relay_event_test_ring(maintainer_id: &str, key: &[u8; 32], event: &RelaySyncEvent) -> RelayEventSignature {
     let digest = relay_signing_digest_hex(event);
     RelayEventSignature { signer_id: maintainer_id.trim().to_string(), signature: sign_adr_test_ring(maintainer_id, key, &event.uid, &digest) }
@@ -400,16 +470,136 @@ pub fn verify_relay_event_signatures(registry: &MaintainersRegistry, event: &Rel
     verified
 }
 
-fn next_monotonic_iso(floor_iso: &str, candidate_iso: &str) -> String {
-    if candidate_iso > floor_iso {
-        return candidate_iso.to_string();
-    }
-    floor_iso.strip_suffix('Z').map(|p| format!("{p}1Z")).unwrap_or_else(|| format!("{floor_iso}.000000001Z"))
+fn format_utc_iso8601_from_unix_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
 }
 
-fn check_quorum(maintainers_opt: Option<&MaintainersRegistry>, event: &RelaySyncEvent, is_high_risk: bool) -> bool {
+fn current_utc_iso8601() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0);
+    format_utc_iso8601_from_unix_secs(secs)
+}
+
+fn parse_iso8601_unix_secs_and_nanos(iso: &str) -> Option<(i64, u32)> {
+    let b = iso.as_bytes();
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = iso.get(0..4)?.parse().ok()?;
+    let month: u32 = iso.get(5..7)?.parse().ok()?;
+    let day: u32 = iso.get(8..10)?.parse().ok()?;
+    let hour: u32 = iso.get(11..13)?.parse().ok()?;
+    let minute: u32 = iso.get(14..16)?.parse().ok()?;
+    let second: u32 = iso.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    let mut nanos = 0u32;
+    if let Some(rest) = iso.get(19..)
+        && let Some(frac_rest) = rest.strip_prefix('.')
+    {
+        let mut scale = 100_000_000u32;
+        for ch in frac_rest.bytes().take_while(u8::is_ascii_digit) {
+            if scale == 0 {
+                break;
+            }
+            nanos += u32::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+    }
+    Some((secs, nanos))
+}
+
+fn next_monotonic_iso(floor_iso: &str, candidate_iso: &str) -> String {
+    let floor_parsed = parse_iso8601_unix_secs_and_nanos(floor_iso);
+    let cand_parsed = parse_iso8601_unix_secs_and_nanos(candidate_iso);
+    let chronologically_gt = match (floor_parsed, cand_parsed) {
+        (Some(f), Some(c)) => c > f,
+        _ => true,
+    };
+    if chronologically_gt && candidate_iso > floor_iso {
+        return candidate_iso.to_string();
+    }
+    if let Some((secs, _)) = floor_parsed
+        && let Some(next_secs) = secs.checked_add(1)
+    {
+        let bumped = format_utc_iso8601_from_unix_secs(next_secs);
+        if bumped.as_str() > floor_iso {
+            return bumped;
+        }
+    }
+    format!("{floor_iso}Z")
+}
+
+fn is_existing_node_high_risk(node: &NodeRecord) -> bool {
+    matches!(node.reversibility, Reversibility::OneWayDoor)
+        || matches!(node.node_type, NodeType::Axiom)
+        || matches!(node.epistemic_status, EpistemicStatus::Constitutional)
+}
+
+fn check_existing_node_isolation(existing: &NodeRecord, target_namespace: &str) -> Result<(), String> {
+    if existing.namespace != target_namespace {
+        return Err(format!(
+            "{RELAY_ISOLATION_DENIED_ERR}: existing node `{}` belongs to namespace `{}`, refusing mutation from `{target_namespace}`",
+            existing.uid, existing.namespace
+        ));
+    }
+    if existing.sensitivity == Sensitivity::LocalOnly {
+        return Err(format!(
+            "{RELAY_ISOLATION_DENIED_ERR}: existing node `{}` has sensitivity=local_only, refusing remote relay mutation",
+            existing.uid
+        ));
+    }
+    Ok(())
+}
+
+fn check_quorum(
+    maintainers_opt: Option<&MaintainersRegistry>,
+    event: &RelaySyncEvent,
+    is_high_risk: bool,
+    trusted_now_iso: &str,
+) -> bool {
     let Some(reg) = maintainers_opt.filter(|r| !r.maintainers.is_empty()) else { return false };
-    verify_relay_event_signatures(reg, event, &event.created_at).len() >= reg.effective_quorum(is_high_risk, &event.created_at)
+    verify_relay_event_signatures(reg, event, trusted_now_iso).len()
+        >= reg.effective_quorum(is_high_risk, trusted_now_iso)
 }
 
 fn build_new_node(uid: String, ns: &str, p: &RelayEventPayload, epistemic: EpistemicStatus, stage: StageStatus, created_at: &str) -> NewNode {
@@ -441,9 +631,10 @@ fn create_conflict_branch(engine: &CortexEngine, event: &RelaySyncEvent, payload
     Ok(RelayApplyOutcome::ConflictBranchCreated { conflict_uid })
 }
 
-/// Apply an inbound `RelaySyncEvent` into the local `CortexEngine`: enforces `local_only`
-/// rejection, DEK decryption, maintainer quorum gating, split-brain conflict branching
-/// (never silent LWW), and fresh local re-embedding.
+/// Apply an inbound `RelaySyncEvent` into the local `CortexEngine`: enforces `local_only` &
+/// namespace isolation, DEK decryption, trusted-clock maintainer quorum gating (including for
+/// `RedactedTombstone` and high-risk existing nodes), split-brain conflict branching, and
+/// fresh local re-embedding.
 pub fn apply_relay_event_to_engine(
     engine: &CortexEngine,
     project_id: &str,
@@ -452,25 +643,81 @@ pub fn apply_relay_event_to_engine(
     maintainers_opt: Option<&MaintainersRegistry>,
     target_namespace: &str,
 ) -> Result<RelayApplyOutcome, String> {
+    let trusted_now = current_utc_iso8601();
+    apply_relay_event_to_engine_at(
+        engine,
+        project_id,
+        event,
+        keyring_opt,
+        maintainers_opt,
+        target_namespace,
+        &trusted_now,
+    )
+}
+
+/// Apply an inbound `RelaySyncEvent` evaluating maintainer revocations and quorum against an
+/// explicit trusted local UTC ISO-8601 timestamp (`trusted_now_iso`), never `event.created_at`.
+pub fn apply_relay_event_to_engine_at(
+    engine: &CortexEngine,
+    project_id: &str,
+    event: &RelaySyncEvent,
+    keyring_opt: Option<&LocalDekKeyring>,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    target_namespace: &str,
+    trusted_now_iso: &str,
+) -> Result<RelayApplyOutcome, String> {
     if event.project_id.trim() != project_id.trim() {
         return Err(format!("RELAY_PROJECT_MISMATCH: event project `{}` != `{project_id}`", event.project_id));
     }
     if event.sensitivity == Sensitivity::LocalOnly {
         return Err(format!("{LOCAL_ONLY_EGRESS_FORBIDDEN}: inbound local_only event `{}` rejected", event.event_id));
     }
+
+    let existing_opt = {
+        let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
+        get_node_by_uid(&conn, &event.uid).map_err(|e| format!("DB lookup failed: {e}"))?
+    };
+    if let Some(ref ex) = existing_opt {
+        check_existing_node_isolation(ex, target_namespace)?;
+    }
+    let existing_high_risk = existing_opt.as_ref().is_some_and(is_existing_node_high_risk);
+
     if event.kind == RelayEventKind::RedactedTombstone {
-        let existing = {
-            let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
-            get_node_by_uid(&conn, &event.uid).map_err(|e| format!("DB lookup failed: {e}"))?
-        };
-        if let Some(ex) = existing.filter(|n| n.stage_status != StageStatus::Deprecated) {
-            let ts = next_monotonic_iso(&ex.valid_from, &event.created_at);
+        let quorum_met = check_quorum(maintainers_opt, event, existing_high_risk, trusted_now_iso);
+        if let Some(ex) = existing_opt {
+            if ex.stage_status == StageStatus::Deprecated {
+                return Ok(if quorum_met {
+                    RelayApplyOutcome::RedactedTombstoneApplied
+                } else {
+                    RelayApplyOutcome::QuarantinedProvisional
+                });
+            }
+            if !quorum_met {
+                let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
+                let _ = request_hitl_mutation(
+                    &conn,
+                    &format!("RELAY-SHRED-REQ-{}", event.event_id),
+                    &ex.uid,
+                    ex.rev_seq,
+                    HitlAction::Deprecate,
+                    "relay_crypto_shred_unverified",
+                    "unverified relay redacted tombstone requires HITL approval",
+                    trusted_now_iso,
+                );
+                return Ok(RelayApplyOutcome::QuarantinedProvisional);
+            }
+            let ts = next_monotonic_iso(&ex.valid_from, trusted_now_iso);
             engine
                 .deprecate_node_with_approval(&format!("RELAY-SHRED-{}", event.event_id), &ex.uid, "relay_crypto_shred", "DEK crypto-shredded redacted tombstone", &ts)
                 .map_err(|e| format!("tombstone deprecate failed: {e}"))?;
             let _ = engine.compact();
+            return Ok(RelayApplyOutcome::RedactedTombstoneApplied);
         }
-        return Ok(RelayApplyOutcome::RedactedTombstoneApplied);
+        return Ok(if quorum_met {
+            RelayApplyOutcome::RedactedTombstoneApplied
+        } else {
+            RelayApplyOutcome::QuarantinedProvisional
+        });
     }
 
     let payload = if let Some(ref env) = event.encrypted {
@@ -484,17 +731,23 @@ pub fn apply_relay_event_to_engine(
     if payload.sensitivity == Sensitivity::LocalOnly {
         return Err(format!("{LOCAL_ONLY_EGRESS_FORBIDDEN}: decrypted payload for `{}` is local_only", event.uid));
     }
+    if payload.sensitivity != event.sensitivity {
+        return Err(format!(
+            "RELAY_SENSITIVITY_MISMATCH: event `{}` sensitivity `{}` != payload `{}`",
+            event.event_id,
+            event.sensitivity.as_str(),
+            payload.sensitivity.as_str()
+        ));
+    }
     let computed_hash = compute_relay_payload_blake3(&payload);
     if !constant_time_eq(computed_hash.as_bytes(), event.content_blake3.trim().to_ascii_lowercase().as_bytes()) {
         return Err(format!("RELAY_CONTENT_HASH_MISMATCH: event `{}` content_blake3 mismatch", event.event_id));
     }
 
-    let is_high_risk = matches!(payload.reversibility, Reversibility::OneWayDoor) || matches!(payload.node_type, NodeType::Axiom);
-    let quorum_met = check_quorum(maintainers_opt, event, is_high_risk);
-    let existing_opt = {
-        let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
-        get_node_by_uid(&conn, &event.uid).map_err(|e| format!("DB lookup failed: {e}"))?
-    };
+    let inbound_high_risk = matches!(payload.reversibility, Reversibility::OneWayDoor)
+        || matches!(payload.node_type, NodeType::Axiom);
+    let is_high_risk = inbound_high_risk || existing_high_risk;
+    let quorum_met = check_quorum(maintainers_opt, event, is_high_risk, trusted_now_iso);
 
     if event.kind == RelayEventKind::DeprecateNode
         && let Some(ex) = existing_opt
@@ -511,7 +764,7 @@ pub fn apply_relay_event_to_engine(
             return Ok(RelayApplyOutcome::AppliedHumanVerified);
         }
         let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
-        let _ = request_hitl_mutation(&conn, &format!("RELAY-DEP-REQ-{}", event.event_id), &ex.uid, ex.rev_seq, HitlAction::Deprecate, "relay_sync_unverified", "unverified relay deprecation requires HITL approval", &event.created_at);
+        let _ = request_hitl_mutation(&conn, &format!("RELAY-DEP-REQ-{}", event.event_id), &ex.uid, ex.rev_seq, HitlAction::Deprecate, "relay_sync_unverified", "unverified relay deprecation requires HITL approval", trusted_now_iso);
         return Ok(RelayApplyOutcome::QuarantinedProvisional);
     }
 
@@ -534,12 +787,22 @@ pub fn apply_relay_event_to_engine(
             request_hitl_mutation(&conn, &mut_id, &existing.uid, existing.rev_seq, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay forward update", &ts)
                 .map_err(|e| format!("HITL record failed: {e}"))?;
             approve_hitl_mutation(&conn, &mut_id, &ts).map_err(|e| format!("HITL approve failed: {e}"))?;
+        } else if existing.epistemic_status == EpistemicStatus::Provisional && target_ep == EpistemicStatus::HumanVerified {
+            let mut_id = format!("RELAY-PROM-UPD-{}", event.event_id);
+            request_hitl_mutation(&conn, &mut_id, &existing.uid, existing.rev_seq, HitlAction::PromoteTeachRule, "relay_sync_verified", "quorum-verified relay promotion update", &ts)
+                .map_err(|e| format!("HITL record failed: {e}"))?;
+            approve_hitl_mutation(&conn, &mut_id, &ts).map_err(|e| format!("HITL approve failed: {e}"))?;
         }
         conn.execute(
             "UPDATE nodes SET title=?2, body=?3, reversibility=?4, epistemic_status=?5, sensitivity=?6, valid_from=?7, review_horizon_days=?8, change_reason=?9, updated_at=?7 WHERE uid=?1",
             params![existing.uid, payload.title, payload.body, payload.reversibility.as_str(), target_ep.as_str(), payload.sensitivity.as_str(), ts, payload.review_horizon_days, format!("relay_sync:{}", event.event_id)],
         ).map_err(|e| format!("relay forward update failed: {e}"))?;
         if event.rev_seq > existing.rev_seq + 1 {
+            if target_ep == EpistemicStatus::HumanVerified {
+                let mut_id = format!("RELAY-REV-{}", event.event_id);
+                let _ = request_hitl_mutation(&conn, &mut_id, &existing.uid, existing.rev_seq + 1, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay rev_seq sync", &ts);
+                let _ = approve_hitl_mutation(&conn, &mut_id, &ts);
+            }
             let _ = conn.execute("UPDATE nodes SET rev_seq=?2 WHERE uid=?1", params![existing.uid, event.rev_seq]);
         }
         let updated = get_node_by_uid(&conn, &existing.uid).map_err(|e| format!("DB reload failed: {e}"))?.ok_or_else(|| "updated node disappeared".to_string())?;
@@ -560,14 +823,189 @@ pub fn apply_relay_event_to_engine(
     if event.rev_seq > 1 || !quorum_met {
         let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
         if event.rev_seq > 1 {
+            if target_ep == EpistemicStatus::HumanVerified {
+                let mut_id = format!("RELAY-INS-REV-{}", event.event_id);
+                let _ = request_hitl_mutation(&conn, &mut_id, &inserted.uid, inserted.rev_seq, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay rev_seq sync", trusted_now_iso);
+                let _ = approve_hitl_mutation(&conn, &mut_id, trusted_now_iso);
+            }
             let _ = conn.execute("UPDATE nodes SET rev_seq=?2 WHERE uid=?1", params![inserted.uid, event.rev_seq]);
         }
         if !quorum_met {
-            let _ = request_hitl_mutation(&conn, &format!("RELAY-PROM-{}", event.event_id), &inserted.uid, event.rev_seq.max(inserted.rev_seq), HitlAction::PromoteTeachRule, "relay_sync_provisional", "quarantined relay event without maintainer quorum", &event.created_at);
+            let _ = request_hitl_mutation(&conn, &format!("RELAY-PROM-{}", event.event_id), &inserted.uid, event.rev_seq.max(inserted.rev_seq), HitlAction::PromoteTeachRule, "relay_sync_provisional", "quarantined relay event without maintainer quorum", trusted_now_iso);
         }
     }
     if quorum_met {
         let _ = engine.compact();
     }
     Ok(if quorum_met { RelayApplyOutcome::AppliedHumanVerified } else { RelayApplyOutcome::QuarantinedProvisional })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::nodes::list_pending_hitl_mutations;
+    use crate::maintainers::format_test_ring_pubkey;
+
+    fn test_maintainers() -> (MaintainersRegistry, [u8; 32], [u8; 32], [u8; 32]) {
+        let k_a = [0x11u8; 32];
+        let k_b = [0x22u8; 32];
+        let k_c = [0x33u8; 32];
+        let toml = format!(
+            "[[maintainers]]\nid = \"alice\"\npubkey = \"{}\"\n\n\
+             [[maintainers]]\nid = \"bob\"\npubkey = \"{}\"\n\n\
+             [[maintainers]]\nid = \"carol\"\npubkey = \"{}\"\nrevoked_after = \"2025-01-01\"\n",
+            format_test_ring_pubkey(&k_a),
+            format_test_ring_pubkey(&k_b),
+            format_test_ring_pubkey(&k_c),
+        );
+        (MaintainersRegistry::from_toml_str(&toml).unwrap(), k_a, k_b, k_c)
+    }
+
+    fn seed_node(engine: &CortexEngine, uid: &str, ns: &str, nt: NodeType, rev: Reversibility, ep: EpistemicStatus, sens: Sensitivity) -> NodeRecord {
+        engine
+            .insert_node(&NewNode {
+                uid: uid.to_string(),
+                namespace: ns.to_string(),
+                node_type: nt,
+                title: format!("Title {uid}"),
+                body: format!("Body {uid}"),
+                reversibility: rev,
+                epistemic_status: ep,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(sens),
+                model_id: None,
+                valid_from: "2026-01-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-01-01T00:00:00Z".to_string(),
+            })
+            .expect("seed node")
+    }
+
+    #[test]
+    fn enforces_namespace_local_only_isolation_high_risk_downgrade_tombstone_quorum_and_signing_bindings() {
+        let eng = CortexEngine::open_in_memory().expect("engine");
+        let (reg, k_a, k_b, k_c) = test_maintainers();
+
+        // #64: Cross-namespace and LocalOnly isolation on UpsertNode and RedactedTombstone.
+        let other_ns = seed_node(&eng, "ADR-OTHER-NS", "ns-other", NodeType::Decision, Reversibility::TwoWayDoor, EpistemicStatus::HumanVerified, Sensitivity::Shareable);
+        let local_n = seed_node(&eng, "ADR-LOCAL-1", "ns-main", NodeType::Decision, Reversibility::TwoWayDoor, EpistemicStatus::HumanVerified, Sensitivity::LocalOnly);
+
+        let mut tomb_other = build_redacted_tombstone_event("proj", &other_ns.uid, 2, "k1", "2026-11-20T00:00:00Z");
+        tomb_other.signatures.push(sign_relay_event_test_ring("alice", &k_a, &tomb_other));
+        tomb_other.signatures.push(sign_relay_event_test_ring("bob", &k_b, &tomb_other));
+        assert!(
+            apply_relay_event_to_engine_at(&eng, "proj", &tomb_other, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z")
+                .unwrap_err()
+                .contains(RELAY_ISOLATION_DENIED_ERR)
+        );
+
+        let mut tomb_local = build_redacted_tombstone_event("proj", &local_n.uid, 2, "k1", "2026-11-20T00:00:00Z");
+        tomb_local.signatures.push(sign_relay_event_test_ring("alice", &k_a, &tomb_local));
+        tomb_local.signatures.push(sign_relay_event_test_ring("bob", &k_b, &tomb_local));
+        assert!(
+            apply_relay_event_to_engine_at(&eng, "proj", &tomb_local, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z")
+                .unwrap_err()
+                .contains(RELAY_ISOLATION_DENIED_ERR)
+        );
+
+        // #65: Inbound TwoWayDoor update targeting existing OneWayDoor MUST require 2-of-N quorum!
+        let existing_owd = seed_node(&eng, "ADR-OWD-1", "ns-main", NodeType::Decision, Reversibility::OneWayDoor, EpistemicStatus::HumanVerified, Sensitivity::Shareable);
+        let mut fake_downgrade = existing_owd.clone();
+        fake_downgrade.rev_seq = 2;
+        fake_downgrade.reversibility = Reversibility::TwoWayDoor;
+        fake_downgrade.body = "Downgraded body".to_string();
+        fake_downgrade.valid_from = "2026-11-20T00:00:00Z".to_string();
+        let mut ev_dg = export_shareable_event_from_node("proj", &fake_downgrade, None, None, "2026-11-20T00:00:00Z").unwrap();
+        ev_dg.signatures.push(sign_relay_event_test_ring("alice", &k_a, &ev_dg));
+        // Only 1 signature -> MUST NOT overwrite existing OneWayDoor (quarantined into conflict branch)!
+        let dg_out = apply_relay_event_to_engine_at(&eng, "proj", &ev_dg, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z").unwrap();
+        assert!(matches!(dg_out, RelayApplyOutcome::ConflictBranchCreated { .. }), "got {dg_out:?}");
+
+        // #69: Backdating event.created_at to 2024 cannot revive Carol (revoked_after=2025-01-01)!
+        let mut ev_backdated = export_shareable_event_from_node("proj", &fake_downgrade, None, None, "2024-01-01T00:00:00Z").unwrap();
+        ev_backdated.signatures.push(sign_relay_event_test_ring("alice", &k_a, &ev_backdated));
+        ev_backdated.signatures.push(sign_relay_event_test_ring("carol", &k_c, &ev_backdated));
+        let bd_out = apply_relay_event_to_engine_at(&eng, "proj", &ev_backdated, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z").unwrap();
+        assert!(matches!(bd_out, RelayApplyOutcome::ConflictBranchCreated { .. }), "backdated revoked key must not satisfy quorum");
+
+        // #69: Flipping kind or sensitivity or created_at invalidates canonical_relay_signing_payload!
+        let base_payload = canonical_relay_signing_payload(&ev_dg);
+        let mut flipped_kind = ev_dg.clone();
+        flipped_kind.kind = RelayEventKind::DeprecateNode;
+        assert_ne!(base_payload, canonical_relay_signing_payload(&flipped_kind));
+        let mut flipped_sens = ev_dg.clone();
+        flipped_sens.sensitivity = Sensitivity::Public;
+        assert_ne!(base_payload, canonical_relay_signing_payload(&flipped_sens));
+        let mut flipped_ts = ev_dg.clone();
+        flipped_ts.created_at = "2020-01-01T00:00:00Z".to_string();
+        assert_ne!(base_payload, canonical_relay_signing_payload(&flipped_ts));
+
+        // #69: Payload tags/valid_from/valid_until affect compute_relay_payload_blake3!
+        let mut p1 = ev_dg.plaintext.clone().unwrap();
+        let h1 = compute_relay_payload_blake3(&p1);
+        p1.tags.push("injected".to_string());
+        assert_ne!(h1, compute_relay_payload_blake3(&p1));
+
+        // #67: Unsigned RedactedTombstone queues PENDING Deprecate HITL instead of auto-deprecating!
+        let tomb_unsigned = build_redacted_tombstone_event("proj", "ADR-OWD-1", 2, "k1", "2026-11-21T00:00:00Z");
+        assert_eq!(
+            apply_relay_event_to_engine_at(&eng, "proj", &tomb_unsigned, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z").unwrap(),
+            RelayApplyOutcome::QuarantinedProvisional
+        );
+        {
+            let conn = eng.cortex_pool().acquire().unwrap();
+            assert_eq!(get_node_by_uid(&conn, "ADR-OWD-1").unwrap().unwrap().stage_status, StageStatus::Active);
+            let pending = list_pending_hitl_mutations(&conn, 50).unwrap();
+            assert!(pending.iter().any(|m| m.target_uid == "ADR-OWD-1" && m.requested_action == "DEPRECATE"));
+        }
+
+        // #67: 2-of-2 quorum-signed RedactedTombstone deprecates cleanly!
+        let mut tomb_signed = build_redacted_tombstone_event("proj", "ADR-OWD-1", 2, "k1", "2026-11-21T00:01:00Z");
+        tomb_signed.signatures.push(sign_relay_event_test_ring("alice", &k_a, &tomb_signed));
+        tomb_signed.signatures.push(sign_relay_event_test_ring("bob", &k_b, &tomb_signed));
+        assert_eq!(
+            apply_relay_event_to_engine_at(&eng, "proj", &tomb_signed, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z").unwrap(),
+            RelayApplyOutcome::RedactedTombstoneApplied
+        );
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert_eq!(get_node_by_uid(&conn, "ADR-OWD-1").unwrap().unwrap().stage_status, StageStatus::Deprecated);
+    }
+
+    #[test]
+    fn next_monotonic_iso_always_sorts_strictly_greater_than_floor() {
+        // Strictly greater candidate is returned verbatim.
+        assert_eq!(
+            next_monotonic_iso("2026-01-01T00:00:00Z", "2026-01-01T00:00:05Z"),
+            "2026-01-01T00:00:05Z"
+        );
+
+        let cases = [
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00Z", "2026-01-01T00:00:01Z"),
+            ("2026-01-01T00:00:00Z", "2025-12-31T23:59:59Z", "2026-01-01T00:00:01Z"),
+            ("2026-01-01T00:00:00Z", "2026-01-01T00:00:00.500Z", "2026-01-01T00:00:01Z"),
+            ("2026-01-01T00:00:00.999999Z", "2026-01-01T00:00:00.500Z", "2026-01-01T00:00:01Z"),
+            ("2026-01-01T00:00:59Z", "2026-01-01T00:00:59Z", "2026-01-01T00:01:00Z"),
+            ("2024-02-28T23:59:59Z", "2024-02-28T23:59:59Z", "2024-02-29T00:00:00Z"),
+            ("2026-02-28T23:59:59Z", "2026-02-28T23:59:59Z", "2026-03-01T00:00:00Z"),
+            ("2026-12-31T23:59:59.999Z", "2026-12-31T23:59:59Z", "2027-01-01T00:00:00Z"),
+        ];
+        for (floor, cand, expected) in cases {
+            let got = next_monotonic_iso(floor, cand);
+            assert_eq!(got, expected, "floor={floor} cand={cand}");
+            assert!(
+                got.as_str() > floor,
+                "bumped `{got}` must sort strictly > `{floor}`"
+            );
+        }
+
+        // Edge cases (max 4-digit year rollover and non-ISO fallback) still sort strictly > floor.
+        for floor in ["9999-12-31T23:59:59Z", "legacy-ts"] {
+            let got = next_monotonic_iso(floor, floor);
+            assert!(
+                got.as_str() > floor,
+                "fallback `{got}` must sort strictly > `{floor}`"
+            );
+        }
+    }
 }

@@ -1007,23 +1007,49 @@ const HTTP_ROUTE_METHODS: &[&str] = &["get", "post", "put", "delete", "patch", "
 
 const PUBLIC_PROBE_ROUTE_PREFIXES: &[&str] = &["/health", "/ready", "/live", "/metrics", "/public"];
 
-fn is_exempt_public_probe_route_call(call_text: &str) -> bool {
-    let Some(open_paren) = call_text.find('(') else {
-        return false;
-    };
-    let rest = call_text[open_paren + 1..].trim_start();
-    let mut chars = rest.chars();
-    let Some(quote) = chars.next() else {
-        return false;
-    };
-    if !matches!(quote, '"' | '\'' | '`') {
-        return false;
+fn extract_route_literal_from_arg<D: Doc>(arg: &Node<'_, D>) -> Option<String> {
+    let kind = arg.kind();
+    if !matches!(
+        kind.as_ref(),
+        "string"
+            | "string_literal"
+            | "interpreted_string_literal"
+            | "raw_string_literal"
+            | "template_string"
+    ) {
+        return None;
     }
-    let after_quote = &rest[quote.len_utf8()..];
-    let Some(end_quote) = after_quote.find(quote) else {
+    if kind == "template_string"
+        && arg.children().any(|c| c.kind() == "template_substitution")
+    {
+        return None;
+    }
+    let raw = arg.text();
+    let trimmed = raw.trim();
+    let mut chars = trimmed.chars();
+    let quote = chars.next()?;
+    if !matches!(quote, '"' | '\'' | '`') || !trimmed.ends_with(quote) || trimmed.len() < 2 {
+        return None;
+    }
+    Some(trimmed[quote.len_utf8()..trimmed.len() - quote.len_utf8()].trim().to_string())
+}
+
+fn is_exempt_public_probe_route_call_ast<D: Doc>(node: &Node<'_, D>) -> bool {
+    let Some(args_node) = node.field("arguments").or_else(|| {
+        node.children()
+            .find(|c| matches!(c.kind().as_ref(), "arguments" | "argument_list"))
+    }) else {
         return false;
     };
-    let route_path = after_quote[..end_quote].trim();
+    let Some(first_arg) = args_node
+        .children()
+        .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+    else {
+        return false;
+    };
+    let Some(route_path) = extract_route_literal_from_arg(&first_arg) else {
+        return false;
+    };
     if route_path.contains("..") {
         return false;
     }
@@ -1033,6 +1059,119 @@ fn is_exempt_public_probe_route_call(call_text: &str) -> bool {
                 .strip_prefix(prefix)
                 .is_some_and(|tail| tail.starts_with('/') || tail.starts_with('?'))
     })
+}
+
+fn is_comment_node_kind(kind: &str) -> bool {
+    matches!(kind, "comment" | "line_comment" | "block_comment")
+}
+
+fn is_literal_node_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "string"
+            | "string_literal"
+            | "string_fragment"
+            | "template_string"
+            | "raw_string_literal"
+            | "interpreted_string_literal"
+            | "regex"
+            | "regex_pattern"
+            | "char_literal"
+            | "number"
+            | "integer"
+            | "float"
+    )
+}
+
+fn is_ident_node_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "identifier"
+            | "property_identifier"
+            | "field_identifier"
+            | "shorthand_property_identifier"
+            | "shorthand_property_identifier_pattern"
+            | "type_identifier"
+    )
+}
+
+fn ident_matches_auth_guard(raw_ident: &str) -> bool {
+    let low = raw_ident.trim().to_ascii_lowercase();
+    KNOWN_AUTH_GUARD_IDENTIFIERS
+        .iter()
+        .any(|g| low == *g || low.contains(g))
+}
+
+fn is_route_receiver_ident(obj_text: &str) -> bool {
+    let low = obj_text.trim().to_ascii_lowercase();
+    let tail = low
+        .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .find(|s| !s.is_empty())
+        .unwrap_or("");
+    matches!(tail, "router" | "app" | "route") || tail.ends_with("router")
+}
+
+fn is_route_registration_call_ast<D: Doc>(node: &Node<'_, D>) -> bool {
+    let Some(callee) = node.field("function").or_else(|| {
+        node.children()
+            .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+    }) else {
+        return false;
+    };
+    let callee_kind = callee.kind();
+    let (obj_node, prop_node) = match callee_kind.as_ref() {
+        "member_expression" => (callee.field("object"), callee.field("property")),
+        "attribute" => (callee.field("object"), callee.field("attribute")),
+        "selector_expression" => (callee.field("operand"), callee.field("field")),
+        "field_expression" => (callee.field("value"), callee.field("field")),
+        _ => return false,
+    };
+    let (Some(obj), Some(prop)) = (obj_node, prop_node) else {
+        return false;
+    };
+    let method_low = prop.text().trim().to_ascii_lowercase();
+    HTTP_ROUTE_METHODS.contains(&method_low.as_str()) && is_route_receiver_ident(&obj.text())
+}
+
+fn ast_subtree_has_auth_guard<D: Doc>(node: &Node<'_, D>, in_inline_handler_body: bool) -> bool {
+    let kind = node.kind();
+    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) {
+        return false;
+    }
+    if is_function_node_kind(&kind) {
+        for child in node.children() {
+            if ast_subtree_has_auth_guard(&child, true) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if in_inline_handler_body {
+        if (kind == "call_expression" || kind == "call")
+            && let Some(callee) = node.field("function").or_else(|| {
+                node.children()
+                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+            })
+            && ast_subtree_has_auth_guard(&callee, false)
+        {
+            return true;
+        }
+        for child in node.children() {
+            if ast_subtree_has_auth_guard(&child, true) {
+                return true;
+            }
+        }
+        return false;
+    }
+    if is_ident_node_kind(&kind) {
+        return ident_matches_auth_guard(&node.text());
+    }
+    for child in node.children() {
+        if ast_subtree_has_auth_guard(&child, false) {
+            return true;
+        }
+    }
+    false
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1045,32 +1184,26 @@ struct RouteCallSite {
 
 fn collect_route_calls_ast<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RouteCallSite>) {
     let kind = node.kind();
-    if kind == "call_expression" || kind == "call" {
-        let full_text = node.text();
-        let lower = full_text.to_ascii_lowercase();
-        // Match `<router|app|r>.<get|post|put|delete|patch>(...)`
-        let is_route_reg = HTTP_ROUTE_METHODS.iter().any(|m| {
-            lower.starts_with(&format!("router.{m}("))
-                || lower.starts_with(&format!("app.{m}("))
-                || lower.starts_with(&format!("route.{m}("))
-                || lower.contains(&format!("router.{m}("))
-        });
-        if is_route_reg {
-            if is_exempt_public_probe_route_call(&full_text) {
-                return;
-            }
-            let has_auth_guard = KNOWN_AUTH_GUARD_IDENTIFIERS
-                .iter()
-                .any(|g| lower.contains(g));
-            let pos = node.start_pos();
-            out.push(RouteCallSite {
-                line: pos.line() + 1,
-                col: pos.column(node) + 1,
-                snippet: full_text.lines().next().unwrap_or(&full_text).trim().to_string(),
-                has_auth_guard,
-            });
+    if (kind == "call_expression" || kind == "call") && is_route_registration_call_ast(node) {
+        if is_exempt_public_probe_route_call_ast(node) {
             return;
         }
+        let args_opt = node.field("arguments").or_else(|| {
+            node.children()
+                .find(|c| matches!(c.kind().as_ref(), "arguments" | "argument_list"))
+        });
+        let has_auth_guard = args_opt
+            .as_ref()
+            .is_some_and(|args| ast_subtree_has_auth_guard(args, false));
+        let full_text = node.text();
+        let pos = node.start_pos();
+        out.push(RouteCallSite {
+            line: pos.line() + 1,
+            col: pos.column(node) + 1,
+            snippet: full_text.lines().next().unwrap_or(&full_text).trim().to_string(),
+            has_auth_guard,
+        });
+        return;
     }
     for child in node.children() {
         collect_route_calls_ast(&child, out);
@@ -1300,5 +1433,67 @@ pub fn reconcile_tier1_ast_diff(
         route_files_evaluated,
         skipped_unrelated_route_files,
         fanout_limit_reached,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_guard_ast_blocks_comment_and_string_literal_bypasses() {
+        let base_src = r#"
+router.get("/health", getHealth);
+router.post("/orders", requireAuth, createOrder);
+"#;
+        // 1. Block comment bypass `/* requireAuth */` must NOT count as an auth guard.
+        let head_comment_bypass = r#"
+router.get("/health", getHealth);
+router.post("/orders", /* requireAuth */ createOrder);
+"#;
+        let v_comment = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_comment_bypass,
+        );
+        assert_eq!(v_comment.len(), 1, "comment bypass must be caught");
+        assert_eq!(v_comment[0].rule_id, "route-auth-guard-removed");
+
+        // 2. URL string literal bypass `'/api/authenticate'` must NOT count as an auth guard.
+        let head_url_bypass = r#"
+router.get("/health", getHealth);
+router.post('/api/authenticate', createOrder);
+"#;
+        let v_url = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_url_bypass,
+        );
+        assert_eq!(v_url.len(), 1, "URL string literal bypass must be caught");
+
+        // 3. Inline handler dead-variable / string bypass must NOT count as an auth guard.
+        let head_dead_var = r#"
+router.post("/orders", (req, res) => { const requireAuth = "verifySession"; res.end(); });
+"#;
+        let v_dead = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_dead_var,
+        );
+        assert_eq!(v_dead.len(), 1, "inline dead-var bypass must be caught");
+
+        // 4. Genuine middleware references, member expressions, wrappers, and inline guard calls pass cleanly.
+        let head_legit = r#"
+router.get("/health", getHealth);
+router.post("/orders", auth.verifySession, createOrder);
+router.delete("/orders/:id", requireRole("admin"), withAuth(deleteOrder));
+router.patch("/orders/:id", async (req, res) => { await requireAuth(req, res); });
+"#;
+        let v_legit = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_legit,
+        );
+        assert!(v_legit.is_empty(), "legitimate guards must pass: {v_legit:?}");
     }
 }

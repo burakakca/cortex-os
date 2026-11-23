@@ -32,17 +32,209 @@ CREATE INDEX IF NOT EXISTS idx_hitl_approvals_mutation
     ON hitl_approvals(mutation_id);
 "#;
 
+/// Migration 2 (`#16`): Harden `nodes` HITL triggers (guard `PROVISIONAL -> HUMAN_VERIFIED/CONSTITUTIONAL`,
+/// `namespace`/`node_type`/`rev_seq` mutations, `DEPRECATED <-> ARCHIVED` transitions, and raw verified `INSERT`).
+pub const MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL: &str = r#"
+DROP TRIGGER IF EXISTS trg_nodes_guard_verified_insert;
+DROP TRIGGER IF EXISTS trg_nodes_guard_verified_hitl;
+DROP TRIGGER IF EXISTS trg_nodes_monotonic_valid_from;
+DROP TRIGGER IF EXISTS trg_nodes_archive_revision;
+
+CREATE TRIGGER IF NOT EXISTS trg_nodes_guard_verified_insert
+BEFORE INSERT ON nodes
+WHEN NEW.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+BEGIN
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE NOT EXISTS (
+        SELECT 1
+        FROM hitl_approvals a
+        WHERE a.mutation_id = 'INSERT:' || NEW.uid
+          AND a.channel IN (
+              'tty_pin_verified',
+              'webauthn_verified',
+              'maintainer_sshsig',
+              'constitution_seed',
+              'relay_quorum_verified'
+          )
+    );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_nodes_guard_verified_hitl
+BEFORE UPDATE OF namespace, node_type, rev_seq, title, body, reversibility, sensitivity, stage_status, epistemic_status ON nodes
+BEGIN
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status = 'PROVISIONAL'
+      AND NEW.epistemic_status = 'HUMAN_VERIFIED'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'PROMOTE_TEACH_RULE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status = 'PROVISIONAL'
+      AND NEW.epistemic_status = 'CONSTITUTIONAL'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'MODIFY_CONSTITUTIONAL'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND OLD.stage_status IN ('ACTIVE', 'ARCHIVED')
+      AND NEW.stage_status = 'DEPRECATED'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'DEPRECATE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND OLD.stage_status IN ('ACTIVE', 'DEPRECATED')
+      AND NEW.stage_status = 'ARCHIVED'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'ARCHIVE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND (
+            (OLD.epistemic_status = 'CONSTITUTIONAL' AND NEW.epistemic_status != 'CONSTITUTIONAL')
+         OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND NEW.epistemic_status = 'PROVISIONAL')
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'DEMOTE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND (
+            OLD.namespace IS NOT NEW.namespace
+         OR OLD.node_type IS NOT NEW.node_type
+         OR OLD.title IS NOT NEW.title
+         OR OLD.body IS NOT NEW.body
+         OR OLD.reversibility IS NOT NEW.reversibility
+         OR (OLD.rev_seq IS NOT NEW.rev_seq AND NOT (
+                NEW.rev_seq = OLD.rev_seq + 1
+            AND OLD.wal_seq IS NOT NEW.wal_seq
+            AND NEW.wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
+            AND EXISTS (
+                SELECT 1
+                FROM node_revisions r
+                WHERE r.node_uid = OLD.uid
+                  AND r.rev_seq = OLD.rev_seq
+            )
+         ))
+         OR (OLD.stage_status IN ('DEPRECATED', 'ARCHIVED') AND NEW.stage_status = 'ACTIVE')
+         OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND NEW.epistemic_status = 'CONSTITUTIONAL')
+         OR (OLD.epistemic_status = 'CONSTITUTIONAL' AND OLD.sensitivity IS NOT NEW.sensitivity)
+         OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND (
+                (OLD.sensitivity = 'local_only' AND NEW.sensitivity != 'local_only')
+             OR (OLD.sensitivity = 'shareable' AND NEW.sensitivity = 'public')
+         ))
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'MODIFY_CONSTITUTIONAL'
+      );
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_nodes_monotonic_valid_from
+BEFORE UPDATE OF namespace, node_type, title, body, reversibility, epistemic_status, stage_status, sensitivity, model_id ON nodes
+WHEN (
+    OLD.namespace IS NOT NEW.namespace
+    OR OLD.node_type IS NOT NEW.node_type
+    OR OLD.title IS NOT NEW.title
+    OR OLD.body IS NOT NEW.body
+    OR OLD.reversibility IS NOT NEW.reversibility
+    OR OLD.epistemic_status IS NOT NEW.epistemic_status
+    OR OLD.stage_status IS NOT NEW.stage_status
+    OR OLD.sensitivity IS NOT NEW.sensitivity
+    OR OLD.model_id IS NOT NEW.model_id
+)
+AND NEW.valid_from <= OLD.valid_from
+BEGIN
+    SELECT RAISE(ABORT, 'NON_MONOTONIC_VALID_FROM');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_nodes_archive_revision
+AFTER UPDATE OF namespace, node_type, title, body, reversibility, epistemic_status, stage_status, sensitivity, model_id ON nodes
+WHEN (
+    OLD.namespace IS NOT NEW.namespace
+    OR OLD.node_type IS NOT NEW.node_type
+    OR OLD.title IS NOT NEW.title
+    OR OLD.body IS NOT NEW.body
+    OR OLD.reversibility IS NOT NEW.reversibility
+    OR OLD.epistemic_status IS NOT NEW.epistemic_status
+    OR OLD.stage_status IS NOT NEW.stage_status
+    OR OLD.sensitivity IS NOT NEW.sensitivity
+    OR OLD.model_id IS NOT NEW.model_id
+)
+BEGIN
+    INSERT INTO node_revisions (
+        node_uid, rev_seq, title, body, reversibility, epistemic_status, stage_status,
+        sensitivity, model_id, valid_from, valid_until, wal_seq, change_reason, archived_at
+    ) VALUES (
+        OLD.uid, OLD.rev_seq, OLD.title, OLD.body, OLD.reversibility, OLD.epistemic_status, OLD.stage_status,
+        OLD.sensitivity, OLD.model_id, OLD.valid_from, NEW.valid_from, OLD.wal_seq,
+        COALESCE(NEW.change_reason, 'unspecified_mutation'), NEW.updated_at
+    );
+
+    UPDATE nodes
+    SET rev_seq = OLD.rev_seq + 1,
+        wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1),
+        change_reason = NULL
+    WHERE rowid_id = NEW.rowid_id;
+
+    UPDATE cortex_meta
+    SET next_wal_seq = next_wal_seq + 1
+    WHERE id = 1;
+END;
+"#;
+
 struct MigrationSpec {
     version: i64,
     name: &'static str,
     ddl: &'static str,
 }
 
-const CORTEX_MIGRATIONS: &[MigrationSpec] = &[MigrationSpec {
-    version: 1,
-    name: "hitl_approvals",
-    ddl: MIGRATION_001_HITL_APPROVALS_DDL,
-}];
+const CORTEX_MIGRATIONS: &[MigrationSpec] = &[
+    MigrationSpec {
+        version: 1,
+        name: "hitl_approvals",
+        ddl: MIGRATION_001_HITL_APPROVALS_DDL,
+    },
+    MigrationSpec {
+        version: 2,
+        name: "harden_nodes_hitl_triggers",
+        ddl: MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL,
+    },
+];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SchemaMigrationRecord {
@@ -196,9 +388,11 @@ mod tests {
         assert_eq!(run_cortex_migrations(&conn).expect("re-run"), 0);
 
         let migs = list_applied_migrations(&conn).expect("list migrations");
-        assert_eq!(migs.len(), 1);
+        assert_eq!(migs.len(), 2);
         assert_eq!(migs[0].version, 1);
         assert_eq!(migs[0].name, "hitl_approvals");
+        assert_eq!(migs[1].version, 2);
+        assert_eq!(migs[1].name, "harden_nodes_hitl_triggers");
 
         assert!(
             record_hitl_approval(
@@ -227,5 +421,42 @@ mod tests {
             count_hitl_approvals_for_mutation(&conn, "HITL-001").expect("count"),
             1
         );
+    }
+
+    #[test]
+    fn migration_v2_upgrades_legacy_v1_triggers_and_enforces_insert_guard() {
+        let conn = Connection::open_in_memory().expect("open mem");
+        crate::db::apply_connection_init_hook(&conn).expect("pragmas");
+        conn.execute_batch(crate::schema::CORTEX_SQLITE_DDL).expect("ddl");
+        // Simulate legacy v1 database where v1 ran, v2 has NOT run, and old triggers exist.
+        conn.execute_batch(SCHEMA_MIGRATIONS_DDL).expect("mig table");
+        conn.execute_batch(MIGRATION_001_HITL_APPROVALS_DDL).expect("mig 1");
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'hitl_approvals', '2026-11-01T00:00:00Z')",
+            [],
+        )
+        .expect("mark v1");
+        conn.execute_batch("DROP TRIGGER IF EXISTS trg_nodes_guard_verified_insert;")
+            .expect("drop insert trigger");
+
+        let newly_applied = run_cortex_migrations(&conn).expect("upgrade to v2");
+        assert_eq!(newly_applied, 1);
+
+        let err = conn
+            .execute(
+                "INSERT INTO nodes (
+                    uid, namespace, node_type, title, body, reversibility,
+                    epistemic_status, stage_status, sensitivity, model_id,
+                    valid_from, created_at, updated_at
+                ) VALUES (
+                    'MIG-V2-BYPASS', 'ns', 'AXIOM', 'T', 'B', 'one_way_door',
+                    'CONSTITUTIONAL', 'ACTIVE', 'public', 'm1',
+                    '2026-11-18T00:00:00Z', '2026-11-18T00:00:00Z', '2026-11-18T00:00:00Z'
+                )",
+                [],
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("HITL_APPROVAL_REQUIRED"), "{err}");
     }
 }

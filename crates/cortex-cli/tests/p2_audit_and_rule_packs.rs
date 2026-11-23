@@ -7,9 +7,7 @@ use cortex_cli::commands::audit_pack_cmd::*;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use cortex_core::audit_ledger::*;
 use cortex_core::db::{EventsStore, GovernanceEventRecord};
-use cortex_core::maintainers::{
-    MaintainersRegistry, format_test_ring_pubkey, sign_adr_test_ring,
-};
+use cortex_core::maintainers::MaintainersRegistry;
 use cortex_core::md_sync::parse_markdown_adr;
 use cortex_core::rule_packs::*;
 use cortex_core::schema::{CORTEX_SCHEMA_VERSION, EpistemicStatus};
@@ -103,16 +101,30 @@ fn sample_external_adr_claiming_verified() -> PackAdrEntry {
     }
 }
 
-fn setup_workspace_with_maintainers(ws: &Path) -> ([u8; 32], [u8; 32], MaintainersRegistry) {
+fn gen_ephemeral_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+    fs::create_dir_all(dir).expect("mkdir key dir");
+    let kp = dir.join(name);
+    let st = Command::new("ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+        .arg(&kp)
+        .status()
+        .expect("spawn ssh-keygen");
+    assert!(st.success(), "ssh-keygen failed");
+    let pub_key = fs::read_to_string(kp.with_extension("pub"))
+        .expect("read .pub")
+        .trim()
+        .to_string();
+    (kp, pub_key)
+}
+
+fn setup_workspace_with_maintainers(ws: &Path, key_dir: &Path) -> (PathBuf, PathBuf, MaintainersRegistry) {
     fs::create_dir_all(ws.join("_genesis")).expect("mkdir _genesis");
-    let k_alice = [0x41u8; 32];
-    let k_bob_revoked = [0x42u8; 32];
+    let (k_alice, p_alice) = gen_ephemeral_ed25519(key_dir, "alice_ed25519");
+    let (k_bob_revoked, p_bob) = gen_ephemeral_ed25519(key_dir, "bob_ed25519");
     let toml_raw = format!(
         "version = \"1\"\n\n\
-         [[maintainers]]\nid = \"alice\"\nname = \"Alice Sec\"\nrole = \"lead\"\npubkey = \"{}\"\n\n\
-         [[maintainers]]\nid = \"bob\"\nname = \"Bob Old\"\nrole = \"staff\"\npubkey = \"{}\"\nrevoked_after = \"2025-01-01\"\n",
-        format_test_ring_pubkey(&k_alice),
-        format_test_ring_pubkey(&k_bob_revoked),
+         [[maintainers]]\nid = \"alice\"\nname = \"Alice Sec\"\nrole = \"lead\"\npubkey = \"{p_alice}\"\n\n\
+         [[maintainers]]\nid = \"bob\"\nname = \"Bob Old\"\nrole = \"staff\"\npubkey = \"{p_bob}\"\nrevoked_after = \"2025-01-01\"\n",
     );
     fs::write(ws.join("_genesis/maintainers.toml"), &toml_raw).expect("write maintainers.toml");
     let reg = MaintainersRegistry::from_toml_str(&toml_raw).expect("parse maintainers");
@@ -400,7 +412,8 @@ fn p2_audit_export_jsonl_nofollow_succeeds_blocks_symlinks_78_and_refuses_tamper
 fn p2_signed_rule_pack_verify_and_install_forces_provisional_and_writes_receipt() {
     let tmp = ScopedTempDir::new("signed_pack");
     let ws = tmp.path().join("repo");
-    let (k_alice, k_bob_revoked, reg) = setup_workspace_with_maintainers(&ws);
+    let keys_dir = tmp.path().join("keys");
+    let (k_alice, k_bob_revoked, reg) = setup_workspace_with_maintainers(&ws, &keys_dir);
 
     let mut pack = RulePackManifest {
         schema_version: RULE_PACK_SCHEMA_VERSION.to_string(),
@@ -412,11 +425,8 @@ fn p2_signed_rule_pack_verify_and_install_forces_provisional_and_writes_receipt(
         rules: vec![sample_valid_rule()],
         adrs: vec![sample_external_adr_claiming_verified()],
     };
-    let sig_alice = sign_rule_pack_test_ring(&mut pack, "alice", &k_alice);
-    assert_eq!(
-        sig_alice,
-        sign_adr_test_ring("alice", &k_alice, &pack.pack_id, &canonical_pack_signing_payload(&pack))
-    );
+    let sig_alice = sign_rule_pack_ssh_keygen(&mut pack, &k_alice, "alice").expect("sign alice");
+    assert!(sig_alice.contains("-----BEGIN SSH SIGNATURE-----"));
 
     let v_ok = verify_rule_pack(&pack, Some(&reg), "2026-11-19T19:00:00Z");
     assert!(v_ok.ok, "unexpected errors: {:?}", v_ok.errors);
@@ -425,7 +435,7 @@ fn p2_signed_rule_pack_verify_and_install_forces_provisional_and_writes_receipt(
 
     // Revoked signer (`bob`) must fail verification (`ok == false`).
     let mut revoked_pack = pack.clone();
-    sign_rule_pack_test_ring(&mut revoked_pack, "bob", &k_bob_revoked);
+    sign_rule_pack_ssh_keygen(&mut revoked_pack, &k_bob_revoked, "bob").expect("sign bob");
     let v_revoked = verify_rule_pack(&revoked_pack, Some(&reg), "2026-11-19T19:00:00Z");
     assert!(!v_revoked.ok);
     assert!(!v_revoked.signature_verified);
@@ -438,7 +448,28 @@ fn p2_signed_rule_pack_verify_and_install_forces_provisional_and_writes_receipt(
     let pack_path = tmp.path().join("ts-zero-trust-pack.yaml");
     fs::write(&pack_path, serde_yaml::to_string(&pack).expect("serialize pack")).expect("write pack");
 
-    // CLI `verify --require-signature` succeeds; symlinked pack fails with EXIT 78.
+    // #34: Unsigned pack fails closed when signatures are required (including when maintainers.toml is missing).
+    let mut unsigned_pack = pack.clone();
+    unsigned_pack.signer_id = None;
+    unsigned_pack.signature = None;
+    let unsigned_path = tmp.path().join("unsigned_pack.yaml");
+    fs::write(&unsigned_path, serde_yaml::to_string(&unsigned_pack).unwrap()).unwrap();
+    let ws_no_maint = tmp.path().join("repo_no_maint");
+    fs::create_dir_all(&ws_no_maint).unwrap();
+    assert_eq!(
+        run_rules_pack_verify_cli_impl(unsigned_path.clone(), Some(ws_no_maint.clone()), true, true),
+        ExitCode::from(EXIT_CI_VIOLATION)
+    );
+    assert_eq!(
+        run_rules_pack_verify_cli_impl(pack_path.clone(), Some(ws_no_maint), true, true),
+        ExitCode::from(EXIT_CI_VIOLATION)
+    );
+    assert_eq!(
+        run_rules_pack_verify_cli_impl(unsigned_path, Some(ws.clone()), true, true),
+        ExitCode::from(EXIT_CI_VIOLATION)
+    );
+
+    // CLI `verify` succeeds for signed pack; symlinked pack AND symlinked grandparent dir fail with EXIT 78 (#34).
     assert_eq!(
         run_rules_pack_verify_cli_impl(pack_path.clone(), Some(ws.clone()), true, true),
         ExitCode::from(EXIT_OK)
@@ -449,8 +480,17 @@ fn p2_signed_rule_pack_verify_and_install_forces_provisional_and_writes_receipt(
         run_rules_pack_verify_cli_impl(sym_pack, Some(ws.clone()), true, true),
         ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
     );
+    let gp_real = tmp.path().join("gp_real");
+    fs::create_dir_all(gp_real.join("child")).unwrap();
+    fs::copy(&pack_path, gp_real.join("child/pack.yaml")).unwrap();
+    let sym_gp = tmp.path().join("sym_gp");
+    symlink(&gp_real, &sym_gp).expect("symlink grandparent");
+    assert_eq!(
+        run_rules_pack_verify_cli_impl(sym_gp.join("child/pack.yaml"), Some(ws.clone()), true, true),
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+    );
 
-    // CLI `install --require-signature` installs rule, forces ADR to `PROVISIONAL`, writes receipt.
+    // CLI `install` (require_signature=true) installs rule, forces ADR to `PROVISIONAL`, writes receipt.
     assert_eq!(
         run_rules_pack_install_cli_with_origin(
             pack_path,

@@ -1456,6 +1456,8 @@ pub fn resolve_git_head_sha(workspace_root: &Path) -> String {
 
 pub struct ScipPipelineContext<'a> {
     pub engine: &'a CortexEngine,
+    pub namespace: &'a str,
+    pub sensitivity: cortex_core::Sensitivity,
     pub workspace_root: &'a Path,
     pub home_dir: &'a Path,
     pub cortex_home: &'a Path,
@@ -1554,7 +1556,13 @@ fn execute_scip_leader(
                 .map_err(|e| format!("PermissionDenied: {e}"))?;
         let summary = ctx
             .engine
-            .ingest_scip_file(&verified_scip_path, &commit_sha, ctx.now_iso)
+            .ingest_scip_file_for_namespace(
+                ctx.namespace,
+                ctx.sensitivity,
+                &verified_scip_path,
+                &commit_sha,
+                ctx.now_iso,
+            )
             .map_err(|e| format!("SCIP ingestion failed: {e}"))?;
         let cache_bytes_after =
             scan_directory_bytes(&cache_root).unwrap_or(prune_report.final_bytes);
@@ -1666,7 +1674,13 @@ fn execute_scip_leader(
             };
             let ingest_res = ctx
                 .engine
-                .ingest_scip_file(&verified_out, &commit_sha, ctx.now_iso);
+                .ingest_scip_file_for_namespace(
+                    ctx.namespace,
+                    ctx.sensitivity,
+                    &verified_out,
+                    &commit_sha,
+                    ctx.now_iso,
+                );
             dirs.cleanup_ephemeral_tmp();
             let summary = ingest_res.map_err(|e| format!("SCIP output ingestion rejected: {e}"))?;
             ingested_symbols = summary.symbols_upserted;

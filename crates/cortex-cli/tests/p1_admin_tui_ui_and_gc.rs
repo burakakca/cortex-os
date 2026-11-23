@@ -165,15 +165,29 @@ fn uds_admin_handlers_and_promote_enforce_human_peer_challenge_and_quorum() {
     let root = make_temp_dir("rpc");
     let (ws, _cortex_db, engine) = setup_workspace_and_engine(&root);
 
-    // Configure 2-of-N quorum for one_way_door in _genesis/maintainers.toml
+    // Configure 2-of-N quorum for one_way_door in _genesis/maintainers.toml using ephemeral Ed25519 keys.
     fs::create_dir_all(ws.join("_genesis")).unwrap();
+    let gen_pub = |name: &str| {
+        let kp = root.join(name);
+        let st = std::process::Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&kp)
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(st.success(), "ssh-keygen failed");
+        fs::read_to_string(kp.with_extension("pub")).expect("read pub").trim().to_string()
+    };
+    let pub_alice = gen_pub("alice_ed25519");
+    let pub_bob = gen_pub("bob_ed25519");
     fs::write(
         ws.join("_genesis/maintainers.toml"),
-        "quorum_two_way_door = 1\nquorum_one_way_door = 2\n\n\
-         [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"arch\"\n\
-         pubkey = \"test-blake3-v1:0101010101010101010101010101010101010101010101010101010101010101\"\n\n\
-         [[maintainers]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"sec\"\n\
-         pubkey = \"test-blake3-v1:0202020202020202020202020202020202020202020202020202020202020202\"\n",
+        format!(
+            "quorum_two_way_door = 1\nquorum_one_way_door = 2\n\n\
+             [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"arch\"\n\
+             pubkey = \"{pub_alice}\"\n\n\
+             [[maintainers]]\nid = \"bob\"\nname = \"Bob\"\nrole = \"sec\"\n\
+             pubkey = \"{pub_bob}\"\n"
+        ),
     )
     .unwrap();
 

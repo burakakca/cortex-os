@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::FileExt;
+use std::os::unix::fs::{FileExt, OpenOptionsExt};
 use std::path::Path;
 
 pub const E5_VOCAB_SIZE: usize = 250_037;
@@ -22,6 +22,8 @@ pub const Q8_0_BLOCK_ELEMS: usize = 32;
 pub const Q8_0_BLOCK_BYTES: usize = 34; // 2B f16 scale + 32B int8 quants
 const PREAD_TABLE_MAGIC: &[u8; 8] = b"CXEMB33\0";
 const PREAD_HEADER_BYTES: usize = 32;
+pub const MAX_PREAD_VOCAB_SIZE: usize = 2_000_000;
+pub const MAX_PREAD_HIDDEN_SIZE: usize = 16_384;
 
 /// Map SentencePiece raw vocab ID (`sentencepiece.bpe.model`: `0=<unk>, 1=<s>, 2=</s>, 3=","`)
 /// to Fairseq / XLM-RoBERTa embedding indices (`0=<s>, 1=<pad>, 2=</s>, 3=<unk>, 4=","`).
@@ -224,6 +226,23 @@ impl QuantFormat {
         }
     }
 
+    /// Checked row byte stride rejecting zero dimensions, unaligned `Q8_0`, and overflow (`#18`).
+    pub fn checked_row_stride_bytes(self, hidden_size: usize) -> Option<usize> {
+        if hidden_size == 0 {
+            return None;
+        }
+        match self {
+            Self::F32 => hidden_size.checked_mul(4),
+            Self::F16 => hidden_size.checked_mul(2),
+            Self::Q8_0 => {
+                if !hidden_size.is_multiple_of(Q8_0_BLOCK_ELEMS) {
+                    return None;
+                }
+                (hidden_size / Q8_0_BLOCK_ELEMS).checked_mul(Q8_0_BLOCK_BYTES)
+            }
+        }
+    }
+
     fn from_u8(tag: u8) -> io::Result<Self> {
         match tag {
             0 => Ok(Self::F32),
@@ -276,13 +295,21 @@ impl PreadEmbeddingTable {
         hidden_size: usize,
         weights_f32: &[f32],
     ) -> io::Result<()> {
-        if hidden_size == 0 || (quant_format == QuantFormat::Q8_0 && hidden_size % 32 != 0) {
+        if hidden_size == 0
+            || hidden_size > MAX_PREAD_HIDDEN_SIZE
+            || vocab_size == 0
+            || vocab_size > MAX_PREAD_VOCAB_SIZE
+            || (quant_format == QuantFormat::Q8_0 && !hidden_size.is_multiple_of(Q8_0_BLOCK_ELEMS))
+        {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                "hidden_size must be > 0 and divisible by 32 for Q8_0",
+                "invalid vocab_size/hidden_size or Q8_0 alignment",
             ));
         }
-        if weights_f32.len() != vocab_size * hidden_size {
+        let expected_elems = vocab_size.checked_mul(hidden_size).ok_or_else(|| {
+            io::Error::new(io::ErrorKind::InvalidInput, "vocab_size * hidden_size overflow")
+        })?;
+        if weights_f32.len() != expected_elems {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "weights_f32 length mismatch for vocab_size * hidden_size",
@@ -344,10 +371,20 @@ impl PreadEmbeddingTable {
         Ok(())
     }
 
-    /// Open and validate a quantized `pread` embedding table from disk.
+    /// Open and validate a quantized `pread` embedding table from disk (`O_NOFOLLOW`, checked
+    /// arithmetic, `Q8_0` 32-dim alignment, and header bounds `#18`).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = File::open(path)?;
+        let file = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(path)?;
         let meta = file.metadata()?;
+        if !meta.file_type().is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "embedding table must be a regular file",
+            ));
+        }
         if meta.len() < PREAD_HEADER_BYTES as u64 {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -364,10 +401,44 @@ impl PreadEmbeddingTable {
             ));
         }
         let quant_format = QuantFormat::from_u8(header[8])?;
-        let vocab_size = u32::from_le_bytes(header[12..16].try_into().unwrap()) as usize;
-        let hidden_size = u32::from_le_bytes(header[16..20].try_into().unwrap()) as usize;
-        let row_bytes = quant_format.row_stride_bytes(hidden_size);
-        let expected_len = (PREAD_HEADER_BYTES + vocab_size * row_bytes) as u64;
+        let vocab_size_u32 = u32::from_le_bytes(header[12..16].try_into().unwrap());
+        let hidden_size_u32 = u32::from_le_bytes(header[16..20].try_into().unwrap());
+        let vocab_size = usize::try_from(vocab_size_u32).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "embedding table vocab_size overflow")
+        })?;
+        let hidden_size = usize::try_from(hidden_size_u32).map_err(|_| {
+            io::Error::new(io::ErrorKind::InvalidData, "embedding table hidden_size overflow")
+        })?;
+        if vocab_size == 0 || vocab_size > MAX_PREAD_VOCAB_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("embedding table vocab_size {vocab_size} out of bounds"),
+            ));
+        }
+        if hidden_size == 0 || hidden_size > MAX_PREAD_HIDDEN_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("embedding table hidden_size {hidden_size} out of bounds"),
+            ));
+        }
+        let row_bytes = quant_format
+            .checked_row_stride_bytes(hidden_size)
+            .ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "invalid embedding hidden_size alignment or row stride overflow",
+                )
+            })?;
+        let data_bytes = (vocab_size as u64)
+            .checked_mul(row_bytes as u64)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "embedding table size overflow")
+            })?;
+        let expected_len = (PREAD_HEADER_BYTES as u64)
+            .checked_add(data_bytes)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidData, "embedding table length overflow")
+            })?;
         if meta.len() != expected_len {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
@@ -415,7 +486,12 @@ impl PreadEmbeddingTable {
                 format!("token_id {idx} out of bounds for vocab_size {}", self.vocab_size),
             ));
         }
-        let offset = (PREAD_HEADER_BYTES + idx * self.row_bytes) as u64;
+        let offset = (idx as u64)
+            .checked_mul(self.row_bytes as u64)
+            .and_then(|bytes| (PREAD_HEADER_BYTES as u64).checked_add(bytes))
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "embedding row offset overflow")
+            })?;
         let mut raw = vec![0u8; self.row_bytes];
         read_exact_at_offset(&self.file, &mut raw, offset)?;
 
@@ -440,7 +516,13 @@ impl PreadEmbeddingTable {
 
     /// Lookup an entire sequence of XLM-R token IDs (`[seq_len, hidden_size]`), zeroing `<pad>` rows.
     pub fn read_sequence(&self, xlmr_token_ids: &[u32]) -> io::Result<Vec<f32>> {
-        let mut out = vec![0.0f32; xlmr_token_ids.len() * self.hidden_size];
+        let total_elems = xlmr_token_ids
+            .len()
+            .checked_mul(self.hidden_size)
+            .ok_or_else(|| {
+                io::Error::new(io::ErrorKind::InvalidInput, "embedding sequence size overflow")
+            })?;
+        let mut out = vec![0.0f32; total_elems];
         for (pos, &tok_id) in xlmr_token_ids.iter().enumerate() {
             let slice = &mut out[pos * self.hidden_size..(pos + 1) * self.hidden_size];
             if tok_id == XLMR_PAD_TOKEN_ID {
@@ -1245,5 +1327,50 @@ impl Embedder for DeterministicEmbedder {
         let formatted = format_e5_passage(title, body);
         let content = formatted.strip_prefix("passage: ").unwrap_or(&formatted);
         Self::embed_normalized_body(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pread_embedding_table_open_rejects_overflow_zero_and_misaligned_q8_headers() {
+        let dir = std::env::temp_dir().join(format!("cx_tensor_bounds_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+
+        let write_header = |name: &str, qtag: u8, vocab: u32, hidden: u32, extra_len: usize| {
+            let p = dir.join(name);
+            let mut raw = vec![0u8; PREAD_HEADER_BYTES + extra_len];
+            raw[0..8].copy_from_slice(PREAD_TABLE_MAGIC);
+            raw[8] = qtag;
+            raw[12..16].copy_from_slice(&vocab.to_le_bytes());
+            raw[16..20].copy_from_slice(&hidden.to_le_bytes());
+            fs::write(&p, &raw).expect("write crafted header");
+            p
+        };
+
+        // 1. Wrapping multiplication overflow (`vocab * hidden * 4`) rejected cleanly.
+        let p_ovf = write_header("ovf.bin", QuantFormat::F32 as u8, 0x4000_0001, 0x4000_0000, 0);
+        assert!(PreadEmbeddingTable::open(&p_ovf).is_err());
+
+        // 2. Zero dimensions rejected cleanly.
+        let p_zero_h = write_header("zero_h.bin", QuantFormat::F16 as u8, 8, 0, 0);
+        assert!(PreadEmbeddingTable::open(&p_zero_h).is_err());
+        let p_zero_v = write_header("zero_v.bin", QuantFormat::F16 as u8, 0, 384, 0);
+        assert!(PreadEmbeddingTable::open(&p_zero_v).is_err());
+
+        // 3. `Q8_0` misaligned hidden_size (`16` -> previously truncated to `0` row_bytes; `33` -> panic on read!)
+        let p_q8_16 = write_header("q8_16.bin", QuantFormat::Q8_0 as u8, 4, 16, 0);
+        assert!(PreadEmbeddingTable::open(&p_q8_16).is_err());
+        let p_q8_33 = write_header("q8_33.bin", QuantFormat::Q8_0 as u8, 2, 33, 2 * Q8_0_BLOCK_BYTES);
+        assert!(PreadEmbeddingTable::open(&p_q8_33).is_err());
+
+        // 4. Out-of-bounds `hidden_size` rejected before allocation.
+        let p_big_h = write_header("big_h.bin", QuantFormat::F16 as u8, 1, (MAX_PREAD_HIDDEN_SIZE + 1) as u32, 0);
+        assert!(PreadEmbeddingTable::open(&p_big_h).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

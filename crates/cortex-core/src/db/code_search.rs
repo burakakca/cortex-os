@@ -4,7 +4,8 @@
 #![forbid(unsafe_code)]
 
 use crate::ipc_auth::validate_scip_relative_path;
-use crate::schema::{ScipOccurrence, ScipRelationship, ScipSymbol};
+use crate::retrieval::normalize_retrieval_egress;
+use crate::schema::{ScipOccurrence, ScipRelationship, ScipSymbol, Sensitivity};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -68,7 +69,13 @@ pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
-pub fn upsert_scip_symbol(conn: &Connection, sym: &ScipSymbol) -> rusqlite::Result<()> {
+/// Upsert a SCIP symbol scoped to `namespace` with explicit `sensitivity` (`#11`).
+pub fn upsert_scip_symbol_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+    sensitivity: Sensitivity,
+    sym: &ScipSymbol,
+) -> rusqlite::Result<()> {
     validate_scip_relative_path(&sym.file_path).map_err(|msg| {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
@@ -76,24 +83,37 @@ pub fn upsert_scip_symbol(conn: &Connection, sym: &ScipSymbol) -> rusqlite::Resu
         )
     })?;
     conn.execute(
-        "INSERT INTO scip_symbols (file_path, symbol, kind, display_name, doc_summary)
-         VALUES (?1, ?2, ?3, ?4, ?5)
-         ON CONFLICT(file_path, symbol) DO UPDATE SET
+        "INSERT INTO scip_symbols (
+            namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
+         ON CONFLICT(namespace, file_path, symbol) DO UPDATE SET
              kind = excluded.kind,
              display_name = excluded.display_name,
-             doc_summary = excluded.doc_summary",
+             doc_summary = excluded.doc_summary,
+             sensitivity = excluded.sensitivity",
         params![
+            namespace,
             sym.file_path,
             sym.symbol,
             sym.kind,
             sym.display_name,
-            sym.doc_summary
+            sym.doc_summary,
+            sensitivity.as_str(),
         ],
     )?;
     Ok(())
 }
 
-pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> rusqlite::Result<()> {
+pub fn upsert_scip_symbol(conn: &Connection, sym: &ScipSymbol) -> rusqlite::Result<()> {
+    upsert_scip_symbol_for_namespace(conn, "", Sensitivity::LocalOnly, sym)
+}
+
+/// Upsert a SCIP relationship scoped to `namespace` (`#11`).
+pub fn upsert_scip_relationship_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+    rel: &ScipRelationship,
+) -> rusqlite::Result<()> {
     validate_scip_relative_path(&rel.src_file_path).map_err(|msg| {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
@@ -110,9 +130,10 @@ pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> ru
     }
     conn.execute(
         "INSERT OR IGNORE INTO scip_relationships (
-            src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
-        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+            namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         params![
+            namespace,
             rel.src_file_path,
             rel.src_symbol,
             rel.dst_file_path,
@@ -123,7 +144,16 @@ pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> ru
     Ok(())
 }
 
-pub fn upsert_scip_occurrence(conn: &Connection, occ: &ScipOccurrence) -> rusqlite::Result<()> {
+pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> rusqlite::Result<()> {
+    upsert_scip_relationship_for_namespace(conn, "", rel)
+}
+
+/// Upsert a SCIP occurrence scoped to `namespace` (`#11`).
+pub fn upsert_scip_occurrence_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+    occ: &ScipOccurrence,
+) -> rusqlite::Result<()> {
     validate_scip_relative_path(&occ.file_path).map_err(|msg| {
         rusqlite::Error::SqliteFailure(
             rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
@@ -132,9 +162,10 @@ pub fn upsert_scip_occurrence(conn: &Connection, occ: &ScipOccurrence) -> rusqli
     })?;
     conn.execute(
         "INSERT OR REPLACE INTO scip_occurrences (
-            file_path, symbol, start_line, start_col, end_line, end_col, role_flags
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            namespace, file_path, symbol, start_line, start_col, end_line, end_col, role_flags
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
+            namespace,
             occ.file_path,
             occ.symbol,
             occ.start_line,
@@ -145,6 +176,10 @@ pub fn upsert_scip_occurrence(conn: &Connection, occ: &ScipOccurrence) -> rusqli
         ],
     )?;
     Ok(())
+}
+
+pub fn upsert_scip_occurrence(conn: &Connection, occ: &ScipOccurrence) -> rusqlite::Result<()> {
+    upsert_scip_occurrence_for_namespace(conn, "", occ)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,11 +206,12 @@ fn build_fts5_prefix_expr(token: &str) -> Option<String> {
 
 fn collect_outgoing_rels(
     rel_stmt: &mut rusqlite::Statement<'_>,
+    namespace: &str,
     file_path: &str,
     symbol: &str,
 ) -> rusqlite::Result<Vec<String>> {
     rel_stmt
-        .query_map(params![file_path, symbol], |r| {
+        .query_map(params![namespace, file_path, symbol], |r| {
             let rk: String = r.get(0)?;
             let df: String = r.get(1)?;
             let ds: String = r.get(2)?;
@@ -184,13 +220,16 @@ fn collect_outgoing_rels(
         .collect()
 }
 
-/// Fast (`<= 15 ms` sub-budget) SCIP symbol + 1-hop relationship lookup on `cortex_code.sqlite`.
+/// Fast (`<= 15 ms` sub-budget) namespace- & egress-isolated SCIP symbol + 1-hop relationship lookup
+/// on `cortex_code.sqlite` (`#11`).
 ///
-/// Uses `scip_symbols_fts` (`FTS5 unicode61`) first so `1M`-symbol repositories avoid full-table
-/// `LIKE '%tok%'` scans, with a bounded fallback on small (`<= 5,000`-row) symbol tables or raw
-/// connections lacking `scip_symbols_fts` to preserve CamelCase inner-substring matches.
+/// Uses `scip_symbols_fts` (`FTS5 unicode61`) joined with `scip_symbols` first so `1M`-symbol
+/// repositories avoid full-table `LIKE '%tok%'` scans while strictly enforcing
+/// `s.namespace = ? AND (? = 'strictly_local' OR s.sensitivity != 'local_only')`.
 pub fn search_code_symbols(
     conn: &Connection,
+    namespace: &str,
+    egress_mode: &str,
     raw_query: &str,
     limit: usize,
 ) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
@@ -204,6 +243,7 @@ pub fn search_code_symbols(
         return Ok(Vec::new());
     }
 
+    let effective_egress = normalize_retrieval_egress(egress_mode);
     let mut seen: HashSet<(String, String)> = HashSet::with_capacity(limit);
     let mut hits: Vec<CodeContextSymbolHit> = Vec::with_capacity(limit);
 
@@ -216,7 +256,7 @@ pub fn search_code_symbols(
     let mut rel_stmt = conn.prepare(
         "SELECT rel_kind, dst_file_path, dst_symbol
          FROM scip_relationships
-         WHERE src_file_path = ?1 AND src_symbol = ?2
+         WHERE namespace = ?1 AND src_file_path = ?2 AND src_symbol = ?3
          LIMIT 8",
     )?;
 
@@ -226,8 +266,10 @@ pub fn search_code_symbols(
              FROM scip_symbols_fts f
              JOIN scip_symbols s ON s.rowid = f.rowid
              WHERE f.scip_symbols_fts MATCH ?1
+               AND s.namespace = ?2
+               AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
              ORDER BY s.rowid ASC
-             LIMIT ?2",
+             LIMIT ?4",
         )?;
 
         for tok in &tokens {
@@ -238,22 +280,25 @@ pub fn search_code_symbols(
                 continue;
             };
             let fetch_cap = ((limit - hits.len()) + seen.len()) as i64;
-            let rows = fts_stmt.query_map(params![fts_expr, fetch_cap], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            })?;
+            let rows = fts_stmt.query_map(
+                params![fts_expr, namespace, effective_egress, fetch_cap],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )?;
 
             for row in rows {
                 let (file_path, symbol, kind, display_name, doc_summary) = row?;
                 if !seen.insert((file_path.clone(), symbol.clone())) {
                     continue;
                 }
-                let rels = collect_outgoing_rels(&mut rel_stmt, &file_path, &symbol)?;
+                let rels = collect_outgoing_rels(&mut rel_stmt, namespace, &file_path, &symbol)?;
                 hits.push(CodeContextSymbolHit {
                     file_path,
                     symbol,
@@ -272,8 +317,8 @@ pub fn search_code_symbols(
     if hits.len() < limit {
         let exceeds_small_cap: bool = if has_fts {
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM scip_symbols LIMIT 1 OFFSET ?1)",
-                params![SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
+                "SELECT EXISTS(SELECT 1 FROM scip_symbols WHERE namespace = ?1 LIMIT 1 OFFSET ?2)",
+                params![namespace, SMALL_REPO_LIKE_FALLBACK_MAX_ROWS],
                 |r| r.get(0),
             )?
         } else {
@@ -284,9 +329,11 @@ pub fn search_code_symbols(
             let mut sym_stmt = conn.prepare(
                 "SELECT file_path, symbol, kind, display_name, doc_summary
                  FROM scip_symbols
-                 WHERE lower(display_name) LIKE ?1 OR lower(file_path) LIKE ?1
+                 WHERE namespace = ?1
+                   AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+                   AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                  ORDER BY rowid ASC
-                 LIMIT ?2",
+                 LIMIT ?4",
             )?;
 
             for tok in &tokens {
@@ -295,22 +342,26 @@ pub fn search_code_symbols(
                 }
                 let pattern = format!("%{tok}%");
                 let fetch_cap = ((limit - hits.len()) + seen.len()) as i64;
-                let rows = sym_stmt.query_map(params![pattern, fetch_cap], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                })?;
+                let rows = sym_stmt.query_map(
+                    params![namespace, effective_egress, pattern, fetch_cap],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, String>(2)?,
+                            r.get::<_, String>(3)?,
+                            r.get::<_, Option<String>>(4)?,
+                        ))
+                    },
+                )?;
 
                 for row in rows {
                     let (file_path, symbol, kind, display_name, doc_summary) = row?;
                     if !seen.insert((file_path.clone(), symbol.clone())) {
                         continue;
                     }
-                    let rels = collect_outgoing_rels(&mut rel_stmt, &file_path, &symbol)?;
+                    let rels =
+                        collect_outgoing_rels(&mut rel_stmt, namespace, &file_path, &symbol)?;
                     hits.push(CodeContextSymbolHit {
                         file_path,
                         symbol,
@@ -330,10 +381,13 @@ pub fn search_code_symbols(
     Ok(hits)
 }
 
-/// Look up an exact SCIP symbol (`symbol` or `display_name`) if provided, supplemented up to `limit`
-/// by token search on `concept` (`cortex_socratic_explain`, `AC-03.3`).
+/// Look up an exact SCIP symbol (`symbol` or `display_name`) within `namespace` + `egress_mode`
+/// if provided, supplemented up to `limit` by token search on `concept` (`cortex_socratic_explain`,
+/// `AC-03.3`, `#11`).
 pub fn lookup_scip_symbol_exact_or_query(
     conn: &Connection,
+    namespace: &str,
+    egress_mode: &str,
     scip_symbol_opt: Option<&str>,
     concept: &str,
     limit: usize,
@@ -341,6 +395,7 @@ pub fn lookup_scip_symbol_exact_or_query(
     if limit == 0 {
         return Ok(Vec::new());
     }
+    let effective_egress = normalize_retrieval_egress(egress_mode);
     let mut hits = Vec::new();
     let mut seen = HashSet::new();
 
@@ -348,30 +403,35 @@ pub fn lookup_scip_symbol_exact_or_query(
         let mut exact_stmt = conn.prepare(
             "SELECT file_path, symbol, kind, display_name, doc_summary
              FROM scip_symbols
-             WHERE symbol = ?1 OR display_name = ?1
-             LIMIT ?2",
+             WHERE namespace = ?1
+               AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+               AND (symbol = ?3 OR display_name = ?3)
+             LIMIT ?4",
         )?;
         let mut rel_stmt = conn.prepare(
             "SELECT rel_kind, dst_file_path, dst_symbol
              FROM scip_relationships
-             WHERE src_file_path = ?1 AND src_symbol = ?2
+             WHERE namespace = ?1 AND src_file_path = ?2 AND src_symbol = ?3
              LIMIT 8",
         )?;
-        let rows = exact_stmt.query_map(params![exact_sym, limit as i64], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, String>(3)?,
-                r.get::<_, Option<String>>(4)?,
-            ))
-        })?;
+        let rows = exact_stmt.query_map(
+            params![namespace, effective_egress, exact_sym, limit as i64],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            },
+        )?;
         for row in rows {
             let (file_path, symbol, kind, display_name, doc_summary) = row?;
             if !seen.insert((file_path.clone(), symbol.clone())) {
                 continue;
             }
-            let rels = collect_outgoing_rels(&mut rel_stmt, &file_path, &symbol)?;
+            let rels = collect_outgoing_rels(&mut rel_stmt, namespace, &file_path, &symbol)?;
             hits.push(CodeContextSymbolHit {
                 file_path,
                 symbol,
@@ -384,7 +444,8 @@ pub fn lookup_scip_symbol_exact_or_query(
     }
 
     if hits.len() < limit {
-        let extra = search_code_symbols(conn, concept, limit - hits.len())?;
+        let extra =
+            search_code_symbols(conn, namespace, effective_egress, concept, limit - hits.len())?;
         for item in extra {
             if seen.insert((item.file_path.clone(), item.symbol.clone())) {
                 hits.push(item);
@@ -408,8 +469,10 @@ mod tests {
         let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
         let conn = pool.acquire().expect("conn");
 
-        upsert_scip_symbol(
+        upsert_scip_symbol_for_namespace(
             &conn,
+            "ns-core",
+            Sensitivity::Shareable,
             &ScipSymbol {
                 file_path: "crates/cortex-core/src/rcu.rs".to_string(),
                 symbol: "rust-analyzer cargo cortex-core 3.4.1 rcu/RcuIndex#".to_string(),
@@ -421,17 +484,26 @@ mod tests {
         .expect("upsert 1");
 
         // Prefix FTS5 match on `rcu` AND CamelCase fallback on `Index`.
-        let by_prefix = search_code_symbols(&conn, "rcu", 4).expect("search rcu");
+        let by_prefix =
+            search_code_symbols(&conn, "ns-core", "cloud_llm", "rcu", 4).expect("search rcu");
         assert_eq!(by_prefix.len(), 1);
         assert_eq!(by_prefix[0].display_name, "RcuIndex");
 
-        let by_inner = search_code_symbols(&conn, "Index", 4).expect("search Index");
+        let by_inner =
+            search_code_symbols(&conn, "ns-core", "cloud_llm", "Index", 4).expect("search Index");
         assert_eq!(by_inner.len(), 1);
         assert_eq!(by_inner[0].display_name, "RcuIndex");
 
+        // Cross-namespace isolation (`#11`): `ns-other` must NOT observe `ns-core` symbols.
+        let cross_ns = search_code_symbols(&conn, "ns-other", "strictly_local", "rcu", 4)
+            .expect("search other ns");
+        assert!(cross_ns.is_empty());
+
         // Update display_name and ensure FTS trigger updates cleanly without duplicate stale hits.
-        upsert_scip_symbol(
+        upsert_scip_symbol_for_namespace(
             &conn,
+            "ns-core",
+            Sensitivity::LocalOnly,
             &ScipSymbol {
                 file_path: "crates/cortex-core/src/rcu.rs".to_string(),
                 symbol: "rust-analyzer cargo cortex-core 3.4.1 rcu/RcuIndex#".to_string(),
@@ -442,7 +514,23 @@ mod tests {
         )
         .expect("upsert update");
 
-        let updated = search_code_symbols(&conn, "snapshotrcu", 4).expect("search updated");
+        // Egress isolation (`#11`): `local_only` hidden from `cloud_llm`, visible in `strictly_local`.
+        let hidden_cloud = search_code_symbols(&conn, "ns-core", "cloud_llm", "snapshotrcu", 4)
+            .expect("cloud hidden");
+        assert!(hidden_cloud.is_empty());
+        let hidden_exact = lookup_scip_symbol_exact_or_query(
+            &conn,
+            "ns-core",
+            "cloud_llm",
+            Some("SnapshotRcuEngine"),
+            "snapshotrcu",
+            4,
+        )
+        .expect("exact hidden");
+        assert!(hidden_exact.is_empty());
+
+        let updated = search_code_symbols(&conn, "ns-core", "strictly_local", "snapshotrcu", 4)
+            .expect("search updated");
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].display_name, "SnapshotRcuEngine");
     }

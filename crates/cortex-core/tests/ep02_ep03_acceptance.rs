@@ -18,7 +18,7 @@
 //! - Locked `eval/sprint2_recall_corpus.json` (`220` TR/EN queries) hybrid `RRF (k=60)` + `2-hop`
 //!   benchmark verifying `MRR@5 >= 0.80` and `0.00` deprecated / provisional / egress / BOLA leakage.
 
-use cortex_core::db::{upsert_scip_relationship, upsert_scip_symbol};
+use cortex_core::db::{upsert_scip_relationship_for_namespace, upsert_scip_symbol_for_namespace};
 use cortex_core::{
     AdrStampError, CALIBRATION_DILEMMAS, ClausePolarity, Constitution, CortexEngine,
     EpistemicStatus, HumanDecideRequest, IngestOrigin, MAX_CONSTITUTION_BYTES, NewEdge, NewNode,
@@ -1084,8 +1084,10 @@ fn ac_03_1_to_03_3_constitution_calibration_steelman_teach_rule_and_socratic() {
             .expect("code_db pool present")
             .acquire()
             .expect("code_db conn");
-        upsert_scip_symbol(
+        upsert_scip_symbol_for_namespace(
             &code_conn,
+            "exo-ns",
+            Sensitivity::LocalOnly,
             &ScipSymbol {
                 file_path: "crates/cortex-core/src/rcu.rs".to_string(),
                 symbol: "rust-analyzer cargo cortex-core 3.3.0 rcu/RcuIndex#compact().".to_string(),
@@ -1095,8 +1097,9 @@ fn ac_03_1_to_03_3_constitution_calibration_steelman_teach_rule_and_socratic() {
             },
         )
         .expect("insert scip symbol");
-        upsert_scip_relationship(
+        upsert_scip_relationship_for_namespace(
             &code_conn,
+            "exo-ns",
             &ScipRelationship {
                 src_file_path: "crates/cortex-core/src/rcu.rs".to_string(),
                 src_symbol: "rust-analyzer cargo cortex-core 3.3.0 rcu/RcuIndex#compact().".to_string(),

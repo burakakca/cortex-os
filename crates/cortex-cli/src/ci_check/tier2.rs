@@ -26,7 +26,12 @@ pub(crate) fn load_tier2_scip_policies(
 ) -> Result<(Vec<ScipPathAssertionRule>, String), (u8, String)> {
     if let Some(policy_dir) = policy_dir_opt {
         if let Err(msg) = verify_policy_dir_no_intermediate_symlink(policy_dir) {
-            return Err((POLICY_TAMPER_DETECTED, msg));
+            let code = if msg.contains("POLICY_TAMPER_DETECTED") {
+                POLICY_TAMPER_DETECTED
+            } else {
+                CORTEX_ERR_SHALLOW_REPO
+            };
+            return Err((code, msg));
         }
         let rules = load_scip_assertions_from_dir_nofollow(policy_dir).map_err(|e| {
             let code = if e.contains("POLICY_TAMPER_DETECTED") {

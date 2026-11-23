@@ -280,6 +280,7 @@ impl CortexCoreBackend {
     pub(crate) fn exec_run_scip(
         &self,
         workspace_root: &Path,
+        authorized_namespace: &str,
         origin_trace_id: Option<&str>,
         req: &RunScipRequest,
     ) -> Result<RunScipResponse, String> {
@@ -305,6 +306,8 @@ impl CortexCoreBackend {
         let ci_env_is_true = std::env::var("CI").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
         let ctx = ScipPipelineContext {
             engine: &self.engine,
+            namespace: authorized_namespace,
+            sensitivity: Sensitivity::LocalOnly,
             workspace_root,
             home_dir: &home_dir,
             cortex_home: &cortex_home,

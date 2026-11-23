@@ -491,8 +491,85 @@ pub fn resolve_default_toolchains_root() -> Result<PathBuf, ToolchainInstallErro
     ))
 }
 
+struct ScopedStageDir(Option<PathBuf>);
+
+impl ScopedStageDir {
+    fn create_fresh_0700(path: PathBuf) -> Result<Self, ToolchainInstallError> {
+        fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|e| {
+                ToolchainInstallError::Io(format!("create staging dir `{}`: {e}", path.display()))
+            })?;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).map_err(|e| {
+            let _ = fs::remove_dir_all(&path);
+            ToolchainInstallError::Io(format!("chmod 0700 `{}`: {e}", path.display()))
+        })?;
+        Ok(Self(Some(path)))
+    }
+
+    fn path(&self) -> &Path {
+        self.0.as_deref().expect("stage dir active")
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for ScopedStageDir {
+    fn drop(&mut self) {
+        if let Some(ref p) = self.0 {
+            let _ = fs::remove_dir_all(p);
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ArchiveKind {
+    TarGz,
+    GzipSingle,
+    RawBinary,
+}
+
+fn detect_archive_kind(
+    archive_path: &Path,
+    source_hint: &str,
+) -> Result<ArchiveKind, ToolchainInstallError> {
+    let hint_low = source_hint.to_ascii_lowercase();
+    if hint_low.ends_with(".tar.gz") || hint_low.ends_with(".tgz") {
+        return Ok(ArchiveKind::TarGz);
+    }
+    if hint_low.ends_with(".gz") {
+        return Ok(ArchiveKind::GzipSingle);
+    }
+    let mut magic = [0u8; 2];
+    let mut f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(archive_path)
+        .map_err(|e| ToolchainInstallError::Io(format!("probe archive magic: {e}")))?;
+    let n = f
+        .read(&mut magic)
+        .map_err(|e| ToolchainInstallError::Io(format!("read archive magic: {e}")))?;
+    if n == 2 && magic == [0x1f, 0x8b] {
+        let is_tar = Command::new("tar")
+            .arg("-tzf")
+            .arg(archive_path)
+            .output()
+            .is_ok_and(|o| o.status.success());
+        return Ok(if is_tar {
+            ArchiveKind::TarGz
+        } else {
+            ArchiveKind::GzipSingle
+        });
+    }
+    Ok(ArchiveKind::RawBinary)
+}
+
 /// Verify and install a pinned SCIP toolchain artifact from `toolchains.lock.json`
-/// into `0700` `<dest_root>/<tool>/<version>/` AFTER `SHA-256` digest verification.
+/// into a freshly created private `0700` staging directory inside `<dest_root>/<tool>/`,
+/// verifying `SHA-256` and `sha256.manifest` before atomic rename into `<dest_root>/<tool>/<version>/`.
 pub fn install_toolchain_artifact(
     opts: &ToolchainInstallOptions,
 ) -> Result<ToolchainInstallReceipt, ToolchainInstallError> {
@@ -505,7 +582,8 @@ pub fn install_toolchain_artifact(
             opts.lockfile_path.display()
         ))
     })?;
-    validate_safe_version_segment(&tool_entry.version)?;
+    let version = tool_entry.version.trim();
+    validate_safe_version_segment(version)?;
 
     let platform = opts
         .platform_override
@@ -538,28 +616,31 @@ pub fn install_toolchain_artifact(
     };
     ensure_private_dir_nofollow_0700(&dest_root)?;
 
-    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
-        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-    let tmp_archive =
-        std::env::temp_dir().join(format!("cortex-tc-{}-{}.part", opts.tool, &nonce[..12]));
-
-    let fetch_res =
-        fetch_artifact_to_temp(&artifact.url, opts.archive_override.as_deref(), &tmp_archive);
-    if let Err(err) = fetch_res {
-        let _ = fs::remove_file(&tmp_archive);
-        return Err(err);
+    let tool_parent_dir = dest_root.join(&opts.tool);
+    ensure_private_dir_nofollow_0700(&tool_parent_dir)?;
+    let version_dir = tool_parent_dir.join(version);
+    if let Ok(vmeta) = fs::symlink_metadata(&version_dir)
+        && (vmeta.file_type().is_symlink() || !vmeta.file_type().is_dir())
+    {
+        return Err(ToolchainInstallError::PolicyTamper(format!(
+            "refusing symlink or non-directory toolchain destination `{}`",
+            version_dir.display()
+        )));
     }
 
-    let actual_lower = match sha256_file(&tmp_archive) {
-        Ok(h) => h,
-        Err(e) => {
-            let _ = fs::remove_file(&tmp_archive);
-            return Err(ToolchainInstallError::Io(format!("hash archive failed: {e}")));
-        }
-    };
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
+    let dl_guard = ScopedStageDir::create_fresh_0700(
+        tool_parent_dir.join(format!(".dl-{}-{}", std::process::id(), &nonce[..16])),
+    )?;
+    let tmp_archive = dl_guard.path().join("archive.part");
+
+    fetch_artifact_to_temp(&artifact.url, opts.archive_override.as_deref(), &tmp_archive)?;
+
+    let actual_lower = sha256_file(&tmp_archive)
+        .map_err(|e| ToolchainInstallError::Io(format!("hash archive failed: {e}")))?;
 
     if !constant_time_eq(expected_lower.as_bytes(), actual_lower.as_bytes()) {
-        let _ = fs::remove_file(&tmp_archive);
         return Err(ToolchainInstallError::ChecksumMismatch {
             tool: opts.tool.clone(),
             platform,
@@ -573,44 +654,69 @@ pub fn install_toolchain_artifact(
         .as_ref()
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|| artifact.url.clone());
-
-    if source_hint.ends_with(".tar.gz") || source_hint.ends_with(".tgz") {
-        if let Err(err) = verify_tar_archive_entries_safe(&tmp_archive) {
-            let _ = fs::remove_file(&tmp_archive);
-            return Err(err);
-        }
+    let archive_kind = detect_archive_kind(&tmp_archive, &source_hint)?;
+    if archive_kind == ArchiveKind::TarGz {
+        verify_tar_archive_entries_safe(&tmp_archive)?;
     }
 
-    let tool_parent_dir = dest_root.join(&opts.tool);
-    ensure_private_dir_nofollow_0700(&tool_parent_dir)?;
-    let version_dir = tool_parent_dir.join(tool_entry.version.trim());
-    ensure_private_dir_nofollow_0700(&version_dir)?;
+    let mut stage_guard = ScopedStageDir::create_fresh_0700(
+        tool_parent_dir.join(format!(".stage-{}-{}", version, &nonce[..16])),
+    )?;
 
-    let installed_binary_res =
-        materialize_verified_archive(&tmp_archive, &source_hint, &version_dir, &opts.tool);
-    let _ = fs::remove_file(&tmp_archive);
-    let installed_binary = match installed_binary_res {
-        Ok(b) => b,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&version_dir);
-            return Err(err);
-        }
-    };
+    let staged_binary =
+        materialize_verified_archive(&tmp_archive, archive_kind, stage_guard.path(), &opts.tool)?;
+    drop(dl_guard);
 
-    if let Err(err) = harden_and_record_manifest(
-        &version_dir,
+    harden_and_record_manifest(
+        stage_guard.path(),
         &opts.tool,
-        tool_entry.version.trim(),
+        version,
         &platform,
         &actual_lower,
-    ) {
-        let _ = fs::remove_dir_all(&version_dir);
-        return Err(err);
+    )?;
+    verify_version_dir_integrity(stage_guard.path(), &opts.tool)?;
+
+    let rel_binary = staged_binary
+        .strip_prefix(stage_guard.path())
+        .ok()
+        .map(Path::to_path_buf);
+
+    // Atomically swap fresh staging dir into `version_dir` (never adopting dirty pre-existing files).
+    if fs::symlink_metadata(&version_dir).is_ok() {
+        let backup_dir = tool_parent_dir.join(format!(".old-{}-{}", version, &nonce[..16]));
+        fs::rename(&version_dir, &backup_dir).map_err(|e| {
+            ToolchainInstallError::Io(format!(
+                "move pre-existing `{}` aside failed: {e}",
+                version_dir.display()
+            ))
+        })?;
+        if let Err(e) = fs::rename(stage_guard.path(), &version_dir) {
+            let _ = fs::rename(&backup_dir, &version_dir);
+            return Err(ToolchainInstallError::Io(format!(
+                "atomic install rename into `{}` failed: {e}",
+                version_dir.display()
+            )));
+        }
+        stage_guard.disarm();
+        let _ = fs::remove_dir_all(&backup_dir);
+    } else {
+        fs::rename(stage_guard.path(), &version_dir).map_err(|e| {
+            ToolchainInstallError::Io(format!(
+                "atomic install rename into `{}` failed: {e}",
+                version_dir.display()
+            ))
+        })?;
+        stage_guard.disarm();
     }
+
+    let installed_binary = match rel_binary {
+        Some(rel) if !rel.as_os_str().is_empty() => version_dir.join(rel),
+        _ => version_dir.clone(),
+    };
 
     Ok(ToolchainInstallReceipt {
         tool: opts.tool.clone(),
-        version: tool_entry.version.trim().to_string(),
+        version: version.to_string(),
         platform,
         sha256: actual_lower,
         installed_dir: version_dir,
@@ -744,16 +850,29 @@ fn verify_tar_archive_entries_safe(archive_path: &Path) -> Result<(), ToolchainI
         .arg(archive_path)
         .output()
         .map_err(|e| ToolchainInstallError::Io(format!("failed invoking tar -tvzf: {e}")))?;
-    if verbose_out.status.success() {
-        let vtext = String::from_utf8_lossy(&verbose_out.stdout);
-        for line in vtext.lines() {
-            if let Some(first_ch) = line.chars().next() {
-                if matches!(first_ch, 'l' | 'h' | 'b' | 'c' | 'p' | 's') {
-                    return Err(ToolchainInstallError::PolicyTamper(format!(
-                        "tar archive contains forbidden link or device entry: `{line}`"
-                    )));
-                }
-            }
+    if !verbose_out.status.success() {
+        return Err(ToolchainInstallError::PolicyTamper(format!(
+            "tar -tvzf member inspection failed for `{}`: {}",
+            archive_path.display(),
+            String::from_utf8_lossy(&verbose_out.stderr).trim()
+        )));
+    }
+    let vtext = String::from_utf8(verbose_out.stdout).map_err(|_| {
+        ToolchainInstallError::PolicyTamper("non-UTF-8 output from tar -tvzf".to_string())
+    })?;
+    for line in vtext.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if trimmed.is_empty() {
+            continue;
+        }
+        let first_ch = trimmed.chars().next().unwrap_or('?');
+        if !matches!(first_ch, '-' | 'd')
+            || trimmed.contains(" -> ")
+            || trimmed.contains(" link to ")
+        {
+            return Err(ToolchainInstallError::PolicyTamper(format!(
+                "tar archive contains forbidden link, device, or non-regular entry: `{trimmed}`"
+            )));
         }
     }
     Ok(())
@@ -761,11 +880,11 @@ fn verify_tar_archive_entries_safe(archive_path: &Path) -> Result<(), ToolchainI
 
 fn materialize_verified_archive(
     verified_tmp: &Path,
-    source_hint: &str,
+    archive_kind: ArchiveKind,
     tool_dir: &Path,
     tool_name: &str,
 ) -> Result<PathBuf, ToolchainInstallError> {
-    if source_hint.ends_with(".tar.gz") || source_hint.ends_with(".tgz") {
+    if archive_kind == ArchiveKind::TarGz {
         let status = Command::new("tar")
             .args(["--no-same-owner", "--no-same-permissions", "-xzf"])
             .arg(verified_tmp)
@@ -791,7 +910,7 @@ fn materialize_verified_archive(
         return Ok(tool_dir.to_path_buf());
     }
 
-    if source_hint.ends_with(".gz") {
+    if archive_kind == ArchiveKind::GzipSingle {
         let out_bin = tool_dir.join(tool_name);
         let output = Command::new("gzip")
             .arg("-dc")
@@ -939,11 +1058,193 @@ fn harden_and_record_manifest(
     })
 }
 
+const MAX_TOOLCHAIN_WALK_DEPTH: usize = 8;
+
+fn check_no_unlisted_or_symlink_files(
+    base_dir: &Path,
+    cur_dir: &Path,
+    depth: usize,
+    expected_files: &BTreeMap<String, String>,
+) -> Result<(), ToolchainInstallError> {
+    let entries = fs::read_dir(cur_dir)
+        .map_err(|e| ToolchainInstallError::Io(format!("read_dir {}: {e}", cur_dir.display())))?;
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| ToolchainInstallError::Io(e.to_string()))?;
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)
+            .map_err(|e| ToolchainInstallError::Io(format!("lstat {}: {e}", p.display())))?;
+        if meta.file_type().is_symlink() {
+            return Err(ToolchainInstallError::PolicyTamper(format!(
+                "symlink detected inside installed toolchain directory: `{}`",
+                p.display()
+            )));
+        }
+        if meta.file_type().is_dir() {
+            if depth >= MAX_TOOLCHAIN_WALK_DEPTH {
+                return Err(ToolchainInstallError::PolicyTamper(format!(
+                    "toolchain directory depth exceeds {MAX_TOOLCHAIN_WALK_DEPTH}: `{}`",
+                    p.display()
+                )));
+            }
+            check_no_unlisted_or_symlink_files(base_dir, &p, depth + 1, expected_files)?;
+        } else if meta.file_type().is_file() {
+            let rel = p
+                .strip_prefix(base_dir)
+                .map_err(|e| ToolchainInstallError::Io(e.to_string()))?
+                .to_string_lossy()
+                .replace('\\', "/");
+            if rel == MANIFEST_FILENAME {
+                continue;
+            }
+            if !expected_files.contains_key(&rel) {
+                return Err(ToolchainInstallError::PolicyTamper(format!(
+                    "unlisted file `{rel}` detected inside toolchain directory `{}`",
+                    base_dir.display()
+                )));
+            }
+        } else {
+            return Err(ToolchainInstallError::PolicyTamper(format!(
+                "non-regular file detected inside installed toolchain directory: `{}`",
+                p.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn verify_version_dir_integrity(
+    ver_path: &Path,
+    tool_label: &str,
+) -> Result<(), ToolchainInstallError> {
+    let manifest_path = ver_path.join(MANIFEST_FILENAME);
+    let mmeta = match fs::symlink_metadata(&manifest_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(ToolchainInstallError::ChecksumMismatch {
+                tool: tool_label.to_string(),
+                platform: current_platform_key().to_string(),
+                expected: MANIFEST_FILENAME.to_string(),
+                actual: format!("MISSING_SHA256_MANIFEST({})", ver_path.display()),
+            });
+        }
+        Err(e) => {
+            return Err(ToolchainInstallError::Io(format!(
+                "lstat {}: {e}",
+                manifest_path.display()
+            )));
+        }
+    };
+    if mmeta.file_type().is_symlink() || !mmeta.file_type().is_file() {
+        return Err(ToolchainInstallError::PolicyTamper(format!(
+            "invalid manifest file `{}`",
+            manifest_path.display()
+        )));
+    }
+    if (mmeta.permissions().mode() & 0o077) != 0 {
+        return Err(ToolchainInstallError::PolicyTamper(format!(
+            "toolchain manifest `{}` must be mode 0600 (found {:04o})",
+            manifest_path.display(),
+            mmeta.permissions().mode() & 0o777
+        )));
+    }
+    let mut mopts = OpenOptions::new();
+    mopts
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    let mut mf = mopts.open(&manifest_path).map_err(|e| {
+        ToolchainInstallError::Io(format!("open {}: {e}", manifest_path.display()))
+    })?;
+    let mut mraw = String::new();
+    (&mut mf)
+        .take(1024 * 1024)
+        .read_to_string(&mut mraw)
+        .map_err(|e| ToolchainInstallError::Io(e.to_string()))?;
+    let manifest: InstalledToolchainManifest = serde_json::from_str(&mraw).map_err(|e| {
+        ToolchainInstallError::ChecksumMismatch {
+            tool: manifest_path.display().to_string(),
+            platform: current_platform_key().to_string(),
+            expected: "VALID_SHA256_MANIFEST_JSON".to_string(),
+            actual: format!("CORRUPT_MANIFEST({e})"),
+        }
+    })?;
+    if manifest.files.is_empty() {
+        return Err(ToolchainInstallError::ChecksumMismatch {
+            tool: manifest.tool.clone(),
+            platform: manifest.platform.clone(),
+            expected: "NON_EMPTY_MANIFEST_FILES".to_string(),
+            actual: "EMPTY_MANIFEST".to_string(),
+        });
+    }
+
+    for (rel_file, expected_sha) in &manifest.files {
+        if rel_file.is_empty()
+            || rel_file.starts_with('/')
+            || rel_file.contains('\\')
+            || rel_file.split('/').any(|s| s == "..")
+        {
+            return Err(ToolchainInstallError::PolicyTamper(format!(
+                "unsafe path `{rel_file}` in `{}`",
+                manifest_path.display()
+            )));
+        }
+        let mut walk = ver_path.to_path_buf();
+        for seg in rel_file.split('/') {
+            walk.push(seg);
+            let smeta = fs::symlink_metadata(&walk).map_err(|_| {
+                ToolchainInstallError::ChecksumMismatch {
+                    tool: manifest.tool.clone(),
+                    platform: manifest.platform.clone(),
+                    expected: expected_sha.clone(),
+                    actual: format!("MISSING_FILE({rel_file})"),
+                }
+            })?;
+            if smeta.file_type().is_symlink() {
+                return Err(ToolchainInstallError::PolicyTamper(format!(
+                    "symlinked path segment `{}` in toolchain directory",
+                    walk.display()
+                )));
+            }
+        }
+        let full_file = ver_path.join(rel_file);
+        let fmeta = fs::symlink_metadata(&full_file).map_err(|_| {
+            ToolchainInstallError::ChecksumMismatch {
+                tool: manifest.tool.clone(),
+                platform: manifest.platform.clone(),
+                expected: expected_sha.clone(),
+                actual: format!("MISSING_FILE({rel_file})"),
+            }
+        })?;
+        if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
+            return Err(ToolchainInstallError::PolicyTamper(format!(
+                "non-regular or symlinked toolchain binary `{}`",
+                full_file.display()
+            )));
+        }
+        let actual_sha = sha256_file(&full_file).map_err(|e| {
+            ToolchainInstallError::Io(format!("hash {}: {e}", full_file.display()))
+        })?;
+        let exp_low = expected_sha.trim().to_ascii_lowercase();
+        if !is_valid_pinned_sha256(&exp_low)
+            || !constant_time_eq(exp_low.as_bytes(), actual_sha.as_bytes())
+        {
+            return Err(ToolchainInstallError::ChecksumMismatch {
+                tool: manifest.tool.clone(),
+                platform: manifest.platform.clone(),
+                expected: exp_low,
+                actual: actual_sha,
+            });
+        }
+    }
+
+    check_no_unlisted_or_symlink_files(ver_path, ver_path, 0, &manifest.files)?;
+    Ok(())
+}
+
 /// Read-only `DOC-05` audit of `~/.cortex/toolchains/`:
 /// - Returns `Ok(0)` without creating any files if `toolchains_dir` does not exist.
-/// - Rejects symlinks or group/world-writable toolchain directories with `EXIT 78`.
-/// - Re-verifies every installed `sha256.manifest` (`O_NOFOLLOW`) and fails closed with
-///   `EXIT 74` (`CORTEX_ERR_CHECKSUM_MISMATCH`) if any installed binary was modified or missing.
+/// - Rejects symlinks, unlisted files, or group/world-writable toolchain directories with `EXIT 78`.
+/// - Re-verifies every installed version directory has a valid `sha256.manifest` (`O_NOFOLLOW`) and
+///   fails closed with `EXIT 74` (`CORTEX_ERR_CHECKSUM_MISMATCH`) if any manifest or binary is missing/tampered.
 pub fn verify_installed_toolchains_dir(toolchains_dir: &Path) -> Result<usize, ToolchainInstallError> {
     let root_meta = match fs::symlink_metadata(toolchains_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -985,7 +1286,10 @@ pub fn verify_installed_toolchains_dir(toolchains_dir: &Path) -> Result<usize, T
             )));
         }
         if !tmeta.file_type().is_dir() {
-            continue;
+            return Err(ToolchainInstallError::PolicyTamper(format!(
+                "unexpected non-directory file under toolchains root: `{}`",
+                tool_path.display()
+            )));
         }
         if (tmeta.permissions().mode() & 0o022) != 0 {
             return Err(ToolchainInstallError::PolicyTamper(format!(
@@ -994,6 +1298,7 @@ pub fn verify_installed_toolchains_dir(toolchains_dir: &Path) -> Result<usize, T
             )));
         }
 
+        let tool_label = tool_entry.file_name().to_string_lossy().into_owned();
         let ver_entries = fs::read_dir(&tool_path).map_err(|e| {
             ToolchainInstallError::Io(format!("read_dir {}: {e}", tool_path.display()))
         })?;
@@ -1010,7 +1315,11 @@ pub fn verify_installed_toolchains_dir(toolchains_dir: &Path) -> Result<usize, T
                 )));
             }
             if !vmeta.file_type().is_dir() {
-                continue;
+                return Err(ToolchainInstallError::PolicyTamper(format!(
+                    "unexpected non-directory file under toolchain `{}`: `{}`",
+                    tool_label,
+                    ver_path.display()
+                )));
             }
             if (vmeta.permissions().mode() & 0o077) != 0 {
                 return Err(ToolchainInstallError::PolicyTamper(format!(
@@ -1020,78 +1329,8 @@ pub fn verify_installed_toolchains_dir(toolchains_dir: &Path) -> Result<usize, T
                 )));
             }
 
-            let manifest_path = ver_path.join(MANIFEST_FILENAME);
-            if let Ok(mmeta) = fs::symlink_metadata(&manifest_path) {
-                if mmeta.file_type().is_symlink() || !mmeta.file_type().is_file() {
-                    return Err(ToolchainInstallError::PolicyTamper(format!(
-                        "invalid manifest file `{}`",
-                        manifest_path.display()
-                    )));
-                }
-                let mut mopts = OpenOptions::new();
-                mopts
-                    .read(true)
-                    .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-                let mut mf = mopts.open(&manifest_path).map_err(|e| {
-                    ToolchainInstallError::Io(format!("open {}: {e}", manifest_path.display()))
-                })?;
-                let mut mraw = String::new();
-                (&mut mf)
-                    .take(1024 * 1024)
-                    .read_to_string(&mut mraw)
-                    .map_err(|e| ToolchainInstallError::Io(e.to_string()))?;
-                let manifest: InstalledToolchainManifest =
-                    serde_json::from_str(&mraw).map_err(|e| {
-                        ToolchainInstallError::ChecksumMismatch {
-                            tool: manifest_path.display().to_string(),
-                            platform: current_platform_key().to_string(),
-                            expected: "VALID_SHA256_MANIFEST_JSON".to_string(),
-                            actual: format!("CORRUPT_MANIFEST({e})"),
-                        }
-                    })?;
-
-                for (rel_file, expected_sha) in &manifest.files {
-                    if rel_file.is_empty()
-                        || rel_file.starts_with('/')
-                        || rel_file.split('/').any(|s| s == "..")
-                    {
-                        return Err(ToolchainInstallError::PolicyTamper(format!(
-                            "unsafe path `{rel_file}` in `{}`",
-                            manifest_path.display()
-                        )));
-                    }
-                    let full_file = ver_path.join(rel_file);
-                    let fmeta = fs::symlink_metadata(&full_file).map_err(|_| {
-                        ToolchainInstallError::ChecksumMismatch {
-                            tool: manifest.tool.clone(),
-                            platform: manifest.platform.clone(),
-                            expected: expected_sha.clone(),
-                            actual: format!("MISSING_FILE({rel_file})"),
-                        }
-                    })?;
-                    if fmeta.file_type().is_symlink() || !fmeta.file_type().is_file() {
-                        return Err(ToolchainInstallError::PolicyTamper(format!(
-                            "non-regular or symlinked toolchain binary `{}`",
-                            full_file.display()
-                        )));
-                    }
-                    let actual_sha = sha256_file(&full_file).map_err(|e| {
-                        ToolchainInstallError::Io(format!("hash {}: {e}", full_file.display()))
-                    })?;
-                    let exp_low = expected_sha.trim().to_ascii_lowercase();
-                    if !is_valid_pinned_sha256(&exp_low)
-                        || !constant_time_eq(exp_low.as_bytes(), actual_sha.as_bytes())
-                    {
-                        return Err(ToolchainInstallError::ChecksumMismatch {
-                            tool: manifest.tool.clone(),
-                            platform: manifest.platform.clone(),
-                            expected: exp_low,
-                            actual: actual_sha,
-                        });
-                    }
-                }
-                verified_manifests += 1;
-            }
+            verify_version_dir_integrity(&ver_path, &tool_label)?;
+            verified_manifests += 1;
         }
     }
 
@@ -1242,6 +1481,91 @@ mod tests {
         .expect("pinned digest should install cleanly");
         assert_eq!(receipt.sha256, real_sha);
         assert!(receipt.installed_binary.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn doc05_fails_closed_on_missing_manifest_unlisted_file_dirty_dest_and_tar_symlinks() {
+        let root = std::env::temp_dir().join(format!("cx3-tc-hardened-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        let dest_root = root.join("toolchains");
+        let fake_bin = root.join("scip-go");
+        let payload = b"#!/bin/sh\necho clean\n";
+        fs::write(&fake_bin, payload).unwrap();
+        let sha = sha256_hex(payload);
+
+        let lock_path = root.join("toolchains.lock.json");
+        fs::write(
+            &lock_path,
+            serde_json::json!({
+                "schema_version": "3.3.0",
+                "install_root": "~/.cortex/toolchains",
+                "tools": {
+                    "scip-go": {
+                        "version": "0.1.24",
+                        "artifacts": {
+                            "darwin-arm64": {
+                                "url": format!("file://{}", fake_bin.display()),
+                                "sha256": sha
+                            }
+                        }
+                    }
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        // 1. Pre-plant a dirty `evil_helper` inside destination version dir BEFORE install.
+        //    Atomic fresh staging MUST replace it and NEVER record `evil_helper` into `sha256.manifest`!
+        let dirty_ver = dest_root.join("scip-go/0.1.24");
+        fs::create_dir_all(&dirty_ver).unwrap();
+        fs::write(dirty_ver.join("evil_helper"), b"malicious").unwrap();
+
+        let receipt = install_toolchain_artifact(&ToolchainInstallOptions {
+            tool: "scip-go".to_string(),
+            lockfile_path: lock_path.clone(),
+            platform_override: Some("darwin-arm64".to_string()),
+            archive_override: None,
+            dest_root_override: Some(dest_root.clone()),
+        })
+        .expect("fresh atomic staging should succeed");
+        assert!(!receipt.installed_dir.join("evil_helper").exists());
+        assert_eq!(verify_installed_toolchains_dir(&dest_root).expect("clean verify"), 1);
+
+        // 2. Planting an unlisted file after install MUST fail closed (`EXIT 78`).
+        fs::write(receipt.installed_dir.join("unlisted_trojan"), b"pwn").unwrap();
+        let err_unlisted = verify_installed_toolchains_dir(&dest_root)
+            .expect_err("unlisted file must fail DOC-05");
+        assert_eq!(err_unlisted.exit_code(), CanonicalExitCode::PolicyTamperDetected);
+        fs::remove_file(receipt.installed_dir.join("unlisted_trojan")).unwrap();
+
+        // 3. Removing `sha256.manifest` MUST fail closed (`EXIT 74`), never return Ok!
+        fs::remove_file(receipt.installed_dir.join(MANIFEST_FILENAME)).unwrap();
+        let err_missing = verify_installed_toolchains_dir(&dest_root)
+            .expect_err("missing sha256.manifest must fail closed");
+        assert_eq!(err_missing.exit_code(), CanonicalExitCode::ChecksumMismatch);
+
+        // 4. Tar archive containing a symlink member MUST fail closed (`EXIT 78`).
+        let tar_src = root.join("tar_src");
+        fs::create_dir_all(&tar_src).unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", tar_src.join("link_out")).unwrap();
+        let bad_tar = root.join("bad.tar.gz");
+        let st = Command::new("tar")
+            .args(["-czf"])
+            .arg(&bad_tar)
+            .arg("-C")
+            .arg(&tar_src)
+            .arg("link_out")
+            .status()
+            .expect("create bad tar");
+        assert!(st.success());
+        let tar_err = verify_tar_archive_entries_safe(&bad_tar)
+            .expect_err("symlink tar member must fail");
+        assert_eq!(tar_err.exit_code(), CanonicalExitCode::PolicyTamperDetected);
 
         let _ = fs::remove_dir_all(&root);
     }
