@@ -7,6 +7,7 @@ use serde_json::Value;
 
 const INLINE_SUPPRESS_TOK_CORTEX: &str = concat!("cortex-", "ignore");
 const INLINE_SUPPRESS_TOK_AST_GREP: &str = concat!("ast-grep-", "ignore");
+const MAX_JSON_COLLECT_DEPTH: usize = 8;
 
 /// Extract the command line string from `run_command`-style tool arguments
 /// (`"CommandLine" | "command" | "cmd" | "script"`).
@@ -46,34 +47,19 @@ fn parse_patch_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
     Some((parse_patch_hunk_range_count(old_spec)?, parse_patch_hunk_range_count(new_spec)?))
 }
 
-fn is_diff_p1_strip_prefix(prefix: &str) -> bool {
-    (prefix.len() == 1 && prefix.as_bytes()[0].is_ascii_alphanumeric())
-        || matches!(prefix, "old" | "new" | "orig" | "before" | "after")
-}
-
 fn push_patch_path(paths: &mut Vec<String>, hdr: &str, allow_p1_strip: bool) {
     let trimmed = hdr.trim();
     if trimmed.is_empty() || trimmed == "/dev/null" {
         return;
     }
-    if allow_p1_strip
-        && let Some(stripped) = trimmed.strip_prefix("a/").or_else(|| trimmed.strip_prefix("b/"))
-    {
-        if !stripped.is_empty() && !paths.iter().any(|p| p == stripped) {
-            paths.push(stripped.to_string());
-        }
-        return;
-    }
     if !paths.iter().any(|p| p == trimmed) {
         paths.push(trimmed.to_string());
     }
-    // Check `-p1` stripped path ONLY on unified diff headers with git mnemonic / synthetic prefixes
-    // (`i/`, `w/`, `c/`, `o/`, `1/`, `2/`, `old/`, `new/`, ...) so `apply_patch` `*** Update File:
-    // src/profiles/...` does not falsely trip root-anchored protected directories.
+    // Check `-p1` stripped path for ANY non-absolute `prefix/rest` on unified diff headers
+    // (`--- `, `+++ `, `diff --git `) while keeping `*** Update File: ...` unstripped (`allow_p1_strip = false`).
     if allow_p1_strip
         && !trimmed.starts_with(['/', '~'])
-        && let Some((prefix, rest)) = trimmed.split_once('/')
-        && is_diff_p1_strip_prefix(prefix)
+        && let Some((_, rest)) = trimmed.split_once('/')
         && !rest.is_empty()
         && !paths.iter().any(|p| p == rest)
     {
@@ -90,26 +76,11 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
     for raw_line in patch_text.lines() {
         let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
         if rem_old > 0 || rem_new > 0 {
-            if line.starts_with('\\') {
-                continue;
-            }
-            if line.starts_with('+') && rem_new > 0 {
-                rem_new -= 1;
-                continue;
-            }
-            if line.starts_with('-') && rem_old > 0 {
-                rem_old -= 1;
-                continue;
-            }
-            if line.starts_with(' ') && rem_old > 0 && rem_new > 0 {
-                rem_old -= 1;
-                rem_new -= 1;
-                continue;
-            }
-            if line.starts_with("diff --git ") || line.starts_with("@@ -") {
-                rem_old = 0;
-                rem_new = 0;
-            }
+            if line.starts_with('\\') { continue; }
+            if line.starts_with('+') && rem_new > 0 { rem_new -= 1; continue; }
+            if line.starts_with('-') && rem_old > 0 { rem_old -= 1; continue; }
+            if line.starts_with(' ') && rem_old > 0 && rem_new > 0 { rem_old -= 1; rem_new -= 1; continue; }
+            if line.starts_with("diff --git ") || line.starts_with("@@ -") { rem_old = 0; rem_new = 0; }
         }
         if let Some((old_cnt, new_cnt)) = parse_patch_unified_hunk_counts(line) {
             rem_old = old_cnt;
@@ -124,6 +95,9 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
                 );
             }
             push_patch_path(&mut paths, hdr, true);
+            if let Some(first_tok) = hdr.split_whitespace().next() && first_tok != hdr.trim() {
+                push_patch_path(&mut paths, first_tok, true);
+            }
             continue;
         }
         if let Some(rest) = line.strip_prefix("diff --git ") {
@@ -161,6 +135,77 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
     Ok(paths)
 }
 
+fn collect_inner<'a>(
+    val: &'a Value,
+    depth: usize,
+    targets: &mut Vec<&'a str>,
+    dir_targets: &mut Vec<&'a str>,
+    contents: &mut Vec<&'a str>,
+    patch_texts: &mut Vec<&'a str>,
+) {
+    if depth > MAX_JSON_COLLECT_DEPTH {
+        return;
+    }
+    match val {
+        Value::Array(arr) => {
+            for item in arr {
+                collect_inner(item, depth + 1, targets, dir_targets, contents, patch_texts);
+            }
+        }
+        Value::Object(map) => {
+            for (k, v) in map {
+                let ks = k.as_str();
+                if let Some(s) = v.as_str() {
+                    if matches!(
+                        ks,
+                        "Path" | "TargetFile" | "FilePath" | "file_path" | "target_file" | "path"
+                            | "filePath" | "filename" | "file" | "notebook_path" | "AbsolutePath"
+                            | "TargetPath" | "source" | "destination" | "dest" | "src_path"
+                            | "dest_path" | "old_path" | "new_path" | "uri"
+                    ) && !s.trim().is_empty()
+                    {
+                        targets.push(s);
+                    }
+                    if matches!(
+                        ks,
+                        "dir_path" | "directory" | "cwd_override" | "dirPath" | "folder"
+                            | "SearchPath" | "DirectoryPath"
+                    ) && !s.trim().is_empty()
+                    {
+                        dir_targets.push(s);
+                    }
+                    if matches!(
+                        ks,
+                        "Content" | "Replacement" | "ReplacementContent" | "content"
+                            | "replacement" | "new_str" | "new_string" | "newString"
+                            | "new_source" | "newText" | "CodeContent" | "patch" | "patchText"
+                            | "diff" | "unified_diff"
+                    ) {
+                        contents.push(s);
+                    }
+                    if matches!(ks, "patch" | "patchText" | "diff" | "unified_diff")
+                        && !s.trim().is_empty()
+                    {
+                        patch_texts.push(s);
+                    }
+                } else if let Value::Array(arr) = v {
+                    if matches!(ks, "paths" | "files" | "file_paths" | "target_files") {
+                        for item in arr {
+                            if let Some(s) = item.as_str() && !s.trim().is_empty() {
+                                targets.push(s);
+                            }
+                        }
+                    }
+                    collect_inner(v, depth + 1, targets, dir_targets, contents, patch_texts);
+                } else if v.is_object() {
+                    collect_inner(v, depth + 1, targets, dir_targets, contents, patch_texts);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 pub fn collect_file_targets_and_contents<'a>(
     args: &'a Value,
     targets: &mut Vec<&'a str>,
@@ -168,44 +213,5 @@ pub fn collect_file_targets_and_contents<'a>(
     contents: &mut Vec<&'a str>,
     patch_texts: &mut Vec<&'a str>,
 ) {
-    for key in [
-        "Path", "TargetFile", "FilePath", "file_path", "target_file", "path", "filePath",
-        "notebook_path",
-    ] {
-        if let Some(s) = args.get(key).and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            targets.push(s);
-        }
-    }
-    for key in ["dir_path", "directory", "cwd_override"] {
-        if let Some(s) = args.get(key).and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            dir_targets.push(s);
-        }
-    }
-    for key in [
-        "Content", "Replacement", "ReplacementContent", "content", "replacement", "new_str",
-        "new_string", "newString", "new_source", "newText", "CodeContent", "patch", "patchText",
-        "diff", "unified_diff",
-    ] {
-        if let Some(s) = args.get(key).and_then(Value::as_str) {
-            contents.push(s);
-        }
-    }
-    for key in ["patch", "patchText", "diff", "unified_diff"] {
-        if let Some(s) = args.get(key).and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            patch_texts.push(s);
-        }
-    }
-    for arr_key in ["ReplacementChunks", "edits", "changes", "files"] {
-        if let Some(arr) = args.get(arr_key).and_then(Value::as_array) {
-            for item in arr {
-                collect_file_targets_and_contents(item, targets, dir_targets, contents, patch_texts);
-            }
-        }
-    }
+    collect_inner(args, 0, targets, dir_targets, contents, patch_texts);
 }

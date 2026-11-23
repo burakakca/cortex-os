@@ -26,8 +26,8 @@ pub(super) fn stateless_marker_dirs() -> Vec<PathBuf> {
     let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     [
         env_dir("CORTEX_HOME").map(|p| p.join("run").join("dedup")),
-        env_dir("XDG_RUNTIME_DIR").map(|p| p.join("cortex-dedup")),
         env_dir("HOME").map(|p| p.join(".cortex").join("run").join("dedup")),
+        env_dir("XDG_RUNTIME_DIR").map(|p| p.join("cortex-dedup")),
         Some(std::env::temp_dir().join(format!("cortex-dedup-{euid}"))),
         Some(std::env::temp_dir()),
     ]
@@ -42,6 +42,14 @@ pub(super) fn stateless_scope_prefix(ws: &Path, session: &str) -> String {
     h.update(canonical_ws.to_string_lossy().as_bytes());
     h.update(b"\0");
     h.update(session.as_bytes());
+    if let Some(trace) = std::env::var("CORTEX_ORIGIN_TRACE_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+    {
+        h.update(b"\0");
+        h.update(trace.as_bytes());
+    }
     h.finalize().to_hex().as_str()[..24].to_string()
 }
 

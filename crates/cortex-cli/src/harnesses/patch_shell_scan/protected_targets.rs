@@ -8,17 +8,21 @@ use super::cmd_classifier::{
     ArgRole, CommandCursor, cmd_base_lower, is_awk_cmd, is_bypass_interpreter,
     is_inline_code_interpreter, is_sed_cmd, is_shell_interpreter, summarize_commands,
 };
+use super::deobfuscate::{
+    collapse_script_string_concats, deobfuscate_variants, glob_matches_protected_target,
+    is_exec_env_var,
+};
 use super::governance_bypass::outer_cmd_subst_span;
 use super::home_env::{
-    deobfuscate_variants, is_benign_system_token, is_benign_user_toolchain_rel, is_http_url,
-    is_safe_dev_env_assign, match_home_env, normalize_home_env_token,
+    check_home_env_path, has_inner_shell_delims, is_benign_system_token, is_http_url,
+    is_real_abs_in_script, is_safe_dev_env_assign, looks_like_shell_path, match_home_env,
+    strip_file_uri,
 };
 use super::payload_and_patch::contains_inline_suppression_comment;
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
 use crate::harnesses::path_policy::{
-    PathContext, is_protected_governance_path_ctx, is_protected_segments,
-    is_secret_or_external_path_ctx,
+    PathContext, is_protected_governance_path_ctx, is_secret_or_external_path_ctx,
 };
 use std::path::Path;
 
@@ -40,156 +44,113 @@ impl ShellScanOutcome {
         if self.target_hit.is_none() { self.target_hit = Some(ShellTargetHit { rule_id, matched_token: tok }); }
     }
 
+    fn set_hit(&mut self, hit: ShellTargetHit) {
+        if self.target_hit.is_none() { self.target_hit = Some(hit); }
+    }
+
     fn set_home(&mut self, pat: String) {
         if self.home_env_hit.is_none() { self.home_env_hit = Some(pat); }
     }
 }
 
-fn looks_like_shell_path(s: &str) -> bool {
-    s.contains(['/', '\\'])
-        || s.starts_with(['.', '~', '_'])
-        || matches!(
-            s.to_ascii_lowercase().as_str(),
-            "gemini.md" | "agents.md" | "claude.md" | "opencode.json" | "opencode.jsonc"
-                | "gemini-extension.json" | "toolchains.lock.json" | "profiles" | "scripts"
-                | "toolchains"
-        )
-}
-
-fn strip_file_uri(cand: &str) -> &str {
-    if cand.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"file://")) {
-        &cand[7..]
-    } else {
-        cand
-    }
-}
-
-fn check_single<'a>(cand: &'a str, is_cmd: bool, ro: bool, ctx: &PathContext<'_>) -> Option<&'a str> {
+fn check_single(cand: &str, is_cmd: bool, ro: bool, allow_glob: bool, ctx: &PathContext<'_>) -> Option<String> {
     let trimmed = cand.trim();
     if (!trimmed.is_empty() && trimmed.bytes().all(|b| b == b'\\')) || is_benign_system_token(cand, is_cmd, ctx) {
         return None;
     }
+    if let Some(hit) = check_home_env_path(cand, is_cmd, ctx) {
+        return Some(hit);
+    }
     let norm = strip_file_uri(cand);
+    if allow_glob && glob_matches_protected_target(norm, ro) {
+        return Some(norm.to_string());
+    }
     if !looks_like_shell_path(norm) {
         return None;
     }
     let denied = if ro { is_secret_or_external_path_ctx(norm, ctx) } else { is_protected_governance_path_ctx(norm, ctx) };
-    denied.then_some(norm)
+    denied.then(|| norm.to_string())
 }
 
-fn check_val(val: &str, is_cmd: bool, ro: bool, ctx: &PathContext<'_>) -> Option<String> {
-    if val.is_empty() || is_http_url(val) {
-        return None;
-    }
-    if let Some(hit) = check_single(val, is_cmd, ro, ctx) { return Some(hit.to_string()); }
+fn check_val(val: &str, is_cmd: bool, ro: bool, allow_glob: bool, ctx: &PathContext<'_>) -> Option<String> {
+    if val.is_empty() || is_http_url(val) { return None; }
+    if let Some(hit) = check_single(val, is_cmd, ro, allow_glob, ctx) { return Some(hit); }
     if let Some(a) = val.strip_prefix('@').or_else(|| val.strip_prefix('<'))
-        && let Some(hit) = check_single(a, false, ro, ctx)
+        && let Some(hit) = check_single(a, false, ro, allow_glob, ctx)
     {
-        return Some(hit.to_string());
+        return Some(hit);
     }
-    if let Some((_, rhs)) = val.split_once('=') && let Some(hit) = check_val(rhs, false, ro, ctx) {
+    if let Some((_, rhs)) = val.split_once('=') && let Some(hit) = check_val(rhs, false, ro, allow_glob, ctx) {
         return Some(hit);
     }
     if let Some((_, rhs)) = val.rsplit_once('@') && !rhs.is_empty()
-        && let Some(hit) = check_single(rhs, false, ro, ctx)
+        && let Some(hit) = check_single(rhs, false, ro, allow_glob, ctx)
     {
-        return Some(hit.to_string());
+        return Some(hit);
     }
     None
 }
 
-fn check_token(tok: &str, is_cmd: bool, ro: bool, ctx: &PathContext<'_>) -> Option<String> {
+fn check_token(tok: &str, is_cmd: bool, ro: bool, allow_glob: bool, ctx: &PathContext<'_>) -> Option<String> {
     if tok.is_empty() || is_http_url(tok) { return None; }
     if tok.starts_with("--") {
-        return tok.split_once('=').and_then(|(_, v)| check_val(v, false, ro, ctx));
+        return tok.split_once('=').and_then(|(_, v)| check_val(v, false, ro, allow_glob, ctx));
     }
     if let Some(after_dash) = tok.strip_prefix('-') {
-        if after_dash.len() > 1 && after_dash.as_bytes()[0].is_ascii_alphanumeric() {
-            let single = &after_dash[1..];
-            if let Some(hit) = check_val(single, false, ro, ctx) { return Some(hit); }
-            let cluster = after_dash.trim_start_matches(|c: char| c.is_ascii_alphabetic());
-            if !cluster.is_empty() && cluster != single
-                && let Some(hit) = check_val(cluster, false, ro, ctx)
-            {
-                return Some(hit);
-            }
+        let bytes = after_dash.as_bytes();
+        for k in 1..bytes.len().min(9) {
+            if !bytes[k - 1].is_ascii_alphanumeric() { break; }
+            if let Some(hit) = check_val(&after_dash[k..], false, ro, allow_glob, ctx) { return Some(hit); }
         }
         return None;
     }
-    check_val(tok, is_cmd, ro, ctx)
+    check_val(tok, is_cmd, ro, allow_glob, ctx)
 }
 
-fn has_inner_shell_delims(s: &str) -> bool {
-    s.chars().any(|c| {
-        c.is_whitespace()
-            || matches!(c, ';' | '|' | '&' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '\'' | '"' | '<' | '>')
-    })
-}
-
-fn check_word(word: &ShellWord, ro: bool, cwd_home: bool, ctx: &PathContext<'_>) -> Option<String> {
+fn check_word(word: &ShellWord, ro: bool, cwd_home: bool, ctx: &PathContext<'_>) -> Option<ShellTargetHit> {
+    let prot = |tok: String| ShellTargetHit { rule_id: "guard.shell.protected-target", matched_token: tok };
     if cwd_home && !word.is_cmd_pos && !word.assembled.starts_with(['-', '/']) {
         let rel = format!("~/{}", word.assembled.trim_start_matches("./"));
-        if is_secret_or_external_path_ctx(&rel, ctx) {
-            return Some(word.assembled.clone());
+        if is_secret_or_external_path_ctx(&rel, ctx) { return Some(prot(word.assembled.clone())); }
+    }
+    let allow_glob = word.has_unquoted_glob;
+    if let Some(hit) = check_token(&word.assembled, word.is_cmd_pos, ro, allow_glob, ctx) { return Some(prot(hit)); }
+    if word.raw != word.assembled && let Some(hit) = check_token(&word.raw, word.is_cmd_pos, ro, allow_glob, ctx) {
+        return Some(prot(hit));
+    }
+    let deob = deobfuscate_variants(&word.assembled);
+    if word.has_unquoted_brace && deob.overflow && !is_http_url(&word.assembled) {
+        return Some(ShellTargetHit { rule_id: "guard.shell.obfuscated-glob", matched_token: word.assembled.clone() });
+    }
+    for v in &deob.variants {
+        if let Some(hit) = check_token(v, word.is_cmd_pos, ro, allow_glob, ctx) { return Some(prot(hit)); }
+        if cwd_home && !word.is_cmd_pos && !v.starts_with(['-', '/'])
+            && is_secret_or_external_path_ctx(&format!("~/{}", v.trim_start_matches("./")), ctx)
+        {
+            return Some(prot(word.assembled.clone()));
         }
-    }
-    let norm_env = normalize_home_env_token(&word.assembled);
-    for pfx in ["$home/", "${home}/"] {
-        if let Some(rest) = norm_env.strip_prefix(pfx) {
-            if word.is_cmd_pos && !rest.contains("..") && is_benign_user_toolchain_rel(rest) {
-                return None;
-            }
-            if is_secret_or_external_path_ctx(&format!("~/{rest}"), ctx) {
-                return Some(word.assembled.clone());
-            }
-        }
-    }
-    if let Some(hit) = check_token(&word.assembled, word.is_cmd_pos, ro, ctx) { return Some(hit); }
-    if word.raw != word.assembled && let Some(hit) = check_token(&word.raw, word.is_cmd_pos, ro, ctx) {
-        return Some(hit);
-    }
-    if let Some(hit) = deobfuscate_variants(&word.assembled)
-        .into_iter()
-        .find_map(|v| check_token(&v, word.is_cmd_pos, ro, ctx))
-    {
-        return Some(hit);
     }
     if !ro && !word.is_cmd_pos && has_inner_shell_delims(&word.assembled) {
         for (sub, _) in scan_command_subtokens(&word.assembled) {
-            if let Some(hit) = check_token(&sub, false, false, ctx) {
-                return Some(hit);
-            }
+            if let Some(hit) = check_token(&sub, false, false, false, ctx) { return Some(prot(hit)); }
         }
     }
     None
 }
 
-fn is_real_abs_in_script(abs: &str, ctx: &PathContext<'_>) -> bool {
-    if abs.contains("..")
-        || ctx.home_roots.iter().any(|h| abs == h || abs.starts_with(&format!("{h}/")))
-        || abs == ctx.ws_lex
-        || abs.starts_with(&format!("{}/", ctx.ws_lex.trim_end_matches('/')))
-        || ctx.ws_canon.as_deref().is_some_and(|w| abs == w || abs.starts_with(&format!("{}/", w.trim_end_matches('/'))))
-    {
-        return true;
-    }
-    let segs: Vec<&str> = abs.split('/').filter(|s| !s.is_empty()).collect();
-    is_protected_segments(&segs)
-        || segs.first().is_some_and(|f| {
-            matches!(*f, "etc" | "Users" | "home" | "root" | "var" | "tmp" | "private" | "proc" | "sys"
-                | "dev" | "usr" | "bin" | "sbin" | "opt" | "lib" | "lib64" | "System" | "Library"
-                | "Volumes" | "mnt" | "run" | "boot" | "srv")
-        })
-        || Path::new(abs).symlink_metadata().is_ok()
-}
-
 fn scan_inline_script_paths(script: &str, raw: Option<&str>, ctx: &PathContext<'_>) -> Option<String> {
-    for text in std::iter::once(script).chain(raw.filter(|r| *r != script)) {
+    let collapsed = collapse_script_string_concats(script);
+    let collapsed_raw = raw.filter(|r| *r != script).and_then(collapse_script_string_concats);
+    let texts = std::iter::once(script)
+        .chain(raw.filter(|r| *r != script))
+        .chain(collapsed.as_deref())
+        .chain(collapsed_raw.as_deref());
+    for text in texts {
         for (sub, _) in scan_command_subtokens(text) {
             if matches!(sub.as_str(), "/" | "//") || is_http_url(&sub) { continue; }
             let norm = strip_file_uri(&sub);
             if norm.starts_with('/') && !is_real_abs_in_script(norm, ctx) { continue; }
-            if let Some(hit) = check_token(&sub, false, false, ctx) { return Some(hit); }
+            if let Some(hit) = check_token(&sub, false, false, false, ctx) { return Some(hit); }
         }
     }
     None
@@ -208,7 +169,8 @@ fn scan_inner(
         out.set_target("guard.shell.malformed-syntax", "<undecodable-ansi-c-escape>".to_string());
     }
     let metas = summarize_commands(parsed);
-    let mut cursor = CommandCursor::new();
+    let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
+    let mut cursor = CommandCursor::new(&parsed.shadowed_cmds);
     let mut cwd_home = false;
 
     let recurse = |code: &str, d: usize, strict: bool, out: &mut ShellScanOutcome| {
@@ -216,6 +178,15 @@ fn scan_inner(
             out.set_target("guard.shell.max-depth-exceeded", "max-depth".to_string());
         } else {
             scan_inner(&parse_shell_command(code), ctx, d + 1, strict, out);
+        }
+    };
+    let check_env_rhs = |tok: &str, out: &mut ShellScanOutcome| {
+        if let Some((key, rhs)) = tok.split_once('=') && !rhs.is_empty() {
+            let exec_or_cfg = is_exec_env_var(key) || has_config_env;
+            if exec_or_cfg || has_inner_shell_delims(rhs) {
+                if contains_inline_suppression_comment(rhs) { out.suppression_hit = true; }
+                recurse(rhs, depth, exec_or_cfg, out);
+            }
         }
     };
 
@@ -226,6 +197,11 @@ fn scan_inner(
                 let joined = cursor.eval_args.join(" ");
                 cursor.eval_args.clear();
                 recurse(&joined, depth, true, out);
+            }
+            if !cursor.shadow_args.is_empty() {
+                let joined = cursor.shadow_args.join(" ");
+                cursor.shadow_args.clear();
+                recurse(&joined, depth, false, out);
             }
             cursor.current_cmd_idx = word.cmd_idx;
             cursor.reset_command_state();
@@ -246,18 +222,14 @@ fn scan_inner(
         if word.is_fd_dup { continue; }
         if word.is_redir_target || word.is_env_assign {
             if let Some(p) = match_home_env(&word.assembled, false) { out.set_home(p); }
-            if !(word.is_env_assign && is_safe_dev_env_assign(&word.assembled, ctx))
-                && let Some(hit) = check_word(word, false, cwd_home, ctx)
-            {
-                out.set_target("guard.shell.protected-target", hit);
-            }
+            let safe_dev = word.is_env_assign && is_safe_dev_env_assign(&word.assembled, ctx);
+            if !safe_dev && let Some(hit) = check_word(word, false, cwd_home, ctx) { out.set_hit(hit); }
+            if word.is_env_assign && !safe_dev { check_env_rhs(&word.assembled, out); }
             continue;
         }
         if word.is_cmd_pos {
             if let Some(p) = match_home_env(&word.assembled, true) { out.set_home(p); }
-            if let Some(hit) = check_word(word, false, cwd_home, ctx) {
-                out.set_target("guard.shell.protected-target", hit);
-            }
+            if let Some(hit) = check_word(word, false, cwd_home, ctx) { out.set_hit(hit); }
             cursor.enter_cmd_pos(cmd_base_lower(&word.assembled));
             continue;
         }
@@ -282,37 +254,34 @@ fn scan_inner(
             ArgRole::PatternOperand | ArgRole::MessageOrDelimOperand => {
                 if word.had_cmd_subst {
                     if let Some(p) = match_home_env(&word.assembled, false) { out.set_home(p); }
-                    if let Some(hit) = check_word(word, false, cwd_home, ctx) {
-                        out.set_target("guard.shell.protected-target", hit);
-                    }
+                    if let Some(hit) = check_word(word, false, cwd_home, ctx) { out.set_hit(hit); }
                 }
             }
             ArgRole::Operand => {
                 if contains_inline_suppression_comment(&word.assembled) { out.suppression_hit = true; }
                 if let Some(p) = match_home_env(&word.assembled, false) { out.set_home(p); }
                 let ro = cursor.is_read_only_safe(meta);
-                if let Some(hit) = check_word(word, ro, cwd_home, ctx) {
-                    out.set_target("guard.shell.protected-target", hit);
+                if let Some(hit) = check_word(word, ro, cwd_home, ctx) { out.set_hit(hit); }
+                if cursor.active_cmd() == Some("export") && !is_safe_dev_env_assign(&word.assembled, ctx) {
+                    check_env_rhs(&word.assembled, out);
                 }
-                if cursor.active_cmd().is_some_and(is_bypass_interpreter)
-                    && has_inner_shell_delims(&word.assembled)
-                {
+                if cursor.is_active_shadowed() {
+                    cursor.shadow_args.push(word.assembled.clone());
+                    if has_inner_shell_delims(&word.assembled) { recurse(&word.assembled, depth, false, out); }
+                } else if cursor.active_cmd().is_some_and(is_bypass_interpreter) && has_inner_shell_delims(&word.assembled) {
                     recurse(&word.assembled, depth, false, out);
                 }
             }
         }
     }
-    if !cursor.eval_args.is_empty() {
-        recurse(&cursor.eval_args.join(" "), depth, true, out);
-    }
+    if !cursor.eval_args.is_empty() { recurse(&cursor.eval_args.join(" "), depth, true, out); }
+    if !cursor.shadow_args.is_empty() { recurse(&cursor.shadow_args.join(" "), depth, false, out); }
     for hd in &parsed.heredoc_bodies {
         if contains_inline_suppression_comment(&hd.body) { out.suppression_hit = true; }
         if let Some(p) = match_home_env(&hd.body, false) { out.set_home(p); }
         if !hd.delim_quoted {
             let (substs, unclosed) = extract_unquoted_heredoc_substs(&hd.body);
-            if unclosed {
-                out.set_target("guard.shell.malformed-syntax", "<unclosed-heredoc-subst>".to_string());
-            }
+            if unclosed { out.set_target("guard.shell.malformed-syntax", "<unclosed-heredoc-subst>".to_string()); }
             for s in &substs { recurse(s, depth, true, out); }
             if let Some(span) = outer_cmd_subst_span(&hd.body) && !substs.iter().any(|s| s == span) {
                 recurse(span, depth, false, out);

@@ -279,3 +279,38 @@ fn all_six_harnesses_pre_tool_pre_invocation_and_stop_evaluators_parity() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn opencode_and_pi_ts_harden_is_safe_read_only_tool_and_fail_closed_exit() {
+    let oc_ts = opencode_plugin_ts(&BootstrapOptions::default()).unwrap();
+    let pi_ts = pi_extension_ts(&BootstrapOptions::default()).unwrap();
+    for (label, ts) in [("opencode", &oc_ts), ("pi", &pi_ts)] {
+        for required in [
+            "import { realpathSync } from \"node:fs\";",
+            "import { resolve, sep } from \"node:path\";",
+            "res.status !== 0 && !raw",
+            ".git/cortex",
+            "ws_cap.token",
+            "snapshot.key",
+            "dek_keyring.json",
+            "webauthn_creds.json",
+            ".git-credentials",
+            ".pypirc",
+            "\"*\"",
+            "\"?\"",
+            "\"[\"",
+            "\"{\"",
+            "/^file:\\/\\//i",
+            "realpathSync(ws.trim())",
+            "real === wsReal || real.startsWith(wsReal + sep)",
+            "!ws || !ws.trim()",
+        ] {
+            assert!(
+                ts.contains(required),
+                "{label} generated TS missing security invariant `{required}`"
+            );
+        }
+    }
+    assert!(oc_ts.contains("throw new Error(`CORTEX-OS hook-opencode ${event} exited with status ${res.status}`)"));
+    assert!(pi_ts.contains("decision: \"deny\", reason: `CORTEX-OS hook-pi ${event} exited with status ${res.status}`"));
+}

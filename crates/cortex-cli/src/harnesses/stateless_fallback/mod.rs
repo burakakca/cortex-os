@@ -16,12 +16,18 @@ pub use dedup::{
 use crate::adr::split_markdown_frontmatter;
 use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nofollow};
 use crate::ipc::constant_time_eq;
+use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::{
-    generate_csprng_nonce_128, render_cortex_context_xml, RecallEnvelopeData, RecallNodeItem,
+    generate_csprng_nonce_128, render_cortex_context_xml_with_report, RecallEnvelopeData,
+    RecallNodeItem,
 };
-use cortex_core::{parse_markdown_adr, Constitution, EpistemicStatus, Sensitivity};
+use cortex_core::{
+    parse_markdown_adr, verify_adr_signature, Constitution, EpistemicStatus, MaintainersRegistry,
+    Sensitivity,
+};
 use std::collections::HashSet;
 use std::fs;
+use std::io::ErrorKind;
 use std::path::Path;
 
 /// Canonical prefix banner emitted when `cortex serve` is offline and stateless fallback activates.
@@ -84,22 +90,30 @@ fn count_keyword_hits(node: &RecallNodeItem, keywords: &[String]) -> usize {
     keywords.iter().filter(|kw| node_tokens.contains(kw.as_str())).count()
 }
 
-fn verify_stamped_adr_markdown(raw: &str, fallback_stem: &str) -> Option<RecallNodeItem> {
+fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Option<RecallNodeItem> {
     let (_, raw_body_after_fm) = split_markdown_frontmatter(raw);
     let parsed = parse_markdown_adr(raw).ok()?;
-    let stamp = parsed.frontmatter.cortex_stamp.as_deref().map(str::trim).filter(|s| s.len() == 64)?;
+    let stamp = parsed
+        .frontmatter
+        .cortex_stamp
+        .as_deref()
+        .or(parsed.frontmatter.stamped_blake3.as_deref())
+        .map(str::trim)
+        .filter(|s| s.len() == 64)?;
+    let stamp_lower = stamp.to_ascii_lowercase();
 
     let trimmed_body = raw_body_after_fm.trim_start_matches(['\r', '\n']);
     let hash_trimmed = blake3::hash(trimmed_body.as_bytes()).to_hex();
     let hash_parsed = blake3::hash(parsed.body.as_bytes()).to_hex();
-    if !constant_time_eq(stamp.as_bytes(), hash_trimmed.as_str().as_bytes())
-        && !constant_time_eq(stamp.as_bytes(), hash_parsed.as_str().as_bytes())
+    if !constant_time_eq(stamp_lower.as_bytes(), hash_trimmed.as_str().as_bytes())
+        && !constant_time_eq(stamp_lower.as_bytes(), hash_parsed.as_str().as_bytes())
     {
         return None;
     }
 
+    // Always reject `Constitutional` and `Provisional` in Markdown ADRs; axioms come strictly from `_genesis/constitution.yaml`.
     let status = parsed.frontmatter.epistemic_status?;
-    if !matches!(status, EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional) {
+    if status != EpistemicStatus::HumanVerified {
         return None;
     }
     let sens = parsed.frontmatter.sensitivity.unwrap_or(Sensitivity::Shareable);
@@ -107,6 +121,44 @@ fn verify_stamped_adr_markdown(raw: &str, fallback_stem: &str) -> Option<RecallN
 
     let uid = parsed.frontmatter.uid.filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("ADR-{}", fallback_stem.to_ascii_uppercase()));
+
+    // When `_genesis/maintainers.toml` exists (or `_genesis` is tampered), require a valid maintainer signature fail-closed.
+    match verify_dir_chain_nofollow(ws, &["_genesis"]) {
+        Err(_) => return None,
+        Ok(false) => {}
+        Ok(true) => match fs::symlink_metadata(ws.join("_genesis").join("maintainers.toml")) {
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            _ => {
+                let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws) else {
+                    return None;
+                };
+                let sig = parsed
+                    .frontmatter
+                    .cortex_sig
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())?;
+                let now_iso = monotonic_iso8601_utc();
+                let ref_iso = parsed
+                    .frontmatter
+                    .stamped_at
+                    .as_deref()
+                    .or(parsed.frontmatter.valid_from.as_deref())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(now_iso.as_str());
+                verify_adr_signature(
+                    &reg,
+                    &uid,
+                    &stamp_lower,
+                    sig,
+                    parsed.frontmatter.cortex_signer.as_deref(),
+                    ref_iso,
+                )?;
+            }
+        },
+    }
+
     let title = parsed.frontmatter.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
         parsed.body.lines().find_map(|l| l.trim().strip_prefix("# ")).unwrap_or(&uid).to_string()
     });
@@ -137,7 +189,7 @@ fn collect_stamped_adrs_in_dir(ws: &Path, rel: &[&str], out: &mut Vec<RecallNode
     for path in md_paths.into_iter().take(64) {
         if let Ok(raw) = read_regular_utf8_nofollow(&path, 256 * 1024, "stateless ADR") {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("adr");
-            if let Some(item) = verify_stamped_adr_markdown(&raw, stem) {
+            if let Some(item) = verify_stamped_adr_markdown(ws, &raw, stem) {
                 out.push(item);
             }
         }
@@ -192,31 +244,24 @@ pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> O
     Some(selected)
 }
 
-pub(super) fn derive_stateless_session_nonce(canonical_ws: &Path, sid: &str) -> String {
-    let mut h = blake3::Hasher::new();
-    h.update(b"cortex-stateless-nonce:");
-    h.update(canonical_ws.to_string_lossy().as_bytes());
-    h.update(b"\0");
-    h.update(sid.as_bytes());
-    h.finalize().to_hex().as_str()[..32].to_string()
-}
-
-pub(super) fn render_stateless_fallback_xml(
+pub(super) fn render_stateless_fallback_xml_with_report(
     candidates: Vec<RecallNodeItem>,
-    nonce_override: Option<&str>,
-) -> Option<String> {
-    let nonce = match nonce_override {
-        Some(n) => n.to_string(),
-        None => generate_csprng_nonce_128().ok()?,
-    };
+) -> Option<(String, Vec<String>)> {
+    let nonce = generate_csprng_nonce_128().ok()?;
     let env_data = RecallEnvelopeData { active_nodes: candidates, ..RecallEnvelopeData::default() };
-    let xml = render_cortex_context_xml(&nonce, &env_data, 800).ok()?;
-    Some(format!("{STATELESS_OFFLINE_BANNER}\n{xml}"))
+    let report = render_cortex_context_xml_with_report(&nonce, &env_data, 800).ok()?;
+    if report.rendered_active_uids.is_empty() {
+        return None;
+    }
+    Some((
+        format!("{STATELESS_OFFLINE_BANNER}\n{}", report.xml),
+        report.rendered_active_uids,
+    ))
 }
 
 /// Build a compact `<cortex_context_<nonce>>` XML snapshot from `_genesis/constitution.yaml` and
 /// verified stamped ADR `.md` files (`O_NOFOLLOW`, `0` SQLite opens).
 pub fn build_stateless_offline_xml_fallback(workspace_root: &Path, query: &str) -> Option<String> {
     let candidates = collect_stateless_fallback_candidates(workspace_root, query)?;
-    render_stateless_fallback_xml(candidates, None)
+    render_stateless_fallback_xml_with_report(candidates).map(|(xml, _)| xml)
 }

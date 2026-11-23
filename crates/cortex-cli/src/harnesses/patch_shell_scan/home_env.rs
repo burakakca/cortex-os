@@ -1,12 +1,15 @@
 //! Benign system/toolchain token allowlist, safe dev env-var rules (`TMPDIR`, `CARGO_TARGET_DIR`,
-//! `PATH`), and parsed `$HOME` / `${HOME...}` / `$CORTEX_HOME` / `$XDG_CONFIG_HOME` normalization.
+//! `PATH`), shell path heuristics, and parsed `$HOME` / `${HOME...}` / `$CORTEX_HOME` /
+//! `$XDG_CONFIG_HOME` normalization.
 
 #![forbid(unsafe_code)]
 
 use super::cmd_classifier::is_null_device;
 use crate::harnesses::path_policy::{
     PathContext, is_protected_governance_path_ctx, is_protected_segments,
+    is_secret_or_external_path_ctx,
 };
+use std::path::Path;
 
 pub(super) fn is_http_url(tok: &str) -> bool {
     tok.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"http://"))
@@ -59,12 +62,8 @@ pub(super) fn is_benign_system_token(cleaned: &str, is_cmd: bool, ctx: &PathCont
 }
 
 fn is_safe_path_entry(e: &str, ctx: &PathContext<'_>) -> bool {
-    if e.is_empty() {
-        return true;
-    }
-    if e.contains("..") {
-        return false;
-    }
+    if e.is_empty() { return true; }
+    if e.contains("..") { return false; }
     if matches!(
         e,
         "/bin" | "/usr/bin" | "/usr/local/bin" | "/opt/homebrew/bin" | "/opt/homebrew/sbin"
@@ -118,6 +117,12 @@ pub(super) fn normalize_home_env_token(tok: &str) -> String {
         }
         i += ch.len_utf8();
     }
+    while out.contains("/./") {
+        out = out.replace("/./", "/");
+    }
+    while let Some(stripped) = out.strip_suffix("/.") {
+        out.truncate(stripped.len());
+    }
     out
 }
 
@@ -131,48 +136,87 @@ pub(super) fn match_home_env(tok: &str, is_cmd: bool) -> Option<String> {
         }
     }
     [
-        "$cortex_home", "${cortex_home}", "$xdg_config_home/opencode", "${xdg_config_home}/opencode",
+        "$cortex_home", "${cortex_home}", "$xdg_config_home/", "${xdg_config_home}/",
         "$home/.gemini", "${home}/.gemini", "$home/.cortex", "${home}/.cortex",
         "$home/.pi", "${home}/.pi", "$home/.config/opencode", "${home}/.config/opencode",
-        "$home/.config/gh", "${home}/.config/gh", "$home/.ssh", "${home}/.ssh",
-        "$home/.aws", "${home}/.aws", "$home/.gnupg", "${home}/.gnupg",
-        "$home/.kube", "${home}/.kube", "$home/.netrc", "${home}/.netrc",
-        "$home/.npmrc", "${home}/.npmrc", "$home/.docker", "${home}/.docker",
-        "$home/.env", "${home}/.env",
+        "$home/.config/gh", "${home}/.config/gh", "$home/.config/gcloud", "${home}/.config/gcloud",
+        "$home/library/keychains", "${home}/library/keychains",
+        "$home/.ssh", "${home}/.ssh", "$home/.aws", "${home}/.aws",
+        "$home/.gnupg", "${home}/.gnupg", "$home/.kube", "${home}/.kube",
+        "$home/.netrc", "${home}/.netrc", "$home/.npmrc", "${home}/.npmrc",
+        "$home/.git-credentials", "${home}/.git-credentials", "$home/.pypirc", "${home}/.pypirc",
+        "$home/.docker", "${home}/.docker", "$home/.env", "${home}/.env",
     ]
     .into_iter()
     .find(|&pat| norm.contains(pat))
     .map(str::to_string)
-    .or_else(|| matches!(norm.as_str(), "$home" | "${home}").then_some(norm))
+    .or_else(|| matches!(norm.as_str(), "$home" | "${home}" | "$xdg_config_home" | "${xdg_config_home}").then_some(norm))
 }
 
-pub(super) fn deobfuscate_variants(tok: &str) -> Vec<String> {
-    if !tok.contains("${") && !tok.contains("$(") && !tok.contains(['[', '{']) {
-        return Vec::new();
-    }
-    let (chars, mut base, mut i) = (tok.chars().collect::<Vec<_>>(), String::with_capacity(tok.len()), 0usize);
-    while i < chars.len() {
-        if chars[i] == '$' && matches!(chars.get(i + 1), Some('{' | '(')) {
-            let close = if chars[i + 1] == '{' { '}' } else { ')' };
-            if let Some(end) = chars[i + 2..].iter().position(|&c| c == close) {
-                i += end + 3;
-                continue;
+pub(super) fn check_home_env_path(cand: &str, is_cmd: bool, ctx: &PathContext<'_>) -> Option<String> {
+    let norm = normalize_home_env_token(cand);
+    for pfx in ["$home/", "${home}/"] {
+        if let Some(rest) = norm.strip_prefix(pfx) {
+            if is_cmd && !rest.contains("..") && is_benign_user_toolchain_rel(rest) {
+                return None;
             }
-        } else if chars[i] == '[' && i + 2 < chars.len() && chars[i + 2] == ']' && !matches!(chars[i + 1], '!' | '^') {
-            base.push(chars[i + 1]);
-            i += 3;
-            continue;
-        }
-        base.push(chars[i]);
-        i += 1;
-    }
-    let mut out = Vec::new();
-    if let (Some(o), Some(c)) = (base.find('{'), base.find('}')) && c > o + 1 {
-        for alt in base[o + 1..c].split(',').take(4) {
-            let exp = format!("{}{alt}{}", &base[..o], &base[c + 1..]);
-            if exp != tok && !out.contains(&exp) { out.push(exp); }
+            if is_secret_or_external_path_ctx(&format!("~/{rest}"), ctx) {
+                return Some(cand.to_string());
+            }
         }
     }
-    if base != tok && !out.contains(&base) { out.push(base); }
-    out
+    for pfx in ["$xdg_config_home/", "${xdg_config_home}/"] {
+        if let Some(rest) = norm.strip_prefix(pfx)
+            && is_secret_or_external_path_ctx(&format!("~/.config/{rest}"), ctx)
+        {
+            return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+pub(super) fn looks_like_shell_path(s: &str) -> bool {
+    s.contains(['/', '\\'])
+        || s.starts_with(['.', '~', '_'])
+        || matches!(
+            s.to_ascii_lowercase().as_str(),
+            "gemini.md" | "agents.md" | "claude.md" | "opencode.json" | "opencode.jsonc"
+                | "gemini-extension.json" | "toolchains.lock.json" | "policy.lock.json"
+                | "ws_cap.token" | "snapshot.key" | "dek_keyring.json" | "webauthn_creds.json"
+                | "profiles" | "scripts" | "toolchains"
+        )
+}
+
+pub(super) fn strip_file_uri(cand: &str) -> &str {
+    if cand.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"file://")) {
+        &cand[7..]
+    } else {
+        cand
+    }
+}
+
+pub(super) fn has_inner_shell_delims(s: &str) -> bool {
+    s.chars().any(|c| {
+        c.is_whitespace()
+            || matches!(c, ';' | '|' | '&' | '`' | '(' | ')' | '[' | ']' | '{' | '}' | ',' | '\'' | '"' | '<' | '>')
+    })
+}
+
+pub(super) fn is_real_abs_in_script(abs: &str, ctx: &PathContext<'_>) -> bool {
+    if abs.contains("..")
+        || ctx.home_roots.iter().any(|h| abs == h || abs.starts_with(&format!("{h}/")))
+        || abs == ctx.ws_lex
+        || abs.starts_with(&format!("{}/", ctx.ws_lex.trim_end_matches('/')))
+        || ctx.ws_canon.as_deref().is_some_and(|w| abs == w || abs.starts_with(&format!("{}/", w.trim_end_matches('/'))))
+    {
+        return true;
+    }
+    let segs: Vec<&str> = abs.split('/').filter(|s| !s.is_empty()).collect();
+    is_protected_segments(&segs)
+        || segs.first().is_some_and(|f| {
+            matches!(*f, "etc" | "Users" | "home" | "root" | "var" | "tmp" | "private" | "proc" | "sys"
+                | "dev" | "usr" | "bin" | "sbin" | "opt" | "lib" | "lib64" | "System" | "Library"
+                | "Volumes" | "mnt" | "run" | "boot" | "srv")
+        })
+        || Path::new(abs).symlink_metadata().is_ok()
 }

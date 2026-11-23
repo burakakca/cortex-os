@@ -450,7 +450,9 @@ pub(crate) fn scan_added_suppression_lines(
         }
     }
 
-    let hits = cortex_core::scan_diff_for_added_suppressions(&diff_str)
+    let hits = cortex_core::scan_git_diff_added_suppressions_with_head(
+        workspace, head_oid, &diff_str,
+    )
         .into_iter()
         .filter(|h| {
             !is_ephemeral_ci_scratch_path(&h.file_path)

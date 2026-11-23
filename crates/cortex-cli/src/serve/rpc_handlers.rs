@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::session_dedup::compute_scoped_session_key;
 use super::{
     AuthenticatedSession, BackendRecallOutput, BackendRecallParams, CortexCoreBackend, DaemonState,
     RecallBackend,
@@ -13,8 +14,8 @@ use crate::ipc::{
     SocraticResponse, SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
 };
 use crate::xml_envelope::{
-    generate_csprng_nonce_128, render_cortex_context_xml, CodeSymbolItem, RecallEnvelopeData,
-    RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
+    generate_csprng_nonce_128, render_cortex_context_xml_with_report, CodeSymbolItem,
+    RecallEnvelopeData, RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
 };
 use cortex_core::RecallRequest;
 use std::collections::{HashMap, HashSet};
@@ -231,26 +232,47 @@ pub(crate) fn execute_recall_context(
         .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
 
     let sanitized = enforce_epistemic_and_egress_wall(raw_out.envelope, session.effective_egress_mode);
-    let (deduped, session_nonce_opt, _saved_tokens) = state
-        .session_dedup
-        .filter_and_record_envelope(req.session_id.as_deref(), sanitized, &raw_out.node_wal_seqs);
+    let scoped_key_opt = req
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|sid| {
+            compute_scoped_session_key(
+                sid,
+                &params.namespace,
+                session.effective_egress_mode,
+                session.origin_trace_id.as_deref(),
+            )
+        });
+    let (deduped, session_nonce_opt, _saved_tokens) = state.session_dedup.filter_envelope_scoped(
+        scoped_key_opt.as_deref(),
+        sanitized,
+        &raw_out.node_wal_seqs,
+    );
 
     let nonce = match session_nonce_opt {
         Some(n) => n,
         None => generate_csprng_nonce_128().map_err(|e| ("CSPRNG_ERROR".to_string(), e.to_string()))?,
     };
-    let xml_context = render_cortex_context_xml(&nonce, &deduped, params.token_budget)
+    let report = render_cortex_context_xml_with_report(&nonce, &deduped, params.token_budget)
         .map_err(|e| ("XML_ENVELOPE_ERROR".to_string(), e.to_string()))?;
+    state.session_dedup.record_rendered_scoped(
+        scoped_key_opt.as_deref(),
+        &deduped,
+        &report,
+        &raw_out.node_wal_seqs,
+    );
 
     let total_latency_us = started.elapsed().as_micros() as u64;
     Ok(RecallContextResponse {
-        xml_context,
+        xml_context: report.xml,
         nonce,
         effective_egress_mode: session.effective_egress_mode.to_string(),
         bound_namespace: session.bound_namespace.clone(),
-        matched_nodes: deduped.active_nodes.len(),
-        revoked_count: deduped.revoked_decisions.len(),
-        code_symbols_count: deduped.code_symbols.len(),
+        matched_nodes: report.rendered_active_uids.len(),
+        revoked_count: report.rendered_revoked_uids.len(),
+        code_symbols_count: report.rendered_symbols.len(),
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
     })

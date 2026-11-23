@@ -22,6 +22,23 @@ pub struct ClientConnectOptions {
     pub timeout: Duration,
 }
 
+/// Classified UDS connect/handshake error so hook callers only fall back to stateless
+/// offline mode when the daemon is genuinely offline (`NotFound` / `ConnectionRefused`).
+#[derive(Debug)]
+pub enum HookConnectError {
+    DaemonOffline(io::Error),
+    AuthOrProtocol(io::Error),
+}
+
+impl HookConnectError {
+    #[inline]
+    pub fn into_io_error(self) -> io::Error {
+        match self {
+            Self::DaemonOffline(e) | Self::AuthOrProtocol(e) => e,
+        }
+    }
+}
+
 /// Authenticated UDS IPC client.
 /// Never deletes or alters `socket_path` on `ECONNREFUSED` or any failure.
 pub struct IpcClient {
@@ -48,17 +65,32 @@ impl IpcClient {
     where
         F: FnOnce(&Path) -> io::Result<(PathBuf, PathBuf)>,
     {
+        Self::connect_and_handshake_classified(opts, resolve_git_token)
+            .await
+            .map_err(HookConnectError::into_io_error)
+    }
+
+    pub async fn connect_and_handshake_classified<F>(
+        opts: &ClientConnectOptions,
+        resolve_git_token: F,
+    ) -> Result<Self, HookConnectError>
+    where
+        F: FnOnce(&Path) -> io::Result<(PathBuf, PathBuf)>,
+    {
         let connect_deadline = tokio::time::Instant::now() + opts.timeout;
         // Connect and verify peer UID BEFORE walking `.git`, reading `ws_cap.token`, or hashing the binary.
-        let stream = Self::connect_stream_before(&opts.socket_path, connect_deadline).await?;
-
-        let (canon_repo_root, token_path) = resolve_git_token(&opts.workspace_dir)?;
-        let ws_cap_token = read_ws_cap_token_file(&token_path)?;
-        let effective_egress = resolve_client_egress_mode(
-            opts.requested_egress_mode.as_deref(),
-            opts.local_endpoint_verified,
-        );
-
+        let stream = match tokio::time::timeout_at(connect_deadline, UnixStream::connect(&opts.socket_path)).await {
+            Ok(Ok(s)) => s,
+            Ok(Err(e)) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused) => {
+                return Err(HookConnectError::DaemonOffline(e));
+            }
+            Ok(Err(e)) => return Err(HookConnectError::AuthOrProtocol(e)),
+            Err(_) => return Err(HookConnectError::AuthOrProtocol(io::Error::new(io::ErrorKind::TimedOut, "UDS connect timed out"))),
+        };
+        verify_stream_peer_uid(&stream).map_err(HookConnectError::AuthOrProtocol)?;
+        let (canon_repo_root, token_path) = resolve_git_token(&opts.workspace_dir).map_err(HookConnectError::AuthOrProtocol)?;
+        let ws_cap_token = read_ws_cap_token_file(&token_path).map_err(HookConnectError::AuthOrProtocol)?;
+        let effective_egress = resolve_client_egress_mode(opts.requested_egress_mode.as_deref(), opts.local_endpoint_verified);
         let hello = HelloFrame {
             version: PROTOCOL_VERSION.to_string(),
             build_hash: compute_binary_build_hash().to_string(),
@@ -69,9 +101,10 @@ impl IpcClient {
             egress_mode: Some(effective_egress.to_string()),
             origin_trace_id: opts.origin_trace_id.clone(),
         };
-
         let handshake_deadline = tokio::time::Instant::now() + opts.timeout;
-        Self::handshake_on_stream(stream, hello, opts.timeout, handshake_deadline).await
+        Self::handshake_on_stream(stream, hello, opts.timeout, handshake_deadline)
+            .await
+            .map_err(HookConnectError::AuthOrProtocol)
     }
 
     pub async fn connect_with_custom_hello(

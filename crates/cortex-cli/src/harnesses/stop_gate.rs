@@ -302,7 +302,9 @@ pub fn snapshot_working_tree_tier1_violation_details(
                         push_detail(format!("[POLICY_TAMPER_DETECTED] {rest}"));
                     }
                 }
-                for sup in cortex_core::scan_diff_for_added_suppressions(&diff_str) {
+                for sup in cortex_core::scan_git_diff_added_suppressions_with_head(
+                    workspace_root, &snap_tree, &diff_str,
+                ) {
                     if is_suppression_exempt_non_code_path(&sup.file_path, workspace_root) {
                         continue;
                     }
@@ -319,6 +321,10 @@ pub fn snapshot_working_tree_tier1_violation_details(
         // 4. Full Tier 1 `ci-check` AST policy & 4-Rule rename diff against `<snap_tree>`.
         match crate::ci_check::evaluate_tier1_snapshot_ast_diff(workspace_root, "HEAD", &snap_tree) {
             Ok(tier1_report) => {
+                if tier1_report.fanout_limit_reached {
+                    count += 1;
+                    push_detail("[TIER1_FANOUT_LIMIT] route-guard AST diff exceeded max_fanout_files limit".to_string());
+                }
                 for v in &tier1_report.blocking_violations {
                     count += 1;
                     let summary = v.message.lines().next().unwrap_or(&v.message).trim();

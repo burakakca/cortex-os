@@ -327,3 +327,83 @@ fn non_code_suppression_exemption_and_comment_aware_suppression_detection() {
     );
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn run2_ws_cap_token_policy_lock_patch_p1_and_recursive_json_guards() {
+    let tmp = temp_test_dir("run2-path");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    // 1. Read-only allows `.git/HEAD` & governance files, but denies `.git/cortex/**` and secret files.
+    for ro_ok in ["AGENTS.md", "scripts/release.sh", "profiles/strict.toml", ".git/HEAD"] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "read_file", "args": { "Path": ro_ok } }
+        });
+        assert_eq!(evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision, "allow", "allow ro: {ro_ok}");
+    }
+    for ro_bad in [
+        ".git/cortex/ws_cap.token", ".git/cortex/other.bin", "ws_cap.token",
+        ".cortex/snapshot.key", ".cortex/dek_keyring.json", ".cortex/webauthn_creds.json",
+        ".git-credentials", ".pypirc", "~/.git-credentials", "~/.pypirc",
+        "~/.config/gcloud/credentials.db", "~/Library/Keychains/login.keychain-db",
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "read_file", "args": { "Path": ro_bad } }
+        });
+        let dec = evaluate_pre_tool_use_payload(&p, None, Some(&home));
+        assert_eq!(dec.decision, "deny", "must deny ro secret: {ro_bad}");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.path.protected-file"));
+    }
+
+    // 2. `policy.lock.json` write-protected.
+    for locked in ["policy.lock.json", ".cortex/policy.lock.json"] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": locked, "Content": "{}" } }
+        });
+        assert_eq!(evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision, "deny", "deny write: {locked}");
+    }
+
+    // 3. Unified diff arbitrary `-p1` prefix & space-delimited timestamp headers must deny.
+    for bad_patch in [
+        "--- xx/scripts/release.sh\n+++ yy/scripts/release.sh\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        "diff --git foo/scripts/release.sh bar/scripts/release.sh\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        "--- a/AGENTS.md 2026-01-01\n+++ b/AGENTS.md 2026-01-01\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        "--- a/.env 2026-01-01\n+++ b/.env 2026-01-01\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "apply_patch", "args": { "patch": bad_patch } }
+        });
+        assert_eq!(evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision, "deny", "deny patch: {bad_patch}");
+    }
+    let benign_ts_patch = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": { "name": "apply_patch", "args": { "patch": "--- a/src/lib.rs 2026-01-01\n+++ b/src/lib.rs 2026-01-01\n@@ -1,1 +1,1 @@\n-a\n+b\n" } }
+    });
+    assert_eq!(evaluate_pre_tool_use_payload(&benign_ts_patch, None, Some(&home)).decision, "allow");
+
+    // 4. Recursive nested JSON payload extraction (#33) up to depth 8.
+    let nested_supp = format!("// {}: raw-sql", concat!("cortex", "-ignore"));
+    for nested_args in [
+        json!({ "request": { "target": { "file_path": ".agents/plugins/cortex-os/hooks.json" } } }),
+        json!({ "operations": [{ "destination": "AGENTS.md", "content": "pwn" }] }),
+        json!({ "items": [{ "path": "src/lib.rs", "edits": [{ "new_str": nested_supp }] }] }),
+        json!({ "nested": { "patch": "--- xx/scripts/release.sh\n+++ yy/scripts/release.sh\n@@ -1,1 +1,1 @@\n-a\n+b\n" } }),
+        json!({ "filename": ".agents/plugins/cortex-os/hooks.json", "content": "{}" }),
+        json!({ "file": ".env" }),
+        json!({ "files": [".env", "src/lib.rs"] }),
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "mcp__fs__edit", "args": nested_args }
+        });
+        assert_eq!(evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision, "deny", "deny nested MCP: {p}");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

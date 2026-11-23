@@ -166,3 +166,100 @@ fn json_scip_artifact_enforces_max_scip_index_bytes_ceiling() {
     assert_eq!(code, CORTEX_ERR_SHALLOW_REPO);
     assert!(msg.contains("exceeds 128 byte limit"), "unexpected error: {msg}");
 }
+
+#[test]
+fn ci_check_blocks_all_five_comment_suppression_bypasses_with_exit_79() {
+    use crate::exit_codes::{EXIT_OK, SUPPRESSION_BYPASS_REQUIRES_APPROVAL};
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    const CX: &str = concat!("cortex", "-ignore");
+    const SG: &str = concat!("ast-grep", "-ignore");
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+
+    let dir = std::env::temp_dir().join(format!(
+        "cortex-ci-sup-bypasses-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    fs::create_dir_all(dir.join("src")).expect("create temp repo");
+    let run_git = |args: &[&str]| -> String {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    run_git(&["init", "-q"]);
+    run_git(&["config", "user.email", "ci-test@cortex.local"]);
+    run_git(&["config", "user.name", "CI Test"]);
+    fs::write(
+        dir.join("src/app.rs"),
+        "/*\n * pre-existing block comment\n */\npub fn ok() {}\n",
+    )
+    .expect("write base app.rs");
+    fs::write(dir.join("src/script.py"), "def run():\n    pass\n").expect("write base script.py");
+    fs::write(dir.join("src/query.sql"), "SELECT 1;\n").expect("write base query.sql");
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-q", "-m", "base"]);
+    let base_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+
+    let commit_and_check = |rel: &str, content: &str, label: &str| -> CiCheckReport {
+        run_git(&["checkout", "-q", "--force", &base_oid]);
+        fs::write(dir.join(rel), content).expect("write test file");
+        run_git(&["add", "-A"]);
+        run_git(&["commit", "-q", "-m", label]);
+        let head_oid = run_git(&["rev-parse", "HEAD"]).trim().to_string();
+        execute_ci_check(&CiCheckOptions {
+            workspace: dir.clone(),
+            base: Some(base_oid.clone()),
+            head: Some(head_oid),
+            skip_worktree_ignored_probe: true,
+            ..Default::default()
+        })
+    };
+
+    let bypass_cases: [(&str, &str, String); 6] = [
+        ("1a_fake_scheme_label", "src/app.rs", format!("pub fn ok() {{ a:// {CX}\n}}\n")),
+        ("1b_fake_scheme_let", "src/app.rs", format!("pub fn ok() {{ let x:// {SG}\n}}\n")),
+        ("2_python_hash_no_space", "src/script.py", format!("def run():\n    pass# {CX}\n")),
+        ("3_sql_dash_no_space_and_triple", "src/query.sql", format!("SELECT 1;\n--{CX}\n--- {SG}\n")),
+        ("4_nested_rust_block_comment", "src/app.rs", format!("pub fn ok() {{ /* /* */ {CX} */ }}\n")),
+        (
+            "5_u0_preexisting_block_comment",
+            "src/app.rs",
+            format!("/*\n * pre-existing block comment\n * {SG}\n */\npub fn ok() {{}}\n"),
+        ),
+    ];
+
+    for (label, rel, content) in &bypass_cases {
+        let report = commit_and_check(rel, content, label);
+        assert_eq!(
+            report.exit_code, SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
+            "bypass case `{label}` must fail with EXIT 79, got report: {report:?}"
+        );
+        assert!(
+            !report.added_suppressions.is_empty(),
+            "bypass case `{label}` must record added_suppressions"
+        );
+    }
+
+    // Negative controls: real URL, quoted `#`, and CLI flag literals must pass (`EXIT 0`).
+    let clean_rs = format!(
+        "pub fn ok() -> [&'static str; 3] {{\n    [\n        \"https://example.com/{CX}\",\n        \"foo# {SG}\",\n        \"--{CX}\",\n    ]\n}}\n"
+    );
+    let clean_report = commit_and_check("src/app.rs", &clean_rs, "negative_controls");
+    let _ = fs::remove_dir_all(&dir);
+    assert_eq!(
+        clean_report.exit_code, EXIT_OK,
+        "legitimate string/URL/flag literals must pass with EXIT 0, got: {clean_report:?}"
+    );
+}

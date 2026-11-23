@@ -3,7 +3,9 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{read_stdin_json_value, resolve_home_dir_opt};
+use super::common::{
+    read_stdin_json_checked, read_stdin_json_value, resolve_home_dir_opt, StdinJsonRead,
+};
 use super::memory::sync_verified_transcript_turn;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
@@ -11,7 +13,10 @@ use crate::harnesses::stateless_fallback::{
     StatelessFallbackOutcome,
 };
 use crate::hook_agy::snapshot_working_tree_tier1_violation_details;
-use crate::ipc::{resolve_client_egress_mode, resolve_default_socket_path, ClientConnectOptions, IpcClient};
+use crate::ipc::{
+    resolve_client_egress_mode, resolve_default_socket_path, ClientConnectOptions,
+    HookConnectError, IpcClient,
+};
 use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazyResource};
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
 use cortex_core::DEFAULT_HOOK_TOKEN_BUDGET;
@@ -54,7 +59,7 @@ fn resolve_stateless_offline_fallback(effective_ws: &Path, query: &str, session_
 
 /// Query `cortex serve` over `0600` UDS with `DEFAULT_HOOK_TOKEN_BUDGET` (`1200`) and `session_id`
 /// delta deduplication, falling back to `build_stateless_offline_xml_fallback_deduped` ONLY when
-/// the daemon socket is unreachable (`D3`, `D4`).
+/// the daemon socket is missing or `UnixStream::connect` returns `NotFound`/`ConnectionRefused` (`D3`, `D4`).
 pub fn fetch_hook_recall_xml(
     effective_ws: &Path,
     query: &str,
@@ -66,37 +71,60 @@ pub fn fetch_hook_recall_xml(
         return None;
     }
     let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
-    if fs::symlink_metadata(&socket_path).is_ok()
-        && let Ok(rt) = build_tokio_runtime(1)
-    {
-        let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
-        let opts = ClientConnectOptions {
-            socket_path,
-            workspace_dir: effective_ws.to_path_buf(),
-            requested_egress_mode: Some(resolve_client_egress_mode(env_egress.as_deref(), false).to_string()),
-            local_endpoint_verified: false,
-            origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
-            timeout: Duration::from_millis(500),
-        };
-        let (query_owned, sid_for_ipc) = (query.to_string(), session_id.clone());
-        let ipc_outcome = rt.block_on(async move {
-            tokio::time::timeout(Duration::from_millis(500), async move {
-                let mut client = IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
-                Ok::<_, std::io::Error>(
-                    client.recall_context_with_session(query_owned, None, DEFAULT_HOOK_TOKEN_BUDGET, sid_for_ipc).await,
-                )
-            })
-            .await
-        });
-        match ipc_outcome {
-            Ok(Ok(Ok(out))) if out.matched_nodes > 0 || out.revoked_count > 0 || out.code_symbols_count > 0 => {
-                return Some(out.xml_context);
-            }
-            Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) => return None,
-            Ok(Err(_)) | Err(_) => {}
+    if fs::symlink_metadata(&socket_path).is_err() {
+        return resolve_stateless_offline_fallback(effective_ws, query, session_id.as_deref());
+    }
+    let Ok(rt) = build_tokio_runtime(1) else {
+        return None;
+    };
+    let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+    let opts = ClientConnectOptions {
+        socket_path,
+        workspace_dir: effective_ws.to_path_buf(),
+        requested_egress_mode: Some(resolve_client_egress_mode(env_egress.as_deref(), false).to_string()),
+        local_endpoint_verified: false,
+        origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+        timeout: Duration::from_millis(500),
+    };
+    let (query_owned, sid_for_ipc) = (query.to_string(), session_id.clone());
+    // Debug builds hash an unoptimized ~84 MiB binary in `compute_binary_build_hash()`, while
+    // `opts.timeout` still enforces strict `500ms` bounds on connect, HELLO, and RPC I/O.
+    let outer_timeout = if cfg!(debug_assertions) {
+        Duration::from_millis(3000)
+    } else {
+        Duration::from_millis(500)
+    };
+    let ipc_outcome = rt.block_on(async move {
+        tokio::time::timeout(outer_timeout, async move {
+            let mut client =
+                IpcClient::connect_and_handshake_classified(&opts, resolve_cortex_git_token_path)
+                    .await?;
+            Ok::<_, HookConnectError>(
+                client
+                    .recall_context_with_session(
+                        query_owned,
+                        None,
+                        DEFAULT_HOOK_TOKEN_BUDGET,
+                        sid_for_ipc,
+                    )
+                    .await,
+            )
+        })
+        .await
+    });
+    match ipc_outcome {
+        Ok(Ok(Ok(out)))
+            if out.matched_nodes > 0 || out.revoked_count > 0 || out.code_symbols_count > 0 =>
+        {
+            Some(out.xml_context)
+        }
+        Ok(Err(HookConnectError::DaemonOffline(_))) => {
+            resolve_stateless_offline_fallback(effective_ws, query, session_id.as_deref())
+        }
+        Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) | Ok(Err(HookConnectError::AuthOrProtocol(_))) | Err(_) => {
+            None
         }
     }
-    resolve_stateless_offline_fallback(effective_ws, query, session_id.as_deref())
 }
 
 pub(super) fn emit_self_test_result(
@@ -161,16 +189,54 @@ pub(super) fn snapshot_tier1_if_active(
     effective_ws.map_or((0, Vec::new()), |ws| snapshot_working_tree_tier1_violation_details(ws, home_dir))
 }
 
+pub(crate) fn fail_closed_stop_stdin_error(
+    msg: &str,
+    home_dir: Option<&Path>,
+) -> (usize, Vec<String>) {
+    let mut violations = 1usize;
+    let mut details = vec![format!("[HOOK_STDIN_ERROR] {msg}")];
+    if let Ok(cwd) = std::env::current_dir() {
+        let (wt_violations, wt_details) =
+            snapshot_working_tree_tier1_violation_details(&cwd, home_dir);
+        violations = violations.saturating_add(wt_violations);
+        details.extend(wt_details);
+    }
+    (violations, details)
+}
+
+pub(crate) fn evaluate_simple_stop_stdin(
+    read: StdinJsonRead,
+    home_opt: Option<&Path>,
+    resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
+    format_stop: impl FnOnce(bool, usize, &[String]) -> String,
+) -> String {
+    match read {
+        StdinJsonRead::OversizedOrMalformed(msg) => {
+            let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt);
+            format_stop(false, violations, &details)
+        }
+        StdinJsonRead::Empty => format_stop(false, 0, &[]),
+        StdinJsonRead::Ok(payload) => {
+            let ws_opt = resolve_ws(&payload);
+            let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+            let (violations, details) = snapshot_tier1_if_active(stop_active, ws_opt.as_deref(), home_opt);
+            format_stop(stop_active, violations, &details)
+        }
+    }
+}
+
 pub(super) fn run_simple_stop_flow(
     resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
     format_stop: impl FnOnce(bool, usize, &[String]) -> String,
 ) -> ExitCode {
-    let payload = read_stdin_json_value();
-    let ws_opt = resolve_ws(&payload);
     let home_opt = resolve_home_dir_opt();
-    let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-    let (violations, details) = snapshot_tier1_if_active(stop_active, ws_opt.as_deref(), home_opt.as_deref());
-    println!("{}", format_stop(stop_active, violations, &details));
+    let out = evaluate_simple_stop_stdin(
+        read_stdin_json_checked(),
+        home_opt.as_deref(),
+        resolve_ws,
+        format_stop,
+    );
+    println!("{out}");
     ExitCode::from(EXIT_OK)
 }
 

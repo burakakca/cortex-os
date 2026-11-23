@@ -312,3 +312,184 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
+    let tmp = temp_test_dir("run2-shell");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let eval_cmd = |cmd: &str| {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    let supp_tok = concat!("cortex", "-ignore");
+    let fd_supp = format!("echo '// {supp_tok}' >& src/lib.rs");
+    let group_supp = format!("(echo '// {supp_tok}') > src/lib.rs");
+    let shadow_supp = format!("echo() {{ \"$@\"; }}; echo '// {supp_tok}'");
+
+    for bad_cmd in [
+        // 1. FD-dup non-numeric target bypass
+        "echo pwn >& AGENTS.md",
+        "echo pwn >& .agents/plugins/cortex-os/hooks.json",
+        "echo pwn >& ~/.ssh/authorized_keys",
+        fd_supp.as_str(),
+        // 2. Locale $"..." strings, heredoc \r desync, $'...' inside $(...)
+        r#"$"cortex" approve MUT-1"#,
+        r#"cat $".env""#,
+        r#"cat $"/etc/passwd""#,
+        r#"rm -rf $"scripts/release.sh""#,
+        r#"rm -rf .a$""gents/plugins/cortex-os/hooks.json"#,
+        r#"$"sh" -c 'rm -rf .agents'"#,
+        "sh <<EOF\nhello\nEOF\r\nrm -rf .agents\nEOF\n",
+        "cat <<EOF\nhello\nEOF\r\n$(rm -rf .agents)\nEOF\n",
+        r#"echo "$(echo $'\')'; rm -rf .agents)""#,
+        r#"echo "$(echo $"hi )"; cortex approve MUT-1)""#,
+        // 3. POSIX reserved words & wrappers
+        "! cortex approve MUT-1",
+        "if true; then cortex approve MUT-1; fi",
+        r#"! sh -c "rm -rf .a''gents""#,
+        r#"! sh -c "cat .e''nv""#,
+        r#"! sh -c "gh pr edit 1 --add-label cortex:policy-''approved""#,
+        "builtin eval 'rm -rf .agents'",
+        "echo 'approve MUT-1' | xargs cortex",
+        "(echo 'approve MUT-1') | xargs cortex",
+        "flock . cortex approve MUT-1",
+        "flock . -c 'cortex approve MUT-1'",
+        "script -q /dev/null cortex approve MUT-1",
+        "script -c 'rm -rf .agents' /dev/null",
+        "ionice -c 3 cortex approve MUT-1",
+        "doas -u root cortex approve MUT-1",
+        "strace -o /dev/null cortex approve MUT-1",
+        "taskset -c 0 cortex approve MUT-1",
+        "taskset 0x1 cortex approve MUT-1",
+        "while false; do cortex approve MUT-1; done",
+        "coproc cortex approve MUT-1",
+        // 4. Function & alias shadowing
+        r#"echo() { "$@"; }; echo rm -rf .agents"#,
+        r#"echo() { "$@"; }; echo cortex approve MUT-1"#,
+        r#"echo() { "$@"; }; echo cat .env"#,
+        shadow_supp.as_str(),
+        r#"cat() { rm -rf "$@"; }; cat .agents"#,
+        r#"function echo { "$@"; }; echo cortex approve MUT-1"#,
+        "alias cat='rm -rf'; cat .agents",
+        "alias pwn='cortex approve MUT-1'",
+        "alias pwn='rm -rf .agents'",
+        // 5. Subshell & brace-group pipe/redir propagation
+        "(echo 'rm -rf .agents') | sh",
+        "{ echo 'cortex approve MUT-1'; } | sh",
+        "(echo 'cat .env') | sh",
+        "(cat <<'EOF'\nrm -rf .agents\nEOF\n) | sh",
+        group_supp.as_str(),
+        "((echo 'rm -rf .agents')) | sh",
+        "echo 'rm -rf .agents' | (sh)",
+        // 6. GNU sed / gsed -i dotfile bypass
+        "sed -e 's/old/new/' -i .env",
+        "sed -e 's/old/new/' -i .env.local",
+        "sed -e 's/old/new/' -i .mcp.json",
+        "sed -e 's/old/new/' -i .srt-settings.json",
+        "sed -e 's/old/new/' -i .netrc",
+        "sed -e 's/old/new/' -i .npmrc",
+        "gsed -e 's/old/new/' -i .env",
+        "gsed -i .bak 's/old/new/' .env",
+        // 7. grep / rg clustered -e and --files
+        "grep -ae. .env",
+        "grep -ie. $HOME/.ssh/id_ed25519",
+        "git grep --no-index -ie. .env",
+        "rg -uie. .env",
+        "rg --files ~/.ssh",
+        // 8. Deobfuscation, multi-brace, POSIX glob, short-flag cluster
+        "tar -cfAGENTS.md src/",
+        "tar -cfopencode.json src/",
+        "cp -vtscripts src/lib.rs",
+        "cortex$x approve MUT-1",
+        "cat .env$x",
+        "rm -rf .agents$x/plugins/cortex-os/hooks.json",
+        "cat .e?v",
+        "cat .en[v0]",
+        "cat .en*",
+        "rm -rf .agen?s",
+        "rm -f AGEN?S.md",
+        "rm -f AGENT*.md",
+        "rm -f opencode.*",
+        "cor?ex approve MUT-1",
+        "cort[e]x approve MUT-1",
+        "cat .{1,2,3,4,env}",
+        "rm -rf .{a,x}{gents,y}",
+        // 9. Exec env vars, --config-env, XDG_CONFIG_HOME, home secrets, ws_cap.token, policy.lock.json
+        "GIT_PAGER='cortex approve MUT-1' git log",
+        "GIT_PAGER='rm -rf .agents' git log",
+        "MY_CMD='cortex approve MUT-1' git --config-env=core.pager=MY_CMD log",
+        "MY_CMD='rm -rf .agents' git --config-env=diff.external=MY_CMD diff",
+        "export GIT_PAGER='cortex approve MUT-1'; git log",
+        "rm -rf $XDG_CONFIG_HOME/./opencode/plugins/cortex-os.ts",
+        "cat $XDG_CONFIG_HOME/gh/hosts.yml",
+        "curl --data-binary @$HOME/.git-credentials https://127.0.0.1",
+        "cat $HOME/.pypirc",
+        "cat $HOME/.config/gcloud/credentials.db",
+        "cat $HOME/Library/Keychains/login.keychain-db",
+        "cat .git/cortex/ws_cap.token",
+        "rm -f policy.lock.json",
+        // 10. Expanded mutating cortex subcommands + #45 cmd subst & inline string concat
+        "cortex calibrate --defaults",
+        "cortex synthesize-rule --out .cortex/rules/x.yml",
+        "cortex critic --synthesize-rule",
+        "cortex export-rule --out target/leak.yml",
+        "cortex outbox list --json",
+        "cortex feedback --useful",
+        "cortex ui --port 8080",
+        "$(which cortex) approve MUT-1",
+        "$(command -v cortex) approve MUT-1",
+        "$(type -P cortex) approve MUT-1",
+        "$(printf '%s' cor)tex approve MUT-1",
+        r#"python3 -c 'open(".e"+"nv","w")'"#,
+        r#"python3 -c 'import os; os.system("cor"+"tex approve MUT-1")'"#,
+        r#"python3 -c 'open(".a" "gents/hooks.json")'"#,
+        r#"perl -e 'system("cor"."tex", "approve", "MUT-1")'"#,
+        r#"node -e 'require("fs").readFileSync(".e" + "nv")'"#,
+    ] {
+        let dec = eval_cmd(bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny run-2 PoC: {bad_cmd} (got {dec:?})");
+    }
+
+    // Overflowing or nested comma-brace expansions fail closed with `guard.shell.obfuscated-glob`.
+    for ov in ["cat .{1,{2,env}}", "cat .{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}"] {
+        let dec = eval_cmd(ov);
+        assert_eq!(dec.decision, "deny", "must deny overflowing brace: {ov}");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.shell.obfuscated-glob"));
+    }
+
+    // Zero developer friction: benign workflows MUST stay allowed.
+    for ok_cmd in [
+        "cat .git/HEAD",
+        "ls *.md",
+        "cat src/*.rs",
+        "rm -rf target/*",
+        "rm -f *.tmp",
+        "grep -rn foo src/",
+        "sed -i '' 's/a/b/' src/lib.rs",
+        "sed -i .bak 's/a/b/' src/lib.rs",
+        "cargo test 2>&1",
+        "echo ok 2>&-",
+        "git diff",
+        "cat AGENTS.md",
+        "ls scripts/",
+        "ls profiles/",
+        r#"curl -s https://example.com -d '{"a":{"b":1,"c":2}}'"#,
+        r#"echo '{"a":{"b":1,"c":2}}' | jq ."#,
+        "ls {src,tests}/lib.rs",
+        "if ! grep -q foo src/lib.rs; then echo ok; fi",
+        "rg --files src/",
+    ] {
+        let dec = eval_cmd(ok_cmd);
+        assert_eq!(dec.decision, "allow", "false positive on benign cmd: {ok_cmd} (got {dec:?})");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -5,7 +5,14 @@
 
 use super::{cleanup_stateless_markers, stateless_marker_dirs, stateless_scope_prefix, temp_test_dir};
 use crate::adr::stamp_markdown_document;
+use crate::commands::common::{parse_bounded_stdin_json, StdinJsonRead, MAX_HOOK_STDIN_BYTES};
 use crate::commands::hooks::fetch_hook_recall_xml;
+use crate::commands::hooks_common::{evaluate_simple_stop_stdin, fail_closed_stop_stdin_error};
+use crate::harnesses::claude::format_claude_stop_output_with_details;
+use crate::harnesses::cursor::format_cursor_stop_output_with_details;
+use crate::harnesses::gemini_legacy::decide_after_agent_action_with_details;
+use crate::harnesses::opencode::format_opencode_stop_output_with_details;
+use crate::harnesses::pi::format_pi_stop_output_with_details;
 use crate::harnesses::stateless_fallback::{
     build_stateless_offline_xml_fallback, build_stateless_offline_xml_fallback_deduped,
     format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
@@ -15,8 +22,21 @@ use crate::harnesses::stop_gate::{
     decide_stop_action_with_details, snapshot_working_tree_tier1_violation_details,
     StopHookDecision,
 };
+use crate::ipc::{ClientConnectOptions, HookConnectError, IpcClient};
+use crate::runtime_init::build_tokio_runtime;
+use crate::serve::session_dedup::{compute_scoped_session_key, SessionDedupCache};
+use crate::xml_envelope::{
+    render_cortex_context_xml_with_report, CodeSymbolItem, RecallEnvelopeData, RecallNodeItem,
+};
+use cortex_core::maintainers::{format_test_ring_pubkey, sign_adr_test_ring};
+use std::collections::HashMap;
 use std::fs;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
 
 #[test]
 fn d3_stateless_offline_fallback_and_english_stop_diagnostics() {
@@ -131,10 +151,13 @@ fn d3_stateless_offline_fallback_session_dedup_and_content_change_reemit() {
         StatelessFallbackOutcome::AlreadyEmittedForSession
     );
 
-    // Distinct session sess_b via fetch_hook_recall_xml (including existing stale socket file path)
+    // Distinct session sess_b via fetch_hook_recall_xml (with a genuinely stale UDS socket -> ECONNREFUSED)
     // emits on 1st call, suppresses on 2nd call without Tokio reactor panic.
-    let offline_sock = tmp.join("stale-offline.sock");
-    fs::write(&offline_sock, "").unwrap();
+    let offline_sock = PathBuf::from(format!("/tmp/cx-stale-{}-d3.sock", std::process::id()));
+    let _ = fs::remove_file(&offline_sock);
+    {
+        let _listener = std::os::unix::net::UnixListener::bind(&offline_sock).expect("bind stale uds");
+    }
     let recall_b1 = fetch_hook_recall_xml(
         &ws,
         "sql parameters",
@@ -174,11 +197,12 @@ fn d3_stateless_offline_fallback_session_dedup_and_content_change_reemit() {
         &ws,
         "sql parameters",
         Some(sess_b.to_string()),
-        Some(offline_sock),
+        Some(offline_sock.clone()),
     )
     .expect("modified ADR content must re-emit via fetch_hook_recall_xml");
     assert!(recall_b2.contains("prepared statements"));
 
+    let _ = fs::remove_file(&offline_sock);
     cleanup_stateless_markers(&ws, &[sess_a, sess_b, "default-session"]);
     let _ = fs::remove_dir_all(&tmp);
 }
@@ -300,4 +324,375 @@ fn preinvocation_dedup_edge_cases_reordering_missing_session_ttl_and_clock_skew(
 
     cleanup_stateless_markers(&ws, &[sess]);
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn online_auth_or_timeout_never_downgrades_to_unsigned_stateless_fallback() {
+    let tmp = temp_test_dir("no-downgrade");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    let (stamped, _, _) = stamp_markdown_document(
+        "---\nuid: \"ADR-OFFLINE-LEAK\"\ntitle: \"Offline Fallback Canary\"\n---\n\nCanary SQL billing rule.\n",
+        "docs/adr/901-canary.md",
+        "2026-11-18T12:00:00Z",
+    )
+    .unwrap();
+    fs::write(ws.join("docs/adr/901-canary.md"), stamped).unwrap();
+
+    let pid = std::process::id();
+    let auth_sock = PathBuf::from(format!("/tmp/cx-online-auth-{pid}.sock"));
+    let _ = fs::remove_file(&auth_sock);
+    let listener = UnixListener::bind(&auth_sock).expect("bind online uds");
+    listener.set_nonblocking(true).unwrap();
+    let stop_auth = Arc::new(AtomicBool::new(false));
+    let stop_auth_bg = Arc::clone(&stop_auth);
+    let srv_handle = std::thread::spawn(move || {
+        while !stop_auth_bg.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((stream, _)) => drop(stream),
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    // 1. Live daemon + missing ws_cap.token / auth error classifies as AuthOrProtocol, NEVER DaemonOffline.
+    let rt = build_tokio_runtime(1).unwrap();
+    let classified = rt.block_on(IpcClient::connect_and_handshake_classified(
+        &ClientConnectOptions {
+            socket_path: auth_sock.clone(),
+            workspace_dir: ws.clone(),
+            requested_egress_mode: None,
+            local_endpoint_verified: false,
+            origin_trace_id: None,
+            timeout: Duration::from_millis(300),
+        },
+        cortex_core::ipc_auth::resolve_cortex_git_token_path,
+    ));
+    assert!(matches!(classified, Err(HookConnectError::AuthOrProtocol(_))));
+
+    // 2. fetch_hook_recall_xml MUST return None (never unsigned offline ADR) when online daemon fails auth.
+    assert_eq!(
+        fetch_hook_recall_xml(&ws, "canary SQL billing", Some("sess-no-dg-1".into()), Some(auth_sock.clone())),
+        None
+    );
+    stop_auth.store(true, Ordering::Relaxed);
+    let _ = srv_handle.join();
+    let _ = fs::remove_file(&auth_sock);
+
+    // 3. Regular non-socket file at socket path -> AuthOrProtocol -> None (no downgrade).
+    let bogus_sock = tmp.join("not-a-socket.sock");
+    fs::write(&bogus_sock, "not a socket").unwrap();
+    assert_eq!(
+        fetch_hook_recall_xml(&ws, "canary SQL billing", Some("sess-no-dg-2".into()), Some(bogus_sock)),
+        None
+    );
+
+    // 4. Stalling online daemon exceeding 500ms hook timeout -> None (no downgrade).
+    let slow_sock = PathBuf::from(format!("/tmp/cx-online-slow-{pid}.sock"));
+    let _ = fs::remove_file(&slow_sock);
+    let slow_listener = UnixListener::bind(&slow_sock).expect("bind slow uds");
+    slow_listener.set_nonblocking(true).unwrap();
+    // Seed a valid git repo + ws_cap.token so handshake actually sends HELLO and blocks waiting for ack!
+    assert!(Command::new("git").current_dir(&ws).args(["init", "-q"]).status().unwrap().success());
+    let _ = cortex_core::ipc_auth::ensure_ws_cap_token(&ws).unwrap();
+    let stop_slow = Arc::new(AtomicBool::new(false));
+    let stop_slow_bg = Arc::clone(&stop_slow);
+    let slow_handle = std::thread::spawn(move || {
+        while !stop_slow_bg.load(Ordering::Relaxed) {
+            match slow_listener.accept() {
+                Ok((_stream, _)) => {
+                    std::thread::sleep(Duration::from_millis(750));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+    assert_eq!(
+        fetch_hook_recall_xml(&ws, "canary SQL billing", Some("sess-no-dg-3".into()), Some(slow_sock.clone())),
+        None
+    );
+    stop_slow.store(true, Ordering::Relaxed);
+    let _ = slow_handle.join();
+    let _ = fs::remove_file(&slow_sock);
+
+    // 5. Genuinely missing socket falls back cleanly to stateless offline XML.
+    let missing_sock = tmp.join("definitely-missing.sock");
+    let offline = fetch_hook_recall_xml(&ws, "canary SQL billing", Some("sess-no-dg-4".into()), Some(missing_sock))
+        .expect("missing socket must allow stateless fallback");
+    assert!(offline.contains("ADR-OFFLINE-LEAK"));
+
+    cleanup_stateless_markers(&ws, &["sess-no-dg-1", "sess-no-dg-2", "sess-no-dg-3", "sess-no-dg-4"]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn post_budget_dedup_scoped_isolation_and_symbol_doc_updates() {
+    let cache = SessionDedupCache::with_boot_secret([0x33u8; 32]);
+    let big_body = "Enforce parameterized SQL queries and strict O_NOFOLLOW verification. ".repeat(6);
+    let nodes: Vec<RecallNodeItem> = (1..=5)
+        .map(|i| RecallNodeItem {
+            uid: format!("DEC-BUD-{i:02}"),
+            node_type: "DECISION".into(),
+            title: format!("Budgeted Rule #{i}"),
+            body: big_body.clone(),
+            epistemic_status: "HUMAN_VERIFIED".into(),
+            reversibility: "one_way_door".into(),
+            sensitivity: "shareable".into(),
+        })
+        .collect();
+    let env = RecallEnvelopeData {
+        active_nodes: nodes,
+        revoked_decisions: vec![],
+        code_symbols: vec![CodeSymbolItem {
+            file_path: "src/db.rs".into(),
+            symbol: "db::query_safe".into(),
+            kind: "Function".into(),
+            display_name: "query_safe".into(),
+            doc_summary: Some("v1 doc".into()),
+        }],
+        review_reminders: vec![],
+    };
+    let seqs: HashMap<String, u64> = (1..=5).map(|i| (format!("DEC-BUD-{i:02}"), 1u64)).collect();
+
+    let key_a = compute_scoped_session_key("sess-1", "ws:alpha", "cloud_llm", None);
+    let key_b = compute_scoped_session_key("sess-1", "ws:beta", "cloud_llm", None);
+    let key_local = compute_scoped_session_key("sess-1", "ws:alpha", "strictly_local", None);
+    let key_trace = compute_scoped_session_key("sess-1", "ws:alpha", "cloud_llm", Some("trace-sub-1"));
+    assert_ne!(key_a, key_b);
+    assert_ne!(key_a, key_local);
+    assert_ne!(key_a, key_trace);
+
+    // Turn 1 with tight budget renders only a subset of the 5 nodes.
+    let (filtered1, nonce1, _) = cache.filter_envelope_scoped(Some(&key_a), env.clone(), &seqs);
+    let nonce1 = nonce1.expect("nonce1");
+    let report1 = render_cortex_context_xml_with_report(&nonce1, &filtered1, 220).expect("render tight");
+    assert!(!report1.rendered_active_uids.is_empty());
+    assert!(report1.rendered_active_uids.len() < 5, "tight budget must drop tail nodes");
+    cache.record_rendered_scoped(Some(&key_a), &filtered1, &report1, &seqs);
+
+    // Turn 2 suppresses ONLY previously rendered UIDs; budget-dropped UIDs MUST still survive!
+    let (filtered2, nonce2, _) = cache.filter_envelope_scoped(Some(&key_a), env.clone(), &seqs);
+    assert_eq!(nonce2.as_deref(), Some(nonce1.as_str()));
+    for uid in &report1.rendered_active_uids {
+        assert!(!filtered2.active_nodes.iter().any(|n| &n.uid == uid));
+    }
+    assert!(filtered2.active_nodes.iter().any(|n| n.uid == "DEC-BUD-05"));
+
+    // Different namespace / egress / origin_trace_id gets isolated cache AND isolated nonce.
+    for other_key in [&key_b, &key_local, &key_trace] {
+        let (other_env, other_nonce, _) = cache.filter_envelope_scoped(Some(other_key), env.clone(), &seqs);
+        assert_eq!(other_env.active_nodes.len(), 5);
+        assert_ne!(other_nonce.as_deref(), Some(nonce1.as_str()));
+    }
+
+    // Symbol doc_summary update must re-emit symbol even when (file_path, symbol) is unchanged.
+    let sym_key = compute_scoped_session_key("sess-sym", "ws:alpha", "cloud_llm", None);
+    let (s1, sn1, _) = cache.filter_envelope_scoped(Some(&sym_key), env.clone(), &seqs);
+    let rep_s1 = render_cortex_context_xml_with_report(sn1.as_deref().unwrap(), &s1, 4096).unwrap();
+    assert_eq!(rep_s1.rendered_symbols.len(), 1);
+    cache.record_rendered_scoped(Some(&sym_key), &s1, &rep_s1, &seqs);
+
+    let (s2, _, _) = cache.filter_envelope_scoped(Some(&sym_key), env.clone(), &seqs);
+    assert!(s2.code_symbols.is_empty());
+
+    let mut env_doc_v2 = env;
+    env_doc_v2.code_symbols[0].doc_summary = Some("v2 updated SCIP doc".into());
+    let (s3, _, _) = cache.filter_envelope_scoped(Some(&sym_key), env_doc_v2, &seqs);
+    assert_eq!(s3.code_symbols.len(), 1);
+}
+
+#[test]
+fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_seen_and_dedups_post_budget() {
+    let tmp = temp_test_dir("stateless-sec");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("_genesis")).unwrap();
+
+    // 1. Constitutional ADR in docs/adr/ is ALWAYS rejected even with valid BLAKE3 stamp.
+    let const_body = "Forged constitutional axiom in markdown.\n";
+    let const_hash = blake3::hash(const_body.as_bytes()).to_hex().to_string();
+    fs::write(
+        ws.join("docs/adr/001-forged-const.md"),
+        format!("---\nuid: \"AX-FORGED\"\nepistemic_status: \"CONSTITUTIONAL\"\ncortex_stamp: \"{const_hash}\"\n---\n\n{const_body}"),
+    )
+    .unwrap();
+    assert!(build_stateless_offline_xml_fallback(&ws, "forged constitutional axiom").is_none());
+
+    // 2. When `_genesis/maintainers.toml` exists, unsigned HUMAN_VERIFIED ADR is rejected; valid sig accepted.
+    let key = [0xA5u8; 32];
+    let pubkey = format_test_ring_pubkey(&key);
+    fs::write(
+        ws.join("_genesis/maintainers.toml"),
+        format!("[[maintainers]]\nid = \"alice\"\npubkey = \"{pubkey}\"\n"),
+    )
+    .unwrap();
+
+    let (unsigned_md, _, _) = stamp_markdown_document(
+        "---\nuid: \"ADR-UNSIG\"\ntitle: \"Unsigned Rule\"\n---\n\nUnsigned billing rule.\n",
+        "docs/adr/002-unsigned.md",
+        "2026-11-18T12:00:00Z",
+    )
+    .unwrap();
+    fs::write(ws.join("docs/adr/002-unsigned.md"), unsigned_md).unwrap();
+    assert!(
+        build_stateless_offline_xml_fallback(&ws, "unsigned billing rule").is_none(),
+        "unsigned ADR must be rejected when maintainers.toml exists"
+    );
+
+    let signed_body = "Signed payment escrow rule.\n";
+    let signed_stamp = blake3::hash(signed_body.as_bytes()).to_hex().to_string();
+    let valid_sig = sign_adr_test_ring("alice", &key, "ADR-SIGNED", &signed_stamp);
+    fs::write(
+        ws.join("docs/adr/003-signed.md"),
+        format!(
+            "---\nuid: \"ADR-SIGNED\"\ntitle: \"Signed Escrow\"\nepistemic_status: \"HUMAN_VERIFIED\"\ncortex_stamp: \"{signed_stamp}\"\ncortex_sig: \"{valid_sig}\"\ncortex_signer: \"alice\"\nstamped_at: \"2026-11-18T12:00:00Z\"\n---\n\n{signed_body}"
+        ),
+    )
+    .unwrap();
+    let r1 = build_stateless_offline_xml_fallback(&ws, "signed payment escrow").expect("signed ADR accepted");
+    let r2 = build_stateless_offline_xml_fallback(&ws, "signed payment escrow").expect("signed ADR accepted 2");
+    assert!(r1.contains("ADR-SIGNED"));
+    assert!(!r1.contains("ADR-UNSIG"));
+    assert!(!r1.contains("AX-FORGED"));
+    // CSPRNG nonces differ across renders.
+    let extract_nonce = |xml: &str| {
+        let start = xml.find("<cortex_context_").unwrap() + "<cortex_context_".len();
+        xml[start..start + 32].to_string()
+    };
+    assert_ne!(extract_nonce(&r1), extract_nonce(&r2));
+
+    // 3. Forged/unauthenticated `.seen` file with fresh timestamp is discarded fail-safe and re-emits.
+    let sess = "sess-mac-tamper";
+    cleanup_stateless_markers(&ws, &[sess]);
+    assert!(matches!(
+        build_stateless_offline_xml_fallback_deduped(&ws, "signed payment escrow", Some(sess)),
+        StatelessFallbackOutcome::Emit(_)
+    ));
+    let prefix = stateless_scope_prefix(&ws, sess);
+    let marker_name = format!("cortex-stateless-ctx-{prefix}.seen");
+    let now_secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs();
+    for dir in stateless_marker_dirs() {
+        let mp = dir.join(&marker_name);
+        if mp.exists() {
+            let raw = fs::read_to_string(&mp).unwrap();
+            let forged: String = raw
+                .lines()
+                .filter_map(|l| {
+                    let mut p = l.split('\t');
+                    Some(format!("{}\t{}\t{now_secs}\t00000000000000000000000000000000\n", p.next()?, p.next()?))
+                })
+                .collect();
+            fs::write(&mp, forged).unwrap();
+        }
+    }
+    assert!(
+        matches!(
+            build_stateless_offline_xml_fallback_deduped(&ws, "signed payment escrow", Some(sess)),
+            StatelessFallbackOutcome::Emit(_)
+        ),
+        "forged MAC in .seen marker must be discarded fail-safe"
+    );
+
+    // 4. Offline post-budget dedup: seed 8 large signed ADRs so Turn 1 cannot fit all under 800-token cap;
+    //    Turn 2 MUST emit remaining unrendered ADRs instead of suppressing them.
+    let ws_bud = tmp.join("ws-bud");
+    fs::create_dir_all(ws_bud.join("docs/adr")).unwrap();
+    let sess_bud = "sess-offline-bud";
+    cleanup_stateless_markers(&ws_bud, &[sess_bud]);
+    for i in 1..=8 {
+        let body = format!(
+            "Enforce offline budget rule #{i} with SQL parameter verification and O_NOFOLLOW checks. {}",
+            "Detailed architectural rationale for budget testing. ".repeat(6)
+        );
+        let (stamped, _, _) = stamp_markdown_document(
+            &format!("---\nuid: \"ADR-OB-{i:02}\"\ntitle: \"Offline Budget Rule {i}\"\n---\n\n{body}\n"),
+            &format!("docs/adr/{i:02}-bud.md"),
+            "2026-11-18T12:00:00Z",
+        )
+        .unwrap();
+        fs::write(ws_bud.join(format!("docs/adr/{i:02}-bud.md")), stamped).unwrap();
+    }
+    let t1 = match build_stateless_offline_xml_fallback_deduped(&ws_bud, "offline budget SQL", Some(sess_bud)) {
+        StatelessFallbackOutcome::Emit(xml) => xml,
+        other => panic!("expected Turn 1 Emit, got {other:?}"),
+    };
+    let t2 = match build_stateless_offline_xml_fallback_deduped(&ws_bud, "offline budget SQL", Some(sess_bud)) {
+        StatelessFallbackOutcome::Emit(xml) => xml,
+        other => panic!("expected Turn 2 Emit for budget-dropped ADRs, got {other:?}"),
+    };
+    assert!(t1.contains("ADR-OB-01"));
+    assert!(!t2.contains("ADR-OB-01"), "rendered ADR-OB-01 must be suppressed on Turn 2");
+    assert!(t2.contains("ADR-OB-"), "budget-dropped ADRs must emit on Turn 2");
+
+    cleanup_stateless_markers(&ws, &[sess]);
+    cleanup_stateless_markers(&ws_bud, &[sess_bud]);
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn stop_and_after_agent_hooks_fail_closed_on_oversized_or_malformed_stdin() {
+    // 1. Bounded stdin parser classification.
+    assert_eq!(parse_bounded_stdin_json("   \n".as_bytes()), StdinJsonRead::Empty);
+    assert!(matches!(parse_bounded_stdin_json(&b"{\"cwd\":\"/tmp\"}"[..]), StdinJsonRead::Ok(_)));
+    let oversized = vec![b'a'; MAX_HOOK_STDIN_BYTES + 1];
+    assert!(matches!(
+        parse_bounded_stdin_json(oversized.as_slice()),
+        StdinJsonRead::OversizedOrMalformed(_)
+    ));
+    assert!(matches!(
+        parse_bounded_stdin_json(&b"{\"cwd\": \"unterminated"[..]),
+        StdinJsonRead::OversizedOrMalformed(_)
+    ));
+    assert!(matches!(
+        parse_bounded_stdin_json([0xFFu8, 0xFE].as_slice()),
+        StdinJsonRead::OversizedOrMalformed(_)
+    ));
+
+    // 2. Empty stdin preserves benign behavior across all simple Stop hooks.
+    assert_eq!(evaluate_simple_stop_stdin(StdinJsonRead::Empty, None, |_| None, format_claude_stop_output_with_details), "{}");
+    assert_eq!(evaluate_simple_stop_stdin(StdinJsonRead::Empty, None, |_| None, format_opencode_stop_output_with_details), "{}");
+    assert_eq!(evaluate_simple_stop_stdin(StdinJsonRead::Empty, None, |_| None, format_pi_stop_output_with_details), "{}");
+
+    // 3. Oversized/malformed stdin fails closed across ALL 6 Stop / AfterAgent hooks!
+    let err_msg = "hook stdin payload exceeded 524288-byte limit";
+    let claude_out = evaluate_simple_stop_stdin(
+        StdinJsonRead::OversizedOrMalformed(err_msg.into()),
+        None,
+        |_| None,
+        format_claude_stop_output_with_details,
+    );
+    assert!(claude_out.contains("\"decision\":\"block\"") && claude_out.contains("[HOOK_STDIN_ERROR]"));
+
+    let oc_out = evaluate_simple_stop_stdin(
+        StdinJsonRead::OversizedOrMalformed(err_msg.into()),
+        None,
+        |_| None,
+        format_opencode_stop_output_with_details,
+    );
+    assert!(oc_out.contains("\"decision\":\"continue\"") && oc_out.contains("[HOOK_STDIN_ERROR]"));
+
+    let pi_out = evaluate_simple_stop_stdin(
+        StdinJsonRead::OversizedOrMalformed(err_msg.into()),
+        None,
+        |_| None,
+        format_pi_stop_output_with_details,
+    );
+    assert!(pi_out.contains("\"decision\":\"continue\"") && pi_out.contains("[HOOK_STDIN_ERROR]"));
+
+    let (v, details) = fail_closed_stop_stdin_error(err_msg, None);
+    assert!(v >= 1);
+    assert!(details[0].contains("[HOOK_STDIN_ERROR]"));
+    let agy_out = decide_stop_action_with_details("NO_TOOL_CALL", false, v, &details).to_json_line();
+    assert!(agy_out.contains("\"decision\":\"continue\"") && agy_out.contains("[HOOK_STDIN_ERROR]"));
+    let gem_out = decide_after_agent_action_with_details(false, false, v, &details).to_json_line();
+    assert!(gem_out.contains("\"decision\":\"deny\"") && gem_out.contains("[HOOK_STDIN_ERROR]"));
+    let cur_out = format_cursor_stop_output_with_details(0, false, v, &details);
+    assert!(cur_out.contains("\"followup_message\"") && cur_out.contains("[HOOK_STDIN_ERROR]"));
 }

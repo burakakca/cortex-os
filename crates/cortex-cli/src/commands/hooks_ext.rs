@@ -2,10 +2,10 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{read_stdin_json_value, resolve_home_dir_opt};
+use super::common::{read_stdin_json_checked, resolve_home_dir_opt, StdinJsonRead};
 use super::hooks_common::{
-    emit_pre_tool_decision, emit_self_test_result, run_pre_invocation_flow, run_simple_stop_flow,
-    snapshot_tier1_if_active,
+    emit_pre_tool_decision, emit_self_test_result, fail_closed_stop_stdin_error,
+    run_pre_invocation_flow, run_simple_stop_flow, snapshot_tier1_if_active,
 };
 use crate::cli::{
     HookCursorArgs, HookCursorEvent, HookOpenCodeArgs, HookOpenCodeEvent, HookPiArgs, HookPiEvent,
@@ -64,21 +64,27 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
             evaluate_cursor_before_shell_json,
         ),
         Some(HookCursorEvent::Stop) => {
-            let payload = read_stdin_json_value();
-            let ws_opt = cursor_workspace_from_payload(&payload);
             let home_opt = resolve_home_dir_opt();
-            let loop_count = payload.get("loop_count").and_then(Value::as_u64).unwrap_or(0);
-            let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-            let status_skip = payload.get("status").and_then(Value::as_str).is_some_and(|s| s != "completed");
-            let (violations, details) = snapshot_tier1_if_active(
-                loop_count > 0 || stop_active || status_skip,
-                ws_opt.as_deref(),
-                home_opt.as_deref(),
-            );
-            println!(
-                "{}",
-                format_cursor_stop_output_with_details(loop_count, stop_active || status_skip, violations, &details)
-            );
+            let out = match read_stdin_json_checked() {
+                StdinJsonRead::OversizedOrMalformed(msg) => {
+                    let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
+                    format_cursor_stop_output_with_details(0, false, violations, &details)
+                }
+                StdinJsonRead::Empty => format_cursor_stop_output_with_details(0, false, 0, &[]),
+                StdinJsonRead::Ok(payload) => {
+                    let ws_opt = cursor_workspace_from_payload(&payload);
+                    let loop_count = payload.get("loop_count").and_then(Value::as_u64).unwrap_or(0);
+                    let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+                    let status_skip = payload.get("status").and_then(Value::as_str).is_some_and(|s| s != "completed");
+                    let (violations, details) = snapshot_tier1_if_active(
+                        loop_count > 0 || stop_active || status_skip,
+                        ws_opt.as_deref(),
+                        home_opt.as_deref(),
+                    );
+                    format_cursor_stop_output_with_details(loop_count, stop_active || status_skip, violations, &details)
+                }
+            };
+            println!("{out}");
             ExitCode::from(EXIT_OK)
         }
         None => {

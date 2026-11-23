@@ -5,6 +5,7 @@
 
 mod cmd_classifier;
 mod cmd_flag_rules;
+mod deobfuscate;
 mod governance_bypass;
 mod home_env;
 mod payload_and_patch;

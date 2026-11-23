@@ -66,6 +66,7 @@ pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_graph_intern;
 pub mod scip_ingest;
+pub mod suppression_scan;
 pub mod tensor;
 pub mod ugate;
 pub mod yaml_lite;
@@ -169,8 +170,8 @@ pub use md_sync::{
     sync_markdown_file_readonly,
 };
 pub use orchestrate_core::{
-    AddedSuppressionLine, DEFAULT_ORCHESTRATE_MAX_RETRIES, IgnoredFileFingerprint,
-    IgnoredProtectedBaseline, ORCHESTRATE_EXIT_CHECKSUM_MISMATCH, ORCHESTRATE_EXIT_CI_VIOLATION,
+    DEFAULT_ORCHESTRATE_MAX_RETRIES, IgnoredFileFingerprint, IgnoredProtectedBaseline,
+    ORCHESTRATE_EXIT_CHECKSUM_MISMATCH, ORCHESTRATE_EXIT_CI_VIOLATION,
     ORCHESTRATE_EXIT_HITL_BYPASS_REVIEW, ORCHESTRATE_EXIT_NEEDS_HUMAN, ORCHESTRATE_EXIT_OK,
     ORCHESTRATE_EXIT_SANDBOX_UNAVAILABLE, ORCHESTRATE_EXIT_SUPPRESSION_CI, ORCHESTRATE_EXIT_TAMPER,
     ORCHESTRATE_EXIT_USAGE, OrchestrateAttemptEvaluation, OrchestrateCircuitBreaker,
@@ -179,11 +180,13 @@ pub use orchestrate_core::{
     corroborate_and_promote_provisional_node, corroborate_reinforce_node_counter,
     diff_ignored_protected_against_baseline, enforce_origin_trace_quarantine_on_node,
     evaluate_worktree_snapshot_guards, is_env_template_filename, is_markdown_prose_path,
-    is_protected_ci_tamper_path, is_protected_orchestrate_path,
-    line_has_inline_suppression_comment, scan_diff_for_added_suppressions, sha256_bytes,
-    sha256_hex, snapshot_worktree_via_temp_git_index, stage_subagent_provisional_candidate,
-    text_has_inline_suppression_comment, verify_non_self_corroboration,
-    verify_sha256_hex_constant_time,
+    is_protected_ci_tamper_path, is_protected_orchestrate_path, sha256_bytes, sha256_hex,
+    snapshot_worktree_via_temp_git_index, stage_subagent_provisional_candidate,
+    verify_non_self_corroboration, verify_sha256_hex_constant_time,
+};
+pub use suppression_scan::{
+    AddedSuppressionLine, line_has_inline_suppression_comment, scan_diff_for_added_suppressions,
+    scan_git_diff_added_suppressions_with_head, text_has_inline_suppression_comment,
 };
 pub use path_globs::{
     PATH_GLOB_MATCH_BOOST, PathGlobMatch, apply_path_globs_filter_and_boost,

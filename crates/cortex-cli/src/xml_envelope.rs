@@ -194,15 +194,22 @@ fn validate_nonce_hex(nonce_hex: &str) -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Post-budget rendering report listing ONLY items actually serialized into `xml`.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderedEnvelopeReport {
+    pub xml: String,
+    pub rendered_active_uids: Vec<String>,
+    pub rendered_revoked_uids: Vec<String>,
+    pub rendered_symbols: Vec<(String, String)>,
+}
+
 /// Render `RecallEnvelopeData` inside `<cortex_context_<nonce>>...</cortex_context_<nonce>>`
-/// with mandatory untrusted-data preamble, full XML entity escaping, TR-aware BPE token budget,
-/// and strict section quotas (`<= 20%` `<revoked_decisions>`, `>= 65%` `<active_decisions>`,
-/// `~15%` `<code_symbols>` + `<review_reminders>`).
-pub fn render_cortex_context_xml(
+/// and return a [`RenderedEnvelopeReport`] recording ONLY items included within budget.
+pub fn render_cortex_context_xml_with_report(
     nonce_hex: &str,
     data: &RecallEnvelopeData,
     token_budget: usize,
-) -> Result<String, &'static str> {
+) -> Result<RenderedEnvelopeReport, &'static str> {
     validate_nonce_hex(nonce_hex)?;
 
     let open_tag = format!("<cortex_context_{nonce_hex}>");
@@ -213,6 +220,10 @@ pub fn render_cortex_context_xml(
     let available_body_bytes = max_body_bytes.saturating_sub(preamble.len());
     let mut inner = String::with_capacity(512);
     inner.push_str(preamble);
+
+    let mut rendered_revoked_uids = Vec::new();
+    let mut rendered_active_uids = Vec::new();
+    let mut rendered_symbols = Vec::new();
 
     // 1. `<revoked_decisions>`: capped at `<= 20%` of body budget (when other sections are present),
     //    max `4` items, and each revoked decision body truncated to `<= 240` UTF-8 char-boundary bytes.
@@ -243,6 +254,7 @@ pub fn render_cortex_context_xml(
             let projected_sec = section.len() + entry.len() + "</revoked_decisions>\n".len();
             if projected_sec <= revoked_quota_bytes && inner.len() + projected_sec <= max_body_bytes {
                 section.push_str(&entry);
+                rendered_revoked_uids.push(item.uid.clone());
                 added_any = true;
             } else {
                 break;
@@ -278,6 +290,7 @@ pub fn render_cortex_context_xml(
             );
             if inner.len() + section.len() + entry.len() + "</active_decisions>\n".len() <= active_ceiling {
                 section.push_str(&entry);
+                rendered_active_uids.push(node.uid.clone());
                 added_any = true;
             } else if !added_any {
                 // Zero-starvation fallback: if the first active node body is huge, truncate its body at a UTF-8 char boundary.
@@ -294,6 +307,7 @@ pub fn render_cortex_context_xml(
                 );
                 if inner.len() + section.len() + fallback_entry.len() + "</active_decisions>\n".len() <= max_body_bytes {
                     section.push_str(&fallback_entry);
+                    rendered_active_uids.push(node.uid.clone());
                     added_any = true;
                 }
                 break;
@@ -329,6 +343,7 @@ pub fn render_cortex_context_xml(
             );
             if inner.len() + section.len() + entry.len() + "</code_symbols>\n".len() <= symbols_ceiling {
                 section.push_str(&entry);
+                rendered_symbols.push((sym.file_path.clone(), sym.symbol.clone()));
                 added_any = true;
             } else {
                 break;
@@ -367,7 +382,24 @@ pub fn render_cortex_context_xml(
     full.push_str(&open_tag);
     full.push_str(&inner);
     full.push_str(&close_tag);
-    Ok(full)
+    Ok(RenderedEnvelopeReport {
+        xml: full,
+        rendered_active_uids,
+        rendered_revoked_uids,
+        rendered_symbols,
+    })
+}
+
+/// Render `RecallEnvelopeData` inside `<cortex_context_<nonce>>...</cortex_context_<nonce>>`
+/// with mandatory untrusted-data preamble, full XML entity escaping, TR-aware BPE token budget,
+/// and strict section quotas (`<= 20%` `<revoked_decisions>`, `>= 65%` `<active_decisions>`,
+/// `~15%` `<code_symbols>` + `<review_reminders>`).
+pub fn render_cortex_context_xml(
+    nonce_hex: &str,
+    data: &RecallEnvelopeData,
+    token_budget: usize,
+) -> Result<String, &'static str> {
+    render_cortex_context_xml_with_report(nonce_hex, data, token_budget).map(|r| r.xml)
 }
 
 #[cfg(test)]

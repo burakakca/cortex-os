@@ -4,10 +4,13 @@
 
 #![forbid(unsafe_code)]
 
-use crate::xml_envelope::{RecallEnvelopeData, RecallNodeItem, RevokedDecisionItem};
+use crate::xml_envelope::{
+    CodeSymbolItem, RecallEnvelopeData, RecallNodeItem, RenderedEnvelopeReport, RevokedDecisionItem,
+};
 use cortex_core::estimate_bpe_tokens;
 use std::collections::{HashMap, HashSet};
 use std::fs::OpenOptions;
+use std::hash::Hash;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
 use std::sync::Mutex;
@@ -36,9 +39,28 @@ fn generate_daemon_boot_secret() -> [u8; 32] {
 }
 
 /// Derive a deterministic 128-bit (`32` lowercase hex chars) session-scoped XML boundary nonce
-/// via `BLAKE3_keyed(daemon_boot_secret, session_id)`.
+/// via `BLAKE3_keyed(daemon_boot_secret, scoped_key)`.
 pub fn derive_session_nonce_hex(boot_secret: &[u8; 32], session_id: &str) -> String {
     blake3::keyed_hash(boot_secret, session_id.as_bytes()).to_hex().as_str()[..32].to_string()
+}
+
+/// Compute a collision-free BLAKE3 scope key isolating both dedup cache state and derived XML
+/// nonces across `(session_id, bound_namespace, effective_egress_mode, origin_trace_id)`.
+pub fn compute_scoped_session_key(
+    session_id: &str,
+    bound_namespace: &str,
+    effective_egress_mode: &str,
+    origin_trace_id: Option<&str>,
+) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(session_id.trim().as_bytes());
+    h.update(b"\0");
+    h.update(bound_namespace.trim().as_bytes());
+    h.update(b"\0");
+    h.update(effective_egress_mode.trim().as_bytes());
+    h.update(b"\0");
+    h.update(origin_trace_id.map(str::trim).unwrap_or("").as_bytes());
+    h.finalize().to_hex().to_string()
 }
 
 fn hash_u64_nonzero(parts: &[&[u8]]) -> u64 {
@@ -60,7 +82,15 @@ fn fallback_revoked_version_tag(r: &RevokedDecisionItem) -> u64 {
     hash_u64_nonzero(&[r.uid.as_bytes(), r.title.as_bytes(), r.body.as_bytes(), r.sensitivity.as_bytes()])
 }
 
-fn insert_bounded(map: &mut HashMap<String, u64>, key: String, ver: u64) {
+fn symbol_version_tag(s: &CodeSymbolItem) -> u64 {
+    hash_u64_nonzero(&[
+        s.file_path.as_bytes(),
+        s.symbol.as_bytes(),
+        s.doc_summary.as_deref().unwrap_or("").as_bytes(),
+    ])
+}
+
+fn insert_bounded<K: Eq + Hash>(map: &mut HashMap<K, u64>, key: K, ver: u64) {
     if !map.contains_key(&key) && map.len() >= MAX_TRACKED_ITEMS_PER_SESSION {
         map.clear();
     }
@@ -71,7 +101,7 @@ fn insert_bounded(map: &mut HashMap<String, u64>, key: String, ver: u64) {
 struct SessionEntry {
     sent_nodes: HashMap<String, u64>,
     sent_revoked: HashMap<String, u64>,
-    sent_symbols: HashSet<(String, String)>,
+    sent_symbols: HashMap<(String, String), u64>,
     last_access_tick: u64,
 }
 
@@ -102,31 +132,24 @@ impl SessionDedupCache {
         self.inner.lock().unwrap_or_else(|e| e.into_inner()).sessions.len()
     }
 
-    /// Filter unchanged `active_nodes`, `revoked_decisions`, `code_symbols`, and orphaned
-    /// `review_reminders` when `session_id_opt` is `Some(...)`; pass through untouched when `None`/blank.
-    pub fn filter_and_record_envelope(
+    /// Read-only filter suppressing previously rendered unchanged items for `scoped_key_opt`
+    /// without recording new candidates until after XML budget rendering succeeds.
+    pub fn filter_envelope_scoped(
         &self,
-        session_id_opt: Option<&str>,
+        scoped_key_opt: Option<&str>,
         mut envelope: RecallEnvelopeData,
         node_wal_seqs: &HashMap<String, u64>,
     ) -> (RecallEnvelopeData, Option<String>, u64) {
-        let Some(sid) = session_id_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+        let Some(key) = scoped_key_opt.map(str::trim).filter(|s| !s.is_empty()) else {
             return (envelope, None, 0);
         };
-
-        let nonce = derive_session_nonce_hex(&self.boot_secret, sid);
+        let nonce = derive_session_nonce_hex(&self.boot_secret, key);
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.clock_tick = guard.clock_tick.saturating_add(1);
         let tick = guard.clock_tick;
-
-        if !guard.sessions.contains_key(sid)
-            && guard.sessions.len() >= MAX_SESSION_DEDUP_ENTRIES
-            && let Some(oldest) = guard.sessions.iter().min_by_key(|(_, v)| v.last_access_tick).map(|(k, _)| k.clone())
-        {
-            guard.sessions.remove(&oldest);
-        }
-
-        let entry = guard.sessions.entry(sid.to_string()).or_default();
+        let Some(entry) = guard.sessions.get_mut(key) else {
+            return (envelope, Some(nonce), 0);
+        };
         entry.last_access_tick = tick;
         let mut saved_tokens = 0u64;
 
@@ -138,7 +161,6 @@ impl SessionDedupCache {
             if entry.sent_nodes.get(&node.uid) == Some(&ver) {
                 saved_tokens = saved_tokens.saturating_add((estimate_bpe_tokens(&node.title) + estimate_bpe_tokens(&node.body)) as u64);
             } else {
-                insert_bounded(&mut entry.sent_nodes, node.uid.clone(), ver);
                 surviving_uids.insert(node.uid.clone());
                 kept_nodes.push(node);
             }
@@ -152,7 +174,6 @@ impl SessionDedupCache {
             if entry.sent_revoked.get(&rev.uid) == Some(&ver) {
                 saved_tokens = saved_tokens.saturating_add((estimate_bpe_tokens(&rev.title) + estimate_bpe_tokens(&rev.body)) as u64);
             } else {
-                insert_bounded(&mut entry.sent_revoked, rev.uid.clone(), ver);
                 kept_revoked.push(rev);
             }
         }
@@ -160,15 +181,12 @@ impl SessionDedupCache {
 
         let mut kept_symbols = Vec::with_capacity(envelope.code_symbols.len());
         for sym in envelope.code_symbols {
-            let key = (sym.file_path.clone(), sym.symbol.clone());
-            if entry.sent_symbols.contains(&key) {
+            let skey = (sym.file_path.clone(), sym.symbol.clone());
+            let ver = symbol_version_tag(&sym);
+            if entry.sent_symbols.get(&skey) == Some(&ver) {
                 let est = estimate_bpe_tokens(&sym.display_name) + sym.doc_summary.as_deref().map_or(0, estimate_bpe_tokens);
                 saved_tokens = saved_tokens.saturating_add(est as u64);
             } else {
-                if entry.sent_symbols.len() >= MAX_TRACKED_ITEMS_PER_SESSION {
-                    entry.sent_symbols.clear();
-                }
-                entry.sent_symbols.insert(key);
                 kept_symbols.push(sym);
             }
         }
@@ -183,6 +201,81 @@ impl SessionDedupCache {
         });
 
         (envelope, Some(nonce), saved_tokens)
+    }
+
+    /// Record ONLY items reported in `RenderedEnvelopeReport` after token-budgeted XML rendering.
+    pub fn record_rendered_scoped(
+        &self,
+        scoped_key_opt: Option<&str>,
+        candidate_envelope: &RecallEnvelopeData,
+        report: &RenderedEnvelopeReport,
+        node_wal_seqs: &HashMap<String, u64>,
+    ) {
+        let Some(key) = scoped_key_opt.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if report.rendered_active_uids.is_empty()
+            && report.rendered_revoked_uids.is_empty()
+            && report.rendered_symbols.is_empty()
+        {
+            return;
+        }
+        let active_set: HashSet<&str> = report.rendered_active_uids.iter().map(String::as_str).collect();
+        let revoked_set: HashSet<&str> = report.rendered_revoked_uids.iter().map(String::as_str).collect();
+        let sym_set: HashSet<(&str, &str)> = report.rendered_symbols.iter().map(|(f, s)| (f.as_str(), s.as_str())).collect();
+
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.clock_tick = guard.clock_tick.saturating_add(1);
+        let tick = guard.clock_tick;
+        if !guard.sessions.contains_key(key)
+            && guard.sessions.len() >= MAX_SESSION_DEDUP_ENTRIES
+            && let Some(oldest) = guard.sessions.iter().min_by_key(|(_, v)| v.last_access_tick).map(|(k, _)| k.clone())
+        {
+            guard.sessions.remove(&oldest);
+        }
+        let entry = guard.sessions.entry(key.to_string()).or_default();
+        entry.last_access_tick = tick;
+
+        for node in &candidate_envelope.active_nodes {
+            if active_set.contains(node.uid.as_str()) {
+                let ver = node_wal_seqs.get(&node.uid).copied().filter(|&w| w > 0)
+                    .unwrap_or_else(|| fallback_node_version_tag(node));
+                insert_bounded(&mut entry.sent_nodes, node.uid.clone(), ver);
+            }
+        }
+        for rev in &candidate_envelope.revoked_decisions {
+            if revoked_set.contains(rev.uid.as_str()) {
+                let ver = node_wal_seqs.get(&rev.uid).copied().filter(|&w| w > 0)
+                    .unwrap_or_else(|| fallback_revoked_version_tag(rev));
+                insert_bounded(&mut entry.sent_revoked, rev.uid.clone(), ver);
+            }
+        }
+        for sym in &candidate_envelope.code_symbols {
+            if sym_set.contains(&(sym.file_path.as_str(), sym.symbol.as_str())) {
+                let skey = (sym.file_path.clone(), sym.symbol.clone());
+                insert_bounded(&mut entry.sent_symbols, skey, symbol_version_tag(sym));
+            }
+        }
+    }
+
+    /// Filter and immediately record every kept item (compatibility helper for unit tests).
+    pub fn filter_and_record_envelope(
+        &self,
+        session_id_opt: Option<&str>,
+        envelope: RecallEnvelopeData,
+        node_wal_seqs: &HashMap<String, u64>,
+    ) -> (RecallEnvelopeData, Option<String>, u64) {
+        let (filtered, nonce, saved) = self.filter_envelope_scoped(session_id_opt, envelope, node_wal_seqs);
+        if nonce.is_some() {
+            let synthetic = RenderedEnvelopeReport {
+                xml: String::new(),
+                rendered_active_uids: filtered.active_nodes.iter().map(|n| n.uid.clone()).collect(),
+                rendered_revoked_uids: filtered.revoked_decisions.iter().map(|r| r.uid.clone()).collect(),
+                rendered_symbols: filtered.code_symbols.iter().map(|s| (s.file_path.clone(), s.symbol.clone())).collect(),
+            };
+            self.record_rendered_scoped(session_id_opt, &filtered, &synthetic, node_wal_seqs);
+        }
+        (filtered, nonce, saved)
     }
 }
 

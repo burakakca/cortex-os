@@ -205,15 +205,51 @@ pub fn read_nofollow_utf8_with_tamper_code(
     })
 }
 
-pub fn read_stdin_json_value() -> Value {
-    let mut raw = String::new();
-    if io::stdin().take(512 * 1024).read_to_string(&mut raw).is_err() {
-        return json!({});
+pub const MAX_HOOK_STDIN_BYTES: usize = 512 * 1024;
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum StdinJsonRead {
+    Ok(Value),
+    Empty,
+    OversizedOrMalformed(String),
+}
+
+pub fn parse_bounded_stdin_json(mut reader: impl Read) -> StdinJsonRead {
+    let mut buf = Vec::new();
+    if let Err(e) = reader
+        .by_ref()
+        .take((MAX_HOOK_STDIN_BYTES as u64) + 1)
+        .read_to_end(&mut buf)
+    {
+        return StdinJsonRead::OversizedOrMalformed(format!("failed reading hook stdin: {e}"));
     }
+    if buf.len() > MAX_HOOK_STDIN_BYTES {
+        return StdinJsonRead::OversizedOrMalformed(format!(
+            "hook stdin payload exceeded {MAX_HOOK_STDIN_BYTES}-byte limit"
+        ));
+    }
+    let Ok(raw) = String::from_utf8(buf) else {
+        return StdinJsonRead::OversizedOrMalformed(
+            "hook stdin payload is not valid UTF-8".to_string(),
+        );
+    };
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        json!({})
-    } else {
-        serde_json::from_str(trimmed).unwrap_or_else(|_| json!({}))
+        return StdinJsonRead::Empty;
+    }
+    match serde_json::from_str::<Value>(trimmed) {
+        Ok(v) => StdinJsonRead::Ok(v),
+        Err(e) => StdinJsonRead::OversizedOrMalformed(format!("malformed hook stdin JSON: {e}")),
+    }
+}
+
+pub fn read_stdin_json_checked() -> StdinJsonRead {
+    parse_bounded_stdin_json(io::stdin())
+}
+
+pub fn read_stdin_json_value() -> Value {
+    match read_stdin_json_checked() {
+        StdinJsonRead::Ok(v) => v,
+        StdinJsonRead::Empty | StdinJsonRead::OversizedOrMalformed(_) => json!({}),
     }
 }

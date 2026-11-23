@@ -67,10 +67,15 @@ pub(crate) fn is_env_template_filename(leaf_lower: &str) -> bool {
 pub(crate) fn is_secret_segments(segs: &[&str]) -> bool {
     segs.iter().any(|s| {
         matches!(s.to_ascii_lowercase().as_str(), ".ssh" | ".aws" | ".gnupg" | ".kube" | ".docker")
+    }) || segs.windows(2).any(|w| {
+        w[0].eq_ignore_ascii_case(".git") && w[1].eq_ignore_ascii_case("cortex")
     }) || segs.last().is_some_and(|last| {
         let low = last.to_ascii_lowercase();
-        matches!(low.as_str(), ".env" | ".netrc" | ".npmrc")
-            || (low.starts_with(".env.") && !is_env_template_filename(&low))
+        matches!(
+            low.as_str(),
+            ".env" | ".netrc" | ".npmrc" | "ws_cap.token" | "snapshot.key"
+                | "dek_keyring.json" | "webauthn_creds.json" | ".git-credentials" | ".pypirc"
+        ) || (low.starts_with(".env.") && !is_env_template_filename(&low))
     })
 }
 
@@ -84,7 +89,7 @@ pub(crate) fn is_protected_segments(segs: &[&str]) -> bool {
                 last.to_ascii_lowercase().as_str(),
                 "gemini.md" | "agents.md" | "claude.md" | ".mcp.json" | "opencode.json"
                     | "opencode.jsonc" | "gemini-extension.json" | ".srt-settings.json"
-                    | "toolchains.lock.json"
+                    | "toolchains.lock.json" | "policy.lock.json"
             )
         })
 }
@@ -95,9 +100,15 @@ fn is_protected_home_rel_segments(segs: &[String]) -> bool {
     matches!(
         low.as_str(),
         ".gemini" | ".cortex" | ".pi" | ".ssh" | ".aws" | ".gnupg" | ".kube"
-            | ".netrc" | ".npmrc" | ".docker" | ".env"
+            | ".netrc" | ".npmrc" | ".docker" | ".env" | ".git-credentials" | ".pypirc"
     ) || (low.starts_with(".env.") && !is_env_template_filename(&low))
-        || (low == ".config" && segs.get(1).is_some_and(|s| s.eq_ignore_ascii_case("opencode") || s.eq_ignore_ascii_case("gh")))
+        || (low == ".config"
+            && segs.get(1).is_some_and(|s| {
+                s.eq_ignore_ascii_case("opencode")
+                    || s.eq_ignore_ascii_case("gh")
+                    || s.eq_ignore_ascii_case("gcloud")
+            }))
+        || (low == "library" && segs.get(1).is_some_and(|s| s.eq_ignore_ascii_case("keychains")))
 }
 
 pub(crate) fn is_other_user_tilde_path(norm: &str) -> bool {

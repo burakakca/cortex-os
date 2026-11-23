@@ -6,11 +6,11 @@
 pub use super::hooks_common::{extract_hook_session_id, fetch_hook_recall_xml};
 pub use super::hooks_ext::{run_hook_cursor_cli, run_hook_opencode_cli, run_hook_pi_cli};
 
-use super::common::{read_stdin_json_value, resolve_home_dir_opt};
+use super::common::{read_stdin_json_checked, resolve_home_dir_opt, StdinJsonRead};
 use super::hooks_common::{
-    emit_pre_tool_decision, emit_self_test_result, is_continuation_active,
-    maybe_sync_transcript_turn, run_pre_invocation_flow, run_simple_stop_flow,
-    snapshot_tier1_if_active,
+    emit_pre_tool_decision, emit_self_test_result, fail_closed_stop_stdin_error,
+    is_continuation_active, maybe_sync_transcript_turn, run_pre_invocation_flow,
+    run_simple_stop_flow, snapshot_tier1_if_active,
 };
 use crate::cli::{
     HookAgyArgs, HookAgyEvent, HookClaudeArgs, HookClaudeEvent, HookGeminiArgs, HookGeminiEvent,
@@ -64,14 +64,23 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
             format_pre_invocation_output,
         ),
         Some(HookAgyEvent::Stop) => {
-            let payload = read_stdin_json_value();
-            let ws_opt = agy_workspace_from_payload(&payload);
             let home_opt = resolve_home_dir_opt();
-            maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "agy-default-session", args.socket, args.db);
-            let term = payload.get("terminationReason").and_then(Value::as_str).unwrap_or("");
-            let cont = is_continuation_active(&payload);
-            let (violations, details) = snapshot_tier1_if_active(cont || term != "NO_TOOL_CALL", ws_opt.as_deref(), home_opt.as_deref());
-            println!("{}", decide_stop_action_with_details(term, cont, violations, &details).to_json_line());
+            let decision = match read_stdin_json_checked() {
+                StdinJsonRead::OversizedOrMalformed(msg) => {
+                    let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
+                    decide_stop_action_with_details("NO_TOOL_CALL", false, violations, &details)
+                }
+                StdinJsonRead::Empty => decide_stop_action_with_details("", false, 0, &[]),
+                StdinJsonRead::Ok(payload) => {
+                    let ws_opt = agy_workspace_from_payload(&payload);
+                    maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "agy-default-session", args.socket, args.db);
+                    let term = payload.get("terminationReason").and_then(Value::as_str).unwrap_or("");
+                    let cont = is_continuation_active(&payload);
+                    let (violations, details) = snapshot_tier1_if_active(cont || term != "NO_TOOL_CALL", ws_opt.as_deref(), home_opt.as_deref());
+                    decide_stop_action_with_details(term, cont, violations, &details)
+                }
+            };
+            println!("{}", decision.to_json_line());
             ExitCode::from(EXIT_OK)
         }
         None => {
@@ -101,14 +110,23 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
             format_before_agent_output,
         ),
         Some(HookGeminiEvent::AfterAgent) => {
-            let payload = read_stdin_json_value();
-            let ws_opt = effective_gemini_workspace(payload.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf);
             let home_opt = resolve_home_dir_opt();
-            maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "gemini-default-session", args.socket, args.db);
-            let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-            let cont = is_continuation_active(&payload);
-            let (violations, details) = snapshot_tier1_if_active(stop_active || cont, ws_opt.as_deref(), home_opt.as_deref());
-            println!("{}", decide_after_agent_action_with_details(stop_active, cont, violations, &details).to_json_line());
+            let decision = match read_stdin_json_checked() {
+                StdinJsonRead::OversizedOrMalformed(msg) => {
+                    let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
+                    decide_after_agent_action_with_details(false, false, violations, &details)
+                }
+                StdinJsonRead::Empty => decide_after_agent_action_with_details(false, false, 0, &[]),
+                StdinJsonRead::Ok(payload) => {
+                    let ws_opt = effective_gemini_workspace(payload.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf);
+                    maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "gemini-default-session", args.socket, args.db);
+                    let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+                    let cont = is_continuation_active(&payload);
+                    let (violations, details) = snapshot_tier1_if_active(stop_active || cont, ws_opt.as_deref(), home_opt.as_deref());
+                    decide_after_agent_action_with_details(stop_active, cont, violations, &details)
+                }
+            };
+            println!("{}", decision.to_json_line());
             ExitCode::from(EXIT_OK)
         }
         None => {

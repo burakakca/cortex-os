@@ -200,11 +200,10 @@ pub fn verify_sha256_hex_constant_time(data: &[u8], expected_hex: &str) -> Resul
 // Errors & Subagent Quarantine / Non-Self-Corroboration (`AC-06.1`)
 // ============================================================================
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct AddedSuppressionLine {
-    pub file_path: String,
-    pub added_line: String,
-}
+pub use crate::suppression_scan::{
+    AddedSuppressionLine, line_has_inline_suppression_comment, scan_diff_for_added_suppressions,
+    scan_git_diff_added_suppressions_with_head, text_has_inline_suppression_comment,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum OrchestrateCoreError {
@@ -446,9 +445,6 @@ pub fn is_protected_orchestrate_path(rel_path: &str) -> bool {
     crate::governance_paths::is_orchestrate_protected_path(rel_path)
 }
 
-const INLINE_SUPPRESS_TOK_CORTEX: &str = concat!("cortex-", "ignore");
-const INLINE_SUPPRESS_TOK_AST_GREP: &str = concat!("ast-grep-", "ignore");
-
 /// Return `true` iff `leaf_lower` (already ASCII-lowercased filename) is a non-secret `.env` template.
 #[inline]
 pub fn is_env_template_filename(leaf_lower: &str) -> bool {
@@ -493,267 +489,6 @@ pub fn is_markdown_prose_path(file_path: &str) -> bool {
         p.extension().and_then(|e| e.to_str()),
         Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
     )
-}
-
-fn parse_hunk_range_count(spec: &str) -> Option<usize> {
-    if let Some((start, count)) = spec.split_once(',') {
-        let _ = start.parse::<usize>().ok()?;
-        count.parse::<usize>().ok()
-    } else {
-        let _ = spec.parse::<usize>().ok()?;
-        Some(1)
-    }
-}
-
-fn parse_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
-    let rest = line.strip_prefix("@@ -")?;
-    let end_idx = rest.find(" @@")?;
-    let header_body = &rest[..end_idx];
-    let (old_spec, new_spec) = header_body.split_once(" +")?;
-    Some((
-        parse_hunk_range_count(old_spec)?,
-        parse_hunk_range_count(new_spec)?,
-    ))
-}
-
-#[derive(Debug, Default, Clone, Copy)]
-struct BlockCommentState {
-    in_slash: bool,
-    in_html: bool,
-}
-
-fn is_url_slash_slash(bytes: &[u8], pos: usize) -> bool {
-    if pos > 0 && bytes[pos - 1] == b':' {
-        return true;
-    }
-    let mut start = pos;
-    while start > 0
-        && !bytes[start - 1].is_ascii_whitespace()
-        && !matches!(bytes[start - 1], b'"' | b'\'' | b'`' | b'(' | b'<')
-    {
-        start -= 1;
-    }
-    bytes[start..pos].windows(3).any(|w| w == b"://")
-}
-
-fn is_comment_delim_prefix_boundary(bytes: &[u8], pos: usize) -> bool {
-    pos == 0
-        || (pos == 1 && bytes[0] == b'+')
-        || bytes[pos - 1].is_ascii_whitespace()
-        || matches!(
-            bytes[pos - 1],
-            b';' | b')' | b']' | b'}' | b',' | b'\'' | b'"' | b'`'
-        )
-}
-
-fn prefix_has_active_comment(prefix_lower: &str, initial: BlockCommentState) -> bool {
-    let b = prefix_lower.as_bytes();
-    let mut st = initial;
-    let mut i = 0usize;
-    while i < b.len() {
-        if st.in_slash {
-            if b[i..].starts_with(b"*/") {
-                st.in_slash = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if st.in_html {
-            if b[i..].starts_with(b"-->") {
-                st.in_html = false;
-                i += 3;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i..].starts_with(b"/*") {
-            st.in_slash = true;
-            i += 2;
-        } else if b[i..].starts_with(b"<!--") {
-            st.in_html = true;
-            i += 4;
-        } else if (b[i..].starts_with(b"//") && !is_url_slash_slash(b, i))
-            || (b[i] == b'#' && is_comment_delim_prefix_boundary(b, i))
-            || (b[i..].starts_with(b"--")
-                && is_comment_delim_prefix_boundary(b, i)
-                && b.get(i + 2).is_some_and(u8::is_ascii_whitespace))
-        {
-            return true;
-        } else {
-            i += 1;
-        }
-    }
-    st.in_slash || st.in_html
-}
-
-fn advance_block_comment_state(line_lower: &str, mut st: BlockCommentState) -> BlockCommentState {
-    let b = line_lower.as_bytes();
-    let mut i = 0usize;
-    while i < b.len() {
-        if st.in_slash {
-            if b[i..].starts_with(b"*/") {
-                st.in_slash = false;
-                i += 2;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if st.in_html {
-            if b[i..].starts_with(b"-->") {
-                st.in_html = false;
-                i += 3;
-            } else {
-                i += 1;
-            }
-            continue;
-        }
-        if b[i..].starts_with(b"/*") {
-            st.in_slash = true;
-            i += 2;
-        } else if b[i..].starts_with(b"<!--") {
-            st.in_html = true;
-            i += 4;
-        } else if (b[i..].starts_with(b"//") && !is_url_slash_slash(b, i))
-            || (b[i] == b'#' && is_comment_delim_prefix_boundary(b, i))
-            || (b[i..].starts_with(b"--")
-                && is_comment_delim_prefix_boundary(b, i)
-                && b.get(i + 2).is_some_and(u8::is_ascii_whitespace))
-        {
-            break;
-        } else {
-            i += 1;
-        }
-    }
-    st
-}
-
-fn line_has_inline_suppression_with_state(line: &str, state: &mut BlockCommentState) -> bool {
-    let lower = line.to_ascii_lowercase();
-    let entry_state = *state;
-    *state = advance_block_comment_state(&lower, entry_state);
-    for tok in [INLINE_SUPPRESS_TOK_CORTEX, INLINE_SUPPRESS_TOK_AST_GREP] {
-        for (idx, _) in lower.match_indices(tok) {
-            if prefix_has_active_comment(&lower[..idx], entry_state) {
-                return true;
-            }
-        }
-    }
-    false
-}
-
-/// Return `true` iff `line` contains an inline AST/policy suppression directive inside a comment
-/// (`//`, `#`, `/*`, `-- `, `<!--`) at a syntactic boundary (ignoring `://` URL schemes,
-/// `--flag` options, and closed block comments before the directive).
-pub fn line_has_inline_suppression_comment(line: &str) -> bool {
-    let mut state = BlockCommentState::default();
-    line_has_inline_suppression_with_state(line, &mut state)
-}
-
-/// Return `true` iff `text` contains an inline AST/policy suppression directive inside a
-/// single-line (`//`, `#`, `-- `) or multi-line (`/* ... */`, `<!-- ... -->`) comment.
-pub fn text_has_inline_suppression_comment(text: &str) -> bool {
-    let mut state = BlockCommentState::default();
-    for raw_line in text.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-        if line_has_inline_suppression_with_state(line, &mut state) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Scan unified diff (`git diff --text -U0`) for newly added `+` lines (`!starts_with("+++ ")`
-/// outside active hunks) containing inline AST suppression directives (`EXIT 79` in CI / `EXIT 80`
-/// in `orchestrate`), while excluding pure Markdown prose files (`*.md`, `*.markdown`) where
-/// documentation legitimately describes Cortex governance rules.
-pub fn scan_diff_for_added_suppressions(unified_diff_u0: &str) -> Vec<AddedSuppressionLine> {
-    let mut current_file = String::from("<unknown>");
-    let mut remaining_hunk_old = 0usize;
-    let mut remaining_hunk_new = 0usize;
-    let mut block_state = BlockCommentState::default();
-    let mut hits = Vec::new();
-
-    for raw_line in unified_diff_u0.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
-
-        // Inside an active `@@ -old +new @@` hunk, track exact line counts so an added source line
-        // starting with `++ b/fake.md` (`+++ b/fake.md` in unified diff) can NEVER spoof a new
-        // Markdown file header!
-        if remaining_hunk_old > 0 || remaining_hunk_new > 0 {
-            if line.starts_with('\\') {
-                continue;
-            }
-            if line.starts_with('+') && remaining_hunk_new > 0 {
-                remaining_hunk_new -= 1;
-                if !is_markdown_prose_path(&current_file)
-                    && line_has_inline_suppression_with_state(line, &mut block_state)
-                {
-                    hits.push(AddedSuppressionLine {
-                        file_path: current_file.clone(),
-                        added_line: line.to_string(),
-                    });
-                }
-                continue;
-            }
-            if line.starts_with('-') && remaining_hunk_old > 0 {
-                remaining_hunk_old -= 1;
-                block_state = BlockCommentState::default();
-                continue;
-            }
-            if line.starts_with(' ') && remaining_hunk_old > 0 && remaining_hunk_new > 0 {
-                remaining_hunk_old -= 1;
-                remaining_hunk_new -= 1;
-                block_state = BlockCommentState::default();
-                continue;
-            }
-            // Malformed synthetic hunk terminated early before a real diff/hunk boundary:
-            if line.starts_with("diff --git ") || line.starts_with("@@ -") {
-                remaining_hunk_old = 0;
-                remaining_hunk_new = 0;
-                block_state = BlockCommentState::default();
-            }
-        }
-
-        if line.starts_with("diff --git ") {
-            current_file = String::from("<unknown>");
-            block_state = BlockCommentState::default();
-            continue;
-        }
-        if line.starts_with("--- ") {
-            continue;
-        }
-        if let Some((old_cnt, new_cnt)) = parse_unified_hunk_counts(line) {
-            remaining_hunk_old = old_cnt;
-            remaining_hunk_new = new_cnt;
-            block_state = BlockCommentState::default();
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            if rest.is_empty() || rest == "/dev/null" {
-                current_file = String::from("<unknown>");
-            } else {
-                let clean = rest.strip_prefix("b/").unwrap_or(rest);
-                current_file = clean.to_string();
-            }
-            block_state = BlockCommentState::default();
-            continue;
-        }
-        if line.starts_with('+')
-            && !is_markdown_prose_path(&current_file)
-            && line_has_inline_suppression_with_state(line, &mut block_state)
-        {
-            hits.push(AddedSuppressionLine {
-                file_path: current_file.clone(),
-                added_line: line.to_string(),
-            });
-        }
-    }
-
-    hits
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1252,7 +987,8 @@ pub fn evaluate_worktree_snapshot_guards(
         )));
     }
     let u0_str = String::from_utf8_lossy(&diff_u0.stdout);
-    let added_suppressions = scan_diff_for_added_suppressions(&u0_str);
+    let added_suppressions =
+        scan_git_diff_added_suppressions_with_head(workspace_root, &snap_tree_oid, &u0_str);
 
     Ok(WorktreeSnapshotGuardReport {
         snap_tree_oid,

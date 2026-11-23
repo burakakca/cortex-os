@@ -183,6 +183,7 @@ fn check_shell_command(cmd_str: &str, tool_name: &str, ctx: &PathContext<'_>) ->
         let detail = match hit.rule_id {
             "guard.shell.malformed-syntax" => format!("contains malformed or unclosed shell quoting ('{shown}')"),
             "guard.shell.max-depth-exceeded" => "exceeds maximum nested shell scan depth".to_string(),
+            "guard.shell.obfuscated-glob" => format!("contains obfuscated or overflowing brace/glob expansion ('{shown}')"),
             _ => format!("targets protected governance or secret path '{shown}'"),
         };
         return Some(PreToolUseDecision::deny_with_diag(

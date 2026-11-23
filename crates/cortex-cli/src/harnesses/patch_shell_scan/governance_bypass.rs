@@ -1,6 +1,7 @@
 //! Governance shell bypass detector (`GAP-02` & `GAP-07`): mutating `cortex` subcommands
-//! (`approve`, `decide`, `adr`, `init`, `bootstrap`), GitHub approval labels, here-strings,
-//! heredoc bodies, piped interpreter stdin, and fail-closed max recursion depth.
+//! (`approve`, `decide`, `adr`, `init`, `bootstrap`, `calibrate`, `synthesize-rule`, `critic`,
+//! `export-rule`, `outbox`, `feedback`, `ui`), GitHub approval labels, here-strings, heredoc
+//! bodies, piped interpreter stdin, and fail-closed max recursion depth.
 
 #![forbid(unsafe_code)]
 
@@ -10,11 +11,16 @@ use super::cmd_classifier::{
     is_inline_code_interpreter, is_python_cmd, is_sed_cmd, is_shell_interpreter,
     summarize_commands,
 };
-use super::home_env::deobfuscate_variants;
+use super::deobfuscate::{
+    collapse_script_string_concats, deobfuscate_variants, glob_matches_cortex, is_exec_env_var,
+};
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
 
-const MUTATING_CORTEX_SUBCOMMANDS: &[&str] = &["approve", "decide", "adr", "init", "bootstrap"];
+const MUTATING_CORTEX_SUBCOMMANDS: &[&str] = &[
+    "approve", "decide", "adr", "init", "bootstrap", "calibrate",
+    "synthesize-rule", "critic", "export-rule", "outbox", "feedback", "ui",
+];
 
 #[derive(Debug, Clone)]
 pub(crate) struct GovBypassHit {
@@ -46,9 +52,7 @@ fn detect_cortex_bypass_in_subtokens(subtokens: &[(String, bool)], force_interp:
     for idx in 0..subtokens.len() {
         let (ref tok, is_cmd) = subtokens[idx];
         let base_low = cmd_base_lower(tok);
-        if is_cmd && is_bypass_interpreter(&base_low) {
-            saw_interp = true;
-        }
+        if is_cmd && is_bypass_interpreter(&base_low) { saw_interp = true; }
         if base_low == "cortex" && (is_cmd || saw_interp) {
             for (next_tok, next_is_cmd) in &subtokens[idx + 1..] {
                 if *next_is_cmd { break; }
@@ -62,6 +66,13 @@ fn detect_cortex_bypass_in_subtokens(subtokens: &[(String, bool)], force_interp:
         }
     }
     None
+}
+
+fn detect_cortex_bypass_in_code(code: &str) -> Option<GovBypassHit> {
+    detect_cortex_bypass_in_subtokens(&scan_command_subtokens(code), true).or_else(|| {
+        collapse_script_string_concats(code)
+            .and_then(|c| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&c), true))
+    })
 }
 
 fn contains_github_approval_label(text: &str) -> Option<&'static str> {
@@ -83,16 +94,40 @@ fn is_net_or_script_tool(base_low: &str) -> bool {
 }
 
 fn resolve_simple_echo_subst_word(raw_word: &str) -> Option<String> {
-    let (start, end) = (raw_word.find("$(")?, raw_word.rfind(')')?);
-    if end <= start + 2 {
+    let (prefix, inner, suffix) = if let (Some(s), Some(e)) = (raw_word.find("$("), raw_word.rfind(')')) && e > s + 2 {
+        (&raw_word[..s], &raw_word[s + 2..e], &raw_word[e + 1..])
+    } else if let (Some(s), Some(e)) = (raw_word.find('`'), raw_word.rfind('`')) && e > s + 1 {
+        (&raw_word[..s], &raw_word[s + 1..e], &raw_word[e + 1..])
+    } else {
         return None;
-    }
-    let mut parts = raw_word[start + 2..end].split_whitespace();
-    if !matches!(parts.next()?, "echo" | "printf") {
-        return None;
-    }
-    let lit = parts.next()?.trim_matches('\'').trim_matches('"');
-    Some(format!("{}{}{}", &raw_word[..start], lit, &raw_word[end + 1..]))
+    };
+    let mut parts = inner.split_whitespace();
+    let head = cmd_base_lower(parts.next()?);
+    fn trim_q(s: &str) -> &str { s.trim_matches('\'').trim_matches('"') }
+    let lit = match head.as_str() {
+        "which" | "command" | "type" => parts.find(|p| !p.starts_with('-')).map(trim_q)?.to_string(),
+        "echo" => {
+            let args: Vec<&str> = parts.skip_while(|p| matches!(*p, "-n" | "-e" | "-E")).map(trim_q).collect();
+            if args.is_empty() { return None; }
+            args.join("")
+        }
+        "printf" => {
+            let mut rem: Vec<&str> = parts.skip_while(|p| *p == "--").map(trim_q).collect();
+            if rem.is_empty() { return None; }
+            let fmt = rem.remove(0);
+            if rem.is_empty() {
+                fmt.to_string()
+            } else if fmt == "%s" {
+                rem.concat()
+            } else {
+                let mut out = fmt.to_string();
+                for a in rem { out = out.replacen("%s", a, 1); }
+                out
+            }
+        }
+        _ => return None,
+    };
+    Some(format!("{prefix}{lit}{suffix}"))
 }
 
 pub(super) fn outer_cmd_subst_span(assembled: &str) -> Option<&str> {
@@ -101,9 +136,7 @@ pub(super) fn outer_cmd_subst_span(assembled: &str) -> Option<&str> {
 }
 
 fn scan_nested_shell(code: &str, depth: usize) -> Option<GovBypassHit> {
-    if depth >= MAX_SHELL_SCAN_DEPTH {
-        return Some(max_depth_hit());
-    }
+    if depth >= MAX_SHELL_SCAN_DEPTH { return Some(max_depth_hit()); }
     detect_governance_bypass_inner(&parse_shell_command(code), code, depth + 1)
 }
 
@@ -116,6 +149,12 @@ fn check_cortex_subcmd(words: &[ShellWord], idx: usize) -> Option<GovBypassHit> 
         if MUTATING_CORTEX_SUBCOMMANDS.contains(&sub_low.as_str()) {
             return Some(mutating_cortex_hit(&sub_low));
         }
+        for v in deobfuscate_variants(&next.assembled).variants {
+            let v_low = v.to_ascii_lowercase();
+            if MUTATING_CORTEX_SUBCOMMANDS.contains(&v_low.as_str()) {
+                return Some(mutating_cortex_hit(&v_low));
+            }
+        }
         break;
     }
     None
@@ -123,8 +162,17 @@ fn check_cortex_subcmd(words: &[ShellWord], idx: usize) -> Option<GovBypassHit> 
 
 fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: usize) -> Option<GovBypassHit> {
     let metas = summarize_commands(parsed);
-    let mut cursor = CommandCursor::new();
-    let mut cmd_has_interp = false;
+    let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
+    let mut cursor = CommandCursor::new(&parsed.shadowed_cmds);
+    let (mut cmd_has_interp, mut cmd_has_xargs) = (false, false);
+
+    let scan_env_rhs = |tok: &str| -> Option<GovBypassHit> {
+        let (key, rhs) = tok.split_once('=')?;
+        if !rhs.is_empty() && (is_exec_env_var(key) || has_config_env || rhs.chars().any(char::is_whitespace)) {
+            return scan_nested_shell(rhs, depth);
+        }
+        None
+    };
 
     for idx in 0..parsed.words.len() {
         let word = &parsed.words[idx];
@@ -134,9 +182,15 @@ fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: us
                 cursor.eval_args.clear();
                 if let Some(hit) = scan_nested_shell(&joined, depth) { return Some(hit); }
             }
+            if !cursor.shadow_args.is_empty() {
+                let joined = cursor.shadow_args.join(" ");
+                cursor.shadow_args.clear();
+                if let Some(hit) = scan_nested_shell(&joined, depth) { return Some(hit); }
+            }
             cursor.current_cmd_idx = word.cmd_idx;
             cursor.reset_command_state();
             cmd_has_interp = false;
+            cmd_has_xargs = false;
         }
         for nested in &word.nested_cmds {
             if let Some(hit) = scan_nested_shell(nested, depth) { return Some(hit); }
@@ -152,6 +206,7 @@ fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: us
         let base_low = cmd_base_lower(&word.assembled);
         if word.is_cmd_pos {
             cmd_has_interp |= is_bypass_interpreter(&base_low);
+            cmd_has_xargs |= base_low == "xargs";
             cursor.enter_cmd_pos(base_low.clone());
         }
         let is_cortex = base_low == "cortex"
@@ -159,30 +214,34 @@ fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: us
                 && ((word.had_cmd_subst
                     && resolve_simple_echo_subst_word(&word.assembled)
                         .is_some_and(|s| cmd_base_lower(&s) == "cortex"))
-                    || deobfuscate_variants(&word.assembled)
-                        .iter()
-                        .any(|v| cmd_base_lower(v) == "cortex")));
-        if is_cortex && (word.is_cmd_pos || cmd_has_interp)
-            && let Some(hit) = check_cortex_subcmd(&parsed.words, idx)
-        {
-            return Some(hit);
+                    || (word.has_unquoted_glob && glob_matches_cortex(&word.assembled))
+                    || deobfuscate_variants(&word.assembled).variants.iter().any(|v| {
+                        cmd_base_lower(v) == "cortex" || (word.has_unquoted_glob && glob_matches_cortex(v))
+                    })));
+        if is_cortex && (word.is_cmd_pos || cmd_has_interp) {
+            if let Some(hit) = check_cortex_subcmd(&parsed.words, idx) { return Some(hit); }
+            let meta = &metas[word.cmd_idx];
+            if word.is_cmd_pos && cmd_has_xargs && (meta.is_piped || meta.has_heredoc || meta.has_file_redir) {
+                return Some(mutating_cortex_hit("xargs"));
+            }
         }
 
         if word.is_herestring_operand {
-            if let Some(hit) = scan_nested_shell(&word.assembled, depth)
-                .or_else(|| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&word.assembled), true))
-            {
+            if let Some(hit) = scan_nested_shell(&word.assembled, depth).or_else(|| detect_cortex_bypass_in_code(&word.assembled)) {
                 return Some(hit);
             }
             continue;
         }
-        if word.is_cmd_pos || word.is_redir_target || word.is_env_assign { continue; }
+        if word.is_env_assign {
+            if let Some(hit) = scan_env_rhs(&word.assembled) { return Some(hit); }
+            continue;
+        }
+        if word.is_cmd_pos || word.is_redir_target { continue; }
 
         let meta = &metas[word.cmd_idx];
         if meta.pipe_has_interpreter
             && cursor.active_cmd().is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
-            && let Some(hit) = scan_nested_shell(&word.assembled, depth)
-                .or_else(|| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&word.assembled), true))
+            && let Some(hit) = scan_nested_shell(&word.assembled, depth).or_else(|| detect_cortex_bypass_in_code(&word.assembled))
         {
             return Some(hit);
         }
@@ -192,16 +251,23 @@ fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: us
                 if let Some(hit) = scan_nested_shell(inner, depth) { return Some(hit); }
             }
             ArgRole::InlineScript { code, recurse_shell, .. } => {
-                if let Some(hit) = detect_cortex_bypass_in_subtokens(&scan_command_subtokens(code), true) {
-                    return Some(hit);
-                }
-                if recurse_shell && let Some(hit) = scan_nested_shell(code, depth) {
-                    return Some(hit);
-                }
+                if let Some(hit) = detect_cortex_bypass_in_code(code) { return Some(hit); }
+                if recurse_shell && let Some(hit) = scan_nested_shell(code, depth) { return Some(hit); }
             }
-            ArgRole::Operand if cmd_has_interp => {
-                if let Some(hit) = scan_nested_shell(&word.assembled, depth)
-                    .or_else(|| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&word.assembled), true))
+            ArgRole::Operand => {
+                if cursor.active_cmd() == Some("export") && let Some(hit) = scan_env_rhs(&word.assembled) {
+                    return Some(hit);
+                }
+                if cursor.is_active_shadowed() {
+                    cursor.shadow_args.push(word.assembled.clone());
+                    if let Some(hit) = scan_nested_shell(&word.assembled, depth)
+                        .or_else(|| detect_cortex_bypass_in_code(&word.assembled))
+                    {
+                        return Some(hit);
+                    }
+                } else if cmd_has_interp
+                    && let Some(hit) = scan_nested_shell(&word.assembled, depth)
+                        .or_else(|| detect_cortex_bypass_in_code(&word.assembled))
                 {
                     return Some(hit);
                 }
@@ -210,9 +276,10 @@ fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: us
         }
     }
 
-    if !cursor.eval_args.is_empty()
-        && let Some(hit) = scan_nested_shell(&cursor.eval_args.join(" "), depth)
-    {
+    if !cursor.eval_args.is_empty() && let Some(hit) = scan_nested_shell(&cursor.eval_args.join(" "), depth) {
+        return Some(hit);
+    }
+    if !cursor.shadow_args.is_empty() && let Some(hit) = scan_nested_shell(&cursor.shadow_args.join(" "), depth) {
         return Some(hit);
     }
     for hd in &parsed.heredoc_bodies {
@@ -228,9 +295,7 @@ fn detect_governance_bypass_inner(parsed: &ParsedShell, raw_cmd: &str, depth: us
                 return Some(hit);
             }
         }
-        if let Some(hit) = scan_nested_shell(&hd.body, depth)
-            .or_else(|| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&hd.body), true))
-        {
+        if let Some(hit) = scan_nested_shell(&hd.body, depth).or_else(|| detect_cortex_bypass_in_code(&hd.body)) {
             return Some(hit);
         }
     }
@@ -260,7 +325,7 @@ pub(crate) fn detect_governance_bypass_parsed(parsed: &ParsedShell, raw_cmd: &st
 }
 
 /// `GAP-02` & `GAP-07`: Reject agent shell invocations of mutating `cortex` governance
-/// subcommands (`approve`, `decide`, `adr`, `init`, `bootstrap`) AND GitHub label bypasses.
+/// subcommands AND GitHub label bypasses.
 pub fn detect_forbidden_governance_shell_bypass(cmd_str: &str) -> Option<String> {
     detect_governance_bypass_parsed(&parse_shell_command(cmd_str), cmd_str).map(|h| h.reason)
 }
