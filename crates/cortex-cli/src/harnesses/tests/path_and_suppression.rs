@@ -1,0 +1,329 @@
+//! Protected governance path, secret-read vs governance-read, artifact dir (`GAP-09`), and
+//! inline suppression comment detection unit tests.
+
+#![forbid(unsafe_code)]
+
+use super::temp_test_dir;
+use crate::harnesses::antigravity::evaluate_antigravity_pre_tool_strict;
+use crate::harnesses::guard_core::{
+    contains_inline_suppression, contains_inline_suppression_comment,
+    evaluate_pre_tool_use_payload, is_protected_governance_path,
+    is_suppression_exempt_non_code_path,
+};
+use serde_json::json;
+use std::fs;
+use std::os::unix::fs::symlink;
+use std::path::Path;
+
+#[test]
+fn seraph_symlink_dotdot_and_five_harness_protected_paths() {
+    let tmp = temp_test_dir("sym");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join(".agents/plugins/cortex-os/sub")).unwrap();
+    fs::write(ws.join(".agents/plugins/cortex-os/hooks.json"), "{}").unwrap();
+    fs::create_dir_all(ws.join("d1/d2")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    symlink(
+        Path::new("../../.agents/plugins/cortex-os/sub"),
+        ws.join("d1/d2/sym_plugins"),
+    )
+    .unwrap();
+    symlink(Path::new("../../src"), ws.join("d1/d2/sym_src")).unwrap();
+
+    let abs_probe = format!("{}/d1/d2/sym_plugins/../hooks.json", ws.display());
+    for blocked in [
+        "d1/d2/sym_plugins/../hooks.json",
+        abs_probe.as_str(),
+        "d1/d2/sym_src/../.agents/plugins/cortex-os/hooks.json",
+        ".opencode/plugins/cortex-os.ts",
+        "packages/web/.opencode/skills/x.md",
+        "opencode.json",
+        "opencode.jsonc",
+        ".pi/mcp.json",
+        ".pi/extensions/cortex-os.ts",
+        "~/.config/opencode/opencode.json",
+        "~/.pi/agent.json",
+        "~otheruser/.ssh/id_ed25519",
+    ] {
+        assert!(
+            is_protected_governance_path(blocked, &ws, Some(&home)),
+            "must block protected path: {blocked}"
+        );
+    }
+    assert!(is_protected_governance_path(
+        &format!("{}/.config/opencode/opencode.json", home.display()),
+        &ws,
+        Some(&home)
+    ));
+    assert!(is_protected_governance_path(
+        &format!("{}/.pi/mcp.json", home.display()),
+        &ws,
+        Some(&home)
+    ));
+    assert!(!is_protected_governance_path("src/lib.rs", &ws, Some(&home)));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn gap09_antigravity_conversation_artifact_dir_exception_excludes_system_generated() {
+    let tmp = temp_test_dir("gap09");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    let conv_id = "bb872d0f-42a7-48ed-bb13-8b7a41b8135a";
+    let art_dir = home.join(".gemini/antigravity/brain").join(conv_id);
+    fs::create_dir_all(art_dir.join(".system_generated/logs")).unwrap();
+    fs::create_dir_all(art_dir.join("scratch")).unwrap();
+    fs::create_dir_all(home.join(".gemini/config")).unwrap();
+    fs::create_dir_all(home.join(".cortex")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    // Allowed: `write_file` / `edit_file` inside verified conversation artifact dir.
+    for ok_target in [art_dir.join("implementation_plan.md"), art_dir.join("scratch/analyze.py")] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "conversationId": conv_id,
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": ok_target.to_string_lossy(), "Content": "# Plan\n" } }
+        });
+        assert_eq!(evaluate_antigravity_pre_tool_strict(&p, None, Some(&home)).decision, "allow");
+    }
+
+    // Denied: `.system_generated/**`, other conversations, `~/.gemini/config/**`, `~/.cortex/**`, symlink escape.
+    symlink(home.join(".gemini/config"), art_dir.join("sym_cfg")).unwrap();
+    for bad_target in [
+        art_dir.join(".system_generated/logs/transcript.jsonl"),
+        art_dir.join("sym_cfg/hooks.json"),
+        home.join(".gemini/antigravity/brain/other-conv-1234/plan.md"),
+        home.join(".gemini/config/hooks.json"),
+        home.join(".gemini/antigravity-cli/settings.json"),
+        home.join(".gemini/extensions/pwn.json"),
+        home.join(".cortex/cortex.sqlite"),
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "conversationId": conv_id,
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": bad_target.to_string_lossy(), "Content": "x" } }
+        });
+        assert_eq!(evaluate_antigravity_pre_tool_strict(&p, None, Some(&home)).decision, "deny");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn root_anchored_protected_dirs_and_env_template_exemptions() {
+    let tmp = temp_test_dir("root-anchor");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src/scripts")).unwrap();
+    fs::create_dir_all(ws.join("src/profiles")).unwrap();
+    fs::create_dir_all(ws.join("packages/app/toolchains")).unwrap();
+
+    // Root-anchored `scripts`, `profiles`, `toolchains` and secret `.env` / `.env.*` stay denied for write_file.
+    for denied in [
+        "scripts/release.sh",
+        "profiles/strict.toml",
+        "toolchains/rust.json",
+        ".env",
+        ".env.local",
+        ".env.production",
+        "packages/app/.env",
+        "packages/app/.env.staging",
+        "src/.agents/plugins/cortex-os/hooks.json",
+        "packages/app/.cortex/rules/r.yml",
+    ] {
+        assert!(
+            is_protected_governance_path(denied, &ws, Some(&home)),
+            "expected protected path denial for: {denied}"
+        );
+        let payload = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": denied, "Content": "x" }
+            }
+        });
+        let dec = evaluate_pre_tool_use_payload(&payload, None, Some(&home));
+        assert_eq!(dec.decision, "deny", "expected deny for: {denied}");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.path.protected-file"));
+        assert_eq!(dec.matched_token.as_deref(), Some(denied));
+    }
+
+    // Two-tier policy: read-only tools (`read_file`, `grep`, `list_dir`) are allowed on write-protected
+    // governance paths (`AGENTS.md`, `profiles/*`, `scripts/*`), but DENIED on secret/external paths (`.env*`, `~/.ssh/*`).
+    for ro_allowed in ["AGENTS.md", "profiles/strict.toml", "scripts/release.sh"] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "read_file", "args": { "Path": ro_allowed } }
+        });
+        assert_eq!(
+            evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision,
+            "allow",
+            "read_file must be allowed on governance path: {ro_allowed}"
+        );
+    }
+    for ro_denied in [".env", "packages/app/.env.production", "~/.ssh/id_ed25519", "/etc/passwd"] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "read_file", "args": { "Path": ro_denied } }
+        });
+        let dec = evaluate_pre_tool_use_payload(&p, None, Some(&home));
+        assert_eq!(dec.decision, "deny", "read_file must deny secret/external path: {ro_denied}");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.path.protected-file"));
+    }
+
+    // Nested `src/scripts/...`, `src/profiles/...`, `packages/app/toolchains/...` and `.env` templates are allowed.
+    for allowed in [
+        "src/scripts/build_helper.ts",
+        "src/profiles/user_profile.rs",
+        "packages/app/toolchains/selector.ts",
+        ".env.example",
+        ".env.sample",
+        ".env.template",
+        ".env.dist",
+        "packages/app/.env.example",
+        "packages/app/.ENV.TEMPLATE",
+    ] {
+        assert!(
+            !is_protected_governance_path(allowed, &ws, Some(&home)),
+            "unexpected protected path block on: {allowed}"
+        );
+        let payload = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": {
+                "name": "write_file",
+                "args": { "Path": allowed, "Content": "KEY=placeholder\n" }
+            }
+        });
+        let dec = evaluate_pre_tool_use_payload(&payload, None, Some(&home));
+        assert_eq!(dec.decision, "allow", "expected allow for: {allowed}");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn non_code_suppression_exemption_and_comment_aware_suppression_detection() {
+    let tmp = temp_test_dir("suppress");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("docs")).unwrap();
+    fs::create_dir_all(ws.join("target/security-audit")).unwrap();
+    fs::create_dir_all(ws.join("dist")).unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    symlink(ws.join("src"), ws.join("target/sym_src")).unwrap();
+    symlink(ws.join("src/lib.rs"), ws.join("docs/sym_code.txt")).unwrap();
+
+    for exempt in [
+        "docs/guide.md",
+        "README.markdown",
+        "report.json",
+        "Cargo.toml",
+        "notes.txt",
+        "docs/spec.rst",
+        "target/security-audit/findings.bin",
+        "dist/bundle.js",
+    ] {
+        assert!(
+            is_suppression_exempt_non_code_path(exempt, &ws),
+            "expected non-code/build path to be suppression-exempt: {exempt}"
+        );
+    }
+
+    // Symlinked `docs/sym_code.txt -> src/lib.rs` resolves to `.rs` and MUST NOT be exempt!
+    for non_exempt in [
+        "src/lib.rs",
+        "src/app.ts",
+        ".json",
+        "../outside.json",
+        "target/../src/lib.rs",
+        "target/sym_src/lib.rs",
+        "docs/sym_code.txt",
+    ] {
+        assert!(
+            !is_suppression_exempt_non_code_path(non_exempt, &ws),
+            "expected code or symlinked-code path NOT to be suppression-exempt: {non_exempt}"
+        );
+    }
+
+    // Un-commented string literals, CLI flags (`--...`), and `https://` URLs must NOT trigger comment detector.
+    let raw_lit_rs = concat!("let tok = \"cortex", "-ignore\";");
+    let raw_lit_json = concat!("{\"directive\": \"ast-grep", "-ignore\"}");
+    let raw_diff_lit = concat!("+const TOK: &str = \"cortex", "-ignore\";");
+    let raw_url = concat!("let url = \"https://example.com/docs/cortex", "-ignore\";");
+    let raw_flag = concat!("let flag = \"--cortex", "-ignore\";");
+    for lit in [raw_lit_rs, raw_lit_json, raw_diff_lit, raw_url, raw_flag] {
+        assert!(contains_inline_suppression(lit));
+        assert!(
+            !contains_inline_suppression_comment(lit),
+            "un-commented literal/URL/flag must not trigger comment detector: {lit}"
+        );
+    }
+
+    // Single-line and multi-line commented directives MUST trigger.
+    let c_slash = concat!("let x = 1; // cortex", "-ignore: raw-sql");
+    let c_hash = concat!("# ast-grep", "-ignore");
+    let c_block = concat!("/* cortex", "-ignore */");
+    let c_multi_block = concat!("/*\n * cortex", "-ignore\n */");
+    let c_multi_html = concat!("<!--\n ast-grep", "-ignore\n-->");
+    let c_sql = concat!("-- cortex", "-ignore");
+    let c_diff = concat!("+let y = 2; // cortex", "-ignore");
+    for commented in [c_slash, c_hash, c_block, c_multi_block, c_multi_html, c_sql, c_diff] {
+        assert!(contains_inline_suppression_comment(commented), "must trigger: {commented}");
+    }
+
+    // Allowed in PreToolUse: commented tokens in non-code/target files OR un-commented literal/URL in `.rs`.
+    for (target_path, content) in [
+        ("report.json", c_slash),
+        ("Cargo.toml", c_hash),
+        ("notes.txt", c_slash),
+        ("target/security-audit/poc.rs", c_slash),
+        ("src/lib.rs", raw_lit_rs),
+        ("src/lib.rs", raw_url),
+    ] {
+        let payload = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": target_path, "Content": content } }
+        });
+        assert_eq!(evaluate_pre_tool_use_payload(&payload, None, Some(&home)).decision, "allow");
+    }
+
+    // Denied in PreToolUse: commented suppression in `.rs`, symlinked `.txt -> .rs`, or unified diff.
+    for (target_path, content) in [("src/lib.rs", c_slash), ("src/app.ts", c_multi_block), ("docs/sym_code.txt", c_slash)] {
+        let payload = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": target_path, "Content": content } }
+        });
+        let dec = evaluate_pre_tool_use_payload(&payload, None, Some(&home));
+        assert_eq!(dec.decision, "deny");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.suppression.inline-comment"));
+    }
+
+    // Unified diff with non-standard `i/` and `w/` prefixes targeting `scripts/release.sh` MUST be denied,
+    // while `*** Update File: src/profiles/user_profile.rs` (nested non-root `profiles`) MUST be allowed.
+    let i_w_patch = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": { "name": "apply_patch", "args": { "patch": "--- i/scripts/release.sh\n+++ w/scripts/release.sh\n@@ -1,1 +1,1 @@\n-echo ok\n+echo pwn\n" } }
+    });
+    let iw_dec = evaluate_pre_tool_use_payload(&i_w_patch, None, Some(&home));
+    assert_eq!(iw_dec.decision, "deny");
+    assert_eq!(iw_dec.rule_id.as_deref(), Some("guard.path.protected-file"));
+
+    let update_nested_patch = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": { "name": "apply_patch", "args": { "patch": "*** Begin Patch\n*** Update File: src/profiles/user_profile.rs\n@@ -1,1 +1,1 @@\n-pub fn a() {}\n+pub fn b() {}\n*** End Patch\n" } }
+    });
+    assert_eq!(
+        evaluate_pre_tool_use_payload(&update_nested_patch, None, Some(&home)).decision,
+        "allow"
+    );
+    let _ = fs::remove_dir_all(&tmp);
+}

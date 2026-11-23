@@ -39,12 +39,15 @@ impl HarnessAdapter for CursorAdapter {
 }
 
 pub fn cursor_hooks_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
+    let before_prompt =
+        opts.format_hook_command("hook-cursor before-prompt", "{\"continue\":true}")?;
     let before_shell =
         opts.format_hook_command("hook-cursor before-shell", "{\"permission\":\"allow\"}")?;
     let stop_cmd = opts.format_hook_command("hook-cursor stop", "{}")?;
     Ok(json!({
         "version": 1,
         "hooks": {
+            "beforeSubmitPrompt": [{ "command": before_prompt, "timeout": 5 }],
             "beforeShellExecution": [{ "command": before_shell, "timeout": 5, "failClosed": true }],
             "stop": [{ "command": stop_cmd, "timeout": 20, "loop_limit": 1 }]
         }
@@ -110,16 +113,18 @@ pub fn verify_cursor_layout(workspace_root: &Path) -> Result<bool, String> {
     let hooks_raw = read_regular_utf8_nofollow(&hooks_path, 64 * 1024, ".cursor/hooks.json")?;
     let hooks_val: Value = serde_json::from_str(&hooks_raw)
         .map_err(|e| format!("DOC-08 invalid .cursor/hooks.json syntax: {e}"))?;
+    let bp_cmd = hooks_val.pointer("/hooks/beforeSubmitPrompt/0/command").and_then(Value::as_str).unwrap_or("");
     let bs_cmd = hooks_val.pointer("/hooks/beforeShellExecution/0/command").and_then(Value::as_str).unwrap_or("");
     let stp_cmd = hooks_val.pointer("/hooks/stop/0/command").and_then(Value::as_str).unwrap_or("");
     if hooks_val.get("version").and_then(Value::as_u64) != Some(1)
+        || !verify_hook_command_str(bp_cmd, "hook-cursor before-prompt")
         || !verify_hook_command_str(bs_cmd, "hook-cursor before-shell")
         || hooks_val.pointer("/hooks/beforeShellExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
         || !verify_hook_command_str(stp_cmd, "hook-cursor stop")
         || hooks_val.pointer("/hooks/stop/0/loop_limit").and_then(Value::as_u64) != Some(1)
     {
         return Err(
-            "DOC-08 .cursor/hooks.json must set `version: 1`, `beforeShellExecution` (`failClosed: true`), and `stop` (`loop_limit: 1`)"
+            "DOC-08 .cursor/hooks.json must set `version: 1`, `beforeSubmitPrompt`, `beforeShellExecution` (`failClosed: true`), and `stop` (`loop_limit: 1`)"
                 .to_string(),
         );
     }
@@ -183,6 +188,13 @@ pub fn evaluate_cursor_before_shell_json(
     }
 }
 
+pub fn format_cursor_before_prompt_output(xml_context_opt: Option<&str>) -> String {
+    match xml_context_opt.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ctx) => json!({ "continue": true, "additional_context": ctx }).to_string(),
+        None => "{\"continue\":true}".to_string(),
+    }
+}
+
 pub fn format_cursor_stop_output(
     loop_count: u64,
     stop_hook_active: bool,
@@ -211,6 +223,11 @@ pub fn format_cursor_stop_output_with_details(
 }
 
 pub fn run_hook_cursor_self_test() -> Result<(), String> {
+    if format_cursor_before_prompt_output(None) != "{\"continue\":true}"
+        || !format_cursor_before_prompt_output(Some("<ctx/>")).contains("additional_context")
+    {
+        return Err("hook-cursor before-prompt output check failed".to_string());
+    }
     let no_ws = json!({ "command": "cargo test" });
     if evaluate_cursor_before_shell_json(&no_ws, None, None).get("permission").and_then(Value::as_str) != Some("deny") {
         return Err("hook-cursor failed to deny missing-workspace payload".to_string());

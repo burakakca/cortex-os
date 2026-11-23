@@ -1,0 +1,193 @@
+//! Shared hook recall, session extraction, `PreToolUse`, `PreInvocation`, `Stop`, and
+//! transcript-sync helpers for all 6 harness lifecycle command handlers.
+
+#![forbid(unsafe_code)]
+
+use super::common::{read_stdin_json_value, resolve_home_dir_opt};
+use super::memory::sync_verified_transcript_turn;
+use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::harnesses::stateless_fallback::{
+    build_stateless_offline_xml_fallback_deduped, format_offline_notice_once_for_workspace,
+    StatelessFallbackOutcome,
+};
+use crate::hook_agy::snapshot_working_tree_tier1_violation_details;
+use crate::ipc::{resolve_client_egress_mode, resolve_default_socket_path, ClientConnectOptions, IpcClient};
+use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazyResource};
+use cortex_core::ipc_auth::resolve_cortex_git_token_path;
+use cortex_core::DEFAULT_HOOK_TOKEN_BUDGET;
+use serde::Serialize;
+use serde_json::Value;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::Duration;
+
+pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
+    ["conversationId", "conversation_id", "session_id", "sessionId", "sessionID", "thread_id"]
+        .into_iter()
+        .find_map(|k| payload.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+        .map(ToOwned::to_owned)
+}
+
+pub(super) fn extract_hook_query(payload: &Value) -> &str {
+    payload.get("lastUserInput").or_else(|| payload.get("prompt")).or_else(|| payload.get("userInput"))
+        .and_then(Value::as_str).map_or("", str::trim)
+}
+
+pub(super) fn is_continuation_active(payload: &Value) -> bool {
+    payload.get("continuationActive").and_then(Value::as_bool).unwrap_or(false)
+        || payload.get("executionNum").and_then(Value::as_u64).is_some_and(|n| n > 0)
+}
+
+fn resolve_stateless_offline_fallback(effective_ws: &Path, query: &str, session_key_opt: Option<&str>) -> Option<String> {
+    match build_stateless_offline_xml_fallback_deduped(effective_ws, query, session_key_opt) {
+        StatelessFallbackOutcome::Emit(xml) => Some(xml),
+        StatelessFallbackOutcome::AlreadyEmittedForSession => None,
+        StatelessFallbackOutcome::NoLocalSnapshot => {
+            if let Some(w) = format_offline_notice_once_for_workspace(effective_ws, session_key_opt) {
+                eprintln!("{w}");
+            }
+            None
+        }
+    }
+}
+
+/// Query `cortex serve` over `0600` UDS with `DEFAULT_HOOK_TOKEN_BUDGET` (`1200`) and `session_id`
+/// delta deduplication, falling back to `build_stateless_offline_xml_fallback_deduped` ONLY when
+/// the daemon socket is unreachable (`D3`, `D4`).
+pub fn fetch_hook_recall_xml(
+    effective_ws: &Path,
+    query: &str,
+    session_id: Option<String>,
+    socket_override: Option<PathBuf>,
+) -> Option<String> {
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
+    if fs::symlink_metadata(&socket_path).is_ok()
+        && let Ok(rt) = build_tokio_runtime(1)
+    {
+        let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+        let opts = ClientConnectOptions {
+            socket_path,
+            workspace_dir: effective_ws.to_path_buf(),
+            requested_egress_mode: Some(resolve_client_egress_mode(env_egress.as_deref(), false).to_string()),
+            local_endpoint_verified: false,
+            origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
+            timeout: Duration::from_millis(500),
+        };
+        let (query_owned, sid_for_ipc) = (query.to_string(), session_id.clone());
+        let ipc_outcome = rt.block_on(async move {
+            tokio::time::timeout(Duration::from_millis(500), async move {
+                let mut client = IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
+                Ok::<_, std::io::Error>(
+                    client.recall_context_with_session(query_owned, None, DEFAULT_HOOK_TOKEN_BUDGET, sid_for_ipc).await,
+                )
+            })
+            .await
+        });
+        match ipc_outcome {
+            Ok(Ok(Ok(out))) if out.matched_nodes > 0 || out.revoked_count > 0 || out.code_symbols_count > 0 => {
+                return Some(out.xml_context);
+            }
+            Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) => return None,
+            Ok(Err(_)) | Err(_) => {}
+        }
+    }
+    resolve_stateless_offline_fallback(effective_ws, query, session_id.as_deref())
+}
+
+pub(super) fn emit_self_test_result(
+    hook_label: &str,
+    res: Result<(), String>,
+    heavy_gate: &SubcommandLazyResource<()>,
+) -> ExitCode {
+    if let Err(err) = res {
+        eprintln!("{hook_label} self-test failed: {err}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    println!(
+        "{{\"selfTest\":\"ok\",\"failClosedEgress\":\"cloud_llm\",\"heavyInits\":{}}}",
+        heavy_gate.init_call_count()
+    );
+    ExitCode::from(EXIT_OK)
+}
+
+pub(super) fn emit_pre_tool_decision<T: Serialize>(
+    heavy_gate: &SubcommandLazyResource<()>,
+    fallback_json: &str,
+    eval: impl FnOnce(&Value, Option<&Path>, Option<&Path>) -> T,
+) -> ExitCode {
+    debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+    let payload = read_stdin_json_value();
+    let decision = eval(&payload, None, resolve_home_dir_opt().as_deref());
+    println!("{}", serde_json::to_string(&decision).unwrap_or_else(|_| fallback_json.to_string()));
+    ExitCode::from(EXIT_OK)
+}
+
+pub(super) fn run_pre_invocation_flow(
+    heavy_gate: &SubcommandLazyResource<()>,
+    expect_stateless: bool,
+    short_circuit_continuation: bool,
+    socket: Option<PathBuf>,
+    resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
+    format_out: impl FnOnce(Option<&str>) -> String,
+) -> ExitCode {
+    if expect_stateless {
+        debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+    }
+    let payload = read_stdin_json_value();
+    let xml_opt = if short_circuit_continuation && is_continuation_active(&payload) {
+        None
+    } else if let Some(ws) = resolve_ws(&payload) {
+        fetch_hook_recall_xml(&ws, extract_hook_query(&payload), extract_hook_session_id(&payload), socket)
+    } else {
+        None
+    };
+    println!("{}", format_out(xml_opt.as_deref()));
+    ExitCode::from(EXIT_OK)
+}
+
+pub(super) fn snapshot_tier1_if_active(
+    skip_scan: bool,
+    effective_ws: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> (usize, Vec<String>) {
+    if skip_scan {
+        return (0, Vec::new());
+    }
+    effective_ws.map_or((0, Vec::new()), |ws| snapshot_working_tree_tier1_violation_details(ws, home_dir))
+}
+
+pub(super) fn run_simple_stop_flow(
+    resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
+    format_stop: impl FnOnce(bool, usize, &[String]) -> String,
+) -> ExitCode {
+    let payload = read_stdin_json_value();
+    let ws_opt = resolve_ws(&payload);
+    let home_opt = resolve_home_dir_opt();
+    let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
+    let (violations, details) = snapshot_tier1_if_active(stop_active, ws_opt.as_deref(), home_opt.as_deref());
+    println!("{}", format_stop(stop_active, violations, &details));
+    ExitCode::from(EXIT_OK)
+}
+
+pub(super) fn maybe_sync_transcript_turn(
+    payload: &Value,
+    ws_opt: Option<&Path>,
+    home_opt: Option<&Path>,
+    default_session: &str,
+    socket: Option<PathBuf>,
+    db: Option<PathBuf>,
+) {
+    if let (Some(ws), Some(home)) = (ws_opt, home_opt)
+        && let Some(raw_tp) = payload.get("transcript_path").or_else(|| payload.get("transcriptPath"))
+            .and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    {
+        let sid = extract_hook_session_id(payload).unwrap_or_else(|| default_session.to_string());
+        let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID").ok();
+        let _ = sync_verified_transcript_turn(ws, home, Path::new(raw_tp), &sid, socket, db, trace);
+    }
+}

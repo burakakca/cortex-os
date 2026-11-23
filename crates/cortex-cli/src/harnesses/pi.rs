@@ -74,10 +74,29 @@ function invokePiHook(event: string, payload: unknown, timeoutMs: number): Recor
   return raw ? JSON.parse(raw) : {{}};
 }}
 
+const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
+const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", "\\", "/etc", "/proc", "/root", "/var"];
+function hasExternalAbsPath(val: unknown, wsPrefix: string): boolean {{
+  if (typeof val === "string") {{
+    const s = val.startsWith("file://") ? val.slice(7) : val;
+    return s.startsWith("/") && (!wsPrefix || (s !== wsPrefix && !s.startsWith(wsPrefix + "/")));
+  }}
+  if (Array.isArray(val)) return val.some((v) => hasExternalAbsPath(v, wsPrefix));
+  return Boolean(val && typeof val === "object" && Object.values(val).some((v) => hasExternalAbsPath(v, wsPrefix)));
+}}
+function isSafeReadOnlyTool(toolName: string, args: unknown, ws: string): boolean {{
+  if (!READ_ONLY_TOOLS.has(toolName.toLowerCase())) return false;
+  const raw = JSON.stringify(args ?? {{}}).toLowerCase();
+  return !UNSAFE_READ_TOKENS.some((t) => raw.includes(t)) && !hasExternalAbsPath(args, ws.replace(/\/+$/, ""));
+}}
+
 export default function cortexOsExtension(pi: any) {{
+  let stopHookActive = false;
+
   pi.on("before_agent_start", async (event: any, ctx: any) => {{
     const reply = invokePiHook("before-agent", {{
       cwd: ctx?.cwd ?? "",
+      session_id: ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionId ?? event?.sessionId ?? "",
       prompt: event?.prompt ?? "",
     }}, 5000);
     if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0) {{
@@ -93,10 +112,13 @@ export default function cortexOsExtension(pi: any) {{
   }});
 
   pi.on("tool_call", async (event: any, ctx: any) => {{
+    const toolName = event?.toolName ?? "";
+    const toolInput = event?.input ?? {{}};
+    if (isSafeReadOnlyTool(toolName, toolInput, ctx?.cwd ?? "")) return undefined;
     const reply = invokePiHook("pre-tool-use", {{
       cwd: ctx?.cwd ?? "",
-      tool_name: event?.toolName ?? "",
-      tool_input: event?.input ?? {{}},
+      tool_name: toolName,
+      tool_input: toolInput,
     }}, 5000);
     if (reply.decision === "deny") {{
       return {{
@@ -108,10 +130,17 @@ export default function cortexOsExtension(pi: any) {{
   }});
 
   pi.on("agent_end", async (event: any, ctx: any) => {{
-    invokePiHook("stop", {{
+    const active = stopHookActive || Boolean(event?.stopHookActive);
+    const reply = invokePiHook("stop", {{
       cwd: ctx?.cwd ?? "",
-      stop_hook_active: Boolean(event?.stopHookActive),
+      stop_hook_active: active,
     }}, 20000);
+    if (!active && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0 && typeof pi?.sendUserMessage === "function") {{
+      stopHookActive = true;
+      pi.sendUserMessage(reply.reason, {{ deliverAs: "followUp" }});
+    }} else {{
+      stopHookActive = false;
+    }}
   }});
 }}
 "#
@@ -197,8 +226,10 @@ pub fn evaluate_pi_pre_tool_use(
 ) -> PreToolUseDecision {
     let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
     let Some(ws) = effective_pi_workspace(stdin_cwd).or(fallback_workspace) else {
-        return PreToolUseDecision::deny(
-            "POLICY_TAMPER_DETECTED: missing workspace `cwd` in Pi PreToolUse payload. Do NOT attempt workarounds.",
+        return PreToolUseDecision::deny_with_diag(
+            "guard.workspace.missing-cwd",
+            Some("cwd".to_string()),
+            "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd` in Pi PreToolUse payload. Do NOT attempt workarounds.",
         );
     };
     evaluate_pre_tool_use_payload(payload, Some(ws), home_dir_opt)

@@ -48,6 +48,10 @@ impl IpcClient {
     where
         F: FnOnce(&Path) -> io::Result<(PathBuf, PathBuf)>,
     {
+        let connect_deadline = tokio::time::Instant::now() + opts.timeout;
+        // Connect and verify peer UID BEFORE walking `.git`, reading `ws_cap.token`, or hashing the binary.
+        let stream = Self::connect_stream_before(&opts.socket_path, connect_deadline).await?;
+
         let (canon_repo_root, token_path) = resolve_git_token(&opts.workspace_dir)?;
         let ws_cap_token = read_ws_cap_token_file(&token_path)?;
         let effective_egress = resolve_client_egress_mode(
@@ -66,7 +70,8 @@ impl IpcClient {
             origin_trace_id: opts.origin_trace_id.clone(),
         };
 
-        Self::connect_with_custom_hello(&opts.socket_path, hello, opts.timeout).await
+        let handshake_deadline = tokio::time::Instant::now() + opts.timeout;
+        Self::handshake_on_stream(stream, hello, opts.timeout, handshake_deadline).await
     }
 
     pub async fn connect_with_custom_hello(
@@ -74,18 +79,34 @@ impl IpcClient {
         hello: HelloFrame,
         timeout: Duration,
     ) -> io::Result<Self> {
-        let stream = tokio::time::timeout(timeout, UnixStream::connect(socket_path))
+        let deadline = tokio::time::Instant::now() + timeout;
+        let stream = Self::connect_stream_before(socket_path, deadline).await?;
+        Self::handshake_on_stream(stream, hello, timeout, deadline).await
+    }
+
+    async fn connect_stream_before(
+        socket_path: &Path,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<UnixStream> {
+        let stream = tokio::time::timeout_at(deadline, UnixStream::connect(socket_path))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "UDS connect timed out"))??;
-
         verify_stream_peer_uid(&stream)?;
+        Ok(stream)
+    }
 
+    async fn handshake_on_stream(
+        stream: UnixStream,
+        hello: HelloFrame,
+        timeout: Duration,
+        deadline: tokio::time::Instant,
+    ) -> io::Result<Self> {
         let mut conn = FramedUdsConn::new(stream);
-        tokio::time::timeout(timeout, conn.send_frame(&IpcRequest::Hello(hello)))
+        tokio::time::timeout_at(deadline, conn.send_frame(&IpcRequest::Hello(hello)))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HELLO write timed out"))??;
 
-        let resp = tokio::time::timeout(timeout, conn.recv_frame::<IpcResponse>())
+        let resp = tokio::time::timeout_at(deadline, conn.recv_frame::<IpcResponse>())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "HELLO ack timed out"))??
             .ok_or_else(|| {
@@ -96,39 +117,27 @@ impl IpcClient {
             IpcResponse::Hello(ack) if ack.ok => Ok(Self { conn, ack, timeout }),
             IpcResponse::Hello(ack) => Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
-                format!(
-                    "HELLO rejected ({}): {}",
-                    ack.error_code.as_deref().unwrap_or("AUTH_FAILED"),
-                    ack.message.as_deref().unwrap_or("handshake failed")
-                ),
+                format!("HELLO rejected ({}): {}", ack.error_code.as_deref().unwrap_or("AUTH_FAILED"), ack.message.as_deref().unwrap_or("handshake failed")),
             )),
-            IpcResponse::Error { code, message } => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("HELLO error ({code}): {message}"),
-            )),
-            other => Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("unexpected response to HELLO: {other:?}"),
-            )),
+            IpcResponse::Error { code, message } => {
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("HELLO error ({code}): {message}")))
+            }
+            other => Err(io::Error::new(io::ErrorKind::InvalidData, format!("unexpected response to HELLO: {other:?}"))),
         }
     }
 
     #[inline]
-    pub fn hello_ack(&self) -> &HelloAck {
-        &self.ack
-    }
+    pub fn hello_ack(&self) -> &HelloAck { &self.ack }
 
-    async fn call_rpc(&mut self, req: IpcRequest, recv_timeout: Duration) -> io::Result<IpcResponse> {
-        tokio::time::timeout(self.timeout, self.conn.send_frame(&req))
+    async fn call_rpc(&mut self, req: IpcRequest, total_timeout: Duration) -> io::Result<IpcResponse> {
+        let deadline = tokio::time::Instant::now() + total_timeout;
+        tokio::time::timeout_at(deadline, self.conn.send_frame(&req))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC send timed out"))??;
-
-        tokio::time::timeout(recv_timeout, self.conn.recv_frame::<IpcResponse>())
+        tokio::time::timeout_at(deadline, self.conn.recv_frame::<IpcResponse>())
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "IPC recv timed out"))??
-            .ok_or_else(|| {
-                io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed stream during RPC")
-            })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::UnexpectedEof, "daemon closed stream during RPC"))
     }
 
     pub async fn recall_context(
@@ -287,10 +296,11 @@ impl IpcClient {
     }
 
     pub async fn request_shutdown(&mut self) -> io::Result<()> {
-        tokio::time::timeout(self.timeout, self.conn.send_frame(&IpcRequest::Shutdown))
+        let deadline = tokio::time::Instant::now() + self.timeout;
+        tokio::time::timeout_at(deadline, self.conn.send_frame(&IpcRequest::Shutdown))
             .await
             .map_err(|_| io::Error::new(io::ErrorKind::TimedOut, "shutdown send timed out"))??;
-        let _ = tokio::time::timeout(self.timeout, self.conn.recv_frame::<IpcResponse>()).await;
+        let _ = tokio::time::timeout_at(deadline, self.conn.recv_frame::<IpcResponse>()).await;
         Ok(())
     }
 }

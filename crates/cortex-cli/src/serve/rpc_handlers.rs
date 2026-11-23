@@ -17,7 +17,7 @@ use crate::xml_envelope::{
     RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
 };
 use cortex_core::RecallRequest;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::time::Instant;
 
@@ -199,6 +199,10 @@ pub(crate) fn enforce_epistemic_and_egress_wall(
             .revoked_decisions
             .retain(|r| r.sensitivity != "local_only");
     }
+    let live_uids: HashSet<&str> = envelope.active_nodes.iter().map(|n| n.uid.as_str()).collect();
+    envelope
+        .review_reminders
+        .retain(|rem| live_uids.contains(rem.uid.as_str()));
     envelope
 }
 

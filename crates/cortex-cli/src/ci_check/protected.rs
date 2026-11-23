@@ -124,7 +124,7 @@ pub fn is_ci_protected_tamper_path(rel_path: &str) -> bool {
                 | ".srt-settings.json"
                 | "toolchains.lock.json"
                 | ".env"
-        ) || leaf_low.starts_with(".env.")
+        ) || (leaf_low.starts_with(".env.") && !cortex_core::is_env_template_filename(&leaf_low))
         {
             return true;
         }
@@ -183,16 +183,16 @@ fn line_declares_human_verified(trimmed: &str) -> bool {
 }
 
 pub(crate) fn read_nofollow_utf8_file(path: &Path, max_bytes: usize) -> Result<String, (u8, String)> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err((
-                POLICY_TAMPER_DETECTED,
-                format!(
-                    "POLICY_TAMPER_DETECTED: refusing symlinked input `{}`",
-                    path.display()
-                ),
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked input `{}`",
+                path.display()
+            ),
+        ));
     }
     let mut opts = OpenOptions::new();
     opts.read(true)
@@ -252,49 +252,46 @@ pub(crate) fn read_nofollow_utf8_file(path: &Path, max_bytes: usize) -> Result<S
 }
 
 pub(crate) fn verify_nofollow_output_target(path: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked SARIF output target `{}`",
-                path.display()
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked SARIF output target `{}`",
+            path.display()
+        ));
     }
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty()
-            && parent != Path::new("/tmp")
-            && parent != Path::new("/var")
-        {
-            if let Ok(pmeta) = fs::symlink_metadata(parent) {
-                if pmeta.file_type().is_symlink() {
-                    return Err(format!(
-                        "POLICY_TAMPER_DETECTED: refusing symlinked SARIF parent directory `{}`",
-                        parent.display()
-                    ));
-                }
-            }
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+        && parent != Path::new("/tmp")
+        && parent != Path::new("/var")
+        && let Ok(pmeta) = fs::symlink_metadata(parent)
+        && pmeta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked SARIF parent directory `{}`",
+            parent.display()
+        ));
     }
     Ok(())
 }
 
 pub(crate) fn verify_policy_dir_no_intermediate_symlink(policy_dir: &Path) -> Result<(), String> {
-    if let Ok(meta) = fs::symlink_metadata(policy_dir) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{}`",
-                policy_dir.display()
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(policy_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{}`",
+            policy_dir.display()
+        ));
     }
     let dot_cortex = policy_dir.join(".cortex");
-    if let Ok(meta) = fs::symlink_metadata(&dot_cortex) {
-        if meta.file_type().is_symlink() {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked `{}` inside policy directory",
-                dot_cortex.display()
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(&dot_cortex)
+        && meta.file_type().is_symlink()
+    {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlinked `{}` inside policy directory",
+            dot_cortex.display()
+        ));
     }
     Ok(())
 }
@@ -428,35 +425,40 @@ pub(crate) fn scan_added_suppression_lines(
                 continue;
             }
         }
-        if let Some(rest) = line.strip_prefix("@@ -") {
-            if let Some(end_idx) = rest.find(" @@") {
-                if let Some((old_s, new_s)) = rest[..end_idx].split_once(" +") {
-                    let parse_cnt = |s: &str| -> usize {
-                        s.split_once(',')
-                            .and_then(|(_, c)| c.parse().ok())
-                            .unwrap_or(1)
-                    };
-                    in_hunk_old = parse_cnt(old_s);
-                    in_hunk_new = parse_cnt(new_s);
-                    continue;
-                }
-            }
+        if let Some(rest) = line.strip_prefix("@@ -")
+            && let Some(end_idx) = rest.find(" @@")
+            && let Some((old_s, new_s)) = rest[..end_idx].split_once(" +")
+        {
+            let parse_cnt = |s: &str| -> usize {
+                s.split_once(',')
+                    .and_then(|(_, c)| c.parse().ok())
+                    .unwrap_or(1)
+            };
+            in_hunk_old = parse_cnt(old_s);
+            in_hunk_new = parse_cnt(new_s);
+            continue;
         }
-        if let Some(rest) = line.strip_prefix("+++ ") {
-            if rest.starts_with('"') {
-                return Err((
-                    POLICY_TAMPER_DETECTED,
-                    format!(
-                        "POLICY_TAMPER_DETECTED: quoted/control-character file path `{rest}` in diff header"
-                    ),
-                ));
-            }
+        if let Some(rest) = line.strip_prefix("+++ ")
+            && rest.starts_with('"')
+        {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!(
+                    "POLICY_TAMPER_DETECTED: quoted/control-character file path `{rest}` in diff header"
+                ),
+            ));
         }
     }
 
     let hits = cortex_core::scan_diff_for_added_suppressions(&diff_str)
         .into_iter()
-        .filter(|h| !is_ephemeral_ci_scratch_path(&h.file_path))
+        .filter(|h| {
+            !is_ephemeral_ci_scratch_path(&h.file_path)
+                && !crate::harnesses::guard_core::is_suppression_exempt_non_code_path(
+                    &h.file_path,
+                    workspace,
+                )
+        })
         .map(|h| AddedSuppressionHit {
             file_path: h.file_path,
             added_line: h

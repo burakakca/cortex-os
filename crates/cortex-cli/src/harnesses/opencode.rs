@@ -87,28 +87,72 @@ function invokeCortexHook(event: string, payload: unknown, timeoutMs: number): R
   return raw ? JSON.parse(raw) : {{}};
 }}
 
-export const CortexOsPlugin = async ({{ directory, worktree }}: {{ directory?: string; worktree?: string }}) => {{
+const READ_ONLY_TOOLS = new Set(["read", "read_file", "view_file", "grep", "glob", "find", "ls", "list", "list_dir"]);
+const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", "\\", "/etc", "/proc", "/root", "/var"];
+function hasExternalAbsPath(val: unknown, wsPrefix: string): boolean {{
+  if (typeof val === "string") {{
+    const s = val.startsWith("file://") ? val.slice(7) : val;
+    return s.startsWith("/") && (!wsPrefix || (s !== wsPrefix && !s.startsWith(wsPrefix + "/")));
+  }}
+  if (Array.isArray(val)) return val.some((v) => hasExternalAbsPath(v, wsPrefix));
+  return Boolean(val && typeof val === "object" && Object.values(val).some((v) => hasExternalAbsPath(v, wsPrefix)));
+}}
+function isSafeReadOnlyTool(toolName: string, args: unknown, ws: string): boolean {{
+  if (!READ_ONLY_TOOLS.has(toolName.toLowerCase())) return false;
+  const raw = JSON.stringify(args ?? {{}}).toLowerCase();
+  return !UNSAFE_READ_TOKENS.some((t) => raw.includes(t)) && !hasExternalAbsPath(args, ws.replace(/\/+$/, ""));
+}}
+
+export const CortexOsPlugin = async ({{ directory, worktree, client }}: {{ directory?: string; worktree?: string; client?: any }}) => {{
   const ws = directory || worktree || "";
+  const lastPromptBySession = new Map<string, string>();
+  const stopActiveBySession = new Map<string, boolean>();
   return {{
+    "chat.message": async (input: any, output: any) => {{
+      if (output?.message?.role && output.message.role !== "user") return;
+      const sid = String(input?.sessionID || output?.message?.sessionID || "");
+      const parts = Array.isArray(output?.parts) ? output.parts : [];
+      const text = parts
+        .filter((p: any) => p && (!p.type || p.type === "text") && typeof p.text === "string")
+        .map((p: any) => p.text).join("\n").trim();
+      if (text) {{
+        if (lastPromptBySession.size >= 256) lastPromptBySession.clear();
+        lastPromptBySession.set(sid, text);
+      }}
+    }},
     "experimental.chat.system.transform": async (input: any, output: any) => {{
-      const reply = invokeCortexHook("pre-invocation", {{ cwd: ws, prompt: input?.prompt ?? "" }}, 5000);
+      const sid = String(input?.sessionID || "");
+      const prompt = (lastPromptBySession.get(sid) || input?.prompt || "").trim();
+      if (!prompt) return;
+      const reply = invokeCortexHook("pre-invocation", {{ cwd: ws, session_id: sid, prompt }}, 5000);
       if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0 && Array.isArray(output?.system)) {{
         output.system.push(reply.additionalContext);
       }}
     }},
     "tool.execute.before": async (input: any, output: any) => {{
+      const toolName = input?.tool ?? "";
+      const args = output?.args ?? input?.args ?? {{}};
+      if (isSafeReadOnlyTool(toolName, args, ws)) return;
       const reply = invokeCortexHook("pre-tool-use", {{
         cwd: ws,
-        tool_name: input?.tool ?? "",
-        tool_input: output?.args ?? input?.args ?? {{}},
+        tool_name: toolName,
+        tool_input: args,
       }}, 5000);
       if (reply.decision === "deny") {{
         throw new Error(reply.reason || "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS hook-opencode");
       }}
     }},
     event: async ({{ event }}: {{ event: any }}) => {{
-      if (event?.type === "session.idle") {{
-        invokeCortexHook("stop", {{ cwd: ws, stop_hook_active: false }}, 20000);
+      if (event?.type !== "session.idle" || typeof client?.session?.prompt !== "function") return;
+      const sid = String(event?.properties?.sessionID || event?.sessionID || "");
+      const stopHookActive = stopActiveBySession.get(sid) === true;
+      const reply = invokeCortexHook("stop", {{ cwd: ws, stop_hook_active: stopHookActive }}, 20000);
+      if (!stopHookActive && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0 && sid) {{
+        if (stopActiveBySession.size >= 256) stopActiveBySession.clear();
+        stopActiveBySession.set(sid, true);
+        await client.session.prompt({{ path: {{ id: sid }}, body: {{ parts: [{{ type: "text", text: reply.reason }}] }} }});
+      }} else {{
+        stopActiveBySession.delete(sid);
       }}
     }},
   }};
@@ -168,36 +212,20 @@ pub fn verify_opencode_layout(workspace_root: &Path) -> Result<bool, String> {
         return Err("DOC-08 opencode.json `$schema` must equal \"https://opencode.ai/config.json\"".to_string());
     }
     if val.pointer("/mcp/cortex-os/type").and_then(Value::as_str) != Some("local")
-        || val
-            .pointer("/mcp/cortex-os/environment/CORTEX_EGRESS_MODE")
-            .and_then(Value::as_str)
-            != Some("cloud_llm")
+        || val.pointer("/mcp/cortex-os/environment/CORTEX_EGRESS_MODE").and_then(Value::as_str) != Some("cloud_llm")
     {
-        return Err(
-            "DOC-08 opencode.json must configure `mcp.cortex-os` (`type: \"local\"`, `CORTEX_EGRESS_MODE: \"cloud_llm\"`)"
-                .to_string(),
-        );
+        return Err("DOC-08 opencode.json must configure `mcp.cortex-os` (`type: \"local\"`, `CORTEX_EGRESS_MODE: \"cloud_llm\"`)".to_string());
     }
-    let cmd_arr = val
-        .pointer("/mcp/cortex-os/command")
-        .and_then(Value::as_array)
+    let cmd_arr = val.pointer("/mcp/cortex-os/command").and_then(Value::as_array)
         .ok_or_else(|| "DOC-08 opencode.json missing `mcp.cortex-os.command` array".to_string())?;
     if cmd_arr.len() < 2 || cmd_arr[1].as_str() != Some("mcp-stdio") {
         return Err("DOC-08 opencode.json `mcp.cortex-os.command` must be `[<cortex>, \"mcp-stdio\"]`".to_string());
     }
-    let bin_str = cmd_arr[0]
-        .as_str()
-        .ok_or_else(|| "DOC-08 opencode.json `command[0]` must be a string".to_string())?;
-    verify_cortex_bin_spec(bin_str)?;
+    verify_cortex_bin_spec(cmd_arr[0].as_str().ok_or_else(|| "DOC-08 opencode.json `command[0]` must be a string".to_string())?)?;
 
-    let plugins = val
-        .get("plugin")
-        .and_then(Value::as_array)
+    let plugins = val.get("plugin").and_then(Value::as_array)
         .ok_or_else(|| "DOC-08 opencode.json missing `plugin` array".to_string())?;
-    if !plugins
-        .iter()
-        .any(|p| p.as_str() == Some("./.opencode/plugins/cortex-os.ts"))
-    {
+    if !plugins.iter().any(|p| p.as_str() == Some("./.opencode/plugins/cortex-os.ts")) {
         return Err("DOC-08 opencode.json `plugin` must include \"./.opencode/plugins/cortex-os.ts\"".to_string());
     }
 
@@ -237,8 +265,10 @@ pub fn evaluate_opencode_pre_tool_use(
     let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
     let worktree = payload.get("worktree").and_then(Value::as_str);
     let Some(ws) = effective_opencode_workspace(stdin_cwd, worktree).or(fallback_workspace) else {
-        return PreToolUseDecision::deny(
-            "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`worktree` in OpenCode PreToolUse payload. Do NOT attempt workarounds.",
+        return PreToolUseDecision::deny_with_diag(
+            "guard.workspace.missing-cwd",
+            Some("cwd".to_string()),
+            "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd`/`worktree` in OpenCode PreToolUse payload. Do NOT attempt workarounds.",
         );
     };
     evaluate_pre_tool_use_payload(payload, Some(ws), home_dir_opt)

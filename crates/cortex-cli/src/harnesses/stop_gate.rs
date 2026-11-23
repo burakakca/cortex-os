@@ -6,7 +6,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::guard_core::is_protected_governance_path;
+use crate::harnesses::guard_core::{
+    is_protected_governance_path, is_suppression_exempt_non_code_path,
+};
 use serde_json::json;
 use std::fs;
 use std::path::Path;
@@ -261,7 +263,8 @@ pub fn snapshot_working_tree_tier1_violation_details(
                         continue;
                     }
                     if fname == ".env"
-                        || fname.starts_with(".env.")
+                        || (fname.starts_with(".env.")
+                            && !cortex_core::is_env_template_filename(fname))
                         || is_protected_governance_path(rel, workspace_root, home_dir_opt)
                     {
                         count += 1;
@@ -292,14 +295,17 @@ pub fn snapshot_working_tree_tier1_violation_details(
             Ok(diff_u0) if diff_u0.status.success() => {
                 let diff_str = String::from_utf8_lossy(&diff_u0.stdout);
                 for raw_line in diff_str.lines() {
-                    if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ") {
-                        if rest.starts_with('"') {
-                            count += 1;
-                            push_detail(format!("[POLICY_TAMPER_DETECTED] {rest}"));
-                        }
+                    if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ")
+                        && rest.starts_with('"')
+                    {
+                        count += 1;
+                        push_detail(format!("[POLICY_TAMPER_DETECTED] {rest}"));
                     }
                 }
                 for sup in cortex_core::scan_diff_for_added_suppressions(&diff_str) {
+                    if is_suppression_exempt_non_code_path(&sup.file_path, workspace_root) {
+                        continue;
+                    }
                     count += 1;
                     push_detail(format!("[SUPPRESSION_BYPASS] {}", sup.file_path));
                 }

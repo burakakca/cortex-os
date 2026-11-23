@@ -177,8 +177,10 @@ pub fn evaluate_before_tool_payload(
 ) -> PreToolUseDecision {
     let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
     if effective_gemini_workspace(stdin_cwd).or(fallback_workspace).is_none() {
-        return PreToolUseDecision::deny(
-            "POLICY_TAMPER_DETECTED: missing workspace `cwd` in Gemini CLI BeforeTool payload",
+        return PreToolUseDecision::deny_with_diag(
+            "guard.workspace.missing-cwd",
+            Some("cwd".to_string()),
+            "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd` in Gemini CLI BeforeTool payload",
         );
     }
     evaluate_pre_tool_use_payload(payload, fallback_workspace, home_dir_opt)

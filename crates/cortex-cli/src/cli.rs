@@ -204,7 +204,12 @@ impl Commands {
                 }
             }
             Self::HookCursor(args) => {
-                if args.self_test || matches!(args.event, Some(HookCursorEvent::BeforeShell)) {
+                if args.self_test
+                    || matches!(
+                        args.event,
+                        Some(HookCursorEvent::BeforeShell | HookCursorEvent::BeforePrompt)
+                    )
+                {
                     CommandInitPolicy::StatelessZeroModel
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed

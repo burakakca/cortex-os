@@ -70,6 +70,9 @@ pub fn antigravity_plugin_json() -> Value {
     })
 }
 
+const AGY_PRE_TOOL_MATCHER: &str =
+    "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch";
+
 pub fn antigravity_hooks_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
     let pre_inv = opts.format_hook_command("hook-agy pre-invocation", "{}")?;
     let pre_tool = opts.format_hook_command("hook-agy pre-tool-use", "{\"decision\":\"allow\"}")?;
@@ -78,7 +81,7 @@ pub fn antigravity_hooks_json_with_options(opts: &BootstrapOptions) -> io::Resul
         "cortex-os-governance": {
             "PreInvocation": [{ "type": "command", "command": pre_inv, "timeout": 5 }],
             "PreToolUse": [{
-                "matcher": "run_command|edit_file|write_file",
+                "matcher": AGY_PRE_TOOL_MATCHER,
                 "hooks": [{ "type": "command", "command": pre_tool, "timeout": 5 }]
             }],
             "Stop": [{ "type": "command", "command": stop_cmd, "timeout": 20 }]
@@ -190,12 +193,11 @@ pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, S
     if hooks_val
         .pointer("/cortex-os-governance/PreToolUse/0/matcher")
         .and_then(Value::as_str)
-        != Some("run_command|edit_file|write_file")
+        != Some(AGY_PRE_TOOL_MATCHER)
     {
-        return Err(
-            "DOC-08 hooks.json `PreToolUse[0].matcher` must equal \"run_command|edit_file|write_file\""
-                .to_string(),
-        );
+        return Err(format!(
+            "DOC-08 hooks.json `PreToolUse[0].matcher` must equal \"{AGY_PRE_TOOL_MATCHER}\""
+        ));
     }
     if hooks_val
         .pointer("/cortex-os-governance/Stop/0/timeout")
@@ -245,8 +247,10 @@ pub fn evaluate_antigravity_pre_tool_strict(
         .or(fallback_workspace)
         .is_none()
     {
-        return PreToolUseDecision::deny(
-            "POLICY_TAMPER_DETECTED: missing workspace `cwd` and `workspacePaths` in Antigravity PreToolUse payload. Do NOT attempt workarounds; ask the human user to verify workspace configuration.",
+        return PreToolUseDecision::deny_with_diag(
+            "guard.workspace.missing-cwd",
+            Some("cwd".to_string()),
+            "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd` and `workspacePaths` in Antigravity PreToolUse payload. Do NOT attempt workarounds; ask the human user to verify workspace configuration.",
         );
     }
     evaluate_pre_tool_use_payload(payload, fallback_workspace, home_dir_opt)
