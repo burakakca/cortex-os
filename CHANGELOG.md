@@ -21,7 +21,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ### Added
 - **Non-Destructive Workspace Upgrade & Service Lifecycle (Phase 2 — `ADR-0001`):**
-  - Added `cortex upgrade` (`--dry-run`, `--apply`, `--adopt`, `--rollback [ID]`, `--confirm-major <VER>`, `--json`) backed by `.cortex/managed.lock.json` (`O_NOFOLLOW` atomic writes, `0700` verified pre-upgrade backup snapshots + SQLite backup + recovery journal, 3-way merge with `.cortex-merge` sidecars on local customization conflicts, and key-level `_genesis/constitution.yaml` preservation).
+  - Added `cortex upgrade` (`--dry-run`, `--adopt`, `--rollback [BACKUP_ID]`, `--confirm-major <VER>`, `--skip-db`, `--json`) backed by `.cortex/managed.lock.json` (`O_NOFOLLOW` atomic writes, `0700` verified pre-upgrade backup snapshots + SQLite backup + recovery journal, 3-way merge with `.cortex-merge` sidecars on local customization conflicts, and key-level `_genesis/constitution.yaml` preservation).
   - Embedded historical `v3.5.0` SHA-256 template hashes in `upgrade/catalog.rs` so pristine `v3.5.0 -> v3.6.0` upgrades classify unmodified templates as `SAFE_TEMPLATE_UPDATE` while strictly preserving User Data paths (`_cortex/decisions/**`, `docs/adr/**`, `.cortex/rules/**`, `maintainers.toml`, SQLite DBs) as `USER_DATA_PRESERVED`.
   - Added `cortex doctor` checks **`DOC-10`** (managed template drift, version skew, N-1 binary compatibility notice, and passive reminder for unsealed `PROVISIONAL` ADRs in `docs/adr/` — also surfaced in `cortex status`) and **`DOC-11`** (`PATH` shadowing detection for duplicate `cortex` binaries).
   - Added `cortex service install|uninstall|status` for persistent OS-native background daemon activation (macOS `launchd` LaunchAgent & Linux `systemd --user` unit).
@@ -42,6 +42,8 @@ All notable changes in this project are documented in accordance with [Keep a Ch
   - Eliminated false positives on benign multi-line `python3 -c` commands in `PreToolUse` shell inspection while keeping secret-read and protected-path tamper blocks intact.
   - Made `PreInvocation` session deduplication compaction-aware so context resets or compactions re-inject required architectural rules cleanly without dropping active constraints.
   - Made `init_cortex_runtimes` idempotent when the global `rayon` thread pool is already initialized.
+  - Switched macOS peer-ancestry metadata lookup to `PROC_PIDT_SHORTBSDINFO` so human login shells under setuid-root `/usr/bin/login` cross the verified root boundary cleanly without `EPERM` while keeping all fail-closed ancestry checks intact.
+  - Bound macOS `cortex service install` `LaunchAgent` UDS sockets directly under the user's UID (`RunAtLoad`, `KeepAlive`, `Umask=0077`) with `launchctl bootout` teardown waiting so `LOCAL_PEERCRED` matches user EUID and reinstalls avoid `EIO (5)`.
 
 ---
 
