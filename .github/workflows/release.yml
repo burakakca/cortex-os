@@ -1,0 +1,208 @@
+# File: .github/workflows/release.yml
+name: Release & CI Image
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      push_ci_image:
+        description: "Build and push Dockerfile.ci to GHCR"
+        required: false
+        type: boolean
+        default: true
+
+permissions:
+  contents: write
+  packages: write
+  id-token: write
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  build-binaries:
+    name: "Build Release (${{ matrix.target }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust 1.100.0 toolchain and target
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+          rustup default "${RUST_TOOLCHAIN}"
+          rustup target add "${{ matrix.target }}"
+          rustc --version
+
+      - name: Cache Cargo artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-${{ matrix.target }}-cargo-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Build release binary (${{ matrix.target }})
+        shell: bash
+        run: cargo build --release --locked --target "${{ matrix.target }}" --package cortex-cli --bin cortex
+
+      - name: Package release archive
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_TAG="${GITHUB_REF_NAME}"
+          if [[ "${VERSION_TAG}" != v* ]]; then
+            VERSION_TAG="sha-${GITHUB_SHA::12}"
+          fi
+          STAGE_DIR="dist/cortex-${VERSION_TAG}-${{ matrix.target }}"
+          mkdir -p "${STAGE_DIR}"
+          cp "target/${{ matrix.target }}/release/cortex" "${STAGE_DIR}/cortex"
+          chmod 0755 "${STAGE_DIR}/cortex"
+          cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/"
+          tar -C dist -czf "dist/cortex-${VERSION_TAG}-${{ matrix.target }}.tar.gz" "cortex-${VERSION_TAG}-${{ matrix.target }}"
+
+      - name: Upload target archive artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: dist/*.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: "Generate SHA256SUMS & Publish Release"
+    needs: [build-binaries]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - name: Download release target archives
+        uses: actions/download-artifact@v4
+        with:
+          pattern: dist-*
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum *.tar.gz > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Upload SHA256SUMS.txt artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-checksums
+          path: dist/SHA256SUMS.txt
+          if-no-files-found: error
+
+      - name: Publish GitHub Release artifacts
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if gh release view "${GITHUB_REF_NAME}" >/dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS.txt --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" dist/*.tar.gz dist/SHA256SUMS.txt \
+              --verify-tag \
+              --title "CORTEX-OS ${GITHUB_REF_NAME}" \
+              --generate-notes
+          fi
+
+  publish-ci-image:
+    name: "Build & Push cortex-ci to GHCR"
+    if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.push_ci_image)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Set up Docker Buildx
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker buildx create --name cortex-builder --driver docker-container --use
+          docker buildx inspect --bootstrap
+
+      - name: Log in to GHCR
+        shell: bash
+        run: |
+          set -euo pipefail
+          printf '%s' "${{ secrets.GITHUB_TOKEN }}" | docker login ghcr.io -u "${{ github.actor }}" --password-stdin
+
+      - name: Build & push Dockerfile.ci to GHCR and emit @sha256 digest
+        shell: bash
+        run: |
+          set -euo pipefail
+          OWNER_LC="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          IMAGE_REPO="ghcr.io/${OWNER_LC}/cortex-ci"
+          if [[ "${GITHUB_REF_NAME}" == v* ]]; then
+            IMAGE_TAG="${GITHUB_REF_NAME}-musl"
+            CORTEX_VER="${GITHUB_REF_NAME#v}"
+          else
+            IMAGE_TAG="sha-${GITHUB_SHA::12}-musl"
+            CORTEX_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+          fi
+          BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+          # Native linux/amd64 runner build avoids slow QEMU emulation; see Dockerfile.ci for multi-arch buildx usage.
+          docker buildx build \
+            --platform linux/amd64 \
+            --target runtime \
+            --build-arg "CORTEX_VERSION=${CORTEX_VER}" \
+            --build-arg "VCS_REF=${GITHUB_SHA}" \
+            --build-arg "BUILD_DATE=${BUILD_DATE}" \
+            --build-arg "REPO_URL=${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" \
+            -f Dockerfile.ci \
+            -t "${IMAGE_REPO}:${IMAGE_TAG}" \
+            --metadata-file /tmp/cortex-ci-meta.json \
+            --push .
+
+          DIGEST="$(python3 -c 'import json; print(json.load(open("/tmp/cortex-ci-meta.json"))["containerimage.digest"])')"
+          PINNED_REF="${IMAGE_REPO}:${IMAGE_TAG}@${DIGEST}"
+          echo "Published: ${PINNED_REF}"
+          {
+            echo "### Published \`cortex-ci\` Image"
+            echo ""
+            echo "Pin \`CORTEX_CI_IMAGE\` in \`.github/workflows/cortex-ci.yml\` (or repository variable \`vars.CORTEX_CI_IMAGE\`) to:"
+            echo ""
+            echo '```text'
+            echo "${PINNED_REF}"
+            echo '```'
+          } >> "${GITHUB_STEP_SUMMARY}"
