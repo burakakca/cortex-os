@@ -466,13 +466,13 @@ pub fn write_sarif_file_nofollow(path: &Path, log: &SarifLog) -> io::Result<()> 
     let payload = render_sarif_json_pretty(log)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
-    if let Some(parent) = path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::DirBuilder::new()
-                .recursive(true)
-                .mode(0o755)
-                .create(parent)?;
-        }
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o755)
+            .create(parent)?;
     }
 
     let mut opts = OpenOptions::new();

@@ -761,18 +761,15 @@ impl FromStr for StageStatus {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
 #[serde(rename_all = "snake_case")]
 pub enum Sensitivity {
     Public = 0,
     Shareable = 1,
+    #[default]
     LocalOnly = 2,
-}
-
-impl Default for Sensitivity {
-    fn default() -> Self {
-        Self::LocalOnly
-    }
 }
 
 impl Sensitivity {

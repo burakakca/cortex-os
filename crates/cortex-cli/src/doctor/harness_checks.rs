@@ -111,7 +111,8 @@ pub(crate) fn run_doc08_harness_checks(
     }
 
     // 3. All 6 harness hook runtime self-tests (`0` SQLite/model opens).
-    let self_tests: [(&str, fn() -> Result<(), String>); 6] = [
+    type HarnessSelfTestFn = fn() -> Result<(), String>;
+    let self_tests: [(&str, HarnessSelfTestFn); 6] = [
         ("hook_agy", run_hook_agy_self_test),
         ("hook_gemini", run_hook_gemini_self_test),
         ("hook_claude", run_hook_claude_self_test),

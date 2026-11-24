@@ -26,10 +26,11 @@ pub fn find_binary_in_path(bin_name: &str) -> Option<PathBuf> {
             continue;
         }
         let candidate = dir.join(bin_name);
-        if let Ok(meta) = fs::metadata(&candidate) {
-            if meta.is_file() && (meta.permissions().mode() & 0o111) != 0 {
-                return Some(candidate);
-            }
+        if let Ok(meta) = fs::metadata(&candidate)
+            && meta.is_file()
+            && (meta.permissions().mode() & 0o111) != 0
+        {
+            return Some(candidate);
         }
     }
     None
@@ -56,24 +57,23 @@ fn has_git_shallow_marker(workspace: &Path) -> bool {
     if dot_git.join("shallow").exists() {
         return true;
     }
-    if dot_git.is_file() {
-        if let Ok(raw) = fs::read_to_string(&dot_git) {
-            if let Some(rest) = raw.trim().strip_prefix("gitdir:") {
-                let gpath = Path::new(rest.trim());
-                let resolved = if gpath.is_absolute() {
-                    gpath.to_path_buf()
-                } else {
-                    workspace.join(gpath)
-                };
-                if resolved.join("shallow").exists() {
-                    return true;
-                }
-                if let Ok(commondir) = fs::read_to_string(resolved.join("commondir")) {
-                    if resolved.join(commondir.trim()).join("shallow").exists() {
-                        return true;
-                    }
-                }
-            }
+    if dot_git.is_file()
+        && let Ok(raw) = fs::read_to_string(&dot_git)
+        && let Some(rest) = raw.trim().strip_prefix("gitdir:")
+    {
+        let gpath = Path::new(rest.trim());
+        let resolved = if gpath.is_absolute() {
+            gpath.to_path_buf()
+        } else {
+            workspace.join(gpath)
+        };
+        if resolved.join("shallow").exists() {
+            return true;
+        }
+        if let Ok(commondir) = fs::read_to_string(resolved.join("commondir"))
+            && resolved.join(commondir.trim()).join("shallow").exists()
+        {
+            return true;
         }
     }
     false

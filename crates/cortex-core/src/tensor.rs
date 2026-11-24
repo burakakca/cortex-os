@@ -315,10 +315,10 @@ impl PreadEmbeddingTable {
                 "weights_f32 length mismatch for vocab_size * hidden_size",
             ));
         }
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                fs::create_dir_all(parent)?;
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
         }
 
         let tmp_path = path.with_extension("emb.tmp");
@@ -363,10 +363,10 @@ impl PreadEmbeddingTable {
             inner.sync_all()?;
         }
         fs::rename(&tmp_path, path)?;
-        if let Some(parent) = path.parent() {
-            if let Ok(dir_file) = File::open(parent) {
-                let _ = dir_file.sync_all();
-            }
+        if let Some(parent) = path.parent()
+            && let Ok(dir_file) = File::open(parent)
+        {
+            let _ = dir_file.sync_all();
         }
         Ok(())
     }

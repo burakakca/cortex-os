@@ -224,14 +224,13 @@ pub fn expand_2hop_neighbors(
                 continue;
             }
             visited.insert(nb_uid.to_string());
-            if let Some(node) = snap.find_live_node(nb_uid) {
-                if node.namespace == namespace
-                    && node.is_live_recallable()
-                    && node.sensitivity.is_allowed_for_egress(effective_egress)
-                {
-                    expanded.push(node.clone());
-                    queue.push_back((node.uid.clone(), hop + 1));
-                }
+            if let Some(node) = snap.find_live_node(nb_uid)
+                && node.namespace == namespace
+                && node.is_live_recallable()
+                && node.sensitivity.is_allowed_for_egress(effective_egress)
+            {
+                expanded.push(node.clone());
+                queue.push_back((node.uid.clone(), hop + 1));
             }
         }
     }
@@ -419,10 +418,10 @@ impl QueryLruCache {
             if let Some(pos) = order.iter().position(|k| k == &key) {
                 order.remove(pos);
             }
-        } else if map.len() >= self.capacity {
-            if let Some(oldest) = order.pop_front() {
-                map.remove(&oldest);
-            }
+        } else if map.len() >= self.capacity
+            && let Some(oldest) = order.pop_front()
+        {
+            map.remove(&oldest);
         }
         order.push_back(key.clone());
         map.insert(key, value);

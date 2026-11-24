@@ -301,7 +301,7 @@ fn is_non_conversational_part_object(obj: &serde_json::Map<String, Value>) -> bo
             return true;
         }
     }
-    if obj.contains_key("functionCall")
+    obj.contains_key("functionCall")
         || obj.contains_key("functionResponse")
         || obj.contains_key("inlineData")
         || obj.contains_key("fileData")
@@ -309,10 +309,6 @@ fn is_non_conversational_part_object(obj: &serde_json::Map<String, Value>) -> bo
         || obj.contains_key("codeExecutionResult")
         || obj.contains_key("toolCall")
         || obj.contains_key("toolResult")
-    {
-        return true;
-    }
-    false
 }
 
 fn collect_clean_text_from_value(val: &Value, out_parts: &mut Vec<String>, depth: usize) {

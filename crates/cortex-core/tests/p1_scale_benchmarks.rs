@@ -55,9 +55,11 @@ fn deterministic_unit_vec(seed: u64, dim: usize) -> Vec<f32> {
     let mut raw = vec![0u8; dim * 4];
     reader.fill(&mut raw);
     let mut v: Vec<f32> = raw
-        .chunks_exact(4)
-        .map(|b| {
-            let bits = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|&b| {
+            let bits = u32::from_le_bytes(b);
             ((bits as f64) / (u32::MAX as f64) * 2.0 - 1.0) as f32
         })
         .collect();

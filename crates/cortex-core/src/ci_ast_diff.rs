@@ -673,11 +673,11 @@ fn prepare_token_bag(tokens: &[String]) -> PreparedTokenBag<'_> {
     sorted.sort_unstable();
     let mut counts: Vec<(&str, usize)> = Vec::with_capacity(sorted.len().min(64));
     for tok in sorted {
-        if let Some(last) = counts.last_mut() {
-            if last.0 == tok {
-                last.1 += 1;
-                continue;
-            }
+        if let Some(last) = counts.last_mut()
+            && last.0 == tok
+        {
+            last.1 += 1;
+            continue;
         }
         counts.push((tok, 1));
     }
@@ -975,7 +975,7 @@ pub fn match_renamed_functions_bipartite(
             }
         }
     }
-    pairs.sort_by(|a, b| a.1.cmp(&b.1));
+    pairs.sort_by_key(|a| a.1);
 
     (pairs, moved_candidates)
 }
@@ -1604,12 +1604,12 @@ pub fn reconcile_tier1_ast_diff(
             continue;
         };
 
-        if let Some(hf) = head_fn_lookup.get(&(v.file_path.as_str(), head_sym.as_str())) {
-            if !hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens) {
-                short_wrapper_blocks += 1;
-                blocking_violations.push(v);
-                continue;
-            }
+        if let Some(hf) = head_fn_lookup.get(&(v.file_path.as_str(), head_sym.as_str()))
+            && !hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens)
+        {
+            short_wrapper_blocks += 1;
+            blocking_violations.push(v);
+            continue;
         }
 
         let Some(&(bi, hi, _jaccard)) =
@@ -1634,12 +1634,12 @@ pub fn reconcile_tier1_ast_diff(
         }
 
         let budget_key = (bf.file_path.clone(), bf.symbol_name.clone(), v.rule_id.clone());
-        if let Some(rem) = remaining_exempt_budget.get_mut(&budget_key) {
-            if *rem > 0 {
-                *rem -= 1;
-                exempted_legacy_violations.push(v);
-                continue;
-            }
+        if let Some(rem) = remaining_exempt_budget.get_mut(&budget_key)
+            && *rem > 0
+        {
+            *rem -= 1;
+            exempted_legacy_violations.push(v);
+            continue;
         }
 
         blocking_violations.push(v);

@@ -42,10 +42,10 @@ fn clean_glob_token(raw: &str) -> Option<String> {
 }
 
 fn push_unique_glob(out: &mut Vec<String>, candidate: &str) {
-    if let Some(clean) = clean_glob_token(candidate) {
-        if !out.contains(&clean) {
-            out.push(clean);
-        }
+    if let Some(clean) = clean_glob_token(candidate)
+        && !out.contains(&clean)
+    {
+        out.push(clean);
     }
 }
 
@@ -168,15 +168,14 @@ pub fn extract_path_globs_from_text(body: &str) -> Vec<String> {
                     .chars()
                     .take_while(|&c| c == ' ' || c == '\t')
                     .count();
-                if let Some(bullet_val) = next_trimmed.strip_prefix('-') {
-                    if next_indent >= line_indent
-                        && (bullet_val.is_empty()
-                            || bullet_val.starts_with(char::is_whitespace))
-                    {
-                        push_unique_glob(&mut globs, bullet_val.trim());
-                        idx += 1;
-                        continue;
-                    }
+                if let Some(bullet_val) = next_trimmed.strip_prefix('-')
+                    && next_indent >= line_indent
+                    && (bullet_val.is_empty()
+                        || bullet_val.starts_with(char::is_whitespace))
+                {
+                    push_unique_glob(&mut globs, bullet_val.trim());
+                    idx += 1;
+                    continue;
                 }
                 break;
             }

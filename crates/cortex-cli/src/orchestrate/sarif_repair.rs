@@ -92,10 +92,10 @@ pub fn parse_sarif_findings_for_repair(path: &Path) -> Result<Vec<SarifRepairFin
         };
         for result in results {
             // Skip any finding that carries a non-empty `suppressions` array.
-            if let Some(supps) = result.get("suppressions").and_then(Value::as_array) {
-                if !supps.is_empty() {
-                    continue;
-                }
+            if let Some(supps) = result.get("suppressions").and_then(Value::as_array)
+                && !supps.is_empty()
+            {
+                continue;
             }
 
             let level = result

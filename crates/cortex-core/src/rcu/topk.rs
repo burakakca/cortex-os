@@ -84,11 +84,11 @@ pub(crate) fn push_bounded<'a>(
 ) {
     if heap.len() < top_k {
         heap.push(cand);
-    } else if let Some(&worst) = heap.peek() {
-        if cand < worst {
-            let _ = heap.pop();
-            heap.push(cand);
-        }
+    } else if let Some(&worst) = heap.peek()
+        && cand < worst
+    {
+        let _ = heap.pop();
+        heap.push(cand);
     }
 }
 

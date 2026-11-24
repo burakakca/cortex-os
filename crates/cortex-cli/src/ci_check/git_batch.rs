@@ -185,15 +185,15 @@ impl GitBatchBlobReader {
 
         // Check if `.cortex` or `.cortex/rules` itself was replaced by a symlink in the tree.
         for anc in [".cortex", clean_dir] {
-            if let Some(meta) = index.get(anc) {
-                if meta.mode == "120000" {
-                    return Err((
-                        POLICY_TAMPER_DETECTED,
-                        format!(
-                            "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{tree_or_commit}:{anc}`"
-                        ),
-                    ));
-                }
+            if let Some(meta) = index.get(anc)
+                && meta.mode == "120000"
+            {
+                return Err((
+                    POLICY_TAMPER_DETECTED,
+                    format!(
+                        "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{tree_or_commit}:{anc}`"
+                    ),
+                ));
             }
         }
 
@@ -599,12 +599,14 @@ pub(crate) fn resolve_git_endpoints(
     Ok(Some((effective_base, head_commit, false)))
 }
 
+pub(crate) type DiffEntriesWithRenames = (Vec<DiffFileEntry>, BTreeMap<String, String>);
+
 pub(crate) fn collect_diff_entries_and_renames(
     workspace: &Path,
     effective_base: &str,
     head_oid: &str,
     explicit_rename_map: Option<&BTreeMap<String, String>>,
-) -> Result<(Vec<DiffFileEntry>, BTreeMap<String, String>), (u8, String)> {
+) -> Result<DiffEntriesWithRenames, (u8, String)> {
     let mut args = vec!["-c", "core.quotePath=false", "diff", "-z"];
     if explicit_rename_map.is_some() {
         args.push("--no-renames");

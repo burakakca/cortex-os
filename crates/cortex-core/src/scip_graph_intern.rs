@@ -258,14 +258,13 @@ impl InternedScipGraph {
                     }
                 }
             }
-            if let Some(ext_fid) = external_fid {
-                if cur.0 != ext_fid {
-                    if let Some(ext_callers) = self.reverse_edges.get(&(ext_fid, cur.1)) {
-                        for &caller in ext_callers {
-                            if visited.insert(caller) {
-                                queue.push_back((caller, hop + 1));
-                            }
-                        }
+            if let Some(ext_fid) = external_fid
+                && cur.0 != ext_fid
+                && let Some(ext_callers) = self.reverse_edges.get(&(ext_fid, cur.1))
+            {
+                for &caller in ext_callers {
+                    if visited.insert(caller) {
+                        queue.push_back((caller, hop + 1));
                     }
                 }
             }

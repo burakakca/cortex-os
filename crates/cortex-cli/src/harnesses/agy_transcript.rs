@@ -155,10 +155,10 @@ pub fn is_verified_antigravity_artifact_target(
             return false;
         }
         check_cur.push(seg);
-        if let Ok(m) = fs::symlink_metadata(&check_cur) {
-            if m.file_type().is_symlink() || m.uid() != euid {
-                return false;
-            }
+        if let Ok(m) = fs::symlink_metadata(&check_cur)
+            && (m.file_type().is_symlink() || m.uid() != euid)
+        {
+            return false;
         }
     }
     true

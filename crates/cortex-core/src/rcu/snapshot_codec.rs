@@ -61,10 +61,10 @@ pub fn load_or_create_snapshot_key(key_path: &Path) -> io::Result<[u8; 32]> {
         return Ok(key);
     }
 
-    if let Some(parent) = key_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = key_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     let mut key = [0u8; 32];
     fill_os_csprng_bytes(&mut key)?;
@@ -81,10 +81,10 @@ pub fn load_or_create_snapshot_key(key_path: &Path) -> io::Result<[u8; 32]> {
         f.sync_all()?;
     }
     fs::rename(&tmp_path, key_path)?;
-    if let Some(parent) = key_path.parent() {
-        if let Ok(df) = File::open(parent) {
-            let _ = df.sync_all();
-        }
+    if let Some(parent) = key_path.parent()
+        && let Ok(df) = File::open(parent)
+    {
+        let _ = df.sync_all();
     }
     Ok(key)
 }
@@ -400,10 +400,8 @@ fn decode_cxsnap34_body(body: &[u8], expected_model_id: &str) -> io::Result<Acti
     for (idx, node) in nodes_only.into_iter().enumerate() {
         let mut vec = Vec::with_capacity(dim);
         let row_bytes = &raw_matrix[idx * dim * 4..(idx + 1) * dim * 4];
-        for f_bytes in row_bytes.chunks_exact(4) {
-            vec.push(f32::from_le_bytes([
-                f_bytes[0], f_bytes[1], f_bytes[2], f_bytes[3],
-            ]));
+        for &f_bytes in row_bytes.as_chunks::<4>().0 {
+            vec.push(f32::from_le_bytes(f_bytes));
         }
         entries.push((node, vec));
     }
@@ -470,10 +468,10 @@ fn write_framed_atomic(
     mac: &[u8; 32],
     body_bytes: &[u8],
 ) -> io::Result<()> {
-    if let Some(parent) = snapshot_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = snapshot_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     let tmp_name = format!(
         "{}.tmp",
@@ -501,10 +499,10 @@ fn write_framed_atomic(
     }
 
     fs::rename(&tmp_path, snapshot_path)?;
-    if let Some(parent) = snapshot_path.parent() {
-        if let Ok(dir_file) = File::open(parent) {
-            let _ = dir_file.sync_all();
-        }
+    if let Some(parent) = snapshot_path.parent()
+        && let Ok(dir_file) = File::open(parent)
+    {
+        let _ = dir_file.sync_all();
     }
     Ok(())
 }

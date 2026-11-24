@@ -222,10 +222,10 @@ impl SqlitePool {
 
     /// Open a file-backed `cortex.sqlite` pool in WAL mode with frozen §4.3 DDL + additive migrations.
     pub fn open_cortex(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
         let max_size = max_connections.max(1);
         let target = DbTarget::File(path.to_path_buf());
@@ -293,10 +293,10 @@ impl SqlitePool {
 
     /// Open a file-backed `cortex_code.sqlite` pool in WAL mode with frozen §4.4 DDL + `scip_symbols_fts`.
     pub fn open_code(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = std::fs::create_dir_all(parent);
         }
         let max_size = max_connections.max(1);
         let target = DbTarget::File(path.to_path_buf());

@@ -70,21 +70,21 @@ pub fn run_cortex_gc(
     let mut events_vacuumed = false;
     let mut events_wal_checkpointed = false;
 
-    if let Some(ep) = events_db_path {
-        if ep.exists() {
-            {
-                let store = EventsStore::open(ep)?;
-                events_pruned = store.gc_older_than_days(effective_days)?;
-            }
-            let ev_conn = Connection::open_with_flags(
-                ep,
-                OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-            )?;
-            apply_connection_init_hook(&ev_conn)?;
-            ev_conn.execute_batch("PRAGMA incremental_vacuum;")?;
-            events_vacuumed = true;
-            events_wal_checkpointed = wal_checkpoint_truncate(&ev_conn)?;
+    if let Some(ep) = events_db_path
+        && ep.exists()
+    {
+        {
+            let store = EventsStore::open(ep)?;
+            events_pruned = store.gc_older_than_days(effective_days)?;
         }
+        let ev_conn = Connection::open_with_flags(
+            ep,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        apply_connection_init_hook(&ev_conn)?;
+        ev_conn.execute_batch("PRAGMA incremental_vacuum;")?;
+        events_vacuumed = true;
+        events_wal_checkpointed = wal_checkpoint_truncate(&ev_conn)?;
     }
 
     let cortex_conn = Connection::open_with_flags(

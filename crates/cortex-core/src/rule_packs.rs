@@ -119,7 +119,7 @@ pub struct PackInstallReceipt {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RulePackError {
     Tamper(String),
-    VerificationFailed(RulePackVerifyReport),
+    VerificationFailed(Box<RulePackVerifyReport>),
     IoOrUsage(String),
 }
 
@@ -516,7 +516,6 @@ pub fn install_rule_pack_provisional(
 /// and `pack-receipt.json` after full ancestor symlink validation.
 ///
 /// Refuses to overwrite existing `.cortex/rules/<id>.yml` (or `.yaml`) files by default (`allow_overwrite = false`).
-#[allow(clippy::result_large_err)]
 pub fn install_rule_pack_provisional_with_policy(
     pack: &RulePackManifest,
     dest_rules_dir: &Path,
@@ -540,7 +539,7 @@ pub fn install_rule_pack_provisional_with_policy(
 
 /// Verify `pack` with explicit signature and overwrite policies and atomically install rules,
 /// `PROVISIONAL` ADRs, and `pack-receipt.json` after full ancestor symlink validation.
-#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+#[allow(clippy::too_many_arguments)]
 pub fn install_rule_pack_provisional_with_options(
     pack: &RulePackManifest,
     dest_rules_dir: &Path,
@@ -584,7 +583,7 @@ pub fn install_rule_pack_provisional_with_options(
     }
     let report = verify_rule_pack_with_policy(pack, maintainers_opt, require_signature, now_iso);
     if !report.ok {
-        return Err(RulePackError::VerificationFailed(report));
+        return Err(RulePackError::VerificationFailed(Box::new(report)));
     }
 
     let mut normalized_adrs = Vec::with_capacity(pack.adrs.len());
@@ -593,7 +592,7 @@ pub fn install_rule_pack_provisional_with_options(
             let mut fail_rep = report.clone();
             fail_rep.ok = false;
             fail_rep.errors.extend(rep.findings.iter().map(|f| format!("[{}] {}", f.code, f.message)));
-            RulePackError::VerificationFailed(fail_rep)
+            RulePackError::VerificationFailed(Box::new(fail_rep))
         })?;
         if parsed_uid != adr.uid {
             return Err(RulePackError::Tamper(format!("ADR uid mismatch `{parsed_uid}` != `{}`", adr.uid)));

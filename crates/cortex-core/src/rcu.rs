@@ -112,6 +112,10 @@ pub struct DeltaEntry {
     pub vector: Box<[f32]>,
 }
 
+/// Error returned by [`DeltaOverlay::insert`] when all `1024` overlay slots are exhausted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DeltaOverlayFull;
+
 /// Lock-free `1024`-slot delta ring/buffer between compactions (`[AtomicU64; 16]`).
 /// Strictly quarantines `PROVISIONAL` and non-`ACTIVE` nodes from entering vector recall.
 pub struct DeltaOverlay {
@@ -138,10 +142,8 @@ impl DeltaOverlay {
         }
     }
 
-    /// Insert a live, verified/constitutional node into the delta overlay.
-    /// Returns `Ok(false)` without inserting if the node is `PROVISIONAL` or not `ACTIVE`.
-    /// Returns `Err(())` if all `1024` slots are exhausted (signaling immediate compaction).
-    pub fn insert(&self, node: IndexedNode, vector: Vec<f32>) -> Result<bool, ()> {
+    /// Error returned by [`DeltaOverlay::insert`] when all `1024` overlay slots are full.
+    pub fn insert(&self, node: IndexedNode, vector: Vec<f32>) -> Result<bool, DeltaOverlayFull> {
         if !node.is_live_recallable() {
             return Ok(false);
         }
@@ -149,7 +151,7 @@ impl DeltaOverlay {
 
         let slot = self.write_cursor.fetch_add(1, Ordering::AcqRel);
         if slot >= DELTA_OVERLAY_CAPACITY {
-            return Err(());
+            return Err(DeltaOverlayFull);
         }
 
         let _ = self.slots[slot].set(DeltaEntry {
@@ -170,11 +172,11 @@ impl DeltaOverlay {
             while word != 0 {
                 let bit = word.trailing_zeros() as usize;
                 let slot = word_idx * 64 + bit;
-                if let Some(entry) = self.slots[slot].get() {
-                    if entry.node.uid == uid {
-                        atom_word.fetch_and(!(1u64 << bit), Ordering::AcqRel);
-                        cleared = true;
-                    }
+                if let Some(entry) = self.slots[slot].get()
+                    && entry.node.uid == uid
+                {
+                    atom_word.fetch_and(!(1u64 << bit), Ordering::AcqRel);
+                    cleared = true;
                 }
                 word &= word - 1;
             }
@@ -378,12 +380,12 @@ impl ActiveSnapshot {
                 return Some(&entry.node);
             }
         }
-        if let Some(&slot) = self.uid_to_slot.get(uid) {
-            if self.is_slot_active(slot) {
-                let node = &self.nodes[slot];
-                if node.is_live_recallable() {
-                    return Some(node);
-                }
+        if let Some(&slot) = self.uid_to_slot.get(uid)
+            && self.is_slot_active(slot)
+        {
+            let node = &self.nodes[slot];
+            if node.is_live_recallable() {
+                return Some(node);
             }
         }
         None
@@ -897,7 +899,7 @@ impl RcuIndex {
             next_snap.adj_out = latest_live.adj_out.clone();
             next_snap.adj_in = latest_live.adj_in.clone();
 
-            let ops: Vec<PendingCompactionOp> = coord.pending_ops.drain(..).collect();
+            let ops: Vec<PendingCompactionOp> = std::mem::take(&mut coord.pending_ops);
             let mut max_seq: Option<i64> = None;
 
             for op in ops {

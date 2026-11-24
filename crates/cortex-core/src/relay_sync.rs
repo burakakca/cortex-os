@@ -116,11 +116,11 @@ fn encode_hex_lower(bytes: &[u8]) -> String {
 
 fn decode_hex_bytes(hex: &str) -> Option<Vec<u8>> {
     let s = hex.trim();
-    if s.len() % 2 != 0 || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
+    if !s.len().is_multiple_of(2) || !s.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let mut out = Vec::with_capacity(s.len() / 2);
-    for pair in s.as_bytes().chunks_exact(2) {
+    for pair in s.as_bytes().as_chunks::<2>().0 {
         out.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
     }
     Some(out)
