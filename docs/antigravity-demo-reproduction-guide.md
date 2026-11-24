@@ -1,6 +1,6 @@
 # CORTEX-OS x Google Antigravity (`agy` CLI / IDE / 2.0) — Hands-On Demo & Reproduction Guide
 
-This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.5.0`, `schema=3.3.0-FINAL`)** end-to-end.
+This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.6.0`, `schema=3.3.0-FINAL`)** end-to-end.
 
 > [!IMPORTANT]
 > **Platform Alignment (`D12` — Google Antigravity & June 18, 2026 Consumer Gemini CLI Retirement):**
@@ -54,7 +54,7 @@ flowchart TD
 
 | Section / Experiment | CORTEX-OS Layer Tested | Verified Behavior / Exit Code |
 | :--- | :--- | :--- |
-| **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*`, `DOC-01..09`, `/mcp` `cortex-os` (`4` tools) active |
+| **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*`, `DOC-01..11`, `/mcp` `cortex-os` (`4` tools) active |
 | **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` nonce `<cortex_context_<nonce>>` XML injection within `1200`-token BPE budget |
 | **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Strongest counter-thesis + `>= 3` blind spots + `AX-001` / `AX-002` axiom anchors |
 | **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
@@ -100,7 +100,7 @@ agy --version
 Expected `cortex --version --ast-grep` output:
 
 ```text
-cortex 3.5.0 (build=3.5.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+cortex 3.6.0 (build=3.6.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 ---

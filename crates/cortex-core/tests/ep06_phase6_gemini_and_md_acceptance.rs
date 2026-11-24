@@ -658,7 +658,7 @@ fn version_two_axis_ssot_core_and_sarif_driver_parity() {
     use cortex_core::{CORTEX_SCHEMA_VERSION, CORTEX_VERSION, build_tier1_sarif_log};
 
     assert_eq!(CORTEX_VERSION, env!("CARGO_PKG_VERSION"));
-    assert_eq!(CORTEX_VERSION, "3.5.0");
+    assert_eq!(CORTEX_VERSION, "3.6.0");
     assert_eq!(
         CORTEX_SCHEMA_VERSION, "3.3.0-FINAL",
         "storage & wire schema contract must remain decoupled at 3.3.0-FINAL"

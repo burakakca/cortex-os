@@ -1,7 +1,7 @@
 # CORTEX-OS Architecture and Internal Mechanics
 
 - **Document Scope:** Internal Data Structures, Dual-SQLite + `events.sqlite` + `relay.sqlite` Schema, Tamper-Evident `BLAKE3` `audit_ledger`, Lock-Free `RCU` Memory Engine (`CXEMB33` / `CXSNAP34` + `IVF`), Hybrid Retrieval (`1200`-token TR/EN BPE Budget, `path_globs` `1.25x` Boost & Delta Dedup), Bilingual `U-Gate`, `policy.lock.json` Strictness Ratchet, Self-Hosted `Cortex Relay` E2EE Sync & DEK Crypto-Shredding, Signed Rule/ADR Cartridges, and Maintainer-Verified ADR Sync
-- **Product / Schema Version:** `v3.5.0` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"` — `crates/cortex-core`, `crates/cortex-admin` & `crates/cortex-cli`)
+- **Product / Schema Version:** `v3.6.0` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"` — `crates/cortex-core`, `crates/cortex-admin` & `crates/cortex-cli`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
 
 ---
@@ -191,4 +191,11 @@ Raw utterances from `ingest-hook`, `Stop` transcript sync, or `orchestrate` pass
 
 ### 8.3 Signed Acceptance-Tested Rule & ADR Cartridges (`rule_packs.rs`)
 - **Stateless Verification (`cortex rules pack verify`):** Loads `.yml`/`.json` `RulePackManifest` cartridges via `O_NOFOLLOW` (`MAX_RULE_PACK_BYTES = 512 KiB`), computes canonical `BLAKE3` signing digests (`"cortex-rule-pack-v1\0"`), **requires verified active maintainer signatures against `_genesis/maintainers.toml` by default** (explicit `--allow-unsigned` required to opt out), compiles every `PackAstRule` in-process via `ast-grep-core` (`100%` `must_catch` match rate and `0` false positives across `must_pass` fixtures), and lints bundled ADRs via `lint_adr_markdown`.
-- **Quarantined Installation (`cortex rules pack install`):** Blocked in subagent sessions (`CORTEX_ORIGIN_TRACE_ID` set -> `EXIT 78`). Enforces signature verification by default (`--allow-unsigned` opt-in), atomically writes verified rules to `.cortex/rules/<id>.yml`, normalizes all bundled ADRs to `epistemic_status: PROVISIONAL` under `_cortex/decisions/<UID>.md` (stripping external stamps/signatures), and records `_cortex/pack-receipt.json` via `O_NOFOLLOW`. For full v3.5.0 security invariants, see [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md).
+- **Quarantined Installation (`cortex rules pack install`):** Blocked in subagent sessions (`CORTEX_ORIGIN_TRACE_ID` set -> `EXIT 78`). Enforces signature verification by default (`--allow-unsigned` opt-in), atomically writes verified rules to `.cortex/rules/<id>.yml`, normalizes all bundled ADRs to `epistemic_status: PROVISIONAL` under `_cortex/decisions/<UID>.md` (stripping external stamps/signatures), and records `_cortex/pack-receipt.json` via `O_NOFOLLOW`. For full v3.6.0 security invariants, see [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md).
+
+---
+
+## 9. Non-Destructive Workspace Upgrades (`cortex upgrade`) & Managed Lockfile (`ADR-0001`)
+
+- **Managed Manifest & User Data Boundary (`.cortex/managed.lock.json`):** Tracks SHA-256 digests and `ManagedMode` (`FullTemplate` vs. `KeyManagedConstitution`) for Cortex-managed workspace templates (`upgrade/catalog.rs`, `upgrade/manifest.rs`). User Data paths (`_cortex/decisions/**`, `docs/adr/**`, `.cortex/rules/**`, `maintainers.toml`, SQLite DBs) are strictly classified as `USER_DATA_PRESERVED` and never overwritten.
+- **Atomic Backup, 3-Way Merge & Rollback (`upgrade/engine.rs`, `upgrade/merge.rs`):** Before applying updates, `cortex upgrade` snapshots modified files and SQLite databases into a `0700` `O_NOFOLLOW` backup directory with a recovery journal. Unmodified templates matching embedded historical hashes (e.g., `v3.5.0`) upgrade cleanly (`SAFE_TEMPLATE_UPDATE`); locally customized templates run 3-way merge with `.cortex-merge` sidecars on conflicts, while `_genesis/constitution.yaml` merges only managed keys while preserving user axioms. Any upgrade can be reverted atomically via `cortex upgrade --rollback [ID]`.

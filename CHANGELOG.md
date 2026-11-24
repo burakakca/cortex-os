@@ -4,16 +4,44 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `3.5.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `3.6.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces.
-   - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.5.x`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
+   - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.6.x`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`):**
    - `CORTEX_SCHEMA_VERSION` (`cortex.sqlite` / `cortex_code.sqlite`), `PROTOCOL_VERSION` (`0600` UDS IPC), `CXSNAP34` / `CXSNAP33` / `CXEMB33` binary headers, and `toolchains.lock.json` (`schema_version = "3.3.0"`) are intentionally decoupled from the product version.
-   - Binary upgrades across `v3.3.x -> v3.5.x` never break existing local databases, RCU snapshots, or offline toolchain caches.
+   - Binary upgrades across `v3.3.x -> v3.6.x` never break existing local databases, RCU snapshots, or offline toolchain caches.
 
 ---
 
 ## [Unreleased]
+
+---
+
+## [3.6.0] - 2026-11-24
+
+### Added
+- **Non-Destructive Workspace Upgrade & Service Lifecycle (Phase 2 — `ADR-0001`):**
+  - Added `cortex upgrade` (`--dry-run`, `--apply`, `--adopt`, `--rollback [ID]`, `--confirm-major <VER>`, `--json`) backed by `.cortex/managed.lock.json` (`O_NOFOLLOW` atomic writes, `0700` verified pre-upgrade backup snapshots + SQLite backup + recovery journal, 3-way merge with `.cortex-merge` sidecars on local customization conflicts, and key-level `_genesis/constitution.yaml` preservation).
+  - Embedded historical `v3.5.0` SHA-256 template hashes in `upgrade/catalog.rs` so pristine `v3.5.0 -> v3.6.0` upgrades classify unmodified templates as `SAFE_TEMPLATE_UPDATE` while strictly preserving User Data paths (`_cortex/decisions/**`, `docs/adr/**`, `.cortex/rules/**`, `maintainers.toml`, SQLite DBs) as `USER_DATA_PRESERVED`.
+  - Added `cortex doctor` checks **`DOC-10`** (managed template drift, version skew, N-1 binary compatibility notice, and passive reminder for unsealed `PROVISIONAL` ADRs in `docs/adr/` — also surfaced in `cortex status`) and **`DOC-11`** (`PATH` shadowing detection for duplicate `cortex` binaries).
+  - Added `cortex service install|uninstall|status` for persistent OS-native background daemon activation (macOS `launchd` LaunchAgent & Linux `systemd --user` unit).
+- **Governance Template & `one_way_door` Hard-Stop Hardening:**
+  - Hardened all always-loaded harness rules (`CORE_GOVERNANCE_BODY_SOCRATIC`, `CORE_GOVERNANCE_BODY_LEAN`, `ANTIGRAVITY_AGENTS_MD`, `CLAUDE_RULES_MD`, `CURSOR_RULES_MDC`, `GEMINI_RULES_MD`, strictly `<= 2.4 KB`) to require drafting a `PROVISIONAL` ADR in `docs/adr/` when applicable and waiting for explicit human approval before coding, and added `upgrade|service` to the prohibited agent CLI list.
+  - Updated `SKILL.md` bundles: `cortex-adr-and-decisions` (added **Hard Stop Before Coding (`one_way_door` Gate)** and immediate vs. deferred `/dev/tty` sealing guidance) and `cortex-diagnostics` (`DOC-01..DOC-11`, `cortex service install`, `cortex upgrade --dry-run`, `DOC-11` `PATH` shadowing).
+
+### Security
+- **Phase 1 — 47-Record `run-3` Security Audit Closure:**
+  - **HITL, Quorum, SSHSIG, Namespace & Markdown Sync (`v36/t1-hitl`, `v36/t1-namespace`, `v36/t1-schema-hooks`):** Closed residual verified-HITL SQLite trigger gaps, enforced atomic hook/override writes, scoped `outbox resolve` namespace and removed unsigned `project_id` hijacking, enforced maintainer quorum and workspace namespace binding, pinned trusted `ssh-keygen` binary discovery, and hardened signed ADR frontmatter verification.
+  - **Subagent Quarantine, Ancestry, Cache, MCP, Relay & `yaml_lite` (`v36/t2-ipc`):** Hardened IPC peer PID ancestry inspection, subagent quarantine enforcement, admin console & cache boundaries, MCP tool-call validation, `Cortex Relay` framing/auth, `yaml_lite` strict parsing, and `ci-check` verification.
+  - **PreToolUse Read-Matchers, Shell/Patch/Path & Suppression Bypass Closure (`v36/t3a-guard`):** Extended `PreToolUse` matchers across all harnesses to cover read tools targeting protected secret files, hardened shell/patch/path resolution against obfuscation and symlink traversal, and closed inline-suppression scanner bypasses without introducing false positives.
+  - **Orchestrate, CI Gates & OS Sandbox Isolation (`v36/t3b-sandbox`):** Hardened macOS Seatbelt SCIP profile (`(deny default)` allowlist + `setsid` session isolation + `CARGO_HOME` isolation), Linux `bwrap` sandbox script, `container-use` environment, `profiles/.srt-settings.json`, CI workflow gates, and secret redaction across `cortex orchestrate`.
+
+### Fixed
+- **Phase 3 — Agent UX & Friction Elimination (`v36/p3-ux-friction`):**
+  - Separated safe read-only skill/validator commands from mutating governance actions so read-only diagnostics and inspection workflows do not trigger false denials.
+  - Eliminated false positives on benign multi-line `python3 -c` commands in `PreToolUse` shell inspection while keeping secret-read and protected-path tamper blocks intact.
+  - Made `PreInvocation` session deduplication compaction-aware so context resets or compactions re-inject required architectural rules cleanly without dropping active constraints.
+  - Made `init_cortex_runtimes` idempotent when the global `rayon` thread pool is already initialized.
 
 ---
 

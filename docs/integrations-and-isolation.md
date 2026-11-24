@@ -1,7 +1,7 @@
 # CORTEX-OS Integrations, CI Governance, and Isolation Guide
 
-- **Document Scope:** 5 First-Class Agent Harnesses (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**), Gemini CLI Retirement & `--target gemini-legacy`, Managed `.git/hooks` (`--git-hooks`), Universal `AGENTS.md` + 3 `SKILL.md` Bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 & Sharded Tier 2 `RISK-019-SCIP`), `SCIP` OS Sandboxes & Devcontainer Templates, `cortex orchestrate` Meta-Harness (`--worktree`, `--from-sarif`, `--resume`, `--redact-secrets`), Socket Activation & Self-Hosted Services (`cortex relay serve`, `cortex ui`), and `DOC-01..DOC-09` Diagnostics
-- **Product / Schema Version:** `v3.5.0` (`schema=3.3.0-FINAL`)
+- **Document Scope:** 5 First-Class Agent Harnesses (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**), Gemini CLI Retirement & `--target gemini-legacy`, Managed `.git/hooks` (`--git-hooks`), Non-Destructive `cortex upgrade` (`.cortex/managed.lock.json`), Universal `AGENTS.md` + 3 `SKILL.md` Bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 & Sharded Tier 2 `RISK-019-SCIP`), `SCIP` OS Sandboxes & Devcontainer Templates, `cortex orchestrate` Meta-Harness (`--worktree`, `--from-sarif`, `--resume`, `--redact-secrets`), `cortex service` Socket Activation & Self-Hosted Services (`cortex relay serve`, `cortex ui`), and `DOC-01..DOC-11` Diagnostics
+- **Product / Schema Version:** `v3.6.0` (`schema=3.3.0-FINAL`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
 
 ---
@@ -31,7 +31,7 @@ cortex bootstrap --target antigravity
 ```
 
 Generated layout (`.agents/plugins/cortex-os/`):
-1. **`.agents/plugins/cortex-os/plugin.json`:** Plugin manifest (`name: "cortex-os"`, `version: "3.5.0"`, `suggestedPrompts`).
+1. **`.agents/plugins/cortex-os/plugin.json`:** Plugin manifest (`name: "cortex-os"`, `version: "3.6.0"`, `suggestedPrompts`).
 2. **`.agents/plugins/cortex-os/mcp_config.json`:** `mcpServers.cortex-os` (`command: "cortex"`, `args: ["mcp-stdio"]`, `env: {"CORTEX_EGRESS_MODE": "cloud_llm"}`).
 3. **`.agents/plugins/cortex-os/hooks.json`:** Placed directly at plugin root (timeouts in **seconds**):
    - `PreInvocation` (`timeout: 5`) -> `cortex hook-agy pre-invocation`
@@ -187,15 +187,15 @@ Key guarantees:
 
 ## 5. OS Socket Activation (`launchd` & `systemd --user`) & Self-Hosted Endpoints
 
-- **macOS `launchd` (`services/com.cortex.serve.plist`):** Binds `~/.cortex/run/daemon.sock` with `SockPathMode = 384` (`0600`) and invokes `cortex serve --launchd-socket Listeners`.
-- **Linux `systemd --user` (`services/cortex.socket` + `services/cortex.service`):** Opens `%h/.cortex/run/daemon.sock` (`SocketMode=0600`, `DirectoryMode=0700`) and starts `cortex serve --systemd-notify` with `Type=notify` and `MI_PURGE_DELAY=0`.
+- **macOS `launchd` (`services/com.cortex.serve.plist` / `cortex service install`):** Binds `~/.cortex/run/daemon.sock` with `SockPathMode = 384` (`0600`) and invokes `cortex serve --launchd-socket Listeners`.
+- **Linux `systemd --user` (`services/cortex.socket` + `services/cortex.service` / `cortex service install`):** Opens `%h/.cortex/run/daemon.sock` (`SocketMode=0600`, `DirectoryMode=0700`) and starts `cortex serve --systemd-notify` with `Type=notify` and `MI_PURGE_DELAY=0`. Inspect or remove anytime with `cortex service status` / `cortex service uninstall`.
 - **Loopback-Only Web Admin Console (`cortex ui`) & Self-Hosted Team Relay (`cortex relay serve`):** Per Constitutional Axiom **`AX-003`**, CORTEX-OS includes zero multi-tenant SaaS billing, external IdP/OIDC login, or commercial SaaS dependencies. `cortex ui` binds strictly to loopback (`127.0.0.1:7733` by default), authenticates all `GET`/`POST /api/*` routes with a memory-only `X-Cortex-CSRF`/Bearer token, enforces DNS-rebinding `Host`/`Origin` + `64`-connection / `64 KiB` / `5s` bounds, and gates HITL mutations with bound WebAuthn Level 2 P-256 UV or `/dev/tty` PIN. `cortex relay serve` binds to loopback (`127.0.0.1:7744` by default) unless explicitly started with `--allow-non-loopback` and project tokens via `0600` non-symlink `--token-file` or `CORTEX_RELAY_TOKENS` (non-loopback `cortex sync` clients require `https://`).
 
 ---
 
-## 6. `cortex doctor` (`DOC-01..DOC-09`) Read-Only Preflight Matrix
+## 6. `cortex doctor` (`DOC-01..DOC-11`) Read-Only Preflight Matrix
 
-`cortex doctor --json` inspects nine subsystem checks (`StatelessZeroModel`, `heavy_inits == 0`) without creating files:
+`cortex doctor --json` inspects eleven subsystem checks (`StatelessZeroModel`, `heavy_inits == 0`) without creating files:
 
 | Check ID | Audited Subsystem | Typical Exit Code | Remediation |
 | :---: | :--- | :---: | :--- |
@@ -208,3 +208,5 @@ Key guarantees:
 | **`DOC-07`** | `Subagent Isolation Profiles (srt & container-use)` | `78` | Verify `profiles/.srt-settings.json` and `.container-use/environment.json` are regular files preserving canonical `denyRead`/`denyWrite`/`UID 1000`. |
 | **`DOC-08`** | `5-Harness Layouts, PATH Binary & Hook Self-Tests` | `64` / `78` | Verify `cortex` is on `PATH` (or pinned via `--pin-bin`), run `cortex hook-{agy,claude,cursor,opencode,pi} --self-test`, and re-run `cortex bootstrap --target <harness>` on drifted layouts. |
 | **`DOC-09`** | `MCP Config Integrity, Rug-Pull Pinning & Tool-Poisoning Scan` | `78` | Audits `mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, `.gemini/settings.json`, `opencode.json`, `opencode.jsonc` (comment-stripped), and `.pi/mcp.json` via `O_NOFOLLOW`; checks `<cortex_home>/mcp_pins.json` `BLAKE3` pin digests, validates first-party `cortex mcp-stdio` specs, and flags prompt injection, Bidi/zero-width obfuscation, floating package runners, and secret-exfiltration payloads. |
+| **`DOC-10`** | `Managed Template Drift, Version Skew & Pending PROVISIONAL ADRs` | `0` *(warn)* | Compares `.cortex/managed.lock.json` and canonical templates (surface `cortex upgrade --dry-run` / `cortex upgrade` on drift, N-1 binary warning when workspace > binary, and passive reminder for unstamped `PROVISIONAL` ADRs in `docs/adr/`). |
+| **`DOC-11`** | `PATH Shadowing & Duplicate cortex Binaries` | `0` *(warn)* | Scans `PATH` for shadowed/duplicate `cortex` executables with mismatched versions so hooks and interactive shells invoke the same binary. |

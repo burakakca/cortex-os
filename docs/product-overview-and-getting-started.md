@@ -2,7 +2,7 @@
 
 **Turn forgetful, sycophantic, rule-bending AI coding agents into disciplined principal engineers that remember your architecture, challenge risky decisions with evidence, and protect your codebase.**
 
-- **Version:** `v3.5.0` (`schema=3.3.0-FINAL` backward-compatible storage contract) | **License:** `Apache-2.0` | **Architecture:** `100%` Local, Single-Binary Rust Kernel
+- **Version:** `v3.6.0` (`schema=3.3.0-FINAL` backward-compatible storage contract) | **License:** `Apache-2.0` | **Architecture:** `100%` Local, Single-Binary Rust Kernel
 - **Supported Ecosystems:** Google Antigravity (`agy` CLI, IDE, 2.0) · Claude Code · Cursor · OpenCode · Pi Coding Agent · GitHub Actions CI/CD *(plus isolated `--target gemini-legacy` for enterprise/Vertex setups)*
 - **Quick Navigation:** [Home (`README.md`)](../README.md) · [Changelog](../CHANGELOG.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Hands-On Demo](./antigravity-demo-reproduction-guide.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Architecture](./architecture-and-internals.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
@@ -139,7 +139,7 @@ cortex decide \
 git add .
 git commit -s -m "chore: initialize CORTEX-OS constitution and 5-harness setup"
 
-# Read-only preflight audit (DOC-01..DOC-09)
+# Read-only preflight audit (DOC-01..DOC-11)
 cortex doctor
 ```
 

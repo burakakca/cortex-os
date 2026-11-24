@@ -1,7 +1,7 @@
 # CORTEX-OS Features and Full CLI Reference
 
 - **Document Scope:** Root Flags, `CommandInitPolicy` (`StatelessZeroModel` vs. `LazyStatefulAllowed`), Complete CLI Command Reference (including P1 & P2 Subcommands), Canonical Exit Codes, `+0 MB` Exocortex MCP Tools & 5 Prompt Workflows, Exact `DIL-01..12` Calibration, `.cortex-pack` `3-Hop` Chess Critic, and Blind Dual-Agent AST Rule Synthesis
-- **Product / Schema Version:** `v3.5.0` (`schema=3.3.0-FINAL`)
+- **Product / Schema Version:** `v3.6.0` (`schema=3.3.0-FINAL`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
 
 ---
@@ -14,11 +14,11 @@ The `cortex` binary enforces a strict two-tier initialization policy so lightwei
 # Print binary version, build provenance, schema contract, and active quantization profile
 cortex -V
 cortex --version
-# -> cortex 3.5.0 (build=3.5.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16)
+# -> cortex 3.6.0 (build=3.6.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16)
 
 # Verify the in-process ast-grep-core engine alongside version metadata (DOC-02)
 cortex --version --ast-grep
-# -> cortex 3.5.0 (build=3.5.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+# -> cortex 3.6.0 (build=3.6.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 | Policy Class | Guarantee | Subcommands Covered |
@@ -160,7 +160,9 @@ All hook bridges read JSON from `stdin` and return pure single-line JSON on `std
 - **`cortex ci-check`:** Two-tier stateless (`StatelessZeroModel`, `< 120 MB` RSS) PR gate using `git ls-tree -r -z` + a persistent `git cat-file --batch` blob reader (`Tier 1`) and `RISK-019-SCIP` `<= 5`-hop reachability + `SARIF 2.1.0` (`Tier 2`, supporting sharded SCIP call-graph merging via `--base-scip-shard` and `--head-scip-shard`). Flags: `--tier <1|2>`, `--base`, `--worktree`, `--from-sarif`, `--head`, `--head-tree`, `--policy-dir`, `--rename-map`, `--max-fanout-files <N=200>`, `--min-ast-nodes <N=15>`, `--min-normalized-tokens <N=25>`, `--base-scip`, `--base-scip-shard` *(repeatable)*, `--head-scip`, `--head-scip-shard` *(repeatable)*, `--no-ignore`, `--policy-approved`, `--suppression-approved`, `--sarif-out`, `--ci-ephemeral`, `--offline`, `--skip-worktree-ignored-probe`, `--workspace`, `--json`.
 - **`cortex orchestrate`:** Runs subagent commands (`--runner <srt|container-use|direct-test>`) under `0400` `srt` or `UID 1000` `container-use` isolation with temporary `GIT_INDEX_FILE` verification, optional detached `--worktree` execution, `--from-sarif` repair feedback seeding, `--resume <TRACE_ID>` `0600` checkpoint continuation, **default-on** strict child-environment allowlist secret redaction (`--redact-secrets` ON by default; `--allow-secret-env` to permit explicit keys; bounded UTF-8-safe output/feedback capture), and up to `--max-retries 2` repair cycles. Flags: `--runner`, `--cmd`, `--base`, `--worktree`, `--from-sarif`, `--resume <TRACE_ID>`, `--redact-secrets` *(default: true)*, `--allow-secret-env <KEY>` *(repeatable)*, `--base-scip`, `--head-scip`, `--max-retries <N=2>`, `--test-cmd`, `--workspace`, `--cortex-home`, `--srt-bin`, `--container-use-bin`, `--srt-settings`, `--origin-trace-id`, `--db`, `--candidate-utterance` *(repeatable)*, `--lang <ISO=tr>`, `--json`.
 - **`cortex toolchain install`:** Verifies and installs `SHA-256`-pinned SCIP indexers and signed `multilingual-e5-small` weights from `toolchains.lock.json` (`EXIT 74` on checksum mismatch). Flags: `[<TOOL>]`, `--all`, `--lockfile`, `--platform`, `--archive`, `--dest-root`, `--json`.
-- **`cortex doctor`:** Read-only preflight audit across `DOC-01..DOC-09` (including `PATH` checks, 5-harness layouts, and `DOC-09` MCP config poisoning/pinning scan). Flags: `--workspace`, `--cortex-home`, `--socket`, `--json`.
+- **`cortex upgrade`:** Non-destructive workspace template & schema upgrade manager backed by `.cortex/managed.lock.json` (`O_NOFOLLOW`, atomic `0700` backup snapshots + recovery journal, 3-way merge with `.cortex-merge` sidecars on customized templates, key-level `_genesis/constitution.yaml` preservation, and strict User Data boundary preservation). Flags: `--dry-run`, `--apply`, `--adopt`, `--rollback [ID]`, `--confirm-major <VER>`, `--workspace`, `--cortex-home`, `--db`, `--json`.
+- **`cortex service <install|uninstall|status>`:** Installs, removes, or inspects persistent OS-native background daemon activation (macOS `launchd` LaunchAgent or Linux `systemd --user` unit). Flags: `--workspace`, `--cortex-home`, `--json`.
+- **`cortex doctor`:** Read-only preflight audit across `DOC-01..DOC-11` (including `PATH` checks, 5-harness layouts, `DOC-09` MCP config poisoning/pinning scan, `DOC-10` managed template drift & pending `PROVISIONAL` ADR reminder, and `DOC-11` `PATH` shadowing detection). Flags: `--workspace`, `--cortex-home`, `--socket`, `--json`.
 - **`cortex eval`:** Runs quantitative `U-Gate` (`FP/FN <= 5%`), `recall_context` (`MRR@5 >= 0.80`), and `120`-PR pilot (`FPR <= 5.0%`, `100%` suppression capture) benchmarks. Flags: `--ugate-corpus`, `--recall-corpus`, `--pr-corpus`, `--json`.
 
 ---

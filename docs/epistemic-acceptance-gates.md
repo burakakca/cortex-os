@@ -1,7 +1,7 @@
 # CORTEX-OS Epistemic Acceptance Gates & Team ADR Governance
 
-- **Document Scope:** Epistemic Trust Tiers (`PROVISIONAL` -> `HUMAN_VERIFIED` -> `CONSTITUTIONAL`), `/dev/tty` 4-Digit PIN & WebAuthn UV, M-of-N Quorum, `policy.lock.json` Strictness Ratchet, `_genesis/maintainers.toml` Ed25519/SSHSIG & External ADR Lock, Signed Rule/ADR Cartridges, Tamper-Evident `BLAKE3` `audit_ledger`, Self-Hosted E2EE Relay Quarantine, Bilingual `U-Gate`, Hook/PR Gates (`EXIT 78/79/80`), `DOC-09`, and `cortex eval` Benchmarks
-- **Product / Schema Version:** `v3.5.0` (`schema=3.3.0-FINAL`)
+- **Document Scope:** Epistemic Trust Tiers (`PROVISIONAL` -> `HUMAN_VERIFIED` -> `CONSTITUTIONAL`), `/dev/tty` 4-Digit PIN & WebAuthn UV, M-of-N Quorum, `policy.lock.json` Strictness Ratchet, `_genesis/maintainers.toml` Ed25519/SSHSIG & External ADR Lock, Signed Rule/ADR Cartridges, Tamper-Evident `BLAKE3` `audit_ledger`, Self-Hosted E2EE Relay Quarantine, Bilingual `U-Gate`, Hook/PR Gates (`EXIT 78/79/80`), `DOC-09..DOC-11`, and `cortex eval` Benchmarks
+- **Product / Schema Version:** `v3.6.0` (`schema=3.3.0-FINAL`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Contributing](../CONTRIBUTING.md)
 
 ---

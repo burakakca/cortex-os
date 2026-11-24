@@ -1,7 +1,7 @@
 # CORTEX-OS Security Hardening & Trust Boundaries
 
 - **Document Scope:** Threat Model, Principal Separation, Mandatory `/dev/tty` Human Presence & Ed25519 SSHSIG M-of-N Quorum, SQLite `Migration v2` HITL Triggers, OS Peer Ancestry & Cryptographic `ws:<blake3>` IPC Binding, `cortex_code.sqlite` Isolation, Track A/B Hook Shell/Path/Suppression Guards, Hardened `cortex ui` / `cortex tui` / `Cortex Relay`, Default-On Allowlist Secret Proxy & `--clearenv` SCIP Sandboxes, and Fail-Closed Supply-Chain & CI Gates
-- **Product / Schema Version:** `v3.5.0` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`)
+- **Product / Schema Version:** `v3.6.0` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`)
 - **Navigation:** [Home (`README.md`)](../README.md) · [Architecture](./architecture-and-internals.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Changelog](../CHANGELOG.md)
 
 ---
@@ -154,7 +154,7 @@ Every connection to the `0600` Unix Domain Socket (`~/.cortex/run/daemon.sock`) 
 
 ### 5.3 Default-On Allowlist Secret Proxy (`orchestrate`) & `--clearenv` SCIP Sandboxes
 - **`cortex orchestrate` (`orchestrate/secret_proxy.rs` & `redactor.rs`):** `--redact-secrets` is **ON by default**. Child subagent processes start from `Command::env_clear()` and receive only `SAFE_SYSTEM_KEYS` plus explicit `--allow-secret-env <KEY>` overrides. Both captured non-allowlisted secret values and well-known high-entropy credential patterns are redacted (`[REDACTED_SECRET]`) across bounded, UTF-8-safe stdout/stderr and repair feedback buffers.
-- **`cortex scip` (`scip_runner/exec.rs`):** Both macOS `sandbox-exec` (`Seatbelt Mode A`, canonicalized `-D` parameters) and Linux `bwrap + OverlayFS` (`--clearenv`) clear the parent environment via `Command::env_clear()` and forward only minimal non-secret toolchain keys (`SAFE_SCIP_MACOS_ENV_KEYS` / `SAFE_SCIP_LINUX_ENV_KEYS`).
+- **`cortex scip` (`scip_runner/exec.rs`):** Both macOS `sandbox-exec` (`Seatbelt Mode A` with `(deny default)` allowlist, `setsid` session isolation, isolated `CARGO_HOME`, and canonicalized `-D` parameters) and Linux `bwrap + OverlayFS` (`--clearenv`) clear the parent environment via `Command::env_clear()` and forward only minimal non-secret toolchain keys (`SAFE_SCIP_MACOS_ENV_KEYS` / `SAFE_SCIP_LINUX_ENV_KEYS`).
 
 ---
 
@@ -165,6 +165,14 @@ Every connection to the `0600` Unix Domain Socket (`~/.cortex/run/daemon.sock`) 
 | **`cortex ci-check` (`Tier 1` & `Tier 2`)** | Verifies `policy.lock.json` (`O_NOFOLLOW`, `BLAKE3` digests) when present; loads rules strictly from `--policy-dir` (`O_NOFOLLOW` ancestor check) or trusted `<base>` Git blobs (`git cat-file --batch`); enforces 6-harness protected paths, comment-aware suppression scanning with `-U0` head-blob lookup, bounded `4 MiB` source blobs / `256 MiB` SCIP graphs, and `O_NOFOLLOW` SARIF writes. | `1` / `64` / `78` / `79` |
 | **`cortex doctor` (`DOC-05`)** | Verifies `~/.cortex/scip-cache` (`0700`), Node runtime, and `toolchains.lock.json` `SHA-256` pinned artifacts read-only. | `64` / `74` / `78` |
 | **`cortex doctor` (`DOC-09`)** | Scans all harness MCP configs (`mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, `.gemini/settings.json`, `opencode.json`, `opencode.jsonc` with comment stripping, `.pi/mcp.json`) via `O_NOFOLLOW`; verifies `<cortex_home>/mcp_pins.json` `BLAKE3` pins against rug-pull changes, validates genuine first-party `cortex mcp-stdio` specs, and flags prompt injection, Bidi/zero-width obfuscation, floating package runners, and secret-exfiltration strings. | `78` |
+| **`cortex doctor` (`DOC-10` / `DOC-11`)** | `DOC-10` detects managed template drift against `.cortex/managed.lock.json` and passively surfaces unstamped `PROVISIONAL` ADRs in `docs/adr/`; `DOC-11` detects `PATH` shadowing from duplicate `cortex` binaries. | `0` *(warn)* |
 | **`cortex rules pack verify\|install`** | Requires a verified active maintainer signature from `_genesis/maintainers.toml` **by default** (`--allow-unsigned` must be explicitly specified to opt out), enforces `<= 512 KiB`, runs `ast-grep-core` `must_catch`/`must_pass` fixtures, blocks `CORTEX_ORIGIN_TRACE_ID` on install, and quarantines installed ADRs as `PROVISIONAL`. | `78` / `1` |
 | **`cortex adr audit`** | Verifies `_cortex/adr.lock` `BLAKE3` digests via `O_NOFOLLOW` and runs full `adr lint` checks (Bidi/zero-width, prompt-injection, `<= 64 KiB`, UID validation) fail-closed. | `78` |
 | **`cortex audit verify\|export`** | Validates contiguous `seq = 1..N`, `sqlite_sequence` high-water marks, `prev_hash` links, and `BLAKE3` `entry_hash` digests in `events.sqlite` before exporting `0600` `O_NOFOLLOW` SIEM JSONL. | `78` |
+
+---
+
+## 7. v3.6.0 Hardening Additions (`run-3` Audit Closure & UX Isolation)
+- **HITL, Quorum, SSHSIG & Namespace Binding:** Closed residual verified-HITL SQLite trigger gaps, enforced atomic hook/override writes, scoped `outbox resolve` namespaces (removing unsigned `project_id` hijacking), pinned trusted `ssh-keygen` binary discovery, and hardened signed ADR frontmatter verification.
+- **PreToolUse Read-Matchers & False-Positive Isolation:** Extended harness `PreToolUse` matchers to cover secret-read tools while separating safe read-only skill/validator commands, eliminating false positives on benign multi-line `python3 -c` snippets, and making `PreInvocation` session deduplication compaction-aware.
+- **Hardened `one_way_door` Governance Templates:** Always-loaded harness rules (`<= 2.4 KB`) and `cortex-adr-and-decisions` `SKILL.md` enforce a hard stop after drafting a `PROVISIONAL` ADR in `docs/adr/` until explicit human approval, and prohibit agent shells from invoking `cortex upgrade` or `cortex service`.

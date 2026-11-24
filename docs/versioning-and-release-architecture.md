@@ -1,7 +1,7 @@
 # CORTEX-OS 4-Layer Versioning and Release Engineering Architecture
 
 - **Document Scope:** Two-Axis Single Source of Truth (`Two-Axis SSOT`), `build.rs` Compile-Time Git Provenance, `cliff.toml` Conventional Commits Rules, `release-plz.toml` + `cargo-semver-checks` Automation, `mise` Release Tasks, and GitHub Actions `release-plz.yml` Template
-- **Product / Schema Version:** `v3.5.0` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`)
+- **Product / Schema Version:** `v3.6.0` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`)
 - **Navigation:** [Home (`README.md`)](../README.md) · [Changelog](../CHANGELOG.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Product Overview](./product-overview-and-getting-started.md) · [Features & CLI Reference](./features-and-cli-guide.md)
 
 ---
@@ -12,14 +12,14 @@ In growing Rust workspaces, maintaining version numbers manually across source c
 
 1. **Version Drift:** Root `Cargo.toml` stays at `3.3.0` while hardcoded constants read `"3.3.0-FINAL"` and commits refer to `v3.4`, making it impossible to trace which exact commit produced a binary in the field.
 2. **Coupling Storage Schema to Product Releases:** Bumping the database schema version on every CLI feature (`MINOR`) or bugfix (`PATCH`) unnecessarily invalidates users' local `cortex.sqlite` and `snapshot.bin` files.
-3. **Untagged Provenance:** Without a compile-time link between Git tags (`v3.3.0`, `v3.4.0`, `v3.4.1`, `v3.5.0`) and binary metadata, `cortex doctor --json` cannot tell whether a binary came from a clean release tag or a dirty development tree.
+3. **Untagged Provenance:** Without a compile-time link between Git tags (`v3.3.0`, `v3.4.0`, `v3.4.1`, `v3.5.0`, `v3.6.0`) and binary metadata, `cortex doctor --json` cannot tell whether a binary came from a clean release tag or a dirty development tree.
 
 CORTEX-OS resolves this permanently with a **Two-Axis Single Source of Truth (`Two-Axis SSOT`)** and a **4-Layer Release Engineering Pipeline**.
 
 ```mermaid
 flowchart TD
     subgraph SSOT["Single Sources of Truth (SSOT)"]
-        CARGO["Root Cargo.toml ([workspace.package].version = 3.5.0)"]
+        CARGO["Root Cargo.toml ([workspace.package].version = 3.6.0)"]
         GIT["Git Graph (.git/HEAD + Annotated v* Tags)"]
         SCHEMA["schema.rs (CORTEX_SCHEMA_VERSION = 3.3.0-FINAL)"]
     end
@@ -63,12 +63,12 @@ CORTEX-OS strictly separates **product release versioning** from **storage/wire 
 
 | Version Axis | Canonical Source | Current Value | Propagated Surfaces | When It Changes |
 | :--- | :--- | :---: | :--- | :--- |
-| **Axis 1: Product & Binary Version (`SemVer`)** | Root `Cargo.toml` (`[workspace.package].version`) | **`3.5.0`** | `CORTEX_VERSION`, `cortex --version`, `cortex doctor --json` (`version`), `cortex status --json` (`version`), `mcp-stdio` (`serverInfo.version`), `.agents/.../plugin.json`, `gemini-extension.json`, `SARIF 2.1.0` (`driver.version`) | Every official `PATCH` (`fix`/`perf`), `MINOR` (`feat`), or `MAJOR` (`BREAKING CHANGE`) release. |
-| **Axis 1b: Build Provenance** | `crates/cortex-cli/build.rs` + `.git/` | **`3.5.0`** *(on tag)* or **`3.5.0+g<sha>[.dirty]`** | `cortex --version` (`build=...`), `cortex doctor --json` (`build_version`, `git_sha`), `cortex status --json` (`build_version`, `git_sha`) | Automatically updates on every Git commit, `git tag -a`, or dirty worktree build. |
+| **Axis 1: Product & Binary Version (`SemVer`)** | Root `Cargo.toml` (`[workspace.package].version`) | **`3.6.0`** | `CORTEX_VERSION`, `cortex --version`, `cortex doctor --json` (`version`), `cortex status --json` (`version`), `mcp-stdio` (`serverInfo.version`), `.agents/.../plugin.json`, `gemini-extension.json`, `SARIF 2.1.0` (`driver.version`) | Every official `PATCH` (`fix`/`perf`), `MINOR` (`feat`), or `MAJOR` (`BREAKING CHANGE`) release. |
+| **Axis 1b: Build Provenance** | `crates/cortex-cli/build.rs` + `.git/` | **`3.6.0`** *(on tag)* or **`3.6.0+g<sha>[.dirty]`** | `cortex --version` (`build=...`), `cortex doctor --json` (`build_version`, `git_sha`), `cortex status --json` (`build_version`, `git_sha`) | Automatically updates on every Git commit, `git tag -a`, or dirty worktree build. |
 | **Axis 2: Storage & Wire Schema** | `crates/cortex-core/src/schema.rs` & `serve.rs` | **`3.3.0-FINAL`** *(lockfile `3.3.0`)* | `CORTEX_SCHEMA_VERSION`, `PROTOCOL_VERSION`, `SCHEMA_VERSION`, `cortex_meta.schema_version`, `CXSNAP34`/`CXSNAP33`/`CXEMB33` headers, `toolchains.lock.json` | **Only** when a backward-incompatible SQLite schema or `0600` UDS wire migration is required. |
 
 > [!IMPORTANT]
-> **Zero-Breakage Binary Upgrade Guarantee:** Because Axis 2 (`3.3.0-FINAL`) stays decoupled (with idempotent additive `schema_migrations` `v1`/`v2` and `cortex_code.sqlite` namespace upgrades), upgrading `cortex` across `3.3.0 -> 3.4.0 -> 3.4.1 -> 3.5.0` works seamlessly with existing `~/.cortex/cortex.sqlite`, `cortex_code.sqlite`, `events.sqlite` (including the `audit_ledger` table), `relay.sqlite`, and `snapshot.bin` files with zero data loss.
+> **Zero-Breakage Binary Upgrade Guarantee:** Because Axis 2 (`3.3.0-FINAL`) stays decoupled (with idempotent additive `schema_migrations` `v1`/`v2` and `cortex_code.sqlite` namespace upgrades), upgrading `cortex` across `3.3.0 -> 3.4.0 -> 3.4.1 -> 3.5.0 -> 3.6.0` (alongside non-destructive `cortex upgrade` for workspace templates) works seamlessly with existing `~/.cortex/cortex.sqlite`, `cortex_code.sqlite`, `events.sqlite` (including the `audit_ledger` table), `relay.sqlite`, and `snapshot.bin` files with zero data loss.
 
 ---
 
@@ -80,18 +80,18 @@ CORTEX-OS strictly separates **product release versioning** from **storage/wire 
 
 - **`CORTEX_GIT_SHA`:** Embeds `git rev-parse --short=10 HEAD` (falling back cleanly to `"nogit"` in source tarballs or `Dockerfile.ci` builds without `.git`).
 - **`CORTEX_BUILD_VERSION`:**
-  - Exact clean `v3.5.0` tag build: **`3.5.0`**.
-  - Post-tag development commits or dirty worktree: **`3.5.0+g<sha>`** or **`3.5.0+g<sha>.dirty`**.
+  - Exact clean `v3.6.0` tag build: **`3.6.0`**.
+  - Post-tag development commits or dirty worktree: **`3.6.0+g<sha>`** or **`3.6.0+g<sha>.dirty`**.
 - **Zero-Overhead Incremental Rerun:** Registers `cargo:rerun-if-changed` strictly on `.git/HEAD`, the resolved branch ref (`refs/heads/...`), `.git/packed-refs`, and `.git/refs/tags`.
 
 Verification commands:
 
 ```bash
 cortex --version --ast-grep
-# -> cortex 3.5.0 (build=3.5.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+# -> cortex 3.6.0 (build=3.6.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 
 cortex doctor --json
-# -> {"status":"ok","exit_code":0,"version":"3.5.0","build_version":"3.5.0","git_sha":"...","schema_version":"3.3.0-FINAL",...}
+# -> {"status":"ok","exit_code":0,"version":"3.6.0","build_version":"3.6.0","git_sha":"...","schema_version":"3.3.0-FINAL",...}
 ```
 
 ---
@@ -104,11 +104,11 @@ Root [`cliff.toml`](../cliff.toml) deterministically maps Git history into SemVe
 | :--- | :---: | :--- | :--- |
 | `<type>!:` or `BREAKING CHANGE:` in body | **MAJOR** (`X.0.0`) | `Breaking` | `feat(ipc)!: require v4 binary handshake frame` |
 | `feat:` / `feat(<scope>):` | **MINOR** (`3.X.0`) | `Added` | `feat(bootstrap): add OpenCode and Pi harnesses` |
-| `fix:` / `perf:` | **PATCH** (`3.5.X`) | `Fixed` | `fix(cli): sync external wal_seq live in cortex serve` |
-| `security:` / `sec:` / `fix(sec):` | **PATCH** (`3.5.X`) | `Security` | `security(sandbox): block nested symlink escape` |
+| `fix:` / `perf:` | **PATCH** (`3.6.X`) | `Fixed` | `fix(cli): sync external wal_seq live in cortex serve` |
+| `security:` / `sec:` / `fix(sec):` | **PATCH** (`3.6.X`) | `Security` | `security(sandbox): block nested symlink escape` |
 | `refactor:` | None (`0`) | `Changed` | `refactor(core): decompose db.rs into focused submodules` |
 | `docs:` | None (`0`) | `Documentation` | `docs(guide): add brownfield monorepo onboarding` |
-| `test:` / `ci:` / `build:` / `chore:` | None (`0`) | *(Skipped)* | `chore(release): v3.5.0` *(auto-skipped to avoid loops)* |
+| `test:` / `ci:` / `build:` / `chore:` | None (`0`) | *(Skipped)* | `chore(release): v3.6.0` *(auto-skipped to avoid loops)* |
 
 ---
 
@@ -117,7 +117,7 @@ Root [`cliff.toml`](../cliff.toml) deterministically maps Git history into SemVe
 Root [`release-plz.toml`](../release-plz.toml) manages `cortex-core`, `cortex-admin`, and `cortex-cli` atomically:
 - **`version_group = "cortex-os"`:** Keeps `cortex-core`, `cortex-admin`, and `cortex-cli` locked to `[workspace.package].version`.
 - **AST-Level API Breaking Gate (`semver_check = true`):** `cargo-semver-checks` catches accidental `pub` API breakage in library crates `cortex-core` and `cortex-admin` before tagging a `PATCH`/`MINOR` release (`cortex-cli` sets `semver_check = false` as a binary crate).
-- **Unified Tagging (`git_tag_name = "v{{ version }}"`):** Emits clean workspace tags (`v3.5.0`).
+- **Unified Tagging (`git_tag_name = "v{{ version }}"`):** Emits clean workspace tags (`v3.6.0`).
 
 #### GitHub Actions Workflow Template (`.github/workflows/release-plz.yml`)
 
