@@ -211,12 +211,7 @@ fn extract_unified_patch_target_paths_inner(
 }
 
 fn strip_file_uri_prefix(s: &str) -> &str {
-    let trimmed = s.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    }
+    cortex_core::grants::strip_file_uri_prefix(s)
 }
 
 fn looks_like_leaf_path(s: &str) -> bool {
@@ -234,7 +229,8 @@ fn looks_like_leaf_path(s: &str) -> bool {
             low.as_str(),
             "agents.md" | "claude.md" | "gemini.md" | "opencode.json" | "opencode.jsonc"
                 | "policy.lock.json" | "toolchains.lock.json" | "gemini-extension.json"
-                | "ws_cap.token" | "snapshot.key" | "dek_keyring.json" | "webauthn_creds.json"
+                | "ws_cap.token" | "snapshot.key" | "grants.key" | "dek_keyring.json"
+                | "webauthn_creds.json"
         )
 }
 

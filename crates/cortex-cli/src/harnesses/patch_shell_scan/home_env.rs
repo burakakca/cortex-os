@@ -212,17 +212,13 @@ pub(super) fn looks_like_shell_path(s: &str) -> bool {
             s.to_ascii_lowercase().as_str(),
             "gemini.md" | "agents.md" | "claude.md" | "opencode.json" | "opencode.jsonc"
                 | "gemini-extension.json" | "toolchains.lock.json" | "policy.lock.json"
-                | "ws_cap.token" | "snapshot.key" | "dek_keyring.json" | "webauthn_creds.json"
-                | "profiles" | "scripts" | "toolchains"
+                | "ws_cap.token" | "snapshot.key" | "grants.key" | "dek_keyring.json"
+                | "webauthn_creds.json" | "profiles" | "scripts" | "toolchains"
         )
 }
 
 pub(super) fn strip_file_uri(cand: &str) -> &str {
-    if cand.as_bytes().get(..7).is_some_and(|b| b.eq_ignore_ascii_case(b"file://")) {
-        &cand[7..]
-    } else {
-        cand
-    }
+    cortex_core::grants::strip_file_uri_prefix(cand)
 }
 
 pub(super) fn has_inner_shell_delims(s: &str) -> bool {

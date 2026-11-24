@@ -282,10 +282,7 @@ pub fn classify_target_for_workspace(
     let home_roots = collect_home_roots(home_dir);
     let cortex_home_roots = collect_cortex_home_roots(cortex_home, home_dir);
 
-    let stripped = raw_target
-        .trim()
-        .strip_prefix("file://")
-        .unwrap_or(raw_target.trim());
+    let stripped = cortex_core::grants::strip_file_uri_prefix(raw_target);
     let norm = stripped.replace('\\', "/");
 
     let (abs_raw, raw_tier) = if let Some(after_tilde) = norm.strip_prefix("~/") {
@@ -925,11 +922,20 @@ pub fn has_valid_stop_receipt_or_grant(
             {
                 continue;
             }
-            if let Some(bound_sid) = r.session_id.as_deref()
-                && let Some(cur_sid) = session_id
-                && !constant_time_eq(bound_sid.as_bytes(), cur_sid.trim().as_bytes())
-            {
-                continue;
+            if let Some(bound_sid) = r.session_id.as_deref() {
+                let grant_is_session_bound = snap
+                    .grants
+                    .iter()
+                    .find(|g| g.grant_id == r.grant_id)
+                    .is_some_and(|g| matches!(g.duration, GrantDuration::Session { .. }));
+                match session_id {
+                    Some(cur_sid)
+                        if cortex_core::grants::is_valid_harness_session_id(cur_sid)
+                            && constant_time_eq(bound_sid.as_bytes(), cur_sid.trim().as_bytes()) => {}
+                    Some(_) => continue,
+                    None if grant_is_session_bound => continue,
+                    None => {}
+                }
             }
             return true;
         }

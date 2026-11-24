@@ -767,6 +767,71 @@ fn contains_percent_encoded_traversal_or_sep(s: &str) -> bool {
     low.contains("%2e") || low.contains("%2f") || low.contains("%5c") || low.contains("%00")
 }
 
+/// Strip `file://` or `file://localhost` URI prefix (case-insensitive, UTF-8 boundary safe, `TM-12`).
+pub fn strip_file_uri_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file://"))
+    {
+        let rest = &trimmed[7..];
+        if rest
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"localhost/"))
+        {
+            &rest[9..]
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    }
+}
+
+/// Return `true` iff `s` contains Unicode path-separator/dot confusables, fullwidth ASCII
+/// (`U+FF01..=U+FF5E`), or Cyrillic/Greek confusable homoglyph mixing in any path segment (`TM-10`).
+/// Preserves valid Latin/Turkish UTF-8 characters (`ç`, `ğ`, `ı`, `İ`, `ö`, `ş`, `ü`, `é`, etc.).
+pub fn contains_confusable_path_homoglyph(s: &str) -> bool {
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if matches!(
+            cp,
+            0xFF01..=0xFF5E // Fullwidth ASCII variants (e.g. `／`, `．`, `ｅ`, `ｎ`, `ｖ`)
+                | 0x2215    // Division slash `∕`
+                | 0x2044    // Fraction slash `⁄`
+                | 0x29F8    // Big solidus `⧸`
+                | 0x2216    // Set minus `∖`
+                | 0x2024    // One dot leader `․`
+                | 0xFE52    // Small full stop `﹒`
+                | 0x3002    // Ideographic full stop `。`
+                | 0xFF61    // Halfwidth ideographic full stop `｡`
+        ) {
+            return true;
+        }
+    }
+    for seg in s.split(['/', '\\']) {
+        if seg.is_empty() {
+            continue;
+        }
+        let mut has_cyrillic_or_greek = false;
+        let mut has_ascii_alnum = false;
+        for ch in seg.chars() {
+            let cp = ch as u32;
+            if matches!(cp, 0x0370..=0x052F) {
+                has_cyrillic_or_greek = true;
+            } else if ch.is_ascii_alphanumeric() {
+                has_ascii_alnum = true;
+            }
+        }
+        if has_cyrillic_or_greek && (has_ascii_alnum || seg.starts_with('.')) {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_windows_drive_or_unc(s: &str) -> bool {
     let b = s.as_bytes();
     (b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\'))
@@ -790,6 +855,12 @@ pub fn validate_raw_grant_target(raw: &str) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if contains_confusable_path_homoglyph(raw) {
+        return Err(
+            "POLICY_TAMPER_DETECTED: grant target contains forbidden Unicode homoglyph or confusable path characters"
+                .to_string(),
+        );
+    }
     if contains_percent_encoded_traversal_or_sep(raw) {
         return Err(
             "POLICY_TAMPER_DETECTED: grant target contains forbidden percent-encoded path characters (%2e/%2f/%5c)"
@@ -806,8 +877,7 @@ pub fn validate_raw_grant_target(raw: &str) -> Result<(), String> {
         return Err("POLICY_TAMPER_DETECTED: Windows drive/UNC paths are forbidden".to_string());
     }
 
-    let trimmed = raw.trim();
-    let stripped = trimmed.strip_prefix("file://").unwrap_or(trimmed);
+    let stripped = strip_file_uri_prefix(raw);
     let norm = stripped.replace('\\', "/");
 
     if norm.starts_with('~') && norm != "~" && !norm.starts_with("~/") {
@@ -1243,6 +1313,7 @@ pub fn classify_canonical_path(
     if canonical_abs.is_empty()
         || !canonical_abs.starts_with('/')
         || contains_forbidden_terminal_chars(canonical_abs)
+        || contains_confusable_path_homoglyph(canonical_abs)
     {
         return GrantTier::Tier1CortexInvariant;
     }
@@ -1340,7 +1411,9 @@ pub fn classify_raw_rel_segments(
     raw_rel: &str,
     managed_entries: &[String],
 ) -> GrantTier {
-    if contains_forbidden_terminal_chars(raw_rel) {
+    if contains_forbidden_terminal_chars(raw_rel)
+        || contains_confusable_path_homoglyph(raw_rel)
+    {
         return GrantTier::Tier1CortexInvariant;
     }
     let norm = normalize_unicode_nfc_path(&raw_rel.replace('\\', "/"));

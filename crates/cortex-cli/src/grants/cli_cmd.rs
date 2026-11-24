@@ -398,6 +398,12 @@ pub fn confirm_grant_on_tty_streams<R: BufRead, W: Write>(
     reason: &str,
     expected_pin: &str,
 ) -> Result<String, String> {
+    if cortex_core::grants::contains_forbidden_terminal_chars(target_display) {
+        return Err(
+            "POLICY_TAMPER_DETECTED: target display contains forbidden control, ANSI, or Bidi characters"
+                .to_string(),
+        );
+    }
     let safe_reason = sanitize_grant_reason(reason);
     if tier == GrantTier::Tier2SensitiveBreakGlass {
         writeln!(
@@ -1567,6 +1573,18 @@ fn run_grant_approve(
             eprintln!(
                 "TIER2_SENSITIVE_BREAK_GLASS: directory/recursive grants are FORBIDDEN for Tier 2B"
             );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        let ws_canon = canonical_workspace_root_str(&ws);
+        let home_roots = collect_home_roots(home_opt.as_deref());
+        if let Err(msg) = validate_canonical_target_scope(
+            classified.tier,
+            &classified.canonical_path,
+            recursive,
+            &ws_canon,
+            &home_roots,
+        ) {
+            eprintln!("{msg}");
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
         effective_tier = effective_tier.max_precedence(classified.tier);

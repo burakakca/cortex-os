@@ -632,15 +632,26 @@ pub fn load_verified_workspace_grants(
     }
 
     // Anti-rollback check against MAC'd monotonic `epoch.lock` (`TM-30`).
+    // Because `save_verified_workspace_grants_locked` ALWAYS writes `epoch.lock` before persisting
+    // any workspace snapshot, a snapshot on disk without a matching verified `epoch.lock` entry
+    // indicates `epoch.lock` deletion/rollback tampering and MUST fail closed.
     let ws_stem = workspace_ns_file_stem(workspace_ns);
-    if let Some(epoch) = load_verified_epoch_lock(grants_dir, &key)? {
-        let min_gen = epoch.workspaces.get(&ws_stem).copied().unwrap_or(0);
-        if snap.store_generation < min_gen {
-            return Err(GrantStoreError::RollbackDetected(format!(
-                "POLICY_TAMPER_DETECTED: grant store rollback detected (snapshot gen={} < epoch.lock gen={})",
-                snap.store_generation, min_gen
-            )));
-        }
+    let Some(epoch) = load_verified_epoch_lock(grants_dir, &key)? else {
+        return Err(GrantStoreError::RollbackDetected(
+            "POLICY_TAMPER_DETECTED: epoch.lock missing while workspace grant snapshot exists (anti-rollback fail-closed)"
+                .to_string(),
+        ));
+    };
+    let Some(min_gen) = epoch.workspaces.get(&ws_stem).copied().filter(|&g| g > 0) else {
+        return Err(GrantStoreError::RollbackDetected(format!(
+            "POLICY_TAMPER_DETECTED: epoch.lock missing monotonic generation for workspace `{workspace_ns}`"
+        )));
+    };
+    if snap.store_generation < min_gen {
+        return Err(GrantStoreError::RollbackDetected(format!(
+            "POLICY_TAMPER_DETECTED: grant store rollback detected (snapshot gen={} < epoch.lock gen={})",
+            snap.store_generation, min_gen
+        )));
     }
 
     Ok(Some(snap))
