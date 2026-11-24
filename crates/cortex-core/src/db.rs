@@ -31,8 +31,9 @@ pub use events_store::{
 pub use maintenance::{GcMaintenanceReport, batch_insert_nodes_immediate, run_cortex_gc};
 pub use migrations::{
     HitlApprovalRecord, MIGRATION_001_HITL_APPROVALS_DDL,
-    MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL, SCHEMA_MIGRATIONS_DDL, SchemaMigrationRecord,
-    count_hitl_approvals_for_mutation, list_applied_migrations, list_hitl_approvals_for_mutation,
+    MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL, PendingMigrationInfo, SCHEMA_MIGRATIONS_DDL,
+    SchemaMigrationRecord, apply_pending_migrations, count_hitl_approvals_for_mutation,
+    list_applied_migrations, list_hitl_approvals_for_mutation, pending_migrations,
     record_hitl_approval, run_cortex_migrations,
 };
 pub use nodes::{

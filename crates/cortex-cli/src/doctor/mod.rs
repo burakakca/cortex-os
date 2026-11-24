@@ -1,10 +1,10 @@
-//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-09`).
+//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-11`).
 //!
 //! Guarantees:
 //! - Strictly `StatelessZeroModel` (`heavy_inits == 0`): touches `0` embedding models and `0` SQLite files.
 //! - Strictly read-only: creates `0` files or directories in `workspace`, `$CORTEX_HOME`, or `/tmp`.
 //! - Enforces canonical exit codes (`64` shallow/config error, `74` toolchain SHA-256 mismatch,
-//!   `77` OS sandbox unavailable, `78` permission/symlink/MCP-Scan policy tamper).
+//!   `77` OS sandbox unavailable, `78` permission/symlink/MCP-Scan/manifest tamper).
 
 #![forbid(unsafe_code)]
 
@@ -18,6 +18,8 @@ pub mod mcp_scan;
 pub mod sandbox_profiles;
 #[path = "storage_checks.rs"]
 pub mod storage_checks;
+#[path = "upgrade_checks.rs"]
+pub mod upgrade_checks;
 
 pub use env_checks::{
     find_binary_in_path, validate_container_use_env_json_str, validate_srt_settings_json_str,
@@ -25,6 +27,10 @@ pub use env_checks::{
 pub use mcp_scan::{
     compute_mcp_server_blake3_pin, scan_workspace_mcp_configs, McpScanFinding, McpScanReport,
     McpServerPin,
+};
+pub use upgrade_checks::{
+    run_doc10_template_drift_check, run_doc11_path_shadowing_check, Doc10Result, Doc11Result,
+    PathBinaryEntry,
 };
 
 use crate::doctor::env_checks::run_env_checks_doc01_to_doc07;
@@ -63,6 +69,10 @@ pub struct DoctorReport {
     pub doc08_opencode: String,
     pub doc08_pi: String,
     pub doc09_mcp_scan: String,
+    #[serde(default)]
+    pub doc10_template_drift: String,
+    #[serde(default)]
+    pub doc11_path_shadowing: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_pins: Vec<McpServerPin>,
     pub heavy_inits: usize,
@@ -139,6 +149,11 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         });
     }
 
+    // 4. DOC-10 (Workspace Template Drift) & DOC-11 (`PATH` Binary Shadowing).
+    let (doc10, doc11) = upgrade_checks::run_doc10_and_doc11(opts, &mut first_failure);
+    checks.push(doc10.check);
+    checks.push(doc11.check);
+
     let (status, exit_code, error_symbol, error_message) = match first_failure {
         Some((fail_code, fail_msg)) => (
             "failed".to_string(),
@@ -166,6 +181,8 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         doc08_opencode: doc08.opencode,
         doc08_pi: doc08.pi,
         doc09_mcp_scan: mcp_scan.status,
+        doc10_template_drift: doc10.summary_label,
+        doc11_path_shadowing: doc11.summary_label,
         mcp_pins: mcp_scan.pins,
         heavy_inits: opts.heavy_inits,
         checks,

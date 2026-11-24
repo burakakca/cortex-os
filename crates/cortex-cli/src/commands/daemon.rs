@@ -57,7 +57,7 @@ pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>)
         }
         if report.exit_code == EXIT_OK {
             println!(
-                "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, heavy_inits={})",
+                "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, heavy_inits={})",
                 report.version,
                 report.schema_version,
                 report.profile,
@@ -67,6 +67,8 @@ pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>)
                 report.doc08_opencode,
                 report.doc08_pi,
                 report.doc09_mcp_scan,
+                report.doc10_template_drift,
+                report.doc11_path_shadowing,
                 report.heavy_inits
             );
         } else if let Some(ref msg) = report.error_message {
@@ -297,6 +299,7 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
         }
     };
 
+    let template_drift = crate::upgrade::summarize_workspace_drift(&ws, None);
     let opts = ClientConnectOptions {
         socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
         workspace_dir: ws,
@@ -315,8 +318,15 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
     match res {
         Ok(st) => {
             if args.json {
-                if let Ok(s) = serde_json::to_string_pretty(&st) {
-                    println!("{s}");
+                if let Ok(mut val) = serde_json::to_value(&st) {
+                    if let Some(obj) = val.as_object_mut()
+                        && let Ok(drift_val) = serde_json::to_value(&template_drift)
+                    {
+                        obj.insert("template_drift".to_string(), drift_val);
+                    }
+                    if let Ok(s) = serde_json::to_string_pretty(&val) {
+                        println!("{s}");
+                    }
                 }
             } else {
                 println!(
@@ -331,11 +341,46 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                     st.active_nodes,
                     st.uptime_secs
                 );
+                match &template_drift {
+                    crate::upgrade::WorkspaceDriftStatus::UpToDate { version, managed_count } => {
+                        println!(
+                            "template_drift: up_to_date (version={version}, managed_files={managed_count})"
+                        );
+                    }
+                    crate::upgrade::WorkspaceDriftStatus::NotCortexWorkspace => {
+                        println!("template_drift: none (no managed templates)");
+                    }
+                    crate::upgrade::WorkspaceDriftStatus::LegacyUnmanaged { .. } => {
+                        println!(
+                            "template_drift: warn (legacy workspace lacks .cortex/managed.lock.json; run `cortex upgrade --adopt --dry-run`)"
+                        );
+                    }
+                    crate::upgrade::WorkspaceDriftStatus::Drifted {
+                        from_version,
+                        to_version,
+                        semver_delta,
+                        drifted_files,
+                        ..
+                    } => {
+                        println!(
+                            "template_drift: warn (delta={}, {} -> {}, drifted_files={}; run `cortex upgrade --dry-run`)",
+                            semver_delta.as_str(),
+                            from_version,
+                            to_version,
+                            drifted_files.len()
+                        );
+                    }
+                    crate::upgrade::WorkspaceDriftStatus::TamperedOrMalformed { detail } => {
+                        println!("template_drift: failed ({detail})");
+                    }
+                }
             }
             ExitCode::from(EXIT_OK)
         }
         Err(e) => {
-            eprintln!("cortex status error: {e}");
+            eprintln!(
+                "cortex status error: {e}. Run 'cortex serve' or 'cortex service install' to start the local daemon."
+            );
             ExitCode::from(CanonicalExitCode::IpcProtocolError)
         }
     }

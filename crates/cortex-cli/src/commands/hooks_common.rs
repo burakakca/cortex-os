@@ -9,8 +9,8 @@ use super::common::{
 use super::memory::sync_verified_transcript_turn;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
-    build_stateless_offline_xml_fallback_deduped, format_offline_notice_once_for_workspace,
-    StatelessFallbackOutcome,
+    build_stateless_offline_xml_fallback_deduped, format_drift_notice_once_for_workspace,
+    format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
 };
 use crate::hook_agy::snapshot_working_tree_tier1_violation_details;
 use crate::ipc::{
@@ -170,7 +170,13 @@ pub(super) fn run_pre_invocation_flow(
     let xml_opt = if short_circuit_continuation && is_continuation_active(&payload) {
         None
     } else if let Some(ws) = resolve_ws(&payload) {
-        fetch_hook_recall_xml(&ws, extract_hook_query(&payload), extract_hook_session_id(&payload), socket)
+        let session_id = extract_hook_session_id(&payload);
+        if let Some(drift_notice) =
+            format_drift_notice_once_for_workspace(&ws, session_id.as_deref())
+        {
+            eprintln!("{drift_notice}");
+        }
+        fetch_hook_recall_xml(&ws, extract_hook_query(&payload), session_id, socket)
     } else {
         None
     };

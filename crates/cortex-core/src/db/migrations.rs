@@ -394,6 +394,90 @@ pub struct SchemaMigrationRecord {
     pub applied_at: String,
 }
 
+/// Metadata describing an additive migration that has not yet been applied to `cortex.sqlite`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingMigrationInfo {
+    pub version: i64,
+    pub name: String,
+}
+
+/// Strictly read-only inspection returning all additive `cortex.sqlite` migrations not yet present
+/// in `schema_migrations`. Performs zero writes (safe for `cortex upgrade --dry-run`).
+pub fn pending_migrations(conn: &Connection) -> rusqlite::Result<Vec<PendingMigrationInfo>> {
+    let table_exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'schema_migrations')",
+        [],
+        |r| r.get(0),
+    )?;
+    if !table_exists {
+        return Ok(CORTEX_MIGRATIONS
+            .iter()
+            .map(|m| PendingMigrationInfo {
+                version: m.version,
+                name: m.name.to_string(),
+            })
+            .collect());
+    }
+    let mut pending = Vec::new();
+    for mig in CORTEX_MIGRATIONS {
+        let already: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+            params![mig.version],
+            |r| r.get(0),
+        )?;
+        if !already {
+            pending.push(PendingMigrationInfo {
+                version: mig.version,
+                name: mig.name.to_string(),
+            });
+        }
+    }
+    Ok(pending)
+}
+
+/// Apply all pending additive `cortex.sqlite` migrations atomically inside a single
+/// `BEGIN IMMEDIATE` transaction with an explicit `busy_timeout` (`5000ms`), returning the list
+/// of migrations applied during this invocation (empty when already up to date).
+pub fn apply_pending_migrations(conn: &Connection) -> rusqlite::Result<Vec<PendingMigrationInfo>> {
+    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch("BEGIN IMMEDIATE;")?;
+    let tx_res = (|| -> rusqlite::Result<Vec<PendingMigrationInfo>> {
+        conn.execute_batch(SCHEMA_MIGRATIONS_DDL)?;
+        let mut applied = Vec::new();
+        for mig in CORTEX_MIGRATIONS {
+            let already_applied: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM schema_migrations WHERE version = ?1)",
+                params![mig.version],
+                |r| r.get(0),
+            )?;
+            if already_applied {
+                continue;
+            }
+            conn.execute_batch(mig.ddl)?;
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_migrations (version, name, applied_at)
+                 VALUES (?1, ?2, strftime('%Y-%m-%dT%H:%M:%SZ', 'now'))",
+                params![mig.version, mig.name],
+            )?;
+            applied.push(PendingMigrationInfo {
+                version: mig.version,
+                name: mig.name.to_string(),
+            });
+        }
+        Ok(applied)
+    })();
+    match tx_res {
+        Ok(applied) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(applied)
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HitlApprovalRecord {
     pub id: i64,

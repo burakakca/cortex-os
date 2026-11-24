@@ -1,0 +1,1071 @@
+//! Phase 2 v3.6.0 integration tests:
+//! - Workspace ownership manifest (`.cortex/managed.lock.json`) & `cortex upgrade`
+//!   (`--dry-run`, `--adopt`, AX-001 apply, 3-way merge, key-level constitution merge,
+//!   additive SQLite migrations, verified `0700` backup, journal replay, `--rollback`,
+//!   major confirmation, N-1 downgrade guard, active daemon refusal, subagent/TTY gates)
+//! - `DOC-10` (Workspace Template Version & Drift) & `DOC-11` (`PATH` Binary Shadowing)
+//! - `cortex status` & `mcp-stdio` offline daemon hints
+//! - `PreInvocation` once-per-session HMAC-deduplicated passive drift notice
+//! - `cortex service install|uninstall|status` (macOS launchd & Linux systemd renderers + gates)
+
+#![deny(unsafe_op_in_unsafe_fn)]
+
+mod pty_helper;
+
+use cortex_cli::cli::{Cli, Commands};
+use cortex_cli::commands::service_cmd::{
+    ServicePlatform, build_service_units, inspect_service_status, render_linux_systemd_units,
+    render_macos_launchd_plist,
+};
+use cortex_cli::doctor::{
+    DoctorOptions, execute_doctor_checks, run_doc10_template_drift_check,
+    run_doc11_path_shadowing_check,
+};
+use cortex_cli::exit_codes::{CORTEX_ERR_CHECKSUM_MISMATCH, EXIT_OK, POLICY_TAMPER_DETECTED};
+use cortex_cli::harnesses::stateless_fallback::format_drift_notice_once_for_workspace;
+use cortex_cli::mcp_stdio::{McpBridgeConfig, handle_mcp_request};
+use cortex_cli::runtime_init::{CommandInitPolicy, build_tokio_runtime};
+use cortex_cli::upgrade::{
+    BACKUPS_REL_DIR, CanonicalTemplate, HumanApproval, JOURNAL_REL_PATH, JournalState,
+    MANIFEST_REL_PATH, ManagedEntry, ManagedLockManifest, ManagedMode, SemverDelta, UpgradeClass,
+    UpgradeError, UpgradeOptions, adopt_workspace_plan, adopt_workspace_verified,
+    apply_upgrade_verified, constitution_managed_keys_hash, load_journal_nofollow,
+    load_manifest_nofollow, plan_upgrade, rollback_upgrade_verified, save_journal_nofollow,
+    write_manifest_nofollow,
+};
+use clap::Parser;
+use cortex_core::db::apply_connection_init_hook;
+use cortex_core::db::migrations::{
+    MIGRATION_001_HITL_APPROVALS_DDL, SCHEMA_MIGRATIONS_DDL, list_applied_migrations,
+    pending_migrations,
+};
+use cortex_core::schema::CORTEX_SQLITE_DDL;
+use cortex_core::sha256_hex;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::ffi::OsString;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+fn fresh_temp_dir(label: &str) -> PathBuf {
+    let nonce = cortex_cli::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let dir = std::env::temp_dir().join(format!(
+        "cx-v36-p2-{label}-{}-{}",
+        std::process::id(),
+        &nonce[..12]
+    ));
+    fs::create_dir_all(&dir).expect("create temp dir");
+    dir
+}
+
+fn cortex_bin() -> PathBuf {
+    PathBuf::from(env!("CARGO_BIN_EXE_cortex"))
+}
+
+fn create_legacy_v1_cortex_db(db_path: &Path) {
+    let conn = Connection::open(db_path).expect("open legacy sqlite");
+    apply_connection_init_hook(&conn).expect("pragmas");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS cortex_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            schema_version TEXT NOT NULL,
+            model_id TEXT NOT NULL,
+            next_wal_seq INTEGER NOT NULL DEFAULT 1,
+            snapshot_epoch INTEGER NOT NULL DEFAULT 0
+        );
+        INSERT OR IGNORE INTO cortex_meta (id, schema_version, model_id, next_wal_seq, snapshot_epoch)
+        VALUES (1, '3.3.0-FINAL', 'test-model', 1, 0);",
+    )
+    .expect("cortex_meta");
+    conn.execute_batch(CORTEX_SQLITE_DDL).expect("base ddl");
+    conn.execute_batch(SCHEMA_MIGRATIONS_DDL).expect("schema_migrations");
+    conn.execute_batch(MIGRATION_001_HITL_APPROVALS_DDL).expect("mig 1");
+    conn.execute(
+        "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'hitl_approvals', '2026-11-01T00:00:00Z')",
+        [],
+    )
+    .expect("mark v1");
+    // Insert a PROVISIONAL user memory node to prove user data survives migration + rollback.
+    conn.execute(
+        "INSERT INTO nodes (
+            uid, namespace, node_type, title, body, reversibility,
+            epistemic_status, stage_status, sensitivity, model_id,
+            valid_from, created_at, updated_at, wal_seq
+         ) VALUES (
+            'USER-MEM-1', 'ws:test', 'DECISION', 'Preserve user data',
+            'User decision must survive upgrade and rollback.', 'two_way_door',
+            'PROVISIONAL', 'ACTIVE', 'local_only', 'test-model',
+            '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', '2026-11-01T00:00:00Z', 1
+         )",
+        [],
+    )
+    .expect("insert user node");
+}
+
+fn seed_user_data(ws: &Path) {
+    fs::create_dir_all(ws.join("_cortex/decisions")).unwrap();
+    fs::write(ws.join("_cortex/decisions/001-user.md"), "# User Decision\nKeep forever.\n").unwrap();
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::write(ws.join("docs/adr/ADR-0099-user.md"), "# User ADR\nKeep forever.\n").unwrap();
+    fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+    fs::write(ws.join(".cortex/rules/custom-rule.yml"), "id: user-rule\n").unwrap();
+    fs::create_dir_all(ws.join("_genesis")).unwrap();
+    fs::write(ws.join("_genesis/maintainers.toml"), "quorum = 1\n").unwrap();
+    fs::write(
+        ws.join("_genesis/constitution.yaml"),
+        "\
+version: \"3.3\"
+project_id: \"acme/exocortex\"
+identity:
+  profile: \"User Custom Profile\"
+  primary_language: \"en\"
+  preserve_english_terms: true
+expertise_map:
+  mastery: []
+  active_growth: []
+  guardian_watch: []
+axioms:
+  - id: \"AX-USER-42\"
+    statement: \"Never overwrite user axioms during upgrade.\"
+    reversibility: \"one_way_door\"
+    weight: 0.99
+    review_horizon_days: 90
+",
+    )
+    .unwrap();
+}
+
+#[test]
+fn cli_parses_upgrade_and_service_flags_with_stateless_policy() {
+    let upg = Cli::try_parse_from([
+        "cortex",
+        "upgrade",
+        "--workspace",
+        "/tmp/ws",
+        "--db",
+        "/tmp/cortex.sqlite",
+        "--cortex-home",
+        "/tmp/ch",
+        "--dry-run",
+        "--confirm-major",
+        "4.0.0",
+        "--skip-db",
+        "--json",
+    ])
+    .expect("parse upgrade");
+    assert_eq!(
+        upg.command.as_ref().unwrap().init_policy(),
+        CommandInitPolicy::StatelessZeroModel
+    );
+    if let Some(Commands::Upgrade(a)) = upg.command {
+        assert!(a.dry_run);
+        assert!(a.skip_db);
+        assert!(a.json);
+        assert_eq!(a.confirm_major.as_deref(), Some("4.0.0"));
+        assert!(a.rollback.is_none());
+    } else {
+        panic!("expected Upgrade");
+    }
+
+    // `--rollback` without value defaults to `"latest"`; with value captures explicit ID.
+    let rb_latest = Cli::try_parse_from(["cortex", "upgrade", "--rollback"]).expect("rollback latest");
+    if let Some(Commands::Upgrade(a)) = rb_latest.command {
+        assert_eq!(a.rollback.as_deref(), Some("latest"));
+    }
+    let rb_named = Cli::try_parse_from(["cortex", "upgrade", "--rollback", "3.5.0-to-3.6.0-1"])
+        .expect("rollback named");
+    if let Some(Commands::Upgrade(a)) = rb_named.command {
+        assert_eq!(a.rollback.as_deref(), Some("3.5.0-to-3.6.0-1"));
+    }
+
+    for svc_cmd in [
+        &["cortex", "service", "install", "--dry-run", "--json"][..],
+        &["cortex", "service", "uninstall", "--dry-run"][..],
+        &["cortex", "service", "status", "--json"][..],
+    ] {
+        let parsed = Cli::try_parse_from(svc_cmd).expect("parse service cmd");
+        assert_eq!(
+            parsed.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroModel
+        );
+    }
+}
+
+#[test]
+fn upgrade_dry_run_adopt_apply_merge_migrate_journal_and_rollback_end_to_end() {
+    let root = fresh_temp_dir("e2e");
+    let ws = root.join("ws");
+    let cortex_home = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&cortex_home).unwrap();
+    let db_path = cortex_home.join("cortex.sqlite");
+    create_legacy_v1_cortex_db(&db_path);
+    seed_user_data(&ws);
+
+    // Seed two managed templates at synthetic v3.5.0 base:
+    // 1. `scripts/cortex-scip-linux-sandbox.sh`: pristine v3.5.0 -> SAFE_TEMPLATE_UPDATE (mode 0755)
+    // 2. `profiles/custom-edited.txt`: user-edited vs v3.5.0 base -> CONFLICT_NEEDS_MERGE (.cortex-merge)
+    let base_script = "#!/bin/sh\n# v3.5.0 script\necho old\n";
+    let new_script = "#!/bin/sh\n# v3.6.0 script\necho new\n";
+    let base_conf = "line-a\nline-b\nline-c\n";
+    let user_conf = "line-a-user-edit\nline-b\nline-c\n";
+    let new_conf = "line-a-template-edit\nline-b\nline-c-new\n";
+
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::write(ws.join("scripts/cortex-scip-linux-sandbox.sh"), base_script).unwrap();
+    fs::set_permissions(
+        ws.join("scripts/cortex-scip-linux-sandbox.sh"),
+        fs::Permissions::from_mode(0o755),
+    )
+    .unwrap();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::write(ws.join("profiles/custom-edited.txt"), user_conf).unwrap();
+
+    // Target constitution template bumps version to 3.4 and adds a new default key.
+    let target_constitution = "\
+version: \"3.4\"
+identity:
+  profile: \"Default\"
+  primary_language: \"en\"
+  preserve_english_terms: true
+schema_feature_flag: \"enabled\"
+axioms: []
+";
+
+    let mut catalog = BTreeMap::new();
+    catalog.insert(
+        "scripts/cortex-scip-linux-sandbox.sh".to_string(),
+        CanonicalTemplate {
+            rel_path: "scripts/cortex-scip-linux-sandbox.sh".to_string(),
+            mode: ManagedMode::FullTemplate,
+            file_mode: 0o755,
+            content: new_script.as_bytes().to_vec(),
+            template_hash: sha256_hex(new_script.as_bytes()),
+        },
+    );
+    catalog.insert(
+        "profiles/custom-edited.txt".to_string(),
+        CanonicalTemplate {
+            rel_path: "profiles/custom-edited.txt".to_string(),
+            mode: ManagedMode::FullTemplate,
+            file_mode: 0o644,
+            content: new_conf.as_bytes().to_vec(),
+            template_hash: sha256_hex(new_conf.as_bytes()),
+        },
+    );
+    catalog.insert(
+        "_genesis/constitution.yaml".to_string(),
+        CanonicalTemplate {
+            rel_path: "_genesis/constitution.yaml".to_string(),
+            mode: ManagedMode::KeyManagedConstitution,
+            file_mode: 0o644,
+            content: target_constitution.as_bytes().to_vec(),
+            template_hash: constitution_managed_keys_hash(target_constitution).unwrap(),
+        },
+    );
+
+    let mut opts = UpgradeOptions::new(ws.clone(), cortex_home.clone());
+    opts.db_override = Some(db_path.clone());
+    opts.target_version_override = Some("3.6.0".to_string());
+    opts.catalog_override = Some(catalog.clone());
+    opts.extra_historical_bases.insert(
+        "scripts/cortex-scip-linux-sandbox.sh".to_string(),
+        vec![(
+            "3.5.0".to_string(),
+            sha256_hex(base_script.as_bytes()),
+            Some(base_script.to_string()),
+        )],
+    );
+    opts.extra_historical_bases.insert(
+        "profiles/custom-edited.txt".to_string(),
+        vec![(
+            "3.5.0".to_string(),
+            sha256_hex(base_conf.as_bytes()),
+            Some(base_conf.to_string()),
+        )],
+    );
+
+    // 1. `--adopt --dry-run` writes ZERO files.
+    let (_adopt_manifest, adopt_preview) = adopt_workspace_plan(&opts).expect("adopt dry-run");
+    assert!(!ws.join(MANIFEST_REL_PATH).exists());
+    assert_eq!(adopt_preview.adopted_entries.len(), 3);
+
+    // 2. Write a v3.5.0 manifest (as if previously managed at v3.5.0).
+    let mut initial_manifest = ManagedLockManifest::new("3.5.0");
+    initial_manifest.entries.insert(
+        "scripts/cortex-scip-linux-sandbox.sh".to_string(),
+        ManagedEntry {
+            managed_version: "3.5.0".to_string(),
+            template_hash: sha256_hex(base_script.as_bytes()),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    initial_manifest.entries.insert(
+        "profiles/custom-edited.txt".to_string(),
+        ManagedEntry {
+            managed_version: "3.5.0".to_string(),
+            template_hash: sha256_hex(base_conf.as_bytes()),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    initial_manifest.entries.insert(
+        "_genesis/constitution.yaml".to_string(),
+        ManagedEntry {
+            managed_version: "3.5.0".to_string(),
+            template_hash: constitution_managed_keys_hash(
+                &fs::read_to_string(ws.join("_genesis/constitution.yaml")).unwrap(),
+            )
+            .unwrap(),
+            mode: ManagedMode::KeyManagedConstitution,
+        },
+    );
+    write_manifest_nofollow(&ws, &initial_manifest).expect("write v3.5.0 manifest");
+
+    // 3. `--dry-run` classifies all 4 UpgradeClass categories and writes ZERO files.
+    let plan = plan_upgrade(&opts).expect("plan upgrade");
+    assert_eq!(plan.from_version, "3.5.0");
+    assert_eq!(plan.to_version, "3.6.0");
+    assert_eq!(plan.semver_delta, SemverDelta::Minor);
+    assert!(!ws.join(BACKUPS_REL_DIR).exists());
+    assert!(plan.entries.iter().any(|e| {
+        e.path == "scripts/cortex-scip-linux-sandbox.sh"
+            && e.classification == UpgradeClass::SafeTemplateUpdate
+    }));
+    assert!(plan.entries.iter().any(|e| {
+        e.path == "_genesis/constitution.yaml"
+            && e.classification == UpgradeClass::SafeTemplateUpdate
+    }));
+    assert!(plan.entries.iter().any(|e| {
+        e.path == "profiles/custom-edited.txt"
+            && e.classification == UpgradeClass::ConflictNeedsMerge
+    }));
+    assert!(plan.entries.iter().any(|e| {
+        e.path == "_cortex/decisions/001-user.md"
+            && e.classification == UpgradeClass::UserDataPreserved
+    }));
+    assert!(plan.entries.iter().any(|e| {
+        e.path == "docs/adr/ADR-0099-user.md"
+            && e.classification == UpgradeClass::UserDataPreserved
+    }));
+    assert!(plan.entries.iter().any(|e| {
+        e.path == ".cortex/rules/custom-rule.yml"
+            && e.classification == UpgradeClass::UserDataPreserved
+    }));
+    assert!(plan.entries.iter().any(|e| {
+        e.path == "_genesis/maintainers.toml"
+            && e.classification == UpgradeClass::UserDataPreserved
+    }));
+    assert!(plan
+        .entries
+        .iter()
+        .any(|e| e.classification == UpgradeClass::AdditiveSchemaMigration));
+    assert_eq!(plan.pending_migrations.len(), 2);
+
+    // 4. Apply upgrade via verified human approval token.
+    let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty_pin_verified"))
+        .expect("apply upgrade");
+    assert_eq!(report.from_version, "3.5.0");
+    assert_eq!(report.to_version, "3.6.0");
+    assert_eq!(report.semver_delta, SemverDelta::Minor);
+    assert!(!report.resumed_from_journal);
+    assert_eq!(report.applied_migrations.len(), 2);
+
+    // Verify pristine template updated atomically + kept 0755 mode.
+    assert_eq!(
+        fs::read_to_string(ws.join("scripts/cortex-scip-linux-sandbox.sh")).unwrap(),
+        new_script
+    );
+    let script_mode = fs::symlink_metadata(ws.join("scripts/cortex-scip-linux-sandbox.sh"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(script_mode, 0o755);
+
+    // Verify user-edited template was NEVER overwritten and `.cortex-merge` has 3-way conflict markers!
+    assert_eq!(
+        fs::read_to_string(ws.join("profiles/custom-edited.txt")).unwrap(),
+        user_conf
+    );
+    let merge_preview =
+        fs::read_to_string(ws.join("profiles/custom-edited.txt.cortex-merge")).unwrap();
+    assert!(merge_preview.contains("<<<<<<< local (user)"));
+    assert!(merge_preview.contains("line-a-user-edit"));
+    assert!(merge_preview.contains("line-a-template-edit"));
+    assert!(merge_preview.contains("line-c-new"));
+
+    // Verify constitution key-level merge updated managed keys AND preserved user axiom verbatim!
+    let merged_const = fs::read_to_string(ws.join("_genesis/constitution.yaml")).unwrap();
+    assert!(merged_const.contains("AX-USER-42"));
+    assert!(merged_const.contains("Never overwrite user axioms during upgrade."));
+    assert!(merged_const.contains("acme/exocortex"));
+    assert!(merged_const.contains("schema_feature_flag"));
+    assert!(merged_const.contains("3.4"));
+
+    // Verify ALL explicit user data files are untouched.
+    assert_eq!(
+        fs::read_to_string(ws.join("_cortex/decisions/001-user.md")).unwrap(),
+        "# User Decision\nKeep forever.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("docs/adr/ADR-0099-user.md")).unwrap(),
+        "# User ADR\nKeep forever.\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join(".cortex/rules/custom-rule.yml")).unwrap(),
+        "id: user-rule\n"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join("_genesis/maintainers.toml")).unwrap(),
+        "quorum = 1\n"
+    );
+
+    // Verify SQLite migrations 2 & 3 applied AND user node row preserved.
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(list_applied_migrations(&conn).unwrap().len(), 3);
+        assert!(pending_migrations(&conn).unwrap().is_empty());
+        let title: String = conn
+            .query_row("SELECT title FROM nodes WHERE uid = 'USER-MEM-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Preserve user data");
+    }
+
+    // Verify backup directory is `0700` and git guidance covers modified protected paths.
+    let backup_mode = fs::symlink_metadata(&report.backup_dir)
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777;
+    assert_eq!(backup_mode, 0o700);
+    assert!(report.git_commit_guidance.contains("git add"));
+    assert!(report.git_commit_guidance.contains(".cortex/managed.lock.json"));
+    assert!(report.git_commit_guidance.contains("git commit -m"));
+
+    // Verify manifest was rewritten with v3.6.0.
+    let updated_manifest = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert_eq!(updated_manifest.cortex_version, "3.6.0");
+
+    // Verify journal reached Completed state.
+    let journal = load_journal_nofollow(&ws).unwrap().unwrap();
+    assert_eq!(journal.state, JournalState::Completed);
+
+    // 5. Simulate tampered backup file -> rollback MUST fail closed with ChecksumMismatch (EXIT 74)
+    //    and leave workspace files untouched!
+    let backed_script = report
+        .backup_dir
+        .join("files/scripts/cortex-scip-linux-sandbox.sh");
+    let orig_backed_bytes = fs::read(&backed_script).unwrap();
+    fs::write(&backed_script, b"TAMPERED BACKUP").unwrap();
+    let tamper_err = rollback_upgrade_verified(
+        &opts,
+        Some(&report.backup_id),
+        HumanApproval::verified_tty("tty_pin_verified"),
+    )
+    .expect_err("tampered backup must fail closed");
+    assert_eq!(tamper_err.exit_code().code(), CORTEX_ERR_CHECKSUM_MISMATCH);
+    assert_eq!(
+        fs::read_to_string(ws.join("scripts/cortex-scip-linux-sandbox.sh")).unwrap(),
+        new_script
+    );
+    // Restore valid backup bytes and perform real rollback.
+    fs::write(&backed_script, &orig_backed_bytes).unwrap();
+
+    // 6. Verified rollback restores original v3.5.0 files, manifest, AND pre-migration SQLite DB!
+    let rb = rollback_upgrade_verified(
+        &opts,
+        None,
+        HumanApproval::verified_tty("tty_pin_verified"),
+    )
+    .expect("rollback must succeed");
+    assert_eq!(rb.backup_id, report.backup_id);
+    assert_eq!(
+        fs::read_to_string(ws.join("scripts/cortex-scip-linux-sandbox.sh")).unwrap(),
+        base_script
+    );
+    let restored_manifest = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert_eq!(restored_manifest.cortex_version, "3.5.0");
+    {
+        let conn = Connection::open(&db_path).unwrap();
+        assert_eq!(list_applied_migrations(&conn).unwrap().len(), 1);
+        let title: String = conn
+            .query_row("SELECT title FROM nodes WHERE uid = 'USER-MEM-1'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(title, "Preserve user data");
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn upgrade_enforces_major_confirmation_downgrade_guard_journal_replay_and_active_daemon_lock() {
+    let root = fresh_temp_dir("guards");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::write(ws.join("profiles/a.txt"), "v1\n").unwrap();
+    let mut m = ManagedLockManifest::new("3.5.0");
+    m.entries.insert(
+        "profiles/a.txt".to_string(),
+        ManagedEntry {
+            managed_version: "3.5.0".to_string(),
+            template_hash: sha256_hex(b"v1\n"),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    write_manifest_nofollow(&ws, &m).unwrap();
+
+    let mut cat = BTreeMap::new();
+    cat.insert(
+        "profiles/a.txt".to_string(),
+        CanonicalTemplate {
+            rel_path: "profiles/a.txt".to_string(),
+            mode: ManagedMode::FullTemplate,
+            file_mode: 0o644,
+            content: b"v2\n".to_vec(),
+            template_hash: sha256_hex(b"v2\n"),
+        },
+    );
+
+    // 1. N-1 downgrade guard: binary 3.4.0 on workspace 3.5.0 refuses with "upgrade your binary".
+    let mut down_opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    down_opts.target_version_override = Some("3.4.0".to_string());
+    down_opts.catalog_override = Some(cat.clone());
+    down_opts.skip_db = true;
+    let down_plan = plan_upgrade(&down_opts).unwrap();
+    assert_eq!(down_plan.semver_delta, SemverDelta::Downgrade);
+    let down_err = apply_upgrade_verified(&down_opts, HumanApproval::verified_tty("tty"))
+        .expect_err("downgrade must fail");
+    assert!(matches!(down_err, UpgradeError::BinaryOlderThanWorkspace(_)));
+    assert!(down_err.to_string().contains("upgrade your binary"));
+
+    // 2. Active daemon UDS socket guard: refuse apply while listener is active.
+    let sock_path = ch.join("daemon.sock");
+    let listener = UnixListener::bind(&sock_path).expect("bind test uds socket");
+    let mut sock_opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    sock_opts.socket_override = Some(sock_path.clone());
+    sock_opts.target_version_override = Some("3.6.0".to_string());
+    sock_opts.catalog_override = Some(cat.clone());
+    sock_opts.skip_db = true;
+    let daemon_err = apply_upgrade_verified(&sock_opts, HumanApproval::verified_tty("tty"))
+        .expect_err("active daemon must block upgrade");
+    assert!(matches!(daemon_err, UpgradeError::DaemonActive(_)));
+    drop(listener);
+    let _ = fs::remove_file(&sock_path);
+
+    // 3. Major upgrade (3.5.0 -> 4.0.0) refuses without `--confirm-major 4.0.0`, succeeds with it.
+    let mut maj_opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    maj_opts.target_version_override = Some("4.0.0".to_string());
+    maj_opts.catalog_override = Some(cat.clone());
+    maj_opts.skip_db = true;
+    let maj_err = apply_upgrade_verified(&maj_opts, HumanApproval::verified_tty("tty"))
+        .expect_err("major without confirmation must fail");
+    assert!(matches!(maj_err, UpgradeError::MajorConfirmationRequired(_)));
+
+    // 4. Crash-safe journal replay: seed an incomplete journal with the matching `upgrade_id`
+    //    and verify apply resumes cleanly without failing!
+    let preview = plan_upgrade(&maj_opts).unwrap();
+    let mut partial = cortex_cli::upgrade::UpgradeJournal::new(
+        &preview.from_version,
+        &preview.to_version,
+        &preview.manifest_hash,
+        "manual-backup-id",
+    );
+    partial.transition(JournalState::FilesApplied);
+    save_journal_nofollow(&ws, &partial).unwrap();
+    assert!(ws.join(JOURNAL_REL_PATH).is_file());
+
+    maj_opts.confirm_major = Some("4.0.0".to_string());
+    let resumed = apply_upgrade_verified(&maj_opts, HumanApproval::verified_tty("tty"))
+        .expect("idempotent resume must succeed");
+    assert!(resumed.resumed_from_journal);
+    assert_eq!(fs::read_to_string(ws.join("profiles/a.txt")).unwrap(), "v2\n");
+    assert_eq!(load_manifest_nofollow(&ws).unwrap().unwrap().cortex_version, "4.0.0");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn upgrade_and_service_cli_enforce_subagent_quarantine_and_tty_gates() {
+    let root = fresh_temp_dir("cli-gates");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // 1. Subagent `CORTEX_ORIGIN_TRACE_ID` blocks `cortex upgrade --dry-run` with EXIT 78!
+    let sub_dry = Command::new(cortex_bin())
+        .args(["upgrade", "--workspace"])
+        .arg(&ws)
+        .args(["--cortex-home"])
+        .arg(&ch)
+        .arg("--dry-run")
+        .env("CORTEX_ORIGIN_TRACE_ID", "agent-sub-99")
+        .output()
+        .expect("run upgrade --dry-run");
+    assert_eq!(sub_dry.status.code(), Some(POLICY_TAMPER_DETECTED as i32));
+
+    // 2. Non-subagent `cortex upgrade --dry-run --json` succeeds with EXIT 0 and writes 0 files.
+    let ok_dry = Command::new(cortex_bin())
+        .args(["upgrade", "--workspace"])
+        .arg(&ws)
+        .args(["--cortex-home"])
+        .arg(&ch)
+        .args(["--dry-run", "--json"])
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .output()
+        .expect("run upgrade --dry-run --json");
+    assert_eq!(ok_dry.status.code(), Some(EXIT_OK as i32));
+    let parsed: Value = serde_json::from_slice(&ok_dry.stdout).expect("valid dry-run json");
+    assert_eq!(parsed["manifest_present"], false);
+    assert!(!ws.join(MANIFEST_REL_PATH).exists());
+
+    // 3. `cortex service install --dry-run` works from human shell without writing, and is blocked
+    //    with EXIT 78 from subagent shells!
+    let svc_sub = Command::new(cortex_bin())
+        .args(["service", "install", "--dry-run"])
+        .env("CORTEX_ORIGIN_TRACE_ID", "agent-sub-99")
+        .output()
+        .expect("run service subagent");
+    assert_eq!(svc_sub.status.code(), Some(POLICY_TAMPER_DETECTED as i32));
+
+    let fake_home = root.join("home");
+    fs::create_dir_all(&fake_home).unwrap();
+    let svc_dry = Command::new(cortex_bin())
+        .args(["service", "install", "--dry-run", "--cortex-home"])
+        .arg(&ch)
+        .env("HOME", &fake_home)
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .output()
+        .expect("run service install --dry-run");
+    assert_eq!(svc_dry.status.code(), Some(EXIT_OK as i32));
+    let stdout = String::from_utf8_lossy(&svc_dry.stdout);
+    if cfg!(target_os = "macos") {
+        assert!(stdout.contains("com.cortex.serve"));
+        assert!(stdout.contains("--launchd-socket"));
+        assert!(stdout.contains("Listeners"));
+    } else {
+        assert!(stdout.contains("--systemd-notify"));
+        assert!(stdout.contains("SocketMode=0600"));
+    }
+    assert!(!fake_home.join("Library/LaunchAgents/com.cortex.serve.plist").exists());
+    assert!(!fake_home.join(".config/systemd/user/cortex-serve.service").exists());
+
+    // 4. Both macOS and Linux unit renderers match canonical socket-activation specs.
+    let plist = render_macos_launchd_plist(
+        Path::new("/usr/local/bin/cortex"),
+        Path::new("/Users/dev/.cortex"),
+        Path::new("/Users/dev/.cortex/run/daemon.sock"),
+    );
+    assert!(plist.contains("<string>com.cortex.serve</string>"));
+    assert!(plist.contains("<string>--launchd-socket</string>"));
+    assert!(plist.contains("<string>Listeners</string>"));
+    assert!(plist.contains("<integer>384</integer>"));
+
+    let (sock_unit, svc_unit) = render_linux_systemd_units(
+        Path::new("/usr/local/bin/cortex"),
+        Path::new("/home/dev/.cortex"),
+        Path::new("/home/dev/.cortex/run/daemon.sock"),
+    );
+    assert!(sock_unit.contains("ListenStream=/home/dev/.cortex/run/daemon.sock"));
+    assert!(sock_unit.contains("SocketMode=0600"));
+    assert!(svc_unit.contains("Type=notify"));
+    assert!(svc_unit.contains("--systemd-notify"));
+
+    let units = build_service_units(
+        ServicePlatform::MacOsLaunchd,
+        &fake_home,
+        Path::new("/usr/local/bin/cortex"),
+        &ch,
+        &ch.join("run/daemon.sock"),
+    );
+    assert_eq!(units.len(), 1);
+    let status_rep = inspect_service_status(
+        ServicePlatform::MacOsLaunchd,
+        &fake_home,
+        &ch,
+        &ch.join("run/daemon.sock"),
+    );
+    assert!(!status_rep.installed);
+    assert!(!status_rep.daemon_listening);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn doc10_template_drift_and_doc11_path_shadowing_cover_ok_warn_and_tamper() {
+    let root = fresh_temp_dir("doc10-doc11");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // --- DOC-10 ---
+    // 1. Legacy workspace lacking `managed.lock.json` -> `warn`, exit code stays `0`!
+    fs::create_dir_all(ws.join("_genesis")).unwrap();
+    fs::write(ws.join("_genesis/constitution.yaml"), "version: \"3.3\"\n").unwrap();
+    let mut fail = None;
+    let legacy = run_doc10_template_drift_check(&ws, Some("3.6.0"), &mut fail);
+    assert_eq!(legacy.check.id, "DOC-10");
+    assert_eq!(legacy.check.status, "warn");
+    assert!(fail.is_none());
+    assert!(legacy.check.remediation.as_deref().unwrap().contains("--adopt --dry-run"));
+
+    // 2. Valid up-to-date manifest -> `ok`.
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::write(ws.join("profiles/t.txt"), "clean\n").unwrap();
+    let mut m = ManagedLockManifest::new("3.6.0");
+    m.entries.insert(
+        "profiles/t.txt".to_string(),
+        ManagedEntry {
+            managed_version: "3.6.0".to_string(),
+            template_hash: sha256_hex(b"clean\n"),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    write_manifest_nofollow(&ws, &m).unwrap();
+    let mut fail = None;
+    let ok_res = run_doc10_template_drift_check(&ws, Some("3.6.0"), &mut fail);
+    assert_eq!(ok_res.check.status, "ok");
+    assert!(fail.is_none());
+
+    // 3. Minor update available (3.6.0 -> 3.7.0) -> `warn`, exit code stays `0`!
+    let mut fail = None;
+    let minor_res = run_doc10_template_drift_check(&ws, Some("3.7.0"), &mut fail);
+    assert_eq!(minor_res.check.status, "warn");
+    assert!(minor_res.check.detail.contains("minor"));
+    assert!(fail.is_none());
+
+    // 4. Older binary (N-1: binary 3.5.0 < managed 3.6.0) -> `warn`, exit code stays `0`!
+    let mut fail = None;
+    let n1_res = run_doc10_template_drift_check(&ws, Some("3.5.0"), &mut fail);
+    assert_eq!(n1_res.check.status, "warn");
+    assert!(n1_res.check.detail.contains("downgrade"));
+    assert!(n1_res.check.remediation.as_deref().unwrap().contains("upgrade your binary"));
+    assert!(fail.is_none());
+
+    // 5. Hash drift -> `warn`, exit code stays `0`!
+    fs::write(ws.join("profiles/t.txt"), "edited\n").unwrap();
+    let mut fail = None;
+    let drift_res = run_doc10_template_drift_check(&ws, Some("3.6.0"), &mut fail);
+    assert_eq!(drift_res.check.status, "warn");
+    assert!(drift_res.check.detail.contains("profiles/t.txt"));
+    assert!(fail.is_none());
+
+    // 6. Malformed or symlinked `managed.lock.json` -> `failed` (`EXIT 78`)!
+    fs::write(ws.join(MANIFEST_REL_PATH), "{broken").unwrap();
+    let mut fail = None;
+    let malformed = run_doc10_template_drift_check(&ws, Some("3.6.0"), &mut fail);
+    assert_eq!(malformed.check.status, "failed");
+    assert_eq!(fail.unwrap().0.code(), POLICY_TAMPER_DETECTED);
+
+    let outside = root.join("outside.json");
+    fs::write(&outside, "{}").unwrap();
+    fs::remove_file(ws.join(MANIFEST_REL_PATH)).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join(MANIFEST_REL_PATH)).unwrap();
+    let doc_report = execute_doctor_checks(&DoctorOptions {
+        workspace: ws.clone(),
+        cortex_home: ch.clone(),
+        socket_override: None,
+        heavy_inits: 0,
+    });
+    assert_eq!(doc_report.exit_code, POLICY_TAMPER_DETECTED);
+    assert_eq!(doc_report.heavy_inits, 0);
+    assert!(doc_report.checks.iter().any(|c| c.id == "DOC-10" && c.status == "failed"));
+    assert!(doc_report.checks.iter().any(|c| c.id == "DOC-11"));
+
+    // --- DOC-11 (`PATH` Binary Shadowing) ---
+    let bin_a = root.join("bin_a");
+    let bin_b = root.join("bin_b");
+    let bin_link = root.join("bin_link");
+    let bin_slow = root.join("bin_slow");
+    for d in [&bin_a, &bin_b, &bin_link, &bin_slow] {
+        fs::create_dir_all(d).unwrap();
+    }
+    let write_fake_bin = |path: &Path, body: &str| {
+        fs::write(path, body).unwrap();
+        fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    write_fake_bin(&bin_a.join("cortex"), "#!/bin/sh\necho 'cortex 3.5.0'\n");
+    write_fake_bin(&bin_b.join("cortex"), "#!/bin/sh\necho 'cortex 3.6.0'\n");
+    std::os::unix::fs::symlink(bin_a.join("cortex"), bin_link.join("cortex")).unwrap();
+    write_fake_bin(&bin_slow.join("cortex"), "#!/bin/sh\nsleep 10\n");
+
+    // Duplicate PATH entries + symlink pointing to the SAME canonical binary MUST be `ok`!
+    let same_path = std::env::join_paths([&bin_a, &bin_a, &bin_link]).unwrap();
+    let ok_doc11 = run_doc11_path_shadowing_check(Some(same_path.as_os_str()));
+    assert_eq!(ok_doc11.check.id, "DOC-11");
+    assert_eq!(ok_doc11.check.status, "ok");
+    assert_eq!(ok_doc11.binaries.len(), 1);
+    assert_eq!(ok_doc11.binaries[0].version_output, "cortex 3.5.0");
+
+    // Two distinct binaries -> `warn` (with both paths, versions, and remediation).
+    let shadow_path = std::env::join_paths([&bin_a, &bin_b]).unwrap();
+    let warn_doc11 = run_doc11_path_shadowing_check(Some(shadow_path.as_os_str()));
+    assert_eq!(warn_doc11.check.status, "warn");
+    assert_eq!(warn_doc11.binaries.len(), 2);
+    assert!(warn_doc11.check.detail.contains("cortex 3.5.0"));
+    assert!(warn_doc11.check.detail.contains("cortex 3.6.0"));
+    assert!(warn_doc11.check.remediation.is_some());
+
+    // Bounded 2s timeout on hanging `--version` binary.
+    let start = Instant::now();
+    let slow_path = OsString::from(bin_slow.as_os_str());
+    let slow_doc11 = run_doc11_path_shadowing_check(Some(slow_path.as_os_str()));
+    assert!(start.elapsed() < Duration::from_secs(6));
+    assert!(slow_doc11.binaries[0].version_output.contains("timeout"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn status_and_mcp_stdio_offline_hints_and_pre_invocation_drift_dedup() {
+    let root = fresh_temp_dir("hints-dedup");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // 1. `cortex status` offline error suggests `cortex serve` or `cortex service install`.
+    let status_out = Command::new(cortex_bin())
+        .args(["status", "--workspace"])
+        .arg(&ws)
+        .args(["--socket"])
+        .arg(ch.join("missing.sock"))
+        .output()
+        .expect("run status offline");
+    assert_ne!(status_out.status.code(), Some(EXIT_OK as i32));
+    let status_err = String::from_utf8_lossy(&status_out.stderr);
+    assert!(status_err.contains("cortex serve"));
+    assert!(status_err.contains("cortex service install"));
+
+    // 2. `mcp-stdio` offline `tools/call` hints `cortex serve` or `cortex service install`.
+    let rt = build_tokio_runtime(1).expect("tokio rt");
+    let mcp_cfg = McpBridgeConfig {
+        socket_path: ch.join("missing.sock"),
+        workspace_dir: ws.clone(),
+        env_egress_mode: None,
+        local_endpoint_verified: false,
+        env_origin_trace_id: None,
+        rpc_timeout: Duration::from_secs(1),
+    };
+    let reply = rt
+        .block_on(handle_mcp_request(
+            &json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "recall_context",
+                    "arguments": { "query": "architecture" }
+                }
+            }),
+            &mcp_cfg,
+        ))
+        .expect("mcp reply");
+    let err_msg = reply["error"]["message"].as_str().unwrap_or("");
+    assert!(err_msg.contains("cortex serve"));
+    assert!(err_msg.contains("cortex service install"));
+
+    // 3. `PreInvocation` passive once-per-session drift notice (HMAC-authenticated `0700` dedup).
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::write(ws.join("profiles/a.txt"), "drifted\n").unwrap();
+    let mut m = ManagedLockManifest::new("3.4.0");
+    m.entries.insert(
+        "profiles/a.txt".to_string(),
+        ManagedEntry {
+            managed_version: "3.4.0".to_string(),
+            template_hash: sha256_hex(b"original\n"),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    write_manifest_nofollow(&ws, &m).unwrap();
+
+    // First call for session A emits notice suggesting `cortex upgrade --dry-run`.
+    let first = format_drift_notice_once_for_workspace(&ws, Some("sess-drift-A"));
+    assert!(first.as_deref().is_some_and(|s| s.contains("cortex upgrade --dry-run")));
+    // Second call for same session A is deduplicated (`None`).
+    let second = format_drift_notice_once_for_workspace(&ws, Some("sess-drift-A"));
+    assert!(second.is_none());
+    // Distinct session B emits once.
+    let other_sess = format_drift_notice_once_for_workspace(&ws, Some("sess-drift-B"));
+    assert!(other_sess.as_deref().is_some_and(|s| s.contains("cortex upgrade --dry-run")));
+
+    // Also test adopting a real v3.5.0 template file (`profiles/.srt-settings.json` hash match).
+    let adopt_ws = root.join("adopt-ws");
+    fs::create_dir_all(adopt_ws.join("profiles")).unwrap();
+    fs::write(
+        adopt_ws.join("profiles/.srt-settings.json"),
+        cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON,
+    )
+    .unwrap();
+    let mut adopt_opts = UpgradeOptions::new(adopt_ws.clone(), ch.clone());
+    adopt_opts.skip_db = true;
+    let adopted = adopt_workspace_verified(&adopt_opts, HumanApproval::verified_tty("tty"))
+        .expect("adopt canonical");
+    assert_eq!(adopted.adopted_entries.len(), 1);
+    assert_eq!(adopted.adopted_entries[0].status, "adopted_current_pristine");
+    // Once up-to-date, drift notice returns `None`.
+    assert!(format_drift_notice_once_for_workspace(&adopt_ws, Some("sess-clean")).is_none());
+
+    // 4. End-to-end `cortex hook-agy pre-invocation` subprocess emits drift notice once on stderr
+    //    without blocking (`EXIT 0`) and suppresses on the second turn of the same session.
+    let hook_payload = json!({
+        "cwd": ws.to_string_lossy(),
+        "conversationId": "agy-sess-drift-1",
+        "lastUserInput": "check drift notice"
+    })
+    .to_string();
+    let run_hook = |payload: &str| {
+        let mut child = Command::new(cortex_bin())
+            .args(["hook-agy", "pre-invocation", "--socket"])
+            .arg(ch.join("missing.sock"))
+            .env("CORTEX_HOME", &ch)
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .expect("spawn hook-agy");
+        {
+            use std::io::Write;
+            let mut stdin = child.stdin.take().unwrap();
+            stdin.write_all(payload.as_bytes()).unwrap();
+        }
+        child.wait_with_output().expect("wait hook-agy")
+    };
+    let h1 = run_hook(&hook_payload);
+    assert_eq!(h1.status.code(), Some(EXIT_OK as i32));
+    assert!(
+        String::from_utf8_lossy(&h1.stderr).contains("cortex upgrade --dry-run"),
+        "expected passive drift notice on stderr, got: {}",
+        String::from_utf8_lossy(&h1.stderr)
+    );
+    let h2 = run_hook(&hook_payload);
+    assert_eq!(h2.status.code(), Some(EXIT_OK as i32));
+    assert!(
+        !String::from_utf8_lossy(&h2.stderr).contains("cortex upgrade --dry-run"),
+        "expected second turn of same session to be deduplicated, got: {}",
+        String::from_utf8_lossy(&h2.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn upgrade_conflicting_journal_clean_3way_merge_and_no_tty_fail_closed() {
+    let root = fresh_temp_dir("journal-3way-tty");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // Non-overlapping 3-way merge: user edited line 1, template updated line 4.
+    let base = "line1\nline2\nline3\nline4\n";
+    let user = "line1-custom\nline2\nline3\nline4\n";
+    let next = "line1\nline2\nline3\nline4-v36\n";
+    fs::write(ws.join("profiles/clean.txt"), user).unwrap();
+
+    let mut m = ManagedLockManifest::new("3.5.0");
+    m.entries.insert(
+        "profiles/clean.txt".to_string(),
+        ManagedEntry {
+            managed_version: "3.5.0".to_string(),
+            template_hash: sha256_hex(base.as_bytes()),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    write_manifest_nofollow(&ws, &m).unwrap();
+
+    let mut cat = BTreeMap::new();
+    cat.insert(
+        "profiles/clean.txt".to_string(),
+        CanonicalTemplate {
+            rel_path: "profiles/clean.txt".to_string(),
+            mode: ManagedMode::FullTemplate,
+            file_mode: 0o644,
+            content: next.as_bytes().to_vec(),
+            template_hash: sha256_hex(next.as_bytes()),
+        },
+    );
+
+    let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    opts.target_version_override = Some("3.6.0".to_string());
+    opts.catalog_override = Some(cat);
+    opts.skip_db = true;
+    opts.extra_historical_bases.insert(
+        "profiles/clean.txt".to_string(),
+        vec![(
+            "3.5.0".to_string(),
+            sha256_hex(base.as_bytes()),
+            Some(base.to_string()),
+        )],
+    );
+
+    // 1. Conflicting incomplete journal (different upgrade_id) refuses with JournalConflict.
+    let conflicting = cortex_cli::upgrade::UpgradeJournal::new(
+        "3.4.0",
+        "3.5.0",
+        sha256_hex(b"other-manifest"),
+        "old-backup-id",
+    );
+    save_journal_nofollow(&ws, &conflicting).unwrap();
+    let j_err = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty"))
+        .expect_err("conflicting incomplete journal must block apply");
+    assert!(matches!(j_err, UpgradeError::JournalConflict(_)));
+    let _ = fs::remove_file(ws.join(JOURNAL_REL_PATH));
+
+    // 2. Clean 3-way merge writes `.cortex-merge` with zero conflict markers and keeps original intact!
+    let rep = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty")).expect("apply");
+    assert_eq!(rep.merge_files.len(), 1);
+    assert!(!rep.merge_files[0].had_conflict_markers);
+    assert_eq!(fs::read_to_string(ws.join("profiles/clean.txt")).unwrap(), user);
+    assert_eq!(
+        fs::read_to_string(ws.join("profiles/clean.txt.cortex-merge")).unwrap(),
+        "line1-custom\nline2\nline3\nline4-v36\n"
+    );
+
+    // 3. Mutating CLI `cortex upgrade` / `--adopt` / `--rollback` and `cortex service install`
+    //    without a controlling `/dev/tty` MUST fail closed (`EXIT 78`).
+    for args in [
+        vec!["upgrade", "--workspace"],
+        vec!["upgrade", "--adopt", "--workspace"],
+        vec!["upgrade", "--rollback", "--workspace"],
+    ] {
+        let mut cmd = Command::new(cortex_bin());
+        cmd.args(&args)
+            .arg(&ws)
+            .args(["--cortex-home"])
+            .arg(&ch)
+            .env_remove("CORTEX_ORIGIN_TRACE_ID");
+        let out = pty_helper::run_headless_no_tty(&mut cmd);
+        assert_eq!(
+            out.status.code(),
+            Some(POLICY_TAMPER_DETECTED as i32),
+            "expected EXIT 78 without TTY for {args:?}, stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let mut svc_cmd = Command::new(cortex_bin());
+    svc_cmd
+        .args(["service", "install", "--cortex-home"])
+        .arg(&ch)
+        .env_remove("CORTEX_ORIGIN_TRACE_ID");
+    let svc_out = pty_helper::run_headless_no_tty(&mut svc_cmd);
+    assert_eq!(
+        svc_out.status.code(),
+        Some(POLICY_TAMPER_DETECTED as i32),
+        "expected EXIT 78 without TTY for cortex service install, stderr={}",
+        String::from_utf8_lossy(&svc_out.stderr)
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

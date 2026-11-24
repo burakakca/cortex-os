@@ -22,7 +22,7 @@ blake3 = "1.8.7"
 clap = { version = "4.6.7", features = ["derive", "env"] }
 libc = "0.2.191"
 rayon = "1.12.0"
-rusqlite = { version = "0.33", features = ["bundled", "modern_sqlite"] }
+rusqlite = { version = "0.33", features = ["bundled", "modern_sqlite", "backup"] }
 # Pure-Rust SentencePiece + Fairseq +1 tokenizer (`SpFairseqTokenizer`) is built directly
 # into `cortex-core::tensor` to guarantee strictly 0 C++/cmake FFI on `linux-musl`.
 serde = { version = "1.0.229", features = ["derive"] }

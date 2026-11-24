@@ -118,13 +118,14 @@ pub use critic::{
 pub use db::{
     CodeContextSymbolHit, ConnectionPragmaState, DEFAULT_EVENTS_RETENTION_DAYS,
     DEFAULT_REVOKED_DECISIONS_LIMIT, EventsStore, GcMaintenanceReport, GovernanceEventRecord,
-    HitlApprovalRecord, PendingHitlMutationRow, PooledConnection, QueuedEventEnvelope,
-    SchemaMigrationRecord, SqlitePool, TokenStatsSummary, TokenSurfaceBreakdown,
-    TokenUsageEventRecord, append_event_jsonl_line, apply_connection_init_hook,
-    batch_insert_nodes_immediate, count_hitl_approvals_for_mutation, ensure_scip_symbols_fts,
-    get_hitl_mutation_row, list_applied_migrations, list_hitl_approvals_for_mutation,
-    list_pending_hitl_mutations, query_connection_pragmas, record_hitl_approval,
-    reject_hitl_mutation, run_cortex_gc, run_cortex_migrations,
+    HitlApprovalRecord, PendingHitlMutationRow, PendingMigrationInfo, PooledConnection,
+    QueuedEventEnvelope, SchemaMigrationRecord, SqlitePool, TokenStatsSummary,
+    TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
+    apply_connection_init_hook, apply_pending_migrations, batch_insert_nodes_immediate,
+    count_hitl_approvals_for_mutation, ensure_scip_symbols_fts, get_hitl_mutation_row,
+    list_applied_migrations, list_hitl_approvals_for_mutation, list_pending_hitl_mutations,
+    pending_migrations, query_connection_pragmas, record_hitl_approval, reject_hitl_mutation,
+    run_cortex_gc, run_cortex_migrations,
 };
 pub use ears_spec::{
     EarsPattern, EarsRequirement, parse_ears_spec_markdown, render_provisional_adr_from_ears,

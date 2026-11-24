@@ -147,6 +147,12 @@ async fn connect_uds_for_call(
     IpcClient::connect(&opts).await
 }
 
+fn format_daemon_connect_error(err: &io::Error) -> String {
+    format!(
+        "UDS daemon connection failed: {err}. Run 'cortex serve' or 'cortex service install' to start the local daemon."
+    )
+}
+
 fn tool_ok(id: Value, text: String, structured: Value) -> Value {
     jsonrpc_ok(
         id,
@@ -174,7 +180,7 @@ async fn dispatch_tool_call(
             let token_budget = args.get("token_budget").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(2048);
             let mut client = match connect_uds_for_call(cfg, effective_trace).await {
                 Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
             };
             match client.recall_context(query, namespace, token_budget).await {
                 Ok(resp) => tool_ok(
@@ -202,7 +208,7 @@ async fn dispatch_tool_call(
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
             let mut client = match connect_uds_for_call(cfg, effective_trace).await {
                 Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
             };
             let req = SteelmanRequest { decision_summary: decision_summary.to_string(), reversibility, namespace };
             match client.steelman_challenge(req).await {
@@ -234,7 +240,7 @@ async fn dispatch_tool_call(
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
             let mut client = match connect_uds_for_call(cfg, None).await {
                 Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
             };
             let req = TeachRuleRequest { title: title.to_string(), body: body.to_string(), reversibility, namespace };
             match client.teach_rule(req).await {
@@ -253,7 +259,7 @@ async fn dispatch_tool_call(
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
             let mut client = match connect_uds_for_call(cfg, effective_trace).await {
                 Ok(c) => c,
-                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("UDS daemon connection failed: {e}"), None),
+                Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
             };
             let req = SocraticRequest { concept: concept.to_string(), scip_symbol_opt, namespace };
             match client.socratic_explain(req).await {
