@@ -1,14 +1,17 @@
 ---
-uid: "ADR-0001"
-title: "Non-destructive workspace upgrade (cortex upgrade) with ownership manifest and drift notice"
-epistemic_status: "PROVISIONAL"
-sensitivity: "public"
-reversibility: "one_way_door"
+uid: ADR-0001
+title: Non-destructive workspace upgrade (cortex upgrade) with ownership manifest and drift notice
+epistemic_status: HUMAN_VERIFIED
+sensitivity: public
+reversibility: one_way_door
+cortex_stamp: 05c5f5899839e5f5f0a5c04303b060d2f301ef61b3495285be6bb2a4633024c9
+stamped_blake3: 05c5f5899839e5f5f0a5c04303b060d2f301ef61b3495285be6bb2a4633024c9
+stamped_at: 2026-11-24T15:02:47.113533000Z
 ---
 
 # ADR-0001: Non-destructive workspace upgrade (`cortex upgrade`)
 
-- **Status:** PROVISIONAL (agent draft, 2026-11-24). Needs human `/dev/tty` sealing.
+- **Status:** Approved via human `/dev/tty` decision `DEC-40EE15A55178` (2026-11-24); pending `cortex adr stamp --staged`.
 - **Target release:** v3.6.0
 - **Steelman:** `cortex_steelman_challenge` run 2026-11-24 13:57 (+03:00). Every blind spot it raised is answered in [Steelman coverage](#steelman-coverage).
 
