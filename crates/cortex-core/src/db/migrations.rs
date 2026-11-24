@@ -217,6 +217,152 @@ BEGIN
 END;
 "#;
 
+/// Migration 3 (`v3.6.0`): Close residual `trg_nodes_guard_verified_hitl` gaps by guarding `uid`,
+/// `model_id`, `valid_from`, `valid_until`, `wal_seq`, `origin_trace_id`, `review_horizon_days`, and
+/// every `HUMAN_VERIFIED`/`CONSTITUTIONAL` `sensitivity` transition (including narrowing) on verified nodes.
+/// Only `trg_nodes_archive_revision` `rev_seq`/`wal_seq` bumps, the insert-time `wal_seq` assignment,
+/// and `APPROVED` HITL-backed mutations pass.
+pub const MIGRATION_003_GUARD_VERIFIED_HITL_RESIDUAL_COLUMNS_DDL: &str = r#"
+DROP TRIGGER IF EXISTS trg_nodes_guard_verified_hitl;
+
+CREATE TRIGGER IF NOT EXISTS trg_nodes_guard_verified_hitl
+BEFORE UPDATE OF uid, namespace, node_type, rev_seq, wal_seq, title, body, reversibility, sensitivity, stage_status, epistemic_status, model_id, valid_from, valid_until, origin_trace_id, review_horizon_days ON nodes
+BEGIN
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status = 'PROVISIONAL'
+      AND NEW.epistemic_status = 'HUMAN_VERIFIED'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'PROMOTE_TEACH_RULE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status = 'PROVISIONAL'
+      AND NEW.epistemic_status = 'CONSTITUTIONAL'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'MODIFY_CONSTITUTIONAL'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND OLD.stage_status IN ('ACTIVE', 'ARCHIVED')
+      AND NEW.stage_status = 'DEPRECATED'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'DEPRECATE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND OLD.stage_status IN ('ACTIVE', 'DEPRECATED')
+      AND NEW.stage_status = 'ARCHIVED'
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'ARCHIVE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND (
+            (OLD.epistemic_status = 'CONSTITUTIONAL' AND NEW.epistemic_status != 'CONSTITUTIONAL')
+         OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND NEW.epistemic_status = 'PROVISIONAL')
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'DEMOTE'
+      );
+
+    SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
+    WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+      AND (
+            OLD.uid IS NOT NEW.uid
+         OR OLD.namespace IS NOT NEW.namespace
+         OR OLD.node_type IS NOT NEW.node_type
+         OR OLD.title IS NOT NEW.title
+         OR OLD.body IS NOT NEW.body
+         OR OLD.reversibility IS NOT NEW.reversibility
+         OR OLD.sensitivity IS NOT NEW.sensitivity
+         OR OLD.model_id IS NOT NEW.model_id
+         OR OLD.valid_until IS NOT NEW.valid_until
+         OR OLD.origin_trace_id IS NOT NEW.origin_trace_id
+         OR OLD.review_horizon_days IS NOT NEW.review_horizon_days
+         OR (OLD.rev_seq IS NOT NEW.rev_seq AND NOT (
+                NEW.rev_seq = OLD.rev_seq + 1
+            AND OLD.wal_seq IS NOT NEW.wal_seq
+            AND NEW.wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
+            AND EXISTS (
+                SELECT 1
+                FROM node_revisions r
+                WHERE r.node_uid = OLD.uid
+                  AND r.rev_seq = OLD.rev_seq
+            )
+         ))
+         OR (OLD.wal_seq IS NOT NEW.wal_seq AND NOT (
+                (
+                    NEW.rev_seq = OLD.rev_seq + 1
+                AND NEW.wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
+                AND EXISTS (
+                    SELECT 1
+                    FROM node_revisions r
+                    WHERE r.node_uid = OLD.uid
+                      AND r.rev_seq = OLD.rev_seq
+                )
+                )
+             OR (
+                    OLD.wal_seq = 0
+                AND NEW.rev_seq = OLD.rev_seq
+                AND NEW.wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM node_revisions r
+                    WHERE r.node_uid = OLD.uid
+                )
+                )
+         ))
+         OR (OLD.valid_from IS NOT NEW.valid_from AND NOT (
+                OLD.namespace IS NOT NEW.namespace
+             OR OLD.node_type IS NOT NEW.node_type
+             OR OLD.title IS NOT NEW.title
+             OR OLD.body IS NOT NEW.body
+             OR OLD.reversibility IS NOT NEW.reversibility
+             OR OLD.epistemic_status IS NOT NEW.epistemic_status
+             OR OLD.stage_status IS NOT NEW.stage_status
+         ))
+         OR (OLD.stage_status IN ('DEPRECATED', 'ARCHIVED') AND NEW.stage_status = 'ACTIVE')
+         OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND NEW.epistemic_status = 'CONSTITUTIONAL')
+      )
+      AND NOT EXISTS (
+          SELECT 1
+          FROM pending_hitl_mutations m
+          WHERE m.target_uid = OLD.uid
+            AND m.target_rev_seq = OLD.rev_seq
+            AND m.status = 'APPROVED'
+            AND m.requested_action = 'MODIFY_CONSTITUTIONAL'
+      );
+END;
+"#;
+
 struct MigrationSpec {
     version: i64,
     name: &'static str,
@@ -233,6 +379,11 @@ const CORTEX_MIGRATIONS: &[MigrationSpec] = &[
         version: 2,
         name: "harden_nodes_hitl_triggers",
         ddl: MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL,
+    },
+    MigrationSpec {
+        version: 3,
+        name: "guard_verified_hitl_residual_columns",
+        ddl: MIGRATION_003_GUARD_VERIFIED_HITL_RESIDUAL_COLUMNS_DDL,
     },
 ];
 
@@ -388,11 +539,13 @@ mod tests {
         assert_eq!(run_cortex_migrations(&conn).expect("re-run"), 0);
 
         let migs = list_applied_migrations(&conn).expect("list migrations");
-        assert_eq!(migs.len(), 2);
+        assert_eq!(migs.len(), 3);
         assert_eq!(migs[0].version, 1);
         assert_eq!(migs[0].name, "hitl_approvals");
         assert_eq!(migs[1].version, 2);
         assert_eq!(migs[1].name, "harden_nodes_hitl_triggers");
+        assert_eq!(migs[2].version, 3);
+        assert_eq!(migs[2].name, "guard_verified_hitl_residual_columns");
 
         assert!(
             record_hitl_approval(
@@ -440,7 +593,7 @@ mod tests {
             .expect("drop insert trigger");
 
         let newly_applied = run_cortex_migrations(&conn).expect("upgrade to v2");
-        assert_eq!(newly_applied, 1);
+        assert_eq!(newly_applied, 2);
 
         let err = conn
             .execute(
@@ -458,5 +611,167 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("HITL_APPROVAL_REQUIRED"), "{err}");
+    }
+
+    fn seed_verified_node(conn: &Connection, uid: &str, epistemic: &str, sensitivity: &str) {
+        record_hitl_approval(
+            conn,
+            &format!("INSERT:{uid}"),
+            "seed",
+            "constitution_seed",
+            None,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("seed insert approval");
+        conn.execute(
+            "INSERT INTO nodes (
+                uid, namespace, node_type, title, body, reversibility,
+                epistemic_status, stage_status, sensitivity, model_id,
+                valid_from, created_at, updated_at
+            ) VALUES (
+                ?1, 'ns', 'RULE', 'T', 'B', 'one_way_door',
+                ?2, 'ACTIVE', ?3, 'm1',
+                '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z'
+            )",
+            params![uid, epistemic, sensitivity],
+        )
+        .expect("seed verified node");
+    }
+
+    fn approve(conn: &Connection, mutation_id: &str, uid: &str, action: &str) {
+        let rev_seq: i64 = conn
+            .query_row("SELECT rev_seq FROM nodes WHERE uid = ?1", params![uid], |r| r.get(0))
+            .expect("rev_seq");
+        conn.execute(
+            "INSERT INTO pending_hitl_mutations (
+                mutation_id, target_uid, target_rev_seq, requested_action, status, actor, reason, created_at
+            ) VALUES (?1, ?2, ?3, ?4, 'APPROVED', 'tester', 'test', '2026-01-02T00:00:00Z')",
+            params![mutation_id, uid, rev_seq, action],
+        )
+        .expect("approved mutation");
+    }
+
+    fn node_state(conn: &Connection, uid: &str) -> (String, i64, i64, String, String) {
+        conn.query_row(
+            "SELECT model_id, rev_seq, wal_seq, valid_from, sensitivity FROM nodes WHERE uid = ?1",
+            params![uid],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )
+        .expect("node state")
+    }
+
+    const RESIDUAL_TAMPER_SQL: &[&str] = &[
+        "UPDATE nodes SET model_id = 'tampered-model', valid_from = '2026-02-01T00:00:00Z', updated_at = '2026-02-01T00:00:00Z' WHERE uid = 'AX-C6'",
+        "UPDATE nodes SET valid_from = '9999-12-31T00:00:00Z' WHERE uid = 'AX-C6'",
+        "UPDATE nodes SET wal_seq = 0 WHERE uid = 'AX-C6'",
+        "UPDATE nodes SET valid_until = '2026-03-01T00:00:00Z' WHERE uid = 'AX-C6'",
+        "UPDATE nodes SET origin_trace_id = 'forged-trace' WHERE uid = 'AX-C6'",
+        "UPDATE nodes SET review_horizon_days = 999999 WHERE uid = 'AX-C6'",
+        "UPDATE nodes SET uid = 'HV-C6-HIJACKED' WHERE uid = 'HV-C6-FRESH'",
+        "UPDATE nodes SET sensitivity = 'local_only', valid_from = '2026-02-01T00:00:00Z', updated_at = '2026-02-01T00:00:00Z' WHERE uid = 'HV-C6-PUB'",
+        "UPDATE nodes SET sensitivity = 'local_only', valid_from = '2026-02-01T00:00:00Z', updated_at = '2026-02-01T00:00:00Z' WHERE uid = 'HV-C6-FRESH'",
+    ];
+
+    fn assert_residual_tamper_blocked(conn: &Connection) {
+        seed_verified_node(conn, "AX-C6", "CONSTITUTIONAL", "public");
+        seed_verified_node(conn, "HV-C6-PUB", "HUMAN_VERIFIED", "public");
+        seed_verified_node(conn, "HV-C6-FRESH", "HUMAN_VERIFIED", "shareable");
+        let before: Vec<_> = ["AX-C6", "HV-C6-PUB", "HV-C6-FRESH"]
+            .iter()
+            .map(|u| node_state(conn, u))
+            .collect();
+
+        for sql in RESIDUAL_TAMPER_SQL {
+            let err = conn.execute(sql, []).unwrap_err().to_string();
+            assert!(err.contains("HITL_APPROVAL_REQUIRED"), "{sql}: {err}");
+        }
+
+        let after: Vec<_> = ["AX-C6", "HV-C6-PUB", "HV-C6-FRESH"]
+            .iter()
+            .map(|u| node_state(conn, u))
+            .collect();
+        assert_eq!(before, after, "unapproved residual updates must not mutate nodes");
+        let revisions: i64 = conn
+            .query_row("SELECT COUNT(*) FROM node_revisions", [], |r| r.get(0))
+            .expect("revision count");
+        assert_eq!(revisions, 0);
+    }
+
+    #[test]
+    fn migration_v3_trigger_matches_frozen_schema_ddl() {
+        let body = MIGRATION_003_GUARD_VERIFIED_HITL_RESIDUAL_COLUMNS_DDL
+            .trim_start()
+            .strip_prefix("DROP TRIGGER IF EXISTS trg_nodes_guard_verified_hitl;")
+            .expect("drop prefix")
+            .trim();
+        assert!(crate::schema::CORTEX_SQLITE_DDL.contains(body));
+    }
+
+    #[test]
+    fn guard_verified_hitl_blocks_unapproved_residual_column_updates() {
+        let pool = SqlitePool::open_cortex_in_memory(1).expect("open cortex pool");
+        let conn = pool.acquire().expect("acquire");
+        assert_residual_tamper_blocked(&conn);
+    }
+
+    #[test]
+    fn migration_v3_upgrades_legacy_v2_trigger_and_blocks_residual_updates() {
+        let conn = Connection::open_in_memory().expect("open mem");
+        crate::db::apply_connection_init_hook(&conn).expect("pragmas");
+        conn.execute_batch(crate::schema::CORTEX_SQLITE_DDL).expect("ddl");
+        conn.execute_batch(SCHEMA_MIGRATIONS_DDL).expect("mig table");
+        conn.execute_batch(MIGRATION_001_HITL_APPROVALS_DDL).expect("mig 1");
+        // Simulate a v3.5.0 database: migration 2 applied with its legacy (gapped) trigger.
+        conn.execute_batch(MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL).expect("mig 2");
+        conn.execute_batch(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES
+                (1, 'hitl_approvals', '2026-11-01T00:00:00Z'),
+                (2, 'harden_nodes_hitl_triggers', '2026-11-01T00:00:00Z');",
+        )
+        .expect("mark v1+v2");
+
+        assert_eq!(run_cortex_migrations(&conn).expect("upgrade to v3"), 1);
+        assert_residual_tamper_blocked(&conn);
+    }
+
+    #[test]
+    fn guard_verified_hitl_allows_approved_and_internal_mutations() {
+        let pool = SqlitePool::open_cortex_in_memory(1).expect("open cortex pool");
+        let conn = pool.acquire().expect("acquire");
+        seed_verified_node(&conn, "AX-OK", "CONSTITUTIONAL", "public");
+        seed_verified_node(&conn, "HV-OK", "HUMAN_VERIFIED", "public");
+        seed_verified_node(&conn, "HV-DEP", "HUMAN_VERIFIED", "shareable");
+        // Insert-time `wal_seq` assignment succeeded for verified rows.
+        assert!(node_state(&conn, "AX-OK").2 > 0);
+
+        // Approved MODIFY_CONSTITUTIONAL: model_id + review horizon + valid_from, with archive bump.
+        approve(&conn, "MOD-AX-OK", "AX-OK", "MODIFY_CONSTITUTIONAL");
+        let (_, rev0, wal0, _, _) = node_state(&conn, "AX-OK");
+        conn.execute(
+            "UPDATE nodes SET model_id = 'm2', review_horizon_days = 365, valid_from = '2026-02-01T00:00:00Z', updated_at = '2026-02-01T00:00:00Z' WHERE uid = 'AX-OK'",
+            [],
+        )
+        .expect("approved model_id update");
+        let (model, rev1, wal1, valid_from, _) = node_state(&conn, "AX-OK");
+        assert_eq!(model, "m2");
+        assert_eq!(rev1, rev0 + 1);
+        assert!(wal1 > wal0);
+        assert_eq!(valid_from, "2026-02-01T00:00:00Z");
+
+        // Approved MODIFY_CONSTITUTIONAL: HUMAN_VERIFIED sensitivity narrowing.
+        approve(&conn, "MOD-HV-OK", "HV-OK", "MODIFY_CONSTITUTIONAL");
+        conn.execute(
+            "UPDATE nodes SET sensitivity = 'local_only', valid_from = '2026-02-01T00:00:00Z', updated_at = '2026-02-01T00:00:00Z' WHERE uid = 'HV-OK'",
+            [],
+        )
+        .expect("approved sensitivity narrowing");
+        assert_eq!(node_state(&conn, "HV-OK").4, "local_only");
+
+        // Approved DEPRECATE: stage + valid_from change passes, archive revision bumps rev/wal.
+        approve(&conn, "DEP-HV", "HV-DEP", "DEPRECATE");
+        let (_, rev_d0, _, _, _) = node_state(&conn, "HV-DEP");
+        crate::db::deprecate_node(&conn, "HV-DEP", "2026-03-01T00:00:00Z", "retired")
+            .expect("approved deprecate");
+        assert_eq!(node_state(&conn, "HV-DEP").1, rev_d0 + 1);
     }
 }

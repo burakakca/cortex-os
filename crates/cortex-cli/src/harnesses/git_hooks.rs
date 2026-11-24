@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::io_safe::{
-    HARNESS_O_NOFOLLOW, ensure_real_dir, read_regular_utf8_nofollow, verify_dir_chain_nofollow,
+    HARNESS_O_NONBLOCK, HARNESS_O_NOFOLLOW, ensure_real_dir, read_regular_utf8_nofollow,
+    verify_dir_chain_nofollow,
 };
+use crate::xml_envelope::generate_csprng_nonce_128;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -69,7 +71,7 @@ description: Safe workflow for authoring, acceptance-testing, and linting CORTEX
 - Never insert inline suppression workarounds (`EXIT 79` / `80`); fix the underlying AST pattern or source code cleanly.
 "#;
 
-fn write_executable_hook_nofollow(path: &Path, content: &[u8]) -> io::Result<()> {
+fn refuse_non_regular_hook(path: &Path) -> io::Result<()> {
     if let Ok(meta) = fs::symlink_metadata(path)
         && (meta.file_type().is_symlink() || !meta.file_type().is_file())
     {
@@ -78,16 +80,47 @@ fn write_executable_hook_nofollow(path: &Path, content: &[u8]) -> io::Result<()>
             format!("refusing symlink or non-regular git hook `{}`", path.display()),
         ));
     }
+    Ok(())
+}
+
+/// Atomically install an executable hook: stage into a CSPRNG `create_new`
+/// `O_NOFOLLOW | O_NONBLOCK` temp file in the hook's (ancestor-verified) parent, apply `0o755` on
+/// the open descriptor, `sync_all`, then `rename` over `path`. Never truncates or chmods the existing
+/// target inode, so a pre-planted hardlink is replaced instead of clobbered.
+fn write_executable_hook_nofollow(path: &Path, content: &[u8]) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("git hook path `{}` has no parent directory", path.display()),
+            )
+        })?;
+    ensure_real_dir(parent)?;
+    refuse_non_regular_hook(path)?;
+
+    let nonce = generate_csprng_nonce_128()?;
+    let tmp_path = parent.join(format!(".cortex-hook-{}.tmp", &nonce[..32.min(nonce.len())]));
     let mut opts = OpenOptions::new();
     opts.write(true)
-        .create(true)
-        .truncate(true)
+        .create_new(true)
         .mode(0o755)
-        .custom_flags(HARNESS_O_NOFOLLOW);
-    let mut file = opts.open(path)?;
-    file.write_all(content)?;
-    file.sync_all()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o755))
+        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
+    let staged = opts.open(&tmp_path).and_then(|mut file| {
+        file.write_all(content)?;
+        file.set_permissions(fs::Permissions::from_mode(0o755))?;
+        file.sync_all()
+    });
+    if let Err(e) = staged {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    if let Err(e) = refuse_non_regular_hook(path).and_then(|()| fs::rename(&tmp_path, path)) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// Install managed `pre-commit` and `pre-push` hooks under `<workspace_root>/.git/hooks` (`0o755`,
@@ -170,4 +203,89 @@ pub const fn render_cursor_adr_mdc() -> &'static str {
 /// & `cortex rules lint`).
 pub const fn render_rule_authoring_skill_md() -> &'static str {
     RULE_AUTHORING_SKILL_MD
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::MetadataExt;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let dir = std::env::temp_dir().join(format!("cortex-git-hooks-{label}-{}", &nonce[..16]));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).expect("metadata").permissions().mode() & 0o777
+    }
+
+    #[test]
+    fn install_managed_git_hooks_writes_executable_managed_hooks_atomically() {
+        let ws = scratch_dir("ok");
+        fs::create_dir_all(ws.join(".git").join("hooks")).expect("hooks dir");
+
+        let installed = install_managed_git_hooks(&ws, false).expect("install hooks");
+        assert_eq!(installed.len(), 2);
+        for hook in &installed {
+            let body = fs::read_to_string(hook).expect("read hook");
+            assert!(body.contains(MANAGED_HOOK_MARKER));
+            assert_eq!(mode_of(hook), 0o755);
+        }
+        // No staging temp files are left behind.
+        let leftovers: Vec<_> = fs::read_dir(ws.join(".git").join("hooks"))
+            .expect("read hooks dir")
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty());
+        // Re-install over managed hooks without force succeeds.
+        install_managed_git_hooks(&ws, false).expect("reinstall managed hooks");
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn forced_install_replaces_hardlinked_hook_without_clobbering_victim() {
+        let ws = scratch_dir("hardlink");
+        let hooks = ws.join(".git").join("hooks");
+        fs::create_dir_all(&hooks).expect("hooks dir");
+        let victim = ws.join("victim.txt");
+        fs::write(&victim, "SENSITIVE_NON_EXEC_DATA").expect("victim");
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).expect("chmod victim");
+        fs::hard_link(&victim, hooks.join("pre-commit")).expect("hardlink hook");
+        assert_eq!(fs::metadata(&victim).expect("victim meta").nlink(), 2);
+
+        install_managed_git_hooks(&ws, true).expect("forced install");
+
+        assert_eq!(fs::read_to_string(&victim).expect("victim body"), "SENSITIVE_NON_EXEC_DATA");
+        assert_eq!(mode_of(&victim), 0o600);
+        assert_eq!(fs::metadata(&victim).expect("victim meta").nlink(), 1);
+        let hook = hooks.join("pre-commit");
+        assert!(fs::read_to_string(&hook).expect("hook body").contains(MANAGED_HOOK_MARKER));
+        assert_eq!(mode_of(&hook), 0o755);
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn write_executable_hook_rejects_symlinked_ancestor_and_symlinked_target() {
+        let ws = scratch_dir("symlink");
+        let real = ws.join("real");
+        fs::create_dir_all(real.join("hooks")).expect("real hooks dir");
+        std::os::unix::fs::symlink(&real, ws.join("link")).expect("symlink ancestor");
+
+        let err = write_executable_hook_nofollow(&ws.join("link").join("hooks").join("pre-commit"), b"x")
+            .expect_err("symlinked ancestor must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(fs::read_dir(real.join("hooks")).expect("read real hooks").next().is_none());
+
+        let target = ws.join("outside.txt");
+        fs::write(&target, "keep").expect("outside file");
+        let hook = real.join("hooks").join("pre-push");
+        std::os::unix::fs::symlink(&target, &hook).expect("symlink hook");
+        let err = write_executable_hook_nofollow(&hook, b"x").expect_err("symlinked hook must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert_eq!(fs::read_to_string(&target).expect("outside body"), "keep");
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

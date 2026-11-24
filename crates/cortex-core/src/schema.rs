@@ -132,7 +132,7 @@ BEGIN
 END;
 
 CREATE TRIGGER IF NOT EXISTS trg_nodes_guard_verified_hitl
-BEFORE UPDATE OF namespace, node_type, rev_seq, title, body, reversibility, sensitivity, stage_status, epistemic_status ON nodes
+BEFORE UPDATE OF uid, namespace, node_type, rev_seq, wal_seq, title, body, reversibility, sensitivity, stage_status, epistemic_status, model_id, valid_from, valid_until, origin_trace_id, review_horizon_days ON nodes
 BEGIN
     SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
     WHERE OLD.epistemic_status = 'PROVISIONAL'
@@ -202,11 +202,17 @@ BEGIN
     SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')
     WHERE OLD.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
       AND (
-            OLD.namespace IS NOT NEW.namespace
+            OLD.uid IS NOT NEW.uid
+         OR OLD.namespace IS NOT NEW.namespace
          OR OLD.node_type IS NOT NEW.node_type
          OR OLD.title IS NOT NEW.title
          OR OLD.body IS NOT NEW.body
          OR OLD.reversibility IS NOT NEW.reversibility
+         OR OLD.sensitivity IS NOT NEW.sensitivity
+         OR OLD.model_id IS NOT NEW.model_id
+         OR OLD.valid_until IS NOT NEW.valid_until
+         OR OLD.origin_trace_id IS NOT NEW.origin_trace_id
+         OR OLD.review_horizon_days IS NOT NEW.review_horizon_days
          OR (OLD.rev_seq IS NOT NEW.rev_seq AND NOT (
                 NEW.rev_seq = OLD.rev_seq + 1
             AND OLD.wal_seq IS NOT NEW.wal_seq
@@ -218,13 +224,39 @@ BEGIN
                   AND r.rev_seq = OLD.rev_seq
             )
          ))
+         OR (OLD.wal_seq IS NOT NEW.wal_seq AND NOT (
+                (
+                    NEW.rev_seq = OLD.rev_seq + 1
+                AND NEW.wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
+                AND EXISTS (
+                    SELECT 1
+                    FROM node_revisions r
+                    WHERE r.node_uid = OLD.uid
+                      AND r.rev_seq = OLD.rev_seq
+                )
+                )
+             OR (
+                    OLD.wal_seq = 0
+                AND NEW.rev_seq = OLD.rev_seq
+                AND NEW.wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
+                AND NOT EXISTS (
+                    SELECT 1
+                    FROM node_revisions r
+                    WHERE r.node_uid = OLD.uid
+                )
+                )
+         ))
+         OR (OLD.valid_from IS NOT NEW.valid_from AND NOT (
+                OLD.namespace IS NOT NEW.namespace
+             OR OLD.node_type IS NOT NEW.node_type
+             OR OLD.title IS NOT NEW.title
+             OR OLD.body IS NOT NEW.body
+             OR OLD.reversibility IS NOT NEW.reversibility
+             OR OLD.epistemic_status IS NOT NEW.epistemic_status
+             OR OLD.stage_status IS NOT NEW.stage_status
+         ))
          OR (OLD.stage_status IN ('DEPRECATED', 'ARCHIVED') AND NEW.stage_status = 'ACTIVE')
          OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND NEW.epistemic_status = 'CONSTITUTIONAL')
-         OR (OLD.epistemic_status = 'CONSTITUTIONAL' AND OLD.sensitivity IS NOT NEW.sensitivity)
-         OR (OLD.epistemic_status = 'HUMAN_VERIFIED' AND (
-                (OLD.sensitivity = 'local_only' AND NEW.sensitivity != 'local_only')
-             OR (OLD.sensitivity = 'shareable' AND NEW.sensitivity = 'public')
-         ))
       )
       AND NOT EXISTS (
           SELECT 1

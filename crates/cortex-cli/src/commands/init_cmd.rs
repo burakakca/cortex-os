@@ -20,50 +20,15 @@ use cortex_core::policy_ratchet::{
 };
 use cortex_core::{Constitution, MAX_CONSTITUTION_BYTES, MaintainersRegistry};
 use serde_json::json;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
+/// Write a constitution override via [`crate::harnesses::io_safe::write_regular_nofollow`]: every
+/// ancestor is verified/created as a real directory (`ensure_real_dir`), then content is staged in a
+/// CSPRNG `create_new` `O_NOFOLLOW | O_NONBLOCK` temp file and atomically renamed over `out_path`.
 fn write_constitution_override_nofollow(out_path: &Path, doc: &Constitution) -> io::Result<()> {
-    if let Some(parent) = out_path.parent()
-        && !parent.as_os_str().is_empty()
-    {
-        if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "constitution parent directory must not be a symlink",
-                ));
-            }
-        } else {
-            fs::DirBuilder::new().recursive(true).mode(0o755).create(parent)?;
-        }
-    }
-    if let Ok(meta) = fs::symlink_metadata(out_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "output constitution path must not be a symlink",
-        ));
-    }
-    let content = doc.to_yaml_string();
-    let parent = out_path.parent().unwrap_or_else(|| Path::new("."));
-    let tmp_path = parent.join(format!(".constitution.override.tmp.{}", std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)?;
-        f.write_all(content.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, out_path)
+    crate::harnesses::io_safe::write_regular_nofollow(out_path, doc.to_yaml_string().as_bytes())
 }
 
 pub fn run_init_cli(args: InitArgs) -> ExitCode {
@@ -392,8 +357,63 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::resolve_pin_bin_arg;
+    use super::{resolve_pin_bin_arg, write_constitution_override_nofollow};
+    use cortex_core::policy_ratchet::{PolicyTemplateKind, build_constitution_from_template};
+    use std::fs;
+    use std::io;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
+
+    fn scratch_dir(label: &str) -> PathBuf {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let dir = std::env::temp_dir().join(format!("cortex-init-override-{label}-{}", &nonce[..16]));
+        fs::create_dir_all(&dir).expect("create scratch dir");
+        dir
+    }
+
+    #[test]
+    fn constitution_override_writes_atomically_into_new_nested_dirs() {
+        let ws = scratch_dir("ok");
+        let out = ws.join("a").join("b").join("constitution.yaml");
+        let doc = build_constitution_from_template(PolicyTemplateKind::Strict, None);
+        write_constitution_override_nofollow(&out, &doc).expect("write override");
+        assert_eq!(fs::read_to_string(&out).expect("read override"), doc.to_yaml_string());
+        assert!(!fs::symlink_metadata(ws.join("a")).expect("meta").file_type().is_symlink());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn constitution_override_rejects_symlinked_ancestor() {
+        let ws = scratch_dir("symlink");
+        let outside = ws.join("outside");
+        fs::create_dir_all(&outside).expect("outside dir");
+        std::os::unix::fs::symlink(&outside, ws.join("link")).expect("symlink ancestor");
+        let out = ws.join("link").join("nested").join("constitution.yaml");
+        let doc = build_constitution_from_template(PolicyTemplateKind::Strict, None);
+
+        let err = write_constitution_override_nofollow(&out, &doc)
+            .expect_err("symlinked ancestor must be rejected");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(!outside.join("nested").exists());
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn constitution_override_replaces_hardlinked_target_without_clobbering_victim() {
+        let ws = scratch_dir("hardlink");
+        let victim = ws.join("victim.txt");
+        fs::write(&victim, "SENSITIVE").expect("victim");
+        fs::set_permissions(&victim, fs::Permissions::from_mode(0o600)).expect("chmod victim");
+        let out = ws.join("constitution.yaml");
+        fs::hard_link(&victim, &out).expect("hardlink target");
+        let doc = build_constitution_from_template(PolicyTemplateKind::Strict, None);
+
+        write_constitution_override_nofollow(&out, &doc).expect("write override");
+        assert_eq!(fs::read_to_string(&victim).expect("victim body"), "SENSITIVE");
+        assert_eq!(fs::metadata(&victim).expect("victim meta").nlink(), 1);
+        assert_eq!(fs::read_to_string(&out).expect("read override"), doc.to_yaml_string());
+        let _ = fs::remove_dir_all(&ws);
+    }
 
     #[test]
     fn resolve_pin_bin_arg_handles_none_auto_and_explicit_path() {
