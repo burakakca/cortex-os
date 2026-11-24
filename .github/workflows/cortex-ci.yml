@@ -14,18 +14,15 @@ on:
         type: boolean
         default: true
 
-permissions:
-  contents: read
-  pull-requests: read
-  security-events: write
+permissions: {}
 
 concurrency:
   group: cortex-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
-  CORTEX_CI_IMAGE: ghcr.io/cortex-os/cortex-ci:v3.3.0-musl
-  CORTEX_SCIP_IMAGE: ghcr.io/cortex-os/cortex-scip-toolchains:v3.3.0
+  CORTEX_CI_IMAGE: ${{ vars.CORTEX_CI_IMAGE || 'ghcr.io/cortex-os/cortex-ci:v3.6.0-musl@sha256:REPLACE_WITH_SHA256_CORTEX_CI_V360_MUSL' }}
+  CORTEX_SCIP_IMAGE: ${{ vars.CORTEX_SCIP_IMAGE || 'ghcr.io/cortex-os/cortex-scip-toolchains:v3.6.0@sha256:REPLACE_WITH_SHA256_CORTEX_SCIP_V360' }}
   MI_PURGE_DELAY: "0"
 
 jobs:
@@ -33,13 +30,17 @@ jobs:
     name: "Tier 1: Stateless AST & Policy Tamper Gate (P95 < 15s CI / <= 8s local, <120 MB RSS)"
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+      security-events: write
     outputs:
       base_sha: ${{ steps.git_endpoints.outputs.base_sha }}
       head_sha: ${{ steps.git_endpoints.outputs.head_sha }}
 
     steps:
       - name: Checkout full commit graph with blobless filter (PATCH-V33-07)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           filter: blob:none
@@ -107,7 +108,7 @@ jobs:
       - name: Enforce --base Policy Tamper Lock (POLICY_TAMPER_DETECTED)
         shell: bash
         env:
-          HAS_POLICY_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
@@ -145,6 +146,9 @@ jobs:
             ':(icase)toolchains.lock.json' ':(icase)**/toolchains.lock.json' \
             ':(icase)policy.lock.json' ':(icase)**/policy.lock.json' \
             ':(icase).container-use' ':(icase).container-use/**' \
+            ':(icase).cortex-ci-tmp' ':(icase).cortex-ci-tmp/**' \
+            ':(icase).cortex-ci-out' ':(icase).cortex-ci-out/**' \
+            ':(icase).cortex-tier2-out' ':(icase).cortex-tier2-out/**' \
             ':(icase).env' ':(icase).env.*' ':(icase)**/.env' ':(icase)**/.env.*' \
             ':(exclude,icase).env.example' ':(exclude,icase)**/.env.example' \
             ':(exclude,icase).env.sample' ':(exclude,icase)**/.env.sample' \
@@ -170,8 +174,8 @@ jobs:
       - name: Run Stateless Tier 1 AST Gate (--network=none --read-only, --no-ignore)
         shell: bash
         env:
-          HAS_POLICY_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
-          HAS_SUPPRESSION_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
+          HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_SUPPRESSION_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
@@ -183,6 +187,11 @@ jobs:
           fi
           if [ "${HAS_SUPPRESSION_APPROVAL}" = "true" ]; then
             APPROVAL_FLAGS+=(--suppression-approved)
+          fi
+
+          if ! printf '%s' "${CORTEX_CI_IMAGE}" | grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error::CHECKSUM_MISMATCH: CORTEX_CI_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
+            exit 74
           fi
 
           # Enforce stateless offline analysis: base policies mounted :ro, output owned by runner UID/GID, no network
@@ -214,7 +223,7 @@ jobs:
               --sarif-out /out/cortex-tier1.sarif
       - name: Upload Tier 1 SARIF Results
         if: always() && hashFiles('.cortex-ci-out/cortex-tier1.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@ce28f5bb42b7a9f2c824e633a3f6ee835bab6858 # v3.29.0
         with:
           sarif_file: .cortex-ci-out/cortex-tier1.sarif
           category: cortex-tier1-ast
@@ -228,10 +237,14 @@ jobs:
     # Must satisfy >= 16 GB RAM requirement for SCIP indexing (PATCH-V33-06)
     runs-on: ubuntu-latest-16core
     timeout-minutes: 20
+    permissions:
+      contents: read
+      pull-requests: read
+      security-events: write
 
     steps:
       - name: Checkout full commit graph with blobless filter
-        uses: actions/checkout@v4
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
         with:
           fetch-depth: 0
           filter: blob:none
@@ -287,6 +300,10 @@ jobs:
         run: |
           set -euo pipefail
           TIER2_TMP="${RUNNER_TEMP}/cortex-tier2"
+          if ! printf '%s' "${CORTEX_SCIP_IMAGE}" | grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error::CHECKSUM_MISMATCH: CORTEX_SCIP_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
+            exit 74
+          fi
 
           "${TIER2_TMP}/trusted-scip-sandbox.sh" \
             --ci-ephemeral \
@@ -305,8 +322,8 @@ jobs:
       - name: Run Stateless Tier 2 SCIP Gate (--base-scip & --head-scip)
         shell: bash
         env:
-          HAS_POLICY_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
-          HAS_SUPPRESSION_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
+          HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_SUPPRESSION_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ needs.tier1-ast-gate.outputs.base_sha }}"
@@ -319,6 +336,11 @@ jobs:
           fi
           if [ "${HAS_SUPPRESSION_APPROVAL}" = "true" ]; then
             APPROVAL_FLAGS+=(--suppression-approved)
+          fi
+
+          if ! printf '%s' "${CORTEX_CI_IMAGE}" | grep -Eq '^[^[:space:]@]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error::CHECKSUM_MISMATCH: CORTEX_CI_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
+            exit 74
           fi
 
           docker run --rm \
@@ -347,7 +369,7 @@ jobs:
               --sarif-out /out/cortex-tier2.sarif
       - name: Upload Tier 2 SARIF Results
         if: always() && hashFiles('.cortex-tier2-out/cortex-tier2.sarif') != ''
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@ce28f5bb42b7a9f2c824e633a3f6ee835bab6858 # v3.29.0
         with:
           sarif_file: .cortex-tier2-out/cortex-tier2.sarif
           category: cortex-tier2-scip

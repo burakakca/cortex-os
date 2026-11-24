@@ -26,6 +26,8 @@
       "~/.gemini",
       "~/.config/opencode",
       "~/.pi",
+      "~/.cortex",
+      "~/.cortex/**",
       "~/.cortex/cortex.sqlite",
       "~/.cortex/cortex.sqlite-wal",
       "~/.cortex/snapshot.key",
@@ -33,7 +35,11 @@
       ".git/cortex",
       ".git/cortex/**",
       "**/.git/cortex/**",
-      "**/.git/cortex/ws_cap.token"
+      "**/.git/cortex/ws_cap.token",
+      ".env",
+      ".env.*",
+      "**/.env",
+      "**/.env.*"
     ],
     "allowWrite": [
       "."

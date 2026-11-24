@@ -1,14 +1,64 @@
-;; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`)
+;; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`, `#43`)
 (version 1)
-(allow default)
+(deny default)
 
-;; 1. Zero network egress during SCIP build.rs / proc-macro / TS indexing
+;; 1. Zero network egress during SCIP build.rs / proc-macro / TS / Python / Go indexing
 (deny network*)
 
-;; 2. Default-deny ALL file writes globally
-(deny file-write*)
+;; 2. Minimal process, signal, sysctl, IPC, mach, and executable-mapping primitives for compilers
+(allow process-exec)
+(allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow mach-lookup)
+(allow ipc-posix-shm-read-data)
+(allow ipc-posix-shm-write-data)
+(allow ipc-posix-shm-write-create)
+(allow file-read-metadata)
+(allow file-map-executable)
+(allow file-ioctl
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/dtracehelper"))
 
-;; 3. Explicit secret & harness directory/file read ban (prevents build.rs -> index.scip exfiltration)
+;; 3. Read-only access to OS/compiler/runtime prefixes and safe toolchain caches (never credentials)
+(allow file-read*
+  (literal "/")
+  (subpath "/System")
+  (subpath "/usr")
+  (subpath "/bin")
+  (subpath "/sbin")
+  (subpath "/Library")
+  (subpath "/opt")
+  (subpath "/private/etc")
+  (subpath "/etc")
+  (subpath "/private/var/select")
+  (subpath "/var/select")
+  (subpath "/private/var/db/dyld")
+  (subpath "/private/var/db/timezone")
+  (subpath "/Applications/Xcode.app")
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/random")
+  (literal "/dev/urandom")
+  (literal "/dev/dtracehelper")
+  (literal "/dev/autofs_nowait")
+  (subpath "/dev/fd")
+  (subpath (string-append (param "HOME") "/.rustup"))
+  (subpath (string-append (param "HOME") "/.cargo/registry"))
+  (subpath (string-append (param "HOME") "/.cargo/git"))
+  (subpath (string-append (param "HOME") "/.cargo/bin"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/registry"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/git"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/bin"))
+  (subpath (string-append (param "HOME") "/.local/share/pnpm"))
+  (subpath (string-append (param "HOME") "/.local/share/mise"))
+  (subpath (string-append (param "HOME") "/.nvm"))
+  (subpath (string-append (param "HOME") "/.pyenv"))
+  (subpath (string-append (param "HOME") "/go/pkg")))
+
+;; 4. Explicit secret, history, credentials, harness, and original-workspace read ban
 (deny file-read*
   (subpath (string-append (param "HOME") "/.ssh"))
   (subpath (string-append (param "HOME") "/.aws"))
@@ -27,23 +77,42 @@
   (subpath (string-append (param "HOME") "/.gemini"))
   (subpath (string-append (param "HOME") "/.config/opencode"))
   (subpath (string-append (param "HOME") "/.pi"))
+  (literal (string-append (param "HOME") "/.zsh_history"))
+  (literal (string-append (param "HOME") "/.bash_history"))
+  (literal (string-append (param "HOME") "/.cargo/credentials"))
+  (literal (string-append (param "HOME") "/.cargo/credentials.toml"))
+  (literal (string-append (param "HOME") "/.cargo/config"))
+  (literal (string-append (param "HOME") "/.cargo/config.toml"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/credentials"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/credentials.toml"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/config"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/config.toml"))
   (subpath (string-append (param "HOME") "/.cortex"))
-  (subpath (param "CORTEX_HOME")))
+  (subpath (param "CORTEX_HOME"))
+  (subpath (param "ORIG_WORKSPACE_DIR"))
+  (regex #"/\.env($|\.[^/]+$)")
+  (regex #"/\.git/cortex(/|$)"))
 
-;; 3b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
+;; 4b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
 (allow file-read*
   (subpath (string-append (param "HOME") "/.cortex/toolchains"))
   (subpath (string-append (param "CORTEX_HOME") "/toolchains")))
 
-;; 4. Re-open read+write strictly on isolated per-workspace SCIP shadow tree, target cache, and tmp dir
+;; 5. Re-open read+write strictly on isolated per-workspace SCIP shadow tree, target cache, and tmp dir
 (allow file-read* file-write*
   (subpath (param "SCIP_WORKTREE_DIR"))
   (subpath (param "SCIP_TARGET_DIR"))
   (subpath (param "SCIP_TMP_DIR")))
 
-;; 5. Standard POSIX character devices needed by rustc / node / go compilers
+;; 6. Re-enforce .env* / ws_cap.token read denial and block /dev/tty write
+(deny file-read*
+  (regex #"/\.env($|\.[^/]+$)")
+  (regex #"/\.git/cortex(/|$)"))
+(deny file-write*
+  (literal "/dev/tty"))
+
+;; 7. Standard non-TTY POSIX character devices needed by rustc / node / go compilers
 (allow file-write*
   (literal "/dev/null")
   (literal "/dev/zero")
-  (literal "/dev/dtracehelper")
-  (literal "/dev/tty"))
+  (literal "/dev/dtracehelper"))

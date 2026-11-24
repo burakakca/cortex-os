@@ -73,30 +73,36 @@ detect_cmd() {
 RUN_CMD="$(detect_cmd)"
 RUN_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cortex-scip-run.XXXXXX")"
 OUT_DIR="${RUN_ROOT}/out"
-CARGO_UPPER="${RUN_ROOT}/cargo-upper"
-CARGO_WORK="${RUN_ROOT}/cargo-work"
+CARGO_REG_UPPER="${RUN_ROOT}/cargo-reg-upper"
+CARGO_REG_WORK="${RUN_ROOT}/cargo-reg-work"
+CARGO_GIT_UPPER="${RUN_ROOT}/cargo-git-upper"
+CARGO_GIT_WORK="${RUN_ROOT}/cargo-git-work"
 PNPM_UPPER="${RUN_ROOT}/pnpm-upper"
 PNPM_WORK="${RUN_ROOT}/pnpm-work"
 PROBE_SRC="${RUN_ROOT}/probe-src"
 PROBE_UPPER="${RUN_ROOT}/probe-upper"
 PROBE_WORK="${RUN_ROOT}/probe-work"
-CACHE_RO_MNT="${RUN_ROOT}/cargo-overlay"
+CARGO_REG_MNT="${RUN_ROOT}/cargo-reg-overlay"
+CARGO_GIT_MNT="${RUN_ROOT}/cargo-git-overlay"
 PNPM_RO_MNT="${RUN_ROOT}/pnpm-overlay"
 
 cleanup() {
   set +e
   if command -v fusermount3 >/dev/null 2>&1; then
-    fusermount3 -u "${CACHE_RO_MNT}" >/dev/null 2>&1 || true
+    fusermount3 -u "${CARGO_REG_MNT}" >/dev/null 2>&1 || true
+    fusermount3 -u "${CARGO_GIT_MNT}" >/dev/null 2>&1 || true
     fusermount3 -u "${PNPM_RO_MNT}" >/dev/null 2>&1 || true
   fi
-  umount "${CACHE_RO_MNT}" >/dev/null 2>&1 || true
+  umount "${CARGO_REG_MNT}" >/dev/null 2>&1 || true
+  umount "${CARGO_GIT_MNT}" >/dev/null 2>&1 || true
   umount "${PNPM_RO_MNT}" >/dev/null 2>&1 || true
   rm -rf "${RUN_ROOT}"
 }
 trap cleanup EXIT
 
-mkdir -p "${OUT_DIR}" "${CARGO_UPPER}" "${CARGO_WORK}" "${PNPM_UPPER}" "${PNPM_WORK}" \
-  "${PROBE_SRC}" "${PROBE_UPPER}" "${PROBE_WORK}" "${CACHE_RO_MNT}" "${PNPM_RO_MNT}"
+mkdir -p "${OUT_DIR}" "${CARGO_REG_UPPER}" "${CARGO_REG_WORK}" "${CARGO_GIT_UPPER}" "${CARGO_GIT_WORK}" \
+  "${PNPM_UPPER}" "${PNPM_WORK}" "${PROBE_SRC}" "${PROBE_UPPER}" "${PROBE_WORK}" \
+  "${CARGO_REG_MNT}" "${CARGO_GIT_MNT}" "${PNPM_RO_MNT}"
 
 add_tmpfs_mask_if_external() {
   local p="$1"
@@ -114,6 +120,7 @@ build_extra_mask_tmpfs() {
   EXTRA_MASK_TMPFS=()
   add_tmpfs_mask_if_external "${HOME:-}"
   add_tmpfs_mask_if_external "${CORTEX_HOME:-}"
+  add_tmpfs_mask_if_external "${CARGO_HOME_RO:-}"
   if [ -n "${HOME:-}" ]; then
     add_tmpfs_mask_if_external "${HOME}/.config/opencode"
     add_tmpfs_mask_if_external "${HOME}/.pi"
@@ -184,9 +191,12 @@ run_bwrap_kernel_overlay() {
     --dir /home/probe --overlay-src "${PROBE_SRC}" --overlay "${PROBE_UPPER}" "${PROBE_WORK}" /home/probe/ov \
     /bin/true >/dev/null 2>&1 || return 1
 
-  local cache_bind_args=()
-  if [ -d "${CARGO_HOME_RO}" ]; then
-    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}" --overlay "${CARGO_UPPER}" "${CARGO_WORK}" /home/cortex/.cargo)
+  local cache_bind_args=(--dir /home/cortex/.cargo)
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}/registry" --overlay "${CARGO_REG_UPPER}" "${CARGO_REG_WORK}" /home/cortex/.cargo/registry)
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}/git" --overlay "${CARGO_GIT_UPPER}" "${CARGO_GIT_WORK}" /home/cortex/.cargo/git)
   fi
   if [ -d "${PNPM_STORE_RO}" ]; then
     cache_bind_args+=(--overlay-src "${PNPM_STORE_RO}" --overlay "${PNPM_UPPER}" "${PNPM_WORK}" /home/cortex/.local/share/pnpm/store)
@@ -203,10 +213,14 @@ run_fuse_overlay_bwrap() {
   [ -c /dev/fuse ] || return 1
   [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 1
 
-  local cache_bind_args=()
-  if [ -d "${CARGO_HOME_RO}" ]; then
-    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO},upperdir=${CARGO_UPPER},workdir=${CARGO_WORK}" "${CACHE_RO_MNT}" || return 1
-    cache_bind_args+=(--bind "${CACHE_RO_MNT}" /home/cortex/.cargo)
+  local cache_bind_args=(--dir /home/cortex/.cargo)
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/registry,upperdir=${CARGO_REG_UPPER},workdir=${CARGO_REG_WORK}" "${CARGO_REG_MNT}" || return 1
+    cache_bind_args+=(--bind "${CARGO_REG_MNT}" /home/cortex/.cargo/registry)
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/git,upperdir=${CARGO_GIT_UPPER},workdir=${CARGO_GIT_WORK}" "${CARGO_GIT_MNT}" || return 1
+    cache_bind_args+=(--bind "${CARGO_GIT_MNT}" /home/cortex/.cargo/git)
   fi
   if [ -d "${PNPM_STORE_RO}" ]; then
     fuse-overlayfs -o "lowerdir=${PNPM_STORE_RO},upperdir=${PNPM_UPPER},workdir=${PNPM_WORK}" "${PNPM_RO_MNT}" || return 1
@@ -232,11 +246,12 @@ elif [ "${CI:-false}" = "true" ] && [ "${CI_EPHEMERAL}" -eq 1 ]; then
     exit 77
   fi
   EPH_HOME="${RUN_ROOT}/eph-home"
-  mkdir -p "${EPH_HOME}" "${OUT_DIR}" "${RUN_ROOT}/scip-target"
-  if [ -d "${CARGO_HOME_RO}" ]; then
-    cp -a "${CARGO_HOME_RO}" "${EPH_HOME}/.cargo"
-  else
-    mkdir -p "${EPH_HOME}/.cargo"
+  mkdir -p "${EPH_HOME}/.cargo" "${OUT_DIR}" "${RUN_ROOT}/scip-target"
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    cp -a "${CARGO_HOME_RO}/registry" "${EPH_HOME}/.cargo/registry"
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    cp -a "${CARGO_HOME_RO}/git" "${EPH_HOME}/.cargo/git"
   fi
   if [ -d "${PNPM_STORE_RO}" ]; then
     mkdir -p "${EPH_HOME}/.local/share/pnpm"
