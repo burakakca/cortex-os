@@ -329,22 +329,42 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
             let activation_note = match platform {
                 ServicePlatform::MacOsLaunchd => {
                     let uid = crate::ipc::current_euid();
+                    let domain_service = format!("gui/{uid}/{MACOS_LAUNCHD_LABEL}");
+                    let domain = format!("gui/{uid}");
                     let plist = units[0].path.display().to_string();
                     let _ = Command::new("launchctl")
-                        .args(["bootout", &format!("gui/{uid}/{MACOS_LAUNCHD_LABEL}")])
+                        .args(["bootout", &domain_service])
                         .output();
+                    // `launchctl bootout` tears down asynchronously; wait briefly for the
+                    // previous job to unload before calling `bootstrap` (avoids EIO / exit 5).
+                    for _ in 0..10 {
+                        let still_loaded = Command::new("launchctl")
+                            .args(["print", &domain_service])
+                            .output()
+                            .is_ok_and(|o| o.status.success());
+                        if !still_loaded {
+                            break;
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(100));
+                    }
                     if fs::symlink_metadata(&socket_path)
                         .is_ok_and(|m| m.file_type().is_socket())
                     {
                         let _ = fs::remove_file(&socket_path);
                     }
-                    match Command::new("launchctl")
-                        .args(["bootstrap", &format!("gui/{uid}"), &plist])
-                        .output()
-                    {
+                    let mut boot = Command::new("launchctl")
+                        .args(["bootstrap", &domain, &plist])
+                        .output();
+                    if matches!(&boot, Ok(o) if !o.status.success()) {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        boot = Command::new("launchctl")
+                            .args(["bootstrap", &domain, &plist])
+                            .output();
+                    }
+                    match boot {
                         Ok(o) if o.status.success() => "launchd service bootstrapped".to_string(),
                         Ok(o) => format!(
-                            "wrote plist; run `launchctl bootstrap gui/{uid} {plist}` manually ({})",
+                            "wrote plist; run `launchctl bootstrap {domain} {plist}` manually ({})",
                             String::from_utf8_lossy(&o.stderr).trim()
                         ),
                         Err(e) => format!("wrote plist; launchctl invocation skipped ({e})"),
