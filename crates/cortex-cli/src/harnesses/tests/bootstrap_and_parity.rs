@@ -608,3 +608,123 @@ fn v36_f22_pre_tool_matchers_gate_secret_read_tools_and_doc08_accepts_superset_o
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v37_p1b_cursor_opencode_pi_session_id_and_unsafe_read_tokens() {
+    use crate::commands::hooks::extract_verified_hook_session_id;
+    use crate::harnesses::cursor::{
+        normalize_cursor_before_shell_payload, normalize_cursor_pre_tool_use_payload,
+    };
+    use crate::harnesses::stop_gate::{
+        snapshot_working_tree_tier1_violation_details,
+        snapshot_working_tree_tier1_violation_details_with_session,
+    };
+    use std::process::Command;
+
+    let tmp = temp_test_dir("v37-p1b-sess");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    // 1. Cursor normalizers preserve top-level `conversation_id` / `session_id` and NEVER read `tool_input`/`arguments`/`args`.
+    let shell_with_top = json!({
+        "conversation_id": "cur-conv-42",
+        "command": "git status",
+        "tool_input": { "session_id": "forged-inner" }
+    });
+    let norm_shell = normalize_cursor_before_shell_payload(&shell_with_top, &ws);
+    assert_eq!(norm_shell.get("session_id").and_then(|v| v.as_str()), Some("cur-conv-42"));
+
+    let shell_forged_only = json!({
+        "command": "git status",
+        "tool_input": { "session_id": "forged-inner" },
+        "arguments": { "session_id": "forged-args" },
+        "args": { "session_id": "forged-args2" }
+    });
+    let norm_shell_forged = normalize_cursor_before_shell_payload(&shell_forged_only, &ws);
+    assert!(norm_shell_forged.get("session_id").is_none());
+
+    let pre_with_top = json!({
+        "session_id": "cur-sess-99",
+        "tool_name": "mcp_fs_read",
+        "tool_input": { "path": "src/lib.rs", "session_id": "forged-inner" }
+    });
+    let norm_pre = normalize_cursor_pre_tool_use_payload(&pre_with_top, &ws);
+    assert_eq!(norm_pre.get("session_id").and_then(|v| v.as_str()), Some("cur-sess-99"));
+
+    for forged_payload in [
+        json!({ "tool_name": "read", "tool_input": { "path": "src/lib.rs", "session_id": "forged-1" } }),
+        json!({ "tool_name": "read", "arguments": { "path": "src/lib.rs", "session_id": "forged-2" } }),
+        json!({ "tool_name": "read", "args": { "path": "src/lib.rs", "session_id": "forged-3" } }),
+        json!({ "conversation_id": "   ", "tool_name": "read", "tool_input": { "path": "src/lib.rs" } }),
+        json!({ "session_id": "agy-default-session", "tool_name": "read", "tool_input": { "path": "src/lib.rs" } }),
+    ] {
+        let norm = normalize_cursor_pre_tool_use_payload(&forged_payload, &ws);
+        assert!(
+            norm.get("session_id").is_none(),
+            "must not forward forged/empty/sentinel session_id: {forged_payload}"
+        );
+    }
+
+    // 2. OpenCode & Pi templates include `.git` and `grants.key` in UNSAFE_READ_TOKENS and forward `session_id` in pre-tool-use and stop.
+    let oc_ts = opencode_plugin_ts(&BootstrapOptions::default()).unwrap();
+    assert!(oc_ts.contains("\".git\""));
+    assert!(oc_ts.contains("\"grants.key\""));
+    assert!(oc_ts.contains("session_id: String(input?.sessionID || \"\")"));
+    assert!(oc_ts.contains("invokeCortexHook(\"stop\", { cwd: ws, session_id: sid, stop_hook_active: stopHookActive }"));
+
+    let pi_ts = pi_extension_ts(&BootstrapOptions::default()).unwrap();
+    assert!(pi_ts.contains("\".git\""));
+    assert!(pi_ts.contains("\"grants.key\""));
+    let expected_pi_sid = "session_id: ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionId ?? event?.sessionId ?? \"\"";
+    assert_eq!(
+        pi_ts.matches(expected_pi_sid).count(),
+        3,
+        "Pi template must forward session_id in before_agent_start, tool_call, and agent_end"
+    );
+
+    // 3. `extract_verified_hook_session_id` rejects sentinels, empty strings, wildcards, control chars, and nested keys.
+    assert_eq!(
+        extract_verified_hook_session_id(&json!({ "conversation_id": "  sess-ok-1  " })).as_deref(),
+        Some("sess-ok-1")
+    );
+    for bad in [
+        json!({}),
+        json!({ "session_id": "" }),
+        json!({ "session_id": "   " }),
+        json!({ "session_id": "agy-default-session" }),
+        json!({ "session_id": "gemini-default-session" }),
+        json!({ "session_id": "default-session" }),
+        json!({ "session_id": "custom-default-session" }),
+        json!({ "session_id": "default" }),
+        json!({ "session_id": "*" }),
+        json!({ "session_id": "null" }),
+        json!({ "session_id": "undefined" }),
+        json!({ "session_id": "none" }),
+        json!({ "session_id": "sess*wild" }),
+        json!({ "session_id": "sess/slash" }),
+        json!({ "session_id": "sess\nctrl" }),
+        json!({ "tool_input": { "session_id": "nested-only" } }),
+        json!({ "arguments": { "session_id": "nested-args" } }),
+        json!({ "args": { "session_id": "nested-args2" } }),
+    ] {
+        assert_eq!(
+            extract_verified_hook_session_id(&bad),
+            None,
+            "extract_verified_hook_session_id must reject {bad}"
+        );
+    }
+
+    // 4. `snapshot_working_tree_tier1_violation_details_with_session` resolves HEAD OID cleanly and preserves Tier-1 checks.
+    assert!(Command::new("git").current_dir(&ws).args(["init", "-q"]).status().unwrap().success());
+    let _ = Command::new("git").current_dir(&ws).args(["config", "user.email", "t@example.com"]).status();
+    let _ = Command::new("git").current_dir(&ws).args(["config", "user.name", "Test"]).status();
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    assert!(Command::new("git").current_dir(&ws).args(["add", "."]).status().unwrap().success());
+    assert!(Command::new("git").current_dir(&ws).args(["commit", "-q", "-m", "init"]).status().unwrap().success());
+    assert_eq!(
+        snapshot_working_tree_tier1_violation_details_with_session(&ws, None, Some("sess-ok-1")),
+        snapshot_working_tree_tier1_violation_details(&ws, None)
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}

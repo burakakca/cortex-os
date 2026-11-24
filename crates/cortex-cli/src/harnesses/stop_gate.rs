@@ -100,6 +100,16 @@ pub fn snapshot_working_tree_tier1_violation_details(
     workspace_root: &Path,
     home_dir_opt: Option<&Path>,
 ) -> (usize, Vec<String>) {
+    snapshot_working_tree_tier1_violation_details_with_session(workspace_root, home_dir_opt, None)
+}
+
+/// Session-aware variant of [`snapshot_working_tree_tier1_violation_details`] capturing the
+/// resolved `HEAD` OID and verified top-level `session_id` for Phase 1C grant/receipt checks.
+pub fn snapshot_working_tree_tier1_violation_details_with_session(
+    workspace_root: &Path,
+    home_dir_opt: Option<&Path>,
+    session_id: Option<&str>,
+) -> (usize, Vec<String>) {
     let head_check = Command::new("git")
         .current_dir(workspace_root)
         .args(["rev-parse", "--verify", "HEAD"])
@@ -110,6 +120,11 @@ pub fn snapshot_working_tree_tier1_violation_details(
     if !hc.status.success() {
         return (0, Vec::new());
     }
+    let head_oid = String::from_utf8_lossy(&hc.stdout).trim().to_string();
+    if head_oid.is_empty() {
+        return (0, Vec::new());
+    }
+    let _ = (&head_oid, session_id);
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "cx-stop-idx-{}-{}",

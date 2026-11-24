@@ -152,6 +152,17 @@ pub(super) struct CmdMeta {
     pub(super) pipe_has_shell_interp: bool,
     pub(super) has_file_redir: bool,
     pub(super) has_heredoc: bool,
+    pub(super) is_link_op: bool,
+}
+
+fn is_cp_link_flag(tok: &str) -> bool {
+    if tok == "--link" || is_long_abbrev(tok, "--symbolic-link", 3) {
+        return true;
+    }
+    if tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2 {
+        return tok.as_bytes()[1..].iter().any(|&b| matches!(b, b's' | b'l'));
+    }
+    false
 }
 
 pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
@@ -172,6 +183,7 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
         .max()
         .map_or(0, |m| m + 1);
     let mut meta = vec![CmdMeta::default(); max_cmd];
+    let mut cp_saw_dd = vec![false; max_cmd];
     let (mut pg_min, mut pg_max) = (vec![usize::MAX; max_pg], vec![0; max_pg]);
     let (mut pg_interp, mut pg_shell, mut pg_piped) = (vec![false; max_pg], vec![false; max_pg], vec![false; max_pg]);
 
@@ -183,7 +195,19 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
             let base = cmd_base_lower(&w.assembled);
             if is_shell_interpreter(&base) { pg_shell[pg] = true; }
             if is_bypass_interpreter(&base) || is_awk_cmd(&base) || is_sed_cmd(&base) { pg_interp[pg] = true; }
+            if matches!(base.as_str(), "ln" | "link") {
+                meta[w.cmd_idx].is_link_op = true;
+            }
             meta[w.cmd_idx].cmd_base = Some(base);
+        } else if !w.is_redir_target && !w.is_fd_dup && !w.is_env_assign && !w.is_herestring_operand
+            && meta[w.cmd_idx].cmd_base.as_deref() == Some("cp")
+            && !cp_saw_dd[w.cmd_idx]
+        {
+            if w.assembled == "--" {
+                cp_saw_dd[w.cmd_idx] = true;
+            } else if is_cp_link_flag(&w.assembled) {
+                meta[w.cmd_idx].is_link_op = true;
+            }
         }
         if w.is_redir_target && !w.is_fd_dup && !is_null_device(&w.assembled) {
             meta[w.cmd_idx].has_file_redir = true;

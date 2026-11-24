@@ -93,7 +93,7 @@ function invokeCortexHook(event: string, payload: unknown, timeoutMs: number): R
 }}
 
 const READ_ONLY_TOOLS = new Set(["read", "read_file", "view_file", "grep", "glob", "find", "ls", "list", "list_dir"]);
-const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", ".git/cortex", "ws_cap.token", "snapshot.key", "dek_keyring.json", "webauthn_creds.json", ".git-credentials", ".pypirc", "*", "?", "[", "{{", "\\", "/etc", "/proc", "/root", "/var"];
+const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", ".git", ".git/cortex", "ws_cap.token", "snapshot.key", "dek_keyring.json", "grants.key", "webauthn_creds.json", ".git-credentials", ".pypirc", "*", "?", "[", "{{", "\\", "/etc", "/proc", "/root", "/var"];
 function hasUnsafeToken(s: string): boolean {{
   const low = s.toLowerCase();
   return UNSAFE_READ_TOKENS.some((t) => low.includes(t));
@@ -151,6 +151,7 @@ export const CortexOsPlugin = async ({{ directory, worktree, client }}: {{ direc
       if (isSafeReadOnlyTool(toolName, args, ws)) return;
       const reply = invokeCortexHook("pre-tool-use", {{
         cwd: ws,
+        session_id: String(input?.sessionID || ""),
         tool_name: toolName,
         tool_input: args,
       }}, 5000);
@@ -162,7 +163,7 @@ export const CortexOsPlugin = async ({{ directory, worktree, client }}: {{ direc
       if (event?.type !== "session.idle" || typeof client?.session?.prompt !== "function") return;
       const sid = String(event?.properties?.sessionID || event?.sessionID || "");
       const stopHookActive = stopActiveBySession.get(sid) === true;
-      const reply = invokeCortexHook("stop", {{ cwd: ws, stop_hook_active: stopHookActive }}, 20000);
+      const reply = invokeCortexHook("stop", {{ cwd: ws, session_id: sid, stop_hook_active: stopHookActive }}, 20000);
       if (!stopHookActive && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0 && sid) {{
         if (stopActiveBySession.size >= 256) stopActiveBySession.clear();
         stopActiveBySession.set(sid, true);

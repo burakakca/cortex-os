@@ -4,8 +4,8 @@
 #![forbid(unsafe_code)]
 
 pub use super::hooks_common::{
-    extract_hook_compaction_epoch, extract_hook_session_id, fetch_hook_recall_xml,
-    fetch_hook_recall_xml_with_epoch,
+    extract_hook_compaction_epoch, extract_hook_session_id, extract_verified_hook_session_id,
+    fetch_hook_recall_xml, fetch_hook_recall_xml_with_epoch,
 };
 pub use super::hooks_ext::{run_hook_cursor_cli, run_hook_opencode_cli, run_hook_pi_cli};
 
@@ -76,10 +76,16 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                 StdinJsonRead::Empty => decide_stop_action_with_details("", false, 0, &[]),
                 StdinJsonRead::Ok(payload) => {
                     let ws_opt = agy_workspace_from_payload(&payload);
+                    let session_id = extract_verified_hook_session_id(&payload);
                     maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "agy-default-session", args.socket, args.db);
                     let term = payload.get("terminationReason").and_then(Value::as_str).unwrap_or("");
                     let cont = is_continuation_active(&payload);
-                    let (violations, details) = snapshot_tier1_if_active(cont || term != "NO_TOOL_CALL", ws_opt.as_deref(), home_opt.as_deref());
+                    let (violations, details) = snapshot_tier1_if_active(
+                        cont || term != "NO_TOOL_CALL",
+                        ws_opt.as_deref(),
+                        home_opt.as_deref(),
+                        session_id.as_deref(),
+                    );
                     decide_stop_action_with_details(term, cont, violations, &details)
                 }
             };
@@ -122,10 +128,16 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
                 StdinJsonRead::Empty => decide_after_agent_action_with_details(false, false, 0, &[]),
                 StdinJsonRead::Ok(payload) => {
                     let ws_opt = effective_gemini_workspace(payload.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf);
+                    let session_id = extract_verified_hook_session_id(&payload);
                     maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "gemini-default-session", args.socket, args.db);
                     let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
                     let cont = is_continuation_active(&payload);
-                    let (violations, details) = snapshot_tier1_if_active(stop_active || cont, ws_opt.as_deref(), home_opt.as_deref());
+                    let (violations, details) = snapshot_tier1_if_active(
+                        stop_active || cont,
+                        ws_opt.as_deref(),
+                        home_opt.as_deref(),
+                        session_id.as_deref(),
+                    );
                     decide_after_agent_action_with_details(stop_active, cont, violations, &details)
                 }
             };

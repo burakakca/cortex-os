@@ -17,6 +17,7 @@ pub use crate::harnesses::guard_core::{
 };
 pub use crate::harnesses::stop_gate::{
     decide_stop_action, decide_stop_action_with_details, format_tier1_diagnostic_suffix,
-    snapshot_working_tree_tier1_violation_details, snapshot_working_tree_tier1_violations,
-    StopHookDecision, MAX_STOP_DIAGNOSTIC_ITEMS,
+    snapshot_working_tree_tier1_violation_details,
+    snapshot_working_tree_tier1_violation_details_with_session,
+    snapshot_working_tree_tier1_violations, StopHookDecision, MAX_STOP_DIAGNOSTIC_ITEMS,
 };

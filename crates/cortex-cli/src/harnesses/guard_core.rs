@@ -198,7 +198,14 @@ fn check_shell_command(cmd_str: &str, tool_name: &str, ctx: &PathContext<'_>) ->
             format!("POLICY_TAMPER_DETECTED: [rule=guard.shell.home-env-ref] shell command references a protected $HOME governance or secret directory ('{shown}'). Do NOT attempt workarounds; ask the human user to run the command in their terminal."),
         ));
     }
-    if let Some(hit) = scan.target_hit {
+    if scan.target_hits_overflow {
+        return Some(PreToolUseDecision::deny_with_diag(
+            "guard.shell.max-targets-exceeded",
+            scan.first_target_hit().map(|h| h.matched_token.clone()),
+            format!("POLICY_TAMPER_DETECTED: [rule=guard.shell.max-targets-exceeded] command '{tool_name}' exceeds maximum protected target hit capacity. Do NOT attempt workarounds; stop and ask the human user to run the required command in their terminal."),
+        ));
+    }
+    if let Some(hit) = scan.first_target_hit().cloned() {
         let shown = truncate_token(&hit.matched_token);
         let detail = match hit.rule_id {
             "guard.shell.malformed-syntax" => format!("contains malformed or unclosed shell quoting ('{shown}')"),

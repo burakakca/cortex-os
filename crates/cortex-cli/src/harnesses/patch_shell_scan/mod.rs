@@ -9,7 +9,7 @@ mod deobfuscate;
 mod governance_bypass;
 mod home_env;
 mod payload_and_patch;
-mod protected_targets;
+pub(crate) mod protected_targets;
 mod shell_lexer;
 mod shell_quotes;
 

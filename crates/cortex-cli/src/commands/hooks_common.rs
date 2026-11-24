@@ -12,7 +12,10 @@ use crate::harnesses::stateless_fallback::{
     build_stateless_offline_xml_fallback_deduped_with_epoch, format_drift_notice_once_for_workspace,
     format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
 };
-use crate::hook_agy::snapshot_working_tree_tier1_violation_details;
+use crate::hook_agy::{
+    snapshot_working_tree_tier1_violation_details,
+    snapshot_working_tree_tier1_violation_details_with_session,
+};
 use crate::ipc::{
     resolve_client_egress_mode, resolve_default_socket_path, ClientConnectOptions,
     HookConnectError, IpcClient,
@@ -51,6 +54,32 @@ pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
             .filter(|s| !s.is_empty())
     })
     .map(ToOwned::to_owned)
+}
+
+fn is_verified_session_id(s: &str) -> bool {
+    if s.is_empty() || s.len() > 512 {
+        return false;
+    }
+    if s.chars().any(|c| c.is_control() || matches!(c, '*' | '?' | '/' | '\\')) {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    !matches!(
+        low.as_str(),
+        "agy-default-session"
+            | "gemini-default-session"
+            | "default-session"
+            | "default"
+            | "null"
+            | "undefined"
+            | "none"
+    ) && !low.ends_with("-default-session")
+}
+
+/// Extract a verified top-level harness `session_id` / `conversation_id`,
+/// rejecting empty strings, control/wildcard characters, and sentinel defaults (`TM-21`).
+pub fn extract_verified_hook_session_id(payload: &Value) -> Option<String> {
+    extract_hook_session_id(payload).filter(|s| is_verified_session_id(s))
 }
 
 fn parse_nonzero_epoch_value(v: &Value) -> Option<String> {
@@ -317,11 +346,14 @@ pub(super) fn snapshot_tier1_if_active(
     skip_scan: bool,
     effective_ws: Option<&Path>,
     home_dir: Option<&Path>,
+    session_id: Option<&str>,
 ) -> (usize, Vec<String>) {
     if skip_scan {
         return (0, Vec::new());
     }
-    effective_ws.map_or((0, Vec::new()), |ws| snapshot_working_tree_tier1_violation_details(ws, home_dir))
+    effective_ws.map_or((0, Vec::new()), |ws| {
+        snapshot_working_tree_tier1_violation_details_with_session(ws, home_dir, session_id)
+    })
 }
 
 pub(crate) fn fail_closed_stop_stdin_error(
@@ -353,8 +385,14 @@ pub(crate) fn evaluate_simple_stop_stdin(
         StdinJsonRead::Empty => format_stop(false, 0, &[]),
         StdinJsonRead::Ok(payload) => {
             let ws_opt = resolve_ws(&payload);
+            let session_id = extract_verified_hook_session_id(&payload);
             let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-            let (violations, details) = snapshot_tier1_if_active(stop_active, ws_opt.as_deref(), home_opt);
+            let (violations, details) = snapshot_tier1_if_active(
+                stop_active,
+                ws_opt.as_deref(),
+                home_opt,
+                session_id.as_deref(),
+            );
             format_stop(stop_active, violations, &details)
         }
     }

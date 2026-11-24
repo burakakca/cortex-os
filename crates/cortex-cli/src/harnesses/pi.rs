@@ -80,7 +80,7 @@ function invokePiHook(event: string, payload: unknown, timeoutMs: number): Recor
 }}
 
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
-const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", ".git/cortex", "ws_cap.token", "snapshot.key", "dek_keyring.json", "webauthn_creds.json", ".git-credentials", ".pypirc", "*", "?", "[", "{{", "\\", "/etc", "/proc", "/root", "/var"];
+const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", ".git", ".git/cortex", "ws_cap.token", "snapshot.key", "dek_keyring.json", "grants.key", "webauthn_creds.json", ".git-credentials", ".pypirc", "*", "?", "[", "{{", "\\", "/etc", "/proc", "/root", "/var"];
 function hasUnsafeToken(s: string): boolean {{
   const low = s.toLowerCase();
   return UNSAFE_READ_TOKENS.some((t) => low.includes(t));
@@ -133,6 +133,7 @@ export default function cortexOsExtension(pi: any) {{
     if (isSafeReadOnlyTool(toolName, toolInput, ctx?.cwd ?? "")) return undefined;
     const reply = invokePiHook("pre-tool-use", {{
       cwd: ctx?.cwd ?? "",
+      session_id: ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionId ?? event?.sessionId ?? "",
       tool_name: toolName,
       tool_input: toolInput,
     }}, 5000);
@@ -149,6 +150,7 @@ export default function cortexOsExtension(pi: any) {{
     const active = stopHookActive || Boolean(event?.stopHookActive);
     const reply = invokePiHook("stop", {{
       cwd: ctx?.cwd ?? "",
+      session_id: ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionId ?? event?.sessionId ?? "",
       stop_hook_active: active,
     }}, 20000);
     if (!active && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0 && typeof pi?.sendUserMessage === "function") {{
