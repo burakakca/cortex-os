@@ -19,7 +19,8 @@ use crate::harnesses::io_safe::{read_regular_utf8_nofollow, verify_dir_chain_nof
 use crate::ipc::constant_time_eq;
 use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::{
-    generate_csprng_nonce_128, render_cortex_context_xml_with_report, RecallEnvelopeData,
+    generate_csprng_nonce_128, load_recall_grants_for_workspace,
+    render_cortex_context_xml_with_report, ActiveGrantItem, LoadedRecallGrants, RecallEnvelopeData,
     RecallNodeItem,
 };
 use cortex_core::{
@@ -242,24 +243,90 @@ pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> O
     Some(selected)
 }
 
+pub(super) fn resolve_workspace_namespace_readonly(workspace: &Path) -> String {
+    if let Ok((_canon_root, token_path)) =
+        cortex_core::ipc_auth::resolve_cortex_git_token_path(workspace)
+        && let Ok(bound) = crate::ipc::resolve_logical_workspace_namespace(workspace, &token_path)
+    {
+        return bound;
+    }
+    let canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cortex-ws-fallback-v3.3:");
+    hasher.update(canon.to_string_lossy().as_bytes());
+    let hex = hasher.finalize().to_hex();
+    format!("ws:{}", &hex.as_str()[..32])
+}
+
+pub(super) fn is_offline_subagent_process(origin_trace_override: Option<&str>) -> bool {
+    let override_trace = origin_trace_override.is_some_and(|s| !s.trim().is_empty());
+    let env_trace = std::env::var("CORTEX_ORIGIN_TRACE_ID")
+        .ok()
+        .is_some_and(|s| !s.trim().is_empty());
+    override_trace || env_trace || crate::grants::check_non_subagent_for_grant_use().is_err()
+}
+
+pub(super) fn load_stateless_recall_grants(
+    ws: &Path,
+    session_id: Option<&str>,
+    now_unix: u64,
+    grants_dir_override: Option<&Path>,
+    home_override: Option<&Path>,
+    origin_trace_override: Option<&str>,
+) -> LoadedRecallGrants {
+    if is_offline_subagent_process(origin_trace_override) {
+        return LoadedRecallGrants::default();
+    }
+    let grants_dir = match grants_dir_override {
+        Some(d) => d.to_path_buf(),
+        None => match crate::grants::resolve_strict_grants_dir() {
+            Ok(d) => d,
+            Err(_) => return LoadedRecallGrants::default(),
+        },
+    };
+    let ws_ns = resolve_workspace_namespace_readonly(ws);
+    let home_dir = home_override
+        .map(Path::to_path_buf)
+        .or_else(crate::commands::common::resolve_home_dir_opt);
+    load_recall_grants_for_workspace(
+        &grants_dir,
+        ws,
+        &ws_ns,
+        session_id,
+        home_dir.as_deref(),
+        now_unix,
+    )
+}
+
 pub(super) fn render_stateless_fallback_xml_with_report(
     candidates: Vec<RecallNodeItem>,
-) -> Option<(String, Vec<String>)> {
+    active_grants: Vec<ActiveGrantItem>,
+) -> Option<(String, Vec<String>, Vec<String>)> {
     let nonce = generate_csprng_nonce_128().ok()?;
-    let env_data = RecallEnvelopeData { active_nodes: candidates, ..RecallEnvelopeData::default() };
+    let env_data = RecallEnvelopeData {
+        active_nodes: candidates,
+        active_grants,
+        ..RecallEnvelopeData::default()
+    };
     let report = render_cortex_context_xml_with_report(&nonce, &env_data, 800).ok()?;
-    if report.rendered_active_uids.is_empty() {
+    if report.rendered_active_uids.is_empty() && report.rendered_grant_ids.is_empty() {
         return None;
     }
     Some((
         format!("{STATELESS_OFFLINE_BANNER}\n{}", report.xml),
         report.rendered_active_uids,
+        report.rendered_grant_ids,
     ))
 }
 
-/// Build a compact `<cortex_context_<nonce>>` XML snapshot from `_genesis/constitution.yaml` and
-/// verified stamped ADR `.md` files (`O_NOFOLLOW`, `0` SQLite opens).
+/// Build a compact `<cortex_context_<nonce>>` XML snapshot from `_genesis/constitution.yaml`,
+/// verified stamped ADR `.md` files, and verified active grants (`O_NOFOLLOW`, `0` SQLite opens).
 pub fn build_stateless_offline_xml_fallback(workspace_root: &Path, query: &str) -> Option<String> {
-    let candidates = collect_stateless_fallback_candidates(workspace_root, query)?;
-    render_stateless_fallback_xml_with_report(candidates).map(|(xml, _)| xml)
+    let candidates = collect_stateless_fallback_candidates(workspace_root, query).unwrap_or_default();
+    let now_unix = crate::grants::current_unix_secs();
+    let grants = load_stateless_recall_grants(workspace_root, None, now_unix, None, None, None);
+    if candidates.is_empty() && grants.active.is_empty() {
+        return None;
+    }
+    render_stateless_fallback_xml_with_report(candidates, grants.active).map(|(xml, _, _)| xml)
 }

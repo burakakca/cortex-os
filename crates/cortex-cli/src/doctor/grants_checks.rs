@@ -1,0 +1,220 @@
+//! `DOC-12` ("Scoped Access Grants Audit") strictly read-only, zero-model preflight check
+//! (`ADR-0002`, `TM-24`, `TM-29`, `TM-30`).
+//!
+//! Guarantees:
+//! - Strictly `StatelessZeroModel` (`heavy_inits == 0`): opens ZERO SQLite databases.
+//! - Strictly read-only: creates ZERO files or directories in `workspace` or `$CORTEX_HOME`.
+//! - Fails closed (`status = "fail"`, `EXIT 78` `GRANT_STORE_TAMPERED`) on ANY directory/file
+//!   permission violation, symlink (`O_NOFOLLOW`), foreign UID, `BLAKE3_keyed` MAC failure, or
+//!   `epoch.lock` rollback mismatch.
+//! - Surfaces active or overdue `--permanent` standing grants with `status = "warn"` (`EXIT 0`)
+//!   and exact `cortex grant review <ID>` / `cortex grant revoke <ID>` remediation commands.
+
+#![forbid(unsafe_code)]
+
+use crate::commands::common::resolve_workspace_namespace;
+use crate::doctor::{DoctorCheckResult, DoctorOptions};
+use crate::exit_codes::CanonicalExitCode;
+use crate::grants::{audit_grants_store_readonly, current_unix_secs};
+use cortex_core::grants::{
+    ActiveGrant, GrantDuration, GrantStatus, is_grant_currently_valid, is_standing_grant_overdue,
+};
+use std::path::Path;
+
+#[derive(Debug, Clone)]
+pub struct Doc12Result {
+    pub summary_label: String,
+    pub active_grants: usize,
+    pub standing_grants: usize,
+    pub overdue_standing_grants: usize,
+    pub check: DoctorCheckResult,
+}
+
+fn is_grant_active_for_audit(g: &ActiveGrant, now_unix: u64) -> bool {
+    let sid_opt = match &g.duration {
+        GrantDuration::Session { session_id, .. } => Some(session_id.as_str()),
+        _ => None,
+    };
+    is_grant_currently_valid(g, now_unix, sid_opt)
+}
+
+/// Evaluate `DOC-12` ("Scoped Access Grants Audit") at deterministic timestamp `now_unix`.
+pub fn run_doc12_access_grants_check(
+    workspace: &Path,
+    cortex_home: &Path,
+    now_unix: u64,
+    first_failure: &mut Option<(CanonicalExitCode, String)>,
+) -> Doc12Result {
+    let grants_dir = cortex_home.join("grants");
+    let workspace_ns = resolve_workspace_namespace(workspace, None);
+
+    match audit_grants_store_readonly(&grants_dir, &workspace_ns) {
+        Ok(None) => Doc12Result {
+            summary_label: "ok".to_string(),
+            active_grants: 0,
+            standing_grants: 0,
+            overdue_standing_grants: 0,
+            check: DoctorCheckResult {
+                id: "DOC-12".to_string(),
+                title: "Scoped Access Grants Audit".to_string(),
+                status: "ok".to_string(),
+                detail: "0 active grants; grant store not initialized (clean baseline)".to_string(),
+                remediation: None,
+            },
+        },
+        Err(err) => {
+            let msg = format!("GRANT_STORE_TAMPERED: {err}");
+            if first_failure
+                .as_ref()
+                .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
+            {
+                *first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
+            }
+            Doc12Result {
+                summary_label: "fail".to_string(),
+                active_grants: 0,
+                standing_grants: 0,
+                overdue_standing_grants: 0,
+                check: DoctorCheckResult {
+                    id: "DOC-12".to_string(),
+                    title: "Scoped Access Grants Audit".to_string(),
+                    status: "fail".to_string(),
+                    detail: msg,
+                    remediation: Some(
+                        "Inspect `$CORTEX_HOME/grants/` permissions (0700 dir / 0600 files), symlinks, and MAC integrity, or remove `$CORTEX_HOME/grants/` to reset to strict default-deny."
+                            .to_string(),
+                    ),
+                },
+            }
+        }
+        Ok(Some(None)) => Doc12Result {
+            summary_label: "ok".to_string(),
+            active_grants: 0,
+            standing_grants: 0,
+            overdue_standing_grants: 0,
+            check: DoctorCheckResult {
+                id: "DOC-12".to_string(),
+                title: "Scoped Access Grants Audit".to_string(),
+                status: "ok".to_string(),
+                detail: "verified grant store (active_grants=0, standing=0, overdue_standing=0)"
+                    .to_string(),
+                remediation: None,
+            },
+        },
+        Ok(Some(Some(snap))) => {
+            let mut active_grants = 0usize;
+            let mut standing_entries: Vec<(&ActiveGrant, bool)> = Vec::new();
+
+            for g in &snap.grants {
+                if g.status != GrantStatus::Active {
+                    continue;
+                }
+                if matches!(g.duration, GrantDuration::Standing { .. }) {
+                    let overdue = is_standing_grant_overdue(g, now_unix);
+                    if !overdue && is_grant_active_for_audit(g, now_unix) {
+                        active_grants += 1;
+                    }
+                    standing_entries.push((g, overdue));
+                } else if is_grant_active_for_audit(g, now_unix) {
+                    active_grants += 1;
+                }
+            }
+
+            // Sort overdue standing grants first so remediation surfaces urgent renewals first.
+            standing_entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.grant_id.cmp(&b.0.grant_id)));
+
+            let standing_count = standing_entries.len();
+            let overdue_count = standing_entries.iter().filter(|(_, ov)| *ov).count();
+
+            if standing_count > 0 {
+                let summary_label = if overdue_count > 0 {
+                    "warn_standing_overdue"
+                } else {
+                    "warn_standing"
+                };
+                let previews: Vec<String> = standing_entries
+                    .iter()
+                    .take(6)
+                    .map(|(g, ov)| {
+                        let next_rev = match &g.duration {
+                            GrantDuration::Standing { next_review_at, .. } => next_review_at.as_str(),
+                            _ => "unknown",
+                        };
+                        if *ov {
+                            format!(
+                                "{} [OVERDUE next_review={} target={}]",
+                                g.grant_id,
+                                next_rev,
+                                g.target.display_summary()
+                            )
+                        } else {
+                            format!(
+                                "{} [next_review={} target={}]",
+                                g.grant_id,
+                                next_rev,
+                                g.target.display_summary()
+                            )
+                        }
+                    })
+                    .collect();
+                let remediations: Vec<String> = standing_entries
+                    .iter()
+                    .take(4)
+                    .map(|(g, _)| {
+                        format!(
+                            "`cortex grant review {}` or `cortex grant revoke {}`",
+                            g.grant_id, g.grant_id
+                        )
+                    })
+                    .collect();
+                Doc12Result {
+                    summary_label: summary_label.to_string(),
+                    active_grants,
+                    standing_grants: standing_count,
+                    overdue_standing_grants: overdue_count,
+                    check: DoctorCheckResult {
+                        id: "DOC-12".to_string(),
+                        title: "Scoped Access Grants Audit".to_string(),
+                        status: "warn".to_string(),
+                        detail: format!(
+                            "active_grants={active_grants}, standing={standing_count}, overdue_standing={overdue_count}; standing_grants=[{}]",
+                            previews.join(", ")
+                        ),
+                        remediation: Some(format!(
+                            "Review or revoke standing grants: {}",
+                            remediations.join("; ")
+                        )),
+                    },
+                }
+            } else {
+                Doc12Result {
+                    summary_label: "ok".to_string(),
+                    active_grants,
+                    standing_grants: 0,
+                    overdue_standing_grants: 0,
+                    check: DoctorCheckResult {
+                        id: "DOC-12".to_string(),
+                        title: "Scoped Access Grants Audit".to_string(),
+                        status: "ok".to_string(),
+                        detail: format!(
+                            "verified grant store (active_grants={active_grants}, standing=0, overdue_standing=0)"
+                        ),
+                        remediation: None,
+                    },
+                }
+            }
+        }
+    }
+}
+
+pub(crate) fn run_doc12_for_options(
+    opts: &DoctorOptions,
+    first_failure: &mut Option<(CanonicalExitCode, String)>,
+) -> Doc12Result {
+    run_doc12_access_grants_check(
+        &opts.workspace,
+        &opts.cortex_home,
+        current_unix_secs(),
+        first_failure,
+    )
+}

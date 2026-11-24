@@ -122,9 +122,9 @@ impl Sha256Hasher {
 
 fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
     let mut w = [0u32; 64];
-    for i in 0..16 {
-        let off = i * 4;
-        w[i] = u32::from_be_bytes([block[off], block[off + 1], block[off + 2], block[off + 3]]);
+    let (chunks, _) = block.as_chunks::<4>();
+    for (slot, chunk) in w[..16].iter_mut().zip(chunks) {
+        *slot = u32::from_be_bytes(*chunk);
     }
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
@@ -461,13 +461,13 @@ fn ensure_private_dir_nofollow_0700(dir: &Path) -> Result<(), ToolchainInstallEr
     if let Some(parent) = dir.parent() {
         if !parent.as_os_str().is_empty() && !parent.exists() {
             ensure_private_dir_nofollow_0700(parent)?;
-        } else if let Ok(pmeta) = fs::symlink_metadata(parent) {
-            if pmeta.file_type().is_symlink() {
-                return Err(ToolchainInstallError::PolicyTamper(format!(
-                    "refusing symlinked toolchain parent directory `{}`",
-                    parent.display()
-                )));
-            }
+        } else if let Ok(pmeta) = fs::symlink_metadata(parent)
+            && pmeta.file_type().is_symlink()
+        {
+            return Err(ToolchainInstallError::PolicyTamper(format!(
+                "refusing symlinked toolchain parent directory `{}`",
+                parent.display()
+            )));
         }
     }
 
@@ -766,13 +766,13 @@ fn fetch_artifact_to_temp(
 }
 
 fn copy_local_regular_file(src: &Path, dst: &Path) -> Result<(), ToolchainInstallError> {
-    if let Ok(meta) = fs::symlink_metadata(src) {
-        if meta.file_type().is_symlink() {
-            return Err(ToolchainInstallError::PolicyTamper(format!(
-                "refusing symlinked local archive `{}`",
-                src.display()
-            )));
-        }
+    if let Ok(meta) = fs::symlink_metadata(src)
+        && meta.file_type().is_symlink()
+    {
+        return Err(ToolchainInstallError::PolicyTamper(format!(
+            "refusing symlinked local archive `{}`",
+            src.display()
+        )));
     }
     let mut in_opts = OpenOptions::new();
     in_opts
@@ -935,13 +935,13 @@ fn materialize_verified_archive(
 }
 
 fn write_executable_0700(dst: &Path, bytes: &[u8]) -> Result<(), ToolchainInstallError> {
-    if let Ok(meta) = fs::symlink_metadata(dst) {
-        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-            return Err(ToolchainInstallError::PolicyTamper(format!(
-                "refusing non-regular binary destination `{}`",
-                dst.display()
-            )));
-        }
+    if let Ok(meta) = fs::symlink_metadata(dst)
+        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
+    {
+        return Err(ToolchainInstallError::PolicyTamper(format!(
+            "refusing non-regular binary destination `{}`",
+            dst.display()
+        )));
     }
     let mut opts = OpenOptions::new();
     opts.write(true)

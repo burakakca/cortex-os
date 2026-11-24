@@ -1,6 +1,6 @@
 ---
 name: cortex-diagnostics
-description: Troubleshooting CORTEX-OS agent setups including exit status 127, offline cortex serve UDS socket fallback, cortex service background activation, cortex upgrade template drift, and cortex doctor DOC-01..DOC-11 checks.
+description: Troubleshooting CORTEX-OS agent setups including exit status 127, offline cortex serve UDS socket fallback, cortex service background activation, cortex upgrade template drift, and cortex doctor DOC-01..DOC-12 checks.
 ---
 
 # CORTEX-OS Diagnostics & Environment Troubleshooting
@@ -25,9 +25,13 @@ description: Troubleshooting CORTEX-OS agent setups including exit status 127, o
   ```
 - `DOC-10` also passively surfaces pending unstamped `PROVISIONAL` ADRs in `docs/adr/`.
 
-## 4. Canonical `cortex doctor` (`DOC-01..DOC-11`) Exit Codes
+## 4. Scoped Access Grants Audit (`DOC-12`)
+- `DOC-12` audits `$CORTEX_HOME/grants/` (`0700` dir / `0600` files), `grants.key` `BLAKE3_keyed` MAC integrity, expired or overdue standing (`--permanent`) grants (`> 90d` review horizon), and `HEAD`-bound `Stop` receipts.
+- Ask the human user to inspect or maintain grants in `/dev/tty` via `cortex grant list`, `cortex grant review`, `cortex grant revoke <ID>`, or `cortex grant prune`.
+
+## 5. Canonical `cortex doctor` (`DOC-01..DOC-12`) Exit Codes
 - `64`: Shallow clone (`.git/shallow` -> `git fetch --unshallow`) or invalid configuration.
 - `71`: Nested macOS XNU Seatbelt detected; run SCIP via `cortex serve`.
 - `74`: `toolchains.lock.json` `SHA-256` mismatch (`DOC-05`).
 - `77`: Linux `bwrap` / `OverlayFS` sandbox prerequisite missing (`DOC-03`).
-- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, or `DOC-09` third-party MCP tool-poisoning / pin mismatch.
+- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, `DOC-09` third-party MCP tool-poisoning / pin mismatch, or `DOC-12` tampered grant MAC / permissions.

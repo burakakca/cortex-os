@@ -435,10 +435,10 @@ pub fn run_sync_shred_cli_impl(
         Err(e) => return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync shred keyring load failed: {e}")),
     };
     let shredded_local = kr.shred_dek(&key_id);
-    if shredded_local {
-        if let Err(e) = kr.save_0600_nofollow(&kp) {
-            return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync shred keyring save failed: {e}"));
-        }
+    if shredded_local
+        && let Err(e) = kr.save_0600_nofollow(&kp)
+    {
+        return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync shred keyring save failed: {e}"));
     }
     let client = match RelayClient::new(relay_url, resolve_relay_token(token_opt)) {
         Ok(c) => c,

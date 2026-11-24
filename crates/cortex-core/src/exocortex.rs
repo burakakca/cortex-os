@@ -1,6 +1,6 @@
 //! Cognitive Genesis (`_genesis/constitution.yaml`, `< 50 KB` loader, `12`-dilemma calibration)
-//! and Exocortex Core (`steelman_challenge`, `teach_rule` with `origin_trace_id` subagent lock
-//! + `PROMOTE_TEACH_RULE` HITL quarantine, `human_decide`, and `socratic_explain` ZPD bridge)
+//! and Exocortex Core (`steelman_challenge`, `teach_rule` with `origin_trace_id` subagent lock +
+//! `PROMOTE_TEACH_RULE` HITL quarantine, `human_decide`, and `socratic_explain` ZPD bridge)
 //! implementing `AC-03.1`, `AC-03.2`, and `AC-03.3` (§5.1–§5.2).
 
 use crate::db::{
@@ -373,13 +373,13 @@ impl Constitution {
         }
 
         let final_path = genesis_dir.join("constitution.yaml");
-        if let Ok(meta) = fs::symlink_metadata(&final_path) {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    "_genesis/constitution.yaml must not be a symlink",
-                ));
-            }
+        if let Ok(meta) = fs::symlink_metadata(&final_path)
+            && meta.file_type().is_symlink()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "_genesis/constitution.yaml must not be a symlink",
+            ));
         }
 
         let yaml_bytes = self.to_yaml_string();
@@ -585,15 +585,15 @@ pub fn calibrate_constitution_from_answers(
             });
         }
     }
-    if answers[5] != 0 {
-        if let Some(gw) = base.expertise_map.guardian_watch.get_mut(0) {
-            gw.sensitivity = "MODERATE".to_string();
-        }
+    if answers[5] != 0
+        && let Some(gw) = base.expertise_map.guardian_watch.get_mut(0)
+    {
+        gw.sensitivity = "MODERATE".to_string();
     }
-    if answers[9] != 0 {
-        if let Some(gw) = base.expertise_map.guardian_watch.get_mut(1) {
-            gw.sensitivity = "MODERATE".to_string();
-        }
+    if answers[9] != 0
+        && let Some(gw) = base.expertise_map.guardian_watch.get_mut(1)
+    {
+        gw.sensitivity = "MODERATE".to_string();
     }
 
     base
@@ -821,7 +821,7 @@ impl TeachRuleError {
     pub fn into_io_error(self) -> io::Error {
         match self {
             Self::PermissionDenied(msg) => io::Error::new(io::ErrorKind::PermissionDenied, msg),
-            Self::Storage(e) => io::Error::new(io::ErrorKind::Other, e.to_string()),
+            Self::Storage(e) => io::Error::other(e.to_string()),
             Self::Io(e) => e,
         }
     }

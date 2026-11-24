@@ -517,10 +517,12 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
     let bin_blake3 = blake3::hash(&bin_bytes).to_hex().to_string();
 
     let shutdown = Arc::new(AtomicBool::new(false));
-    let mut cfg = DaemonConfig::default();
-    cfg.socket_path = sock_path.clone();
-    cfg.expected_build_hash = bin_blake3;
-    cfg.local_endpoint_verified = false; // fail-closed `cloud_llm`
+    let cfg = DaemonConfig {
+        socket_path: sock_path.clone(),
+        expected_build_hash: bin_blake3,
+        local_endpoint_verified: false, // fail-closed `cloud_llm`
+        ..DaemonConfig::default()
+    };
 
     let backend =
         Arc::new(CortexCoreBackend::new(Arc::clone(&engine)).with_home_dir(fake_home.clone()));

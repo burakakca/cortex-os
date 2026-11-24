@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::commands::hooks_common::extract_verified_hook_session_id;
 use crate::harnesses::git_hooks::render_cursor_adr_mdc;
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, PreToolUseDecision};
 use crate::harnesses::io_safe::{
@@ -182,40 +183,19 @@ fn format_cursor_permission_decision(decision: &PreToolUseDecision, default_msg:
     }
 }
 
-pub fn evaluate_cursor_before_shell_json(
-    payload: &Value,
-    fallback_workspace: Option<&Path>,
-    home_dir_opt: Option<&Path>,
-) -> Value {
-    let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
-    let roots = extract_cursor_workspace_roots(payload);
-    let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
-        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor beforeShellExecution payload";
-        return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
-    };
-    let normalized = json!({
+pub(crate) fn normalize_cursor_before_shell_payload(payload: &Value, ws: &Path) -> Value {
+    let mut normalized = json!({
         "cwd": ws.to_string_lossy(),
         "tool_name": "beforeShellExecution",
         "tool_input": payload
     });
-    let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
-    format_cursor_permission_decision(
-        &decision,
-        "POLICY_TAMPER_DETECTED: shell command blocked by CORTEX-OS governance hook",
-    )
+    if let Some(sid) = extract_verified_hook_session_id(payload) {
+        normalized["session_id"] = Value::String(sid);
+    }
+    normalized
 }
 
-pub fn evaluate_cursor_pre_tool_use_json(
-    payload: &Value,
-    fallback_workspace: Option<&Path>,
-    home_dir_opt: Option<&Path>,
-) -> Value {
-    let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
-    let roots = extract_cursor_workspace_roots(payload);
-    let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
-        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor preToolUse/beforeMCPExecution payload";
-        return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
-    };
+pub(crate) fn normalize_cursor_pre_tool_use_payload(payload: &Value, ws: &Path) -> Value {
     let tool_name = payload
         .get("tool_name")
         .or_else(|| payload.get("toolName"))
@@ -237,11 +217,48 @@ pub fn evaluate_cursor_pre_tool_use_json(
         Value::String(ref s) => serde_json::from_str::<Value>(s).unwrap_or(raw_input),
         other => other,
     };
-    let normalized = json!({
+    let mut normalized = json!({
         "cwd": ws.to_string_lossy(),
         "tool_name": tool_name,
         "tool_input": tool_input
     });
+    if let Some(sid) = extract_verified_hook_session_id(payload) {
+        normalized["session_id"] = Value::String(sid);
+    }
+    normalized
+}
+
+pub fn evaluate_cursor_before_shell_json(
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+) -> Value {
+    let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+    let roots = extract_cursor_workspace_roots(payload);
+    let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
+        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor beforeShellExecution payload";
+        return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
+    };
+    let normalized = normalize_cursor_before_shell_payload(payload, ws);
+    let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
+    format_cursor_permission_decision(
+        &decision,
+        "POLICY_TAMPER_DETECTED: shell command blocked by CORTEX-OS governance hook",
+    )
+}
+
+pub fn evaluate_cursor_pre_tool_use_json(
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+) -> Value {
+    let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
+    let roots = extract_cursor_workspace_roots(payload);
+    let Some(ws) = effective_cursor_workspace(stdin_cwd, &roots).or(fallback_workspace) else {
+        let msg = "POLICY_TAMPER_DETECTED: missing workspace `cwd`/`workspace_roots` in Cursor preToolUse/beforeMCPExecution payload";
+        return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
+    };
+    let normalized = normalize_cursor_pre_tool_use_payload(payload, ws);
     let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
     format_cursor_permission_decision(
         &decision,

@@ -135,10 +135,9 @@ fn compile_single_rule_value(
     if let Some(rule_type) = map
         .get(serde_yaml::Value::String("type".to_string()))
         .and_then(|v| v.as_str())
+        && rule_type.eq_ignore_ascii_case("scip_path_assertion")
     {
-        if rule_type.eq_ignore_ascii_case("scip_path_assertion") {
-            return Ok(None);
-        }
+        return Ok(None);
     }
 
     // Must contain `rule` and `language` to be an `ast-grep` rule definition.
@@ -434,16 +433,15 @@ pub(crate) fn extract_function_name_from_node<D: Doc>(node: &Node<'_, D>) -> Opt
     // Arrow function or function expression assigned to `const myFn = (...) => {}`
     if let Some(parent) = node.parent() {
         let pk = parent.kind();
-        if pk == "variable_declarator" || pk == "pair" || pk == "assignment_expression" {
-            if let Some(lhs) = parent
+        if (pk == "variable_declarator" || pk == "pair" || pk == "assignment_expression")
+            && let Some(lhs) = parent
                 .field("name")
                 .or_else(|| parent.field("key"))
                 .or_else(|| parent.field("left"))
-            {
-                let t = lhs.text().trim().to_string();
-                if !t.is_empty() {
-                    return Some(t);
-                }
+        {
+            let t = lhs.text().trim().to_string();
+            if !t.is_empty() {
+                return Some(t);
             }
         }
     }
@@ -451,10 +449,10 @@ pub(crate) fn extract_function_name_from_node<D: Doc>(node: &Node<'_, D>) -> Opt
 }
 
 fn find_enclosing_function_name<D: Doc>(matched_node: &Node<'_, D>) -> Option<String> {
-    if is_function_like_kind(&matched_node.kind()) {
-        if let Some(n) = extract_function_name_from_node(matched_node) {
-            return Some(n);
-        }
+    if is_function_like_kind(&matched_node.kind())
+        && let Some(n) = extract_function_name_from_node(matched_node)
+    {
+        return Some(n);
     }
     for anc in matched_node.ancestors() {
         if is_function_like_kind(&anc.kind()) {
@@ -711,11 +709,11 @@ pub fn verify_blind_dual_agent_synthesis(
             ));
         }
     }
-    if let Some(obs) = suite.observed_description.as_deref() {
-        if obs.trim() != desc {
-            pattern_blindness_verified = false;
-            reasons.push("blind_tester observed_description does not match producer blind_rule_description".to_string());
-        }
+    if let Some(obs) = suite.observed_description.as_deref()
+        && obs.trim() != desc
+    {
+        pattern_blindness_verified = false;
+        reasons.push("blind_tester observed_description does not match producer blind_rule_description".to_string());
     }
 
     let globals = GlobalRules::<SupportLang>::default();
@@ -884,10 +882,10 @@ pub fn verify_and_stage_blind_synthesized_rule(
 
     let slug = sanitize_synthesized_rule_slug(&report.rule_id)?;
     let cortex_dir = workspace_root.join(".cortex");
-    if let Ok(meta) = fs::symlink_metadata(&cortex_dir) {
-        if meta.file_type().is_symlink() {
-            return Err("refusing to stage rule under symlinked .cortex directory".to_string());
-        }
+    if let Ok(meta) = fs::symlink_metadata(&cortex_dir)
+        && meta.file_type().is_symlink()
+    {
+        return Err("refusing to stage rule under symlinked .cortex directory".to_string());
     }
     let rules_dir = cortex_dir.join("rules");
     fs::DirBuilder::new()

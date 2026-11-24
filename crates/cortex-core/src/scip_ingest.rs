@@ -693,9 +693,9 @@ fn derive_display_name(symbol: &str, explicit_display: &str) -> String {
         return truncate_utf8_bytes(symbol, 512);
     }
     // Extract trailing identifier from SCIP descriptor e.g. `rust-analyzer cargo pkg 0.1.0 auth/verify_jwt().`
-    let cleaned = symbol.trim_end_matches(|c: char| matches!(c, '.' | '#' | '(' | ')' | '/' | '!'));
+    let cleaned = symbol.trim_end_matches(['.', '#', '(', ')', '/', '!']);
     let tail = cleaned
-        .rsplit(|c: char| matches!(c, '/' | '#' | ':' | ' '))
+        .rsplit(['/', '#', ':', ' '])
         .find(|seg| !seg.is_empty())
         .unwrap_or(symbol);
     truncate_utf8_bytes(tail, 512)

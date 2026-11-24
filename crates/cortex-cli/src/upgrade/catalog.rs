@@ -1,6 +1,6 @@
 //! Canonical managed template catalog sourced directly from existing Cortex SSOT constants and
-//! harness renderers, plus embedded historical (`3.5.0`) template hashes and explicit user-data
-//! boundary classification (`ADR-0001`).
+//! harness renderers, plus embedded historical (`3.5.0`, `3.6.0`) template hashes and explicit
+//! user-data boundary classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
 
@@ -101,6 +101,109 @@ pub const HISTORICAL_V350_HASHES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Static SHA-256 table of verbatim `v3.6.0` shipped workspace templates (verified against tag
+/// `v3.6.0` and exact `v3.6.0` harness renderers) so `v3.6.0 -> v3.7.0` `cortex upgrade` cleanly
+/// classifies unmodified `v3.6.0` templates as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V360_HASHES: &[(&str, &str)] = &[
+    // Antigravity plugin templates changed between v3.6.0 and v3.7.0
+    (
+        ".agents/plugins/cortex-os/plugin.json",
+        "a658a979f6ebfe01f9ce1facc308e560dfb376566b79ce36ca777f3bddf316f0",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "3036c181929d50401d57b3880f6c38cc6e0b0740f4bd16e0d6e9d08bab54880b",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "6fbbb834a31e69b7a70871aee1697203a74feb22ee21ea2ab3267fd161584e2a",
+    ),
+    (
+        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
+    ),
+    (
+        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
+    ),
+    // Root AGENTS.md & other harness rule templates changed in v3.7.0 (socratic + lean)
+    (
+        "AGENTS.md",
+        "a599f6faaea8ccea6df7144d9b9ee2ca50525b20bd6fdfe3867c12d18a23ec6d",
+    ),
+    (
+        "AGENTS.md",
+        "d62de3ae0a736461f629d96a053e40acdd866d74f37af2308877ee962c843b52",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "556cbdb700efc69c5b849f0a506760ccb6d10510bb17012fef9ad0fc1598ce96",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "40426e4bb359f44832d8023f872df60af6609b0c8f862e65a76371ebc0c98d63",
+    ),
+    (
+        ".claude/skills/cortex-workflow/SKILL.md",
+        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
+    ),
+    (
+        ".claude/skills/cortex-diagnostics/SKILL.md",
+        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "34dcad8bf11937f06e217a1329b678bc68afb13e46685496d4770e4c4c112d9a",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "93eea273aa7d171ae101f975b6a4d8373f5062a1ea4ea854117cd2c853684f11",
+    ),
+    // OpenCode plugin & skills changed between v3.6.0 and v3.7.0 (default + oss-contributor)
+    (
+        ".opencode/plugins/cortex-os.ts",
+        "7dfa90309a725b07d34b62c3655c22bd991437aefea350e2cb2ac74a2df8edfa",
+    ),
+    (
+        ".opencode/plugins/cortex-os.ts",
+        "f208caf9d09df69e65859d9faba03e00e334e0413100689b40990e446c6babb2",
+    ),
+    (
+        ".opencode/skills/cortex-workflow/SKILL.md",
+        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
+    ),
+    (
+        ".opencode/skills/cortex-diagnostics/SKILL.md",
+        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
+    ),
+    // Pi extension & skills changed between v3.6.0 and v3.7.0 (default + oss-contributor)
+    (
+        ".pi/extensions/cortex-os.ts",
+        "582f684e88adcf72908a65b0a52fbcb62324fd30823d39db38c93c5201b215e1",
+    ),
+    (
+        ".pi/extensions/cortex-os.ts",
+        "57061b5764f88753c87c111a7069e6b61077e1eaa85e6cc1fa2a1d3f75c58ab2",
+    ),
+    (
+        ".pi/skills/cortex-workflow/SKILL.md",
+        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
+    ),
+    (
+        ".pi/skills/cortex-diagnostics/SKILL.md",
+        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
+    ),
+    // Gemini Legacy rules changed in v3.7.0 (socratic + lean)
+    (
+        ".gemini/GEMINI.md",
+        "bdc3f3c8ea3301c6e4ac52d38bec3b8efbc6a479b15d347e37aa47134189a011",
+    ),
+    (
+        ".gemini/GEMINI.md",
+        "d5c54e7eb4ebd99e4e85fa35773cc9908e9863b8cba28510032a0e0963966cb8",
+    ),
+];
+
 /// Render the exact `v3.5.0` Antigravity `hooks.json` (pre-read-matcher) for `--adopt` and 3-way base matching.
 fn render_v350_antigravity_hooks_json() -> String {
     let val = json!({
@@ -165,16 +268,24 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-/// Build the full historical template lookup table (`3.5.0`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`, `3.6.0`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V350_HASHES
+    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V360_HASHES
         .iter()
         .map(|(rel_path, sha)| HistoricalTemplateRecord {
             rel_path,
-            version: "3.5.0",
+            version: "3.6.0",
             sha256: sha,
             base_content: None,
         })
+        .chain(HISTORICAL_V350_HASHES.iter().map(|(rel_path, sha)| {
+            HistoricalTemplateRecord {
+                rel_path,
+                version: "3.5.0",
+                sha256: sha,
+                base_content: None,
+            }
+        }))
         .collect();
 
     // Attach rendered `3.5.0` base text for Antigravity hooks.json and add Claude/Gemini `3.5.0` bases.
@@ -222,6 +333,11 @@ pub fn match_historical_template(
             if h.eq_ignore_ascii_case(&lower) {
                 return Some((ver.clone(), base_opt.clone()));
             }
+        }
+    }
+    for (p, h) in HISTORICAL_V360_HASHES {
+        if *p == rel_path && *h == lower {
+            return Some(("3.6.0".to_string(), None));
         }
     }
     for (p, h) in HISTORICAL_V350_HASHES {

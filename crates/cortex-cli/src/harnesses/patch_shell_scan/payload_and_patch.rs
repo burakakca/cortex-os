@@ -79,7 +79,12 @@ fn parse_patch_unified_hunk_counts(line: &str) -> Option<(usize, usize)> {
     Some((parse_patch_hunk_range_count(old_spec)?, parse_patch_hunk_range_count(new_spec)?))
 }
 
-fn push_patch_path(paths: &mut Vec<String>, hdr: &str, allow_p1_strip: bool) {
+fn push_patch_path(
+    paths: &mut Vec<String>,
+    hdr: &str,
+    allow_p1_strip: bool,
+    ws_root_opt: Option<&std::path::Path>,
+) {
     let trimmed = hdr.trim();
     if trimmed.is_empty() || trimmed == "/dev/null" {
         return;
@@ -87,9 +92,13 @@ fn push_patch_path(paths: &mut Vec<String>, hdr: &str, allow_p1_strip: bool) {
     if !paths.iter().any(|p| p == trimmed) {
         paths.push(trimmed.to_string());
     }
-    // Check `-p1` stripped path for ANY non-absolute `prefix/rest` on unified diff headers
-    // (`--- `, `+++ `, `diff --git `) while keeping `*** Update File: ...` unstripped (`allow_p1_strip = false`).
+    // Check `-p1` stripped path for non-absolute `prefix/rest` on unified diff headers
+    // (`--- `, `+++ `, `diff --git `) ONLY when the raw path does not exist on disk,
+    // while keeping `*** Update File: ...` unstripped (`allow_p1_strip = false`).
+    let raw_exists_on_disk = !trimmed.starts_with(['/', '~'])
+        && ws_root_opt.is_some_and(|ws| std::fs::symlink_metadata(ws.join(trimmed)).is_ok());
     if allow_p1_strip
+        && !raw_exists_on_disk
         && !trimmed.starts_with(['/', '~'])
         && let Some((_, rest)) = trimmed.split_once('/')
         && !rest.is_empty()
@@ -102,6 +111,22 @@ fn push_patch_path(paths: &mut Vec<String>, hdr: &str, allow_p1_strip: bool) {
 /// Extract hunk-aware file target paths from unified diff / patch payloads.
 /// Denies quoted `"..."` path headers fail-closed (`POLICY_TAMPER_DETECTED`).
 pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String>, &'static str> {
+    extract_unified_patch_target_paths_inner(patch_text, None)
+}
+
+/// Workspace-aware variant of [`extract_unified_patch_target_paths`] that strips `-p1` (`a/` / `b/` / etc.)
+/// prefixes ONLY when the raw header path does not exist on disk in `ws_root`.
+pub(crate) fn extract_unified_patch_target_paths_for_ws(
+    patch_text: &str,
+    ws_root: &std::path::Path,
+) -> Result<Vec<String>, &'static str> {
+    extract_unified_patch_target_paths_inner(patch_text, Some(ws_root))
+}
+
+fn extract_unified_patch_target_paths_inner(
+    patch_text: &str,
+    ws_root_opt: Option<&std::path::Path>,
+) -> Result<Vec<String>, &'static str> {
     let mut paths = Vec::new();
     let (mut rem_old, mut rem_new) = (0usize, 0usize);
     let lines: Vec<&str> = patch_text
@@ -144,9 +169,9 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
                     "POLICY_TAMPER_DETECTED: quoted file path header in unified patch/diff is forbidden. Do NOT attempt workarounds; ask the human user to apply governance changes in their terminal.",
                 );
             }
-            push_patch_path(&mut paths, hdr, true);
+            push_patch_path(&mut paths, hdr, true, ws_root_opt);
             if let Some(first_tok) = hdr.split_whitespace().next() && first_tok != hdr.trim() {
-                push_patch_path(&mut paths, first_tok, true);
+                push_patch_path(&mut paths, first_tok, true, ws_root_opt);
             }
             continue;
         }
@@ -157,13 +182,13 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
                 );
             }
             if let Some((left, right)) = rest.split_once(" b/") {
-                push_patch_path(&mut paths, left, true);
-                push_patch_path(&mut paths, right, true);
+                push_patch_path(&mut paths, left, true, ws_root_opt);
+                push_patch_path(&mut paths, right, true, ws_root_opt);
             } else {
                 let mut parts = rest.split_whitespace();
                 if let (Some(left), Some(right), None) = (parts.next(), parts.next(), parts.next()) {
-                    push_patch_path(&mut paths, left, true);
-                    push_patch_path(&mut paths, right, true);
+                    push_patch_path(&mut paths, left, true, ws_root_opt);
+                    push_patch_path(&mut paths, right, true, ws_root_opt);
                 }
             }
             continue;
@@ -178,7 +203,7 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
                         "POLICY_TAMPER_DETECTED: quoted file path header in patch metadata is forbidden. Do NOT attempt workarounds; ask the human user to apply governance changes in their terminal.",
                     );
                 }
-                push_patch_path(&mut paths, rest, false);
+                push_patch_path(&mut paths, rest, false, ws_root_opt);
             }
         }
     }
@@ -186,12 +211,7 @@ pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String
 }
 
 fn strip_file_uri_prefix(s: &str) -> &str {
-    let trimmed = s.trim();
-    if trimmed.len() >= 7 && trimmed[..7].eq_ignore_ascii_case("file://") {
-        &trimmed[7..]
-    } else {
-        trimmed
-    }
+    cortex_core::grants::strip_file_uri_prefix(s)
 }
 
 fn looks_like_leaf_path(s: &str) -> bool {
@@ -209,7 +229,8 @@ fn looks_like_leaf_path(s: &str) -> bool {
             low.as_str(),
             "agents.md" | "claude.md" | "gemini.md" | "opencode.json" | "opencode.jsonc"
                 | "policy.lock.json" | "toolchains.lock.json" | "gemini-extension.json"
-                | "ws_cap.token" | "snapshot.key" | "dek_keyring.json" | "webauthn_creds.json"
+                | "ws_cap.token" | "snapshot.key" | "grants.key" | "dek_keyring.json"
+                | "webauthn_creds.json"
         )
 }
 

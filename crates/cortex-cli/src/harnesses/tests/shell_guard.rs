@@ -288,9 +288,9 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
         r#"echo "=== PROFILES/ADAPTERS ===" && ls -la scripts/"#,
         "git diff -- scripts/",
         "git log -p -n 2 -- profiles/",
+        "git branch --show-current",
+        "git stash list",
         "cat AGENTS.md",
-        r#"git commit -m "update profiles/ and AGENTS.md""#,
-        r#"git commit -am "update profiles/ and AGENTS.md""#,
         "echo $((10 / 2))",
         "sed -n '/foo/p' src/lib.rs",
         "sed -n -l 80 '/foo/p' src/lib.rs",
@@ -308,6 +308,23 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
             dec.decision, "allow",
             "false positive on benign UX command: {ok_cmd} (got {dec:?})"
         );
+    }
+
+    // Commit messages mentioning protected paths must NOT trigger false-positive path hits,
+    // and only require a Tier-2A `GitLocalWrite` grant (`ADR-0002`, `TM-15`).
+    for commit_cmd in [
+        r#"git commit -m "update profiles/ and AGENTS.md""#,
+        r#"git commit -am "update profiles/ and AGENTS.md""#,
+    ] {
+        assert_eq!(
+            find_protected_shell_command_target(commit_cmd, &ws, Some(&home)),
+            None,
+            "commit message must not trigger protected-path hit: {commit_cmd}"
+        );
+        let dec = eval_cmd(commit_cmd);
+        assert_eq!(dec.decision, "deny");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.git.local-write"));
+        assert!(dec.reason.unwrap_or_default().contains("ACCESS_GRANT_REQUIRED"));
     }
 
     let _ = fs::remove_dir_all(&tmp);
@@ -919,6 +936,122 @@ fn v36_p3_skill_validators_and_multiline_python_inline_script_ux() {
         let dec = eval_cmd(bad_cmd);
         assert_eq!(dec.decision, "deny", "must deny: {bad_cmd} (got {dec:?})");
     }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
+    use crate::harnesses::patch_shell_scan::protected_targets::MAX_SHELL_TARGET_HITS;
+    use crate::harnesses::patch_shell_scan::{
+        ScanIntent, parse_shell_command, scan_shell_targets_and_checks,
+    };
+    use crate::harnesses::path_policy::PathContext;
+
+    let tmp = temp_test_dir("v37-p1b-scan");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    let ctx = PathContext::new(&ws, Some(&home));
+
+    // 1. Multiple hits in one command are ALL collected (never masked behind hit #1).
+    let parsed_multi = parse_shell_command("bash scripts/deploy.sh && cat ~/.ssh/id_rsa");
+    let scan_multi = scan_shell_targets_and_checks(&parsed_multi, &ctx);
+    assert!(!scan_multi.target_hits_overflow);
+    assert!(
+        scan_multi.target_hits.iter().any(|h| {
+            h.matched_token == "scripts/deploy.sh"
+                && h.intent == ScanIntent::WriteOrExec
+                && h.non_grantable_reason.is_none()
+        }),
+        "missing scripts/deploy.sh in {:?}",
+        scan_multi.target_hits
+    );
+    assert!(
+        scan_multi.target_hits.iter().any(|h| {
+            h.matched_token == "~/.ssh/id_rsa"
+                && h.intent == ScanIntent::ReadOnly
+                && h.non_grantable_reason.is_none()
+        }),
+        "missing ~/.ssh/id_rsa in {:?}",
+        scan_multi.target_hits
+    );
+
+    let parsed_brace = parse_shell_command("rm {scripts/deploy.sh,~/.ssh/id_rsa}");
+    let scan_brace = scan_shell_targets_and_checks(&parsed_brace, &ctx);
+    assert!(scan_brace.target_hits.iter().any(|h| h.matched_token == "scripts/deploy.sh"));
+    assert!(scan_brace.target_hits.iter().any(|h| h.matched_token == "~/.ssh/id_rsa"));
+
+    let parsed_py_multi = parse_shell_command("python3 -c \"open('scripts/deploy.sh'); open('.env')\"");
+    let scan_py_multi = scan_shell_targets_and_checks(&parsed_py_multi, &ctx);
+    assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == "scripts/deploy.sh" && h.non_grantable_reason == Some("inline_script")));
+    assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == ".env" && h.non_grantable_reason == Some("inline_script")));
+
+    // 2. Bounded 64-hit capacity + fail-closed overflow flag.
+    let exact_64 = format!(
+        "cat {}",
+        (1..=MAX_SHELL_TARGET_HITS).map(|i| format!(".env.{i}")).collect::<Vec<_>>().join(" ")
+    );
+    let scan_64 = scan_shell_targets_and_checks(&parse_shell_command(&exact_64), &ctx);
+    assert_eq!(scan_64.target_hits.len(), MAX_SHELL_TARGET_HITS);
+    assert!(!scan_64.target_hits_overflow);
+
+    let over_65 = format!(
+        "cat {}",
+        (1..=MAX_SHELL_TARGET_HITS + 1).map(|i| format!(".env.{i}")).collect::<Vec<_>>().join(" ")
+    );
+    let scan_65 = scan_shell_targets_and_checks(&parse_shell_command(&over_65), &ctx);
+    assert_eq!(scan_65.target_hits.len(), MAX_SHELL_TARGET_HITS);
+    assert!(scan_65.target_hits_overflow);
+    let over_payload = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": { "name": "run_command", "args": { "CommandLine": over_65 } }
+    });
+    let over_dec = evaluate_pre_tool_use_payload(&over_payload, None, Some(&home));
+    assert_eq!(over_dec.decision, "deny");
+    assert_eq!(over_dec.rule_id.as_deref(), Some("guard.shell.max-targets-exceeded"));
+
+    // 3. Hardlink / symlink creation operations tag every hit with `non_grantable_reason = Some("link_op_forbidden")`.
+    for link_cmd in [
+        "ln -s ~/.ssh/id_rsa .github/workflows/rust-ci.yml",
+        "ln ~/.ssh/id_rsa ~/docs/key.txt",
+        "link scripts/deploy.sh copy.sh",
+        "cp -s ~/.ssh/id_rsa local.txt",
+        "cp ~/.ssh/id_rsa local.txt --symbolic-link",
+        "cp -l scripts/deploy.sh copy.sh",
+        "python3 -c \"import os; os.link('scripts/deploy.sh', 'copy.sh')\"",
+        "python3 -c \"import os; os.symlink('/etc/passwd', '.github/workflows/rust-ci.yml')\"",
+        "node -e \"fs.linkSync('.env', 'copy.env')\"",
+        "node -e \"fs.symlinkSync('scripts/deploy.sh', 'copy.sh')\"",
+        "node -e \"fs.promises.link('.env', 'copy.env')\"",
+        "node -e \"fs.promises.symlink('scripts/deploy.sh', 'copy.sh')\"",
+    ] {
+        let scan = scan_shell_targets_and_checks(&parse_shell_command(link_cmd), &ctx);
+        assert!(!scan.target_hits.is_empty(), "expected hits for link command: {link_cmd}");
+        assert!(
+            scan.target_hits.iter().all(|h| h.non_grantable_reason == Some("link_op_forbidden")),
+            "expected link_op_forbidden on all hits for `{link_cmd}`, got {:?}",
+            scan.target_hits
+        );
+    }
+
+    // 4. Non-grantable reasons for eval_tainted, malformed syntax, and max depth.
+    let scan_eval = scan_shell_targets_and_checks(&parse_shell_command("eval \"cat scripts/deploy.sh\""), &ctx);
+    assert!(scan_eval.target_hits.iter().any(|h| h.matched_token == "scripts/deploy.sh" && h.non_grantable_reason == Some("eval_tainted")));
+
+    let scan_malformed = scan_shell_targets_and_checks(&parse_shell_command("echo 'unclosed"), &ctx);
+    assert!(scan_malformed.target_hits.iter().any(|h| h.rule_id == "guard.shell.malformed-syntax" && h.non_grantable_reason == Some("malformed_syntax")));
+
+    let scan_depth = scan_shell_targets_and_checks(
+        &parse_shell_command(r#"sh -c "sh -c 'sh -c \"sh -c '\''sh -c ls'\''\"'""#),
+        &ctx,
+    );
+    assert!(scan_depth.target_hits.iter().any(|h| h.rule_id == "guard.shell.max-depth-exceeded" && h.non_grantable_reason == Some("max_depth_exceeded")));
+
+    let scan_glob = scan_shell_targets_and_checks(&parse_shell_command("cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}"), &ctx);
+    assert!(scan_glob.target_hits.iter().any(|h| h.rule_id == "guard.shell.obfuscated-glob" && h.non_grantable_reason == Some("obfuscated_glob")));
 
     let _ = fs::remove_dir_all(&tmp);
 }

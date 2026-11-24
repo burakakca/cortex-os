@@ -116,6 +116,10 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                 args.json,
             )
         }
+        Commands::Grant(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            crate::grants::run_grant_cli(args)
+        }
         Commands::Adr(args) => {
             if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
                 let _ = heavy_gate.get_or_try_init(|| Ok(()));

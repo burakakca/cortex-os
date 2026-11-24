@@ -1,7 +1,7 @@
 # CORTEX-OS Integrations, CI Governance, and Isolation Guide
 
-- **Document Scope:** 5 First-Class Agent Harnesses (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**), Gemini CLI Retirement & `--target gemini-legacy`, Managed `.git/hooks` (`--git-hooks`), Non-Destructive `cortex upgrade` (`.cortex/managed.lock.json`), Universal `AGENTS.md` + 3 `SKILL.md` Bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 & Sharded Tier 2 `RISK-019-SCIP`), `SCIP` OS Sandboxes & Devcontainer Templates, `cortex orchestrate` Meta-Harness (`--worktree`, `--from-sarif`, `--resume`, `--redact-secrets`), `cortex service` Socket Activation & Self-Hosted Services (`cortex relay serve`, `cortex ui`), and `DOC-01..DOC-11` Diagnostics
-- **Product / Schema Version:** `v3.6.0` (`schema=3.3.0-FINAL`)
+- **Document Scope:** 5 First-Class Agent Harnesses (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**), Gemini CLI Retirement & `--target gemini-legacy`, Managed `.git/hooks` (`--git-hooks`), Non-Destructive `cortex upgrade` (`.cortex/managed.lock.json`), Universal `AGENTS.md` + 3 `SKILL.md` Bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 & Sharded Tier 2 `RISK-019-SCIP`), `SCIP` OS Sandboxes & Devcontainer Templates, `cortex orchestrate` Meta-Harness (`--worktree`, `--from-sarif`, `--resume`, `--redact-secrets`), `cortex service` Socket Activation & Self-Hosted Services (`cortex relay serve`, `cortex ui`), and `DOC-01..DOC-12` Diagnostics
+- **Product / Schema Version:** `v3.7.0` (`schema=3.3.0-FINAL`)
 - **Navigation:** [Home (`README.md`)](../README.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
 
 ---
@@ -31,7 +31,7 @@ cortex bootstrap --target antigravity
 ```
 
 Generated layout (`.agents/plugins/cortex-os/`):
-1. **`.agents/plugins/cortex-os/plugin.json`:** Plugin manifest (`name: "cortex-os"`, `version: "3.6.0"`, `suggestedPrompts`).
+1. **`.agents/plugins/cortex-os/plugin.json`:** Plugin manifest (`name: "cortex-os"`, `version: "3.7.0"`, `suggestedPrompts`).
 2. **`.agents/plugins/cortex-os/mcp_config.json`:** `mcpServers.cortex-os` (`command: "cortex"`, `args: ["mcp-stdio"]`, `env: {"CORTEX_EGRESS_MODE": "cloud_llm"}`).
 3. **`.agents/plugins/cortex-os/hooks.json`:** Placed directly at plugin root (timeouts in **seconds**):
    - `PreInvocation` (`timeout: 5`) -> `cortex hook-agy pre-invocation`
@@ -83,7 +83,7 @@ cortex bootstrap --target opencode
 
 Generated layout:
 - **`opencode.json`:** Uses `"$schema": "https://opencode.ai/config.json"`, registers `"mcp": { "cortex-os": { "type": "local", "command": ["cortex", "mcp-stdio"], "environment": { "CORTEX_EGRESS_MODE": "cloud_llm" } } }`, and loads `"plugin": ["./.opencode/plugins/cortex-os.ts"]`.
-- **`.opencode/plugins/cortex-os.ts`:** TypeScript plugin bridging `tool.execute.before` to `cortex hook-opencode pre-tool-use`, plus session start (`pre-invocation`) and completion (`stop`) hooks.
+- **`.opencode/plugins/cortex-os.ts`:** TypeScript plugin bridging `tool.execute.before` to `cortex hook-opencode pre-tool-use` (forwarding verified `session_id` and syncing `UNSAFE_READ_TOKENS` including `.git` and `grants.key`), plus session start (`pre-invocation`) and completion (`stop`) hooks.
 - **`.opencode/skills/cortex-{workflow,adr-and-decisions,diagnostics}/SKILL.md`:** Progressive-disclosure skill bundles.
 - **Protected Paths:** `opencode.json`, `opencode.jsonc`, `.opencode/**`, and `~/.config/opencode` are locked against agent tampering (`EXIT 78`).
 
@@ -97,7 +97,7 @@ cortex bootstrap --target pi
 
 Generated layout:
 - **`.pi/mcp.json`:** `cortex-os` `mcp-stdio` entry with `CORTEX_EGRESS_MODE = "cloud_llm"`.
-- **`.pi/extensions/cortex-os.ts`:** Pi extension registering `pi.on("before_agent_start")` (`cortex hook-pi before-agent`), `pi.on("tool_call")` gating `bash`/`write`/`edit`/MCP calls (`cortex hook-pi pre-tool-use`), and `pi.on("agent_end")` (`cortex hook-pi stop`).
+- **`.pi/extensions/cortex-os.ts`:** Pi extension registering `pi.on("before_agent_start")` (`cortex hook-pi before-agent`), `pi.on("tool_call")` gating `bash`/`write`/`edit`/MCP calls (`cortex hook-pi pre-tool-use`, forwarding verified `session_id` and guarding `.git` and `grants.key` in `UNSAFE_READ_TOKENS`), and `pi.on("agent_end")` (`cortex hook-pi stop`).
 - **`.pi/skills/cortex-{workflow,adr-and-decisions,diagnostics}/SKILL.md`:** Progressive-disclosure skill bundles.
 - **Protected Paths:** `.pi/**` and `~/.pi` are protected against unauthorized agent writes (`EXIT 78`).
 
@@ -193,9 +193,9 @@ Key guarantees:
 
 ---
 
-## 6. `cortex doctor` (`DOC-01..DOC-11`) Read-Only Preflight Matrix
+## 6. `cortex doctor` (`DOC-01..DOC-12`) Read-Only Preflight Matrix
 
-`cortex doctor --json` inspects eleven subsystem checks (`StatelessZeroModel`, `heavy_inits == 0`) without creating files:
+`cortex doctor --json` inspects twelve subsystem checks (`StatelessZeroModel`, `heavy_inits == 0`) without creating files:
 
 | Check ID | Audited Subsystem | Typical Exit Code | Remediation |
 | :---: | :--- | :---: | :--- |
@@ -210,3 +210,4 @@ Key guarantees:
 | **`DOC-09`** | `MCP Config Integrity, Rug-Pull Pinning & Tool-Poisoning Scan` | `78` | Audits `mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, `.gemini/settings.json`, `opencode.json`, `opencode.jsonc` (comment-stripped), and `.pi/mcp.json` via `O_NOFOLLOW`; checks `<cortex_home>/mcp_pins.json` `BLAKE3` pin digests, validates first-party `cortex mcp-stdio` specs, and flags prompt injection, Bidi/zero-width obfuscation, floating package runners, and secret-exfiltration payloads. |
 | **`DOC-10`** | `Managed Template Drift, Version Skew & Pending PROVISIONAL ADRs` | `0` *(warn)* | Compares `.cortex/managed.lock.json` and canonical templates (surface `cortex upgrade --dry-run` / `cortex upgrade` on drift, N-1 binary warning when workspace > binary, and passive reminder for unstamped `PROVISIONAL` ADRs in `docs/adr/`). |
 | **`DOC-11`** | `PATH Shadowing & Duplicate cortex Binaries` | `0` *(warn)* | Scans `PATH` for shadowed/duplicate `cortex` executables with mismatched versions so hooks and interactive shells invoke the same binary. |
+| **`DOC-12`** | `Scoped Access Grants Audit (ADR-0002)` | `0` *(warn)* / `78` *(tamper)* | Audits `$CORTEX_HOME/grants/` (`0700`/`0600` permissions), `grants.key` `BLAKE3_keyed` MAC integrity, expired or overdue standing (`--permanent`, `> 90d`) grants, and `HEAD`-bound `Stop` receipts. |

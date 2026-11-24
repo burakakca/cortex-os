@@ -210,9 +210,9 @@ pub struct ScipCallGraph {
 }
 
 fn short_display_from_symbol(symbol: &str) -> String {
-    let cleaned = symbol.trim_end_matches(|c: char| matches!(c, '.' | '#' | '(' | ')' | '/' | '!'));
+    let cleaned = symbol.trim_end_matches(['.', '#', '(', ')', '/', '!']);
     cleaned
-        .rsplit(|c: char| matches!(c, '/' | '#' | ':' | ' '))
+        .rsplit(['/', '#', ':', ' '])
         .find(|s| !s.is_empty())
         .unwrap_or(symbol)
         .to_string()
@@ -278,10 +278,10 @@ impl ScipCallGraph {
                 let (fp, sym, sl, el, rf) = row?;
                 let start_1 = (sl.max(0) as usize) + 1;
                 let end_1 = (el.max(sl).max(0) as usize) + 1;
-                if (rf as i32 & SCIP_ROLE_DEFINITION) != 0 {
-                    if let Some(n) = g.nodes.get_mut(&(fp.clone(), sym.clone())) {
-                        n.def_line = start_1;
-                    }
+                if (rf as i32 & SCIP_ROLE_DEFINITION) != 0
+                    && let Some(n) = g.nodes.get_mut(&(fp.clone(), sym.clone()))
+                {
+                    n.def_line = start_1;
                 }
                 g.occurrences_by_file
                     .entry(fp)
@@ -502,20 +502,19 @@ impl ScipCallGraph {
         let mut new_impl_links: Vec<((String, String), (String, String))> = Vec::new();
         for ((src_fp, src_sym), edges) in &mut self.outgoing {
             for edge in edges.iter_mut() {
-                if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL {
-                    if let Some(resolved_fp) = self
+                if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL
+                    && let Some(resolved_fp) = self
                         .symbol_defs
                         .get(&edge.dst_symbol)
                         .and_then(|v| v.first())
                         .map(|(f, _)| f.clone())
-                    {
-                        edge.dst_file_path = resolved_fp.clone();
-                        if edge.rel_kind == "IMPLEMENTS" {
-                            new_impl_links.push((
-                                (resolved_fp, edge.dst_symbol.clone()),
-                                (src_fp.clone(), src_sym.clone()),
-                            ));
-                        }
+                {
+                    edge.dst_file_path = resolved_fp.clone();
+                    if edge.rel_kind == "IMPLEMENTS" {
+                        new_impl_links.push((
+                            (resolved_fp, edge.dst_symbol.clone()),
+                            (src_fp.clone(), src_sym.clone()),
+                        ));
                     }
                 }
             }
@@ -745,8 +744,8 @@ fn discover_entrypoints_for_rule(
             if let (Some(pattern_str), Some(src)) = (
                 sel.pattern.as_deref().filter(|s| !s.trim().is_empty()),
                 sources_opt.and_then(|m| m.get(file_path)),
-            ) {
-                if let Some(lang) = detect_ast_language_from_path(file_path) {
+            ) && let Some(lang) = detect_ast_language_from_path(file_path)
+            {
                     let grep = lang.ast_grep(src);
                     let occs = graph.occurrences_by_file.get(file_path);
                     for m in grep.root().find_all(pattern_str) {
@@ -799,7 +798,6 @@ fn discover_entrypoints_for_rule(
                     }
                     continue;
                 }
-            }
 
             // Mode B: Pure SCIP graph mode (`--head-scip` without source blobs or `pattern` omitted)
             for ((n_fp, n_sym), node) in &graph.nodes {
@@ -809,10 +807,10 @@ fn discover_entrypoints_for_rule(
                 {
                     continue;
                 }
-                if let Some(ref sym_glob) = sel.symbol_glob {
-                    if !scip_symbol_matches_glob(sym_glob, n_fp, n_sym, &node.display_name) {
-                        continue;
-                    }
+                if let Some(ref sym_glob) = sel.symbol_glob
+                    && !scip_symbol_matches_glob(sym_glob, n_fp, n_sym, &node.display_name)
+                {
+                    continue;
                 }
                 // Skip pure guard helper definitions themselves if they match `must_reach_any`
                 let is_guard_itself = rule.must_reach_any.iter().any(|mr| {
@@ -844,11 +842,13 @@ fn evaluate_single_entrypoint(
 ) -> Vec<ScipAssertionViolation> {
     let max_hops = rule.max_hops.clamp(1, MAX_SCIP_ASSERTION_HOPS);
 
-    let mut queue: VecDeque<((String, String), usize)> = VecDeque::new();
-    let mut visited: BTreeMap<(String, String), usize> = BTreeMap::new();
+    type NodeKey = (String, String);
+    type ParentMap = BTreeMap<NodeKey, (Option<NodeKey>, String)>;
+
+    let mut queue: VecDeque<(NodeKey, usize)> = VecDeque::new();
+    let mut visited: BTreeMap<NodeKey, usize> = BTreeMap::new();
     // Parent map: `child -> (parent, rel_kind)`
-    let mut parent_map: BTreeMap<(String, String), (Option<(String, String)>, String)> =
-        BTreeMap::new();
+    let mut parent_map: ParentMap = BTreeMap::new();
 
     for seed in &ep.seed_nodes {
         if !visited.contains_key(seed) {
@@ -878,14 +878,13 @@ fn evaluate_single_entrypoint(
             reached_must_reach = true;
         }
 
-        if forbidden_hit.is_none() {
-            if let Some(mn) = rule
+        if forbidden_hit.is_none()
+            && let Some(mn) = rule
                 .must_not_reach
                 .iter()
                 .find(|mn| scip_symbol_matches_glob(&mn.symbol_glob, cur_fp, cur_sym, disp))
-            {
-                forbidden_hit = Some((cur_key.clone(), mn.symbol_glob.clone()));
-            }
+        {
+            forbidden_hit = Some((cur_key.clone(), mn.symbol_glob.clone()));
         }
 
         if hop >= max_hops {
@@ -897,10 +896,10 @@ fn evaluate_single_entrypoint(
             for edge in edges {
                 let mut next_targets = vec![(edge.dst_file_path.clone(), edge.dst_symbol.clone())];
                 // Also resolve `<external>` against `symbol_defs` if defined in another indexed file
-                if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL {
-                    if let Some(defs) = graph.symbol_defs.get(&edge.dst_symbol) {
-                        next_targets.extend(defs.iter().cloned());
-                    }
+                if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL
+                    && let Some(defs) = graph.symbol_defs.get(&edge.dst_symbol)
+                {
+                    next_targets.extend(defs.iter().cloned());
                 }
                 for next_key in next_targets {
                     if !visited.contains_key(&next_key) {
@@ -976,7 +975,7 @@ fn evaluate_single_entrypoint(
             .iter()
             .map(|s| s.symbol_glob.as_str())
             .collect();
-        let seed_step = ep.seed_nodes.first().map(|s| reconstruct_path(s)).unwrap_or_default();
+        let seed_step = ep.seed_nodes.first().map(&reconstruct_path).unwrap_or_default();
         out.push(ScipAssertionViolation {
             rule_id: rule.id.clone(),
             severity: rule.severity.clone(),
@@ -1037,14 +1036,14 @@ fn compute_graph_reverse_diff_cone(
                 .entry(dst_key)
                 .or_default()
                 .push(src_key.clone());
-            if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL {
-                if let Some(defs) = graph.symbol_defs.get(&edge.dst_symbol) {
-                    for def_key in defs {
-                        reverse_edges
-                            .entry(def_key.clone())
-                            .or_default()
-                            .push(src_key.clone());
-                    }
+            if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL
+                && let Some(defs) = graph.symbol_defs.get(&edge.dst_symbol)
+            {
+                for def_key in defs {
+                    reverse_edges
+                        .entry(def_key.clone())
+                        .or_default()
+                        .push(src_key.clone());
                 }
             }
         }

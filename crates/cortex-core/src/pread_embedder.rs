@@ -307,10 +307,10 @@ fn resolve_weights_pair_nofollow(candidate: &Path) -> Option<(PathBuf, PathBuf)>
 pub fn resolve_default_embedder_for_db_path(cortex_db_path: &Path) -> Arc<dyn Embedder> {
     if let Some(env_raw) = std::env::var_os(CORTEX_EMBED_WEIGHTS_ENV).filter(|v| !v.is_empty()) {
         let env_path = PathBuf::from(env_raw);
-        if let Some((w, t)) = resolve_weights_pair_nofollow(&env_path) {
-            if let Ok(emb) = PreadTableEmbedder::open_nofollow(&w, &t) {
-                return Arc::new(emb);
-            }
+        if let Some((w, t)) = resolve_weights_pair_nofollow(&env_path)
+            && let Ok(emb) = PreadTableEmbedder::open_nofollow(&w, &t)
+        {
+            return Arc::new(emb);
         }
     }
 
@@ -320,12 +320,11 @@ pub fn resolve_default_embedder_for_db_path(cortex_db_path: &Path) -> Arc<dyn Em
         let tc_ok = fs::symlink_metadata(&tc_dir)
             .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
             .unwrap_or(false);
-        if tc_ok {
-            if let Some((w, t)) = resolve_weights_pair_nofollow(&e5_dir) {
-                if let Ok(emb) = PreadTableEmbedder::open_nofollow(&w, &t) {
-                    return Arc::new(emb);
-                }
-            }
+        if tc_ok
+            && let Some((w, t)) = resolve_weights_pair_nofollow(&e5_dir)
+            && let Ok(emb) = PreadTableEmbedder::open_nofollow(&w, &t)
+        {
+            return Arc::new(emb);
         }
     }
 

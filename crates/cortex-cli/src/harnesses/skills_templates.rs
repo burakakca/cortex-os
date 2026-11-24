@@ -31,7 +31,7 @@ const CORE_GOVERNANCE_BODY_SOCRATIC: &str = concat!(
     "- **Protected Paths:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, `~/.cortex/**`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never add `// cortex",
     "-ignore` or `// ast-grep",
-    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|init|bootstrap|upgrade|service` or `gh pr edit` approval labels from agent shells. On any hook denial, stop immediately without workarounds and consult `cortex-workflow`, `cortex-adr-and-decisions`, or `cortex-diagnostics` skills.\n"
+    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|grant|init|bootstrap|upgrade|service` or `gh pr edit` approval labels from agent shells. For Tier-2 paths, request a scoped grant via MCP `cortex_request_access`; on any hook denial, stop without workarounds and consult `cortex-workflow`, `cortex-adr-and-decisions`, or `cortex-diagnostics`.\n"
 );
 
 const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
@@ -42,7 +42,7 @@ const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
     "- **Protected Paths:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, `~/.cortex/**`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never add `// cortex",
     "-ignore` or `// ast-grep",
-    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|init|bootstrap|upgrade|service` or `gh pr edit` approval labels from agent shells. On any hook denial, stop immediately without workarounds and consult `cortex-workflow`, `cortex-adr-and-decisions`, or `cortex-diagnostics` skills.\n"
+    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|grant|init|bootstrap|upgrade|service` or `gh pr edit` approval labels from agent shells. For Tier-2 paths, request a scoped grant via MCP `cortex_request_access`; on any hook denial, stop without workarounds and consult `cortex-workflow`, `cortex-adr-and-decisions`, or `cortex-diagnostics`.\n"
 );
 
 pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
@@ -56,7 +56,7 @@ pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
     "- **Protected Paths:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, `~/.cortex/**`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never add `// cortex",
     "-ignore` or `// ast-grep",
-    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|init|bootstrap|upgrade|service` or `gh pr edit` approval labels from agent shells. On any hook denial, stop without workarounds.\n"
+    "-ignore` without human approval, and never invoke `cortex approve|decide|adr|grant|init|bootstrap|upgrade|service` or `gh pr edit` approval labels from agent shells. For Tier-2 paths, request a scoped grant via MCP `cortex_request_access`; on any hook denial, stop without workarounds.\n"
 );
 
 pub const CLAUDE_RULES_MD: &str = concat!(
@@ -70,7 +70,7 @@ pub const CLAUDE_RULES_MD: &str = concat!(
     "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
     "-ignore` or `// ast-grep",
-    "-ignore` without human approval, and never run `cortex approve|decide|adr|init|bootstrap|upgrade|service` or `gh pr edit` bypass labels.\n"
+    "-ignore` without human approval, and never run `cortex approve|decide|adr|grant|init|bootstrap|upgrade|service` or `gh pr edit` bypass labels. For Tier-2 paths, use MCP `cortex_request_access`.\n"
 );
 
 pub const CURSOR_RULES_MDC: &str = concat!(
@@ -88,7 +88,7 @@ pub const CURSOR_RULES_MDC: &str = concat!(
     "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
     "-ignore` or `// ast-grep",
-    "-ignore` without human approval, and never run `cortex approve|decide|adr|init|bootstrap|upgrade|service` or `gh pr edit` bypass labels.\n"
+    "-ignore` without human approval, and never run `cortex approve|decide|adr|grant|init|bootstrap|upgrade|service` or `gh pr edit` bypass labels. For Tier-2 paths, use MCP `cortex_request_access`.\n"
 );
 
 pub const GEMINI_RULES_MD: &str = concat!(
@@ -102,25 +102,30 @@ pub const GEMINI_RULES_MD: &str = concat!(
     "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
     "-ignore` or `// ast-grep",
-    "-ignore` without human approval, and never run `cortex approve|decide|adr|init|bootstrap|upgrade|service` or `gh pr edit` bypass labels.\n"
+    "-ignore` without human approval, and never run `cortex approve|decide|adr|grant|init|bootstrap|upgrade|service` or `gh pr edit` bypass labels. For Tier-2 paths, use MCP `cortex_request_access`.\n"
 );
 
 pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "---\n",
     "name: cortex-workflow\n",
-    "description: CORTEX-OS governance workflow for handling PreToolUse/Stop hook denials (EXIT 78/79), staging rules via cortex_teach_rule for human /dev/tty cortex approve, and fixing Tier 1 AST violations without inline suppressions.\n",
+    "description: CORTEX-OS governance workflow for handling PreToolUse/Stop hook denials (EXIT 78/79), ADR-0002 4-Tier scoped access grants via cortex_request_access, staging rules via cortex_teach_rule for human /dev/tty cortex approve, and fixing Tier 1 AST violations without inline suppressions.\n",
     "---\n\n",
     "# CORTEX-OS Governance Workflow\n\n",
     "## 1. Zero-Workaround Rule on Hook Denials (`EXIT 78` / `79`)\n",
     "- When a tool call returns `POLICY_TAMPER_DETECTED` or `SUPPRESSION_BYPASS_REQUIRES_APPROVAL`, **STOP IMMEDIATELY**.\n",
     "- Never attempt Python/Node one-liners, shell redirections, symlinks, patches, or alternative MCP tools to bypass the guard.\n",
-    "- Explain which governance boundary was hit and ask the human user to perform the change or grant approval (`cortex:policy-approved` / `cortex:suppression-approved` on the PR) in their own terminal.\n\n",
-    "## 2. Human-in-the-Loop (`HITL`) Rule Promotion\n",
+    "- Explain which governance boundary was hit and follow the `ADR-0002` 4-Tier access model below or ask the human user to act in their own terminal.\n\n",
+    "## 2. `ADR-0002` 4-Tier Scoped Access Grants\n",
+    "- **`TIER1_CORTEX_INVARIANT` (Never Grantable):** `_genesis/**`, `.cortex/**`, `_cortex/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `$CORTEX_HOME/**`, and governance/hook configs are strictly immutable to agents.\n",
+    "- **`TIER0_MANAGED_TEMPLATE` (Managed Lifecycle):** Cortex-managed templates (`AGENTS.md`, `profiles/.srt-settings.json`, `.container-use/environment.json`, etc.) are never grantable to agents; ask the human to run `cortex upgrade` in `/dev/tty`.\n",
+    "- **`TIER2_GRANTABLE` (Scoped Human Grants):** For operational repo paths (`.github/workflows/**`, `scripts/**`, `toolchains.lock.json`, `profiles/**`) or bounded local Git writes (`GitLocalWrite`), call MCP `cortex_request_access` to stage a `PROVISIONAL` request, share the returned `request_id` / `cortex grant approve <REQ_ID>` command for human `/dev/tty` approval, and wait.\n",
+    "- **`TIER2_SENSITIVE_BREAK_GLASS` (Default-Denied Secrets/Persistence):** Non-CORTEX user secrets (`.env*`, `~/.ssh/*`, `~/.aws/*`, shell rc files) are default-denied; only an explicit single-file ephemeral human break-glass grant (`cortex grant add ... --ack-secret-risk`, short TTL, non-recursive, never `--permanent`) can authorize read/write.\n\n",
+    "## 3. Human-in-the-Loop (`HITL`) Rule Promotion\n",
     "1. Call `cortex_teach_rule` (`title`, `body`, `reversibility`) via MCP to stage the candidate as `PROVISIONAL`.\n",
     "2. Present the returned `mutation_id` to the user and ask them to run in their interactive terminal:\n",
     "   ```sh\n   cortex approve <MUTATION_ID>\n   ```\n",
-    "3. Never invoke `cortex approve`, `cortex decide`, `cortex adr`, `cortex init`, `cortex bootstrap`, or `gh pr edit --add-label` from an agent shell tool.\n\n",
-    "## 3. Loop-Free `Stop` Gate Remediation\n",
+    "3. Never invoke `cortex approve`, `cortex decide`, `cortex adr`, `cortex grant`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, or `gh pr edit --add-label` from an agent shell tool.\n\n",
+    "## 4. Loop-Free `Stop` Gate Remediation\n",
     "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
     "- Fix the code structure directly (e.g., parameterized SQL, restored auth guard); never insert inline suppression comments.\n"
 );
@@ -152,7 +157,7 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
 pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "---\n",
     "name: cortex-diagnostics\n",
-    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, offline cortex serve UDS socket fallback, cortex service background activation, cortex upgrade template drift, and cortex doctor DOC-01..DOC-11 checks.\n",
+    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, offline cortex serve UDS socket fallback, cortex service background activation, cortex upgrade template drift, and cortex doctor DOC-01..DOC-12 checks.\n",
     "---\n\n",
     "# CORTEX-OS Diagnostics & Environment Troubleshooting\n\n",
     "## 1. Fixing `exit status 127` (`cortex: command not found`) & `PATH` Shadowing (`DOC-11`)\n",
@@ -172,12 +177,15 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "  cortex upgrade\n",
     "  ```\n",
     "- `DOC-10` also passively surfaces pending unstamped `PROVISIONAL` ADRs in `docs/adr/`.\n\n",
-    "## 4. Canonical `cortex doctor` (`DOC-01..DOC-11`) Exit Codes\n",
+    "## 4. Scoped Access Grants Audit (`DOC-12`)\n",
+    "- `DOC-12` audits `$CORTEX_HOME/grants/` (`0700` dir / `0600` files), `grants.key` `BLAKE3_keyed` MAC integrity, expired or overdue standing (`--permanent`) grants (`> 90d` review horizon), and `HEAD`-bound `Stop` receipts.\n",
+    "- Ask the human user to inspect or maintain grants in `/dev/tty` via `cortex grant list`, `cortex grant review`, `cortex grant revoke <ID>`, or `cortex grant prune`.\n\n",
+    "## 5. Canonical `cortex doctor` (`DOC-01..DOC-12`) Exit Codes\n",
     "- `64`: Shallow clone (`.git/shallow` -> `git fetch --unshallow`) or invalid configuration.\n",
     "- `71`: Nested macOS XNU Seatbelt detected; run SCIP via `cortex serve`.\n",
     "- `74`: `toolchains.lock.json` `SHA-256` mismatch (`DOC-05`).\n",
     "- `77`: Linux `bwrap` / `OverlayFS` sandbox prerequisite missing (`DOC-03`).\n",
-    "- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, or `DOC-09` third-party MCP tool-poisoning / pin mismatch.\n"
+    "- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, `DOC-09` third-party MCP tool-poisoning / pin mismatch, or `DOC-12` tampered grant MAC / permissions.\n"
 );
 
 fn core_body(opts: &BootstrapOptions) -> &'static str {

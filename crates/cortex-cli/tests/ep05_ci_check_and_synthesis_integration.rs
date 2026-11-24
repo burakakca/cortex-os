@@ -1211,7 +1211,7 @@ export function eskiKullaniciSorgula(tenantId: string, userId: string, limit: nu
 "#,
     )
     .unwrap();
-    fs::write(&repo.join(".gitignore"), "çç/\n").unwrap();
+    fs::write(repo.join(".gitignore"), "çç/\n").unwrap();
     run_git(&repo, &["add", "-A"]);
     run_git(&repo, &["commit", "-m", "base with non-ASCII rule and legacy Turkish file"]);
     let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);

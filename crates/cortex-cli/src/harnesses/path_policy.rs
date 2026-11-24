@@ -167,7 +167,7 @@ pub(crate) fn is_secret_segments(segs: &[&str]) -> bool {
         let low = last.to_ascii_lowercase();
         matches!(
             low.as_str(),
-            ".env" | ".netrc" | ".npmrc" | "ws_cap.token" | "snapshot.key"
+            ".env" | ".netrc" | ".npmrc" | "ws_cap.token" | "snapshot.key" | "grants.key"
                 | "dek_keyring.json" | "webauthn_creds.json" | ".git-credentials" | ".pypirc"
         ) || (low.starts_with(".env.") && !is_env_template_filename(&low))
     })
@@ -184,6 +184,7 @@ pub(crate) fn is_protected_segments(segs: &[&str]) -> bool {
                 "gemini.md" | "agents.md" | "claude.md" | ".mcp.json" | "opencode.json"
                     | "opencode.jsonc" | "gemini-extension.json" | ".srt-settings.json"
                     | "toolchains.lock.json" | "policy.lock.json"
+                    | "com.cortex.serve.plist" | "cortex-serve.service" | "cortex-serve.socket"
             )
         })
 }
@@ -220,15 +221,26 @@ fn check_canon_abs_against_workspace<F: Fn(&[&str]) -> bool>(abs_canon: &str, ws
     seg_pred(&refs)
 }
 
+fn has_percent_encoded_path_smuggling(s: &str) -> bool {
+    let low = s.to_ascii_lowercase();
+    low.contains("%2e") || low.contains("%2f") || low.contains("%5c") || low.contains("%00")
+}
+
 fn evaluate_path_policy<F: Fn(&[&str]) -> bool>(raw_target: &str, ctx: &PathContext<'_>, seg_pred: &F) -> bool {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() || is_bare_backslash_escape(trimmed) {
         return false;
     }
-    if is_windows_drive_path(trimmed) {
+    if has_percent_encoded_path_smuggling(trimmed)
+        || cortex_core::grants::contains_confusable_path_homoglyph(trimmed)
+    {
         return true;
     }
-    let norm = trimmed.replace('\\', "/");
+    let stripped = cortex_core::grants::strip_file_uri_prefix(trimmed);
+    if is_windows_drive_path(stripped) {
+        return true;
+    }
+    let norm = stripped.replace('\\', "/");
     if norm.is_empty() {
         return false;
     }

@@ -42,10 +42,10 @@ fn strip_yaml_comment(raw: &str) -> &str {
             in_double = true;
         } else if ch == '\'' {
             in_single = true;
-        } else if ch == '#' {
-            if idx == 0 || bytes[idx - 1].is_ascii_whitespace() {
-                return &raw[..idx];
-            }
+        } else if ch == '#'
+            && (idx == 0 || bytes[idx - 1].is_ascii_whitespace())
+        {
+            return &raw[..idx];
         }
     }
     raw
@@ -219,12 +219,11 @@ fn parse_scalar(raw: &str, depth: usize) -> Result<Value, String> {
     if let Ok(u) = t.parse::<u64>() {
         return Ok(Value::Number(Number::from(u)));
     }
-    if let Ok(f) = t.parse::<f64>() {
-        if f.is_finite() {
-            if let Some(n) = Number::from_f64(f) {
-                return Ok(Value::Number(n));
-            }
-        }
+    if let Ok(f) = t.parse::<f64>()
+        && f.is_finite()
+        && let Some(n) = Number::from_f64(f)
+    {
+        return Ok(Value::Number(n));
     }
     Ok(Value::String(t.to_string()))
 }

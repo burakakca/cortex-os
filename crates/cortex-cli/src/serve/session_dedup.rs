@@ -5,7 +5,8 @@
 #![forbid(unsafe_code)]
 
 use crate::xml_envelope::{
-    CodeSymbolItem, RecallEnvelopeData, RecallNodeItem, RenderedEnvelopeReport, RevokedDecisionItem,
+    ActiveGrantItem, CodeSymbolItem, RecallEnvelopeData, RecallNodeItem, RenderedEnvelopeReport,
+    RevokedDecisionItem,
 };
 use cortex_core::estimate_bpe_tokens;
 use std::collections::{HashMap, HashSet};
@@ -113,11 +114,23 @@ fn symbol_version_tag(s: &CodeSymbolItem) -> u64 {
     ])
 }
 
-fn insert_bounded<K: Eq + Hash>(map: &mut HashMap<K, u64>, key: K, ver: u64) {
+fn grant_version_tag(g: &ActiveGrantItem) -> u64 {
+    hash_u64_nonzero(&[
+        g.grant_id.as_bytes(),
+        g.tier.as_bytes(),
+        g.cap.as_bytes(),
+        g.scope.as_bytes(),
+        g.mode.as_bytes(),
+        g.expires_at.as_deref().unwrap_or("").as_bytes(),
+        g.status.as_bytes(),
+    ])
+}
+
+fn insert_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, val: V) {
     if !map.contains_key(&key) && map.len() >= MAX_TRACKED_ITEMS_PER_SESSION {
         map.clear();
     }
-    map.insert(key, ver);
+    map.insert(key, val);
 }
 
 #[derive(Debug, Default)]
@@ -125,6 +138,7 @@ struct SessionEntry {
     sent_nodes: HashMap<String, u64>,
     sent_revoked: HashMap<String, u64>,
     sent_symbols: HashMap<(String, String), u64>,
+    sent_grants: HashMap<String, (u64, ActiveGrantItem)>,
     last_access_tick: u64,
 }
 
@@ -160,8 +174,27 @@ impl SessionDedupCache {
     pub fn filter_envelope_scoped(
         &self,
         scoped_key_opt: Option<&str>,
+        envelope: RecallEnvelopeData,
+        node_wal_seqs: &HashMap<String, u64>,
+    ) -> (RecallEnvelopeData, Option<String>, u64) {
+        let empty_inactive = HashMap::new();
+        self.filter_envelope_scoped_with_grant_deltas(
+            scoped_key_opt,
+            envelope,
+            node_wal_seqs,
+            &empty_inactive,
+        )
+    }
+
+    /// Filter unchanged items for `scoped_key_opt`, and synthesize one-shot terminal deltas
+    /// (`"consumed"` / `"expired"` / `"revoked"`) for any `grant_id` previously emitted as `"active"`
+    /// that is now absent from `envelope.active_grants`.
+    pub fn filter_envelope_scoped_with_grant_deltas(
+        &self,
+        scoped_key_opt: Option<&str>,
         mut envelope: RecallEnvelopeData,
         node_wal_seqs: &HashMap<String, u64>,
+        inactive_grants: &HashMap<String, ActiveGrantItem>,
     ) -> (RecallEnvelopeData, Option<String>, u64) {
         let Some(key) = scoped_key_opt.map(str::trim).filter(|s| !s.is_empty()) else {
             return (envelope, None, 0);
@@ -223,6 +256,39 @@ impl SessionDedupCache {
             keep
         });
 
+        let mut incoming_grant_ids = HashSet::with_capacity(envelope.active_grants.len());
+        let mut kept_grants = Vec::with_capacity(envelope.active_grants.len());
+        for grant in envelope.active_grants {
+            incoming_grant_ids.insert(grant.grant_id.clone());
+            let ver = grant_version_tag(&grant);
+            if entry
+                .sent_grants
+                .get(&grant.grant_id)
+                .is_some_and(|(prev_ver, _)| *prev_ver == ver)
+            {
+                let est = estimate_bpe_tokens(&grant.grant_id) + estimate_bpe_tokens(&grant.scope) + 16;
+                saved_tokens = saved_tokens.saturating_add(est as u64);
+            } else {
+                kept_grants.push(grant);
+            }
+        }
+        let mut synthesized_deltas: Vec<ActiveGrantItem> = Vec::new();
+        for (gid, (_prev_ver, prev_item)) in &entry.sent_grants {
+            if prev_item.status == "active" && !incoming_grant_ids.contains(gid) {
+                let delta = if let Some(inactive) = inactive_grants.get(gid) {
+                    inactive.clone()
+                } else {
+                    let mut revoked = prev_item.clone();
+                    revoked.status = "revoked".to_string();
+                    revoked
+                };
+                synthesized_deltas.push(delta);
+            }
+        }
+        synthesized_deltas.sort_by(|a, b| a.grant_id.cmp(&b.grant_id));
+        kept_grants.extend(synthesized_deltas);
+        envelope.active_grants = kept_grants;
+
         (envelope, Some(nonce), saved_tokens)
     }
 
@@ -240,12 +306,14 @@ impl SessionDedupCache {
         if report.rendered_active_uids.is_empty()
             && report.rendered_revoked_uids.is_empty()
             && report.rendered_symbols.is_empty()
+            && report.rendered_grant_ids.is_empty()
         {
             return;
         }
         let active_set: HashSet<&str> = report.rendered_active_uids.iter().map(String::as_str).collect();
         let revoked_set: HashSet<&str> = report.rendered_revoked_uids.iter().map(String::as_str).collect();
         let sym_set: HashSet<(&str, &str)> = report.rendered_symbols.iter().map(|(f, s)| (f.as_str(), s.as_str())).collect();
+        let grant_set: HashSet<&str> = report.rendered_grant_ids.iter().map(String::as_str).collect();
 
         let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         guard.clock_tick = guard.clock_tick.saturating_add(1);
@@ -279,6 +347,16 @@ impl SessionDedupCache {
                 insert_bounded(&mut entry.sent_symbols, skey, symbol_version_tag(sym));
             }
         }
+        for grant in &candidate_envelope.active_grants {
+            if grant_set.contains(grant.grant_id.as_str()) {
+                let ver = grant_version_tag(grant);
+                insert_bounded(
+                    &mut entry.sent_grants,
+                    grant.grant_id.clone(),
+                    (ver, grant.clone()),
+                );
+            }
+        }
     }
 
     /// Filter and immediately record every kept item (compatibility helper for unit tests).
@@ -295,6 +373,7 @@ impl SessionDedupCache {
                 rendered_active_uids: filtered.active_nodes.iter().map(|n| n.uid.clone()).collect(),
                 rendered_revoked_uids: filtered.revoked_decisions.iter().map(|r| r.uid.clone()).collect(),
                 rendered_symbols: filtered.code_symbols.iter().map(|s| (s.file_path.clone(), s.symbol.clone())).collect(),
+                rendered_grant_ids: filtered.active_grants.iter().map(|g| g.grant_id.clone()).collect(),
             };
             self.record_rendered_scoped(session_id_opt, &filtered, &synthetic, node_wal_seqs);
         }
@@ -325,6 +404,7 @@ mod tests {
             review_reminders: vec![ReviewReminderItem {
                 uid: "DEC-1".into(), title: "Title DEC-1".into(), review_horizon_days: 180,
             }],
+            active_grants: vec![],
         }
     }
 
@@ -369,5 +449,101 @@ mod tests {
             let _ = cache.filter_and_record_envelope(Some(&format!("bulk-sess-{i}")), env.clone(), &seqs);
         }
         assert_eq!(cache.tracked_session_count(), MAX_SESSION_DEDUP_ENTRIES);
+    }
+
+    #[test]
+    fn session_dedup_grants_issuance_suppression_delta_and_compaction_epoch() {
+        let cache = SessionDedupCache::with_boot_secret([0xA5u8; 32]);
+        let seqs = HashMap::new();
+        let g1 = ActiveGrantItem {
+            grant_id: "GRT-DEDUP-01".to_string(),
+            tier: "2a".to_string(),
+            cap: "fs_write".to_string(),
+            scope: ".github/workflows/rust-ci.yml".to_string(),
+            mode: "once".to_string(),
+            expires_at: Some("2026-11-24T18:00:00Z".to_string()),
+            status: "active".to_string(),
+        };
+        let g2 = ActiveGrantItem {
+            grant_id: "GRT-DEDUP-02".to_string(),
+            tier: "2a".to_string(),
+            cap: "fs_read".to_string(),
+            scope: "scripts/check.sh".to_string(),
+            mode: "ttl".to_string(),
+            expires_at: Some("2026-11-24T19:00:00Z".to_string()),
+            status: "active".to_string(),
+        };
+
+        let k0 = compute_scoped_session_key_with_epoch("sess-grt", "ws:1", "cloud_llm", None, None);
+        let k1 = compute_scoped_session_key_with_epoch(
+            "sess-grt",
+            "ws:1",
+            "cloud_llm",
+            None,
+            Some("count=1"),
+        );
+        assert_ne!(k0, k1);
+
+        // Turn 1: emits active GRT-DEDUP-01.
+        let env1 = RecallEnvelopeData {
+            active_grants: vec![g1.clone()],
+            ..RecallEnvelopeData::default()
+        };
+        let (t1, n1, saved1) = cache.filter_and_record_envelope(Some(&k0), env1.clone(), &seqs);
+        assert_eq!(t1.active_grants.len(), 1);
+        assert_eq!(t1.active_grants[0].status, "active");
+        assert_eq!(saved1, 0);
+
+        // Turn 2: unchanged active grant suppressed (0 repeated tokens).
+        let (t2, n2, saved2) = cache.filter_and_record_envelope(Some(&k0), env1, &seqs);
+        assert!(t2.active_grants.is_empty());
+        assert!(saved2 > 0);
+        assert_eq!(n1, n2);
+
+        // Turn 3: GRT-DEDUP-01 consumed/revoked (absent from active list) + GRT-DEDUP-02 issued.
+        let mut g1_consumed = g1.clone();
+        g1_consumed.status = "consumed".to_string();
+        let inactive = HashMap::from([(g1.grant_id.clone(), g1_consumed)]);
+        let env3 = RecallEnvelopeData {
+            active_grants: vec![g2.clone()],
+            ..RecallEnvelopeData::default()
+        };
+        let (t3, _, _) = cache.filter_envelope_scoped_with_grant_deltas(
+            Some(&k0),
+            env3.clone(),
+            &seqs,
+            &inactive,
+        );
+        let rep3 = crate::xml_envelope::render_cortex_context_xml_with_report(
+            n1.as_deref().unwrap(),
+            &t3,
+            1200,
+        )
+        .unwrap();
+        cache.record_rendered_scoped(Some(&k0), &t3, &rep3, &seqs);
+        assert_eq!(t3.active_grants.len(), 2);
+        assert!(t3.active_grants.iter().any(|g| g.grant_id == "GRT-DEDUP-01" && g.status == "consumed"));
+        assert!(t3.active_grants.iter().any(|g| g.grant_id == "GRT-DEDUP-02" && g.status == "active"));
+
+        // Turn 4: both consumed delta and unchanged active grant suppressed!
+        let (t4, _, _) = cache.filter_envelope_scoped_with_grant_deltas(
+            Some(&k0),
+            env3.clone(),
+            &seqs,
+            &inactive,
+        );
+        assert!(t4.active_grants.is_empty());
+
+        // Turn 5: compaction_epoch increments -> re-emits active GRT-DEDUP-02, omits dead GRT-DEDUP-01!
+        let (t5, n5, _) = cache.filter_envelope_scoped_with_grant_deltas(
+            Some(&k1),
+            env3,
+            &seqs,
+            &inactive,
+        );
+        assert_ne!(n1, n5);
+        assert_eq!(t5.active_grants.len(), 1);
+        assert_eq!(t5.active_grants[0].grant_id, "GRT-DEDUP-02");
+        assert_eq!(t5.active_grants[0].status, "active");
     }
 }

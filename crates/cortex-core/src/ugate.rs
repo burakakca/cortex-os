@@ -250,10 +250,11 @@ fn find_contrastive_ise_boundary(orig: &str, lower: &str, sep: char) -> Option<u
         }
         let right_words = tokenize_words_lower(right);
         // Contrastive `<topic> ise <predicate>`: `"ise"` appears after at least 1 topic word and before >= 1 predicate word.
-        if let Some(ise_pos) = right_words.iter().position(|&w| w == "ise") {
-            if ise_pos >= 1 && ise_pos + 1 < right_words.len() {
-                return Some(orig_sep_indices[pos_idx]);
-            }
+        if let Some(ise_pos) = right_words.iter().position(|&w| w == "ise")
+            && ise_pos >= 1
+            && ise_pos + 1 < right_words.len()
+        {
+            return Some(orig_sep_indices[pos_idx]);
         }
     }
     None
@@ -465,14 +466,13 @@ impl LanguageProfile for TrProfile {
         }
 
         // Edge Rule (f): Bare `-ma/-me` imperative ONLY when in clause-final predicate position (`kapatma!`, `kullanma!`).
-        if let Some(&last_w) = main_words.last() {
-            if last_w.len() >= 4
-                && (last_w.ends_with("ma") || last_w.ends_with("me"))
-                && !TR_FINAL_MA_ME_NOUN_EXCLUSIONS.contains(&last_w)
-                && !TR_POSITIVE_SIZ_SHIELD.contains(&last_w)
-            {
-                return ClausePolarity::Negative;
-            }
+        if let Some(&last_w) = main_words.last()
+            && last_w.len() >= 4
+            && (last_w.ends_with("ma") || last_w.ends_with("me"))
+            && !TR_FINAL_MA_ME_NOUN_EXCLUSIONS.contains(&last_w)
+            && !TR_POSITIVE_SIZ_SHIELD.contains(&last_w)
+        {
+            return ClausePolarity::Negative;
         }
 
         ClausePolarity::Affirmative
@@ -540,15 +540,15 @@ impl LanguageProfile for TrProfile {
             if lower == stem {
                 return stem.to_string();
             }
-            if let Some(suffix) = lower_tr.strip_prefix(stem) {
-                if TR_ATTACHED_SUFFIXES.contains(&suffix) {
-                    return stem.to_string();
-                }
+            if let Some(suffix) = lower_tr.strip_prefix(stem)
+                && TR_ATTACHED_SUFFIXES.contains(&suffix)
+            {
+                return stem.to_string();
             }
-            if let Some(suffix) = lower.strip_prefix(stem) {
-                if TR_ATTACHED_SUFFIXES.contains(&suffix) {
-                    return stem.to_string();
-                }
+            if let Some(suffix) = lower.strip_prefix(stem)
+                && TR_ATTACHED_SUFFIXES.contains(&suffix)
+            {
+                return stem.to_string();
             }
         }
         lower_tr
@@ -965,10 +965,11 @@ pub fn extract_canonical_unit_params(sentence: &str) -> Vec<CanonicalUnitParam> 
     for ch in lower.chars() {
         if ch.is_alphanumeric() {
             let is_d = ch.is_ascii_digit();
-            if let Some(pd) = prev_is_digit {
-                if pd != is_d && !cur.is_empty() {
-                    tokens.push(std::mem::take(&mut cur));
-                }
+            if let Some(pd) = prev_is_digit
+                && pd != is_d
+                && !cur.is_empty()
+            {
+                tokens.push(std::mem::take(&mut cur));
             }
             cur.push(ch);
             prev_is_digit = Some(is_d);
@@ -1115,11 +1116,11 @@ fn normalize_native_tr_stem(word: &str) -> String {
         "malıdır", "melidir", "malı", "meli", "dır", "dir", "dur", "dür", "tır", "tir", "tur",
         "tür", "ılır", "ilir", "ulur", "ülür", "nır", "nir", "nur", "nür",
     ] {
-        if s.len() > suf.chars().count() + 3 {
-            if let Some(head) = s.strip_suffix(suf) {
-                s = head.to_string();
-                break;
-            }
+        if s.len() > suf.chars().count() + 3
+            && let Some(head) = s.strip_suffix(suf)
+        {
+            s = head.to_string();
+            break;
         }
     }
     // Turkish consonant softening reversal (`önbelleği -> önbellek`, `anahtarı -> anahtar`)

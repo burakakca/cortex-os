@@ -62,18 +62,17 @@ fn parse_core_worktree(cfg_raw: &str) -> Option<&str> {
             in_core = sec.eq_ignore_ascii_case("core");
             continue;
         }
-        if in_core {
-            if let Some(val) = line
+        if in_core
+            && let Some(val) = line
                 .strip_prefix("worktree")
                 .and_then(|rest| rest.trim_start().strip_prefix('='))
-            {
-                let trimmed = val.trim();
-                let unquoted = trimmed
-                    .strip_prefix('"')
-                    .and_then(|s| s.strip_suffix('"'))
-                    .unwrap_or(trimmed);
-                return Some(unquoted);
-            }
+        {
+            let trimmed = val.trim();
+            let unquoted = trimmed
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .unwrap_or(trimmed);
+            return Some(unquoted);
         }
     }
     None

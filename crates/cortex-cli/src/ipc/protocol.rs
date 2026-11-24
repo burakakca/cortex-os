@@ -71,6 +71,8 @@ pub struct RecallContextResponse {
     pub matched_nodes: usize,
     pub revoked_count: usize,
     pub code_symbols_count: usize,
+    #[serde(default)]
+    pub active_grants_count: usize,
     pub total_latency_us: u64,
     pub code_db_latency_us: u64,
 }
@@ -200,6 +202,35 @@ pub struct RunScipResponse {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestAccessRequest {
+    pub target: String,
+    pub capability: String,
+    #[serde(default)]
+    pub recursive: bool,
+    pub reason: String,
+    #[serde(default)]
+    pub suggested_duration: Option<String>,
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RequestAccessResponse {
+    pub status: String,
+    pub request_id: String,
+    pub tier: String,
+    pub capability: String,
+    pub canonical_target: String,
+    pub recursive: bool,
+    pub reason: String,
+    pub expires_at: String,
+    pub human_command: String,
+    pub alternatives: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub warning: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(tag = "op", content = "payload", rename_all = "snake_case")]
 pub enum IpcRequest {
     Hello(HelloFrame),
@@ -207,6 +238,7 @@ pub enum IpcRequest {
     SteelmanChallenge(SteelmanRequest),
     TeachRule(TeachRuleRequest),
     SocraticExplain(SocraticRequest),
+    RequestAccess(RequestAccessRequest),
     IngestTranscript(IngestTranscriptRequest),
     RunScip(RunScipRequest),
     AdminOverview,
@@ -233,6 +265,7 @@ pub enum IpcResponse {
     SteelmanChallenge(SteelmanResponse),
     TeachRule(TeachRuleResponse),
     SocraticExplain(SocraticResponse),
+    RequestAccess(RequestAccessResponse),
     IngestTranscript(IngestTranscriptResponse),
     RunScip(RunScipResponse),
     AdminOverview(AdminOverviewSnapshot),

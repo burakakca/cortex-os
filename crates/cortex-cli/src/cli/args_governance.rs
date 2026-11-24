@@ -415,3 +415,151 @@ pub struct IngestHookArgs {
     #[arg(long)]
     pub json: bool,
 }
+
+#[derive(Debug, Clone, Args)]
+pub struct GrantArgs {
+    #[command(subcommand)]
+    pub action: GrantSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum GrantSubcommand {
+    /// Approve a staged `PROVISIONAL` Tier-2 access request via physical `/dev/tty` confirmation.
+    Approve {
+        /// Pending request ID (e.g. `GRQ-7A4F9C2E`).
+        request_id: String,
+        /// Single atomic use (`<= 10m` idle cap).
+        #[arg(long)]
+        once: bool,
+        /// Time-bounded lease (`1m..=8h`; Tier 2B capped at `30m`).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Harness session-bound grant (`<= 12h` cap; Tier 2A only).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        session: Option<String>,
+        /// Local-only standing grant with mandatory review horizon (Tier 2A only; never `GitLocalWrite`).
+        #[arg(long, alias = "standing")]
+        permanent: bool,
+        /// Mandatory review horizon in days for `--permanent` (`1..=90`, default `30`).
+        #[arg(long = "review-days")]
+        review_days: Option<u16>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (for `--permanent` SSHSIG).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to sign `--permanent` standing grant approval (`ssh-keygen -Y sign`).
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for `--permanent` standing grant approval.
+        #[arg(long)]
+        sig: Option<String>,
+        /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
+        #[arg(long = "ack-secret-risk")]
+        ack_secret_risk: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Proactively mint a scoped Tier-2 path or bounded `--git-local` access grant via `/dev/tty`.
+    Add {
+        /// Canonical or workspace-relative Tier-2 path (mutually exclusive with `--git-local`).
+        #[arg(long)]
+        path: Option<String>,
+        /// Access mode for `--path` (`read` or `write`).
+        #[arg(long)]
+        mode: Option<String>,
+        /// For Tier-2A directory targets only: authorize subtree (Tier 1/0/2B still unconditionally denied).
+        #[arg(long)]
+        recursive: bool,
+        /// Comma-separated safe local git actions (`add,commit,branch,stash`; `--permanent` disallowed).
+        #[arg(long = "git-local")]
+        git_local: Option<String>,
+        /// Single atomic use (`<= 10m` idle cap).
+        #[arg(long)]
+        once: bool,
+        /// Time-bounded lease (`1m..=8h`; Tier 2B capped at `30m`).
+        #[arg(long)]
+        ttl: Option<String>,
+        /// Harness session-bound grant (`<= 12h` cap; Tier 2A only).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        session: Option<String>,
+        /// Local-only standing grant with mandatory review horizon (Tier 2A only; never `GitLocalWrite`).
+        #[arg(long, alias = "standing")]
+        permanent: bool,
+        /// Mandatory review horizon in days for `--permanent` (`1..=90`, default `30`).
+        #[arg(long = "review-days")]
+        review_days: Option<u16>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (for `--permanent` SSHSIG).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to sign `--permanent` standing grant (`ssh-keygen -Y sign`).
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for `--permanent` standing grant.
+        #[arg(long)]
+        sig: Option<String>,
+        /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
+        #[arg(long = "ack-secret-risk")]
+        ack_secret_risk: bool,
+        /// Optional concise justification recorded in `audit_ledger`.
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Renew an active or overdue `--permanent` standing grant via `/dev/tty` (+ SSHSIG if maintainers active).
+    Review {
+        /// Standing grant ID to renew (e.g. `GRT-9B12E04A`).
+        grant_id: String,
+        /// Optional updated review horizon in days (`1..=90`; defaults to existing horizon).
+        #[arg(long = "review-days")]
+        review_days: Option<u16>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (when maintainers.toml is active).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to sign standing grant renewal (`ssh-keygen -Y sign`).
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for standing grant renewal.
+        #[arg(long)]
+        sig: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List active grants and staged pending requests for the current workspace (read-only).
+    List {
+        /// Show pending requests only.
+        #[arg(long)]
+        pending: bool,
+        /// Include expired, consumed, and revoked grants.
+        #[arg(long)]
+        expired: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Immediately revoke one grant or all active grants (`--all`) via `/dev/tty` PIN.
+    Revoke {
+        /// Grant ID to revoke (e.g. `GRT-9B12E04A`).
+        grant_id: Option<String>,
+        /// Emergency kill-switch revoking all active grants for the current workspace.
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Garbage-collect expired/consumed/revoked grants and stale pending requests.
+    Prune {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}

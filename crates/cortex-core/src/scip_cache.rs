@@ -184,12 +184,11 @@ pub fn scan_directory_bytes(dir: &Path) -> io::Result<u64> {
 
 fn entry_last_active_time(ws_dir: &Path) -> SystemTime {
     let stamp = ws_dir.join(".last_used");
-    if let Ok(m) = fs::symlink_metadata(&stamp) {
-        if !m.file_type().is_symlink() {
-            if let Ok(t) = m.modified() {
-                return t;
-            }
-        }
+    if let Ok(m) = fs::symlink_metadata(&stamp)
+        && !m.file_type().is_symlink()
+        && let Ok(t) = m.modified()
+    {
+        return t;
     }
     let target_dir = ws_dir.join("target");
     let dir_time = fs::symlink_metadata(ws_dir)

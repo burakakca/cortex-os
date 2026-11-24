@@ -1,0 +1,109 @@
+# File: .github/workflows/rust-ci.yml
+name: Rust CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: rust-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: "1"
+  RUST_TOOLCHAIN: "1.100.0"
+
+jobs:
+  rust-matrix:
+    name: "Rust 1.100.0 (${{ matrix.os }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+
+    steps:
+      - name: Checkout repository (non-shallow for DOC-01)
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 0
+
+      - name: Install Linux sandbox prerequisites (DOC-03)
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap fuse-overlayfs
+
+      - name: Install pinned Rust 1.100.0 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy,rustfmt
+          rustup default "${RUST_TOOLCHAIN}"
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry, git index, and target artifacts
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-
+
+      - name: Run Clippy (--workspace --all-targets -D warnings)
+        shell: bash
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Run workspace test suite
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        shell: bash
+        run: cargo build --release --locked --package cortex-cli --bin cortex
+
+      - name: Verify mise.toml version-check parity
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib
+          import subprocess
+          import tomllib
+
+          manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
+          script = manifest["tasks"]["version-check"]["run"]
+          subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
+          PY
+
+      - name: Smoke-check cortex doctor
+        shell: bash
+        run: |
+          set -euo pipefail
+          CORTEX_TEST_HOME="${RUNNER_TEMP}/cortex-home"
+          mkdir -p "${CORTEX_TEST_HOME}"
+          ./target/release/cortex doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}"
+          ./target/release/cortex doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}" --json > "${RUNNER_TEMP}/doctor.json"
+          python3 - <<'PY'
+          import json
+          import os
+          import pathlib
+          import sys
+
+          report = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "doctor.json").read_text(encoding="utf-8"))
+          if report.get("exit_code") != 0:
+              sys.exit(f"ERROR: cortex doctor reported exit_code={report.get('exit_code')}")
+          PY

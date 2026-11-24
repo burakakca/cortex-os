@@ -18,10 +18,10 @@ pub use backup::{
     restore_verified_backup, validate_backup_id, verify_backup_dir, verify_backups_dir_security,
 };
 pub use catalog::{
-    CanonicalTemplate, ExtraHistoricalBases, HISTORICAL_V350_HASHES, HistoricalTemplateRecord,
-    build_workspace_template_catalog, discover_user_data_paths, historical_template_records,
-    historical_v350_hash_for, is_explicit_user_data_path, match_historical_template,
-    workspace_has_any_cortex_templates,
+    CanonicalTemplate, ExtraHistoricalBases, HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES,
+    HistoricalTemplateRecord, build_workspace_template_catalog, discover_user_data_paths,
+    historical_template_records, historical_v350_hash_for, is_explicit_user_data_path,
+    match_historical_template, workspace_has_any_cortex_templates,
 };
 pub use engine::{
     AdoptEntryReport, AdoptReport, HumanApproval, MergeFileWritten, PendingProvisionalAdr,

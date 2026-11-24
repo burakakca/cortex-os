@@ -869,6 +869,7 @@ fn rule_matches_changes(
 ///    any `external_candidates`,
 /// 4. Applies [`filter_critic_candidates`] (`confidence >= 0.75` and non-empty `hop_1..3` + `falsifiable_if`),
 /// 5. Produces `PROVISIONAL` rule drafts strictly from accepted findings (`0` rejected leakage).
+///
 /// Namespace-scoped `3-Hop` Chess Critic (`#11`, `AC-04.1`).
 pub fn evaluate_chess_critic_for_namespace(
     namespace: &str,
@@ -990,30 +991,30 @@ fn evaluate_chess_critic_with_neighbors(
 
         // If the pack itself was strongly routed (e.g., via 1-hop SCIP symbol or domain tag)
         // and no narrower sub-glob matched yet, emit the pack's top rule anchored to changed_files.
-        if emitted_for_pack == 0 {
-            if let Some(primary_rule) = pack.critic_rules.first().or_else(|| pack.hop_templates.first()) {
-                raw_candidates.push(CriticFinding {
-                    rule_id: Some(primary_rule.id.clone()),
-                    pack_id: pack.pack_id.clone(),
-                    title: if primary_rule.title.is_empty() {
-                        None
-                    } else {
-                        Some(primary_rule.title.clone())
-                    },
-                    severity: Some(primary_rule.severity.clone()),
-                    hop_1_trigger: primary_rule.hop_1_trigger.clone(),
-                    hop_2_propagation: primary_rule.hop_2_propagation.clone(),
-                    hop_3_blast_radius: primary_rule.hop_3_blast_radius.clone(),
-                    falsifiable_if: primary_rule.falsifiable_if.clone(),
-                    confidence: primary_rule.confidence,
-                    target_files: changed_files.iter().take(4).cloned().collect(),
-                    axiom_refs: if primary_rule.axiom_refs.is_empty() {
-                        pack.axiom_refs.clone()
-                    } else {
-                        primary_rule.axiom_refs.clone()
-                    },
-                });
-            }
+        if emitted_for_pack == 0
+            && let Some(primary_rule) = pack.critic_rules.first().or_else(|| pack.hop_templates.first())
+        {
+            raw_candidates.push(CriticFinding {
+                rule_id: Some(primary_rule.id.clone()),
+                pack_id: pack.pack_id.clone(),
+                title: if primary_rule.title.is_empty() {
+                    None
+                } else {
+                    Some(primary_rule.title.clone())
+                },
+                severity: Some(primary_rule.severity.clone()),
+                hop_1_trigger: primary_rule.hop_1_trigger.clone(),
+                hop_2_propagation: primary_rule.hop_2_propagation.clone(),
+                hop_3_blast_radius: primary_rule.hop_3_blast_radius.clone(),
+                falsifiable_if: primary_rule.falsifiable_if.clone(),
+                confidence: primary_rule.confidence,
+                target_files: changed_files.iter().take(4).cloned().collect(),
+                axiom_refs: if primary_rule.axiom_refs.is_empty() {
+                    pack.axiom_refs.clone()
+                } else {
+                    primary_rule.axiom_refs.clone()
+                },
+            });
         }
     }
 

@@ -4,16 +4,49 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `3.6.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `3.7.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces.
-   - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.6.x`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
+   - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.7.x`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`):**
    - `CORTEX_SCHEMA_VERSION` (`cortex.sqlite` / `cortex_code.sqlite`), `PROTOCOL_VERSION` (`0600` UDS IPC), `CXSNAP34` / `CXSNAP33` / `CXEMB33` binary headers, and `toolchains.lock.json` (`schema_version = "3.3.0"`) are intentionally decoupled from the product version.
-   - Binary upgrades across `v3.3.x -> v3.6.x` never break existing local databases, RCU snapshots, or offline toolchain caches.
+   - Binary upgrades across `v3.3.x -> v3.7.x` never break existing local databases, RCU snapshots, or offline toolchain caches.
 
 ---
 
 ## [Unreleased]
+
+---
+
+## [3.7.0] - 2026-11-24
+
+### Added
+- **Scoped Human-Approved Access Grants (`ADR-0002`):**
+  - Added `cortex grant` CLI (`approve`, `add`, `list`, `revoke`, `review`, `prune`) and MCP tool **`cortex_request_access`** implementing a deterministic **4-Tier Deny-Overrides-Allow** access model:
+    - **Tier 0 (`TIER0_MANAGED_TEMPLATE`):** Cortex-managed workspace templates (`AGENTS.md`, `profiles/.srt-settings.json`, `.container-use/environment.json`, etc.) remain non-grantable to agents and are managed exclusively via human `/dev/tty` `cortex upgrade`.
+    - **Tier 1 (`TIER1_CORTEX_INVARIANT`):** Core CORTEX invariants (`_genesis/**`, `.cortex/**`, `_cortex/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `$CORTEX_HOME/**`) are strictly non-grantable.
+    - **Tier 2A (`TIER2_GRANTABLE`):** Operational repo paths (`.github/workflows/**`, `scripts/**`, `toolchains.lock.json`, `profiles/**`) support single-file and `--recursive` folder grants plus bounded `GitLocalWrite` operations (`add`, `commit`, `checkout`, `switch`, `branch`, `tag`, `stash`, `restore`, `merge`, `cherry-pick`).
+    - **Tier 2B (`TIER2_SENSITIVE_BREAK_GLASS`):** Non-CORTEX user secrets and persistence targets (`.env*`, `~/.ssh/*`, `~/.aws/*`, shell rc files) remain default-denied and enforce 5 explicit break-glass guardrails (single-file only, non-recursive, short ephemeral TTL, never `--permanent`, and mandatory `--ack-secret-risk`).
+  - Built hybrid `events.sqlite` + `$CORTEX_HOME/grants/` (`0700` dir / `0600` files) storage authenticated by `BLAKE3_keyed` MAC (`grants.key`), serialized with `epoch.lock`, atomic `O_CREAT|O_EXCL` + `flock` `--once` consumption, and `HEAD`-bound `Stop` receipts.
+  - Added `--permanent` standing grants with 2-step `/dev/tty` confirmation, Ed25519 SSHSIG signature support, and `<= 90d` review horizon enforcement (`cortex grant review`).
+  - Added **`DOC-12`** (Scoped Access Grants Audit) to `cortex doctor` (`DOC-01..DOC-12`) and active grant summaries to `cortex status`.
+  - Added `<active_grants>` XML envelope injection in `PreInvocation` with online/offline grant delta deduplication and strict subagent quarantine (`CORTEX_ORIGIN_TRACE_ID` blocked from minting or approving grants).
+- **Template Updates & `v3.6.0` Historical Upgrade Catalog:**
+  - Added `grant` to the prohibited agent CLI list and concise MCP `cortex_request_access` guidance across all 6 harness rule templates (strictly `<= 2.4 KB`), updated `cortex-workflow` with the `ADR-0002` 4-Tier model, and updated `cortex-diagnostics` for `DOC-01..DOC-12`.
+  - Embedded verbatim `HISTORICAL_V360_HASHES` in `crates/cortex-cli/src/upgrade/catalog.rs` (including Antigravity plugin, root/harness rules, updated `SKILL.md` bundles, `.opencode/plugins/cortex-os.ts`, and `.pi/extensions/cortex-os.ts`) so pristine `v3.6.0 -> v3.7.0` `cortex upgrade` upgrades cleanly as `SAFE_TEMPLATE_UPDATE`.
+
+### Security
+- **Adversarial Coverage (`TM-01..TM-34`) & Multi-Hit Shell Scanning:**
+  - Closed and verified all 34 red-team threat scenarios (`TM-01..TM-34`) for `ADR-0002` across `v37_adr0002_access_grants`, `v37_p1_access_grants`, and `v37_p2a_standing_git_doc12` integration suites.
+  - Upgraded the `PreToolUse` shell scanner to collect bounded multi-hit `Vec<ShellTargetHit>` (up to 64 hits, fail-closed overflow rule `guard.shell.max-targets-exceeded`), rejecting link creation, `eval`, inline scripts, obfuscated globs, and nested depth escapes from grant bypasses.
+  - Synchronized `UNSAFE_READ_TOKENS` across OpenCode (`.opencode/plugins/cortex-os.ts`) and Pi (`.pi/extensions/cortex-os.ts`) templates to include `.git` and `grants.key`.
+
+### Fixed
+- **Cross-Harness `session_id` Forwarding & Cursor `StatelessZeroModel` Policy:**
+  - Wired verified `session_id` forwarding through `cursor`, `opencode`, and `pi` hook payloads for session-scoped grants and deduplication.
+  - Corrected `HookCursorEvent::PreToolUse` to run under `StatelessZeroModel` (`heavy_inits == 0`), matching all other harness `PreToolUse` bridges.
+- **Workspace CI/CD & Rust `1.100.0` Hardening:**
+  - Resolved all 98 pre-existing workspace clippy warnings so `cargo +1.100.0 clippy --workspace --all-targets -- -D warnings` exits `0`.
+  - Enhanced `Dockerfile.ci` with multi-arch + SCIP toolchain support, aligned `mise.toml` (`release-prep` in English + `v3.7.0`), and prepared repo-specific CI/release workflow patches (`rust-ci.yml`, `release.yml`).
 
 ---
 

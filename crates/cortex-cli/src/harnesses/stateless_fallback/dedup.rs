@@ -3,12 +3,13 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    collect_stateless_fallback_candidates, render_stateless_fallback_xml_with_report,
+    collect_stateless_fallback_candidates, is_offline_subagent_process,
+    load_stateless_recall_grants, render_stateless_fallback_xml_with_report,
     workspace_has_cortex_markers,
 };
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::ipc::{constant_time_eq, current_euid};
-use crate::xml_envelope::RecallNodeItem;
+use crate::xml_envelope::{ActiveGrantItem, LoadedRecallGrants, RecallNodeItem};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, ErrorKind, Read, Write};
@@ -103,6 +104,25 @@ fn compute_uid_key_and_hash(canonical_ws: &Path, item: &RecallNodeItem) -> (Stri
         h.update(b"\0");
     }
     (uid_key, h.finalize().to_hex().as_str()[..32].to_string())
+}
+
+fn compute_grant_state_hash(canonical_ws: &Path, item: &ActiveGrantItem) -> String {
+    let ws = canonical_ws.to_string_lossy();
+    let mut h = blake3::Hasher::new();
+    for f in [
+        ws.as_bytes(),
+        item.grant_id.as_bytes(),
+        item.tier.as_bytes(),
+        item.cap.as_bytes(),
+        item.scope.as_bytes(),
+        item.mode.as_bytes(),
+        item.expires_at.as_deref().unwrap_or("").as_bytes(),
+        item.status.as_bytes(),
+    ] {
+        h.update(f);
+        h.update(b"\0");
+    }
+    h.finalize().to_hex().as_str()[..32].to_string()
 }
 
 fn verify_private_dir(dir: &Path, euid: u32) -> io::Result<()> {
@@ -378,25 +398,76 @@ pub fn build_stateless_offline_xml_fallback_deduped_with_epoch(
     session_key_opt: Option<&str>,
     compaction_epoch_opt: Option<&str>,
 ) -> StatelessFallbackOutcome {
-    let Some(candidates) = collect_stateless_fallback_candidates(workspace_root, query) else {
-        return StatelessFallbackOutcome::NoLocalSnapshot;
+    build_stateless_offline_xml_fallback_deduped_with_overrides(
+        workspace_root,
+        query,
+        session_key_opt,
+        compaction_epoch_opt,
+        None,
+        None,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
+    workspace_root: &Path,
+    query: &str,
+    session_key_opt: Option<&str>,
+    compaction_epoch_opt: Option<&str>,
+    grants_dir_override: Option<&Path>,
+    home_override: Option<&Path>,
+    origin_trace_override: Option<&str>,
+    now_secs_override: Option<u64>,
+) -> StatelessFallbackOutcome {
+    let node_candidates =
+        collect_stateless_fallback_candidates(workspace_root, query).unwrap_or_default();
+    let (wall_secs, now_nanos) = current_unix_time();
+    let now_secs = now_secs_override.unwrap_or(wall_secs);
+    let is_subagent = is_offline_subagent_process(origin_trace_override);
+    let sid_opt = normalize_session_id(session_key_opt);
+    let loaded_grants = if is_subagent {
+        LoadedRecallGrants::default()
+    } else {
+        load_stateless_recall_grants(
+            workspace_root,
+            sid_opt,
+            now_secs,
+            grants_dir_override,
+            home_override,
+            origin_trace_override,
+        )
     };
-    let Some(sid) = normalize_session_id(session_key_opt) else {
-        return render_stateless_fallback_xml_with_report(candidates)
-            .map_or(StatelessFallbackOutcome::NoLocalSnapshot, |(xml, _)| StatelessFallbackOutcome::Emit(xml));
+
+    let Some(sid) = sid_opt else {
+        if node_candidates.is_empty() && loaded_grants.active.is_empty() {
+            return StatelessFallbackOutcome::NoLocalSnapshot;
+        }
+        return render_stateless_fallback_xml_with_report(node_candidates, loaded_grants.active)
+            .map_or(StatelessFallbackOutcome::NoLocalSnapshot, |(xml, _, _)| {
+                StatelessFallbackOutcome::Emit(xml)
+            });
     };
 
     let canonical_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
-    let trace_opt = current_origin_trace_id();
+    let trace_opt = origin_trace_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+        .or_else(current_origin_trace_id);
     let scope_hex = compute_session_scope_hex_with_epoch(
         &canonical_ws,
         sid,
         trace_opt.as_deref(),
         compaction_epoch_opt,
     );
-    let (now_secs, now_nanos) = current_unix_time();
     let euid = current_euid();
-    let dedup_dir = resolve_private_dedup_dir(euid);
+    let dedup_dir = if let Some(ch) = grants_dir_override.and_then(|g| g.parent()) {
+        ensure_private_dedup_chain(ch, &["run", "dedup"], euid).ok()
+    } else {
+        resolve_private_dedup_dir(euid)
+    };
     let dedup_key = dedup_dir.as_deref().and_then(|d| load_or_create_dedup_key(d, euid));
     let prefix = format!("cortex-stateless-ctx-{}", &scope_hex[..24]);
     let marker = dedup_dir.as_ref().map(|d| d.join(format!("{prefix}.seen")));
@@ -417,21 +488,91 @@ pub fn build_stateless_offline_xml_fallback_deduped_with_epoch(
         }
     }
 
+    let has_seen_active_grants = !is_subagent
+        && seen
+            .iter()
+            .any(|(k, (h, _))| k.starts_with("grt:") && h.starts_with("active:"));
+
+    if node_candidates.is_empty() && loaded_grants.active.is_empty() && !has_seen_active_grants {
+        return StatelessFallbackOutcome::NoLocalSnapshot;
+    }
+
     let (mut delta_items, mut delta_by_uid) = (Vec::new(), HashMap::new());
-    for item in candidates {
+    for item in node_candidates {
         let (k, h) = compute_uid_key_and_hash(&canonical_ws, &item);
         if !seen.get(&k).is_some_and(|(sh, _)| constant_time_eq(sh.as_bytes(), h.as_bytes())) {
             delta_by_uid.insert(item.uid.clone(), (k, h));
             delta_items.push(item);
         }
     }
-    if delta_items.is_empty() { return StatelessFallbackOutcome::AlreadyEmittedForSession; }
 
-    let Some((rendered, rendered_active_uids)) = render_stateless_fallback_xml_with_report(delta_items) else {
-        return StatelessFallbackOutcome::NoLocalSnapshot;
+    let mut delta_grants: Vec<ActiveGrantItem> = Vec::new();
+    let mut delta_grant_states: HashMap<String, (String, String)> = HashMap::new();
+    if !is_subagent {
+        let mut active_ids: HashSet<String> = HashSet::with_capacity(loaded_grants.active.len());
+        for g in loaded_grants.active {
+            active_ids.insert(g.grant_id.clone());
+            let k = format!("grt:{}", g.grant_id);
+            let h = format!("active:{}", compute_grant_state_hash(&canonical_ws, &g));
+            if !seen
+                .get(&k)
+                .is_some_and(|(sh, _)| constant_time_eq(sh.as_bytes(), h.as_bytes()))
+            {
+                delta_grant_states.insert(g.grant_id.clone(), (k, h));
+                delta_grants.push(g);
+            }
+        }
+        let mut ended_gids: Vec<String> = seen
+            .iter()
+            .filter_map(|(k, (sh, _))| {
+                let gid = k.strip_prefix("grt:")?;
+                (sh.starts_with("active:") && !active_ids.contains(gid)).then(|| gid.to_string())
+            })
+            .collect();
+        ended_gids.sort();
+        for gid in ended_gids {
+            let ended_item = if let Some(inactive) = loaded_grants.inactive.get(&gid) {
+                inactive.clone()
+            } else {
+                ActiveGrantItem {
+                    grant_id: gid.clone(),
+                    tier: "2a".to_string(),
+                    cap: "unknown".to_string(),
+                    scope: "(revoked)".to_string(),
+                    mode: "unknown".to_string(),
+                    expires_at: None,
+                    status: "revoked".to_string(),
+                }
+            };
+            let k = format!("grt:{gid}");
+            let h = format!("ended:{}", compute_grant_state_hash(&canonical_ws, &ended_item));
+            delta_grant_states.insert(gid, (k, h));
+            delta_grants.push(ended_item);
+        }
+    }
+
+    if delta_items.is_empty() && delta_grants.is_empty() {
+        return StatelessFallbackOutcome::AlreadyEmittedForSession;
+    }
+
+    let Some((rendered, rendered_active_uids, rendered_grant_ids)) =
+        render_stateless_fallback_xml_with_report(delta_items, delta_grants)
+    else {
+        return if has_seen_active_grants {
+            StatelessFallbackOutcome::AlreadyEmittedForSession
+        } else {
+            StatelessFallbackOutcome::NoLocalSnapshot
+        };
     };
     for uid in &rendered_active_uids {
-        if let Some((k, h)) = delta_by_uid.get(uid) { seen.insert(k.clone(), (h.clone(), now_secs)); }
+        if let Some((k, h)) = delta_by_uid.get(uid) {
+            seen.insert(k.clone(), (h.clone(), now_secs));
+        }
+    }
+    for gid in &rendered_grant_ids {
+        if let Some((k, h)) = delta_grant_states.get(gid) {
+            seen.insert(k.clone(), (h.clone(), now_secs));
+        }
     }
     while seen.len() > MAX_TRACKED_UIDS_PER_SESSION {
         let Some(oldest) = seen.iter().min_by_key(|(_, (_, ts))| *ts).map(|(k, _)| k.clone()) else { break };
@@ -445,4 +586,219 @@ pub fn build_stateless_offline_xml_fallback_deduped_with_epoch(
         write_marker_atomic(dir, mp, &prefix, payload.as_bytes(), now_secs, now_nanos);
     }
     StatelessFallbackOutcome::Emit(rendered)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::grants::{
+        GrantCapability, GrantDuration, GrantTarget, GrantTier, format_unix_to_rfc3339_utc,
+    };
+
+    #[test]
+    fn offline_stateless_grants_emit_without_adrs_dedup_delta_compaction_and_subagent_wall() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-offline-grt-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cortex_home = home.join(".cortex");
+        let grants_dir = cortex_home.join("grants");
+        let ws = base.join("repo");
+        fs::create_dir_all(ws.join("scripts")).unwrap();
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(ws.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
+
+        let ws_ns = super::super::resolve_workspace_namespace_readonly(&ws);
+        let (now, _) = current_unix_time();
+
+        let c_script = crate::grants::classify_target_for_workspace(
+            "scripts/deploy.sh",
+            &ws,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+        let c_ci = crate::grants::classify_target_for_workspace(
+            ".github/workflows/ci.yml",
+            &ws,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+
+        let g_once = crate::grants::mint_grant_into_store(
+            &grants_dir,
+            None,
+            &ws_ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: c_script.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Once { max_idle_secs: 600 },
+            "OFFLINE_REASON_MUST_NOT_LEAK",
+            "human_tty_pin",
+            Some(now + 600),
+            Some(format_unix_to_rfc3339_utc(now + 600)),
+            now,
+        )
+        .unwrap();
+
+        let g_ttl = crate::grants::mint_grant_into_store(
+            &grants_dir,
+            None,
+            &ws_ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsRead,
+            GrantTarget::Path {
+                canonical_path: c_ci.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Ttl { ttl_secs: 1800 },
+            "TTL_REASON_MUST_NOT_LEAK",
+            "human_tty_pin",
+            Some(now + 1800),
+            Some(format_unix_to_rfc3339_utc(now + 1800)),
+            now,
+        )
+        .unwrap();
+
+        let sess = "sess-offline-grt-1";
+
+        // Subagent MUST NEVER receive grants (with no constitution/ADRs -> NoLocalSnapshot).
+        let sub_out = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &ws,
+            "deploy",
+            Some(sess),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            Some("trace-sub-offline"),
+            Some(now + 1),
+        );
+        assert_eq!(sub_out, StatelessFallbackOutcome::NoLocalSnapshot);
+
+        // Turn 1 (no constitution/ADRs, 2 active grants): emits both!
+        let t1 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &ws,
+            "deploy",
+            Some(sess),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            None,
+            Some(now + 2),
+        );
+        let xml1 = match t1 {
+            StatelessFallbackOutcome::Emit(x) => x,
+            other => panic!("expected Emit on Turn 1, got {other:?}"),
+        };
+        assert!(xml1.contains("<active_grants>"));
+        assert!(xml1.contains(&g_once.grant_id));
+        assert!(xml1.contains(&g_ttl.grant_id));
+        assert!(!xml1.contains("OFFLINE_REASON_MUST_NOT_LEAK"));
+        assert!(!xml1.contains("TTL_REASON_MUST_NOT_LEAK"));
+
+        // Verify `grt:<id>` entries are persisted in the HMAC `.seen` file.
+        let dedup_dir = cortex_home.join("run/dedup");
+        let canonical_ws = fs::canonicalize(&ws).unwrap();
+        let scope0 = compute_session_scope_hex_with_epoch(&canonical_ws, sess, None, None);
+        let seen_raw = fs::read_to_string(
+            dedup_dir.join(format!("cortex-stateless-ctx-{}.seen", &scope0[..24])),
+        )
+        .expect("read .seen");
+        assert!(seen_raw.contains(&format!("grt:{}", g_once.grant_id)));
+        assert!(seen_raw.contains(&format!("grt:{}", g_ttl.grant_id)));
+
+        // Turn 2: unchanged -> suppressed!
+        let t2 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &ws,
+            "deploy",
+            Some(sess),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            None,
+            Some(now + 3),
+        );
+        assert_eq!(t2, StatelessFallbackOutcome::AlreadyEmittedForSession);
+
+        // Consume `g_once` -> Turn 3 emits one-shot `"consumed"` delta ONLY for `g_once`!
+        let req = crate::grants::BatchGrantRequirement::Path {
+            canonical_path: c_script.canonical_path,
+            workspace_rel_path: c_script.workspace_rel_path,
+            tier: GrantTier::Tier2Grantable,
+            capability: GrantCapability::FsWrite,
+        };
+        let dec = crate::grants::check_and_consume_grants_for_batch(
+            &grants_dir,
+            &ws,
+            &ws_ns,
+            None,
+            None,
+            &[req],
+            now + 4,
+        );
+        assert!(matches!(dec, crate::grants::BatchGrantDecision::Allowed { .. }));
+
+        let t3 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &ws,
+            "deploy",
+            Some(sess),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            None,
+            Some(now + 5),
+        );
+        let xml3 = match t3 {
+            StatelessFallbackOutcome::Emit(x) => x,
+            other => panic!("expected Emit delta on Turn 3, got {other:?}"),
+        };
+        assert!(xml3.contains(&g_once.grant_id));
+        assert!(xml3.contains("status=\"consumed\""));
+        assert!(!xml3.contains(&g_ttl.grant_id));
+
+        // Turn 4: delta already delivered -> suppressed!
+        let t4 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &ws,
+            "deploy",
+            Some(sess),
+            None,
+            Some(&grants_dir),
+            Some(&home),
+            None,
+            Some(now + 6),
+        );
+        assert_eq!(t4, StatelessFallbackOutcome::AlreadyEmittedForSession);
+
+        // Turn 5: compaction_epoch increment -> re-emits active `g_ttl`, omits consumed `g_once`!
+        let t5 = build_stateless_offline_xml_fallback_deduped_with_overrides(
+            &ws,
+            "deploy",
+            Some(sess),
+            Some("count=1"),
+            Some(&grants_dir),
+            Some(&home),
+            None,
+            Some(now + 7),
+        );
+        let xml5 = match t5 {
+            StatelessFallbackOutcome::Emit(x) => x,
+            other => panic!("expected Emit after compaction_epoch bump, got {other:?}"),
+        };
+        assert!(xml5.contains(&g_ttl.grant_id));
+        assert!(xml5.contains("status=\"active\""));
+        assert!(!xml5.contains(&g_once.grant_id));
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

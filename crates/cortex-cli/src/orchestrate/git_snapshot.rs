@@ -32,35 +32,34 @@ impl ScopedTempIndexFile {
         ));
         let _ = fs::remove_file(&idx_path);
 
-        if let Some(git_index) = resolve_git_index_file(workspace) {
-            if let Ok(meta) = fs::symlink_metadata(&git_index) {
-                if meta.file_type().is_file() {
-                    let bytes = fs::read(&git_index).map_err(|e| {
-                        (
-                            CORTEX_ERR_SHALLOW_REPO,
-                            format!("failed reading git index `{}`: {e}", git_index.display()),
-                        )
-                    })?;
-                    let mut opts = OpenOptions::new();
-                    opts.write(true)
-                        .create_new(true)
-                        .mode(0o600)
-                        .custom_flags(libc::O_NOFOLLOW);
-                    let mut f = opts.open(&idx_path).map_err(|e| {
-                        (
-                            CORTEX_ERR_SANDBOX_UNAVAILABLE,
-                            format!("failed creating temporary GIT_INDEX_FILE: {e}"),
-                        )
-                    })?;
-                    f.write_all(&bytes).map_err(|e| {
-                        let _ = fs::remove_file(&idx_path);
-                        (
-                            CORTEX_ERR_SANDBOX_UNAVAILABLE,
-                            format!("failed seeding temporary GIT_INDEX_FILE: {e}"),
-                        )
-                    })?;
-                }
-            }
+        if let Some(git_index) = resolve_git_index_file(workspace)
+            && let Ok(meta) = fs::symlink_metadata(&git_index)
+            && meta.file_type().is_file()
+        {
+            let bytes = fs::read(&git_index).map_err(|e| {
+                (
+                    CORTEX_ERR_SHALLOW_REPO,
+                    format!("failed reading git index `{}`: {e}", git_index.display()),
+                )
+            })?;
+            let mut opts = OpenOptions::new();
+            opts.write(true)
+                .create_new(true)
+                .mode(0o600)
+                .custom_flags(libc::O_NOFOLLOW);
+            let mut f = opts.open(&idx_path).map_err(|e| {
+                (
+                    CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                    format!("failed creating temporary GIT_INDEX_FILE: {e}"),
+                )
+            })?;
+            f.write_all(&bytes).map_err(|e| {
+                let _ = fs::remove_file(&idx_path);
+                (
+                    CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                    format!("failed seeding temporary GIT_INDEX_FILE: {e}"),
+                )
+            })?;
         }
 
         Ok(Self { path: idx_path })
@@ -166,21 +165,21 @@ pub(crate) fn check_not_shallow_workspace(workspace: &Path) -> Result<(), (u8, S
             "CORTEX_ERR_SHALLOW_REPO: shallow repository (.git/shallow) rejected in cortex orchestrate; run `git fetch --unshallow`".to_string(),
         ));
     }
-    if let Ok(git_dir) = resolve_git_meta_dir_nofollow(workspace, "--git-dir") {
-        if git_dir.join("shallow").exists() {
-            return Err((
-                CORTEX_ERR_SHALLOW_REPO,
-                "CORTEX_ERR_SHALLOW_REPO: shallow linked worktree rejected".to_string(),
-            ));
-        }
+    if let Ok(git_dir) = resolve_git_meta_dir_nofollow(workspace, "--git-dir")
+        && git_dir.join("shallow").exists()
+    {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            "CORTEX_ERR_SHALLOW_REPO: shallow linked worktree rejected".to_string(),
+        ));
     }
-    if let Ok(common_dir) = resolve_git_meta_dir_nofollow(workspace, "--git-common-dir") {
-        if common_dir.join("shallow").exists() {
-            return Err((
-                CORTEX_ERR_SHALLOW_REPO,
-                "CORTEX_ERR_SHALLOW_REPO: shallow common git directory rejected".to_string(),
-            ));
-        }
+    if let Ok(common_dir) = resolve_git_meta_dir_nofollow(workspace, "--git-common-dir")
+        && common_dir.join("shallow").exists()
+    {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            "CORTEX_ERR_SHALLOW_REPO: shallow common git directory rejected".to_string(),
+        ));
     }
     Ok(())
 }
@@ -489,15 +488,15 @@ pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths(
             };
             if is_ci_protected_tamper_path(candidate) {
                 let full = workspace.join(candidate);
-                if let Ok(meta) = fs::symlink_metadata(&full) {
-                    if meta.file_type().is_symlink() {
-                        return Err((
-                            POLICY_TAMPER_DETECTED,
-                            format!(
-                                "POLICY_TAMPER_DETECTED: symlink created at protected path `{candidate}`"
-                            ),
-                        ));
-                    }
+                if let Ok(meta) = fs::symlink_metadata(&full)
+                    && meta.file_type().is_symlink()
+                {
+                    return Err((
+                        POLICY_TAMPER_DETECTED,
+                        format!(
+                            "POLICY_TAMPER_DETECTED: symlink created at protected path `{candidate}`"
+                        ),
+                    ));
                 }
             }
         }

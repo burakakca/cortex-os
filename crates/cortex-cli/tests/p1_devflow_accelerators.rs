@@ -410,7 +410,7 @@ fn p1_sarif_repair_parser_skips_suppressed_findings_and_enforces_o_nofollow() {
       "tool": {
         "driver": {
           "name": "cortex-ci",
-          "version": "3.6.0",
+          "version": "3.7.0",
           "rules": []
         }
       },

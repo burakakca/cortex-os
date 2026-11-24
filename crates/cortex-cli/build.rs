@@ -68,14 +68,14 @@ fn emit_git_rerun_directives(repo_root: &Path) {
     let head_path = git_dir.join("HEAD");
     if head_path.exists() {
         println!("cargo:rerun-if-changed={}", head_path.display());
-        if let Ok(head_raw) = fs::read_to_string(&head_path) {
-            if let Some(rest) = head_raw.trim().strip_prefix("ref:") {
-                let rel_ref = rest.trim();
-                if is_safe_rel_path(rel_ref) {
-                    let ref_in_common = common_dir.join(rel_ref);
-                    if ref_in_common.exists() {
-                        println!("cargo:rerun-if-changed={}", ref_in_common.display());
-                    }
+        if let Ok(head_raw) = fs::read_to_string(&head_path)
+            && let Some(rest) = head_raw.trim().strip_prefix("ref:")
+        {
+            let rel_ref = rest.trim();
+            if is_safe_rel_path(rel_ref) {
+                let ref_in_common = common_dir.join(rel_ref);
+                if ref_in_common.exists() {
+                    println!("cargo:rerun-if-changed={}", ref_in_common.display());
                 }
             }
         }

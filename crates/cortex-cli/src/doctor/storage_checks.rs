@@ -154,20 +154,20 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     let mut doc06_ok = true;
     let mut doc06_parts = Vec::new();
     let mut doc06_rem = None;
-    if let Ok(hmeta) = fs::symlink_metadata(&opts.cortex_home) {
-        if hmeta.file_type().is_symlink() || !hmeta.file_type().is_dir() || hmeta.uid() != euid {
-            doc06_ok = false;
-            let msg = format!(
-                "POLICY_TAMPER_DETECTED: DOC-06 `{}` must be a real directory owned by UID {euid}",
-                opts.cortex_home.display()
-            );
-            doc06_parts.push(msg.clone());
-            doc06_rem = Some(format!(
-                "Ensure `{}` is a private 0700 directory",
-                opts.cortex_home.display()
-            ));
-            record(CanonicalExitCode::PolicyTamperDetected, msg);
-        }
+    if let Ok(hmeta) = fs::symlink_metadata(&opts.cortex_home)
+        && (hmeta.file_type().is_symlink() || !hmeta.file_type().is_dir() || hmeta.uid() != euid)
+    {
+        doc06_ok = false;
+        let msg = format!(
+            "POLICY_TAMPER_DETECTED: DOC-06 `{}` must be a real directory owned by UID {euid}",
+            opts.cortex_home.display()
+        );
+        doc06_parts.push(msg.clone());
+        doc06_rem = Some(format!(
+            "Ensure `{}` is a private 0700 directory",
+            opts.cortex_home.display()
+        ));
+        record(CanonicalExitCode::PolicyTamperDetected, msg);
     }
     let snap_key_path = opts.cortex_home.join("snapshot.key");
     match fs::symlink_metadata(&snap_key_path) {

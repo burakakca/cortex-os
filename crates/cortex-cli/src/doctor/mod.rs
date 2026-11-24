@@ -1,15 +1,17 @@
-//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-11`).
+//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-12`).
 //!
 //! Guarantees:
 //! - Strictly `StatelessZeroModel` (`heavy_inits == 0`): touches `0` embedding models and `0` SQLite files.
 //! - Strictly read-only: creates `0` files or directories in `workspace`, `$CORTEX_HOME`, or `/tmp`.
 //! - Enforces canonical exit codes (`64` shallow/config error, `74` toolchain SHA-256 mismatch,
-//!   `77` OS sandbox unavailable, `78` permission/symlink/MCP-Scan/manifest tamper).
+//!   `77` OS sandbox unavailable, `78` permission/symlink/MCP-Scan/manifest/grant-store tamper).
 
 #![forbid(unsafe_code)]
 
 #[path = "env_checks.rs"]
 pub mod env_checks;
+#[path = "grants_checks.rs"]
+pub mod grants_checks;
 #[path = "harness_checks.rs"]
 pub mod harness_checks;
 #[path = "mcp_scan.rs"]
@@ -24,6 +26,7 @@ pub mod upgrade_checks;
 pub use env_checks::{
     find_binary_in_path, validate_container_use_env_json_str, validate_srt_settings_json_str,
 };
+pub use grants_checks::{Doc12Result, run_doc12_access_grants_check};
 pub use mcp_scan::{
     compute_mcp_server_blake3_pin, scan_workspace_mcp_configs, McpScanFinding, McpScanReport,
     McpServerPin,
@@ -73,6 +76,8 @@ pub struct DoctorReport {
     pub doc10_template_drift: String,
     #[serde(default)]
     pub doc11_path_shadowing: String,
+    #[serde(default)]
+    pub doc12_access_grants: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_provisional_adrs: Vec<crate::upgrade::PendingProvisionalAdr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -156,6 +161,10 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     checks.push(doc10.check);
     checks.push(doc11.check);
 
+    // 5. DOC-12 (Scoped Access Grants Audit: permissions, `O_NOFOLLOW`, MAC, `epoch.lock`, standing grants).
+    let doc12 = grants_checks::run_doc12_for_options(opts, &mut first_failure);
+    checks.push(doc12.check);
+
     let (status, exit_code, error_symbol, error_message) = match first_failure {
         Some((fail_code, fail_msg)) => (
             "failed".to_string(),
@@ -185,6 +194,7 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         doc09_mcp_scan: mcp_scan.status,
         doc10_template_drift: doc10.summary_label,
         doc11_path_shadowing: doc11.summary_label,
+        doc12_access_grants: doc12.summary_label,
         pending_provisional_adrs: doc10.pending_provisional_adrs,
         mcp_pins: mcp_scan.pins,
         heavy_inits: opts.heavy_inits,

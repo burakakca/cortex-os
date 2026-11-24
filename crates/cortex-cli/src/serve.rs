@@ -281,7 +281,7 @@ impl CortexCoreBackend {
             .map_err(|e| format!("sqlite pool acquire failed: {e}"))?;
         let meta = cortex_core::db::read_cortex_meta(&conn)
             .map_err(|e| format!("read_cortex_meta failed: {e}"))?;
-        let committed_head = (meta.next_wal_seq - 1).max(0) as u64;
+        let committed_head = meta.next_wal_seq.saturating_sub(1);
 
         let mut guard = self.synced_wal_seq.lock().unwrap_or_else(|e| e.into_inner());
         let prev_wal = (*guard).max(self.engine.rcu().load_snapshot().last_wal_seq);

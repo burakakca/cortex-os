@@ -2,12 +2,16 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{ensure_private_dir, resolve_cortex_home_dir, resolve_workspace_or_cwd};
+use super::common::{
+    ensure_private_dir, resolve_cortex_home_dir, resolve_workspace_namespace,
+    resolve_workspace_or_cwd,
+};
 use crate::cli::{
     DoctorArgs, McpStdioArgs, RecallArgs, ServeArgs, StatusArgs, ToolchainArgs, ToolchainSubcommand,
 };
 use crate::doctor::{execute_doctor_checks, DoctorOptions};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::grants::{audit_grants_store_readonly, current_unix_secs, list_pending_requests};
 use crate::ipc::{resolve_default_socket_path, ClientConnectOptions, IpcClient};
 use crate::mcp_stdio::{run_mcp_stdio_loop, McpBridgeConfig};
 use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazyResource};
@@ -15,9 +19,14 @@ use crate::serve::{
     acquire_daemon_listener, serve_with_listener, CortexCoreBackend, DaemonConfig, DaemonState,
 };
 use crate::toolchain::{install_toolchain_artifact, load_toolchain_lockfile, ToolchainInstallOptions};
+use cortex_core::grants::{
+    GrantDuration, GrantStatus, is_grant_currently_valid, is_standing_grant_overdue,
+};
 use cortex_core::ipc_auth::{ensure_ws_cap_token, resolve_cortex_git_token_path};
 use cortex_core::{CortexEngine, EventsStore};
+use serde::{Deserialize, Serialize};
 use std::io;
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
@@ -57,7 +66,7 @@ pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>)
         }
         if report.exit_code == EXIT_OK {
             println!(
-                "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, heavy_inits={})",
+                "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, doc12_access_grants={}, heavy_inits={})",
                 report.version,
                 report.schema_version,
                 report.profile,
@@ -69,6 +78,7 @@ pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>)
                 report.doc09_mcp_scan,
                 report.doc10_template_drift,
                 report.doc11_path_shadowing,
+                report.doc12_access_grants,
                 report.heavy_inits
             );
         } else if let Some(ref msg) = report.error_message {
@@ -283,6 +293,102 @@ pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
     }
 }
 
+/// Read-only flat-file summary of scoped access grants surfaced in `cortex status` (`ADR-0002`, `DOC-12`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActiveGrantsStatusSummary {
+    pub status: String,
+    pub active: usize,
+    pub standing: usize,
+    pub overdue_standing: usize,
+    pub pending: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// Summarize active, standing, overdue-standing, and pending grants strictly from the verified
+/// flat-file projection under `$CORTEX_HOME/grants/` (`0` SQLite opens, `0` writes).
+pub fn summarize_workspace_active_grants(
+    workspace: &Path,
+    cortex_home: &Path,
+    now_unix: u64,
+) -> ActiveGrantsStatusSummary {
+    let grants_dir = cortex_home.join("grants");
+    let ws_ns = resolve_workspace_namespace(workspace, None);
+    let snap_res = audit_grants_store_readonly(&grants_dir, &ws_ns);
+    let snap_opt = match snap_res {
+        Ok(None) => {
+            return ActiveGrantsStatusSummary {
+                status: "ok".to_string(),
+                active: 0,
+                standing: 0,
+                overdue_standing: 0,
+                pending: 0,
+                detail: None,
+            };
+        }
+        Ok(Some(s)) => s,
+        Err(e) => {
+            return ActiveGrantsStatusSummary {
+                status: "tampered".to_string(),
+                active: 0,
+                standing: 0,
+                overdue_standing: 0,
+                pending: 0,
+                detail: Some(format!("GRANT_STORE_TAMPERED: {e}")),
+            };
+        }
+    };
+
+    let pending = match list_pending_requests(&grants_dir, &ws_ns, now_unix) {
+        Ok(list) => list.len(),
+        Err(e) => {
+            return ActiveGrantsStatusSummary {
+                status: "tampered".to_string(),
+                active: 0,
+                standing: 0,
+                overdue_standing: 0,
+                pending: 0,
+                detail: Some(format!("GRANT_STORE_TAMPERED: {e}")),
+            };
+        }
+    };
+
+    let (mut active, mut standing, mut overdue_standing) = (0usize, 0usize, 0usize);
+    if let Some(snap) = snap_opt {
+        for g in &snap.grants {
+            if g.status != GrantStatus::Active {
+                continue;
+            }
+            if matches!(g.duration, GrantDuration::Standing { .. }) {
+                standing += 1;
+                if is_standing_grant_overdue(g, now_unix) {
+                    overdue_standing += 1;
+                } else if is_grant_currently_valid(g, now_unix, None) {
+                    active += 1;
+                }
+            } else {
+                let sid_opt = match &g.duration {
+                    GrantDuration::Session { session_id, .. } => Some(session_id.as_str()),
+                    _ => None,
+                };
+                if is_grant_currently_valid(g, now_unix, sid_opt) {
+                    active += 1;
+                }
+            }
+        }
+    }
+
+    let status = if standing > 0 { "warn" } else { "ok" }.to_string();
+    ActiveGrantsStatusSummary {
+        status,
+        active,
+        standing,
+        overdue_standing,
+        pending,
+        detail: None,
+    }
+}
+
 /// Build the enriched JSON object for `cortex status --json` combining daemon health,
 /// `template_drift`, and `pending_provisional_adrs`.
 pub fn build_status_json_value(
@@ -300,6 +406,44 @@ pub fn build_status_json_value(
         }
     }
     val
+}
+
+/// Build the full JSON object for `cortex status --json` including `active_grants` summary.
+pub fn build_status_json_value_with_grants(
+    st: &crate::ipc::DaemonStatusResponse,
+    template_drift: &crate::upgrade::WorkspaceDriftStatus,
+    pending_provisional_adrs: &[crate::upgrade::PendingProvisionalAdr],
+    active_grants: &ActiveGrantsStatusSummary,
+) -> serde_json::Value {
+    let mut val = build_status_json_value(st, template_drift, pending_provisional_adrs);
+    if let Some(obj) = val.as_object_mut()
+        && let Ok(grants_val) = serde_json::to_value(active_grants)
+    {
+        obj.insert("active_grants".to_string(), grants_val);
+    }
+    val
+}
+
+/// Format the concise `active_grants` summary line for human `cortex status` text output.
+pub fn format_status_grants_line(summary: &ActiveGrantsStatusSummary) -> String {
+    if let Some(ref detail) = summary.detail {
+        format!("active_grants: {} ({detail})", summary.status)
+    } else if summary.overdue_standing > 0 {
+        format!(
+            "active_grants: warn (active={}, standing={}, overdue_standing={}, pending={}; run `cortex grant list` and `cortex grant review <ID>`)",
+            summary.active, summary.standing, summary.overdue_standing, summary.pending
+        )
+    } else if summary.standing > 0 {
+        format!(
+            "active_grants: warn (active={}, standing={}, overdue_standing=0, pending={}; run `cortex doctor` or `cortex grant list` to audit standing grants)",
+            summary.active, summary.standing, summary.pending
+        )
+    } else {
+        format!(
+            "active_grants: ok (active={}, standing=0, overdue_standing=0, pending={})",
+            summary.active, summary.pending
+        )
+    }
 }
 
 /// Format passive workspace drift & pending provisional ADR lines for `cortex status` text output.
@@ -378,6 +522,8 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
 
     let template_drift = crate::upgrade::summarize_workspace_drift(&ws, None);
     let pending_provisional_adrs = crate::upgrade::scan_pending_provisional_adrs_nofollow(&ws);
+    let active_grants =
+        summarize_workspace_active_grants(&ws, &resolve_cortex_home_dir(), current_unix_secs());
     let opts = ClientConnectOptions {
         socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
         workspace_dir: ws,
@@ -396,7 +542,12 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
     match res {
         Ok(st) => {
             if args.json {
-                let val = build_status_json_value(&st, &template_drift, &pending_provisional_adrs);
+                let val = build_status_json_value_with_grants(
+                    &st,
+                    &template_drift,
+                    &pending_provisional_adrs,
+                    &active_grants,
+                );
                 if let Ok(s) = serde_json::to_string_pretty(&val) {
                     println!("{s}");
                 }
@@ -416,6 +567,7 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                 for line in format_status_workspace_lines(&template_drift, &pending_provisional_adrs) {
                     println!("{line}");
                 }
+                println!("{}", format_status_grants_line(&active_grants));
             }
             ExitCode::from(EXIT_OK)
         }

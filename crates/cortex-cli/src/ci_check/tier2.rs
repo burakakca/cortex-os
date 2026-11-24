@@ -67,16 +67,16 @@ fn load_scip_parsed_checked_with_limit(
     path: &Path,
     max_bytes: usize,
 ) -> Result<ScipParsedIndex, (u8, String)> {
-    if let Ok(meta) = fs::symlink_metadata(path) {
-        if meta.file_type().is_symlink() {
-            return Err((
-                POLICY_TAMPER_DETECTED,
-                format!(
-                    "POLICY_TAMPER_DETECTED: refusing symlinked SCIP artifact `{}`",
-                    path.display()
-                ),
-            ));
-        }
+    if let Ok(meta) = fs::symlink_metadata(path)
+        && meta.file_type().is_symlink()
+    {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked SCIP artifact `{}`",
+                path.display()
+            ),
+        ));
     }
 
     let mut opts = OpenOptions::new();
