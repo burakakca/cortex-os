@@ -1,4 +1,47 @@
 # syntax=docker/dockerfile:1.7
+# CORTEX-OS v3.7.0 Reproducible CI & SCIP Toolchain Container Manifest
+#
+# Targets:
+#   - runtime (default): Minimal non-root `cortex-ci` image on Alpine 3.24 with a
+#     statically linked musl `cortex` release binary (`ast-grep-core` compiled
+#     in-process; zero external `/usr/bin/sg` or `ast-grep` binaries), `git`, and
+#     `ca-certificates`.
+#   - scip-toolchains: Optional non-root `cortex-scip-toolchains` image pinned to
+#     Rust 1.100.0 (`rust-analyzer` SCIP indexer) for isolated Tier 2 SCIP runs.
+#
+# Build & Push to GHCR (multi-arch linux/amd64,linux/arm64) and pin immutable
+# @sha256:<64-hex> digests in `.github/workflows/cortex-ci.yml`:
+#   export OWNER="<github-owner-lowercase>"
+#   export VERSION="v3.7.0"
+#   export VCS_REF="$(git rev-parse HEAD)"
+#   export BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+#
+#   docker buildx build \
+#     --platform linux/amd64,linux/arm64 \
+#     --target runtime \
+#     --build-arg CORTEX_VERSION="${VERSION#v}" \
+#     --build-arg VCS_REF="${VCS_REF}" \
+#     --build-arg BUILD_DATE="${BUILD_DATE}" \
+#     -f Dockerfile.ci \
+#     -t "ghcr.io/${OWNER}/cortex-ci:${VERSION}-musl" \
+#     --metadata-file /tmp/cortex-ci-meta.json \
+#     --push .
+#
+#   docker buildx build \
+#     --platform linux/amd64,linux/arm64 \
+#     --target scip-toolchains \
+#     --build-arg CORTEX_VERSION="${VERSION#v}" \
+#     --build-arg VCS_REF="${VCS_REF}" \
+#     --build-arg BUILD_DATE="${BUILD_DATE}" \
+#     -f Dockerfile.ci \
+#     -t "ghcr.io/${OWNER}/cortex-scip-toolchains:${VERSION}" \
+#     --metadata-file /tmp/cortex-scip-meta.json \
+#     --push .
+#
+# Extract the immutable digests for `CORTEX_CI_IMAGE` / `CORTEX_SCIP_IMAGE`
+# (or repository variables `vars.CORTEX_CI_IMAGE` / `vars.CORTEX_SCIP_IMAGE`):
+#   jq -r '."containerimage.digest"' /tmp/cortex-ci-meta.json
+#   jq -r '."containerimage.digest"' /tmp/cortex-scip-meta.json
 
 FROM rust:1.100.0-alpine3.24 AS builder
 
@@ -9,17 +52,17 @@ RUN apk add --no-cache \
 
 WORKDIR /build
 
-# Leverage BuildKit cache mounts for Cargo crates without polluting final image
 COPY .cargo/ .cargo/
 COPY Cargo.toml Cargo.lock ./
 COPY crates/ crates/
 
 ARG TARGETARCH
 RUN set -eux; \
-    case "${TARGETARCH}" in \
-      amd64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
-      arm64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
-      *) echo "Unsupported TARGETARCH=${TARGETARCH}" >&2; exit 1 ;; \
+    ARCH="${TARGETARCH:-$(uname -m)}"; \
+    case "${ARCH}" in \
+      amd64|x86_64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
+      arm64|aarch64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
+      *) echo "Unsupported TARGETARCH=${ARCH}" >&2; exit 1 ;; \
     esac; \
     rustup target add "${RUST_TARGET}"; \
     cargo build --release --locked --target "${RUST_TARGET}" --package cortex-cli --bin cortex; \
@@ -28,7 +71,57 @@ RUN set -eux; \
     readelf -lW /usr/local/bin/cortex | grep -E 'GNU_STACK.*0x0*200000'; \
     ldd /usr/local/bin/cortex 2>&1 | grep -Eq 'not a dynamic executable|statically linked'
 
+FROM rust:1.100.0-slim-bookworm AS scip-toolchains
+
+ARG CORTEX_VERSION=3.7.0
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+ARG REPO_URL=https://github.com/cortex-os/cortex-os
+
+LABEL org.opencontainers.image.title="cortex-scip-toolchains" \
+      org.opencontainers.image.description="CORTEX-OS isolated Tier 2 SCIP toolchain image pinned to Rust 1.100.0" \
+      org.opencontainers.image.version="${CORTEX_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.source="${REPO_URL}" \
+      org.opencontainers.image.licenses="Apache-2.0"
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      ca-certificates \
+      git \
+    && rm -rf /var/lib/apt/lists/* \
+    && rustup component add rust-analyzer \
+    && groupadd --gid 10001 cortex \
+    && useradd --uid 10001 --gid 10001 --create-home --shell /bin/sh cortex
+
+COPY --from=builder /usr/local/bin/cortex /usr/local/bin/cortex
+
+ENV HOME=/tmp/cortex-home \
+    CARGO_NET_OFFLINE=true \
+    GIT_CONFIG_NOSYSTEM=1 \
+    GIT_CONFIG_COUNT=1 \
+    GIT_CONFIG_KEY_0=safe.directory \
+    GIT_CONFIG_VALUE_0=/workspace
+
+USER 10001:10001
+WORKDIR /workspace
+
+CMD ["/bin/sh"]
+
 FROM alpine:3.24 AS runtime
+
+ARG CORTEX_VERSION=3.7.0
+ARG VCS_REF=unknown
+ARG BUILD_DATE=unknown
+ARG REPO_URL=https://github.com/cortex-os/cortex-os
+
+LABEL org.opencontainers.image.title="cortex-ci" \
+      org.opencontainers.image.description="CORTEX-OS stateless Tier 1/Tier 2 AST & SCIP CI verification gate" \
+      org.opencontainers.image.version="${CORTEX_VERSION}" \
+      org.opencontainers.image.revision="${VCS_REF}" \
+      org.opencontainers.image.created="${BUILD_DATE}" \
+      org.opencontainers.image.source="${REPO_URL}" \
+      org.opencontainers.image.licenses="Apache-2.0"
 
 # Minimal git + TLS certs; ast-grep-core is statically compiled in-process inside /usr/local/bin/cortex
 RUN apk add --no-cache \
