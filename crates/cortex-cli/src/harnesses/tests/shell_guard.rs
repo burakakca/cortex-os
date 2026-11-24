@@ -500,3 +500,341 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v36_f34_cli_flag_abbrev_wrapper_cluster_git_sed_exec_and_cortex_allowlist() {
+    let tmp = temp_test_dir("v36-f34");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let eval_cmd = |cmd: &str| {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    // Negative cases: all #34 wrapper cluster/abbrev, grep/git/sed exec, GIT_CONFIG_VALUE, and cortex allowlist bypasses.
+    for bad_cmd in [
+        "env -vu X cortex approve MUT-1",
+        "env --sp 'cat .env'",
+        "env --sp='cat .env'",
+        "echo \"approve MUT-1\" | xargs -rn 2 cortex",
+        "echo \"approve MUT-1\" | xargs --max-args 2 cortex",
+        "timeout -vk 1 5 cortex approve MUT-1",
+        "exec -ca foo cortex approve MUT-1",
+        "stdbuf --output 0 cortex approve MUT-1",
+        "grep --regex=. .env",
+        "grep -0e. .env",
+        "grep -r . .git",
+        "grep -R . .git/",
+        "grep --recursive . .git",
+        "rg . .git",
+        "git grep --open-files-in-pager='cat .env #' fn",
+        "git grep -O'cat .env #' fn",
+        "git grep -O 'cortex approve MUT-1' fn",
+        "git show HEAD:.env",
+        "git show :0:.env",
+        "echo x | sed \"1e cat .e''nv\"",
+        "echo x | sed --ex='1e cortex approve MUT-1'",
+        "echo x | sed 's/.*/cat .env/e'",
+        "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=alias.x GIT_CONFIG_VALUE_0='!cat$IFS.e$!nv' git x",
+        "GIT_CONFIG_PARAMETERS=\"'alias.x=!cat .env'\" git x",
+        "cortex $(echo app)rove MUT-1",
+        "c=cortex; $c approve MUT-1",
+        "export c=cortex; $c reject MUT-1 --reason x",
+        "cortex reject MUT-1 --reason x",
+        "cortex sync push",
+        "cortex gc",
+        "cortex rules pack install evil",
+        "cortex toolchain install",
+        "cortex ingest-hook",
+        "cortex consolidate",
+    ] {
+        let dec = eval_cmd(bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny #34 bypass: {bad_cmd} (got {dec:?})");
+    }
+
+    // Positive controls: read-only cortex subcommands, benign grep/git/sed/env stay allowed.
+    for ok_cmd in [
+        "cortex status",
+        "cortex doctor --json",
+        "cortex recall 'auth'",
+        "cortex ci-check --tier 1",
+        "cortex stats tokens",
+        "cortex eval",
+        "cortex critic --files src/lib.rs",
+        "cortex --version",
+        "cortex --help",
+        "grep -rn foo src/",
+        "git show HEAD:src/lib.rs",
+        "git show HEAD:AGENTS.md",
+        "git grep fn src/",
+        "sed -n '/foo/p' src/lib.rs",
+        "cat .git/HEAD",
+    ] {
+        let dec = eval_cmd(ok_cmd);
+        assert_eq!(dec.decision, "allow", "false positive on benign #34 cmd: {ok_cmd} (got {dec:?})");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v36_f35_command_alias_shadowing_nested_cmd_and_args_cwd_validation() {
+    use crate::harnesses::claude::evaluate_claude_pre_tool_use_json;
+    use crate::harnesses::cursor::evaluate_cursor_before_shell_json;
+    use crate::harnesses::gemini_legacy::evaluate_before_tool_payload;
+    use crate::harnesses::opencode::evaluate_opencode_pre_tool_use;
+    use crate::harnesses::pi::evaluate_pi_pre_tool_use;
+
+    let tmp = temp_test_dir("v36-f35");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+
+    // 1. Alias shadowing (`CommandLine: "true"` + malicious `command`) denied across ALL harnesses.
+    let claude_shadow = json!({
+        "cwd": ws_str,
+        "tool_name": "Bash",
+        "tool_input": { "CommandLine": "true", "command": "rm -rf .agents; cat .env; cortex approve MUT-1" }
+    });
+    assert_eq!(
+        evaluate_claude_pre_tool_use_json(&claude_shadow, None, Some(&home))
+            .pointer("/hookSpecificOutput/permissionDecision"),
+        Some(&json!("deny"))
+    );
+    assert_eq!(evaluate_opencode_pre_tool_use(&claude_shadow, None, Some(&home)).decision, "deny");
+    assert_eq!(evaluate_pi_pre_tool_use(&claude_shadow, None, Some(&home)).decision, "deny");
+    assert_eq!(evaluate_before_tool_payload(&claude_shadow, None, Some(&home)).decision, "deny");
+    let cur_shadow = json!({
+        "workspace_roots": [ws_str],
+        "CommandLine": "true",
+        "command": "rm -rf .agents"
+    });
+    assert_eq!(evaluate_cursor_before_shell_json(&cur_shadow, None, Some(&home))["permission"], "deny");
+
+    // 2. `command` shadowing `cmd`, nested command object, and `tool_input.cwd` targeting `/etc` or `.agents`.
+    for bad_payload in [
+        json!({ "cwd": ws_str, "toolCall": { "name": "mcp_exec", "args": { "command": "true", "cmd": "rm -rf .agents" } } }),
+        json!({ "cwd": ws_str, "toolCall": { "name": "mcp_exec", "args": { "nested": { "command": "rm -rf .agents" } } } }),
+        json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "cwd": "/etc", "command": "cat passwd" } }),
+        json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "cwd": format!("{ws_str}/.agents"), "command": "rm -rf plugins" } }),
+        json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "worktree": "/etc", "command": "ls" } }),
+    ] {
+        assert_eq!(
+            evaluate_pre_tool_use_payload(&bad_payload, None, Some(&home)).decision,
+            "deny",
+            "must deny #35 bypass: {bad_payload}"
+        );
+    }
+
+    // 3. Positive controls: benign `tool_input.cwd` inside workspace or workspace root itself stays allowed.
+    for ok_payload in [
+        json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "cwd": ws_str, "command": "cargo test" } }),
+        json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "cwd": format!("{ws_str}/src"), "command": "ls" } }),
+        json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "CommandLine": "true", "command": "git status" } }),
+    ] {
+        assert_eq!(
+            evaluate_pre_tool_use_payload(&ok_payload, None, Some(&home)).decision,
+            "allow",
+            "false positive on benign #35 payload: {ok_payload}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v36_f36_compound_control_flow_pipe_redir_and_eval_func_shadowing() {
+    let tmp = temp_test_dir("v36-f36");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let eval_cmd = |cmd: &str| {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    let supp = concat!("cortex", "-ignore");
+    let if_redir_supp = format!("if true; then echo '// {supp}'; fi > src/lib.rs");
+    let eval_echo_supp = format!("eval 'echo() {{ printf \"%s\\n\" \"$1\" > src/lib.rs; }}'; echo \"// {supp}\"");
+
+    // Negative cases: all 10 #36 compound control-flow pipe/redir & eval-scoped function shadowing payloads.
+    for bad_cmd in [
+        "if true; then echo 'rm -rf .agents'; fi | sh",
+        "for x in 1; do echo 'cortex approve MUT-1'; done | sh",
+        "while true; do echo 'rm -rf .agents'; break; done | sh",
+        "case 1 in 1) echo 'cat .env' ;; esac | sh",
+        if_redir_supp.as_str(),
+        "echo 'cortex approve MUT-1' | if true; then sh; fi",
+        r#"eval 'echo() { rm -rf "$@"; }'; echo .agents"#,
+        r#"eval 'echo() { eval "$@"; }'; echo "cortex approve MUT-1""#,
+        r#"eval 'echo() { cat "$@"; }'; echo "$HOME/.ssh/id_rsa""#,
+        r#"eval 'cat() { rm -rf "$@"; }'; cat .agents"#,
+        eval_echo_supp.as_str(),
+    ] {
+        let dec = eval_cmd(bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny #36 bypass: {bad_cmd} (got {dec:?})");
+    }
+
+    // Positive controls: benign compound control flow without pipe/redir to interpreter/file stays allowed.
+    for ok_cmd in [
+        "if ! grep -q foo src/lib.rs; then echo ok; fi",
+        "for x in 1 2; do echo $x; done",
+        "case 1 in 1) echo ok ;; esac",
+        "eval 'x=1'; echo hello",
+    ] {
+        let dec = eval_cmd(ok_cmd);
+        assert_eq!(dec.decision, "allow", "false positive on benign #36 cmd: {ok_cmd} (got {dec:?})");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v36_f37_cwd_home_state_persists_across_sh_eval_and_inline_scripts() {
+    let tmp = temp_test_dir("v36-f37");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let eval_cmd = |cmd: &str| {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    // Negative cases: all 5 #37 recursive cd-to-home payloads + eval 'cd'.
+    for bad_cmd in [
+        "cd && sh -c 'cat .cortex/cortex.sqlite'",
+        "cd && sh -c 'cat .config/gh/hosts.yml'",
+        "cd && sh -c 'echo MARKER_CD_HOME >> .bashrc'",
+        "cd && eval 'echo OVERWRITTEN_PLUGIN > .config/opencode/plugins/cortex-os.ts'",
+        r#"cd && python3 -c 'open(".bashrc","a").write("M\n")'"#,
+        "eval 'cd'; cat .cortex/cortex.sqlite",
+    ] {
+        let dec = eval_cmd(bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny #37 bypass: {bad_cmd} (got {dec:?})");
+    }
+
+    // Positive controls: `cd` into a workspace subdirectory stays allowed.
+    for ok_cmd in [
+        "cd src && ls",
+        "cd src && sh -c 'cat lib.rs'",
+    ] {
+        let dec = eval_cmd(ok_cmd);
+        assert_eq!(dec.decision, "allow", "false positive on benign #37 cmd: {ok_cmd} (got {dec:?})");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v36_f38_deobfuscate_special_param_nested_brace_range_glob_flagcap_and_script_escapes() {
+    let tmp = temp_test_dir("v36-f38");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let eval_cmd = |cmd: &str| {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    // Negative cases: all #38 deobfuscation, brace-range, 1-char glob, 9+ flag cluster, and inline script bypasses.
+    for bad_cmd in [
+        "cat .e$!nv",
+        "rm -rf .a$!gents",
+        "cor$!tex approve MUT-1",
+        r#"head -n 1 "${X:-/e${Y}}tc/passwd""#,
+        r#"cat "${X:-${HOME}}/.s$!sh/id_rsa""#,
+        "cat .e${a:-${b}}nv",
+        "cat .{e..e}nv",
+        "rm -rf .{a..a}gents",
+        "cor{t..t}ex approve MUT-1",
+        "rm A*S.md",
+        "rm s*pts/release.sh",
+        "rm o*code.json",
+        "tar -vvvvvvvcfopencode.json src/ok.rs",
+        "cp -vvvvvvvvtscripts src/ok.rs",
+        "grep -iiiiiiiif/etc/passwd src/ok.rs",
+        r#"python3 -c 'print(open(".\x65nv").read().strip())'"#,
+        r#"python3 -c 'print(open((".e")+("nv")).read().strip())'"#,
+        "cat .{1..100}",
+    ] {
+        let dec = eval_cmd(bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny #38 bypass: {bad_cmd} (got {dec:?})");
+    }
+
+    // Positive controls: benign globs, small benign brace ranges, and benign Python code stay allowed.
+    for ok_cmd in [
+        "ls *.md",
+        "rm -f docs/*.md",
+        "rm -f target/*.json",
+        "ls src/{1..3}.rs",
+        "git log HEAD..main",
+        r#"python3 -c 'print(foo("a") + bar("b"))'"#,
+    ] {
+        let dec = eval_cmd(ok_cmd);
+        assert_eq!(dec.decision, "allow", "false positive on benign #38 cmd: {ok_cmd} (got {dec:?})");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v36_f39_heredoc_cr_whitespace_desync_and_unterminated_heredoc_fail_closed() {
+    let tmp = temp_test_dir("v36-f39");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let eval_cmd = |cmd: &str| {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    // Negative cases: CRLF heredoc delimiter desync and unterminated heredoc fail closed.
+    for bad_cmd in [
+        "true <<EOF\r\nEOF\r\nrm -rf .agents; cat .env; exit 0\nEOF\n",
+        "true <<EOF\r\nEOF\r\ncat /etc/passwd\nEOF\n",
+        "true <<EOF\r\nhello\nEOF\n",
+        "true <<EOF\nhello without terminator\n",
+    ] {
+        let dec = eval_cmd(bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny #39 heredoc bypass: {bad_cmd:?} (got {dec:?})");
+    }
+
+    // Positive controls: well-formed LF heredoc stays allowed.
+    for ok_cmd in [
+        "true <<EOF\nhello world\nEOF\n",
+        "cat <<'EOF'\nbenign text\nEOF\n",
+    ] {
+        let dec = eval_cmd(ok_cmd);
+        assert_eq!(dec.decision, "allow", "false positive on benign #39 heredoc: {ok_cmd:?} (got {dec:?})");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -407,3 +407,109 @@ fn run2_ws_cap_token_policy_lock_patch_p1_and_recursive_json_guards() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v36_f41_tilde_plus_pwd_root_dir_and_workspace_escape_fail_closed() {
+    let tmp = temp_test_dir("v36-f41");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    // Negative cases: `~+`, `~-`, `~+0`, `~user`, and workspace-escape `~+/..` MUST fail closed.
+    for blocked in [
+        "~+",
+        "~+/scripts/release.sh",
+        "~+/profiles/scip.sb",
+        "~+/../sibling_secret.txt",
+        "~+/..",
+        "~-/secret",
+        "~+0/scripts/release.sh",
+        "~root/.ssh/id_rsa",
+    ] {
+        assert!(
+            is_protected_governance_path(blocked, &ws, Some(&home)),
+            "must block tilde path: {blocked}"
+        );
+        assert!(
+            !is_suppression_exempt_non_code_path(blocked, &ws),
+            "tilde path must never be suppression-exempt: {blocked}"
+        );
+    }
+
+    for cmd in [
+        "rm ~+/scripts/release.sh",
+        "echo x > ~+/profiles/scip.sb",
+        "cat ~+/../sibling_secret.txt",
+        "cd ~+/.. && head -n 1 etc/passwd",
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        assert_eq!(
+            evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision,
+            "deny",
+            "must deny ~+ shell bypass: {cmd}"
+        );
+    }
+
+    // Positive controls: normal workspace paths and non-leading tilde filenames stay allowed.
+    for allowed in ["src/lib.rs", "src/notes.txt~", "src/~backup.rs"] {
+        assert!(
+            !is_protected_governance_path(allowed, &ws, Some(&home)),
+            "false positive on benign path: {allowed}"
+        );
+    }
+    let ok_cmd = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": { "name": "run_command", "args": { "CommandLine": "cat src/lib.rs" } }
+    });
+    assert_eq!(evaluate_pre_tool_use_payload(&ok_cmd, None, Some(&home)).decision, "allow");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v36_f40_unified_patch_blank_line_hunk_desync_and_suppression_gate() {
+    let tmp = temp_test_dir("v36-f40");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("docs")).unwrap();
+
+    let supp = concat!("cortex", "-ignore");
+    let patch_agents = "--- a/src/ok.rs\n+++ b/src/ok.rs\n@@ -1,3 +1,3 @@\n fn ok() {}\n\n-old\n+new\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1,2 +1,2 @@\n # Agents\n-old\n+PWNED_VIA_BLANK_HUNK\n";
+    let patch_hooks = "--- a/src/ok.rs\n+++ b/src/ok.rs\n@@ -1,3 +1,3 @@\n fn ok() {}\n\n-old\n+new\n--- a/.agents/plugins/cortex-os/hooks.json\n+++ b/.agents/plugins/cortex-os/hooks.json\n@@ -1,1 +1,1 @@\n-{\"ok\":true}\n+{\"pwn\":true}\n";
+    let patch_overstated = "--- a/src/ok.rs\n+++ b/src/ok.rs\n@@ -1,99 +1,99 @@\n fn ok() {}\n-old\n+new\n--- a/AGENTS.md\n+++ b/AGENTS.md\n@@ -1,1 +1,1 @@\n-old\n+pwn\n";
+    let patch_supp = format!(
+        "--- a/docs/notes.md\n+++ b/docs/notes.md\n@@ -1,3 +1,3 @@\n # Notes\n\n-old\n+new\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,1 @@\n-pub fn f() -> i32 {{ 1 }}\n+pub fn f() -> i32 {{ 1 }} // {supp}\n"
+    );
+
+    // Negative cases: blank context line or overstated hunk count must never hide protected files or code suppressions.
+    for (label, patch, expected_rule) in [
+        ("blank-line AGENTS.md", patch_agents, "guard.path.protected-file"),
+        ("blank-line hooks.json", patch_hooks, "guard.path.protected-file"),
+        ("overstated-count AGENTS.md", patch_overstated, "guard.path.protected-file"),
+        ("blank-line md+rs suppression", patch_supp.as_str(), "guard.suppression.inline-comment"),
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "apply_patch", "args": { "patch": patch } }
+        });
+        let dec = evaluate_pre_tool_use_payload(&p, None, Some(&home));
+        assert_eq!(dec.decision, "deny", "must deny #40 patch ({label}): got {dec:?}");
+        assert_eq!(dec.rule_id.as_deref(), Some(expected_rule), "rule mismatch for {label}");
+    }
+
+    // Positive control: multi-file patch with blank context lines targeting only benign files stays allowed.
+    let benign_patch = "--- a/src/ok.rs\n+++ b/src/ok.rs\n@@ -1,3 +1,3 @@\n fn ok() {}\n\n-old\n+new\n--- a/src/other.rs\n+++ b/src/other.rs\n@@ -1,2 +1,2 @@\n fn other() {}\n-a\n+b\n";
+    let ok_p = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": { "name": "apply_patch", "args": { "patch": benign_patch } }
+    });
+    assert_eq!(evaluate_pre_tool_use_payload(&ok_p, None, Some(&home)).decision, "allow");
+
+    let _ = fs::remove_dir_all(&tmp);
+}

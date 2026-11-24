@@ -469,3 +469,142 @@ fn io_safe_rejects_symlinked_ancestors_atomic_writes_and_strict_sh_c_hook_verifi
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v36_f22_pre_tool_matchers_gate_secret_read_tools_and_doc08_accepts_superset_or_star() {
+    use crate::harnesses::claude::{bootstrap_claude, verify_claude_code_layout};
+    use crate::harnesses::gemini_legacy::gemini_settings_json;
+
+    let tmp = temp_test_dir("v36-f22");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    // 1. Default generated matchers include all read/search tools across Claude, Antigravity, Gemini Legacy.
+    let claude_m = claude_settings_json()
+        .pointer("/hooks/PreToolUse/0/matcher")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    for tok in ["Read", "Grep", "Glob", "LS", "Bash", "Edit", "Write", "mcp__.*"] {
+        assert!(claude_m.split('|').any(|t| t == tok), "Claude matcher missing {tok}: {claude_m}");
+    }
+
+    let agy_m = antigravity_hooks_json()
+        .pointer("/cortex-os-governance/PreToolUse/0/matcher")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    for tok in [
+        "read_file",
+        "view_file",
+        "view_file_outline",
+        "view_code_item",
+        "grep_search",
+        "find_by_name",
+        "list_dir",
+        "run_command",
+    ] {
+        assert!(agy_m.split('|').any(|t| t == tok), "AGY matcher missing {tok}: {agy_m}");
+    }
+
+    let gem_m = gemini_settings_json()
+        .pointer("/hooks/BeforeTool/0/matcher")
+        .and_then(|v| v.as_str())
+        .unwrap()
+        .to_string();
+    for tok in [
+        "read_file",
+        "read_many_files",
+        "grep_search",
+        "glob",
+        "list_directory",
+        "run_shell_command",
+    ] {
+        assert!(gem_m.split('|').any(|t| t == tok), "Gemini matcher missing {tok}: {gem_m}");
+    }
+
+    // 2. Read tools deny real secrets (`.env*`, `~/.ssh`, `~/.cortex/*`) while allowing non-secret governance reads.
+    let ws_str = ws.to_string_lossy().into_owned();
+    for (tool, path) in [
+        ("Read", ".env"),
+        ("Grep", ".env.production"),
+        ("Glob", "~/.ssh/id_ed25519"),
+        ("LS", "~/.cortex/snapshot.key"),
+        ("read_file", "~/.cortex/cortex.sqlite"),
+        ("read_many_files", ".env"),
+        ("list_directory", "~/.ssh"),
+    ] {
+        let dec = evaluate_before_tool_payload(
+            &json!({ "cwd": ws_str, "tool_name": tool, "tool_input": { "file_path": path } }),
+            None,
+            Some(&home),
+        );
+        assert_eq!(dec.decision, "deny", "must deny {tool} on secret {path}");
+    }
+    for (tool, path) in [
+        ("Read", "AGENTS.md"),
+        ("read_many_files", "AGENTS.md"),
+        ("list_directory", "profiles"),
+        ("view_file_outline", "scripts/release.sh"),
+    ] {
+        let dec = evaluate_before_tool_payload(
+            &json!({ "cwd": ws_str, "tool_name": tool, "tool_input": { "file_path": path } }),
+            None,
+            Some(&home),
+        );
+        assert_eq!(dec.decision, "allow", "must allow benign read-only {tool} on {path}");
+    }
+
+    // 3. DOC-08 accepts `*` and supersets, but rejects legacy narrow matchers omitting read tools.
+    bootstrap_claude(&ws, &BootstrapOptions::default()).unwrap();
+    let claude_settings_path = ws.join(".claude/settings.json");
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
+    cfg["hooks"]["PreToolUse"][0]["matcher"] = json!("*");
+    fs::write(&claude_settings_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    assert!(verify_claude_code_layout(&ws).unwrap(), "DOC-08 must accept `*` matcher");
+
+    cfg["hooks"]["PreToolUse"][0]["matcher"] = json!(format!("{claude_m}|CustomReadTool"));
+    fs::write(&claude_settings_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    assert!(verify_claude_code_layout(&ws).unwrap(), "DOC-08 must accept superset matcher");
+
+    cfg["hooks"]["PreToolUse"][0]["matcher"] = json!("Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*");
+    fs::write(&claude_settings_path, serde_json::to_vec_pretty(&cfg).unwrap()).unwrap();
+    assert!(
+        verify_claude_code_layout(&ws).is_err(),
+        "DOC-08 must reject narrow matcher omitting Read/Grep/Glob/LS"
+    );
+
+    // Same DOC-08 check for Antigravity and Gemini Legacy.
+    let agy_ws = tmp.join("agy-ws");
+    fs::create_dir_all(&agy_ws).unwrap();
+    bootstrap_harnesses(&agy_ws, &[HarnessId::Antigravity], false, &BootstrapOptions::default()).unwrap();
+    let agy_hooks_path = agy_ws.join(".agents/plugins/cortex-os/hooks.json");
+    let mut agy_cfg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&agy_hooks_path).unwrap()).unwrap();
+    agy_cfg["cortex-os-governance"]["PreToolUse"][0]["matcher"] = json!("*");
+    fs::write(&agy_hooks_path, serde_json::to_vec_pretty(&agy_cfg).unwrap()).unwrap();
+    assert!(verify_antigravity_plugin_layout(&agy_ws).unwrap());
+    agy_cfg["cortex-os-governance"]["PreToolUse"][0]["matcher"] =
+        json!("run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp__.*|mcp_.*");
+    fs::write(&agy_hooks_path, serde_json::to_vec_pretty(&agy_cfg).unwrap()).unwrap();
+    assert!(verify_antigravity_plugin_layout(&agy_ws).is_err());
+
+    let gem_ws = tmp.join("gem-ws");
+    fs::create_dir_all(&gem_ws).unwrap();
+    bootstrap_gemini_legacy(&gem_ws, &BootstrapOptions::default()).unwrap();
+    let gem_settings_path = gem_ws.join(".gemini/settings.json");
+    let mut gem_cfg: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&gem_settings_path).unwrap()).unwrap();
+    gem_cfg["hooks"]["BeforeTool"][0]["matcher"] = json!("*");
+    fs::write(&gem_settings_path, serde_json::to_vec_pretty(&gem_cfg).unwrap()).unwrap();
+    assert!(verify_gemini_cli_layout(&gem_ws).unwrap());
+    gem_cfg["hooks"]["BeforeTool"][0]["matcher"] =
+        json!("run_shell_command|write_file|replace|edit_file|patch|mcp__.*|mcp_.*");
+    fs::write(&gem_settings_path, serde_json::to_vec_pretty(&gem_cfg).unwrap()).unwrap();
+    assert!(verify_gemini_cli_layout(&gem_ws).is_err());
+
+    let _ = fs::remove_dir_all(&tmp);
+}

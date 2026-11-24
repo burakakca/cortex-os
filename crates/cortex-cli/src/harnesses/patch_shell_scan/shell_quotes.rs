@@ -20,24 +20,44 @@ pub(super) fn is_fd_dup_target(s: &str) -> bool {
     s == "-" || { let core = s.strip_suffix('-').unwrap_or(s); !core.is_empty() && core.bytes().all(|b| b.is_ascii_digit()) }
 }
 
-fn is_short_ending(tok: &str, ch: char) -> bool {
-    tok.starts_with('-') && !tok.starts_with("--") && tok.len() >= 2
-        && tok.as_bytes()[1..].iter().all(u8::is_ascii_alphabetic) && tok.ends_with(ch)
+pub(super) fn is_long_abbrev(tok: &str, full: &str, min_prefix_len: usize) -> bool {
+    tok.starts_with("--")
+        && !tok.contains('=')
+        && tok.len() >= 2 + min_prefix_len
+        && full.starts_with(tok)
+}
+
+pub(super) fn strip_long_abbrev_eq<'a>(tok: &'a str, full: &str, min_prefix_len: usize) -> Option<&'a str> {
+    let (lhs, rhs) = tok.split_once('=')?;
+    (is_long_abbrev(lhs, full, min_prefix_len) && !rhs.is_empty()).then_some(rhs)
+}
+
+fn is_short_ending_any(tok: &str, chars: &[u8]) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 2
+        && b[0] == b'-'
+        && b[1] != b'-'
+        && b[1..b.len() - 1].iter().all(u8::is_ascii_alphanumeric)
+        && chars.contains(&b[b.len() - 1])
 }
 
 pub(super) enum WrapperFlagEffect { None, ExpectOptArg, ClearPos { take_opt_arg: bool }, StopWrapper }
 
 pub(super) fn wrapper_flag_effect(wrapper: Option<&str>, tok: &str) -> WrapperFlagEffect {
     let has_short_c = tok.len() >= 2 && !tok.starts_with("--")
-        && tok.as_bytes()[1..].iter().take_while(|b| b.is_ascii_alphabetic()).any(|&b| b == b'c');
+        && tok.as_bytes()[1..].iter().take_while(|b| b.is_ascii_alphanumeric()).any(|&b| b == b'c');
     if matches!(wrapper, Some("flock" | "script"))
-        && (matches!(tok, "-c" | "--command") || tok.starts_with("--command=") || has_short_c)
+        && (is_long_abbrev(tok, "--command", if wrapper == Some("script") { 1 } else { 3 })
+            || strip_long_abbrev_eq(tok, "--command", if wrapper == Some("script") { 1 } else { 3 }).is_some()
+            || has_short_c)
     {
         return WrapperFlagEffect::StopWrapper;
     }
     if wrapper == Some("taskset") {
-        if matches!(tok, "-p" | "--pid") || tok.starts_with("--pid=") { return WrapperFlagEffect::StopWrapper; }
-        if tok.starts_with("-c") || tok == "--cpu-list" || tok.starts_with("--cpu-list=") {
+        if matches!(tok, "-p") || is_long_abbrev(tok, "--pid", 1) || strip_long_abbrev_eq(tok, "--pid", 1).is_some() {
+            return WrapperFlagEffect::StopWrapper;
+        }
+        if tok.starts_with("-c") || is_long_abbrev(tok, "--cpu-list", 1) || strip_long_abbrev_eq(tok, "--cpu-list", 1).is_some() {
             return WrapperFlagEffect::ClearPos { take_opt_arg: wrapper_flag_takes_arg(wrapper, tok) };
         }
     }
@@ -48,21 +68,98 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
     let Some(w) = wrapper else { return false };
     if tok.contains('=') { return false; }
     match w {
-        "env" => matches!(tok, "-u" | "-C" | "-S" | "-P" | "--unset" | "--chdir" | "--split-string") || is_short_ending(tok, 'S'),
-        "nice" => matches!(tok, "-n" | "--adjustment"),
-        "sudo" => matches!(tok, "-u" | "-g" | "-C" | "-h" | "-p" | "-r" | "-t" | "-T" | "-U" | "--user" | "--group"),
-        "timeout" | "gtimeout" => matches!(tok, "-k" | "-s" | "--kill-after" | "--signal"),
-        "caffeinate" => matches!(tok, "-t" | "-w"),
-        "exec" => tok == "-a",
-        "arch" => tok == "-e",
-        "stdbuf" => matches!(tok, "-i" | "-o" | "-e"),
-        "xargs" => matches!(tok, "-I" | "-n" | "-P" | "-d" | "-L" | "-s" | "-J" | "-a" | "-E" | "-R" | "-S"),
-        "flock" => matches!(tok, "-w" | "--wait" | "--timeout" | "-E" | "--conflict-exit-code" | "-c" | "--command") || is_short_ending(tok, 'c'),
-        "script" => matches!(tok, "-c" | "--command" | "-t" | "--timing" | "-T" | "--log-timing" | "-I" | "--log-in" | "-O" | "--log-out" | "-B" | "--log-io" | "-m" | "--logging-format" | "-o" | "--output-limit" | "-F") || is_short_ending(tok, 'c'),
-        "ionice" => matches!(tok, "-c" | "--class" | "-n" | "--classdata" | "-p" | "--pid" | "-P" | "--pgid" | "-u" | "--uid"),
-        "doas" => matches!(tok, "-C" | "-u"),
-        "strace" => matches!(tok, "-o" | "--output" | "-e" | "--trace" | "-p" | "--attach" | "-u" | "--user" | "-s" | "--string-limit" | "-S" | "--sort-by" | "-P" | "--trace-path" | "-E" | "--env" | "-I" | "--interruptible" | "-O" | "--overhead" | "-b" | "--detach-on" | "-U" | "--columns" | "-a"),
-        "taskset" => matches!(tok, "-c" | "--cpu-list"),
+        "env" => {
+            is_short_ending_any(tok, b"uCSP")
+                || is_long_abbrev(tok, "--unset", 1)
+                || is_long_abbrev(tok, "--chdir", 1)
+                || is_long_abbrev(tok, "--split-string", 1)
+                || is_long_abbrev(tok, "--argv0", 1)
+                || is_long_abbrev(tok, "--block-signal", 1)
+                || is_long_abbrev(tok, "--default-signal", 1)
+        }
+        "nice" => is_short_ending_any(tok, b"n") || is_long_abbrev(tok, "--adjustment", 1),
+        "sudo" => {
+            is_short_ending_any(tok, b"ugChprtTU")
+                || is_long_abbrev(tok, "--user", 1)
+                || is_long_abbrev(tok, "--group", 1)
+                || is_long_abbrev(tok, "--close-from", 2)
+                || is_long_abbrev(tok, "--host", 2)
+                || is_long_abbrev(tok, "--prompt", 2)
+                || is_long_abbrev(tok, "--role", 2)
+                || is_long_abbrev(tok, "--type", 2)
+                || is_long_abbrev(tok, "--command-timeout", 2)
+                || is_long_abbrev(tok, "--other-user", 2)
+                || is_long_abbrev(tok, "--chdir", 2)
+        }
+        "timeout" | "gtimeout" => {
+            is_short_ending_any(tok, b"ks")
+                || is_long_abbrev(tok, "--kill-after", 1)
+                || is_long_abbrev(tok, "--signal", 1)
+        }
+        "caffeinate" => is_short_ending_any(tok, b"tw"),
+        "exec" => is_short_ending_any(tok, b"a"),
+        "arch" => is_short_ending_any(tok, b"e"),
+        "stdbuf" => {
+            is_short_ending_any(tok, b"ioe")
+                || is_long_abbrev(tok, "--input", 1)
+                || is_long_abbrev(tok, "--output", 1)
+                || is_long_abbrev(tok, "--error", 1)
+        }
+        "xargs" => {
+            is_short_ending_any(tok, b"InPdLsJaERS")
+                || is_long_abbrev(tok, "--replace", 2)
+                || is_long_abbrev(tok, "--max-args", 5)
+                || is_long_abbrev(tok, "--max-procs", 5)
+                || is_long_abbrev(tok, "--max-lines", 5)
+                || is_long_abbrev(tok, "--max-chars", 5)
+                || is_long_abbrev(tok, "--delimiter", 1)
+                || is_long_abbrev(tok, "--arg-file", 1)
+                || is_long_abbrev(tok, "--eof", 2)
+                || is_long_abbrev(tok, "--process-slot-var", 2)
+        }
+        "flock" => {
+            is_short_ending_any(tok, b"wEc")
+                || is_long_abbrev(tok, "--wait", 1)
+                || is_long_abbrev(tok, "--timeout", 1)
+                || is_long_abbrev(tok, "--conflict-exit-code", 2)
+                || is_long_abbrev(tok, "--command", 3)
+        }
+        "script" => {
+            is_short_ending_any(tok, b"ctTIOBmoF")
+                || is_long_abbrev(tok, "--command", 1)
+                || is_long_abbrev(tok, "--timing", 1)
+                || is_long_abbrev(tok, "--log-timing", 5)
+                || is_long_abbrev(tok, "--log-in", 5)
+                || is_long_abbrev(tok, "--log-out", 5)
+                || is_long_abbrev(tok, "--log-io", 6)
+                || is_long_abbrev(tok, "--logging-format", 4)
+                || is_long_abbrev(tok, "--output-limit", 1)
+        }
+        "ionice" => {
+            is_short_ending_any(tok, b"cnpPu")
+                || is_long_abbrev(tok, "--class", 1)
+                || is_long_abbrev(tok, "--classdata", 6)
+                || is_long_abbrev(tok, "--pid", 2)
+                || is_long_abbrev(tok, "--pgid", 2)
+                || is_long_abbrev(tok, "--uid", 1)
+        }
+        "doas" => is_short_ending_any(tok, b"Cu"),
+        "strace" => {
+            is_short_ending_any(tok, b"oepusSPEIObUa")
+                || is_long_abbrev(tok, "--output", 3)
+                || is_long_abbrev(tok, "--trace", 2)
+                || is_long_abbrev(tok, "--attach", 2)
+                || is_long_abbrev(tok, "--user", 1)
+                || is_long_abbrev(tok, "--string-limit", 2)
+                || is_long_abbrev(tok, "--sort-by", 2)
+                || is_long_abbrev(tok, "--trace-path", 7)
+                || is_long_abbrev(tok, "--env", 1)
+                || is_long_abbrev(tok, "--interruptible", 2)
+                || is_long_abbrev(tok, "--overhead", 2)
+                || is_long_abbrev(tok, "--detach-on", 2)
+                || is_long_abbrev(tok, "--columns", 2)
+        }
+        "taskset" => is_short_ending_any(tok, b"c") || is_long_abbrev(tok, "--cpu-list", 1),
         _ => false,
     }
 }
@@ -102,10 +199,9 @@ pub fn scan_command_subtokens(cmd_str: &str) -> Vec<(String, bool)> {
 fn kw_at(chars: &[char], pos: usize, kw: &[char]) -> bool {
     pos + kw.len() <= chars.len()
         && &chars[pos..pos + kw.len()] == kw
-        && (pos == 0 || chars[pos - 1].is_whitespace() || matches!(chars[pos - 1], ';' | '|' | '&' | '(' | '{'))
+        && (pos == 0 || matches!(chars[pos - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{'))
         && (pos + kw.len() == chars.len()
-            || chars[pos + kw.len()].is_whitespace()
-            || matches!(chars[pos + kw.len()], ';' | '|' | '&' | ')' | '}'))
+            || matches!(chars[pos + kw.len()], ' ' | '\t' | '\n' | ';' | '|' | '&' | ')' | '}'))
 }
 
 pub(super) fn extract_dollar_paren(chars: &[char], start: usize) -> (String, usize, bool) {
@@ -117,7 +213,7 @@ pub(super) fn extract_dollar_paren(chars: &[char], start: usize) -> (String, usi
             if c == '\\' && j + 1 < chars.len() { j += 2; } else { ansi_sq = c != '\''; j += 1; }
         } else if dq {
             if c == '\\' && j + 1 < chars.len() { j += 2; } else { dq = c != '"'; j += 1; }
-        } else if c == '#' && (j == start + 2 || chars[j - 1].is_whitespace() || matches!(chars[j - 1], ';' | '|' | '&' | '(' | '{')) {
+        } else if c == '#' && (j == start + 2 || matches!(chars[j - 1], ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | '{')) {
             while j < chars.len() && chars[j] != '\n' { j += 1; }
         } else if c == '\\' && j + 1 < chars.len() { j += 2; }
         else if c == '$' && chars.get(j + 1) == Some(&'\'') { ansi_sq = true; j += 2; }
@@ -190,7 +286,7 @@ pub(super) fn decode_ansi_c_quote(
     *unclosed = true;
 }
 
-pub(super) fn read_heredoc_body(chars: &[char], i: &mut usize, delim: &str, strip_tabs: bool) -> String {
+pub(super) fn read_heredoc_body(chars: &[char], i: &mut usize, delim: &str, strip_tabs: bool) -> (String, bool) {
     let mut body = String::new();
     while *i < chars.len() {
         let start = *i;
@@ -199,10 +295,10 @@ pub(super) fn read_heredoc_body(chars: &[char], i: &mut usize, delim: &str, stri
         if *i < chars.len() && chars[*i] == '\n' { *i += 1; }
         let line: String = chars[start..end].iter().collect();
         let cmp = if strip_tabs { line.trim_start_matches('\t') } else { line.as_str() };
-        if cmp == delim { break; }
+        if cmp == delim { return (body, true); }
         body.push_str(&line); body.push('\n');
     }
-    body
+    (body, false)
 }
 
 /// Parse `$((...))` arithmetic expansion without treating arithmetic `/` as a path; still extracts

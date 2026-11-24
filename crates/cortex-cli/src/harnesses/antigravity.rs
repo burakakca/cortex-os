@@ -10,7 +10,7 @@ pub use crate::harnesses::agy_transcript::{
 };
 use crate::harnesses::guard_core::{
     effective_hook_workspace, evaluate_pre_tool_use_payload, is_protected_governance_path,
-    PreToolUseDecision,
+    matcher_covers_required, PreToolUseDecision,
 };
 use crate::harnesses::io_safe::{
     ensure_real_dir, read_regular_utf8_nofollow, serialize_pretty_json, verify_dir_chain_nofollow,
@@ -71,7 +71,25 @@ pub fn antigravity_plugin_json() -> Value {
 }
 
 const AGY_PRE_TOOL_MATCHER: &str =
-    "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp__.*|mcp_.*";
+    "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|call_mcp_tool|mcp__.*|mcp_.*";
+const AGY_REQUIRED_MATCHERS: &[&str] = &[
+    "run_command",
+    "edit_file",
+    "write_file",
+    "replace_file_content",
+    "multi_replace_file_content",
+    "apply_patch",
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "grep_search",
+    "find_by_name",
+    "list_dir",
+    "call_mcp_tool",
+    "mcp__.*",
+    "mcp_.*",
+];
 
 pub fn antigravity_hooks_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
     let pre_inv = opts.format_hook_command("hook-agy pre-invocation", "{}")?;
@@ -192,13 +210,13 @@ pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, S
     {
         return Err("DOC-08 hooks.json contains invalid `hook-agy` command entry".to_string());
     }
-    if hooks_val
+    let actual_matcher = hooks_val
         .pointer("/cortex-os-governance/PreToolUse/0/matcher")
         .and_then(Value::as_str)
-        != Some(AGY_PRE_TOOL_MATCHER)
-    {
+        .unwrap_or("");
+    if !matcher_covers_required(actual_matcher, AGY_REQUIRED_MATCHERS) {
         return Err(format!(
-            "DOC-08 hooks.json `PreToolUse[0].matcher` must equal \"{AGY_PRE_TOOL_MATCHER}\""
+            "DOC-08 hooks.json `PreToolUse[0].matcher` must be `*` or cover all required tools \"{AGY_PRE_TOOL_MATCHER}\""
         ));
     }
     if hooks_val

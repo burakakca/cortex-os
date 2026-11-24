@@ -5,7 +5,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, PreToolUseDecision};
+use crate::harnesses::guard_core::{
+    evaluate_pre_tool_use_payload, matcher_covers_required, PreToolUseDecision,
+};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
     serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
@@ -50,7 +52,21 @@ impl HarnessAdapter for GeminiLegacyAdapter {
 }
 
 const GEMINI_BEFORE_TOOL_MATCHER: &str =
-    "run_shell_command|write_file|replace|edit_file|patch|mcp__.*|mcp_.*";
+    "run_shell_command|write_file|replace|edit_file|patch|read_file|read_many_files|grep_search|glob|list_directory|mcp__.*|mcp_.*";
+const GEMINI_REQUIRED_MATCHERS: &[&str] = &[
+    "run_shell_command",
+    "write_file",
+    "replace",
+    "edit_file",
+    "patch",
+    "read_file",
+    "read_many_files",
+    "grep_search",
+    "glob",
+    "list_directory",
+    "mcp__.*",
+    "mcp_.*",
+];
 
 pub fn gemini_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
     let bin = opts.resolve_cortex_bin_string()?;
@@ -143,9 +159,12 @@ pub fn verify_gemini_cli_layout(workspace_root: &Path) -> Result<bool, String> {
     let ba = val.pointer("/hooks/BeforeAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
     let bt = val.pointer("/hooks/BeforeTool/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
     let aa = val.pointer("/hooks/AfterAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let bt_matcher = val
+        .pointer("/hooks/BeforeTool/0/matcher")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if !verify_hook_command_str(ba, "hook-gemini before-agent")
-        || val.pointer("/hooks/BeforeTool/0/matcher").and_then(Value::as_str)
-            != Some(GEMINI_BEFORE_TOOL_MATCHER)
+        || !matcher_covers_required(bt_matcher, GEMINI_REQUIRED_MATCHERS)
         || !verify_hook_command_str(bt, "hook-gemini before-tool")
         || !verify_hook_command_str(aa, "hook-gemini after-agent")
         || val.pointer("/hooks/AfterAgent/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20000)

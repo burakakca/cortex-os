@@ -5,8 +5,10 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::path_policy::{PROTECTED_ANYWHERE_DIRS, PROTECTED_ROOT_DIRS};
+use std::collections::HashMap;
 
 const MAX_BRACE_COMBOS: usize = 32;
+const MAX_VAR_EXPAND_DEPTH: usize = 8;
 const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
 const SECRET_LEAVES: &[&str] = &[
     ".env", ".env.local", ".env.production", ".netrc", ".npmrc", "ws_cap.token", "snapshot.key",
@@ -25,15 +27,49 @@ pub(super) struct DeobfuscateResult { pub variants: Vec<String>, pub overflow: b
 
 fn is_preserved_env(name: &str) -> bool { matches!(name, "HOME" | "CORTEX_HOME" | "XDG_CONFIG_HOME") }
 
-fn strip_vars_and_single_brackets(tok: &str) -> String {
+fn find_matching_brace(chars: &[char], open_idx: usize) -> Option<usize> {
+    let (mut j, mut depth) = (open_idx + 1, 1usize);
+    while j < chars.len() {
+        if chars[j] == '\\' && j + 1 < chars.len() { j += 2; continue; }
+        if chars[j] == '{' { depth += 1; }
+        else if chars[j] == '}' {
+            depth -= 1;
+            if depth == 0 { return Some(j); }
+        }
+        j += 1;
+    }
+    None
+}
+
+fn extract_param_expansion_rhs(body: &[char]) -> Option<String> {
+    let mut k = 0usize;
+    while k < body.len() && (body[k].is_ascii_alphanumeric() || body[k] == '_') { k += 1; }
+    if k == 0 || k >= body.len() { return None; }
+    let rhs_start = if body[k] == ':' && body.get(k + 1).is_some_and(|c| matches!(*c, '-' | '=' | '+' | '?')) {
+        k + 2
+    } else if matches!(body[k], '-' | '=' | '+' | '?') {
+        k + 1
+    } else {
+        return None;
+    };
+    Some(body[rhs_start..].iter().collect())
+}
+
+fn strip_vars_and_single_brackets(tok: &str, use_rhs: bool, depth: usize) -> String {
+    if depth > MAX_VAR_EXPAND_DEPTH { return tok.to_string(); }
     let (chars, mut out, mut i) = (tok.chars().collect::<Vec<_>>(), String::with_capacity(tok.len()), 0usize);
     while i < chars.len() {
         if chars[i] == '$' && chars.get(i + 1) == Some(&'{')
-            && let Some(rel) = chars[i + 2..].iter().position(|&c| c == '}')
+            && let Some(close) = find_matching_brace(&chars, i + 1)
         {
-            let var: String = chars[i + 2..i + 2 + rel].iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
-            if is_preserved_env(&var) { out.extend(&chars[i..=i + 2 + rel]); }
-            i += rel + 3;
+            let body = &chars[i + 2..close];
+            let var: String = body.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
+            if is_preserved_env(&var) {
+                out.extend(&chars[i..=close]);
+            } else if use_rhs && let Some(rhs) = extract_param_expansion_rhs(body) {
+                out.push_str(&strip_vars_and_single_brackets(&rhs, true, depth + 1));
+            }
+            i = close + 1;
         } else if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
             let (mut j, mut d) = (i + 2, 1usize);
             while j < chars.len() && d > 0 { if chars[j] == '(' { d += 1; } else if chars[j] == ')' { d -= 1; } j += 1; }
@@ -44,7 +80,11 @@ fn strip_vars_and_single_brackets(tok: &str) -> String {
             let ident: String = chars[i + 1..j].iter().collect();
             if is_preserved_env(&ident) { out.extend(&chars[i..j]); }
             i = j;
-        } else if chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_digit() || matches!(*c, '@' | '*')) {
+        } else if chars[i] == '$'
+            && chars.get(i + 1).is_some_and(|c| {
+                c.is_ascii_digit() || matches!(*c, '@' | '*' | '!' | '?' | '-' | '$' | '#' | '_')
+            })
+        {
             i += 2;
         } else if chars[i] == '[' && i + 2 < chars.len() && chars[i + 2] == ']' && !matches!(chars[i + 1], '!' | '^') {
             out.push(chars[i + 1]); i += 3;
@@ -53,7 +93,68 @@ fn strip_vars_and_single_brackets(tok: &str) -> String {
     out
 }
 
-enum BraceSeg<'a> { Lit(&'a str), Choices(Vec<&'a str>) }
+fn expand_brace_range(inner: &str) -> Option<Result<Vec<String>, ()>> {
+    let parts: Vec<&str> = inner.split("..").collect();
+    if !matches!(parts.len(), 2 | 3) { return None; }
+    let (a, b) = (parts[0], parts[1]);
+    let step_raw = parts.get(2).copied();
+    if a.len() == 1 && b.len() == 1 && a.as_bytes()[0].is_ascii_alphabetic() && b.as_bytes()[0].is_ascii_alphabetic() {
+        let (ca, cb) = (a.as_bytes()[0], b.as_bytes()[0]);
+        let step: u8 = match step_raw {
+            Some(s) => match s.parse::<i64>().ok().map(i64::unsigned_abs) {
+                Some(n) if (1..=128).contains(&n) => n as u8,
+                _ => return Some(Err(())),
+            },
+            None => 1,
+        };
+        let mut vals = Vec::new();
+        let mut cur = ca;
+        loop {
+            vals.push((cur as char).to_string());
+            if vals.len() > MAX_BRACE_COMBOS { return Some(Err(())); }
+            if cur == cb { break; }
+            if ca < cb {
+                if cur.saturating_add(step) > cb { break; }
+                cur += step;
+            } else {
+                if cur.saturating_sub(step) < cb { break; }
+                cur -= step;
+            }
+        }
+        return Some(Ok(vals));
+    }
+    if let (Ok(na), Ok(nb)) = (a.parse::<i64>(), b.parse::<i64>()) {
+        let step: i64 = match step_raw {
+            Some(s) => match s.parse::<i64>().ok().map(i64::abs) {
+                Some(n) if n >= 1 => n,
+                _ => return Some(Err(())),
+            },
+            None => 1,
+        };
+        let pad_w = if (a.starts_with('0') && a.len() > 1) || (b.starts_with('0') && b.len() > 1) {
+            a.len().max(b.len())
+        } else {
+            0
+        };
+        let diff = (na - nb).unsigned_abs();
+        let count = diff / (step as u64) + 1;
+        if count > MAX_BRACE_COMBOS as u64 { return Some(Err(())); }
+        let mut vals = Vec::with_capacity(count as usize);
+        let mut cur = na;
+        for _ in 0..count {
+            if pad_w > 0 && cur >= 0 {
+                vals.push(format!("{cur:0pad_w$}"));
+            } else {
+                vals.push(cur.to_string());
+            }
+            cur = if na <= nb { cur + step } else { cur - step };
+        }
+        return Some(Ok(vals));
+    }
+    None
+}
+
+enum BraceSeg<'a> { Lit(&'a str), Choices(Vec<String>) }
 
 fn expand_comma_braces(base: &str) -> (Vec<String>, bool) {
     let (bytes, mut segs, mut i, mut lit_start, mut has_choices) = (base.as_bytes(), Vec::new(), 0, 0, false);
@@ -67,10 +168,18 @@ fn expand_comma_braces(base: &str) -> (Vec<String>, bool) {
                 j += 1;
             }
             if depth == 0 {
-                if nested && any_comma { return (Vec::new(), true); }
+                let inner = &base[i + 1..j];
+                if nested && (any_comma || inner.contains("..")) { return (Vec::new(), true); }
                 if splits.len() > 1 {
                     if lit_start < i { segs.push(BraceSeg::Lit(&base[lit_start..i])); }
-                    let alts = (0..splits.len()).map(|k| &base[splits[k] + 1..if k + 1 < splits.len() { splits[k + 1] } else { j }]).collect();
+                    let alts = (0..splits.len())
+                        .map(|k| base[splits[k] + 1..if k + 1 < splits.len() { splits[k + 1] } else { j }].to_string())
+                        .collect();
+                    segs.push(BraceSeg::Choices(alts));
+                    has_choices = true; lit_start = j + 1;
+                } else if let Some(range_res) = expand_brace_range(inner) {
+                    let Ok(alts) = range_res else { return (Vec::new(), true); };
+                    if lit_start < i { segs.push(BraceSeg::Lit(&base[lit_start..i])); }
                     segs.push(BraceSeg::Choices(alts));
                     has_choices = true; lit_start = j + 1;
                 }
@@ -98,12 +207,76 @@ fn expand_comma_braces(base: &str) -> (Vec<String>, bool) {
 
 pub(super) fn deobfuscate_variants(tok: &str) -> DeobfuscateResult {
     if !tok.contains(['$', '[', '{']) { return DeobfuscateResult::default(); }
-    let base = strip_vars_and_single_brackets(tok);
-    let (expanded, overflow) = expand_comma_braces(&base);
+    let base_strip = strip_vars_and_single_brackets(tok, false, 0);
+    let base_rhs = strip_vars_and_single_brackets(tok, true, 0);
     let mut variants = Vec::new();
-    for v in expanded { if v != tok && !variants.contains(&v) { variants.push(v); } }
-    if base != tok && !variants.contains(&base) { variants.push(base); }
+    let mut overflow = false;
+    for base in [base_strip, base_rhs] {
+        let (expanded, ov) = expand_comma_braces(&base);
+        overflow |= ov;
+        for v in expanded { if v != tok && !variants.contains(&v) { variants.push(v); } }
+        if base != tok && !variants.contains(&base) { variants.push(base); }
+    }
     DeobfuscateResult { variants, overflow }
+}
+
+pub(super) fn expand_known_vars(tok: &str, vars: &HashMap<String, String>) -> Option<String> {
+    if vars.is_empty() || !tok.contains('$') { return None; }
+    let (chars, mut out, mut i, mut changed) = (tok.chars().collect::<Vec<_>>(), String::with_capacity(tok.len()), 0usize, false);
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'{')
+            && let Some(close) = find_matching_brace(&chars, i + 1)
+        {
+            let name: String = chars[i + 2..close].iter().collect();
+            if let Some(val) = vars.get(&name) {
+                out.push_str(val);
+                changed = true;
+                i = close + 1;
+                continue;
+            }
+        } else if chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
+            let mut j = i + 1;
+            while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') { j += 1; }
+            let name: String = chars[i + 1..j].iter().collect();
+            if let Some(val) = vars.get(&name) {
+                out.push_str(val);
+                changed = true;
+                i = j;
+                continue;
+            }
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    changed.then_some(out)
+}
+
+pub(super) fn expand_ifs_splits(tok: &str) -> Option<String> {
+    if !tok.contains("$IFS") && !tok.contains("${IFS") { return None; }
+    let (chars, mut out, mut i, mut changed) = (tok.chars().collect::<Vec<_>>(), String::with_capacity(tok.len()), 0usize, false);
+    while i < chars.len() {
+        if chars[i] == '$' && chars.get(i + 1) == Some(&'{')
+            && let Some(close) = find_matching_brace(&chars, i + 1)
+        {
+            let body: String = chars[i + 2..close].iter().collect();
+            if body == "IFS" || body.starts_with("IFS:") || body.starts_with("IFS-") {
+                out.push(' ');
+                changed = true;
+                i = close + 1;
+                continue;
+            }
+        } else if chars[i] == '$' && chars.get(i + 1..i + 4) == Some(&['I', 'F', 'S'])
+            && chars.get(i + 4).is_none_or(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+        {
+            out.push(' ');
+            changed = true;
+            i += 4;
+            continue;
+        }
+        out.push(chars[i]);
+        i += 1;
+    }
+    changed.then_some(out)
 }
 
 fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)> {
@@ -142,9 +315,19 @@ fn posix_glob_match_segment(pat: &str, text: &str) -> bool {
 }
 
 fn is_specific_glob_segment(seg: &str) -> bool {
-    seg.contains(['*', '?', '['])
-        && (seg.starts_with('.') || seg.starts_with("[.]") || seg.contains(['?', '['])
-            || seg.chars().take_while(|&c| c != '*').count() >= 2)
+    if !seg.contains(['*', '?', '[']) {
+        return false;
+    }
+    if seg.starts_with('.') || seg.starts_with("[.]") || seg.contains(['?', '[']) {
+        return true;
+    }
+    let non_wild = seg.chars().filter(|c| !matches!(c, '*' | '?')).count();
+    let prefix_before_star = seg.chars().take_while(|&c| c != '*').count();
+    if prefix_before_star >= 1 && non_wild >= 2 {
+        return true;
+    }
+    let stem = seg.rsplit_once('.').map_or(seg, |(s, _)| s);
+    stem.chars().filter(|c| !matches!(c, '*' | '?')).count() >= 2
 }
 
 pub(super) fn glob_matches_protected_target(tok: &str, ro: bool) -> bool {
@@ -172,6 +355,57 @@ pub(super) fn glob_matches_cortex(tok: &str) -> bool {
     is_specific_glob_segment(base) && posix_glob_match_segment(base, "cortex")
 }
 
+fn decode_script_escape(chars: &[char], i: &mut usize) -> Option<char> {
+    if *i + 1 >= chars.len() || chars[*i] != '\\' { return None; }
+    let esc = chars[*i + 1];
+    match esc {
+        'x' if *i + 3 < chars.len() => {
+            let hex: String = chars[*i + 2..*i + 4].iter().collect();
+            let val = u32::from_str_radix(&hex, 16).ok()?;
+            let ch = char::from_u32(val)?;
+            *i += 4;
+            Some(ch)
+        }
+        'u' if chars.get(*i + 2) == Some(&'{') => {
+            let end = chars[*i + 3..].iter().position(|&c| c == '}')?;
+            if end == 0 || end > 8 { return None; }
+            let hex: String = chars[*i + 3..*i + 3 + end].iter().collect();
+            let val = u32::from_str_radix(&hex, 16).ok()?;
+            let ch = char::from_u32(val)?;
+            *i += 4 + end;
+            Some(ch)
+        }
+        'u' if *i + 5 < chars.len() => {
+            let hex: String = chars[*i + 2..*i + 6].iter().collect();
+            let val = u32::from_str_radix(&hex, 16).ok()?;
+            let ch = char::from_u32(val)?;
+            *i += 6;
+            Some(ch)
+        }
+        'U' if *i + 9 < chars.len() => {
+            let hex: String = chars[*i + 2..*i + 10].iter().collect();
+            let val = u32::from_str_radix(&hex, 16).ok()?;
+            let ch = char::from_u32(val)?;
+            *i += 10;
+            Some(ch)
+        }
+        '0'..='7' => {
+            let (mut val, mut cnt) = (0u32, 0usize);
+            let mut j = *i + 1;
+            while cnt < 3 && j < chars.len() && matches!(chars[j], '0'..='7') {
+                val = val * 8 + chars[j].to_digit(8)?;
+                j += 1;
+                cnt += 1;
+            }
+            if val == 0 || val > 0xFF { return None; }
+            let ch = char::from_u32(val)?;
+            *i = j;
+            Some(ch)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn collapse_script_string_concats(code: &str) -> Option<String> {
     if !code.contains(['\'', '"', '`']) { return None; }
     let (chars, mut out, mut i, mut changed) = (code.chars().collect::<Vec<_>>(), String::with_capacity(code.len()), 0usize, false);
@@ -180,14 +414,26 @@ pub(super) fn collapse_script_string_concats(code: &str) -> Option<String> {
         let mut cur_q = chars[i]; out.push(cur_q); i += 1;
         loop {
             while i < chars.len() && chars[i] != cur_q {
-                if chars[i] == '\\' && i + 1 < chars.len() { out.push(chars[i]); out.push(chars[i + 1]); i += 2; }
-                else { out.push(chars[i]); i += 1; }
+                if chars[i] == '\\' && i + 1 < chars.len() {
+                    if let Some(decoded) = decode_script_escape(&chars, &mut i) {
+                        out.push(decoded);
+                        changed = true;
+                    } else {
+                        out.push(chars[i]); out.push(chars[i + 1]); i += 2;
+                    }
+                } else { out.push(chars[i]); i += 1; }
             }
             if i >= chars.len() { break; }
             let mut j = i + 1;
-            while j < chars.len() && chars[j].is_ascii_whitespace() { j += 1; }
-            if j < chars.len() && matches!(chars[j], '+' | '.') {
-                j += 1; while j < chars.len() && chars[j].is_ascii_whitespace() { j += 1; }
+            while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r' | '\n' | ')') { j += 1; }
+            let saw_op = j < chars.len() && matches!(chars[j], '+' | '.');
+            if saw_op {
+                j += 1;
+                while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r' | '\n' | '(') { j += 1; }
+            } else {
+                // Only allow adjacent quotes without `)` crossing if no `+`/`.` operator was seen.
+                j = i + 1;
+                while j < chars.len() && chars[j].is_ascii_whitespace() { j += 1; }
             }
             if j < chars.len() && matches!(chars[j], '\'' | '"' | '`') { changed = true; cur_q = chars[j]; i = j + 1; }
             else { out.push(chars[i]); i += 1; break; }
@@ -202,5 +448,8 @@ pub(super) fn is_exec_env_var(key: &str) -> bool {
         "GIT_PAGER" | "GIT_EDITOR" | "GIT_EXTERNAL_DIFF" | "GIT_SSH" | "GIT_SSH_COMMAND"
             | "GIT_SEQUENCE_EDITOR" | "GIT_ASKPASS" | "SSH_ASKPASS" | "PAGER" | "EDITOR"
             | "VISUAL" | "BASH_ENV" | "ENV" | "PROMPT_COMMAND" | "LD_PRELOAD" | "DYLD_INSERT_LIBRARIES"
-    )
+            | "GIT_CONFIG_PARAMETERS"
+    ) || key
+        .strip_prefix("GIT_CONFIG_VALUE_")
+        .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }

@@ -8,6 +8,7 @@ use super::cmd_flag_rules::{
     classify_grep, classify_inline, find_clustered_script_flag, short_flag_ends_with,
 };
 use super::shell_lexer::{ParsedShell, ShellWord};
+use super::shell_quotes::{is_long_abbrev, strip_long_abbrev_eq};
 
 pub(super) fn cmd_base_lower(tok: &str) -> String {
     tok.rsplit(['/', '\\']).next().unwrap_or(tok).to_ascii_lowercase()
@@ -50,11 +51,97 @@ pub(super) fn is_null_device(tok: &str) -> bool {
 pub(super) enum ArgRole<'a> {
     ShellCommand(&'a str),
     EvalPart(&'a str),
-    InlineScript { code: &'a str, raw: Option<&'a str>, recurse_shell: bool },
+    InlineScript { code: &'a str, raw: Option<&'a str>, recurse_shell: bool, is_sed: bool },
     PatternOperand,
     MessageOrDelimOperand,
     FlagOnly,
     Operand,
+}
+
+/// Extract shell commands executed by GNU `sed` `e` commands (`[addr]e <cmd>`) or substitution
+/// `s<d>...<d><repl><d>[flags]e` (`#34`).
+pub(super) fn extract_sed_exec_commands(script: &str) -> Vec<String> {
+    let mut cmds = Vec::new();
+    for line in script.split('\n') {
+        let mut rest = line.trim();
+        while !rest.is_empty() {
+            // Skip optional address prefixes: digits, `,`, `$`, `!`, `+`, `~`, spaces, or `/regex/`.
+            let bytes = rest.as_bytes();
+            let mut idx = 0usize;
+            while idx < bytes.len() {
+                match bytes[idx] {
+                    b'0'..=b'9' | b',' | b'$' | b'!' | b'+' | b'~' | b' ' | b'\t' | b';' => idx += 1,
+                    b'/' => {
+                        idx += 1;
+                        while idx < bytes.len() {
+                            if bytes[idx] == b'\\' && idx + 1 < bytes.len() { idx += 2; }
+                            else if bytes[idx] == b'/' { idx += 1; break; }
+                            else { idx += 1; }
+                        }
+                    }
+                    b'\\' if idx + 1 < bytes.len() => {
+                        let delim = bytes[idx + 1];
+                        idx += 2;
+                        while idx < bytes.len() {
+                            if bytes[idx] == b'\\' && idx + 1 < bytes.len() { idx += 2; }
+                            else if bytes[idx] == delim { idx += 1; break; }
+                            else { idx += 1; }
+                        }
+                    }
+                    _ => break,
+                }
+            }
+            let tail = &rest[idx..];
+            if tail.is_empty() { break; }
+            if let Some(after_e) = tail.strip_prefix('e')
+                && after_e.starts_with([' ', '\t'])
+            {
+                let cmd = after_e.trim();
+                if !cmd.is_empty() {
+                    cmds.push(cmd.to_string());
+                }
+                break;
+            }
+            if let Some(after_s) = tail.strip_prefix('s')
+                && let Some(delim) = after_s.chars().next()
+                && !delim.is_ascii_alphanumeric()
+                && !delim.is_ascii_whitespace()
+            {
+                let dlen = delim.len_utf8();
+                let mut parts = Vec::new();
+                let mut cur = &after_s[dlen..];
+                for _ in 0..2 {
+                    let mut p = 0usize;
+                    let cb = cur.as_bytes();
+                    while p < cb.len() {
+                        if cb[p] == b'\\' && p + 1 < cb.len() { p += 2; }
+                        else if cur[p..].starts_with(delim) { break; }
+                        else { p += cur[p..].chars().next().map_or(1, char::len_utf8); }
+                    }
+                    parts.push(&cur[..p]);
+                    if p + dlen <= cur.len() && cur[p..].starts_with(delim) {
+                        cur = &cur[p + dlen..];
+                    } else {
+                        cur = "";
+                        break;
+                    }
+                }
+                let flags_end = cur.find(|c: char| c == ';' || c == '\n' || c.is_ascii_whitespace()).unwrap_or(cur.len());
+                let flags = &cur[..flags_end];
+                if flags.contains('e') && parts.len() == 2 && !parts[1].trim().is_empty() {
+                    cmds.push(parts[1].trim().to_string());
+                }
+                rest = cur.get(flags_end..).unwrap_or("").trim_start_matches([';', ' ', '\t']);
+                continue;
+            }
+            if let Some(semi) = tail.find(';') {
+                rest = tail[semi + 1..].trim();
+            } else {
+                break;
+            }
+        }
+    }
+    cmds
 }
 
 #[derive(Debug, Default, Clone)]
@@ -132,8 +219,13 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
             Some(pg) => (true, pg_interp[pg], pg_shell[pg]),
             None => (false, false, false),
         };
+        let (mut grp_shell, mut grp_interp) = (false, false);
         for ci in edge.start_cmd_idx..=edge.end_cmd_idx {
             if let Some(m) = meta.get_mut(ci) {
+                if let Some(base) = m.cmd_base.as_deref() {
+                    if is_shell_interpreter(base) { grp_shell = true; }
+                    if is_bypass_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) { grp_interp = true; }
+                }
                 m.has_file_redir |= post_redir;
                 m.has_heredoc |= post_hd;
                 m.is_piped |= has_pipe;
@@ -141,26 +233,28 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
                 m.pipe_has_shell_interp |= p_shell;
             }
         }
+        if post_hd && let Some(pm) = meta.get_mut(edge.post_group_cmd_idx) {
+            pm.pipe_has_shell_interp |= grp_shell;
+            pm.pipe_has_interpreter |= grp_interp;
+        }
     }
     meta
 }
 
 #[derive(Debug)]
-pub(super) struct CommandCursor<'s> {
+pub(super) struct CommandCursor {
     pub(super) current_cmd_idx: usize,
     pub(super) eval_args: Vec<String>,
     pub(super) shadow_args: Vec<String>,
-    shadowed: &'s [String],
     st: CmdState,
 }
 
-impl<'s> CommandCursor<'s> {
-    pub(super) fn new(shadowed: &'s [String]) -> Self {
+impl CommandCursor {
+    pub(super) fn new() -> Self {
         Self {
             current_cmd_idx: usize::MAX,
             eval_args: Vec::new(),
             shadow_args: Vec::new(),
-            shadowed,
             st: CmdState::default(),
         }
     }
@@ -173,8 +267,18 @@ impl<'s> CommandCursor<'s> {
         self.st.active_cmd.as_deref()
     }
 
-    pub(super) fn is_active_shadowed(&self) -> bool {
-        self.st.active_cmd.as_deref().is_some_and(|c| self.shadowed.iter().any(|s| s == c))
+    pub(super) fn is_active_shadowed(&self, shadowed: &[String], eval_tainted: bool) -> bool {
+        eval_tainted
+            || self
+                .st
+                .active_cmd
+                .as_deref()
+                .is_some_and(|c| shadowed.iter().any(|s| s == c))
+    }
+
+    pub(super) fn is_recursive_grep(&self) -> bool {
+        self.st.active_cmd.as_deref() == Some("rg")
+            || (self.st.active_cmd.as_deref().is_some_and(is_grep_cmd) && self.st.grep_recursive)
     }
 
     pub(super) fn cd_targets_home(&self) -> bool {
@@ -185,8 +289,12 @@ impl<'s> CommandCursor<'s> {
         self.st = CmdState { active_cmd: Some(base_low), ..CmdState::default() };
     }
 
-    pub(super) fn is_read_only_safe(&self, meta: &CmdMeta) -> bool {
-        if meta.has_file_redir || meta.has_heredoc || self.st.unsafe_ro_flag || self.is_active_shadowed() {
+    pub(super) fn is_read_only_safe(&self, meta: &CmdMeta, shadowed: &[String], eval_tainted: bool) -> bool {
+        if meta.has_file_redir
+            || meta.has_heredoc
+            || self.st.unsafe_ro_flag
+            || self.is_active_shadowed(shadowed, eval_tainted)
+        {
             return false;
         }
         match self.st.active_cmd.as_deref() {
@@ -199,7 +307,14 @@ impl<'s> CommandCursor<'s> {
         }
     }
 
-    pub(super) fn classify_arg<'a>(&mut self, word: &'a ShellWord, meta: &CmdMeta, in_subst: bool) -> ArgRole<'a> {
+    pub(super) fn classify_arg<'a>(
+        &mut self,
+        word: &'a ShellWord,
+        meta: &CmdMeta,
+        in_subst: bool,
+        shadowed: &[String],
+        eval_tainted: bool,
+    ) -> ArgRole<'a> {
         let Some(cmd) = self.st.active_cmd.clone() else { return ArgRole::Operand };
         let tok = word.assembled.as_str();
         let role = if cmd == "env" {
@@ -239,7 +354,9 @@ impl<'s> CommandCursor<'s> {
             }
             ArgRole::Operand
         };
-        if self.is_active_shadowed() && matches!(role, ArgRole::MessageOrDelimOperand | ArgRole::PatternOperand) {
+        if self.is_active_shadowed(shadowed, eval_tainted)
+            && matches!(role, ArgRole::MessageOrDelimOperand | ArgRole::PatternOperand)
+        {
             ArgRole::Operand
         } else {
             role
@@ -273,10 +390,11 @@ impl<'s> CommandCursor<'s> {
 
     fn classify_awk_sed<'a>(&mut self, cmd: &str, word: &'a ShellWord) -> ArgRole<'a> {
         let tok = word.assembled.as_str();
+        let is_sed = is_sed_cmd(cmd);
         if self.st.expect_script {
             self.st.expect_script = false;
             self.st.awk_sed_script = true;
-            return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: false };
+            return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: false, is_sed };
         }
         if self.st.awk_sed_opt {
             self.st.awk_sed_opt = false;
@@ -286,22 +404,24 @@ impl<'s> CommandCursor<'s> {
         if !self.st.saw_dd && tok == "--" { self.st.saw_dd = true; self.st.sed_dash_i = false; return ArgRole::FlagOnly; }
         if !self.st.saw_dd && tok.starts_with("--") {
             self.st.sed_dash_i = false;
-            if (is_sed_cmd(cmd) && tok == "--expression") || (is_awk_cmd(cmd) && tok == "--source") {
+            if (is_sed && is_long_abbrev(tok, "--expression", 1))
+                || (is_awk_cmd(cmd) && is_long_abbrev(tok, "--source", 2))
+            {
                 self.st.expect_script = true; return ArgRole::FlagOnly;
             }
-            if let Some(code) = is_sed_cmd(cmd).then(|| tok.strip_prefix("--expression=")).flatten()
-                .or_else(|| is_awk_cmd(cmd).then(|| tok.strip_prefix("--source=")).flatten())
+            if let Some(code) = is_sed.then(|| strip_long_abbrev_eq(tok, "--expression", 1)).flatten()
+                .or_else(|| is_awk_cmd(cmd).then(|| strip_long_abbrev_eq(tok, "--source", 2)).flatten())
             {
                 self.st.awk_sed_script = true;
-                return ArgRole::InlineScript { code, raw: None, recurse_shell: false };
+                return ArgRole::InlineScript { code, raw: None, recurse_shell: false, is_sed };
             }
-            if tok == "--file" || (is_awk_cmd(cmd) && tok == "--exec") {
+            if tok == "--file" || (is_awk_cmd(cmd) && is_long_abbrev(tok, "--exec", 2)) {
                 self.st.awk_sed_script = true; self.st.awk_sed_opt = true; return ArgRole::FlagOnly;
             }
-            if tok.starts_with("--file=") || (is_awk_cmd(cmd) && tok.starts_with("--exec=")) {
+            if tok.starts_with("--file=") || (is_awk_cmd(cmd) && strip_long_abbrev_eq(tok, "--exec", 2).is_some()) {
                 self.st.awk_sed_script = true; return ArgRole::Operand;
             }
-            if is_sed_cmd(cmd) && tok == "--line-length" { self.st.awk_sed_opt = true; return ArgRole::FlagOnly; }
+            if is_sed && tok == "--line-length" { self.st.awk_sed_opt = true; return ArgRole::FlagOnly; }
             if is_awk_cmd(cmd) {
                 if tok == "--field-separator" { self.st.awk_sed_opt = true; self.st.awk_sed_delim = true; return ArgRole::FlagOnly; }
                 if tok.starts_with("--field-separator=") { return ArgRole::MessageOrDelimOperand; }
@@ -312,7 +432,7 @@ impl<'s> CommandCursor<'s> {
         if !self.st.saw_dd && tok.starts_with('-') && tok.len() >= 2 {
             self.st.sed_dash_i = cmd == "sed" && tok == "-i";
             let rest = &tok[1..];
-            if is_sed_cmd(cmd) && short_flag_ends_with(tok, b"l") { self.st.awk_sed_opt = true; return ArgRole::FlagOnly; }
+            if is_sed && short_flag_ends_with(tok, b"l") { self.st.awk_sed_opt = true; return ArgRole::FlagOnly; }
             if is_awk_cmd(cmd) {
                 if rest == "F" { self.st.awk_sed_opt = true; self.st.awk_sed_delim = true; return ArgRole::FlagOnly; }
                 if rest.starts_with('F') { return ArgRole::MessageOrDelimOperand; }
@@ -322,7 +442,7 @@ impl<'s> CommandCursor<'s> {
             }
             match find_clustered_script_flag(tok, b"e") {
                 ClusteredFlag::ExpectNext => { self.st.expect_script = true; return ArgRole::FlagOnly; }
-                ClusteredFlag::Inline(code) => { self.st.awk_sed_script = true; return ArgRole::InlineScript { code, raw: None, recurse_shell: false }; }
+                ClusteredFlag::Inline(code) => { self.st.awk_sed_script = true; return ArgRole::InlineScript { code, raw: None, recurse_shell: false, is_sed }; }
                 ClusteredFlag::None => {}
             }
             if short_flag_ends_with(tok, b"f") { self.st.awk_sed_script = true; self.st.awk_sed_opt = true; return ArgRole::FlagOnly; }
@@ -339,7 +459,7 @@ impl<'s> CommandCursor<'s> {
         }
         if !self.st.awk_sed_script {
             self.st.awk_sed_script = true;
-            return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: false };
+            return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: false, is_sed };
         }
         ArgRole::Operand
     }

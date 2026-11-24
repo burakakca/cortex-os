@@ -112,12 +112,7 @@ fn is_protected_home_rel_segments(segs: &[String]) -> bool {
 }
 
 pub(crate) fn is_other_user_tilde_path(norm: &str) -> bool {
-    let Some(after) = norm.strip_prefix('~') else { return false };
-    if after.is_empty() || after.starts_with('/') {
-        return false;
-    }
-    let user = after.split('/').next().unwrap_or("");
-    !user.is_empty() && user.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    norm.starts_with('~') && norm != "~" && !norm.starts_with("~/")
 }
 
 fn check_canon_abs_against_workspace<F: Fn(&[&str]) -> bool>(abs_canon: &str, ws_canon: &str, seg_pred: &F) -> bool {
