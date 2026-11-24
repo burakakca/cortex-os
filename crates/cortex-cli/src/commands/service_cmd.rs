@@ -15,6 +15,7 @@ use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -78,8 +79,12 @@ fn xml_escape(raw: &str) -> String {
     out
 }
 
-/// Render the canonical macOS `~/Library/LaunchAgents/com.cortex.serve.plist` LaunchAgent
-/// configured for socket activation via `cortex serve --launchd-socket Listeners`.
+/// Render the canonical macOS `~/Library/LaunchAgents/com.cortex.serve.plist` LaunchAgent.
+///
+/// Runs `cortex serve --socket <socket_path>` directly as the user's UID (`RunAtLoad` +
+/// `KeepAlive`, `Umask=0077`) rather than `<key>Sockets</key>` launchd-bound sockets: on macOS,
+/// launchd-bound sockets inherit PID 1 (`UID 0`) kernel `LOCAL_PEERCRED`, which fail-closed UDS
+/// clients reject (`UDS peer_cred UID 0 does not match EUID <user>`).
 pub fn render_macos_launchd_plist(
     cortex_bin: &Path,
     cortex_home: &Path,
@@ -102,8 +107,8 @@ pub fn render_macos_launchd_plist(
     <array>
         <string>{bin_esc}</string>
         <string>serve</string>
-        <string>--launchd-socket</string>
-        <string>{MACOS_LAUNCHD_SOCKET_KEY}</string>
+        <string>--socket</string>
+        <string>{sock_esc}</string>
     </array>
     <key>EnvironmentVariables</key>
     <dict>
@@ -112,20 +117,12 @@ pub fn render_macos_launchd_plist(
         <key>CORTEX_SOCKET_PATH</key>
         <string>{sock_esc}</string>
     </dict>
-    <key>Sockets</key>
-    <dict>
-        <key>{MACOS_LAUNCHD_SOCKET_KEY}</key>
-        <dict>
-            <key>SockPathName</key>
-            <string>{sock_esc}</string>
-            <key>SockPathMode</key>
-            <integer>384</integer>
-        </dict>
-    </dict>
+    <key>Umask</key>
+    <integer>63</integer>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
-    <false/>
+    <true/>
     <key>StandardOutPath</key>
     <string>{stdout_log}</string>
     <key>StandardErrorPath</key>
@@ -336,6 +333,11 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
                     let _ = Command::new("launchctl")
                         .args(["bootout", &format!("gui/{uid}/{MACOS_LAUNCHD_LABEL}")])
                         .output();
+                    if fs::symlink_metadata(&socket_path)
+                        .is_ok_and(|m| m.file_type().is_socket())
+                    {
+                        let _ = fs::remove_file(&socket_path);
+                    }
                     match Command::new("launchctl")
                         .args(["bootstrap", &format!("gui/{uid}"), &plist])
                         .output()

@@ -650,8 +650,9 @@ fn upgrade_and_service_cli_enforce_subagent_quarantine_and_tty_gates() {
     let stdout = String::from_utf8_lossy(&svc_dry.stdout);
     if cfg!(target_os = "macos") {
         assert!(stdout.contains("com.cortex.serve"));
-        assert!(stdout.contains("--launchd-socket"));
-        assert!(stdout.contains("Listeners"));
+        assert!(stdout.contains("--socket"));
+        assert!(stdout.contains("<key>KeepAlive</key>"));
+        assert!(!stdout.contains("<key>Sockets</key>"));
     } else {
         assert!(stdout.contains("--systemd-notify"));
         assert!(stdout.contains("SocketMode=0600"));
@@ -659,16 +660,21 @@ fn upgrade_and_service_cli_enforce_subagent_quarantine_and_tty_gates() {
     assert!(!fake_home.join("Library/LaunchAgents/com.cortex.serve.plist").exists());
     assert!(!fake_home.join(".config/systemd/user/cortex-serve.service").exists());
 
-    // 4. Both macOS and Linux unit renderers match canonical socket-activation specs.
+    // 4. Both macOS (user-owned LaunchAgent) and Linux (systemd socket activation) unit renderers match specs.
     let plist = render_macos_launchd_plist(
         Path::new("/usr/local/bin/cortex"),
         Path::new("/Users/dev/.cortex"),
         Path::new("/Users/dev/.cortex/run/daemon.sock"),
     );
     assert!(plist.contains("<string>com.cortex.serve</string>"));
-    assert!(plist.contains("<string>--launchd-socket</string>"));
-    assert!(plist.contains("<string>Listeners</string>"));
-    assert!(plist.contains("<integer>384</integer>"));
+    assert!(plist.contains("<string>--socket</string>"));
+    assert!(plist.contains("<string>/Users/dev/.cortex/run/daemon.sock</string>"));
+    assert!(plist.contains("<key>KeepAlive</key>\n    <true/>"));
+    assert!(plist.contains("<key>Umask</key>\n    <integer>63</integer>"));
+    assert!(
+        !plist.contains("<key>Sockets</key>"),
+        "macOS LaunchAgent must bind UDS under user UID, not launchd PID 1 UID 0"
+    );
 
     let (sock_unit, svc_unit) = render_linux_systemd_units(
         Path::new("/usr/local/bin/cortex"),
