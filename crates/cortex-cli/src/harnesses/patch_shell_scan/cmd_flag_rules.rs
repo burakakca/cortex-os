@@ -5,6 +5,7 @@
 
 use super::cmd_classifier::{ArgRole, is_python_cmd};
 use super::shell_lexer::ShellWord;
+use super::shell_quotes::{is_long_abbrev, strip_long_abbrev_eq};
 
 pub(super) enum ClusteredFlag<'a> {
     None,
@@ -78,6 +79,8 @@ pub(super) struct CmdState {
     pub(super) grep_pos_done: bool,
     pub(super) grep_pat_arg: bool,
     pub(super) grep_opt_arg: bool,
+    pub(super) grep_dir_arg: bool,
+    pub(super) grep_recursive: bool,
     pub(super) git_sub: Option<String>,
     pub(super) git_msg_pat: bool,
     pub(super) git_opt_arg: bool,
@@ -96,8 +99,8 @@ pub(super) fn classify_env<'a>(st: &mut CmdState, tok: &'a str) -> ArgRole<'a> {
     }
     if !st.saw_dd {
         if tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
-        if tok == "--split-string" { st.env_expect_split_str = true; return ArgRole::FlagOnly; }
-        if let Some(rest) = tok.strip_prefix("--split-string=") && !rest.is_empty() {
+        if is_long_abbrev(tok, "--split-string", 1) { st.env_expect_split_str = true; return ArgRole::FlagOnly; }
+        if let Some(rest) = strip_long_abbrev_eq(tok, "--split-string", 1) {
             return ArgRole::ShellCommand(rest);
         }
         match find_clustered_script_flag(tok, b"S") {
@@ -116,8 +119,8 @@ pub(super) fn classify_flock_script<'a>(st: &mut CmdState, tok: &'a str) -> ArgR
     }
     if !st.saw_dd {
         if tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
-        if tok == "--command" { st.env_expect_split_str = true; return ArgRole::FlagOnly; }
-        if let Some(rest) = tok.strip_prefix("--command=") && !rest.is_empty() {
+        if is_long_abbrev(tok, "--command", 1) { st.env_expect_split_str = true; return ArgRole::FlagOnly; }
+        if let Some(rest) = strip_long_abbrev_eq(tok, "--command", 1) {
             return ArgRole::ShellCommand(rest);
         }
         match find_clustered_script_flag(tok, b"c") {
@@ -133,7 +136,7 @@ pub(super) fn classify_inline<'a>(st: &mut CmdState, cmd: &str, word: &'a ShellW
     let tok = word.assembled.as_str();
     if st.expect_script {
         st.expect_script = false;
-        return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: true };
+        return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: true, is_sed: false };
     }
     if cmd == "deno" {
         if !st.deno_eval {
@@ -143,19 +146,19 @@ pub(super) fn classify_inline<'a>(st: &mut CmdState, cmd: &str, word: &'a ShellW
         if !st.saw_dd && tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
         if !st.saw_dd && tok.starts_with('-') { return ArgRole::FlagOnly; }
         st.deno_eval = false;
-        return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: true };
+        return ArgRole::InlineScript { code: tok, raw: Some(&word.raw), recurse_shell: true, is_sed: false };
     }
     if !st.saw_dd && tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
     if !st.saw_dd {
         if matches!(cmd, "node" | "nodejs" | "bun") {
             if matches!(tok, "--eval" | "--print") { st.expect_script = true; return ArgRole::FlagOnly; }
             if let Some(code) = tok.strip_prefix("--eval=").or_else(|| tok.strip_prefix("--print=")) {
-                return ArgRole::InlineScript { code, raw: None, recurse_shell: true };
+                return ArgRole::InlineScript { code, raw: None, recurse_shell: true, is_sed: false };
             }
         } else if cmd == "php" {
             if tok == "--run" { st.expect_script = true; return ArgRole::FlagOnly; }
             if let Some(code) = tok.strip_prefix("--run=") {
-                return ArgRole::InlineScript { code, raw: None, recurse_shell: true };
+                return ArgRole::InlineScript { code, raw: None, recurse_shell: true, is_sed: false };
             }
         }
         let flags: &[u8] = if is_python_cmd(cmd) { b"c" }
@@ -165,7 +168,7 @@ pub(super) fn classify_inline<'a>(st: &mut CmdState, cmd: &str, word: &'a ShellW
             else { b"e" };
         match find_clustered_script_flag(tok, flags) {
             ClusteredFlag::ExpectNext => { st.expect_script = true; return ArgRole::FlagOnly; }
-            ClusteredFlag::Inline(code) => return ArgRole::InlineScript { code, raw: None, recurse_shell: true },
+            ClusteredFlag::Inline(code) => return ArgRole::InlineScript { code, raw: None, recurse_shell: true, is_sed: false },
             ClusteredFlag::None => {}
         }
     }
@@ -174,6 +177,11 @@ pub(super) fn classify_inline<'a>(st: &mut CmdState, cmd: &str, word: &'a ShellW
 
 pub(super) fn classify_grep<'a>(st: &mut CmdState, cmd: &str, tok: &'a str) -> ArgRole<'a> {
     if st.grep_pat_arg { st.grep_pat_arg = false; return ArgRole::PatternOperand; }
+    if st.grep_dir_arg {
+        st.grep_dir_arg = false;
+        if tok.eq_ignore_ascii_case("recurse") { st.grep_recursive = true; }
+        return ArgRole::Operand;
+    }
     if st.grep_opt_arg { st.grep_opt_arg = false; return ArgRole::Operand; }
     if !st.saw_dd && tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
     if !st.saw_dd && tok.starts_with("--") {
@@ -185,9 +193,21 @@ pub(super) fn classify_grep<'a>(st: &mut CmdState, cmd: &str, tok: &'a str) -> A
         {
             st.unsafe_ro_flag = true;
         }
+        if cmd != "rg"
+            && (is_long_abbrev(tok, "--recursive", 3)
+                || is_long_abbrev(tok, "--dereference-recursive", 5)
+                || strip_long_abbrev_eq(tok, "--directories", 3)
+                    .is_some_and(|v| v.eq_ignore_ascii_case("recurse")))
+        {
+            st.grep_recursive = true;
+        }
+        if cmd != "rg" && is_long_abbrev(tok, "--directories", 3) {
+            st.grep_dir_arg = true;
+            return ArgRole::FlagOnly;
+        }
         if cmd == "rg" && tok == "--files" { st.grep_explicit = true; return ArgRole::FlagOnly; }
-        if tok == "--regexp" { st.grep_explicit = true; st.grep_pat_arg = true; return ArgRole::FlagOnly; }
-        if tok.starts_with("--regexp=") { st.grep_explicit = true; return ArgRole::PatternOperand; }
+        if is_long_abbrev(tok, "--regexp", 3) { st.grep_explicit = true; st.grep_pat_arg = true; return ArgRole::FlagOnly; }
+        if strip_long_abbrev_eq(tok, "--regexp", 3).is_some() { st.grep_explicit = true; return ArgRole::PatternOperand; }
         if cmd == "rg" && matches!(tok, "--glob" | "--iglob") { st.grep_pat_arg = true; return ArgRole::FlagOnly; }
         if cmd == "rg" && (tok.starts_with("--glob=") || tok.starts_with("--iglob=")) { return ArgRole::PatternOperand; }
         if tok == "--file" { st.grep_explicit = true; st.grep_opt_arg = true; return ArgRole::FlagOnly; }
@@ -208,12 +228,28 @@ pub(super) fn classify_grep<'a>(st: &mut CmdState, cmd: &str, tok: &'a str) -> A
                 st.grep_explicit = true;
                 return if is_last { st.grep_opt_arg = true; ArgRole::FlagOnly } else { ArgRole::Operand };
             }
+            if cmd != "rg" && matches!(b, b'r' | b'R') {
+                st.grep_recursive = true;
+                continue;
+            }
+            if cmd != "rg" && b == b'd' {
+                return if is_last {
+                    st.grep_dir_arg = true;
+                    ArgRole::FlagOnly
+                } else {
+                    if rest[pos + 1..].eq_ignore_ascii_case("recurse") {
+                        st.grep_recursive = true;
+                    }
+                    ArgRole::Operand
+                };
+            }
             if cmd == "rg" && b == b'g' {
                 return if is_last { st.grep_pat_arg = true; ArgRole::FlagOnly } else { ArgRole::PatternOperand };
             }
             if opt_shorts.contains(&b) {
                 return if is_last { st.grep_opt_arg = true; ArgRole::FlagOnly } else { ArgRole::Operand };
             }
+            if b.is_ascii_digit() { continue; }
             if !b.is_ascii_alphabetic() { break; }
         }
         return ArgRole::Operand;
@@ -273,7 +309,32 @@ pub(super) fn classify_git<'a>(st: &mut CmdState, tok: &'a str) -> ArgRole<'a> {
         st.unsafe_ro_flag = true;
         return if tok == "--output" { st.git_opt_arg = true; ArgRole::FlagOnly } else { ArgRole::Operand };
     }
-    if sub == "grep" { return classify_grep(st, "grep", tok); }
+    if sub == "grep" {
+        if !st.saw_dd {
+            if is_long_abbrev(tok, "--open-files-in-pager", 6) {
+                st.unsafe_ro_flag = true;
+                st.git_config_val = true;
+                return ArgRole::FlagOnly;
+            }
+            if let Some(pager) = strip_long_abbrev_eq(tok, "--open-files-in-pager", 6) {
+                st.unsafe_ro_flag = true;
+                return ArgRole::ShellCommand(pager);
+            }
+            match find_clustered_script_flag(tok, b"O") {
+                ClusteredFlag::ExpectNext => {
+                    st.unsafe_ro_flag = true;
+                    st.git_config_val = true;
+                    return ArgRole::FlagOnly;
+                }
+                ClusteredFlag::Inline(pager) => {
+                    st.unsafe_ro_flag = true;
+                    return ArgRole::ShellCommand(pager);
+                }
+                ClusteredFlag::None => {}
+            }
+        }
+        return classify_grep(st, "grep", tok);
+    }
     if !st.saw_dd && tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
     if !st.saw_dd {
         if sub == "commit" {

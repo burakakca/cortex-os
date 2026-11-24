@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::guard_core::evaluate_pre_tool_use_payload;
+use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, matcher_covers_required};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
     serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
@@ -39,7 +39,11 @@ impl HarnessAdapter for ClaudeAdapter {
     }
 }
 
-const CLAUDE_PRE_TOOL_MATCHER: &str = "Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*";
+const CLAUDE_PRE_TOOL_MATCHER: &str =
+    "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|LS|mcp__.*";
+const CLAUDE_REQUIRED_MATCHERS: &[&str] = &[
+    "Bash", "Edit", "Write", "MultiEdit", "NotebookEdit", "Read", "Grep", "Glob", "LS", "mcp__.*",
+];
 
 pub fn claude_settings_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
     let ups_cmd = opts.format_hook_command("hook-claude user-prompt-submit", "{}")?;
@@ -121,9 +125,12 @@ pub fn verify_claude_code_layout(workspace_root: &Path) -> Result<bool, String> 
     let ups = settings_val.pointer("/hooks/UserPromptSubmit/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
     let ptu = settings_val.pointer("/hooks/PreToolUse/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
     let stp = settings_val.pointer("/hooks/Stop/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let ptu_matcher = settings_val
+        .pointer("/hooks/PreToolUse/0/matcher")
+        .and_then(Value::as_str)
+        .unwrap_or("");
     if !verify_hook_command_str(ups, "hook-claude user-prompt-submit")
-        || settings_val.pointer("/hooks/PreToolUse/0/matcher").and_then(Value::as_str)
-            != Some(CLAUDE_PRE_TOOL_MATCHER)
+        || !matcher_covers_required(ptu_matcher, CLAUDE_REQUIRED_MATCHERS)
         || !verify_hook_command_str(ptu, "hook-claude pre-tool-use")
         || !verify_hook_command_str(stp, "hook-claude stop")
         || settings_val.pointer("/hooks/Stop/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20)

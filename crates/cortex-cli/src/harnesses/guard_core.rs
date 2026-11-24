@@ -5,8 +5,8 @@
 
 use crate::harnesses::antigravity::is_verified_antigravity_artifact_target;
 use crate::harnesses::patch_shell_scan::{
-    collect_file_targets_and_contents, detect_governance_bypass_parsed, parse_shell_command,
-    scan_shell_targets_and_checks,
+    collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
+    parse_shell_command, scan_shell_targets_and_checks,
 };
 pub use crate::harnesses::patch_shell_scan::{
     contains_inline_suppression, contains_inline_suppression_comment,
@@ -64,10 +64,27 @@ pub fn effective_hook_workspace<'a>(
 pub(crate) fn is_read_only_tool_name(tool_name: &str) -> bool {
     matches!(
         tool_name.trim().to_ascii_lowercase().as_str(),
-        "read" | "read_file" | "view_file" | "view_file_outline" | "view_code_item"
-            | "grep" | "grep_search" | "glob" | "find" | "find_by_name"
-            | "ls" | "list" | "list_dir"
+        "read" | "read_file" | "read_many_files" | "view_file" | "view_file_outline"
+            | "view_code_item" | "grep" | "grep_search" | "glob" | "find" | "find_by_name"
+            | "ls" | "list" | "list_dir" | "list_directory"
     )
+}
+
+/// Verify that a `PreToolUse` / `BeforeTool` matcher accepts `*`/`.*` or covers every required
+/// tool/pattern alternative separated by `|` (`DOC-08`).
+pub(crate) fn matcher_covers_required(actual: &str, required: &[&str]) -> bool {
+    let trimmed = actual.trim();
+    if matches!(trimmed, "*" | ".*") {
+        return true;
+    }
+    if trimmed.is_empty() {
+        return false;
+    }
+    let alts: Vec<&str> = trimmed.split('|').collect();
+    if alts.iter().any(|a| a.is_empty()) {
+        return false;
+    }
+    required.iter().all(|req| alts.contains(req))
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -210,8 +227,17 @@ pub fn evaluate_pre_tool_use_payload(
     let tool_name = tool_obj.get("name").or_else(|| payload.get("toolName")).or_else(|| payload.get("tool_name")).and_then(Value::as_str).unwrap_or("");
     let args = tool_obj.get("args").or_else(|| tool_obj.get("arguments")).or_else(|| payload.get("toolInput")).or_else(|| payload.get("tool_input")).unwrap_or(tool_obj);
 
-    let (mut targets, mut dir_targets, mut contents, mut patch_texts) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    collect_file_targets_and_contents(args, &mut targets, &mut dir_targets, &mut contents, &mut patch_texts);
+    let (mut targets, mut dir_targets, mut contents, mut patch_texts, mut shell_cmds) =
+        (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    collect_file_targets_and_contents_with_cmds(
+        args,
+        std::ptr::eq(args, payload),
+        &mut targets,
+        &mut dir_targets,
+        &mut contents,
+        &mut patch_texts,
+        &mut shell_cmds,
+    );
 
     let mut extracted_patch_paths = Vec::new();
     for &p_txt in &patch_texts {
@@ -237,9 +263,9 @@ pub fn evaluate_pre_tool_use_payload(
     let mut all_files: Vec<&str> = targets;
     all_files.extend(extracted_patch_paths.iter().map(String::as_str));
 
-    let shell_cmd = extract_run_command_string(args);
-    let read_only = is_read_only_tool_name(tool_name) && shell_cmd.is_none() && patch_texts.is_empty() && contents.is_empty();
-    if let Some(dec) = check_file_and_dir_targets(&all_files, &dir_targets, tool_name, payload, shell_cmd.is_some(), read_only, &ctx) {
+    let has_shell_cmd = !shell_cmds.is_empty();
+    let read_only = is_read_only_tool_name(tool_name) && !has_shell_cmd && patch_texts.is_empty() && contents.is_empty();
+    if let Some(dec) = check_file_and_dir_targets(&all_files, &dir_targets, tool_name, payload, has_shell_cmd, read_only, &ctx) {
         return dec;
     }
 
@@ -256,8 +282,10 @@ pub fn evaluate_pre_tool_use_payload(
         );
     }
 
-    if let Some(cmd_str) = shell_cmd && let Some(dec) = check_shell_command(cmd_str, tool_name, &ctx) {
-        return dec;
+    for cmd_str in &shell_cmds {
+        if let Some(dec) = check_shell_command(cmd_str, tool_name, &ctx) {
+            return dec;
+        }
     }
     PreToolUseDecision::allow()
 }

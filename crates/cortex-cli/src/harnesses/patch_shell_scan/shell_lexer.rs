@@ -36,11 +36,20 @@ pub(crate) struct ParsedShell {
     pub(crate) unclosed_quote: bool, pub(crate) undecodable_ansi_c: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum GroupKind {
+    Paren,
+    Brace,
+    If,
+    Loop,
+    Case,
+}
+
 #[derive(Default)]
 struct ShellLexer {
     out: Vec<ShellWord>, heredoc_bodies: Vec<HeredocBody>,
     pending_heredocs: VecDeque<(usize, String, bool, bool)>, expect_heredoc_delim: Option<(usize, bool)>,
-    shadowed_cmds: Vec<String>, group_stack: Vec<(usize, Option<usize>)>, group_edges: Vec<GroupEdge>,
+    shadowed_cmds: Vec<String>, group_stack: Vec<(GroupKind, usize, Option<usize>)>, group_edges: Vec<GroupEdge>,
     last_closed_groups: Vec<usize>, assembled: String, raw: String, nested_cmds: Vec<String>,
     had_cmd_subst: bool, word_had_quotes: bool, has_unquoted_brace: bool, has_unquoted_glob: bool,
     in_word: bool, at_cmd_start: bool, after_cmd_wrapper: bool, active_wrapper: Option<String>,
@@ -70,6 +79,34 @@ impl ShellLexer {
         self.last_closed_groups.clear(); self.after_pipe = false; self.start_next_cmd(true);
     }
 
+    fn close_group(&mut self, want: GroupKind, strict_top: bool) {
+        let end_cmd_idx = self.cmd_idx;
+        self.after_pipe = false;
+        self.start_next_cmd(true);
+        let popped = if strict_top {
+            self.group_stack
+                .last()
+                .is_some_and(|(k, _, _)| *k == want)
+                .then(|| self.group_stack.pop())
+                .flatten()
+        } else {
+            self.group_stack
+                .iter()
+                .rposition(|(k, _, _)| *k == want)
+                .map(|idx| self.group_stack.remove(idx))
+        };
+        if let Some((_, start_cmd_idx, piped_from_pipe_group)) = popped {
+            self.last_closed_groups.push(self.group_edges.len());
+            self.group_edges.push(GroupEdge {
+                start_cmd_idx,
+                end_cmd_idx,
+                post_group_cmd_idx: self.cmd_idx,
+                piped_to_pipe_group: None,
+                piped_from_pipe_group,
+            });
+        }
+    }
+
     fn flush(&mut self) {
         if !self.in_word { return; }
         let (assembled, raw) = (std::mem::take(&mut self.assembled), std::mem::take(&mut self.raw));
@@ -78,7 +115,8 @@ impl ShellLexer {
         let word_had_quotes = std::mem::take(&mut self.word_had_quotes);
         let has_unquoted_brace = std::mem::take(&mut self.has_unquoted_brace);
         let has_unquoted_glob = std::mem::take(&mut self.has_unquoted_glob);
-        self.in_word = false; self.env_eq_valid = true; self.after_pipe = false;
+        self.in_word = false; self.env_eq_valid = true;
+        let was_after_pipe = std::mem::take(&mut self.after_pipe);
         let has_env = std::mem::take(&mut self.has_unquoted_env_assign);
 
         if let Some((hd_idx, strip_tabs)) = self.expect_heredoc_delim.take() {
@@ -114,8 +152,20 @@ impl ShellLexer {
             } else if self.wrapper_expect_pos { self.wrapper_expect_pos = false; }
             else { is_cmd_pos = true; }
         }
+        let mut compound_close: Option<GroupKind> = None;
         if is_cmd_pos {
             let base = assembled.rsplit(['/', '\\']).next().unwrap_or(&assembled).to_ascii_lowercase();
+            if !word_had_quotes {
+                match assembled.as_str() {
+                    "if" => self.group_stack.push((GroupKind::If, self.cmd_idx, was_after_pipe.then_some(self.pipe_group))),
+                    "for" | "while" | "until" => self.group_stack.push((GroupKind::Loop, self.cmd_idx, was_after_pipe.then_some(self.pipe_group))),
+                    "case" => self.group_stack.push((GroupKind::Case, self.cmd_idx, was_after_pipe.then_some(self.pipe_group))),
+                    "fi" => compound_close = Some(GroupKind::If),
+                    "done" => compound_close = Some(GroupKind::Loop),
+                    "esac" => compound_close = Some(GroupKind::Case),
+                    _ => {}
+                }
+            }
             if is_shell_reserved_cmd_prefix(&base) {
                 self.at_cmd_start = true; self.after_cmd_wrapper = false; self.active_wrapper = None;
                 self.wrapper_expect_opt_arg = false; self.wrapper_expect_pos = false;
@@ -142,12 +192,19 @@ impl ShellLexer {
             is_env_assign, has_unquoted_brace, has_unquoted_glob, cmd_idx: self.cmd_idx,
             pipe_group: self.pipe_group, nested_cmds, had_cmd_subst,
         });
-        if is_find_exec { self.start_next_cmd(true); }
+        if let Some(kind) = compound_close {
+            self.close_group(kind, false);
+        } else if is_find_exec {
+            self.start_next_cmd(true);
+        }
     }
 
     fn consume_heredocs(&mut self, chars: &[char], i: &mut usize) {
         while let Some((hd_idx, delim, strip_tabs, delim_quoted)) = self.pending_heredocs.pop_front() {
-            let body = read_heredoc_body(chars, i, &delim, strip_tabs);
+            let (body, terminated) = read_heredoc_body(chars, i, &delim, strip_tabs);
+            if !terminated {
+                self.unclosed_quote = true;
+            }
             self.heredoc_bodies.push(HeredocBody { cmd_idx: hd_idx, body, delim_quoted });
         }
     }
@@ -224,7 +281,7 @@ impl ShellLexer {
                 if !self.pending_heredocs.is_empty() { self.consume_heredocs(&chars, &mut i); }
                 self.break_chain();
             } else if ch == '#' && !self.in_word { while i < chars.len() && chars[i] != '\n' { i += 1; } }
-            else if ch.is_whitespace() { self.flush(); i += 1; }
+            else if matches!(ch, ' ' | '\t') { self.flush(); i += 1; }
             else if ch == '|' {
                 self.flush();
                 let is_or = chars.get(i + 1) == Some(&'|');
@@ -238,7 +295,7 @@ impl ShellLexer {
             } else if ch == ';' {
                 self.flush(); i += if chars.get(i + 1) == Some(&';') { 2 } else { 1 }; self.break_chain();
             } else if ch == '(' || (ch == '{' && !self.in_word && chars.get(i + 1).is_none_or(|n| {
-                n.is_whitespace() || matches!(n, ';' | '|' | '&' | '(' | ')' | '{' | '}')
+                matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '{' | '}')
             })) {
                 self.flush();
                 if ch == '(' {
@@ -253,21 +310,15 @@ impl ShellLexer {
                 }
                 let piped_from = self.after_pipe.then_some(self.pipe_group);
                 self.break_chain();
-                self.group_stack.push((self.cmd_idx, piped_from));
+                let kind = if ch == '(' { GroupKind::Paren } else { GroupKind::Brace };
+                self.group_stack.push((kind, self.cmd_idx, piped_from));
                 i += 1;
             } else if ch == ')' || (ch == '}' && !self.in_word && chars.get(i + 1).is_none_or(|n| {
-                n.is_whitespace() || matches!(n, ';' | '|' | '&' | '(' | ')' | '<' | '>' | '}')
+                matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '}')
             })) {
                 self.flush();
-                let end_cmd_idx = self.cmd_idx;
-                self.after_pipe = false; self.start_next_cmd(true);
-                if let Some((start_cmd_idx, piped_from_pipe_group)) = self.group_stack.pop() {
-                    self.last_closed_groups.push(self.group_edges.len());
-                    self.group_edges.push(GroupEdge {
-                        start_cmd_idx, end_cmd_idx, post_group_cmd_idx: self.cmd_idx,
-                        piped_to_pipe_group: None, piped_from_pipe_group,
-                    });
-                }
+                let kind = if ch == ')' { GroupKind::Paren } else { GroupKind::Brace };
+                self.close_group(kind, true);
                 i += 1;
             } else if ch == '&' {
                 self.flush();
@@ -311,6 +362,9 @@ impl ShellLexer {
             }
         }
         self.flush();
+        if !self.pending_heredocs.is_empty() || self.expect_heredoc_delim.is_some() {
+            self.unclosed_quote = true;
+        }
         ParsedShell {
             words: self.out, heredoc_bodies: self.heredoc_bodies, shadowed_cmds: self.shadowed_cmds,
             group_edges: self.group_edges, unclosed_quote: self.unclosed_quote, undecodable_ansi_c: self.undecodable_ansi_c,

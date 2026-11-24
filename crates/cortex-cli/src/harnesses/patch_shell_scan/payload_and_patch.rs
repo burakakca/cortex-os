@@ -9,12 +9,44 @@ const INLINE_SUPPRESS_TOK_CORTEX: &str = concat!("cortex-", "ignore");
 const INLINE_SUPPRESS_TOK_AST_GREP: &str = concat!("ast-grep-", "ignore");
 const MAX_JSON_COLLECT_DEPTH: usize = 8;
 
-/// Extract the command line string from `run_command`-style tool arguments
+/// Collect every non-empty command line string across all command aliases
+/// (`"CommandLine" | "command" | "cmd" | "script"`) recursively up to `MAX_JSON_COLLECT_DEPTH`.
+pub fn collect_run_command_strings(args: &Value) -> Vec<&str> {
+    fn walk<'a>(val: &'a Value, depth: usize, out: &mut Vec<&'a str>) {
+        if depth > MAX_JSON_COLLECT_DEPTH {
+            return;
+        }
+        match val {
+            Value::Array(arr) => {
+                for item in arr {
+                    walk(item, depth + 1, out);
+                }
+            }
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if matches!(k.as_str(), "CommandLine" | "command" | "cmd" | "script")
+                        && let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty())
+                    {
+                        out.push(s);
+                        continue;
+                    }
+                    if v.is_object() || v.is_array() {
+                        walk(v, depth + 1, out);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    walk(args, 0, &mut out);
+    out
+}
+
+/// Extract the first command line string from `run_command`-style tool arguments
 /// (`"CommandLine" | "command" | "cmd" | "script"`).
 pub fn extract_run_command_string(args: &Value) -> Option<&str> {
-    ["CommandLine", "command", "cmd", "script"]
-        .into_iter()
-        .find_map(|k| args.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
+    collect_run_command_strings(args).into_iter().next()
 }
 
 /// Detect forbidden inline AST/policy suppression directives (case-insensitive).
@@ -72,14 +104,32 @@ fn push_patch_path(paths: &mut Vec<String>, hdr: &str, allow_p1_strip: bool) {
 pub fn extract_unified_patch_target_paths(patch_text: &str) -> Result<Vec<String>, &'static str> {
     let mut paths = Vec::new();
     let (mut rem_old, mut rem_new) = (0usize, 0usize);
+    let lines: Vec<&str> = patch_text
+        .lines()
+        .map(|l| l.strip_suffix('\r').unwrap_or(l))
+        .collect();
 
-    for raw_line in patch_text.lines() {
-        let line = raw_line.strip_suffix('\r').unwrap_or(raw_line);
+    for (idx, &line) in lines.iter().enumerate() {
+        // Hard file-header boundary lookahead (`--- ` + `+++ ` + `@@ -... +... @@`) prevents
+        // overstated or desynchronized hunk counts from hiding subsequent file headers (#40).
+        if line.starts_with("--- ")
+            && lines.get(idx + 1).is_some_and(|l| l.starts_with("+++ "))
+            && lines
+                .get(idx + 2)
+                .is_some_and(|l| parse_patch_unified_hunk_counts(l).is_some())
+        {
+            rem_old = 0;
+            rem_new = 0;
+        }
         if rem_old > 0 || rem_new > 0 {
             if line.starts_with('\\') { continue; }
             if line.starts_with('+') && rem_new > 0 { rem_new -= 1; continue; }
             if line.starts_with('-') && rem_old > 0 { rem_old -= 1; continue; }
-            if line.starts_with(' ') && rem_old > 0 && rem_new > 0 { rem_old -= 1; rem_new -= 1; continue; }
+            if (line.is_empty() || line.starts_with(' ')) && rem_old > 0 && rem_new > 0 {
+                rem_old -= 1;
+                rem_new -= 1;
+                continue;
+            }
             if line.starts_with("diff --git ") || line.starts_with("@@ -") { rem_old = 0; rem_new = 0; }
         }
         if let Some((old_cnt, new_cnt)) = parse_patch_unified_hunk_counts(line) {
@@ -166,8 +216,7 @@ fn looks_like_leaf_path(s: &str) -> bool {
 fn is_skipped_leaf_key(ks: &str) -> bool {
     matches!(
         ks,
-        "CommandLine" | "command" | "cmd" | "script" | "cwd" | "worktree"
-            | "workspacePaths" | "workspace_roots" | "workspaceRoots"
+        "workspacePaths" | "workspace_roots" | "workspaceRoots"
             | "conversationId" | "conversation_id" | "artifactDirectoryPath"
             | "session_id" | "sessionId" | "sessionID" | "thread_id"
             | "tool_name" | "toolName" | "name" | "tool" | "event"
@@ -178,13 +227,16 @@ fn is_skipped_leaf_key(ks: &str) -> bool {
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn collect_inner<'a>(
     val: &'a Value,
     depth: usize,
+    is_top_level_payload: bool,
     targets: &mut Vec<&'a str>,
     dir_targets: &mut Vec<&'a str>,
     contents: &mut Vec<&'a str>,
     patch_texts: &mut Vec<&'a str>,
+    shell_cmds: &mut Vec<&'a str>,
 ) {
     if depth > MAX_JSON_COLLECT_DEPTH {
         return;
@@ -201,7 +253,16 @@ fn collect_inner<'a>(
                         contents.push(s);
                     }
                 } else {
-                    collect_inner(item, depth + 1, targets, dir_targets, contents, patch_texts);
+                    collect_inner(
+                        item,
+                        depth + 1,
+                        is_top_level_payload,
+                        targets,
+                        dir_targets,
+                        contents,
+                        patch_texts,
+                        shell_cmds,
+                    );
                 }
             }
         }
@@ -210,6 +271,22 @@ fn collect_inner<'a>(
                 let ks = k.as_str();
                 if let Some(s) = v.as_str() {
                     let mut matched_known = false;
+                    if matches!(ks, "CommandLine" | "command" | "cmd" | "script") {
+                        matched_known = true;
+                        let trimmed = s.trim();
+                        if !trimmed.is_empty() {
+                            shell_cmds.push(trimmed);
+                        }
+                    }
+                    if matches!(ks, "cwd" | "Cwd" | "worktree") {
+                        matched_known = true;
+                        if !(is_top_level_payload && depth == 0) {
+                            let cleaned = strip_file_uri_prefix(s);
+                            if !cleaned.is_empty() {
+                                dir_targets.push(cleaned);
+                            }
+                        }
+                    }
                     if matches!(
                         ks,
                         "Path" | "TargetFile" | "FilePath" | "file_path" | "target_file" | "path"
@@ -278,19 +355,67 @@ fn collect_inner<'a>(
                                     targets.push(cleaned);
                                 }
                             } else {
-                                collect_inner(item, depth + 1, targets, dir_targets, contents, patch_texts);
+                                collect_inner(
+                                    item,
+                                    depth + 1,
+                                    is_top_level_payload,
+                                    targets,
+                                    dir_targets,
+                                    contents,
+                                    patch_texts,
+                                    shell_cmds,
+                                );
                             }
                         }
                     } else {
-                        collect_inner(v, depth + 1, targets, dir_targets, contents, patch_texts);
+                        collect_inner(
+                            v,
+                            depth + 1,
+                            is_top_level_payload,
+                            targets,
+                            dir_targets,
+                            contents,
+                            patch_texts,
+                            shell_cmds,
+                        );
                     }
                 } else if v.is_object() {
-                    collect_inner(v, depth + 1, targets, dir_targets, contents, patch_texts);
+                    collect_inner(
+                        v,
+                        depth + 1,
+                        is_top_level_payload,
+                        targets,
+                        dir_targets,
+                        contents,
+                        patch_texts,
+                        shell_cmds,
+                    );
                 }
             }
         }
         _ => {}
     }
+}
+
+pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
+    args: &'a Value,
+    is_top_level_payload: bool,
+    targets: &mut Vec<&'a str>,
+    dir_targets: &mut Vec<&'a str>,
+    contents: &mut Vec<&'a str>,
+    patch_texts: &mut Vec<&'a str>,
+    shell_cmds: &mut Vec<&'a str>,
+) {
+    collect_inner(
+        args,
+        0,
+        is_top_level_payload,
+        targets,
+        dir_targets,
+        contents,
+        patch_texts,
+        shell_cmds,
+    );
 }
 
 pub fn collect_file_targets_and_contents<'a>(
@@ -300,5 +425,6 @@ pub fn collect_file_targets_and_contents<'a>(
     contents: &mut Vec<&'a str>,
     patch_texts: &mut Vec<&'a str>,
 ) {
-    collect_inner(args, 0, targets, dir_targets, contents, patch_texts);
+    let mut ignored_cmds = Vec::new();
+    collect_inner(args, 0, false, targets, dir_targets, contents, patch_texts, &mut ignored_cmds);
 }
