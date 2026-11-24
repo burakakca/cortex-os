@@ -8,8 +8,8 @@
 mod dedup;
 
 pub use dedup::{
-    build_stateless_offline_xml_fallback_deduped, format_offline_notice_once,
-    format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
+    build_stateless_offline_xml_fallback_deduped, format_drift_notice_once_for_workspace,
+    format_offline_notice_once, format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
     OFFLINE_DAEMON_SESSION_WARNING, STATELESS_DEDUP_TTL_SECS,
 };
 

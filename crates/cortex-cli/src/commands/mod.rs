@@ -22,8 +22,10 @@ pub mod relay_cmd;
 pub mod rules_cmd;
 pub mod scip_critic_cmd;
 pub mod scip_eval;
+pub mod service_cmd;
 pub mod spec_cmd;
 pub mod synth_export_cmd;
+pub mod upgrade_cmd;
 
 use crate::cli::{
     AuditSubcommand, Commands, DevcontainerSubcommand, RelaySubcommand, SpecSubcommand,
@@ -36,6 +38,14 @@ use std::process::ExitCode;
 pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
     match command {
         Commands::Doctor(args) => daemon::run_doctor_cli(args, heavy_gate),
+        Commands::Upgrade(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            upgrade_cmd::run_upgrade_cli(args)
+        }
+        Commands::Service(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            service_cmd::run_service_cli(args)
+        }
         Commands::CiCheck(args) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
             scip_eval::run_ci_check_cli(args, heavy_gate)

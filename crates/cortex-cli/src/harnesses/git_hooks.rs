@@ -15,14 +15,14 @@ use std::path::{Path, PathBuf};
 
 pub const MANAGED_HOOK_MARKER: &str = "# CORTEX-OS MANAGED HOOK";
 
-const PRE_COMMIT_SCRIPT: &str = "\
+pub const PRE_COMMIT_SCRIPT: &str = "\
 #!/bin/sh
 # CORTEX-OS MANAGED HOOK
 set -eu
 exec cortex ci-check --tier 1 --no-ignore
 ";
 
-const PRE_PUSH_SCRIPT: &str = "\
+pub const PRE_PUSH_SCRIPT: &str = "\
 #!/bin/sh
 # CORTEX-OS MANAGED HOOK
 set -eu

@@ -276,6 +276,67 @@ pub fn format_offline_notice_once_for_workspace(ws: &Path, session_key_opt: Opti
     Some(OFFLINE_DAEMON_SESSION_WARNING)
 }
 
+/// Emit a passive once-per-session workspace template drift notice (HMAC-authenticated `0700`
+/// dedup marker bounded by [`STATELESS_DEDUP_TTL_SECS`]) suggesting `cortex upgrade --dry-run`.
+/// Strictly read-only, `0` heavy init, and never blocks.
+pub fn format_drift_notice_once_for_workspace(ws: &Path, session_key_opt: Option<&str>) -> Option<String> {
+    let notice = crate::upgrade::quick_drift_notice_line(ws)?;
+    let notice_hash = blake3::hash(notice.as_bytes()).to_hex().as_str()[..24].to_string();
+    let Some(sid) = normalize_session_id(session_key_opt) else {
+        static SEEN_DRIFT: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        let key = format!("{}::{notice_hash}", ws.display());
+        let mut guard = SEEN_DRIFT
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(&key) {
+            return None;
+        }
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key);
+        return Some(notice);
+    };
+    let canonical_ws = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let trace_opt = current_origin_trace_id();
+    let scope_hex = compute_session_scope_hex(&canonical_ws, sid, trace_opt.as_deref());
+    let euid = current_euid();
+    let Some(dir) = resolve_private_dedup_dir(euid) else {
+        return Some(notice);
+    };
+    let Some(dk) = load_or_create_dedup_key(&dir, euid) else {
+        return Some(notice);
+    };
+    let (now_secs, now_nanos) = current_unix_time();
+    let prefix = format!("cortex-drift-notice-{}", &scope_hex[..24]);
+    let marker = dir.join(format!("{prefix}.seen"));
+    if let Some(raw) = read_verified_marker(&marker, 256, euid) {
+        let mut p = raw.trim().split('\t');
+        if let (Some(h_stored), Some(ts_s), Some(mac), None) = (p.next(), p.next(), p.next(), p.next())
+            && let Ok(t) = ts_s.parse::<u64>()
+            && is_timestamp_fresh(t, now_secs)
+            && constant_time_eq(h_stored.as_bytes(), notice_hash.as_bytes())
+            && constant_time_eq(
+                compute_seen_entry_mac(&dk, &scope_hex, "drift-notice", &notice_hash, t).as_bytes(),
+                mac.as_bytes(),
+            )
+        {
+            return None;
+        }
+    }
+    let mac = compute_seen_entry_mac(&dk, &scope_hex, "drift-notice", &notice_hash, now_secs);
+    write_marker_atomic(
+        &dir,
+        &marker,
+        &prefix,
+        format!("{notice_hash}\t{now_secs}\t{mac}\n").as_bytes(),
+        now_secs,
+        now_nanos,
+    );
+    Some(notice)
+}
+
 /// Build a session-deduplicated `<cortex_context_<nonce>>` XML snapshot emitting only new or changed
 /// UIDs per `(workspace, session, origin_trace)` within [`STATELESS_DEDUP_TTL_SECS`].
 pub fn build_stateless_offline_xml_fallback_deduped(

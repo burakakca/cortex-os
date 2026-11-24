@@ -48,8 +48,12 @@ pub enum Commands {
     Status(StatusArgs),
     /// Stateless Tier 1 / Tier 2 PR governance gate (`< 120 MB` RSS, zero model/SQLite init).
     CiCheck(CiCheckArgs),
-    /// Preflight environment, socket, toolchain, 5-harness, and MCP supply-chain audit (`DOC-01..09`).
+    /// Preflight environment, socket, toolchain, 5-harness, MCP, template-drift, and PATH audit (`DOC-01..11`).
     Doctor(DoctorArgs),
+    /// Non-destructive workspace template & additive SQLite upgrade (`--dry-run`, `--adopt`, `--rollback`).
+    Upgrade(UpgradeArgs),
+    /// Manage background `cortex serve` OS service (`launchd` / `systemd --user`).
+    Service(ServiceArgs),
     /// Google Antigravity (`agy` CLI / IDE / 2.0) lifecycle hook bridge.
     HookAgy(HookAgyArgs),
     /// Legacy Enterprise/Vertex Gemini CLI (`gemini-legacy`) lifecycle hook bridge.
@@ -145,7 +149,9 @@ impl Commands {
             | Self::Toolchain(_)
             | Self::Stats(_)
             | Self::Spec(_)
-            | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroModel,
+            | Self::Devcontainer(_)
+            | Self::Upgrade(_)
+            | Self::Service(_) => CommandInitPolicy::StatelessZeroModel,
             Self::Rules(rules) => match &rules.action {
                 RulesSubcommand::Lint { .. }
                 | RulesSubcommand::Pack {

@@ -348,3 +348,80 @@ pub struct ConsolidateArgs {
     #[arg(long)]
     pub json: bool,
 }
+
+#[derive(Debug, Clone, Args)]
+pub struct UpgradeArgs {
+    /// Target workspace directory (defaults to current working directory).
+    #[arg(long)]
+    pub workspace: Option<PathBuf>,
+    /// Explicit path to `cortex.sqlite` (defaults to `$CORTEX_HOME/cortex.sqlite`).
+    #[arg(long)]
+    pub db: Option<PathBuf>,
+    /// Explicit `$CORTEX_HOME` directory override.
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
+    /// Explicit `cortex serve` UDS socket path override for active-daemon safety check.
+    #[arg(long)]
+    pub socket: Option<PathBuf>,
+    /// Classify all workspace changes and pending migrations without writing any files.
+    #[arg(long = "dry-run")]
+    pub dry_run: bool,
+    /// Adopt a legacy workspace lacking `.cortex/managed.lock.json` using embedded historical hashes.
+    #[arg(long)]
+    pub adopt: bool,
+    /// Roll back to a verified backup under `.cortex/backups/` (defaults to the newest backup when omitted).
+    #[arg(long, num_args = 0..=1, default_missing_value = "latest", value_name = "BACKUP_ID")]
+    pub rollback: Option<String>,
+    /// Explicit typed target version confirmation required for major SemVer upgrades.
+    #[arg(long = "confirm-major", value_name = "VER")]
+    pub confirm_major: Option<String>,
+    /// Skip SQLite backup and additive schema migrations.
+    #[arg(long = "skip-db")]
+    pub skip_db: bool,
+    /// Emit structured JSON output.
+    #[arg(long)]
+    pub json: bool,
+}
+
+#[derive(Debug, Clone, Args)]
+pub struct ServiceArgs {
+    #[command(subcommand)]
+    pub action: ServiceSubcommand,
+}
+
+#[derive(Debug, Clone, Subcommand)]
+pub enum ServiceSubcommand {
+    /// Install macOS `launchd` LaunchAgent (`com.cortex.serve.plist`) or Linux `systemd --user` units.
+    Install {
+        /// Render service unit file(s) without writing to disk.
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long = "cortex-home")]
+        cortex_home: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        /// Explicit path to the `cortex` binary (defaults to current executable).
+        #[arg(long)]
+        bin: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Unload and remove installed `cortex serve` background service units.
+    Uninstall {
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long = "cortex-home")]
+        cortex_home: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Inspect installed background service units and live daemon socket status.
+    Status {
+        #[arg(long = "cortex-home")]
+        cortex_home: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+}
