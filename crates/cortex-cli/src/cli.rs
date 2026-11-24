@@ -85,6 +85,8 @@ pub enum Commands {
     Approve(ApproveArgs),
     /// Reject a pending HITL mutation (`REJECTED`) after `/dev/tty` human PIN presence check.
     Reject(RejectArgs),
+    /// Manage scoped human-approved Tier-2 access grants (`approve`, `add`, `list`, `revoke`, `prune`).
+    Grant(GrantArgs),
     /// Architectural Decision Record (ADR) utilities (`stamp`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`).
     Adr(AdrArgs),
     /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
@@ -151,7 +153,8 @@ impl Commands {
             | Self::Spec(_)
             | Self::Devcontainer(_)
             | Self::Upgrade(_)
-            | Self::Service(_) => CommandInitPolicy::StatelessZeroModel,
+            | Self::Service(_)
+            | Self::Grant(_) => CommandInitPolicy::StatelessZeroModel,
             Self::Rules(rules) => match &rules.action {
                 RulesSubcommand::Lint { .. }
                 | RulesSubcommand::Pack {
@@ -213,7 +216,11 @@ impl Commands {
                 if args.self_test
                     || matches!(
                         args.event,
-                        Some(HookCursorEvent::BeforeShell | HookCursorEvent::BeforePrompt)
+                        Some(
+                            HookCursorEvent::BeforeShell
+                                | HookCursorEvent::BeforePrompt
+                                | HookCursorEvent::PreToolUse
+                        )
                     )
                 {
                     CommandInitPolicy::StatelessZeroModel
@@ -284,6 +291,12 @@ mod tests {
             &["cortex", "doctor"][..],
             &["cortex", "mcp-stdio"][..],
             &["cortex", "hook-agy", "pre-tool-use"][..],
+            &["cortex", "hook-cursor", "pre-tool-use"][..],
+            &["cortex", "grant", "list"][..],
+            &["cortex", "grant", "approve", "GRQ-12345678", "--once"][..],
+            &["cortex", "grant", "add", "--path", "scripts/deploy.sh", "--mode", "write", "--ttl", "15m"][..],
+            &["cortex", "grant", "revoke", "--all"][..],
+            &["cortex", "grant", "prune"][..],
             &["cortex", "hook-opencode", "pre-invocation"][..],
             &["cortex", "hook-opencode", "pre-tool-use"][..],
             &["cortex", "hook-opencode", "--self-test"][..],

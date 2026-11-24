@@ -27,6 +27,7 @@ pub use edges_ops::{
 pub use events_store::{
     DEFAULT_EVENTS_RETENTION_DAYS, EventsStore, GovernanceEventRecord, QueuedEventEnvelope,
     TokenStatsSummary, TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
+    grant_audit_action,
 };
 pub use maintenance::{GcMaintenanceReport, batch_insert_nodes_immediate, run_cortex_gc};
 pub use migrations::{

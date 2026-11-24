@@ -7,8 +7,14 @@
 
 #![forbid(unsafe_code)]
 
+use crate::audit_ledger::{
+    AuditLedgerEntry, GENESIS_AUDIT_HASH, compute_audit_entry_hash,
+};
 use crate::db::apply_connection_init_hook;
-use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
+use crate::grants::{
+    ActiveGrant, GrantCapability, GrantDuration, GrantStatus, GrantTarget, GrantTier,
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -59,6 +65,46 @@ CREATE INDEX IF NOT EXISTS idx_tok_events_created
     ON token_usage_events(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_tok_events_ns_surface
     ON token_usage_events(namespace, surface, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS access_grants (
+    grant_id TEXT PRIMARY KEY,
+    request_id TEXT,
+    workspace_ns TEXT NOT NULL,
+    tier TEXT NOT NULL CHECK (tier IN ('tier2_grantable', 'tier2_sensitive_break_glass')),
+    capability TEXT NOT NULL CHECK (capability IN ('fs_read', 'fs_write', 'git_local_write')),
+    target_json TEXT NOT NULL,
+    duration_json TEXT NOT NULL,
+    status TEXT NOT NULL CHECK (status IN ('active', 'consumed', 'expired', 'revoked')),
+    reason TEXT NOT NULL DEFAULT '',
+    approved_by TEXT NOT NULL,
+    created_at TEXT NOT NULL,
+    created_at_unix INTEGER NOT NULL DEFAULT 0,
+    expires_at TEXT,
+    expires_at_unix INTEGER,
+    consumed_at TEXT,
+    revoked_at TEXT,
+    revoked_by TEXT,
+    use_count INTEGER NOT NULL DEFAULT 0 CHECK (use_count >= 0),
+    mac_hex TEXT NOT NULL
+);
+
+CREATE INDEX IF NOT EXISTS idx_access_grants_ws_status
+    ON access_grants(workspace_ns, status, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS audit_ledger (
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    entry_id TEXT NOT NULL UNIQUE,
+    actor TEXT NOT NULL,
+    action TEXT NOT NULL,
+    target_uid TEXT,
+    namespace TEXT NOT NULL,
+    detail_json TEXT NOT NULL DEFAULT '{}',
+    prev_hash TEXT NOT NULL,
+    entry_hash TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_audit_ledger_ns_seq ON audit_ledger(namespace, seq DESC);
+CREATE INDEX IF NOT EXISTS idx_audit_ledger_created ON audit_ledger(created_at DESC);
 "#;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -140,10 +186,10 @@ impl EventsStore {
 
     /// Open a persistent `events.sqlite` database in WAL + `INCREMENTAL` auto-vacuum mode.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
-        if let Some(parent) = path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = fs::create_dir_all(parent);
-            }
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            let _ = fs::create_dir_all(parent);
         }
         let conn = Connection::open_with_flags(
             path,
@@ -412,15 +458,329 @@ impl EventsStore {
         let _ = guard.execute_batch("PRAGMA incremental_vacuum(256);");
         Ok(deleted)
     }
+
+    // ========================================================================
+    // Additive `access_grants` Table & `audit_ledger` Helpers (`ADR-0002`)
+    // ========================================================================
+
+    /// Upsert an [`ActiveGrant`] into `events.sqlite::access_grants` inside a
+    /// `TransactionBehavior::Immediate` transaction using strictly parameterized queries.
+    pub fn upsert_access_grant(&self, grant: &ActiveGrant) -> rusqlite::Result<()> {
+        let target_json = serde_json::to_string(&grant.target).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                e,
+            )))
+        })?;
+        let duration_json = serde_json::to_string(&grant.duration).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::new(
+                io::ErrorKind::InvalidData,
+                e,
+            )))
+        })?;
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO access_grants (
+                grant_id, request_id, workspace_ns, tier, capability,
+                target_json, duration_json, status, reason, approved_by,
+                created_at, created_at_unix, expires_at, expires_at_unix,
+                consumed_at, revoked_at, use_count, mac_hex
+            ) VALUES (
+                ?1, ?2, ?3, ?4, ?5,
+                ?6, ?7, ?8, ?9, ?10,
+                ?11, ?12, ?13, ?14,
+                ?15, ?16, ?17, ?18
+            )
+            ON CONFLICT(grant_id) DO UPDATE SET
+                status = excluded.status,
+                consumed_at = excluded.consumed_at,
+                revoked_at = excluded.revoked_at,
+                use_count = excluded.use_count,
+                mac_hex = excluded.mac_hex",
+            params![
+                grant.grant_id,
+                grant.request_id,
+                grant.workspace_ns,
+                grant.tier.as_str(),
+                grant.capability.as_str(),
+                target_json,
+                duration_json,
+                grant.status.as_str(),
+                grant.reason,
+                grant.approved_by,
+                grant.created_at,
+                grant.created_at_unix as i64,
+                grant.expires_at,
+                grant.expires_at_unix.map(|v| v as i64),
+                grant.consumed_at,
+                grant.revoked_at,
+                grant.use_count as i64,
+                grant.mac_hex,
+            ],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// List grants stored in `events.sqlite::access_grants`, optionally filtered by `workspace_ns`
+    /// and active-only vs all statuses.
+    pub fn list_access_grants(
+        &self,
+        workspace_ns: Option<&str>,
+        include_inactive: bool,
+    ) -> rusqlite::Result<Vec<ActiveGrant>> {
+        let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let map_row = |r: &rusqlite::Row<'_>| -> rusqlite::Result<ActiveGrant> {
+            let tier_s: String = r.get(3)?;
+            let cap_s: String = r.get(4)?;
+            let target_json: String = r.get(5)?;
+            let duration_json: String = r.get(6)?;
+            let status_s: String = r.get(7)?;
+            let tier = match tier_s.as_str() {
+                "tier2_grantable" => GrantTier::Tier2Grantable,
+                "tier2_sensitive_break_glass" => GrantTier::Tier2SensitiveBreakGlass,
+                _ => {
+                    return Err(rusqlite::Error::FromSqlConversionFailure(
+                        3,
+                        rusqlite::types::Type::Text,
+                        Box::new(io::Error::new(io::ErrorKind::InvalidData, "invalid grant tier")),
+                    ));
+                }
+            };
+            let capability = GrantCapability::from_str_strict(&cap_s).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    4,
+                    rusqlite::types::Type::Text,
+                    Box::new(io::Error::new(io::ErrorKind::InvalidData, "invalid capability")),
+                )
+            })?;
+            let target: GrantTarget = serde_json::from_str(&target_json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    5,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let duration: GrantDuration = serde_json::from_str(&duration_json).map_err(|e| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    6,
+                    rusqlite::types::Type::Text,
+                    Box::new(e),
+                )
+            })?;
+            let status = GrantStatus::from_str_strict(&status_s).ok_or_else(|| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    7,
+                    rusqlite::types::Type::Text,
+                    Box::new(io::Error::new(io::ErrorKind::InvalidData, "invalid status")),
+                )
+            })?;
+            Ok(ActiveGrant {
+                grant_id: r.get(0)?,
+                request_id: r.get(1)?,
+                workspace_ns: r.get(2)?,
+                tier,
+                capability,
+                target,
+                duration,
+                status,
+                reason: r.get(8)?,
+                approved_by: r.get(9)?,
+                created_at: r.get(10)?,
+                created_at_unix: r.get::<_, i64>(11)?.max(0) as u64,
+                expires_at: r.get(12)?,
+                expires_at_unix: r.get::<_, Option<i64>>(13)?.map(|v| v.max(0) as u64),
+                consumed_at: r.get(14)?,
+                revoked_at: r.get(15)?,
+                use_count: r.get::<_, i64>(16)?.max(0) as u64,
+                mac_hex: r.get(17)?,
+            })
+        };
+
+        let base_cols = "SELECT grant_id, request_id, workspace_ns, tier, capability,
+                         target_json, duration_json, status, reason, approved_by,
+                         created_at, created_at_unix, expires_at, expires_at_unix,
+                         consumed_at, revoked_at, use_count, mac_hex
+                         FROM access_grants";
+
+        match (workspace_ns, include_inactive) {
+            (Some(ns), true) => {
+                let mut stmt = guard.prepare(&format!(
+                    "{base_cols} WHERE workspace_ns = ?1 ORDER BY created_at DESC"
+                ))?;
+                let rows = stmt.query_map(params![ns], map_row)?;
+                rows.collect()
+            }
+            (Some(ns), false) => {
+                let mut stmt = guard.prepare(&format!(
+                    "{base_cols} WHERE workspace_ns = ?1 AND status = 'active' ORDER BY created_at DESC"
+                ))?;
+                let rows = stmt.query_map(params![ns], map_row)?;
+                rows.collect()
+            }
+            (None, true) => {
+                let mut stmt = guard.prepare(&format!("{base_cols} ORDER BY created_at DESC"))?;
+                let rows = stmt.query_map([], map_row)?;
+                rows.collect()
+            }
+            (None, false) => {
+                let mut stmt = guard.prepare(&format!(
+                    "{base_cols} WHERE status = 'active' ORDER BY created_at DESC"
+                ))?;
+                let rows = stmt.query_map([], map_row)?;
+                rows.collect()
+            }
+        }
+    }
+
+    /// Mark a grant `revoked` in `events.sqlite::access_grants` inside `BEGIN IMMEDIATE`.
+    pub fn mark_access_grant_revoked(
+        &self,
+        grant_id: &str,
+        revoked_at: &str,
+        revoked_by: &str,
+    ) -> rusqlite::Result<bool> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE access_grants
+             SET status = 'revoked', revoked_at = ?2, revoked_by = ?3
+             WHERE grant_id = ?1 AND status != 'revoked'",
+            params![grant_id, revoked_at, revoked_by],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    /// Mark a `--once` grant `consumed` in `events.sqlite::access_grants` inside `BEGIN IMMEDIATE`.
+    pub fn mark_access_grant_consumed(
+        &self,
+        grant_id: &str,
+        consumed_at: &str,
+    ) -> rusqlite::Result<bool> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE access_grants
+             SET status = 'consumed', consumed_at = ?2, use_count = use_count + 1
+             WHERE grant_id = ?1 AND status = 'active'",
+            params![grant_id, consumed_at],
+        )?;
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    /// Mark expired active grants as `expired` for `workspace_ns` and return the count updated.
+    pub fn expire_stale_access_grants(
+        &self,
+        workspace_ns: &str,
+        now_unix: u64,
+    ) -> rusqlite::Result<usize> {
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE access_grants
+             SET status = 'expired'
+             WHERE workspace_ns = ?1 AND status = 'active'
+               AND expires_at_unix IS NOT NULL AND expires_at_unix < ?2",
+            params![workspace_ns, now_unix as i64],
+        )?;
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Append a `GRANT_*` or `BREAK_GLASS_GRANT_*` hash-chained record into `audit_ledger`
+    /// inside the same `events.sqlite` database (`TransactionBehavior::Immediate`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_grant_audit_entry(
+        &self,
+        entry_id: &str,
+        actor: &str,
+        action: &str,
+        grant_id: Option<&str>,
+        workspace_ns: &str,
+        detail_json: &str,
+        created_at: &str,
+    ) -> rusqlite::Result<AuditLedgerEntry> {
+        let clean_detail = if detail_json.trim().is_empty() {
+            "{}"
+        } else {
+            detail_json
+        };
+        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let prev_hash: String = tx
+            .query_row(
+                "SELECT entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
+        let entry_hash = compute_audit_entry_hash(
+            &prev_hash,
+            entry_id,
+            actor,
+            action,
+            grant_id,
+            workspace_ns,
+            clean_detail,
+            created_at,
+        );
+        tx.execute(
+            "INSERT INTO audit_ledger (
+                entry_id, actor, action, target_uid, namespace,
+                detail_json, prev_hash, entry_hash, created_at
+            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                entry_id,
+                actor,
+                action,
+                grant_id,
+                workspace_ns,
+                clean_detail,
+                prev_hash,
+                entry_hash,
+                created_at,
+            ],
+        )?;
+        let seq = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(AuditLedgerEntry {
+            seq,
+            entry_id: entry_id.to_string(),
+            actor: actor.to_string(),
+            action: action.to_string(),
+            target_uid: grant_id.map(ToOwned::to_owned),
+            namespace: workspace_ns.to_string(),
+            detail_json: clean_detail.to_string(),
+            prev_hash,
+            entry_hash,
+            created_at: created_at.to_string(),
+        })
+    }
+}
+
+/// Canonical `audit_ledger` action name for a grant lifecycle verb (`APPROVED`, `CONSUMED`,
+/// `REVOKED`, `EXPIRED`, `REQUESTED`, `PRUNED`), automatically prefixing `BREAK_GLASS_GRANT_*`
+/// for `Tier2SensitiveBreakGlass` targets (`ADR-0002` guardrail #5).
+pub fn grant_audit_action(tier: GrantTier, verb: &str) -> String {
+    let upper = verb.trim().to_ascii_uppercase();
+    if tier == GrantTier::Tier2SensitiveBreakGlass {
+        format!("BREAK_GLASS_GRANT_{upper}")
+    } else {
+        format!("GRANT_{upper}")
+    }
 }
 
 /// Append a single compact JSONL event line to `queue_path` (`O_APPEND | O_NOFOLLOW`, `0600`)
 /// for `StatelessZeroModel` hook and CI callers that never open SQLite directly.
 pub fn append_event_jsonl_line(queue_path: &Path, event: &QueuedEventEnvelope) -> io::Result<()> {
-    if let Some(parent) = queue_path.parent() {
-        if !parent.as_os_str().is_empty() {
-            fs::create_dir_all(parent)?;
-        }
+    if let Some(parent) = queue_path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)?;
     }
     let mut line =
         serde_json::to_vec(event).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
@@ -490,6 +850,98 @@ mod tests {
 
         let gc_deleted = store.gc_older_than_days(90).expect("gc 90d");
         assert_eq!(gc_deleted, 1, "2020 event must be pruned while 2099 event stays");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn access_grants_crud_and_audit_ledger_chain_integrity() {
+        let dir = std::env::temp_dir().join(format!("cx_ev_grant_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("events.sqlite");
+
+        let store = EventsStore::open(&db_path).expect("open events.sqlite");
+        let g = ActiveGrant {
+            grant_id: "GRT-AA11BB22".to_string(),
+            request_id: Some("GRQ-99887766".to_string()),
+            workspace_ns: "ws:0123456789abcdef0123456789abcdef".to_string(),
+            tier: GrantTier::Tier2SensitiveBreakGlass,
+            capability: GrantCapability::FsRead,
+            target: GrantTarget::Path {
+                canonical_path: "/Users/alice/work/.env.local".to_string(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            duration: GrantDuration::Once { max_idle_secs: 600 },
+            status: GrantStatus::Active,
+            reason: "Inspect local config".to_string(),
+            approved_by: "human_tty_break_glass".to_string(),
+            created_at: "2026-11-24T19:00:00Z".to_string(),
+            created_at_unix: 1_795_546_800,
+            expires_at: Some("2026-11-24T19:10:00Z".to_string()),
+            expires_at_unix: Some(1_795_547_400),
+            consumed_at: None,
+            revoked_at: None,
+            use_count: 0,
+            mac_hex: "00".repeat(32),
+        };
+        store.upsert_access_grant(&g).expect("upsert grant");
+
+        let active = store
+            .list_access_grants(Some(&g.workspace_ns), false)
+            .expect("list active");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].grant_id, "GRT-AA11BB22");
+
+        let act = grant_audit_action(g.tier, "approved");
+        assert_eq!(act, "BREAK_GLASS_GRANT_APPROVED");
+        store
+            .record_grant_audit_entry(
+                "AUD-GRT-1",
+                "human_tty_break_glass",
+                &act,
+                Some(&g.grant_id),
+                &g.workspace_ns,
+                r#"{"tier":"tier2_sensitive_break_glass"}"#,
+                "2026-11-24T19:00:00Z",
+            )
+            .expect("audit approved");
+
+        assert!(store
+            .mark_access_grant_consumed(&g.grant_id, "2026-11-24T19:01:00Z")
+            .expect("consume"));
+        assert!(store
+            .list_access_grants(Some(&g.workspace_ns), false)
+            .expect("list active after consume")
+            .is_empty());
+        let all = store
+            .list_access_grants(Some(&g.workspace_ns), true)
+            .expect("list all");
+        assert_eq!(all.len(), 1);
+        assert_eq!(all[0].status, GrantStatus::Consumed);
+
+        assert!(store
+            .mark_access_grant_revoked(&g.grant_id, "2026-11-24T19:02:00Z", "human_tty_pin")
+            .expect("revoke"));
+        store
+            .record_grant_audit_entry(
+                "AUD-GRT-2",
+                "human_tty_pin",
+                &grant_audit_action(g.tier, "revoked"),
+                Some(&g.grant_id),
+                &g.workspace_ns,
+                "{}",
+                "2026-11-24T19:02:00Z",
+            )
+            .expect("audit revoked");
+
+        // Verify BLAKE3 audit chain via AuditLedgerStore!
+        let ledger = crate::audit_ledger::AuditLedgerStore::open(&db_path).expect("open ledger");
+        let report = ledger.verify_chain().expect("verify chain");
+        assert!(report.ok, "audit chain must verify: {report:?}");
+        assert_eq!(report.total_entries, 2);
 
         let _ = fs::remove_dir_all(&dir);
     }

@@ -9,12 +9,13 @@ use super::{
     MCP_PROTOCOL_VERSION_DEFAULT, MCP_SERVER_INSTRUCTIONS,
 };
 use crate::ipc::{
-    ClientConnectOptions, IpcClient, SocraticRequest, SteelmanRequest, TeachRuleRequest,
+    ClientConnectOptions, HookConnectError, IpcClient, RequestAccessRequest, SocraticRequest,
+    SteelmanRequest, TeachRuleRequest,
 };
 use serde_json::{json, Value};
 use std::io;
 
-/// Canonical MCP `tools/list` schema for the 4 CORTEX-OS Exocortex tools (§5.2).
+/// Canonical MCP `tools/list` schema for the 5 CORTEX-OS Exocortex tools (`§5.2`, `ADR-0002`).
 pub fn mcp_tools_manifest() -> Value {
     json!({
         "tools": [
@@ -72,6 +73,22 @@ pub fn mcp_tools_manifest() -> Value {
                         "namespace": { "type": "string", "description": "Optional workspace sub-namespace." }
                     },
                     "required": ["concept"],
+                    "additionalProperties": false
+                }
+            },
+            {
+                "name": "cortex_request_access",
+                "description": "Stage a PROVISIONAL Tier-2 access request (FsRead, FsWrite, or GitLocalWrite) for human /dev/tty approval. Never auto-approves; rejects subagents, Tier-1 invariants, and Tier-0 Cortex-managed templates immediately.",
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "target": { "type": "string", "description": "Canonical workspace-relative or absolute Tier-2 path (single file only for Tier 2B), or comma-separated safe local git actions ('add,commit,branch,stash') for git_local_write." },
+                        "capability": { "type": "string", "enum": ["fs_read", "fs_write", "git_local_write"], "description": "Requested minimal capability." },
+                        "recursive": { "type": "boolean", "default": false, "description": "For Tier-2A directory targets only (forbidden for Tier-2B sensitive targets)." },
+                        "reason": { "type": "string", "maxLength": 200, "description": "Concise sanitized justification shown to the human operator on /dev/tty." },
+                        "suggested_duration": { "type": "string", "enum": ["once", "15m", "1h", "session"], "default": "once", "description": "Advisory duration hint (agents may NEVER request permanent)." }
+                    },
+                    "required": ["target", "capability", "reason"],
                     "additionalProperties": false
                 }
             }
@@ -268,6 +285,144 @@ async fn dispatch_tool_call(
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
                 Err(e) => jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format!("cortex_socratic_explain failed: {e}"), None),
+            }
+        }
+        "cortex_request_access" => {
+            if let Some(trace_id) = effective_trace {
+                let _ = connect_uds_for_call(cfg, Some(trace_id)).await;
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_PERMISSION_DENIED,
+                    format!("PermissionDenied: cortex_request_access is forbidden for subagent sessions (origin_trace_id={trace_id})"),
+                    Some(json!({ "code": "PermissionDenied", "origin_trace_id": trace_id })),
+                );
+            }
+            if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex_request_access") {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_PERMISSION_DENIED,
+                    msg,
+                    Some(json!({ "code": "PermissionDenied" })),
+                );
+            }
+            let Some(target) = args.get("target").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_request_access requires string `target`", None);
+            };
+            let Some(capability) = args.get("capability").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_request_access requires string `capability`", None);
+            };
+            let Some(reason) = args.get("reason").and_then(Value::as_str) else {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_request_access requires string `reason`", None);
+            };
+            let recursive = args.get("recursive").and_then(Value::as_bool).unwrap_or(false);
+            let suggested_duration = args
+                .get("suggested_duration")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let req = RequestAccessRequest {
+                target: target.to_string(),
+                capability: capability.to_string(),
+                recursive,
+                reason: reason.to_string(),
+                suggested_duration,
+                session_id: None,
+            };
+
+            let opts = ClientConnectOptions {
+                socket_path: cfg.socket_path.clone(),
+                workspace_dir: cfg.workspace_dir.clone(),
+                requested_egress_mode: Some(cfg.effective_egress_mode().to_string()),
+                local_endpoint_verified: cfg.local_endpoint_verified,
+                origin_trace_id: None,
+                timeout: cfg.rpc_timeout,
+            };
+            match IpcClient::connect_and_handshake_classified(
+                &opts,
+                cortex_core::ipc_auth::resolve_cortex_git_token_path,
+            )
+            .await
+            {
+                Ok(mut client) => match client.request_access(req).await {
+                    Ok(resp) => {
+                        let rendered = serde_json::to_string(&resp)
+                            .unwrap_or_else(|_| resp.human_command.clone());
+                        tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
+                    }
+                    Err(e) => {
+                        let code = match e.kind() {
+                            io::ErrorKind::InvalidInput => JSONRPC_INVALID_PARAMS,
+                            io::ErrorKind::PermissionDenied => JSONRPC_PERMISSION_DENIED,
+                            _ => JSONRPC_INTERNAL_ERROR,
+                        };
+                        jsonrpc_err(id, code, format!("{e}"), None)
+                    }
+                },
+                Err(HookConnectError::AuthOrProtocol(e)) => jsonrpc_err(
+                    id,
+                    JSONRPC_PERMISSION_DENIED,
+                    format!("PermissionDenied: daemon auth/protocol failed: {e}"),
+                    Some(json!({ "code": "PermissionDenied" })),
+                ),
+                Err(HookConnectError::DaemonOffline(_)) => {
+                    let grants_dir = match crate::grants::resolve_strict_grants_dir() {
+                        Ok(d) => d,
+                        Err(e) => {
+                            return jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, e.to_string(), None);
+                        }
+                    };
+                    let events_db = crate::grants::resolve_strict_events_db_path().ok();
+                    let home_opt = crate::commands::common::resolve_home_dir_opt();
+                    let ws_ns = crate::commands::common::resolve_workspace_namespace(
+                        &cfg.workspace_dir,
+                        None,
+                    );
+                    let stage_in = crate::grants::StageAccessRequestInput {
+                        target: req.target,
+                        capability: req.capability,
+                        recursive: req.recursive,
+                        reason: req.reason,
+                        suggested_duration: req.suggested_duration,
+                        session_id: req.session_id,
+                    };
+                    match crate::grants::stage_access_request_for_workspace(
+                        &grants_dir,
+                        events_db.as_deref(),
+                        &cfg.workspace_dir,
+                        &ws_ns,
+                        home_opt.as_deref(),
+                        grants_dir.parent(),
+                        &stage_in,
+                        crate::grants::current_unix_secs(),
+                    ) {
+                        Ok(out) => {
+                            let rendered = serde_json::to_string(&out)
+                                .unwrap_or_else(|_| out.human_command.clone());
+                            tool_ok(id, rendered, serde_json::to_value(&out).unwrap_or(Value::Null))
+                        }
+                        Err(crate::grants::StageAccessRequestError::PermissionDenied(m)) => {
+                            jsonrpc_err(
+                                id,
+                                JSONRPC_PERMISSION_DENIED,
+                                m,
+                                Some(json!({ "code": "PermissionDenied" })),
+                            )
+                        }
+                        Err(crate::grants::StageAccessRequestError::InvalidParams(m)) => {
+                            jsonrpc_err(id, JSONRPC_INVALID_PARAMS, m, None)
+                        }
+                        Err(crate::grants::StageAccessRequestError::ResourceLimit(m)) => {
+                            jsonrpc_err(
+                                id,
+                                JSONRPC_PERMISSION_DENIED,
+                                m,
+                                Some(json!({ "code": "RESOURCE_LIMIT" })),
+                            )
+                        }
+                        Err(crate::grants::StageAccessRequestError::Internal(m)) => {
+                            jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, m, None)
+                        }
+                    }
+                }
             }
         }
         unknown => jsonrpc_err(id, JSONRPC_METHOD_NOT_FOUND, format!("unknown MCP tool: {unknown}"), None),
