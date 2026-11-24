@@ -117,12 +117,12 @@ Every connection to the `0600` Unix Domain Socket (`~/.cortex/run/daemon.sock`) 
 ### 4.3 Expanded 6-Harness MCP & Cursor `PreToolUse` Matchers
 | Harness | Wired Pre-Execution Gate Coverage |
 | :--- | :--- |
-| **Google Antigravity** | `PreToolUse`: `run_command\|edit_file\|write_file\|replace_file_content\|multi_replace_file_content\|apply_patch\|call_mcp_tool\|mcp__.*\|mcp_.*` |
-| **Claude Code** | `PreToolUse`: `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit\|mcp__.*` (+ `SubagentStop`) |
+| **Google Antigravity** | `PreToolUse`: `run_command\|edit_file\|write_file\|replace_file_content\|multi_replace_file_content\|apply_patch\|read_file\|view_file\|view_file_outline\|view_code_item\|grep_search\|find_by_name\|list_dir\|call_mcp_tool\|mcp__.*\|mcp_.*` |
+| **Claude Code** | `PreToolUse`: `Bash\|Edit\|Write\|MultiEdit\|NotebookEdit\|Read\|Grep\|Glob\|mcp__.*` (+ `SubagentStop`) |
 | **Cursor** | `beforeSubmitPrompt` (`before-prompt`), `beforeShellExecution` (`before-shell`, `failClosed: true`), `beforeMCPExecution` (`pre-tool-use`, `failClosed: true`), `preToolUse` (`pre-tool-use`, `failClosed: true`), `stop` |
 | **OpenCode** | `pre-invocation`, `tool.execute.before` (`pre-tool-use`), `stop` |
-| **Pi Coding Agent** | `before_agent_start`, `tool_call` (`pre-tool-use`, including bash/write/edit/MCP), `agent_end` |
-| **Gemini Legacy** | `BeforeTool`: `run_shell_command\|write_file\|replace\|edit_file\|patch\|mcp__.*\|mcp_.*` |
+| **Pi Coding Agent** | `before_agent_start`, `tool_call` (`pre-tool-use`, including bash/write/edit/read/MCP), `agent_end` |
+| **Gemini Legacy** | `BeforeTool`: `run_shell_command\|write_file\|replace\|edit_file\|patch\|read_file\|read_many_files\|grep_search\|glob\|list_directory\|mcp__.*\|mcp_.*` |
 
 ### 4.4 Post-Budget `PreInvocation` Deduplication & Fail-Closed Online/Offline Boundary
 - **Online `SessionDedupCache` (`serve/session_dedup.rs`):** Bounded to `MAX_SESSION_DEDUP_ENTRIES = 512` sessions (`<= 512` tracked items/session). Dedup state and deterministic 128-bit XML boundary nonces (`BLAKE3_keyed(daemon_boot_secret, scoped_key)`) are isolated by a collision-free BLAKE3 scope key over `(session_id, bound_namespace, effective_egress_mode, origin_trace_id)` and applied **after** BPE budget selection so evicted items are never falsely marked seen.
