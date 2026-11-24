@@ -1083,23 +1083,124 @@ fn is_literal_node_kind(kind: &str) -> bool {
     )
 }
 
+const KNOWN_AUTH_GUARD_TOKEN_SEQS: &[&[&str]] = &[
+    &["require", "auth"],
+    &["verify", "session"],
+    &["auth", "middleware"],
+    &["authenticate"],
+    &["require", "role"],
+    &["verify", "token"],
+    &["ensure", "authenticated"],
+    &["with", "auth"],
+    &["use", "guards"],
+    &["auth", "guard"],
+    &["jwt", "guard"],
+];
+
+const NEGATED_AUTH_GUARD_TOKENS: &[&str] = &[
+    "no",
+    "not",
+    "non",
+    "skip",
+    "without",
+    "bypass",
+    "disable",
+    "disabled",
+    "ignore",
+    "ignored",
+    "unauth",
+    "unauthenticated",
+    "unauthorized",
+    "unauthorised",
+    "noauth",
+    "skipauth",
+    "withoutauth",
+    "bypassauth",
+    "disableauth",
+    "nonauth",
+    "anon",
+    "anonymous",
+    "noop",
+    "mock",
+    "fake",
+    "stub",
+    "dummy",
+];
+
+fn split_ident_tokens(raw_ident: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = raw_ident.trim().chars().collect();
+    for (i, &ch) in chars.iter().enumerate() {
+        if !ch.is_ascii_alphanumeric() {
+            if !current.is_empty() {
+                tokens.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        let is_upper = ch.is_ascii_uppercase();
+        let prev_is_lower_or_digit =
+            i > 0 && (chars[i - 1].is_ascii_lowercase() || chars[i - 1].is_ascii_digit());
+        let next_is_lower = i + 1 < chars.len() && chars[i + 1].is_ascii_lowercase();
+        let prev_is_upper = i > 0 && chars[i - 1].is_ascii_uppercase();
+        if !current.is_empty()
+            && is_upper
+            && (prev_is_lower_or_digit || (prev_is_upper && next_is_lower))
+        {
+            tokens.push(std::mem::take(&mut current));
+        }
+        current.push(ch.to_ascii_lowercase());
+    }
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 fn is_ident_node_kind(kind: &str) -> bool {
     matches!(
         kind,
-        "identifier"
-            | "property_identifier"
-            | "field_identifier"
+        "identifier" | "property_identifier" | "field_identifier" | "type_identifier"
+    )
+}
+
+fn is_non_guard_expr_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "object"
+            | "object_pattern"
+            | "pair"
+            | "dictionary"
+            | "struct_expression"
+            | "composite_literal"
             | "shorthand_property_identifier"
             | "shorthand_property_identifier_pattern"
-            | "type_identifier"
+            | "keyword_argument"
+            | "assignment_expression"
+            | "binary_expression"
+            | "unary_expression"
     )
 }
 
 fn ident_matches_auth_guard(raw_ident: &str) -> bool {
-    let low = raw_ident.trim().to_ascii_lowercase();
-    KNOWN_AUTH_GUARD_IDENTIFIERS
-        .iter()
-        .any(|g| low == *g || low.contains(g))
+    let tokens = split_ident_tokens(raw_ident);
+    if tokens.is_empty() {
+        return false;
+    }
+    if tokens.iter().any(|tok| {
+        tok.starts_with("unauth") || NEGATED_AUTH_GUARD_TOKENS.contains(&tok.as_str())
+    }) {
+        return false;
+    }
+    if tokens.len() == 1 && KNOWN_AUTH_GUARD_IDENTIFIERS.contains(&tokens[0].as_str()) {
+        return true;
+    }
+    KNOWN_AUTH_GUARD_TOKEN_SEQS.iter().any(|seq| {
+        tokens.len() >= seq.len()
+            && tokens
+                .windows(seq.len())
+                .any(|win| win.iter().zip(seq.iter()).all(|(a, b)| a == b))
+    })
 }
 
 fn is_route_receiver_ident(obj_text: &str) -> bool {
@@ -1111,31 +1212,66 @@ fn is_route_receiver_ident(obj_text: &str) -> bool {
     matches!(tail, "router" | "app" | "route") || tail.ends_with("router")
 }
 
-fn is_route_registration_call_ast<D: Doc>(node: &Node<'_, D>) -> bool {
-    let Some(callee) = node.field("function").or_else(|| {
+fn route_registration_method_ast<D: Doc>(node: &Node<'_, D>) -> Option<String> {
+    let callee = node.field("function").or_else(|| {
         node.children()
             .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
-    }) else {
-        return false;
-    };
+    })?;
     let callee_kind = callee.kind();
     let (obj_node, prop_node) = match callee_kind.as_ref() {
         "member_expression" => (callee.field("object"), callee.field("property")),
         "attribute" => (callee.field("object"), callee.field("attribute")),
         "selector_expression" => (callee.field("operand"), callee.field("field")),
         "field_expression" => (callee.field("value"), callee.field("field")),
-        _ => return false,
+        _ => return None,
     };
     let (Some(obj), Some(prop)) = (obj_node, prop_node) else {
-        return false;
+        return None;
     };
     let method_low = prop.text().trim().to_ascii_lowercase();
-    HTTP_ROUTE_METHODS.contains(&method_low.as_str()) && is_route_receiver_ident(&obj.text())
+    if HTTP_ROUTE_METHODS.contains(&method_low.as_str()) && is_route_receiver_ident(&obj.text()) {
+        Some(method_low)
+    } else {
+        None
+    }
+}
+
+fn ast_callee_matches_auth_guard<D: Doc>(node: &Node<'_, D>) -> bool {
+    let kind = node.kind();
+    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) || is_non_guard_expr_kind(&kind) {
+        return false;
+    }
+    if is_ident_node_kind(&kind) {
+        return ident_matches_auth_guard(&node.text());
+    }
+    match kind.as_ref() {
+        "member_expression" => node
+            .field("property")
+            .is_some_and(|p| ast_callee_matches_auth_guard(&p)),
+        "attribute" => node
+            .field("attribute")
+            .is_some_and(|p| ast_callee_matches_auth_guard(&p)),
+        "selector_expression" | "field_expression" => node
+            .field("field")
+            .is_some_and(|p| ast_callee_matches_auth_guard(&p)),
+        "parenthesized_expression" => node
+            .children()
+            .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+            .is_some_and(|inner| ast_callee_matches_auth_guard(&inner)),
+        "call_expression" | "call" => node
+            .field("function")
+            .or_else(|| {
+                node.children()
+                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+            })
+            .is_some_and(|callee| ast_callee_matches_auth_guard(&callee)),
+        _ => false,
+    }
 }
 
 fn ast_subtree_has_auth_guard<D: Doc>(node: &Node<'_, D>, in_inline_handler_body: bool) -> bool {
     let kind = node.kind();
-    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) {
+    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) || is_non_guard_expr_kind(&kind) {
         return false;
     }
     if is_function_node_kind(&kind) {
@@ -1152,7 +1288,7 @@ fn ast_subtree_has_auth_guard<D: Doc>(node: &Node<'_, D>, in_inline_handler_body
                 node.children()
                     .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
             })
-            && ast_subtree_has_auth_guard(&callee, false)
+            && ast_callee_matches_auth_guard(&callee)
         {
             return true;
         }
@@ -1162,6 +1298,21 @@ fn ast_subtree_has_auth_guard<D: Doc>(node: &Node<'_, D>, in_inline_handler_body
             }
         }
         return false;
+    }
+    if kind == "call_expression" || kind == "call" {
+        return node
+            .field("function")
+            .or_else(|| {
+                node.children()
+                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+            })
+            .is_some_and(|callee| ast_callee_matches_auth_guard(&callee));
+    }
+    if matches!(
+        kind.as_ref(),
+        "member_expression" | "attribute" | "selector_expression" | "field_expression"
+    ) {
+        return ast_callee_matches_auth_guard(node);
     }
     if is_ident_node_kind(&kind) {
         return ident_matches_auth_guard(&node.text());
@@ -1174,6 +1325,74 @@ fn ast_subtree_has_auth_guard<D: Doc>(node: &Node<'_, D>, in_inline_handler_body
     false
 }
 
+fn terminal_handler_arg_has_auth_guard<D: Doc>(node: &Node<'_, D>) -> bool {
+    let kind = node.kind();
+    if is_comment_node_kind(&kind) || is_literal_node_kind(&kind) || is_non_guard_expr_kind(&kind) {
+        return false;
+    }
+    if is_function_node_kind(&kind) {
+        return ast_subtree_has_auth_guard(node, true);
+    }
+    if kind == "parenthesized_expression" {
+        return node
+            .children()
+            .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+            .is_some_and(|inner| terminal_handler_arg_has_auth_guard(&inner));
+    }
+    if kind == "call_expression" || kind == "call" {
+        if node
+            .field("function")
+            .or_else(|| {
+                node.children()
+                    .find(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+            })
+            .is_some_and(|callee| ast_callee_matches_auth_guard(&callee))
+        {
+            return true;
+        }
+        // Allow outer wrappers like `asyncHandler(withAuth(deleteOrder))` only when an inner
+        // argument is itself a guard wrapper call or inline guarded function.
+        if let Some(args) = node.field("arguments").or_else(|| {
+            node.children()
+                .find(|c| matches!(c.kind().as_ref(), "arguments" | "argument_list"))
+        }) {
+            return args
+                .children()
+                .filter(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+                .any(|arg| terminal_handler_arg_has_auth_guard(&arg));
+        }
+    }
+    false
+}
+
+fn route_args_have_auth_guard<D: Doc>(method: &str, args_node: &Node<'_, D>) -> bool {
+    let args: Vec<_> = args_node
+        .children()
+        .filter(|c| c.is_named() && !is_comment_node_kind(&c.kind()))
+        .collect();
+    if args.is_empty() {
+        return false;
+    }
+    if method == "use" {
+        return args.iter().any(|arg| ast_subtree_has_auth_guard(arg, false));
+    }
+    let start_idx = if extract_route_literal_from_arg(&args[0]).is_some() {
+        1
+    } else {
+        0
+    };
+    if args.len() <= start_idx {
+        return false;
+    }
+    let last_idx = args.len() - 1;
+    for arg in &args[start_idx..last_idx] {
+        if ast_subtree_has_auth_guard(arg, false) {
+            return true;
+        }
+    }
+    terminal_handler_arg_has_auth_guard(&args[last_idx])
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RouteCallSite {
     line: usize,
@@ -1184,7 +1403,9 @@ struct RouteCallSite {
 
 fn collect_route_calls_ast<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RouteCallSite>) {
     let kind = node.kind();
-    if (kind == "call_expression" || kind == "call") && is_route_registration_call_ast(node) {
+    if (kind == "call_expression" || kind == "call")
+        && let Some(method) = route_registration_method_ast(node)
+    {
         if is_exempt_public_probe_route_call_ast(node) {
             return;
         }
@@ -1194,7 +1415,7 @@ fn collect_route_calls_ast<D: Doc>(node: &Node<'_, D>, out: &mut Vec<RouteCallSi
         });
         let has_auth_guard = args_opt
             .as_ref()
-            .is_some_and(|args| ast_subtree_has_auth_guard(args, false));
+            .is_some_and(|args| route_args_have_auth_guard(&method, args));
         let full_text = node.text();
         let pos = node.start_pos();
         out.push(RouteCallSite {
@@ -1495,5 +1716,61 @@ router.patch("/orders/:id", async (req, res) => { await requireAuth(req, res); }
             head_legit,
         );
         assert!(v_legit.is_empty(), "legitimate guards must pass: {v_legit:?}");
+    }
+
+    #[test]
+    fn route_guard_ast_blocks_object_key_negated_and_terminal_handler_bypasses() {
+        let base_src = r#"
+router.post("/orders", requireAuth, createOrder);
+router.delete("/orders/:id", requireAuth, deleteOrder);
+"#;
+        // Negative 1: options object `{ requireAuth: false }` must NOT count as an auth guard.
+        let head_obj_bypass = r#"
+router.post("/orders", { requireAuth: false }, createOrder);
+router.delete("/orders/:id", { verifySession: true }, deleteOrder);
+"#;
+        let v_obj = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_obj_bypass,
+        );
+        assert_eq!(v_obj.len(), 2, "object literal option keys must not satisfy auth guard: {v_obj:?}");
+
+        // Negative 2: negated / substring identifiers in handler or middleware position must fail.
+        let head_negated = r#"
+router.post("/orders", skipAuthMiddleware, createOrder);
+router.delete("/orders/:id", unauthenticatedDeleteOrder);
+"#;
+        let v_neg = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_negated,
+        );
+        assert_eq!(v_neg.len(), 2, "negated and unauthenticated handler names must be caught: {v_neg:?}");
+
+        // Negative 3: bare terminal handler whose name contains a guard token without middleware.
+        let head_bare_handler = r#"
+router.post("/orders", authenticateAndCreateOrder);
+router.delete("/orders/:id", noAuthDeleteOrder);
+"#;
+        let v_bare = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_bare_handler,
+        );
+        assert_eq!(v_bare.len(), 2, "bare terminal handler identifiers must not count as middleware: {v_bare:?}");
+
+        // Positive: real middleware, router.use(requireAuth), array middleware, and wrapper calls pass.
+        let head_valid = r#"
+router.use(requireAuth);
+router.post("/orders", [authenticateRequest, rateLimit], createOrder);
+router.delete("/orders/:id", asyncHandler(withAuth(deleteOrder)));
+"#;
+        let v_valid = evaluate_route_guard_removal_on_file(
+            "src/api/routes.ts",
+            Some(base_src),
+            head_valid,
+        );
+        assert!(v_valid.is_empty(), "genuine middleware & wrappers must pass: {v_valid:?}");
     }
 }

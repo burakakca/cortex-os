@@ -5,7 +5,9 @@
 
 pub use super::srt_profile::CANONICAL_SRT_SETTINGS_JSON;
 
-use super::srt_profile::augment_git_base_srt_settings_with_5_harness_paths;
+use super::srt_profile::{
+    augment_git_base_srt_settings_with_5_harness_paths, inject_dynamic_cortex_home_deny_read,
+};
 use crate::doctor::validate_srt_settings_json_str;
 use crate::exit_codes::{
     CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED,
@@ -262,6 +264,7 @@ pub(crate) fn load_trusted_srt_settings_bytes(
     workspace: &Path,
     task_base_oid: &str,
     explicit_override: Option<&Path>,
+    cortex_home: &Path,
 ) -> Result<Vec<u8>, (u8, String)> {
     let raw_json = if let Some(override_path) = explicit_override {
         read_regular_nofollow_utf8(override_path, 256 * 1024)?
@@ -294,5 +297,13 @@ pub(crate) fn load_trusted_srt_settings_bytes(
         )
     })?;
 
-    Ok(raw_json.into_bytes())
+    let final_json = inject_dynamic_cortex_home_deny_read(&raw_json, cortex_home)?;
+    validate_srt_settings_json_str(&final_json).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: invalid staged `.srt-settings.json` policy: {e}"),
+        )
+    })?;
+
+    Ok(final_json.into_bytes())
 }

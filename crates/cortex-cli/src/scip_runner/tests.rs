@@ -168,3 +168,162 @@ fn lockfile_digest_ignores_symlinked_lockfile_via_nofollow() {
     );
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn embedded_linux_sandbox_mounts_only_cargo_registry_and_git_never_credentials() {
+    // Negative static assertions: never overlay/copy root `${CARGO_HOME_RO}` into `/home/cortex/.cargo`.
+    assert!(
+        !EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--overlay-src \"${CARGO_HOME_RO}\""),
+        "must never overlay root CARGO_HOME_RO"
+    );
+    assert!(
+        !EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("lowerdir=${CARGO_HOME_RO},"),
+        "must never fuse-overlay root CARGO_HOME_RO"
+    );
+    assert!(
+        !EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("cp -a \"${CARGO_HOME_RO}\""),
+        "must never cp -a root CARGO_HOME_RO"
+    );
+    // Positive static assertions: only `registry` and `git` subdirs are mounted/copied.
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("${CARGO_HOME_RO}/registry"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("${CARGO_HOME_RO}/git"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("add_tmpfs_mask_if_external \"${CARGO_HOME_RO:-}\""));
+
+    // Dynamic argv-capture test with stub `bwrap` verifying credentials.toml is never mounted.
+    let root = temp_test_dir("linux-cargo-creds");
+    let fake_bin = root.join("bin");
+    let cargo_home = root.join("cargo-home");
+    let ws = root.join("ws");
+    let scip_out = root.join("out/index.scip");
+    let log_file = root.join("bwrap-argv.log");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(cargo_home.join("registry")).unwrap();
+    fs::create_dir_all(cargo_home.join("git")).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(cargo_home.join("credentials.toml"), "token = \"SECRET_CARGO_TOKEN\"\n").unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    let script_path = root.join("cortex-scip-linux-sandbox.sh");
+    fs::write(&script_path, EMBEDDED_LINUX_SANDBOX_SCRIPT).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let stub_bwrap = fake_bin.join("bwrap");
+    let stub_body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nout_dir=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = '--bind' ] && [ \"$3\" = '/out' ]; then\n    out_dir=\"$2\"\n  fi\n  shift\ndone\nif [ -n \"$out_dir\" ]; then\n  printf 'OK_SCIP' > \"$out_dir/index.scip\"\nfi\nexit 0\n",
+        log_file.display()
+    );
+    fs::write(&stub_bwrap, stub_body).unwrap();
+    fs::set_permissions(&stub_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let output = std::process::Command::new("/bin/bash")
+        .arg(&script_path)
+        .arg("--worktree")
+        .arg(&ws)
+        .arg("--cargo-home")
+        .arg(&cargo_home)
+        .arg("--scip-out")
+        .arg(&scip_out)
+        .arg("--cmd")
+        .arg("true")
+        .env("PATH", path_env)
+        .output()
+        .expect("run materialized linux sandbox script");
+    assert!(
+        output.status.success(),
+        "linux sandbox script failed: stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let argv_lines: Vec<String> = fs::read_to_string(&log_file)
+        .expect("read bwrap argv log")
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let cargo_str = cargo_home.to_string_lossy().to_string();
+    let reg_str = format!("{cargo_str}/registry");
+    let git_str = format!("{cargo_str}/git");
+    // Positive: registry & git subdirs were passed to --overlay-src.
+    assert!(argv_lines.iter().any(|l| l == &reg_str), "missing registry overlay: {argv_lines:?}");
+    assert!(argv_lines.iter().any(|l| l == &git_str), "missing git overlay: {argv_lines:?}");
+    // Negative: root cargo_home is NEVER passed as --overlay-src!
+    let root_overlay = argv_lines
+        .windows(2)
+        .any(|w| w[0] == "--overlay-src" && w[1] == cargo_str);
+    assert!(!root_overlay, "root CARGO_HOME must never be passed as --overlay-src: {argv_lines:?}");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn embedded_macos_seatbelt_uses_deny_default_blocks_dev_tty_and_secrets() {
+    // Negative checks: no `(allow default)` and no `/dev/tty` write allow.
+    assert!(
+        !EMBEDDED_MACOS_SEATBELT_PROFILE.contains("(allow default)"),
+        "Seatbelt profile must not use (allow default)"
+    );
+    assert!(
+        EMBEDDED_MACOS_SEATBELT_PROFILE.contains("(deny default)"),
+        "Seatbelt profile must enforce (deny default)"
+    );
+    assert!(
+        EMBEDDED_MACOS_SEATBELT_PROFILE.contains("(deny file-write*\n  (literal \"/dev/tty\"))"),
+        "Seatbelt profile must explicitly deny /dev/tty write"
+    );
+    // Ensure `/dev/tty` is never inside an `(allow file-write* ...)` block.
+    for block in EMBEDDED_MACOS_SEATBELT_PROFILE.split("(allow file-write*") .skip(1) {
+        let end = block.find("))").unwrap_or(block.len());
+        assert!(
+            !block[..end].contains("/dev/tty"),
+            "Seatbelt profile must not allow file-write* to /dev/tty"
+        );
+    }
+
+    // Positive checks: secret/credential/history/workspace denies & safe toolchain/SCIP re-opens.
+    for required in [
+        "/.cargo/credentials.toml",
+        "/.cargo/credentials",
+        "CARGO_HOME_DIR",
+        "/.zsh_history",
+        "ORIG_WORKSPACE_DIR",
+        "\\.env",
+        "\\.git/cortex",
+        "(subpath (param \"SCIP_WORKTREE_DIR\"))",
+        "(subpath (param \"SCIP_TARGET_DIR\"))",
+        "(subpath (param \"SCIP_TMP_DIR\"))",
+        "(subpath (string-append (param \"CORTEX_HOME\") \"/toolchains\"))",
+    ] {
+        assert!(
+            EMBEDDED_MACOS_SEATBELT_PROFILE.contains(required),
+            "Seatbelt profile missing required rule `{required}`"
+        );
+    }
+}
+
+#[test]
+fn repo_on_disk_linux_sandbox_script_matches_embedded_constant() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let on_disk = fs::read_to_string(repo_root.join("scripts/cortex-scip-linux-sandbox.sh"))
+        .expect("read scripts/cortex-scip-linux-sandbox.sh");
+    assert_eq!(
+        on_disk, EMBEDDED_LINUX_SANDBOX_SCRIPT,
+        "scripts/cortex-scip-linux-sandbox.sh drifted from EMBEDDED_LINUX_SANDBOX_SCRIPT (apply target/v36/protected/cortex-scip-linux-sandbox.sh.patch)"
+    );
+}
+
+#[test]
+fn repo_on_disk_macos_seatbelt_profile_matches_embedded_constant() {
+    let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("workspace root");
+    let on_disk = fs::read_to_string(repo_root.join("profiles/scip-macos-seatbelt.sb"))
+        .expect("read profiles/scip-macos-seatbelt.sb");
+    assert_eq!(
+        on_disk, EMBEDDED_MACOS_SEATBELT_PROFILE,
+        "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE (apply target/v36/protected/scip-macos-seatbelt.sb.patch)"
+    );
+}

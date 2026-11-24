@@ -137,8 +137,10 @@ pub fn is_ephemeral_ci_scratch_path(rel_path: &str) -> bool {
 
 /// Return `true` iff `rel_path` triggers `EXIT 78` (`POLICY_TAMPER_DETECTED`) in `ci-check`.
 ///
-/// Ignores `.cortex-ci-tmp/`, `.cortex-ci-out/`, and `.cortex-tier2-out/` (unless `..` is present),
-/// and intentionally returns `false` for `docs/adr/*.md` (handled via `PROVISIONAL` quarantine).
+/// Committed entries under `.cortex-ci-tmp/`, `.cortex-ci-out/`, and `.cortex-tier2-out/` are
+/// treated as `POLICY_TAMPER_DETECTED` (scratch exemption is restricted strictly to untracked
+/// gitignored worktree probes via `is_ephemeral_ci_scratch_path`), and `docs/adr/*.md`
+/// intentionally returns `false` (handled via `PROVISIONAL` quarantine).
 pub fn is_ci_protected_tamper_path(rel_path: &str) -> bool {
     let (segs, has_traversal) = split_normalized_rel_segments(rel_path);
     if has_traversal {
@@ -151,7 +153,7 @@ pub fn is_ci_protected_tamper_path(rel_path: &str) -> bool {
         .iter()
         .any(|d| segs[0].eq_ignore_ascii_case(d))
     {
-        return false;
+        return true;
     }
     let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
     is_protected_rel_segments(&refs)
@@ -221,6 +223,10 @@ mod tests {
             "profiles/scip.sb",
             "scripts/guard.sh",
             ".cortex-ci-tmp/../.agents/hooks.json",
+            ".cortex-ci-tmp/bad.ts",
+            ".cortex-ci-tmp/.agents/plugins/demo/hooks.json",
+            "./.cortex-ci-out/report.json",
+            ".cortex-tier2-out/CLAUDE.md",
         ] {
             assert!(
                 is_ci_protected_tamper_path(blocked),
@@ -230,11 +236,22 @@ mod tests {
     }
 
     #[test]
-    fn ignores_ephemeral_scratch_and_normal_source_files() {
-        for allowed in [
+    fn ignores_normal_source_files_and_identifies_ephemeral_scratch_separately() {
+        for scratch in [
             ".cortex-ci-tmp/sarif.json",
             "./.cortex-ci-out/report.json",
             ".cortex-tier2-out/head.scip",
+        ] {
+            assert!(
+                is_ephemeral_ci_scratch_path(scratch),
+                "expected ephemeral scratch path: {scratch}"
+            );
+            assert!(
+                is_ci_protected_tamper_path(scratch),
+                "committed ephemeral scratch path must trigger tamper: {scratch}"
+            );
+        }
+        for allowed in [
             "src/lib.rs",
             "crates/cortex-core/src/governance_paths.rs",
             "docs/adr/001-architecture.md",
@@ -244,6 +261,10 @@ mod tests {
             assert!(
                 !is_ci_protected_tamper_path(allowed),
                 "expected allowed non-tamper path: {allowed}"
+            );
+            assert!(
+                !is_ephemeral_ci_scratch_path(allowed),
+                "expected non-scratch path: {allowed}"
             );
         }
     }

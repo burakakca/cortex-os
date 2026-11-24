@@ -5,6 +5,7 @@
 
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
+use crate::orchestrate::{CANONICAL_CONTAINER_USE_ENV_JSON, CANONICAL_SRT_SETTINGS_JSON};
 use serde_json::Value;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
@@ -17,9 +18,11 @@ const REQUIRED_SRT_DENY_READ: &[&str] = &[
     "~/.npmrc", "~/.pypirc", "~/.docker", "~/.azure", "~/.config/gh", "~/.config/gcloud",
     "~/Library/Keychains", "~/Library/Application Support/gcloud",
     "~/.gemini", "~/.config/opencode", "~/.pi",
+    "~/.cortex", "~/.cortex/**",
     "~/.cortex/cortex.sqlite", "~/.cortex/cortex.sqlite-wal",
     "~/.cortex/snapshot.key", "~/.cortex/run",
     ".git/cortex", ".git/cortex/**", "**/.git/cortex/**", "**/.git/cortex/ws_cap.token",
+    ".env", ".env.*", "**/.env", "**/.env.*",
 ];
 
 /// Canonical `denyWrite` governance/plugin/sandbox/script/toolchain/`.env*` paths required in
@@ -54,30 +57,6 @@ const REQUIRED_SRT_DENY_WRITE: &[&str] = &[
     "policy.lock.json", "**/policy.lock.json",
     ".container-use", ".container-use/**",
     ".env", ".env.*", "**/.env", "**/.env.*",
-];
-
-const REQUIRED_CONTAINER_CHOWN_EXCLUSIONS: &[&str] = &[
-    "'.git'", "'.cortex'", "'_cortex'", "'_genesis'",
-    "'.agents'", "'.claude'", "'.cursor'", "'.opencode'",
-    "'opencode.json'", "'opencode.jsonc'", "'.pi'", "'.gemini'",
-    "'GEMINI.md'", "'AGENTS.md'", "'CLAUDE.md'", "'.mcp.json'",
-    "'.cortex-pack'", "'*.cortex-pack'",
-    "'toolchains.lock.json'", "'policy.lock.json'", "'.env*'",
-];
-
-const REQUIRED_CONTAINER_RO_LOCK_PATHS: &[&str] = &[
-    ".git", ".cortex", "_cortex/decisions", "_genesis",
-    ".agents", ".claude", ".cursor", ".opencode",
-    "opencode.json", "opencode.jsonc", ".pi", ".gemini",
-    "GEMINI.md", "AGENTS.md", "CLAUDE.md", ".mcp.json",
-    ".cortex-pack", "*.cortex-pack",
-    "toolchains.lock.json", "policy.lock.json", ".env",
-];
-
-const REQUIRED_CONTAINER_HOME_LOCKS: &[&str] = &[
-    "/home/agent/.gemini",
-    "/home/agent/.config/opencode",
-    "/home/agent/.pi",
 ];
 
 /// Validate `profiles/.srt-settings.json` JSON structure (`DOC-07` & `cortex orchestrate`).
@@ -165,6 +144,34 @@ pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
         }
     }
 
+    // Fail closed if profile drifted behind `CANONICAL_SRT_SETTINGS_JSON` (`DOC-07` drift lock).
+    if let Ok(canonical) = serde_json::from_str::<Value>(CANONICAL_SRT_SETTINGS_JSON) {
+        if let Some(canon_read) = canonical
+            .pointer("/filesystem/denyRead")
+            .and_then(Value::as_array)
+        {
+            for req in canon_read.iter().filter_map(Value::as_str) {
+                if !deny_read.iter().any(|v| v.as_str() == Some(req)) {
+                    return Err(format!(
+                        ".srt-settings.json `filesystem.denyRead` drifted from canonical: missing `{req}`"
+                    ));
+                }
+            }
+        }
+        if let Some(canon_write) = canonical
+            .pointer("/filesystem/denyWrite")
+            .and_then(Value::as_array)
+        {
+            for req in canon_write.iter().filter_map(Value::as_str) {
+                if !deny_write.iter().any(|v| v.as_str() == Some(req)) {
+                    return Err(format!(
+                        ".srt-settings.json `filesystem.denyWrite` drifted from canonical: missing `{req}`"
+                    ));
+                }
+            }
+        }
+    }
+
     Ok(deny_read.len())
 }
 
@@ -217,7 +224,18 @@ fn strip_shell_comments(cmd: &str) -> String {
     kept.join("\n")
 }
 
-fn parse_active_command_array(val: &Value, field: &str) -> Result<Vec<String>, String> {
+const CANONICAL_CONTAINER_SETUP_ALLOWLIST: &[&str] = &[
+    "apk add --no-cache git ca-certificates nodejs npm",
+    "id -u agent >/dev/null 2>&1 || adduser -D -u 1000 agent",
+    "id -u agent >/dev/null 2>&1 || useradd -m -u 1000 agent",
+];
+
+const CANONICAL_CONTAINER_AGENT_PROVISION_ALLOWLIST: &[&str] = &[
+    "id -u agent >/dev/null 2>&1 || adduser -D -u 1000 agent",
+    "id -u agent >/dev/null 2>&1 || useradd -m -u 1000 agent",
+];
+
+fn parse_exact_command_array(val: &Value, field: &str) -> Result<Vec<String>, String> {
     let arr = val
         .get(field)
         .and_then(Value::as_array)
@@ -225,102 +243,83 @@ fn parse_active_command_array(val: &Value, field: &str) -> Result<Vec<String>, S
     if arr.is_empty() {
         return Err(format!(".container-use/environment.json `{field}` must not be empty"));
     }
-    let mut active = Vec::with_capacity(arr.len());
+    let mut cmds = Vec::with_capacity(arr.len());
     for (idx, item) in arr.iter().enumerate() {
         let raw = item.as_str().ok_or_else(|| {
             format!(".container-use/environment.json `{field}[{idx}]` must be a string")
         })?;
-        let cleaned = strip_shell_comments(raw);
-        if cleaned.is_empty() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
             return Err(format!(
-                ".container-use/environment.json `{field}[{idx}]` is empty or comment-only"
+                ".container-use/environment.json `{field}[{idx}]` must be a single non-empty command line"
             ));
         }
-        active.push(cleaned);
+        let cleaned = strip_shell_comments(trimmed);
+        if cleaned != trimmed {
+            return Err(format!(
+                ".container-use/environment.json `{field}[{idx}]` contains forbidden shell comments"
+            ));
+        }
+        cmds.push(trimmed.to_string());
     }
-    Ok(active)
+    Ok(cmds)
 }
 
-/// Structurally validate `.container-use/environment.json` (`DOC-07` & `cortex orchestrate`, `#66`).
+/// Structurally validate `.container-use/environment.json` (`DOC-07` & `cortex orchestrate`, `#66`)
+/// using an exact canonical command allowlist (blocking `false &&` short-circuits, comment
+/// smuggling, and trailing `chown`/`chmod` permission relaxation).
 pub fn validate_container_use_env_json_str(raw: &str) -> Result<(), String> {
     let val: Value = serde_json::from_str(raw)
         .map_err(|e| format!("invalid .container-use/environment.json JSON: {e}"))?;
+    let canonical: Value = serde_json::from_str(CANONICAL_CONTAINER_USE_ENV_JSON)
+        .map_err(|e| format!("internal canonical container-use JSON error: {e}"))?;
+
     if val.get("workdir").and_then(Value::as_str) != Some("/workdir") {
         return Err(
             ".container-use/environment.json `workdir` must equal \"/workdir\"".to_string(),
         );
     }
 
-    let setup_active = parse_active_command_array(&val, "setup_commands")?;
-    let provisions_agent = setup_active.iter().any(|cmd| {
-        (cmd.contains("adduser") || cmd.contains("useradd"))
-            && cmd.contains("1000")
-            && cmd.contains("agent")
-    });
-    if !provisions_agent {
-        return Err(
-            ".container-use/environment.json active `setup_commands` must provision non-root UID 1000 `agent`"
-                .to_string(),
-        );
+    let setup_cmds = parse_exact_command_array(&val, "setup_commands")?;
+    for (idx, cmd) in setup_cmds.iter().enumerate() {
+        if !CANONICAL_CONTAINER_SETUP_ALLOWLIST.contains(&cmd.as_str()) {
+            return Err(format!(
+                ".container-use/environment.json `setup_commands[{idx}]` is not in the canonical allowlist"
+            ));
+        }
     }
-
-    let install_active = parse_active_command_array(&val, "install_commands")?;
-    if !install_active
+    if !setup_cmds
         .iter()
-        .any(|c| c.contains("chown root:root /workdir") && c.contains("chmod 0755 /workdir"))
+        .any(|c| CANONICAL_CONTAINER_AGENT_PROVISION_ALLOWLIST.contains(&c.as_str()))
     {
         return Err(
-            ".container-use/environment.json active `install_commands` must execute `chown root:root /workdir` and `chmod 0755 /workdir`"
+            ".container-use/environment.json `setup_commands` must include canonical non-root UID 1000 `agent` provisioning"
                 .to_string(),
         );
     }
 
-    for home_dir in REQUIRED_CONTAINER_HOME_LOCKS {
-        let locked = install_active
-            .iter()
-            .any(|c| c.contains(home_dir) && c.contains("root:root") && c.contains("0500"));
-        if !locked {
+    let install_cmds = parse_exact_command_array(&val, "install_commands")?;
+    let canonical_install_cmds = parse_exact_command_array(&canonical, "install_commands")?;
+    if install_cmds != canonical_install_cmds {
+        return Err(format!(
+            ".container-use/environment.json `install_commands` must exactly match canonical lockdown sequence (expected {} commands, got {})",
+            canonical_install_cmds.len(),
+            install_cmds.len()
+        ));
+    }
+
+    let env_arr = val
+        .get("env")
+        .and_then(Value::as_array)
+        .ok_or_else(|| ".container-use/environment.json missing `env` array".to_string())?;
+    for required_env in ["CORTEX_SUBAGENT_HARNESS=container-use", "HOME=/home/agent"] {
+        if !env_arr.iter().any(|v| v.as_str() == Some(required_env)) {
             return Err(format!(
-                ".container-use/environment.json active `install_commands` must lock `{home_dir}` (`root:root`, `0500`)"
+                ".container-use/environment.json `env` missing required entry `{required_env}`"
             ));
         }
     }
 
-    let chown_agent_cmd = install_active
-        .iter()
-        .find(|c| c.contains("find /workdir") && c.contains("chown -Rh agent:agent"))
-        .ok_or_else(|| {
-            ".container-use/environment.json active `install_commands` missing guarded `find /workdir ... chown -Rh agent:agent` step"
-                .to_string()
-        })?;
-    for req_excl in REQUIRED_CONTAINER_CHOWN_EXCLUSIONS {
-        let needle = format!("! -name {req_excl}");
-        if !chown_agent_cmd.contains(&needle) {
-            return Err(format!(
-                ".container-use/environment.json `chown -Rh agent:agent` missing exclusion `{needle}`"
-            ));
-        }
-    }
-
-    let ro_lock_cmds: Vec<&str> = install_active
-        .iter()
-        .map(String::as_str)
-        .filter(|c| c.contains("chown -Rh root:root") && c.contains("chmod -R a-w"))
-        .collect();
-    if ro_lock_cmds.is_empty() {
-        return Err(
-            ".container-use/environment.json active `install_commands` missing `chown -Rh root:root` + `chmod -R a-w` lock step"
-                .to_string(),
-        );
-    }
-    let ro_joined = ro_lock_cmds.join("\n");
-    for req_path in REQUIRED_CONTAINER_RO_LOCK_PATHS {
-        if !ro_joined.contains(req_path) {
-            return Err(format!(
-                ".container-use/environment.json active read-only lock commands missing `{req_path}`"
-            ));
-        }
-    }
     Ok(())
 }
 
@@ -444,5 +443,205 @@ pub(crate) fn run_doc07_isolation_check(
         status: if ok { "ok" } else { "failed" }.to_string(),
         detail: parts.join("; "),
         remediation,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn temp_ws(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cortex_doc07_{tag}_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("profiles")).unwrap();
+        fs::create_dir_all(dir.join(".container-use")).unwrap();
+        dir
+    }
+
+    #[test]
+    fn container_use_validator_blocks_short_circuit_and_trailing_chown_bypasses() {
+        // Positive: canonical container-use environment passes.
+        validate_container_use_env_json_str(CANONICAL_CONTAINER_USE_ENV_JSON)
+            .expect("canonical container-use env must validate");
+
+        // Negative 1: `false &&` short-circuit wrapper around canonical install commands must fail.
+        let mut short_circuit: Value =
+            serde_json::from_str(CANONICAL_CONTAINER_USE_ENV_JSON).unwrap();
+        let cmds = short_circuit["install_commands"].as_array_mut().unwrap();
+        for c in cmds.iter_mut() {
+            let orig = c.as_str().unwrap().to_string();
+            *c = Value::String(format!("false && {orig}"));
+        }
+        assert!(
+            validate_container_use_env_json_str(&short_circuit.to_string()).is_err(),
+            "false && short-circuit bypass must fail closed"
+        );
+
+        // Negative 2: trailing `chown -R agent:agent` / `chmod` relaxation must fail.
+        let mut trailing_chown: Value =
+            serde_json::from_str(CANONICAL_CONTAINER_USE_ENV_JSON).unwrap();
+        trailing_chown["install_commands"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::String(
+                "chown -R agent:agent /workdir /home/agent && chmod -R u+rwX /workdir".to_string(),
+            ));
+        assert!(
+            validate_container_use_env_json_str(&trailing_chown.to_string()).is_err(),
+            "trailing chown relaxation must fail closed"
+        );
+
+        // Negative 3: extra unallowlisted setup command must fail.
+        let mut extra_setup: Value =
+            serde_json::from_str(CANONICAL_CONTAINER_USE_ENV_JSON).unwrap();
+        extra_setup["setup_commands"]
+            .as_array_mut()
+            .unwrap()
+            .push(Value::String("chmod 0777 /workdir".to_string()));
+        assert!(
+            validate_container_use_env_json_str(&extra_setup.to_string()).is_err(),
+            "unallowlisted setup command must fail closed"
+        );
+
+        // Negative 4: dropping the `000` secret lock step for `.env*` / `.git/cortex` must fail.
+        let mut dropped_000: Value =
+            serde_json::from_str(CANONICAL_CONTAINER_USE_ENV_JSON).unwrap();
+        dropped_000["install_commands"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| !v.as_str().is_some_and(|s| s.contains("chmod -R 000")));
+        assert!(
+            validate_container_use_env_json_str(&dropped_000.to_string()).is_err(),
+            "omitting chmod -R 000 secret lockdown must fail closed"
+        );
+    }
+
+    #[test]
+    fn srt_validator_and_staging_enforce_dotenv_cortex_home_and_dynamic_cortex_home() {
+        // Positive: canonical SRT settings validate and include `.env*` and `~/.cortex/**`.
+        validate_srt_settings_json_str(CANONICAL_SRT_SETTINGS_JSON)
+            .expect("canonical srt settings must validate");
+
+        // Negative: stripping `.env` or `~/.cortex/**` fails closed.
+        for strip_entry in [".env", ".env.*", "**/.env", "**/.env.*", "~/.cortex", "~/.cortex/**"] {
+            let mut v: Value = serde_json::from_str(CANONICAL_SRT_SETTINGS_JSON).unwrap();
+            v["filesystem"]["denyRead"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|x| x.as_str() != Some(strip_entry));
+            assert!(
+                validate_srt_settings_json_str(&v.to_string()).is_err(),
+                "stripping `{strip_entry}` from denyRead must fail closed"
+            );
+        }
+
+        // Positive: dynamic `--cortex-home` injection adds custom cortex_home + /** to denyRead.
+        let tmp = temp_ws("dyn-ch");
+        let custom_ch = tmp.join("custom-cortex-home");
+        fs::create_dir_all(&custom_ch).unwrap();
+        let staged_bytes = crate::orchestrate::sandbox_srt::load_trusted_srt_settings_bytes(
+            &tmp,
+            "HEAD",
+            None,
+            &custom_ch,
+        )
+        .expect("load_trusted_srt_settings_bytes should succeed with canonical fallback");
+        let staged_val: Value = serde_json::from_slice(&staged_bytes).unwrap();
+        let deny_read: Vec<&str> = staged_val["filesystem"]["denyRead"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        let canon_ch = fs::canonicalize(&custom_ch).unwrap();
+        let canon_ch_str = canon_ch.to_string_lossy();
+        let canon_ch_glob = format!("{canon_ch_str}/**");
+        assert!(deny_read.contains(&canon_ch_str.as_ref()), "missing custom cortex_home: {deny_read:?}");
+        assert!(deny_read.contains(&canon_ch_glob.as_str()), "missing custom cortex_home/**: {deny_read:?}");
+        assert!(deny_read.contains(&".env"));
+        assert!(deny_read.contains(&"~/.cortex/**"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn doc07_isolation_check_fails_on_drift_and_passes_on_canonical_profiles() {
+        let ws = temp_ws("drift");
+        let ch = ws.join("ch");
+        fs::create_dir_all(&ch).unwrap();
+        let opts = DoctorOptions {
+            workspace: ws.clone(),
+            cortex_home: ch,
+            socket_override: None,
+            heavy_inits: 0,
+        };
+
+        // Positive: canonical profiles pass DOC-07.
+        fs::write(ws.join("profiles/.srt-settings.json"), CANONICAL_SRT_SETTINGS_JSON).unwrap();
+        fs::write(ws.join(".container-use/environment.json"), CANONICAL_CONTAINER_USE_ENV_JSON).unwrap();
+        let mut first_fail = None;
+        let res_ok = run_doc07_isolation_check(&opts, true, true, &mut first_fail);
+        assert_eq!(res_ok.status, "ok", "canonical profiles must pass DOC-07: {res_ok:?}");
+        assert!(first_fail.is_none());
+
+        // Negative: drifted `profiles/.srt-settings.json` (missing `.env`) fails DOC-07 with EXIT 78.
+        let mut drifted_srt: Value = serde_json::from_str(CANONICAL_SRT_SETTINGS_JSON).unwrap();
+        drifted_srt["filesystem"]["denyRead"]
+            .as_array_mut()
+            .unwrap()
+            .retain(|v| v.as_str() != Some(".env"));
+        fs::write(ws.join("profiles/.srt-settings.json"), drifted_srt.to_string()).unwrap();
+        let mut first_fail_drift = None;
+        let res_drift = run_doc07_isolation_check(&opts, true, true, &mut first_fail_drift);
+        assert_eq!(res_drift.status, "failed");
+        assert_eq!(
+            first_fail_drift.map(|(c, _)| c),
+            Some(CanonicalExitCode::PolicyTamperDetected)
+        );
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn repo_on_disk_srt_settings_matches_canonical_constant() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let on_disk = fs::read_to_string(repo_root.join("profiles/.srt-settings.json"))
+            .expect("read profiles/.srt-settings.json");
+        let on_disk_val: Value =
+            serde_json::from_str(&on_disk).expect("parse on-disk profiles/.srt-settings.json");
+        let canonical_val: Value = serde_json::from_str(CANONICAL_SRT_SETTINGS_JSON)
+            .expect("parse CANONICAL_SRT_SETTINGS_JSON");
+        assert_eq!(
+            on_disk_val, canonical_val,
+            "profiles/.srt-settings.json drifted from CANONICAL_SRT_SETTINGS_JSON (apply target/v36/protected/profiles-srt-settings.json.patch)"
+        );
+    }
+
+    #[test]
+    fn repo_on_disk_container_use_env_matches_canonical_constant() {
+        let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root");
+        let on_disk = fs::read_to_string(repo_root.join(".container-use/environment.json"))
+            .expect("read .container-use/environment.json");
+        let on_disk_val: Value =
+            serde_json::from_str(&on_disk).expect("parse on-disk .container-use/environment.json");
+        let canonical_val: Value = serde_json::from_str(CANONICAL_CONTAINER_USE_ENV_JSON)
+            .expect("parse CANONICAL_CONTAINER_USE_ENV_JSON");
+        assert_eq!(
+            on_disk_val, canonical_val,
+            ".container-use/environment.json drifted from CANONICAL_CONTAINER_USE_ENV_JSON (apply target/v36/protected/container-use-environment.json.patch)"
+        );
     }
 }

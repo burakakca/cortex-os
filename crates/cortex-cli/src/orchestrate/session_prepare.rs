@@ -254,7 +254,7 @@ impl PreparedSandboxSession {
         };
 
         // 4. Stage immutable `0400` sandbox profiles & record pre-run ignored protected baseline.
-        let srt_bytes = load_trusted_srt_settings_bytes(&canon_workspace, &task_base_oid, opts.srt_settings_override.as_deref())
+        let srt_bytes = load_trusted_srt_settings_bytes(&canon_workspace, &task_base_oid, opts.srt_settings_override.as_deref(), &opts.cortex_home)
             .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
         let staged_srt = StagedReadOnlyFile::stage_0400_in_run_dir(&canon_run_dir, "cortex-srt-settings", &srt_bytes)
             .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "SANDBOX_SETUP_FAILED", m))?;

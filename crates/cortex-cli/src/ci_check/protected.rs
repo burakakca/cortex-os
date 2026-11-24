@@ -416,11 +416,10 @@ pub(crate) fn scan_added_suppression_lines(
     )
         .into_iter()
         .filter(|h| {
-            !is_ephemeral_ci_scratch_path(&h.file_path)
-                && !crate::harnesses::guard_core::is_suppression_exempt_non_code_path(
-                    &h.file_path,
-                    workspace,
-                )
+            !crate::harnesses::guard_core::is_suppression_exempt_non_code_path(
+                &h.file_path,
+                workspace,
+            )
         })
         .map(|h| AddedSuppressionHit {
             file_path: h.file_path,

@@ -104,8 +104,15 @@ impl SecretEnvSanitizer {
                 continue;
             }
             let upper = key.to_ascii_uppercase();
-            if allow_set.contains(key) || Self::is_safe_baseline_key(&upper) {
+            let is_baseline = Self::is_safe_baseline_key(&upper);
+            if allow_set.contains(key) || is_baseline {
                 allowed_env.push((key.to_string(), v_raw.as_ref().to_string()));
+                if !is_baseline {
+                    let trimmed_val = v_raw.as_ref().trim();
+                    if trimmed_val.len() >= MIN_CAPTURED_SECRET_LEN {
+                        secrets_set.insert(trimmed_val.to_string());
+                    }
+                }
                 continue;
             }
 
@@ -165,5 +172,77 @@ impl SecretEnvSanitizer {
             }
         }
         redact_high_entropy_token_patterns(&out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allow_secret_env_is_forwarded_and_still_redacted_while_baseline_preserved() {
+        let env_pairs = vec![
+            ("PATH", "/usr/bin:/bin"),
+            ("CUSTOM_DEPLOY_KEY", "DUMMY_DEPLOY_CREDENTIAL_987654321"),
+            ("UNALLOWED_SECRET", "SHOULD_BE_REMOVED_AND_REDACTED_123"),
+        ];
+        let sanitizer = SecretEnvSanitizer::capture_and_filter_env(
+            env_pairs,
+            &["CUSTOM_DEPLOY_KEY".to_string()],
+        );
+        // Positive: allowed key and baseline PATH are forwarded to child env.
+        assert!(
+            sanitizer
+                .allowed_env_pairs()
+                .iter()
+                .any(|(k, v)| k == "CUSTOM_DEPLOY_KEY" && v == "DUMMY_DEPLOY_CREDENTIAL_987654321")
+        );
+        assert!(
+            sanitizer
+                .allowed_env_pairs()
+                .iter()
+                .any(|(k, _)| k == "PATH")
+        );
+        assert!(sanitizer.vars_to_remove.contains(&"UNALLOWED_SECRET".to_string()));
+
+        // Negative (redaction): allowed secret value MUST still be redacted from logs/checkpoints,
+        // while baseline PATH value is NOT spuriously redacted.
+        let redacted = sanitizer.redact_secrets_in_text(
+            "PATH=/usr/bin:/bin DEPLOY_ERR=DUMMY_DEPLOY_CREDENTIAL_987654321 LEAK=SHOULD_BE_REMOVED_AND_REDACTED_123",
+        );
+        assert!(!redacted.contains("DUMMY_DEPLOY_CREDENTIAL_987654321"), "got: {redacted}");
+        assert!(!redacted.contains("SHOULD_BE_REMOVED_AND_REDACTED_123"), "got: {redacted}");
+        assert!(redacted.contains("PATH=/usr/bin:/bin"), "got: {redacted}");
+    }
+
+    #[test]
+    fn unclosed_truncated_pem_private_key_body_is_redacted_preserving_trailing_logs() {
+        let sanitizer = SecretEnvSanitizer::default();
+        let unclosed = concat!(
+            "before error\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "Proc-Type: 4,ENCRYPTED\n",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQDUMMYKEYBODY999\n",
+            "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQSECONDLINE12345\n",
+            "\n",
+            "after normal log message\n"
+        );
+        let redacted = sanitizer.redact_secrets_in_text(unclosed);
+        assert!(!redacted.contains("DUMMYKEYBODY999"), "got: {redacted}");
+        assert!(!redacted.contains("SECONDLINE12345"), "got: {redacted}");
+        assert!(!redacted.contains("Proc-Type"), "got: {redacted}");
+        assert!(redacted.contains(REDACTED_SECRET_PLACEHOLDER), "got: {redacted}");
+        assert!(redacted.contains("before error"), "got: {redacted}");
+        assert!(redacted.contains("after normal log message"), "got: {redacted}");
+
+        // Truncated OpenSSH / single-line inline key without trailing blank line also redacted.
+        let truncated_eof = "err:\n-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAAB";
+        let redacted_eof = sanitizer.redact_secrets_in_text(truncated_eof);
+        assert!(!redacted_eof.contains("b3BlbnNzaC1rZXktdjE"), "got: {redacted_eof}");
+        assert!(redacted_eof.contains(REDACTED_SECRET_PLACEHOLDER));
+
+        // Positive: non-private-key PEM (public certificate) is NOT mangled.
+        let pub_cert = "-----BEGIN CERTIFICATE-----\nMIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8A\n-----END CERTIFICATE-----\n";
+        assert_eq!(sanitizer.redact_secrets_in_text(pub_cert), pub_cert);
     }
 }

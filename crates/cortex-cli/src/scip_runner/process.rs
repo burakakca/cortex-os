@@ -4,11 +4,16 @@
 #![forbid(unsafe_code)]
 
 use super::exec::SandboxExecOutcome;
+use super::os_proc::{
+    configure_isolated_process_group, kill_process_group_sigkill, pipe_reader_deadline,
+    read_pipe_bounded_cancellable,
+};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use std::fs;
-use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -152,7 +157,10 @@ pub(crate) fn run_command_with_timeout(
     timeout: Duration,
     node_options: String,
     scip_output_path: PathBuf,
+    detach_session: bool,
 ) -> SandboxExecOutcome {
+    const MAX_SCIP_STREAM_BYTES: usize = 2 * 1024 * 1024;
+    configure_isolated_process_group(&mut cmd, detach_session);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
         Err(e) => {
@@ -165,38 +173,70 @@ pub(crate) fn run_command_with_timeout(
         }
     };
 
-    let mut stdout_pipe = child.stdout.take();
-    let mut stderr_pipe = child.stderr.take();
+    let pgid = child.id();
+    let started = Instant::now();
+    let reader_deadline = pipe_reader_deadline(started, timeout);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let child_exited = Arc::new(AtomicBool::new(false));
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let out_cancel = Arc::clone(&cancel);
+    let out_exited = Arc::clone(&child_exited);
     let out_handle = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut p) = stdout_pipe.take() {
-            let _ = (&mut p).take(2 * 1024 * 1024).read_to_string(&mut s);
-        }
-        s
+        stdout_pipe
+            .map(|p| {
+                let bytes = read_pipe_bounded_cancellable(
+                    p,
+                    MAX_SCIP_STREAM_BYTES,
+                    out_cancel,
+                    out_exited,
+                    reader_deadline,
+                );
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+            .unwrap_or_default()
     });
+    let err_cancel = Arc::clone(&cancel);
+    let err_exited = Arc::clone(&child_exited);
     let err_handle = thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut p) = stderr_pipe.take() {
-            let _ = (&mut p).take(2 * 1024 * 1024).read_to_string(&mut s);
-        }
-        s
+        stderr_pipe
+            .map(|p| {
+                let bytes = read_pipe_bounded_cancellable(
+                    p,
+                    MAX_SCIP_STREAM_BYTES,
+                    err_cancel,
+                    err_exited,
+                    reader_deadline,
+                );
+                String::from_utf8_lossy(&bytes).into_owned()
+            })
+            .unwrap_or_default()
     });
 
-    let started = Instant::now();
     let status_opt = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                child_exited.store(true, Ordering::Release);
+                break Some(status);
+            }
             Ok(None) => {
                 if started.elapsed() >= timeout {
+                    kill_process_group_sigkill(pgid);
                     let _ = child.kill();
                     let _ = child.wait();
+                    kill_process_group_sigkill(pgid);
+                    cancel.store(true, Ordering::Release);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
+                kill_process_group_sigkill(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
+                kill_process_group_sigkill(pgid);
+                cancel.store(true, Ordering::Release);
                 break None;
             }
         }
@@ -247,5 +287,55 @@ pub(crate) fn run_command_with_timeout(
         stderr,
         node_options,
         scip_output_path,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Stdio;
+
+    #[test]
+    fn scip_timeout_kills_grandchild_pgrp_and_supports_setsid_detachment() {
+        let mut hang_cmd = Command::new("/bin/sh");
+        hang_cmd
+            .args(["-c", "sleep 8 & sleep 8"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let started = Instant::now();
+        let out = run_command_with_timeout(
+            hang_cmd,
+            Duration::from_millis(300),
+            "--max-old-space-size=4096".to_string(),
+            PathBuf::from("/tmp/index.scip"),
+            true,
+        );
+        let elapsed = started.elapsed();
+        assert_eq!(out.canonical_error, Some(CanonicalExitCode::SandboxUnavailable));
+        assert!(out.stderr.contains("timed out"), "stderr={}", out.stderr);
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "SCIP grandchild pipe hang defeated timeout: took {elapsed:?}"
+        );
+
+        // Positive + setsid verification: detached session child has no controlling /dev/tty and
+        // succeeds cleanly when not hanging.
+        let mut ok_cmd = Command::new("/bin/sh");
+        ok_cmd
+            .args(["-c", "if (exec >/dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let ok_out = run_command_with_timeout(
+            ok_cmd,
+            Duration::from_secs(5),
+            "--max-old-space-size=4096".to_string(),
+            PathBuf::from("/tmp/index.scip"),
+            true,
+        );
+        assert_eq!(ok_out.exit_code, EXIT_OK);
+        assert_eq!(ok_out.stdout.trim(), "NO_TTY", "setsid child must be detached from /dev/tty");
     }
 }

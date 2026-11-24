@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use super::protected::is_ephemeral_ci_scratch_path;
 use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
@@ -675,9 +674,6 @@ pub(crate) fn collect_diff_entries_and_renames(
             let old_path = decode_strict_git_rel_path(tokens[idx], "git diff -z (rename old)")?;
             let new_path = decode_strict_git_rel_path(tokens[idx + 1], "git diff -z (rename new)")?;
             idx += 2;
-            if is_ephemeral_ci_scratch_path(&old_path) && is_ephemeral_ci_scratch_path(&new_path) {
-                continue;
-            }
             renames.insert(new_path.clone(), old_path.clone());
             raw_entries.push(DiffFileEntry {
                 path: new_path,
@@ -693,12 +689,10 @@ pub(crate) fn collect_diff_entries_and_renames(
             let _old_path = decode_strict_git_rel_path(tokens[idx], "git diff -z (copy old)")?;
             let new_path = decode_strict_git_rel_path(tokens[idx + 1], "git diff -z (copy new)")?;
             idx += 2;
-            if !is_ephemeral_ci_scratch_path(&new_path) {
-                raw_entries.push(DiffFileEntry {
-                    path: new_path,
-                    kind: DiffFileKind::Added,
-                });
-            }
+            raw_entries.push(DiffFileEntry {
+                path: new_path,
+                kind: DiffFileKind::Added,
+            });
         } else {
             if idx >= tokens.len() {
                 return Err((
@@ -708,9 +702,6 @@ pub(crate) fn collect_diff_entries_and_renames(
             }
             let path = decode_strict_git_rel_path(tokens[idx], "git diff -z")?;
             idx += 1;
-            if is_ephemeral_ci_scratch_path(&path) {
-                continue;
-            }
             match status.chars().next().unwrap_or('M') {
                 'D' => {
                     deleted_paths.insert(path.clone());

@@ -28,14 +28,100 @@ fn scan_token_end(bytes: &[u8], start: usize) -> usize {
     end
 }
 
+fn is_pem_metadata_line(trimmed: &str) -> bool {
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("proc-type:")
+        || lower.starts_with("dek-info:")
+        || lower.starts_with("encryption:")
+        || lower.starts_with("version:")
+}
+
+fn is_pem_base64_body_line(trimmed: &str) -> bool {
+    if trimmed.is_empty() {
+        return false;
+    }
+    if !trimmed
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'/' | b'='))
+    {
+        return false;
+    }
+    trimmed.len() >= 16
+        || trimmed
+            .bytes()
+            .any(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || matches!(b, b'+' | b'/' | b'='))
+}
+
+fn consume_unclosed_pem_body(tail: &str) -> &str {
+    let mut rest = tail;
+    // Consume optional inline base64 right after the header on the same line.
+    let trimmed_start = rest.trim_start_matches([' ', '\t']);
+    if !trimmed_start.is_empty()
+        && !trimmed_start.starts_with('\n')
+        && !trimmed_start.starts_with('\r')
+    {
+        let line_end = trimmed_start
+            .find(['\n', '\r'])
+            .unwrap_or(trimmed_start.len());
+        let first_seg = trimmed_start[..line_end].trim();
+        if is_pem_base64_body_line(first_seg) || first_seg.starts_with("-----END") {
+            rest = &trimmed_start[line_end..];
+        }
+    }
+
+    loop {
+        let after_nl = if let Some(s) = rest.strip_prefix("\r\n") {
+            s
+        } else if let Some(s) = rest.strip_prefix('\n') {
+            s
+        } else if let Some(s) = rest.strip_prefix('\r') {
+            s
+        } else if let Some(s) = rest.strip_prefix("\\n") {
+            s
+        } else {
+            break;
+        };
+
+        let line_len = after_nl
+            .find('\n')
+            .into_iter()
+            .chain(after_nl.find("\\n"))
+            .min()
+            .unwrap_or(after_nl.len());
+        let raw_line = &after_nl[..line_len];
+        let trimmed = raw_line.trim_end_matches('\r').trim();
+        if trimmed.is_empty() {
+            break;
+        }
+        if trimmed.starts_with("-----END") {
+            rest = &after_nl[line_len..];
+            break;
+        }
+        if is_pem_metadata_line(trimmed) || is_pem_base64_body_line(trimmed) {
+            rest = &after_nl[line_len..];
+            continue;
+        }
+        break;
+    }
+    rest
+}
+
 fn redact_pem_blocks(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(start) = rest.find("-----BEGIN ") {
-        if let Some(hdr_end_rel) = rest[start..].find("PRIVATE KEY-----") {
+        let after_begin = start + "-----BEGIN ".len();
+        let line_limit = rest[after_begin..]
+            .find(['\n', '\r'])
+            .unwrap_or(rest.len() - after_begin)
+            .min(96);
+        let header_slice = &rest[after_begin..after_begin + line_limit];
+        if let Some(pk_rel) = header_slice.find("PRIVATE KEY")
+            && let Some(dashes_rel) = header_slice[pk_rel..].find("-----")
+        {
             out.push_str(&rest[..start]);
             out.push_str(REDACTED_SECRET_PLACEHOLDER);
-            let after_hdr = start + hdr_end_rel + "PRIVATE KEY-----".len();
+            let after_hdr = after_begin + pk_rel + dashes_rel + 5;
             if let Some(end_rel) = rest[after_hdr..].find("-----END ") {
                 let end_start = after_hdr + end_rel;
                 if let Some(tail_rel) = rest[end_start..].find("-----") {
@@ -46,10 +132,10 @@ fn redact_pem_blocks(input: &str) -> String {
                     }
                 }
             }
-            rest = &rest[after_hdr..];
+            rest = consume_unclosed_pem_body(&rest[after_hdr..]);
         } else {
-            out.push_str(&rest[..start + 11]);
-            rest = &rest[start + 11..];
+            out.push_str(&rest[..after_begin]);
+            rest = &rest[after_begin..];
         }
     }
     out.push_str(rest);

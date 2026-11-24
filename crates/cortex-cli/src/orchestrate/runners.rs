@@ -11,9 +11,15 @@ pub use super::agent_presets::{
 
 use super::secret_proxy::SecretEnvSanitizer;
 use crate::exit_codes::CORTEX_ERR_SANDBOX_UNAVAILABLE;
-use std::io::{self, Read};
+use crate::scip_runner::os_proc::{
+    configure_isolated_process_group, kill_process_group_sigkill, pipe_reader_deadline,
+    read_pipe_bounded_cancellable,
+};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -32,20 +38,6 @@ pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
         end -= 1;
     }
     &s[..end]
-}
-
-fn read_pipe_bounded<R: Read>(mut reader: R, cap: usize) -> Vec<u8> {
-    let mut kept = Vec::new();
-    let _ = (&mut reader).take(cap as u64).read_to_end(&mut kept);
-    if kept.len() >= cap {
-        let mut sink = [0u8; 8192];
-        while let Ok(n) = reader.read(&mut sink) {
-            if n == 0 {
-                break;
-            }
-        }
-    }
-    kept
 }
 
 fn resolve_orchestrate_cmd_timeout() -> Duration {
@@ -164,6 +156,7 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    configure_isolated_process_group(&mut command, false);
 
     let mut child = command.spawn().map_err(|e| {
         if e.kind() == io::ErrorKind::NotFound {
@@ -182,34 +175,68 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
         }
     })?;
 
+    let pgid = child.id();
+    let started = Instant::now();
+    let reader_deadline = pipe_reader_deadline(started, timeout);
+    let cancel = Arc::new(AtomicBool::new(false));
+    let child_exited = Arc::new(AtomicBool::new(false));
+
     let stdout_pipe = child.stdout.take();
     let stderr_pipe = child.stderr.take();
+    let out_cancel = Arc::clone(&cancel);
+    let out_exited = Arc::clone(&child_exited);
     let out_handle = thread::spawn(move || {
         stdout_pipe
-            .map(|p| read_pipe_bounded(p, MAX_CHILD_OUTPUT_BYTES))
+            .map(|p| {
+                read_pipe_bounded_cancellable(
+                    p,
+                    MAX_CHILD_OUTPUT_BYTES,
+                    out_cancel,
+                    out_exited,
+                    reader_deadline,
+                )
+            })
             .unwrap_or_default()
     });
+    let err_cancel = Arc::clone(&cancel);
+    let err_exited = Arc::clone(&child_exited);
     let err_handle = thread::spawn(move || {
         stderr_pipe
-            .map(|p| read_pipe_bounded(p, MAX_CHILD_OUTPUT_BYTES))
+            .map(|p| {
+                read_pipe_bounded_cancellable(
+                    p,
+                    MAX_CHILD_OUTPUT_BYTES,
+                    err_cancel,
+                    err_exited,
+                    reader_deadline,
+                )
+            })
             .unwrap_or_default()
     });
 
-    let started = Instant::now();
     let status_opt = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break Some(status),
+            Ok(Some(status)) => {
+                child_exited.store(true, Ordering::Release);
+                break Some(status);
+            }
             Ok(None) => {
                 if started.elapsed() >= timeout {
+                    kill_process_group_sigkill(pgid);
                     let _ = child.kill();
                     let _ = child.wait();
+                    kill_process_group_sigkill(pgid);
+                    cancel.store(true, Ordering::Release);
                     break None;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
             Err(_) => {
+                kill_process_group_sigkill(pgid);
                 let _ = child.kill();
                 let _ = child.wait();
+                kill_process_group_sigkill(pgid);
+                cancel.store(true, Ordering::Release);
                 break None;
             }
         }
@@ -248,4 +275,62 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
         exit_code: code,
         combined_output: truncated,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn timeout_kills_grandchild_process_group_and_closes_pipes_without_hanging() {
+        let tmp = std::env::temp_dir();
+        let dummy_srt = tmp.join("nonexistent-srt.json");
+
+        // Negative: background grandchild inheriting stdout/stderr must NOT defeat timeout.
+        let started = Instant::now();
+        let res = invoke_isolated_shell_cmd_with_timeout(
+            OrchestrateRunnerKind::DirectTest,
+            &tmp,
+            "sleep 8 & sleep 8",
+            None,
+            None,
+            &dummy_srt,
+            None,
+            "trace-pgkill-test",
+            1,
+            "",
+            None,
+            None,
+            Duration::from_millis(300),
+        );
+        let elapsed = started.elapsed();
+        let (code, msg) = res.err().expect("grandchild hang must time out");
+        assert_eq!(code, CORTEX_ERR_SANDBOX_UNAVAILABLE);
+        assert!(msg.contains("timed out"), "unexpected msg: {msg}");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "grandchild pipe inheritance defeated timeout: took {elapsed:?}"
+        );
+
+        // Positive: normal command captures stdout + stderr cleanly.
+        let ok = invoke_isolated_shell_cmd_with_timeout(
+            OrchestrateRunnerKind::DirectTest,
+            &tmp,
+            "echo out-ok; echo err-ok >&2",
+            None,
+            None,
+            &dummy_srt,
+            None,
+            "trace-pgkill-ok",
+            1,
+            "",
+            None,
+            None,
+            Duration::from_secs(5),
+        )
+        .expect("normal command must succeed");
+        assert_eq!(ok.exit_code, 0);
+        assert!(ok.combined_output.contains("out-ok"));
+        assert!(ok.combined_output.contains("err-ok"));
+    }
 }

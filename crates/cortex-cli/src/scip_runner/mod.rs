@@ -1,12 +1,13 @@
 //! Daemon-mediated secret-protected SCIP OS sandbox runner (`AC-04.2`, `MP-V33-04`, `#34`, `#70`).
 
-#![forbid(unsafe_code)]
+#![deny(unsafe_op_in_unsafe_fn)]
 
 mod assets;
 mod coordinator;
 mod dirs;
 mod embedded_profiles;
 mod exec;
+pub(crate) mod os_proc;
 mod pipeline;
 mod process;
 mod worktree;

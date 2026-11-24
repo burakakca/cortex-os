@@ -214,8 +214,74 @@ impl OrchestrateResumeCheckpoint {
                 "POLICY_TAMPER_DETECTED: checkpoint missing `task_base_oid` or `runner`".to_string(),
             ));
         }
+        if let Some(ref sid) = ckpt.agent_session_id
+            && !sid.trim().is_empty()
+            && !is_safe_agent_session_id(sid)
+        {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!(
+                    "POLICY_TAMPER_DETECTED: unsafe checkpoint agent_session_id `{sid}`"
+                ),
+            ));
+        }
         Ok(ckpt)
     }
+}
+
+pub(crate) fn is_safe_agent_session_id(session_id: &str) -> bool {
+    let sid = session_id.trim();
+    !sid.is_empty()
+        && sid.len() <= 128
+        && sid.as_bytes().first().is_some_and(u8::is_ascii_alphanumeric)
+        && !sid.contains("..")
+        && sid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':'))
+}
+
+fn has_unquoted_shell_control_ops(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = cmd.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0 || b == b'\n' || b == b'\r' {
+            return true;
+        }
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if b == b'\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if b == b'"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single {
+            if b == b'`' || (b == b'$' && bytes.get(i + 1) == Some(&b'(')) {
+                return true;
+            }
+            if !in_double && matches!(b, b';' | b'&' | b'|' | b'<' | b'>' | b'(' | b')') {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    in_single || in_double || escaped
 }
 
 /// Append `--resume <session_id>` cleanly for warm `claude` / `gemini` (or `agy`) CLI sessions.
@@ -223,16 +289,16 @@ pub fn append_resume_hint_to_cmd(cmd: &str, session_id: &str) -> String {
     let trimmed_cmd = cmd.trim();
     let sid = session_id.trim();
     if trimmed_cmd.is_empty()
-        || sid.is_empty()
-        || sid.len() > 128
-        || sid
-            .bytes()
-            .any(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')))
+        || !is_safe_agent_session_id(sid)
         || trimmed_cmd.contains("--resume")
+        || has_unquoted_shell_control_ops(trimmed_cmd)
     {
         return cmd.to_string();
     }
     let first_tok = trimmed_cmd.split_whitespace().next().unwrap_or("");
+    if first_tok.contains('=') || first_tok.contains('\'') || first_tok.contains('"') {
+        return cmd.to_string();
+    }
     let bin_name = Path::new(first_tok)
         .file_name()
         .and_then(|s| s.to_str())
@@ -242,5 +308,99 @@ pub fn append_resume_hint_to_cmd(cmd: &str, session_id: &str) -> String {
         format!("{trimmed_cmd} --resume {sid}")
     } else {
         cmd.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn append_resume_hint_blocks_flag_injection_dotdot_and_compound_shells() {
+        // Negative: leading dash / flag injection must never be appended.
+        for bad_sid in [
+            "--dangerously-skip-permissions",
+            "-p",
+            "../escape",
+            "sess..id",
+            ".hidden",
+            "_leading",
+            ":colon",
+            "sess id",
+            "sess;id",
+        ] {
+            assert_eq!(
+                append_resume_hint_to_cmd("claude -p \"fix\" --output-format json", bad_sid),
+                "claude -p \"fix\" --output-format json",
+                "bad session_id `{bad_sid}` must not be appended"
+            );
+            assert!(!is_safe_agent_session_id(bad_sid));
+        }
+
+        // Negative: compound shell commands must not receive appended `--resume`.
+        for compound in [
+            "claude -p \"fix\" && echo done",
+            "claude -p \"fix\"; rm -rf /tmp/x",
+            "claude -p \"fix\" | tee out.log",
+            "claude -p \"$(id)\"",
+            "claude -p \"fix\" > out.txt",
+        ] {
+            assert_eq!(
+                append_resume_hint_to_cmd(compound, "sess-abc-42"),
+                compound,
+                "compound shell `{compound}` must skip --resume injection"
+            );
+        }
+
+        // Positive: valid alphanumeric session IDs append cleanly to simple claude/gemini/agy commands.
+        assert_eq!(
+            append_resume_hint_to_cmd("claude -p \"fix lint\" --output-format json", "sess-abc_42.1:ok"),
+            "claude -p \"fix lint\" --output-format json --resume sess-abc_42.1:ok"
+        );
+        assert_eq!(
+            append_resume_hint_to_cmd("/usr/local/bin/agy -p \"fix (a && b)\"", "a1b2c3"),
+            "/usr/local/bin/agy -p \"fix (a && b)\" --resume a1b2c3"
+        );
+    }
+
+    #[test]
+    fn checkpoint_load_rejects_leading_dash_agent_session_id() {
+        let dir = std::env::temp_dir().join(format!(
+            "cortex_ckpt_flag_inj_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let run_dir = dir.join("run");
+        fs::create_dir_all(&run_dir).unwrap();
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+        let bad_cp = OrchestrateResumeCheckpoint {
+            trace_id: "trace-flag-inj-1".to_string(),
+            task_base_oid: "0123456789abcdef".to_string(),
+            runner: "srt".to_string(),
+            attempt: 1,
+            last_feedback: String::new(),
+            last_tree_oid: None,
+            agent_session_id: Some("--dangerously-skip-permissions".to_string()),
+            updated_at: "2026-01-01T00:00:00Z".to_string(),
+        };
+        bad_cp.save_nofollow(&run_dir).unwrap();
+        let err = OrchestrateResumeCheckpoint::load_nofollow(&run_dir, "trace-flag-inj-1")
+            .expect_err("leading-dash agent_session_id must fail closed");
+        assert_eq!(err.0, POLICY_TAMPER_DETECTED);
+
+        let good_cp = OrchestrateResumeCheckpoint {
+            agent_session_id: Some("sess-valid-123".to_string()),
+            ..bad_cp
+        };
+        good_cp.save_nofollow(&run_dir).unwrap();
+        let loaded = OrchestrateResumeCheckpoint::load_nofollow(&run_dir, "trace-flag-inj-1")
+            .expect("valid alphanumeric agent_session_id must load");
+        assert_eq!(loaded.agent_session_id.as_deref(), Some("sess-valid-123"));
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

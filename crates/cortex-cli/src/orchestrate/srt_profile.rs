@@ -2,7 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use crate::exit_codes::POLICY_TAMPER_DETECTED;
 use serde_json::Value;
+use std::fs;
+use std::path::Path;
 
 /// Embedded canonical `profiles/.srt-settings.json` (`DevOps` §4.3, `D12`, `D13`, `#66`)
 /// protecting all 5 first-class agent harnesses (`.agents`, `.claude`, `.cursor`, `.opencode`,
@@ -36,6 +39,8 @@ pub const CANONICAL_SRT_SETTINGS_JSON: &str = r#"{
       "~/.gemini",
       "~/.config/opencode",
       "~/.pi",
+      "~/.cortex",
+      "~/.cortex/**",
       "~/.cortex/cortex.sqlite",
       "~/.cortex/cortex.sqlite-wal",
       "~/.cortex/snapshot.key",
@@ -43,7 +48,11 @@ pub const CANONICAL_SRT_SETTINGS_JSON: &str = r#"{
       ".git/cortex",
       ".git/cortex/**",
       "**/.git/cortex/**",
-      "**/.git/cortex/ws_cap.token"
+      "**/.git/cortex/ws_cap.token",
+      ".env",
+      ".env.*",
+      "**/.env",
+      "**/.env.*"
     ],
     "allowWrite": [
       "."
@@ -160,10 +169,16 @@ pub const CANONICAL_SRT_SETTINGS_JSON: &str = r#"{
 const HARNESS_V34_ADDITIVE_DENY_READ: &[&str] = &[
     "~/.config/opencode",
     "~/.pi",
+    "~/.cortex",
+    "~/.cortex/**",
     ".git/cortex",
     ".git/cortex/**",
     "**/.git/cortex/**",
     "**/.git/cortex/ws_cap.token",
+    ".env",
+    ".env.*",
+    "**/.env",
+    "**/.env.*",
 ];
 
 const HARNESS_V34_ADDITIVE_DENY_WRITE: &[&str] = &[
@@ -235,4 +250,54 @@ pub(crate) fn augment_git_base_srt_settings_with_5_harness_paths(raw_json: &str)
         }
     }
     serde_json::to_string_pretty(&val).unwrap_or_else(|_| raw_json.to_string())
+}
+
+/// Inject active `--cortex-home` / `$CORTEX_HOME` (both canonicalized and raw forms when distinct)
+/// into `filesystem.denyRead` and `filesystem.denyWrite` so subagents can never read keyrings,
+/// WebAuthn credentials, or `local_only` SQLite databases under a custom cortex home.
+pub(crate) fn inject_dynamic_cortex_home_deny_read(
+    raw_json: &str,
+    cortex_home: &Path,
+) -> Result<String, (u8, String)> {
+    let mut val: Value = serde_json::from_str(raw_json).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: invalid `.srt-settings.json` JSON: {e}"),
+        )
+    })?;
+
+    let mut candidates = Vec::new();
+    let canon = fs::canonicalize(cortex_home).unwrap_or_else(|_| cortex_home.to_path_buf());
+    for p in [&canon, cortex_home] {
+        let s = p.to_string_lossy().trim_end_matches('/').to_string();
+        if !s.is_empty() && s != "/" && !candidates.contains(&s) {
+            candidates.push(s);
+        }
+    }
+
+    for ptr in ["/filesystem/denyRead", "/filesystem/denyWrite"] {
+        let arr = val
+            .pointer_mut(ptr)
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| {
+                (
+                    POLICY_TAMPER_DETECTED,
+                    format!("POLICY_TAMPER_DETECTED: `.srt-settings.json` missing `{ptr}` array"),
+                )
+            })?;
+        for base in &candidates {
+            for entry in [base.clone(), format!("{base}/**")] {
+                if !arr.iter().any(|v| v.as_str() == Some(entry.as_str())) {
+                    arr.push(Value::String(entry));
+                }
+            }
+        }
+    }
+
+    serde_json::to_string_pretty(&val).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: failed serializing staged `.srt-settings.json`: {e}"),
+        )
+    })
 }

@@ -6,20 +6,72 @@
 
 #![forbid(unsafe_code)]
 
-/// Embedded canonical macOS XNU Seatbelt SCIP sandbox profile (`#34`).
-/// Denies host secrets, `~/.gemini`, `~/.config/opencode`, `~/.pi`, `~/.cortex`, and any custom
-/// `CORTEX_HOME`, re-opening ONLY SHA-256-verified toolchains and the per-workspace SCIP dirs.
-pub const EMBEDDED_MACOS_SEATBELT_PROFILE: &str = r#";; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`)
+/// Embedded canonical macOS XNU Seatbelt SCIP sandbox profile (`#34`, `#43`).
+/// Uses `(deny default)`, drops `/dev/tty` write, denies host secrets, `~/.cargo/credentials*`,
+/// `~/.zsh_history`, `~/.gemini`, `~/.config/opencode`, `~/.pi`, `~/.cortex`, custom `CORTEX_HOME`,
+/// and `ORIG_WORKSPACE_DIR` (`.env*`, `ws_cap.token`), re-opening ONLY system prefixes, safe
+/// toolchain caches, SHA-256-verified toolchains, and the per-workspace SCIP dirs.
+pub const EMBEDDED_MACOS_SEATBELT_PROFILE: &str = r#";; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`, `#43`)
 (version 1)
-(allow default)
+(deny default)
 
-;; 1. Zero network egress during SCIP build.rs / proc-macro / TS indexing
+;; 1. Zero network egress during SCIP build.rs / proc-macro / TS / Python / Go indexing
 (deny network*)
 
-;; 2. Default-deny ALL file writes globally
-(deny file-write*)
+;; 2. Minimal process, signal, sysctl, IPC, mach, and executable-mapping primitives for compilers
+(allow process-exec)
+(allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow mach-lookup)
+(allow ipc-posix-shm-read-data)
+(allow ipc-posix-shm-write-data)
+(allow ipc-posix-shm-write-create)
+(allow file-read-metadata)
+(allow file-map-executable)
+(allow file-ioctl
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/dtracehelper"))
 
-;; 3. Explicit secret & harness directory/file read ban (prevents build.rs -> index.scip exfiltration)
+;; 3. Read-only access to OS/compiler/runtime prefixes and safe toolchain caches (never credentials)
+(allow file-read*
+  (literal "/")
+  (subpath "/System")
+  (subpath "/usr")
+  (subpath "/bin")
+  (subpath "/sbin")
+  (subpath "/Library")
+  (subpath "/opt")
+  (subpath "/private/etc")
+  (subpath "/etc")
+  (subpath "/private/var/select")
+  (subpath "/var/select")
+  (subpath "/private/var/db/dyld")
+  (subpath "/private/var/db/timezone")
+  (subpath "/Applications/Xcode.app")
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/random")
+  (literal "/dev/urandom")
+  (literal "/dev/dtracehelper")
+  (literal "/dev/autofs_nowait")
+  (subpath "/dev/fd")
+  (subpath (string-append (param "HOME") "/.rustup"))
+  (subpath (string-append (param "HOME") "/.cargo/registry"))
+  (subpath (string-append (param "HOME") "/.cargo/git"))
+  (subpath (string-append (param "HOME") "/.cargo/bin"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/registry"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/git"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/bin"))
+  (subpath (string-append (param "HOME") "/.local/share/pnpm"))
+  (subpath (string-append (param "HOME") "/.local/share/mise"))
+  (subpath (string-append (param "HOME") "/.nvm"))
+  (subpath (string-append (param "HOME") "/.pyenv"))
+  (subpath (string-append (param "HOME") "/go/pkg")))
+
+;; 4. Explicit secret, history, credentials, harness, and original-workspace read ban
 (deny file-read*
   (subpath (string-append (param "HOME") "/.ssh"))
   (subpath (string-append (param "HOME") "/.aws"))
@@ -38,26 +90,45 @@ pub const EMBEDDED_MACOS_SEATBELT_PROFILE: &str = r#";; Embedded canonical macOS
   (subpath (string-append (param "HOME") "/.gemini"))
   (subpath (string-append (param "HOME") "/.config/opencode"))
   (subpath (string-append (param "HOME") "/.pi"))
+  (literal (string-append (param "HOME") "/.zsh_history"))
+  (literal (string-append (param "HOME") "/.bash_history"))
+  (literal (string-append (param "HOME") "/.cargo/credentials"))
+  (literal (string-append (param "HOME") "/.cargo/credentials.toml"))
+  (literal (string-append (param "HOME") "/.cargo/config"))
+  (literal (string-append (param "HOME") "/.cargo/config.toml"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/credentials"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/credentials.toml"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/config"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/config.toml"))
   (subpath (string-append (param "HOME") "/.cortex"))
-  (subpath (param "CORTEX_HOME")))
+  (subpath (param "CORTEX_HOME"))
+  (subpath (param "ORIG_WORKSPACE_DIR"))
+  (regex #"/\.env($|\.[^/]+$)")
+  (regex #"/\.git/cortex(/|$)"))
 
-;; 3b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
+;; 4b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
 (allow file-read*
   (subpath (string-append (param "HOME") "/.cortex/toolchains"))
   (subpath (string-append (param "CORTEX_HOME") "/toolchains")))
 
-;; 4. Re-open read+write strictly on isolated per-workspace SCIP shadow tree, target cache, and tmp dir
+;; 5. Re-open read+write strictly on isolated per-workspace SCIP shadow tree, target cache, and tmp dir
 (allow file-read* file-write*
   (subpath (param "SCIP_WORKTREE_DIR"))
   (subpath (param "SCIP_TARGET_DIR"))
   (subpath (param "SCIP_TMP_DIR")))
 
-;; 5. Standard POSIX character devices needed by rustc / node / go compilers
+;; 6. Re-enforce .env* / ws_cap.token read denial and block /dev/tty write
+(deny file-read*
+  (regex #"/\.env($|\.[^/]+$)")
+  (regex #"/\.git/cortex(/|$)"))
+(deny file-write*
+  (literal "/dev/tty"))
+
+;; 7. Standard non-TTY POSIX character devices needed by rustc / node / go compilers
 (allow file-write*
   (literal "/dev/null")
   (literal "/dev/zero")
-  (literal "/dev/dtracehelper")
-  (literal "/dev/tty"))
+  (literal "/dev/dtracehelper"))
 "#;
 
 /// Embedded canonical Linux `bwrap` + `fuse-overlayfs` SCIP sandbox wrapper (`#34`, `#70`).
@@ -138,30 +209,36 @@ detect_cmd() {
 RUN_CMD="$(detect_cmd)"
 RUN_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cortex-scip-run.XXXXXX")"
 OUT_DIR="${RUN_ROOT}/out"
-CARGO_UPPER="${RUN_ROOT}/cargo-upper"
-CARGO_WORK="${RUN_ROOT}/cargo-work"
+CARGO_REG_UPPER="${RUN_ROOT}/cargo-reg-upper"
+CARGO_REG_WORK="${RUN_ROOT}/cargo-reg-work"
+CARGO_GIT_UPPER="${RUN_ROOT}/cargo-git-upper"
+CARGO_GIT_WORK="${RUN_ROOT}/cargo-git-work"
 PNPM_UPPER="${RUN_ROOT}/pnpm-upper"
 PNPM_WORK="${RUN_ROOT}/pnpm-work"
 PROBE_SRC="${RUN_ROOT}/probe-src"
 PROBE_UPPER="${RUN_ROOT}/probe-upper"
 PROBE_WORK="${RUN_ROOT}/probe-work"
-CACHE_RO_MNT="${RUN_ROOT}/cargo-overlay"
+CARGO_REG_MNT="${RUN_ROOT}/cargo-reg-overlay"
+CARGO_GIT_MNT="${RUN_ROOT}/cargo-git-overlay"
 PNPM_RO_MNT="${RUN_ROOT}/pnpm-overlay"
 
 cleanup() {
   set +e
   if command -v fusermount3 >/dev/null 2>&1; then
-    fusermount3 -u "${CACHE_RO_MNT}" >/dev/null 2>&1 || true
+    fusermount3 -u "${CARGO_REG_MNT}" >/dev/null 2>&1 || true
+    fusermount3 -u "${CARGO_GIT_MNT}" >/dev/null 2>&1 || true
     fusermount3 -u "${PNPM_RO_MNT}" >/dev/null 2>&1 || true
   fi
-  umount "${CACHE_RO_MNT}" >/dev/null 2>&1 || true
+  umount "${CARGO_REG_MNT}" >/dev/null 2>&1 || true
+  umount "${CARGO_GIT_MNT}" >/dev/null 2>&1 || true
   umount "${PNPM_RO_MNT}" >/dev/null 2>&1 || true
   rm -rf "${RUN_ROOT}"
 }
 trap cleanup EXIT
 
-mkdir -p "${OUT_DIR}" "${CARGO_UPPER}" "${CARGO_WORK}" "${PNPM_UPPER}" "${PNPM_WORK}" \
-  "${PROBE_SRC}" "${PROBE_UPPER}" "${PROBE_WORK}" "${CACHE_RO_MNT}" "${PNPM_RO_MNT}"
+mkdir -p "${OUT_DIR}" "${CARGO_REG_UPPER}" "${CARGO_REG_WORK}" "${CARGO_GIT_UPPER}" "${CARGO_GIT_WORK}" \
+  "${PNPM_UPPER}" "${PNPM_WORK}" "${PROBE_SRC}" "${PROBE_UPPER}" "${PROBE_WORK}" \
+  "${CARGO_REG_MNT}" "${CARGO_GIT_MNT}" "${PNPM_RO_MNT}"
 
 add_tmpfs_mask_if_external() {
   local p="$1"
@@ -179,6 +256,7 @@ build_extra_mask_tmpfs() {
   EXTRA_MASK_TMPFS=()
   add_tmpfs_mask_if_external "${HOME:-}"
   add_tmpfs_mask_if_external "${CORTEX_HOME:-}"
+  add_tmpfs_mask_if_external "${CARGO_HOME_RO:-}"
   if [ -n "${HOME:-}" ]; then
     add_tmpfs_mask_if_external "${HOME}/.config/opencode"
     add_tmpfs_mask_if_external "${HOME}/.pi"
@@ -249,9 +327,12 @@ run_bwrap_kernel_overlay() {
     --dir /home/probe --overlay-src "${PROBE_SRC}" --overlay "${PROBE_UPPER}" "${PROBE_WORK}" /home/probe/ov \
     /bin/true >/dev/null 2>&1 || return 1
 
-  local cache_bind_args=()
-  if [ -d "${CARGO_HOME_RO}" ]; then
-    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}" --overlay "${CARGO_UPPER}" "${CARGO_WORK}" /home/cortex/.cargo)
+  local cache_bind_args=(--dir /home/cortex/.cargo)
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}/registry" --overlay "${CARGO_REG_UPPER}" "${CARGO_REG_WORK}" /home/cortex/.cargo/registry)
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}/git" --overlay "${CARGO_GIT_UPPER}" "${CARGO_GIT_WORK}" /home/cortex/.cargo/git)
   fi
   if [ -d "${PNPM_STORE_RO}" ]; then
     cache_bind_args+=(--overlay-src "${PNPM_STORE_RO}" --overlay "${PNPM_UPPER}" "${PNPM_WORK}" /home/cortex/.local/share/pnpm/store)
@@ -268,10 +349,14 @@ run_fuse_overlay_bwrap() {
   [ -c /dev/fuse ] || return 1
   [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 1
 
-  local cache_bind_args=()
-  if [ -d "${CARGO_HOME_RO}" ]; then
-    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO},upperdir=${CARGO_UPPER},workdir=${CARGO_WORK}" "${CACHE_RO_MNT}" || return 1
-    cache_bind_args+=(--bind "${CACHE_RO_MNT}" /home/cortex/.cargo)
+  local cache_bind_args=(--dir /home/cortex/.cargo)
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/registry,upperdir=${CARGO_REG_UPPER},workdir=${CARGO_REG_WORK}" "${CARGO_REG_MNT}" || return 1
+    cache_bind_args+=(--bind "${CARGO_REG_MNT}" /home/cortex/.cargo/registry)
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/git,upperdir=${CARGO_GIT_UPPER},workdir=${CARGO_GIT_WORK}" "${CARGO_GIT_MNT}" || return 1
+    cache_bind_args+=(--bind "${CARGO_GIT_MNT}" /home/cortex/.cargo/git)
   fi
   if [ -d "${PNPM_STORE_RO}" ]; then
     fuse-overlayfs -o "lowerdir=${PNPM_STORE_RO},upperdir=${PNPM_UPPER},workdir=${PNPM_WORK}" "${PNPM_RO_MNT}" || return 1
@@ -297,11 +382,12 @@ elif [ "${CI:-false}" = "true" ] && [ "${CI_EPHEMERAL}" -eq 1 ]; then
     exit 77
   fi
   EPH_HOME="${RUN_ROOT}/eph-home"
-  mkdir -p "${EPH_HOME}" "${OUT_DIR}" "${RUN_ROOT}/scip-target"
-  if [ -d "${CARGO_HOME_RO}" ]; then
-    cp -a "${CARGO_HOME_RO}" "${EPH_HOME}/.cargo"
-  else
-    mkdir -p "${EPH_HOME}/.cargo"
+  mkdir -p "${EPH_HOME}/.cargo" "${OUT_DIR}" "${RUN_ROOT}/scip-target"
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    cp -a "${CARGO_HOME_RO}/registry" "${EPH_HOME}/.cargo/registry"
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    cp -a "${CARGO_HOME_RO}/git" "${EPH_HOME}/.cargo/git"
   fi
   if [ -d "${PNPM_STORE_RO}" ]; then
     mkdir -p "${EPH_HOME}/.local/share/pnpm"

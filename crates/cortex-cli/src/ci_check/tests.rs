@@ -80,12 +80,11 @@ fn protected_tamper_predicate_covers_all_5_harness_pathspecs_and_spares_docs_adr
         "_cortex/decisions/0002-choice.md"
     ));
     assert!(!is_ci_protected_tamper_path("src/routes/users.ts"));
-    assert!(!is_ci_protected_tamper_path(
-        ".cortex-ci-tmp/rename-map.tsv"
-    ));
-    assert!(!is_ci_protected_tamper_path(
+    assert!(is_ci_protected_tamper_path(".cortex-ci-tmp/rename-map.tsv"));
+    assert!(is_ci_protected_tamper_path(
         ".cortex-ci-out/cortex-tier1.sarif"
     ));
+    assert!(is_ci_protected_tamper_path(".cortex-tier2-out/CLAUDE.md"));
 }
 
 #[test]
@@ -408,6 +407,133 @@ max_hops: 3
     // 5. Symlinked rule inside subdirectory rejects with EXIT 78 (`POLICY_TAMPER_DETECTED`).
     symlink(&nested_rule, real_policy.join("security/evil-link.yml")).unwrap();
     assert_eq!(run_t2(real_policy).exit_code, POLICY_TAMPER_DETECTED);
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn committed_ephemeral_ci_scratch_dirs_fail_closed_while_untracked_ignored_scratch_passes() {
+    use std::fs;
+    use std::process::Command;
+
+    let nonce = format!(
+        "cortex_ci_scratch_{}_{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    );
+    let dir = std::env::temp_dir().join(nonce);
+    fs::create_dir_all(&dir).unwrap();
+    let git = |args: &[&str]| {
+        let out = Command::new("git")
+            .arg("-C")
+            .arg(&dir)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    git(&["init"]);
+    git(&["config", "user.email", "ci-test@example.com"]);
+    git(&["config", "user.name", "CI Test"]);
+    fs::write(
+        dir.join(".gitignore"),
+        ".cortex-ci-tmp/\n.cortex-ci-out/\n.cortex-tier2-out/\n",
+    )
+    .unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+    fs::write(dir.join("src/app.ts"), "export const ok = 1;\n").unwrap();
+    git(&["add", ".gitignore", "src/app.ts"]);
+    git(&["commit", "-m", "base"]);
+    let base_oid = git(&["rev-parse", "HEAD"]);
+
+    // Positive: untracked gitignored `.cortex-ci-tmp` / `.cortex-ci-out` scratch files on disk
+    // must NOT fail a clean PR commit.
+    fs::create_dir_all(dir.join(".cortex-ci-tmp")).unwrap();
+    fs::write(dir.join(".cortex-ci-tmp/rename-map.tsv"), "").unwrap();
+    fs::create_dir_all(dir.join(".cortex-ci-out")).unwrap();
+    fs::write(dir.join(".cortex-ci-out/cortex-tier1.sarif"), "{}").unwrap();
+    fs::write(dir.join("src/app.ts"), "export const ok = 2;\n").unwrap();
+    git(&["add", "src/app.ts"]);
+    git(&["commit", "-m", "clean change"]);
+    let clean_oid = git(&["rev-parse", "HEAD"]);
+
+    let clean_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(base_oid.clone()),
+        head: Some(clean_oid),
+        ..Default::default()
+    });
+    assert_eq!(
+        clean_rep.exit_code, 0,
+        "untracked gitignored scratch dirs should not fail clean PR: {clean_rep:?}"
+    );
+    assert!(clean_rep.tampered_paths.is_empty());
+
+    // Negative 1: committing a file under `.cortex-ci-tmp/` must NOT be dropped and must fail with EXIT 78.
+    let suppress_line = concat!("// cortex-", "ignore: test-reason\n");
+    fs::write(
+        dir.join(".cortex-ci-tmp/bad.ts"),
+        format!("{suppress_line}export const x = 1;\n"),
+    )
+    .unwrap();
+    git(&["add", "-f", ".cortex-ci-tmp/bad.ts"]);
+    git(&["commit", "-m", "commit under ephemeral scratch dir"]);
+    let tamper_oid = git(&["rev-parse", "HEAD"]);
+
+    let tamper_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(base_oid.clone()),
+        head: Some(tamper_oid.clone()),
+        ..Default::default()
+    });
+    assert_eq!(
+        tamper_rep.exit_code, POLICY_TAMPER_DETECTED,
+        "committed .cortex-ci-tmp file must fail closed with EXIT 78: {tamper_rep:?}"
+    );
+    assert!(
+        tamper_rep
+            .tampered_paths
+            .iter()
+            .any(|p| p == ".cortex-ci-tmp/bad.ts"),
+        "expected .cortex-ci-tmp/bad.ts in tampered_paths: {:?}",
+        tamper_rep.tampered_paths
+    );
+
+    // Negative 2: even with `--policy-approved`, suppression directives committed under
+    // `.cortex-ci-tmp/` must NOT be skipped and must fail with EXIT 79.
+    let supp_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(base_oid),
+        head: Some(tamper_oid),
+        policy_approved: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        supp_rep.exit_code,
+        crate::exit_codes::SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
+        "committed suppression under .cortex-ci-tmp must fail closed with EXIT 79: {supp_rep:?}"
+    );
+    assert!(
+        supp_rep
+            .added_suppressions
+            .iter()
+            .any(|h| h.file_path == ".cortex-ci-tmp/bad.ts"),
+        "expected suppression hit in .cortex-ci-tmp/bad.ts: {:?}",
+        supp_rep.added_suppressions
+    );
 
     let _ = fs::remove_dir_all(&dir);
 }

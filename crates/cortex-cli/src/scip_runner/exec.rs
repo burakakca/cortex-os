@@ -164,6 +164,11 @@ pub fn execute_macos_seatbelt_scip(params: &SandboxExecParams) -> SandboxExecOut
     };
 
     let canon_cortex_home = derive_canonical_cortex_home(&params.dirs);
+    let raw_cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| params.dirs.canon_home.join(".cargo"));
+    let canon_cargo_home = fs::canonicalize(&raw_cargo_home).unwrap_or(raw_cargo_home);
     let home_toolchains = params.dirs.canon_home.join(".cortex").join("toolchains");
     let custom_toolchains = canon_cortex_home.join("toolchains");
     let inherited_path =
@@ -179,6 +184,13 @@ pub fn execute_macos_seatbelt_scip(params: &SandboxExecParams) -> SandboxExecOut
         .arg(format!("HOME={}", params.dirs.canon_home.display()))
         .arg("-D")
         .arg(format!("CORTEX_HOME={}", canon_cortex_home.display()))
+        .arg("-D")
+        .arg(format!("CARGO_HOME_DIR={}", canon_cargo_home.display()))
+        .arg("-D")
+        .arg(format!(
+            "ORIG_WORKSPACE_DIR={}",
+            params.dirs.canon_workspace.display()
+        ))
         .arg("-D")
         .arg(format!("SCIP_WORKTREE_DIR={}", params.dirs.canon_worktree.display()))
         .arg("-D")
@@ -209,6 +221,7 @@ pub fn execute_macos_seatbelt_scip(params: &SandboxExecParams) -> SandboxExecOut
         params.timeout,
         node_options,
         params.dirs.scip_output_path.clone(),
+        true,
     )
 }
 
@@ -274,5 +287,6 @@ pub fn execute_linux_sandbox_scip(params: &SandboxExecParams) -> SandboxExecOutc
         params.timeout,
         node_options,
         params.dirs.scip_output_path.clone(),
+        false,
     )
 }
