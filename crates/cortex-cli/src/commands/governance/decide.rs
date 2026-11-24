@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+use super::{ensure_registry_has_active_maintainers, ensure_target_within_workspace};
 use crate::cli::DecideArgs;
 use crate::commands::common::{
     open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd,
@@ -11,7 +12,9 @@ use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::db::record_hitl_approval;
-use cortex_core::{HumanDecideRequest, NodeType, Reversibility, Sensitivity};
+use cortex_core::{
+    HumanDecideRequest, MaintainersRegistry, NodeType, Reversibility, Sensitivity,
+};
 use serde_json::json;
 use std::process::ExitCode;
 
@@ -51,6 +54,29 @@ pub fn run_decide_cli(args: DecideArgs) -> ExitCode {
         }
     };
 
+    // Fail closed on any `_genesis/maintainers.toml` tamper/parse error.
+    let registry_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("POLICY_TAMPER_DETECTED: failed reading `_genesis/maintainers.toml`: {e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    let trust_utc = monotonic_iso8601_utc();
+    if let Err(msg) = ensure_registry_has_active_maintainers(registry_opt.as_ref(), &trust_utc) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    if let Some(reg) = registry_opt.as_ref() {
+        let required = reg.effective_quorum(rev == Reversibility::OneWayDoor, &trust_utc);
+        if required > 1 {
+            eprintln!(
+                "QUORUM_REQUIRED: `_genesis/maintainers.toml` requires {required} maintainer approvals for this decision; `cortex decide` records a single unsigned approval. Stage it as an ADR and approve with maintainer SSHSIGs (`cortex approve --sig`)."
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    }
+
     let engine = match open_local_cli_engine(args.db) {
         Ok(eng) => eng,
         Err(e) => {
@@ -59,6 +85,10 @@ pub fn run_decide_cli(args: DecideArgs) -> ExitCode {
         }
     };
     let ns = resolve_workspace_namespace(&ws, args.namespace.as_deref());
+    if let Err(msg) = ensure_target_within_workspace(&ws, &ns) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let now_iso = monotonic_iso8601_utc();
 
     let req = HumanDecideRequest {

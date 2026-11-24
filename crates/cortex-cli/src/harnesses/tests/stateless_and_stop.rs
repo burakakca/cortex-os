@@ -623,7 +623,9 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
 
     let signed_body = "Signed payment escrow rule.\n";
     let signed_stamp = blake3::hash(signed_body.as_bytes()).to_hex().to_string();
-    let valid_sig = sign_adr_ssh_keygen(&alice_key, "ADR-SIGNED", &signed_stamp)
+    let signed_meta = cortex_core::AdrSignedMetadata { title: "Signed Escrow", ..Default::default() };
+    let bound_digest = cortex_core::adr_frontmatter_bound_digest(&signed_stamp, &signed_meta);
+    let valid_sig = sign_adr_ssh_keygen(&alice_key, "ADR-SIGNED", &bound_digest)
         .expect("ssh-keygen sign")
         .replace('\n', "\\n");
     fs::write(

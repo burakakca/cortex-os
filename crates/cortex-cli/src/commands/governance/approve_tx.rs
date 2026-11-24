@@ -87,19 +87,29 @@ pub(super) fn execute_approve_tx(
         )));
     }
 
-    let approvals = if p.required_quorum > 1 {
+    // Whenever `_genesis/maintainers.toml` is configured, only active-maintainer cryptographic
+    // approvals count, regardless of `required_quorum` (never raw unsigned rows).
+    let approvals = if let Some(reg) = p.registry_opt {
+        if reg.active_count(p.trust_utc) == 0 {
+            return Err((
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                "POLICY_TAMPER_DETECTED: no active maintainers in `_genesis/maintainers.toml`"
+                    .to_string(),
+            ));
+        }
         let rows = list_hitl_approvals_for_mutation(&tx, p.mutation_id)
             .map_err(|e| usage(format!("failed listing approvals: {e}")))?;
         rows.iter()
             .filter(|a| {
                 matches!(a.channel.as_str(), MAINTAINER_SSHSIG_CHANNEL | "webauthn_verified")
-                    && p.registry_opt.is_some_and(|reg| {
-                        reg.maintainers
-                            .iter()
-                            .any(|m| m.id == a.reviewer_id && m.is_active_at(p.trust_utc))
-                    })
+                    && reg
+                        .maintainers
+                        .iter()
+                        .any(|m| m.id == a.reviewer_id && m.is_active_at(p.trust_utc))
             })
             .count()
+    } else if p.required_quorum > 1 {
+        0
     } else {
         count_hitl_approvals_for_mutation(&tx, p.mutation_id)
             .map_err(|e| usage(format!("failed counting approvals: {e}")))?

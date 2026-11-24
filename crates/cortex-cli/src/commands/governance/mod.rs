@@ -11,20 +11,51 @@ pub mod sig_verify;
 pub use approve::{run_approve_cli, run_approve_cli_with_quorum};
 pub use decide::run_decide_cli;
 
-use super::common::{open_local_cli_engine, resolve_workspace_or_cwd};
+use super::common::{open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd};
 use crate::calibrate::{
     build_constitution_from_choices, default_dilemma_choices, parse_dilemma_answers,
     prompt_interactive_dilemmas, write_constitution_yaml,
 };
 use crate::cli::CalibrateArgs;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::is_namespace_within_boundary;
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::{verify_human_tty_presence_for_db, CORTEX_ORIGIN_TRACE_ENV};
-use cortex_core::db::nodes::reject_hitl_mutation;
+use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid, reject_hitl_mutation};
+use cortex_core::MaintainersRegistry;
 use serde_json::json;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+/// Fail closed (`NAMESPACE_BOLA_DENIED`) unless `target_namespace` lies inside the namespace
+/// bound to `workspace`. Local CLI governance commands share one `cortex.sqlite` across
+/// workspaces, so the `--workspace` whose policy is enforced must own the mutated node.
+pub fn ensure_target_within_workspace(workspace: &Path, target_namespace: &str) -> Result<(), String> {
+    let ws_ns = resolve_workspace_namespace(workspace, None);
+    if is_namespace_within_boundary(&ws_ns, target_namespace) {
+        Ok(())
+    } else {
+        Err(format!(
+            "NAMESPACE_BOLA_DENIED: target namespace '{target_namespace}' is outside workspace boundary '{ws_ns}'"
+        ))
+    }
+}
+
+/// Fail closed (`POLICY_TAMPER_DETECTED`) when `_genesis/maintainers.toml` is configured but has
+/// zero active maintainers at `now_iso`; unsigned local approvals must never stand in for them.
+pub fn ensure_registry_has_active_maintainers(
+    registry_opt: Option<&MaintainersRegistry>,
+    now_iso: &str,
+) -> Result<(), String> {
+    match registry_opt {
+        Some(reg) if reg.active_count(now_iso) == 0 => Err(
+            "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` has no active maintainers; refusing governance mutation"
+                .to_string(),
+        ),
+        _ => Ok(()),
+    }
+}
 
 pub fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
     if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
@@ -127,10 +158,13 @@ pub fn run_reject_cli_impl(
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
-    if let Err(e) = resolve_workspace_or_cwd(workspace) {
-        eprintln!("{e}");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-    }
+    let ws = match resolve_workspace_or_cwd(workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
     let engine = match open_local_cli_engine(db) {
         Ok(eng) => eng,
         Err(e) => {
@@ -145,6 +179,20 @@ pub fn run_reject_cli_impl(
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
         }
     };
+
+    let target_ns = get_hitl_mutation_row(&conn, mut_trimmed)
+        .ok()
+        .flatten()
+        .and_then(|row| get_node_by_uid(&conn, &row.target_uid).ok().flatten())
+        .map(|node| node.namespace);
+    let Some(target_ns) = target_ns else {
+        eprintln!("cortex reject: mutation_id '{mut_trimmed}' or its target node not found");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    };
+    if let Err(msg) = ensure_target_within_workspace(&ws, &target_ns) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
 
     let now_iso = monotonic_iso8601_utc();
     match reject_hitl_mutation(&conn, mut_trimmed, &now_iso, reason_trimmed) {

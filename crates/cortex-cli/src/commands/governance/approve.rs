@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 
 use super::approve_tx::{execute_approve_tx, ApproveTxOutcome, ApproveTxParams};
+use super::{ensure_registry_has_active_maintainers, ensure_target_within_workspace};
 use super::sig_verify::{
     canonical_hitl_approve_payload, resolve_sig_material, verify_hitl_approval_sshsig,
     MAINTAINER_SSHSIG_CHANNEL,
@@ -122,6 +123,11 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
         (row, existing)
     };
 
+    if let Err(msg) = ensure_target_within_workspace(&ws, &pre_node.namespace) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
     if pre_row.requested_action == "MODIFY_CONSTITUTIONAL" {
         eprintln!(
             "cortex approve: rejecting payloadless MODIFY_CONSTITUTIONAL mutation '{}'; constitutional changes require an atomic revision payload",
@@ -141,6 +147,10 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
     }
 
     let trust_utc = monotonic_iso8601_utc();
+    if let Err(msg) = ensure_registry_has_active_maintainers(registry_opt.as_ref(), &trust_utc) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let is_high_risk = pre_node.reversibility == Reversibility::OneWayDoor
         || pre_node.epistemic_status == EpistemicStatus::Constitutional;
     let reg_quorum = registry_opt
@@ -188,6 +198,13 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         };
         (verified_id, MAINTAINER_SSHSIG_CHANNEL.to_string(), Some(pem))
+    } else if registry_opt.is_some() {
+        // `_genesis/maintainers.toml` governs this workspace: only active-maintainer
+        // cryptographic approvals count, so an unsigned `/dev/tty` approval is refused.
+        eprintln!(
+            "UNAUTHORIZED_REVIEWER: `_genesis/maintainers.toml` requires a maintainer SSHSIG (`--sig` or `--sign-key`); unsigned approvals are not accepted"
+        );
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     } else {
         (CANONICAL_LOCAL_TTY_REVIEWER.to_string(), verified_channel, None)
     };

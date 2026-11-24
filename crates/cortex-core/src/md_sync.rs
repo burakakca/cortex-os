@@ -6,7 +6,10 @@
 use crate::db::{self, SqlitePool};
 use crate::exocortex::Constitution;
 use crate::ipc_auth::{constant_time_eq, validate_scip_relative_path};
-use crate::maintainers::{find_ancestor_maintainers_nofollow, verify_adr_signature};
+use crate::maintainers::{
+    AdrSignedMetadata, adr_frontmatter_bound_digest, find_ancestor_maintainers_nofollow,
+    verify_adr_signature,
+};
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::retrieval::generate_csprng_nonce_hex;
 use crate::schema::{
@@ -213,6 +216,18 @@ pub struct MdSyncResult {
     pub downgraded_to_provisional: bool,
 }
 
+/// Digest a maintainer `cortex_sig` must cover: the body `stamped_blake3` bound to the ADR's
+/// `title`, `node_type`, `reversibility`, and `sensitivity` frontmatter.
+pub fn adr_frontmatter_signing_digest(fm: &MarkdownFrontmatter, stamped_blake3: &str) -> String {
+    let meta = AdrSignedMetadata {
+        title: fm.title.as_deref().map(str::trim).unwrap_or(""),
+        node_type: fm.node_type.map(|t| t.as_str()).unwrap_or(""),
+        reversibility: fm.reversibility.map(|r| r.as_str()).unwrap_or(""),
+        sensitivity: fm.sensitivity.map(|s| s.as_str()).unwrap_or(""),
+    };
+    adr_frontmatter_bound_digest(stamped_blake3, &meta)
+}
+
 /// Dirty-buffer safe one-way `.md` ingestion (`AC-02.3`, §4.5):
 /// - Strictly `0` writes / truncations / mtime mutations on `md_path`.
 /// - Downgrades unapproved `HUMAN_VERIFIED` or `CONSTITUTIONAL` frontmatter claims to `PROVISIONAL`
@@ -255,11 +270,29 @@ pub fn sync_markdown_file_readonly(
     let claimed = fm.epistemic_status.unwrap_or(EpistemicStatus::Provisional);
     let valid_from = fm
         .valid_from
+        .clone()
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| now_iso.to_string());
 
     let mut conn = cortex_pool.acquire()?;
     let existing_opt = db::get_node_by_uid(&conn, &uid)?;
+    // `uid` lookups are global across the shared `cortex.sqlite`; a Markdown file synced into
+    // `namespace` must never overwrite or promote a node owned by another namespace.
+    if let Some(ex) = existing_opt.as_ref()
+        && ex.namespace != namespace
+    {
+        anyhow::bail!(
+            "NAMESPACE_BOLA_DENIED: uid '{}' belongs to namespace '{}', not '{}'",
+            uid,
+            ex.namespace,
+            namespace
+        );
+    }
+    let is_high_risk = fm.reversibility == Some(Reversibility::OneWayDoor)
+        || existing_opt.as_ref().is_some_and(|ex| {
+            ex.reversibility == Reversibility::OneWayDoor
+                || ex.epistemic_status == EpistemicStatus::Constitutional
+        });
     let has_approved_hitl_for_content = existing_opt.as_ref().is_some_and(|ex| {
         ex.stage_status == StageStatus::Active && ex.title == title && ex.body == body
     }) && match existing_opt.as_ref().map(|ex| ex.epistemic_status) {
@@ -305,14 +338,19 @@ pub fn sync_markdown_file_readonly(
                 if let Some(reg) = find_ancestor_maintainers_nofollow(md_path)? {
                     // `#13`: Always verify revocation cutoff against trusted `now_iso`,
                     // NEVER untrusted YAML frontmatter `stamped_at` or `valid_from`.
+                    // The signature covers the body digest AND security-relevant frontmatter.
+                    let bound = adr_frontmatter_signing_digest(&fm, &stamp_lower);
+                    // A single `cortex_sig` is one approval: it only satisfies 1-of-N.
+                    let required = reg.effective_quorum(is_high_risk, now_iso);
                     verify_adr_signature(
                         &reg,
                         &uid,
-                        &stamp_lower,
+                        &bound,
                         sig_str,
                         fm.cortex_signer.as_deref(),
                         now_iso,
                     )
+                    .filter(|_| required <= 1)
                 } else {
                     None
                 }
@@ -781,6 +819,92 @@ mod tests {
     use crate::maintainers::{format_test_ring_pubkey, sign_adr_test_ring};
     use crate::tensor::DeterministicEmbedder;
 
+    /// Test-ring signature over `(uid, frontmatter-bound digest)` exactly as `md_sync` verifies.
+    fn sign_bound(id: &str, key: &[u8; 32], uid: &str, stamp: &str, fm_yaml: &str) -> String {
+        let fm: MarkdownFrontmatter = from_yaml_str(fm_yaml).expect("parse test frontmatter");
+        sign_adr_test_ring(id, key, uid, &adr_frontmatter_signing_digest(&fm, stamp))
+    }
+
+    #[test]
+    fn md_sync_rejects_cross_namespace_hijack_single_sig_quorum_and_frontmatter_tamper() {
+        let dir = std::env::temp_dir().join(format!("cx_md_c5_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(dir.join("_genesis")).expect("mkdir _genesis");
+        fs::create_dir_all(dir.join("docs/adr")).expect("mkdir docs/adr");
+        let (k_a, k_b) = ([0x71u8; 32], [0x72u8; 32]);
+        fs::write(
+            dir.join("_genesis/maintainers.toml"),
+            format!(
+                "quorum_one_way_door = 2\n[[maintainers]]\nid = \"alice\"\nname = \"A\"\nrole = \"lead\"\npubkey = \"{}\"\n\n[[maintainers]]\nid = \"bob\"\nname = \"B\"\nrole = \"lead\"\npubkey = \"{}\"\n",
+                format_test_ring_pubkey(&k_a),
+                format_test_ring_pubkey(&k_b),
+            ),
+        )
+        .expect("write maintainers");
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(emb.model_id());
+        let constitution = Constitution::default_profile();
+        let sync = |p: &Path, ns: &str, ts: &str| {
+            sync_markdown_file_readonly(p, ns, &constitution, &pool, &rcu, &emb, ts)
+        };
+        let write_signed = |name: &str, uid: &str, signed_fm: &str, file_fm: &str, body: &str| {
+            let stamp = blake3::hash(body.as_bytes()).to_hex().to_string();
+            let sig = sign_bound("alice", &k_a, uid, &stamp, signed_fm);
+            let p = dir.join("docs/adr").join(name);
+            fs::write(
+                &p,
+                format!(
+                    "---\nuid: \"{uid}\"\n{file_fm}epistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp}\"\ncortex_sig: \"{sig}\"\n---\n\n{body}"
+                ),
+            )
+            .expect("write md");
+            p
+        };
+
+        // Vector A: victim-owned PROVISIONAL node cannot be overwritten/promoted from another namespace.
+        let victim_md = dir.join("docs/adr/victim.md");
+        fs::write(&victim_md, "---\nuid: \"ADR-C5-V\"\ntitle: \"Victim\"\n---\n\nVictim body.\n")
+            .expect("write victim");
+        sync(&victim_md, "ws:victim", "2026-11-18T10:00:00Z").expect("seed victim");
+        let fm_two = "title: \"Hijack\"\nreversibility: \"two_way_door\"\n";
+        let hijack = write_signed("hijack.md", "ADR-C5-V", fm_two, fm_two, "Attacker body.\n");
+        let err = sync(&hijack, "ws:attacker", "2026-11-18T11:00:00Z").expect_err("cross-ns denied");
+        assert!(err.to_string().contains("NAMESPACE_BOLA_DENIED"), "{err}");
+        let conn = pool.acquire().expect("conn");
+        let victim = db::get_node_by_uid(&conn, "ADR-C5-V").expect("q").expect("victim");
+        drop(conn);
+        assert_eq!(victim.namespace, "ws:victim");
+        assert_eq!(victim.title, "Victim");
+        assert_eq!(victim.epistemic_status, EpistemicStatus::Provisional);
+        // Positive: the owning namespace may still promote with a valid 1-of-N two_way_door signature.
+        let own = sync(&hijack, "ws:victim", "2026-11-18T11:00:00Z").expect("own ns sync");
+        assert_eq!(own.node.epistemic_status, EpistemicStatus::HumanVerified);
+
+        // Vector B1: a single signature cannot satisfy `quorum_one_way_door = 2`.
+        let fm_owd = "title: \"OWD\"\nreversibility: \"one_way_door\"\n";
+        let owd = write_signed("owd.md", "ADR-C5-OWD", fm_owd, fm_owd, "One way.\n");
+        let r_owd = sync(&owd, "ws:victim", "2026-11-18T12:00:00Z").expect("sync owd");
+        assert_eq!(r_owd.effective_epistemic_status, EpistemicStatus::Provisional);
+        assert!(r_owd.downgraded_to_provisional);
+
+        // Vector B2: post-signing frontmatter edits (sensitivity/node_type/title) invalidate cortex_sig.
+        let fm_signed = "title: \"Orig\"\nreversibility: \"two_way_door\"\nsensitivity: \"local_only\"\n";
+        let fm_tampered =
+            "title: \"TAMPERED\"\nnode_type: \"AXIOM\"\nreversibility: \"two_way_door\"\nsensitivity: \"public\"\n";
+        let tampered = write_signed("tamper.md", "ADR-C5-T", fm_signed, fm_tampered, "Body T.\n");
+        let r_t = sync(&tampered, "ws:victim", "2026-11-18T12:00:00Z").expect("sync tampered");
+        assert_eq!(r_t.effective_epistemic_status, EpistemicStatus::Provisional);
+        assert!(r_t.downgraded_to_provisional);
+        let intact = write_signed("intact.md", "ADR-C5-I", fm_signed, fm_signed, "Body I.\n");
+        let r_i = sync(&intact, "ws:victim", "2026-11-18T12:00:00Z").expect("sync intact");
+        assert_eq!(r_i.effective_epistemic_status, EpistemicStatus::HumanVerified);
+        assert_eq!(r_i.node.sensitivity, Sensitivity::LocalOnly);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn accepts_maintainer_signed_adr_as_human_verified_and_quarantines_unsigned_pr_adr() {
         let dir = std::env::temp_dir().join(format!("cx_md_maint_{}", std::process::id()));
@@ -798,7 +922,7 @@ mod tests {
 
         let body_text = "All outbound RPC calls must propagate W3C traceparent headers.";
         let stamp_hex = blake3::hash(body_text.as_bytes()).to_hex().to_string();
-        let sig = sign_adr_test_ring("lead-eng", &key_lead, "ADR-050", &stamp_hex);
+        let sig = sign_bound("lead-eng", &key_lead, "ADR-050", &stamp_hex, "title: \"W3C Traceparent\"\n");
 
         let signed_md = dir.join("docs/adr/050-trace.md");
         fs::write(
@@ -876,7 +1000,7 @@ mod tests {
         // `#04`: Trailing newline digest matches `cortex-cli/src/adr.rs` (`trim_start_matches(['\r', '\n'])`).
         let body_with_nl = "# ADR-060\n\nAll DB writes must use WAL transactions.\n";
         let cli_style_stamp = blake3::hash(body_with_nl.as_bytes()).to_hex().to_string();
-        let sig_active = sign_adr_test_ring("active-lead", &key_active, "ADR-060", &cli_style_stamp);
+        let sig_active = sign_bound("active-lead", &key_active, "ADR-060", &cli_style_stamp, "title: \"WAL Transactions\"\n");
         let nl_md = dir.join("docs/adr/060-wal.md");
         let nl_raw = format!(
             "---\nuid: \"ADR-060\"\ntitle: \"WAL Transactions\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{cli_style_stamp}\"\ncortex_sig: \"{sig_active}\"\n---\n\n{body_with_nl}"
@@ -900,7 +1024,7 @@ mod tests {
         // `#13`: Revoked key with attacker-backdated `stamped_at` & `valid_from` MUST be rejected at trusted `now_iso`.
         let rev_body = "Revoked signer claim.\n";
         let rev_stamp = blake3::hash(rev_body.as_bytes()).to_hex().to_string();
-        let rev_sig = sign_adr_test_ring("revoked-lead", &key_revoked, "ADR-061", &rev_stamp);
+        let rev_sig = sign_bound("revoked-lead", &key_revoked, "ADR-061", &rev_stamp, "title: \"Backdated Revoked\"\n");
         let rev_md = dir.join("docs/adr/061-revoked.md");
         fs::write(
             &rev_md,
@@ -1017,7 +1141,7 @@ mod tests {
         // Now maintainer signs the updated body -> `#16` TX records+approves `PROMOTE_TEACH_RULE` and promotes cleanly!
         let signed_body = "Maintainer approved body.\n";
         let signed_stamp = blake3::hash(signed_body.as_bytes()).to_hex().to_string();
-        let signed_sig = sign_adr_test_ring("active-lead", &key_active, "ADR-062", &signed_stamp);
+        let signed_sig = sign_bound("active-lead", &key_active, "ADR-062", &signed_stamp, "title: \"Verified Rule\"\n");
         fs::write(
             &prov_md,
             format!(

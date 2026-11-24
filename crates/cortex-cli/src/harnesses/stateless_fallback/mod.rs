@@ -120,7 +120,7 @@ fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Opt
     let sens = parsed.frontmatter.sensitivity.unwrap_or(Sensitivity::Shareable);
     if sens == Sensitivity::LocalOnly { return None; } // Fail-closed `cloud_llm` privacy wall.
 
-    let uid = parsed.frontmatter.uid.filter(|s| !s.trim().is_empty())
+    let uid = parsed.frontmatter.uid.clone().filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| format!("ADR-{}", fallback_stem.to_ascii_uppercase()));
 
     // Fail closed (`#39`): EVERY `HUMAN_VERIFIED` Markdown ADR in stateless offline recall MUST
@@ -139,10 +139,11 @@ fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Opt
         .map(str::trim)
         .filter(|s| !s.is_empty())?;
     let now_iso = monotonic_iso8601_utc();
+    let bound_digest = cortex_core::adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp_lower);
     verify_adr_signature(
         &reg,
         &uid,
-        &stamp_lower,
+        &bound_digest,
         sig,
         parsed.frontmatter.cortex_signer.as_deref(),
         &now_iso,

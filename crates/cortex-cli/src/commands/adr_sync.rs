@@ -72,10 +72,12 @@ pub(super) fn sync_and_approve_locally_stamped_adr_with_policy(
         parsed.frontmatter.cortex_sig.as_deref().map(str::trim).filter(|s| !s.is_empty()),
     ) {
         (Some(reg), Some(sig)) => {
+            let bound_digest =
+                cortex_core::adr_frontmatter_signing_digest(&parsed.frontmatter, &body_hash);
             if let Some(signer_id) = verify_adr_signature(
                 reg,
                 &synced.node.uid,
-                &body_hash,
+                &bound_digest,
                 sig,
                 parsed.frontmatter.cortex_signer.as_deref(),
                 now_iso,

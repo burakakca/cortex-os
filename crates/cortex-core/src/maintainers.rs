@@ -43,6 +43,107 @@ pub const TEST_RING_SIG_PREFIX: &str = "test-blake3-sig-v1:";
 
 static SSHSIG_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
+/// Quorum returned by [`MaintainersRegistry::effective_quorum`] when a configured registry has
+/// zero active maintainers: no approval count can reach it, so promotion fails closed.
+pub const UNSATISFIABLE_QUORUM: usize = usize::MAX;
+
+/// Allowlisted absolute locations of the system `ssh-keygen`. Ambient `PATH` is never consulted.
+pub const TRUSTED_SSH_KEYGEN_PATHS: &[&str] = &["/usr/bin/ssh-keygen", "/bin/ssh-keygen"];
+
+/// Validate that `candidate` is a root-owned, non-symlink regular file that is not group/world
+/// writable, inside a root-owned directory that is not group/world writable.
+pub fn validate_trusted_system_binary(candidate: &Path) -> io::Result<()> {
+    use std::os::unix::fs::MetadataExt;
+    if !candidate.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "trusted binary path must be absolute",
+        ));
+    }
+    let meta = fs::symlink_metadata(candidate)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular non-symlink file", candidate.display()),
+        ));
+    }
+    if meta.uid() != 0 || meta.mode() & 0o022 != 0 || meta.mode() & 0o111 == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be root-owned, executable, and not group/world writable",
+                candidate.display()
+            ),
+        ));
+    }
+    let parent = candidate.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::PermissionDenied, "trusted binary has no parent")
+    })?;
+    let pmeta = fs::metadata(parent)?;
+    if pmeta.uid() != 0 || pmeta.mode() & 0o022 != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a root-owned directory that is not group/world writable",
+                parent.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the first allowlisted, verified system `ssh-keygen` (never via `PATH`).
+pub fn resolve_trusted_ssh_keygen_in(candidates: &[&str]) -> io::Result<PathBuf> {
+    let mut last_err = None;
+    for c in candidates {
+        let p = Path::new(c);
+        match validate_trusted_system_binary(p) {
+            Ok(()) => return Ok(p.to_path_buf()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(io::ErrorKind::NotFound, "no trusted ssh-keygen candidate")
+    }))
+}
+
+/// Build a `Command` for the verified absolute system `ssh-keygen` with a scrubbed `PATH`.
+pub fn trusted_ssh_keygen_command() -> io::Result<Command> {
+    let bin = resolve_trusted_ssh_keygen_in(TRUSTED_SSH_KEYGEN_PATHS)?;
+    let mut cmd = Command::new(bin);
+    cmd.env("PATH", "/usr/bin:/bin");
+    Ok(cmd)
+}
+
+/// Create an exclusive (`create`, never `recursive`) `0700` scratch directory with a CSPRNG
+/// name under the system temp dir for SSHSIG verification material.
+pub fn create_private_sshsig_tmp_dir(prefix: &str) -> io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let nonce = crate::retrieval::generate_csprng_nonce_hex()?;
+        let seq = SSHSIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("{prefix}_{nonce}_{seq}"));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&dir)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        "sshsig scratch dir is not a real directory",
+                    ));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "failed creating unique sshsig scratch dir",
+    ))
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MaintainerEntry {
     pub id: String,
@@ -318,9 +419,21 @@ impl MaintainersRegistry {
         })
     }
 
+    /// Number of maintainers whose keys are active (not revoked) at `now_iso`.
+    pub fn active_count(&self, now_iso: &str) -> usize {
+        self.maintainers.iter().filter(|m| m.is_active_at(now_iso)).count()
+    }
+
     /// Return the effective M-of-N HITL quorum required at `now_iso`.
+    ///
+    /// Fails closed: when a registry is configured but has zero active maintainers, the
+    /// returned quorum is [`UNSATISFIABLE_QUORUM`] so no approval count can ever satisfy it
+    /// (never silently dropping to an unsigned 1-of-N).
     pub fn effective_quorum(&self, is_high_risk: bool, now_iso: &str) -> usize {
-        let active = self.maintainers.iter().filter(|m| m.is_active_at(now_iso)).count();
+        let active = self.active_count(now_iso);
+        if active == 0 {
+            return UNSATISFIABLE_QUORUM;
+        }
         if !is_high_risk {
             self.quorum_two_way_door.unwrap_or(1).max(1)
         } else if let Some(q) = self.quorum_one_way_door {
@@ -431,6 +544,40 @@ pub fn canonical_adr_signing_payload(uid: &str, stamped_blake3: &str) -> String 
     )
 }
 
+/// Security-relevant ADR frontmatter attributes that a maintainer signature must cover in
+/// addition to the body digest (absent attributes are bound as empty strings).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AdrSignedMetadata<'a> {
+    pub title: &'a str,
+    pub node_type: &'a str,
+    pub reversibility: &'a str,
+    pub sensitivity: &'a str,
+}
+
+/// Domain-separated BLAKE3 digest binding the ADR body digest (`stamped_blake3`) to its
+/// `title`, `node_type`, `reversibility`, and `sensitivity` frontmatter. ADR signatures are
+/// produced and verified over `(uid, adr_frontmatter_bound_digest(..))`, so editing any bound
+/// attribute after signing invalidates `cortex_sig`.
+pub fn adr_frontmatter_bound_digest(stamped_blake3: &str, meta: &AdrSignedMetadata<'_>) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(b"cortex-adr-frontmatter-v2\n");
+    for (k, v) in [
+        ("stamped_blake3", stamped_blake3.trim().to_ascii_lowercase()),
+        ("title", meta.title.trim().to_string()),
+        ("node_type", meta.node_type.trim().to_string()),
+        ("reversibility", meta.reversibility.trim().to_string()),
+        ("sensitivity", meta.sensitivity.trim().to_string()),
+    ] {
+        h.update(k.as_bytes());
+        h.update(b"=");
+        h.update(v.len().to_string().as_bytes());
+        h.update(b":");
+        h.update(v.as_bytes());
+        h.update(b"\n");
+    }
+    h.finalize().to_hex().to_string()
+}
+
 #[cfg(test)]
 fn hex_encode(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
@@ -448,7 +595,7 @@ fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
         return None;
     }
     let mut out = [0u8; 32];
-    for (i, chunk) in hex.as_bytes().chunks_exact(2).enumerate() {
+    for (i, chunk) in hex.as_bytes().as_chunks::<2>().0.iter().enumerate() {
         let s = std::str::from_utf8(chunk).ok()?;
         out[i] = u8::from_str_radix(s, 16).ok()?;
     }
@@ -484,7 +631,7 @@ pub fn sign_adr_ssh_keygen(
     stamped_blake3: &str,
 ) -> io::Result<String> {
     let payload = canonical_adr_signing_payload(uid, stamped_blake3);
-    let mut child = Command::new("ssh-keygen")
+    let mut child = trusted_ssh_keygen_command()?
         .args(["-Y", "sign", "-q", "-f"])
         .arg(privkey_path)
         .args(["-n", CORTEX_SSHSIG_NAMESPACE])
@@ -539,10 +686,10 @@ pub fn verify_adr_signature(
     #[cfg(test)]
     if let Some(rest) = sig_trimmed.strip_prefix(TEST_RING_SIG_PREFIX) {
         let (sig_id, mac_hex) = rest.split_once(':')?;
-        if let Some(h) = hint_opt {
-            if h != sig_id {
-                return None;
-            }
+        if let Some(h) = hint_opt
+            && h != sig_id
+        {
+            return None;
         }
         let m = registry
             .maintainers
@@ -585,13 +732,7 @@ pub fn verify_adr_signature(
         return None;
     }
 
-    let seq = SSHSIG_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!("cx_sshsig_{}_{seq}", std::process::id()));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&tmp_dir)
-        .ok()?;
+    let tmp_dir = create_private_sshsig_tmp_dir("cx_sshsig").ok()?;
     let _guard = ScopedSigVerifyDir(tmp_dir.clone());
 
     let allowed_path = tmp_dir.join("allowed_signers");
@@ -624,7 +765,10 @@ pub fn verify_adr_signature(
         .ok()?;
 
     for (m, _, _) in candidates {
-        let child_res = Command::new("ssh-keygen")
+        let Ok(mut keygen) = trusted_ssh_keygen_command() else {
+            return None;
+        };
+        let child_res = keygen
             .args(["-Y", "verify", "-f"])
             .arg(&allowed_path)
             .args(["-I", &m.id, "-n", CORTEX_SSHSIG_NAMESPACE, "-s"])
@@ -803,6 +947,64 @@ mod tests {
                 .is_none()
         );
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn effective_quorum_fails_closed_when_every_maintainer_is_revoked() {
+        let base = "[[maintainers]]\nid = \"alice\"\npubkey = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA\"\n";
+        let all_revoked = MaintainersRegistry::from_toml_str(&format!(
+            "{base}revoked_after = \"2025-01-01\"\n"
+        ))
+        .expect("parse revoked");
+        let now = "2026-11-19T12:00:00Z";
+        assert_eq!(all_revoked.active_count(now), 0);
+        assert_eq!(all_revoked.effective_quorum(true, now), UNSATISFIABLE_QUORUM);
+        assert_eq!(all_revoked.effective_quorum(false, now), UNSATISFIABLE_QUORUM);
+        let explicit = MaintainersRegistry::from_toml_str(&format!(
+            "quorum_one_way_door = 1\nquorum_two_way_door = 1\n{base}revoked_after = \"2025-01-01\"\n"
+        ))
+        .expect("parse explicit");
+        assert_eq!(explicit.effective_quorum(true, now), UNSATISFIABLE_QUORUM);
+        // Positive: one active maintainer keeps the configured 1-of-N quorum.
+        let active = MaintainersRegistry::from_toml_str(base).expect("parse active");
+        assert_eq!(active.active_count(now), 1);
+        assert_eq!(active.effective_quorum(true, now), 1);
+        assert_eq!(active.effective_quorum(false, now), 1);
+    }
+
+    #[test]
+    fn trusted_ssh_keygen_ignores_path_and_rejects_untrusted_binaries() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = std::env::temp_dir().join(format!("cx_trusted_kg_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let fake = tmp.join("ssh-keygen");
+        fs::write(&fake, "#!/bin/sh\nexit 0\n").expect("write fake");
+        fs::set_permissions(&fake, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let fake_str = fake.to_string_lossy().into_owned();
+        // Negative: user-owned shadow binaries, relative names, and symlinks are rejected.
+        assert!(validate_trusted_system_binary(&fake).is_err());
+        assert!(resolve_trusted_ssh_keygen_in(&[fake_str.as_str()]).is_err());
+        assert!(resolve_trusted_ssh_keygen_in(&["ssh-keygen"]).is_err());
+        let link = tmp.join("ssh-keygen-link");
+        std::os::unix::fs::symlink("/usr/bin/ssh-keygen", &link).expect("symlink");
+        assert!(validate_trusted_system_binary(&link).is_err());
+        // Positive: the allowlisted system binary resolves to an absolute path, never via PATH.
+        if let Ok(p) = resolve_trusted_ssh_keygen_in(TRUSTED_SSH_KEYGEN_PATHS) {
+            assert!(p.is_absolute());
+            assert!(TRUSTED_SSH_KEYGEN_PATHS.contains(&p.to_string_lossy().as_ref()));
+            let cmd = trusted_ssh_keygen_command().expect("trusted command");
+            assert_eq!(Path::new(cmd.get_program()), p.as_path());
+        }
+        // Scratch dirs are exclusive 0700 CSPRNG-named directories.
+        let d1 = create_private_sshsig_tmp_dir("cx_t_sshsig").expect("dir1");
+        let d2 = create_private_sshsig_tmp_dir("cx_t_sshsig").expect("dir2");
+        assert_ne!(d1, d2);
+        let mode = fs::symlink_metadata(&d1).expect("meta").permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700);
+        let _ = fs::remove_dir_all(&d1);
+        let _ = fs::remove_dir_all(&d2);
         let _ = fs::remove_dir_all(&tmp);
     }
 }

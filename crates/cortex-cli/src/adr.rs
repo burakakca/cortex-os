@@ -302,7 +302,19 @@ pub fn stamp_markdown_document_with_sig(
             serde_yaml::Value::String(s_id.to_string()),
         );
     }
-    if let Some(sig) = compute_optional_adr_signature(&uid, &body_hash, signer, sign_key)? {
+    // Sign the body digest bound to the security-relevant frontmatter (`title`, `node_type`,
+    // `reversibility`, `sensitivity`), canonicalized exactly as `md_sync` will parse it.
+    let unsigned_yaml = serde_yaml::to_string(&map)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let unsigned_rendered = format!(
+        "---\n{}\n---\n\n{canonical_body}\n",
+        unsigned_yaml.strip_prefix("---\n").unwrap_or(&unsigned_yaml).trim_end()
+    );
+    let unsigned_parsed = cortex_core::parse_markdown_adr(&unsigned_rendered)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let bound_digest =
+        cortex_core::adr_frontmatter_signing_digest(&unsigned_parsed.frontmatter, &body_hash);
+    if let Some(sig) = compute_optional_adr_signature(&uid, &bound_digest, signer, sign_key)? {
         map.insert(
             serde_yaml::Value::String("cortex_sig".to_string()),
             serde_yaml::Value::String(sig),

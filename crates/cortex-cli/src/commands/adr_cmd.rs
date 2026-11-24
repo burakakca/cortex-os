@@ -7,6 +7,7 @@ pub use super::adr_sync::sync_and_approve_locally_stamped_adr;
 
 use super::adr_sync::sync_and_approve_locally_stamped_adr_with_policy;
 use super::common::{open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd};
+use super::governance::{ensure_registry_has_active_maintainers, ensure_target_within_workspace};
 use crate::adr::stamp_staged_adr_files_with_sig;
 use crate::cli::{AdrArgs, AdrSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -263,6 +264,22 @@ fn run_adr_adopt_cli(
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    if let Err(msg) = ensure_registry_has_active_maintainers(reg_opt.as_ref(), &now_iso) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    let target_ns_opt = engine
+        .cortex_pool()
+        .acquire()
+        .ok()
+        .and_then(|c| cortex_core::db::get_node_by_uid(&c, &target_uid).ok().flatten())
+        .map(|n| n.namespace);
+    if let Some(target_ns) = target_ns_opt
+        && let Err(msg) = ensure_target_within_workspace(&ws, &target_ns)
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
 
     let adopt_res = (|| -> Result<cortex_core::NodeRecord, String> {
         let mut conn = engine.cortex_pool().acquire().map_err(|e| e.to_string())?;
@@ -273,6 +290,7 @@ fn run_adr_adopt_cli(
             let existing = cortex_core::db::get_node_by_uid(&tx, &target_uid)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| format!("ADR node '{target_uid}' not found"))?;
+            ensure_target_within_workspace(&ws, &existing.namespace)?;
             let promo_ts = monotonic_iso8601_after(&existing.valid_from);
             let mut_id = format!("HITL-ADOPT-{}", short_nonce_hex());
 
@@ -302,7 +320,9 @@ fn run_adr_adopt_cli(
                     &promo_ts,
                 )
                 .map_err(|e| e.to_string())?;
-                if req_quorum > 1 {
+                // A configured registry only counts maintainer SSHSIG approvals, so the
+                // unsigned `/dev/tty` approval above can only stage the mutation.
+                if req_quorum > 1 || reg_opt.is_some() {
                     tx.commit().map_err(|e| e.to_string())?;
                     (existing, promo_ts, false)
                 } else {
@@ -416,6 +436,14 @@ fn run_adr_revoke_cli(
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    // Fail closed on any `_genesis/maintainers.toml` tamper/parse error.
+    let reg_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
     let engine = match open_local_cli_engine(explicit_db) {
         Ok(eng) => eng,
         Err(e) => {
@@ -425,6 +453,10 @@ fn run_adr_revoke_cli(
     };
     let ns = resolve_workspace_namespace(&ws, None);
     let now_iso = monotonic_iso8601_utc();
+    if let Err(msg) = ensure_registry_has_active_maintainers(reg_opt.as_ref(), &now_iso) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let target_uid = match resolve_uid_or_md_path(&engine, &ws, &ns, &uid_or_path, &now_iso) {
         Ok(u) => u,
         Err(e) => {
@@ -443,8 +475,27 @@ fn run_adr_revoke_cli(
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     };
 
+    if let Err(msg) = ensure_target_within_workspace(&ws, &existing.namespace) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
     let rev_ts = monotonic_iso8601_after(&existing.valid_from);
     let mut_id = format!("HITL-REV-{}", short_nonce_hex());
+    if let Some(reg) = reg_opt.as_ref() {
+        let is_high_risk = existing.reversibility == Reversibility::OneWayDoor
+            || existing.epistemic_status == EpistemicStatus::Constitutional;
+        let required_quorum = reg.effective_quorum(is_high_risk, &now_iso);
+        return stage_pending_adr_revoke(
+            &engine,
+            &existing,
+            &mut_id,
+            &reason,
+            &rev_ts,
+            required_quorum,
+            emit_json,
+        );
+    }
     match engine.deprecate_node_with_approval(
         &mut_id,
         &target_uid,
@@ -481,4 +532,57 @@ fn run_adr_revoke_cli(
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
     }
+}
+
+/// Stage (never apply) a `PENDING` `DEPRECATE` HITL mutation for `cortex adr revoke` in a
+/// workspace governed by `_genesis/maintainers.toml`; maintainers complete it via
+/// `cortex approve --sig` until the M-of-N quorum is met.
+fn stage_pending_adr_revoke(
+    engine: &CortexEngine,
+    existing: &cortex_core::NodeRecord,
+    mut_id: &str,
+    reason: &str,
+    rev_ts: &str,
+    required_quorum: usize,
+    emit_json: bool,
+) -> ExitCode {
+    let staged = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| e.to_string())
+        .and_then(|conn| {
+            cortex_core::db::request_hitl_mutation(
+                &conn,
+                mut_id,
+                &existing.uid,
+                existing.rev_seq,
+                HitlAction::Deprecate,
+                "local_human_adr_revoke",
+                reason,
+                rev_ts,
+            )
+            .map_err(|e| e.to_string())
+        });
+    if let Err(e) = staged {
+        eprintln!("cortex adr revoke failed staging HITL mutation: {e}");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if emit_json {
+        println!(
+            "{}",
+            json!({
+                "status": "quorum_pending",
+                "uid": existing.uid,
+                "stage_status": existing.stage_status.as_str(),
+                "mutation_id": mut_id,
+                "required_quorum": required_quorum,
+            })
+        );
+    } else {
+        println!(
+            "cortex adr revoke: staged {} for {} (quorum_pending, required_quorum={}); approve with `cortex approve {} --sig`",
+            mut_id, existing.uid, required_quorum, mut_id
+        );
+    }
+    ExitCode::from(EXIT_OK)
 }

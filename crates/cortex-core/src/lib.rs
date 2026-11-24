@@ -159,7 +159,8 @@ pub use ipc_auth::{
     verify_hello_handshake,
 };
 pub use maintainers::{
-    CORTEX_SSHSIG_NAMESPACE, MAX_MAINTAINERS_TOML_BYTES, MaintainerEntry, MaintainersRegistry,
+    AdrSignedMetadata, CORTEX_SSHSIG_NAMESPACE, MAX_MAINTAINERS_TOML_BYTES, MaintainerEntry,
+    MaintainersRegistry, UNSATISFIABLE_QUORUM, adr_frontmatter_bound_digest,
     canonical_adr_signing_payload, find_ancestor_maintainers_nofollow, sign_adr_ssh_keygen,
     verify_adr_signature,
 };
@@ -169,7 +170,7 @@ pub use maintainers::{
 };
 pub use md_sync::{
     AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
-    parse_markdown_adr, stamp_staged_adr_files, sync_markdown_dir_readonly,
+    adr_frontmatter_signing_digest, parse_markdown_adr, stamp_staged_adr_files, sync_markdown_dir_readonly,
     sync_markdown_file_readonly,
 };
 pub use orchestrate_core::{

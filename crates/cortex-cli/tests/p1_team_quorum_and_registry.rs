@@ -69,6 +69,10 @@ fn run_cortex_pty_output(args: &[&str]) -> std::process::Output {
     pty_helper::run_with_pty_pin(&mut cmd)
 }
 
+fn exit_of(out: &std::process::Output) -> ExitCode {
+    ExitCode::from(out.status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(255))
+}
+
 fn run_cortex_pty(args: &[&str]) -> ExitCode {
     let out = run_cortex_pty_output(args);
     ExitCode::from(out.status.code().and_then(|c| u8::try_from(c).ok()).unwrap_or(255))
@@ -104,6 +108,8 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
          [[maintainers]]\nid = \"charlie\"\nname = \"Charlie\"\nrole = \"maintainer\"\npubkey = \"{pub_charlie}\"\nrevoked_after = \"2025-01-01\"\n",
     );
     fs::write(ws.join("_genesis/maintainers.toml"), &maintainers_toml).expect("write maintainers");
+    // Governance commands bind targets to the `--workspace` namespace (NAMESPACE_BOLA_DENIED otherwise).
+    let ws_ns = cortex_cli::commands::common::resolve_workspace_namespace(&ws, None);
 
     let reg = MaintainersRegistry::from_toml_str(&maintainers_toml).expect("parse maintainers");
     assert_eq!(reg.effective_quorum(false, "2026-11-19T12:00:00Z"), 1);
@@ -137,7 +143,7 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
                 title: "Enforce mTLS on internal gRPC",
                 body: "All internal gRPC services must enforce mTLS client certificates.",
                 reversibility: Reversibility::OneWayDoor,
-                namespace: "ns-quorum",
+                namespace: &ws_ns,
                 actor: "agent-draft",
                 now_iso: "2026-11-19T10:00:00Z",
                 origin_trace_id: None,
@@ -234,8 +240,8 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
     ]);
     assert_eq!(code_revoked, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
 
-    // Unauthenticated `/dev/tty` call (`--reviewer bob` without `--sig`/`--sign-key`) CANNOT
-    // satisfy the 2nd maintainer seat on `required_quorum = 2`!
+    // Unauthenticated `/dev/tty` call (`--reviewer bob` without `--sig`/`--sign-key`) is refused
+    // outright (`UNAUTHORIZED_REVIEWER`, EXIT 78) whenever `_genesis/maintainers.toml` exists.
     let out_unauth_2nd = run_cortex_pty_output(&[
         "approve",
         &taught.mutation_id,
@@ -249,12 +255,8 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
         &db_str,
         "--json",
     ]);
-    assert!(out_unauth_2nd.status.success());
-    let unauth_2nd_val: Value =
-        serde_json::from_slice(&out_unauth_2nd.stdout).expect("parse unauth 2nd json");
-    assert_eq!(unauth_2nd_val["status"], "quorum_pending");
-    assert_eq!(unauth_2nd_val["reviewer"], "local_human_tty");
-    assert_eq!(unauth_2nd_val["approvals"], 1);
+    assert_eq!(exit_of(&out_unauth_2nd), ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+    assert!(String::from_utf8_lossy(&out_unauth_2nd.stderr).contains("UNAUTHORIZED_REVIEWER"));
 
     // 2nd distinct verified maintainer (`bob` via pre-computed `--sig <sig_file>`):
     // 2/2 verified maintainers -> quorum satisfied, promoted to `HUMAN_VERIFIED`!
@@ -319,7 +321,7 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
                 title: "Bad speculative rule",
                 body: "Disable timeouts on batch jobs.",
                 reversibility: Reversibility::TwoWayDoor,
-                namespace: "ns-quorum",
+                namespace: &ws_ns,
                 actor: "agent-draft",
                 now_iso: "2026-11-19T11:00:00Z",
                 origin_trace_id: None,
@@ -404,6 +406,8 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
         gen_pub("b2_ed25519"),
     );
     fs::write(ws.join("_genesis/maintainers.toml"), &maintainers_toml).unwrap();
+    let ws_ns = cortex_cli::commands::common::resolve_workspace_namespace(&ws, None);
+    let alice_key_str = tmp.path().join("a2_ed25519").to_string_lossy().into_owned();
 
     let db_path = tmp.path().join("db/cortex.sqlite");
     fs::create_dir_all(tmp.path().join("db")).unwrap();
@@ -418,7 +422,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
             title: "One-way door payment rail",
             body: "Immutable settlement rule.",
             reversibility: Reversibility::OneWayDoor,
-            namespace: "ns-sec",
+            namespace: &ws_ns,
             actor: "agent",
             now_iso: "2026-11-19T10:00:00Z",
             origin_trace_id: None,
@@ -436,10 +440,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
         &db_str,
         "--json",
     ]);
-    assert!(forge1.status.success());
-    let f1_val: Value = serde_json::from_slice(&forge1.stdout).unwrap();
-    assert_eq!(f1_val["status"], "quorum_pending");
-    assert_eq!(f1_val["reviewer"], "local_human_tty");
+    assert_eq!(exit_of(&forge1), ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
 
     let forge2 = run_cortex_pty(&[
         "approve",
@@ -452,7 +453,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
         &db_str,
         "--json",
     ]);
-    assert_eq!(forge2, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+    assert_eq!(forge2, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
     {
         let pool = cortex_core::SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
         let conn = pool.acquire().unwrap();
@@ -488,7 +489,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
             title: "Two-way default local rule",
             body: "Must remain local_only unless --sensitivity shareable is passed.",
             reversibility: Reversibility::TwoWayDoor,
-            namespace: "ns-sec",
+            namespace: &ws_ns,
             actor: "agent",
             now_iso: "2026-11-19T10:05:00Z",
             origin_trace_id: None,
@@ -498,6 +499,8 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
     let app_def_out = run_cortex_pty_output(&[
         "approve",
         &mut_two_way.mutation_id,
+        "--sign-key",
+        &alice_key_str,
         "--workspace",
         &ws_str,
         "--db",
@@ -517,7 +520,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
             &conn,
             &NewNode {
                 uid: "AX-CONST-41".to_string(),
-                namespace: "ns-sec".to_string(),
+                namespace: ws_ns.clone(),
                 node_type: NodeType::Axiom,
                 title: "Immutable Axiom".to_string(),
                 body: "Original constitutional body.".to_string(),
@@ -548,7 +551,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
             &conn,
             &NewNode {
                 uid: "PROV-ARCH-41".to_string(),
-                namespace: "ns-sec".to_string(),
+                namespace: ws_ns.clone(),
                 node_type: NodeType::Rule,
                 title: "Stale provisional".to_string(),
                 body: "Candidate for archive.".to_string(),
@@ -599,6 +602,8 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
     let arch_out = run_cortex_pty_output(&[
         "approve",
         "MUT-ARCH-41",
+        "--sign-key",
+        &alice_key_str,
         "--workspace",
         &ws_str,
         "--db",

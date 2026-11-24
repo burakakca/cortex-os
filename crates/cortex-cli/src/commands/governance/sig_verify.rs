@@ -4,13 +4,15 @@
 
 use crate::commands::common::read_nofollow_utf8_with_tamper_code;
 use crate::exit_codes::CanonicalExitCode;
-use crate::xml_envelope::generate_csprng_nonce_128;
-use cortex_core::maintainers::{parse_canonical_ssh_pubkey, MaintainerEntry, MaintainersRegistry};
+use cortex_core::maintainers::{
+    create_private_sshsig_tmp_dir, parse_canonical_ssh_pubkey, trusted_ssh_keygen_command,
+    MaintainerEntry, MaintainersRegistry,
+};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitCode, Stdio};
+use std::process::{ExitCode, Stdio};
 
 pub const CORTEX_HITL_APPROVE_NAMESPACE: &str = "cortex-hitl-approve-v1";
 pub const MAINTAINER_SSHSIG_CHANNEL: &str = "maintainer_sshsig";
@@ -67,7 +69,13 @@ pub fn sign_hitl_approval_ssh_keygen(
         })?;
     drop(f);
 
-    let mut child = Command::new("ssh-keygen")
+    let mut keygen = trusted_ssh_keygen_command().map_err(|e| {
+        (
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            format!("POLICY_TAMPER_DETECTED: no trusted system `ssh-keygen`: {e}"),
+        )
+    })?;
+    let mut child = keygen
         .args(["-Y", "sign", "-q", "-f"])
         .arg(privkey_path)
         .args(["-n", CORTEX_HITL_APPROVE_NAMESPACE])
@@ -177,17 +185,7 @@ pub fn verify_hitl_approval_sshsig(
         return None;
     }
 
-    let nonce = generate_csprng_nonce_128().ok()?;
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "cx_hitl_sig_{}_{}",
-        std::process::id(),
-        &nonce[..16]
-    ));
-    fs::DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(&tmp_dir)
-        .ok()?;
+    let tmp_dir = create_private_sshsig_tmp_dir("cx_hitl_sig").ok()?;
     let _guard = ScopedVerifyDir(tmp_dir.clone());
 
     let allowed_path = tmp_dir.join("allowed_signers");
@@ -220,7 +218,10 @@ pub fn verify_hitl_approval_sshsig(
         .ok()?;
 
     for (m, _, _) in candidates {
-        let Ok(mut child) = Command::new("ssh-keygen")
+        let Ok(mut keygen) = trusted_ssh_keygen_command() else {
+            return None;
+        };
+        let Ok(mut child) = keygen
             .args(["-Y", "verify", "-f"])
             .arg(&allowed_path)
             .args(["-I", &m.id, "-n", CORTEX_HITL_APPROVE_NAMESPACE, "-s"])
