@@ -256,6 +256,95 @@ pub struct AdoptReport {
     pub git_commit_guidance: Option<String>,
 }
 
+/// An unsealed `PROVISIONAL` ADR discovered in `docs/adr/*.md` or `_cortex/decisions/*.md`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingProvisionalAdr {
+    pub path: String,
+    pub reason: String,
+    pub remediation: String,
+}
+
+const MAX_ADR_SCAN_BYTES: u64 = 512 * 1024;
+
+/// Strictly read-only, `O_NOFOLLOW` scan of `docs/adr/*.md` and `_cortex/decisions/*.md` for
+/// unsealed `PROVISIONAL` ADRs (files with `epistemic_status: PROVISIONAL` or missing
+/// `stamped_blake3`/`body_blake3`). Never fails CI or mutates disk.
+pub fn scan_pending_provisional_adrs_nofollow(workspace_root: &Path) -> Vec<PendingProvisionalAdr> {
+    let mut found = Vec::new();
+    for dir_segs in [&["docs", "adr"][..], &["_cortex", "decisions"][..]] {
+        if !matches!(
+            crate::harnesses::io_safe::verify_dir_chain_nofollow(workspace_root, dir_segs),
+            Ok(true)
+        ) {
+            continue;
+        }
+        let dir_rel = dir_segs.join("/");
+        let dir_path = workspace_root.join(&dir_rel);
+        let Ok(rd) = fs::read_dir(&dir_path) else {
+            continue;
+        };
+        let mut names: Vec<String> = rd
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .filter(|n| n.to_ascii_lowercase().ends_with(".md"))
+            .filter(|n| {
+                let low = n.to_ascii_lowercase();
+                low != "readme.md" && low != "index.md"
+            })
+            .collect();
+        names.sort();
+
+        for name in names {
+            let rel = format!("{dir_rel}/{name}");
+            let full = dir_path.join(&name);
+            let Ok(bytes) = read_regular_bytes_nofollow(&full, MAX_ADR_SCAN_BYTES) else {
+                continue;
+            };
+            let Ok(raw) = String::from_utf8(bytes) else {
+                continue;
+            };
+
+            let reason_opt = match crate::adr::split_markdown_frontmatter(&raw) {
+                (None, _) => Some("missing YAML frontmatter (unsealed)".to_string()),
+                (Some(fm_raw), _body) => match serde_yaml::from_str::<serde_yaml::Mapping>(fm_raw) {
+                    Err(_) => Some("unparseable YAML frontmatter (unsealed)".to_string()),
+                    Ok(map) => {
+                        let status = map
+                            .get(serde_yaml::Value::String("epistemic_status".to_string()))
+                            .and_then(serde_yaml::Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let has_stamp = ["stamped_blake3", "body_blake3"].iter().any(|k| {
+                            map.get(serde_yaml::Value::String((*k).to_string()))
+                                .and_then(serde_yaml::Value::as_str)
+                                .map(str::trim)
+                                .is_some_and(|v| !v.is_empty())
+                        });
+                        if status.is_empty() || status.eq_ignore_ascii_case("PROVISIONAL") {
+                            Some("epistemic_status=PROVISIONAL".to_string())
+                        } else if !has_stamp {
+                            Some("missing stamped_blake3/body_blake3".to_string())
+                        } else {
+                            None
+                        }
+                    }
+                },
+            };
+
+            if let Some(reason) = reason_opt {
+                found.push(PendingProvisionalAdr {
+                    remediation: format!(
+                        "git add {rel} && cortex adr stamp --staged && git commit -m \"docs(adr): seal {name}\""
+                    ),
+                    path: rel,
+                    reason,
+                });
+            }
+        }
+    }
+    found
+}
+
 /// Read-only workspace drift status shared across `DOC-10`, `cortex status`, and `PreInvocation`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]

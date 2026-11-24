@@ -24,11 +24,12 @@ pub use catalog::{
     workspace_has_any_cortex_templates,
 };
 pub use engine::{
-    AdoptEntryReport, AdoptReport, HumanApproval, MergeFileWritten, PlanEntry, UpgradeApplyReport,
-    UpgradeClass, UpgradeError, UpgradeOptions, UpgradePlan, WorkspaceDriftStatus,
-    adopt_workspace_plan, adopt_workspace_verified, apply_upgrade_verified,
+    AdoptEntryReport, AdoptReport, HumanApproval, MergeFileWritten, PendingProvisionalAdr,
+    PlanEntry, UpgradeApplyReport, UpgradeClass, UpgradeError, UpgradeOptions, UpgradePlan,
+    WorkspaceDriftStatus, adopt_workspace_plan, adopt_workspace_verified, apply_upgrade_verified,
     ensure_daemon_socket_not_listening, format_git_commit_guidance, plan_upgrade,
-    quick_drift_notice_line, rollback_upgrade_verified, summarize_workspace_drift,
+    quick_drift_notice_line, rollback_upgrade_verified, scan_pending_provisional_adrs_nofollow,
+    summarize_workspace_drift,
 };
 pub use journal::{
     JOURNAL_REL_PATH, JournalState, STAGING_REL_DIR, UpgradeJournal, cleanup_staged_payload,

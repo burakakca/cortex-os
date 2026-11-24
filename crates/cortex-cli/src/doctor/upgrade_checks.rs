@@ -5,7 +5,10 @@
 
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
-use crate::upgrade::{SemverDelta, WorkspaceDriftStatus, summarize_workspace_drift};
+use crate::upgrade::{
+    PendingProvisionalAdr, SemverDelta, WorkspaceDriftStatus,
+    scan_pending_provisional_adrs_nofollow, summarize_workspace_drift,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -29,6 +32,7 @@ pub struct PathBinaryEntry {
 #[derive(Debug, Clone)]
 pub struct Doc10Result {
     pub summary_label: String,
+    pub pending_provisional_adrs: Vec<PendingProvisionalAdr>,
     pub check: DoctorCheckResult,
 }
 
@@ -51,12 +55,14 @@ pub fn run_doc10_template_drift_check(
     binary_version_override: Option<&str>,
     first_failure: &mut Option<(CanonicalExitCode, String)>,
 ) -> Doc10Result {
-    match summarize_workspace_drift(workspace, binary_version_override) {
+    let pending_provisional_adrs = scan_pending_provisional_adrs_nofollow(workspace);
+    let mut res = match summarize_workspace_drift(workspace, binary_version_override) {
         WorkspaceDriftStatus::UpToDate {
             version,
             managed_count,
         } => Doc10Result {
             summary_label: "ok".to_string(),
+            pending_provisional_adrs: Vec::new(),
             check: DoctorCheckResult {
                 id: "DOC-10".to_string(),
                 title: "Workspace Template Version & Drift".to_string(),
@@ -69,6 +75,7 @@ pub fn run_doc10_template_drift_check(
         },
         WorkspaceDriftStatus::NotCortexWorkspace => Doc10Result {
             summary_label: "ok".to_string(),
+            pending_provisional_adrs: Vec::new(),
             check: DoctorCheckResult {
                 id: "DOC-10".to_string(),
                 title: "Workspace Template Version & Drift".to_string(),
@@ -82,6 +89,7 @@ pub fn run_doc10_template_drift_check(
             remediation,
         } => Doc10Result {
             summary_label: "warn_unmanaged".to_string(),
+            pending_provisional_adrs: Vec::new(),
             check: DoctorCheckResult {
                 id: "DOC-10".to_string(),
                 title: "Workspace Template Version & Drift".to_string(),
@@ -119,6 +127,7 @@ pub fn run_doc10_template_drift_check(
             };
             Doc10Result {
                 summary_label: label.to_string(),
+                pending_provisional_adrs: Vec::new(),
                 check: DoctorCheckResult {
                     id: "DOC-10".to_string(),
                     title: "Workspace Template Version & Drift".to_string(),
@@ -137,6 +146,7 @@ pub fn run_doc10_template_drift_check(
             }
             Doc10Result {
                 summary_label: "failed".to_string(),
+                pending_provisional_adrs: Vec::new(),
                 check: DoctorCheckResult {
                     id: "DOC-10".to_string(),
                     title: "Workspace Template Version & Drift".to_string(),
@@ -149,7 +159,31 @@ pub fn run_doc10_template_drift_check(
                 },
             }
         }
+    };
+
+    if !pending_provisional_adrs.is_empty() {
+        let paths: Vec<&str> = pending_provisional_adrs
+            .iter()
+            .take(6)
+            .map(|a| a.path.as_str())
+            .collect();
+        res.check.detail.push_str(&format!(
+            "; pending_provisional_adrs={} [{}]",
+            pending_provisional_adrs.len(),
+            paths.join(", ")
+        ));
+        let first_adr = &pending_provisional_adrs[0];
+        let adr_hint = format!(
+            "Seal pending PROVISIONAL ADR(s): `git add {} && cortex adr stamp --staged` (and commit afterwards)",
+            first_adr.path
+        );
+        res.check.remediation = match res.check.remediation.take() {
+            Some(existing) => Some(format!("{existing}; {adr_hint}")),
+            None => Some(adr_hint),
+        };
     }
+    res.pending_provisional_adrs = pending_provisional_adrs;
+    res
 }
 
 /// Probe `<binary> --version` with a strict bounded timeout (`2s`).

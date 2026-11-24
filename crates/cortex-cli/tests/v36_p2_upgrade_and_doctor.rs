@@ -1069,3 +1069,109 @@ fn upgrade_conflicting_journal_clean_3way_merge_and_no_tty_fail_closed() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn provisional_adr_scan_surfaces_unsealed_adrs_in_doctor_and_status_without_failing_ci() {
+    let root = fresh_temp_dir("provisional-adrs");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("_cortex/decisions")).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // 1. Unsealed PROVISIONAL ADR -> MUST be flagged.
+    fs::write(
+        ws.join("docs/adr/ADR-0001-draft.md"),
+        "---\nuid: \"ADR-0001\"\ntitle: \"Draft Upgrade\"\nepistemic_status: \"PROVISIONAL\"\n---\n\n# Draft\n",
+    )
+    .unwrap();
+
+    // 2. Properly stamped HUMAN_VERIFIED ADR -> MUST NOT be flagged.
+    fs::write(
+        ws.join("docs/adr/ADR-0002-sealed.md"),
+        "---\nuid: \"ADR-0002\"\ntitle: \"Sealed Decision\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"\n---\n\n# Sealed\n",
+    )
+    .unwrap();
+
+    // 3. HUMAN_VERIFIED ADR missing stamped_blake3/body_blake3 in `_cortex/decisions/` -> MUST be flagged.
+    fs::write(
+        ws.join("_cortex/decisions/003-unstamped.md"),
+        "---\nuid: \"DEC-003\"\ntitle: \"Unstamped Decision\"\nepistemic_status: \"HUMAN_VERIFIED\"\n---\n\n# Missing stamp\n",
+    )
+    .unwrap();
+
+    // 4. Symlinked `.md` file -> MUST be safely skipped by `O_NOFOLLOW` without crashing or following.
+    let outside = root.join("outside-secret.md");
+    fs::write(&outside, "---\nepistemic_status: PROVISIONAL\n---\nsecret\n").unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join("docs/adr/ADR-9999-symlink.md")).unwrap();
+
+    let found = cortex_cli::upgrade::scan_pending_provisional_adrs_nofollow(&ws);
+    let paths: Vec<&str> = found.iter().map(|a| a.path.as_str()).collect();
+    assert_eq!(
+        paths,
+        vec![
+            "docs/adr/ADR-0001-draft.md",
+            "_cortex/decisions/003-unstamped.md"
+        ]
+    );
+    assert!(!paths.contains(&"docs/adr/ADR-0002-sealed.md"));
+    assert!(!paths.contains(&"docs/adr/ADR-9999-symlink.md"));
+    assert!(
+        found[0]
+            .remediation
+            .contains("git add docs/adr/ADR-0001-draft.md && cortex adr stamp --staged")
+    );
+
+    // 5. `cortex doctor` (`DOC-10`) surfaces pending provisional ADRs passively with exit_code == 0.
+    let doc = execute_doctor_checks(&DoctorOptions {
+        workspace: ws.clone(),
+        cortex_home: ch.clone(),
+        socket_override: None,
+        heavy_inits: 0,
+    });
+    assert_eq!(doc.exit_code, EXIT_OK);
+    assert_eq!(doc.pending_provisional_adrs.len(), 2);
+    let doc10 = doc.checks.iter().find(|c| c.id == "DOC-10").expect("DOC-10");
+    assert!(doc10.detail.contains("pending_provisional_adrs=2"));
+    assert!(doc10.detail.contains("docs/adr/ADR-0001-draft.md"));
+    assert!(
+        doc10
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("git add docs/adr/ADR-0001-draft.md && cortex adr stamp --staged")
+    );
+
+    // 6. `cortex status` JSON & text helpers include `pending_provisional_adrs` + remediation hint.
+    let dummy_st = cortex_cli::ipc::DaemonStatusResponse {
+        version: "3.5.0".to_string(),
+        build_version: "3.5.0".to_string(),
+        git_sha: "ca049acd6a".to_string(),
+        protocol_version: "3.3.0-FINAL".to_string(),
+        schema_version: "3.3.0-FINAL".to_string(),
+        model_id: "test-model".to_string(),
+        effective_egress_mode: "cloud_llm".to_string(),
+        bound_namespace: "ws:test".to_string(),
+        active_nodes: 3,
+        uptime_secs: 42,
+    };
+    let drift = cortex_cli::upgrade::summarize_workspace_drift(&ws, None);
+    let status_json = cortex_cli::commands::daemon::build_status_json_value(&dummy_st, &drift, &found);
+    assert_eq!(
+        status_json["pending_provisional_adrs"].as_array().unwrap().len(),
+        2
+    );
+    assert_eq!(
+        status_json["pending_provisional_adrs"][0]["path"],
+        "docs/adr/ADR-0001-draft.md"
+    );
+    let status_lines = cortex_cli::commands::daemon::format_status_workspace_lines(&drift, &found);
+    let rendered_status = status_lines.join("\n");
+    assert!(rendered_status.contains("pending_provisional_adrs: 2 unsealed ADR(s)"));
+    assert!(
+        rendered_status
+            .contains("git add docs/adr/ADR-0001-draft.md && cortex adr stamp --staged")
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}

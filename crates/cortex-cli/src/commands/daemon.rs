@@ -283,6 +283,83 @@ pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
     }
 }
 
+/// Build the enriched JSON object for `cortex status --json` combining daemon health,
+/// `template_drift`, and `pending_provisional_adrs`.
+pub fn build_status_json_value(
+    st: &crate::ipc::DaemonStatusResponse,
+    template_drift: &crate::upgrade::WorkspaceDriftStatus,
+    pending_provisional_adrs: &[crate::upgrade::PendingProvisionalAdr],
+) -> serde_json::Value {
+    let mut val = serde_json::to_value(st).unwrap_or_else(|_| serde_json::json!({}));
+    if let Some(obj) = val.as_object_mut() {
+        if let Ok(drift_val) = serde_json::to_value(template_drift) {
+            obj.insert("template_drift".to_string(), drift_val);
+        }
+        if let Ok(adrs_val) = serde_json::to_value(pending_provisional_adrs) {
+            obj.insert("pending_provisional_adrs".to_string(), adrs_val);
+        }
+    }
+    val
+}
+
+/// Format passive workspace drift & pending provisional ADR lines for `cortex status` text output.
+pub fn format_status_workspace_lines(
+    template_drift: &crate::upgrade::WorkspaceDriftStatus,
+    pending_provisional_adrs: &[crate::upgrade::PendingProvisionalAdr],
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    match template_drift {
+        crate::upgrade::WorkspaceDriftStatus::UpToDate {
+            version,
+            managed_count,
+        } => {
+            lines.push(format!(
+                "template_drift: up_to_date (version={version}, managed_files={managed_count})"
+            ));
+        }
+        crate::upgrade::WorkspaceDriftStatus::NotCortexWorkspace => {
+            lines.push("template_drift: none (no managed templates)".to_string());
+        }
+        crate::upgrade::WorkspaceDriftStatus::LegacyUnmanaged { .. } => {
+            lines.push(
+                "template_drift: warn (legacy workspace lacks .cortex/managed.lock.json; run `cortex upgrade --adopt --dry-run`)"
+                    .to_string(),
+            );
+        }
+        crate::upgrade::WorkspaceDriftStatus::Drifted {
+            from_version,
+            to_version,
+            semver_delta,
+            drifted_files,
+            ..
+        } => {
+            lines.push(format!(
+                "template_drift: warn (delta={}, {} -> {}, drifted_files={}; run `cortex upgrade --dry-run`)",
+                semver_delta.as_str(),
+                from_version,
+                to_version,
+                drifted_files.len()
+            ));
+        }
+        crate::upgrade::WorkspaceDriftStatus::TamperedOrMalformed { detail } => {
+            lines.push(format!("template_drift: failed ({detail})"));
+        }
+    }
+    if !pending_provisional_adrs.is_empty() {
+        lines.push(format!(
+            "pending_provisional_adrs: {} unsealed ADR(s)",
+            pending_provisional_adrs.len()
+        ));
+        for adr in pending_provisional_adrs {
+            lines.push(format!(
+                "  - {} ({}): run `git add {} && cortex adr stamp --staged` and commit afterwards",
+                adr.path, adr.reason, adr.path
+            ));
+        }
+    }
+    lines
+}
+
 pub fn run_status_cli(args: StatusArgs) -> ExitCode {
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
@@ -300,6 +377,7 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
     };
 
     let template_drift = crate::upgrade::summarize_workspace_drift(&ws, None);
+    let pending_provisional_adrs = crate::upgrade::scan_pending_provisional_adrs_nofollow(&ws);
     let opts = ClientConnectOptions {
         socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
         workspace_dir: ws,
@@ -318,15 +396,9 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
     match res {
         Ok(st) => {
             if args.json {
-                if let Ok(mut val) = serde_json::to_value(&st) {
-                    if let Some(obj) = val.as_object_mut()
-                        && let Ok(drift_val) = serde_json::to_value(&template_drift)
-                    {
-                        obj.insert("template_drift".to_string(), drift_val);
-                    }
-                    if let Ok(s) = serde_json::to_string_pretty(&val) {
-                        println!("{s}");
-                    }
+                let val = build_status_json_value(&st, &template_drift, &pending_provisional_adrs);
+                if let Ok(s) = serde_json::to_string_pretty(&val) {
+                    println!("{s}");
                 }
             } else {
                 println!(
@@ -341,38 +413,8 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                     st.active_nodes,
                     st.uptime_secs
                 );
-                match &template_drift {
-                    crate::upgrade::WorkspaceDriftStatus::UpToDate { version, managed_count } => {
-                        println!(
-                            "template_drift: up_to_date (version={version}, managed_files={managed_count})"
-                        );
-                    }
-                    crate::upgrade::WorkspaceDriftStatus::NotCortexWorkspace => {
-                        println!("template_drift: none (no managed templates)");
-                    }
-                    crate::upgrade::WorkspaceDriftStatus::LegacyUnmanaged { .. } => {
-                        println!(
-                            "template_drift: warn (legacy workspace lacks .cortex/managed.lock.json; run `cortex upgrade --adopt --dry-run`)"
-                        );
-                    }
-                    crate::upgrade::WorkspaceDriftStatus::Drifted {
-                        from_version,
-                        to_version,
-                        semver_delta,
-                        drifted_files,
-                        ..
-                    } => {
-                        println!(
-                            "template_drift: warn (delta={}, {} -> {}, drifted_files={}; run `cortex upgrade --dry-run`)",
-                            semver_delta.as_str(),
-                            from_version,
-                            to_version,
-                            drifted_files.len()
-                        );
-                    }
-                    crate::upgrade::WorkspaceDriftStatus::TamperedOrMalformed { detail } => {
-                        println!("template_drift: failed ({detail})");
-                    }
+                for line in format_status_workspace_lines(&template_drift, &pending_provisional_adrs) {
+                    println!("{line}");
                 }
             }
             ExitCode::from(EXIT_OK)

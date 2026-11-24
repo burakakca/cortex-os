@@ -74,6 +74,8 @@ pub struct DoctorReport {
     #[serde(default)]
     pub doc11_path_shadowing: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pending_provisional_adrs: Vec<crate::upgrade::PendingProvisionalAdr>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub mcp_pins: Vec<McpServerPin>,
     pub heavy_inits: usize,
     pub checks: Vec<DoctorCheckResult>,
@@ -183,6 +185,7 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         doc09_mcp_scan: mcp_scan.status,
         doc10_template_drift: doc10.summary_label,
         doc11_path_shadowing: doc11.summary_label,
+        pending_provisional_adrs: doc10.pending_provisional_adrs,
         mcp_pins: mcp_scan.pins,
         heavy_inits: opts.heavy_inits,
         checks,
