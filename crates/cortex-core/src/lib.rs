@@ -48,6 +48,7 @@ pub mod ears_spec;
 pub mod exocortex;
 pub mod gemini_transcript;
 pub mod governance_paths;
+pub mod grants;
 pub mod ipc_auth;
 pub mod maintainers;
 pub mod md_sync;
@@ -123,7 +124,8 @@ pub use db::{
     TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
     apply_connection_init_hook, apply_pending_migrations, batch_insert_nodes_immediate,
     count_hitl_approvals_for_mutation, ensure_scip_symbols_fts, get_hitl_mutation_row,
-    list_applied_migrations, list_hitl_approvals_for_mutation, list_pending_hitl_mutations,
+    grant_audit_action, list_applied_migrations, list_hitl_approvals_for_mutation,
+    list_pending_hitl_mutations,
     pending_migrations, query_connection_pragmas, record_hitl_approval, reject_hitl_mutation,
     run_cortex_gc, run_cortex_migrations,
 };
@@ -153,6 +155,26 @@ pub use governance_paths::{
     PROTECTED_ROOT_DIRS, is_ci_protected_tamper_path, is_ephemeral_ci_scratch_path,
     is_orchestrate_protected_path, is_pr_frontmatter_quarantine_md_path,
     is_protected_rel_segments,
+};
+pub use grants::{
+    ActiveGrant, CLOCK_ROLLBACK_TOLERANCE_SECS, ConsumedOnceReceipt, GRANT_MAC_DOMAIN,
+    GRANT_STORE_SCHEMA_VERSION, GitLocalAction, GrantCapability, GrantDuration, GrantStatus,
+    GrantStoreSnapshot, GrantTarget, GrantTier, GrantWriteReceipt, MAX_ACTIVE_GRANTS_PER_WS,
+    MAX_GRANT_REASON_CHARS, MAX_GRANT_STORE_BYTES, MAX_PENDING_REQUESTS_GLOBAL,
+    MAX_PENDING_REQUESTS_PER_WS, MAX_REVOKED_TOMBSTONES, ONCE_GRANT_MAX_IDLE_SECS,
+    PENDING_REQUEST_TTL_SECS, PendingGrantRequest, SESSION_GRANT_HARD_CAP_SECS,
+    STANDING_REVIEW_DEFAULT_DAYS, STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS,
+    TIER2B_TTL_MAX_SECS, TTL_GRANT_DEFAULT_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS,
+    classify_canonical_path, classify_raw_rel_segments, compute_consumed_once_receipt_mac,
+    compute_grant_mac, compute_snapshot_mac, compute_write_receipt_mac,
+    contains_forbidden_terminal_chars, eq_path_ci, format_unix_to_rfc3339_utc,
+    grant_covers_git_action, grant_covers_path, is_forbidden_terminal_char,
+    is_grant_currently_valid, is_valid_harness_session_id, normalize_unicode_nfc_path,
+    normalize_unicode_nfc_segment, parse_git_local_actions, parse_grant_duration_secs,
+    parse_rfc3339_utc_to_unix, sanitize_grant_reason, strip_path_prefix_ci,
+    validate_canonical_target_scope, validate_grant_invariants, validate_raw_grant_target,
+    verify_consumed_once_receipt_mac, verify_grant_mac, verify_snapshot_mac,
+    verify_write_receipt_mac,
 };
 pub use ipc_auth::{
     HelloHandshake, VerifiedSession, constant_time_eq, ensure_ws_cap_token, read_ws_cap_token,

@@ -11,7 +11,7 @@ use crate::serve::rpc_admin::{
     handle_admin_rules, handle_admin_token_stats, handle_promote_challenge, handle_promote_commit,
     handle_promote_reject,
 };
-use crate::serve::rpc_handlers::execute_recall_context;
+use crate::serve::rpc_handlers::{execute_recall_context, execute_request_access};
 use crate::serve::{AuthenticatedSession, DaemonState};
 use std::sync::atomic::Ordering;
 
@@ -118,6 +118,15 @@ pub(crate) fn dispatch_authenticated_request(
                 Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
             };
             (resp, false)
+        }
+        IpcRequest::RequestAccess(r) => {
+            if let Some(denied) = require_verified_human_session(sess, peer_creds, "cortex_request_access") {
+                return (denied, false);
+            }
+            match execute_request_access(&r, sess) {
+                Ok(ok) => (IpcResponse::RequestAccess(ok), false),
+                Err((code, message)) => (IpcResponse::Error { code, message }, false),
+            }
         }
         IpcRequest::IngestTranscript(r) => {
             let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {

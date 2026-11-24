@@ -132,11 +132,141 @@ mod tests {
     }
 
     #[test]
-    fn mcp_manifest_exposes_exact_four_exocortex_tools() {
+    fn mcp_manifest_exposes_exact_five_exocortex_tools() {
         let manifest = mcp_tools_manifest();
         let tools = manifest["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools.iter().filter_map(|t| t.get("name").and_then(Value::as_str)).collect();
-        assert_eq!(names, vec!["recall_context", "cortex_steelman_challenge", "cortex_teach_rule", "cortex_socratic_explain"]);
+        assert_eq!(
+            names,
+            vec![
+                "recall_context",
+                "cortex_steelman_challenge",
+                "cortex_teach_rule",
+                "cortex_socratic_explain",
+                "cortex_request_access"
+            ]
+        );
+        // Verify `cortex_request_access` schema NEVER permits `"permanent"` in `suggested_duration`.
+        let req_tool = tools
+            .iter()
+            .find(|t| t["name"] == "cortex_request_access")
+            .expect("cortex_request_access tool");
+        let dur_enum: Vec<&str> = req_tool["inputSchema"]["properties"]["suggested_duration"]["enum"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(dur_enum, vec!["once", "15m", "1h", "session"]);
+        assert!(!dur_enum.contains(&"permanent"));
+    }
+
+    #[test]
+    fn mcp_request_access_rejects_subagents_tier1_tier0_and_ansi_targets() {
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("build test runtime");
+
+        // 1. Subagent via env or _meta/args rejected with JSONRPC_PERMISSION_DENIED
+        let sub_cfg = dummy_cfg(Some("subagent-trace-99"));
+        let sub_reply = rt
+            .block_on(handle_mcp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 10,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cortex_request_access",
+                        "arguments": {
+                            "target": "scripts/deploy.sh",
+                            "capability": "fs_write",
+                            "reason": "Subagent escalation"
+                        }
+                    }
+                }),
+                &sub_cfg,
+            ))
+            .expect("subagent reply");
+        assert_eq!(sub_reply["error"]["code"], JSONRPC_PERMISSION_DENIED);
+
+        // 2. Tier-1 & ANSI/Bidi targets rejected with JSONRPC_PERMISSION_DENIED (when offline)
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let tmp_ws = std::env::temp_dir().join(format!("cx-mcp-req-{}", &nonce[..12]));
+        std::fs::create_dir_all(tmp_ws.join("scripts")).unwrap();
+        let mut manifest = crate::upgrade::manifest::ManagedLockManifest::new("3.6.0");
+        manifest.entries.insert(
+            "scripts/managed-template.sh".to_string(),
+            crate::upgrade::manifest::ManagedEntry {
+                managed_version: "3.6.0".to_string(),
+                template_hash: cortex_core::sha256_hex(b"managed"),
+                mode: crate::upgrade::manifest::ManagedMode::FullTemplate,
+            },
+        );
+        crate::upgrade::manifest::write_manifest_nofollow(&tmp_ws, &manifest).unwrap();
+        let mut cfg = dummy_cfg(None);
+        cfg.workspace_dir = tmp_ws.clone();
+
+        for (bad_target, expected_substr) in [
+            (".agents/plugins/cortex-os/hooks.json", "NON_GRANTABLE_INVARIANT"),
+            (".github/workflows/cortex-ci.yml", "NON_GRANTABLE_INVARIANT"),
+            ("scripts/cortex-scip-linux-sandbox.sh", "NON_GRANTABLE_INVARIANT"),
+            ("scripts/managed-template.sh", "MANAGED_BY_CORTEX_UPGRADE"),
+            (".git/config", "NON_GRANTABLE_INVARIANT"),
+            ("scripts/a.sh\x1b[2J", "POLICY_TAMPER_DETECTED"),
+            ("scripts/a.sh\u{202e}txt", "POLICY_TAMPER_DETECTED"),
+        ] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 11,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "cortex_request_access",
+                            "arguments": {
+                                "target": bad_target,
+                                "capability": "fs_write",
+                                "reason": "Test rejection"
+                            }
+                        }
+                    }),
+                    &cfg,
+                ))
+                .expect("tier1/ansi reply");
+            assert_eq!(
+                reply["error"]["code"], JSONRPC_PERMISSION_DENIED,
+                "expected PERMISSION_DENIED for `{bad_target}`, got {reply}"
+            );
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains(expected_substr),
+                "expected `{expected_substr}` in error for `{bad_target}`, got {reply}"
+            );
+        }
+
+        // 3. Reject `"permanent"` suggested_duration
+        let perm_reply = rt
+            .block_on(handle_mcp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 12,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cortex_request_access",
+                        "arguments": {
+                            "target": "scripts/deploy.sh",
+                            "capability": "fs_write",
+                            "reason": "Try permanent",
+                            "suggested_duration": "permanent"
+                        }
+                    }
+                }),
+                &cfg,
+            ))
+            .expect("permanent reply");
+        assert_eq!(perm_reply["error"]["code"], JSONRPC_INVALID_PARAMS);
+
+        let _ = std::fs::remove_dir_all(&tmp_ws);
     }
 
     #[test]

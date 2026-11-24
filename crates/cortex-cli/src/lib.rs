@@ -23,6 +23,7 @@ pub mod commands;
 pub mod doctor;
 pub mod eval_cmd;
 pub mod exit_codes;
+pub mod grants;
 pub mod harnesses;
 pub mod hook_agy;
 pub mod hook_claude;

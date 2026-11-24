@@ -308,6 +308,34 @@ impl IpcClient {
         }
     }
 
+    pub async fn request_access(
+        &mut self,
+        req: RequestAccessRequest,
+    ) -> io::Result<RequestAccessResponse> {
+        match self.call_rpc(IpcRequest::RequestAccess(req), self.timeout).await? {
+            IpcResponse::RequestAccess(out) => Ok(out),
+            IpcResponse::Error { code, message } => {
+                let kind = if code.contains("PERMISSION_DENIED")
+                    || code.contains("NON_GRANTABLE")
+                    || code.contains("MANAGED_BY_CORTEX_UPGRADE")
+                    || code.contains("TAMPER")
+                    || code.contains("BREAK_GLASS")
+                {
+                    io::ErrorKind::PermissionDenied
+                } else if code.contains("INVALID_PARAMS") {
+                    io::ErrorKind::InvalidInput
+                } else {
+                    io::ErrorKind::Other
+                };
+                Err(io::Error::new(kind, format!("{code}: {message}")))
+            }
+            other => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unexpected request_access response: {other:?}"),
+            )),
+        }
+    }
+
     pub async fn ingest_transcript(
         &mut self,
         req: IngestTranscriptRequest,

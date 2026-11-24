@@ -423,7 +423,8 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
             "recall_context",
             "cortex_steelman_challenge",
             "cortex_teach_rule",
-            "cortex_socratic_explain"
+            "cortex_socratic_explain",
+            "cortex_request_access"
         ]
     );
 

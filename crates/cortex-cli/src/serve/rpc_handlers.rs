@@ -10,8 +10,9 @@ use super::{
 };
 use crate::ipc::{
     resolve_authorized_namespace, IngestTranscriptRequest, IngestTranscriptResponse,
-    RecallContextRequest, RecallContextResponse, RunScipRequest, RunScipResponse, SocraticRequest,
-    SocraticResponse, SteelmanRequest, SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
+    RecallContextRequest, RecallContextResponse, RequestAccessRequest, RequestAccessResponse,
+    RunScipRequest, RunScipResponse, SocraticRequest, SocraticResponse, SteelmanRequest,
+    SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
 };
 use crate::xml_envelope::{
     generate_csprng_nonce_128, render_cortex_context_xml_with_report, CodeSymbolItem,
@@ -276,5 +277,62 @@ pub(crate) fn execute_recall_context(
         code_symbols_count: report.rendered_symbols.len(),
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
+    })
+}
+
+/// Stage a `PROVISIONAL` Tier-2 access request from an authenticated non-subagent UDS session (`ADR-0002`).
+pub(crate) fn execute_request_access(
+    req: &RequestAccessRequest,
+    session: &AuthenticatedSession,
+) -> Result<RequestAccessResponse, (String, String)> {
+    let grants_dir = crate::grants::resolve_strict_grants_dir()
+        .map_err(|e| ("PERMISSION_DENIED".to_string(), e.to_string()))?;
+    let events_db = crate::grants::resolve_strict_events_db_path().ok();
+    let home_opt = crate::commands::common::resolve_home_dir_opt();
+    let cortex_home_opt = grants_dir.parent();
+
+    let input = crate::grants::StageAccessRequestInput {
+        target: req.target.clone(),
+        capability: req.capability.clone(),
+        recursive: req.recursive,
+        reason: req.reason.clone(),
+        suggested_duration: req.suggested_duration.clone(),
+        session_id: req.session_id.clone(),
+    };
+    let out = crate::grants::stage_access_request_for_workspace(
+        &grants_dir,
+        events_db.as_deref(),
+        &session.canonical_workspace_root,
+        &session.bound_namespace,
+        home_opt.as_deref(),
+        cortex_home_opt,
+        &input,
+        crate::grants::current_unix_secs(),
+    )
+    .map_err(|e| match e {
+        crate::grants::StageAccessRequestError::PermissionDenied(m) => {
+            ("PERMISSION_DENIED".to_string(), m)
+        }
+        crate::grants::StageAccessRequestError::InvalidParams(m) => {
+            ("INVALID_PARAMS".to_string(), m)
+        }
+        crate::grants::StageAccessRequestError::ResourceLimit(m) => {
+            ("RESOURCE_LIMIT".to_string(), m)
+        }
+        crate::grants::StageAccessRequestError::Internal(m) => ("INTERNAL_ERROR".to_string(), m),
+    })?;
+
+    Ok(RequestAccessResponse {
+        status: out.status,
+        request_id: out.request_id,
+        tier: out.tier,
+        capability: out.capability,
+        canonical_target: out.canonical_target,
+        recursive: out.recursive,
+        reason: out.reason,
+        expires_at: out.expires_at,
+        human_command: out.human_command,
+        alternatives: out.alternatives,
+        warning: out.warning,
     })
 }
