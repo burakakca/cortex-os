@@ -5,11 +5,10 @@
 
 use crate::exit_codes::CanonicalExitCode;
 use crate::ipc::{
-    current_euid, ensure_ws_cap_token_at_path, normalize_constitution_project_namespace,
-    workspace_namespace_from_token_path,
+    current_euid, ensure_ws_cap_token_at_path, resolve_logical_workspace_namespace,
 };
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
-use cortex_core::{Constitution, CortexEngine, is_ci_protected_tamper_path};
+use cortex_core::{CortexEngine, is_ci_protected_tamper_path};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read};
@@ -372,21 +371,16 @@ pub fn check_not_shallow_repo(workspace: &Path) -> Result<(), CanonicalExitCode>
     Ok(())
 }
 
-/// Resolve logical workspace namespace honoring `constitution.project_id` (`D5`) if present,
-/// otherwise `<common_git_dir>/cortex/ws_cap.token` (`ws:<blake3>`), or canonical path digest.
+/// Resolve logical workspace namespace strictly from `<common_git_dir>/cortex/ws_cap.token`
+/// (`ws:<blake3>`, matching `ipc::resolve_logical_workspace_namespace`), or canonical path digest
+/// for non-git workspaces. Never derives `proj:<id>` from unsigned `_genesis/constitution.yaml`.
 pub fn resolve_workspace_namespace(workspace: &Path, explicit_ns: Option<&str>) -> String {
     if let Some(ns) = explicit_ns.map(str::trim).filter(|s| !s.is_empty()) {
         return ns.to_string();
     }
-    if let Ok((doc, true)) = Constitution::load_from_workspace(workspace)
-        && let Some(ref pid) = doc.project_id
-        && let Some(logical) = normalize_constitution_project_namespace(pid)
-    {
-        return logical;
-    }
     if let Ok((_canon_root, token_path)) = resolve_cortex_git_token_path(workspace) {
         let _ = ensure_ws_cap_token_at_path(&token_path);
-        if let Ok(bound) = workspace_namespace_from_token_path(&token_path) {
+        if let Ok(bound) = resolve_logical_workspace_namespace(workspace, &token_path) {
             return bound;
         }
     }
@@ -562,5 +556,83 @@ pub fn read_stdin_json_value() -> Value {
     match read_stdin_json_checked() {
         StdinJsonRead::Ok(v) => v,
         StdinJsonRead::Empty | StdinJsonRead::OversizedOrMalformed(_) => json!({}),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_workspace_namespace;
+    use crate::ipc::resolve_logical_workspace_namespace;
+    use cortex_core::ipc_auth::resolve_cortex_git_token_path;
+    use cortex_core::Constitution;
+    use std::fs;
+    use std::path::PathBuf;
+
+    #[test]
+    fn resolve_workspace_namespace_ignores_unsigned_constitution_project_id() {
+        let base = std::env::temp_dir().join(format!("cx-common-ns-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws_a = base.join("ws-a");
+        let ws_b = base.join("ws-b");
+        for ws in [&ws_a, &ws_b] {
+            fs::create_dir_all(ws.join(".git")).unwrap();
+            fs::create_dir_all(ws.join("_genesis")).unwrap();
+            fs::write(
+                ws.join("_genesis/constitution.yaml"),
+                "version: \"3.3\"\nproject_id: \"payments-core\"\nidentity:\n  profile: \"Test\"\n  primary_language: \"en\"\n  preserve_english_terms: true\n",
+            )
+            .unwrap();
+        }
+
+        let ns_a = resolve_workspace_namespace(&ws_a, None);
+        let ns_b = resolve_workspace_namespace(&ws_b, None);
+        assert!(ns_a.starts_with("ws:"), "expected ws: prefix, got {ns_a}");
+        assert!(ns_b.starts_with("ws:"), "expected ws: prefix, got {ns_b}");
+        assert_ne!(
+            ns_a, ns_b,
+            "separate repos sharing unsigned project_id must never collide"
+        );
+        assert_ne!(ns_a, "proj:payments-core");
+        assert_ne!(ns_b, "proj:payments-core");
+
+        // Must match ipc::resolve_logical_workspace_namespace identically (no daemon split-brain).
+        let (_, tok_a) = resolve_cortex_git_token_path(&ws_a).unwrap();
+        let (_, tok_b) = resolve_cortex_git_token_path(&ws_b).unwrap();
+        assert_eq!(ns_a, resolve_logical_workspace_namespace(&ws_a, &tok_a).unwrap());
+        assert_eq!(ns_b, resolve_logical_workspace_namespace(&ws_b, &tok_b).unwrap());
+
+        // Also reject `proj:` and forged `ws:` values in unsigned project_id while preserving display metadata.
+        for forged in ["proj:payments-core", "ws:00000000000000000000000000000000"] {
+            fs::write(
+                ws_b.join("_genesis/constitution.yaml"),
+                format!(
+                    "version: \"3.3\"\nproject_id: \"{forged}\"\nidentity:\n  profile: \"Test\"\n  primary_language: \"en\"\n  preserve_english_terms: true\n"
+                ),
+            )
+            .unwrap();
+            assert_eq!(
+                resolve_workspace_namespace(&ws_b, None),
+                ns_b,
+                "unsigned project_id '{forged}' must never alter workspace namespace"
+            );
+            let (doc, true) = Constitution::load_from_workspace(&ws_b).unwrap() else {
+                panic!("expected constitution on disk");
+            };
+            assert_eq!(doc.project_id.as_deref(), Some(forged));
+        }
+
+        // Non-git fallback path must still produce ws:<digest>, never proj:.
+        let non_git = base.join("non-git");
+        fs::create_dir_all(non_git.join("_genesis")).unwrap();
+        fs::write(
+            non_git.join("_genesis/constitution.yaml"),
+            "version: \"3.3\"\nproject_id: \"payments-core\"\nidentity:\n  profile: \"Test\"\n  primary_language: \"en\"\n  preserve_english_terms: true\n",
+        )
+        .unwrap();
+        let ns_nongit = resolve_workspace_namespace(&PathBuf::from(&non_git), None);
+        assert!(ns_nongit.starts_with("ws:"));
+        assert_ne!(ns_nongit, "proj:payments-core");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

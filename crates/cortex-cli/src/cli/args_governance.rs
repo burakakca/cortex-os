@@ -356,6 +356,8 @@ pub enum OutboxSubcommand {
         #[arg(long)]
         note: Option<String>,
         #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
         db: Option<PathBuf>,
         #[arg(long)]
         json: bool,

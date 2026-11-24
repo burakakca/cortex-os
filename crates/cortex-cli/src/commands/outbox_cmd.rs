@@ -52,9 +52,10 @@ pub fn run_outbox_cli(args: OutboxArgs) -> ExitCode {
             outbox_id,
             status,
             note,
+            workspace,
             db,
             json,
-        } => run_outbox_resolve(outbox_id, status, note, db, json),
+        } => run_outbox_resolve(outbox_id, status, note, workspace, db, json),
     }
 }
 
@@ -176,9 +177,19 @@ fn run_outbox_resolve(
     outbox_id: String,
     status: String,
     note: Option<String>,
+    workspace: Option<std::path::PathBuf>,
     db: Option<std::path::PathBuf>,
     emit_json: bool,
 ) -> ExitCode {
+    let ws = match resolve_workspace_or_cwd(workspace) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let ns = resolve_workspace_namespace(&ws, None);
+
     let db_path = match resolve_cortex_db_path(db) {
         Ok(p) => p,
         Err(e) => {
@@ -221,8 +232,8 @@ fn run_outbox_resolve(
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let existing_payload: Option<String> = tx
             .query_row(
-                "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1",
-                params![outbox_id],
+                "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1 AND namespace = ?2",
+                params![outbox_id, ns],
                 |r| r.get(0),
             )
             .optional()?;
@@ -250,13 +261,13 @@ fn run_outbox_resolve(
                 .to_string(),
             };
             tx.execute(
-                "UPDATE outbox_queue SET status = ?2, payload_json = ?3, updated_at = ?4 WHERE outbox_id = ?1",
-                params![outbox_id, target_status, new_payload, now_iso],
+                "UPDATE outbox_queue SET status = ?2, payload_json = ?3, updated_at = ?4 WHERE outbox_id = ?1 AND namespace = ?5",
+                params![outbox_id, target_status, new_payload, now_iso, ns],
             )?
         } else {
             tx.execute(
-                "UPDATE outbox_queue SET status = ?2, updated_at = ?3 WHERE outbox_id = ?1",
-                params![outbox_id, target_status, now_iso],
+                "UPDATE outbox_queue SET status = ?2, updated_at = ?3 WHERE outbox_id = ?1 AND namespace = ?4",
+                params![outbox_id, target_status, now_iso, ns],
             )?
         };
         tx.commit()?;
@@ -265,7 +276,9 @@ fn run_outbox_resolve(
 
     match res {
         Ok(false) => {
-            eprintln!("cortex outbox resolve: unknown outbox_id '{outbox_id}'");
+            eprintln!(
+                "cortex outbox resolve: unknown outbox_id '{outbox_id}' in namespace '{ns}'"
+            );
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
         Ok(true) => {

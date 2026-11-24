@@ -631,6 +631,8 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
             "outbox",
             "resolve",
             oid,
+            "--workspace",
+            repo.to_str().unwrap(),
             "--note",
             "reviewed-and-dismissed-p0",
             "--db",
@@ -946,4 +948,229 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
     let stdout = String::from_utf8_lossy(&scoped_outbox.stdout);
     assert!(!stdout.contains("OB-FOREIGN-37"));
     assert!(!stdout.contains("FOREIGN_OUTBOX_37"));
+}
+
+#[test]
+fn outbox_resolve_enforces_workspace_namespace_isolation() {
+    let tmp = ScopedShortTempDir::new("outbox-bola");
+    let ws_a = tmp.path().join("ws-a");
+    let ws_b = tmp.path().join("ws-b");
+    let db_path = tmp.path().join("shared_cortex.sqlite");
+    init_git_repo(&ws_a);
+    init_git_repo(&ws_b);
+
+    let fb = Command::new(cortex_bin())
+        .args([
+            "feedback",
+            "RULE-TENANT-A",
+            "--noisy",
+            "--note",
+            "workspace-a-signal",
+            "--workspace",
+            ws_a.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        fb.status.success(),
+        "feedback failed: {}",
+        String::from_utf8_lossy(&fb.stderr)
+    );
+    let fb_val: Value = serde_json::from_slice(&fb.stdout).unwrap();
+    let outbox_id = fb_val["outbox_id"].as_str().unwrap().to_string();
+
+    // Negative: workspace B cannot mutate workspace A's outbox item.
+    let cross_resolve = Command::new(cortex_bin())
+        .args([
+            "outbox",
+            "resolve",
+            &outbox_id,
+            "--status",
+            "FAILED",
+            "--note",
+            "mutated-from-ws-b",
+            "--workspace",
+            ws_b.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !cross_resolve.status.success(),
+        "cross-workspace outbox resolve must fail closed"
+    );
+
+    // Negative: unknown outbox_id in workspace A fails closed.
+    let unknown_resolve = Command::new(cortex_bin())
+        .args([
+            "outbox",
+            "resolve",
+            "OUTBOX-FB-000000000000",
+            "--status",
+            "FAILED",
+            "--workspace",
+            ws_a.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !unknown_resolve.status.success(),
+        "unknown outbox_id must fail closed"
+    );
+
+    {
+        let pool = cortex_core::SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+        let conn = pool.acquire().unwrap();
+        let (status, payload): (String, String) = conn
+            .query_row(
+                "SELECT status, payload_json FROM outbox_queue WHERE outbox_id = ?1",
+                rusqlite::params![outbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "PENDING", "foreign resolve must leave status untouched");
+        assert!(
+            !payload.contains("mutated-from-ws-b"),
+            "foreign resolve must leave payload untouched, got: {payload}"
+        );
+    }
+
+    // Positive: owning workspace A can resolve its own outbox item.
+    let own_resolve = Command::new(cortex_bin())
+        .args([
+            "outbox",
+            "resolve",
+            &outbox_id,
+            "--status",
+            "FAILED",
+            "--note",
+            "resolved-by-ws-a",
+            "--workspace",
+            ws_a.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        own_resolve.status.success(),
+        "owning workspace outbox resolve failed: {}",
+        String::from_utf8_lossy(&own_resolve.stderr)
+    );
+
+    {
+        let pool = cortex_core::SqlitePool::open_cortex_readonly(&db_path, 1).unwrap();
+        let conn = pool.acquire().unwrap();
+        let (status, payload): (String, String) = conn
+            .query_row(
+                "SELECT status, payload_json FROM outbox_queue WHERE outbox_id = ?1",
+                rusqlite::params![outbox_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(status, "FAILED");
+        assert!(payload.contains("resolved-by-ws-a"));
+    }
+}
+
+#[test]
+fn cli_namespace_ignores_unsigned_constitution_project_id_and_matches_daemon() {
+    let tmp = ScopedShortTempDir::new("ns36-split-brain");
+    let ws_primary = tmp.path().join("primary");
+    let ws_secondary = tmp.path().join("secondary");
+    let db_path = tmp.path().join("shared_cortex.sqlite");
+    init_git_repo(&ws_primary);
+    init_git_repo(&ws_secondary);
+
+    for ws in [&ws_primary, &ws_secondary] {
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            "version: \"3.3\"\nproject_id: \"payments-core\"\nidentity:\n  profile: \"Payments\"\n  primary_language: \"en\"\n  preserve_english_terms: true\n",
+        )
+        .unwrap();
+    }
+
+    let (_p_root, p_tok, _) = ensure_ws_cap_token(&ws_primary).unwrap();
+    let (_s_root, s_tok, _) = ensure_ws_cap_token(&ws_secondary).unwrap();
+    let daemon_primary = cortex_cli::ipc::resolve_logical_workspace_namespace(&ws_primary, &p_tok).unwrap();
+    let daemon_secondary = cortex_cli::ipc::resolve_logical_workspace_namespace(&ws_secondary, &s_tok).unwrap();
+    let cli_primary = cortex_cli::commands::common::resolve_workspace_namespace(&ws_primary, None);
+    let cli_secondary = cortex_cli::commands::common::resolve_workspace_namespace(&ws_secondary, None);
+
+    // Positive: CLI and daemon derive identical ws:<blake3> namespaces and keep project_id as display metadata.
+    assert_eq!(cli_primary, daemon_primary);
+    assert_eq!(cli_secondary, daemon_secondary);
+    assert_ne!(cli_primary, cli_secondary);
+    assert!(cli_primary.starts_with("ws:"));
+    assert_ne!(cli_primary, "proj:payments-core");
+    let (loaded_const, true) = cortex_core::Constitution::load_from_workspace(&ws_primary).unwrap() else {
+        panic!("expected primary constitution on disk");
+    };
+    assert_eq!(loaded_const.project_id.as_deref(), Some("payments-core"));
+
+    // Negative: secondary repo with matching unsigned project_id cannot read or mutate primary's outbox items.
+    let fb = Command::new(cortex_bin())
+        .args([
+            "feedback",
+            "RULE-PAY-1",
+            "--noisy",
+            "--note",
+            "PRIMARY_OUTBOX_SECRET",
+            "--workspace",
+            ws_primary.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(fb.status.success());
+    let fb_val: Value = serde_json::from_slice(&fb.stdout).unwrap();
+    let primary_oid = fb_val["outbox_id"].as_str().unwrap();
+
+    let sec_list = Command::new(cortex_bin())
+        .args([
+            "outbox",
+            "list",
+            "--status",
+            "all",
+            "--workspace",
+            ws_secondary.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert!(sec_list.status.success());
+    let sec_items: Vec<Value> = serde_json::from_slice(&sec_list.stdout).unwrap();
+    assert!(
+        sec_items.is_empty(),
+        "secondary workspace with matching project_id must see zero primary outbox items, got: {sec_items:?}"
+    );
+
+    let sec_resolve = Command::new(cortex_bin())
+        .args([
+            "outbox",
+            "resolve",
+            primary_oid,
+            "--status",
+            "FAILED",
+            "--workspace",
+            ws_secondary.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(!sec_resolve.status.success());
 }
