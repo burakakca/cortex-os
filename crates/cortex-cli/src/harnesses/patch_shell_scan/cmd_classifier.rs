@@ -292,6 +292,7 @@ impl CommandCursor {
     pub(super) fn is_read_only_safe(&self, meta: &CmdMeta, shadowed: &[String], eval_tainted: bool) -> bool {
         if meta.has_file_redir
             || meta.has_heredoc
+            || meta.pipe_has_interpreter
             || self.st.unsafe_ro_flag
             || self.is_active_shadowed(shadowed, eval_tainted)
         {

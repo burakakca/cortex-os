@@ -6,8 +6,8 @@
 
 use super::cmd_classifier::is_null_device;
 use crate::harnesses::path_policy::{
-    PathContext, is_protected_governance_path_ctx, is_protected_segments,
-    is_secret_or_external_path_ctx,
+    PathContext, is_allowed_read_only_skill_path_ctx, is_protected_governance_path_ctx,
+    is_protected_segments, is_real_unix_root_first_seg, is_secret_or_external_path_ctx,
 };
 use std::path::Path;
 
@@ -153,7 +153,15 @@ pub(super) fn match_home_env(tok: &str, is_cmd: bool) -> Option<String> {
     .or_else(|| matches!(norm.as_str(), "$home" | "${home}" | "$xdg_config_home" | "${xdg_config_home}").then_some(norm))
 }
 
-pub(super) fn check_home_env_path(cand: &str, is_cmd: bool, ctx: &PathContext<'_>) -> Option<String> {
+pub(super) fn check_home_env_path(
+    cand: &str,
+    is_cmd: bool,
+    ro: bool,
+    ctx: &PathContext<'_>,
+) -> Option<String> {
+    if ro && !is_cmd && is_allowed_read_only_skill_path_ctx(cand, ctx) {
+        return None;
+    }
     let norm = normalize_home_env_token(cand);
     for pfx in ["$home/", "${home}/"] {
         if let Some(rest) = norm.strip_prefix(pfx) {
@@ -170,6 +178,28 @@ pub(super) fn check_home_env_path(cand: &str, is_cmd: bool, ctx: &PathContext<'_
             && is_secret_or_external_path_ctx(&format!("~/.config/{rest}"), ctx)
         {
             return Some(cand.to_string());
+        }
+    }
+    None
+}
+
+pub(super) fn detect_script_home_env_access(code: &str) -> Option<String> {
+    let low = code.to_ascii_lowercase();
+    for var in ["home", "cortex_home", "xdg_config_home"] {
+        for pat in [
+            format!("environ['{var}']"),
+            format!("environ[\"{var}\"]"),
+            format!("environ.get('{var}'"),
+            format!("environ.get(\"{var}\""),
+            format!("getenv('{var}'"),
+            format!("getenv(\"{var}\""),
+            format!("process.env.{var}"),
+            format!("process.env['{var}']"),
+            format!("process.env[\"{var}\"]"),
+        ] {
+            if low.contains(&pat) {
+                return Some(pat);
+            }
         }
     }
     None
@@ -213,10 +243,6 @@ pub(super) fn is_real_abs_in_script(abs: &str, ctx: &PathContext<'_>) -> bool {
     }
     let segs: Vec<&str> = abs.split('/').filter(|s| !s.is_empty()).collect();
     is_protected_segments(&segs)
-        || segs.first().is_some_and(|f| {
-            matches!(*f, "etc" | "Users" | "home" | "root" | "var" | "tmp" | "private" | "proc" | "sys"
-                | "dev" | "usr" | "bin" | "sbin" | "opt" | "lib" | "lib64" | "System" | "Library"
-                | "Volumes" | "mnt" | "run" | "boot" | "srv")
-        })
+        || segs.first().is_some_and(|f| is_real_unix_root_first_seg(f))
         || Path::new(abs).symlink_metadata().is_ok()
 }

@@ -56,7 +56,16 @@ fn is_timestamp_fresh(stored_ts: u64, now_secs: u64) -> bool {
         && now_secs.saturating_sub(stored_ts) < STATELESS_DEDUP_TTL_SECS
 }
 
-fn compute_session_scope_hex(canonical_ws: &Path, sid: &str, origin_trace_opt: Option<&str>) -> String {
+fn normalize_compaction_epoch(opt: Option<&str>) -> Option<&str> {
+    opt.map(str::trim).filter(|s| !s.is_empty())
+}
+
+fn compute_session_scope_hex_with_epoch(
+    canonical_ws: &Path,
+    sid: &str,
+    origin_trace_opt: Option<&str>,
+    compaction_epoch_opt: Option<&str>,
+) -> String {
     let mut h = blake3::Hasher::new();
     h.update(canonical_ws.to_string_lossy().as_bytes());
     h.update(b"\0");
@@ -65,7 +74,15 @@ fn compute_session_scope_hex(canonical_ws: &Path, sid: &str, origin_trace_opt: O
         h.update(b"\0");
         h.update(trace.as_bytes());
     }
+    if let Some(epoch) = normalize_compaction_epoch(compaction_epoch_opt) {
+        h.update(b"\0");
+        h.update(epoch.as_bytes());
+    }
     h.finalize().to_hex().to_string()
+}
+
+fn compute_session_scope_hex(canonical_ws: &Path, sid: &str, origin_trace_opt: Option<&str>) -> String {
+    compute_session_scope_hex_with_epoch(canonical_ws, sid, origin_trace_opt, None)
 }
 
 fn compute_seen_entry_mac(key: &[u8; 32], scope_hex: &str, k: &str, h: &str, ts: u64) -> String {
@@ -344,6 +361,23 @@ pub fn build_stateless_offline_xml_fallback_deduped(
     query: &str,
     session_key_opt: Option<&str>,
 ) -> StatelessFallbackOutcome {
+    build_stateless_offline_xml_fallback_deduped_with_epoch(
+        workspace_root,
+        query,
+        session_key_opt,
+        None,
+    )
+}
+
+/// Build a session- and compaction-epoch-deduplicated `<cortex_context_<nonce>>` XML snapshot
+/// emitting only new or changed UIDs per `(workspace, session, origin_trace, compaction_epoch)`
+/// within [`STATELESS_DEDUP_TTL_SECS`].
+pub fn build_stateless_offline_xml_fallback_deduped_with_epoch(
+    workspace_root: &Path,
+    query: &str,
+    session_key_opt: Option<&str>,
+    compaction_epoch_opt: Option<&str>,
+) -> StatelessFallbackOutcome {
     let Some(candidates) = collect_stateless_fallback_candidates(workspace_root, query) else {
         return StatelessFallbackOutcome::NoLocalSnapshot;
     };
@@ -354,7 +388,12 @@ pub fn build_stateless_offline_xml_fallback_deduped(
 
     let canonical_ws = fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.to_path_buf());
     let trace_opt = current_origin_trace_id();
-    let scope_hex = compute_session_scope_hex(&canonical_ws, sid, trace_opt.as_deref());
+    let scope_hex = compute_session_scope_hex_with_epoch(
+        &canonical_ws,
+        sid,
+        trace_opt.as_deref(),
+        compaction_epoch_opt,
+    );
     let (now_secs, now_nanos) = current_unix_time();
     let euid = current_euid();
     let dedup_dir = resolve_private_dedup_dir(euid);

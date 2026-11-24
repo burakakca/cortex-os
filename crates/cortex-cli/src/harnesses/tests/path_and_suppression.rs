@@ -10,6 +10,7 @@ use crate::harnesses::guard_core::{
     evaluate_pre_tool_use_payload, is_protected_governance_path,
     is_suppression_exempt_non_code_path,
 };
+use crate::harnesses::path_policy::is_secret_or_external_path;
 use serde_json::json;
 use std::fs;
 use std::os::unix::fs::symlink;
@@ -510,6 +511,129 @@ fn v36_f40_unified_patch_blank_line_hunk_desync_and_suppression_gate() {
         "toolCall": { "name": "apply_patch", "args": { "patch": benign_patch } }
     });
     assert_eq!(evaluate_pre_tool_use_payload(&ok_p, None, Some(&home)).decision, "allow");
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn v36_p3_backslash_escapes_vs_genuine_backslash_paths_and_ro_skill_trees() {
+    let tmp = temp_test_dir("v36-p3-path");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(home.join(".gemini/config/skills/skill-a/scripts")).unwrap();
+    fs::create_dir_all(home.join(".gemini/antigravity/builtin/skills/skill-b")).unwrap();
+    fs::create_dir_all(home.join(".agents/skills/skill-c")).unwrap();
+    fs::create_dir_all(home.join(".claude/skills/skill-d")).unwrap();
+    fs::create_dir_all(home.join(".codex/skills/skill-e")).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(home.join(".gemini/settings.json"), "{}").unwrap();
+    fs::write(home.join(".gemini/oauth_creds.json"), "{}").unwrap();
+    fs::write(home.join(".ssh/id_ed25519"), "KEY").unwrap();
+    fs::write(home.join(".gemini/config/skills/skill-a/SKILL.md"), "# Skill A\n").unwrap();
+    fs::write(home.join(".gemini/config/skills/skill-a/.env"), "SECRET=1\n").unwrap();
+    symlink(
+        home.join(".gemini/settings.json"),
+        home.join(".gemini/config/skills/skill-a/sym_settings.json"),
+    )
+    .unwrap();
+
+    // 1. Bare backslash escape sequences are NOT converted into fake `/n` root paths.
+    for esc in [
+        r"\n", r"\r", r"\t", r"\s", r"\d", r"\w", r"\b", r"\+", r"\.", r"\*", r"\\n", r"\s+",
+    ] {
+        assert!(
+            !is_protected_governance_path(esc, &ws, Some(&home)),
+            "bare escape must not be flagged as protected path: {esc}"
+        );
+        assert!(
+            !is_secret_or_external_path(esc, &ws, Some(&home)),
+            "bare escape must not be flagged as secret/external path: {esc}"
+        );
+    }
+
+    // 2. Genuine backslash paths remain detected as protected/secret.
+    for real_bslash in [
+        r"..\.env",
+        r".cortex\rules",
+        r"\etc\passwd",
+        r"C:\Users\alice\.ssh",
+        r"\\host\share",
+    ] {
+        assert!(
+            is_protected_governance_path(real_bslash, &ws, Some(&home)),
+            "genuine backslash path must stay blocked: {real_bslash}"
+        );
+    }
+    for secret_bslash in [
+        r"..\.env",
+        r"\etc\passwd",
+        r"C:\Users\alice\.ssh",
+        r"\\host\share",
+    ] {
+        assert!(
+            is_secret_or_external_path(secret_bslash, &ws, Some(&home)),
+            "genuine backslash path must stay flagged by is_secret_or_external_path: {secret_bslash}"
+        );
+    }
+
+    // 3. Read-only tools allow non-secret installed skill trees, deny writes & secret/symlink escapes.
+    let abs_skill = home
+        .join(".gemini/config/skills/skill-a/SKILL.md")
+        .to_string_lossy()
+        .into_owned();
+    for (tool, path) in [
+        ("Read", "~/.gemini/config/skills/skill-a/SKILL.md"),
+        ("read_file", "~/.gemini/antigravity/builtin/skills/skill-b/SKILL.md"),
+        ("Grep", "~/.agents/skills/skill-c"),
+        ("Glob", "~/.claude/skills/skill-d"),
+        ("LS", "~/.codex/skills/skill-e"),
+        ("list_directory", "~/.gemini/config/skills/skill-a"),
+        ("read_file", abs_skill.as_str()),
+    ] {
+        let key = if matches!(tool, "LS" | "list_directory" | "Grep" | "Glob") {
+            "DirectoryPath"
+        } else {
+            "Path"
+        };
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": tool, "args": { key: path } }
+        });
+        assert_eq!(
+            evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision,
+            "allow",
+            "read-only tool {tool} should allow skill path {path}"
+        );
+    }
+
+    for denied_ro in [
+        "~/.gemini/settings.json",
+        "~/.gemini/oauth_creds.json",
+        "~/.cortex/cortex.sqlite",
+        "~/.ssh/id_ed25519",
+        ".env",
+        "~/.gemini/config/skills/skill-a/.env",
+        "~/.gemini/config/skills/skill-a/sym_settings.json",
+        "~/.gemini/config/skills/skill-a/../../settings.json",
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "read_file", "args": { "Path": denied_ro } }
+        });
+        assert_eq!(
+            evaluate_pre_tool_use_payload(&p, None, Some(&home)).decision,
+            "deny",
+            "read_file must deny secret/escape path: {denied_ro}"
+        );
+    }
+
+    // Writes to installed skill trees remain DENIED.
+    let wr_p = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": { "name": "write_file", "args": { "Path": "~/.gemini/config/skills/skill-a/SKILL.md", "Content": "x" } }
+    });
+    assert_eq!(evaluate_pre_tool_use_payload(&wr_p, None, Some(&home)).decision, "deny");
 
     let _ = fs::remove_dir_all(&tmp);
 }

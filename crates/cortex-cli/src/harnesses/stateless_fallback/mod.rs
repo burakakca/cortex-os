@@ -8,7 +8,8 @@
 mod dedup;
 
 pub use dedup::{
-    build_stateless_offline_xml_fallback_deduped, format_drift_notice_once_for_workspace,
+    build_stateless_offline_xml_fallback_deduped,
+    build_stateless_offline_xml_fallback_deduped_with_epoch, format_drift_notice_once_for_workspace,
     format_offline_notice_once, format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
     OFFLINE_DAEMON_SESSION_WARNING, STATELESS_DEDUP_TTL_SECS,
 };
@@ -226,7 +227,8 @@ pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> O
         .filter_map(|item| {
             let hits = count_keyword_hits(&item, &keywords);
             let is_const = item.epistemic_status == "CONSTITUTIONAL";
-            (is_const || hits >= 1 || small_pool).then_some((hits * 4 + usize::from(is_const), item))
+            (is_const || hits >= 1 || small_pool)
+                .then_some((usize::from(is_const) * 1000 + hits * 4, item))
         })
         .collect();
     if scored.is_empty() { return None; }

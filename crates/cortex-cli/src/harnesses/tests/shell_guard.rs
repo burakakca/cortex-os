@@ -838,3 +838,87 @@ fn v36_f39_heredoc_cr_whitespace_desync_and_unterminated_heredoc_fail_closed() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v36_p3_skill_validators_and_multiline_python_inline_script_ux() {
+    use std::os::unix::fs::symlink;
+
+    let tmp = temp_test_dir("v36-p3-shell");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join("target")).unwrap();
+    fs::create_dir_all(home.join(".gemini/config/skills/skill-a/scripts")).unwrap();
+    fs::create_dir_all(home.join(".agents/skills/skill-b/scripts")).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::write(home.join(".gemini/settings.json"), "{}").unwrap();
+    fs::write(home.join(".ssh/id_ed25519"), "SECRET").unwrap();
+    fs::write(home.join(".gemini/config/skills/skill-a/SKILL.md"), "# A\n").unwrap();
+    fs::write(home.join(".gemini/config/skills/skill-a/scripts/validate_skill.py"), "print('ok')\n").unwrap();
+    fs::write(home.join(".gemini/config/skills/skill-a/scripts/mutate.py"), "print('bad')\n").unwrap();
+    fs::write(home.join(".agents/skills/skill-b/scripts/lint_links.sh"), "echo ok\n").unwrap();
+    let outside_script = tmp.join("evil.py");
+    fs::write(&outside_script, "print('pwn')\n").unwrap();
+    symlink(&outside_script, home.join(".gemini/config/skills/skill-a/scripts/validate_sym.py")).unwrap();
+    symlink(
+        home.join(".gemini/config/skills/skill-a/scripts/mutate.py"),
+        home.join(".gemini/config/skills/skill-a/scripts/check_alias.py"),
+    )
+    .unwrap();
+
+    let eval_cmd = |cmd: &str| {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    // 1. Positive: read-only skill validators, skill reads, and benign multi-line python3 -c calls.
+    for ok_cmd in [
+        "cat ~/.gemini/config/skills/skill-a/SKILL.md",
+        "head -n 20 ~/.gemini/config/skills/skill-a/SKILL.md",
+        "rg -n Skill ~/.gemini/config/skills/skill-a",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_skill.py ~/.gemini/config/skills/skill-a/SKILL.md --strict",
+        "bash ~/.agents/skills/skill-b/scripts/lint_links.sh src/foo.py | head -n 10",
+        "python3 -c '\nimport json, re\nwith open(\"target/report.json\") as f:\n    data = json.load(f)\ntxt = re.sub(r\"\\s+\", \" \", data.get(\"m\", \"\"))\nprint(txt, end=\"\\n\")\nprint(\"a\\tb\\rc\\\\n\", sep=\"/\", fmt=\"%Y/%m/%d\", pat=\"/foo/bar\")\n'",
+        "python3 -c \"\nimport re\npat = r'\\d+\\.\\w+\\b\\+\\*'\nprint('ok\\n', end='\\r\\n')\n\"",
+    ] {
+        let dec = eval_cmd(ok_cmd);
+        assert_eq!(dec.decision, "allow", "expected allow for: {ok_cmd} (got {dec:?})");
+    }
+
+    // 2. Negative: non-validators, symlink escapes, inline code flags, redirs, pipes to shell, secret args, real python paths.
+    for bad_cmd in [
+        "python3 ~/.gemini/config/skills/skill-a/scripts/mutate.py",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_sym.py",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/check_alias.py",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/../../settings.json",
+        "python3 -c 'print(1)' ~/.gemini/config/skills/skill-a/scripts/validate_skill.py",
+        "node -e '1' ~/.gemini/config/skills/skill-a/scripts/validate_skill.py",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_skill.py > target/out.txt",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_skill.py | sh",
+        "echo x | bash ~/.agents/skills/skill-b/scripts/lint_links.sh",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_skill.py .env",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_skill.py AGENTS.md",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_skill.py ~/.gemini/settings.json",
+        "python3 ~/.gemini/config/skills/skill-a/scripts/validate_skill.py $HOME/.ssh/id_ed25519",
+        "cat ~/.gemini/config/skills/skill-a/SKILL.md | sh",
+        "rm ~/.gemini/config/skills/skill-a/SKILL.md",
+        "python3 -c \"open('/etc/passwd').read()\"",
+        "python3 -c \"p = 'path=/etc/passwd'; open('.env')\"",
+        "python3 -c \"f='.cortex/rules/a.yml'; open(f)\"",
+        "python3 -c \"f='../secret'; open(f)\"",
+        "python3 -c \"import os; print(os.environ['HOME'])\"",
+        "python3 -c \"open(chr(46)+'env')\"",
+        "python3 -c \"open('\\x2eenv')\"",
+        "python3 -c \"open('..\\\\.env')\"",
+        "python3 -c \"open('.cortex\\\\rules')\"",
+        "python3 -c \"open('\\\\etc\\\\passwd')\"",
+    ] {
+        let dec = eval_cmd(bad_cmd);
+        assert_eq!(dec.decision, "deny", "must deny: {bad_cmd} (got {dec:?})");
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

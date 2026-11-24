@@ -45,12 +45,14 @@ pub fn derive_session_nonce_hex(boot_secret: &[u8; 32], session_id: &str) -> Str
 }
 
 /// Compute a collision-free BLAKE3 scope key isolating both dedup cache state and derived XML
-/// nonces across `(session_id, bound_namespace, effective_egress_mode, origin_trace_id)`.
-pub fn compute_scoped_session_key(
+/// nonces across `(session_id, bound_namespace, effective_egress_mode, origin_trace_id)` and
+/// optional compaction epoch.
+pub fn compute_scoped_session_key_with_epoch(
     session_id: &str,
     bound_namespace: &str,
     effective_egress_mode: &str,
     origin_trace_id: Option<&str>,
+    compaction_epoch: Option<&str>,
 ) -> String {
     let mut h = blake3::Hasher::new();
     h.update(session_id.trim().as_bytes());
@@ -60,7 +62,28 @@ pub fn compute_scoped_session_key(
     h.update(effective_egress_mode.trim().as_bytes());
     h.update(b"\0");
     h.update(origin_trace_id.map(str::trim).unwrap_or("").as_bytes());
+    if let Some(epoch) = compaction_epoch.map(str::trim).filter(|s| !s.is_empty()) {
+        h.update(b"\0");
+        h.update(epoch.as_bytes());
+    }
     h.finalize().to_hex().to_string()
+}
+
+/// Compute a collision-free BLAKE3 scope key isolating both dedup cache state and derived XML
+/// nonces across `(session_id, bound_namespace, effective_egress_mode, origin_trace_id)`.
+pub fn compute_scoped_session_key(
+    session_id: &str,
+    bound_namespace: &str,
+    effective_egress_mode: &str,
+    origin_trace_id: Option<&str>,
+) -> String {
+    compute_scoped_session_key_with_epoch(
+        session_id,
+        bound_namespace,
+        effective_egress_mode,
+        origin_trace_id,
+        None,
+    )
 }
 
 fn hash_u64_nonzero(parts: &[&[u8]]) -> u64 {

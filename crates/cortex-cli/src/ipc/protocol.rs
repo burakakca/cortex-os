@@ -58,6 +58,8 @@ pub struct RecallContextRequest {
     pub session_id: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub active_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compaction_epoch: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

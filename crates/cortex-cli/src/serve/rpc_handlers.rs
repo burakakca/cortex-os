@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use super::session_dedup::compute_scoped_session_key;
+use super::session_dedup::compute_scoped_session_key_with_epoch;
 use super::{
     AuthenticatedSession, BackendRecallOutput, BackendRecallParams, CortexCoreBackend, DaemonState,
     RecallBackend,
@@ -238,11 +238,12 @@ pub(crate) fn execute_recall_context(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(|sid| {
-            compute_scoped_session_key(
+            compute_scoped_session_key_with_epoch(
                 sid,
                 &params.namespace,
                 session.effective_egress_mode,
                 session.origin_trace_id.as_deref(),
+                req.compaction_epoch.as_deref(),
             )
         });
     let (deduped, session_nonce_opt, _saved_tokens) = state.session_dedup.filter_envelope_scoped(

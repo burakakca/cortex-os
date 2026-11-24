@@ -8,9 +8,10 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::path_namei::{
-    check_rel_with_ancestors, extract_abs_workspace_rel, normalize_lexical_abs,
-    normalize_lexical_rel, normalized_home_roots, rejects_raw_ancestor_symlinks_before_dotdot,
-    resolve_kernel_abs_preserving_tail, strip_path_prefix,
+    MAX_PATH_SEGMENT_DEPTH, check_rel_with_ancestors, extract_abs_workspace_rel,
+    normalize_lexical_abs, normalize_lexical_rel, normalized_home_roots,
+    rejects_raw_ancestor_symlinks_before_dotdot, resolve_kernel_abs_preserving_tail,
+    strip_path_prefix,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -21,6 +22,99 @@ pub(crate) const PROTECTED_ANYWHERE_DIRS: &[&str] = &[
     ".opencode", ".pi", ".gemini", ".cortex-pack", ".container-use",
 ];
 pub(crate) const PROTECTED_ROOT_DIRS: &[&str] = &["profiles", "scripts", "toolchains"];
+
+const ALLOWED_SKILL_ROOTS: &[&[&str]] = &[
+    &[".gemini", "config", "skills"],
+    &[".gemini", "antigravity", "builtin", "skills"],
+    &[".agents", "skills"],
+    &[".claude", "skills"],
+    &[".codex", "skills"],
+];
+
+const ALLOWED_VALIDATOR_PREFIXES: &[&str] = &[
+    "validate", "check", "lint", "verify", "audit", "inspect",
+];
+
+pub(crate) fn is_real_unix_root_first_seg(seg: &str) -> bool {
+    matches!(
+        seg,
+        "etc" | "Users" | "home" | "root" | "var" | "tmp" | "private" | "proc" | "sys"
+            | "dev" | "usr" | "bin" | "sbin" | "opt" | "lib" | "lib64" | "System"
+            | "Library" | "Volumes" | "mnt" | "run" | "boot" | "srv"
+    )
+}
+
+pub(crate) fn is_windows_drive_path(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'/' | b'\\')
+}
+
+/// Return `true` iff `raw` is a bare backslash escape sequence (e.g. `\n`, `\r`, `\t`, `\s`,
+/// `\d`, `\w`, `\b`, `\+`, `\.`, `\*`, `\\n`, `\s+`, `\w+\.py`) that must NOT be misclassified
+/// as an absolute `/n` path, while preserving genuine backslash paths (`..\.env`, `.cortex\rules`,
+/// `\etc\passwd`, `C:\...`, `\\host\share`).
+pub(crate) fn is_bare_backslash_escape(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if !trimmed.starts_with('\\')
+        || trimmed.contains(['/', '~', ':', '\0'])
+        || trimmed.contains("..")
+    {
+        return false;
+    }
+    let slash = trimmed.replace('\\', "/");
+    let segs: Vec<&str> = slash.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if (segs.is_empty() && slash != "/.")
+        || is_protected_segments(&segs)
+        || segs.first().is_some_and(|f| is_real_unix_root_first_seg(f))
+    {
+        return false;
+    }
+    let bytes = trimmed.as_bytes();
+    if bytes.starts_with(b"\\\\") {
+        let rest = &bytes[2..];
+        if rest.is_empty() || rest.contains(&b'\\') {
+            return false;
+        }
+        return matches!(
+            rest[0],
+            b'n' | b'r' | b't' | b's' | b'd' | b'w' | b'b' | b'S' | b'D' | b'W' | b'B'
+                | b'A' | b'Z' | b'v' | b'f' | b'a' | b'0' | b'+' | b'.' | b'*' | b'?'
+                | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'^' | b'$' | b'|'
+        ) && rest[1..].iter().all(|b| matches!(b, b'+' | b'*' | b'?'));
+    }
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'\\' || i + 1 >= bytes.len() {
+            return false;
+        }
+        let esc = bytes[i + 1];
+        if !matches!(
+            esc,
+            b'n' | b'r' | b't' | b's' | b'd' | b'w' | b'b' | b'S' | b'D' | b'W' | b'B'
+                | b'A' | b'Z' | b'v' | b'f' | b'a' | b'0' | b'+' | b'.' | b'*' | b'?'
+                | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'^' | b'$' | b'|' | b'-'
+                | b'_' | b'/'
+        ) {
+            return false;
+        }
+        let is_dot = esc == b'.';
+        i += 2;
+        while i < bytes.len() && bytes[i] != b'\\' {
+            let b = bytes[i];
+            let ok_regex_mod = matches!(
+                b,
+                b'+' | b'*' | b'?' | b'{' | b'}' | b'0'..=b'9' | b',' | b'-' | b'^'
+                    | b'$' | b'(' | b')' | b'[' | b']' | b'|'
+            );
+            let ok_dot_ext = is_dot && (b.is_ascii_alphanumeric() || b == b'_');
+            if !ok_regex_mod && !ok_dot_ext {
+                return false;
+            }
+            i += 1;
+        }
+    }
+    true
+}
 
 /// Precomputed workspace & home canonical roots to avoid redundant `canonicalize` syscalls per token.
 #[derive(Debug, Clone)]
@@ -127,7 +221,14 @@ fn check_canon_abs_against_workspace<F: Fn(&[&str]) -> bool>(abs_canon: &str, ws
 }
 
 fn evaluate_path_policy<F: Fn(&[&str]) -> bool>(raw_target: &str, ctx: &PathContext<'_>, seg_pred: &F) -> bool {
-    let norm = raw_target.trim().replace('\\', "/");
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || is_bare_backslash_escape(trimmed) {
+        return false;
+    }
+    if is_windows_drive_path(trimmed) {
+        return true;
+    }
+    let norm = trimmed.replace('\\', "/");
     if norm.is_empty() {
         return false;
     }
@@ -207,13 +308,194 @@ pub(crate) fn is_secret_or_external_path_ctx(raw_target: &str, ctx: &PathContext
     evaluate_path_policy(raw_target, ctx, &is_secret_segments)
 }
 
-#[allow(dead_code)]
+#[cfg(test)]
 pub(crate) fn is_secret_or_external_path(
     raw_target: &str,
     workspace_root: &Path,
     home_dir_opt: Option<&Path>,
 ) -> bool {
     is_secret_or_external_path_ctx(raw_target, &PathContext::new(workspace_root, home_dir_opt))
+}
+
+struct VerifiedSkillTarget {
+    root_len: usize,
+    segs: Vec<String>,
+    home_abs: String,
+    canon_skill_dir: String,
+    canon_target: String,
+}
+
+fn verify_skill_target_canonical(raw_target: &str, ctx: &PathContext<'_>) -> Option<VerifiedSkillTarget> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || trimmed.contains('\0')
+        || is_other_user_tilde_path(trimmed)
+        || is_windows_drive_path(trimmed)
+    {
+        return None;
+    }
+    let home = ctx.home_dir?;
+    if fs::symlink_metadata(home).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir()) {
+        return None;
+    }
+    let norm = trimmed.replace('\\', "/");
+    if norm.split('/').any(|s| s == "..") {
+        return None;
+    }
+
+    let rel: String = if let Some(after) = norm.strip_prefix("~/") {
+        after.to_string()
+    } else if let Some(after) = norm
+        .strip_prefix("$HOME/")
+        .or_else(|| norm.strip_prefix("${HOME}/"))
+        .or_else(|| norm.strip_prefix("$home/"))
+        .or_else(|| norm.strip_prefix("${home}/"))
+    {
+        after.to_string()
+    } else if norm.starts_with('/') {
+        let abs_lex = normalize_lexical_abs(&norm);
+        ctx.home_roots
+            .iter()
+            .find_map(|hr| strip_path_prefix(&abs_lex, hr))?
+            .to_string()
+    } else {
+        return None;
+    };
+
+    let segs: Vec<String> = rel
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_string)
+        .collect();
+    if segs.is_empty() || segs.len() > MAX_PATH_SEGMENT_DEPTH {
+        return None;
+    }
+
+    let root = ALLOWED_SKILL_ROOTS.iter().copied().find(|root| {
+        segs.len() > root.len()
+            && segs[..root.len()]
+                .iter()
+                .zip(root.iter())
+                .all(|(a, b)| a.eq_ignore_ascii_case(b))
+    })?;
+
+    let skill_name = &segs[root.len()];
+    if skill_name.is_empty()
+        || skill_name.starts_with('.')
+        || skill_name.contains(['*', '?', '[', '{'])
+    {
+        return None;
+    }
+
+    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    if is_secret_segments(&seg_refs)
+        || seg_refs[root.len()..]
+            .iter()
+            .any(|&s| is_secret_segments(&[s]) || s.eq_ignore_ascii_case(".git"))
+    {
+        return None;
+    }
+
+    let home_abs = normalize_lexical_abs(&home.to_string_lossy().replace('\\', "/"));
+    let canon_home = resolve_kernel_abs_preserving_tail(&home_abs)?;
+    let expected_canon_root = format!("{canon_home}/{}", root.join("/"));
+    let raw_skill_root = format!("{home_abs}/{}", segs[..root.len()].join("/"));
+    let canon_skill_root = resolve_kernel_abs_preserving_tail(&raw_skill_root)?;
+    if canon_skill_root != expected_canon_root {
+        return None;
+    }
+
+    let raw_skill_dir = format!("{home_abs}/{}", segs[..=root.len()].join("/"));
+    let canon_skill_dir = resolve_kernel_abs_preserving_tail(&raw_skill_dir)?;
+    let skill_rel = strip_path_prefix(&canon_skill_dir, &canon_skill_root)?;
+    if skill_rel.is_empty() || skill_rel.contains('/') {
+        return None;
+    }
+
+    let raw_target_abs = format!("{home_abs}/{}", segs.join("/"));
+    let canon_target = resolve_kernel_abs_preserving_tail(&raw_target_abs)?;
+    if canon_target != canon_skill_dir && strip_path_prefix(&canon_target, &canon_skill_dir).is_none() {
+        return None;
+    }
+    if let Some(canon_rel) = strip_path_prefix(&canon_target, &canon_skill_dir) {
+        let crefs: Vec<&str> = canon_rel.split('/').filter(|s| !s.is_empty()).collect();
+        if is_secret_segments(&crefs)
+            || crefs
+                .iter()
+                .any(|&s| is_secret_segments(&[s]) || s.eq_ignore_ascii_case(".git"))
+        {
+            return None;
+        }
+    }
+
+    Some(VerifiedSkillTarget {
+        root_len: root.len(),
+        segs,
+        home_abs,
+        canon_skill_dir,
+        canon_target,
+    })
+}
+
+/// Return `true` iff `raw_target` is a non-secret path strictly inside an allowlisted installed
+/// skill tree (`~/.gemini/config/skills/<skill>/**`, `~/.gemini/antigravity/builtin/skills/<skill>/**`,
+/// `~/.agents/skills/<skill>/**`, `~/.claude/skills/<skill>/**`, `~/.codex/skills/<skill>/**`)
+/// with canonical kernel resolution staying inside `<skill>` (no `..`, no symlink escape).
+pub(crate) fn is_allowed_read_only_skill_path_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
+    verify_skill_target_canonical(raw_target, ctx).is_some()
+}
+
+/// Return `true` iff `raw_target` canonically resolves inside an allowlisted skill `scripts/`
+/// directory, is not secret/symlink-escaped, and its basename starts with a read-only validator
+/// prefix (`validate`, `check`, `lint`, `verify`, `audit`, `inspect`).
+pub(crate) fn is_allowed_skill_validator_script_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
+    let Some(verified) = verify_skill_target_canonical(raw_target, ctx) else {
+        return false;
+    };
+    if verified.segs.len() < verified.root_len + 3 {
+        return false;
+    }
+    if !verified.segs[verified.root_len + 1].eq_ignore_ascii_case("scripts") {
+        return false;
+    }
+    let raw_scripts_dir = format!(
+        "{}/{}",
+        verified.home_abs,
+        verified.segs[..=verified.root_len + 1].join("/")
+    );
+    let Some(canon_scripts_dir) = resolve_kernel_abs_preserving_tail(&raw_scripts_dir) else {
+        return false;
+    };
+    let expected_scripts_dir = format!("{}/scripts", verified.canon_skill_dir);
+    if canon_scripts_dir != expected_scripts_dir {
+        return false;
+    }
+    if strip_path_prefix(&verified.canon_target, &canon_scripts_dir).is_none() {
+        return false;
+    }
+    let Some(raw_base) = verified.segs.last() else {
+        return false;
+    };
+    let Some(canon_base) = verified.canon_target.rsplit('/').next() else {
+        return false;
+    };
+    let has_validator_prefix = |name: &str| {
+        !name.contains(['*', '?', '[', '{']) && {
+            let low = name.to_ascii_lowercase();
+            ALLOWED_VALIDATOR_PREFIXES
+                .iter()
+                .any(|pfx| low.starts_with(pfx))
+        }
+    };
+    if !has_validator_prefix(raw_base) || !has_validator_prefix(canon_base) {
+        return false;
+    }
+    if let Ok(meta) = fs::symlink_metadata(&verified.canon_target)
+        && !meta.file_type().is_file()
+    {
+        return false;
+    }
+    true
 }
 
 fn has_safe_non_code_extension(rel_path: &str) -> bool {

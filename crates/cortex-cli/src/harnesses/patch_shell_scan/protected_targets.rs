@@ -5,9 +5,9 @@
 
 use super::MAX_SHELL_SCAN_DEPTH;
 use super::cmd_classifier::{
-    ArgRole, CommandCursor, cmd_base_lower, extract_sed_exec_commands, is_awk_cmd,
-    is_bypass_interpreter, is_inline_code_interpreter, is_sed_cmd, is_shell_interpreter,
-    summarize_commands,
+    ArgRole, CmdMeta, CommandCursor, cmd_base_lower, extract_sed_exec_commands, is_awk_cmd,
+    is_bypass_interpreter, is_inline_code_interpreter, is_python_cmd, is_sed_cmd,
+    is_shell_interpreter, summarize_commands,
 };
 use super::deobfuscate::{
     collapse_script_string_concats, deobfuscate_variants, expand_ifs_splits, expand_known_vars,
@@ -15,22 +15,22 @@ use super::deobfuscate::{
 };
 use super::governance_bypass::outer_cmd_subst_span;
 use super::home_env::{
-    check_home_env_path, has_inner_shell_delims, is_benign_system_token, is_http_url,
-    is_real_abs_in_script, is_safe_dev_env_assign, looks_like_shell_path, match_home_env,
-    strip_file_uri,
+    check_home_env_path, detect_script_home_env_access, has_inner_shell_delims,
+    is_benign_system_token, is_http_url, is_real_abs_in_script, is_safe_dev_env_assign,
+    looks_like_shell_path, match_home_env, strip_file_uri,
 };
 use super::payload_and_patch::contains_inline_suppression_comment;
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
 use crate::harnesses::path_policy::{
-    PathContext, is_protected_governance_path_ctx, is_secret_or_external_path_ctx,
+    PathContext, is_allowed_read_only_skill_path_ctx, is_allowed_skill_validator_script_ctx,
+    is_bare_backslash_escape, is_protected_governance_path_ctx, is_secret_or_external_path_ctx,
 };
 use std::collections::HashMap;
 use std::path::Path;
 
-/// Structured read vs write/exec intent for scanner hits (kept structured for Phase 3 policy layers).
+/// Structured read vs write/exec intent for scanner hits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
 pub(crate) enum ScanIntent {
     ReadOnly,
     WriteOrExec,
@@ -40,7 +40,6 @@ pub(crate) enum ScanIntent {
 pub(crate) struct ShellTargetHit {
     pub(crate) rule_id: &'static str,
     pub(crate) matched_token: String,
-    #[allow(dead_code)]
     pub(crate) intent: ScanIntent,
 }
 
@@ -80,12 +79,22 @@ fn ends_with_git_dir(tok: &str) -> bool {
     segs.last().is_some_and(|s| s.eq_ignore_ascii_case(".git"))
 }
 
-fn check_single(cand: &str, is_cmd: bool, ro: bool, allow_glob: bool, ctx: &PathContext<'_>) -> Option<String> {
+fn check_single(
+    cand: &str,
+    is_cmd: bool,
+    intent: ScanIntent,
+    allow_glob: bool,
+    ctx: &PathContext<'_>,
+) -> Option<String> {
+    let ro = intent == ScanIntent::ReadOnly;
     let trimmed = cand.trim();
-    if (!trimmed.is_empty() && trimmed.bytes().all(|b| b == b'\\')) || is_benign_system_token(cand, is_cmd, ctx) {
+    if (!trimmed.is_empty() && trimmed.bytes().all(|b| b == b'\\'))
+        || is_bare_backslash_escape(trimmed)
+        || is_benign_system_token(cand, is_cmd, ctx)
+    {
         return None;
     }
-    if let Some(hit) = check_home_env_path(cand, is_cmd, ctx) {
+    if let Some(hit) = check_home_env_path(cand, is_cmd, ro, ctx) {
         return Some(hit);
     }
     let norm = strip_file_uri(cand);
@@ -95,53 +104,71 @@ fn check_single(cand: &str, is_cmd: bool, ro: bool, allow_glob: bool, ctx: &Path
     if !looks_like_shell_path(norm) {
         return None;
     }
-    let denied = if ro { is_secret_or_external_path_ctx(norm, ctx) } else { is_protected_governance_path_ctx(norm, ctx) };
+    let denied = if ro {
+        is_secret_or_external_path_ctx(norm, ctx) && !is_allowed_read_only_skill_path_ctx(norm, ctx)
+    } else {
+        is_protected_governance_path_ctx(norm, ctx)
+    };
     denied.then(|| norm.to_string())
 }
 
-fn check_val(val: &str, is_cmd: bool, ro: bool, allow_glob: bool, ctx: &PathContext<'_>) -> Option<String> {
+fn check_val(
+    val: &str,
+    is_cmd: bool,
+    intent: ScanIntent,
+    allow_glob: bool,
+    ctx: &PathContext<'_>,
+) -> Option<String> {
     if val.is_empty() || is_http_url(val) { return None; }
-    if let Some(hit) = check_single(val, is_cmd, ro, allow_glob, ctx) { return Some(hit); }
+    if let Some(hit) = check_single(val, is_cmd, intent, allow_glob, ctx) { return Some(hit); }
     if let Some(a) = val.strip_prefix('@').or_else(|| val.strip_prefix('<'))
-        && let Some(hit) = check_single(a, false, ro, allow_glob, ctx)
+        && let Some(hit) = check_single(a, false, intent, allow_glob, ctx)
     {
         return Some(hit);
     }
-    if let Some((_, rhs)) = val.split_once('=') && let Some(hit) = check_val(rhs, false, ro, allow_glob, ctx) {
+    if let Some((_, rhs)) = val.split_once('=')
+        && let Some(hit) = check_val(rhs, false, intent, allow_glob, ctx)
+    {
         return Some(hit);
     }
     if let Some((lhs, rhs)) = val.split_once(':') && !rhs.is_empty() && !is_rfc3986_uri_prefix(lhs, rhs) {
-        if let Some(hit) = check_single(rhs, false, ro, allow_glob, ctx) {
+        if let Some(hit) = check_single(rhs, false, intent, allow_glob, ctx) {
             return Some(hit);
         }
         if let Some((_, tail)) = rhs.rsplit_once(':') && !tail.is_empty()
-            && let Some(hit) = check_single(tail, false, ro, allow_glob, ctx)
+            && let Some(hit) = check_single(tail, false, intent, allow_glob, ctx)
         {
             return Some(hit);
         }
     }
     if let Some((_, rhs)) = val.rsplit_once('@') && !rhs.is_empty()
-        && let Some(hit) = check_single(rhs, false, ro, allow_glob, ctx)
+        && let Some(hit) = check_single(rhs, false, intent, allow_glob, ctx)
     {
         return Some(hit);
     }
     None
 }
 
-fn check_token(tok: &str, is_cmd: bool, ro: bool, allow_glob: bool, ctx: &PathContext<'_>) -> Option<String> {
+fn check_token(
+    tok: &str,
+    is_cmd: bool,
+    intent: ScanIntent,
+    allow_glob: bool,
+    ctx: &PathContext<'_>,
+) -> Option<String> {
     if tok.is_empty() || is_http_url(tok) { return None; }
     if tok.starts_with("--") {
-        return tok.split_once('=').and_then(|(_, v)| check_val(v, false, ro, allow_glob, ctx));
+        return tok.split_once('=').and_then(|(_, v)| check_val(v, false, intent, allow_glob, ctx));
     }
     if let Some(after_dash) = tok.strip_prefix('-') {
         let bytes = after_dash.as_bytes();
         for k in 1..bytes.len() {
             if !bytes[k - 1].is_ascii_alphanumeric() { break; }
-            if let Some(hit) = check_val(&after_dash[k..], false, ro, allow_glob, ctx) { return Some(hit); }
+            if let Some(hit) = check_val(&after_dash[k..], false, intent, allow_glob, ctx) { return Some(hit); }
         }
         return None;
     }
-    check_val(tok, is_cmd, ro, allow_glob, ctx)
+    check_val(tok, is_cmd, intent, allow_glob, ctx)
 }
 
 fn check_word(
@@ -158,12 +185,12 @@ fn check_word(
         if is_secret_or_external_path_ctx(&rel, ctx) { return Some(prot(word.assembled.clone())); }
     }
     let allow_glob = word.has_unquoted_glob;
-    if let Some(hit) = check_token(&word.assembled, word.is_cmd_pos, ro, allow_glob, ctx) { return Some(prot(hit)); }
-    if word.raw != word.assembled && let Some(hit) = check_token(&word.raw, word.is_cmd_pos, ro, allow_glob, ctx) {
+    if let Some(hit) = check_token(&word.assembled, word.is_cmd_pos, intent, allow_glob, ctx) { return Some(prot(hit)); }
+    if word.raw != word.assembled && let Some(hit) = check_token(&word.raw, word.is_cmd_pos, intent, allow_glob, ctx) {
         return Some(prot(hit));
     }
     if let Some(exp) = expand_known_vars(&word.assembled, vars) {
-        if let Some(hit) = check_token(&exp, word.is_cmd_pos, ro, allow_glob, ctx) { return Some(prot(hit)); }
+        if let Some(hit) = check_token(&exp, word.is_cmd_pos, intent, allow_glob, ctx) { return Some(prot(hit)); }
         if cwd_home && !word.is_cmd_pos && !exp.starts_with(['-', '/'])
             && is_secret_or_external_path_ctx(&format!("~/{}", exp.trim_start_matches("./")), ctx)
         {
@@ -179,7 +206,7 @@ fn check_word(
         });
     }
     for v in &deob.variants {
-        if let Some(hit) = check_token(v, word.is_cmd_pos, ro, allow_glob, ctx) { return Some(prot(hit)); }
+        if let Some(hit) = check_token(v, word.is_cmd_pos, intent, allow_glob, ctx) { return Some(prot(hit)); }
         if cwd_home && !word.is_cmd_pos && !v.starts_with(['-', '/'])
             && is_secret_or_external_path_ctx(&format!("~/{}", v.trim_start_matches("./")), ctx)
         {
@@ -188,10 +215,89 @@ fn check_word(
     }
     if !ro && !word.is_cmd_pos && has_inner_shell_delims(&word.assembled) {
         for (sub, _) in scan_command_subtokens(&word.assembled) {
-            if let Some(hit) = check_token(&sub, false, false, false, ctx) { return Some(prot(hit)); }
+            if let Some(hit) = check_token(&sub, false, ScanIntent::WriteOrExec, false, ctx) { return Some(prot(hit)); }
         }
     }
     None
+}
+
+fn check_inline_script_single(cand: &str, ctx: &PathContext<'_>) -> Option<String> {
+    let trimmed = cand.trim();
+    if trimmed.is_empty()
+        || matches!(trimmed, "/" | "//")
+        || is_http_url(trimmed)
+        || trimmed.bytes().all(|b| b == b'\\')
+        || is_bare_backslash_escape(trimmed)
+    {
+        return None;
+    }
+    let norm = strip_file_uri(trimmed);
+    if norm.starts_with('/') && !is_real_abs_in_script(norm, ctx) {
+        return None;
+    }
+    check_single(norm, false, ScanIntent::WriteOrExec, false, ctx)
+}
+
+fn check_inline_script_val(val: &str, ctx: &PathContext<'_>) -> Option<String> {
+    if val.is_empty() || is_http_url(val) {
+        return None;
+    }
+    if let Some(hit) = check_inline_script_single(val, ctx) {
+        return Some(hit);
+    }
+    if let Some(a) = val.strip_prefix('@').or_else(|| val.strip_prefix('<'))
+        && let Some(hit) = check_inline_script_single(a, ctx)
+    {
+        return Some(hit);
+    }
+    if let Some((_, rhs)) = val.split_once('=')
+        && let Some(hit) = check_inline_script_val(rhs, ctx)
+    {
+        return Some(hit);
+    }
+    if let Some((lhs, rhs)) = val.split_once(':')
+        && !rhs.is_empty()
+        && !is_rfc3986_uri_prefix(lhs, rhs)
+    {
+        if let Some(hit) = check_inline_script_single(rhs, ctx) {
+            return Some(hit);
+        }
+        if let Some((_, tail)) = rhs.rsplit_once(':')
+            && !tail.is_empty()
+            && let Some(hit) = check_inline_script_single(tail, ctx)
+        {
+            return Some(hit);
+        }
+    }
+    if let Some((_, rhs)) = val.rsplit_once('@')
+        && !rhs.is_empty()
+        && let Some(hit) = check_inline_script_single(rhs, ctx)
+    {
+        return Some(hit);
+    }
+    None
+}
+
+fn check_inline_script_subtoken(tok: &str, ctx: &PathContext<'_>) -> Option<String> {
+    if tok.is_empty() || is_http_url(tok) {
+        return None;
+    }
+    if tok.starts_with("--") {
+        return tok.split_once('=').and_then(|(_, v)| check_inline_script_val(v, ctx));
+    }
+    if let Some(after_dash) = tok.strip_prefix('-') {
+        let bytes = after_dash.as_bytes();
+        for k in 1..bytes.len() {
+            if !bytes[k - 1].is_ascii_alphanumeric() {
+                break;
+            }
+            if let Some(hit) = check_inline_script_val(&after_dash[k..], ctx) {
+                return Some(hit);
+            }
+        }
+        return None;
+    }
+    check_inline_script_val(tok, ctx)
 }
 
 fn scan_inline_script_paths(script: &str, raw: Option<&str>, cwd_home: bool, ctx: &PathContext<'_>) -> Option<String> {
@@ -202,17 +308,29 @@ fn scan_inline_script_paths(script: &str, raw: Option<&str>, cwd_home: bool, ctx
         .chain(collapsed.as_deref())
         .chain(collapsed_raw.as_deref());
     for text in texts {
+        if let Some(env_pat) = detect_script_home_env_access(text) {
+            return Some(env_pat);
+        }
         for (sub, _) in scan_command_subtokens(text) {
-            if matches!(sub.as_str(), "/" | "//") || is_http_url(&sub) { continue; }
+            if matches!(sub.as_str(), "/" | "//")
+                || is_http_url(&sub)
+                || is_bare_backslash_escape(&sub)
+            {
+                continue;
+            }
             let norm = strip_file_uri(&sub);
             if norm.starts_with('/') && !is_real_abs_in_script(norm, ctx) { continue; }
-            if cwd_home && !norm.starts_with(['-', '/']) && (looks_like_shell_path(norm) || norm.contains('.')) {
+            if cwd_home
+                && !norm.starts_with(['-', '/'])
+                && !is_bare_backslash_escape(norm)
+                && (looks_like_shell_path(norm) || norm.contains('.'))
+            {
                 let rel = format!("~/{}", norm.trim_start_matches("./"));
                 if is_secret_or_external_path_ctx(&rel, ctx) {
                     return Some(norm.to_string());
                 }
             }
-            if let Some(hit) = check_token(&sub, false, false, false, ctx) { return Some(hit); }
+            if let Some(hit) = check_inline_script_subtoken(&sub, ctx) { return Some(hit); }
         }
     }
     None
@@ -233,6 +351,127 @@ fn record_var_assign(tok: &str, vars: &mut HashMap<String, String>) {
     {
         vars.insert(key.to_string(), val.to_string());
     }
+}
+
+fn is_safe_validator_pipe_filter(base: &str) -> bool {
+    matches!(
+        base,
+        "head" | "tail" | "grep" | "egrep" | "fgrep" | "rg" | "wc" | "sort" | "uniq" | "cat"
+            | "jq" | "cut" | "tr"
+    )
+}
+
+fn is_safe_validator_interp(base: &str) -> bool {
+    matches!(base, "python3" | "python" | "node" | "bash" | "sh") || is_python_cmd(base)
+}
+
+fn is_safe_validator_skill_arg(tok: &str, ctx: &PathContext<'_>) -> bool {
+    if is_allowed_read_only_skill_path_ctx(tok, ctx) {
+        return true;
+    }
+    if tok.starts_with("--")
+        && let Some((_, val)) = tok.split_once('=')
+    {
+        return is_allowed_read_only_skill_path_ctx(val, ctx);
+    }
+    false
+}
+
+fn safe_validator_script_word_idx(
+    parsed: &ParsedShell,
+    metas: &[CmdMeta],
+    cmd_idx: usize,
+    shadowed: &[String],
+    ctx: &PathContext<'_>,
+) -> Option<usize> {
+    let meta = metas.get(cmd_idx)?;
+    let base = meta.cmd_base.as_deref()?;
+    if !is_safe_validator_interp(base) || shadowed.iter().any(|s| s == base) {
+        return None;
+    }
+    if meta.has_file_redir || meta.has_heredoc {
+        return None;
+    }
+
+    let mut cmd_pg = None;
+    let mut cmd_word_ok = false;
+    let mut first_arg_idx: Option<usize> = None;
+    for (idx, w) in parsed.words.iter().enumerate() {
+        if w.cmd_idx != cmd_idx {
+            continue;
+        }
+        cmd_pg = Some(w.pipe_group);
+        if w.is_herestring_operand {
+            return None;
+        }
+        if w.is_env_assign {
+            if !is_safe_dev_env_assign(&w.assembled, ctx) {
+                return None;
+            }
+            continue;
+        }
+        if w.is_cmd_pos {
+            if w.had_cmd_subst || w.has_unquoted_glob || w.has_unquoted_brace || !w.nested_cmds.is_empty() {
+                return None;
+            }
+            cmd_word_ok = true;
+            continue;
+        }
+        if w.is_redir_target || w.is_fd_dup {
+            continue;
+        }
+        if first_arg_idx.is_none() {
+            first_arg_idx = Some(idx);
+        }
+    }
+    if !cmd_word_ok {
+        return None;
+    }
+    if meta.is_piped {
+        let pg = cmd_pg?;
+        if parsed.group_edges.iter().any(|e| {
+            e.piped_to_pipe_group == Some(pg)
+                || e.piped_from_pipe_group == Some(pg)
+                || (cmd_idx >= e.start_cmd_idx && cmd_idx <= e.end_cmd_idx)
+        }) {
+            return None;
+        }
+        let mut other_cmds: Vec<usize> = parsed
+            .words
+            .iter()
+            .filter(|w| w.pipe_group == pg && w.cmd_idx != cmd_idx)
+            .map(|w| w.cmd_idx)
+            .collect();
+        other_cmds.sort_unstable();
+        other_cmds.dedup();
+        for other_idx in other_cmds {
+            if other_idx <= cmd_idx {
+                return None;
+            }
+            let om = metas.get(other_idx)?;
+            let ob = om.cmd_base.as_deref()?;
+            if !is_safe_validator_pipe_filter(ob)
+                || om.has_file_redir
+                || om.has_heredoc
+                || shadowed.iter().any(|s| s == ob)
+            {
+                return None;
+            }
+        }
+    }
+    let script_idx = first_arg_idx?;
+    let sw = &parsed.words[script_idx];
+    if sw.had_cmd_subst
+        || sw.has_unquoted_glob
+        || sw.has_unquoted_brace
+        || !sw.nested_cmds.is_empty()
+        || sw.assembled.starts_with('-')
+        || has_inner_shell_delims(&sw.assembled)
+        || !is_allowed_skill_validator_script_ctx(&sw.assembled, ctx)
+    {
+        return None;
+    }
+    Some(script_idx)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -256,6 +495,7 @@ fn scan_inner(
     let metas = summarize_commands(parsed);
     let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
     let mut cursor = CommandCursor::new();
+    let mut active_validator_script_idx: Option<usize> = None;
 
     #[allow(clippy::too_many_arguments)]
     fn recurse_child(
@@ -333,7 +573,7 @@ fn scan_inner(
         }
     }
 
-    for word in &parsed.words {
+    for (word_idx, word) in parsed.words.iter().enumerate() {
         if word.cmd_idx != cursor.current_cmd_idx {
             if cursor.cd_targets_home() {
                 *cwd_home = true;
@@ -352,6 +592,11 @@ fn scan_inner(
             }
             cursor.current_cmd_idx = word.cmd_idx;
             cursor.reset_command_state();
+            active_validator_script_idx = if depth == 0 && !*cwd_home && !*eval_tainted {
+                safe_validator_script_word_idx(parsed, &metas, word.cmd_idx, shadowed, ctx)
+            } else {
+                None
+            };
         }
         for nested in &word.nested_cmds {
             recurse_child(nested, ctx, depth, true, *cwd_home, shadowed, *eval_tainted, vars, out);
@@ -429,13 +674,34 @@ fn scan_inner(
             }
             ArgRole::Operand => {
                 if contains_inline_suppression_comment(&word.assembled) { out.suppression_hit = true; }
-                if let Some(p) = match_home_env(&word.assembled, false) { out.set_home(p); }
+                let ro = cursor.is_read_only_safe(meta, shadowed, *eval_tainted)
+                    && !(cursor.is_recursive_grep() && ends_with_git_dir(&word.assembled));
+                let is_safe_validator_arg = if let Some(script_idx) = active_validator_script_idx {
+                    word_idx == script_idx
+                        || (!word.had_cmd_subst
+                            && !word.has_unquoted_glob
+                            && !word.has_unquoted_brace
+                            && word.nested_cmds.is_empty()
+                            && is_safe_validator_skill_arg(&word.assembled, ctx))
+                } else {
+                    false
+                };
+                let ro_skill_ok = ro
+                    && !word.had_cmd_subst
+                    && !word.has_unquoted_glob
+                    && !word.has_unquoted_brace
+                    && word.nested_cmds.is_empty()
+                    && is_allowed_read_only_skill_path_ctx(&word.assembled, ctx);
+                let skip_skill_arg = is_safe_validator_arg || ro_skill_ok;
+                if !skip_skill_arg && let Some(p) = match_home_env(&word.assembled, false) {
+                    out.set_home(p);
+                }
                 if let Some(ifs) = expand_ifs_splits(&word.assembled) {
                     recurse_child(&ifs, ctx, depth, false, *cwd_home, shadowed, *eval_tainted, vars, out);
                 }
-                let ro = cursor.is_read_only_safe(meta, shadowed, *eval_tainted)
-                    && !(cursor.is_recursive_grep() && ends_with_git_dir(&word.assembled));
-                if let Some(hit) = check_word(word, ro, *cwd_home, vars, ctx) { out.set_hit(hit); }
+                if !skip_skill_arg && let Some(hit) = check_word(word, ro, *cwd_home, vars, ctx) {
+                    out.set_hit(hit);
+                }
                 if matches!(cursor.active_cmd(), Some("export" | "local" | "declare" | "typeset" | "readonly")) {
                     record_var_assign(&word.assembled, vars);
                     if cursor.active_cmd() == Some("export") && !is_safe_dev_env_assign(&word.assembled, ctx) {
@@ -447,7 +713,10 @@ fn scan_inner(
                     if has_inner_shell_delims(&word.assembled) {
                         recurse_child(&word.assembled, ctx, depth, false, *cwd_home, shadowed, *eval_tainted, vars, out);
                     }
-                } else if cursor.active_cmd().is_some_and(is_bypass_interpreter) && has_inner_shell_delims(&word.assembled) {
+                } else if !is_safe_validator_arg
+                    && cursor.active_cmd().is_some_and(is_bypass_interpreter)
+                    && has_inner_shell_delims(&word.assembled)
+                {
                     recurse_child(&word.assembled, ctx, depth, false, *cwd_home, shadowed, *eval_tainted, vars, out);
                 }
             }

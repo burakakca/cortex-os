@@ -3,7 +3,10 @@
 
 #![forbid(unsafe_code)]
 
-pub use super::hooks_common::{extract_hook_session_id, fetch_hook_recall_xml};
+pub use super::hooks_common::{
+    extract_hook_compaction_epoch, extract_hook_session_id, fetch_hook_recall_xml,
+    fetch_hook_recall_xml_with_epoch,
+};
 pub use super::hooks_ext::{run_hook_cursor_cli, run_hook_opencode_cli, run_hook_pi_cli};
 
 use super::common::{read_stdin_json_checked, resolve_home_dir_opt, StdinJsonRead};

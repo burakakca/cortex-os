@@ -406,37 +406,122 @@ fn decode_script_escape(chars: &[char], i: &mut usize) -> Option<char> {
     }
 }
 
+fn decode_chr_call(chars: &[char], start: usize) -> Option<(char, usize)> {
+    if start > 0 && (chars[start - 1].is_ascii_alphanumeric() || chars[start - 1] == '_') {
+        return None;
+    }
+    if chars.get(start..start + 4) != Some(&['c', 'h', 'r', '(']) {
+        return None;
+    }
+    let mut j = start + 4;
+    while j < chars.len() && chars[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    let num_start = j;
+    while j < chars.len() && (chars[j].is_ascii_hexdigit() || matches!(chars[j], 'x' | 'X')) {
+        j += 1;
+    }
+    if j == num_start {
+        return None;
+    }
+    let num_str: String = chars[num_start..j].iter().collect();
+    while j < chars.len() && chars[j].is_ascii_whitespace() {
+        j += 1;
+    }
+    if chars.get(j) != Some(&')') {
+        return None;
+    }
+    let val = if let Some(hex) = num_str.strip_prefix("0x").or_else(|| num_str.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()?
+    } else {
+        num_str.parse::<u32>().ok()?
+    };
+    if val == 0 {
+        return None;
+    }
+    Some((char::from_u32(val)?, j + 1))
+}
+
 pub(super) fn collapse_script_string_concats(code: &str) -> Option<String> {
-    if !code.contains(['\'', '"', '`']) { return None; }
-    let (chars, mut out, mut i, mut changed) = (code.chars().collect::<Vec<_>>(), String::with_capacity(code.len()), 0usize, false);
+    if !code.contains(['\'', '"', '`']) && !code.contains("chr(") {
+        return None;
+    }
+    let (chars, mut out, mut i, mut changed) = (
+        code.chars().collect::<Vec<_>>(),
+        String::with_capacity(code.len()),
+        0usize,
+        false,
+    );
     while i < chars.len() {
-        if !matches!(chars[i], '\'' | '"' | '`') { out.push(chars[i]); i += 1; continue; }
-        let mut cur_q = chars[i]; out.push(cur_q); i += 1;
+        let mut cur_q = if matches!(chars[i], '\'' | '"' | '`') {
+            let q = chars[i];
+            out.push(q);
+            i += 1;
+            Some(q)
+        } else if let Some((ch, next_i)) = decode_chr_call(&chars, i) {
+            out.push('\'');
+            out.push(ch);
+            i = next_i;
+            changed = true;
+            None
+        } else {
+            out.push(chars[i]);
+            i += 1;
+            continue;
+        };
+        let open_q = cur_q.unwrap_or('\'');
         loop {
-            while i < chars.len() && chars[i] != cur_q {
-                if chars[i] == '\\' && i + 1 < chars.len() {
-                    if let Some(decoded) = decode_script_escape(&chars, &mut i) {
-                        out.push(decoded);
-                        changed = true;
+            if let Some(q) = cur_q {
+                while i < chars.len() && chars[i] != q {
+                    if chars[i] == '\\' && i + 1 < chars.len() {
+                        if let Some(decoded) = decode_script_escape(&chars, &mut i) {
+                            out.push(decoded);
+                            changed = true;
+                        } else {
+                            out.push(chars[i]);
+                            out.push(chars[i + 1]);
+                            i += 2;
+                        }
                     } else {
-                        out.push(chars[i]); out.push(chars[i + 1]); i += 2;
+                        out.push(chars[i]);
+                        i += 1;
                     }
-                } else { out.push(chars[i]); i += 1; }
+                }
+                if i >= chars.len() {
+                    break;
+                }
             }
-            if i >= chars.len() { break; }
-            let mut j = i + 1;
-            while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r' | '\n' | ')') { j += 1; }
+            let resume_i = if cur_q.is_some() { i + 1 } else { i };
+            let mut j = resume_i;
+            while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r' | '\n' | ')') {
+                j += 1;
+            }
             let saw_op = j < chars.len() && matches!(chars[j], '+' | '.');
             if saw_op {
                 j += 1;
-                while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r' | '\n' | '(') { j += 1; }
+                while j < chars.len() && matches!(chars[j], ' ' | '\t' | '\r' | '\n' | '(') {
+                    j += 1;
+                }
             } else {
-                // Only allow adjacent quotes without `)` crossing if no `+`/`.` operator was seen.
-                j = i + 1;
-                while j < chars.len() && chars[j].is_ascii_whitespace() { j += 1; }
+                j = resume_i;
+                while j < chars.len() && chars[j].is_ascii_whitespace() {
+                    j += 1;
+                }
             }
-            if j < chars.len() && matches!(chars[j], '\'' | '"' | '`') { changed = true; cur_q = chars[j]; i = j + 1; }
-            else { out.push(chars[i]); i += 1; break; }
+            if j < chars.len() && matches!(chars[j], '\'' | '"' | '`') {
+                changed = true;
+                cur_q = Some(chars[j]);
+                i = j + 1;
+            } else if saw_op && let Some((ch, next_i)) = decode_chr_call(&chars, j) {
+                changed = true;
+                out.push(ch);
+                cur_q = None;
+                i = next_i;
+            } else {
+                out.push(if cur_q.is_some() { chars[i] } else { open_q });
+                i = resume_i;
+                break;
+            }
         }
     }
     changed.then_some(out)

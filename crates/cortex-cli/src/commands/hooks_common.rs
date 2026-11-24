@@ -9,7 +9,7 @@ use super::common::{
 use super::memory::sync_verified_transcript_turn;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
-    build_stateless_offline_xml_fallback_deduped, format_drift_notice_once_for_workspace,
+    build_stateless_offline_xml_fallback_deduped_with_epoch, format_drift_notice_once_for_workspace,
     format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
 };
 use crate::hook_agy::snapshot_working_tree_tier1_violation_details;
@@ -28,10 +28,98 @@ use std::process::ExitCode;
 use std::time::Duration;
 
 pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
-    ["conversationId", "conversation_id", "session_id", "sessionId", "sessionID", "thread_id"]
+    [
+        "conversationId",
+        "conversation_id",
+        "session_id",
+        "sessionId",
+        "sessionID",
+        "thread_id",
+        "chat_id",
+        "chatId",
+        "run_id",
+        "runId",
+        "agent_session_id",
+        "agentSessionId",
+    ]
+    .into_iter()
+    .find_map(|k| {
+        payload
+            .get(k)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    })
+    .map(ToOwned::to_owned)
+}
+
+fn parse_nonzero_epoch_value(v: &Value) -> Option<String> {
+    match v {
+        Value::Number(n) => n
+            .as_u64()
+            .filter(|&x| x > 0)
+            .map(|x| x.to_string())
+            .or_else(|| n.as_i64().filter(|&x| x > 0).map(|x| x.to_string())),
+        Value::String(s) => {
+            let t = s.trim();
+            if t.is_empty() || t == "0" {
+                None
+            } else {
+                Some(t.to_string())
+            }
+        }
+        _ => None,
+    }
+}
+
+fn is_truthy_compaction_flag(v: &Value) -> bool {
+    match v {
+        Value::Bool(b) => *b,
+        Value::Number(n) => n.as_u64().is_some_and(|x| x > 0),
+        Value::String(s) => {
+            let t = s.trim();
+            t.eq_ignore_ascii_case("true") || t == "1"
+        }
+        _ => false,
+    }
+}
+
+/// Extract compaction / context-reset epoch metadata from a `PreInvocation` hook payload.
+/// Baseline turns (`0`, `false`, or absent) return `None` so omitting vs zeroing fields never
+/// creates spurious re-injections.
+pub fn extract_hook_compaction_epoch(payload: &Value) -> Option<String> {
+    let mut parts = Vec::new();
+    if let Some(ep) = ["compaction_epoch", "compactionEpoch"]
         .into_iter()
-        .find_map(|k| payload.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()))
-        .map(ToOwned::to_owned)
+        .find_map(|k| payload.get(k).and_then(parse_nonzero_epoch_value))
+    {
+        parts.push(format!("epoch={ep}"));
+    }
+    if let Some(cnt) = ["compaction_count", "compactionCount"]
+        .into_iter()
+        .find_map(|k| payload.get(k).and_then(parse_nonzero_epoch_value))
+    {
+        parts.push(format!("count={cnt}"));
+    }
+    if let Some(id) = ["compaction_id", "compactionId"]
+        .into_iter()
+        .find_map(|k| payload.get(k).and_then(parse_nonzero_epoch_value))
+    {
+        parts.push(format!("id={id}"));
+    }
+    if !parts.is_empty() {
+        return Some(parts.join(";"));
+    }
+    let reset = [
+        "context_reset",
+        "contextReset",
+        "post_compaction",
+        "postCompaction",
+        "compacted",
+    ]
+    .into_iter()
+    .any(|k| payload.get(k).is_some_and(is_truthy_compaction_flag));
+    reset.then(|| "reset=1".to_string())
 }
 
 pub(super) fn extract_hook_query(payload: &Value) -> &str {
@@ -44,8 +132,18 @@ pub(super) fn is_continuation_active(payload: &Value) -> bool {
         || payload.get("executionNum").and_then(Value::as_u64).is_some_and(|n| n > 0)
 }
 
-fn resolve_stateless_offline_fallback(effective_ws: &Path, query: &str, session_key_opt: Option<&str>) -> Option<String> {
-    match build_stateless_offline_xml_fallback_deduped(effective_ws, query, session_key_opt) {
+fn resolve_stateless_offline_fallback(
+    effective_ws: &Path,
+    query: &str,
+    session_key_opt: Option<&str>,
+    compaction_epoch_opt: Option<&str>,
+) -> Option<String> {
+    match build_stateless_offline_xml_fallback_deduped_with_epoch(
+        effective_ws,
+        query,
+        session_key_opt,
+        compaction_epoch_opt,
+    ) {
         StatelessFallbackOutcome::Emit(xml) => Some(xml),
         StatelessFallbackOutcome::AlreadyEmittedForSession => None,
         StatelessFallbackOutcome::NoLocalSnapshot => {
@@ -66,13 +164,28 @@ pub fn fetch_hook_recall_xml(
     session_id: Option<String>,
     socket_override: Option<PathBuf>,
 ) -> Option<String> {
+    fetch_hook_recall_xml_with_epoch(effective_ws, query, session_id, None, socket_override)
+}
+
+pub fn fetch_hook_recall_xml_with_epoch(
+    effective_ws: &Path,
+    query: &str,
+    session_id: Option<String>,
+    compaction_epoch: Option<String>,
+    socket_override: Option<PathBuf>,
+) -> Option<String> {
     let query = query.trim();
     if query.is_empty() {
         return None;
     }
     let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
     if fs::symlink_metadata(&socket_path).is_err() {
-        return resolve_stateless_offline_fallback(effective_ws, query, session_id.as_deref());
+        return resolve_stateless_offline_fallback(
+            effective_ws,
+            query,
+            session_id.as_deref(),
+            compaction_epoch.as_deref(),
+        );
     }
     let Ok(rt) = build_tokio_runtime(1) else {
         return None;
@@ -86,7 +199,8 @@ pub fn fetch_hook_recall_xml(
         origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
         timeout: Duration::from_millis(500),
     };
-    let (query_owned, sid_for_ipc) = (query.to_string(), session_id.clone());
+    let (query_owned, sid_for_ipc, epoch_for_ipc) =
+        (query.to_string(), session_id.clone(), compaction_epoch.clone());
     // Debug builds hash an unoptimized ~84 MiB binary in `compute_binary_build_hash()`, while
     // `opts.timeout` still enforces strict `500ms` bounds on connect, HELLO, and RPC I/O.
     let outer_timeout = if cfg!(debug_assertions) {
@@ -101,11 +215,13 @@ pub fn fetch_hook_recall_xml(
                     .await?;
             Ok::<_, HookConnectError>(
                 client
-                    .recall_context_with_session(
+                    .recall_context_with_session_and_epoch(
                         query_owned,
                         None,
                         DEFAULT_HOOK_TOKEN_BUDGET,
                         sid_for_ipc,
+                        epoch_for_ipc,
+                        Vec::new(),
                     )
                     .await,
             )
@@ -118,9 +234,12 @@ pub fn fetch_hook_recall_xml(
         {
             Some(out.xml_context)
         }
-        Ok(Err(HookConnectError::DaemonOffline(_))) => {
-            resolve_stateless_offline_fallback(effective_ws, query, session_id.as_deref())
-        }
+        Ok(Err(HookConnectError::DaemonOffline(_))) => resolve_stateless_offline_fallback(
+            effective_ws,
+            query,
+            session_id.as_deref(),
+            compaction_epoch.as_deref(),
+        ),
         Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) | Ok(Err(HookConnectError::AuthOrProtocol(_))) | Err(_) => {
             None
         }
@@ -167,7 +286,11 @@ pub(super) fn run_pre_invocation_flow(
         debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
     }
     let payload = read_stdin_json_value();
-    let xml_opt = if short_circuit_continuation && is_continuation_active(&payload) {
+    let compaction_epoch = extract_hook_compaction_epoch(&payload);
+    let xml_opt = if short_circuit_continuation
+        && compaction_epoch.is_none()
+        && is_continuation_active(&payload)
+    {
         None
     } else if let Some(ws) = resolve_ws(&payload) {
         let session_id = extract_hook_session_id(&payload);
@@ -176,7 +299,13 @@ pub(super) fn run_pre_invocation_flow(
         {
             eprintln!("{drift_notice}");
         }
-        fetch_hook_recall_xml(&ws, extract_hook_query(&payload), session_id, socket)
+        fetch_hook_recall_xml_with_epoch(
+            &ws,
+            extract_hook_query(&payload),
+            session_id,
+            compaction_epoch,
+            socket,
+        )
     } else {
         None
     };

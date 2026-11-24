@@ -5,7 +5,7 @@
 
 use crate::harnesses::antigravity::is_verified_antigravity_artifact_target;
 use crate::harnesses::patch_shell_scan::{
-    collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
+    ScanIntent, collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
     parse_shell_command, scan_shell_targets_and_checks,
 };
 pub use crate::harnesses::patch_shell_scan::{
@@ -15,8 +15,8 @@ pub use crate::harnesses::patch_shell_scan::{
     scan_command_subtokens,
 };
 use crate::harnesses::path_policy::{
-    PathContext, is_protected_governance_path_ctx, is_secret_or_external_path_ctx,
-    is_suppression_exempt_non_code_path_ctx,
+    PathContext, is_allowed_read_only_skill_path_ctx, is_protected_governance_path_ctx,
+    is_secret_or_external_path_ctx, is_suppression_exempt_non_code_path_ctx,
 };
 pub use crate::harnesses::path_policy::{
     is_protected_governance_path, is_suppression_exempt_non_code_path,
@@ -141,8 +141,11 @@ fn check_file_and_dir_targets(
     ctx: &PathContext<'_>,
 ) -> Option<PreToolUseDecision> {
     let denied = |p: &str| {
-        if read_only_tool { is_secret_or_external_path_ctx(p, ctx) }
-        else { is_protected_governance_path_ctx(p, ctx) }
+        if read_only_tool {
+            is_secret_or_external_path_ctx(p, ctx) && !is_allowed_read_only_skill_path_ctx(p, ctx)
+        } else {
+            is_protected_governance_path_ctx(p, ctx)
+        }
     };
     for &t in files {
         if !has_shell_cmd && is_verified_antigravity_artifact_target(t, tool_name, payload, ctx.home_dir) {
@@ -201,7 +204,14 @@ fn check_shell_command(cmd_str: &str, tool_name: &str, ctx: &PathContext<'_>) ->
             "guard.shell.malformed-syntax" => format!("contains malformed or unclosed shell quoting ('{shown}')"),
             "guard.shell.max-depth-exceeded" => "exceeds maximum nested shell scan depth".to_string(),
             "guard.shell.obfuscated-glob" => format!("contains obfuscated or overflowing brace/glob expansion ('{shown}')"),
-            _ => format!("targets protected governance or secret path '{shown}'"),
+            _ => match hit.intent {
+                ScanIntent::ReadOnly => {
+                    format!("attempts read-only access to protected secret or external path '{shown}'")
+                }
+                ScanIntent::WriteOrExec => {
+                    format!("targets protected governance or secret path '{shown}'")
+                }
+            },
         };
         return Some(PreToolUseDecision::deny_with_diag(
             hit.rule_id,

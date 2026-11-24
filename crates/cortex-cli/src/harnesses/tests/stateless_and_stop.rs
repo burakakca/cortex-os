@@ -810,3 +810,156 @@ fn stop_and_after_agent_hooks_fail_closed_on_oversized_or_malformed_stdin() {
     let cur_out = format_cursor_stop_output_with_details(0, false, v, &details);
     assert!(cur_out.contains("\"followup_message\"") && cur_out.contains("[HOOK_STDIN_ERROR]"));
 }
+
+#[test]
+fn v36_p3_session_aliases_compaction_epoch_and_constitutional_dedup() {
+    use crate::commands::hooks::{extract_hook_compaction_epoch, extract_hook_session_id};
+    use crate::harnesses::stateless_fallback::build_stateless_offline_xml_fallback_deduped_with_epoch;
+    use crate::serve::session_dedup::compute_scoped_session_key_with_epoch;
+    use serde_json::json;
+
+    // 1. Broader session ID aliases.
+    for (k, v) in [
+        ("chat_id", "chat-1"),
+        ("chatId", "chat-2"),
+        ("run_id", "run-3"),
+        ("runId", "run-4"),
+        ("agent_session_id", "agent-5"),
+        ("agentSessionId", "agent-6"),
+    ] {
+        assert_eq!(
+            extract_hook_session_id(&json!({ k: v })).as_deref(),
+            Some(v),
+            "missing alias {k}"
+        );
+    }
+
+    // 2. Compaction/reset epoch metadata extraction and baseline normalization.
+    assert_eq!(extract_hook_compaction_epoch(&json!({})), None);
+    assert_eq!(
+        extract_hook_compaction_epoch(&json!({ "compaction_count": 0, "compacted": false, "contextReset": false })),
+        None
+    );
+    assert_eq!(
+        extract_hook_compaction_epoch(&json!({ "compaction_count": 1 })).as_deref(),
+        Some("count=1")
+    );
+    assert_eq!(
+        extract_hook_compaction_epoch(&json!({ "compactionCount": 2 })).as_deref(),
+        Some("count=2")
+    );
+    assert_eq!(
+        extract_hook_compaction_epoch(&json!({ "compaction_epoch": 3 })).as_deref(),
+        Some("epoch=3")
+    );
+    assert_eq!(
+        extract_hook_compaction_epoch(&json!({ "compactionEpoch": 4 })).as_deref(),
+        Some("epoch=4")
+    );
+    assert_eq!(
+        extract_hook_compaction_epoch(&json!({ "compaction_id": "cmp-abc" })).as_deref(),
+        Some("id=cmp-abc")
+    );
+    assert_eq!(
+        extract_hook_compaction_epoch(&json!({ "compactionId": "cmp-xyz" })).as_deref(),
+        Some("id=cmp-xyz")
+    );
+    for flag in [
+        "context_reset",
+        "contextReset",
+        "post_compaction",
+        "postCompaction",
+        "compacted",
+    ] {
+        assert_eq!(
+            extract_hook_compaction_epoch(&json!({ flag: true })).as_deref(),
+            Some("reset=1"),
+            "missing compaction flag {flag}"
+        );
+    }
+
+    // 3. Offline constitutional dedup + compaction epoch re-injection + constitution edit re-emit.
+    let tmp = temp_test_dir("v36-p3-dedup");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("_genesis")).unwrap();
+    let write_const = |stmt: &str| {
+        let mut doc = cortex_core::Constitution::default_profile();
+        doc.axioms[0].statement = stmt.to_string();
+        fs::write(ws.join("_genesis/constitution.yaml"), doc.to_yaml_string()).unwrap();
+    };
+    write_const("Never bypass PreToolUse security invariants.");
+
+    let sess = "chat-p3-dedup";
+    cleanup_stateless_markers(&ws, &[sess]);
+
+    // Turn 1 (baseline epoch): emits AX-001.
+    let t1 = build_stateless_offline_xml_fallback_deduped_with_epoch(&ws, "query alpha", Some(sess), None);
+    assert!(matches!(t1, StatelessFallbackOutcome::Emit(ref xml) if xml.contains("AX-001")));
+
+    // Turn 2 (varying query, same epoch): suppressed!
+    assert_eq!(
+        build_stateless_offline_xml_fallback_deduped_with_epoch(&ws, "completely different beta", Some(sess), None),
+        StatelessFallbackOutcome::AlreadyEmittedForSession
+    );
+
+    // Turn 3 (compaction epoch bumped): re-injects AX-001 once!
+    let t3 = build_stateless_offline_xml_fallback_deduped_with_epoch(
+        &ws,
+        "post compaction gamma",
+        Some(sess),
+        Some("count=1"),
+    );
+    assert!(matches!(t3, StatelessFallbackOutcome::Emit(ref xml) if xml.contains("AX-001")));
+
+    // Turn 4 (same new epoch): suppressed again!
+    assert_eq!(
+        build_stateless_offline_xml_fallback_deduped_with_epoch(
+            &ws,
+            "subsequent turn delta",
+            Some(sess),
+            Some("count=1"),
+        ),
+        StatelessFallbackOutcome::AlreadyEmittedForSession
+    );
+
+    // Turn 5 (constitution edited in same epoch): re-emits immediately!
+    write_const("Never bypass PreToolUse or secret boundaries.");
+    let t5 = build_stateless_offline_xml_fallback_deduped_with_epoch(
+        &ws,
+        "after edit epsilon",
+        Some(sess),
+        Some("count=1"),
+    );
+    assert!(matches!(t5, StatelessFallbackOutcome::Emit(ref xml) if xml.contains("secret boundaries")));
+
+    // 4. Online SessionDedupCache scoping across compaction epochs.
+    let cache = SessionDedupCache::with_boot_secret([0x42u8; 32]);
+    let env = RecallEnvelopeData {
+        active_nodes: vec![RecallNodeItem {
+            uid: "AX-001".into(),
+            node_type: "Axiom".into(),
+            title: "Constitutional Axiom AX-001".into(),
+            body: "Enforce invariants.".into(),
+            epistemic_status: "CONSTITUTIONAL".into(),
+            reversibility: "one_way_door".into(),
+            sensitivity: "public".into(),
+        }],
+        ..RecallEnvelopeData::default()
+    };
+    let seqs = HashMap::from([("AX-001".to_string(), 1u64)]);
+    let k0 = compute_scoped_session_key_with_epoch(sess, "ws:a", "cloud_llm", None, None);
+    let k1 = compute_scoped_session_key_with_epoch(sess, "ws:a", "cloud_llm", None, Some("count=1"));
+    assert_ne!(k0, k1);
+
+    let (e1, _, _) = cache.filter_and_record_envelope(Some(&k0), env.clone(), &seqs);
+    assert_eq!(e1.active_nodes.len(), 1);
+    let (e2, _, _) = cache.filter_and_record_envelope(Some(&k0), env.clone(), &seqs);
+    assert!(e2.active_nodes.is_empty());
+    let (e3, _, _) = cache.filter_and_record_envelope(Some(&k1), env.clone(), &seqs);
+    assert_eq!(e3.active_nodes.len(), 1);
+    let (e4, _, _) = cache.filter_and_record_envelope(Some(&k1), env, &seqs);
+    assert!(e4.active_nodes.is_empty());
+
+    cleanup_stateless_markers(&ws, &[sess]);
+    let _ = fs::remove_dir_all(&tmp);
+}
