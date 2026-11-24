@@ -1,4 +1,4 @@
-# CORTEX-OS v3.4.1 Workspace Toolchain & Release Engineering Manifest (mise)
+# CORTEX-OS v3.7.0 Workspace Toolchain & Release Engineering Manifest (mise)
 min_version = "2026.7.0"
 
 [tools]
@@ -226,12 +226,12 @@ log_raw = subprocess.run(
 ).stdout
 
 groups: dict[str, list[str]] = {
-    "Kırıcı Değişiklikler (Breaking)": [],
-    "Güvenlik (Security)": [],
-    "Eklenenler (Added)": [],
-    "Düzeltilenler ve Performans (Fixed)": [],
-    "Değişenler (Changed)": [],
-    "Dokümantasyon (Documentation)": [],
+    "Breaking Changes": [],
+    "Security": [],
+    "Added": [],
+    "Fixed": [],
+    "Changed": [],
+    "Documentation": [],
 }
 auto_level = "none"
 for rec in log_raw.split("\x1e"):
@@ -244,24 +244,24 @@ for rec in log_raw.split("\x1e"):
         continue
     entry = f"- {subj} (`{sha}`)"
     if "BREAKING CHANGE" in body or re.match(r"^[a-zA-Z]+(\([^)]+\))?!:", subj):
-        groups["Kırıcı Değişiklikler (Breaking)"].append(entry)
+        groups["Breaking Changes"].append(entry)
         auto_level = "major"
     elif re.match(r"^(security|sec)(\([^)]+\))?:|^fix\(sec", subj):
-        groups["Güvenlik (Security)"].append(entry)
+        groups["Security"].append(entry)
         if auto_level == "none":
             auto_level = "patch"
     elif re.match(r"^feat(\([^)]+\))?:", subj):
-        groups["Eklenenler (Added)"].append(entry)
+        groups["Added"].append(entry)
         if auto_level in {"none", "patch"}:
             auto_level = "minor"
     elif re.match(r"^(fix|perf)(\([^)]+\))?:", subj):
-        groups["Düzeltilenler ve Performans (Fixed)"].append(entry)
+        groups["Fixed"].append(entry)
         if auto_level == "none":
             auto_level = "patch"
     elif re.match(r"^refactor(\([^)]+\))?:", subj):
-        groups["Değişenler (Changed)"].append(entry)
+        groups["Changed"].append(entry)
     elif re.match(r"^docs(\([^)]+\))?:", subj):
-        groups["Dokümantasyon (Documentation)"].append(entry)
+        groups["Documentation"].append(entry)
 
 effective = auto_level if bump_arg == "auto" else bump_arg
 if effective == "none":
@@ -292,7 +292,7 @@ for title, items in groups.items():
         sec_lines.extend(items)
         sec_lines.append("")
 if len(sec_lines) == 2:
-    sec_lines.extend(["### Değişenler (Changed)", f"- Bakım ve sürüm hazırlığı v{new_ver}.", ""])
+    sec_lines.extend(["### Changed", f"- Maintenance and release preparation for v{new_ver}.", ""])
 new_section = "\n".join(sec_lines) + "\n"
 
 m_first_rel = re.search(r"^## \[[0-9]", cl_text, re.M)
