@@ -6,8 +6,14 @@
 
 #![forbid(unsafe_code)]
 
+use crate::commands::common::resolve_workspace_namespace;
+use crate::grants::{
+    check_non_subagent_for_grant_use, classify_target_for_workspace, current_unix_secs,
+    has_valid_stop_receipt_or_grant, verify_private_dir_strict,
+};
 use crate::harnesses::guard_core::{
     is_protected_governance_path, is_suppression_exempt_non_code_path,
+    resolve_effective_cortex_home, resolve_git_head_oid,
 };
 use serde_json::json;
 use std::fs;
@@ -103,6 +109,55 @@ pub fn snapshot_working_tree_tier1_violation_details(
     snapshot_working_tree_tier1_violation_details_with_session(workspace_root, home_dir_opt, None)
 }
 
+/// Return `true` iff a non-quoted, non-symlink Tier-2 workspace path is authorized by an active
+/// `FsWrite` grant or `HEAD`-bound MAC'd write/once receipt (`ADR-0002`, `TM-25`).
+/// Unconditionally returns `false` for Tier-1, Tier-0, symlinks, subagents, or tampered/absent stores.
+fn is_tier2_stop_exempt(
+    workspace_root: &Path,
+    rel: &str,
+    head_oid: &str,
+    session_id: Option<&str>,
+    home_dir_opt: Option<&Path>,
+) -> bool {
+    if rel.is_empty() || rel.starts_with('"') || rel.ends_with('"') {
+        return false;
+    }
+    if fs::symlink_metadata(workspace_root.join(rel)).is_ok_and(|m| m.file_type().is_symlink()) {
+        return false;
+    }
+    if check_non_subagent_for_grant_use().is_err() {
+        return false;
+    }
+    let Ok(cortex_home) = resolve_effective_cortex_home(home_dir_opt) else {
+        return false;
+    };
+    let grants_dir = cortex_home.join("grants");
+    if !matches!(verify_private_dir_strict(&grants_dir), Ok(true)) {
+        return false;
+    }
+    let Ok(classified) =
+        classify_target_for_workspace(rel, workspace_root, home_dir_opt, Some(&cortex_home))
+    else {
+        return false;
+    };
+    if classified.saw_symlink || !classified.tier.is_grantable() {
+        return false;
+    }
+    let workspace_ns = resolve_workspace_namespace(workspace_root, None);
+    let now_unix = current_unix_secs();
+    has_valid_stop_receipt_or_grant(
+        &grants_dir,
+        workspace_root,
+        &workspace_ns,
+        rel,
+        head_oid,
+        session_id,
+        home_dir_opt,
+        Some(&cortex_home),
+        now_unix,
+    )
+}
+
 /// Session-aware variant of [`snapshot_working_tree_tier1_violation_details`] capturing the
 /// resolved `HEAD` OID and verified top-level `session_id` for Phase 1C grant/receipt checks.
 pub fn snapshot_working_tree_tier1_violation_details_with_session(
@@ -110,21 +165,9 @@ pub fn snapshot_working_tree_tier1_violation_details_with_session(
     home_dir_opt: Option<&Path>,
     session_id: Option<&str>,
 ) -> (usize, Vec<String>) {
-    let head_check = Command::new("git")
-        .current_dir(workspace_root)
-        .args(["rev-parse", "--verify", "HEAD"])
-        .output();
-    let Ok(hc) = head_check else {
+    let Some(head_oid) = resolve_git_head_oid(workspace_root) else {
         return (0, Vec::new());
     };
-    if !hc.status.success() {
-        return (0, Vec::new());
-    }
-    let head_oid = String::from_utf8_lossy(&hc.stdout).trim().to_string();
-    if head_oid.is_empty() {
-        return (0, Vec::new());
-    }
-    let _ = (&head_oid, session_id);
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "cx-stop-idx-{}-{}",
@@ -213,9 +256,16 @@ pub fn snapshot_working_tree_tier1_violation_details_with_session(
                     }
                     match std::str::from_utf8(raw) {
                         Ok(rel) => {
-                            if rel.starts_with('"')
-                                || rel.ends_with('"')
-                                || is_protected_governance_path(rel, workspace_root, home_dir_opt)
+                            let is_quoted = rel.starts_with('"') || rel.ends_with('"');
+                            if is_quoted
+                                || (is_protected_governance_path(rel, workspace_root, home_dir_opt)
+                                    && !is_tier2_stop_exempt(
+                                        workspace_root,
+                                        rel,
+                                        &head_oid,
+                                        session_id,
+                                        home_dir_opt,
+                                    ))
                             {
                                 count += 1;
                                 push_detail(format!("[POLICY_TAMPER_DETECTED] {rel}"));
@@ -277,10 +327,17 @@ pub fn snapshot_working_tree_tier1_violation_details_with_session(
                     if first_seg == "target" || fname == ".ds_store" {
                         continue;
                     }
-                    if fname == ".env"
+                    if (fname == ".env"
                         || (fname.starts_with(".env.")
                             && !cortex_core::is_env_template_filename(fname))
-                        || is_protected_governance_path(rel, workspace_root, home_dir_opt)
+                        || is_protected_governance_path(rel, workspace_root, home_dir_opt))
+                        && !is_tier2_stop_exempt(
+                            workspace_root,
+                            rel,
+                            &head_oid,
+                            session_id,
+                            home_dir_opt,
+                        )
                     {
                         count += 1;
                         push_detail(format!("[POLICY_TAMPER_DETECTED] {rel}"));

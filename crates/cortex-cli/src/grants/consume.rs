@@ -845,6 +845,14 @@ pub fn has_valid_stop_receipt_or_grant(
             if is_revoked_id(&r.grant_id) {
                 continue;
             }
+            if snap
+                .grants
+                .iter()
+                .find(|g| g.grant_id == r.grant_id)
+                .is_some_and(|g| g.capability != GrantCapability::FsWrite)
+            {
+                continue;
+            }
             if !constant_time_eq(r.head_oid.as_bytes(), current_head_oid.as_bytes()) {
                 continue;
             }
