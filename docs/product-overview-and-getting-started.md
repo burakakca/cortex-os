@@ -2,7 +2,7 @@
 
 **Turn forgetful, sycophantic, rule-bending AI coding agents into disciplined principal engineers that remember your architecture, challenge risky decisions with evidence, and protect your codebase.**
 
-- **Version:** `v3.6.0` (`schema=3.3.0-FINAL` backward-compatible storage contract) | **License:** `Apache-2.0` | **Architecture:** `100%` Local, Single-Binary Rust Kernel
+- **Version:** `v3.7.0` (`schema=3.3.0-FINAL` backward-compatible storage contract) | **License:** `Apache-2.0` | **Architecture:** `100%` Local, Single-Binary Rust Kernel
 - **Supported Ecosystems:** Google Antigravity (`agy` CLI, IDE, 2.0) · Claude Code · Cursor · OpenCode · Pi Coding Agent · GitHub Actions CI/CD *(plus isolated `--target gemini-legacy` for enterprise/Vertex setups)*
 - **Quick Navigation:** [Home (`README.md`)](../README.md) · [Changelog](../CHANGELOG.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Hands-On Demo](./antigravity-demo-reproduction-guide.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Architecture](./architecture-and-internals.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
@@ -65,11 +65,12 @@ Naive memory tools that save every chat sentence turn into noise within weeks: a
 - **Revoked Decision Memory:** Deprecated rules are never deleted (`PHYSICAL_DELETE_FORBIDDEN`); query-relevant revoked decisions surface in `<revoked_decisions>` (`<= 20%` of body budget) so agents do not resurrect retired anti-patterns.
 - **Stateless Offline Fallback:** Even if `cortex serve` is stopped, hooks fall back cleanly to **Stateless Read-Only** mode, reading `_genesis/constitution.yaml` and stamped `docs/adr/*.md` directly from Git.
 
-### Pillar 2 — Active Cognitive Partner (`Exocortex`: Steelman, Socratic Bridge, Teach Rule & Prompts)
-CORTEX-OS equips your agent with **4 MCP tools** and **5 MCP workflow prompts** (`prompts/list` & `prompts/get`) over `+0 MB` extra-RAM `cortex mcp-stdio`:
+### Pillar 2 — Active Cognitive Partner (`Exocortex`: Steelman, Socratic Bridge, Teach Rule, Access Requests & Prompts)
+CORTEX-OS equips your agent with **5 MCP tools** and **5 MCP workflow prompts** (`prompts/list` & `prompts/get`) over `+0 MB` extra-RAM `cortex mcp-stdio`:
 - **Devil's Advocate (`cortex_steelman_challenge`):** Challenges `one_way_door` designs (database schemas, auth boundaries, payment flows) with your constitution and past incidents before code is written.
 - **Proactive Socratic Bridge (`cortex_socratic_explain` — ON by default):** Guides developers through unfamiliar or `active_growth` domains using analogies anchored to their existing `mastery` skills and `SCIP` symbols (use `--profile lean` during bootstrap if you prefer minimal directive overhead).
 - **Zero-Clutter Rule Teaching (`cortex_teach_rule` -> `cortex approve`):** When you tell your agent *"Enforce idempotency keys on all payment webhooks,"* it stages the rule safely inside `cortex.sqlite` without dirtying `.cortex/rules/` (`draft_rule_path: null`). Approving with `cortex approve <MUTATION_ID>` (or M-of-N `--quorum` / `cortex reject --reason`) propagates live via `wal_seq` into `ArcSwap<ActiveSnapshot>` with zero daemon restart.
+- **Scoped Access Requests (`cortex_request_access` -> `cortex grant approve`):** When an agent legitimately needs to edit a Tier-2 operational path (such as `.github/workflows/**`, `scripts/**`, or `toolchains.lock.json`) or run bounded local Git writes, it stages a `PROVISIONAL` request via MCP `cortex_request_access` and hands you an exact `/dev/tty` `cortex grant approve <REQ_ID>` command—keeping CORTEX invariants (Tier 1) and managed templates (Tier 0) strictly immutable.
 - **5 Reusable MCP Prompt Workflows (`prompts/list` & `prompts/get`):** Exposes `cortex-steelman`, `cortex-teach-rule`, `cortex-adr-draft`, `cortex-socratic`, and `cortex-consolidate-review` for on-demand invocation across IDE/CLI clients.
 
 ### Pillar 3 — Smart PR & Code Gate (`ci-check` & `3-Hop` Chess Critic)

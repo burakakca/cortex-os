@@ -1,6 +1,6 @@
 # CORTEX-OS x Google Antigravity (`agy` CLI / IDE / 2.0) — Hands-On Demo & Reproduction Guide
 
-This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.6.0`, `schema=3.3.0-FINAL`)** end-to-end.
+This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.7.0`, `schema=3.3.0-FINAL`)** end-to-end.
 
 > [!IMPORTANT]
 > **Platform Alignment (`D12` — Google Antigravity & June 18, 2026 Consumer Gemini CLI Retirement):**
@@ -100,7 +100,7 @@ agy --version
 Expected `cortex --version --ast-grep` output:
 
 ```text
-cortex 3.6.0 (build=3.6.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+cortex 3.7.0 (build=3.7.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 ---

@@ -1181,3 +1181,73 @@ fn provisional_adr_scan_surfaces_unsealed_adrs_in_doctor_and_status_without_fail
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v360_historical_hashes_cover_changed_templates_and_rules_stay_under_budget() {
+    use cortex_cli::harnesses::skills_templates::{
+        render_harness_rules_md, render_root_agents_md, ANTIGRAVITY_AGENTS_MD, CLAUDE_RULES_MD,
+        CURSOR_RULES_MDC, GEMINI_RULES_MD, SKILL_CORTEX_DIAGNOSTICS_MD, SKILL_CORTEX_WORKFLOW_MD,
+    };
+    use cortex_cli::harnesses::{BootstrapOptions, HarnessId};
+    use cortex_cli::upgrade::{HISTORICAL_V360_HASHES, match_historical_template};
+
+    // 1. All always-loaded rule templates MUST stay strictly <= 2400 bytes (`D4`/`D8`) and include
+    //    `grant` in the prohibited CLI list + `cortex_request_access`.
+    for lean in [false, true] {
+        let opts = BootstrapOptions {
+            lean_profile: lean,
+            ..BootstrapOptions::default()
+        };
+        let root_md = render_root_agents_md(&opts);
+        assert!(root_md.len() <= 2400, "root AGENTS.md (lean={lean}) len={}", root_md.len());
+        assert!(root_md.contains("grant"));
+        assert!(root_md.contains("cortex_request_access"));
+        for h in [
+            HarnessId::Antigravity,
+            HarnessId::Claude,
+            HarnessId::Cursor,
+            HarnessId::OpenCode,
+            HarnessId::Pi,
+            HarnessId::GeminiLegacy,
+        ] {
+            let md = render_harness_rules_md(h, &opts);
+            assert!(md.len() <= 2400, "{h:?} rules (lean={lean}) len={}", md.len());
+            assert!(md.contains("grant"));
+            assert!(md.contains("cortex_request_access"));
+        }
+    }
+    for (label, text) in [
+        ("ANTIGRAVITY_AGENTS_MD", ANTIGRAVITY_AGENTS_MD),
+        ("CLAUDE_RULES_MD", CLAUDE_RULES_MD),
+        ("CURSOR_RULES_MDC", CURSOR_RULES_MDC),
+        ("GEMINI_RULES_MD", GEMINI_RULES_MD),
+    ] {
+        assert!(text.len() <= 2400, "{label} len={}", text.len());
+        assert!(text.contains("grant"));
+        assert!(text.contains("cortex_request_access"));
+    }
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("TIER1_CORTEX_INVARIANT"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("TIER0_MANAGED_TEMPLATE"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("TIER2_GRANTABLE"));
+    assert!(SKILL_CORTEX_WORKFLOW_MD.contains("TIER2_SENSITIVE_BREAK_GLASS"));
+    assert!(SKILL_CORTEX_DIAGNOSTICS_MD.contains("DOC-12"));
+
+    // 2. All changed v3.6.0 templates MUST resolve via `match_historical_template` to version `3.6.0`.
+    let empty_extra = BTreeMap::new();
+    for expected_path in [
+        ".agents/plugins/cortex-os/plugin.json",
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+        ".opencode/plugins/cortex-os.ts",
+        ".pi/extensions/cortex-os.ts",
+    ] {
+        let (_, hash) = HISTORICAL_V360_HASHES
+            .iter()
+            .find(|(p, _)| *p == expected_path)
+            .unwrap_or_else(|| panic!("missing HISTORICAL_V360_HASHES entry for {expected_path}"));
+        let matched = match_historical_template(expected_path, hash, &empty_extra)
+            .unwrap_or_else(|| panic!("match_historical_template failed for {expected_path}"));
+        assert_eq!(matched.0, "3.6.0");
+    }
+}
