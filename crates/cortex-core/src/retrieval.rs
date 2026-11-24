@@ -3,7 +3,8 @@
 //! and CSPRNG XML envelope formatting (`AC-01.2`, `AC-01.4`).
 
 use crate::db::{
-    CodeContextSymbolHit, SqlitePool, search_code_symbols, search_revoked_decisions_relevant,
+    CodeContextSymbolHit, CodeDbCacheStamp, SqlitePool, query_code_db_cache_stamp,
+    search_code_symbols, search_revoked_decisions_relevant,
 };
 use crate::ipc_auth::fill_os_csprng_bytes;
 use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
@@ -374,6 +375,8 @@ struct CacheKey {
     snapshot_epoch: u64,
     last_wal_seq: u64,
     top_k: usize,
+    token_budget: usize,
+    code_db_stamp: Option<CodeDbCacheStamp>,
     active_paths: Vec<String>,
 }
 
@@ -487,6 +490,14 @@ pub fn execute_hybrid_recall_for_paths(
     let top_k = req.top_k.max(1);
     let candidate_k = (top_k * 4).clamp(16, 64);
 
+    let code_db_stamp = match code_pool_opt {
+        Some(cp) => {
+            let code_conn = cp.acquire()?;
+            Some(query_code_db_cache_stamp(&code_conn, req.namespace)?)
+        }
+        None => None,
+    };
+
     let snap = rcu.load_snapshot();
     let cache_key = CacheKey {
         normalized_query: normalized_query.clone(),
@@ -495,6 +506,8 @@ pub fn execute_hybrid_recall_for_paths(
         snapshot_epoch: snap.snapshot_epoch,
         last_wal_seq: snap.last_wal_seq,
         top_k,
+        token_budget: req.token_budget,
+        code_db_stamp,
         active_paths: active_paths.to_vec(),
     };
 
@@ -652,4 +665,235 @@ pub fn execute_hybrid_recall_for_paths(
 
     cache.insert(cache_key, response.clone());
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::db::{
+        insert_node, upsert_scip_relationship_for_namespace, upsert_scip_symbol_for_namespace,
+    };
+    use crate::schema::{NewNode, ScipRelationship, ScipSymbol};
+    use crate::tensor::DeterministicEmbedder;
+
+    #[test]
+    fn query_lru_cache_isolates_token_budget_namespace_egress_and_code_db_updates() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let code_pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+
+        {
+            let conn = cortex_pool.acquire().expect("conn");
+            for i in 1..=5 {
+                let rec = insert_node(
+                    &conn,
+                    &NewNode {
+                        uid: format!("DEC-CACHE-{i}"),
+                        namespace: "ns-a".to_string(),
+                        node_type: NodeType::Decision,
+                        title: format!("Tenant Isolation Boundary Rule {i}"),
+                        body: format!(
+                            "Enforce strict tenant isolation cryptographic workspace binding boundary requirement number {i} across all queries."
+                        ),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        model_id: None,
+                        valid_from: format!("2026-11-18T10:0{i}:00Z"),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: format!("2026-11-18T10:0{i}:00Z"),
+                    },
+                )
+                .expect("insert node");
+                let vec = embedder.embed_passage(&rec.title, &rec.body);
+                rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &rec.updated_at)
+                    .expect("upsert");
+            }
+            let local_rec = insert_node(
+                &conn,
+                &NewNode {
+                    uid: "DEC-LOCAL-ONLY".to_string(),
+                    namespace: "ns-a".to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Local Secret Tenant Isolation Boundary".to_string(),
+                    body: "Secret local_only tenant isolation boundary policy.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-11-18T10:09:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-18T10:09:00Z".to_string(),
+                },
+            )
+            .expect("insert local_only");
+            let lvec = embedder.embed_passage(&local_rec.title, &local_rec.body);
+            rcu.upsert_node(
+                Some(&conn),
+                IndexedNode::from_record(&local_rec),
+                lvec,
+                &local_rec.updated_at,
+            )
+            .expect("upsert local_only");
+        }
+
+        // Seed code DB with shareable PublicGateway -> local_only kms_master_key
+        {
+            let code_conn = code_pool.acquire().expect("code conn");
+            upsert_scip_symbol_for_namespace(
+                &code_conn,
+                "ns-a",
+                Sensitivity::Shareable,
+                &ScipSymbol {
+                    file_path: "src/public_gateway.rs".to_string(),
+                    symbol: "rust cargo app 1.0 gateway/PublicGateway#".to_string(),
+                    kind: "Struct".to_string(),
+                    display_name: "PublicGateway".to_string(),
+                    doc_summary: Some("Tenant isolation gateway".to_string()),
+                },
+            )
+            .expect("upsert gateway");
+            upsert_scip_symbol_for_namespace(
+                &code_conn,
+                "ns-a",
+                Sensitivity::LocalOnly,
+                &ScipSymbol {
+                    file_path: "src/kms.rs".to_string(),
+                    symbol: "rust cargo app 1.0 kms/master_key().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "master_key".to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert kms");
+            upsert_scip_relationship_for_namespace(
+                &code_conn,
+                "ns-a",
+                &ScipRelationship {
+                    src_file_path: "src/public_gateway.rs".to_string(),
+                    src_symbol: "rust cargo app 1.0 gateway/PublicGateway#".to_string(),
+                    dst_file_path: "src/kms.rs".to_string(),
+                    dst_symbol: "rust cargo app 1.0 kms/master_key().".to_string(),
+                    rel_kind: "CALLS".to_string(),
+                },
+            )
+            .expect("upsert rel");
+        }
+
+        let query = "PublicGateway Tenant Isolation cryptographic workspace binding";
+
+        // 1. Subagent queries with tight token_budget=64 (cache miss, truncated).
+        let sub_req = RecallRequest {
+            query,
+            namespace: "ns-a",
+            egress_mode: "cloud_llm",
+            top_k: 6,
+            token_budget: 64,
+            now_iso_opt: None,
+        };
+        let sub_resp =
+            execute_hybrid_recall(&cortex_pool, Some(&code_pool), &rcu, &embedder, &cache, &sub_req)
+                .expect("subagent recall");
+        assert!(!sub_resp.cache_hit);
+        assert!(sub_resp.active_hits.len() < 5);
+
+        // 2. Primary queries with token_budget=4096 -> must NOT reuse tight-budget entry!
+        let pri_req = RecallRequest {
+            query,
+            namespace: "ns-a",
+            egress_mode: "cloud_llm",
+            top_k: 6,
+            token_budget: 4096,
+            now_iso_opt: None,
+        };
+        let pri_resp1 =
+            execute_hybrid_recall(&cortex_pool, Some(&code_pool), &rcu, &embedder, &cache, &pri_req)
+                .expect("primary recall 1");
+        assert!(!pri_resp1.cache_hit);
+        assert_eq!(pri_resp1.active_hits.len(), 5);
+        assert!(
+            pri_resp1
+                .active_hits
+                .iter()
+                .all(|h| h.uid != "DEC-LOCAL-ONLY")
+        );
+        assert_eq!(pri_resp1.code_symbols.len(), 1);
+        assert!(pri_resp1.code_symbols[0].outgoing_relations.is_empty());
+
+        // Identical 4096 request hits cache, while strictly_local and other namespace miss.
+        let pri_resp2 =
+            execute_hybrid_recall(&cortex_pool, Some(&code_pool), &rcu, &embedder, &cache, &pri_req)
+                .expect("primary recall 2");
+        assert!(pri_resp2.cache_hit);
+        assert_eq!(pri_resp2.active_hits.len(), 5);
+
+        let local_req = RecallRequest {
+            egress_mode: "strictly_local",
+            ..pri_req
+        };
+        let local_resp = execute_hybrid_recall(
+            &cortex_pool,
+            Some(&code_pool),
+            &rcu,
+            &embedder,
+            &cache,
+            &local_req,
+        )
+        .expect("local recall");
+        assert!(!local_resp.cache_hit);
+        assert!(
+            local_resp
+                .active_hits
+                .iter()
+                .any(|h| h.uid == "DEC-LOCAL-ONLY")
+        );
+        assert!(!local_resp.code_symbols[0].outgoing_relations.is_empty());
+
+        let other_ns_req = RecallRequest {
+            namespace: "ns-b",
+            ..pri_req
+        };
+        let other_resp = execute_hybrid_recall(
+            &cortex_pool,
+            Some(&code_pool),
+            &rcu,
+            &embedder,
+            &cache,
+            &other_ns_req,
+        )
+        .expect("other ns recall");
+        assert!(!other_resp.cache_hit);
+        assert!(other_resp.active_hits.is_empty());
+
+        // 3. Reclassify PublicGateway to local_only directly in SQL without touching cortex.sqlite WAL.
+        {
+            let code_conn = code_pool.acquire().expect("code conn");
+            code_conn
+                .execute(
+                    "UPDATE scip_symbols SET sensitivity = 'local_only' WHERE namespace = 'ns-a' AND display_name = 'PublicGateway'",
+                    [],
+                )
+                .expect("downgrade");
+            code_conn
+                .execute(
+                    "DELETE FROM scip_relationships WHERE namespace = 'ns-a'",
+                    [],
+                )
+                .expect("delete rels");
+        }
+        let after_downgrade =
+            execute_hybrid_recall(&cortex_pool, Some(&code_pool), &rcu, &embedder, &cache, &pri_req)
+                .expect("after downgrade");
+        assert!(!after_downgrade.cache_hit);
+        assert!(
+            after_downgrade.code_symbols.is_empty(),
+            "downgraded code symbol must not be served from stale QueryLruCache"
+        );
+    }
 }

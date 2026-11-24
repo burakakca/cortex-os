@@ -8,14 +8,15 @@ pub mod views;
 
 pub use sanitize::sanitize_terminal_text;
 
-use crate::commands::common::open_local_cli_engine;
-use crate::ipc::peer_process::inspect_current_process_origin_trace;
+use crate::commands::common::{open_local_cli_engine, resolve_workspace_namespace};
+use crate::ipc::is_namespace_within_boundary;
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_after;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_admin::AdminReadStore;
 use cortex_core::db::{
-    approve_hitl_mutation, count_hitl_approvals_for_mutation, get_node_by_uid,
-    record_hitl_approval, reject_hitl_mutation,
+    approve_hitl_mutation, count_hitl_approvals_for_mutation, get_hitl_mutation_target_uid,
+    get_node_by_uid, record_hitl_approval, reject_hitl_mutation,
 };
 use cortex_core::{EpistemicStatus, IndexedNode, MaintainersRegistry, Reversibility, Sensitivity};
 use std::io::{self, Read, Write};
@@ -23,8 +24,8 @@ use std::os::fd::AsRawFd;
 use std::path::Path;
 use term::{query_terminal_size, RawTerminalGuard};
 use views::{
-    build_snapshot_payload, render_interactive_frame, render_snapshot_ascii, render_snapshot_json,
-    TuiAppState, TuiTab,
+    build_snapshot_payload_for_namespace, render_interactive_frame, render_snapshot_ascii,
+    render_snapshot_json, TuiAppState, TuiTab,
 };
 
 pub fn run_tui_snapshot(
@@ -32,7 +33,16 @@ pub fn run_tui_snapshot(
     days: u32,
     emit_json: bool,
 ) -> anyhow::Result<String> {
-    let payload = build_snapshot_payload(store, days)?;
+    run_tui_snapshot_for_namespace(store, None, days, emit_json)
+}
+
+pub fn run_tui_snapshot_for_namespace(
+    store: &AdminReadStore,
+    namespace: Option<&str>,
+    days: u32,
+    emit_json: bool,
+) -> anyhow::Result<String> {
+    let payload = build_snapshot_payload_for_namespace(store, namespace, days)?;
     if emit_json {
         render_snapshot_json(&payload)
     } else {
@@ -54,9 +64,7 @@ fn handle_interactive_hitl_approve(
     workspace_root: Option<&Path>,
     mutation_id: &str,
 ) -> Result<String, String> {
-    if inspect_current_process_origin_trace().is_some() {
-        return Err("SelfCorroborationForbidden: subagent sessions cannot approve HITL mutations".to_string());
-    }
+    ensure_human_non_subagent_process("cortex tui approve")?;
     let channel = verify_human_tty_presence_for_db(
         "cortex tui approve",
         mutation_id,
@@ -85,6 +93,15 @@ fn handle_interactive_hitl_approve(
     let Some(existing) = get_node_by_uid(&tx, &target_uid).ok().flatten() else {
         return Err(format!("target node '{target_uid}' missing"));
     };
+    if let Some(ws) = workspace_root {
+        let ws_ns = resolve_workspace_namespace(ws, None);
+        if !is_namespace_within_boundary(&ws_ns, &existing.namespace) {
+            return Err(format!(
+                "NAMESPACE_BOLA_DENIED: mutation '{mutation_id}' target '{}' belongs to namespace '{}', outside workspace '{ws_ns}'",
+                existing.uid, existing.namespace
+            ));
+        }
+    }
 
     let now_iso = monotonic_iso8601_after(&existing.valid_from);
     let is_high_risk = existing.reversibility == Reversibility::OneWayDoor
@@ -175,10 +192,12 @@ fn handle_interactive_hitl_approve(
     Ok(format!("approved {mutation_id} -> {target_uid}"))
 }
 
-fn handle_interactive_hitl_reject(cortex_db: &Path, mutation_id: &str) -> Result<String, String> {
-    if inspect_current_process_origin_trace().is_some() {
-        return Err("SelfCorroborationForbidden: subagent sessions cannot reject HITL mutations".to_string());
-    }
+fn handle_interactive_hitl_reject(
+    cortex_db: &Path,
+    workspace_root: Option<&Path>,
+    mutation_id: &str,
+) -> Result<String, String> {
+    ensure_human_non_subagent_process("cortex tui reject")?;
     let _channel = verify_human_tty_presence_for_db(
         "cortex tui reject",
         mutation_id,
@@ -190,6 +209,24 @@ fn handle_interactive_hitl_reject(cortex_db: &Path, mutation_id: &str) -> Result
         .cortex_pool()
         .acquire()
         .map_err(|e| format!("sqlite acquire failed: {e}"))?;
+    if let Some(ws) = workspace_root {
+        let Some((target_uid, _action)) = get_hitl_mutation_target_uid(&conn, mutation_id)
+            .ok()
+            .flatten()
+        else {
+            return Err(format!("unknown mutation_id '{mutation_id}'"));
+        };
+        let Some(existing) = get_node_by_uid(&conn, &target_uid).ok().flatten() else {
+            return Err(format!("target node '{target_uid}' missing"));
+        };
+        let ws_ns = resolve_workspace_namespace(ws, None);
+        if !is_namespace_within_boundary(&ws_ns, &existing.namespace) {
+            return Err(format!(
+                "NAMESPACE_BOLA_DENIED: mutation '{mutation_id}' target '{}' belongs to namespace '{}', outside workspace '{ws_ns}'",
+                existing.uid, existing.namespace
+            ));
+        }
+    }
     let now_iso = crate::serve::monotonic_iso8601_utc();
     let changed = reject_hitl_mutation(&conn, mutation_id, &now_iso, "rejected in cortex tui")
         .map_err(|e| e.to_string())?;
@@ -206,11 +243,12 @@ pub fn run_tui_interactive(
     workspace_root: Option<&Path>,
     days: u32,
 ) -> anyhow::Result<()> {
-    if inspect_current_process_origin_trace().is_some() {
-        anyhow::bail!("SelfCorroborationForbidden: subagent sessions cannot launch interactive cortex tui");
+    if let Err(msg) = ensure_human_non_subagent_process("cortex tui") {
+        anyhow::bail!("{msg}");
     }
+    let ns_opt = workspace_root.map(|ws| resolve_workspace_namespace(ws, None));
     let store = AdminReadStore::open(cortex_db, events_db, workspace_root)?;
-    let payload = build_snapshot_payload(&store, days)?;
+    let payload = build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
     let mut state = TuiAppState {
         active_tab: TuiTab::Overview,
         selected_hitl_idx: 0,
@@ -250,7 +288,7 @@ pub fn run_tui_interactive(
                 state.selected_hitl_idx = state.selected_hitl_idx.saturating_sub(1);
             }
             b'R' => {
-                state.payload = build_snapshot_payload(&store, days)?;
+                state.payload = build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
                 clamp_selection(&mut state);
                 state.status_banner = "refreshed".to_string();
             }
@@ -263,7 +301,7 @@ pub fn run_tui_interactive(
                             Err(e) => format!("error: {e}"),
                         };
                     guard = RawTerminalGuard::enter(stdin_fd)?;
-                    state.payload = build_snapshot_payload(&store, days)?;
+                    state.payload = build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
                     clamp_selection(&mut state);
                 }
             }
@@ -271,12 +309,12 @@ pub fn run_tui_interactive(
                 if let Some(item) = state.payload.pending_hitl.get(state.selected_hitl_idx).cloned() {
                     guard.restore_now();
                     state.status_banner =
-                        match handle_interactive_hitl_reject(cortex_db, &item.mutation_id) {
+                        match handle_interactive_hitl_reject(cortex_db, workspace_root, &item.mutation_id) {
                             Ok(m) => m,
                             Err(e) => format!("error: {e}"),
                         };
                     guard = RawTerminalGuard::enter(stdin_fd)?;
-                    state.payload = build_snapshot_payload(&store, days)?;
+                    state.payload = build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
                     clamp_selection(&mut state);
                 }
             }

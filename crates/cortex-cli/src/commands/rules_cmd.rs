@@ -334,13 +334,15 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                 adr_dir,
                 require_signature,
                 allow_unsigned,
+                force,
                 json,
-            } => super::audit_pack_cmd::run_rules_pack_install_cli_impl(
+            } => super::audit_pack_cmd::run_rules_pack_install_cli_with_force(
                 pack,
                 workspace,
                 rules_dir,
                 adr_dir,
                 require_signature || !allow_unsigned,
+                force,
                 json,
             ),
         },

@@ -112,11 +112,37 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     )
     .expect("write local_only adr");
 
+    fs::write(
+        ws.join("docs/adr/ADR-0003-unsigned-spoof.md"),
+        "---\nuid: ADR-0003\ntitle: \"Unsigned Spoofed ADR\"\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\nvalid_from: \"2026-05-02T00:00:00Z\"\n---\nUNSIGNED_ADR_SPOOF_PAYLOAD\n",
+    )
+    .expect("write unsigned spoof adr");
+
     let db_path = tmp.path().join("cortex.sqlite");
     let ws_ns = cortex_cli::commands::common::resolve_workspace_namespace(&ws, None);
     {
         let pool = SqlitePool::open_cortex(&db_path, 1).expect("open db");
         let conn = pool.acquire().expect("conn");
+        insert_node(
+            &conn,
+            &NewNode {
+                uid: "ADR-0001".to_string(),
+                namespace: ws_ns.clone(),
+                node_type: NodeType::Decision,
+                title: "Public <script>alert(1)</script> Choice".to_string(),
+                body: "Use parameterized SQL and avoid <script>alert('xss')</script>.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-05-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-05-01T00:00:00Z".to_string(),
+            },
+        )
+        .expect("insert ADR-0001");
         insert_node(
             &conn,
             &NewNode {
@@ -209,9 +235,19 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     .expect("write local rule");
     fs::write(
         ws.join(".cortex/rules/public-rule.yml"),
-        "id: team-public-rule\nseverity: error\nmessage: Enforce parameterized SQL\n",
+        "id: team-public-rule\nsensitivity: shareable\nepistemic_status: HUMAN_VERIFIED\nseverity: error\nmessage: Enforce parameterized SQL\n",
     )
     .expect("write public rule");
+    fs::write(
+        ws.join(".cortex/rules/omitted-meta.yml"),
+        "id: omitted-meta-rule\nseverity: error\nmessage: OMITTED_META_LEAK\n",
+    )
+    .expect("write omitted meta rule");
+    fs::write(
+        ws.join(".cortex/rules/wrapped-local.yml"),
+        "sensitivity: local_only\nepistemic_status: PROVISIONAL\nrules:\n  - id: wrapped-local-rule\n    severity: error\n    message: WRAPPED_LOCAL_LEAK\n",
+    )
+    .expect("write wrapped local rule");
 
     let out_dir = ws.join("site");
     let code = run_adr_site_cli_impl(out_dir.clone(), Some(ws.clone()), Some(db_path.clone()), true);
@@ -223,6 +259,8 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     // Privacy, namespace, and epistemic walls: local_only, foreign namespace, PROVISIONAL excluded.
     for forbidden in [
         "ADR-0002",
+        "ADR-0003",
+        "UNSIGNED_ADR_SPOOF_PAYLOAD",
         "DB-LOCAL-01",
         "PRIVATE_LOCAL_ONLY_SECRET_PAYLOAD",
         "SQLITE_LOCAL_ONLY_DO_NOT_EXPORT",
@@ -232,6 +270,10 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
         "PROVISIONAL_NODE_MUST_NOT_EXPORT",
         "draft-local-rule",
         "LOCAL_ONLY_PROVISIONAL_RULE_LEAK",
+        "omitted-meta-rule",
+        "OMITTED_META_LEAK",
+        "wrapped-local-rule",
+        "WRAPPED_LOCAL_LEAK",
     ] {
         assert!(!html.contains(forbidden), "HTML leaked forbidden token: {forbidden}");
         assert!(!json_raw.contains(forbidden), "JSON leaked forbidden token: {forbidden}");

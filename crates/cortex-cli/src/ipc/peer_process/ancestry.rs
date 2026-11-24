@@ -213,12 +213,25 @@ pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
         let expected_uid = current_euid();
         let mut seen = HashSet::new();
         let mut cur_pid = peer_pid;
+        let mut reached_verified_root = false;
 
         for hop in 0..=MAX_PEER_ANCESTOR_HOPS {
-            if cur_pid <= 1 || !seen.insert(cur_pid) {
+            if cur_pid <= 1 {
+                if hop == 1 {
+                    return PeerTraceInspection::Unverified(
+                        "peer process reparented to PID 1 (unverifiable ancestry)".to_string(),
+                    );
+                }
+                reached_verified_root = true;
                 break;
             }
+            if !seen.insert(cur_pid) {
+                return PeerTraceInspection::Unverified(format!(
+                    "process ancestry cycle at PID {cur_pid}"
+                ));
+            }
             if hop > 0 && cur_pid == daemon_pid {
+                reached_verified_root = true;
                 break;
             }
 
@@ -231,44 +244,71 @@ pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
 
             let (ppid, uid) = match info_res {
                 Ok(pair) => pair,
-                Err(e) if hop == 0 => {
+                Err(e) => {
                     return PeerTraceInspection::Unverified(format!(
-                        "failed inspecting peer PID {cur_pid}: {e}"
+                        "failed inspecting PID {cur_pid} at hop {hop}: {e}"
                     ));
                 }
-                Err(_) => break,
             };
             if hop > 0 && uid != expected_uid {
+                reached_verified_root = true;
                 break;
             }
             match env_res {
                 Ok(Some(trace)) => return PeerTraceInspection::FoundTrace(trace),
                 Ok(None) => {}
-                Err(e) if hop == 0 => {
+                Err(e) => {
                     return PeerTraceInspection::Unverified(format!(
-                        "failed reading peer PID {cur_pid} environment: {e}"
+                        "failed reading PID {cur_pid} environment at hop {hop}: {e}"
                     ));
-                }
-                Err(_) => {
-                    // Ancestor (e.g. SIP-restricted macOS shell) may deny env read; continue walking PPID.
                 }
             }
             cur_pid = ppid;
         }
-        PeerTraceInspection::Clean
+        if reached_verified_root {
+            PeerTraceInspection::Clean
+        } else {
+            PeerTraceInspection::Unverified(format!(
+                "process ancestry exceeded {MAX_PEER_ANCESTOR_HOPS} hops without reaching verified root"
+            ))
+        }
+    }
+}
+
+/// Inspect the current process and its OS ancestors, preserving `Unverified` failures so callers
+/// never fail open on 9-hop chains, PID-1 reparenting, or `> 256 KiB` ancestor environments.
+pub fn inspect_current_process_quarantine() -> PeerTraceInspection {
+    if let Some(val) = std::env::var_os("CORTEX_ORIGIN_TRACE_ID") {
+        let trimmed = val.to_string_lossy().trim().to_string();
+        if !trimmed.is_empty() {
+            return PeerTraceInspection::FoundTrace(trimmed);
+        }
+    }
+    inspect_peer_process_origin_trace(std::process::id())
+}
+
+/// Shared fail-closed subagent quarantine check (`#2`, `#25`, `#30`).
+/// Returns `Ok(())` ONLY when `CORTEX_ORIGIN_TRACE_ID` is absent in the current process and
+/// verified absent across its OS process ancestry.
+pub fn ensure_human_non_subagent_process(cmd_label: &str) -> Result<(), String> {
+    match inspect_current_process_quarantine() {
+        PeerTraceInspection::Clean => Ok(()),
+        PeerTraceInspection::FoundTrace(trace) => Err(format!(
+            "SelfCorroborationForbidden: subagent session (CORTEX_ORIGIN_TRACE_ID={trace}) cannot invoke `{cmd_label}`."
+        )),
+        PeerTraceInspection::Unverified(reason) => Err(format!(
+            "SelfCorroborationForbidden: unable to verify non-subagent ancestry for `{cmd_label}` ({reason})."
+        )),
     }
 }
 
 /// Inspect the current process and its OS ancestors for `CORTEX_ORIGIN_TRACE_ID` (`#8`, `#15`).
 pub fn inspect_current_process_origin_trace() -> Option<String> {
-    if let Some(val) = std::env::var_os("CORTEX_ORIGIN_TRACE_ID") {
-        let trimmed = val.to_string_lossy().trim().to_string();
-        if !trimmed.is_empty() {
-            return Some(trimmed);
-        }
-    }
-    match inspect_peer_process_origin_trace(std::process::id()) {
+    match inspect_current_process_quarantine() {
         PeerTraceInspection::FoundTrace(trace) => Some(trace),
-        _ => None,
+        PeerTraceInspection::Unverified(reason) => {
+            Some(format!("__unverified_ancestry__:{reason}"))
+        }
+        PeerTraceInspection::Clean => None,
     }
 }

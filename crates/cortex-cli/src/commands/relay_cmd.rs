@@ -9,13 +9,13 @@ use super::common::{
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::current_euid;
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::relay::{
     RelayClient, RelayServerConfig, ShredNoticeRequest, start_relay_server,
     validate_relay_bind_addr,
 };
 use crate::runtime_init::build_tokio_runtime;
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use cortex_core::db::nodes::{get_node_by_uid, list_nodes_since_wal_seq};
 use cortex_core::maintainers::MaintainersRegistry;
 use cortex_core::relay_sync::{
@@ -35,8 +35,11 @@ use std::process::ExitCode;
 pub const CORTEX_RELAY_TOKENS_ENV: &str = "CORTEX_RELAY_TOKENS";
 pub const MAX_RELAY_TOKEN_FILE_BYTES: usize = 64 * 1024;
 
-fn is_subagent_origin_present() -> bool {
-    std::env::var_os(CORTEX_ORIGIN_TRACE_ENV).is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+fn reject_sync_if_subagent(cmd_label: &str) -> Option<ExitCode> {
+    if let Err(msg) = ensure_human_non_subagent_process(cmd_label) {
+        return Some(fail_code(CanonicalExitCode::PolicyTamperDetected, msg));
+    }
+    None
 }
 
 fn resolve_relay_token(explicit: Option<String>) -> Option<String> {
@@ -246,11 +249,8 @@ pub fn run_sync_push_cli_impl(
     uid_opt: Option<String>,
     emit_json: bool,
 ) -> ExitCode {
-    if is_subagent_origin_present() {
-        return fail_code(
-            CanonicalExitCode::PolicyTamperDetected,
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is set; subagents cannot push relay sync events.",
-        );
+    if let Some(code) = reject_sync_if_subagent("cortex sync push") {
+        return code;
     }
     let ws = match resolve_workspace_or_cwd(workspace) {
         Ok(w) => w,
@@ -367,6 +367,9 @@ pub fn run_sync_pull_cli_impl(
     limit: usize,
     emit_json: bool,
 ) -> ExitCode {
+    if let Some(code) = reject_sync_if_subagent("cortex sync pull") {
+        return code;
+    }
     let ws = match resolve_workspace_or_cwd(workspace) {
         Ok(w) => w,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync pull error: {e}")),
@@ -420,11 +423,8 @@ pub fn run_sync_shred_cli_impl(
     uid: String,
     emit_json: bool,
 ) -> ExitCode {
-    if is_subagent_origin_present() {
-        return fail_code(
-            CanonicalExitCode::PolicyTamperDetected,
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is set; subagents cannot shred DEKs.",
-        );
+    if let Some(code) = reject_sync_if_subagent("cortex sync shred") {
+        return code;
     }
     if let Err(e) = resolve_workspace_or_cwd(workspace) {
         return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync shred workspace error: {e}"));

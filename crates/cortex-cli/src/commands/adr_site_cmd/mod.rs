@@ -163,7 +163,7 @@ pub fn run_adr_site_cli_impl(
         }
     };
     let mut by_uid: BTreeMap<String, PortalAdrItem> = BTreeMap::new();
-    match collect_markdown_adrs_nofollow(&ws) {
+    match collect_markdown_adrs_nofollow(&ws, &constitution) {
         Ok(items) => {
             for item in items {
                 by_uid.insert(item.uid.clone(), item);

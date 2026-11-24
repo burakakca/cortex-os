@@ -112,7 +112,9 @@ pub(crate) async fn handle_get_route(stream: &mut TcpStream, path: &str, shared:
         "/api/nodes" => store
             .list_nodes_scoped(ns, None, None, redact_local, 200)
             .and_then(|v| Ok(serde_json::to_vec(&v)?)),
-        "/api/rules" => store.list_rules().and_then(|v| Ok(serde_json::to_vec(&v)?)),
+        "/api/rules" => store
+            .list_rules_scoped(shared.config.local_endpoint_verified)
+            .and_then(|v| Ok(serde_json::to_vec(&v)?)),
         "/api/events" => store
             .list_governance_events_for_namespace(ns, 100)
             .and_then(|events| Ok((events, store.violation_heatmap_for_namespace(ns, 30, 50)?)))

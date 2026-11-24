@@ -18,6 +18,8 @@ default = ["embed-runtime"]
 # Builds `ci-check` / `doctor` without tensor engines to minimize binary RSS (< 60 MB).
 embed-runtime = ["dep:candle-core", "dep:candle-nn", "dep:ort", "dep:tract-onnx"]
 ci-slim = []
+# Test-only unsandboxed orchestrate runner (NEVER enabled in default/release builds).
+unsafe-direct-test = []
 
 [dependencies]
 anyhow.workspace = true

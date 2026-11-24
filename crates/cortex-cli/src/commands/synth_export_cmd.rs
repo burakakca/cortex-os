@@ -17,7 +17,6 @@ use crate::rule_synth_gate::{
 };
 use crate::runtime_init::{verify_in_process_ast_engine, SubcommandLazyResource};
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use cortex_core::{
     load_ast_rules_from_yaml_str, load_scip_assertions_from_yaml_str, BlindAdversarialTestSuite,
     EpistemicStatus, NodeType, ProducerRuleDraft, SqlitePool,
@@ -28,12 +27,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 fn reject_if_subagent(cmd_label: &str) -> Option<ExitCode> {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!(
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is non-empty; subagent sessions cannot run `{cmd_label}`."
-        );
+    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process(cmd_label) {
+        eprintln!("{msg}");
         return Some(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
     }
     None

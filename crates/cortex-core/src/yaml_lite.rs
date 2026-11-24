@@ -6,6 +6,11 @@
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Number, Value};
 
+/// Maximum permitted YAML nesting depth (flow arrays + block structures) to prevent stack overflow.
+pub const MAX_YAML_DEPTH: usize = 32;
+/// Maximum permitted YAML document size in bytes (`1 MiB`).
+pub const MAX_YAML_BYTES: usize = 1024 * 1024;
+
 #[derive(Debug, Clone)]
 struct YamlLine {
     indent: usize,
@@ -116,7 +121,17 @@ fn unquote_scalar_str(s: &str) -> String {
     }
 }
 
-fn parse_flow_array(s: &str) -> Result<Value, String> {
+fn check_yaml_depth(depth: usize) -> Result<(), String> {
+    if depth >= MAX_YAML_DEPTH {
+        return Err(format!(
+            "YAML nesting depth exceeds maximum allowed depth ({MAX_YAML_DEPTH})"
+        ));
+    }
+    Ok(())
+}
+
+fn parse_flow_array(s: &str, depth: usize) -> Result<Value, String> {
+    check_yaml_depth(depth)?;
     let inner = s
         .trim()
         .strip_prefix('[')
@@ -131,6 +146,7 @@ fn parse_flow_array(s: &str) -> Result<Value, String> {
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
+    let mut bracket_depth: usize = 0;
     for ch in inner.chars() {
         if in_double {
             cur.push(ch);
@@ -152,20 +168,32 @@ fn parse_flow_array(s: &str) -> Result<Value, String> {
         } else if ch == '\'' {
             in_single = true;
             cur.push(ch);
-        } else if ch == ',' {
-            items.push(parse_scalar(cur.trim())?);
+        } else if ch == '[' {
+            bracket_depth = bracket_depth.saturating_add(1);
+            if depth + 1 + bracket_depth > MAX_YAML_DEPTH {
+                return Err(format!(
+                    "YAML nesting depth exceeds maximum allowed depth ({MAX_YAML_DEPTH})"
+                ));
+            }
+            cur.push(ch);
+        } else if ch == ']' {
+            bracket_depth = bracket_depth.saturating_sub(1);
+            cur.push(ch);
+        } else if ch == ',' && bracket_depth == 0 {
+            items.push(parse_scalar(cur.trim(), depth + 1)?);
             cur.clear();
         } else {
             cur.push(ch);
         }
     }
     if !cur.trim().is_empty() {
-        items.push(parse_scalar(cur.trim())?);
+        items.push(parse_scalar(cur.trim(), depth + 1)?);
     }
     Ok(Value::Array(items))
 }
 
-fn parse_scalar(raw: &str) -> Result<Value, String> {
+fn parse_scalar(raw: &str, depth: usize) -> Result<Value, String> {
+    check_yaml_depth(depth)?;
     let t = raw.trim();
     if t.is_empty() || t == "null" || t == "~" || t == "Null" || t == "NULL" {
         return Ok(Value::Null);
@@ -174,7 +202,7 @@ fn parse_scalar(raw: &str) -> Result<Value, String> {
         return Ok(Value::Object(Map::new()));
     }
     if t.starts_with('[') && t.ends_with(']') {
-        return parse_flow_array(t);
+        return parse_flow_array(t, depth + 1);
     }
     if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
         return Ok(Value::String(unquote_scalar_str(t)));
@@ -253,7 +281,13 @@ fn collect_block_scalar(lines: &[YamlLine], cursor: &mut usize, parent_indent: u
     }
 }
 
-fn parse_node(lines: &[YamlLine], cursor: &mut usize, min_indent: usize) -> Result<Value, String> {
+fn parse_node(
+    lines: &[YamlLine],
+    cursor: &mut usize,
+    min_indent: usize,
+    depth: usize,
+) -> Result<Value, String> {
+    check_yaml_depth(depth)?;
     if *cursor >= lines.len() {
         return Ok(Value::Object(Map::new()));
     }
@@ -262,13 +296,19 @@ fn parse_node(lines: &[YamlLine], cursor: &mut usize, min_indent: usize) -> Resu
         return Ok(Value::Null);
     }
     if first.text == "-" || first.text.starts_with("- ") {
-        parse_sequence(lines, cursor, first.indent)
+        parse_sequence(lines, cursor, first.indent, depth + 1)
     } else {
-        parse_mapping(lines, cursor, first.indent)
+        parse_mapping(lines, cursor, first.indent, depth + 1)
     }
 }
 
-fn parse_sequence(lines: &[YamlLine], cursor: &mut usize, seq_indent: usize) -> Result<Value, String> {
+fn parse_sequence(
+    lines: &[YamlLine],
+    cursor: &mut usize,
+    seq_indent: usize,
+    depth: usize,
+) -> Result<Value, String> {
+    check_yaml_depth(depth)?;
     let mut arr = Vec::new();
     while *cursor < lines.len() {
         let line = &lines[*cursor];
@@ -281,7 +321,7 @@ fn parse_sequence(lines: &[YamlLine], cursor: &mut usize, seq_indent: usize) -> 
         if line.text == "-" {
             *cursor += 1;
             if *cursor < lines.len() && lines[*cursor].indent > seq_indent {
-                arr.push(parse_node(lines, cursor, seq_indent + 1)?);
+                arr.push(parse_node(lines, cursor, seq_indent + 1, depth + 1)?);
             } else {
                 arr.push(Value::Null);
             }
@@ -299,7 +339,7 @@ fn parse_sequence(lines: &[YamlLine], cursor: &mut usize, seq_indent: usize) -> 
             *cursor += 1;
             let v = if raw_v.is_empty() {
                 if *cursor < lines.len() && lines[*cursor].indent > item_prop_indent {
-                    parse_node(lines, cursor, item_prop_indent + 1)?
+                    parse_node(lines, cursor, item_prop_indent + 1, depth + 1)?
                 } else {
                     Value::Null
                 }
@@ -308,7 +348,7 @@ fn parse_sequence(lines: &[YamlLine], cursor: &mut usize, seq_indent: usize) -> 
             } else if raw_v == ">" || raw_v == ">-" {
                 Value::String(collect_block_scalar(lines, cursor, item_prop_indent, true))
             } else {
-                parse_scalar(raw_v)?
+                parse_scalar(raw_v, depth + 1)?
             };
             obj.insert(k, v);
 
@@ -316,7 +356,7 @@ fn parse_sequence(lines: &[YamlLine], cursor: &mut usize, seq_indent: usize) -> 
             if *cursor < lines.len() && lines[*cursor].indent >= item_prop_indent {
                 let sibling_indent = lines[*cursor].indent;
                 if !lines[*cursor].text.starts_with("- ") && lines[*cursor].text != "-" {
-                    let extra = parse_mapping(lines, cursor, sibling_indent)?;
+                    let extra = parse_mapping(lines, cursor, sibling_indent, depth + 1)?;
                     if let Value::Object(extra_map) = extra {
                         for (ek, ev) in extra_map {
                             obj.insert(ek, ev);
@@ -327,13 +367,19 @@ fn parse_sequence(lines: &[YamlLine], cursor: &mut usize, seq_indent: usize) -> 
             arr.push(Value::Object(obj));
         } else {
             *cursor += 1;
-            arr.push(parse_scalar(rest_trimmed)?);
+            arr.push(parse_scalar(rest_trimmed, depth + 1)?);
         }
     }
     Ok(Value::Array(arr))
 }
 
-fn parse_mapping(lines: &[YamlLine], cursor: &mut usize, map_indent: usize) -> Result<Value, String> {
+fn parse_mapping(
+    lines: &[YamlLine],
+    cursor: &mut usize,
+    map_indent: usize,
+    depth: usize,
+) -> Result<Value, String> {
+    check_yaml_depth(depth)?;
     let mut map = Map::new();
     while *cursor < lines.len() {
         let line = &lines[*cursor];
@@ -357,7 +403,7 @@ fn parse_mapping(lines: &[YamlLine], cursor: &mut usize, map_indent: usize) -> R
 
         let val = if raw_v.is_empty() {
             if *cursor < lines.len() && lines[*cursor].indent > map_indent {
-                parse_node(lines, cursor, map_indent + 1)?
+                parse_node(lines, cursor, map_indent + 1, depth + 1)?
             } else {
                 Value::Null
             }
@@ -366,7 +412,7 @@ fn parse_mapping(lines: &[YamlLine], cursor: &mut usize, map_indent: usize) -> R
         } else if raw_v == ">" || raw_v == ">-" {
             Value::String(collect_block_scalar(lines, cursor, map_indent, true))
         } else {
-            parse_scalar(raw_v)?
+            parse_scalar(raw_v, depth + 1)?
         };
         map.insert(key, val);
     }
@@ -375,12 +421,18 @@ fn parse_mapping(lines: &[YamlLine], cursor: &mut usize, map_indent: usize) -> R
 
 /// Parse a YAML string into [`serde_json::Value`].
 pub fn parse_yaml_to_json_value(yaml: &str) -> Result<Value, String> {
+    if yaml.len() > MAX_YAML_BYTES {
+        return Err(format!(
+            "YAML input size {} bytes exceeds maximum allowed ({MAX_YAML_BYTES} bytes)",
+            yaml.len()
+        ));
+    }
     let lines = preprocess_lines(yaml);
     if lines.is_empty() {
         return Ok(Value::Object(Map::new()));
     }
     let mut cursor = 0usize;
-    let val = parse_node(&lines, &mut cursor, 0)?;
+    let val = parse_node(&lines, &mut cursor, 0, 0)?;
     Ok(val)
 }
 
@@ -406,4 +458,45 @@ pub fn yaml_quote_string(s: &str) -> String {
     }
     out.push('"');
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn yaml_lite_accepts_bounded_nested_structures_and_rejects_deep_or_oversized_inputs() {
+        let valid = "pack_id: ok\ntags: [[alpha, beta], gamma]\nnested:\n  child:\n    - item1\n    - item2\n";
+        let val = parse_yaml_to_json_value(valid).expect("bounded YAML should parse");
+        assert_eq!(val["pack_id"], "ok");
+        assert_eq!(val["tags"][0][0], "alpha");
+        assert_eq!(val["tags"][0][1], "beta");
+        assert_eq!(val["tags"][1], "gamma");
+
+        // Deeply nested flow array (10,000 brackets) must return Err without overflowing stack.
+        let deep_flow = format!(
+            "pack_id: dos\ntags: {}1{}\n",
+            "[".repeat(10_000),
+            "]".repeat(10_000)
+        );
+        let err_flow = parse_yaml_to_json_value(&deep_flow).expect_err("deep flow array must fail");
+        assert!(err_flow.contains("depth"), "unexpected error: {err_flow}");
+
+        // Deeply nested block mapping exceeding MAX_YAML_DEPTH must fail cleanly.
+        let mut deep_block = String::new();
+        for lvl in 0..40 {
+            deep_block.push_str(&"  ".repeat(lvl));
+            deep_block.push_str(&format!("k{lvl}:\n"));
+        }
+        deep_block.push_str(&"  ".repeat(40));
+        deep_block.push_str("leaf: 1\n");
+        let err_block =
+            parse_yaml_to_json_value(&deep_block).expect_err("deep block mapping must fail");
+        assert!(err_block.contains("depth"), "unexpected error: {err_block}");
+
+        // Oversized YAML document (> MAX_YAML_BYTES) must fail before parsing.
+        let huge = format!("key: \"{}\"\n", "a".repeat(MAX_YAML_BYTES + 16));
+        let err_size = parse_yaml_to_json_value(&huge).expect_err("oversized YAML must fail");
+        assert!(err_size.contains("size"), "unexpected error: {err_size}");
+    }
 }

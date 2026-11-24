@@ -61,13 +61,21 @@ pub fn build_snapshot_payload(
     store: &AdminReadStore,
     days: u32,
 ) -> anyhow::Result<TuiSnapshotPayload> {
+    build_snapshot_payload_for_namespace(store, None, days)
+}
+
+pub fn build_snapshot_payload_for_namespace(
+    store: &AdminReadStore,
+    namespace: Option<&str>,
+    days: u32,
+) -> anyhow::Result<TuiSnapshotPayload> {
     Ok(TuiSnapshotPayload {
-        overview: store.overview()?,
-        pending_hitl: store.list_pending_hitl(100)?,
+        overview: store.overview_for_namespace(namespace)?,
+        pending_hitl: store.list_pending_hitl_for_namespace(namespace, 100)?,
         rules: store.list_rules()?,
-        events: store.list_governance_events(50)?,
-        heatmap: store.violation_heatmap(days, 25)?,
-        finops: store.finops_report(days)?,
+        events: store.list_governance_events_for_namespace(namespace, 50)?,
+        heatmap: store.violation_heatmap_for_namespace(namespace, days, 25)?,
+        finops: store.finops_report_for_namespace(namespace, days)?,
     })
 }
 

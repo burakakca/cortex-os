@@ -10,8 +10,8 @@ use super::common::{
 use crate::bootstrap::{generate_bootstrap_packages_with_options, BootstrapOptions};
 use crate::cli::{BootstrapArgs, BootstrapProfile, InitArgs};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use cortex_core::ipc_auth::ensure_ws_cap_token;
 use cortex_core::policy_ratchet::{
     PersonalProfile, PolicyControls, PolicyTemplateKind, build_constitution_from_template,
@@ -43,12 +43,8 @@ pub fn run_init_with_template(
     output_constitution_override: Option<&Path>,
     personal_profile_override: Option<&Path>,
 ) -> ExitCode {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!(
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is set; subagents cannot invoke `cortex init`."
-        );
+    if let Err(msg) = ensure_human_non_subagent_process("cortex init") {
+        eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
@@ -279,12 +275,8 @@ pub fn resolve_pin_bin_arg(raw: Option<PathBuf>) -> Result<Option<PathBuf>, Stri
 }
 
 pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!(
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is set; subagents cannot invoke `cortex bootstrap`."
-        );
+    if let Err(msg) = ensure_human_non_subagent_process("cortex bootstrap") {
+        eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 

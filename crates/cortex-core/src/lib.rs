@@ -237,6 +237,7 @@ pub use rule_packs::{
     InstalledPackArtifact, MAX_RULE_PACK_BYTES, PackAdrEntry, PackAstFixture, PackAstRule,
     PackInstallReceipt, RULE_PACK_SCHEMA_VERSION, RuleEvalSummary, RulePackError, RulePackManifest,
     RulePackVerifyReport, canonical_pack_signing_payload, install_rule_pack_provisional,
+    install_rule_pack_provisional_with_options, install_rule_pack_provisional_with_policy,
     load_rule_pack_nofollow, sign_rule_pack_ssh_keygen, verify_rule_pack,
 };
 #[cfg(test)]

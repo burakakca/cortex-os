@@ -130,10 +130,19 @@ pub(crate) fn invoke_isolated_shell_cmd_with_timeout(
                 .args(["--", "su", "-s", "/bin/sh", "agent", "-c", shell_cmd]);
             c
         }
+        #[cfg(any(test, feature = "unsafe-direct-test"))]
         OrchestrateRunnerKind::DirectTest => {
             let mut c = Command::new("/bin/sh");
             c.args(["-c", shell_cmd]);
             c
+        }
+        #[cfg(not(any(test, feature = "unsafe-direct-test")))]
+        OrchestrateRunnerKind::DirectTest => {
+            return Err((
+                CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                "DirectTest runner is disabled in production builds (use `srt` or `container-use`)"
+                    .to_string(),
+            ));
         }
     };
 

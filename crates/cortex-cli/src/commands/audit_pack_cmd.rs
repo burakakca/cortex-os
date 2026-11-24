@@ -3,15 +3,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::commands::common::{resolve_cortex_home_dir, resolve_workspace_or_cwd};
+use crate::commands::common::{
+    resolve_cortex_home_dir, resolve_workspace_or_cwd, validate_safe_cli_output_path,
+};
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::runtime_init::verify_in_process_ast_engine;
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
+use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::audit_ledger::{AuditLedgerStore, AuditVerifyReport, GENESIS_AUDIT_HASH};
 use cortex_core::maintainers::MaintainersRegistry;
 use cortex_core::rule_packs::{
-    RulePackError, RulePackManifest, install_rule_pack_provisional_with_policy,
+    RulePackError, RulePackManifest, install_rule_pack_provisional_with_options,
     load_rule_pack_nofollow, verify_no_symlink_chain, verify_rule_pack_with_policy,
 };
 use serde_json::json;
@@ -121,6 +124,12 @@ pub fn run_audit_export_cli_impl(
     limit: Option<usize>,
     emit_json: bool,
 ) -> ExitCode {
+    if let Err(msg) = ensure_human_non_subagent_process("cortex audit export") {
+        return emit_tamper("cortex audit export", &msg, emit_json);
+    }
+    if let Err((_code, msg)) = validate_safe_cli_output_path(&out_path, None) {
+        return emit_tamper("cortex audit export", &msg, emit_json);
+    }
     if has_symlink_target_or_ancestor(&out_path) {
         return emit_tamper("cortex audit export", &format!("symlinked `{}`", out_path.display()), emit_json);
     }
@@ -243,9 +252,37 @@ pub fn run_rules_pack_install_cli_impl(
     require_signature: bool,
     emit_json: bool,
 ) -> ExitCode {
-    let env_origin = std::env::var(CORTEX_ORIGIN_TRACE_ENV).ok();
-    run_rules_pack_install_cli_with_origin(
-        pack_path, workspace_opt, rules_dir_opt, adr_dir_opt, require_signature, env_origin.as_deref(), emit_json,
+    run_rules_pack_install_cli_with_options(
+        pack_path,
+        workspace_opt,
+        rules_dir_opt,
+        adr_dir_opt,
+        require_signature,
+        false,
+        None,
+        emit_json,
+    )
+}
+
+/// Install a verified rule/ADR cartridge with explicit overwrite policy (`--force`), blocking subagents with exit `78`.
+pub fn run_rules_pack_install_cli_with_force(
+    pack_path: PathBuf,
+    workspace_opt: Option<PathBuf>,
+    rules_dir_opt: Option<PathBuf>,
+    adr_dir_opt: Option<PathBuf>,
+    require_signature: bool,
+    allow_overwrite: bool,
+    emit_json: bool,
+) -> ExitCode {
+    run_rules_pack_install_cli_with_options(
+        pack_path,
+        workspace_opt,
+        rules_dir_opt,
+        adr_dir_opt,
+        require_signature,
+        allow_overwrite,
+        None,
+        emit_json,
     )
 }
 
@@ -259,7 +296,32 @@ pub fn run_rules_pack_install_cli_with_origin(
     origin_trace_id: Option<&str>,
     emit_json: bool,
 ) -> ExitCode {
-    if origin_trace_id.is_some_and(|v| !v.trim().is_empty()) {
+    run_rules_pack_install_cli_with_options(
+        pack_path,
+        workspace_opt,
+        rules_dir_opt,
+        adr_dir_opt,
+        require_signature,
+        false,
+        origin_trace_id,
+        emit_json,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_rules_pack_install_cli_with_options(
+    pack_path: PathBuf,
+    workspace_opt: Option<PathBuf>,
+    rules_dir_opt: Option<PathBuf>,
+    adr_dir_opt: Option<PathBuf>,
+    require_signature: bool,
+    allow_overwrite: bool,
+    origin_trace_id: Option<&str>,
+    emit_json: bool,
+) -> ExitCode {
+    let subagent_blocked = origin_trace_id.is_some_and(|v| !v.trim().is_empty())
+        || ensure_human_non_subagent_process("cortex rules pack install").is_err();
+    if subagent_blocked {
         if emit_json {
             println!("{}", json!({ "ok": false, "error": "PERMISSION_DENIED", "code": "SELF_CORROBORATION_FORBIDDEN" }));
         } else {
@@ -285,6 +347,17 @@ pub fn run_rules_pack_install_cli_with_origin(
         return ExitCode::from(EXIT_CI_VIOLATION);
     }
 
+    if !require_signature || allow_overwrite {
+        let action_label = if !require_signature {
+            "cortex rules pack install --allow-unsigned"
+        } else {
+            "cortex rules pack install --force"
+        };
+        if let Err(msg) = verify_human_tty_presence_for_db(action_label, &pack.pack_id, None, false) {
+            return emit_tamper("cortex rules pack install", &msg, emit_json);
+        }
+    }
+
     let receipt_path = if !explicit_ws && let Some(ref ad) = adr_dir_opt {
         ad.parent().unwrap_or(ad.as_path()).join("pack-receipt.json")
     } else {
@@ -293,13 +366,14 @@ pub fn run_rules_pack_install_cli_with_origin(
     let dest_rules = rules_dir_opt.unwrap_or_else(|| ws.join(".cortex").join("rules"));
     let dest_adrs = adr_dir_opt.unwrap_or_else(|| ws.join("_cortex").join("decisions"));
 
-    match install_rule_pack_provisional_with_policy(
+    match install_rule_pack_provisional_with_options(
         &pack,
         &dest_rules,
         &dest_adrs,
         &receipt_path,
         maintainers_opt.as_ref(),
         require_signature,
+        allow_overwrite,
         &now_iso,
     ) {
         Ok(receipt) => {

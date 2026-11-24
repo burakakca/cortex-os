@@ -17,9 +17,10 @@ impl OrchestrateRunnerKind {
         match raw.trim() {
             "srt" => Ok(Self::Srt),
             "container-use" => Ok(Self::ContainerUse),
+            #[cfg(any(test, feature = "unsafe-direct-test"))]
             "direct-test" => Ok(Self::DirectTest),
             other => Err(format!(
-                "unsupported `--runner {other}` (expected `srt`, `container-use`, or `direct-test`)"
+                "unsupported `--runner {other}` (expected `srt` or `container-use`)"
             )),
         }
     }

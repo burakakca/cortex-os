@@ -12,10 +12,10 @@ use super::common::{
 };
 use crate::cli::{FeedbackArgs, OutboxArgs, OutboxSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::ipc::resolve_client_egress_mode;
 use crate::runtime_init::active_quant_profile_id;
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use cortex_core::db::enqueue_outbox_with_inherited_sensitivity;
 use cortex_core::{
     EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, SqlitePool, StageStatus,
@@ -25,12 +25,8 @@ use serde_json::{json, Value};
 use std::process::ExitCode;
 
 fn reject_if_origin_trace_set(cmd_label: &str) -> Option<ExitCode> {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!(
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is non-empty; subagent sessions cannot run `{cmd_label}`."
-        );
+    if let Err(msg) = ensure_human_non_subagent_process(cmd_label) {
+        eprintln!("{msg}");
         return Some(ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
     }
     None

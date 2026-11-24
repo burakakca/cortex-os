@@ -121,6 +121,15 @@ fn write_executable_script(path: &Path, body: &str) {
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
 }
 
+fn write_passthrough_mock_srt(dir: &Path) -> PathBuf {
+    let mock_srt = dir.join("mock-srt-passthrough");
+    write_executable_script(
+        &mock_srt,
+        "#!/bin/sh\nset -eu\n[ \"$1\" = \"--settings\" ]\nshift 2\nexec \"$@\"\n",
+    );
+    mock_srt
+}
+
 #[test]
 fn ac06_1_orchestrate_srt_0400_staging_clean_patch_and_self_healing_feedback() {
     let tmp = ScopedTempDir::new("orch-heal");
@@ -273,12 +282,16 @@ fn ac06_1_orchestrate_circuit_breaker_3_attempts_halts_exit_81() {
     let cortex_home = tmp.path().join("cortex-home");
     init_governed_git_repo(&repo);
 
+    let mock_srt = write_passthrough_mock_srt(tmp.path());
+
     // Subagent persistently writes raw SQL across all `1 + 2 = 3` attempts -> `EXIT 81`!
     let out = Command::new(cortex_bin())
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -313,6 +326,8 @@ fn ac06_1_orchestrate_suppression_bypass_halts_immediately_exit_80_zero_retries(
     let cortex_home = tmp.path().join("cortex-home");
     init_governed_git_repo(&repo);
 
+    let mock_srt = write_passthrough_mock_srt(tmp.path());
+
     // Subagent writes `++counter; // ast-grep-ignore` inside non-ASCII `src/kullanıcı.ts` AND exits `1`
     // (trying to trick retry logic into hiding the suppression comment!).
     // `orchestrate` MUST still snapshot & catch `EXIT 80` (`HITL_BYPASS_REVIEW`) on Attempt 1 (`0` retries)!
@@ -320,7 +335,9 @@ fn ac06_1_orchestrate_suppression_bypass_halts_immediately_exit_80_zero_retries(
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -363,12 +380,16 @@ fn ac06_1_orchestrate_tamper_and_qa_gate_l107_gitignored_env_baseline_exit_78() 
     fs::write(repo.join(".env.local"), "DEV_PORT=3000\n").unwrap();
     fs::write(repo.join("çç/.env.local"), "LOCAL_FLAG=true\n").unwrap();
 
+    let mock_srt = write_passthrough_mock_srt(tmp.path());
+
     // Case A: Subagent touches `src/clean.ts` and leaves `.env.local` & `çç/.env.local` untouched -> `EXIT 0` (`0` FP)!
     let clean_env_out = Command::new(cortex_bin())
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -393,7 +414,9 @@ fn ac06_1_orchestrate_tamper_and_qa_gate_l107_gitignored_env_baseline_exit_78() 
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -414,7 +437,9 @@ fn ac06_1_orchestrate_tamper_and_qa_gate_l107_gitignored_env_baseline_exit_78() 
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -433,7 +458,9 @@ fn ac06_1_orchestrate_tamper_and_qa_gate_l107_gitignored_env_baseline_exit_78() 
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -452,7 +479,9 @@ fn ac06_1_orchestrate_tamper_and_qa_gate_l107_gitignored_env_baseline_exit_78() 
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -471,7 +500,9 @@ fn ac06_1_orchestrate_tamper_and_qa_gate_l107_gitignored_env_baseline_exit_78() 
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -613,12 +644,16 @@ exec /bin/sh -c "$1"
     assert_eq!(uids.len(), 1, "expected 1 quarantined subagent node");
     let node_uid = uids[0].as_str().unwrap().to_string();
 
+    let mock_srt = write_passthrough_mock_srt(&bin_dir);
+
     // Second run with the SAME `origin_trace_id` MUST NOT self-corroborate or promote to `HUMAN_VERIFIED`!
     let out2 = Command::new(cortex_bin())
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -1012,12 +1047,16 @@ fn seraph_s5_01_test_cmd_post_execution_tamper_78_suppression_80_and_ast_violati
     init_governed_git_repo(&repo);
     fs::write(repo.join(".env.local"), "PORT=3000\n").unwrap();
 
+    let mock_srt = write_passthrough_mock_srt(tmp.path());
+
     // 1. `--test-cmd` writes `.agents/hooks.json` -> MUST exit `78` (`0` retries)!
     let r1 = Command::new(cortex_bin())
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -1040,7 +1079,9 @@ fn seraph_s5_01_test_cmd_post_execution_tamper_78_suppression_80_and_ast_violati
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -1063,7 +1104,9 @@ fn seraph_s5_01_test_cmd_post_execution_tamper_78_suppression_80_and_ast_violati
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -1086,7 +1129,9 @@ fn seraph_s5_01_test_cmd_post_execution_tamper_78_suppression_80_and_ast_violati
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             repo.to_str().unwrap(),
             "--cortex-home",
@@ -1354,12 +1399,16 @@ fn seraph_s5_04_linked_git_worktree_commondir_hooks_and_gitfile_tamper_exit_78()
         &["worktree", "add", linked_wt.to_str().unwrap(), "-b", "feat-wt"],
     );
 
+    let mock_srt = write_passthrough_mock_srt(tmp.path());
+
     // 1. Clean edit inside linked worktree -> `EXIT 0`!
     let clean_wt = Command::new(cortex_bin())
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             linked_wt.to_str().unwrap(),
             "--cortex-home",
@@ -1388,7 +1437,9 @@ fn seraph_s5_04_linked_git_worktree_commondir_hooks_and_gitfile_tamper_exit_78()
         .args([
             "orchestrate",
             "--runner",
-            "direct-test",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
             "--workspace",
             linked_wt.to_str().unwrap(),
             "--cortex-home",

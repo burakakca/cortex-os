@@ -223,6 +223,19 @@ impl PreparedSandboxSession {
             let id = ckpt.trace_id.clone();
             (crd, id, Some(ckpt))
         } else {
+            if let Err(msg) =
+                crate::ipc::peer_process::ensure_human_non_subagent_process("cortex orchestrate")
+            {
+                return Err(fail(
+                    rstr,
+                    "subagent-forbidden",
+                    &task_base_oid,
+                    "",
+                    POLICY_TAMPER_DETECTED,
+                    "POLICY_TAMPER_DETECTED",
+                    msg,
+                ));
+            }
             let id = generate_origin_trace_id(opts.origin_trace_id.as_deref())
                 .map_err(|(c, m)| fail(rstr, "invalid-trace", &task_base_oid, "", c, "CLI_USAGE_ERROR", m))?;
             ensure_private_run_dir_0700(&run_dir, euid)

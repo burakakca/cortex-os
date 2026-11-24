@@ -94,6 +94,33 @@ fn frontmatter_human_verified_detector_handles_yaml_and_quotes() {
 
     let provisional = "---\nid: ADR-002\nepistemic_status: PROVISIONAL\n---\n# Title\n";
     assert!(!markdown_asserts_human_verified(provisional));
+
+    // Track 2 #12: parity with md_sync / yaml_lite across all elevated encodings & fail-closed on malformed.
+    let constitutional = "---\nuid: ADR-003\nepistemic_status: CONSTITUTIONAL\n---\nBody\n";
+    assert!(markdown_asserts_human_verified(constitutional));
+
+    let quoted_key = "---\nuid: ADR-004\n\"epistemic_status\": HUMAN_VERIFIED\n---\nBody\n";
+    assert!(markdown_asserts_human_verified(quoted_key));
+
+    let spaced_key = "---\nuid: ADR-005\nepistemic_status : HUMAN_VERIFIED\n---\nBody\n";
+    assert!(markdown_asserts_human_verified(spaced_key));
+
+    let mut bom_gt64 = String::from("\u{feff}---\nuid: ADR-006\n");
+    for i in 0..70 {
+        bom_gt64.push_str(&format!("# padding line {i}\n"));
+    }
+    bom_gt64.push_str("epistemic_status: HUMAN_VERIFIED\n---\nBody\n");
+    assert!(markdown_asserts_human_verified(&bom_gt64));
+
+    let block_scalar = "---\nuid: ADR-007\nepistemic_status: |-\n  HUMAN_VERIFIED\n---\nBody\n";
+    assert!(markdown_asserts_human_verified(block_scalar));
+
+    let malformed = "---\nuid: ADR-008\nepistemic_status: HUMAN_VERIFIED\nBody without closing";
+    assert!(markdown_asserts_human_verified(malformed));
+
+    let bom_provisional = "\u{feff}---\nuid: ADR-009\nepistemic_status: PROVISIONAL\n---\nBody\n";
+    assert!(!markdown_asserts_human_verified(bom_provisional));
+    assert!(!markdown_asserts_human_verified("# Plain Markdown without frontmatter\n"));
 }
 
 #[test]

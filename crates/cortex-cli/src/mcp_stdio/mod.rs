@@ -106,7 +106,8 @@ pub async fn run_mcp_stdio_loop<R: BufRead, W: Write>(
             Ok(None) => return Ok(()),
             Err(e) if e.kind() == io::ErrorKind::InvalidData => {
                 let err_reply = jsonrpc_err(Value::Null, JSONRPC_PARSE_ERROR, e.to_string(), None);
-                write_jsonrpc_message(&mut writer, &err_reply, StdioFraming::NewlineDelimited)?;
+                let _ = write_jsonrpc_message(&mut writer, &err_reply, StdioFraming::NewlineDelimited);
+                return Err(e);
             }
             Err(e) => return Err(e),
         }

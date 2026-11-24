@@ -20,7 +20,7 @@ use crate::cli::CalibrateArgs;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::is_namespace_within_boundary;
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::{verify_human_tty_presence_for_db, CORTEX_ORIGIN_TRACE_ENV};
+use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid, reject_hitl_mutation};
 use cortex_core::MaintainersRegistry;
 use serde_json::json;
@@ -58,12 +58,8 @@ pub fn ensure_registry_has_active_maintainers(
 }
 
 pub fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!(
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is non-empty; subagent sessions cannot run `cortex calibrate`."
-        );
+    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex calibrate") {
+        eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 

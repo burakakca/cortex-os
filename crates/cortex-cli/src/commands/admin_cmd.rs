@@ -3,11 +3,11 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{resolve_cortex_home_dir, resolve_workspace_or_cwd};
+use super::common::{resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
-use crate::ipc::peer_process::inspect_current_process_origin_trace;
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::runtime_init::build_tokio_runtime;
-use crate::tui::{run_tui_interactive, run_tui_snapshot};
+use crate::tui::{run_tui_interactive, run_tui_snapshot_for_namespace};
 use crate::ui::{start_ui_server, validate_loopback_bind_addr, UiServerConfig};
 use cortex_admin::AdminReadStore;
 use std::path::PathBuf;
@@ -39,6 +39,11 @@ pub fn run_tui_cli_impl(
     days: u32,
     emit_json: bool,
 ) -> ExitCode {
+    if let Err(msg) = ensure_human_non_subagent_process("cortex tui") {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
     let (ws, cortex_db, ev_db) = match resolve_read_paths(workspace, db, events_db) {
         Ok(p) => p,
         Err(e) => {
@@ -55,7 +60,8 @@ pub fn run_tui_cli_impl(
                 return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
             }
         };
-        match run_tui_snapshot(&store, days, emit_json) {
+        let ns = resolve_workspace_namespace(&ws, None);
+        match run_tui_snapshot_for_namespace(&store, Some(&ns), days, emit_json) {
             Ok(rendered) => {
                 print!("{rendered}");
                 if !rendered.ends_with('\n') {
@@ -69,12 +75,6 @@ pub fn run_tui_cli_impl(
             }
         }
     } else {
-        if inspect_current_process_origin_trace().is_some() {
-            eprintln!(
-                "SelfCorroborationForbidden: subagent sessions carrying CORTEX_ORIGIN_TRACE_ID cannot launch interactive cortex tui"
-            );
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
         match run_tui_interactive(&cortex_db, Some(&ev_db), Some(&ws), days) {
             Ok(()) => ExitCode::from(EXIT_OK),
             Err(e) => {
@@ -93,10 +93,8 @@ pub fn run_ui_cli_impl(
     events_db: Option<PathBuf>,
     webauthn_store: Option<PathBuf>,
 ) -> ExitCode {
-    if inspect_current_process_origin_trace().is_some() {
-        eprintln!(
-            "SelfCorroborationForbidden: subagent sessions carrying CORTEX_ORIGIN_TRACE_ID cannot launch cortex ui"
-        );
+    if let Err(msg) = ensure_human_non_subagent_process("cortex ui") {
+        eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
     if let Err(msg) = validate_loopback_bind_addr(&host, port) {
@@ -170,6 +168,10 @@ pub fn run_stats_tokens_cli_impl(
     days: u32,
     emit_json: bool,
 ) -> ExitCode {
+    if let Err(msg) = ensure_human_non_subagent_process("cortex stats tokens") {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let (ws, cortex_db, ev_db) = match resolve_read_paths(workspace, db, events_db) {
         Ok(p) => p,
         Err(e) => {
@@ -186,7 +188,8 @@ pub fn run_stats_tokens_cli_impl(
         }
     };
 
-    let report = match store.finops_report(days) {
+    let ns = resolve_workspace_namespace(&ws, None);
+    let report = match store.finops_report_for_namespace(Some(&ns), days) {
         Ok(r) => r,
         Err(e) => {
             eprintln!("cortex stats tokens query failed: {e}");

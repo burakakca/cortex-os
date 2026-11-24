@@ -8,6 +8,7 @@ use super::common::validate_safe_cli_output_path;
 use cortex_core::ears_spec::{parse_ears_spec_markdown, render_provisional_adr_from_ears};
 use cortex_core::path_globs::extract_path_globs_from_text;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -164,6 +165,10 @@ pub fn run_spec_to_adr_cli_impl(
     path_globs: Vec<String>,
     emit_json: bool,
 ) -> ExitCode {
+    if let Err(msg) = ensure_human_non_subagent_process("cortex spec to-adr") {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let resolved_uid = match derive_adr_uid(&spec_path, uid) {
         Ok(u) => u,
         Err(msg) => {
@@ -355,6 +360,10 @@ pub fn run_devcontainer_init_cli_impl(
     dry_run: bool,
     emit_json: bool,
 ) -> ExitCode {
+    if let Err(msg) = ensure_human_non_subagent_process("cortex devcontainer init") {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let templates = render_devcontainer_templates();
     let target_dir = out_dir.unwrap_or_else(|| PathBuf::from(".devcontainer"));
 

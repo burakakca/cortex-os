@@ -514,6 +514,8 @@ pub fn install_rule_pack_provisional(
 
 /// Verify `pack` with explicit signature policy and atomically install rules, `PROVISIONAL` ADRs,
 /// and `pack-receipt.json` after full ancestor symlink validation.
+///
+/// Refuses to overwrite existing `.cortex/rules/<id>.yml` (or `.yaml`) files by default (`allow_overwrite = false`).
 #[allow(clippy::result_large_err)]
 pub fn install_rule_pack_provisional_with_policy(
     pack: &RulePackManifest,
@@ -524,6 +526,31 @@ pub fn install_rule_pack_provisional_with_policy(
     require_signature: bool,
     now_iso: &str,
 ) -> Result<PackInstallReceipt, RulePackError> {
+    install_rule_pack_provisional_with_options(
+        pack,
+        dest_rules_dir,
+        dest_adr_dir,
+        receipt_path,
+        maintainers_opt,
+        require_signature,
+        false,
+        now_iso,
+    )
+}
+
+/// Verify `pack` with explicit signature and overwrite policies and atomically install rules,
+/// `PROVISIONAL` ADRs, and `pack-receipt.json` after full ancestor symlink validation.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+pub fn install_rule_pack_provisional_with_options(
+    pack: &RulePackManifest,
+    dest_rules_dir: &Path,
+    dest_adr_dir: &Path,
+    receipt_path: &Path,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    require_signature: bool,
+    allow_overwrite: bool,
+    now_iso: &str,
+) -> Result<PackInstallReceipt, RulePackError> {
     for target in [dest_rules_dir, dest_adr_dir, receipt_path] {
         verify_no_symlink_chain(target).map_err(RulePackError::Tamper)?;
     }
@@ -532,6 +559,28 @@ pub fn install_rule_pack_provisional_with_policy(
     }
     if let Some(bad) = pack.adrs.iter().find(|a| !is_valid_adr_uid(&a.uid) || !is_safe_adr_filename(&a.filename)) {
         return Err(RulePackError::Tamper(format!("unsafe ADR `{}` / `{}`", bad.uid, bad.filename)));
+    }
+    if !allow_overwrite {
+        for rule in &pack.rules {
+            for ext in ["yml", "yaml"] {
+                let candidate = dest_rules_dir.join(format!("{}.{ext}", rule.id));
+                match fs::symlink_metadata(&candidate) {
+                    Ok(_) => {
+                        return Err(RulePackError::Tamper(format!(
+                            "POLICY_TAMPER_DETECTED: refusing to overwrite existing rule `{}` without explicit --force authorization",
+                            candidate.display()
+                        )));
+                    }
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    Err(e) => {
+                        return Err(RulePackError::IoOrUsage(format!(
+                            "failed inspecting existing rule `{}`: {e}",
+                            candidate.display()
+                        )));
+                    }
+                }
+            }
+        }
     }
     let report = verify_rule_pack_with_policy(pack, maintainers_opt, require_signature, now_iso);
     if !report.ok {

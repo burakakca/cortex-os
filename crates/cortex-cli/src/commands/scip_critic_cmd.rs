@@ -270,13 +270,10 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
         return ExitCode::from(code);
     }
     if let Some(bundle_path) = args.synthesize_rule.as_deref() {
-        if std::env::var_os(crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV)
-            .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-        {
-            eprintln!(
-                "{}: SelfCorroborationForbidden: subagents cannot invoke `cortex critic --synthesize-rule`",
-                CanonicalExitCode::PolicyTamperDetected.symbol()
-            );
+        if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process(
+            "cortex critic --synthesize-rule",
+        ) {
+            eprintln!("{}: {msg}", CanonicalExitCode::PolicyTamperDetected.symbol());
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
         let Ok(raw) = read_nofollow_utf8_bounded(bundle_path, 2 * 1024 * 1024) else {

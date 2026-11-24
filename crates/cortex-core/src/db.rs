@@ -13,10 +13,11 @@ pub mod nodes;
 
 pub use code_migrations::migrate_code_db_namespace_isolation;
 pub use code_search::{
-    CodeContextSymbolHit, SCIP_SYMBOLS_FTS_DDL, ensure_scip_symbols_fts,
-    lookup_scip_symbol_exact_or_query, search_code_symbols, upsert_scip_occurrence,
-    upsert_scip_occurrence_for_namespace, upsert_scip_relationship,
-    upsert_scip_relationship_for_namespace, upsert_scip_symbol, upsert_scip_symbol_for_namespace,
+    CodeContextSymbolHit, CodeDbCacheStamp, SCIP_SYMBOLS_FTS_DDL, bump_code_db_write_epoch,
+    ensure_scip_symbols_fts, lookup_scip_symbol_exact_or_query, query_code_db_cache_stamp,
+    search_code_symbols, upsert_scip_occurrence, upsert_scip_occurrence_for_namespace,
+    upsert_scip_relationship, upsert_scip_relationship_for_namespace, upsert_scip_symbol,
+    upsert_scip_symbol_for_namespace,
 };
 pub use edges_ops::{
     clear_pending_compaction_ops, deprecate_edge, enqueue_outbox_with_inherited_sensitivity,
