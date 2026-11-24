@@ -443,6 +443,15 @@ pub enum GrantSubcommand {
         /// Mandatory review horizon in days for `--permanent` (`1..=90`, default `30`).
         #[arg(long = "review-days")]
         review_days: Option<u16>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (for `--permanent` SSHSIG).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to sign `--permanent` standing grant approval (`ssh-keygen -Y sign`).
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for `--permanent` standing grant approval.
+        #[arg(long)]
+        sig: Option<String>,
         /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
         #[arg(long = "ack-secret-risk")]
         ack_secret_risk: bool,
@@ -480,12 +489,42 @@ pub enum GrantSubcommand {
         /// Mandatory review horizon in days for `--permanent` (`1..=90`, default `30`).
         #[arg(long = "review-days")]
         review_days: Option<u16>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (for `--permanent` SSHSIG).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to sign `--permanent` standing grant (`ssh-keygen -Y sign`).
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for `--permanent` standing grant.
+        #[arg(long)]
+        sig: Option<String>,
         /// Explicit secret/exfiltration risk acknowledgement required for Tier-2B break-glass targets.
         #[arg(long = "ack-secret-risk")]
         ack_secret_risk: bool,
         /// Optional concise justification recorded in `audit_ledger`.
         #[arg(long)]
         reason: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Renew an active or overdue `--permanent` standing grant via `/dev/tty` (+ SSHSIG if maintainers active).
+    Review {
+        /// Standing grant ID to renew (e.g. `GRT-9B12E04A`).
+        grant_id: String,
+        /// Optional updated review horizon in days (`1..=90`; defaults to existing horizon).
+        #[arg(long = "review-days")]
+        review_days: Option<u16>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (when maintainers.toml is active).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to sign standing grant renewal (`ssh-keygen -Y sign`).
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Optional pre-signed Ed25519 SSHSIG armor string or `.sig` path for standing grant renewal.
+        #[arg(long)]
+        sig: Option<String>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]

@@ -14,7 +14,8 @@ use crate::grants::{
 use crate::harnesses::antigravity::is_verified_antigravity_artifact_target;
 use crate::harnesses::patch_shell_scan::{
     ScanIntent, collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
-    extract_unified_patch_target_paths_for_ws, parse_shell_command, scan_shell_targets_and_checks,
+    evaluate_git_local_write_command, extract_unified_patch_target_paths_for_ws,
+    parse_shell_command, scan_shell_targets_and_checks,
 };
 pub use crate::harnesses::patch_shell_scan::{
     contains_inline_suppression, contains_inline_suppression_comment,
@@ -206,6 +207,13 @@ fn push_tier2_candidate(
         }
         return;
     }
+    if let BatchGrantRequirement::GitLocal { action } = req
+        && candidates.iter().any(|c| {
+            matches!(&c.req, BatchGrantRequirement::GitLocal { action: a } if *a == action)
+        })
+    {
+        return;
+    }
     candidates.push(Tier2Candidate {
         req,
         rule_id,
@@ -303,7 +311,9 @@ fn deny_tier2_batch_failure(
             .iter()
             .find(|c| match &c.req {
                 BatchGrantRequirement::Path { canonical_path, .. } => reason.contains(canonical_path),
-                BatchGrantRequirement::GitLocal { .. } => false,
+                BatchGrantRequirement::GitLocal { action } => {
+                    reason.contains(&format!("git_local:{}", action.as_str()))
+                }
             })
             .or_else(|| candidates.first())
     };
@@ -602,6 +612,32 @@ fn collect_shell_command_phase1(
         ) {
             return Some(dec);
         }
+    }
+
+    // Bounded `GitLocalWrite` evaluation (`ADR-0002`, `TM-15`):
+    // - Unsafe global flags, `GIT_*` env overrides, destructive/remote/config/hook flags or subcommands -> Phase 1 DENY (0 grant consumption).
+    // - Safe local write subcommands (`add`, `commit`, mutating `branch`, mutating `stash`) -> Phase 2 `GitLocalWrite` grant check.
+    let git_eval = evaluate_git_local_write_command(&parsed, ctx);
+    if let Some(blk) = git_eval.blocked {
+        let shown = truncate_token(&blk.matched_token);
+        return Some(PreToolUseDecision::deny_with_diag(
+            blk.rule_id,
+            Some(blk.matched_token),
+            format!(
+                "POLICY_TAMPER_DETECTED: [rule={}] TIER1_CORTEX_INVARIANT (NON_GRANTABLE_INVARIANT): '{}' {}. Do NOT attempt workarounds; ask the human user to run the command in their terminal.",
+                blk.rule_id, shown, blk.reason
+            ),
+        ));
+    }
+    for action in git_eval.required_actions {
+        push_tier2_candidate(
+            candidates,
+            BatchGrantRequirement::GitLocal { action },
+            "guard.git.local-write",
+            format!("git_local:{}", action.as_str()),
+            GrantTier::Tier2Grantable,
+            GrantCapability::GitLocalWrite,
+        );
     }
     None
 }

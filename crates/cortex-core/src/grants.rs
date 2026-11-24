@@ -839,9 +839,48 @@ pub fn validate_raw_grant_target(raw: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Validate external target depth and root guards after canonicalization (`TM-05`).
+/// Broad OS top-level directories unconditionally forbidden as grant targets (`TM-05`, `TM-24`),
+/// including macOS `/private/{tmp,var,etc}` canonical equivalents.
+pub fn is_broad_os_top_level_dir(canonical_abs: &str) -> bool {
+    let nfc = normalize_unicode_nfc_path(canonical_abs);
+    let segs: Vec<&str> = nfc.split('/').filter(|s| !s.is_empty()).collect();
+    if segs.is_empty() {
+        return true;
+    }
+    if segs.len() == 1 {
+        return matches!(
+            segs[0].to_ascii_lowercase().as_str(),
+            "users"
+                | "home"
+                | "tmp"
+                | "etc"
+                | "opt"
+                | "var"
+                | "usr"
+                | "bin"
+                | "sbin"
+                | "dev"
+                | "private"
+                | "system"
+                | "library"
+                | "proc"
+                | "sys"
+                | "root"
+        );
+    }
+    if segs.len() == 2 && segs[0].eq_ignore_ascii_case("private") {
+        return matches!(
+            segs[1].to_ascii_lowercase().as_str(),
+            "tmp" | "var" | "etc"
+        );
+    }
+    false
+}
+
+/// Validate external target depth and root guards after canonicalization (`TM-05`, `TM-24`).
 ///
-/// - Never allows `/`, bare `$HOME`, or workspace root.
+/// - Never allows `/`, bare `$HOME`, workspace root, or broad OS top-level dirs
+///   (`/Users`, `/tmp`, `/etc`, `/opt`, `/var`, `/private/tmp`, `/private/var`, etc.).
 /// - For `Tier2Grantable` external paths: requires at least `2` segments beneath `$HOME` (if under `$HOME`)
 ///   and at least `2` segments beneath `/` (e.g. `~/datasets/eval` or `/opt/datasets`).
 /// - For `Tier2SensitiveBreakGlass`: `recursive` must be `false` (single file ONLY); 1-segment
@@ -863,6 +902,11 @@ pub fn validate_canonical_target_scope(
     }
     if canonical_abs == "/" || canonical_abs.is_empty() {
         return Err("grant target cannot be filesystem root `/`".to_string());
+    }
+    if is_broad_os_top_level_dir(canonical_abs) {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: broad OS top-level directory `{canonical_abs}` is forbidden as a grant target"
+        ));
     }
     if eq_path_ci(canonical_abs, workspace_canon) {
         return Err("grant target cannot be the workspace root `.`".to_string());
@@ -1437,14 +1481,23 @@ pub fn validate_grant_invariants(grant: &ActiveGrant) -> Result<(), String> {
             next_review_at,
             last_confirmed_at,
         } => {
-            if grant.tier == GrantTier::Tier2SensitiveBreakGlass {
+            if grant.tier != GrantTier::Tier2Grantable {
                 return Err(
-                    "TIER2_SENSITIVE_BREAK_GLASS: --permanent grants are FORBIDDEN for Tier 2B"
+                    "TIER2_SENSITIVE_BREAK_GLASS: --permanent standing grants are strictly Tier-2A only"
                         .to_string(),
                 );
             }
             if grant.capability == GrantCapability::GitLocalWrite {
                 return Err("--permanent is disallowed for GitLocalWrite".to_string());
+            }
+            if let GrantTarget::Path { canonical_path, .. } = &grant.target {
+                if is_broad_os_top_level_dir(canonical_path) {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: --permanent standing grant cannot target broad OS directory `{canonical_path}`"
+                    ));
+                }
+            } else {
+                return Err("--permanent standing grants require a canonical Path target".to_string());
             }
             if *review_horizon_days < STANDING_REVIEW_MIN_DAYS
                 || *review_horizon_days > STANDING_REVIEW_MAX_DAYS
@@ -1453,15 +1506,52 @@ pub fn validate_grant_invariants(grant: &ActiveGrant) -> Result<(), String> {
                     "Standing review_horizon_days ({review_horizon_days}) outside 1..={STANDING_REVIEW_MAX_DAYS}"
                 ));
             }
-            if parse_rfc3339_utc_to_unix(next_review_at).is_none()
-                || parse_rfc3339_utc_to_unix(last_confirmed_at).is_none()
-            {
+            let (Some(confirmed_unix), Some(next_unix)) = (
+                parse_rfc3339_utc_to_unix(last_confirmed_at),
+                parse_rfc3339_utc_to_unix(next_review_at),
+            ) else {
                 return Err("Standing grant requires valid RFC 3339 review timestamps".to_string());
+            };
+            let max_next = confirmed_unix.saturating_add(u64::from(*review_horizon_days) * 86_400);
+            if next_unix < confirmed_unix || next_unix > max_next {
+                return Err(
+                    "Standing grant next_review_at exceeds review_horizon_days ceiling".to_string(),
+                );
             }
         }
     }
 
     Ok(())
+}
+
+/// Compute the effective hard soft-expiry Unix timestamp for a `Standing` (`--permanent`) grant
+/// (`min(last_confirmed_at + review_horizon_days * 86400, next_review_at)`).
+/// Returns `None` for non-standing grants or malformed timestamps.
+pub fn standing_grant_review_deadline_unix(grant: &ActiveGrant) -> Option<u64> {
+    let GrantDuration::Standing {
+        review_horizon_days,
+        next_review_at,
+        last_confirmed_at,
+    } = &grant.duration
+    else {
+        return None;
+    };
+    let confirmed_unix = parse_rfc3339_utc_to_unix(last_confirmed_at)?;
+    let next_unix = parse_rfc3339_utc_to_unix(next_review_at)?;
+    let horizon_deadline = confirmed_unix.saturating_add(u64::from(*review_horizon_days) * 86_400);
+    Some(horizon_deadline.min(next_unix))
+}
+
+/// Return `true` iff `grant` is an `Active` standing (`--permanent`) grant whose review horizon
+/// has elapsed (or whose review timestamps are invalid/rolled back).
+pub fn is_standing_grant_overdue(grant: &ActiveGrant, now_unix: u64) -> bool {
+    if grant.status != GrantStatus::Active || !matches!(grant.duration, GrantDuration::Standing { .. }) {
+        return false;
+    }
+    let Some(deadline) = standing_grant_review_deadline_unix(grant) else {
+        return true;
+    };
+    now_unix > deadline
 }
 
 /// Check whether `grant` is currently active, structurally valid, unexpired, unaffected by clock
@@ -1499,7 +1589,6 @@ pub fn is_grant_currently_valid(
                 && constant_time_eq(bound_sid.as_bytes(), actual_sid.trim().as_bytes())
         }
         GrantDuration::Standing {
-            review_horizon_days,
             last_confirmed_at,
             ..
         } => {
@@ -1509,9 +1598,10 @@ pub fn is_grant_currently_valid(
             if now_unix.saturating_add(CLOCK_ROLLBACK_TOLERANCE_SECS) < confirmed_unix {
                 return false;
             }
-            let hard_soft_expiry =
-                confirmed_unix.saturating_add(u64::from(*review_horizon_days) * 86_400);
-            now_unix <= hard_soft_expiry
+            let Some(deadline) = standing_grant_review_deadline_unix(grant) else {
+                return false;
+            };
+            now_unix <= deadline
         }
     }
 }
@@ -2064,5 +2154,112 @@ mod tests {
         assert_eq!(parse_grant_duration_secs("8h").unwrap(), 28_800);
         assert_eq!(parse_grant_duration_secs("1h30m").unwrap(), 5_400);
         assert!(parse_grant_duration_secs("abc").is_err());
+    }
+
+    #[test]
+    fn standing_grant_broad_os_dirs_and_hard_soft_expiry_enforced() {
+        let (ws, homes, _) = test_roots();
+        let now = 1_795_000_000u64;
+
+        // Broad OS top-level directories MUST be rejected by scope validation (`TM-05`, `TM-24`).
+        for broad in [
+            "/",
+            "/Users",
+            "/tmp",
+            "/etc",
+            "/opt",
+            "/var",
+            "/private/tmp",
+            "/private/var",
+            "/private/etc",
+        ] {
+            assert!(
+                is_broad_os_top_level_dir(broad),
+                "expected broad OS dir detection for `{broad}`"
+            );
+            assert!(
+                validate_canonical_target_scope(
+                    GrantTier::Tier2Grantable,
+                    broad,
+                    true,
+                    &ws,
+                    &homes
+                )
+                .is_err(),
+                "broad OS dir `{broad}` must be rejected"
+            );
+        }
+
+        // Valid 2-segment external non-secret path still accepted.
+        assert!(!is_broad_os_top_level_dir("/opt/datasets"));
+        assert!(
+            validate_canonical_target_scope(
+                GrantTier::Tier2Grantable,
+                "/opt/datasets",
+                true,
+                &ws,
+                &homes
+            )
+            .is_ok()
+        );
+
+        let mut standing = ActiveGrant {
+            grant_id: "GRT-STND0001".to_string(),
+            request_id: None,
+            workspace_ns: "ws:0123456789abcdef0123456789abcdef".to_string(),
+            tier: GrantTier::Tier2Grantable,
+            capability: GrantCapability::FsWrite,
+            target: GrantTarget::Path {
+                canonical_path: "/Users/alice/work/repo/.github/workflows/rust-ci.yml".to_string(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            duration: GrantDuration::Standing {
+                review_horizon_days: 30,
+                next_review_at: format_unix_to_rfc3339_utc(now + 30 * 86_400),
+                last_confirmed_at: format_unix_to_rfc3339_utc(now),
+            },
+            status: GrantStatus::Active,
+            reason: "Standing CI workflow maintenance".to_string(),
+            approved_by: "human_tty_pin_path_confirm".to_string(),
+            created_at: format_unix_to_rfc3339_utc(now),
+            created_at_unix: now,
+            expires_at: None,
+            expires_at_unix: None,
+            consumed_at: None,
+            revoked_at: None,
+            use_count: 0,
+            mac_hex: String::new(),
+        };
+        assert!(validate_grant_invariants(&standing).is_ok());
+        assert!(is_grant_currently_valid(&standing, now + 30 * 86_400, None));
+        assert!(!is_standing_grant_overdue(&standing, now + 30 * 86_400));
+
+        // 1 second past review_horizon_days -> hard soft-expiry DENY!
+        assert!(!is_grant_currently_valid(&standing, now + 30 * 86_400 + 1, None));
+        assert!(is_standing_grant_overdue(&standing, now + 30 * 86_400 + 1));
+
+        // Review horizon > 90 days or 0 days -> rejected.
+        standing.duration = GrantDuration::Standing {
+            review_horizon_days: 91,
+            next_review_at: format_unix_to_rfc3339_utc(now + 91 * 86_400),
+            last_confirmed_at: format_unix_to_rfc3339_utc(now),
+        };
+        assert!(validate_grant_invariants(&standing).is_err());
+
+        // Standing grant targeting broad OS dir -> rejected by invariants.
+        standing.duration = GrantDuration::Standing {
+            review_horizon_days: 30,
+            next_review_at: format_unix_to_rfc3339_utc(now + 30 * 86_400),
+            last_confirmed_at: format_unix_to_rfc3339_utc(now),
+        };
+        standing.target = GrantTarget::Path {
+            canonical_path: "/private/tmp".to_string(),
+            recursive: true,
+            anchor_ancestor: None,
+            rel_tail: None,
+        };
+        assert!(validate_grant_invariants(&standing).is_err());
     }
 }

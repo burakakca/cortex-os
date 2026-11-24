@@ -646,6 +646,113 @@ pub fn load_verified_workspace_grants(
     Ok(Some(snap))
 }
 
+/// Strictly read-only integrity audit of `$CORTEX_HOME/grants/` (`DOC-12`, `TM-29`, `TM-30`).
+///
+/// Creates ZERO files or directories and opens ZERO SQLite databases.
+/// - Returns `Ok(None)` when `grants_dir` does not exist yet (clean baseline).
+/// - Returns `Ok(Some(opt_snap))` when directory/file permissions, non-symlink (`O_NOFOLLOW`),
+///   EUID ownership, `grants.key`, `epoch.lock` MAC + monotonicity, and `<ws_blake3>.grants.json`
+///   all verify cleanly.
+/// - Returns `Err(GrantStoreError::Tampered | RollbackDetected | Io)` on any integrity failure.
+pub fn audit_grants_store_readonly(
+    grants_dir: &Path,
+    workspace_ns: &str,
+) -> Result<Option<Option<GrantStoreSnapshot>>, GrantStoreError> {
+    if !verify_private_dir_strict(grants_dir)? {
+        return Ok(None);
+    }
+
+    // 1. Check `consumed/` subdir if present.
+    let consumed_dir = grants_dir.join(GRANTS_CONSUMED_DIRNAME);
+    let _ = verify_private_dir_strict(&consumed_dir)?;
+
+    // 2. Check `grants.lock` if present (non-symlink, 0600, EUID).
+    let lock_path = grants_dir.join(GRANTS_LOCK_FILENAME);
+    let _ = read_private_file_nofollow(&lock_path, 4096)?;
+
+    // 3. Check `grants.key` (non-symlink, 0600, EUID, exact 32 bytes if present).
+    let key_opt = load_grants_key_readonly(grants_dir)?;
+
+    // 4. Check `epoch.lock` if present (requires valid `grants.key` and `BLAKE3_keyed` MAC).
+    let epoch_path = grants_dir.join(GRANTS_EPOCH_FILENAME);
+    let epoch_opt = match read_private_file_nofollow(&epoch_path, MAX_GRANT_STORE_BYTES)? {
+        None => None,
+        Some(_) => {
+            let Some(ref key) = key_opt else {
+                return Err(GrantStoreError::Tampered(
+                    "POLICY_TAMPER_DETECTED: epoch.lock present without grants.key".to_string(),
+                ));
+            };
+            load_verified_epoch_lock(grants_dir, key)?
+        }
+    };
+
+    // 5. Scan directory entries so symlinked or loose-mode grant store files cannot hide.
+    let entries = fs::read_dir(grants_dir).map_err(|e| {
+        GrantStoreError::Io(format!(
+            "failed reading `{}`: {e}",
+            grants_dir.display()
+        ))
+    })?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if name.ends_with(".grants.json")
+            || name.ends_with(".pending.json")
+            || name.ends_with(".receipts.json")
+        {
+            let _ = read_private_file_nofollow(&p, MAX_GRANT_STORE_BYTES)?;
+            if name.ends_with(".grants.json") && key_opt.is_none() {
+                return Err(GrantStoreError::Tampered(format!(
+                    "POLICY_TAMPER_DETECTED: snapshot `{name}` present without grants.key"
+                )));
+            }
+        }
+    }
+
+    // 6. Verify workspace snapshot MAC + workspace_ns binding + `epoch.lock` monotonicity.
+    let snap_opt = load_verified_workspace_grants(grants_dir, workspace_ns)?;
+    let ws_stem = workspace_ns_file_stem(workspace_ns);
+    if snap_opt.is_none()
+        && let Some(ref epoch) = epoch_opt
+        && epoch.workspaces.get(&ws_stem).copied().unwrap_or(0) > 0
+    {
+        return Err(GrantStoreError::RollbackDetected(format!(
+            "POLICY_TAMPER_DETECTED: grant snapshot for `{workspace_ns}` missing while epoch.lock records generation {}",
+            epoch.workspaces.get(&ws_stem).copied().unwrap_or(0)
+        )));
+    }
+
+    // 7. Verify workspace pending & receipts files if present.
+    let pending_path = workspace_pending_path(grants_dir, workspace_ns);
+    if let Some(bytes) = read_private_file_nofollow(&pending_path, MAX_GRANT_STORE_BYTES)? {
+        let parsed: PendingQueueFile = serde_json::from_slice(&bytes).map_err(|e| {
+            GrantStoreError::Tampered(format!(
+                "POLICY_TAMPER_DETECTED: malformed pending requests file: {e}"
+            ))
+        })?;
+        if parsed.schema_version != GRANT_STORE_SCHEMA_VERSION
+            || !constant_time_eq(parsed.workspace_ns.as_bytes(), workspace_ns.as_bytes())
+        {
+            return Err(GrantStoreError::Tampered(
+                "POLICY_TAMPER_DETECTED: pending requests file workspace/schema mismatch"
+                    .to_string(),
+            ));
+        }
+    }
+    let receipts_path = workspace_receipts_path(grants_dir, workspace_ns);
+    if read_private_file_nofollow(&receipts_path, MAX_GRANT_STORE_BYTES)?.is_some() {
+        let Some(ref key) = key_opt else {
+            return Err(GrantStoreError::Tampered(
+                "POLICY_TAMPER_DETECTED: receipts file present without grants.key".to_string(),
+            ));
+        };
+        let _ = load_verified_write_receipts(grants_dir, key, workspace_ns)?;
+    }
+
+    Ok(Some(snap_opt))
+}
+
 /// Sign and atomically persist `snap` + advance `epoch.lock` (caller MUST hold [`GrantsFileLock`]).
 pub fn save_verified_workspace_grants_locked(
     grants_dir: &Path,

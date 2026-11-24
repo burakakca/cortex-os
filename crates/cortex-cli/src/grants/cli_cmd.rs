@@ -14,8 +14,10 @@
 
 use crate::cli::{GrantArgs, GrantSubcommand};
 use crate::commands::common::{
-    resolve_home_dir_opt, resolve_workspace_namespace, resolve_workspace_or_cwd,
+    read_nofollow_utf8_with_tamper_code, resolve_home_dir_opt, resolve_workspace_namespace,
+    resolve_workspace_or_cwd,
 };
+use crate::commands::governance::ensure_registry_has_active_maintainers;
 use crate::exit_codes::CanonicalExitCode;
 use crate::grants::consume::{
     canonical_workspace_root_str, classify_target_for_workspace, collect_home_roots,
@@ -37,18 +39,25 @@ use cortex_core::grants::{
     PENDING_REQUEST_TTL_SECS, PendingGrantRequest, SESSION_GRANT_HARD_CAP_SECS,
     STANDING_REVIEW_DEFAULT_DAYS, STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS,
     TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS, format_unix_to_rfc3339_utc,
-    is_grant_currently_valid, is_valid_harness_session_id, parse_git_local_actions,
-    parse_grant_duration_secs, sanitize_grant_reason, validate_canonical_target_scope,
-    validate_grant_invariants,
+    is_grant_currently_valid, is_standing_grant_overdue, is_valid_harness_session_id,
+    parse_git_local_actions, parse_grant_duration_secs, sanitize_grant_reason,
+    validate_canonical_target_scope, validate_grant_invariants,
+};
+use cortex_core::maintainers::{
+    MaintainerEntry, MaintainersRegistry, create_private_sshsig_tmp_dir,
+    parse_canonical_ssh_pubkey, trusted_ssh_keygen_command,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::Path;
-use std::process::ExitCode;
+use std::path::{Path, PathBuf};
+use std::process::{ExitCode, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Domain-separated SSHSIG namespace for `--permanent` standing grant approval and renewal (`TM-24`).
+pub const CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE: &str = "cortex-grant-standing-v1";
 
 pub fn current_unix_secs() -> u64 {
     SystemTime::now()
@@ -704,6 +713,293 @@ pub fn resolve_requested_duration(
 }
 
 // ============================================================================
+// Standing Grant Ed25519 SSHSIG Verification (`TM-24`)
+// ============================================================================
+
+struct ScopedGrantVerifyDir(PathBuf);
+
+impl Drop for ScopedGrantVerifyDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Canonical domain-separated signing payload for `--permanent` standing grant approval and renewal.
+pub fn canonical_standing_grant_payload(
+    action: &str,
+    workspace_ns: &str,
+    capability: GrantCapability,
+    target_summary: &str,
+    review_horizon_days: u16,
+) -> String {
+    format!(
+        "{CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE}\n{action}\n{workspace_ns}\n{}\n{target_summary}\n{review_horizon_days}",
+        capability.as_str()
+    )
+}
+
+/// Sign a standing-grant payload with an Ed25519/ECDSA SSH private key via verified root-owned `ssh-keygen`.
+pub fn sign_standing_grant_ssh_keygen(
+    privkey_path: &Path,
+    payload: &str,
+) -> Result<String, (CanonicalExitCode, String)> {
+    let meta = fs::symlink_metadata(privkey_path).map_err(|e| {
+        (
+            CanonicalExitCode::ShallowRepoOrUsage,
+            format!("cannot inspect signing key `{}`: {e}", privkey_path.display()),
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            format!(
+                "POLICY_TAMPER_DETECTED: refusing symlink/non-regular signing key `{}`",
+                privkey_path.display()
+            ),
+        ));
+    }
+    let f = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(privkey_path)
+        .map_err(|e| {
+            (
+                CanonicalExitCode::PolicyTamperDetected,
+                format!(
+                    "POLICY_TAMPER_DETECTED: failed opening `{}`: {e}",
+                    privkey_path.display()
+                ),
+            )
+        })?;
+    drop(f);
+
+    let mut keygen = trusted_ssh_keygen_command().map_err(|e| {
+        (
+            CanonicalExitCode::PolicyTamperDetected,
+            format!("POLICY_TAMPER_DETECTED: no trusted system `ssh-keygen`: {e}"),
+        )
+    })?;
+    let mut child = keygen
+        .args(["-Y", "sign", "-q", "-f"])
+        .arg(privkey_path)
+        .args(["-n", CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| {
+            (
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!("failed spawning `ssh-keygen`: {e}"),
+            )
+        })?;
+    if let Some(mut sin) = child.stdin.take() {
+        let _ = sin.write_all(payload.as_bytes());
+    }
+    let out = child.wait_with_output().map_err(|e| {
+        (
+            CanonicalExitCode::ShallowRepoOrUsage,
+            format!("`ssh-keygen -Y sign` failed: {e}"),
+        )
+    })?;
+    if !out.status.success() {
+        return Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            format!(
+                "POLICY_TAMPER_DETECTED: `ssh-keygen -Y sign` failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    String::from_utf8(out.stdout)
+        .map(|s| s.trim().to_string())
+        .map_err(|e| {
+            (
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("invalid UTF-8 signature output: {e}"),
+            )
+        })
+}
+
+fn verify_standing_grant_sshsig_against_registry(
+    registry: &MaintainersRegistry,
+    payload: &str,
+    raw_sig: &str,
+    signer_hint: Option<&str>,
+    now_iso: &str,
+) -> Option<String> {
+    let trimmed = raw_sig.trim();
+    let (embedded_id, raw_pem) = if let Some(rest) = trimmed.strip_prefix("sshsig:") {
+        let (id_part, pem_part) = rest.split_once(':')?;
+        (Some(id_part.trim()), pem_part.trim())
+    } else {
+        (None, trimmed)
+    };
+    let normalized_pem = raw_pem.replace("\\n", "\n");
+    if !normalized_pem.contains("-----BEGIN SSH SIGNATURE-----") {
+        return None;
+    }
+
+    let hint = signer_hint.map(str::trim).filter(|s| !s.is_empty());
+    if let (Some(emb), Some(h)) = (embedded_id, hint)
+        && emb != h
+    {
+        return None;
+    }
+    let effective_hint = embedded_id.or(hint);
+
+    let candidates: Vec<(&MaintainerEntry, &str, &str)> = registry
+        .maintainers
+        .iter()
+        .filter_map(|m| {
+            if !m.is_active_at(now_iso) || effective_hint.is_some_and(|h| m.id != h) {
+                return None;
+            }
+            let (kt, kb) = parse_canonical_ssh_pubkey(&m.pubkey)?;
+            Some((m, kt, kb))
+        })
+        .collect();
+    if candidates.is_empty() {
+        return None;
+    }
+
+    let tmp_dir = create_private_sshsig_tmp_dir("cx_grant_sig").ok()?;
+    let _guard = ScopedGrantVerifyDir(tmp_dir.clone());
+
+    let allowed_path = tmp_dir.join("allowed_signers");
+    let sig_path = tmp_dir.join("standing_grant.sig");
+    let mut allowed_body = String::new();
+    for (m, kt, kb) in &candidates {
+        allowed_body.push_str(&format!(
+            "{} namespaces=\"{CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE}\" {kt} {kb}\n",
+            m.id
+        ));
+    }
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&allowed_path)
+        .and_then(|mut f| f.write_all(allowed_body.as_bytes()))
+        .ok()?;
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&sig_path)
+        .and_then(|mut f| {
+            f.write_all(normalized_pem.as_bytes())?;
+            f.write_all(b"\n")
+        })
+        .ok()?;
+
+    for (m, _, _) in candidates {
+        let Ok(mut keygen) = trusted_ssh_keygen_command() else {
+            return None;
+        };
+        let Ok(mut child) = keygen
+            .args(["-Y", "verify", "-f"])
+            .arg(&allowed_path)
+            .args(["-I", &m.id, "-n", CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE, "-s"])
+            .arg(&sig_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+        else {
+            return None;
+        };
+        if let Some(mut sin) = child.stdin.take() {
+            let _ = sin.write_all(payload.as_bytes());
+        }
+        if child.wait().map(|st| st.success()).unwrap_or(false) {
+            return Some(m.id.clone());
+        }
+    }
+    None
+}
+
+/// Enforce Ed25519 SSHSIG verification for `--permanent` standing grants whenever
+/// `_genesis/maintainers.toml` is active in `workspace` (`TM-24`).
+///
+/// - If `_genesis/maintainers.toml` is absent -> returns `Ok(None)` (unless a stray signature was passed).
+/// - If `_genesis/maintainers.toml` is tampered/symlinked/malformed or has 0 active maintainers -> fails closed (`EXIT 78`).
+/// - If `_genesis/maintainers.toml` is active -> requires valid Ed25519 SSHSIG via `--sign-key` or `--sig`
+///   and returns `Ok(Some(verified_maintainer_id))`.
+pub fn verify_standing_grant_sshsig_for_workspace(
+    workspace: &Path,
+    payload: &str,
+    signer_hint: Option<&str>,
+    sign_key: Option<&Path>,
+    sig: Option<&str>,
+    now_iso: &str,
+) -> Result<Option<String>, (CanonicalExitCode, String)> {
+    let registry_opt = MaintainersRegistry::load_from_workspace_nofollow(workspace).map_err(|e| {
+        (
+            CanonicalExitCode::PolicyTamperDetected,
+            format!("POLICY_TAMPER_DETECTED: failed reading `_genesis/maintainers.toml`: {e}"),
+        )
+    })?;
+
+    if let Err(msg) = ensure_registry_has_active_maintainers(registry_opt.as_ref(), now_iso) {
+        return Err((CanonicalExitCode::PolicyTamperDetected, msg));
+    }
+
+    if sig.is_some() && sign_key.is_some() {
+        return Err((
+            CanonicalExitCode::ShallowRepoOrUsage,
+            "pass either `--sig` or `--sign-key`, not both".to_string(),
+        ));
+    }
+
+    let raw_sig_opt = if let Some(key_path) = sign_key {
+        Some(sign_standing_grant_ssh_keygen(key_path, payload)?)
+    } else if let Some(raw) = sig.map(str::trim).filter(|s| !s.is_empty()) {
+        if raw.contains("-----BEGIN SSH SIGNATURE-----") || raw.starts_with("sshsig:") {
+            Some(raw.to_string())
+        } else {
+            let text = read_nofollow_utf8_with_tamper_code(Path::new(raw), 64 * 1024)
+                .map_err(|(_, msg)| (CanonicalExitCode::PolicyTamperDetected, msg))?;
+            Some(text)
+        }
+    } else {
+        None
+    };
+
+    match (registry_opt, raw_sig_opt) {
+        (None, None) => Ok(None),
+        (None, Some(_)) => Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            "POLICY_TAMPER_DETECTED: standing grant signature supplied without `_genesis/maintainers.toml`"
+                .to_string(),
+        )),
+        (Some(_), None) => Err((
+            CanonicalExitCode::PolicyTamperDetected,
+            "UNAUTHORIZED_REVIEWER: `_genesis/maintainers.toml` is active; `--permanent` standing grants require Ed25519 SSHSIG (`--sign-key <PATH>` or `--sig <SIG>`)"
+                .to_string(),
+        )),
+        (Some(ref reg), Some(ref raw_sig)) => {
+            let Some(verified_id) = verify_standing_grant_sshsig_against_registry(
+                reg,
+                payload,
+                raw_sig,
+                signer_hint,
+                now_iso,
+            ) else {
+                return Err((
+                    CanonicalExitCode::PolicyTamperDetected,
+                    "POLICY_TAMPER_DETECTED: standing grant Ed25519 SSHSIG verification failed (invalid signature, signer mismatch, or revoked maintainer key)"
+                        .to_string(),
+                ));
+            };
+            Ok(Some(verified_id))
+        }
+    }
+}
+
+// ============================================================================
 // Core Store Mutation Operations (Used by CLI & Deterministic Unit Tests)
 // ============================================================================
 
@@ -815,6 +1111,131 @@ pub fn mint_grant_into_store(
     }
 
     Ok(grant)
+}
+
+/// Renew an active or overdue `Standing` (`--permanent`) grant, updating `last_confirmed_at` /
+/// `next_review_at` / `review_horizon_days`, recomputing MAC & `epoch.lock`, upserting into
+/// `events.sqlite::access_grants`, and logging `GRANT_REVIEWED` to `audit_ledger` (`TM-24`).
+#[allow(clippy::too_many_arguments)]
+pub fn review_standing_grant_in_store(
+    grants_dir: &Path,
+    events_db_opt: Option<&Path>,
+    workspace_ns: &str,
+    grant_id: &str,
+    new_review_days: Option<u16>,
+    reviewed_by: &str,
+    now_unix: u64,
+) -> Result<ActiveGrant, (CanonicalExitCode, String)> {
+    let _lock = acquire_grants_lock(grants_dir)
+        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
+    let key = load_or_create_grants_key(grants_dir)
+        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
+    let Some(mut snap) = load_verified_workspace_grants(grants_dir, workspace_ns)
+        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?
+    else {
+        return Err((
+            CanonicalExitCode::ShallowRepoOrUsage,
+            format!("grant `{grant_id}` not found for workspace `{workspace_ns}`"),
+        ));
+    };
+
+    let now_iso = format_unix_to_rfc3339_utc(now_unix);
+    let mut updated_idx: Option<usize> = None;
+    for (idx, g) in snap.grants.iter_mut().enumerate() {
+        if !g.grant_id.eq_ignore_ascii_case(grant_id.trim()) {
+            continue;
+        }
+        if g.status != GrantStatus::Active {
+            return Err((
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!(
+                    "grant `{}` is not active (status={})",
+                    g.grant_id,
+                    g.status.as_str()
+                ),
+            ));
+        }
+        let GrantDuration::Standing {
+            review_horizon_days,
+            next_review_at,
+            last_confirmed_at,
+        } = &mut g.duration
+        else {
+            return Err((
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!(
+                    "grant `{}` is not a `--permanent` standing grant (mode={})",
+                    g.grant_id,
+                    g.duration.mode_str()
+                ),
+            ));
+        };
+        let horizon = new_review_days.unwrap_or(*review_horizon_days);
+        if !(STANDING_REVIEW_MIN_DAYS..=STANDING_REVIEW_MAX_DAYS).contains(&horizon) {
+            return Err((
+                CanonicalExitCode::ShallowRepoOrUsage,
+                format!(
+                    "--review-days must be within {STANDING_REVIEW_MIN_DAYS}..={STANDING_REVIEW_MAX_DAYS}, got {horizon}"
+                ),
+            ));
+        }
+        *review_horizon_days = horizon;
+        *last_confirmed_at = now_iso.clone();
+        *next_review_at =
+            format_unix_to_rfc3339_utc(now_unix.saturating_add(u64::from(horizon) * 86_400));
+        g.approved_by = reviewed_by.to_string();
+        validate_grant_invariants(g)
+            .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e))?;
+        updated_idx = Some(idx);
+        break;
+    }
+
+    let Some(idx) = updated_idx else {
+        return Err((
+            CanonicalExitCode::ShallowRepoOrUsage,
+            format!("grant `{grant_id}` not found for workspace `{workspace_ns}`"),
+        ));
+    };
+
+    snap.updated_at = now_iso.clone();
+    save_verified_workspace_grants_locked(grants_dir, &key, &mut snap)
+        .map_err(|e| (CanonicalExitCode::PolicyTamperDetected, e.to_string()))?;
+
+    let updated = snap.grants[idx].clone();
+    if let Some(ev_path) = events_db_opt
+        && let Ok(ev_store) = EventsStore::open(ev_path)
+    {
+        let _ = ev_store.upsert_access_grant(&updated);
+        let (horizon_days, next_review_iso) = match &updated.duration {
+            GrantDuration::Standing {
+                review_horizon_days,
+                next_review_at,
+                ..
+            } => (*review_horizon_days, next_review_at.as_str()),
+            _ => (0, ""),
+        };
+        let detail = json!({
+            "grant_id": updated.grant_id,
+            "tier": updated.tier.as_str(),
+            "capability": updated.capability.as_str(),
+            "target": updated.target.display_summary(),
+            "review_horizon_days": horizon_days,
+            "next_review_at": next_review_iso,
+            "reviewed_by": reviewed_by,
+        })
+        .to_string();
+        let _ = ev_store.record_grant_audit_entry(
+            &generate_audit_entry_id("AUD-REVW"),
+            reviewed_by,
+            "GRANT_REVIEWED",
+            Some(&updated.grant_id),
+            workspace_ns,
+            &detail,
+            &now_iso,
+        );
+    }
+
+    Ok(updated)
 }
 
 /// Revoke a single grant or all grants (`all == true`) in `workspace_ns`, removing any `consumed/`
@@ -968,6 +1389,9 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             session,
             permanent,
             review_days,
+            signer,
+            sign_key,
+            sig,
             ack_secret_risk,
             workspace,
             json: json_out,
@@ -978,6 +1402,9 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             session.as_deref(),
             permanent,
             review_days,
+            signer.as_deref(),
+            sign_key.as_deref(),
+            sig.as_deref(),
             ack_secret_risk,
             workspace,
             json_out,
@@ -992,6 +1419,9 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             session,
             permanent,
             review_days,
+            signer,
+            sign_key,
+            sig,
             ack_secret_risk,
             reason,
             workspace,
@@ -1006,8 +1436,28 @@ pub fn run_grant_cli(args: GrantArgs) -> ExitCode {
             session.as_deref(),
             permanent,
             review_days,
+            signer.as_deref(),
+            sign_key.as_deref(),
+            sig.as_deref(),
             ack_secret_risk,
             reason.as_deref(),
+            workspace,
+            json_out,
+        ),
+        GrantSubcommand::Review {
+            grant_id,
+            review_days,
+            signer,
+            sign_key,
+            sig,
+            workspace,
+            json: json_out,
+        } => run_grant_review(
+            &grant_id,
+            review_days,
+            signer.as_deref(),
+            sign_key.as_deref(),
+            sig.as_deref(),
             workspace,
             json_out,
         ),
@@ -1038,6 +1488,9 @@ fn run_grant_approve(
     session: Option<&str>,
     permanent: bool,
     review_days: Option<u16>,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+    sig: Option<&str>,
     ack_secret_risk: bool,
     workspace_opt: Option<std::path::PathBuf>,
     json_out: bool,
@@ -1145,7 +1598,38 @@ fn run_grant_approve(
     };
 
     let target_disp = pending.target.display_summary();
-    let approved_by = match confirm_grant_on_dev_tty(
+    let sshsig_maintainer = if let GrantDuration::Standing {
+        review_horizon_days,
+        ..
+    } = &duration
+    {
+        let payload = canonical_standing_grant_payload(
+            "approve",
+            &ws_ns,
+            pending.capability,
+            &target_disp,
+            *review_horizon_days,
+        );
+        let now_iso = format_unix_to_rfc3339_utc(now_unix);
+        match verify_standing_grant_sshsig_for_workspace(
+            &ws,
+            &payload,
+            signer,
+            sign_key,
+            sig,
+            &now_iso,
+        ) {
+            Ok(id) => id,
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return ExitCode::from(code);
+            }
+        }
+    } else {
+        None
+    };
+
+    let tty_channel = match confirm_grant_on_dev_tty(
         "cortex grant approve",
         effective_tier,
         pending.capability,
@@ -1158,6 +1642,10 @@ fn run_grant_approve(
             eprintln!("{msg}");
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
+    };
+    let approved_by = match sshsig_maintainer {
+        Some(mid) => format!("maintainer_sshsig:{mid}"),
+        None => tty_channel,
     };
 
     match mint_grant_into_store(
@@ -1209,6 +1697,9 @@ fn run_grant_add(
     session: Option<&str>,
     permanent: bool,
     review_days: Option<u16>,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+    sig: Option<&str>,
     ack_secret_risk: bool,
     reason_opt: Option<&str>,
     workspace_opt: Option<std::path::PathBuf>,
@@ -1362,7 +1853,38 @@ fn run_grant_add(
 
     let reason = sanitize_grant_reason(reason_opt.unwrap_or("Direct human CLI grant"));
     let target_disp = target.display_summary();
-    let approved_by = match confirm_grant_on_dev_tty(
+    let sshsig_maintainer = if let GrantDuration::Standing {
+        review_horizon_days,
+        ..
+    } = &duration
+    {
+        let payload = canonical_standing_grant_payload(
+            "add",
+            &ws_ns,
+            capability,
+            &target_disp,
+            *review_horizon_days,
+        );
+        let now_iso = format_unix_to_rfc3339_utc(now_unix);
+        match verify_standing_grant_sshsig_for_workspace(
+            &ws,
+            &payload,
+            signer,
+            sign_key,
+            sig,
+            &now_iso,
+        ) {
+            Ok(id) => id,
+            Err((code, msg)) => {
+                eprintln!("{msg}");
+                return ExitCode::from(code);
+            }
+        }
+    } else {
+        None
+    };
+
+    let tty_channel = match confirm_grant_on_dev_tty(
         "cortex grant add",
         tier,
         capability,
@@ -1375,6 +1897,10 @@ fn run_grant_add(
             eprintln!("{msg}");
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
+    };
+    let approved_by = match sshsig_maintainer {
+        Some(mid) => format!("maintainer_sshsig:{mid}"),
+        None => tty_channel,
     };
 
     match mint_grant_into_store(
@@ -1404,6 +1930,213 @@ fn run_grant_add(
                     grant.duration.mode_str(),
                     grant.target.display_summary(),
                     grant.expires_at.as_deref().unwrap_or("standing")
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            ExitCode::from(code)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_grant_review(
+    grant_id: &str,
+    review_days: Option<u16>,
+    signer: Option<&str>,
+    sign_key: Option<&Path>,
+    sig: Option<&str>,
+    workspace_opt: Option<std::path::PathBuf>,
+    json_out: bool,
+) -> ExitCode {
+    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex grant review") {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    let ws = match resolve_workspace_or_cwd(workspace_opt) {
+        Ok(w) => w,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    let grants_dir = match resolve_strict_grants_dir() {
+        Ok(d) => d,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    let events_db = resolve_strict_events_db_path().ok();
+    let ws_ns = resolve_workspace_namespace(&ws, None);
+    let now_unix = current_unix_secs();
+
+    let existing = match load_verified_workspace_grants(&grants_dir, &ws_ns) {
+        Ok(Some(snap)) => snap
+            .grants
+            .into_iter()
+            .find(|g| g.grant_id.eq_ignore_ascii_case(grant_id.trim())),
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("{e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    let Some(existing) = existing else {
+        eprintln!("grant `{grant_id}` not found for workspace `{ws_ns}`");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    };
+    if existing.status != GrantStatus::Active {
+        eprintln!(
+            "grant `{}` is not active (status={})",
+            existing.grant_id,
+            existing.status.as_str()
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    let GrantDuration::Standing {
+        review_horizon_days: current_horizon,
+        ..
+    } = existing.duration
+    else {
+        eprintln!(
+            "grant `{}` is not a `--permanent` standing grant (mode={})",
+            existing.grant_id,
+            existing.duration.mode_str()
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    };
+
+    let effective_horizon = review_days.unwrap_or(current_horizon);
+    if !(STANDING_REVIEW_MIN_DAYS..=STANDING_REVIEW_MAX_DAYS).contains(&effective_horizon) {
+        eprintln!(
+            "--review-days must be within {STANDING_REVIEW_MIN_DAYS}..={STANDING_REVIEW_MAX_DAYS}, got {effective_horizon}"
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
+    // Re-classify path target at review time so a newly-Tier-1/Tier-0/symlinked path can never be renewed.
+    if let GrantTarget::Path {
+        ref canonical_path,
+        recursive,
+        ..
+    } = existing.target
+    {
+        let home_opt = resolve_home_dir_opt();
+        let cortex_home_opt = grants_dir.parent();
+        let classified = match classify_target_for_workspace(
+            canonical_path,
+            &ws,
+            home_opt.as_deref(),
+            cortex_home_opt,
+        ) {
+            Ok(c) => c,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+        if classified.saw_symlink || classified.tier != GrantTier::Tier2Grantable {
+            eprintln!(
+                "{}: standing grant target `{}` can no longer be renewed (tier={}, symlink={})",
+                classified.tier.denial_code(),
+                classified.canonical_path,
+                classified.tier.as_str(),
+                classified.saw_symlink
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        let ws_canon = canonical_workspace_root_str(&ws);
+        let home_roots = collect_home_roots(home_opt.as_deref());
+        if let Err(msg) = validate_canonical_target_scope(
+            classified.tier,
+            &classified.canonical_path,
+            recursive,
+            &ws_canon,
+            &home_roots,
+        ) {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    }
+
+    let target_disp = existing.target.display_summary();
+    let now_iso = format_unix_to_rfc3339_utc(now_unix);
+    let payload = canonical_standing_grant_payload(
+        "review",
+        &ws_ns,
+        existing.capability,
+        &target_disp,
+        effective_horizon,
+    );
+    let sshsig_maintainer = match verify_standing_grant_sshsig_for_workspace(
+        &ws,
+        &payload,
+        signer,
+        sign_key,
+        sig,
+        &now_iso,
+    ) {
+        Ok(id) => id,
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            return ExitCode::from(code);
+        }
+    };
+
+    let renewed_duration = GrantDuration::Standing {
+        review_horizon_days: effective_horizon,
+        next_review_at: format_unix_to_rfc3339_utc(
+            now_unix.saturating_add(u64::from(effective_horizon) * 86_400),
+        ),
+        last_confirmed_at: now_iso,
+    };
+    let tty_channel = match confirm_grant_on_dev_tty(
+        "cortex grant review",
+        existing.tier,
+        existing.capability,
+        &target_disp,
+        &renewed_duration,
+        &existing.reason,
+    ) {
+        Ok(ch) => ch,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    let reviewed_by = match sshsig_maintainer {
+        Some(mid) => format!("maintainer_sshsig:{mid}"),
+        None => tty_channel,
+    };
+
+    match review_standing_grant_in_store(
+        &grants_dir,
+        events_db.as_deref(),
+        &ws_ns,
+        &existing.grant_id,
+        Some(effective_horizon),
+        &reviewed_by,
+        now_unix,
+    ) {
+        Ok(grant) => {
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&grant).unwrap_or_default());
+            } else {
+                let next_review = match &grant.duration {
+                    GrantDuration::Standing { next_review_at, .. } => next_review_at.as_str(),
+                    _ => "unknown",
+                };
+                println!(
+                    "Reviewed standing grant {} (tier={}, cap={}, target={}, review_days={}, next_review={})",
+                    grant.grant_id,
+                    grant.tier.as_str(),
+                    grant.capability.as_str(),
+                    grant.target.display_summary(),
+                    effective_horizon,
+                    next_review
                 );
             }
             ExitCode::SUCCESS
@@ -1457,10 +2190,11 @@ fn run_grant_list(
                     if include_expired {
                         true
                     } else {
-                        is_grant_currently_valid(g, now_unix, match &g.duration {
-                            GrantDuration::Session { session_id, .. } => Some(session_id.as_str()),
-                            _ => None,
-                        })
+                        is_standing_grant_overdue(g, now_unix)
+                            || is_grant_currently_valid(g, now_unix, match &g.duration {
+                                GrantDuration::Session { session_id, .. } => Some(session_id.as_str()),
+                                _ => None,
+                            })
                     }
                 })
                 .collect(),
@@ -1486,15 +2220,26 @@ fn run_grant_list(
         if !pending_only {
             println!("Active/Matching Grants ({}) for {}:", grants.len(), ws_ns);
             for g in &grants {
+                let status_label = if is_standing_grant_overdue(g, now_unix) {
+                    "review_overdue"
+                } else {
+                    g.status.as_str()
+                };
+                let expiry_label = match &g.duration {
+                    GrantDuration::Standing { next_review_at, .. } => {
+                        format!("next_review={next_review_at}")
+                    }
+                    _ => format!("expires={}", g.expires_at.as_deref().unwrap_or("none")),
+                };
                 println!(
-                    "  {} [{}] tier={} cap={} mode={} target={} expires={}",
+                    "  {} [{}] tier={} cap={} mode={} target={} {}",
                     g.grant_id,
-                    g.status.as_str(),
+                    status_label,
                     g.tier.short_label(),
                     g.capability.as_str(),
                     g.duration.mode_str(),
                     g.target.display_summary(),
-                    g.expires_at.as_deref().unwrap_or("standing")
+                    expiry_label
                 );
             }
         }

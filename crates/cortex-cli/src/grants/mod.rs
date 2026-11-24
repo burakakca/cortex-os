@@ -9,10 +9,12 @@ pub mod consume;
 pub mod store;
 
 pub use cli_cmd::{
-    StageAccessRequestError, StageAccessRequestInput, StageAccessRequestOutcome,
-    confirm_grant_on_tty_streams, current_unix_secs, mint_grant_into_store, prune_grants_in_store,
-    resolve_requested_duration, revoke_grants_in_store, run_grant_cli,
-    stage_access_request_for_workspace,
+    CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE, StageAccessRequestError, StageAccessRequestInput,
+    StageAccessRequestOutcome, canonical_standing_grant_payload, confirm_grant_on_tty_streams,
+    current_unix_secs, mint_grant_into_store, prune_grants_in_store, resolve_requested_duration,
+    review_standing_grant_in_store, revoke_grants_in_store, run_grant_cli,
+    sign_standing_grant_ssh_keygen, stage_access_request_for_workspace,
+    verify_standing_grant_sshsig_for_workspace,
 };
 pub use consume::{
     BatchGrantDecision, BatchGrantRequirement, ClassifiedTarget, canonical_workspace_root_str,
@@ -23,13 +25,14 @@ pub use consume::{
 };
 pub use store::{
     GRANTS_CONSUMED_DIRNAME, GRANTS_EPOCH_FILENAME, GRANTS_KEY_FILENAME, GRANTS_LOCK_FILENAME,
-    GrantStoreError, GrantsFileLock, acquire_grants_lock, claim_once_receipt_atomic,
-    consumed_once_receipt_path, ensure_private_grants_dir, find_pending_request,
-    list_pending_requests, load_grants_key_readonly, load_or_create_grants_key,
-    load_verified_consumed_once_receipts, load_verified_workspace_grants,
-    load_verified_write_receipts, prune_pending_requests_locked, record_write_receipt_locked,
-    remove_consumed_once_receipt, remove_pending_request_locked, remove_write_receipts_locked,
-    resolve_strict_cortex_home_with_env, resolve_strict_events_db_path, resolve_strict_grants_dir,
+    GrantStoreError, GrantsFileLock, acquire_grants_lock, audit_grants_store_readonly,
+    claim_once_receipt_atomic, consumed_once_receipt_path, ensure_private_grants_dir,
+    find_pending_request, list_pending_requests, load_grants_key_readonly,
+    load_or_create_grants_key, load_verified_consumed_once_receipts,
+    load_verified_workspace_grants, load_verified_write_receipts, prune_pending_requests_locked,
+    record_write_receipt_locked, remove_consumed_once_receipt, remove_pending_request_locked,
+    remove_write_receipts_locked, resolve_strict_cortex_home_with_env,
+    resolve_strict_events_db_path, resolve_strict_grants_dir,
     save_verified_workspace_grants_locked, stage_pending_request, verify_private_dir_strict,
     workspace_ns_file_stem, workspace_pending_path, workspace_receipts_path,
     workspace_snapshot_path,

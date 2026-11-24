@@ -20,8 +20,8 @@ use cortex_core::grants::{
     ActiveGrant, ConsumedOnceReceipt, GitLocalAction, GrantCapability, GrantDuration, GrantStatus,
     GrantTarget, GrantTier, GrantWriteReceipt, classify_canonical_path, classify_raw_rel_segments,
     eq_path_ci, format_unix_to_rfc3339_utc, grant_covers_git_action, grant_covers_path,
-    is_grant_currently_valid, normalize_unicode_nfc_path, strip_path_prefix_ci,
-    validate_raw_grant_target,
+    is_grant_currently_valid, is_standing_grant_overdue, normalize_unicode_nfc_path,
+    strip_path_prefix_ci, validate_raw_grant_target,
 };
 use cortex_core::ipc_auth::constant_time_eq;
 use std::collections::HashSet;
@@ -354,6 +354,45 @@ pub fn check_non_subagent_for_grant_use() -> Result<(), String> {
     crate::ipc::peer_process::ensure_human_non_subagent_process("grant_use")
 }
 
+fn find_overdue_standing_grant_for_req<'a>(
+    grants: &'a [ActiveGrant],
+    req: &BatchGrantRequirement,
+    now_unix: u64,
+) -> Option<&'a ActiveGrant> {
+    let BatchGrantRequirement::Path {
+        canonical_path,
+        tier: GrantTier::Tier2Grantable,
+        capability,
+        ..
+    } = req
+    else {
+        return None;
+    };
+    grants.iter().find(|g| {
+        is_standing_grant_overdue(g, now_unix) && grant_covers_path(g, canonical_path, *capability)
+    })
+}
+
+fn deny_for_unmatched_with_grants(
+    grants: &[ActiveGrant],
+    req: &BatchGrantRequirement,
+    now_unix: u64,
+) -> BatchGrantDecision {
+    if let Some(overdue) = find_overdue_standing_grant_for_req(grants, req, now_unix) {
+        return BatchGrantDecision::Denied {
+            code: "STANDING_GRANT_REVIEW_OVERDUE".to_string(),
+            reason: format!(
+                "STANDING_GRANT_REVIEW_OVERDUE: standing grant `{}` for `{}` exceeded its review horizon and is suspended until renewed. Ask the human user to run `cortex grant review {}` (or `cortex grant revoke {}`) in their terminal.",
+                overdue.grant_id,
+                overdue.target.display_summary(),
+                overdue.grant_id,
+                overdue.grant_id
+            ),
+        };
+    }
+    deny_for_unmatched(std::slice::from_ref(req))
+}
+
 fn find_matching_grant_for_req<'a>(
     grants: &'a [ActiveGrant],
     req: &BatchGrantRequirement,
@@ -523,7 +562,7 @@ pub fn check_and_consume_grants_for_batch(
     for req in requirements {
         let Some(g) = find_matching_grant_for_req(&initial_snap.grants, req, now_unix, session_id)
         else {
-            return deny_for_unmatched(std::slice::from_ref(req));
+            return deny_for_unmatched_with_grants(&initial_snap.grants, req, now_unix);
         };
         // Also check pre-creation anchor integrity if grant carries `anchor_ancestor`.
         if let GrantTarget::Path {
@@ -624,7 +663,7 @@ pub fn check_and_consume_grants_for_batch(
 
     for req in requirements {
         let Some(g) = find_matching_grant_for_req(&snap.grants, req, now_unix, session_id) else {
-            return deny_for_unmatched(std::slice::from_ref(req));
+            return deny_for_unmatched_with_grants(&snap.grants, req, now_unix);
         };
         if !matched_ids.contains(&g.grant_id) {
             matched_ids.push(g.grant_id.clone());

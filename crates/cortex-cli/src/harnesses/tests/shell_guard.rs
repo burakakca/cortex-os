@@ -288,9 +288,9 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
         r#"echo "=== PROFILES/ADAPTERS ===" && ls -la scripts/"#,
         "git diff -- scripts/",
         "git log -p -n 2 -- profiles/",
+        "git branch --show-current",
+        "git stash list",
         "cat AGENTS.md",
-        r#"git commit -m "update profiles/ and AGENTS.md""#,
-        r#"git commit -am "update profiles/ and AGENTS.md""#,
         "echo $((10 / 2))",
         "sed -n '/foo/p' src/lib.rs",
         "sed -n -l 80 '/foo/p' src/lib.rs",
@@ -308,6 +308,23 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
             dec.decision, "allow",
             "false positive on benign UX command: {ok_cmd} (got {dec:?})"
         );
+    }
+
+    // Commit messages mentioning protected paths must NOT trigger false-positive path hits,
+    // and only require a Tier-2A `GitLocalWrite` grant (`ADR-0002`, `TM-15`).
+    for commit_cmd in [
+        r#"git commit -m "update profiles/ and AGENTS.md""#,
+        r#"git commit -am "update profiles/ and AGENTS.md""#,
+    ] {
+        assert_eq!(
+            find_protected_shell_command_target(commit_cmd, &ws, Some(&home)),
+            None,
+            "commit message must not trigger protected-path hit: {commit_cmd}"
+        );
+        let dec = eval_cmd(commit_cmd);
+        assert_eq!(dec.decision, "deny");
+        assert_eq!(dec.rule_id.as_deref(), Some("guard.git.local-write"));
+        assert!(dec.reason.unwrap_or_default().contains("ACCESS_GRANT_REQUIRED"));
     }
 
     let _ = fs::remove_dir_all(&tmp);
