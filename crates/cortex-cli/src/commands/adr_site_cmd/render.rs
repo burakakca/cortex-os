@@ -4,12 +4,17 @@
 #![forbid(unsafe_code)]
 
 use super::{PortalAdrItem, PortalData};
+use crate::adr::split_markdown_frontmatter;
 use crate::commands::common::read_nofollow_utf8_with_tamper_code;
 use crate::exit_codes::CanonicalExitCode;
 use crate::harnesses::io_safe::{verify_dir_chain_nofollow, HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
+use crate::serve::monotonic_iso8601_utc;
 use cortex_admin::AdminRuleItem;
+use cortex_core::ipc_auth::constant_time_eq;
+use cortex_core::maintainers::verify_adr_signature;
 use cortex_core::{
-    parse_markdown_adr, Constitution, EpistemicStatus, Sensitivity, MAX_ADR_FILE_BYTES,
+    adr_frontmatter_signing_digest, parse_markdown_adr, Constitution, EpistemicStatus,
+    MaintainersRegistry, Reversibility, Sensitivity, MAX_ADR_FILE_BYTES,
 };
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -104,12 +109,82 @@ pub(super) fn write_portal_file_nofollow(
         .map_err(|e| usage_err(format!("failed writing `{}`: {e}", path.display())))
 }
 
+fn verify_markdown_adr_human_verified(
+    raw_md: &str,
+    uid: &str,
+    parsed_body: &str,
+    fm: &cortex_core::MarkdownFrontmatter,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    now_iso: &str,
+) -> bool {
+    let Some(reg) = maintainers_opt else {
+        return false;
+    };
+    let Some(stamp_hex) = fm
+        .stamped_blake3
+        .as_deref()
+        .or(fm.cortex_stamp.as_deref())
+        .map(str::trim)
+        .filter(|s| s.len() == 64)
+    else {
+        return false;
+    };
+    let Some(sig_str) = fm
+        .cortex_sig
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return false;
+    };
+    let (_, raw_body_after_fm) = split_markdown_frontmatter(raw_md);
+    let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
+    let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
+    let hash_start = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
+    let hash_nl = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
+    let hash_parsed = blake3::hash(parsed_body.trim().as_bytes())
+        .to_hex()
+        .to_string();
+    let stamp_lower = stamp_hex.to_ascii_lowercase();
+    if !constant_time_eq(hash_start.as_bytes(), stamp_lower.as_bytes())
+        && !constant_time_eq(hash_nl.as_bytes(), stamp_lower.as_bytes())
+        && !constant_time_eq(hash_parsed.as_bytes(), stamp_lower.as_bytes())
+    {
+        return false;
+    }
+
+    let is_high_risk = fm.reversibility == Some(Reversibility::OneWayDoor);
+    if reg.effective_quorum(is_high_risk, now_iso) > 1 {
+        return false;
+    }
+    let bound = adr_frontmatter_signing_digest(fm, &stamp_lower);
+    verify_adr_signature(
+        reg,
+        uid,
+        &bound,
+        sig_str,
+        fm.cortex_signer.as_deref(),
+        now_iso,
+    )
+    .is_some()
+}
+
 pub(super) fn collect_markdown_adrs_nofollow(
     ws: &Path,
+    constitution: &Constitution,
 ) -> Result<Vec<PortalAdrItem>, (ExitCode, String)> {
     if !verify_dir_chain_nofollow(ws, &["docs", "adr"]).map_err(tamper_err)? {
         return Ok(Vec::new());
     }
+    let maintainers_opt = if verify_dir_chain_nofollow(ws, &["_genesis"]).map_err(tamper_err)? {
+        MaintainersRegistry::load_from_workspace_nofollow(ws).map_err(|e| {
+            tamper_err(format!(
+                "POLICY_TAMPER_DETECTED: failed loading `_genesis/maintainers.toml`: {e}"
+            ))
+        })?
+    } else {
+        None
+    };
     let adr_dir = ws.join("docs").join("adr");
     let mut md_paths = Vec::new();
     for entry in fs::read_dir(&adr_dir)
@@ -135,12 +210,14 @@ pub(super) fn collect_markdown_adrs_nofollow(
     }
     md_paths.sort();
 
+    let now_iso = monotonic_iso8601_utc();
     let mut out = Vec::new();
     for path in md_paths {
         let raw = read_nofollow_utf8_with_tamper_code(&path, MAX_ADR_FILE_BYTES as u64)?;
         let Ok(parsed) = parse_markdown_adr(&raw) else { continue };
         let fm = parsed.frontmatter;
-        // Fail-closed privacy & epistemic wall (`#38`): exclude `local_only` and `PROVISIONAL`.
+        // Fail-closed privacy & epistemic wall (`#38`, `#14`): exclude `local_only`, `PROVISIONAL`,
+        // unanchored `CONSTITUTIONAL`, and unsigned/forged `HUMAN_VERIFIED` Markdown ADRs.
         let sens = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
         let epistemic = fm.epistemic_status.unwrap_or(EpistemicStatus::Provisional);
         if sens == Sensitivity::LocalOnly
@@ -150,6 +227,24 @@ pub(super) fn collect_markdown_adrs_nofollow(
         }
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("ADR").to_ascii_uppercase();
         let uid = fm.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).unwrap_or(stem);
+        let verified = match epistemic {
+            EpistemicStatus::Constitutional => constitution
+                .axioms
+                .iter()
+                .any(|ax| ax.id == uid && ax.statement.trim() == parsed.body.trim()),
+            EpistemicStatus::HumanVerified => verify_markdown_adr_human_verified(
+                &raw,
+                &uid,
+                &parsed.body,
+                &fm,
+                maintainers_opt.as_ref(),
+                &now_iso,
+            ),
+            EpistemicStatus::Provisional => false,
+        };
+        if !verified {
+            continue;
+        }
         let title = fm.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).unwrap_or_else(|| uid.clone());
         out.push(PortalAdrItem {
             uid,
@@ -167,8 +262,25 @@ pub(super) fn collect_markdown_adrs_nofollow(
     Ok(out)
 }
 
+fn yaml_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Result<Option<&'a str>, ()> {
+    let Some(val) = map.get(serde_yaml::Value::String(key.to_string())) else {
+        return Ok(None);
+    };
+    let Some(s) = val.as_str() else {
+        return Err(());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
 fn push_portal_rule_mapping(
     map: &serde_yaml::Mapping,
+    inherited_sens: Option<&str>,
+    inherited_epistemic: Option<&str>,
     rel_path: &str,
     out: &mut Vec<AdminRuleItem>,
 ) {
@@ -179,20 +291,21 @@ fn push_portal_rule_mapping(
             .filter(|s| !s.is_empty())
             .map(ToOwned::to_owned)
     };
-    if let Some(sens) = str_key("sensitivity")
-        && !is_portal_visible_sensitivity(&sens)
+    let Ok(own_sens) = yaml_str_field(map, "sensitivity") else {
+        return;
+    };
+    let Ok(own_ep) = yaml_str_field(map, "epistemic_status") else {
+        return;
+    };
+    let Ok(own_status) = yaml_str_field(map, "status") else {
+        return;
+    };
+    let eff_sens = own_sens.or(inherited_sens);
+    let eff_ep = own_ep.or(own_status).or(inherited_epistemic);
+    if !eff_sens.is_some_and(is_portal_visible_sensitivity)
+        || !eff_ep.is_some_and(is_portal_visible_epistemic)
     {
         return;
-    }
-    for st_key in ["status", "epistemic_status"] {
-        if let Some(st) = str_key(st_key)
-            && matches!(
-                st.to_ascii_uppercase().as_str(),
-                "PROVISIONAL" | "DRAFT" | "DEPRECATED" | "ARCHIVED"
-            )
-        {
-            return;
-        }
     }
     let Some(id) = str_key("id") else {
         return;
@@ -212,7 +325,7 @@ fn push_portal_rule_mapping(
 }
 
 /// Collect workspace `.cortex/rules/*.{yml,yaml}` strictly via `O_NOFOLLOW`, excluding
-/// `sensitivity: local_only` and `PROVISIONAL` / `DEPRECATED` / `ARCHIVED` rules (`#38`).
+/// `sensitivity: local_only` and non-verified rules (`#38`, `#15`).
 pub(super) fn collect_portal_rules_nofollow(
     ws: &Path,
 ) -> Result<Vec<AdminRuleItem>, (ExitCode, String)> {
@@ -259,13 +372,29 @@ pub(super) fn collect_portal_rules_nofollow(
                 .get(serde_yaml::Value::String("rules".to_string()))
                 .and_then(serde_yaml::Value::as_sequence)
             {
+                let Ok(doc_sens) = yaml_str_field(map, "sensitivity") else {
+                    continue;
+                };
+                let Ok(doc_ep) = yaml_str_field(map, "epistemic_status") else {
+                    continue;
+                };
+                let Ok(doc_status) = yaml_str_field(map, "status") else {
+                    continue;
+                };
+                let doc_eff_ep = doc_ep.or(doc_status);
+                if doc_sens.is_some_and(|s| !is_portal_visible_sensitivity(s)) {
+                    continue;
+                }
+                if doc_eff_ep.is_some_and(|e| !is_portal_visible_epistemic(e)) {
+                    continue;
+                }
                 for item in seq {
                     if let Some(m) = item.as_mapping() {
-                        push_portal_rule_mapping(m, &rel, &mut items);
+                        push_portal_rule_mapping(m, doc_sens, doc_eff_ep, &rel, &mut items);
                     }
                 }
             } else {
-                push_portal_rule_mapping(map, &rel, &mut items);
+                push_portal_rule_mapping(map, None, None, &rel, &mut items);
             }
         }
     }

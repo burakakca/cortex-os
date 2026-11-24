@@ -8,7 +8,7 @@ use super::client::{
     PullEventsResponse, PushEventResponse, ShredNoticeRequest, ShredNoticeResponse,
     StoredRelayEvent,
 };
-use super::http_framing::{has_bare_lf, parse_strict_http_request_head};
+use super::http_framing::{has_bare_lf, parse_strict_http_request_head, ParsedHttpRequestHead};
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::db::apply_connection_init_hook;
 use cortex_core::ipc_auth::constant_time_eq;
@@ -19,16 +19,21 @@ use cortex_core::schema::Sensitivity;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
+use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
-use tokio::net::{TcpListener, TcpStream};
+use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use tokio::net::TcpListener;
 
 pub const MAX_RELAY_REQUEST_BYTES: usize = 1024 * 1024;
 const MAX_RELAY_HEADER_BYTES: usize = 16 * 1024;
+pub const MAX_ACTIVE_RELAY_CONNECTIONS: usize = 64;
+pub const RELAY_TOTAL_REQUEST_DEADLINE: Duration = Duration::from_secs(10);
 
 const RELAY_SQLITE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS relay_events (
@@ -80,9 +85,46 @@ impl RelayServerHandle {
     }
 }
 
-struct RelaySharedState {
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl ActiveConnGuard {
+    fn try_acquire(counter: &Arc<AtomicUsize>, max: usize) -> Option<Self> {
+        let mut cur = counter.load(Ordering::Acquire);
+        loop {
+            if cur >= max {
+                return None;
+            }
+            match counter.compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire) {
+                Ok(_) => return Some(Self(Arc::clone(counter))),
+                Err(next) => cur = next,
+            }
+        }
+    }
+}
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+pub struct RelaySharedState {
     db: Mutex<Connection>,
     project_tokens: BTreeMap<String, Vec<String>>,
+    active_conns: Arc<AtomicUsize>,
+}
+
+/// Construct shared relay state backed by `db_path` and configured per-project tokens.
+pub fn open_relay_shared_state(
+    db_path: &Path,
+    project_tokens: BTreeMap<String, Vec<String>>,
+) -> Result<Arc<RelaySharedState>, String> {
+    let conn = open_relay_sqlite(db_path)?;
+    Ok(Arc::new(RelaySharedState {
+        db: Mutex::new(conn),
+        project_tokens,
+        active_conns: Arc::new(AtomicUsize::new(0)),
+    }))
 }
 
 /// Validate relay bind host: strictly loopback unless `allow_non_loopback == true` AND at least
@@ -134,11 +176,10 @@ pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServer
              place a TLS-terminating HTTPS reverse proxy in front of this server before exposing it on any network."
         );
     }
-    let conn = open_relay_sqlite(&config.db_path)?;
     let listener = TcpListener::bind(bind_addr).await.map_err(|e| format!("bind {bind_addr} failed: {e}"))?;
     let bound_addr = listener.local_addr().map_err(|e| format!("local_addr failed: {e}"))?;
     let shutdown = Arc::new(AtomicBool::new(false));
-    let shared = Arc::new(RelaySharedState { db: Mutex::new(conn), project_tokens: config.project_tokens });
+    let shared = open_relay_shared_state(&config.db_path, config.project_tokens)?;
     let sd_flag = Arc::clone(&shutdown);
 
     let join_handle = tokio::spawn(async move {
@@ -147,7 +188,9 @@ pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServer
                 res = listener.accept() => {
                     if let Ok((stream, _)) = res {
                         let st = Arc::clone(&shared);
-                        tokio::spawn(async move { handle_connection(stream, st).await; });
+                        tokio::spawn(async move {
+                            serve_single_relay_stream(stream, st, RELAY_TOTAL_REQUEST_DEADLINE).await;
+                        });
                     }
                 }
                 _ = tokio::time::sleep(Duration::from_millis(25)) => {}
@@ -157,49 +200,86 @@ pub async fn start_relay_server(config: RelayServerConfig) -> Result<RelayServer
     Ok(RelayServerHandle { bound_addr, shutdown, join_handle })
 }
 
-async fn tcp_write_all(stream: &TcpStream, mut buf: &[u8]) -> io::Result<()> {
-    while !buf.is_empty() {
-        stream.writable().await?;
-        match stream.try_write(buf) {
-            Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "zero write")),
-            Ok(n) => buf = &buf[n..],
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-async fn tcp_read_some(stream: &TcpStream, buf: &mut [u8]) -> io::Result<usize> {
-    loop {
-        stream.readable().await?;
-        match stream.try_read(buf) {
-            Ok(n) => return Ok(n),
-            Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
-            Err(e) => return Err(e),
-        }
+/// Serve a single accepted relay connection stream under `MAX_ACTIVE_RELAY_CONNECTIONS` and `total_deadline`.
+pub async fn serve_single_relay_stream<S>(
+    mut stream: S,
+    shared: Arc<RelaySharedState>,
+    total_deadline: Duration,
+) where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    if let Some(_guard) = ActiveConnGuard::try_acquire(&shared.active_conns, MAX_ACTIVE_RELAY_CONNECTIONS) {
+        handle_connection(stream, shared, total_deadline).await;
+    } else {
+        let _ = tokio::time::timeout(
+            Duration::from_secs(2),
+            write_json_err(&mut stream, 503, "Service Unavailable", "OVERLOADED", "too many concurrent relay connections"),
+        )
+        .await;
     }
 }
 
-async fn write_json_response(stream: &mut TcpStream, status: u16, reason: &str, body: &[u8]) {
+async fn stream_read_some<S>(stream: &mut S, buf: &mut [u8]) -> io::Result<usize>
+where
+    S: AsyncRead + Unpin,
+{
+    poll_fn(|cx| {
+        let mut read_buf = ReadBuf::new(buf);
+        match Pin::new(&mut *stream).poll_read(cx, &mut read_buf) {
+            std::task::Poll::Ready(Ok(())) => std::task::Poll::Ready(Ok(read_buf.filled().len())),
+            std::task::Poll::Ready(Err(e)) => std::task::Poll::Ready(Err(e)),
+            std::task::Poll::Pending => std::task::Poll::Pending,
+        }
+    })
+    .await
+}
+
+async fn stream_write_all<S>(stream: &mut S, mut data: &[u8]) -> io::Result<()>
+where
+    S: AsyncWrite + Unpin,
+{
+    while !data.is_empty() {
+        let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, data)).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero write"));
+        }
+        data = &data[n..];
+    }
+    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await
+}
+
+async fn write_json_response<S>(stream: &mut S, status: u16, reason: &str, body: &[u8])
+where
+    S: AsyncWrite + Unpin,
+{
     let head = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\
          X-Content-Type-Options: nosniff\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
         body.len()
     );
-    let _ = tcp_write_all(stream, head.as_bytes()).await;
-    let _ = tcp_write_all(stream, body).await;
+    let _ = tokio::time::timeout(RELAY_TOTAL_REQUEST_DEADLINE, async {
+        stream_write_all(stream, head.as_bytes()).await?;
+        stream_write_all(stream, body).await
+    })
+    .await;
 }
 
-async fn write_json_err(stream: &mut TcpStream, status: u16, reason: &str, code: &str, msg: &str) {
+async fn write_json_err<S>(stream: &mut S, status: u16, reason: &str, code: &str, msg: &str)
+where
+    S: AsyncWrite + Unpin,
+{
     let bytes = serde_json::to_vec(&json!({ "error": code, "message": msg }))
         .unwrap_or_else(|_| b"{\"error\":\"INTERNAL\"}".to_vec());
     write_json_response(stream, status, reason, &bytes).await;
 }
 
-async fn read_bounded_http_request(
-    stream: &mut TcpStream,
-) -> Result<(String, String, HashMap<String, String>, Vec<u8>), (u16, &'static str, &'static str)> {
+async fn read_bounded_http_head<S>(
+    stream: &mut S,
+    deadline: tokio::time::Instant,
+) -> Result<(ParsedHttpRequestHead, Vec<u8>, usize), (u16, &'static str, &'static str)>
+where
+    S: AsyncRead + Unpin,
+{
     let mut buf = Vec::with_capacity(4096);
     let mut tmp = [0u8; 8192];
     let max_total = MAX_RELAY_HEADER_BYTES + MAX_RELAY_REQUEST_BYTES;
@@ -214,7 +294,7 @@ async fn read_bounded_http_request(
         if buf.len() >= MAX_RELAY_HEADER_BYTES {
             return Err((413, "Payload Too Large", "HTTP headers exceed 16 KiB cap"));
         }
-        let n = tokio::time::timeout(Duration::from_secs(10), tcp_read_some(stream, &mut tmp))
+        let n = tokio::time::timeout_at(deadline, stream_read_some(stream, &mut tmp))
             .await
             .map_err(|_| (408, "Request Timeout", "HTTP read timed out"))?
             .map_err(|_| (400, "Bad Request", "socket read failed"))?;
@@ -231,9 +311,23 @@ async fn read_bounded_http_request(
         return Err((413, "Payload Too Large", "HTTP headers exceed 16 KiB cap"));
     }
     let head = parse_strict_http_request_head(&buf[..header_end - 4], MAX_RELAY_REQUEST_BYTES)?;
+    Ok((head, buf, header_end))
+}
 
-    while buf.len() < header_end + head.content_len {
-        let n = tokio::time::timeout(Duration::from_secs(10), tcp_read_some(stream, &mut tmp))
+async fn read_bounded_http_body<S>(
+    stream: &mut S,
+    mut buf: Vec<u8>,
+    header_end: usize,
+    content_len: usize,
+    deadline: tokio::time::Instant,
+) -> Result<Vec<u8>, (u16, &'static str, &'static str)>
+where
+    S: AsyncRead + Unpin,
+{
+    let mut tmp = [0u8; 8192];
+    let max_total = MAX_RELAY_HEADER_BYTES + MAX_RELAY_REQUEST_BYTES;
+    while buf.len() < header_end + content_len {
+        let n = tokio::time::timeout_at(deadline, stream_read_some(stream, &mut tmp))
             .await
             .map_err(|_| (408, "Request Timeout", "HTTP body read timed out"))?
             .map_err(|_| (400, "Bad Request", "HTTP body read failed"))?;
@@ -245,12 +339,7 @@ async fn read_bounded_http_request(
         }
         buf.extend_from_slice(&tmp[..n]);
     }
-    Ok((
-        head.method,
-        head.target,
-        head.headers,
-        buf[header_end..header_end + head.content_len].to_vec(),
-    ))
+    Ok(buf[header_end..header_end + content_len].to_vec())
 }
 
 fn is_valid_project_id(pid: &str) -> bool {
@@ -292,16 +381,20 @@ fn parse_query_i64(query: &str, key: &str) -> Option<i64> {
     query.split('&').find_map(|p| p.split_once('=').filter(|(k, _)| *k == key).and_then(|(_, v)| v.parse::<i64>().ok()))
 }
 
-async fn handle_connection(mut stream: TcpStream, shared: Arc<RelaySharedState>) {
-    let (method, target, headers, body) = match read_bounded_http_request(&mut stream).await {
-        Ok(req) => req,
+async fn handle_connection<S>(mut stream: S, shared: Arc<RelaySharedState>, total_deadline: Duration)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let deadline = tokio::time::Instant::now() + total_deadline;
+    let (head, buf, header_end) = match read_bounded_http_head(&mut stream, deadline).await {
+        Ok(res) => res,
         Err((code, reason, msg)) => {
             write_json_err(&mut stream, code, reason, "HTTP_ERROR", msg).await;
             return;
         }
     };
-    let (path, query) = target.split_once('?').unwrap_or((target.as_str(), ""));
-    if method == "GET" && path == "/health" {
+    let (path, query) = head.target.split_once('?').unwrap_or((head.target.as_str(), ""));
+    if head.method == "GET" && path == "/health" {
         let bytes = serde_json::to_vec(&json!({ "status": "ok", "service": "cortex-relay" })).unwrap_or_default();
         write_json_response(&mut stream, 200, "OK", &bytes).await;
         return;
@@ -314,11 +407,18 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<RelaySharedState>)
         write_json_err(&mut stream, 400, "Bad Request", "INVALID_PROJECT_ID", "invalid project_id").await;
         return;
     }
-    if !is_authorized_for_project(&shared.project_tokens, project_id, extract_request_token(&headers)) {
+    if !is_authorized_for_project(&shared.project_tokens, project_id, extract_request_token(&head.headers)) {
         write_json_err(&mut stream, 403, "Forbidden", "FORBIDDEN", "unauthorized relay token for project").await;
         return;
     }
-    match (method.as_str(), endpoint) {
+    let body = match read_bounded_http_body(&mut stream, buf, header_end, head.content_len, deadline).await {
+        Ok(b) => b,
+        Err((code, reason, msg)) => {
+            write_json_err(&mut stream, code, reason, "HTTP_ERROR", msg).await;
+            return;
+        }
+    };
+    match (head.method.as_str(), endpoint) {
         ("POST", "events") => handle_post_event(&mut stream, &shared, project_id, &body).await,
         ("GET", "events") => handle_get_events(&mut stream, &shared, project_id, query).await,
         ("POST", "shred") => handle_post_shred(&mut stream, &shared, project_id, &body).await,
@@ -326,7 +426,10 @@ async fn handle_connection(mut stream: TcpStream, shared: Arc<RelaySharedState>)
     }
 }
 
-async fn handle_post_event(stream: &mut TcpStream, shared: &RelaySharedState, project_id: &str, body: &[u8]) {
+async fn handle_post_event<S>(stream: &mut S, shared: &RelaySharedState, project_id: &str, body: &[u8])
+where
+    S: AsyncWrite + Unpin,
+{
     let event: RelaySyncEvent = match serde_json::from_slice(body) {
         Ok(ev) => ev,
         Err(e) => return write_json_err(stream, 400, "Bad Request", "BAD_JSON", &format!("invalid event JSON: {e}")).await,
@@ -378,7 +481,10 @@ async fn handle_post_event(stream: &mut TcpStream, shared: &RelaySharedState, pr
     }
 }
 
-async fn handle_get_events(stream: &mut TcpStream, shared: &RelaySharedState, project_id: &str, query: &str) {
+async fn handle_get_events<S>(stream: &mut S, shared: &RelaySharedState, project_id: &str, query: &str)
+where
+    S: AsyncWrite + Unpin,
+{
     let since = parse_query_i64(query, "since").unwrap_or(0).max(0);
     let limit = parse_query_i64(query, "limit").unwrap_or(100).clamp(1, 500);
     let db_res: Result<PullEventsResponse, String> = (|| {
@@ -405,7 +511,10 @@ async fn handle_get_events(stream: &mut TcpStream, shared: &RelaySharedState, pr
     }
 }
 
-async fn handle_post_shred(stream: &mut TcpStream, shared: &RelaySharedState, project_id: &str, body: &[u8]) {
+async fn handle_post_shred<S>(stream: &mut S, shared: &RelaySharedState, project_id: &str, body: &[u8])
+where
+    S: AsyncWrite + Unpin,
+{
     let req: ShredNoticeRequest = match serde_json::from_slice(body) {
         Ok(r) => r,
         Err(e) => return write_json_err(stream, 400, "Bad Request", "BAD_JSON", &format!("invalid shred JSON: {e}")).await,

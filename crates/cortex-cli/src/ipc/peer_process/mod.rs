@@ -6,7 +6,8 @@
 pub mod ancestry;
 
 pub use ancestry::{
-    inspect_current_process_origin_trace, inspect_peer_process_origin_trace, PeerTraceInspection,
+    ensure_human_non_subagent_process, inspect_current_process_origin_trace,
+    inspect_current_process_quarantine, inspect_peer_process_origin_trace, PeerTraceInspection,
     MAX_PEER_ANCESTOR_HOPS, MAX_PEER_ENV_BYTES,
 };
 

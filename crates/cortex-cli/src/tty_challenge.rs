@@ -122,14 +122,7 @@ pub fn verify_human_tty_presence_for_db(
     target_db_path: Option<&Path>,
     _non_interactive_test_bypass: bool,
 ) -> Result<String, String> {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        return Err(
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is non-empty; agent/subagent sessions cannot self-approve human governance gates."
-                .to_string(),
-        );
-    }
+    crate::ipc::peer_process::ensure_human_non_subagent_process(action_label)?;
 
     let resolved_db = resolve_cortex_db_path_no_create(target_db_path);
     if fs::symlink_metadata(&resolved_db).is_ok_and(|m| m.file_type().is_symlink()) {

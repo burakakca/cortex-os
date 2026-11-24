@@ -29,6 +29,21 @@ fn resolve_strict_orchestrate_cortex_home(explicit: Option<PathBuf>) -> Result<P
 }
 
 pub fn run_orchestrate_cli(args: OrchestrateArgs) -> ExitCode {
+    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex orchestrate")
+    {
+        if args.json {
+            println!(
+                "{}",
+                serde_json::json!({
+                    "state": "POLICY_TAMPER_DETECTED",
+                    "exit_code": CanonicalExitCode::PolicyTamperDetected as u8,
+                    "error_message": msg,
+                })
+            );
+        }
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {

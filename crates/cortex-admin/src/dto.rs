@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const MAX_RULE_FILE_BYTES: usize = 256 * 1024;
 
@@ -115,16 +115,78 @@ pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> anyhow::Re
     Ok(String::from_utf8(buf)?)
 }
 
-pub(crate) fn list_rules_nofollow(ws: &Path) -> anyhow::Result<Vec<AdminRuleItem>> {
-    let rules_dir = ws.join(".cortex").join("rules");
-    match fs::symlink_metadata(&rules_dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e.into()),
-        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-            anyhow::bail!("refusing symlinked or non-dir rules path: {}", rules_dir.display());
+fn verify_dir_chain_nofollow(root: &Path, segments: &[&str]) -> anyhow::Result<Option<PathBuf>> {
+    let mut cur = root.to_path_buf();
+    for seg in segments {
+        cur.push(seg);
+        match fs::symlink_metadata(&cur) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(e.into()),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                anyhow::bail!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked or non-dir path: {}",
+                    cur.display()
+                );
+            }
+            Ok(_) => {}
         }
-        Ok(_) => {}
     }
+    Ok(Some(cur))
+}
+
+fn yaml_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Result<Option<&'a str>, ()> {
+    let Some(val) = map.get(serde_yaml::Value::String(key.to_string())) else {
+        return Ok(None);
+    };
+    let Some(s) = val.as_str() else {
+        return Err(());
+    };
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(trimmed))
+    }
+}
+
+fn is_egress_visible_sensitivity(s: &str) -> bool {
+    matches!(s.trim().to_ascii_lowercase().as_str(), "public" | "shareable")
+}
+
+fn is_egress_visible_epistemic(s: &str) -> bool {
+    matches!(
+        s.trim().to_ascii_uppercase().as_str(),
+        "HUMAN_VERIFIED" | "CONSTITUTIONAL"
+    )
+}
+
+fn mapping_egress_allowed(
+    map: &serde_yaml::Mapping,
+    inherited_sens: Option<&str>,
+    inherited_epistemic: Option<&str>,
+) -> bool {
+    let Ok(own_sens) = yaml_str_field(map, "sensitivity") else {
+        return false;
+    };
+    let Ok(own_epistemic) = yaml_str_field(map, "epistemic_status") else {
+        return false;
+    };
+    let Ok(own_status) = yaml_str_field(map, "status") else {
+        return false;
+    };
+    let eff_sens = own_sens.or(inherited_sens);
+    let eff_epistemic = own_epistemic.or(own_status).or(inherited_epistemic);
+    eff_sens.is_some_and(is_egress_visible_sensitivity)
+        && eff_epistemic.is_some_and(is_egress_visible_epistemic)
+}
+
+pub(crate) fn list_rules_nofollow(
+    ws: &Path,
+    include_local_and_provisional: bool,
+) -> anyhow::Result<Vec<AdminRuleItem>> {
+    let Some(rules_dir) = verify_dir_chain_nofollow(ws, &[".cortex", "rules"])? else {
+        return Ok(Vec::new());
+    };
 
     let mut paths = Vec::new();
     for entry in fs::read_dir(&rules_dir)? {
@@ -155,12 +217,41 @@ pub(crate) fn list_rules_nofollow(ws: &Path) -> anyhow::Result<Vec<AdminRuleItem
                 .get(serde_yaml::Value::String("rules".to_string()))
                 .and_then(serde_yaml::Value::as_sequence)
             {
+                let (doc_sens, doc_epistemic) = if include_local_and_provisional {
+                    (None, None)
+                } else {
+                    let Ok(s_opt) = yaml_str_field(map, "sensitivity") else {
+                        continue;
+                    };
+                    let Ok(e_opt) = yaml_str_field(map, "epistemic_status") else {
+                        continue;
+                    };
+                    let Ok(st_opt) = yaml_str_field(map, "status") else {
+                        continue;
+                    };
+                    let ep_opt = e_opt.or(st_opt);
+                    if s_opt.is_some_and(|s| !is_egress_visible_sensitivity(s)) {
+                        continue;
+                    }
+                    if ep_opt.is_some_and(|e| !is_egress_visible_epistemic(e)) {
+                        continue;
+                    }
+                    (s_opt, ep_opt)
+                };
                 for item in seq {
                     if let Some(m) = item.as_mapping() {
+                        if !include_local_and_provisional
+                            && !mapping_egress_allowed(m, doc_sens, doc_epistemic)
+                        {
+                            continue;
+                        }
                         push_rule_mapping(m, &rel, &mut items);
                     }
                 }
             } else {
+                if !include_local_and_provisional && !mapping_egress_allowed(map, None, None) {
+                    continue;
+                }
                 push_rule_mapping(map, &rel, &mut items);
             }
         }
@@ -195,14 +286,10 @@ fn push_rule_mapping(map: &serde_yaml::Mapping, rel_path: &str, out: &mut Vec<Ad
 
 pub(crate) fn count_workspace_adrs(ws: &Path) -> usize {
     let mut count = 0usize;
-    for rel in ["docs/adr", "_cortex/decisions"] {
-        let dir = ws.join(rel);
-        let Ok(meta) = fs::symlink_metadata(&dir) else {
+    for segs in [&["docs", "adr"][..], &["_cortex", "decisions"][..]] {
+        let Ok(Some(dir)) = verify_dir_chain_nofollow(ws, segs) else {
             continue;
         };
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            continue;
-        }
         let Ok(entries) = fs::read_dir(&dir) else {
             continue;
         };
@@ -218,4 +305,66 @@ pub(crate) fn count_workspace_adrs(ws: &Path) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn list_rules_and_count_adrs_reject_symlinked_parent_directories_and_scope_egress() {
+        let base = std::env::temp_dir().join(format!("cx_admin_dto_t2_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        fs::create_dir_all(outside.join("rules")).unwrap();
+        fs::create_dir_all(outside.join("adr")).unwrap();
+        fs::write(
+            outside.join("rules/secret.yml"),
+            "id: OUTSIDE-RULE\nseverity: error\nmessage: EXFIL\n",
+        )
+        .unwrap();
+        fs::write(outside.join("adr/001.md"), "# Outside\n").unwrap();
+
+        let ws_sym = base.join("ws_sym");
+        fs::create_dir_all(&ws_sym).unwrap();
+        symlink(&outside, ws_sym.join(".cortex")).unwrap();
+        symlink(&outside, ws_sym.join("docs")).unwrap();
+
+        let err = list_rules_nofollow(&ws_sym, true).expect_err("symlinked .cortex must fail");
+        assert!(err.to_string().contains("POLICY_TAMPER_DETECTED"));
+        assert_eq!(count_workspace_adrs(&ws_sym), 0);
+
+        let ws_ok = base.join("ws_ok");
+        fs::create_dir_all(ws_ok.join(".cortex/rules")).unwrap();
+        fs::write(
+            ws_ok.join(".cortex/rules/public_verified.yml"),
+            "id: PUBLIC-VERIFIED\nsensitivity: shareable\nepistemic_status: HUMAN_VERIFIED\nmessage: ok\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_ok.join(".cortex/rules/local_prov.yml"),
+            "id: LOCAL-PROV\nsensitivity: local_only\nstatus: PROVISIONAL\nmessage: secret\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_ok.join(".cortex/rules/omitted.yml"),
+            "id: OMITTED-META\nmessage: implicit_local\n",
+        )
+        .unwrap();
+        fs::write(
+            ws_ok.join(".cortex/rules/wrapped_local.yml"),
+            "sensitivity: local_only\nepistemic_status: PROVISIONAL\nrules:\n  - id: WRAPPED-LOCAL\n    message: secret\n",
+        )
+        .unwrap();
+
+        let all_local = list_rules_nofollow(&ws_ok, true).expect("strictly_local");
+        assert_eq!(all_local.len(), 4);
+
+        let cloud_only = list_rules_nofollow(&ws_ok, false).expect("cloud_llm");
+        assert_eq!(cloud_only.len(), 1);
+        assert_eq!(cloud_only[0].id, "PUBLIC-VERIFIED");
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

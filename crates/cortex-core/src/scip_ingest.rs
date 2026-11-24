@@ -1082,6 +1082,7 @@ pub fn ingest_parsed_scip_index_for_namespace(
     }
 
     tx.commit()?;
+    crate::db::bump_code_db_write_epoch();
 
     Ok(ScipIngestSummary {
         scip_version,

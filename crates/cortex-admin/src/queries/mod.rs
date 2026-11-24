@@ -302,8 +302,15 @@ impl AdminReadStore {
     }
 
     pub fn list_rules(&self) -> anyhow::Result<Vec<AdminRuleItem>> {
+        self.list_rules_scoped(true)
+    }
+
+    pub fn list_rules_scoped(
+        &self,
+        include_local_and_provisional: bool,
+    ) -> anyhow::Result<Vec<AdminRuleItem>> {
         match self.workspace_root.as_deref() {
-            Some(ws) => list_rules_nofollow(ws),
+            Some(ws) => list_rules_nofollow(ws, include_local_and_provisional),
             None => Ok(Vec::new()),
         }
     }

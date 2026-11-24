@@ -133,11 +133,13 @@ pub fn handle_admin_nodes(
     let store = open_store(state, session)?;
     let auth_ns = resolve_authorized_namespace(&session.bound_namespace, req.namespace.as_deref())
         .map_err(|m| ("NAMESPACE_BOLA_DENIED".to_string(), m.to_string()))?;
+    let redact_local_only_body = session.effective_egress_mode != "strictly_local";
     store
-        .list_nodes(
+        .list_nodes_scoped(
             Some(&auth_ns),
             req.epistemic_status.as_deref(),
             req.stage_status.as_deref(),
+            redact_local_only_body,
             req.limit.unwrap_or(100),
         )
         .map_err(|e| ("ADMIN_QUERY_ERROR".to_string(), e.to_string()))
@@ -148,7 +150,7 @@ pub fn handle_admin_rules(
     session: &AuthenticatedSession,
 ) -> Result<Vec<AdminRuleItem>, (String, String)> {
     open_store(state, session)?
-        .list_rules()
+        .list_rules_scoped(session.effective_egress_mode == "strictly_local")
         .map_err(|e| ("ADMIN_QUERY_ERROR".to_string(), e.to_string()))
 }
 

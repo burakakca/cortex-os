@@ -11,7 +11,6 @@
 use super::common::{resolve_cortex_home_dir, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::{
     SqlitePool, list_pending_hitl_mutations, request_hitl_mutation,
@@ -258,7 +257,7 @@ pub fn run_consolidate_cli_impl(
     stage_hitl: bool,
     emit_json: bool,
 ) -> ExitCode {
-    let origin_env = std::env::var(CORTEX_ORIGIN_TRACE_ENV).ok();
+    let origin_env = crate::ipc::peer_process::inspect_current_process_origin_trace();
     run_consolidate_cli_with_origin(
         workspace_opt,
         db_opt,

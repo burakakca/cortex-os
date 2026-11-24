@@ -322,6 +322,9 @@ pub enum RulesPackSubcommand {
         /// Explicitly opt into installing an unsigned rule pack without `_genesis/maintainers.toml` signature verification.
         #[arg(long = "allow-unsigned", conflicts_with = "require_signature")]
         allow_unsigned: bool,
+        /// Allow overwriting existing `.cortex/rules/<id>.yml` files (requires `/dev/tty` human PIN confirmation).
+        #[arg(long)]
+        force: bool,
         #[arg(long)]
         json: bool,
     },

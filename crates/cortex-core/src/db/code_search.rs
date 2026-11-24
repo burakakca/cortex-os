@@ -9,6 +9,59 @@ use crate::schema::{ScipOccurrence, ScipRelationship, ScipSymbol, Sensitivity};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static CODE_DB_WRITE_EPOCH: AtomicU64 = AtomicU64::new(1);
+
+/// Increment the in-process `cortex_code.sqlite` write epoch so `QueryLruCache` immediately
+/// invalidates cached `code_symbols` after SCIP symbol or relationship writes.
+#[inline]
+pub fn bump_code_db_write_epoch() {
+    CODE_DB_WRITE_EPOCH.fetch_add(1, Ordering::Release);
+}
+
+/// Live cache-invalidation stamp for `cortex_code.sqlite` covering external writes
+/// (`PRAGMA data_version`), in-process API writes (`CODE_DB_WRITE_EPOCH`), and direct SQL
+/// sensitivity/relationship mutations within `namespace`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct CodeDbCacheStamp {
+    pub data_version: i64,
+    pub write_epoch: u64,
+    pub total_symbols: i64,
+    pub local_only_symbols: i64,
+    pub total_rels: i64,
+}
+
+/// Query a lightweight index-backed stamp from `cortex_code.sqlite` for `QueryLruCache`.
+pub fn query_code_db_cache_stamp(
+    conn: &Connection,
+    namespace: &str,
+) -> rusqlite::Result<CodeDbCacheStamp> {
+    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
+    let write_epoch = CODE_DB_WRITE_EPOCH.load(Ordering::Acquire);
+    let total_symbols: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM scip_symbols WHERE namespace = ?1",
+        params![namespace],
+        |r| r.get(0),
+    )?;
+    let local_only_symbols: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'local_only'",
+        params![namespace],
+        |r| r.get(0),
+    )?;
+    let total_rels: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM scip_relationships WHERE namespace = ?1",
+        params![namespace],
+        |r| r.get(0),
+    )?;
+    Ok(CodeDbCacheStamp {
+        data_version,
+        write_epoch,
+        total_symbols,
+        local_only_symbols,
+        total_rels,
+    })
+}
 
 /// Additive `FTS5` virtual table and synchronization triggers for `scip_symbols`.
 pub const SCIP_SYMBOLS_FTS_DDL: &str = r#"
@@ -101,6 +154,7 @@ pub fn upsert_scip_symbol_for_namespace(
             sensitivity.as_str(),
         ],
     )?;
+    bump_code_db_write_epoch();
     Ok(())
 }
 
@@ -141,6 +195,7 @@ pub fn upsert_scip_relationship_for_namespace(
             rel.rel_kind
         ],
     )?;
+    bump_code_db_write_epoch();
     Ok(())
 }
 
@@ -209,9 +264,10 @@ fn collect_outgoing_rels(
     namespace: &str,
     file_path: &str,
     symbol: &str,
+    effective_egress: &str,
 ) -> rusqlite::Result<Vec<String>> {
     rel_stmt
-        .query_map(params![namespace, file_path, symbol], |r| {
+        .query_map(params![namespace, file_path, symbol, effective_egress], |r| {
             let rk: String = r.get(0)?;
             let df: String = r.get(1)?;
             let ds: String = r.get(2)?;
@@ -254,9 +310,16 @@ pub fn search_code_symbols(
     )?;
 
     let mut rel_stmt = conn.prepare(
-        "SELECT rel_kind, dst_file_path, dst_symbol
-         FROM scip_relationships
-         WHERE namespace = ?1 AND src_file_path = ?2 AND src_symbol = ?3
+        "SELECT r.rel_kind, r.dst_file_path, r.dst_symbol
+         FROM scip_relationships r
+         LEFT JOIN scip_symbols dst
+           ON dst.namespace = r.namespace
+          AND dst.file_path = r.dst_file_path
+          AND dst.symbol = r.dst_symbol
+         WHERE r.namespace = ?1
+           AND r.src_file_path = ?2
+           AND r.src_symbol = ?3
+           AND (?4 = 'strictly_local' OR dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
          LIMIT 8",
     )?;
 
@@ -298,7 +361,13 @@ pub fn search_code_symbols(
                 if !seen.insert((file_path.clone(), symbol.clone())) {
                     continue;
                 }
-                let rels = collect_outgoing_rels(&mut rel_stmt, namespace, &file_path, &symbol)?;
+                let rels = collect_outgoing_rels(
+                    &mut rel_stmt,
+                    namespace,
+                    &file_path,
+                    &symbol,
+                    effective_egress,
+                )?;
                 hits.push(CodeContextSymbolHit {
                     file_path,
                     symbol,
@@ -360,8 +429,13 @@ pub fn search_code_symbols(
                     if !seen.insert((file_path.clone(), symbol.clone())) {
                         continue;
                     }
-                    let rels =
-                        collect_outgoing_rels(&mut rel_stmt, namespace, &file_path, &symbol)?;
+                    let rels = collect_outgoing_rels(
+                        &mut rel_stmt,
+                        namespace,
+                        &file_path,
+                        &symbol,
+                        effective_egress,
+                    )?;
                     hits.push(CodeContextSymbolHit {
                         file_path,
                         symbol,
@@ -409,9 +483,16 @@ pub fn lookup_scip_symbol_exact_or_query(
              LIMIT ?4",
         )?;
         let mut rel_stmt = conn.prepare(
-            "SELECT rel_kind, dst_file_path, dst_symbol
-             FROM scip_relationships
-             WHERE namespace = ?1 AND src_file_path = ?2 AND src_symbol = ?3
+            "SELECT r.rel_kind, r.dst_file_path, r.dst_symbol
+             FROM scip_relationships r
+             LEFT JOIN scip_symbols dst
+               ON dst.namespace = r.namespace
+              AND dst.file_path = r.dst_file_path
+              AND dst.symbol = r.dst_symbol
+             WHERE r.namespace = ?1
+               AND r.src_file_path = ?2
+               AND r.src_symbol = ?3
+               AND (?4 = 'strictly_local' OR dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
              LIMIT 8",
         )?;
         let rows = exact_stmt.query_map(
@@ -431,7 +512,13 @@ pub fn lookup_scip_symbol_exact_or_query(
             if !seen.insert((file_path.clone(), symbol.clone())) {
                 continue;
             }
-            let rels = collect_outgoing_rels(&mut rel_stmt, namespace, &file_path, &symbol)?;
+            let rels = collect_outgoing_rels(
+                &mut rel_stmt,
+                namespace,
+                &file_path,
+                &symbol,
+                effective_egress,
+            )?;
             hits.push(CodeContextSymbolHit {
                 file_path,
                 symbol,
@@ -533,5 +620,142 @@ mod tests {
             .expect("search updated");
         assert_eq!(updated.len(), 1);
         assert_eq!(updated[0].display_name, "SnapshotRcuEngine");
+    }
+
+    #[test]
+    fn cloud_llm_hides_local_only_relationship_targets_while_strictly_local_includes_them() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-rel",
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: "src/public_gateway.rs".to_string(),
+                symbol: "rust cargo app 1.0 gateway/PublicGateway#".to_string(),
+                kind: "Struct".to_string(),
+                display_name: "PublicGateway".to_string(),
+                doc_summary: Some("Public gateway".to_string()),
+            },
+        )
+        .expect("upsert gateway");
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-rel",
+            Sensitivity::LocalOnly,
+            &ScipSymbol {
+                file_path: "src/secrets/kms_master_key.rs".to_string(),
+                symbol: "rust cargo app 1.0 secrets/load_master_kms_key().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "load_master_kms_key".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("upsert secret");
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-rel",
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: "src/logger.rs".to_string(),
+                symbol: "rust cargo app 1.0 logger/audit_log().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "audit_log".to_string(),
+                doc_summary: None,
+            },
+        )
+        .expect("upsert logger");
+
+        upsert_scip_relationship_for_namespace(
+            &conn,
+            "ns-rel",
+            &ScipRelationship {
+                src_file_path: "src/public_gateway.rs".to_string(),
+                src_symbol: "rust cargo app 1.0 gateway/PublicGateway#".to_string(),
+                dst_file_path: "src/secrets/kms_master_key.rs".to_string(),
+                dst_symbol: "rust cargo app 1.0 secrets/load_master_kms_key().".to_string(),
+                rel_kind: "CALLS".to_string(),
+            },
+        )
+        .expect("rel secret");
+        upsert_scip_relationship_for_namespace(
+            &conn,
+            "ns-rel",
+            &ScipRelationship {
+                src_file_path: "src/public_gateway.rs".to_string(),
+                src_symbol: "rust cargo app 1.0 gateway/PublicGateway#".to_string(),
+                dst_file_path: "src/logger.rs".to_string(),
+                dst_symbol: "rust cargo app 1.0 logger/audit_log().".to_string(),
+                rel_kind: "CALLS".to_string(),
+            },
+        )
+        .expect("rel logger");
+        upsert_scip_relationship_for_namespace(
+            &conn,
+            "ns-rel",
+            &ScipRelationship {
+                src_file_path: "src/public_gateway.rs".to_string(),
+                src_symbol: "rust cargo app 1.0 gateway/PublicGateway#".to_string(),
+                dst_file_path: "<external>".to_string(),
+                dst_symbol: "std::vec::Vec".to_string(),
+                rel_kind: "REFERENCES".to_string(),
+            },
+        )
+        .expect("rel ext");
+
+        let cloud_hits = search_code_symbols(&conn, "ns-rel", "cloud_llm", "PublicGateway", 4)
+            .expect("cloud search");
+        assert_eq!(cloud_hits.len(), 1);
+        assert!(
+            cloud_hits[0]
+                .outgoing_relations
+                .iter()
+                .all(|r| !r.contains("kms_master_key")),
+            "local_only dst must not leak in cloud_llm: {:?}",
+            cloud_hits[0].outgoing_relations
+        );
+        assert!(
+            cloud_hits[0]
+                .outgoing_relations
+                .iter()
+                .any(|r| r.contains("audit_log")),
+            "shareable dst should still appear"
+        );
+        assert!(
+            cloud_hits[0]
+                .outgoing_relations
+                .iter()
+                .any(|r| r.contains("<external>")),
+            "external dst should still appear"
+        );
+
+        let exact_cloud = lookup_scip_symbol_exact_or_query(
+            &conn,
+            "ns-rel",
+            "cloud_llm",
+            Some("PublicGateway"),
+            "PublicGateway",
+            4,
+        )
+        .expect("exact cloud");
+        assert_eq!(exact_cloud.len(), 1);
+        assert!(
+            exact_cloud[0]
+                .outgoing_relations
+                .iter()
+                .all(|r| !r.contains("kms_master_key"))
+        );
+
+        let local_hits = search_code_symbols(&conn, "ns-rel", "strictly_local", "PublicGateway", 4)
+            .expect("local search");
+        assert_eq!(local_hits.len(), 1);
+        assert!(
+            local_hits[0]
+                .outgoing_relations
+                .iter()
+                .any(|r| r.contains("kms_master_key")),
+            "strictly_local should retain local_only dst"
+        );
     }
 }

@@ -7,7 +7,6 @@
 use super::common::resolve_workspace_or_cwd;
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
-use crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV;
 use cortex_core::adr_registry::{
     AdrLockEntry, AdrLockfile, AdrLintReport, AdrRegistryError, MAX_ADR_FILE_BYTES,
     audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, lint_adr_markdown,
@@ -227,10 +226,8 @@ pub fn run_adr_add_impl(
     workspace: Option<PathBuf>,
     emit_json: bool,
 ) -> ExitCode {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!("SelfCorroborationForbidden: subagents cannot invoke `cortex adr add`.");
+    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex adr add") {
+        eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
     let (eff_dest, eff_lock) = match resolve_dest_and_lock(workspace, dest_dir, lockfile) {
@@ -378,10 +375,8 @@ pub fn run_adr_update_impl(
     workspace: Option<PathBuf>,
     emit_json: bool,
 ) -> ExitCode {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!("SelfCorroborationForbidden: subagents cannot invoke `cortex adr update`.");
+    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex adr update") {
+        eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
     let (eff_dest, eff_lock) = match resolve_dest_and_lock(workspace, dest_dir, lockfile) {

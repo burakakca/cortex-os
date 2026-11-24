@@ -12,7 +12,7 @@ use crate::adr::stamp_staged_adr_files_with_sig;
 use crate::cli::{AdrArgs, AdrSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
-use crate::tty_challenge::{verify_human_tty_presence_for_db, CORTEX_ORIGIN_TRACE_ENV};
+use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::record_hitl_approval;
 use cortex_core::{
@@ -91,12 +91,8 @@ fn run_adr_stamp_cli(
     workspace: Option<PathBuf>,
     explicit_db: Option<PathBuf>,
 ) -> ExitCode {
-    if std::env::var_os(CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
-    {
-        eprintln!(
-            "SelfCorroborationForbidden: CORTEX_ORIGIN_TRACE_ID is set; subagents cannot stamp ADRs."
-        );
+    if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex adr stamp") {
+        eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
     if !staged {

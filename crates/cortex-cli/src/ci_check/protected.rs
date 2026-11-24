@@ -55,43 +55,20 @@ pub fn is_pr_frontmatter_quarantine_md_path(rel_path: &str) -> bool {
     cortex_core::governance_paths::is_pr_frontmatter_quarantine_md_path(rel_path)
 }
 
-/// Detect `epistemic_status: HUMAN_VERIFIED` inside YAML frontmatter (`--- ... ---`) of a `.md` file.
+/// Detect elevated `epistemic_status` (`HUMAN_VERIFIED` or `CONSTITUTIONAL`) inside YAML
+/// frontmatter of a `.md` file using `cortex_core::parse_markdown_adr` (SSOT parity with
+/// `md_sync` / `yaml_lite`). Fails closed (`true`) when frontmatter fails to parse.
 pub fn markdown_asserts_human_verified(markdown_text: &str) -> bool {
-    let mut lines = markdown_text.lines();
-    let Some(first) = lines.next() else {
-        return false;
-    };
-    if first.trim() == "---" {
-        for line in lines {
-            let trimmed = line.trim();
-            if trimmed == "---" || trimmed == "..." {
-                break;
-            }
-            if line_declares_human_verified(trimmed) {
-                return true;
-            }
-        }
-        false
-    } else {
-        markdown_text
-            .lines()
-            .take(64)
-            .any(|l| line_declares_human_verified(l.trim_start()))
+    match cortex_core::parse_markdown_adr(markdown_text) {
+        Ok(parsed) => matches!(
+            parsed.frontmatter.epistemic_status,
+            Some(
+                cortex_core::EpistemicStatus::HumanVerified
+                    | cortex_core::EpistemicStatus::Constitutional
+            )
+        ),
+        Err(_) => true,
     }
-}
-
-fn line_declares_human_verified(trimmed: &str) -> bool {
-    let Some(rest) = trimmed.strip_prefix("epistemic_status:") else {
-        return false;
-    };
-    let val = rest
-        .split('#')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .trim_matches('"')
-        .trim_matches('\'');
-    val == "HUMAN_VERIFIED"
 }
 
 pub(crate) fn read_nofollow_utf8_file(path: &Path, max_bytes: usize) -> Result<String, (u8, String)> {

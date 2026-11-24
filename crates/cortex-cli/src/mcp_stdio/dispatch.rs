@@ -94,16 +94,34 @@ pub fn resolve_request_origin_trace_id(
     {
         return Ok(Some(env_id.to_string()));
     }
-    let meta_id = params
-        .pointer("/_meta/origin_trace_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let arg_id = args
-        .get("origin_trace_id")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
+    let meta_id = match params.pointer("/_meta/origin_trace_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => {
+            return Err("PermissionDenied: _meta.origin_trace_id must be a string".to_string());
+        }
+    };
+    let arg_id = match args.get("origin_trace_id") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed)
+            }
+        }
+        Some(_) => {
+            return Err("PermissionDenied: arguments.origin_trace_id must be a string".to_string());
+        }
+    };
     match (meta_id, arg_id) {
         (Some(m), Some(a)) if m != a => Err(format!(
             "PermissionDenied: conflicting origin_trace_id between _meta (`{m}`) and arguments (`{a}`)"

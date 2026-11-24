@@ -301,13 +301,10 @@ pub fn validate_and_stage_rule_bundle(
     workspace_root: &Path,
     bundle: &DualAgentRuleBundle,
 ) -> Result<RuleSynthesisReport, String> {
-    if std::env::var_os(crate::tty_challenge::CORTEX_ORIGIN_TRACE_ENV)
-        .is_some_and(|v| !v.to_string_lossy().trim().is_empty())
+    if let Err(msg) =
+        crate::ipc::peer_process::ensure_human_non_subagent_process("validate_and_stage_rule_bundle")
     {
-        return Err(
-            "POLICY_TAMPER_DETECTED: SelfCorroborationForbidden: subagent sessions cannot stage synthesized rules"
-                .to_string(),
-        );
+        return Err(format!("POLICY_TAMPER_DETECTED: {msg}"));
     }
     let mut report = validate_dual_agent_rule_bundle(bundle);
     if !report.accepted {
