@@ -78,11 +78,11 @@ Use two terminal tabs:
 
 ### 0.1 Install the Canonical Release Binary (`DOC-11` Shadowing-Free)
 
-Install a single canonical `cortex` binary into `~/.cargo/bin` so `cortex doctor` (`DOC-11` PATH Binary Shadowing) reports `status: "ok"` with zero shadowing warnings:
+Install a single canonical `cortex` binary into `~/.cargo/bin` so `cortex doctor` (`DOC-11` PATH Binary Shadowing) reports `status: "ok"` with zero shadowing warnings (the repo's `rust-toolchain.toml` automatically pins Rust `1.100.0`):
 
 ```bash
 cd /Users/burakakca/Documents/work/cortex-os
-cargo +1.100.0 install --path crates/cortex-cli --force
+cargo install --path crates/cortex-cli --force
 ```
 
 > [!NOTE]
@@ -698,7 +698,7 @@ rm -rf ~/.gemini/antigravity-cli/cortex-demo-lab
 > **Subagent Sandbox Runner (`--runner srt` vs. `unsafe-direct-test`):**
 > Release builds of `cortex` enforce sandboxed subagent execution via **`--runner srt`** (default production runner when `srt` is installed; validated against `profiles/.srt-settings.json` by `cortex doctor` `DOC-07`) or `--runner container-use`. Host-only `--runner direct-test` is intentionally disabled in release binaries; if you want to run Experiment 8F or Experiment 9 #5 locally without `srt` or `container-use` installed, build a dedicated lab binary with:
 > ```bash
-> cargo +1.100.0 build --manifest-path /Users/burakakca/Documents/work/cortex-os/Cargo.toml -p cortex-cli --features unsafe-direct-test
+> cargo build --manifest-path /Users/burakakca/Documents/work/cortex-os/Cargo.toml -p cortex-cli --features unsafe-direct-test
 > ```
 > and invoke `/Users/burakakca/Documents/work/cortex-os/target/debug/cortex orchestrate --runner direct-test ...`.
 
