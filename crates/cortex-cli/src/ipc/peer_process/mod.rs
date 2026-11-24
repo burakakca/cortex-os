@@ -162,4 +162,22 @@ mod tests {
         assert!(verify_privileged_human_peer(&PeerCredentials { uid: current_euid(), pid: Some(i32::MAX as u32) }, None).is_err());
         assert_eq!(inspect_peer_process_origin_trace(std::process::id()), PeerTraceInspection::Clean);
     }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_short_bsdinfo_reads_root_boundary_and_self_without_eperm() {
+        let (launchd_ppid, launchd_uid) = ancestry::read_macos_proc_info(1)
+            .expect("PROC_PIDT_SHORTBSDINFO must inspect root PID 1 without EPERM");
+        assert_eq!(launchd_ppid, 0);
+        assert_eq!(launchd_uid, 0);
+
+        let (self_ppid, self_uid) = ancestry::read_macos_proc_info(std::process::id())
+            .expect("PROC_PIDT_SHORTBSDINFO must inspect self PID");
+        assert!(self_ppid > 0);
+        assert_eq!(self_uid, current_euid());
+
+        let missing = ancestry::read_macos_proc_info(i32::MAX as u32)
+            .expect_err("non-existent PID must fail closed");
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+    }
 }

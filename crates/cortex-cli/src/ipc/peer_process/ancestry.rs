@@ -81,31 +81,36 @@ pub(crate) fn parse_linux_proc_stat_ppid(stat_content: &str) -> Option<u32> {
 }
 
 #[cfg(target_os = "macos")]
-fn read_macos_proc_info(pid: u32) -> io::Result<(u32, u32)> {
+pub(crate) fn read_macos_proc_info(pid: u32) -> io::Result<(u32, u32)> {
     let pid_i32 = i32::try_from(pid)
         .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PID exceeds pid_t range"))?;
-    // SAFETY: `proc_bsdinfo` is plain-old-data; zeroed initialization is valid.
-    let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
-    let buf_size = std::mem::size_of::<libc::proc_bsdinfo>() as libc::c_int;
-    // SAFETY: `proc_pidinfo` writes at most `buf_size` bytes into `info` for `PROC_PIDTBSDINFO`.
+    // SAFETY: `proc_bsdshortinfo` is plain-old-data; zeroed initialization is valid.
+    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
+    let buf_size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
+    // SAFETY: `proc_pidinfo` writes at most `buf_size` bytes into `info` for `PROC_PIDT_SHORTBSDINFO`.
     let rc = unsafe {
         libc::proc_pidinfo(
             pid_i32,
-            libc::PROC_PIDTBSDINFO,
+            libc::PROC_PIDT_SHORTBSDINFO,
             0,
-            (&mut info as *mut libc::proc_bsdinfo).cast::<libc::c_void>(),
+            (&mut info as *mut libc::proc_bsdshortinfo).cast::<libc::c_void>(),
             buf_size,
         )
     };
     if rc <= 0 || rc < buf_size {
         let err = io::Error::last_os_error();
-        return Err(if err.raw_os_error() == Some(0) {
+        return Err(if matches!(err.raw_os_error(), Some(0) | Some(libc::ESRCH)) {
             io::Error::new(io::ErrorKind::NotFound, "process not found in proc_pidinfo")
         } else {
             err
         });
     }
-    Ok((info.pbi_ppid, info.pbi_uid))
+    let owner_uid = if info.pbsi_uid == 0 || info.pbsi_svuid == 0 {
+        0
+    } else {
+        info.pbsi_uid
+    };
+    Ok((info.pbsi_ppid, owner_uid))
 }
 
 #[cfg(target_os = "macos")]
@@ -236,11 +241,9 @@ pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
             }
 
             #[cfg(target_os = "macos")]
-            let (info_res, env_res) =
-                (read_macos_proc_info(cur_pid), read_macos_procargs2_env(cur_pid));
+            let info_res = read_macos_proc_info(cur_pid);
             #[cfg(target_os = "linux")]
-            let (info_res, env_res) =
-                (read_linux_proc_info(cur_pid), read_linux_proc_environ(cur_pid));
+            let info_res = read_linux_proc_info(cur_pid);
 
             let (ppid, uid) = match info_res {
                 Ok(pair) => pair,
@@ -250,10 +253,16 @@ pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
                     ));
                 }
             };
-            if hop > 0 && uid != expected_uid {
+            if hop > 0 && expected_uid != 0 && uid != expected_uid {
                 reached_verified_root = true;
                 break;
             }
+
+            #[cfg(target_os = "macos")]
+            let env_res = read_macos_procargs2_env(cur_pid);
+            #[cfg(target_os = "linux")]
+            let env_res = read_linux_proc_environ(cur_pid);
+
             match env_res {
                 Ok(Some(trace)) => return PeerTraceInspection::FoundTrace(trace),
                 Ok(None) => {}
