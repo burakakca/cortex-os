@@ -83,14 +83,24 @@ jobs:
           git archive "$MERGE_BASE" >/dev/null
           git archive "$HEAD_SHA" >/dev/null
 
-          # Materialize clean read-only --base policy tree outside writable workspace
+          # Materialize clean read-only --base policy tree outside writable workspace (`#11`, `#56`)
+          if [ -L .cortex-ci-tmp ] || [ -L .cortex-ci-tmp/base-policy ]; then
+            echo "::error::POLICY_TAMPER_DETECTED: symlinked .cortex-ci-tmp directory" >&2
+            exit 78
+          fi
+          chmod -R u+w .cortex-ci-tmp/base-policy 2>/dev/null || true
+          rm -rf .cortex-ci-tmp/base-policy
           mkdir -p .cortex-ci-tmp/base-policy
+          if git ls-tree -r "$MERGE_BASE" -- .cortex _cortex _genesis | grep -Eq '^120000 '; then
+            echo "::error::POLICY_TAMPER_DETECTED: symlinked policy entry in MERGE_BASE" >&2
+            exit 78
+          fi
           for policy_path in .cortex/rules _cortex/decisions _genesis/constitution.yaml; do
             if git cat-file -e "${MERGE_BASE}:${policy_path}" 2>/dev/null; then
-              git archive "$MERGE_BASE" "$policy_path" | tar -x -C .cortex-ci-tmp/base-policy
+              git archive "$MERGE_BASE" "$policy_path" | tar --no-same-owner --no-same-permissions -x -C .cortex-ci-tmp/base-policy
             fi
           done
-
+          chmod -R a-w .cortex-ci-tmp/base-policy
           # Immediately scrub persisted GitHub auth headers before any container or PR code runs
           git config --local --unset-all http.https://github.com/.extraheader || true
 
@@ -104,46 +114,42 @@ jobs:
           HEAD_SHA="${{ steps.git_endpoints.outputs.head_sha }}"
 
           TAMPER_FILES="$(git -c core.quotePath=false diff --name-only "$BASE_SHA" "$HEAD_SHA" -- \
-            '.cortex/rules/**' \
-            '_cortex/decisions/**' \
-            '_genesis/**' \
-            '.agents/**' \
-            '**/.agents/**' \
-            '.agent/**' \
-            '**/.agent/**' \
-            '_agents/**' \
-            '**/_agents/**' \
-            '_agent/**' \
-            '**/_agent/**' \
-            '.antigravity-plugin/**' \
-            '**/.antigravity-plugin/**' \
-            '.gemini-plugin/**' \
-            '**/.gemini-plugin/**' \
-            '.claude-plugin/**' \
-            '**/.claude-plugin/**' \
-            'gemini-extension.json' \
-            '**/gemini-extension.json' \
-            'GEMINI.md' \
-            '**/GEMINI.md' \
-            'AGENTS.md' \
-            '**/AGENTS.md' \
-            '.claude/**' \
-            '**/.claude/**' \
-            '.cursor/**' \
-            '**/.cursor/**' \
-            '.github/workflows/**' \
-            '.srt-settings.json' \
-            '**/.srt-settings.json' \
-            'profiles/**' \
-            'scripts/**' \
-            '.cortex-pack/**' \
-            'toolchains/**' \
-            'toolchains.lock.json' \
-            '.container-use/**' \
-            '.env' \
-            '.env.*' \
-            '**/.env' \
-            '**/.env.*' || true)"
+            ':(icase).cortex' ':(icase).cortex/**' ':(icase)**/.cortex' ':(icase)**/.cortex/**' \
+            ':(icase)_cortex' ':(icase)_cortex/**' ':(icase)**/_cortex' ':(icase)**/_cortex/**' \
+            ':(icase)_genesis' ':(icase)_genesis/**' ':(icase)**/_genesis' ':(icase)**/_genesis/**' \
+            ':(icase).agents' ':(icase).agents/**' ':(icase)**/.agents' ':(icase)**/.agents/**' \
+            ':(icase).agent' ':(icase).agent/**' ':(icase)**/.agent' ':(icase)**/.agent/**' \
+            ':(icase)_agents' ':(icase)_agents/**' ':(icase)**/_agents' ':(icase)**/_agents/**' \
+            ':(icase)_agent' ':(icase)_agent/**' ':(icase)**/_agent' ':(icase)**/_agent/**' \
+            ':(icase).antigravity-plugin' ':(icase).antigravity-plugin/**' ':(icase)**/.antigravity-plugin' ':(icase)**/.antigravity-plugin/**' \
+            ':(icase).gemini-plugin' ':(icase).gemini-plugin/**' ':(icase)**/.gemini-plugin' ':(icase)**/.gemini-plugin/**' \
+            ':(icase).claude-plugin' ':(icase).claude-plugin/**' ':(icase)**/.claude-plugin' ':(icase)**/.claude-plugin/**' \
+            ':(icase).gemini' ':(icase).gemini/**' ':(icase)**/.gemini' ':(icase)**/.gemini/**' \
+            ':(icase)gemini-extension.json' ':(icase)**/gemini-extension.json' \
+            ':(icase)GEMINI.md' ':(icase)**/GEMINI.md' \
+            ':(icase)AGENTS.md' ':(icase)**/AGENTS.md' \
+            ':(icase)CLAUDE.md' ':(icase)**/CLAUDE.md' \
+            ':(icase).mcp.json' ':(icase)**/.mcp.json' \
+            ':(icase).claude' ':(icase).claude/**' ':(icase)**/.claude' ':(icase)**/.claude/**' \
+            ':(icase).cursor' ':(icase).cursor/**' ':(icase)**/.cursor' ':(icase)**/.cursor/**' \
+            ':(icase).opencode' ':(icase).opencode/**' ':(icase)**/.opencode' ':(icase)**/.opencode/**' \
+            ':(icase)opencode.json' ':(icase)**/opencode.json' \
+            ':(icase)opencode.jsonc' ':(icase)**/opencode.jsonc' \
+            ':(icase).pi' ':(icase).pi/**' ':(icase)**/.pi' ':(icase)**/.pi/**' \
+            ':(icase).github/workflows' ':(icase).github/workflows/**' \
+            ':(icase).srt-settings.json' ':(icase)**/.srt-settings.json' \
+            ':(icase)profiles' ':(icase)profiles/**' \
+            ':(icase)scripts' ':(icase)scripts/**' \
+            ':(icase).cortex-pack' ':(icase).cortex-pack/**' ':(icase)**/.cortex-pack' ':(icase)**/.cortex-pack/**' ':(icase)*.cortex-pack' ':(icase)**/*.cortex-pack' \
+            ':(icase)toolchains' ':(icase)toolchains/**' \
+            ':(icase)toolchains.lock.json' ':(icase)**/toolchains.lock.json' \
+            ':(icase)policy.lock.json' ':(icase)**/policy.lock.json' \
+            ':(icase).container-use' ':(icase).container-use/**' \
+            ':(icase).env' ':(icase).env.*' ':(icase)**/.env' ':(icase)**/.env.*' \
+            ':(exclude,icase).env.example' ':(exclude,icase)**/.env.example' \
+            ':(exclude,icase).env.sample' ':(exclude,icase)**/.env.sample' \
+            ':(exclude,icase).env.template' ':(exclude,icase)**/.env.template' \
+            ':(exclude,icase).env.dist' ':(exclude,icase)**/.env.dist' || true)"
 
           if [ -n "$TAMPER_FILES" ] && [ "${HAS_POLICY_APPROVAL}" != "true" ]; then
             echo "::error::POLICY_TAMPER_DETECTED: Protected policy/workflow/sandbox paths modified without CODEOWNERS + 'cortex:policy-approved' label:"
@@ -159,35 +165,25 @@ jobs:
                 echo "::warning file=${md_file}::External PR frontmatter HUMAN_VERIFIED downgraded to PROVISIONAL quarantine"
               fi
             fi
-          done < <(git -c core.quotePath=false diff -z --name-only "$BASE_SHA" "$HEAD_SHA" -- '_cortex/decisions/*.md' 'docs/adr/*.md' || true)
+          done < <(git -c core.quotePath=false diff -z --name-only "$BASE_SHA" "$HEAD_SHA" -- ':(icase)_cortex/decisions/**/*.md' ':(icase)docs/adr/**/*.md' || true)
 
-      - name: Enforce Suppression Comment Diff Gate (SUPPRESSION_BYPASS_REQUIRES_APPROVAL)
+      - name: Run Stateless Tier 1 AST Gate (--network=none --read-only, --no-ignore)
         shell: bash
         env:
+          HAS_POLICY_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
           HAS_SUPPRESSION_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
           HEAD_SHA="${{ steps.git_endpoints.outputs.head_sha }}"
-
-          ADDED_SUPPRESSIONS="$(git -c core.quotePath=false diff -U0 "$BASE_SHA" "$HEAD_SHA" -- . ':!.cortex-ci-tmp/**' ':!.cortex-ci-out/**' \
-            | grep -Ev '^\+\+\+ ' \
-            | grep -E '^\+' \
-            | grep -En '(cortex-ignore|ast-grep-ignore)' || true)"
-
-          if [ -n "$ADDED_SUPPRESSIONS" ] && [ "${HAS_SUPPRESSION_APPROVAL}" != "true" ]; then
-            echo "::error::SUPPRESSION_BYPASS_REQUIRES_APPROVAL: Newly added suppression comments detected in PR diff:"
-            echo "$ADDED_SUPPRESSIONS"
-            exit 79
-          fi
-
-      - name: Run Stateless Tier 1 AST Gate (--network=none --read-only, --no-ignore)
-        shell: bash
-        run: |
-          set -euo pipefail
-          BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
-          HEAD_SHA="${{ steps.git_endpoints.outputs.head_sha }}"
           mkdir -p .cortex-ci-out
+          APPROVAL_FLAGS=()
+          if [ "${HAS_POLICY_APPROVAL}" = "true" ]; then
+            APPROVAL_FLAGS+=(--policy-approved)
+          fi
+          if [ "${HAS_SUPPRESSION_APPROVAL}" = "true" ]; then
+            APPROVAL_FLAGS+=(--suppression-approved)
+          fi
 
           # Enforce stateless offline analysis: base policies mounted :ro, output owned by runner UID/GID, no network
           docker run --rm \
@@ -214,8 +210,8 @@ jobs:
               --min-ast-nodes 15 \
               --min-normalized-tokens 25 \
               --no-ignore \
+              ${APPROVAL_FLAGS[@]+"${APPROVAL_FLAGS[@]}"} \
               --sarif-out /out/cortex-tier1.sarif
-
       - name: Upload Tier 1 SARIF Results
         if: always() && hashFiles('.cortex-ci-out/cortex-tier1.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3
@@ -248,6 +244,8 @@ jobs:
         run: |
           set -euo pipefail
           TIER2_TMP="${RUNNER_TEMP}/cortex-tier2"
+          chmod -R u+w "${TIER2_TMP}/base-policy" 2>/dev/null || true
+          rm -rf "${TIER2_TMP}"
           mkdir -p "${TIER2_TMP}"/{base,head,out-base,out-head,cache,base-policy}
           mkdir -p .cortex-tier2-out
 
@@ -255,14 +253,18 @@ jobs:
           git worktree add --detach "${TIER2_TMP}/head" "$HEAD_SHA"
 
           # Materialize base policy and trusted sandbox runner STRICTLY from BASE_SHA (never untrusted PR HEAD)
+          if git ls-tree -r "$BASE_SHA" -- .cortex _cortex _genesis scripts/cortex-scip-linux-sandbox.sh | grep -Eq '^120000 '; then
+            echo "::error::POLICY_TAMPER_DETECTED: symlinked policy or SCIP sandbox script in BASE_SHA" >&2
+            exit 78
+          fi
           for policy_path in .cortex/rules _cortex/decisions _genesis/constitution.yaml; do
             if git cat-file -e "${BASE_SHA}:${policy_path}" 2>/dev/null; then
-              git archive "$BASE_SHA" "$policy_path" | tar -x -C "${TIER2_TMP}/base-policy"
+              git archive "$BASE_SHA" "$policy_path" | tar --no-same-owner --no-same-permissions -x -C "${TIER2_TMP}/base-policy"
             fi
           done
+          chmod -R a-w "${TIER2_TMP}/base-policy"
           git show "${BASE_SHA}:scripts/cortex-scip-linux-sandbox.sh" > "${TIER2_TMP}/trusted-scip-sandbox.sh"
           chmod 0700 "${TIER2_TMP}/trusted-scip-sandbox.sh"
-
           # Immediately scrub persisted GitHub auth headers BEFORE any dependency fetch / build hooks
           git config --local --unset-all http.https://github.com/.extraheader || true
 
@@ -302,12 +304,22 @@ jobs:
 
       - name: Run Stateless Tier 2 SCIP Gate (--base-scip & --head-scip)
         shell: bash
+        env:
+          HAS_POLICY_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_SUPPRESSION_APPROVAL: ${{ contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ needs.tier1-ast-gate.outputs.base_sha }}"
           HEAD_SHA="${{ needs.tier1-ast-gate.outputs.head_sha }}"
           TIER2_TMP="${RUNNER_TEMP}/cortex-tier2"
           mkdir -p .cortex-tier2-out
+          APPROVAL_FLAGS=()
+          if [ "${HAS_POLICY_APPROVAL}" = "true" ]; then
+            APPROVAL_FLAGS+=(--policy-approved)
+          fi
+          if [ "${HAS_SUPPRESSION_APPROVAL}" = "true" ]; then
+            APPROVAL_FLAGS+=(--suppression-approved)
+          fi
 
           docker run --rm \
             --network=none \
@@ -331,8 +343,8 @@ jobs:
               --base-scip /scip/base.scip \
               --head-scip /scip/head.scip \
               --no-ignore \
+              ${APPROVAL_FLAGS[@]+"${APPROVAL_FLAGS[@]}"} \
               --sarif-out /out/cortex-tier2.sarif
-
       - name: Upload Tier 2 SARIF Results
         if: always() && hashFiles('.cortex-tier2-out/cortex-tier2.sarif') != ''
         uses: github/codeql-action/upload-sarif@v3

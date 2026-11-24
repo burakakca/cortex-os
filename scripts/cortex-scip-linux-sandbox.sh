@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# File: scripts/cortex-scip-linux-sandbox.sh
+# Embedded canonical Linux bwrap SCIP sandbox wrapper (`#34`, `#70`)
 set -euo pipefail
 
 CI_EPHEMERAL=0
@@ -44,6 +44,10 @@ done
 WORKTREE_ABS="$(cd "$WORKTREE" && pwd -P)"
 mkdir -p "$(dirname "$SCIP_OUT")"
 SCIP_OUT_ABS="$(cd "$(dirname "$SCIP_OUT")" && pwd -P)/$(basename "$SCIP_OUT")"
+if [ -L "${SCIP_OUT_ABS}" ]; then
+  echo "POLICY_TAMPER_DETECTED: refusing symlink SCIP output destination ${SCIP_OUT_ABS}" >&2
+  exit 78
+fi
 if [ -n "$TARGET_CACHE_RW" ]; then
   mkdir -p "$TARGET_CACHE_RW"
   TARGET_CACHE_RW="$(cd "$TARGET_CACHE_RW" && pwd -P)"
@@ -94,24 +98,89 @@ trap cleanup EXIT
 mkdir -p "${OUT_DIR}" "${CARGO_UPPER}" "${CARGO_WORK}" "${PNPM_UPPER}" "${PNPM_WORK}" \
   "${PROBE_SRC}" "${PROBE_UPPER}" "${PROBE_WORK}" "${CACHE_RO_MNT}" "${PNPM_RO_MNT}"
 
-build_extra_home_tmpfs() {
-  EXTRA_HOME_TMPFS=()
-  case "${HOME:-}" in
-    ""|"/"|"/home"|"/home/"*|"/root"|"/root/"*|"/tmp"|"/tmp/"*) ;;
+add_tmpfs_mask_if_external() {
+  local p="$1"
+  case "${p}" in
+    ""|"/"|"/home"|"/home/"*|"/root"|"/root/"*|"/tmp"|"/tmp/"*) return 0 ;;
     *)
-      if [ -d "${HOME}" ]; then
-        EXTRA_HOME_TMPFS+=(--tmpfs "$HOME")
+      if [ -d "${p}" ]; then
+        EXTRA_MASK_TMPFS+=(--tmpfs "${p}")
       fi
       ;;
   esac
 }
-build_extra_home_tmpfs
 
-# Prefer bwrap + --unshare-net + empty --tmpfs /home & "$HOME" (hides ~/.ssh, ~/.aws, ~/.gemini, ~/.cortex)
+build_extra_mask_tmpfs() {
+  EXTRA_MASK_TMPFS=()
+  add_tmpfs_mask_if_external "${HOME:-}"
+  add_tmpfs_mask_if_external "${CORTEX_HOME:-}"
+  if [ -n "${HOME:-}" ]; then
+    add_tmpfs_mask_if_external "${HOME}/.config/opencode"
+    add_tmpfs_mask_if_external "${HOME}/.pi"
+    add_tmpfs_mask_if_external "${HOME}/.gemini"
+    add_tmpfs_mask_if_external "${HOME}/.cortex"
+  fi
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    add_tmpfs_mask_if_external "${XDG_CONFIG_HOME}/opencode"
+  fi
+}
+build_extra_mask_tmpfs
+
+SAFE_SANDBOX_PATH="/usr/local/bin:/usr/bin:/bin"
+if [ -n "${CORTEX_HOME:-}" ] && [ -d "${CORTEX_HOME}/toolchains" ]; then
+  TOOLCHAINS_RO="${CORTEX_HOME}/toolchains"
+elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.cortex/toolchains" ]; then
+  TOOLCHAINS_RO="${HOME}/.cortex/toolchains"
+else
+  TOOLCHAINS_RO=""
+fi
+
+run_bwrap_common() {
+  local cache_bind_args=("$@")
+  local target_in_sandbox="/tmp/scip-target"
+  if [ -n "${TARGET_CACHE_RW}" ]; then
+    target_in_sandbox="/scip-target"
+  fi
+  local toolchains_args=()
+  local sandbox_path="${SAFE_SANDBOX_PATH}"
+  if [ -n "${TOOLCHAINS_RO}" ]; then
+    toolchains_args=(--ro-bind "${TOOLCHAINS_RO}" /opt/cortex-toolchains)
+    sandbox_path="/opt/cortex-toolchains:${SAFE_SANDBOX_PATH}"
+  fi
+
+  bwrap \
+    --unshare-all \
+    --unshare-net \
+    --die-with-parent \
+    --clearenv \
+    --ro-bind / / \
+    --tmpfs /home \
+    --tmpfs /root \
+    --tmpfs /tmp \
+    ${EXTRA_MASK_TMPFS[@]+"${EXTRA_MASK_TMPFS[@]}"} \
+    --dir /home/cortex \
+    --proc /proc \
+    --dev /dev \
+    --ro-bind "${WORKTREE_ABS}" /workspace \
+    ${toolchains_args[@]+"${toolchains_args[@]}"} \
+    ${cache_bind_args[@]+"${cache_bind_args[@]}"} \
+    --bind "${OUT_DIR}" /out \
+    --setenv PATH "${sandbox_path}" \
+    --setenv TMPDIR /tmp \
+    --setenv LANG "${LANG:-C.UTF-8}" \
+    --setenv HOME /home/cortex \
+    --setenv CARGO_HOME /home/cortex/.cargo \
+    --setenv PNPM_HOME /home/cortex/.local/share/pnpm \
+    --setenv CARGO_TARGET_DIR "${target_in_sandbox}" \
+    --setenv CARGO_NET_OFFLINE "$([ "$OFFLINE" -eq 1 ] && echo true || echo false)" \
+    --setenv NODE_OPTIONS "${NODE_OPTIONS:---max-old-space-size=8192}" \
+    --chdir /workspace \
+    /bin/sh -c "${RUN_CMD}"
+}
+
 run_bwrap_kernel_overlay() {
   command -v bwrap >/dev/null 2>&1 || return 1
-  # Verify both unprivileged userns and bwrap --overlay work cleanly in a throwaway probe
-  bwrap --unshare-all --unshare-net --ro-bind / / --tmpfs /home \
+  bwrap --unshare-all --unshare-net --clearenv --ro-bind / / --tmpfs /home \
     --dir /home/probe --overlay-src "${PROBE_SRC}" --overlay "${PROBE_UPPER}" "${PROBE_WORK}" /home/probe/ov \
     /bin/true >/dev/null 2>&1 || return 1
 
@@ -122,35 +191,10 @@ run_bwrap_kernel_overlay() {
   if [ -d "${PNPM_STORE_RO}" ]; then
     cache_bind_args+=(--overlay-src "${PNPM_STORE_RO}" --overlay "${PNPM_UPPER}" "${PNPM_WORK}" /home/cortex/.local/share/pnpm/store)
   fi
-  local target_in_sandbox="/tmp/scip-target"
   if [ -n "${TARGET_CACHE_RW}" ]; then
     cache_bind_args+=(--bind "${TARGET_CACHE_RW}" /scip-target)
-    target_in_sandbox="/scip-target"
   fi
-
-  bwrap \
-    --unshare-all \
-    --unshare-net \
-    --die-with-parent \
-    --ro-bind / / \
-    --tmpfs /home \
-    --tmpfs /root \
-    --tmpfs /tmp \
-    ${EXTRA_HOME_TMPFS[@]+"${EXTRA_HOME_TMPFS[@]}"} \
-    --dir /home/cortex \
-    --proc /proc \
-    --dev /dev \
-    --ro-bind "${WORKTREE_ABS}" /workspace \
-    ${cache_bind_args[@]+"${cache_bind_args[@]}"} \
-    --bind "${OUT_DIR}" /out \
-    --setenv HOME /home/cortex \
-    --setenv CARGO_HOME /home/cortex/.cargo \
-    --setenv PNPM_HOME /home/cortex/.local/share/pnpm \
-    --setenv CARGO_TARGET_DIR "${target_in_sandbox}" \
-    --setenv CARGO_NET_OFFLINE "$([ "$OFFLINE" -eq 1 ] && echo true || echo false)" \
-    --setenv NODE_OPTIONS "${NODE_OPTIONS:---max-old-space-size=8192}" \
-    --chdir /workspace \
-    /bin/sh -c "${RUN_CMD}"
+  run_bwrap_common "${cache_bind_args[@]}"
 }
 
 run_fuse_overlay_bwrap() {
@@ -168,35 +212,10 @@ run_fuse_overlay_bwrap() {
     fuse-overlayfs -o "lowerdir=${PNPM_STORE_RO},upperdir=${PNPM_UPPER},workdir=${PNPM_WORK}" "${PNPM_RO_MNT}" || return 1
     cache_bind_args+=(--bind "${PNPM_RO_MNT}" /home/cortex/.local/share/pnpm/store)
   fi
-  local target_in_sandbox="/tmp/scip-target"
   if [ -n "${TARGET_CACHE_RW}" ]; then
     cache_bind_args+=(--bind "${TARGET_CACHE_RW}" /scip-target)
-    target_in_sandbox="/scip-target"
   fi
-
-  bwrap \
-    --unshare-all \
-    --unshare-net \
-    --die-with-parent \
-    --ro-bind / / \
-    --tmpfs /home \
-    --tmpfs /root \
-    --tmpfs /tmp \
-    ${EXTRA_HOME_TMPFS[@]+"${EXTRA_HOME_TMPFS[@]}"} \
-    --dir /home/cortex \
-    --proc /proc \
-    --dev /dev \
-    --ro-bind "${WORKTREE_ABS}" /workspace \
-    ${cache_bind_args[@]+"${cache_bind_args[@]}"} \
-    --bind "${OUT_DIR}" /out \
-    --setenv HOME /home/cortex \
-    --setenv CARGO_HOME /home/cortex/.cargo \
-    --setenv PNPM_HOME /home/cortex/.local/share/pnpm \
-    --setenv CARGO_TARGET_DIR "${target_in_sandbox}" \
-    --setenv CARGO_NET_OFFLINE "$([ "$OFFLINE" -eq 1 ] && echo true || echo false)" \
-    --setenv NODE_OPTIONS "${NODE_OPTIONS:---max-old-space-size=8192}" \
-    --chdir /workspace \
-    /bin/sh -c "${RUN_CMD}"
+  run_bwrap_common "${cache_bind_args[@]}"
 }
 
 if run_bwrap_kernel_overlay; then
@@ -204,10 +223,8 @@ if run_bwrap_kernel_overlay; then
 elif run_fuse_overlay_bwrap; then
   :
 elif [ "${CI:-false}" = "true" ] && [ "${CI_EPHEMERAL}" -eq 1 ]; then
-  # Tier-3 fallback inside CI containers where userns overlay & /dev/fuse are blocked:
-  # NEVER run untrusted PR indexers bare on the runner VM; enforce offline container isolation.
   if [ "${OFFLINE}" -ne 1 ]; then
-    echo "CORTEX_ERR_SANDBOX_UNAVAILABLE: --ci-ephemeral requires --offline to avoid network calls during untrusted SCIP execution" >&2
+    echo "CORTEX_ERR_SANDBOX_UNAVAILABLE: --ci-ephemeral requires --offline" >&2
     exit 77
   fi
   if ! command -v docker >/dev/null 2>&1; then
@@ -245,11 +262,18 @@ elif [ "${CI:-false}" = "true" ] && [ "${CI_EPHEMERAL}" -eq 1 ]; then
     "${CORTEX_SCIP_IMAGE:-ghcr.io/cortex-os/cortex-scip-toolchains:v3.3.0}" \
     /bin/sh -c "${RUN_CMD}"
 else
-  # Fail-closed on developer workstations (never risk poisoning host ~/.cargo or ~/.cortex)
   echo "CORTEX_ERR_SANDBOX_UNAVAILABLE: Both kernel OverlayFS/bwrap and /dev/fuse fuse-overlayfs failed." >&2
   echo "Run 'cortex doctor' for Ubuntu 24.04 AppArmor profile / uidmap setup instructions." >&2
   exit 77
 fi
 
-cp "${OUT_DIR}/index.scip" "${SCIP_OUT_ABS}"
+if [ -L "${OUT_DIR}/index.scip" ] || [ ! -f "${OUT_DIR}/index.scip" ]; then
+  echo "POLICY_TAMPER_DETECTED: refusing symlink or non-regular SCIP output in sandbox" >&2
+  exit 78
+fi
+if [ -L "${SCIP_OUT_ABS}" ]; then
+  echo "POLICY_TAMPER_DETECTED: refusing symlink SCIP destination ${SCIP_OUT_ABS}" >&2
+  exit 78
+fi
+cp -P "${OUT_DIR}/index.scip" "${SCIP_OUT_ABS}"
 echo "OK: SCIP artifact written to ${SCIP_OUT_ABS}"
