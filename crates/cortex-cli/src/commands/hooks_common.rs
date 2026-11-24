@@ -258,20 +258,26 @@ pub fn fetch_hook_recall_xml_with_epoch(
         .await
     });
     match ipc_outcome {
-        Ok(Ok(Ok(out)))
-            if out.matched_nodes > 0 || out.revoked_count > 0 || out.code_symbols_count > 0 =>
-        {
-            Some(out.xml_context)
-        }
+        Ok(Ok(Ok(out))) => extract_non_empty_recall_xml(out),
         Ok(Err(HookConnectError::DaemonOffline(_))) => resolve_stateless_offline_fallback(
             effective_ws,
             query,
             session_id.as_deref(),
             compaction_epoch.as_deref(),
         ),
-        Ok(Ok(Ok(_))) | Ok(Ok(Err(_))) | Ok(Err(HookConnectError::AuthOrProtocol(_))) | Err(_) => {
-            None
-        }
+        Ok(Ok(Err(_))) | Ok(Err(HookConnectError::AuthOrProtocol(_))) | Err(_) => None,
+    }
+}
+
+pub(crate) fn extract_non_empty_recall_xml(out: crate::ipc::RecallContextResponse) -> Option<String> {
+    if out.matched_nodes > 0
+        || out.revoked_count > 0
+        || out.code_symbols_count > 0
+        || out.active_grants_count > 0
+    {
+        Some(out.xml_context)
+    } else {
+        None
     }
 }
 
@@ -428,5 +434,42 @@ pub(super) fn maybe_sync_transcript_turn(
         let sid = extract_hook_session_id(payload).unwrap_or_else(|| default_session.to_string());
         let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID").ok();
         let _ = sync_verified_transcript_turn(ws, home, Path::new(raw_tp), &sid, socket, db, trace);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::RecallContextResponse;
+
+    #[test]
+    fn hooks_common_returns_xml_when_matched_nodes_zero_and_active_grants_positive() {
+        let with_grant = RecallContextResponse {
+            xml_context: "<cortex_context_0123456789abcdef0123456789abcdef><active_grants/></cortex_context_0123456789abcdef0123456789abcdef>".to_string(),
+            nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            effective_egress_mode: "cloud_llm".to_string(),
+            bound_namespace: "ws:11111111111111111111111111111111".to_string(),
+            matched_nodes: 0,
+            revoked_count: 0,
+            code_symbols_count: 0,
+            active_grants_count: 1,
+            total_latency_us: 50,
+            code_db_latency_us: 0,
+        };
+        assert!(extract_non_empty_recall_xml(with_grant).is_some());
+
+        let empty = RecallContextResponse {
+            xml_context: "<cortex_context_0123456789abcdef0123456789abcdef/>".to_string(),
+            nonce: "0123456789abcdef0123456789abcdef".to_string(),
+            effective_egress_mode: "cloud_llm".to_string(),
+            bound_namespace: "ws:11111111111111111111111111111111".to_string(),
+            matched_nodes: 0,
+            revoked_count: 0,
+            code_symbols_count: 0,
+            active_grants_count: 0,
+            total_latency_us: 50,
+            code_db_latency_us: 0,
+        };
+        assert!(extract_non_empty_recall_xml(empty).is_none());
     }
 }

@@ -15,12 +15,13 @@ use crate::ipc::{
     SteelmanResponse, TeachRuleRequest, TeachRuleResponse,
 };
 use crate::xml_envelope::{
-    generate_csprng_nonce_128, render_cortex_context_xml_with_report, CodeSymbolItem,
-    RecallEnvelopeData, RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
+    generate_csprng_nonce_128, load_recall_grants_for_workspace,
+    render_cortex_context_xml_with_report, CodeSymbolItem, LoadedRecallGrants, RecallEnvelopeData,
+    RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
 };
 use cortex_core::RecallRequest;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 impl RecallBackend for CortexCoreBackend {
@@ -111,6 +112,7 @@ impl RecallBackend for CortexCoreBackend {
                 active_nodes,
                 code_symbols,
                 review_reminders,
+                active_grants: Vec::new(),
             },
             code_db_latency_us: resp.code_db_latency_micros,
             node_wal_seqs,
@@ -181,11 +183,13 @@ impl RecallBackend for CortexCoreBackend {
     }
 }
 
-/// Defense-in-depth post-filter guaranteeing `PROVISIONAL` nodes never leave `recall_context`
-/// and `local_only` records never leave when `effective_egress_mode != "strictly_local"`.
+/// Defense-in-depth post-filter guaranteeing `PROVISIONAL` nodes never leave `recall_context`,
+/// `local_only` records never leave when `effective_egress_mode != "strictly_local"`, and
+/// subagents (`origin_trace_id.is_some()`) never see `<active_grants>` (`ADR-0002` §4).
 pub(crate) fn enforce_epistemic_and_egress_wall(
     mut envelope: RecallEnvelopeData,
     effective_egress_mode: &str,
+    is_subagent: bool,
 ) -> RecallEnvelopeData {
     let allow_local_only = effective_egress_mode == "strictly_local";
     envelope.active_nodes.retain(|n| {
@@ -205,6 +209,9 @@ pub(crate) fn enforce_epistemic_and_egress_wall(
     envelope
         .review_reminders
         .retain(|rem| live_uids.contains(rem.uid.as_str()));
+    if is_subagent {
+        envelope.active_grants.clear();
+    }
     envelope
 }
 
@@ -227,12 +234,64 @@ pub(crate) fn execute_recall_context(
         active_paths: req.active_paths.clone(),
     };
 
-    let raw_out = state
+    let mut raw_out = state
         .backend
         .recall(&params)
         .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
 
-    let sanitized = enforce_epistemic_and_egress_wall(raw_out.envelope, session.effective_egress_mode);
+    let is_subagent = session.is_subagent();
+    let loaded_grants = if !is_subagent {
+        let cortex_backend = state.backend.as_cortex_backend();
+        let ch_env = cortex_backend
+            .and_then(|cb| cb.cortex_home_override.clone())
+            .or_else(|| {
+                std::env::var_os("CORTEX_HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
+        let home_env = cortex_backend
+            .and_then(|cb| cb.home_dir_override.clone())
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(PathBuf::from)
+            });
+        let grants_dir_opt = crate::grants::resolve_strict_cortex_home_with_env(
+            ch_env.as_deref(),
+            home_env.as_deref(),
+        )
+        .ok()
+        .map(|root| root.join("grants"));
+        let now_unix = cortex_backend
+            .and_then(|cb| cb.now_iso_override.as_deref())
+            .and_then(cortex_core::grants::parse_rfc3339_utc_to_unix)
+            .unwrap_or_else(crate::grants::current_unix_secs);
+        grants_dir_opt
+            .as_deref()
+            .map(|gd| {
+                load_recall_grants_for_workspace(
+                    gd,
+                    &session.canonical_workspace_root,
+                    &session.bound_namespace,
+                    req.session_id.as_deref(),
+                    home_env.as_deref(),
+                    now_unix,
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        LoadedRecallGrants::default()
+    };
+
+    if !is_subagent && raw_out.envelope.active_grants.is_empty() {
+        raw_out.envelope.active_grants = loaded_grants.active;
+    }
+
+    let sanitized = enforce_epistemic_and_egress_wall(
+        raw_out.envelope,
+        session.effective_egress_mode,
+        is_subagent,
+    );
     let scoped_key_opt = req
         .session_id
         .as_deref()
@@ -247,11 +306,14 @@ pub(crate) fn execute_recall_context(
                 req.compaction_epoch.as_deref(),
             )
         });
-    let (deduped, session_nonce_opt, _saved_tokens) = state.session_dedup.filter_envelope_scoped(
-        scoped_key_opt.as_deref(),
-        sanitized,
-        &raw_out.node_wal_seqs,
-    );
+    let (deduped, session_nonce_opt, _saved_tokens) = state
+        .session_dedup
+        .filter_envelope_scoped_with_grant_deltas(
+            scoped_key_opt.as_deref(),
+            sanitized,
+            &raw_out.node_wal_seqs,
+            &loaded_grants.inactive,
+        );
 
     let nonce = match session_nonce_opt {
         Some(n) => n,
@@ -275,6 +337,7 @@ pub(crate) fn execute_recall_context(
         matched_nodes: report.rendered_active_uids.len(),
         revoked_count: report.rendered_revoked_uids.len(),
         code_symbols_count: report.rendered_symbols.len(),
+        active_grants_count: report.rendered_grant_ids.len(),
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
     })
@@ -335,4 +398,164 @@ pub(crate) fn execute_request_access(
         alternatives: out.alternatives,
         warning: out.warning,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::DaemonConfig;
+    use cortex_core::CortexEngine;
+    use cortex_core::grants::{
+        GrantCapability, GrantDuration, GrantTarget, GrantTier, format_unix_to_rfc3339_utc,
+    };
+    use std::fs;
+    use std::sync::Arc;
+
+    #[test]
+    fn execute_recall_context_injects_grants_enforces_subagent_wall_and_live_freshness() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rpc-grants-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let cortex_home = home.join(".cortex");
+        let grants_dir = cortex_home.join("grants");
+        let ws = base.join("repo");
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        fs::write(ws.join(".github/workflows/rust-ci.yml"), "name: rust\n").unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:abcdef0123456789abcdef0123456789";
+
+        let now = 1_795_000_000u64;
+        let now_iso = format_unix_to_rfc3339_utc(now + 10);
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let backend = Arc::new(
+            CortexCoreBackend::with_now_iso(engine, &now_iso)
+                .with_home_dir(&home)
+                .with_cortex_home(&cortex_home),
+        );
+        let cfg = DaemonConfig {
+            socket_path: base.join("serve.sock"),
+            launchd_socket_name: None,
+            systemd_notify: false,
+            local_endpoint_verified: false,
+            expected_version: "3.7.0".to_string(),
+            expected_build_hash: "test-hash".to_string(),
+            code_db_sub_budget: std::time::Duration::from_millis(15),
+        };
+        let state = DaemonState::new(
+            cfg,
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+
+        let classified = crate::grants::classify_target_for_workspace(
+            ".github/workflows/rust-ci.yml",
+            &ws_canon,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+        let g1 = crate::grants::mint_grant_into_store(
+            &grants_dir,
+            None,
+            ws_ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: classified.canonical_path,
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Once { max_idle_secs: 600 },
+            "SENSITIVE_REASON_NEVER_IN_XML",
+            "human_tty_pin",
+            Some(now + 600),
+            Some(format_unix_to_rfc3339_utc(now + 600)),
+            now,
+        )
+        .unwrap();
+
+        let human_session = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let req = RecallContextRequest {
+            query: "ci workflow".to_string(),
+            namespace: None,
+            token_budget: 1200,
+            session_id: Some("sess-rpc-1".to_string()),
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+        };
+
+        // Turn 1: non-subagent sees `<active_grants>` even with 0 matched nodes, without restart.
+        let r1 = execute_recall_context(&req, &human_session, &state).expect("recall turn 1");
+        assert_eq!(r1.matched_nodes, 0);
+        assert_eq!(r1.active_grants_count, 1);
+        assert!(r1.xml_context.contains("<active_grants>"));
+        assert!(r1.xml_context.contains(&g1.grant_id));
+        assert!(!r1.xml_context.contains("SENSITIVE_REASON_NEVER_IN_XML"));
+
+        // Turn 2: unchanged -> suppressed (0 tokens).
+        let r2 = execute_recall_context(&req, &human_session, &state).expect("recall turn 2");
+        assert_eq!(r2.active_grants_count, 0);
+        assert!(!r2.xml_context.contains("<active_grants>"));
+
+        // Subagent session (`origin_trace_id.is_some()`): MUST strip `<active_grants>` completely!
+        let subagent_session = AuthenticatedSession {
+            canonical_workspace_root: ws_canon,
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: Some("trace-sub-001".to_string()),
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: false,
+        };
+        let r_sub = execute_recall_context(&req, &subagent_session, &state).expect("recall subagent");
+        assert_eq!(r_sub.active_grants_count, 0);
+        assert!(!r_sub.xml_context.contains("<active_grants>"));
+        assert!(!r_sub.xml_context.contains(&g1.grant_id));
+
+        // Revoke grant -> Turn 3 for human session emits one-shot `"revoked"` delta without daemon restart!
+        crate::grants::revoke_grants_in_store(
+            &grants_dir,
+            None,
+            ws_ns,
+            Some(&g1.grant_id),
+            false,
+            "human_tty",
+            now + 20,
+        )
+        .unwrap();
+        let r3 = execute_recall_context(&req, &human_session, &state).expect("recall turn 3");
+        assert_eq!(r3.active_grants_count, 1);
+        assert!(r3.xml_context.contains("status=\"revoked\""));
+
+        // Turn 4: delta already delivered -> suppressed!
+        let r4 = execute_recall_context(&req, &human_session, &state).expect("recall turn 4");
+        assert_eq!(r4.active_grants_count, 0);
+        assert!(!r4.xml_context.contains("<active_grants>"));
+
+        // Backward-compatible RecallContextResponse deserialization without `active_grants_count`.
+        let legacy_json = serde_json::json!({
+            "xml_context": "<cortex_context_0000/>",
+            "nonce": "0000",
+            "effective_egress_mode": "cloud_llm",
+            "bound_namespace": ws_ns,
+            "matched_nodes": 1,
+            "revoked_count": 0,
+            "code_symbols_count": 0,
+            "total_latency_us": 100,
+            "code_db_latency_us": 10
+        });
+        let parsed: RecallContextResponse = serde_json::from_value(legacy_json).unwrap();
+        assert_eq!(parsed.active_grants_count, 0);
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

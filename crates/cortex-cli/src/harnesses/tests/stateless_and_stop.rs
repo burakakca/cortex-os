@@ -524,6 +524,7 @@ fn post_budget_dedup_scoped_isolation_and_symbol_doc_updates() {
             doc_summary: Some("v1 doc".into()),
         }],
         review_reminders: vec![],
+        active_grants: vec![],
     };
     let seqs: HashMap<String, u64> = (1..=5).map(|i| (format!("DEC-BUD-{i:02}"), 1u64)).collect();
 

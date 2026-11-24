@@ -71,6 +71,8 @@ pub struct RecallContextResponse {
     pub matched_nodes: usize,
     pub revoked_count: usize,
     pub code_symbols_count: usize,
+    #[serde(default)]
+    pub active_grants_count: usize,
     pub total_latency_us: u64,
     pub code_db_latency_us: u64,
 }
