@@ -1,6 +1,6 @@
 //! Canonical managed template catalog sourced directly from existing Cortex SSOT constants and
-//! harness renderers, plus embedded historical (`3.5.0`, `3.6.0`) template hashes and explicit
-//! user-data boundary classification (`ADR-0001`).
+//! harness renderers, plus embedded historical (`3.5.0`, `3.6.0`, `3.7.0`) template hashes and
+//! explicit user-data boundary classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
 
@@ -204,6 +204,14 @@ pub const HISTORICAL_V360_HASHES: &[(&str, &str)] = &[
     ),
 ];
 
+/// Static SHA-256 table of verbatim `v3.7.0` shipped workspace templates (verified against tag
+/// `v3.7.0`) so `v3.7.0 -> v3.7.1` `cortex upgrade` cleanly classifies unmodified `v3.7.0`
+/// templates (such as `plugin.json` version `"3.7.0"` -> `"3.7.1"`) as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V370_HASHES: &[(&str, &str)] = &[(
+    ".agents/plugins/cortex-os/plugin.json",
+    "e983ec0ae8d2d49dcd2e6a62d057927b7e7da60ab1af511110f88b354ed3f1c2",
+)];
+
 /// Render the exact `v3.5.0` Antigravity `hooks.json` (pre-read-matcher) for `--adopt` and 3-way base matching.
 fn render_v350_antigravity_hooks_json() -> String {
     let val = json!({
@@ -268,16 +276,24 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-/// Build the full historical template lookup table (`3.5.0`, `3.6.0`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`, `3.6.0`, `3.7.0`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V360_HASHES
+    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V370_HASHES
         .iter()
         .map(|(rel_path, sha)| HistoricalTemplateRecord {
             rel_path,
-            version: "3.6.0",
+            version: "3.7.0",
             sha256: sha,
             base_content: None,
         })
+        .chain(HISTORICAL_V360_HASHES.iter().map(|(rel_path, sha)| {
+            HistoricalTemplateRecord {
+                rel_path,
+                version: "3.6.0",
+                sha256: sha,
+                base_content: None,
+            }
+        }))
         .chain(HISTORICAL_V350_HASHES.iter().map(|(rel_path, sha)| {
             HistoricalTemplateRecord {
                 rel_path,
@@ -333,6 +349,11 @@ pub fn match_historical_template(
             if h.eq_ignore_ascii_case(&lower) {
                 return Some((ver.clone(), base_opt.clone()));
             }
+        }
+    }
+    for (p, h) in HISTORICAL_V370_HASHES {
+        if *p == rel_path && *h == lower {
+            return Some(("3.7.0".to_string(), None));
         }
     }
     for (p, h) in HISTORICAL_V360_HASHES {

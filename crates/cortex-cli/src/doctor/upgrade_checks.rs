@@ -7,7 +7,7 @@ use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::upgrade::{
     PendingProvisionalAdr, SemverDelta, WorkspaceDriftStatus,
-    scan_pending_provisional_adrs_nofollow, summarize_workspace_drift,
+    scan_pending_provisional_adrs_nofollow, summarize_workspace_drift_with_cortex_home,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -49,14 +49,34 @@ pub struct Doc11Result {
 /// - `warn` (exit code stays `0`) on major/minor/patch delta, hash drift, N-1 downgrade, or legacy
 ///   unmanaged workspace lacking `.cortex/managed.lock.json`.
 /// - `failed` (`EXIT 78`) ONLY when `.cortex/managed.lock.json` is symlinked/tampered/malformed or
-///   `.cortex/backups` fails `0700`/non-symlink security checks.
+///   `$CORTEX_HOME/upgrades/<ws>/backups` / legacy `.cortex/backups` fails `0700`/non-symlink checks.
 pub fn run_doc10_template_drift_check(
     workspace: &Path,
     binary_version_override: Option<&str>,
     first_failure: &mut Option<(CanonicalExitCode, String)>,
 ) -> Doc10Result {
+    run_doc10_template_drift_check_with_cortex_home(
+        workspace,
+        None,
+        binary_version_override,
+        first_failure,
+    )
+}
+
+/// Evaluate `DOC-10` with an explicit optional `cortex_home` so out-of-tree
+/// `$CORTEX_HOME/upgrades/<ws>/backups` permissions and non-symlink invariants are verified too.
+pub fn run_doc10_template_drift_check_with_cortex_home(
+    workspace: &Path,
+    cortex_home: Option<&Path>,
+    binary_version_override: Option<&str>,
+    first_failure: &mut Option<(CanonicalExitCode, String)>,
+) -> Doc10Result {
     let pending_provisional_adrs = scan_pending_provisional_adrs_nofollow(workspace);
-    let mut res = match summarize_workspace_drift(workspace, binary_version_override) {
+    let mut res = match summarize_workspace_drift_with_cortex_home(
+        workspace,
+        cortex_home,
+        binary_version_override,
+    ) {
         WorkspaceDriftStatus::UpToDate {
             version,
             managed_count,
@@ -329,7 +349,12 @@ pub(crate) fn run_doc10_and_doc11(
     opts: &DoctorOptions,
     first_failure: &mut Option<(CanonicalExitCode, String)>,
 ) -> (Doc10Result, Doc11Result) {
-    let doc10 = run_doc10_template_drift_check(&opts.workspace, None, first_failure);
+    let doc10 = run_doc10_template_drift_check_with_cortex_home(
+        &opts.workspace,
+        Some(&opts.cortex_home),
+        None,
+        first_failure,
+    );
     let doc11 = run_doc11_path_shadowing_check(None);
     (doc10, doc11)
 }

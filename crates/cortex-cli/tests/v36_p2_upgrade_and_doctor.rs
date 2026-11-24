@@ -26,12 +26,14 @@ use cortex_cli::harnesses::stateless_fallback::format_drift_notice_once_for_work
 use cortex_cli::mcp_stdio::{McpBridgeConfig, handle_mcp_request};
 use cortex_cli::runtime_init::{CommandInitPolicy, build_tokio_runtime};
 use cortex_cli::upgrade::{
-    BACKUPS_REL_DIR, CanonicalTemplate, HumanApproval, JOURNAL_REL_PATH, JournalState,
-    MANIFEST_REL_PATH, ManagedEntry, ManagedLockManifest, ManagedMode, SemverDelta, UpgradeClass,
-    UpgradeError, UpgradeOptions, adopt_workspace_plan, adopt_workspace_verified,
-    apply_upgrade_verified, constitution_managed_keys_hash, load_journal_nofollow,
-    load_manifest_nofollow, plan_upgrade, rollback_upgrade_verified, save_journal_nofollow,
-    write_manifest_nofollow,
+    BACKUPS_REL_DIR, CanonicalTemplate, HISTORICAL_V370_HASHES, HumanApproval, JOURNAL_REL_PATH,
+    JournalState, MANIFEST_REL_PATH, ManagedEntry, ManagedLockManifest, ManagedMode,
+    STAGING_REL_DIR, SemverDelta, UpgradeClass, UpgradeError, UpgradeOptions,
+    adopt_workspace_plan, adopt_workspace_verified, apply_upgrade_verified,
+    constitution_managed_keys_hash, list_backup_ids, load_journal_nofollow,
+    load_manifest_nofollow, match_historical_template, plan_upgrade, resolve_upgrade_backups_dir,
+    resolve_upgrade_journal_path, resolve_upgrade_state_dir, rollback_upgrade_verified,
+    save_journal_nofollow, verify_backups_dir_security, write_manifest_nofollow,
 };
 use clap::Parser;
 use cortex_core::db::apply_connection_init_hook;
@@ -436,7 +438,11 @@ axioms: []
         assert_eq!(title, "Preserve user data");
     }
 
-    // Verify backup directory is `0700` and git guidance covers modified protected paths.
+    // Verify backup directory is out-of-tree under `$CORTEX_HOME/upgrades/<ws>/backups/` with mode `0700`,
+    // ZERO `.cortex/backups` or `.cortex/upgrade-staging` inside the repo, and git guidance covers protected paths.
+    assert!(report.backup_dir.starts_with(resolve_upgrade_backups_dir(&cortex_home, &ws)));
+    assert!(!ws.join(BACKUPS_REL_DIR).exists());
+    assert!(!ws.join(STAGING_REL_DIR).exists());
     let backup_mode = fs::symlink_metadata(&report.backup_dir)
         .unwrap()
         .permissions()
@@ -451,8 +457,8 @@ axioms: []
     let updated_manifest = load_manifest_nofollow(&ws).unwrap().unwrap();
     assert_eq!(updated_manifest.cortex_version, "3.6.0");
 
-    // Verify journal reached Completed state.
-    let journal = load_journal_nofollow(&ws).unwrap().unwrap();
+    // Verify journal reached Completed state under `$CORTEX_HOME/upgrades/<ws>/staging/journal.json`.
+    let journal = load_journal_nofollow(&ws, &cortex_home).unwrap().unwrap();
     assert_eq!(journal.state, JournalState::Completed);
 
     // 5. Simulate tampered backup file -> rollback MUST fail closed with ChecksumMismatch (EXIT 74)
@@ -580,8 +586,9 @@ fn upgrade_enforces_major_confirmation_downgrade_guard_journal_replay_and_active
         "manual-backup-id",
     );
     partial.transition(JournalState::FilesApplied);
-    save_journal_nofollow(&ws, &partial).unwrap();
-    assert!(ws.join(JOURNAL_REL_PATH).is_file());
+    save_journal_nofollow(&ws, &ch, &partial).unwrap();
+    assert!(resolve_upgrade_journal_path(&ch, &ws).is_file());
+    assert!(!ws.join(JOURNAL_REL_PATH).exists());
 
     maj_opts.confirm_major = Some("4.0.0".to_string());
     let resumed = apply_upgrade_verified(&maj_opts, HumanApproval::verified_tty("tty"))
@@ -1022,11 +1029,11 @@ fn upgrade_conflicting_journal_clean_3way_merge_and_no_tty_fail_closed() {
         sha256_hex(b"other-manifest"),
         "old-backup-id",
     );
-    save_journal_nofollow(&ws, &conflicting).unwrap();
+    save_journal_nofollow(&ws, &ch, &conflicting).unwrap();
     let j_err = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty"))
         .expect_err("conflicting incomplete journal must block apply");
     assert!(matches!(j_err, UpgradeError::JournalConflict(_)));
-    let _ = fs::remove_file(ws.join(JOURNAL_REL_PATH));
+    let _ = fs::remove_file(resolve_upgrade_journal_path(&ch, &ws));
 
     // 2. Clean 3-way merge writes `.cortex-merge` with zero conflict markers and keeps original intact!
     let rep = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty")).expect("apply");
@@ -1250,4 +1257,382 @@ fn v360_historical_hashes_cover_changed_templates_and_rules_stay_under_budget() 
             .unwrap_or_else(|| panic!("match_historical_template failed for {expected_path}"));
         assert_eq!(matched.0, "3.6.0");
     }
+}
+
+#[test]
+fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback() {
+    use cortex_cli::harnesses::stop_gate::snapshot_working_tree_tier1_violation_details;
+    use cortex_cli::upgrade::{
+        BACKUP_MANIFEST_FILENAME, BackupFileEntry, BackupManifest, WorkspaceDriftStatus,
+        historical_template_records, resolve_upgrade_staging_dir,
+        summarize_workspace_drift_with_cortex_home,
+    };
+
+    let root = fresh_temp_dir("v371-oot-upgrade");
+    let fake_home = root.join("home");
+    let ch = fake_home.join(".cortex");
+    let ws = root.join("repo");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // Initialize a real git repository so `ws_stem` resolves via common_git_dir and `stop_gate` works.
+    let run_git = |args: &[&str]| {
+        let out = Command::new("git")
+            .current_dir(&ws)
+            .args(args)
+            .env("GIT_AUTHOR_NAME", "Cortex Test")
+            .env("GIT_AUTHOR_EMAIL", "test@cortex.local")
+            .env("GIT_COMMITTER_NAME", "Cortex Test")
+            .env("GIT_COMMITTER_EMAIL", "test@cortex.local")
+            .output()
+            .expect("run git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init", "-b", "main"]);
+
+    // Seed verbatim v3.7.0 `plugin.json` plus unchanged `profiles/.srt-settings.json` and `_genesis/constitution.yaml`.
+    let v370_plugin_json = concat!(
+        "{\n",
+        "  \"author\": {\n",
+        "    \"name\": \"Matrix Engineering Team\"\n",
+        "  },\n",
+        "  \"description\": \"Neuro-Symbolic Exocortex, Hybrid Memory Broker & Stateless PR Governance Kernel for Google Antigravity (`agy` CLI, IDE & 2.0).\",\n",
+        "  \"displayName\": \"CORTEX-OS Exocortex & Governance\",\n",
+        "  \"name\": \"cortex-os\",\n",
+        "  \"repository\": \"https://github.com/cortex-os/cortex-os\",\n",
+        "  \"suggestedPrompts\": [\n",
+        "    \"Recall verified architectural decisions before modifying a core module\",\n",
+        "    \"Run cortex_steelman_challenge on a proposed one-way-door schema change\",\n",
+        "    \"Explain unfamiliar module invariants with cortex_socratic_explain\"\n",
+        "  ],\n",
+        "  \"version\": \"3.7.0\"\n",
+        "}\n"
+    );
+    let v370_plugin_sha = sha256_hex(v370_plugin_json.as_bytes());
+    assert_eq!(
+        HISTORICAL_V370_HASHES
+            .iter()
+            .find(|(p, _)| *p == ".agents/plugins/cortex-os/plugin.json")
+            .map(|(_, h)| *h),
+        Some(v370_plugin_sha.as_str()),
+        "HISTORICAL_V370_HASHES must match exact v3.7.0 plugin.json SHA-256"
+    );
+    assert_eq!(
+        match_historical_template(
+            ".agents/plugins/cortex-os/plugin.json",
+            &v370_plugin_sha,
+            &BTreeMap::new()
+        )
+        .map(|(v, _)| v),
+        Some("3.7.0".to_string())
+    );
+    assert!(
+        historical_template_records()
+            .iter()
+            .any(|r| r.rel_path == ".agents/plugins/cortex-os/plugin.json" && r.version == "3.7.0")
+    );
+
+    fs::create_dir_all(ws.join(".agents/plugins/cortex-os")).unwrap();
+    fs::write(ws.join(".agents/plugins/cortex-os/plugin.json"), v370_plugin_json).unwrap();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::write(
+        ws.join("profiles/.srt-settings.json"),
+        cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON,
+    )
+    .unwrap();
+    seed_user_data(&ws);
+    // Replace dummy `.cortex/rules/custom-rule.yml` with a valid ast-grep rule so `stop_gate`
+    // evaluates the full repository cleanly with zero policy-parse errors.
+    fs::write(
+        ws.join(".cortex/rules/custom-rule.yml"),
+        "id: user-rule\nlanguage: rust\nseverity: error\nmessage: custom\nrule:\n  pattern: forbidden_dummy_call()\n",
+    )
+    .unwrap();
+
+    // Build a manifest matching the real v3.6.0 -> v3.7.0 friction scenario:
+    // unchanged `profiles/.srt-settings.json` was left at 3.6.0, `plugin.json` at 3.7.0.
+    let mut m = ManagedLockManifest::new("3.7.0");
+    m.entries.insert(
+        ".agents/plugins/cortex-os/plugin.json".to_string(),
+        ManagedEntry {
+            managed_version: "3.7.0".to_string(),
+            template_hash: v370_plugin_sha.clone(),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    m.entries.insert(
+        "profiles/.srt-settings.json".to_string(),
+        ManagedEntry {
+            managed_version: "3.6.0".to_string(),
+            template_hash: sha256_hex(cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON.as_bytes()),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    m.entries.insert(
+        "_genesis/constitution.yaml".to_string(),
+        ManagedEntry {
+            managed_version: "3.6.0".to_string(),
+            template_hash: constitution_managed_keys_hash(
+                &fs::read_to_string(ws.join("_genesis/constitution.yaml")).unwrap(),
+            )
+            .unwrap(),
+            mode: ManagedMode::KeyManagedConstitution,
+        },
+    );
+    write_manifest_nofollow(&ws, &m).unwrap();
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "chore: seed v3.7.0 workspace"]);
+
+    // 1. Plan upgrade with real v3.7.1 catalog (no catalog_override): `plugin.json` is SAFE_TEMPLATE_UPDATE.
+    let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    opts.skip_db = true;
+    let plan = plan_upgrade(&opts).expect("plan v3.7.0 -> v3.7.1");
+    assert_eq!(plan.to_version, "3.7.1");
+    assert!(
+        plan.entries.iter().any(|e| {
+            e.path == ".agents/plugins/cortex-os/plugin.json"
+                && e.classification == UpgradeClass::SafeTemplateUpdate
+        }),
+        "v3.7.0 plugin.json must classify as SAFE_TEMPLATE_UPDATE, entries={:?}",
+        plan.entries
+    );
+
+    // 2. Apply upgrade: backups & staging MUST live under `$CORTEX_HOME/upgrades/<ws_stem>/`
+    //    and ZERO `.cortex/backups` or `.cortex/upgrade-staging` may be created inside the repo.
+    let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty"))
+        .expect("apply v3.7.1 upgrade");
+    let expected_state_dir = resolve_upgrade_state_dir(&ch, &ws);
+    let expected_backups_dir = resolve_upgrade_backups_dir(&ch, &ws);
+    let expected_staging_dir = resolve_upgrade_staging_dir(&ch, &ws);
+    assert!(report.backup_dir.starts_with(&expected_backups_dir));
+    assert!(report.backup_dir.is_dir());
+    assert!(resolve_upgrade_journal_path(&ch, &ws).is_file());
+    assert!(
+        !expected_staging_dir.join("files").exists(),
+        "staged payload files must be cleaned once Completed"
+    );
+    assert!(!ws.join(BACKUPS_REL_DIR).exists());
+    assert!(!ws.join(STAGING_REL_DIR).exists());
+    assert_eq!(
+        fs::symlink_metadata(&expected_state_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+    assert_eq!(
+        fs::symlink_metadata(&expected_backups_dir).unwrap().permissions().mode() & 0o777,
+        0o700
+    );
+
+    // Verify plugin.json upgraded to "3.7.1".
+    let upgraded_plugin = fs::read_to_string(ws.join(".agents/plugins/cortex-os/plugin.json")).unwrap();
+    assert!(upgraded_plugin.contains("\"version\": \"3.7.1\""));
+
+    // 3. Verify EVERY up-to-date entry (including unchanged `profiles/.srt-settings.json` and
+    //    `_genesis/constitution.yaml`) advanced `managed_version` to `"3.7.1"` and DOC-10 is `ok`!
+    let next_manifest = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert_eq!(next_manifest.cortex_version, "3.7.1");
+    assert_eq!(next_manifest.min_managed_version(), "3.7.1");
+    for (rel, entry) in &next_manifest.entries {
+        assert_eq!(
+            entry.managed_version, "3.7.1",
+            "unchanged up-to-date entry `{rel}` must converge to 3.7.1"
+        );
+    }
+    let drift = summarize_workspace_drift_with_cortex_home(&ws, Some(&ch), None);
+    assert!(
+        matches!(drift, WorkspaceDriftStatus::UpToDate { ref version, .. } if version == "3.7.1"),
+        "expected UpToDate(3.7.1), got {drift:?}"
+    );
+    let mut doc_fail = None;
+    let doc10 = cortex_cli::doctor::upgrade_checks::run_doc10_template_drift_check_with_cortex_home(
+        &ws,
+        Some(&ch),
+        None,
+        &mut doc_fail,
+    );
+    assert_eq!(doc10.check.status, "ok");
+    assert!(doc10.check.detail.contains("drift=0"));
+    assert!(doc_fail.is_none());
+
+    // 4. Commit upgraded files -> `stop_gate` MUST report 0 Tier-1 violations (no untracked `.cortex/**`!).
+    run_git(&["add", "-A"]);
+    run_git(&["commit", "-m", "chore(cortex): upgrade managed templates to v3.7.1"]);
+    let (violations, details) = snapshot_working_tree_tier1_violation_details(&ws, Some(&fake_home));
+    assert_eq!(
+        violations, 0,
+        "stop_gate must report 0 violations after committing upgraded files, got: {details:?}"
+    );
+
+    // 5. Security audit rejects unsafe `0755` permissions on out-of-tree `$CORTEX_HOME/upgrades/<ws>/backups`.
+    fs::set_permissions(&expected_backups_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let sec_err = verify_backups_dir_security(&ws, Some(&ch), cortex_cli::ipc::current_euid())
+        .expect_err("0755 out-of-tree backups dir must fail closed");
+    assert!(sec_err.contains("POLICY_TAMPER_DETECTED"));
+    fs::set_permissions(&expected_backups_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 6. Rollback from new out-of-tree `$CORTEX_HOME/upgrades/<ws>/backups/` restores v3.7.0 `plugin.json`.
+    let listed = list_backup_ids(&ws, &ch).expect("list out-of-tree backups");
+    assert_eq!(listed, vec![report.backup_id.clone()]);
+    let rb = rollback_upgrade_verified(&opts, None, HumanApproval::verified_tty("tty"))
+        .expect("rollback from out-of-tree backup");
+    assert_eq!(rb.backup_id, report.backup_id);
+    assert!(rb.backup_dir.starts_with(&expected_backups_dir));
+    assert_eq!(
+        fs::read_to_string(ws.join(".agents/plugins/cortex-os/plugin.json")).unwrap(),
+        v370_plugin_json
+    );
+
+    // 7. Backward-compatible read-only rollback fallback to legacy `<workspace>/.cortex/backups/`:
+    //    remove out-of-tree backups and seed a verified `0700` legacy backup snapshot.
+    fs::remove_dir_all(&expected_backups_dir).unwrap();
+    let legacy_id = "3.6.0-to-3.7.0-20261124T100000Z";
+    let legacy_root = ws.join(BACKUPS_REL_DIR);
+    let legacy_dir = legacy_root.join(legacy_id);
+    let legacy_files_dir = legacy_dir.join("files/.agents/plugins/cortex-os");
+    fs::create_dir_all(&legacy_files_dir).unwrap();
+    let legacy_bytes = b"{\"version\": \"3.6.0-legacy\"}\n";
+    fs::write(legacy_files_dir.join("plugin.json"), legacy_bytes).unwrap();
+    let mut legacy_files = BTreeMap::new();
+    legacy_files.insert(
+        ".agents/plugins/cortex-os/plugin.json".to_string(),
+        BackupFileEntry {
+            sha256: sha256_hex(legacy_bytes),
+            mode: 0o644,
+        },
+    );
+    let legacy_manifest = BackupManifest {
+        backup_schema: 1,
+        backup_id: legacy_id.to_string(),
+        from_version: "3.6.0".to_string(),
+        to_version: "3.7.0".to_string(),
+        created_at: "2026-11-24T10:00:00Z".to_string(),
+        files: legacy_files,
+        databases: BTreeMap::new(),
+    };
+    fs::write(
+        legacy_dir.join(BACKUP_MANIFEST_FILENAME),
+        serde_json::to_string_pretty(&legacy_manifest).unwrap(),
+    )
+    .unwrap();
+    fs::set_permissions(&legacy_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&legacy_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Unsafe `0755` on legacy `.cortex/backups` must also be rejected by `verify_backups_dir_security`.
+    fs::set_permissions(&legacy_root, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        verify_backups_dir_security(&ws, Some(&ch), cortex_cli::ipc::current_euid())
+            .is_err()
+    );
+    fs::set_permissions(&legacy_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let legacy_listed = list_backup_ids(&ws, &ch).expect("list legacy fallback backups");
+    assert_eq!(legacy_listed, vec![legacy_id.to_string()]);
+    let legacy_rb = rollback_upgrade_verified(&opts, None, HumanApproval::verified_tty("tty"))
+        .expect("rollback must fall back cleanly to legacy .cortex/backups");
+    assert_eq!(legacy_rb.backup_id, legacy_id);
+    assert_eq!(legacy_rb.backup_dir, legacy_dir);
+    assert_eq!(
+        fs::read(ws.join(".agents/plugins/cortex-os/plugin.json")).unwrap(),
+        legacy_bytes
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn v371_converges_manifest_when_all_templates_match_but_min_managed_version_lags() {
+    use cortex_cli::upgrade::{WorkspaceDriftStatus, summarize_workspace_drift_with_cortex_home};
+
+    let root = fresh_temp_dir("v371-converge-only");
+    let ch = root.join("ch");
+    let ws = root.join("ws");
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // All managed templates on disk ALREADY match canonical 3.7.1 bytes (`drifted_files == 0`),
+    // yet `.cortex/managed.lock.json` still has `managed_version = "3.6.0"` from an earlier upgrade.
+    fs::write(
+        ws.join("profiles/.srt-settings.json"),
+        cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON,
+    )
+    .unwrap();
+    seed_user_data(&ws);
+    // Replace dummy `.cortex/rules/custom-rule.yml` with a valid ast-grep rule so `stop_gate`
+    // evaluates the full repository cleanly with zero policy-parse errors.
+    fs::write(
+        ws.join(".cortex/rules/custom-rule.yml"),
+        "id: user-rule\nlanguage: rust\nseverity: error\nmessage: custom\nrule:\n  pattern: forbidden_dummy_call()\n",
+    )
+    .unwrap();
+
+    let mut stale_manifest = ManagedLockManifest::new("3.7.0");
+    stale_manifest.entries.insert(
+        "profiles/.srt-settings.json".to_string(),
+        ManagedEntry {
+            managed_version: "3.6.0".to_string(),
+            template_hash: sha256_hex(cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON.as_bytes()),
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    stale_manifest.entries.insert(
+        "_genesis/constitution.yaml".to_string(),
+        ManagedEntry {
+            managed_version: "3.6.0".to_string(),
+            template_hash: constitution_managed_keys_hash(
+                &fs::read_to_string(ws.join("_genesis/constitution.yaml")).unwrap(),
+            )
+            .unwrap(),
+            mode: ManagedMode::KeyManagedConstitution,
+        },
+    );
+    write_manifest_nofollow(&ws, &stale_manifest).unwrap();
+
+    // Before upgrade: DOC-10 warns `minor (3.6.0 -> 3.7.1); drifted_files=0`.
+    let before = summarize_workspace_drift_with_cortex_home(&ws, Some(&ch), Some("3.7.1"));
+    assert!(matches!(
+        before,
+        WorkspaceDriftStatus::Drifted {
+            ref from_version,
+            ref to_version,
+            semver_delta: SemverDelta::Minor,
+            ref drifted_files,
+            ..
+        } if from_version == "3.6.0" && to_version == "3.7.1" && drifted_files.is_empty()
+    ));
+
+    let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    opts.skip_db = true;
+    opts.target_version_override = Some("3.7.1".to_string());
+
+    let plan = plan_upgrade(&opts).expect("plan convergence");
+    assert_eq!(plan.from_version, "3.6.0");
+    assert_eq!(plan.to_version, "3.7.1");
+    assert_eq!(plan.up_to_date_managed_files, 2);
+    assert!(plan.recommendation.contains("converge"));
+
+    // Apply upgrade: converges manifest cleanly with 0 template rewrites and 0 in-repo backup dirs!
+    let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty"))
+        .expect("apply convergence");
+    assert!(report.updated_files.is_empty());
+    assert!(report.merge_files.is_empty());
+    assert!(!ws.join(BACKUPS_REL_DIR).exists());
+    assert!(!ws.join(STAGING_REL_DIR).exists());
+
+    let converged = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert_eq!(converged.cortex_version, "3.7.1");
+    assert_eq!(converged.min_managed_version(), "3.7.1");
+    assert_eq!(converged.entries["profiles/.srt-settings.json"].managed_version, "3.7.1");
+    assert_eq!(converged.entries["_genesis/constitution.yaml"].managed_version, "3.7.1");
+
+    // Immediately after apply: DOC-10 reports `UpToDate` (`ok`, `drift=0`)!
+    let after = summarize_workspace_drift_with_cortex_home(&ws, Some(&ch), Some("3.7.1"));
+    assert!(matches!(
+        after,
+        WorkspaceDriftStatus::UpToDate { ref version, managed_count: 2 } if version == "3.7.1"
+    ));
+
+    let _ = fs::remove_dir_all(&root);
 }

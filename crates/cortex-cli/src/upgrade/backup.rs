@@ -1,19 +1,25 @@
 //! Verified atomic backup & rollback for `cortex upgrade` (`ADR-0001`, `AX-001`).
 //!
-//! Creates `0700` backup directories under `.cortex/backups/<from>-to-<to>-<ts>/`, copies and
-//! fsyncs every managed file, performs online SQLite backup via `rusqlite::backup::Backup` with
-//! an explicit `busy_timeout`, writes `backup-manifest.json` with SHA-256 digests, and verifies
-//! every hash before any workspace file is modified or restored.
+//! Creates `0700` backup directories out-of-tree under
+//! `$CORTEX_HOME/upgrades/<ws_stem>/backups/<from>-to-<to>-<ts>/` (never creating untracked files
+//! inside `<repo>/.cortex/`), copies and fsyncs every managed file, performs online SQLite backup
+//! via `rusqlite::backup::Backup` with an explicit `busy_timeout`, writes `backup-manifest.json`
+//! with SHA-256 digests, and verifies every hash before any workspace file is modified or restored.
+//! Rollback checks `$CORTEX_HOME/upgrades/<ws_stem>/backups/` first and falls back read-only to
+//! legacy `<workspace>/.cortex/backups/` when present.
 
 #![forbid(unsafe_code)]
 
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
-use crate::ipc::constant_time_eq;
+use crate::ipc::{constant_time_eq, current_euid};
 use crate::serve::monotonic_iso8601_utc;
 use crate::toolchain::{is_valid_pinned_sha256, sha256_file};
 use crate::upgrade::manifest::{MANIFEST_REL_PATH, validate_manifest_rel_path};
 use crate::upgrade::{
-    ensure_private_dir_nofollow, read_regular_bytes_nofollow, write_file_nofollow_mode,
+    UPGRADE_BACKUPS_SUBDIR, UPGRADE_STAGING_SUBDIR, UPGRADES_DIRNAME, ensure_private_dir_nofollow,
+    ensure_strict_private_dir, ensure_upgrade_state_dir_nofollow, read_regular_bytes_nofollow,
+    resolve_upgrade_backups_dir, resolve_upgrade_workspace_stem,
+    verify_optional_private_dir_strict, write_file_nofollow_mode,
 };
 use cortex_core::sha256_hex;
 use rusqlite::{Connection, OpenFlags};
@@ -25,6 +31,9 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+/// Legacy in-repo backups directory (v3.6.0–v3.7.0); retained strictly for read-only rollback fallback
+/// and security auditing. `v3.7.1+` writes backups exclusively out-of-tree under
+/// `$CORTEX_HOME/upgrades/<ws_stem>/backups/`.
 pub const BACKUPS_REL_DIR: &str = ".cortex/backups";
 pub const BACKUP_MANIFEST_FILENAME: &str = "backup-manifest.json";
 const MAX_BACKUP_MANIFEST_BYTES: u64 = 2 * 1024 * 1024;
@@ -171,17 +180,20 @@ pub fn backup_sqlite_online(src_db: &Path, dst_db: &Path) -> io::Result<String> 
     sha256_file(dst_db)
 }
 
-/// Create a verified `0700` backup under `.cortex/backups/<from>-to-<to>-<ts>/` covering
+/// Create a verified `0700` backup out-of-tree under
+/// `<cortex_home>/upgrades/<ws_stem>/backups/<from>-to-<to>-<ts>/` covering
 /// `managed_rel_paths` (plus `.cortex/managed.lock.json` if present) and optional SQLite DBs.
 pub fn create_verified_backup(
     workspace_root: &Path,
+    cortex_home: &Path,
     from_version: &str,
     to_version: &str,
     managed_rel_paths: &[String],
     db_sources: &[(&str, PathBuf)],
 ) -> io::Result<(PathBuf, BackupManifest)> {
-    let backups_root = workspace_root.join(BACKUPS_REL_DIR);
-    ensure_private_dir_nofollow(&backups_root)?;
+    let state_dir = ensure_upgrade_state_dir_nofollow(cortex_home, workspace_root)?;
+    let backups_root = state_dir.join(UPGRADE_BACKUPS_SUBDIR);
+    ensure_strict_private_dir(&backups_root)?;
 
     let created_at = monotonic_iso8601_utc();
     let backup_id = format!(
@@ -191,7 +203,7 @@ pub fn create_verified_backup(
         compact_timestamp_for_dir(&created_at)
     );
     let backup_dir = backups_root.join(&backup_id);
-    ensure_private_dir_nofollow(&backup_dir)?;
+    ensure_strict_private_dir(&backup_dir)?;
 
     let mut files = BTreeMap::new();
     let mut all_paths: Vec<String> = managed_rel_paths.to_vec();
@@ -288,11 +300,13 @@ pub fn verify_backup_dir(backup_dir: &Path) -> Result<BackupManifest, String> {
             backup_dir.display()
         ));
     }
-    if (dir_meta.permissions().mode() & 0o077) != 0 {
+    let euid = current_euid();
+    if dir_meta.uid() != euid || (dir_meta.permissions().mode() & 0o077) != 0 {
         return Err(format!(
-            "POLICY_TAMPER_DETECTED: backup directory `{}` must have mode 0700 (found {:04o})",
+            "POLICY_TAMPER_DETECTED: backup directory `{}` must have mode 0700 owned by UID {euid} (found mode={:04o}, uid={})",
             backup_dir.display(),
-            dir_meta.permissions().mode() & 0o777
+            dir_meta.permissions().mode() & 0o777,
+            dir_meta.uid()
         ));
     }
 
@@ -375,11 +389,12 @@ pub fn verify_backup_dir(backup_dir: &Path) -> Result<BackupManifest, String> {
     Ok(manifest)
 }
 
-/// List backup IDs under `.cortex/backups/` sorted newest-first by `created_at` (fallback: dir name).
-pub fn list_backup_ids(workspace_root: &Path) -> io::Result<Vec<String>> {
-    let root = workspace_root.join(BACKUPS_REL_DIR);
-    let meta = match fs::symlink_metadata(&root) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+fn collect_backups_from_dir(
+    root: &Path,
+    seen: &mut BTreeMap<String, String>,
+) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(root) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(e),
         Ok(m) => m,
     };
@@ -389,44 +404,101 @@ pub fn list_backup_ids(workspace_root: &Path) -> io::Result<Vec<String>> {
             format!("POLICY_TAMPER_DETECTED: `{}` must be a real directory", root.display()),
         ));
     }
-    let mut found: Vec<(String, String)> = Vec::new();
-    for entry in fs::read_dir(&root)?.flatten() {
+    for entry in fs::read_dir(root)?.flatten() {
         let p = entry.path();
         if fs::symlink_metadata(&p).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
             let name = entry.file_name().to_string_lossy().to_string();
+            if seen.contains_key(&name) {
+                continue;
+            }
             let sort_key = fs::read_to_string(p.join(BACKUP_MANIFEST_FILENAME))
                 .ok()
                 .and_then(|raw| serde_json::from_str::<BackupManifest>(&raw).ok())
                 .map(|m| m.created_at)
                 .unwrap_or_else(|| name.clone());
-            found.push((sort_key, name));
+            seen.insert(name, sort_key);
         }
     }
+    Ok(())
+}
+
+/// Resolve a specific `backup_id` directory by checking `<cortex_home>/upgrades/<ws_stem>/backups/`
+/// first and falling back read-only to legacy `<workspace>/.cortex/backups/` when present.
+pub fn resolve_backup_dir(
+    workspace_root: &Path,
+    cortex_home: &Path,
+    backup_id: &str,
+) -> Result<PathBuf, String> {
+    validate_backup_id(backup_id)?;
+    verify_backups_dir_security(workspace_root, Some(cortex_home), current_euid())?;
+
+    let primary_root = resolve_upgrade_backups_dir(cortex_home, workspace_root);
+    let primary_candidate = primary_root.join(backup_id);
+    if fs::symlink_metadata(&primary_candidate).is_ok() {
+        return Ok(primary_candidate);
+    }
+
+    let legacy_candidate = workspace_root.join(BACKUPS_REL_DIR).join(backup_id);
+    if fs::symlink_metadata(&legacy_candidate).is_ok() {
+        return Ok(legacy_candidate);
+    }
+
+    Err(format!(
+        "backup `{backup_id}` not found under `{}` or legacy `.cortex/backups/`",
+        primary_root.display()
+    ))
+}
+
+/// List backup IDs under `<cortex_home>/upgrades/<ws_stem>/backups/` first, falling back read-only
+/// to legacy `<workspace>/.cortex/backups/` if present, sorted newest-first by `created_at`.
+pub fn list_backup_ids(workspace_root: &Path, cortex_home: &Path) -> io::Result<Vec<String>> {
+    verify_backups_dir_security(workspace_root, Some(cortex_home), current_euid())
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+
+    let mut seen: BTreeMap<String, String> = BTreeMap::new();
+    let primary_root = resolve_upgrade_backups_dir(cortex_home, workspace_root);
+    collect_backups_from_dir(&primary_root, &mut seen)?;
+
+    let legacy_root = workspace_root.join(BACKUPS_REL_DIR);
+    collect_backups_from_dir(&legacy_root, &mut seen)?;
+
+    let mut found: Vec<(String, String)> = seen
+        .into_iter()
+        .map(|(name, sort_key)| (sort_key, name))
+        .collect();
     found.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)));
     Ok(found.into_iter().map(|(_, name)| name).collect())
 }
 
 /// Verify backup SHA-256 hashes first, then atomically restore all backed-up files and SQLite DBs.
+/// Checks `<cortex_home>/upgrades/<ws_stem>/backups/` first, with read-only fallback to legacy
+/// `<workspace>/.cortex/backups/`.
 pub fn restore_verified_backup(
     workspace_root: &Path,
+    cortex_home: &Path,
     backup_id_opt: Option<&str>,
     db_override: Option<&Path>,
 ) -> Result<RollbackReport, String> {
+    verify_backups_dir_security(workspace_root, Some(cortex_home), current_euid())?;
+
     let chosen_id = match backup_id_opt.map(str::trim).filter(|s| !s.is_empty() && *s != "latest") {
         Some(explicit) => {
             validate_backup_id(explicit)?;
             explicit.to_string()
         }
         None => {
-            let ids = list_backup_ids(workspace_root)
+            let ids = list_backup_ids(workspace_root, cortex_home)
                 .map_err(|e| format!("failed listing backups: {e}"))?;
-            ids.into_iter()
-                .next()
-                .ok_or_else(|| "no backups found under `.cortex/backups/`".to_string())?
+            ids.into_iter().next().ok_or_else(|| {
+                format!(
+                    "no backups found under `{}` or legacy `.cortex/backups/`",
+                    resolve_upgrade_backups_dir(cortex_home, workspace_root).display()
+                )
+            })?
         }
     };
 
-    let backup_dir = workspace_root.join(BACKUPS_REL_DIR).join(&chosen_id);
+    let backup_dir = resolve_backup_dir(workspace_root, cortex_home, &chosen_id)?;
     // 1. Verify EVERY hash BEFORE modifying a single file!
     let manifest = verify_backup_dir(&backup_dir)?;
 
@@ -514,26 +586,68 @@ pub fn restore_verified_backup(
     })
 }
 
-/// Check that `.cortex/backups` (when present) is a real directory owned by EUID with mode `0700`.
-pub fn verify_backups_dir_security(workspace_root: &Path, euid: u32) -> Result<(), String> {
-    let root = workspace_root.join(BACKUPS_REL_DIR);
-    let meta = match fs::symlink_metadata(&root) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(e) => return Err(format!("failed stating `.cortex/backups`: {e}")),
-        Ok(m) => m,
-    };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+/// Check that `<cortex_home>/upgrades/<ws_stem>/backups` (along with `upgrades/`, `<ws_stem>/`,
+/// and `staging/` when present) AND legacy `<workspace>/.cortex/backups` (when present) are real
+/// non-symlink directories owned by `euid` with mode `0700`.
+pub fn verify_backups_dir_security(
+    workspace_root: &Path,
+    cortex_home: Option<&Path>,
+    euid: u32,
+) -> Result<(), String> {
+    if let Some(ch) = cortex_home {
+        match fs::symlink_metadata(ch) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(format!(
+                    "failed stating cortex_home `{}`: {e}",
+                    ch.display()
+                ));
+            }
+            Ok(meta) => {
+                if meta.file_type().is_symlink() || !meta.is_dir() {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: cortex_home `{}` must be a real directory (not a symlink)",
+                        ch.display()
+                    ));
+                }
+                if meta.uid() != euid {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: cortex_home `{}` must be owned by UID {euid} (found uid={})",
+                        ch.display(),
+                        meta.uid()
+                    ));
+                }
+            }
+        }
+        let upgrades_root = ch.join(UPGRADES_DIRNAME);
+        if verify_optional_private_dir_strict(&upgrades_root, euid, "$CORTEX_HOME/upgrades")? {
+            let ws_dir = upgrades_root.join(resolve_upgrade_workspace_stem(workspace_root));
+            if verify_optional_private_dir_strict(&ws_dir, euid, "$CORTEX_HOME/upgrades/<ws>")? {
+                verify_optional_private_dir_strict(
+                    &ws_dir.join(UPGRADE_BACKUPS_SUBDIR),
+                    euid,
+                    "$CORTEX_HOME/upgrades/<ws>/backups",
+                )?;
+                verify_optional_private_dir_strict(
+                    &ws_dir.join(UPGRADE_STAGING_SUBDIR),
+                    euid,
+                    "$CORTEX_HOME/upgrades/<ws>/staging",
+                )?;
+            }
+        }
+    }
+
+    // Legacy in-repo `.cortex/backups` (v3.6.0–v3.7.0) security audit when present on disk.
+    let dot_cortex = workspace_root.join(".cortex");
+    if let Ok(meta) = fs::symlink_metadata(&dot_cortex)
+        && (meta.file_type().is_symlink() || !meta.is_dir())
+    {
         return Err(
-            "POLICY_TAMPER_DETECTED: `.cortex/backups` must be a real directory (not a symlink)"
+            "POLICY_TAMPER_DETECTED: `.cortex` must be a real directory (not a symlink)"
                 .to_string(),
         );
     }
-    let mode = meta.permissions().mode() & 0o777;
-    if meta.uid() != euid || (mode & 0o077) != 0 {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: `.cortex/backups` must be mode 0700 owned by UID {euid} (found mode={mode:04o}, uid={})",
-            meta.uid()
-        ));
-    }
+    let legacy_root = workspace_root.join(BACKUPS_REL_DIR);
+    verify_optional_private_dir_strict(&legacy_root, euid, ".cortex/backups")?;
     Ok(())
 }

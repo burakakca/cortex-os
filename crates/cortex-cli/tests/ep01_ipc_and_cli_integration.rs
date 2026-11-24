@@ -886,7 +886,7 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
     assert!(doc_out.status.success());
     let doc_stdout = String::from_utf8_lossy(&doc_out.stdout);
     assert!(doc_stdout.contains(&format!("\"version\":\"{}\"", env!("CARGO_PKG_VERSION"))));
-    assert!(doc_stdout.contains("\"build_version\":\"3.7.0"));
+    assert!(doc_stdout.contains("\"build_version\":\"3.7.1"));
     assert!(doc_stdout.contains("\"git_sha\":\""));
     assert!(doc_stdout.contains("\"schema_version\":\"3.3.0-FINAL\""));
     assert!(doc_stdout.contains("\"heavy_inits\":0"));

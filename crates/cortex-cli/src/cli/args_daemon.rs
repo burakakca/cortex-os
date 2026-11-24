@@ -369,7 +369,7 @@ pub struct UpgradeArgs {
     /// Adopt a legacy workspace lacking `.cortex/managed.lock.json` using embedded historical hashes.
     #[arg(long)]
     pub adopt: bool,
-    /// Roll back to a verified backup under `.cortex/backups/` (defaults to the newest backup when omitted).
+    /// Roll back to a verified backup under `$CORTEX_HOME/upgrades/<ws>/backups/` (with legacy `.cortex/backups/` fallback; defaults to the newest backup when omitted).
     #[arg(long, num_args = 0..=1, default_missing_value = "latest", value_name = "BACKUP_ID")]
     pub rollback: Option<String>,
     /// Explicit typed target version confirmation required for major SemVer upgrades.

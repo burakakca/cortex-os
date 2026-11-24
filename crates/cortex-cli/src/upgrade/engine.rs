@@ -7,8 +7,8 @@ use crate::exit_codes::CanonicalExitCode;
 use crate::harnesses::BootstrapOptions;
 use crate::ipc::{constant_time_eq, current_euid, resolve_default_socket_path};
 use crate::upgrade::backup::{
-    BackupManifest, RollbackReport, create_verified_backup, restore_verified_backup,
-    verify_backups_dir_security,
+    BackupManifest, RollbackReport, create_verified_backup, resolve_backup_dir,
+    restore_verified_backup, verify_backups_dir_security,
 };
 use crate::upgrade::catalog::{
     CanonicalTemplate, ExtraHistoricalBases, build_workspace_template_catalog,
@@ -16,7 +16,7 @@ use crate::upgrade::catalog::{
     match_historical_template, workspace_has_any_cortex_templates,
 };
 use crate::upgrade::journal::{
-    JournalState, STAGING_REL_DIR, UpgradeJournal, cleanup_staged_payload, compute_upgrade_id,
+    JournalState, UpgradeJournal, cleanup_staged_payload, compute_upgrade_id,
     load_journal_nofollow, save_journal_nofollow,
 };
 use crate::upgrade::manifest::{
@@ -28,7 +28,8 @@ use crate::upgrade::merge::{
     merge_constitution_yaml_keys, three_way_merge,
 };
 use crate::upgrade::{
-    ensure_private_dir_nofollow, read_regular_bytes_nofollow, write_file_nofollow_mode,
+    UPGRADE_STAGING_SUBDIR, ensure_strict_private_dir, ensure_upgrade_state_dir_nofollow,
+    read_regular_bytes_nofollow, resolve_upgrade_backups_dir, write_file_nofollow_mode,
 };
 use cortex_core::db::migrations::{
     PendingMigrationInfo, apply_pending_migrations, pending_migrations,
@@ -499,7 +500,7 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
         ManifestError::TamperedOrMalformed(msg) => UpgradeError::PolicyTamper(msg),
         ManifestError::Io(msg) => UpgradeError::UsageOrIo(msg),
     })?;
-    verify_backups_dir_security(&opts.workspace, current_euid())
+    verify_backups_dir_security(&opts.workspace, Some(&opts.cortex_home), current_euid())
         .map_err(UpgradeError::PolicyTamper)?;
 
     let to_version = opts.effective_target_version();
@@ -700,6 +701,13 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
         )
     }) {
         "Run `cortex upgrade` from an interactive human terminal to apply updates with verified backup and rollback support.".to_string()
+    } else if matches!(
+        semver_delta,
+        SemverDelta::Patch | SemverDelta::Minor | SemverDelta::Major
+    ) {
+        format!(
+            "All managed templates already match v{to_version}; run `cortex upgrade` from an interactive human terminal to converge `.cortex/managed.lock.json` (`{from_version} -> {to_version}`) so `DOC-10` reports up to date."
+        )
     } else {
         "Workspace templates and SQLite schema are up to date.".to_string()
     };
@@ -784,7 +792,7 @@ pub fn apply_upgrade_verified(
     let catalog = resolve_catalog(opts, existing_manifest.as_ref());
 
     // Check existing staging journal for crash-safe idempotent replay vs conflicting in-flight run.
-    let existing_journal = load_journal_nofollow(&opts.workspace).map_err(|e| {
+    let existing_journal = load_journal_nofollow(&opts.workspace, &opts.cortex_home).map_err(|e| {
         if e.kind() == io::ErrorKind::PermissionDenied {
             UpgradeError::PolicyTamper(e.to_string())
         } else {
@@ -807,15 +815,17 @@ pub fn apply_upgrade_verified(
                 )));
             }
             resumed_from_journal = true;
-            let bdir = opts
-                .workspace
-                .join(crate::upgrade::backup::BACKUPS_REL_DIR)
-                .join(&prev.backup_id);
+            let bdir = resolve_backup_dir(&opts.workspace, &opts.cortex_home, &prev.backup_id)
+                .unwrap_or_else(|_| {
+                    resolve_upgrade_backups_dir(&opts.cortex_home, &opts.workspace)
+                        .join(&prev.backup_id)
+                });
             let bid = prev.backup_id.clone();
             (bdir, bid, prev)
         }
         _ => {
-            // Step (1): Verified atomic backup to `.cortex/backups/<from>-to-<to>-<ts>/` (`0700`).
+            // Step (1): Verified atomic backup out-of-tree under
+            // `<cortex_home>/upgrades/<ws_stem>/backups/<from>-to-<to>-<ts>/` (`0700`).
             let managed_paths: Vec<String> = catalog.keys().cloned().collect();
             let mut db_sources: Vec<(&str, PathBuf)> = Vec::new();
             if !opts.skip_db {
@@ -830,6 +840,7 @@ pub fn apply_upgrade_verified(
             }
             let (bdir, bmanifest): (PathBuf, BackupManifest) = create_verified_backup(
                 &opts.workspace,
+                &opts.cortex_home,
                 &plan.from_version,
                 &plan.to_version,
                 &managed_paths,
@@ -843,23 +854,45 @@ pub fn apply_upgrade_verified(
                 }
             })?;
 
-            // Step (2): Initialize `.cortex/upgrade-staging/journal.json`.
+            // Step (2): Initialize `<cortex_home>/upgrades/<ws_stem>/staging/journal.json`.
             let j = UpgradeJournal::new(
                 &plan.from_version,
                 &plan.to_version,
                 &plan.manifest_hash,
                 &bmanifest.backup_id,
             );
-            save_journal_nofollow(&opts.workspace, &j)
+            save_journal_nofollow(&opts.workspace, &opts.cortex_home, &j)
                 .map_err(|e| UpgradeError::UsageOrIo(format!("failed saving upgrade journal: {e}")))?;
             (bdir, bmanifest.backup_id, j)
         }
     };
 
     // Step (3): Stage updates + key-level merge for constitution + 3-way merge for edited templates.
-    let staging_files_root = opts.workspace.join(STAGING_REL_DIR).join("files");
-    ensure_private_dir_nofollow(&staging_files_root)
-        .map_err(|e| UpgradeError::UsageOrIo(format!("failed creating staging dir: {e}")))?;
+    let state_dir = ensure_upgrade_state_dir_nofollow(&opts.cortex_home, &opts.workspace).map_err(
+        |e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                UpgradeError::PolicyTamper(e.to_string())
+            } else {
+                UpgradeError::UsageOrIo(format!("failed preparing upgrade state dir: {e}"))
+            }
+        },
+    )?;
+    let staging_dir = state_dir.join(UPGRADE_STAGING_SUBDIR);
+    ensure_strict_private_dir(&staging_dir).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            UpgradeError::PolicyTamper(e.to_string())
+        } else {
+            UpgradeError::UsageOrIo(format!("failed preparing staging dir: {e}"))
+        }
+    })?;
+    let staging_files_root = staging_dir.join("files");
+    ensure_strict_private_dir(&staging_files_root).map_err(|e| {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            UpgradeError::PolicyTamper(e.to_string())
+        } else {
+            UpgradeError::UsageOrIo(format!("failed creating staging files dir: {e}"))
+        }
+    })?;
 
     struct StagedWrite {
         rel_path: String,
@@ -1042,12 +1075,18 @@ pub fn apply_upgrade_verified(
         }
     }
 
-    // Ensure already-up-to-date managed entries in catalog are also stamped at `to_version`.
+    // Converge EVERY catalog entry whose on-disk hash already equals `tpl.template_hash`
+    // (unchanged up-to-date templates across releases AND `KeyManagedConstitution` with
+    // `changed == false`) so `ManagedEntry.managed_version` advances to `to_version` and
+    // `DOC-10` (`manifest.min_managed_version()`) immediately converges cleanly.
     for (rel, tpl) in &catalog {
-        if !next_manifest.entries.contains_key(rel)
-            && !merge_files.iter().any(|m| m.original_path == *rel)
-            && read_on_disk_template_hash(&opts.workspace, rel, tpl.mode)?
-                .is_some_and(|(_, h)| constant_time_eq(h.as_bytes(), tpl.template_hash.as_bytes()))
+        if is_explicit_user_data_path(rel)
+            || merge_files.iter().any(|m| m.original_path == *rel)
+        {
+            continue;
+        }
+        if read_on_disk_template_hash(&opts.workspace, rel, tpl.mode)?
+            .is_some_and(|(_, h)| constant_time_eq(h.as_bytes(), tpl.template_hash.as_bytes()))
         {
             next_manifest.entries.insert(
                 rel.clone(),
@@ -1061,7 +1100,7 @@ pub fn apply_upgrade_verified(
     }
 
     journal.transition(JournalState::Staged);
-    save_journal_nofollow(&opts.workspace, &journal)
+    save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed saving staged journal: {e}")))?;
 
     // Step (4): Atomic rename of staged files into workspace targets (`O_NOFOLLOW`).
@@ -1079,7 +1118,7 @@ pub fn apply_upgrade_verified(
         updated_files.push(sw.rel_path.clone());
     }
     journal.transition(JournalState::FilesApplied);
-    save_journal_nofollow(&opts.workspace, &journal)
+    save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed updating journal after file apply: {e}")))?;
 
     // Step (5): Additive SQLite migrations in a single `BEGIN IMMEDIATE` transaction.
@@ -1103,7 +1142,7 @@ pub fn apply_upgrade_verified(
         }
         journal.db_migrated = true;
         journal.transition(JournalState::DbMigrated);
-        save_journal_nofollow(&opts.workspace, &journal)
+        save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
             .map_err(|e| UpgradeError::UsageOrIo(format!("failed updating journal after DB migrate: {e}")))?;
     }
 
@@ -1112,9 +1151,9 @@ pub fn apply_upgrade_verified(
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed writing manifest: {e}")))?;
 
     journal.transition(JournalState::Completed);
-    save_journal_nofollow(&opts.workspace, &journal)
+    save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed finalizing journal: {e}")))?;
-    cleanup_staged_payload(&opts.workspace);
+    cleanup_staged_payload(&opts.workspace, &opts.cortex_home);
 
     let mut modified_protected_paths: Vec<String> = updated_files
         .iter()
@@ -1264,20 +1303,25 @@ pub fn rollback_upgrade_verified(
     _approval: HumanApproval,
 ) -> Result<RollbackReport, UpgradeError> {
     ensure_daemon_socket_not_listening(&opts.effective_socket_path())?;
-    let report = restore_verified_backup(&opts.workspace, backup_id, opts.db_override.as_deref())
-        .map_err(|msg| {
-            if msg.contains("POLICY_TAMPER_DETECTED") {
-                UpgradeError::PolicyTamper(msg)
-            } else if msg.contains("CHECKSUM_MISMATCH") {
-                UpgradeError::ChecksumMismatch(msg)
-            } else {
-                UpgradeError::UsageOrIo(msg)
-            }
-        })?;
-    if let Ok(Some(mut journal)) = load_journal_nofollow(&opts.workspace) {
+    let report = restore_verified_backup(
+        &opts.workspace,
+        &opts.cortex_home,
+        backup_id,
+        opts.db_override.as_deref(),
+    )
+    .map_err(|msg| {
+        if msg.contains("POLICY_TAMPER_DETECTED") {
+            UpgradeError::PolicyTamper(msg)
+        } else if msg.contains("CHECKSUM_MISMATCH") {
+            UpgradeError::ChecksumMismatch(msg)
+        } else {
+            UpgradeError::UsageOrIo(msg)
+        }
+    })?;
+    if let Ok(Some(mut journal)) = load_journal_nofollow(&opts.workspace, &opts.cortex_home) {
         journal.transition(JournalState::RolledBack);
-        let _ = save_journal_nofollow(&opts.workspace, &journal);
-        cleanup_staged_payload(&opts.workspace);
+        let _ = save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal);
+        cleanup_staged_payload(&opts.workspace, &opts.cortex_home);
     }
     Ok(report)
 }
@@ -1288,11 +1332,21 @@ pub fn summarize_workspace_drift(
     workspace_root: &Path,
     binary_version_override: Option<&str>,
 ) -> WorkspaceDriftStatus {
+    summarize_workspace_drift_with_cortex_home(workspace_root, None, binary_version_override)
+}
+
+/// Strictly read-only workspace template drift assessment that also audits the out-of-tree
+/// `<cortex_home>/upgrades/<ws_stem>/backups` directory (and legacy `.cortex/backups` if present).
+pub fn summarize_workspace_drift_with_cortex_home(
+    workspace_root: &Path,
+    cortex_home: Option<&Path>,
+    binary_version_override: Option<&str>,
+) -> WorkspaceDriftStatus {
     let binary_version = binary_version_override
         .unwrap_or(crate::CORTEX_CLI_VERSION)
         .to_string();
 
-    if let Err(msg) = verify_backups_dir_security(workspace_root, current_euid()) {
+    if let Err(msg) = verify_backups_dir_security(workspace_root, cortex_home, current_euid()) {
         return WorkspaceDriftStatus::TamperedOrMalformed { detail: msg };
     }
 

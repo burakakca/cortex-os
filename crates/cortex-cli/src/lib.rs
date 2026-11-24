@@ -74,7 +74,7 @@ mod tests {
     #[test]
     fn version_ssot_and_schema_contract_parity() {
         let pkg_ver = env!("CARGO_PKG_VERSION");
-        assert_eq!(pkg_ver, "3.7.0");
+        assert_eq!(pkg_ver, "3.7.1");
         assert_eq!(CORTEX_CLI_VERSION, pkg_ver);
 
         // Axis 1: Product & binary SemVer SSOT (`Cargo.toml` -> `env!("CARGO_PKG_VERSION")`)

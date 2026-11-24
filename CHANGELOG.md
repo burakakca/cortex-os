@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `3.7.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `3.7.1`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces.
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.7.x`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`):**
@@ -14,6 +14,20 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 ---
 
 ## [Unreleased]
+
+---
+
+## [3.7.1] - 2026-11-24
+
+### Fixed
+- **Out-of-Tree `cortex upgrade` Backups & Staging (`$CORTEX_HOME/upgrades/<ws_stem>/`):**
+  - Moved `cortex upgrade` verified backups (`<upgrade_state_dir>/backups/<backup_id>/`) and staging/journal state (`<upgrade_state_dir>/staging/journal.json`) out of the git repository into a private `0700` EUID-owned `O_NOFOLLOW` per-workspace directory under `$CORTEX_HOME/upgrades/<ws_stem>/` (derived with the exact same canonical workspace scope key as `grants/store.rs`), preventing untracked `.cortex/**` artifacts from triggering `Stop` hook `[POLICY_TAMPER_DETECTED]`.
+  - Preserved backward-compatible read-only rollback fallback: `list_backup_ids`, `resolve_backup_dir`, and `restore_verified_backup` check `$CORTEX_HOME/upgrades/<ws_stem>/backups/` first and fall back to legacy `<workspace>/.cortex/backups/` when present, while `verify_backups_dir_security` audits both locations (`0700` + EUID + non-symlink).
+  - Added `.cortex/backups/` and `.cortex/upgrade-staging/` to `.gitignore` as belt-and-suspenders hygiene for older binaries.
+- **`DOC-10` `managed_version` Convergence & `HISTORICAL_V370_HASHES`:**
+  - Fixed `apply_upgrade_verified` so every catalog entry whose on-disk hash already matches `tpl.template_hash` (including unchanged templates across releases and `KeyManagedConstitution` with `changed: false`) advances `ManagedEntry.managed_version` to `to_version`, eliminating stale `DOC-10` `drifted_files=0` warnings after a clean upgrade.
+  - Allowed `cortex upgrade` to converge `.cortex/managed.lock.json` cleanly when all templates already match `to_version` but `manifest.min_managed_version() < to_version`.
+  - Added `HISTORICAL_V370_HASHES` (`.agents/plugins/cortex-os/plugin.json`) wired into `match_historical_template` and `historical_template_records` so `v3.7.0 -> v3.7.1` upgrades classify `plugin.json` as `SAFE_TEMPLATE_UPDATE`.
 
 ---
 

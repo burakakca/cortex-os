@@ -520,10 +520,15 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
         }
     };
 
-    let template_drift = crate::upgrade::summarize_workspace_drift(&ws, None);
+    let cortex_home = resolve_cortex_home_dir();
+    let template_drift = crate::upgrade::summarize_workspace_drift_with_cortex_home(
+        &ws,
+        Some(&cortex_home),
+        None,
+    );
     let pending_provisional_adrs = crate::upgrade::scan_pending_provisional_adrs_nofollow(&ws);
     let active_grants =
-        summarize_workspace_active_grants(&ws, &resolve_cortex_home_dir(), current_unix_secs());
+        summarize_workspace_active_grants(&ws, &cortex_home, current_unix_secs());
     let opts = ClientConnectOptions {
         socket_path: args.socket.unwrap_or_else(resolve_default_socket_path),
         workspace_dir: ws,

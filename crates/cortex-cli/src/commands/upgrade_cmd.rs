@@ -13,8 +13,8 @@ use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::upgrade::{
     HumanApproval, UpgradeOptions, adopt_workspace_plan, adopt_workspace_verified,
-    apply_upgrade_verified, list_backup_ids, plan_upgrade, rollback_upgrade_verified,
-    verify_backup_dir,
+    apply_upgrade_verified, list_backup_ids, plan_upgrade, resolve_backup_dir,
+    rollback_upgrade_verified, verify_backup_dir,
 };
 use serde_json::json;
 use std::fs::OpenOptions;
@@ -122,11 +122,18 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
 
         if let Some(ref bid_raw) = args.rollback {
             let chosen = if bid_raw.is_empty() || bid_raw == "latest" {
-                match list_backup_ids(&opts.workspace) {
+                match list_backup_ids(&opts.workspace, &opts.cortex_home) {
                     Ok(ids) => match ids.into_iter().next() {
                         Some(id) => id,
                         None => {
-                            eprintln!("cortex upgrade --rollback --dry-run: no backups found under `.cortex/backups/`");
+                            eprintln!(
+                                "cortex upgrade --rollback --dry-run: no backups found under `{}` or legacy `.cortex/backups/`",
+                                crate::upgrade::resolve_upgrade_backups_dir(
+                                    &opts.cortex_home,
+                                    &opts.workspace
+                                )
+                                .display()
+                            );
                             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
                         }
                     },
@@ -138,10 +145,18 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
             } else {
                 bid_raw.clone()
             };
-            let bdir = opts
-                .workspace
-                .join(crate::upgrade::BACKUPS_REL_DIR)
-                .join(&chosen);
+            let bdir = match resolve_backup_dir(&opts.workspace, &opts.cortex_home, &chosen) {
+                Ok(dir) => dir,
+                Err(msg) => {
+                    eprintln!("cortex upgrade --rollback --dry-run failed: {msg}");
+                    let code = if msg.contains("POLICY_TAMPER_DETECTED") {
+                        CanonicalExitCode::PolicyTamperDetected
+                    } else {
+                        CanonicalExitCode::ShallowRepoOrUsage
+                    };
+                    return ExitCode::from(code);
+                }
+            };
             return match verify_backup_dir(&bdir) {
                 Ok(manifest) => {
                     if args.json {

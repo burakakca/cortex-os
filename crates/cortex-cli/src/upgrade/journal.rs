@@ -1,11 +1,16 @@
-//! Crash-safe upgrade staging journal (`.cortex/upgrade-staging/journal.json`) with
-//! deterministic idempotency key `upgrade_id = sha256(from, to, manifest_hash)` (`ADR-0001`).
+//! Crash-safe upgrade staging journal (`$CORTEX_HOME/upgrades/<ws_stem>/staging/journal.json`)
+//! with deterministic idempotency key `upgrade_id = sha256(from, to, manifest_hash)` (`ADR-0001`).
 
 #![forbid(unsafe_code)]
 
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
+use crate::ipc::current_euid;
 use crate::serve::monotonic_iso8601_utc;
-use crate::upgrade::{ensure_private_dir_nofollow, write_file_nofollow_mode};
+use crate::upgrade::{
+    UPGRADE_STAGING_SUBDIR, ensure_strict_private_dir, ensure_upgrade_state_dir_nofollow,
+    resolve_upgrade_journal_path, resolve_upgrade_staging_dir, resolve_upgrade_state_dir,
+    verify_optional_private_dir_strict, write_file_nofollow_mode,
+};
 use cortex_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -14,7 +19,10 @@ use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
+/// Legacy in-repo staging directory (v3.6.0–v3.7.0). `v3.7.1+` stages out-of-tree under
+/// `$CORTEX_HOME/upgrades/<ws_stem>/staging/`.
 pub const STAGING_REL_DIR: &str = ".cortex/upgrade-staging";
+/// Legacy in-repo journal path (v3.6.0–v3.7.0).
 pub const JOURNAL_REL_PATH: &str = ".cortex/upgrade-staging/journal.json";
 const MAX_JOURNAL_BYTES: u64 = 1024 * 1024;
 
@@ -83,9 +91,25 @@ impl UpgradeJournal {
     }
 }
 
-/// Read an existing staging journal via `O_NOFOLLOW`, returning `Ok(None)` when absent.
-pub fn load_journal_nofollow(workspace_root: &Path) -> io::Result<Option<UpgradeJournal>> {
-    let path = workspace_root.join(JOURNAL_REL_PATH);
+/// Read an existing staging journal from `<cortex_home>/upgrades/<ws_stem>/staging/journal.json`
+/// via `O_NOFOLLOW`, returning `Ok(None)` when absent.
+pub fn load_journal_nofollow(
+    workspace_root: &Path,
+    cortex_home: &Path,
+) -> io::Result<Option<UpgradeJournal>> {
+    let euid = current_euid();
+    let state_dir = resolve_upgrade_state_dir(cortex_home, workspace_root);
+    let staging_dir = resolve_upgrade_staging_dir(cortex_home, workspace_root);
+    if let Some(upgrades_root) = state_dir.parent() {
+        verify_optional_private_dir_strict(upgrades_root, euid, "$CORTEX_HOME/upgrades")
+            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+    }
+    verify_optional_private_dir_strict(&state_dir, euid, "$CORTEX_HOME/upgrades/<ws>")
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+    verify_optional_private_dir_strict(&staging_dir, euid, "$CORTEX_HOME/upgrades/<ws>/staging")
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+
+    let path = resolve_upgrade_journal_path(cortex_home, workspace_root);
     let meta = match fs::symlink_metadata(&path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(e),
@@ -114,21 +138,28 @@ pub fn load_journal_nofollow(workspace_root: &Path) -> io::Result<Option<Upgrade
     Ok(Some(journal))
 }
 
-/// Atomically persist `.cortex/upgrade-staging/journal.json` (`0700` dir, `0600` file).
-pub fn save_journal_nofollow(workspace_root: &Path, journal: &UpgradeJournal) -> io::Result<PathBuf> {
-    let staging_dir = workspace_root.join(STAGING_REL_DIR);
-    ensure_private_dir_nofollow(&staging_dir)?;
+/// Atomically persist `<cortex_home>/upgrades/<ws_stem>/staging/journal.json`
+/// (`0700` dirs, `0600` file, `O_NOFOLLOW`).
+pub fn save_journal_nofollow(
+    workspace_root: &Path,
+    cortex_home: &Path,
+    journal: &UpgradeJournal,
+) -> io::Result<PathBuf> {
+    let state_dir = ensure_upgrade_state_dir_nofollow(cortex_home, workspace_root)?;
+    let staging_dir = state_dir.join(UPGRADE_STAGING_SUBDIR);
+    ensure_strict_private_dir(&staging_dir)?;
     let mut body = serde_json::to_string_pretty(journal)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
     body.push('\n');
-    let path = workspace_root.join(JOURNAL_REL_PATH);
+    let path = resolve_upgrade_journal_path(cortex_home, workspace_root);
     write_file_nofollow_mode(&path, body.as_bytes(), 0o600)?;
     Ok(path)
 }
 
-/// Remove staged payload files under `.cortex/upgrade-staging/files` after completion.
-pub fn cleanup_staged_payload(workspace_root: &Path) {
-    let staged_files = workspace_root.join(STAGING_REL_DIR).join("files");
+/// Remove staged payload files under `<cortex_home>/upgrades/<ws_stem>/staging/files`
+/// after completion or rollback.
+pub fn cleanup_staged_payload(workspace_root: &Path, cortex_home: &Path) {
+    let staged_files = resolve_upgrade_staging_dir(cortex_home, workspace_root).join("files");
     if fs::symlink_metadata(&staged_files).is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink()) {
         let _ = fs::remove_dir_all(&staged_files);
     }

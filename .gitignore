@@ -18,6 +18,10 @@ snapshot.bin*
 .cortex-ci-out/
 .cortex-tier2-out/
 
+# Legacy in-repo upgrade backups & staging (v3.7.1+ stores these out-of-tree in $CORTEX_HOME/upgrades/)
+.cortex/backups/
+.cortex/upgrade-staging/
+
 # Local mise overrides (mise.toml is tracked)
 mise.local.toml
 .mise.local.toml

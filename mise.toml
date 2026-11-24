@@ -1,4 +1,4 @@
-# CORTEX-OS v3.7.0 Workspace Toolchain & Release Engineering Manifest (mise)
+# CORTEX-OS v3.7.1 Workspace Toolchain & Release Engineering Manifest (mise)
 min_version = "2026.7.0"
 
 [tools]
