@@ -887,7 +887,7 @@ fn doc01_to_doc08_doctor_matrix_readonly_permissions_and_tamper_gates() {
     let empty_cortex_home = tmp.path().join("nonexistent-cortex-home");
     init_governed_git_repo(&repo);
 
-    // 1. Read-only guarantee: empty `CORTEX_HOME` stays non-existent, `heavy_inits == 0`, 10 checks returned (`DOC-01..08`, `DOC-10`, `DOC-11`)!
+    // 1. Read-only guarantee: empty `CORTEX_HOME` stays non-existent, `heavy_inits == 0`, 11 checks returned (`DOC-01..08`, `DOC-10`, `DOC-11`, `DOC-12`)!
     let doc_empty = Command::new(cortex_bin())
         .args([
             "doctor",
@@ -907,7 +907,10 @@ fn doc01_to_doc08_doctor_matrix_readonly_permissions_and_tamper_gates() {
     let doc_json: Value = serde_json::from_slice(&doc_empty.stdout).unwrap();
     assert_eq!(doc_json["heavy_inits"], 0);
     assert_eq!(doc_json["fail_closed_egress"], "cloud_llm");
-    assert_eq!(doc_json["checks"].as_array().unwrap().len(), 10);
+    assert_eq!(doc_json["doc12_access_grants"], "ok");
+    let checks = doc_json["checks"].as_array().unwrap();
+    assert_eq!(checks.len(), 11);
+    assert!(checks.iter().any(|c| c["id"] == "DOC-12" && c["status"] == "ok"));
 
     // 2. `DOC-01`: `.git/shallow` -> `EXIT 64`
     fs::write(repo.join(".git/shallow"), "deadbeef\n").unwrap();
