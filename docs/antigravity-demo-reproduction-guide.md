@@ -1,6 +1,6 @@
 # CORTEX-OS x Google Antigravity (`agy` CLI / IDE / 2.0) — Hands-On Demo & Reproduction Guide
 
-This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.4.1`, `schema=3.3.0-FINAL`)** end-to-end.
+This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.5.0`, `schema=3.3.0-FINAL`)** end-to-end.
 
 > [!IMPORTANT]
 > **Platform Alignment (`D12` — Google Antigravity & June 18, 2026 Consumer Gemini CLI Retirement):**
@@ -100,7 +100,7 @@ agy --version
 Expected `cortex --version --ast-grep` output:
 
 ```text
-cortex 3.4.1 (build=3.4.1, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+cortex 3.5.0 (build=3.5.0, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 ---
@@ -423,10 +423,12 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all 4 Exocorte
    ```
    The staged rule does **not** appear because it is `PROVISIONAL` + `local_only`.
 3. **Approve at `/dev/tty` & Observe Zero-Restart Live Sync:**
+   `cortex approve` defaults to fail-closed `--sensitivity local_only` in v3.5.0, so pass `--sensitivity shareable` explicitly here to make the promoted rule visible to `cloud_llm` recall:
    ```bash
    # Prompts for 4-digit /dev/tty human presence PIN
    cortex approve "<MUTATION_ID>" \
      --reviewer "lead-engineer" \
+     --sensitivity shareable \
      --note "Approved in architecture review" \
      --db "$CORTEX_HOME/cortex.sqlite" \
      --json
@@ -589,11 +591,10 @@ cortex consolidate --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 cortex audit verify --events-db "$CORTEX_HOME/events.sqlite" --json
 cortex adr site --out /tmp/cortex-demo-portal --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 
-# 4. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`)
+# 4. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`; ON by default in v3.5.0)
 OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
   --runner direct-test \
   --cmd 'printf "leaked=%s\n" "${OPENAI_API_KEY:-stripped}"' \
-  --redact-secrets \
   --base HEAD --cortex-home "$CORTEX_HOME" --db "$CORTEX_HOME/cortex.sqlite" --json
 ```
 
@@ -612,6 +613,7 @@ rm -rf ~/cortex-antigravity-demo /tmp/cortex-demo-runtime /tmp/cortex-demo-porta
 ## Related Guides
 
 - [Home (`README.md`)](../README.md)
+- [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md)
 - [Architecture & Internals](./architecture-and-internals.md)
 - [Features & Full CLI Reference](./features-and-cli-guide.md)
 - [Integrations & Isolation](./integrations-and-isolation.md)

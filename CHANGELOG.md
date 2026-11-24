@@ -4,39 +4,72 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `3.4.1`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `3.5.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces.
-   - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.4.x`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
+   - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.5.x`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`):**
    - `CORTEX_SCHEMA_VERSION` (`cortex.sqlite` / `cortex_code.sqlite`), `PROTOCOL_VERSION` (`0600` UDS IPC), `CXSNAP34` / `CXSNAP33` / `CXEMB33` binary headers, and `toolchains.lock.json` (`schema_version = "3.3.0"`) are intentionally decoupled from the product version.
-   - Binary upgrades across `v3.3.x -> v3.4.x` never break existing local databases, RCU snapshots, or offline toolchain caches.
+   - Binary upgrades across `v3.3.x -> v3.5.x` never break existing local databases, RCU snapshots, or offline toolchain caches.
 
 ---
 
 ## [Unreleased]
 
+---
+
+## [3.5.0] - 2026-11-24
+
 ### Added
 - **5-Harness Ecosystem (`D13`) & Google Antigravity Alignment (`D12`):**
   - Expanded first-class harness matrix to **Google Antigravity** (`agy` CLI / IDE / 2.0), **Claude Code**, **Cursor**, **OpenCode** (`opencode.json`, `.opencode/plugins/cortex-os.ts`, `cortex hook-opencode`), and **Pi Coding Agent** (`.pi/mcp.json`, `.pi/extensions/cortex-os.ts`, `cortex hook-pi`), alongside universal root `AGENTS.md` and 3 progressive-disclosure `SKILL.md` bundles (`cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`).
   - Documented the June 18, 2026 retirement of consumer Gemini CLI in favor of **Google Antigravity**, moving enterprise/Vertex Gemini CLI support to isolated `--target gemini-legacy` (excluded from `--target all`).
-- **Human Presence & Team ADR Governance (`D1`, `D2`):**
-  - Added `/dev/tty` 4-digit CSPRNG human presence PIN enforcement on `approve`, `decide`, and `adr`, rejecting automated subagent sessions (`CORTEX_ORIGIN_TRACE_ID`).
-  - Added `_genesis/maintainers.toml` Ed25519/SSHSIG (`cortex_sig`) team ADR verification and team governance workflows (`adr adopt`, `adr revoke`, `export-rule`, `rules lint`, `feedback`).
+  - Added `before-prompt` and `pre-tool-use` subcommands to `cortex hook-cursor` (wired to Cursor `beforeSubmitPrompt`, `beforeMCPExecution`, and `preToolUse` with `failClosed: true`).
+- **Human Presence, Ed25519 SSHSIG Quorum & Team ADR Governance (`D1`, `D2`):**
+  - Added mandatory physical `/dev/tty` 4-digit CSPRNG human presence PIN enforcement on `approve`, `reject`, `decide`, `calibrate`, and `adr`, rejecting automated subagent sessions (`CORTEX_ORIGIN_TRACE_ID`).
+  - Added Ed25519 SSHSIG `--sig` / `--sign-key` reviewer authentication on `cortex approve`, raise-only M-of-N distinct human reviewer quorum (`approve --quorum` / `_genesis/maintainers.toml`), and team governance workflows (`adr adopt`, `adr revoke`, `export-rule`, `rules lint`, `feedback`).
   - Added zero-friction OSS contributor setup (`cortex init --contributor`, `--oss-contributor` hook mode, `DCO` `Signed-off-by:` in [CONTRIBUTING.md](CONTRIBUTING.md), [LICENSE](LICENSE), and [.github/CODEOWNERS](.github/CODEOWNERS)).
 - **Token Economics, Memory & Performance (`D3`, `D4`, `D5`, `D10`):**
-  - `1200`-token TR/EN-aware BPE hook budget with `(session_id, uid, wal_seq)` delta deduplication, `<= 20%` query-relevant `<revoked_decisions>` quota, and `Stateless Read-Only` offline fallback when `cortex serve` is offline.
+  - `1200`-token TR/EN-aware BPE hook budget with post-budget `(session_id, uid, wal_seq)` delta deduplication (`SessionDedupCache` & stateless offline `0700` `.seen` HMAC markers), `<= 20%` query-relevant `<revoked_decisions>` quota, and `Stateless Read-Only` offline fallback when `cortex serve` is offline.
   - Proactive `Socratic` coaching enabled by default (`--profile lean` optional), compact MCP JSON payloads, and MCP `initialize` `instructions`.
   - `CXSNAP34` compact binary snapshots (backward-compatible with `CXSNAP33`), bounded min-heap `topk` cosine search, `git cat-file --batch` Tier 1 pipeline, `scip_symbols_fts`, separate `events.sqlite` queue (`EventsStore`), and signed `multilingual-e5-small` weights with zero-download `DeterministicEmbedder` fallback.
-  - Security & DX hardening: blocked agent shell invocations of mutating `cortex` commands and `gh pr edit` label bypasses (`GAP-02` / `GAP-07`), fail-closed Antigravity `pre-tool-use` on missing workspace paths (`GAP-03`), artifact-directory exception excluding `.system_generated/**` (`GAP-09`), and `DOC-09` MCP config poisoning/pinning scanner.
 - **Phase P1 — Admin Consoles, Team Governance & Monorepo Devflow:**
-  - Added read-only `cortex-admin` query crate powering 4-tab `cortex tui` (`--snapshot`/`--json`), loopback-only `cortex ui` (`127.0.0.1:7733` with WebAuthn P-256 UV & `/dev/tty` PIN), FinOps telemetry (`cortex stats tokens`), and bounded `events.sqlite` retention cleanup (`cortex gc`, `PRAGMA incremental_vacuum`).
-  - Added `cortex reject`, M-of-N distinct human reviewer quorum (`approve --quorum` / `_genesis/maintainers.toml`), `policy.lock.json` monotonic strictness ratchet (`cortex init --template|--parent-policy|--write-policy-lock`) + `~/.cortex/profile.yaml` ZPD overlay, and external ADR lockfile registry (`cortex adr add|lint|update|audit`, `PROVISIONAL` quarantine).
-  - Added `path_globs`-aware hybrid recall (`--active-path`, `1.25x` RRF boost), `cortex spec to-adr` (EARS Markdown parser), `cortex devcontainer init` (`UID 1000` `strictly_local` SCIP templates), detached `git worktree` orchestration (`--worktree`), OASIS `SARIF 2.1.0` repair seeding (`--from-sarif`), sharded Tier 2 SCIP graph merging (`--base-scip-shard`/`--head-scip-shard`), `IvfIndex` clustering (`IVF_ACTIVATION_THRESHOLD = 10,000`), bounded `1024`-dim Kuhn-Munkres pre-filtering, and additive `schema_migrations` (`v1`) preserving `CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`.
+  - Added read-only `cortex-admin` query crate powering 4-tab `cortex tui` (`--snapshot`/`--json`), loopback-only `cortex ui` (`127.0.0.1:7733` with bound WebAuthn Level 2 P-256 UV & `/dev/tty` PIN), FinOps telemetry (`cortex stats tokens`), and bounded `events.sqlite` retention cleanup (`cortex gc`, `PRAGMA incremental_vacuum`).
+  - Added `cortex reject`, `policy.lock.json` monotonic strictness ratchet (`cortex init --template|--parent-policy|--write-policy-lock`) + `~/.cortex/profile.yaml` ZPD overlay, and external ADR lockfile registry (`cortex adr add|lint|update|audit`, `PROVISIONAL` quarantine).
+  - Added `path_globs`-aware hybrid recall (`--active-path`, `1.25x` RRF boost), `cortex spec to-adr` (EARS Markdown parser), `cortex devcontainer init` (`UID 1000` `strictly_local` SCIP templates), detached `git worktree` orchestration (`--worktree`), OASIS `SARIF 2.1.0` repair seeding (`--from-sarif`), sharded Tier 2 SCIP graph merging (`--base-scip-shard`/`--head-scip-shard`), `IvfIndex` clustering (`IVF_ACTIVATION_THRESHOLD = 10,000`), bounded `1024`-dim Kuhn-Munkres pre-filtering, and additive `schema_migrations` (`v1` & `v2`) preserving `CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`.
 - **Phase P2 — Self-Hosted Cortex Relay, Hash-Chained Audit, Cartridges & Ecosystem (Local + Self-Hosted per `AX-003`):**
-  - Added loopback-first HTTP/1.1 self-hosted team relay (`cortex relay serve`, `relay.sqlite` WAL + `IMMEDIATE`, constant-time Bearer auth, 1 MiB body cap) and `cortex sync push|pull|shred` with pure-Rust `BLAKE3` XOF + Encrypt-then-MAC E2EE envelopes, `0600` local DEK crypto-shredding (`RedactedTombstone`), strict `Sensitivity::LocalOnly` egress/ingress wall, M-of-N maintainer signatures, split-brain `<uid>::conflict::<8hex>` quarantine, and local re-embedding.
-  - Added tamper-evident `BLAKE3` hash-chained `audit_ledger` inside `events.sqlite` with `cortex audit verify|export` (`O_NOFOLLOW` JSONL export, `EXIT 78` on tamper) and signed acceptance-tested rule/ADR cartridges (`cortex rules pack verify|install`, `<= 512 KiB`, in-process `ast-grep` fixture verification, `PROVISIONAL` ADR quarantine).
-  - Added zero-CDN static HTML/JSON ADR portal (`cortex adr site`), offline maintenance (`cortex consolidate --stage`), `cortex orchestrate` secret proxy (`--redact-secrets`, `--allow-secret-env`) and `0600` checkpoints (`--resume`), managed `.git/hooks` (`bootstrap --git-hooks|--force-git-hooks`), MCP `prompts/list` & `prompts/get` (5 workflow prompts), Claude `SubagentStop`, Cursor `.cursor/rules/cortex-adr.mdc`, and `GAP-08` once-per-session offline warning for initialized workspaces.
+  - Added loopback-first HTTP/1.1 self-hosted team relay (`cortex relay serve`, `relay.sqlite` WAL + `IMMEDIATE`, constant-time Bearer auth, `1 MiB` body cap, `--token-file` `0600` non-symlink loader & `CORTEX_RELAY_TOKENS` env var) and `cortex sync push|pull|shred` with pure-Rust `BLAKE3` XOF + Encrypt-then-MAC E2EE envelopes, `0600` local DEK crypto-shredding (`RedactedTombstone` with maintainer signatures), strict `Sensitivity::LocalOnly` egress/ingress wall, M-of-N maintainer signatures, split-brain `<uid>::conflict::<8hex>` quarantine, and local re-embedding.
+  - Added tamper-evident `BLAKE3` hash-chained `audit_ledger` inside `events.sqlite` with `cortex audit verify|export` (`O_NOFOLLOW` JSONL export, `EXIT 78` on tamper) and signed acceptance-tested rule/ADR cartridges (`cortex rules pack verify|install`, `<= 512 KiB`, in-process `ast-grep` fixture verification, `PROVISIONAL` ADR quarantine, signature required by default with explicit `--allow-unsigned` opt-in).
+  - Added zero-CDN static HTML/JSON ADR portal (`cortex adr site`), offline maintenance (`cortex consolidate --stage`), `cortex orchestrate` secret proxy (`--redact-secrets` ON by default, `--allow-secret-env`) and `0600` checkpoints (`--resume`), managed `.git/hooks` (`bootstrap --git-hooks|--force-git-hooks`), MCP `prompts/list` & `prompts/get` (5 workflow prompts), Claude `SubagentStop`, Cursor `.cursor/rules/cortex-adr.mdc`, and `GAP-08` once-per-session offline warning for initialized workspaces.
+  - Added [Security Hardening & Trust Boundaries](docs/security-hardening-and-trust-boundaries.md) documenting the complete v3.5.0 security architecture.
   - Kept multi-tenant SaaS billing, external IdP/OIDC login, and commercial SaaS hosting excluded per Constitutional Axiom `AX-003`.
+
+### Changed
+- **Fail-Closed Sensitivity Defaults:** `cortex decide`, `cortex approve`, and `cortex adr adopt` now default `--sensitivity` to `local_only` (requiring explicit `--sensitivity shareable` or `public` for `cloud_llm` / team egress).
+- **Default-On Secret Proxy in `cortex orchestrate`:** `--redact-secrets` is now enabled by default using a strict child-environment allowlist (`Command::env_clear()` + baseline system keys + repeatable `--allow-secret-env`).
+- **Signature-Required Rule Packs by Default:** `cortex rules pack verify` and `install` now enforce `_genesis/maintainers.toml` signature verification by default; unsigned packs require explicit `--allow-unsigned`.
+- **Relay Token Provisioning:** Deprecated passing bearer secrets on CLI argv (`--token`) in `cortex relay serve` in favor of `0600` non-symlink `--token-file` or `CORTEX_RELAY_TOKENS`.
+
+### Security
+- **Track A — Hook Shell Lexer, Path Policy, Suppression Scanner & Failover Hardening:**
+  - Hardened `PreToolUse` shell lexer and command classifier (`harnesses/patch_shell_scan/`): locale/ANSI-C string quoting (`$'...'`, `$"..."`), heredoc `CR` normalization, `>&<file>` redirect parsing, GNU `sed -i` mutation detection, shell function shadowing detection, `(...)`/`{...}` subshell & group pipe propagation, wrapper command-position detection, XDG/`$HOME` env resolution, `-p1` unified patch target extraction, and payload deobfuscation.
+  - Enforced two-tier secret path read-protection (covering `.env*` excluding templates, `.git/cortex/ws_cap.token`, `snapshot.key`, `dek_keyring.json`, `webauthn_creds.json`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `.netrc`, `.npmrc`, `.git-credentials`, `.pypirc`, `~<user>/`) distinct from workspace governance write-protection.
+  - Replaced naive substring suppression checks with a comment-aware inline suppression scanner (`crates/cortex-core/src/suppression_scan.rs`) recognizing single-line (`//`, `#`, `--`) and nested/multi-line (`/* ... */`, `<!-- ... -->`) comments while sparing string literals, CLI flags, and URI schemes, backed by `-U0` Git `<head_ref>` blob context checks (`<= 4 MiB`).
+  - Hardened CSPRNG / keyed-`BLAKE3` 128-bit XML envelope nonces and fail-closed online auth/timeout behavior (falling back to stateless offline recall only on missing socket / `NotFound` / `ConnectionRefused`).
+  - Blocked agent shell invocations of mutating `cortex` commands and `gh pr edit` label bypasses (`GAP-02` / `GAP-07`), enforced fail-closed Antigravity `pre-tool-use` on missing workspace paths (`GAP-03`), and scoped the artifact-directory exception strictly to the active conversation directory excluding `.system_generated/**` (`GAP-09`).
+- **Track B — Principal Separation, HITL Quorum, IPC/DB/UI/Relay/Sandbox & Supply-Chain Hardening:**
+  - Enforced mandatory physical `/dev/tty` (`O_RDWR | O_NOFOLLOW`) PIN verification across production builds with zero test/environment bypasses.
+  - Added SQLite `Migration v2` (`trg_nodes_guard_verified_insert` + hardened `trg_nodes_guard_verified_hitl`) guarding both raw verified `INSERT`s and `UPDATE`s across `namespace`, `node_type`, `rev_seq`, `title`, `body`, `reversibility`, `sensitivity`, `stage_status`, and `epistemic_status`.
+  - Added kernel peer PID extraction and OS ancestor environment inspection (`CORTEX_ORIGIN_TRACE_ID` via Linux `/proc` and macOS `sysctl` `KERN_PROCARGS2`, up to `8` ancestor hops, fail-closed on `Unverified`) plus cryptographic `ws:<blake3>` workspace namespace binding over `0600` UDS.
+  - Migrated `cortex_code.sqlite` (`code_migrations.rs`, idempotent `SAVEPOINT`) to composite `(namespace, file_path, symbol)` PK/FK isolation and fail-closed `sensitivity DEFAULT 'local_only'` egress filtering.
+  - Hardened `cortex ui` with authenticated `GET` & `POST /api/*` via memory-only `X-Cortex-CSRF`/Bearer tokens, `64`-connection cap, `64 KiB` request cap, `5s` deadline, duplicate-header `400` rejection, DNS-rebinding `Host`/`Origin` checks, and strict CSP/CORP/Referrer-Policy headers; hardened `cortex tui` with ANSI CSI/OSC/DCS/APC/PM/SOS and Unicode Bidi/control sanitization.
+  - Hardened `Cortex Relay` and `cortex sync` with mandatory `https://` for non-loopback hosts (`RELAY_CLEARTEXT_FORBIDDEN`), strict HTTP/1.1 framing & CRLF/smuggling checks, quorumed `RedactedTombstone` signatures, and `0600` non-symlink `--token-file` / `CORTEX_RELAY_TOKENS`.
+  - Hardened `cortex orchestrate` with default-on `Command::env_clear()` allowlist secret redaction, high-entropy token redaction, and bounded UTF-8-safe output/feedback buffers; hardened `cortex scip` sandboxes with `--clearenv` minimal allowlist environments.
+  - Expanded 6-harness MCP & Cursor `PreToolUse` matchers (`mcp__.*`, `mcp_.*`, `apply_patch`, `replace_file_content`, Cursor `beforeMCPExecution` / `preToolUse`) with recursive tool-payload extraction and `O_NOFOLLOW` ancestor directory checks across I/O paths.
+  - Enforced fail-closed supply-chain verification across CI `Tier 1`/`Tier 2`, `policy.lock.json`, `DOC-05`, `DOC-09` (`mcp_pins.json` rug-pull pinning, `opencode.jsonc` comment stripping, Bidi/tool-poisoning checks), `rules pack`, and `adr audit`.
+
+### Fixed
+- **Post-Budget `PreInvocation` Deduplication (`SessionDedupCache` & Stateless `.seen`):** Moved session delta deduplication after BPE token-budget selection and scoped state by `(session_id, bound_namespace, effective_egress_mode, origin_trace_id)` so budget-evicted nodes are never suppressed on subsequent turns and offline fallback no longer repeats identical envelopes across turns.
+- **Modular 6-Harness Parity:** Unified hook session extraction, stdin framing, and offline fallback across Antigravity, Claude Code, Cursor, OpenCode, Pi, and Gemini Legacy while keeping all Rust modules focused and modular.
 
 ---
 

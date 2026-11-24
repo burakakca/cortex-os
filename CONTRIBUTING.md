@@ -81,10 +81,11 @@ mise run version-check
 CORTEX-OS enforces strict deterministic boundaries on both human contributors and AI coding agents:
 
 1. **Human-in-the-Loop (`HITL`) Epistemic Authority (`PROVISIONAL` -> `HUMAN_VERIFIED`):**
-   - AI agents cannot self-approve architectural decisions or elevate nodes to `HUMAN_VERIFIED` or `CONSTITUTIONAL`.
-   - Agent-proposed rules (`cortex_teach_rule`) and transcript captures are quarantined as `PROVISIONAL` + `local_only`.
-   - Promoting or modifying verified decisions requires a local human at a real terminal (`/dev/tty`) completing the 4-digit CSPRNG PIN challenge via `cortex approve`, `cortex decide`, or `cortex adr`.
-   - Agents are blocked at the hook layer from running mutating governance subcommands (`cortex approve`, `cortex decide`, `cortex adr`, `cortex init`, `cortex bootstrap`) or attempting GitHub label bypasses (`gh pr edit` with `cortex:policy-approved` / `cortex:suppression-approved`).
+   - AI agents cannot self-approve architectural decisions or elevate nodes to `HUMAN_VERIFIED` or `CONSTITUTIONAL` (enforced by SQLite `Migration v2` `INSERT` + `UPDATE` triggers and OS peer ancestry `CORTEX_ORIGIN_TRACE_ID` inspection).
+   - Agent-proposed rules (`cortex_teach_rule`) and transcript captures are quarantined as `PROVISIONAL` + `local_only`, and `cortex decide` / `approve` / `adr adopt` default to `--sensitivity local_only`.
+   - Promoting or modifying verified decisions requires a local human at a real physical terminal (`/dev/tty` with zero production test bypasses) completing the 4-digit CSPRNG PIN challenge via `cortex approve` (supporting Ed25519 SSHSIG `--sig`/`--sign-key` & M-of-N raise-only quorum), `cortex reject`, `cortex decide`, `cortex calibrate`, or `cortex adr`.
+   - Agents are blocked at the hook layer from running mutating governance subcommands (`cortex approve`, `cortex reject`, `cortex decide`, `cortex calibrate`, `cortex adr`, `cortex init`, `cortex bootstrap`, `cortex rules pack install`, `cortex consolidate --stage`, `cortex sync push|shred`) or attempting GitHub label bypasses (`gh pr edit` with `cortex:policy-approved` / `cortex:suppression-approved`).
+   - Rule packs require active maintainer signatures by default (`cortex rules pack verify|install`; use `--allow-unsigned` only when explicitly opting into unsigned local packs). See [Security Hardening & Trust Boundaries](docs/security-hardening-and-trust-boundaries.md).
 
 2. **Protected Governance Paths (`EXIT 78` — `POLICY_TAMPER_DETECTED`):**
    - Modifying protected governance, constitution, harness plugin, sandbox profile, workflow, or secret paths triggers `EXIT 78` in both live hooks (`< 15 ms`) and `cortex ci-check`.
