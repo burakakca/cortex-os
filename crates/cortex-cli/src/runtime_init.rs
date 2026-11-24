@@ -47,10 +47,9 @@ pub fn init_cortex_runtimes(cpu_budget: usize) -> Result<(), String> {
         .stack_size(THREAD_STACK_BYTES)
         .thread_name(|idx| format!("cortex-rayon-{idx}"))
         .build_global()
+        && !e.to_string().contains("already been initialized")
     {
-        if !e.to_string().contains("already been initialized") {
-            return Err(format!("failed to initialize global rayon pool: {e}"));
-        }
+        return Err(format!("failed to initialize global rayon pool: {e}"));
     }
     let _ = RAYON_INIT.set(());
     Ok(())
