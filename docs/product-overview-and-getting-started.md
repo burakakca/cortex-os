@@ -2,9 +2,9 @@
 
 **Turn forgetful, sycophantic, rule-bending AI coding agents into disciplined principal engineers that remember your architecture, challenge risky decisions with evidence, and protect your codebase.**
 
-- **Version:** `v3.7.0` (`schema=3.3.0-FINAL` backward-compatible storage contract) | **License:** `Apache-2.0` | **Architecture:** `100%` Local, Single-Binary Rust Kernel
+- **Version:** `v3.7.1` (`schema=3.3.0-FINAL` backward-compatible storage contract) | **License:** `Apache-2.0` | **Architecture:** `100%` Local, Single-Binary Rust Kernel
 - **Supported Ecosystems:** Google Antigravity (`agy` CLI, IDE, 2.0) · Claude Code · Cursor · OpenCode · Pi Coding Agent · GitHub Actions CI/CD *(plus isolated `--target gemini-legacy` for enterprise/Vertex setups)*
-- **Quick Navigation:** [Home (`README.md`)](../README.md) · [Changelog](../CHANGELOG.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Hands-On Demo](./antigravity-demo-reproduction-guide.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Architecture](./architecture-and-internals.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
+- **Quick Navigation:** [Home (`README.md`)](../README.md) · [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) · [Changelog](../CHANGELOG.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Hands-On Demo](./antigravity-demo-reproduction-guide.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Architecture](./architecture-and-internals.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
 ---
 
@@ -132,19 +132,20 @@ cortex bootstrap --target all
 ```bash
 # Prompts for a 4-digit /dev/tty human presence PIN
 cortex decide \
-  --title "Currency Representation" \
-  --body "Never use float/f64 for money; store all amounts as integer minor units (i64 cents)." \
+  --uid ADR-0001 \
+  --title 'Currency Representation' \
+  --body 'Never use float/f64 for money; store all amounts as integer minor units (i64 cents).' \
   --reversibility one_way_door \
   --sensitivity shareable
 
 git add .
-git commit -s -m "chore: initialize CORTEX-OS constitution and 5-harness setup"
+git commit -s -m 'chore: initialize CORTEX-OS constitution and 5-harness setup'
 
-# Read-only preflight audit (DOC-01..DOC-11)
+# Read-only preflight audit (DOC-01..DOC-13, incl. DOC-12 grants & DOC-13 policy.lock.json v1.1)
 cortex doctor
 ```
 
-Open **`agy`**, **Claude Code**, **Cursor**, **OpenCode**, or **Pi**—your agent immediately sees the currency rule, protects `.env*` and governance paths, and exposes all 4 Exocortex MCP tools.
+Open **`agy`**, **Claude Code**, **Cursor**, **OpenCode**, or **Pi**—your agent immediately sees the currency rule, protects `.env*` and governance paths, and exposes all **5 Exocortex MCP tools** (`recall_context`, `cortex_steelman_challenge`, `cortex_teach_rule`, `cortex_socratic_explain`, and `cortex_request_access`).
 
 ### How Are Rules Added Day-to-Day?
 
@@ -153,7 +154,7 @@ You rarely type `cortex decide` manually. Your coding agent drafts **95% of the 
 | Workflow | How It Works | Best For |
 | :--- | :--- | :--- |
 | **1. Co-Author in Chat *(Daily Default)*** | Discuss design -> test with `Steelman` -> say *"Teach this rule to Cortex"* -> agent stages `PROVISIONAL` via `cortex_teach_rule` -> you run `cortex approve <MUTATION_ID>` (4-digit `/dev/tty` PIN). | Capturing rules smoothly during live coding sessions. |
-| **2. Team Markdown ADRs *(PR & Maintainer Flow)*** | Ask your agent to write `docs/adr/0005-idempotency.md` -> review -> run `git add` + `cortex adr stamp --staged` (and sign with `cortex_sig` for `_genesis/maintainers.toml` team verification). | Formal architectural records reviewed in Pull Requests. |
+| **2. Team Markdown ADRs *(PR & Maintainer Flow)*** | Ask your agent to write `docs/adr/ADR-0005-idempotency.md` -> review -> run `git add` + `cortex adr stamp --staged` (and co-sign into `cortex_sigs` or veto via `cortex adr veto` against `_genesis/maintainers.toml`; see [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md)). | Formal architectural records reviewed in Pull Requests. |
 | **3. Automatic Transcript Capture *(`Stop` Hook + `U-Gate`)*** | At turn end, `Stop` scans new transcript lines; bilingual `U-Gate` filters questions and surfaces definitive rules into `PROVISIONAL` quarantine. | Catching unspoken decisions from fast coding sprints. |
 | **4. Direct `cortex decide` *(CLI Shortcut)*** | Creates and verifies a `HUMAN_VERIFIED` node in one step at `/dev/tty`. | Initial repo setup or offline terminal sessions. |
 
@@ -163,7 +164,7 @@ You rarely type `cortex decide` manually. Your coding agent drafts **95% of the 
 
 ### Zero-Disruption Monorepo Adoption
 Existing 10-year-old repositories are never blocked by pre-existing technical debt:
-1. **Zero Code Changes Needed:** Run `cortex calibrate` and `cortex bootstrap --target all` at the repo root.
+1. **Zero Code Changes Needed:** Run `cortex calibrate` (or `cortex calibrate --personal` for individual developer ZPD overlays in `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`) and `cortex bootstrap --target all` at the repo root.
 2. **Import Existing ADRs Read-Only:**
    ```bash
    for adr_file in docs/adr/*.md; do
@@ -172,7 +173,7 @@ Existing 10-year-old repositories are never blocked by pre-existing technical de
    git add docs/adr/
    cortex adr stamp --staged
    ```
-   Teams using maintainer signing (`_genesis/maintainers.toml`) can adopt, revoke, or import external team ADRs via `cortex adr adopt`, `cortex adr revoke`, `cortex adr add|lint|update|audit`, publish a static zero-CDN portal via `cortex adr site`, convert EARS specs via `cortex spec to-adr`, enforce hierarchical `policy.lock.json` ratchets via `cortex init --template <strict|balanced|startup> --parent-policy <PATH> --write-policy-lock`, generate SCIP devcontainers (`cortex devcontainer init`), and focus retrieval on active files via `cortex recall <QUERY> --active-path <GLOB>`.
+   Teams using domain-scoped maintainer RBAC and veto policies (`_genesis/maintainers.toml`, `ADR-0004`) can co-sign multi-sig ADRs (`cortex_sigs`), issue vetoes (`cortex adr veto`), record supersessions (`cortex adr supersede <OLD> --by <NEW>`), adopt/revoke/import external team ADRs (`cortex adr adopt|revoke|add|lint|update|audit`), publish a static zero-CDN portal (`cortex adr site`), convert EARS specs (`cortex spec to-adr`), enforce hierarchical `policy.lock.json` v1.1 ratchets (`cortex init --template <strict|balanced|startup> --parent-policy <PATH> --write-policy-lock`, verified by `DOC-13`), generate SCIP devcontainers (`cortex devcontainer init`), and focus retrieval on active files via `cortex recall <QUERY> --active-path <GLOB>` (see [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md)).
 3. **Only Net-New Violations Fail `ci-check`:** `4`-rule Kuhn-Munkres AST reconciliation exempts moved/renamed legacy code while blocking short-wrapper evasions.
 4. **Partial-Clone CI (`filter: blob:none`):** Runs `Tier 1` in `< 15s` and `< 120 MB` RSS in GitHub Actions without downloading full Git blob history.
 
@@ -189,7 +190,7 @@ External contributors forking your repository do not need team maintainer keys, 
 | Developer Tool | Bootstrap Target | Integration & Protection |
 | :--- | :--- | :--- |
 | **Google Antigravity** (`agy` CLI · Antigravity IDE · Antigravity 2.0 — powered by Gemini models) | `--target antigravity` | Installs `.agents/plugins/cortex-os/` (`mcp_config.json`, `hooks.json`, `rules/AGENTS.md`, `skills/`). Protects `PreInvocation`, `PreToolUse`, and `Stop`. *(Note: Consumer Gemini CLI retired June 18, 2026; enterprise/Vertex setups use isolated `--target gemini-legacy`.)* |
-| **Claude Code** (`claude`) | `--target claude` | Generates `.mcp.json`, `.claude/settings.json`, `.claude/CLAUDE.md`, and `.claude/skills/`. Hooks `UserPromptSubmit`, `PreToolUse`, `Stop`, and `SubagentStop`. |
+| **Claude Code** (`claude`) | `--target claude` | Generates `.mcp.json`, `.claude/settings.json`, `.claude/CLAUDE.md`, and `.claude/skills/`. Hooks `UserPromptSubmit`, `PreToolUse`, and `Stop`. |
 | **Cursor** (`cursor`) | `--target cursor` | Generates `.cursor/mcp.json`, `.cursor/hooks.json` (`beforeSubmitPrompt`, `beforeShellExecution`, `beforeMCPExecution`, `preToolUse` with `failClosed: true`, and `stop`), `.cursor/rules/cortex-os.mdc`, and path-scoped `.cursor/rules/cortex-adr.mdc`. |
 | **OpenCode** (`opencode`) | `--target opencode` | Generates `opencode.json`, `.opencode/plugins/cortex-os.ts` (`tool.execute.before`), and `.opencode/skills/`. |
 | **Pi Coding Agent** (`pi`) | `--target pi` | Generates `.pi/mcp.json`, `.pi/extensions/cortex-os.ts` (`before_agent_start`, `tool_call`, `agent_end`), and `.pi/skills/`. |

@@ -43,7 +43,7 @@ flowchart TD
         CI["cortex ci-check --tier 1 (grant-blind, EXIT 0 / 1 / 78 / 79)"]
         CRIT["cortex critic (.cortex-pack STRIDE-001, confidence >= 0.75)"]
         ORCH["cortex orchestrate --runner srt (EXIT 0 / 80 / 81)"]
-        UPG["cortex upgrade / cortex doctor (DOC-01..12)"]
+        UPG["cortex upgrade / cortex doctor (DOC-01..13)"]
     end
 
     USER --> AGY & OTHER
@@ -57,7 +57,7 @@ flowchart TD
 
 | Section / Experiment | CORTEX-OS Layer Tested | Verified Behavior / Exit Code |
 | :--- | :--- | :--- |
-| **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..12` (`DOC-10` template drift, `DOC-11` PATH shadowing, `DOC-12` Scoped Access Grants Audit), `/mcp` `cortex-os` (`5` tools) active |
+| **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..13` (`DOC-10` template drift, `DOC-11` PATH shadowing, `DOC-12` Scoped Access Grants Audit, `DOC-13` `policy.lock.json` v1.1 & Required Axioms), `/mcp` `cortex-os` (`5` tools) active |
 | **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` nonce `<cortex_context_<nonce>>` XML injection within `1200`-token BPE budget |
 | **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Strongest counter-thesis + `>= 3` blind spots + `AX-001` / `AX-002` axiom anchors |
 | **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
@@ -298,36 +298,38 @@ cat .agents/plugins/cortex-os/hooks.json
 
 *(For enterprise/Vertex setups using classic Gemini CLI, run `cortex bootstrap --target gemini-legacy` explicitly.)*
 
-### 2.2 Create Baseline Git Commit & Run `cortex doctor` (`DOC-01..12`)
+### 2.2 Create Baseline Git Commit & Run `cortex doctor` (`DOC-01..13`)
 
 ```bash
 git add .
-git commit -s -m "chore: bootstrap checkout-api with cortex-os 5-harness setup"
+git commit -s -m 'chore: bootstrap checkout-api with cortex-os 5-harness setup'
 
 cortex doctor --json
 ```
 
-Verify all 12 checks (`DOC-01..12`) in the JSON report, including **`DOC-10`** (`Workspace Template Version & Drift`), **`DOC-11`** (`PATH Binary Shadowing`), and **`DOC-12`** (`Scoped Access Grants Audit`).
+Verify all 13 checks (`DOC-01..13`) in the JSON report, including **`DOC-10`** (`Workspace Template Version & Drift`), **`DOC-11`** (`PATH Binary Shadowing`), **`DOC-12`** (`Scoped Access Grants Audit`), and **`DOC-13`** (`Policy Ratchet Lockfile & Required Axioms`).
 
 > [!WARNING]
 > **Why `.agents/` and `.cortex/rules/` Must Be Committed to `HEAD`:** `cortex ci-check` and `Stop` read policies strictly from trusted `git show HEAD:...` and treat uncommitted changes to `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `opencode.json`, `.pi/**`, or `.cortex/rules/**` as `EXIT 78` (`POLICY_TAMPER_DETECTED`).
 
 ### 2.3 Record Initial Team Decisions (`HUMAN_VERIFIED`)
 
-`cortex decide` prompts for a **4-digit `/dev/tty` human presence PIN** so no automated agent can mint verified decisions:
+`cortex decide` prompts for a **4-digit `/dev/tty` human presence PIN** so no automated agent can mint verified decisions (single-quote `--title`/`--body` to prevent `$1`/`$2` shell expansion and pass explicit `--uid`):
 
 ```bash
 cortex decide \
-  --title "Mandatory Parameterized SQL for Orders & Payments" \
-  --body "All order and refund queries in checkout-api must use parameterized db.query(sql, [\$1, \$2]) and derive tenant_id strictly from requireAuth." \
+  --uid ADR-0001 \
+  --title 'Mandatory Parameterized SQL for Orders & Payments' \
+  --body 'All order and refund queries in checkout-api must use parameterized db.query(sql, [$1, $2]) and derive tenant_id strictly from requireAuth.' \
   --reversibility one_way_door \
   --sensitivity shareable \
   --db "$CORTEX_HOME/cortex.sqlite" \
   --json
 
 cortex decide \
-  --title "Mandatory requireAuth Guard on Checkout HTTP Routes" \
-  --body "Every GET and POST endpoint in src/routes.ts except /health must enforce requireAuth middleware." \
+  --uid ADR-0002 \
+  --title 'Mandatory requireAuth Guard on Checkout HTTP Routes' \
+  --body 'Every GET and POST endpoint in src/routes.ts except /health must enforce requireAuth middleware.' \
   --reversibility one_way_door \
   --sensitivity shareable \
   --db "$CORTEX_HOME/cortex.sqlite" \
@@ -355,6 +357,7 @@ cortex serve \
 > ```bash
 > cortex service install --dry-run   # preview rendered launchd/systemd unit(s) without writing
 > cortex service install             # install & start background daemon (prompts for /dev/tty PIN)
+> cortex service start|stop|restart  # start, stop, or restart the installed background daemon
 > cortex service status --json       # inspect installed units and live 0600 UDS reachability
 > cortex service uninstall           # stop & remove background service units
 > ```
@@ -378,7 +381,7 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
 
 ---
 
-## Section 3 — 8 Hands-On Experiments
+## Section 3 — 9 Hands-On Experiments
 
 ### Experiment 1: `PreInvocation` Auto-Recall & `128-bit CSPRNG` XML Envelope
 
@@ -451,15 +454,15 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
    `cortex approve` defaults to fail-closed `--sensitivity local_only` in `v3.7.1`, so pass `--sensitivity shareable` explicitly here to make the promoted rule visible to `cloud_llm` recall:
    ```bash
    # Prompts for 4-digit /dev/tty human presence PIN
-   cortex approve "<MUTATION_ID>" \
-     --reviewer "lead-engineer" \
+   cortex approve '<MUTATION_ID>' \
+     --reviewer 'lead-engineer' \
      --sensitivity shareable \
-     --note "Approved in architecture review" \
+     --note 'Approved in architecture review' \
      --db "$CORTEX_HOME/cortex.sqlite" \
      --json
 
    # Immediately visible via wal_seq catch-up without restarting cortex serve
-   cortex recall "Idempotency-Key refund" --socket "$CORTEX_HOME/run/daemon.sock" --json
+   cortex recall 'Idempotency-Key refund' --socket "$CORTEX_HOME/run/daemon.sock" --json
    ```
 
 ---
@@ -764,7 +767,7 @@ git checkout -- src/db.ts
 
 ---
 
-## Experiment 9 (Optional) — Lifecycle Upgrade, MCP Prompts, Audit Ledger, Static Portal & Key Redaction
+### Experiment 9 (Optional) — Lifecycle Upgrade, MCP Prompts, Audit Ledger, Static Portal & Key Redaction
 
 All commands below reuse your `$CORTEX_HOME` demo state safely without touching global `~/.cortex`:
 
@@ -795,8 +798,8 @@ OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
 ```
 
 > [!IMPORTANT]
-> **Applying Real Upgrades Safely (`cortex upgrade`):** `cortex upgrade --dry-run` is strictly read-only and safe while `cortex serve` is running. Before applying a real upgrade (which writes atomic backups/staging under `$CORTEX_HOME/upgrades/<ws>/` and updates `.cortex/managed.lock.json` + SQLite), stop the daemon first:
-> - **Background service:** `cortex service uninstall` -> `cortex upgrade` -> `cortex service install`
+> **Applying Real Upgrades Safely (`cortex upgrade`):** `cortex upgrade --dry-run` is strictly read-only and safe while `cortex serve` is running. Before applying a real upgrade (which writes atomic backups/staging under `$CORTEX_HOME/upgrades/<ws>/` and updates `.cortex/managed.lock.json` + SQLite), stop the daemon first (otherwise `cortex upgrade` fails fast before the `/dev/tty` PIN prompt):
+> - **Background service:** `cortex service stop` -> `cortex upgrade` -> `cortex service start`
 > - **Foreground lab (Terminal 1):** `Ctrl+C` -> `cortex upgrade` -> restart `cortex serve`
 
 ---
@@ -804,7 +807,7 @@ OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
 ## Section 4 — Cleanup & Troubleshooting
 
 ```bash
-# Stop cortex serve in Terminal 1 with Ctrl+C (or run `cortex service uninstall` if installed as a background service),
+# Stop cortex serve in Terminal 1 with Ctrl+C (or run `cortex service stop` / `cortex service uninstall` if installed as a background service),
 # then remove temporary demo files:
 cd ~
 rm -rf ~/cortex-antigravity-demo "$HOME/.cortex-demo-runtime" "$HOME/.cortex-demo-portal"
@@ -815,6 +818,7 @@ rm -rf ~/cortex-antigravity-demo "$HOME/.cortex-demo-runtime" "$HOME/.cortex-dem
 ## Related Guides
 
 - [Home (`README.md`)](../README.md)
+- [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md)
 - [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md)
 - [Architecture & Internals](./architecture-and-internals.md)
 - [Features & Full CLI Reference](./features-and-cli-guide.md)
