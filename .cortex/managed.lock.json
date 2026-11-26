@@ -24,12 +24,12 @@
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
       "managed_version": "3.7.1",
-      "template_hash": "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
+      "template_hash": "142db451fb010a7714118767622f6e6f0690c9aa694ade30bf93a750ac166f26",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
       "managed_version": "3.7.1",
-      "template_hash": "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
+      "template_hash": "91820e65f1253e56849599c5f7b635936af96b543ba55f5fc9222e4e0544541e",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
