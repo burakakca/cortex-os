@@ -6,8 +6,9 @@
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::upgrade::{
-    PendingProvisionalAdr, SemverDelta, WorkspaceDriftStatus,
-    scan_pending_provisional_adrs_nofollow, summarize_workspace_drift_with_cortex_home,
+    PendingProvisionalAdr, SemverDelta, UpgradeClass, UpgradeOptions, WorkspaceDriftStatus,
+    plan_upgrade, scan_pending_provisional_adrs_nofollow,
+    summarize_workspace_drift_with_cortex_home,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -63,6 +64,28 @@ pub fn run_doc10_template_drift_check(
     )
 }
 
+fn detect_same_version_safe_template_updates(
+    workspace: &Path,
+    cortex_home: Option<&Path>,
+) -> Vec<String> {
+    let mut opts = UpgradeOptions::new(
+        workspace.to_path_buf(),
+        cortex_home
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| workspace.join(".cortex-nonexistent-home")),
+    );
+    opts.skip_db = true;
+    match plan_upgrade(&opts) {
+        Ok(plan) => plan
+            .entries
+            .into_iter()
+            .filter(|e| e.classification == UpgradeClass::SafeTemplateUpdate)
+            .map(|e| e.path)
+            .collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
 /// Evaluate `DOC-10` with an explicit optional `cortex_home` so out-of-tree
 /// `$CORTEX_HOME/upgrades/<ws>/backups` permissions and non-symlink invariants are verified too.
 pub fn run_doc10_template_drift_check_with_cortex_home(
@@ -80,19 +103,52 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
         WorkspaceDriftStatus::UpToDate {
             version,
             managed_count,
-        } => Doc10Result {
-            summary_label: "ok".to_string(),
-            pending_provisional_adrs: Vec::new(),
-            check: DoctorCheckResult {
-                id: "DOC-10".to_string(),
-                title: "Workspace Template Version & Drift".to_string(),
-                status: "ok".to_string(),
-                detail: format!(
-                    "managed.lock.json up to date (version={version}, managed_files={managed_count}, drift=0)"
-                ),
-                remediation: None,
-            },
-        },
+        } => {
+            let same_version_updates = if version == crate::CORTEX_CLI_VERSION {
+                detect_same_version_safe_template_updates(workspace, cortex_home)
+            } else {
+                Vec::new()
+            };
+            if !same_version_updates.is_empty() {
+                let preview: Vec<&str> = same_version_updates
+                    .iter()
+                    .take(6)
+                    .map(String::as_str)
+                    .collect();
+                Doc10Result {
+                    summary_label: "warn_template_updates".to_string(),
+                    pending_provisional_adrs: Vec::new(),
+                    check: DoctorCheckResult {
+                        id: "DOC-10".to_string(),
+                        title: "Workspace Template Version & Drift".to_string(),
+                        status: "warn".to_string(),
+                        detail: format!(
+                            "same-version template updates available ({version}, safe_template_updates={}, managed_files={managed_count}) [{}]",
+                            same_version_updates.len(),
+                            preview.join(", ")
+                        ),
+                        remediation: Some(
+                            "Run `cortex upgrade --dry-run && cortex upgrade` from an interactive human terminal to apply updated binary templates"
+                                .to_string(),
+                        ),
+                    },
+                }
+            } else {
+                Doc10Result {
+                    summary_label: "ok".to_string(),
+                    pending_provisional_adrs: Vec::new(),
+                    check: DoctorCheckResult {
+                        id: "DOC-10".to_string(),
+                        title: "Workspace Template Version & Drift".to_string(),
+                        status: "ok".to_string(),
+                        detail: format!(
+                            "managed.lock.json up to date (version={version}, managed_files={managed_count}, drift=0)"
+                        ),
+                        remediation: None,
+                    },
+                }
+            }
+        }
         WorkspaceDriftStatus::NotCortexWorkspace => Doc10Result {
             summary_label: "ok".to_string(),
             pending_provisional_adrs: Vec::new(),

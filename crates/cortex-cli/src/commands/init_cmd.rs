@@ -15,8 +15,8 @@ use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ipc_auth::ensure_ws_cap_token;
 use cortex_core::policy_ratchet::{
     PersonalProfile, PolicyControls, PolicyTemplateKind, build_constitution_from_template,
-    compute_policy_lock, merge_personal_profile_into_constitution, merge_policy_ratchet,
-    verify_policy_lock_nofollow, write_policy_lock_nofollow,
+    check_required_axioms, compute_policy_lock, merge_personal_profile_into_constitution,
+    merge_policy_ratchet, verify_policy_lock_nofollow, write_policy_lock_nofollow,
 };
 use cortex_core::{Constitution, MAX_CONSTITUTION_BYTES, MaintainersRegistry};
 use serde_json::json;
@@ -168,16 +168,37 @@ pub fn run_init_with_template(
                 return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
             }
         },
-        None => PersonalProfile::load_default_home_nofollow().ok().flatten(),
+        None => match PersonalProfile::load_default_home_nofollow() {
+            Ok(p) => p,
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: invalid personal profile.yaml: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        },
     };
     let personal_profile_loaded = personal_opt.is_some();
     let effective_constitution = match personal_opt {
         Some(ref prof) => merge_personal_profile_into_constitution(&repo_constitution, prof),
-        None => repo_constitution,
+        None => repo_constitution.clone(),
     };
 
     if write_policy_lock {
-        let lock = compute_policy_lock(&ws, &effective_controls, &hierarchy);
+        let axiom_violations = check_required_axioms(&effective_controls, &repo_constitution);
+        if !axiom_violations.is_empty() {
+            eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        let lock = match compute_policy_lock(&ws, &effective_controls, &hierarchy) {
+            Ok(l) => l,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
         if let Err(e) = write_policy_lock_nofollow(&ws, &lock) {
             if e.kind() == io::ErrorKind::PermissionDenied {
                 eprintln!("POLICY_TAMPER_DETECTED: {e}");
@@ -186,9 +207,22 @@ pub fn run_init_with_template(
             eprintln!("cortex init failed writing policy.lock.json: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
-    } else if let Err(msg) = verify_policy_lock_nofollow(&ws) {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    } else {
+        match verify_policy_lock_nofollow(&ws) {
+            Ok(Some(lock)) => {
+                let axiom_violations =
+                    check_required_axioms(&lock.effective_controls, &repo_constitution);
+                if !axiom_violations.is_empty() {
+                    eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            }
+            Ok(None) => {}
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
     }
 
     let maintainers_count = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {

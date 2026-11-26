@@ -5,7 +5,7 @@
 
 use crate::ipc_auth::constant_time_eq;
 use crate::md_sync::parse_markdown_adr;
-use crate::schema::EpistemicStatus;
+use crate::schema::{EpistemicStatus, Reversibility};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -14,6 +14,11 @@ use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+/// Non-blocking ADR hygiene warning codes (`DF-05`, `DF-09`).
+pub const ADR_WARN_MISSING_SECTION: &str = "ADR_MISSING_RECOMMENDED_SECTION";
+pub const ADR_WARN_MULTI_PHASE_BLOAT: &str = "ADR_MULTI_PHASE_BLOAT";
+pub const ADR_WARN_STALE_STATUS_PROSE: &str = "ADR_STALE_PROVISIONAL_STATUS_PROSE";
 
 /// Strict upper bound (`64 KiB`) per imported or linted ADR Markdown file.
 pub const MAX_ADR_FILE_BYTES: usize = 64 * 1024;
@@ -80,9 +85,214 @@ pub struct AdrLintReport {
     pub findings: Vec<AdrLintFinding>,
 }
 
+fn extract_body_lines_with_numbers(raw: &str) -> Vec<(usize, &str)> {
+    let normalized = raw.strip_prefix('\u{feff}').unwrap_or(raw);
+    let lines: Vec<&str> = normalized.lines().collect();
+    if lines.first().map(|l| l.trim()) != Some("---") {
+        return lines
+            .into_iter()
+            .enumerate()
+            .map(|(i, l)| (i + 1, l))
+            .collect();
+    }
+    for (idx, line) in lines.iter().enumerate().skip(1) {
+        let t = line.trim();
+        if t == "---" || t == "..." {
+            return lines[idx + 1..]
+                .iter()
+                .enumerate()
+                .map(|(off, l)| (idx + 2 + off, *l))
+                .collect();
+        }
+    }
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| (i + 1, l))
+        .collect()
+}
+
+fn is_fence_delimiter(trimmed: &str) -> bool {
+    trimmed.starts_with("```") || trimmed.starts_with("~~~")
+}
+
+fn extract_phase_marker(heading_lower: &str) -> Option<String> {
+    for kw in ["phase", "sprint", "wave"] {
+        let mut rest = heading_lower;
+        while let Some(pos) = rest.find(kw) {
+            let before_ok = pos == 0
+                || !rest.as_bytes()[pos - 1].is_ascii_alphanumeric();
+            let after = &rest[pos + kw.len()..];
+            if before_ok {
+                let after_ws = after.trim_start_matches([' ', '\t', '-', '_']);
+                let digits: String = after_ws
+                    .chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect();
+                if !digits.is_empty() {
+                    return Some(format!("{kw}:{digits}"));
+                }
+            }
+            rest = &rest[pos + kw.len()..];
+        }
+    }
+    None
+}
+
+fn is_markdown_task_checkbox(trimmed: &str) -> bool {
+    let rest = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "));
+    let Some(after_bullet) = rest else {
+        return false;
+    };
+    let t = after_bullet.trim_start();
+    t.starts_with("[ ] ")
+        || t.starts_with("[x] ")
+        || t.starts_with("[X] ")
+        || t == "[ ]"
+        || t == "[x]"
+        || t == "[X]"
+}
+
+fn line_has_stale_provisional_status_prose(trimmed: &str) -> bool {
+    let stripped = trimmed
+        .strip_prefix("- ")
+        .or_else(|| trimmed.strip_prefix("* "))
+        .or_else(|| trimmed.strip_prefix("+ "))
+        .or_else(|| trimmed.strip_prefix("> "))
+        .unwrap_or(trimmed);
+    let cleaned: String = stripped
+        .chars()
+        .filter(|c| !matches!(c, '*' | '_' | '`'))
+        .collect();
+    let lower = cleaned.trim().to_ascii_lowercase();
+    let Some(after_status) = lower.strip_prefix("status:") else {
+        return false;
+    };
+    let val = after_status.trim();
+    val.contains("provisional") || val.starts_with("draft")
+}
+
+fn collect_adr_hygiene_warnings(
+    raw: &str,
+    source_hint: &str,
+    reversibility: Option<Reversibility>,
+    epistemic_status: Option<EpistemicStatus>,
+    findings: &mut Vec<AdrLintFinding>,
+) {
+    let body_lines = extract_body_lines_with_numbers(raw);
+    let mut in_fence = false;
+    let mut has_context = false;
+    let mut has_decision = false;
+    let mut has_alternatives = false;
+    let mut has_consequences = false;
+    let mut has_steelman = false;
+    let mut distinct_phases: BTreeSet<String> = BTreeSet::new();
+    let mut first_phase_line: Option<usize> = None;
+    let mut checkbox_count = 0usize;
+    let mut first_checkbox_line: Option<usize> = None;
+
+    for (line_no, raw_line) in body_lines {
+        let trimmed = raw_line.trim();
+        if is_fence_delimiter(trimmed) {
+            in_fence = !in_fence;
+            continue;
+        }
+        if in_fence {
+            continue;
+        }
+        if let Some(after_hashes) = trimmed.strip_prefix('#') {
+            let heading = after_hashes.trim_start_matches('#').trim();
+            if !heading.is_empty() {
+                let lower = heading.to_ascii_lowercase();
+                if lower.contains("context") {
+                    has_context = true;
+                }
+                if lower.contains("decision") {
+                    has_decision = true;
+                }
+                if lower.contains("alternative") {
+                    has_alternatives = true;
+                }
+                if lower.contains("consequence") {
+                    has_consequences = true;
+                }
+                if lower.contains("steelman") {
+                    has_steelman = true;
+                }
+                if let Some(marker) = extract_phase_marker(&lower) {
+                    if first_phase_line.is_none() {
+                        first_phase_line = Some(line_no);
+                    }
+                    distinct_phases.insert(marker);
+                }
+            }
+        }
+        if is_markdown_task_checkbox(trimmed) {
+            checkbox_count += 1;
+            if first_checkbox_line.is_none() {
+                first_checkbox_line = Some(line_no);
+            }
+        }
+        if epistemic_status == Some(EpistemicStatus::HumanVerified)
+            && line_has_stale_provisional_status_prose(trimmed)
+        {
+            findings.push(AdrLintFinding {
+                code: ADR_WARN_STALE_STATUS_PROSE.to_string(),
+                severity: AdrLintSeverity::Warning,
+                message: format!(
+                    "{source_hint}:{line_no}: stale `Status: Provisional` prose contradicts frontmatter `epistemic_status: HUMAN_VERIFIED`; track sealing status in YAML frontmatter instead"
+                ),
+                line: Some(line_no),
+            });
+        }
+    }
+
+    let mut required_sections: Vec<(&str, bool)> = vec![
+        ("Context", has_context),
+        ("Decision", has_decision),
+        ("Alternatives", has_alternatives),
+        ("Consequences", has_consequences),
+    ];
+    if reversibility == Some(Reversibility::OneWayDoor) {
+        required_sections.push(("Steelman", has_steelman));
+    }
+    for (section, present) in required_sections {
+        if !present {
+            findings.push(AdrLintFinding {
+                code: ADR_WARN_MISSING_SECTION.to_string(),
+                severity: AdrLintSeverity::Warning,
+                message: format!(
+                    "{source_hint}: missing recommended ADR section `## {section}`"
+                ),
+                line: None,
+            });
+        }
+    }
+
+    if distinct_phases.len() >= 2
+        || checkbox_count >= 8
+        || (!distinct_phases.is_empty() && checkbox_count >= 4)
+    {
+        findings.push(AdrLintFinding {
+            code: ADR_WARN_MULTI_PHASE_BLOAT.to_string(),
+            severity: AdrLintSeverity::Warning,
+            message: format!(
+                "{source_hint}: multi-phase task-list bloat detected ({} phase heading(s), {} task checkbox(es)); keep each ADR scoped to one atomic architectural decision",
+                distinct_phases.len(),
+                checkbox_count
+            ),
+            line: first_phase_line.or(first_checkbox_line),
+        });
+    }
+}
+
 /// Statically lint an ADR Markdown document for `<= 64 KiB` size, Trojan-Source bidi/zero-width
-/// Unicode controls, prompt-injection directives, valid UID (`^[A-Z][A-Z0-9_-]{1,63}$`), and
-/// unapproved external `HUMAN_VERIFIED` / `CONSTITUTIONAL` frontmatter claims.
+/// Unicode controls, prompt-injection directives, valid UID (`^[A-Z][A-Z0-9_-]{1,63}$`),
+/// unapproved external `HUMAN_VERIFIED` / `CONSTITUTIONAL` frontmatter claims, and non-blocking
+/// ADR hygiene warnings (`DF-05`, `DF-09`).
 pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
     let mut findings = Vec::new();
     let byte_len = raw.len();
@@ -160,6 +370,13 @@ pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
                     line: Some(1),
                 });
             }
+            collect_adr_hygiene_warnings(
+                raw,
+                source_hint,
+                fm.reversibility,
+                fm.epistemic_status,
+                &mut findings,
+            );
         }
         Err(err) => findings.push(AdrLintFinding {
             code: "INVALID_FRONTMATTER".to_string(),
@@ -182,14 +399,18 @@ pub fn lint_adr_markdown(raw: &str, source_hint: &str) -> AdrLintReport {
 }
 
 /// Sanitize and normalize an external ADR Markdown document so `epistemic_status` is unconditionally
-/// `PROVISIONAL` and untrusted external stamps/signatures are stripped, failing closed on any
-/// size, Unicode, prompt-injection, frontmatter, or UID lint violation.
+/// `PROVISIONAL` and untrusted external stamps/signatures (`cortex_sig`, `cortex_sigs`, etc.) are
+/// stripped, failing closed on any size, Unicode, prompt-injection, frontmatter, or UID lint error.
 pub fn normalize_external_adr_to_provisional(
     raw: &str,
     source_hint: &str,
 ) -> Result<(String, String), AdrLintReport> {
     let report = lint_adr_markdown(raw, source_hint);
-    if report.findings.iter().any(|f| f.code != "UNAPPROVED_EPISTEMIC_STATUS") {
+    if report
+        .findings
+        .iter()
+        .any(|f| f.severity == AdrLintSeverity::Error && f.code != "UNAPPROVED_EPISTEMIC_STATUS")
+    {
         return Err(report);
     }
     let Some(uid) = report.uid.clone() else {
@@ -203,7 +424,14 @@ pub fn normalize_external_adr_to_provisional(
         .and_then(|yml| serde_yaml::from_str(yml).ok())
         .unwrap_or_default();
 
-    for k in ["cortex_stamp", "stamped_blake3", "stamped_at", "cortex_sig", "cortex_signer"] {
+    for k in [
+        "cortex_stamp",
+        "stamped_blake3",
+        "stamped_at",
+        "cortex_sig",
+        "cortex_signer",
+        "cortex_sigs",
+    ] {
         map.remove(serde_yaml::Value::String(k.to_string()));
     }
     map.insert(serde_yaml::Value::String("uid".to_string()), serde_yaml::Value::String(uid.clone()));
@@ -612,6 +840,7 @@ pub fn audit_adr_lockfile_nofollow(
                     let codes: Vec<String> = lint
                         .findings
                         .iter()
+                        .filter(|f| f.severity == AdrLintSeverity::Error)
                         .map(|f| format!("[{}] {}", f.code, f.message))
                         .collect();
                     mismatches.push(AdrAuditMismatch {
@@ -771,5 +1000,83 @@ mod tests {
         assert!(sym_rep.mismatches.iter().any(|m| m.reason.contains("symlink")));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn normalizer_strips_cortex_sigs_and_linter_emits_non_blocking_hygiene_warnings() {
+        let external_with_sigs = concat!(
+            "---\n",
+            "uid: ADR-205\n",
+            "title: Smuggled Multi-Sig ADR\n",
+            "epistemic_status: HUMAN_VERIFIED\n",
+            "reversibility: one_way_door\n",
+            "cortex_sig: forged-single\n",
+            "cortex_sigs:\n",
+            "  - signer: alice\n",
+            "    sig: forged-multi\n",
+            "    decision: approve\n",
+            "---\n\n",
+            "# Smuggled ADR\n\n",
+            "- **Status:** Provisional\n\n",
+            "## Phase 1: Core\n",
+            "- [ ] Task 1\n",
+            "- [ ] Task 2\n",
+            "## Phase 2: Rollout\n",
+            "- [ ] Task 3\n",
+        );
+
+        let rep = lint_adr_markdown(external_with_sigs, "smuggled.md");
+        assert!(!rep.ok, "HUMAN_VERIFIED external claim must remain an Error");
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == ADR_WARN_STALE_STATUS_PROSE && f.severity == AdrLintSeverity::Warning),
+            "must warn on stale provisional status prose: {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings
+                .iter()
+                .any(|f| f.code == ADR_WARN_MULTI_PHASE_BLOAT && f.severity == AdrLintSeverity::Warning),
+            "must warn on multi-phase bloat: {:?}",
+            rep.findings
+        );
+        assert!(
+            rep.findings.iter().any(|f| f.code == ADR_WARN_MISSING_SECTION
+                && f.severity == AdrLintSeverity::Warning
+                && f.message.contains("Steelman")),
+            "one_way_door ADR missing Steelman must emit Warning: {:?}",
+            rep.findings
+        );
+
+        // Normalizing strips `cortex_sigs` and succeeds even with non-blocking hygiene warnings!
+        let (normalized, uid) = normalize_external_adr_to_provisional(external_with_sigs, "smuggled.md")
+            .expect("warnings must not block external ADR normalization");
+        assert_eq!(uid, "ADR-205");
+        assert!(!normalized.contains("cortex_sigs"), "cortex_sigs must be stripped:\n{normalized}");
+        assert!(!normalized.contains("cortex_sig"), "cortex_sig must be stripped:\n{normalized}");
+        let post = lint_adr_markdown(&normalized, "smuggled.md");
+        assert!(post.ok, "normalized provisional ADR with only warnings must report ok=true");
+        assert!(post.findings.iter().all(|f| f.severity == AdrLintSeverity::Warning));
+
+        // Clean, well-structured one_way_door ADR emits ZERO findings (0 errors, 0 warnings).
+        let exemplary = concat!(
+            "---\n",
+            "uid: ADR-206\n",
+            "title: Well-Structured Decision\n",
+            "epistemic_status: PROVISIONAL\n",
+            "reversibility: one_way_door\n",
+            "---\n\n",
+            "# ADR-206: Well-Structured Decision\n\n",
+            "- **Lifecycle:** Tracked in YAML frontmatter.\n\n",
+            "## Context\nBackground.\n\n",
+            "## Decision\nChoice.\n\n",
+            "## Alternatives Considered\nOption B.\n\n",
+            "## Consequences\nTrade-offs.\n\n",
+            "## Steelman Coverage\nAnswered blind spots.\n",
+        );
+        let clean_rep = lint_adr_markdown(exemplary, "exemplary.md");
+        assert!(clean_rep.ok);
+        assert!(clean_rep.findings.is_empty(), "expected 0 warnings: {:?}", clean_rep.findings);
     }
 }

@@ -260,6 +260,15 @@ pub enum SyncSubcommand {
         key_id: Option<String>,
         #[arg(long)]
         uid: Option<String>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path used to sign pushed relay event(s).
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Sign a domain-separated `cortex-adr-veto-v1` veto signature instead of an approval.
+        #[arg(long)]
+        veto: bool,
         #[arg(long)]
         json: bool,
     },
@@ -300,6 +309,15 @@ pub enum SyncSubcommand {
         key_id: String,
         #[arg(long)]
         uid: String,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path used to sign the published `RedactedTombstone`.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
+        /// Sign a domain-separated `cortex-adr-veto-v1` veto signature instead of an approval.
+        #[arg(long)]
+        veto: bool,
         #[arg(long)]
         json: bool,
     },
@@ -417,6 +435,39 @@ pub enum ServiceSubcommand {
     },
     /// Inspect installed background service units and live daemon socket status.
     Status {
+        #[arg(long = "cortex-home")]
+        cortex_home: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Start the installed `cortex serve` background service (`launchd` / `systemd --user`).
+    Start {
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long = "cortex-home")]
+        cortex_home: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Stop the running `cortex serve` background service (`launchd` / `systemd --user`).
+    Stop {
+        #[arg(long = "dry-run")]
+        dry_run: bool,
+        #[arg(long = "cortex-home")]
+        cortex_home: Option<PathBuf>,
+        #[arg(long)]
+        socket: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Restart the installed `cortex serve` background service (`launchd` / `systemd --user`).
+    Restart {
+        #[arg(long = "dry-run")]
+        dry_run: bool,
         #[arg(long = "cortex-home")]
         cortex_home: Option<PathBuf>,
         #[arg(long)]

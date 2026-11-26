@@ -376,6 +376,7 @@ mod tests {
             prior_failures: vec![],
             reversibility: "one_way_door".to_string(),
             requires_checklist_coverage: true,
+            dropped_pack_ids: vec![],
         };
         let capped = cap_steelman_response_axioms(raw);
         assert_eq!(capped.relevant_axioms.len(), MAX_STEELMAN_MCP_AXIOMS);

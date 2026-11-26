@@ -1,9 +1,8 @@
-//! Daemon Service Helper (`cortex service install|uninstall|status`).
+//! Daemon Service Helper (`cortex service install|uninstall|status|start|stop|restart`).
 //!
-//! Renders and manages macOS `launchd` LaunchAgent (`com.cortex.serve.plist` with
-//! `--launchd-socket Listeners`) or Linux `systemd --user` socket + service units
-//! (`--systemd-notify`). Strictly TTY-only for mutating install/uninstall and blocks all
-//! agent/subagent shells with `EXIT 78`.
+//! Renders and manages macOS `launchd` LaunchAgent (`com.cortex.serve.plist`) or Linux
+//! `systemd --user` socket + service units (`--systemd-notify`). Strictly TTY-only for mutating
+//! install/uninstall/start/stop/restart and blocks all agent/subagent shells with `EXIT 78`.
 
 #![forbid(unsafe_code)]
 
@@ -19,11 +18,14 @@ use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
+use std::time::{Duration, Instant};
 
 pub const MACOS_LAUNCHD_LABEL: &str = "com.cortex.serve";
 pub const MACOS_LAUNCHD_SOCKET_KEY: &str = "Listeners";
 pub const LINUX_SYSTEMD_SOCKET_NAME: &str = "cortex-serve.socket";
 pub const LINUX_SYSTEMD_SERVICE_NAME: &str = "cortex-serve.service";
+const SERVICE_SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+const SERVICE_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -62,6 +64,52 @@ pub struct ServiceStatusReport {
     pub daemon_listening: bool,
     pub socket_path: PathBuf,
     pub unit_paths: Vec<PathBuf>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ServiceLifecycleAction {
+    Start,
+    Stop,
+    Restart,
+}
+
+impl ServiceLifecycleAction {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Start => "start",
+            Self::Stop => "stop",
+            Self::Restart => "restart",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlannedServiceCommand {
+    pub program: String,
+    pub args: Vec<String>,
+}
+
+impl PlannedServiceCommand {
+    pub fn display_command(&self) -> String {
+        if self.args.is_empty() {
+            self.program.clone()
+        } else {
+            format!("{} {}", self.program, self.args.join(" "))
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ServiceLifecyclePlan {
+    pub action: ServiceLifecycleAction,
+    pub dry_run: bool,
+    pub platform: ServicePlatform,
+    pub installed: bool,
+    pub daemon_listening: bool,
+    pub socket_path: PathBuf,
+    pub unit_paths: Vec<PathBuf>,
+    pub planned_commands: Vec<String>,
 }
 
 fn xml_escape(raw: &str) -> String {
@@ -231,14 +279,461 @@ pub fn inspect_service_status(
         && unit_paths.iter().all(|p| {
             fs::symlink_metadata(p).is_ok_and(|m| m.is_file() && !m.file_type().is_symlink())
         });
-    let daemon_listening = fs::symlink_metadata(socket_path).is_ok()
-        && UnixStream::connect(socket_path).is_ok();
+    let daemon_listening = is_socket_listening(socket_path);
     ServiceStatusReport {
         platform,
         installed,
         daemon_listening,
         socket_path: socket_path.to_path_buf(),
         unit_paths,
+    }
+}
+
+fn is_socket_listening(socket_path: &Path) -> bool {
+    fs::symlink_metadata(socket_path).is_ok_and(|m| !m.file_type().is_symlink())
+        && UnixStream::connect(socket_path).is_ok()
+}
+
+fn poll_socket_listening_until(
+    socket_path: &Path,
+    expected_listening: bool,
+    timeout: Duration,
+    interval: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        let listening = is_socket_listening(socket_path);
+        if listening == expected_listening || Instant::now() >= deadline {
+            return listening;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+/// Build the exact OS service manager command sequence for `start|stop|restart` without executing.
+pub fn build_service_lifecycle_commands(
+    action: ServiceLifecycleAction,
+    platform: ServicePlatform,
+    unit_paths: &[PathBuf],
+    uid: u32,
+) -> Vec<PlannedServiceCommand> {
+    match platform {
+        ServicePlatform::MacOsLaunchd => {
+            let domain = format!("gui/{uid}");
+            let plist = unit_paths
+                .first()
+                .map(|p| p.display().to_string())
+                .unwrap_or_else(|| format!("{MACOS_LAUNCHD_LABEL}.plist"));
+            match action {
+                ServiceLifecycleAction::Start => vec![PlannedServiceCommand {
+                    program: "launchctl".to_string(),
+                    args: vec!["bootstrap".to_string(), domain, plist],
+                }],
+                ServiceLifecycleAction::Stop => vec![PlannedServiceCommand {
+                    program: "launchctl".to_string(),
+                    args: vec!["bootout".to_string(), domain, plist],
+                }],
+                ServiceLifecycleAction::Restart => vec![
+                    PlannedServiceCommand {
+                        program: "launchctl".to_string(),
+                        args: vec!["bootout".to_string(), domain.clone(), plist.clone()],
+                    },
+                    PlannedServiceCommand {
+                        program: "launchctl".to_string(),
+                        args: vec!["bootstrap".to_string(), domain, plist],
+                    },
+                ],
+            }
+        }
+        ServicePlatform::LinuxSystemd => {
+            let verb = action.as_str().to_string();
+            vec![PlannedServiceCommand {
+                program: "systemctl".to_string(),
+                args: vec![
+                    "--user".to_string(),
+                    verb,
+                    LINUX_SYSTEMD_SOCKET_NAME.to_string(),
+                    LINUX_SYSTEMD_SERVICE_NAME.to_string(),
+                ],
+            }]
+        }
+    }
+}
+
+/// Build a strictly read-only `--dry-run` lifecycle plan with planned commands, unit paths, and
+/// current installed/listening status (`0` OS side effects).
+pub fn plan_service_lifecycle(
+    action: ServiceLifecycleAction,
+    platform: ServicePlatform,
+    home_dir: &Path,
+    cortex_home: &Path,
+    socket_path: &Path,
+    uid: u32,
+) -> ServiceLifecyclePlan {
+    let status = inspect_service_status(platform, home_dir, cortex_home, socket_path);
+    let planned_commands =
+        build_service_lifecycle_commands(action, platform, &status.unit_paths, uid)
+            .into_iter()
+            .map(|c| c.display_command())
+            .collect();
+    ServiceLifecyclePlan {
+        action,
+        dry_run: true,
+        platform: status.platform,
+        installed: status.installed,
+        daemon_listening: status.daemon_listening,
+        socket_path: status.socket_path,
+        unit_paths: status.unit_paths,
+        planned_commands,
+    }
+}
+
+fn is_launchd_service_loaded(domain_service: &str) -> bool {
+    Command::new("launchctl")
+        .args(["print", domain_service])
+        .output()
+        .is_ok_and(|o| o.status.success())
+}
+
+fn wait_launchd_service_unloaded(
+    domain_service: &str,
+    timeout: Duration,
+    interval: Duration,
+) -> bool {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if !is_launchd_service_loaded(domain_service) {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(interval);
+    }
+}
+
+fn launchd_bootout_clean(
+    domain: &str,
+    domain_service: &str,
+    plist: &Path,
+) -> Result<String, String> {
+    let out = Command::new("launchctl")
+        .arg("bootout")
+        .arg(domain)
+        .arg(plist)
+        .output()
+        .map_err(|e| format!("failed invoking `launchctl bootout`: {e}"))?;
+    if out.status.success() {
+        let _ = wait_launchd_service_unloaded(
+            domain_service,
+            SERVICE_SOCKET_POLL_TIMEOUT,
+            SERVICE_SOCKET_POLL_INTERVAL,
+        );
+        return Ok("launchd service stopped (bootout)".to_string());
+    }
+    if !is_launchd_service_loaded(domain_service) {
+        return Ok("launchd service already unloaded".to_string());
+    }
+    let fallback = Command::new("launchctl")
+        .args(["bootout", domain_service])
+        .output()
+        .map_err(|e| format!("failed invoking fallback `launchctl bootout {domain_service}`: {e}"))?;
+    if fallback.status.success()
+        || wait_launchd_service_unloaded(
+            domain_service,
+            SERVICE_SOCKET_POLL_TIMEOUT,
+            SERVICE_SOCKET_POLL_INTERVAL,
+        )
+    {
+        return Ok("launchd service stopped (bootout)".to_string());
+    }
+    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let fb_stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
+    Err(format!(
+        "`launchctl bootout {domain} {}` failed ({stderr}; fallback: {fb_stderr})",
+        plist.display()
+    ))
+}
+
+fn launchd_bootstrap_or_kickstart(
+    domain: &str,
+    domain_service: &str,
+    plist: &Path,
+    socket_path: &Path,
+) -> Result<String, String> {
+    if is_launchd_service_loaded(domain_service) {
+        let out = Command::new("launchctl")
+            .args(["kickstart", "-k", domain_service])
+            .output()
+            .map_err(|e| format!("failed invoking `launchctl kickstart -k`: {e}"))?;
+        if out.status.success() {
+            return Ok("launchd service started (kickstart -k)".to_string());
+        }
+        return Err(format!(
+            "`launchctl kickstart -k {domain_service}` failed ({})",
+            String::from_utf8_lossy(&out.stderr).trim()
+        ));
+    }
+
+    if !is_socket_listening(socket_path)
+        && fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_socket())
+    {
+        let _ = fs::remove_file(socket_path);
+    }
+
+    let mut boot = Command::new("launchctl")
+        .arg("bootstrap")
+        .arg(domain)
+        .arg(plist)
+        .output()
+        .map_err(|e| format!("failed invoking `launchctl bootstrap`: {e}"))?;
+    if !boot.status.success() {
+        if is_launchd_service_loaded(domain_service) {
+            let ks = Command::new("launchctl")
+                .args(["kickstart", "-k", domain_service])
+                .output()
+                .map_err(|e| format!("failed invoking `launchctl kickstart -k`: {e}"))?;
+            if ks.status.success() {
+                return Ok("launchd service started (kickstart -k)".to_string());
+            }
+            return Err(format!(
+                "`launchctl kickstart -k {domain_service}` failed ({})",
+                String::from_utf8_lossy(&ks.stderr).trim()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(250));
+        boot = Command::new("launchctl")
+            .arg("bootstrap")
+            .arg(domain)
+            .arg(plist)
+            .output()
+            .map_err(|e| format!("failed invoking `launchctl bootstrap`: {e}"))?;
+    }
+    if boot.status.success() {
+        Ok("launchd service started (bootstrap)".to_string())
+    } else {
+        Err(format!(
+            "`launchctl bootstrap {domain} {}` failed ({})",
+            plist.display(),
+            String::from_utf8_lossy(&boot.stderr).trim()
+        ))
+    }
+}
+
+fn run_service_lifecycle_action(
+    action: ServiceLifecycleAction,
+    dry_run: bool,
+    cortex_home: Option<PathBuf>,
+    socket: Option<PathBuf>,
+    json: bool,
+    platform: ServicePlatform,
+    home_dir: &Path,
+) -> ExitCode {
+    let cortex_home = cortex_home.unwrap_or_else(resolve_cortex_home_dir);
+    let socket_path = socket.unwrap_or_else(|| cortex_home.join("run/daemon.sock"));
+    let uid = crate::ipc::current_euid();
+
+    if dry_run {
+        let plan =
+            plan_service_lifecycle(action, platform, home_dir, &cortex_home, &socket_path, uid);
+        if json {
+            if let Ok(s) = serde_json::to_string_pretty(&plan) {
+                println!("{s}");
+            }
+        } else {
+            println!(
+                "cortex service {} --dry-run (platform={}, installed={}, daemon_listening={}, socket={}):",
+                action.as_str(),
+                plan.platform.as_str(),
+                plan.installed,
+                plan.daemon_listening,
+                plan.socket_path.display()
+            );
+            for p in &plan.unit_paths {
+                println!("  unit: {}", p.display());
+            }
+            for cmd in &plan.planned_commands {
+                println!("  would run: {cmd}");
+            }
+            if !plan.installed {
+                println!(
+                    "  note: service unit not installed yet; run 'cortex service install' first"
+                );
+            }
+        }
+        return ExitCode::from(EXIT_OK);
+    }
+
+    let action_label = format!("cortex service {}", action.as_str());
+    if let Err(msg) =
+        verify_human_tty_presence_for_db(&action_label, platform.as_str(), None, false)
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
+    let status = inspect_service_status(platform, home_dir, &cortex_home, &socket_path);
+    for p in &status.unit_paths {
+        if let Ok(meta) = fs::symlink_metadata(p)
+            && (meta.file_type().is_symlink() || !meta.is_file())
+        {
+            eprintln!(
+                "POLICY_TAMPER_DETECTED: refusing non-regular service unit path `{}`",
+                p.display()
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    }
+    if !status.installed {
+        let missing: Vec<String> = status
+            .unit_paths
+            .iter()
+            .filter(|p| fs::symlink_metadata(p).is_err())
+            .map(|p| p.display().to_string())
+            .collect();
+        eprintln!(
+            "cortex service {}: service unit not installed (missing {}); run 'cortex service install' first",
+            action.as_str(),
+            missing.join(", ")
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
+    if matches!(
+        action,
+        ServiceLifecycleAction::Start | ServiceLifecycleAction::Restart
+    ) && let Err(e) = ensure_real_dir(&cortex_home.join("run"))
+    {
+        eprintln!(
+            "cortex service {} failed creating run dir: {e}",
+            action.as_str()
+        );
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
+    let exec_result: Result<(String, bool), String> = match platform {
+        ServicePlatform::MacOsLaunchd => {
+            let domain = format!("gui/{uid}");
+            let domain_service = format!("gui/{uid}/{MACOS_LAUNCHD_LABEL}");
+            let plist = &status.unit_paths[0];
+            match action {
+                ServiceLifecycleAction::Stop => {
+                    launchd_bootout_clean(&domain, &domain_service, plist).map(|detail| {
+                        let listening = poll_socket_listening_until(
+                            &socket_path,
+                            false,
+                            SERVICE_SOCKET_POLL_TIMEOUT,
+                            SERVICE_SOCKET_POLL_INTERVAL,
+                        );
+                        (detail, listening)
+                    })
+                }
+                ServiceLifecycleAction::Start => {
+                    launchd_bootstrap_or_kickstart(&domain, &domain_service, plist, &socket_path)
+                        .map(|detail| {
+                            let listening = poll_socket_listening_until(
+                                &socket_path,
+                                true,
+                                SERVICE_SOCKET_POLL_TIMEOUT,
+                                SERVICE_SOCKET_POLL_INTERVAL,
+                            );
+                            (detail, listening)
+                        })
+                }
+                ServiceLifecycleAction::Restart => {
+                    let _ = launchd_bootout_clean(&domain, &domain_service, plist);
+                    let _ = poll_socket_listening_until(
+                        &socket_path,
+                        false,
+                        SERVICE_SOCKET_POLL_TIMEOUT,
+                        SERVICE_SOCKET_POLL_INTERVAL,
+                    );
+                    launchd_bootstrap_or_kickstart(&domain, &domain_service, plist, &socket_path)
+                        .map(|start_detail| {
+                            let listening = poll_socket_listening_until(
+                                &socket_path,
+                                true,
+                                SERVICE_SOCKET_POLL_TIMEOUT,
+                                SERVICE_SOCKET_POLL_INTERVAL,
+                            );
+                            (format!("restarted ({start_detail})"), listening)
+                        })
+                }
+            }
+        }
+        ServicePlatform::LinuxSystemd => {
+            let verb = action.as_str();
+            match Command::new("systemctl")
+                .args([
+                    "--user",
+                    verb,
+                    LINUX_SYSTEMD_SOCKET_NAME,
+                    LINUX_SYSTEMD_SERVICE_NAME,
+                ])
+                .output()
+            {
+                Ok(o) if o.status.success() => {
+                    let want_listening = action != ServiceLifecycleAction::Stop;
+                    let listening = poll_socket_listening_until(
+                        &socket_path,
+                        want_listening,
+                        SERVICE_SOCKET_POLL_TIMEOUT,
+                        SERVICE_SOCKET_POLL_INTERVAL,
+                    );
+                    Ok((format!("systemctl --user {verb} completed"), listening))
+                }
+                Ok(o) => Err(format!(
+                    "`systemctl --user {verb} {LINUX_SYSTEMD_SOCKET_NAME} {LINUX_SYSTEMD_SERVICE_NAME}` failed ({})",
+                    String::from_utf8_lossy(&o.stderr).trim()
+                )),
+                Err(e) => Err(format!("failed invoking `systemctl --user {verb}`: {e}")),
+            }
+        }
+    };
+
+    match exec_result {
+        Ok((detail, daemon_listening)) => {
+            let exit_code = if action == ServiceLifecycleAction::Stop && daemon_listening {
+                CanonicalExitCode::IpcProtocolError.code()
+            } else {
+                EXIT_OK
+            };
+            if json {
+                if let Ok(s) = serde_json::to_string_pretty(&serde_json::json!({
+                    "action": action,
+                    "dry_run": false,
+                    "platform": platform,
+                    "installed": true,
+                    "daemon_listening": daemon_listening,
+                    "socket_path": socket_path,
+                    "unit_paths": status.unit_paths,
+                    "detail": detail,
+                })) {
+                    println!("{s}");
+                }
+            } else {
+                println!(
+                    "cortex service {}: {} (platform={}, daemon_listening={}, socket={}, detail={})",
+                    action.as_str(),
+                    if exit_code == EXIT_OK { "OK" } else { "WARN" },
+                    platform.as_str(),
+                    daemon_listening,
+                    socket_path.display(),
+                    detail
+                );
+                if action == ServiceLifecycleAction::Stop && daemon_listening {
+                    eprintln!(
+                        "cortex service stop: daemon socket `{}` is still listening (another foreground `cortex serve` process may still be running)",
+                        socket_path.display()
+                    );
+                }
+            }
+            ExitCode::from(exit_code)
+        }
+        Err(err) => {
+            eprintln!("cortex service {} failed: {err}", action.as_str());
+            ExitCode::from(CanonicalExitCode::IpcProtocolError)
+        }
     }
 }
 
@@ -528,5 +1023,159 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
             }
             ExitCode::from(EXIT_OK)
         }
+        ServiceSubcommand::Start {
+            dry_run,
+            cortex_home,
+            socket,
+            json,
+        } => run_service_lifecycle_action(
+            ServiceLifecycleAction::Start,
+            dry_run,
+            cortex_home,
+            socket,
+            json,
+            platform,
+            &home_dir,
+        ),
+        ServiceSubcommand::Stop {
+            dry_run,
+            cortex_home,
+            socket,
+            json,
+        } => run_service_lifecycle_action(
+            ServiceLifecycleAction::Stop,
+            dry_run,
+            cortex_home,
+            socket,
+            json,
+            platform,
+            &home_dir,
+        ),
+        ServiceSubcommand::Restart {
+            dry_run,
+            cortex_home,
+            socket,
+            json,
+        } => run_service_lifecycle_action(
+            ServiceLifecycleAction::Restart,
+            dry_run,
+            cortex_home,
+            socket,
+            json,
+            platform,
+            &home_dir,
+        ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harnesses::patch_shell_scan::detect_forbidden_governance_shell_bypass;
+
+    #[test]
+    fn lifecycle_plan_renders_macos_and_linux_commands_without_side_effects() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!(
+            "cx-svc-plan-{}-{}",
+            std::process::id(),
+            &nonce[..12]
+        ));
+        let home = root.join("home");
+        let ch = root.join("ch");
+        let sock = ch.join("run/daemon.sock");
+        fs::create_dir_all(&home).expect("mkdir home");
+        fs::create_dir_all(&ch).expect("mkdir ch");
+
+        let plist_path = home.join("Library/LaunchAgents/com.cortex.serve.plist");
+
+        let mac_start = plan_service_lifecycle(
+            ServiceLifecycleAction::Start,
+            ServicePlatform::MacOsLaunchd,
+            &home,
+            &ch,
+            &sock,
+            501,
+        );
+        assert!(mac_start.dry_run);
+        assert!(!mac_start.installed);
+        assert!(!mac_start.daemon_listening);
+        assert_eq!(mac_start.unit_paths, vec![plist_path.clone()]);
+        assert_eq!(
+            mac_start.planned_commands,
+            vec![format!("launchctl bootstrap gui/501 {}", plist_path.display())]
+        );
+
+        let mac_stop = plan_service_lifecycle(
+            ServiceLifecycleAction::Stop,
+            ServicePlatform::MacOsLaunchd,
+            &home,
+            &ch,
+            &sock,
+            501,
+        );
+        assert_eq!(
+            mac_stop.planned_commands,
+            vec![format!("launchctl bootout gui/501 {}", plist_path.display())]
+        );
+
+        let mac_restart = plan_service_lifecycle(
+            ServiceLifecycleAction::Restart,
+            ServicePlatform::MacOsLaunchd,
+            &home,
+            &ch,
+            &sock,
+            501,
+        );
+        assert_eq!(
+            mac_restart.planned_commands,
+            vec![
+                format!("launchctl bootout gui/501 {}", plist_path.display()),
+                format!("launchctl bootstrap gui/501 {}", plist_path.display()),
+            ]
+        );
+
+        // Zero side effects: neither LaunchAgents nor systemd directories created.
+        assert!(!plist_path.exists());
+        assert!(!home.join(".config/systemd/user").exists());
+
+        // Linux systemd --user commands for start/stop/restart.
+        for (action, verb) in [
+            (ServiceLifecycleAction::Start, "start"),
+            (ServiceLifecycleAction::Stop, "stop"),
+            (ServiceLifecycleAction::Restart, "restart"),
+        ] {
+            let lin = plan_service_lifecycle(
+                action,
+                ServicePlatform::LinuxSystemd,
+                &home,
+                &ch,
+                &sock,
+                1000,
+            );
+            assert!(lin.dry_run);
+            assert!(!lin.installed);
+            assert_eq!(lin.unit_paths.len(), 2);
+            assert_eq!(
+                lin.planned_commands,
+                vec![format!(
+                    "systemctl --user {verb} {LINUX_SYSTEMD_SOCKET_NAME} {LINUX_SYSTEMD_SERVICE_NAME}"
+                )]
+            );
+        }
+
+        // Governance shell bypass scanner blocks all three lifecycle subcommands.
+        for cmd in [
+            "cortex service start",
+            "cortex service stop",
+            "cortex service restart",
+        ] {
+            assert!(
+                detect_forbidden_governance_shell_bypass(cmd).is_some(),
+                "expected governance_bypass to block `{cmd}`"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

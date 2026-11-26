@@ -48,7 +48,7 @@ pub enum Commands {
     Status(StatusArgs),
     /// Stateless Tier 1 / Tier 2 PR governance gate (`< 120 MB` RSS, zero model/SQLite init).
     CiCheck(CiCheckArgs),
-    /// Preflight environment, socket, toolchain, 5-harness, MCP, template-drift, PATH, and grants audit (`DOC-01..12`).
+    /// Preflight environment, socket, toolchain, 5-harness, MCP, template-drift, PATH, grants, and policy-lock audit (`DOC-01..13`).
     Doctor(DoctorArgs),
     /// Non-destructive workspace template & additive SQLite upgrade (`--dry-run`, `--adopt`, `--rollback`).
     Upgrade(UpgradeArgs),
@@ -87,7 +87,7 @@ pub enum Commands {
     Reject(RejectArgs),
     /// Manage scoped human-approved Tier-2 access grants (`approve`, `add`, `review`, `list`, `revoke`, `prune`).
     Grant(GrantArgs),
-    /// Architectural Decision Record (ADR) utilities (`stamp`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`).
+    /// Architectural Decision Record (ADR) utilities (`stamp`, `veto`, `supersede`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
     Adr(AdrArgs),
     /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
     Spec(SpecArgs),
@@ -153,8 +153,15 @@ impl Commands {
             | Self::Spec(_)
             | Self::Devcontainer(_)
             | Self::Upgrade(_)
-            | Self::Service(_)
             | Self::Grant(_) => CommandInitPolicy::StatelessZeroModel,
+            Self::Service(svc) => match &svc.action {
+                ServiceSubcommand::Install { .. }
+                | ServiceSubcommand::Uninstall { .. }
+                | ServiceSubcommand::Status { .. }
+                | ServiceSubcommand::Start { .. }
+                | ServiceSubcommand::Stop { .. }
+                | ServiceSubcommand::Restart { .. } => CommandInitPolicy::StatelessZeroModel,
+            },
             Self::Rules(rules) => match &rules.action {
                 RulesSubcommand::Lint { .. }
                 | RulesSubcommand::Pack {
@@ -167,11 +174,23 @@ impl Commands {
             Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::StatelessZeroModel,
             Self::Adr(adr) => match &adr.action {
                 AdrSubcommand::Stamp { db: None, .. }
+                | AdrSubcommand::Veto { .. }
+                | AdrSubcommand::Supersede {
+                    file: Some(_),
+                    db: None,
+                    ..
+                }
                 | AdrSubcommand::Add { .. }
                 | AdrSubcommand::Lint { .. }
                 | AdrSubcommand::Audit { .. }
                 | AdrSubcommand::Site { .. } => CommandInitPolicy::StatelessZeroModel,
                 AdrSubcommand::Stamp { db: Some(_), .. }
+                | AdrSubcommand::Supersede { file: None, .. }
+                | AdrSubcommand::Supersede {
+                    file: Some(_),
+                    db: Some(_),
+                    ..
+                }
                 | AdrSubcommand::Adopt { .. }
                 | AdrSubcommand::Revoke { .. }
                 | AdrSubcommand::Update { .. } => CommandInitPolicy::LazyStatefulAllowed,
@@ -520,6 +539,192 @@ mod tests {
             assert_eq!(o.allow_secret_env, vec!["MY_SAFE_TOKEN".to_string()]);
         } else {
             panic!("expected Orchestrate subcommand");
+        }
+    }
+
+    #[test]
+    fn adr0004_phase2_flags_and_subcommands_parse_with_init_policies() {
+        for stateless_cmd in [
+            &[
+                "cortex",
+                "calibrate",
+                "--personal",
+                "--cortex-home",
+                "/tmp/ch",
+                "--defaults",
+            ][..],
+            &["cortex", "calibrate", "--project", "--force", "--defaults"][..],
+            &[
+                "cortex",
+                "adr",
+                "veto",
+                "--staged",
+                "--signer",
+                "sec",
+                "--sign-key",
+                "/tmp/sec_ed25519",
+                "--reason",
+                "missing threat model",
+            ][..],
+            &[
+                "cortex",
+                "adr",
+                "supersede",
+                "ADR-0001",
+                "--by",
+                "ADR-0002",
+                "--file",
+                "docs/adr/ADR-0002.md",
+            ][..],
+        ] {
+            let parsed = Cli::try_parse_from(stateless_cmd).expect("parse Phase 2 stateless cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::StatelessZeroModel,
+                "expected StatelessZeroModel for {stateless_cmd:?}"
+            );
+        }
+
+        for lazy_cmd in [
+            &[
+                "cortex",
+                "decide",
+                "--title",
+                "ADR-0010",
+                "--body",
+                "Use Argon2id",
+                "--signer",
+                "alice",
+                "--sign-key",
+                "/tmp/alice_ed25519",
+            ][..],
+            &[
+                "cortex",
+                "reject",
+                "HITL-1",
+                "--reason",
+                "too risky",
+                "--signer",
+                "sec",
+                "--sig-file",
+                "/tmp/veto.sig",
+            ][..],
+            &["cortex", "adr", "supersede", "ADR-0001", "--by", "ADR-0002"][..],
+            &[
+                "cortex",
+                "adr",
+                "supersede",
+                "ADR-0001",
+                "--by",
+                "ADR-0002",
+                "--file",
+                "docs/adr/ADR-0002.md",
+                "--db",
+                "/tmp/cortex.sqlite",
+            ][..],
+            &[
+                "cortex",
+                "sync",
+                "push",
+                "--relay",
+                "http://127.0.0.1:7744",
+                "--project-id",
+                "org/repo",
+                "--signer",
+                "sec",
+                "--sign-key",
+                "/tmp/sec_ed25519",
+                "--veto",
+            ][..],
+            &[
+                "cortex",
+                "sync",
+                "shred",
+                "--relay",
+                "http://127.0.0.1:7744",
+                "--project-id",
+                "org/repo",
+                "--key-id",
+                "dek-1",
+                "--uid",
+                "ADR-0001",
+                "--signer",
+                "sec",
+                "--sign-key",
+                "/tmp/sec_ed25519",
+                "--veto",
+            ][..],
+        ] {
+            let parsed = Cli::try_parse_from(lazy_cmd).expect("parse Phase 2 lazy cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::LazyStatefulAllowed,
+                "expected LazyStatefulAllowed for {lazy_cmd:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn df11_service_start_stop_restart_parse_with_stateless_policy() {
+        for action in ["start", "stop", "restart"] {
+            let parsed = Cli::try_parse_from([
+                "cortex",
+                "service",
+                action,
+                "--dry-run",
+                "--cortex-home",
+                "/tmp/ch",
+                "--socket",
+                "/tmp/ch/run/daemon.sock",
+                "--json",
+            ])
+            .unwrap_or_else(|e| panic!("parse cortex service {action}: {e}"));
+            let cmd = parsed.command.expect("command present");
+            assert_eq!(cmd.init_policy(), CommandInitPolicy::StatelessZeroModel);
+            match (action, cmd) {
+                (
+                    "start",
+                    Commands::Service(ServiceArgs {
+                        action:
+                            ServiceSubcommand::Start {
+                                dry_run,
+                                cortex_home,
+                                socket,
+                                json,
+                            },
+                    }),
+                )
+                | (
+                    "stop",
+                    Commands::Service(ServiceArgs {
+                        action:
+                            ServiceSubcommand::Stop {
+                                dry_run,
+                                cortex_home,
+                                socket,
+                                json,
+                            },
+                    }),
+                )
+                | (
+                    "restart",
+                    Commands::Service(ServiceArgs {
+                        action:
+                            ServiceSubcommand::Restart {
+                                dry_run,
+                                cortex_home,
+                                socket,
+                                json,
+                            },
+                    }),
+                ) => {
+                    assert!(dry_run);
+                    assert!(json);
+                    assert_eq!(cortex_home, Some(PathBuf::from("/tmp/ch")));
+                    assert_eq!(socket, Some(PathBuf::from("/tmp/ch/run/daemon.sock")));
+                }
+                _ => panic!("unexpected parsed command variant for `cortex service {action}`"),
+            }
         }
     }
 }

@@ -381,6 +381,10 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
         Vec::new()
     };
 
+    if let Err(msg) = cortex_core::verify_policy_lock_nofollow(&ws) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let Ok(engine) = open_local_cli_engine_with_code_db(args.db, args.code_db) else {
         return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
     };
@@ -400,8 +404,10 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
                 }
             } else {
                 let pack_ids: Vec<&str> = report.selected_packs.iter().map(|p| p.pack_id.as_str()).collect();
+                let dropped_pack_ids: Vec<&str> =
+                    report.dropped_packs.iter().map(|p| p.pack_id.as_str()).collect();
                 println!(
-                    "cortex critic: routed_packs={pack_ids:?} (<=2), 1hop_neighbors={}, accepted_findings={}, dropped_candidates={}",
+                    "cortex critic: routed_packs={pack_ids:?} (<=2), dropped_packs={dropped_pack_ids:?}, 1hop_neighbors={}, accepted_findings={}, dropped_candidates={}",
                     report.one_hop_neighbors.len(), report.accepted_findings.len(), report.dropped_count
                 );
             }

@@ -132,6 +132,30 @@ pub fn validate_hello_frame_with_peer(
         state.config.local_endpoint_verified,
     );
 
+    // Enforce verified `policy.lock.json` integrity, `egress_mode` floor, and `required_axiom_ids`
+    // fail-closed during `HELLO` (`ADR-0003`). Workspaces without `policy.lock.json` pass cleanly.
+    if let Some(lock) = cortex_core::verify_policy_lock_nofollow(&resolved_repo_root)
+        .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?
+    {
+        cortex_core::check_egress_allowed(&lock.effective_controls, effective_egress_mode)
+            .map_err(|msg| ("POLICY_EGRESS_DENIED".to_string(), msg))?;
+        let (constitution, _) = cortex_core::Constitution::load_from_workspace(&resolved_repo_root)
+            .map_err(|e| {
+                (
+                    "POLICY_TAMPER_DETECTED".to_string(),
+                    format!("constitution load failed under policy.lock.json: {e}"),
+                )
+            })?;
+        let axiom_violations =
+            cortex_core::check_required_axioms(&lock.effective_controls, &constitution);
+        if !axiom_violations.is_empty() {
+            return Err((
+                "POLICY_TAMPER_DETECTED".to_string(),
+                axiom_violations.join("; "),
+            ));
+        }
+    }
+
     let client_trace = hello
         .origin_trace_id
         .as_deref()

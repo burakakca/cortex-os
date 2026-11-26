@@ -19,8 +19,9 @@ use crate::serve::monotonic_iso8601_utc;
 use cortex_core::db::nodes::{get_node_by_uid, list_nodes_since_wal_seq};
 use cortex_core::maintainers::MaintainersRegistry;
 use cortex_core::relay_sync::{
-    LOCAL_ONLY_EGRESS_FORBIDDEN, LocalDekKeyring, RELAY_ISOLATION_DENIED_ERR,
-    apply_relay_event_to_engine, export_shareable_event_from_node,
+    build_redacted_tombstone_event, export_shareable_event_from_node, sign_relay_event_ssh_keygen,
+    sign_relay_event_veto_ssh_keygen, verify_relay_event_signatures_partitioned, LocalDekKeyring,
+    LOCAL_ONLY_EGRESS_FORBIDDEN, RELAY_ISOLATION_DENIED_ERR,
 };
 use cortex_core::rule_packs::verify_no_symlink_chain;
 use cortex_core::schema::Sensitivity;
@@ -34,6 +35,15 @@ use std::process::ExitCode;
 
 pub const CORTEX_RELAY_TOKENS_ENV: &str = "CORTEX_RELAY_TOKENS";
 pub const MAX_RELAY_TOKEN_FILE_BYTES: usize = 64 * 1024;
+
+/// Optional cryptographic signing parameters for `cortex sync push` / `cortex sync shred` (`ADR-0004`).
+#[derive(Debug, Clone, Default)]
+pub struct RelaySigningOptions {
+    pub signer: Option<String>,
+    pub sign_key: Option<PathBuf>,
+    /// When `true`, signs a domain-separated `cortex-adr-veto-v1` veto signature instead of an approval.
+    pub veto: bool,
+}
 
 fn reject_sync_if_subagent(cmd_label: &str) -> Option<ExitCode> {
     if let Err(msg) = ensure_human_non_subagent_process(cmd_label) {
@@ -249,12 +259,75 @@ pub fn run_sync_push_cli_impl(
     uid_opt: Option<String>,
     emit_json: bool,
 ) -> ExitCode {
+    run_sync_push_cli_with_signing(
+        relay_url,
+        project_id,
+        token_opt,
+        workspace,
+        db_opt,
+        keyring_opt,
+        key_id_opt,
+        uid_opt,
+        emit_json,
+        RelaySigningOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_sync_push_cli_with_signing(
+    relay_url: String,
+    project_id: String,
+    token_opt: Option<String>,
+    workspace: Option<PathBuf>,
+    db_opt: Option<PathBuf>,
+    keyring_opt: Option<PathBuf>,
+    key_id_opt: Option<String>,
+    uid_opt: Option<String>,
+    emit_json: bool,
+    signing: RelaySigningOptions,
+) -> ExitCode {
     if let Some(code) = reject_sync_if_subagent("cortex sync push") {
         return code;
     }
     let ws = match resolve_workspace_or_cwd(workspace) {
         Ok(w) => w,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync push error: {e}")),
+    };
+    if let Err(msg) = cortex_core::verify_policy_lock_nofollow(&ws) {
+        return fail_code(CanonicalExitCode::PolicyTamperDetected, msg);
+    }
+    let maintainers_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+        Ok(reg) => reg,
+        Err(e) => return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync push maintainers.toml error: {e}")),
+    };
+    let signing_pair: Option<(&str, &Path)> = match (
+        signing.signer.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        signing.sign_key.as_deref(),
+    ) {
+        (Some(s), Some(k)) => {
+            if maintainers_opt.is_none() {
+                return fail_code(
+                    CanonicalExitCode::PolicyTamperDetected,
+                    "POLICY_TAMPER_DETECTED: relay signing requested without `_genesis/maintainers.toml`",
+                );
+            }
+            Some((s, k))
+        }
+        (None, None) => {
+            if signing.veto {
+                return fail_code(
+                    CanonicalExitCode::ShallowRepoOrUsage,
+                    "cortex sync push: `--veto` requires `--signer <id>` and `--sign-key <path>`",
+                );
+            }
+            None
+        }
+        _ => {
+            return fail_code(
+                CanonicalExitCode::ShallowRepoOrUsage,
+                "cortex sync push: `--signer` and `--sign-key` must be provided together",
+            );
+        }
     };
     let ns = resolve_workspace_namespace(&ws, None);
     let engine = match open_local_cli_engine(db_opt) {
@@ -335,10 +408,26 @@ pub fn run_sync_push_cli_impl(
     let now_iso = monotonic_iso8601_utc();
     let (mut pushed, mut duplicates, mut results) = (0usize, 0usize, Vec::new());
     for node in &nodes {
-        let event = match export_shareable_event_from_node(&project_id, node, dek_opt.as_ref(), clean_key_id.as_deref(), &now_iso) {
+        let mut event = match export_shareable_event_from_node(&project_id, node, dek_opt.as_ref(), clean_key_id.as_deref(), &now_iso) {
             Ok(ev) => ev,
             Err(e) => return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync push export rejected: {e}")),
         };
+        if let Some((signer_id, key_path)) = signing_pair {
+            let sig_res = if signing.veto {
+                sign_relay_event_veto_ssh_keygen(key_path, signer_id, &event)
+            } else {
+                sign_relay_event_ssh_keygen(key_path, signer_id, &event)
+            };
+            match sig_res {
+                Ok(sig) => event.signatures.push(sig),
+                Err(e) => {
+                    return fail_code(
+                        CanonicalExitCode::PolicyTamperDetected,
+                        format!("cortex sync push signing failed for `{}`: {e}", node.uid),
+                    );
+                }
+            }
+        }
         match client.push_event(&project_id, &event) {
             Ok(resp) => {
                 if resp.duplicate { duplicates += 1; } else { pushed += 1; }
@@ -383,6 +472,10 @@ pub fn run_sync_pull_cli_impl(
         Ok(c) => c,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync pull relay URL error: {e}")),
     };
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => return fail_code(CanonicalExitCode::PolicyTamperDetected, msg),
+    };
     let maintainers_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
         Ok(reg) => reg,
         Err(e) => return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync pull maintainers.toml error: {e}")),
@@ -396,16 +489,51 @@ pub fn run_sync_pull_cli_impl(
         Err(e) => return fail_code(CanonicalExitCode::IpcProtocolError, format!("cortex sync pull request failed: {e}")),
     };
 
+    let trusted_now = monotonic_iso8601_utc();
+    let policy_controls_opt = policy_lock_opt.as_ref().map(|l| &l.effective_controls);
     let (mut applied, mut errors) = (Vec::new(), Vec::new());
+    let mut vetoed_count = 0usize;
     for stored in &pulled.events {
-        match apply_relay_event_to_engine(&engine, &project_id, &stored.event, Some(&keyring), maintainers_opt.as_ref(), &ns) {
-            Ok(outcome) => applied.push(json!({ "relay_seq": stored.relay_seq, "event_id": stored.event.event_id, "uid": stored.event.uid, "outcome": outcome })),
-            Err(err) => errors.push(json!({ "relay_seq": stored.relay_seq, "event_id": stored.event.event_id, "uid": stored.event.uid, "error": err })),
+        let (verified_approvers, verified_vetoers) = maintainers_opt
+            .as_ref()
+            .map(|reg| verify_relay_event_signatures_partitioned(reg, &stored.event, &trusted_now))
+            .unwrap_or_default();
+        let has_veto = !verified_vetoers.is_empty();
+        if has_veto {
+            vetoed_count += 1;
+        }
+        match cortex_core::apply_relay_event_to_engine_at_with_policy(
+            &engine,
+            &project_id,
+            &stored.event,
+            Some(&keyring),
+            maintainers_opt.as_ref(),
+            policy_controls_opt,
+            &ns,
+            &trusted_now,
+        ) {
+            Ok(outcome) => applied.push(json!({
+                "relay_seq": stored.relay_seq,
+                "event_id": stored.event.event_id,
+                "uid": stored.event.uid,
+                "outcome": outcome,
+                "vetoed": has_veto,
+                "verified_approvers": verified_approvers,
+                "verified_vetoers": verified_vetoers,
+            })),
+            Err(err) => errors.push(json!({
+                "relay_seq": stored.relay_seq,
+                "event_id": stored.event.event_id,
+                "uid": stored.event.uid,
+                "error": err,
+            })),
         }
     }
     let _ = engine.persist_snapshot();
     if emit_json {
-        println!("{}", json!({ "project_id": project_id, "namespace": ns, "pulled": pulled.events.len(), "next_since": pulled.next_since, "applied": applied, "errors": errors }));
+        println!("{}", json!({ "project_id": project_id, "namespace": ns, "pulled": pulled.events.len(), "next_since": pulled.next_since, "vetoed": vetoed_count, "applied": applied, "errors": errors }));
+    } else if vetoed_count > 0 {
+        println!("cortex sync pull ({project_id}): pulled={}, applied={}, vetoed={vetoed_count}, errors={}, next_since={}", pulled.events.len(), applied.len(), errors.len(), pulled.next_since);
     } else {
         println!("cortex sync pull ({project_id}): pulled={}, applied={}, errors={}, next_since={}", pulled.events.len(), applied.len(), errors.len(), pulled.next_since);
     }
@@ -423,12 +551,74 @@ pub fn run_sync_shred_cli_impl(
     uid: String,
     emit_json: bool,
 ) -> ExitCode {
+    run_sync_shred_cli_with_signing(
+        relay_url,
+        project_id,
+        token_opt,
+        workspace,
+        keyring_opt,
+        key_id,
+        uid,
+        emit_json,
+        RelaySigningOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_sync_shred_cli_with_signing(
+    relay_url: String,
+    project_id: String,
+    token_opt: Option<String>,
+    workspace: Option<PathBuf>,
+    keyring_opt: Option<PathBuf>,
+    key_id: String,
+    uid: String,
+    emit_json: bool,
+    signing: RelaySigningOptions,
+) -> ExitCode {
     if let Some(code) = reject_sync_if_subagent("cortex sync shred") {
         return code;
     }
-    if let Err(e) = resolve_workspace_or_cwd(workspace) {
-        return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync shred workspace error: {e}"));
+    let ws = match resolve_workspace_or_cwd(workspace) {
+        Ok(w) => w,
+        Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync shred workspace error: {e}")),
+    };
+    if let Err(msg) = cortex_core::verify_policy_lock_nofollow(&ws) {
+        return fail_code(CanonicalExitCode::PolicyTamperDetected, msg);
     }
+    let maintainers_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+        Ok(reg) => reg,
+        Err(e) => return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync shred maintainers.toml error: {e}")),
+    };
+    let signing_pair: Option<(&str, &Path)> = match (
+        signing.signer.as_deref().map(str::trim).filter(|s| !s.is_empty()),
+        signing.sign_key.as_deref(),
+    ) {
+        (Some(s), Some(k)) => {
+            if maintainers_opt.is_none() {
+                return fail_code(
+                    CanonicalExitCode::PolicyTamperDetected,
+                    "POLICY_TAMPER_DETECTED: relay shred signing requested without `_genesis/maintainers.toml`",
+                );
+            }
+            Some((s, k))
+        }
+        (None, None) => {
+            if signing.veto {
+                return fail_code(
+                    CanonicalExitCode::ShallowRepoOrUsage,
+                    "cortex sync shred: `--veto` requires `--signer <id>` and `--sign-key <path>`",
+                );
+            }
+            None
+        }
+        _ => {
+            return fail_code(
+                CanonicalExitCode::ShallowRepoOrUsage,
+                "cortex sync shred: `--signer` and `--sign-key` must be provided together",
+            );
+        }
+    };
     let kp = resolve_keyring_path(keyring_opt);
     let mut kr = match LocalDekKeyring::load_nofollow(&kp) {
         Ok(k) => k,
@@ -444,13 +634,37 @@ pub fn run_sync_shred_cli_impl(
         Ok(c) => c,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync shred relay URL error: {e}")),
     };
+    let created_at = monotonic_iso8601_utc();
+    let mut signatures = Vec::new();
+    let mut event_id_opt = None;
+    let rev_seq_opt = Some(1i64);
+    if let Some((signer_id, key_path)) = signing_pair {
+        let tombstone = build_redacted_tombstone_event(&project_id, &uid, 1, &key_id, &created_at);
+        let sig_res = if signing.veto {
+            sign_relay_event_veto_ssh_keygen(key_path, signer_id, &tombstone)
+        } else {
+            sign_relay_event_ssh_keygen(key_path, signer_id, &tombstone)
+        };
+        match sig_res {
+            Ok(sig) => {
+                event_id_opt = Some(tombstone.event_id);
+                signatures.push(sig);
+            }
+            Err(e) => {
+                return fail_code(
+                    CanonicalExitCode::PolicyTamperDetected,
+                    format!("cortex sync shred signing failed: {e}"),
+                );
+            }
+        }
+    }
     let req = ShredNoticeRequest {
         uid,
         key_id,
-        rev_seq: None,
-        event_id: None,
-        created_at: Some(monotonic_iso8601_utc()),
-        signatures: Vec::new(),
+        rev_seq: rev_seq_opt,
+        event_id: event_id_opt,
+        created_at: Some(created_at),
+        signatures,
     };
     match client.send_shred_notice(&project_id, &req) {
         Ok(resp) => {
@@ -462,5 +676,126 @@ pub fn run_sync_shred_cli_impl(
             ExitCode::from(EXIT_OK)
         }
         Err(e) => fail_code(CanonicalExitCode::IpcProtocolError, format!("cortex sync shred relay request failed: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::maintainers::create_private_sshsig_tmp_dir;
+    use cortex_core::relay_sync::{
+        apply_relay_event_to_engine_at_with_policy, RelayApplyOutcome,
+    };
+    use cortex_core::{CortexEngine, EpistemicStatus, NewNode, NodeType, Reversibility, StageStatus};
+    use std::process::Command;
+
+    fn gen_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+        let kp = dir.join(name);
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&kp)
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(st.success());
+        let pub_s = fs::read_to_string(kp.with_extension("pub"))
+            .expect("read pub")
+            .trim()
+            .to_string();
+        (kp, pub_s)
+    }
+
+    #[test]
+    fn relay_cmd_enforces_signing_options_and_veto_signatures_quarantine_inbound_events() {
+        let dir = create_private_sshsig_tmp_dir("cx_relay_cmd_veto").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(ws.join("_genesis")).expect("mkdir");
+        let (priv_sec, pub_sec) = gen_ed25519(&dir, "alice_sec");
+        let (priv_arch, pub_arch) = gen_ed25519(&dir, "bob_arch");
+        let toml = format!(
+            "version = \"1\"\n\
+             quorum_two_way_door = 1\n\
+             quorum_one_way_door = 2\n\n\
+             [[maintainers]]\nid = \"alice-sec\"\nname = \"Alice\"\nrole = \"security\"\npubkey = \"{pub_sec}\"\n\n\
+             [[maintainers]]\nid = \"bob-arch\"\nname = \"Bob\"\nrole = \"architect\"\npubkey = \"{pub_arch}\"\n\n\
+             [[approval_policies]]\nname = \"auth-gate\"\npath_globs = [\"crates/auth/**\"]\nmin_quorum = 1\nveto_roles = [\"security\"]\n"
+        );
+        fs::write(ws.join("_genesis/maintainers.toml"), &toml).expect("write maintainers");
+        let reg = MaintainersRegistry::from_toml_str(&toml).expect("parse reg");
+
+        // `--veto` without `--signer`/`--sign-key` fails closed with usage code.
+        let rc_bad_veto = run_sync_push_cli_with_signing(
+            "http://127.0.0.1:9".into(),
+            "proj-test".into(),
+            None,
+            Some(ws.clone()),
+            None,
+            None,
+            None,
+            None,
+            true,
+            RelaySigningOptions {
+                signer: None,
+                sign_key: None,
+                veto: true,
+            },
+        );
+        assert_eq!(rc_bad_veto, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+
+        // End-to-end: an event signed with bob-arch (approve) + alice-sec (veto) partitions cleanly
+        // and quarantines to PROVISIONAL under `apply_relay_event_to_engine_at_with_policy`.
+        let db_path = dir.join("relay_pull.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open");
+        let node = engine
+            .insert_node(&NewNode {
+                uid: "ADR-RELAY-VETO".into(),
+                namespace: "proj:src".into(),
+                node_type: NodeType::Decision,
+                title: "Auth token TTL".into(),
+                body: "path_globs: [crates/auth/**]\nSet TTL to 30d.".into(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-26T10:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(90),
+                created_at: "2026-11-26T10:00:00Z".into(),
+            })
+            .expect("insert");
+        let mut ev = export_shareable_event_from_node(
+            "proj-test",
+            &node,
+            None,
+            None,
+            "2026-11-26T10:01:00Z",
+        )
+        .expect("export");
+        ev.signatures
+            .push(sign_relay_event_ssh_keygen(&priv_arch, "bob-arch", &ev).expect("sign approve"));
+        ev.signatures
+            .push(sign_relay_event_veto_ssh_keygen(&priv_sec, "alice-sec", &ev).expect("sign veto"));
+
+        let now = "2026-11-26T12:00:00Z";
+        let (approvers, vetoers) = verify_relay_event_signatures_partitioned(&reg, &ev, now);
+        assert_eq!(approvers, vec!["bob-arch".to_string()]);
+        assert_eq!(vetoers, vec!["alice-sec".to_string()]);
+
+        let dst_db = dir.join("relay_dst.sqlite");
+        let dst_engine = CortexEngine::open(&dst_db, None, None, None, 2).expect("open dst");
+        let outcome = apply_relay_event_to_engine_at_with_policy(
+            &dst_engine,
+            "proj-test",
+            &ev,
+            None,
+            Some(&reg),
+            None,
+            "proj:dst",
+            now,
+        )
+        .expect("apply");
+        assert_eq!(outcome, RelayApplyOutcome::QuarantinedProvisional);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

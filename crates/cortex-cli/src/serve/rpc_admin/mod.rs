@@ -19,6 +19,7 @@ pub use promote::{
 };
 
 use super::{monotonic_iso8601_utc, AuthenticatedSession, CortexCoreBackend, DaemonState};
+use crate::commands::governance::sig_verify::{is_authorized_vetoer, OwnedDecisionScopeTarget};
 use crate::ipc::peer_process::{verify_privileged_human_peer, PeerCredentials};
 use crate::ipc::{current_euid, resolve_authorized_namespace};
 use cortex_admin::{
@@ -27,9 +28,11 @@ use cortex_admin::{
 };
 use cortex_core::db::reject_hitl_mutation;
 use promote_verify::{
-    load_maintainers_fail_closed, load_pending_mutation_and_node,
-    parse_target_sensitivity_fail_closed, verify_caller_context, verify_proof_and_resolve_reviewer,
+    load_maintainers_fail_closed, load_pending_mutation_and_node, load_policy_lock_fail_closed,
+    parse_target_sensitivity_fail_closed, upsert_hitl_veto_in_tx, verify_caller_context,
+    verify_reject_proof_and_resolve_reviewer,
 };
+use rusqlite::TransactionBehavior;
 use std::path::{Path, PathBuf};
 
 pub(crate) fn backend_from_state(
@@ -230,15 +233,45 @@ pub fn handle_promote_reject_with_backend(
     reject_reason: &str,
 ) -> Result<PromoteCommitResponse, (String, String)> {
     let (binding, _) = verify_caller_context(caller)?;
+    let policy_lock_opt = load_policy_lock_fail_closed(workspace_root)?;
     let maintainers_opt = load_maintainers_fail_closed(workspace_root)?;
     let target_sens = parse_target_sensitivity_fail_closed(req.target_sensitivity.as_deref())?;
-    let conn = backend
-        .engine()
-        .cortex_pool()
-        .acquire()
-        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
-    let (target_uid, target_rev_seq, _act, node) =
-        load_pending_mutation_and_node(&conn, &req.mutation_id, authorized_namespace)?;
+
+    let (target_uid, target_rev_seq, _act, node) = {
+        let conn = backend
+            .engine()
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+        load_pending_mutation_and_node(&conn, &req.mutation_id, authorized_namespace)?
+    };
+
+    let trust_utc = monotonic_iso8601_utc();
+    if maintainers_opt
+        .as_ref()
+        .is_some_and(|reg| reg.active_count(&trust_utc) == 0)
+    {
+        return Err((
+            "POLICY_TAMPER_DETECTED".to_string(),
+            "_genesis/maintainers.toml has no active maintainers".to_string(),
+        ));
+    }
+
+    let scope_target = OwnedDecisionScopeTarget::from_node(&node);
+    let lock_quorum = policy_lock_opt
+        .as_ref()
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, scope_target.is_high_risk)
+        })
+        .unwrap_or(1);
+    let effective_policy_opt = maintainers_opt
+        .as_ref()
+        .map(|reg| reg.evaluate_effective_policy(&scope_target.as_target(), lock_quorum, &trust_utc));
+    let required_quorum = effective_policy_opt
+        .as_ref()
+        .map(|ep| ep.effective_min_quorum)
+        .unwrap_or(lock_quorum);
+
     let challenge = challenges
         .consume_bound(
             &req.challenge_hex,
@@ -250,18 +283,73 @@ pub fn handle_promote_reject_with_backend(
             binding,
         )
         .map_err(|m| ("CHALLENGE_INVALID".to_string(), m))?;
-    let now_iso = monotonic_iso8601_utc();
-    let _ = verify_proof_and_resolve_reviewer(
+
+    let (reviewer, veto_channel, sig_material) = verify_reject_proof_and_resolve_reviewer(
         backend,
         &challenge,
+        &node,
         maintainers_opt.as_ref(),
-        1,
-        &now_iso,
+        effective_policy_opt.as_ref(),
+        lock_quorum,
+        &trust_utc,
         webauthn_store_opt,
         expected_origins,
         req,
     )?;
-    if !reject_hitl_mutation(&conn, &req.mutation_id, &now_iso, reject_reason)
+
+    let mut conn = backend
+        .engine()
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+
+    let (_, _, _, current_node) =
+        load_pending_mutation_and_node(&tx, &req.mutation_id, authorized_namespace)?;
+    if current_node.rev_seq != target_rev_seq {
+        return Err((
+            "CONFLICT".to_string(),
+            "target node revision changed concurrently".to_string(),
+        ));
+    }
+
+    if let Some(reg) = maintainers_opt.as_ref() {
+        let tx_scope = OwnedDecisionScopeTarget::from_node(&current_node);
+        let tx_lock_quorum = policy_lock_opt
+            .as_ref()
+            .map(|lock| {
+                cortex_core::effective_quorum_floor(
+                    &lock.effective_controls,
+                    tx_scope.is_high_risk,
+                )
+            })
+            .unwrap_or(1);
+        let tx_policy =
+            reg.evaluate_effective_policy(&tx_scope.as_target(), tx_lock_quorum, &trust_utc);
+        if !is_authorized_vetoer(&tx_policy, &reviewer) {
+            return Err((
+                "UNAUTHORIZED_VETOER".to_string(),
+                format!(
+                    "maintainer '{reviewer}' is not scope-eligible or lacks a required veto role ({:?}) for target '{}'",
+                    tx_policy.veto_roles, current_node.uid
+                ),
+            ));
+        }
+    }
+
+    upsert_hitl_veto_in_tx(
+        &tx,
+        &req.mutation_id,
+        &reviewer,
+        &veto_channel,
+        Some(&sig_material),
+        &trust_utc,
+    )
+    .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+
+    if !reject_hitl_mutation(&tx, &req.mutation_id, &trust_utc, reject_reason)
         .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
     {
         return Err((
@@ -269,14 +357,305 @@ pub fn handle_promote_reject_with_backend(
             "mutation could not be rejected".to_string(),
         ));
     }
+    tx.commit()
+        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+
     Ok(PromoteCommitResponse {
         status: "rejected".to_string(),
         mutation_id: req.mutation_id.clone(),
         target_uid,
         approvals_count: 0,
-        required_quorum: 1,
-        epistemic_status: node.epistemic_status.as_str().to_string(),
-        sensitivity: node.sensitivity.as_str().to_string(),
-        stage_status: node.stage_status.as_str().to_string(),
+        required_quorum,
+        epistemic_status: current_node.epistemic_status.as_str().to_string(),
+        sensitivity: current_node.sensitivity.as_str().to_string(),
+        stage_status: current_node.stage_status.as_str().to_string(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::governance::sig_verify::{
+        canonical_hitl_approve_payload, hitl_node_content_blake3, sign_hitl_approval_ssh_keygen,
+        MAINTAINER_VETO_SSHSIG_CHANNEL,
+    };
+    use cortex_core::db::list_hitl_approvals_for_mutation;
+    use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid};
+    use cortex_core::maintainers::{create_private_sshsig_tmp_dir, sign_hitl_reject_sshsig};
+    use cortex_core::{CortexEngine, Reversibility, Sensitivity, TeachRuleRequest};
+    use std::fs;
+    use std::process::Command;
+
+    fn gen_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+        let kp = dir.join(name);
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&kp)
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(st.success());
+        let pub_s = fs::read_to_string(kp.with_extension("pub"))
+            .expect("read pub")
+            .trim()
+            .to_string();
+        (kp, pub_s)
+    }
+
+    #[test]
+    fn rpc_closes_quorum1_tty_pin_spoofing_raw_count_and_enforces_signed_reject_veto() {
+        let dir = create_private_sshsig_tmp_dir("cx_rpc_adr0004").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(ws.join("_genesis")).expect("mkdir");
+
+        let (priv_sec, pub_sec) = gen_ed25519(&dir, "alice_sec");
+        let (priv_dev, pub_dev) = gen_ed25519(&dir, "dave_dev");
+        let toml = format!(
+            "version = \"1\"\n\
+             quorum_two_way_door = 1\n\
+             quorum_one_way_door = 2\n\n\
+             [[maintainers]]\nid = \"alice-sec\"\nname = \"Alice\"\nrole = \"security\"\npubkey = \"{pub_sec}\"\n\n\
+             [[maintainers]]\nid = \"dave-dev\"\nname = \"Dave\"\nrole = \"developer\"\npubkey = \"{pub_dev}\"\n\n\
+             [[approval_policies]]\nname = \"auth-veto\"\npath_globs = [\"crates/auth/**\"]\nmin_quorum = 1\nveto_roles = [\"security\"]\n"
+        );
+        fs::write(ws.join("_genesis/maintainers.toml"), &toml).expect("write maintainers");
+
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open");
+        let ns = "proj:rpc-test";
+        let taught = engine
+            .teach_rule(&TeachRuleRequest {
+                uid_opt: Some("RULE-RPC-Q1"),
+                title: "Two-way door auth rule",
+                body: "path_globs: [crates/auth/**]\nRequire explicit audience check.",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: ns,
+                actor: "agent",
+                origin_trace_id: None,
+                now_iso: "2026-11-26T10:00:00Z",
+            })
+            .expect("teach");
+
+        let backend = CortexCoreBackend::new(std::sync::Arc::new(engine));
+        let challenges = PromoteChallengeStore::new();
+        let caller = PromoteCallerContext::UdsPeer {
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+            origin_trace_id: None,
+        };
+        let origins = ["http://localhost:8080"];
+
+        // 1. Quorum-1 `tty_pin` with `maintainers.toml` present MUST fail closed (`CRYPTO_AUTH_REQUIRED`),
+        //    closing unauthenticated `req_reviewer` spoofing!
+        let ch_pin = challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "PROMOTE_TEACH_RULE",
+                Sensitivity::LocalOnly,
+                ns,
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                true,
+            )
+            .expect("issue");
+        let (pin_code, _) = handle_promote_commit_with_backend(
+            &backend,
+            &ws,
+            ns,
+            caller,
+            &challenges,
+            None,
+            &origins,
+            &PromoteCommitRequest {
+                mutation_id: taught.mutation_id.clone(),
+                challenge_hex: ch_pin.challenge_hex,
+                reviewer_id: "alice-sec".into(),
+                auth_kind: "tty_pin".into(),
+                proof_payload: ch_pin.tty_pin.unwrap(),
+                target_sensitivity: None,
+                note: None,
+            },
+        )
+        .expect_err("quorum-1 tty_pin must fail when maintainers.toml exists");
+        assert_eq!(pin_code, "CRYPTO_AUTH_REQUIRED");
+
+        // 2. Reject with `tty_pin` when `maintainers.toml` exists MUST also fail closed!
+        let ch_rej_pin = challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "REJECT",
+                Sensitivity::LocalOnly,
+                ns,
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                true,
+            )
+            .expect("issue reject pin");
+        let (rpin_code, _) = handle_promote_reject_with_backend(
+            &backend,
+            &ws,
+            ns,
+            caller,
+            &challenges,
+            None,
+            &origins,
+            &PromoteCommitRequest {
+                mutation_id: taught.mutation_id.clone(),
+                challenge_hex: ch_rej_pin.challenge_hex,
+                reviewer_id: "alice-sec".into(),
+                auth_kind: "tty_pin".into(),
+                proof_payload: ch_rej_pin.tty_pin.unwrap(),
+                target_sensitivity: None,
+                note: None,
+            },
+            "unsigned reject attempt",
+        )
+        .expect_err("unsigned tty_pin reject must fail");
+        assert_eq!(rpin_code, "CRYPTO_AUTH_REQUIRED");
+
+        // 3. Replaying an approve SSHSIG against `handle_promote_reject_with_backend` fails (`SSHSIG_FAILED`).
+        let approve_payload = canonical_hitl_approve_payload(
+            &taught.mutation_id,
+            &taught.node.uid,
+            taught.node.rev_seq,
+            "PROMOTE_TEACH_RULE",
+        );
+        let approve_sig = sign_hitl_approval_ssh_keygen(&priv_sec, &approve_payload).expect("sign approve");
+        let ch_rej_replay = challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "REJECT",
+                Sensitivity::LocalOnly,
+                ns,
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                false,
+            )
+            .expect("issue replay");
+        let (rep_code, _) = handle_promote_reject_with_backend(
+            &backend,
+            &ws,
+            ns,
+            caller,
+            &challenges,
+            None,
+            &origins,
+            &PromoteCommitRequest {
+                mutation_id: taught.mutation_id.clone(),
+                challenge_hex: ch_rej_replay.challenge_hex,
+                reviewer_id: "alice-sec".into(),
+                auth_kind: "maintainer_veto_sshsig".into(),
+                proof_payload: approve_sig,
+                target_sensitivity: None,
+                note: None,
+            },
+            "replayed approve sig",
+        )
+        .expect_err("approve sig must not verify as veto");
+        assert_eq!(rep_code, "SSHSIG_FAILED");
+
+        // 4. Valid `cortex-hitl-reject-v1` sig from non-veto-role `dave-dev` -> `UNAUTHORIZED_VETOER`.
+        let content_hash = {
+            let conn = backend.engine().cortex_pool().acquire().expect("conn");
+            let node = get_node_by_uid(&conn, "RULE-RPC-Q1").unwrap().unwrap();
+            hitl_node_content_blake3(&node)
+        };
+        let dave_veto_sig = sign_hitl_reject_sshsig(
+            &priv_dev,
+            &taught.mutation_id,
+            &taught.node.uid,
+            &content_hash,
+            "dave-dev",
+        )
+        .expect("dave veto sig");
+        let ch_rej_dave = challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "REJECT",
+                Sensitivity::LocalOnly,
+                ns,
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                false,
+            )
+            .expect("issue dave");
+        let (dave_code, _) = handle_promote_reject_with_backend(
+            &backend,
+            &ws,
+            ns,
+            caller,
+            &challenges,
+            None,
+            &origins,
+            &PromoteCommitRequest {
+                mutation_id: taught.mutation_id.clone(),
+                challenge_hex: ch_rej_dave.challenge_hex,
+                reviewer_id: "dave-dev".into(),
+                auth_kind: "maintainer_veto_sshsig".into(),
+                proof_payload: dave_veto_sig,
+                target_sensitivity: None,
+                note: None,
+            },
+            "unauthorized vetoer",
+        )
+        .expect_err("non-veto role must fail");
+        assert_eq!(dave_code, "UNAUTHORIZED_VETOER");
+
+        // 5. Valid `cortex-hitl-reject-v1` sig from authorized `alice-sec` -> records `maintainer_veto_sshsig`
+        //    and transitions `pending_hitl_mutations.status = 'REJECTED'` atomically!
+        let alice_veto_sig = sign_hitl_reject_sshsig(
+            &priv_sec,
+            &taught.mutation_id,
+            &taught.node.uid,
+            &content_hash,
+            "alice-sec",
+        )
+        .expect("alice veto sig");
+        let ch_rej_alice = challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "REJECT",
+                Sensitivity::LocalOnly,
+                ns,
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                false,
+            )
+            .expect("issue alice");
+        let resp = handle_promote_reject_with_backend(
+            &backend,
+            &ws,
+            ns,
+            caller,
+            &challenges,
+            None,
+            &origins,
+            &PromoteCommitRequest {
+                mutation_id: taught.mutation_id.clone(),
+                challenge_hex: ch_rej_alice.challenge_hex,
+                reviewer_id: "alice-sec".into(),
+                auth_kind: "maintainer_veto_sshsig".into(),
+                proof_payload: alice_veto_sig,
+                target_sensitivity: None,
+                note: None,
+            },
+            "security veto via RPC",
+        )
+        .expect("authorized security veto succeeds");
+        assert_eq!(resp.status, "rejected");
+
+        let conn = backend.engine().cortex_pool().acquire().expect("conn");
+        let row = get_hitl_mutation_row(&conn, &taught.mutation_id).unwrap().unwrap();
+        assert_eq!(row.status, "REJECTED");
+        let approvals = list_hitl_approvals_for_mutation(&conn, &taught.mutation_id).unwrap();
+        assert_eq!(approvals.len(), 1);
+        assert_eq!(approvals[0].reviewer_id, "alice-sec");
+        assert_eq!(approvals[0].channel, MAINTAINER_VETO_SSHSIG_CHANNEL);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

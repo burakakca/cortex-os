@@ -7,23 +7,27 @@
 use crate::ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,
 };
+use crate::critic::MAX_PACK_FILE_BYTES;
 use crate::exocortex::{
-    ActiveGrowthEntry, Constitution, ConstitutionAxiom, ExpertiseMap, GuardianWatchEntry,
-    IdentityProfile, MasteryEntry,
+    ActiveGrowthEntry, Constitution, ConstitutionAxiom, GuardianWatchEntry, IdentityProfile,
+    MasteryEntry,
 };
-use crate::ipc_auth::constant_time_eq;
+use crate::ipc_auth::{constant_time_eq, current_euid};
+use crate::maintainers::MAX_MAINTAINERS_TOML_BYTES;
+use crate::rule_packs::verify_no_symlink_chain;
 use crate::schema::Reversibility;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
 pub const POLICY_LOCK_FILENAME: &str = "policy.lock.json";
-pub const POLICY_LOCK_SCHEMA_VERSION: &str = "1.0";
+pub const POLICY_LOCK_SCHEMA_VERSION: &str = "1.1";
+pub const POLICY_LOCK_LEGACY_SCHEMA_VERSION: &str = "1.0";
 pub const MAX_POLICY_CONTROLS_BYTES: usize = 64 * 1024;
 pub const MAX_POLICY_LOCK_BYTES: usize = 256 * 1024;
 pub const MAX_PERSONAL_PROFILE_BYTES: usize = 32 * 1024;
@@ -146,7 +150,7 @@ impl PolicyControls {
     }
 }
 
-fn rule_severity_rank(sev: &str) -> Option<u8> {
+pub fn rule_severity_rank(sev: &str) -> Option<u8> {
     match sev.trim().to_ascii_lowercase().as_str() {
         "block" | "error" => Some(3),
         "warn" | "warning" => Some(2),
@@ -156,12 +160,107 @@ fn rule_severity_rank(sev: &str) -> Option<u8> {
     }
 }
 
-fn egress_strictness_rank(mode: &str) -> Option<u8> {
+pub fn egress_strictness_rank(mode: &str) -> Option<u8> {
     match mode.trim() {
         "strictly_local" => Some(2),
         "cloud_llm" => Some(1),
         _ => None,
     }
+}
+
+/// Fail-closed check ensuring `effective_egress_mode` satisfies the locked `PolicyControls.egress_mode` floor.
+pub fn check_egress_allowed(
+    controls: &PolicyControls,
+    effective_egress_mode: &str,
+) -> Result<(), String> {
+    let required = egress_strictness_rank(&controls.egress_mode).ok_or_else(|| {
+        format!(
+            "POLICY_TAMPER_DETECTED: invalid locked egress_mode `{}` in policy.lock.json",
+            controls.egress_mode
+        )
+    })?;
+    let actual = egress_strictness_rank(effective_egress_mode).ok_or_else(|| {
+        format!(
+            "POLICY_EGRESS_DENIED: invalid effective egress_mode `{effective_egress_mode}`"
+        )
+    })?;
+    if actual < required {
+        return Err(format!(
+            "POLICY_EGRESS_DENIED: policy.lock.json requires egress_mode=`{}` (session requested `{effective_egress_mode}`)",
+            controls.egress_mode.trim()
+        ));
+    }
+    Ok(())
+}
+
+/// Return the locked minimum human approval quorum floor for a decision/mutation (`ADR-0003`).
+pub fn effective_quorum_floor(controls: &PolicyControls, is_high_risk: bool) -> usize {
+    if is_high_risk {
+        controls
+            .quorum_one_way_door
+            .max(controls.quorum_two_way_door)
+            .max(1)
+    } else {
+        controls.quorum_two_way_door.max(1)
+    }
+}
+
+/// Return violations for any mandatory axiom ID in `controls.required_axiom_ids` missing from `constitution`.
+pub fn check_required_axioms(
+    controls: &PolicyControls,
+    constitution: &Constitution,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for req_id in &controls.required_axiom_ids {
+        let trimmed = req_id.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let present = constitution
+            .axioms
+            .iter()
+            .any(|ax| ax.id.trim().eq_ignore_ascii_case(trimmed));
+        if !present {
+            violations.push(format!(
+                "POLICY_AXIOM_MISSING: required axiom `{trimmed}` from policy.lock.json is missing from `_genesis/constitution.yaml`"
+            ));
+        }
+    }
+    violations
+}
+
+/// Return violations for any locked `controls.rule_severities` entry missing from or downgraded in `loaded_rules`.
+pub fn check_rule_severities(
+    controls: &PolicyControls,
+    loaded_rules: &BTreeMap<String, String>,
+) -> Vec<String> {
+    let mut violations = Vec::new();
+    for (rule_id, req_sev) in &controls.rule_severities {
+        let Some(req_rank) = rule_severity_rank(req_sev) else {
+            violations.push(format!(
+                "POLICY_RULE_SEVERITY_INVALID: locked rule `{rule_id}` has invalid severity `{req_sev}`"
+            ));
+            continue;
+        };
+        if req_rank == 0 {
+            continue;
+        }
+        match loaded_rules.get(rule_id) {
+            None => violations.push(format!(
+                "POLICY_RULE_MISSING: required rule `{rule_id}` (min severity `{req_sev}`) from policy.lock.json is missing from `.cortex/rules/`"
+            )),
+            Some(actual_sev) => match rule_severity_rank(actual_sev) {
+                Some(actual_rank) if actual_rank < req_rank => violations.push(format!(
+                    "POLICY_RULE_DOWNGRADED: rule `{rule_id}` severity `{actual_sev}` is below locked floor `{req_sev}`"
+                )),
+                None => violations.push(format!(
+                    "POLICY_RULE_SEVERITY_INVALID: rule `{rule_id}` has invalid severity `{actual_sev}`"
+                )),
+                Some(_) => {}
+            },
+        }
+    }
+    violations
 }
 
 /// Strictness Ratchet (`parent -> child`): fails closed with specific violations if `child` relaxes ANY bound.
@@ -247,6 +346,10 @@ pub struct PolicyLockfile {
     pub constitution_blake3: Option<String>,
     #[serde(default)]
     pub rules_blake3: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub maintainers_blake3: Option<String>,
+    #[serde(default)]
+    pub packs_blake3: BTreeMap<String, String>,
     pub lock_blake3: String,
 }
 
@@ -257,9 +360,31 @@ struct CanonicalLockPayload<'a> {
     hierarchy: &'a [String],
     constitution_blake3: &'a Option<String>,
     rules_blake3: &'a BTreeMap<String, String>,
+    maintainers_blake3: &'a Option<String>,
+    packs_blake3: &'a BTreeMap<String, String>,
 }
 
-fn read_regular_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+#[derive(Serialize)]
+struct CanonicalLockPayloadV1<'a> {
+    schema_version: &'a str,
+    effective_controls: &'a PolicyControls,
+    hierarchy: &'a [String],
+    constitution_blake3: &'a Option<String>,
+    rules_blake3: &'a BTreeMap<String, String>,
+}
+
+struct WorkspacePolicyDigests {
+    constitution_blake3: Option<String>,
+    rules_blake3: BTreeMap<String, String>,
+    maintainers_blake3: Option<String>,
+    packs_blake3: BTreeMap<String, String>,
+}
+
+fn read_regular_bytes_nofollow_with_uid(
+    path: &Path,
+    max_bytes: usize,
+    expected_uid: Option<u32>,
+) -> io::Result<Vec<u8>> {
     if fs::symlink_metadata(path)?.file_type().is_symlink() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -277,6 +402,19 @@ fn read_regular_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<
             format!("{} invalid or exceeds {max_bytes} bytes limit", path.display()),
         ));
     }
+    if let Some(uid) = expected_uid
+        && meta.uid() != uid
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "POLICY_TAMPER_DETECTED: {} UID mismatch (expected {}, got {})",
+                path.display(),
+                uid,
+                meta.uid()
+            ),
+        ));
+    }
     let mut buf = Vec::with_capacity(meta.len() as usize + 1);
     (&mut f).take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
     if buf.len() > max_bytes {
@@ -285,9 +423,26 @@ fn read_regular_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<
     Ok(buf)
 }
 
+fn read_regular_bytes_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
+    read_regular_bytes_nofollow_with_uid(path, max_bytes, None)
+}
+
 fn read_regular_utf8_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
     String::from_utf8(read_regular_bytes_nofollow(path, max_bytes)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
+fn read_regular_utf8_nofollow_for_uid(
+    path: &Path,
+    max_bytes: usize,
+    expected_uid: u32,
+) -> io::Result<String> {
+    String::from_utf8(read_regular_bytes_nofollow_with_uid(
+        path,
+        max_bytes,
+        Some(expected_uid),
+    )?)
+    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
 const MAX_POLICY_RULES_WALK_DEPTH: usize = 8;
@@ -340,8 +495,9 @@ fn collect_rule_digests_recursive(
 
 fn snapshot_workspace_policy_digests(
     workspace_root: &Path,
-) -> Result<(Option<String>, BTreeMap<String, String>), String> {
+) -> Result<WorkspacePolicyDigests, String> {
     let mut constitution_blake3 = None;
+    let mut maintainers_blake3 = None;
     let genesis_dir = workspace_root.join("_genesis");
     if let Ok(gmeta) = fs::symlink_metadata(&genesis_dir) {
         if gmeta.file_type().is_symlink() {
@@ -349,6 +505,19 @@ fn snapshot_workspace_policy_digests(
         }
         match read_regular_bytes_nofollow(&genesis_dir.join("constitution.yaml"), crate::exocortex::MAX_CONSTITUTION_BYTES) {
             Ok(bytes) => constitution_blake3 = Some(blake3::hash(&bytes).to_hex().to_string()),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("POLICY_TAMPER_DETECTED: {e}")),
+        }
+        match read_regular_bytes_nofollow(&genesis_dir.join("maintainers.toml"), MAX_MAINTAINERS_TOML_BYTES) {
+            Ok(bytes) => {
+                let text = std::str::from_utf8(&bytes).map_err(|e| {
+                    format!("POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is not valid UTF-8: {e}")
+                })?;
+                let _ = crate::maintainers::MaintainersRegistry::from_toml_str(text).map_err(|e| {
+                    format!("POLICY_TAMPER_DETECTED: invalid `_genesis/maintainers.toml`: {e}")
+                })?;
+                maintainers_blake3 = Some(blake3::hash(&bytes).to_hex().to_string());
+            }
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("POLICY_TAMPER_DETECTED: {e}")),
         }
@@ -370,7 +539,57 @@ fn snapshot_workspace_policy_digests(
             }
         }
     }
-    Ok((constitution_blake3, rules_blake3))
+
+    let mut packs_blake3 = BTreeMap::new();
+    let packs_dir = workspace_root.join(".cortex-pack");
+    if let Ok(pmeta) = fs::symlink_metadata(&packs_dir) {
+        if pmeta.file_type().is_symlink() {
+            return Err("POLICY_TAMPER_DETECTED: `.cortex-pack` is a symlink".to_string());
+        }
+        if pmeta.is_dir() {
+            let entries = fs::read_dir(&packs_dir)
+                .map_err(|e| format!("POLICY_TAMPER_DETECTED: failed reading `.cortex-pack`: {e}"))?;
+            let mut paths = Vec::new();
+            for entry_res in entries {
+                let entry = entry_res.map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
+                paths.push(entry.path());
+            }
+            paths.sort();
+            for path in paths {
+                let meta = fs::symlink_metadata(&path).map_err(|e| {
+                    format!("POLICY_TAMPER_DETECTED: lstat `{}` failed: {e}", path.display())
+                })?;
+                if meta.file_type().is_symlink() {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: symlink pack `{}`",
+                        path.display()
+                    ));
+                }
+                if meta.file_type().is_file()
+                    && path
+                        .extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|ext| ext.eq_ignore_ascii_case("pack"))
+                {
+                    let bytes = read_regular_bytes_nofollow(&path, MAX_PACK_FILE_BYTES)
+                        .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
+                    let rel = path
+                        .strip_prefix(&packs_dir)
+                        .unwrap_or(&path)
+                        .to_string_lossy()
+                        .replace('\\', "/");
+                    packs_blake3.insert(rel, blake3::hash(&bytes).to_hex().to_string());
+                }
+            }
+        }
+    }
+
+    Ok(WorkspacePolicyDigests {
+        constitution_blake3,
+        rules_blake3,
+        maintainers_blake3,
+        packs_blake3,
+    })
 }
 
 fn compute_canonical_lock_blake3(
@@ -379,8 +598,30 @@ fn compute_canonical_lock_blake3(
     hierarchy: &[String],
     constitution_blake3: &Option<String>,
     rules_blake3: &BTreeMap<String, String>,
+    maintainers_blake3: &Option<String>,
+    packs_blake3: &BTreeMap<String, String>,
 ) -> String {
     let bytes = serde_json::to_vec(&CanonicalLockPayload {
+        schema_version,
+        effective_controls: controls,
+        hierarchy,
+        constitution_blake3,
+        rules_blake3,
+        maintainers_blake3,
+        packs_blake3,
+    })
+    .unwrap_or_default();
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+fn compute_canonical_lock_blake3_v1(
+    schema_version: &str,
+    controls: &PolicyControls,
+    hierarchy: &[String],
+    constitution_blake3: &Option<String>,
+    rules_blake3: &BTreeMap<String, String>,
+) -> String {
+    let bytes = serde_json::to_vec(&CanonicalLockPayloadV1 {
         schema_version,
         effective_controls: controls,
         hierarchy,
@@ -391,29 +632,38 @@ fn compute_canonical_lock_blake3(
     blake3::hash(&bytes).to_hex().to_string()
 }
 
-/// Compute a deterministic `PolicyLockfile` (`policy.lock.json`).
+/// Compute a deterministic `PolicyLockfile` (`policy.lock.json`, `schema_version = "1.1"`).
+/// Propagates symlink/tamper/I/O errors fail-closed (`ADR-0003`).
 pub fn compute_policy_lock(
     workspace_root: &Path,
     controls: &PolicyControls,
     hierarchy: &[String],
-) -> PolicyLockfile {
-    let (constitution_blake3, rules_blake3) =
-        snapshot_workspace_policy_digests(workspace_root).unwrap_or((None, BTreeMap::new()));
+) -> Result<PolicyLockfile, String> {
+    if let Ok(meta) = fs::symlink_metadata(workspace_root)
+        && meta.file_type().is_symlink()
+    {
+        return Err("POLICY_TAMPER_DETECTED: workspace root is a symlink".to_string());
+    }
+    let digests = snapshot_workspace_policy_digests(workspace_root)?;
     let lock_blake3 = compute_canonical_lock_blake3(
         POLICY_LOCK_SCHEMA_VERSION,
         controls,
         hierarchy,
-        &constitution_blake3,
-        &rules_blake3,
+        &digests.constitution_blake3,
+        &digests.rules_blake3,
+        &digests.maintainers_blake3,
+        &digests.packs_blake3,
     );
-    PolicyLockfile {
+    Ok(PolicyLockfile {
         schema_version: POLICY_LOCK_SCHEMA_VERSION.to_string(),
         effective_controls: controls.clone(),
         hierarchy: hierarchy.to_vec(),
-        constitution_blake3,
-        rules_blake3,
+        constitution_blake3: digests.constitution_blake3,
+        rules_blake3: digests.rules_blake3,
+        maintainers_blake3: digests.maintainers_blake3,
+        packs_blake3: digests.packs_blake3,
         lock_blake3,
-    }
+    })
 }
 
 /// Atomically write `<workspace_root>/policy.lock.json` via `O_NOFOLLOW`.
@@ -452,7 +702,49 @@ pub fn write_policy_lock_nofollow(
     Ok(final_path)
 }
 
-/// Verify `<workspace_root>/policy.lock.json` via `O_NOFOLLOW` + constant-time `BLAKE3` check.
+/// Parse and cryptographically verify a serialized `policy.lock.json` string (`schema_version = "1.1"`)
+/// without consulting the workspace filesystem (used for Git base blob verification in `ci-check`).
+pub fn verify_policy_lock_str_canonical(raw: &str) -> Result<PolicyLockfile, String> {
+    if raw.len() > MAX_POLICY_LOCK_BYTES {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: policy.lock.json exceeds {MAX_POLICY_LOCK_BYTES} bytes limit"
+        ));
+    }
+    let parsed: PolicyLockfile = serde_json::from_str(raw)
+        .map_err(|e| format!("POLICY_LOCK_INVALID: malformed policy.lock.json: {e}"))?;
+    if parsed.schema_version.trim() == POLICY_LOCK_LEGACY_SCHEMA_VERSION {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: policy.lock.json uses legacy schema_version `{}` (expected `{}` sealing maintainers_blake3 + packs_blake3); run `cortex upgrade` or `cortex init --write-policy-lock` to upgrade",
+            POLICY_LOCK_LEGACY_SCHEMA_VERSION, POLICY_LOCK_SCHEMA_VERSION
+        ));
+    }
+    if parsed.schema_version.trim() != POLICY_LOCK_SCHEMA_VERSION {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: unsupported policy.lock.json schema_version `{}` (expected `{}`)",
+            parsed.schema_version, POLICY_LOCK_SCHEMA_VERSION
+        ));
+    }
+    let expected = compute_canonical_lock_blake3(
+        &parsed.schema_version,
+        &parsed.effective_controls,
+        &parsed.hierarchy,
+        &parsed.constitution_blake3,
+        &parsed.rules_blake3,
+        &parsed.maintainers_blake3,
+        &parsed.packs_blake3,
+    );
+    let claimed = parsed.lock_blake3.trim().to_ascii_lowercase();
+    if !constant_time_eq(expected.as_bytes(), claimed.as_bytes()) {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: policy.lock.json BLAKE3 mismatch (expected {expected}, got {claimed})"
+        ));
+    }
+    Ok(parsed)
+}
+
+/// Verify `<workspace_root>/policy.lock.json` via `O_NOFOLLOW` + constant-time `BLAKE3` check
+/// across `_genesis/constitution.yaml`, `.cortex/rules/**`, `_genesis/maintainers.toml`, and
+/// `.cortex-pack/*.pack` (`ADR-0003`).
 pub fn verify_policy_lock_nofollow(workspace_root: &Path) -> Result<Option<PolicyLockfile>, String> {
     if let Ok(meta) = fs::symlink_metadata(workspace_root)
         && meta.file_type().is_symlink()
@@ -465,9 +757,56 @@ pub fn verify_policy_lock_nofollow(workspace_root: &Path) -> Result<Option<Polic
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => return Err(format!("POLICY_TAMPER_DETECTED: {e}")),
     };
+    let parsed = verify_policy_lock_str_canonical(&raw)?;
+    let live = snapshot_workspace_policy_digests(workspace_root)?;
+    if live.constitution_blake3 != parsed.constitution_blake3 {
+        return Err("POLICY_TAMPER_DETECTED: `_genesis/constitution.yaml` drifted from policy.lock.json".to_string());
+    }
+    if live.rules_blake3 != parsed.rules_blake3 {
+        return Err("POLICY_TAMPER_DETECTED: `.cortex/rules` drifted from policy.lock.json".to_string());
+    }
+    if live.maintainers_blake3 != parsed.maintainers_blake3 {
+        return Err("POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` drifted from policy.lock.json".to_string());
+    }
+    if live.packs_blake3 != parsed.packs_blake3 {
+        return Err("POLICY_TAMPER_DETECTED: `.cortex-pack` drifted from policy.lock.json".to_string());
+    }
+    Ok(Some(parsed))
+}
+
+/// Inspect `<workspace_root>/policy.lock.json` exclusively for `cortex upgrade` (`ADR-0001`/`ADR-0003`):
+/// - Returns `Ok(Some(v1_lock))` ONLY if `policy.lock.json` is an intact, untampered legacy `1.0`
+///   lockfile whose `lock_blake3`, `constitution_blake3`, and `rules_blake3` all match disk.
+/// - Returns `Ok(None)` if `policy.lock.json` is absent or already at `schema_version = "1.1"`.
+/// - Returns `Err("POLICY_TAMPER_DETECTED: ...")` if `policy.lock.json` is tampered/drifted/malformed.
+pub fn verify_legacy_v1_policy_lock_for_upgrade(
+    workspace_root: &Path,
+) -> Result<Option<PolicyLockfile>, String> {
+    if let Ok(meta) = fs::symlink_metadata(workspace_root)
+        && meta.file_type().is_symlink()
+    {
+        return Err("POLICY_TAMPER_DETECTED: workspace root is a symlink".to_string());
+    }
+    let lock_path = workspace_root.join(POLICY_LOCK_FILENAME);
+    let raw = match read_regular_utf8_nofollow(&lock_path, MAX_POLICY_LOCK_BYTES) {
+        Ok(s) => s,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("POLICY_TAMPER_DETECTED: {e}")),
+    };
     let parsed: PolicyLockfile = serde_json::from_str(&raw)
-        .map_err(|e| format!("POLICY_LOCK_INVALID: malformed policy.lock.json: {e}"))?;
-    let expected = compute_canonical_lock_blake3(
+        .map_err(|e| format!("POLICY_TAMPER_DETECTED: malformed policy.lock.json: {e}"))?;
+    if parsed.schema_version.trim() == POLICY_LOCK_SCHEMA_VERSION {
+        // Already v1.1 — still validate it so `cortex upgrade` never masks a tampered v1.1 lock.
+        let _ = verify_policy_lock_nofollow(workspace_root)?;
+        return Ok(None);
+    }
+    if parsed.schema_version.trim() != POLICY_LOCK_LEGACY_SCHEMA_VERSION {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: unsupported policy.lock.json schema_version `{}`",
+            parsed.schema_version
+        ));
+    }
+    let expected = compute_canonical_lock_blake3_v1(
         &parsed.schema_version,
         &parsed.effective_controls,
         &parsed.hierarchy,
@@ -476,16 +815,49 @@ pub fn verify_policy_lock_nofollow(workspace_root: &Path) -> Result<Option<Polic
     );
     let claimed = parsed.lock_blake3.trim().to_ascii_lowercase();
     if !constant_time_eq(expected.as_bytes(), claimed.as_bytes()) {
-        return Err(format!("POLICY_TAMPER_DETECTED: policy.lock.json BLAKE3 mismatch (expected {expected}, got {claimed})"));
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: legacy policy.lock.json v1.0 BLAKE3 mismatch (expected {expected}, got {claimed})"
+        ));
     }
-    let (live_const, live_rules) = snapshot_workspace_policy_digests(workspace_root)?;
-    if live_const != parsed.constitution_blake3 {
-        return Err("POLICY_TAMPER_DETECTED: `_genesis/constitution.yaml` drifted from policy.lock.json".to_string());
+    let live = snapshot_workspace_policy_digests(workspace_root)?;
+    if live.constitution_blake3 != parsed.constitution_blake3 {
+        return Err("POLICY_TAMPER_DETECTED: `_genesis/constitution.yaml` drifted from legacy policy.lock.json v1.0".to_string());
     }
-    if live_rules != parsed.rules_blake3 {
-        return Err("POLICY_TAMPER_DETECTED: `.cortex/rules` drifted from policy.lock.json".to_string());
+    if live.rules_blake3 != parsed.rules_blake3 {
+        return Err("POLICY_TAMPER_DETECTED: `.cortex/rules` drifted from legacy policy.lock.json v1.0".to_string());
     }
     Ok(Some(parsed))
+}
+
+/// Locate and verify `policy.lock.json` at the nearest Git repository root containing `start_path`
+/// (mirroring `find_ancestor_maintainers_nofollow`, ignoring untrusted nested lockfiles).
+pub fn find_ancestor_policy_lock_nofollow(start_path: &Path) -> Result<Option<PolicyLockfile>, String> {
+    let mut cur = if start_path.is_dir() {
+        start_path.to_path_buf()
+    } else {
+        match start_path.parent() {
+            Some(p) => p.to_path_buf(),
+            None => return Ok(None),
+        }
+    };
+    let mut git_root: Option<PathBuf> = None;
+    let mut fallback_root: Option<PathBuf> = None;
+    for _ in 0..12 {
+        if cur.join(".git").exists() {
+            git_root = Some(cur);
+            break;
+        }
+        if fallback_root.is_none() && cur.join(POLICY_LOCK_FILENAME).exists() {
+            fallback_root = Some(cur.clone());
+        }
+        if !cur.pop() {
+            break;
+        }
+    }
+    let Some(root) = git_root.or(fallback_root) else {
+        return Ok(None);
+    };
+    verify_policy_lock_nofollow(&root)
 }
 
 /// Construct a [`Constitution`] from `Strict`, `Balanced`, or `Startup` governance templates.
@@ -551,15 +923,30 @@ fn default_profile_version() -> String {
     "3.3".to_string()
 }
 
-/// Developer-local ZPD & language overlay (`~/.cortex/profile.yaml`, `<= 32 KiB`, `O_NOFOLLOW`).
+/// Strictly pedagogical ZPD overlay allowed in `$CORTEX_HOME/profile.yaml` (`ADR-0003`).
+/// Structurally excludes `guardian_watch` (`#[serde(deny_unknown_fields)]`) so a workstation-local
+/// personal profile can NEVER weaken or override project compliance/security boundaries.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PersonalExpertiseOverlay {
+    #[serde(default)]
+    pub mastery: Vec<MasteryEntry>,
+    #[serde(default)]
+    pub active_growth: Vec<ActiveGrowthEntry>,
+}
+
+/// Developer-local ZPD & language overlay (`$CORTEX_HOME/profile.yaml` or `~/.cortex/profile.yaml`,
+/// `<= 32 KiB`, `O_NOFOLLOW`, `ADR-0003`). Rejects `guardian_watch`, `axioms`, `project_id`, and
+/// any unknown/normative fields fail-closed.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PersonalProfile {
     #[serde(default = "default_profile_version")]
     pub version: String,
     #[serde(default)]
     pub identity: Option<IdentityProfile>,
     #[serde(default)]
-    pub expertise_map: Option<ExpertiseMap>,
+    pub expertise_map: Option<PersonalExpertiseOverlay>,
 }
 
 impl PersonalProfile {
@@ -571,14 +958,16 @@ impl PersonalProfile {
     }
 
     pub fn load_from_path_nofollow(path: &Path) -> io::Result<Option<Self>> {
-        if let Some(parent) = path.parent()
-            && parent.file_name().and_then(|s| s.to_str()) == Some(".cortex")
-            && let Ok(pmeta) = fs::symlink_metadata(parent)
-            && pmeta.file_type().is_symlink()
-        {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "`~/.cortex` must not be a symlink"));
-        }
-        match read_regular_utf8_nofollow(path, MAX_PERSONAL_PROFILE_BYTES) {
+        Self::load_from_path_nofollow_for_uid(path, current_euid())
+    }
+
+    pub fn load_from_path_nofollow_for_uid(
+        path: &Path,
+        expected_uid: u32,
+    ) -> io::Result<Option<Self>> {
+        verify_no_symlink_chain(path)
+            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+        match read_regular_utf8_nofollow_for_uid(path, MAX_PERSONAL_PROFILE_BYTES, expected_uid) {
             Ok(raw) => Self::from_yaml_str(&raw)
                 .map(Some)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg)),
@@ -587,16 +976,25 @@ impl PersonalProfile {
         }
     }
 
+    /// Load `<cortex_home>/profile.yaml` with full ancestor symlink verification and `O_NOFOLLOW`.
+    pub fn load_for_cortex_home_nofollow(cortex_home: &Path) -> io::Result<Option<Self>> {
+        Self::load_from_path_nofollow(&cortex_home.join("profile.yaml"))
+    }
+
+    /// Resolve `$CORTEX_HOME/profile.yaml` first, falling back to `$HOME/.cortex/profile.yaml` (`ADR-0003`).
     pub fn load_default_home_nofollow() -> io::Result<Option<Self>> {
+        if let Some(ch) = std::env::var_os("CORTEX_HOME").filter(|v| !v.is_empty()) {
+            return Self::load_for_cortex_home_nofollow(Path::new(&ch));
+        }
         let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()).map(PathBuf::from) else {
             return Ok(None);
         };
-        Self::load_from_path_nofollow(&home.join(".cortex").join("profile.yaml"))
+        Self::load_for_cortex_home_nofollow(&home.join(".cortex"))
     }
 }
 
-/// Overlay personal `identity` and `expertise_map` onto `repo_constitution` without modifying
-/// repository `axioms`, `project_id`, or `version`.
+/// Overlay personal `identity`, `mastery`, and `active_growth` onto `repo_constitution` without
+/// modifying repository `guardian_watch`, `axioms`, `project_id`, or `version` (`ADR-0003`).
 pub fn merge_personal_profile_into_constitution(
     repo_constitution: &Constitution,
     personal: &PersonalProfile,
@@ -612,9 +1010,118 @@ pub fn merge_personal_profile_into_constitution(
         if !exp.active_growth.is_empty() {
             out.expertise_map.active_growth = exp.active_growth.clone();
         }
-        if !exp.guardian_watch.is_empty() {
-            out.expertise_map.guardian_watch = exp.guardian_watch.clone();
-        }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn personal_profile_rejects_uid_mismatch_and_accepts_owner_uid() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx-profile-uid-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let profile_path = dir.join("profile.yaml");
+        fs::write(
+            &profile_path,
+            "version: \"3.3\"\nidentity:\n  profile: \"Staff Engineer\"\n  primary_language: \"en\"\n  preserve_english_terms: true\n",
+        )
+        .unwrap();
+
+        let err = PersonalProfile::load_from_path_nofollow_for_uid(&profile_path, u32::MAX)
+            .expect_err("UID mismatch must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err.to_string().contains("UID mismatch"));
+
+        let loaded = PersonalProfile::load_from_path_nofollow(&profile_path)
+            .expect("owner UID load succeeds")
+            .expect("profile present");
+        assert_eq!(
+            loaded.identity.as_ref().map(|i| i.profile.as_str()),
+            Some("Staff Engineer")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn policy_lock_parse_validates_maintainers_toml_fail_closed() {
+        let dir = std::env::temp_dir().join(format!("cx-lock-maint-val-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("_genesis")).unwrap();
+
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+
+        // Unknown top-level key (`quorum = 2`) MUST fail closed before sealing!
+        fs::write(
+            dir.join("_genesis/maintainers.toml"),
+            "quorum = 2\n[[maintainers]]\nid = \"alice\"\npubkey = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA\"\n",
+        )
+        .unwrap();
+        let err_unknown = compute_policy_lock(&dir, &controls, &[])
+            .expect_err("malformed maintainers.toml must fail closed during compute_policy_lock");
+        assert!(
+            err_unknown.contains("POLICY_TAMPER_DETECTED")
+                && err_unknown.contains("quorum_two_way_door"),
+            "{err_unknown}"
+        );
+
+        // Valid RBAC maintainers.toml seals cleanly and verifies cleanly.
+        let valid_toml = "\
+version = \"1\"
+quorum_two_way_door = 1
+quorum_one_way_door = 2
+
+[[maintainers]]
+id = \"alice-sec\"
+name = \"Alice\"
+role = \"security\"
+pubkey = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA\"
+scopes = [\"crates/auth/**\", \"infra/**\"]
+
+[[approval_policies]]
+name = \"auth-boundary\"
+path_globs = [\"crates/auth/**\"]
+risk_tags = [\"security\", \"one_way_door\"]
+min_quorum = 2
+required_roles = [\"security\"]
+veto_roles = [\"security\", \"architect\"]
+";
+        fs::write(dir.join("_genesis/maintainers.toml"), valid_toml).unwrap();
+        let lock = compute_policy_lock(&dir, &controls, &[]).expect("valid RBAC toml seals");
+        assert_eq!(lock.schema_version, POLICY_LOCK_SCHEMA_VERSION);
+        write_policy_lock_nofollow(&dir, &lock).unwrap();
+        assert!(verify_policy_lock_nofollow(&dir).expect("verify intact").is_some());
+
+        // Even if someone manually crafts a matching BLAKE3 lock over a malformed maintainers.toml,
+        // `verify_policy_lock_nofollow` MUST reject it fail-closed on parse validation!
+        let bad_toml = "[[maintainers]]\nid = \"alice\"\npubkey = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIA\"\nscopes = []\n";
+        fs::write(dir.join("_genesis/maintainers.toml"), bad_toml).unwrap();
+        let bad_hash = blake3::hash(bad_toml.as_bytes()).to_hex().to_string();
+        let mut forged_lock = lock.clone();
+        forged_lock.maintainers_blake3 = Some(bad_hash);
+        forged_lock.lock_blake3 = compute_canonical_lock_blake3(
+            &forged_lock.schema_version,
+            &forged_lock.effective_controls,
+            &forged_lock.hierarchy,
+            &forged_lock.constitution_blake3,
+            &forged_lock.rules_blake3,
+            &forged_lock.maintainers_blake3,
+            &forged_lock.packs_blake3,
+        );
+        write_policy_lock_nofollow(&dir, &forged_lock).unwrap();
+        let err_verify = verify_policy_lock_nofollow(&dir)
+            .expect_err("verify_policy_lock_nofollow must parse-validate maintainers.toml");
+        assert!(
+            err_verify.contains("POLICY_TAMPER_DETECTED") && err_verify.contains("scopes = []"),
+            "{err_verify}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

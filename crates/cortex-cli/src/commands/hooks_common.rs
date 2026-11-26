@@ -156,6 +156,99 @@ pub(super) fn extract_hook_query(payload: &Value) -> &str {
         .and_then(Value::as_str).map_or("", str::trim)
 }
 
+fn normalize_hook_active_path(raw: &str, effective_ws: &Path) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains('\0') {
+        return None;
+    }
+    let normalized = trimmed.replace('\\', "/");
+    let rel_str = if Path::new(&normalized).is_absolute() {
+        let p = Path::new(&normalized);
+        let stripped = p.strip_prefix(effective_ws).ok().or_else(|| {
+            let canon_ws = fs::canonicalize(effective_ws).ok()?;
+            p.strip_prefix(&canon_ws).ok()
+        })?;
+        stripped.to_string_lossy().replace('\\', "/")
+    } else {
+        normalized.trim_start_matches("./").to_string()
+    };
+    let clean = rel_str.trim_matches('/');
+    if clean.is_empty() || clean.split('/').any(|seg| seg == "..") {
+        return None;
+    }
+    Some(clean.to_string())
+}
+
+/// Extract bounded workspace-relative active/open/edited file paths from harness `PreInvocation`
+/// payloads for `path_globs` scoping and `1.25x` RRF boosting (`ADR-0003`).
+pub fn extract_hook_active_paths(payload: &Value, effective_ws: &Path) -> Vec<String> {
+    const MAX_HOOK_ACTIVE_PATHS: usize = 16;
+    let mut out: Vec<String> = Vec::new();
+    let mut push_raw = |raw: &str| {
+        if out.len() >= MAX_HOOK_ACTIVE_PATHS {
+            return;
+        }
+        if let Some(norm) = normalize_hook_active_path(raw, effective_ws)
+            && !out.iter().any(|existing| existing == &norm)
+        {
+            out.push(norm);
+        }
+    };
+
+    for arr_key in [
+        "active_paths",
+        "activePaths",
+        "open_files",
+        "openFiles",
+        "edited_files",
+        "editedFiles",
+        "changed_files",
+        "changedFiles",
+        "files",
+    ] {
+        if let Some(arr) = payload.get(arr_key).and_then(Value::as_array) {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_raw(s);
+                } else if let Some(s) = item
+                    .get("path")
+                    .or_else(|| item.get("filePath"))
+                    .or_else(|| item.get("file_path"))
+                    .and_then(Value::as_str)
+                {
+                    push_raw(s);
+                }
+            }
+        }
+    }
+
+    for str_key in [
+        "active_file",
+        "activeFile",
+        "current_file",
+        "currentFile",
+        "file_path",
+        "filePath",
+        "target_file",
+        "targetFile",
+        "path",
+    ] {
+        if let Some(s) = payload.get(str_key).and_then(Value::as_str) {
+            push_raw(s);
+        }
+    }
+
+    if let Some(ti) = payload.get("tool_input").or_else(|| payload.get("toolInput")) {
+        for key in ["path", "Path", "file_path", "filePath", "TargetFile", "AbsolutePath"] {
+            if let Some(s) = ti.get(key).and_then(Value::as_str) {
+                push_raw(s);
+            }
+        }
+    }
+
+    out
+}
+
 pub(super) fn is_continuation_active(payload: &Value) -> bool {
     payload.get("continuationActive").and_then(Value::as_bool).unwrap_or(false)
         || payload.get("executionNum").and_then(Value::as_u64).is_some_and(|n| n > 0)
@@ -201,6 +294,24 @@ pub fn fetch_hook_recall_xml_with_epoch(
     query: &str,
     session_id: Option<String>,
     compaction_epoch: Option<String>,
+    socket_override: Option<PathBuf>,
+) -> Option<String> {
+    fetch_hook_recall_xml_with_epoch_and_paths(
+        effective_ws,
+        query,
+        session_id,
+        compaction_epoch,
+        Vec::new(),
+        socket_override,
+    )
+}
+
+pub fn fetch_hook_recall_xml_with_epoch_and_paths(
+    effective_ws: &Path,
+    query: &str,
+    session_id: Option<String>,
+    compaction_epoch: Option<String>,
+    active_paths: Vec<String>,
     socket_override: Option<PathBuf>,
 ) -> Option<String> {
     let query = query.trim();
@@ -250,7 +361,7 @@ pub fn fetch_hook_recall_xml_with_epoch(
                         DEFAULT_HOOK_TOKEN_BUDGET,
                         sid_for_ipc,
                         epoch_for_ipc,
-                        Vec::new(),
+                        active_paths,
                     )
                     .await,
             )
@@ -334,11 +445,13 @@ pub(super) fn run_pre_invocation_flow(
         {
             eprintln!("{drift_notice}");
         }
-        fetch_hook_recall_xml_with_epoch(
+        let active_paths = extract_hook_active_paths(&payload, &ws);
+        fetch_hook_recall_xml_with_epoch_and_paths(
             &ws,
             extract_hook_query(&payload),
             session_id,
             compaction_epoch,
+            active_paths,
             socket,
         )
     } else {

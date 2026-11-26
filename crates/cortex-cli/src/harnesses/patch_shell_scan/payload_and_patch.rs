@@ -242,10 +242,27 @@ fn is_skipped_leaf_key(ks: &str) -> bool {
             | "session_id" | "sessionId" | "sessionID" | "thread_id"
             | "tool_name" | "toolName" | "name" | "tool" | "event"
             | "hook_event_name" | "hookEventName" | "pattern" | "regex"
-            | "query" | "Query" | "SearchTerm" | "old_str" | "old_string"
+            | "query" | "Query" | "SearchTerm" | "search" | "old_str" | "old_string"
             | "oldString" | "oldText" | "TargetContent" | "description"
             | "message" | "summary" | "reason" | "Instruction"
     )
+}
+
+/// Recognize capitalized `"Target"` as an old-code search block ONLY when paired with a
+/// replacement sibling key in the same tool-argument object (e.g. Antigravity `edit_file`:
+/// `{ "Path": "...", "Target": "...", "Replacement": "..." }`).
+/// Standalone `"Target"` (e.g. a custom copy/move MCP tool) and lowercase `"target"` /
+/// `"TargetFile"` / `"TargetPath"` remain strict file-path targets (`DF-10`).
+fn is_edit_search_target_key(ks: &str, map: &serde_json::Map<String, Value>) -> bool {
+    ks == "Target"
+        && (map.contains_key("Replacement")
+            || map.contains_key("replacement")
+            || map.contains_key("ReplacementContent")
+            || map.contains_key("new_str")
+            || map.contains_key("new_string")
+            || map.contains_key("newString")
+            || map.contains_key("newText")
+            || map.contains_key("replace"))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -351,7 +368,10 @@ fn collect_inner<'a>(
                     {
                         patch_texts.push(s);
                     }
-                    if !matched_known && !is_skipped_leaf_key(ks) {
+                    if !matched_known
+                        && !is_skipped_leaf_key(ks)
+                        && !is_edit_search_target_key(ks, map)
+                    {
                         let trimmed = s.trim();
                         if looks_like_leaf_path(trimmed) {
                             targets.push(strip_file_uri_prefix(trimmed));

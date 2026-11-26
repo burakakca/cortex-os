@@ -13,7 +13,7 @@ const MAX_GITFILE_BYTES: usize = 4096;
 const MAX_GITCONFIG_BYTES: usize = 65536;
 const MAX_TOKEN_FILE_BYTES: usize = 256;
 
-fn current_euid() -> u32 {
+pub(crate) fn current_euid() -> u32 {
     // SAFETY: POSIX `geteuid(2)` is thread-safe, takes no arguments, and cannot fail.
     unsafe { libc::geteuid() }
 }

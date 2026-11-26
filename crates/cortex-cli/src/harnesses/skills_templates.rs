@@ -133,7 +133,7 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
 pub const SKILL_CORTEX_ADR_MD: &str = concat!(
     "---\n",
     "name: cortex-adr-and-decisions\n",
-    "description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting PROVISIONAL ADRs in docs/adr/, enforcing the hard stop before coding, and preparing human /dev/tty cortex decide and cortex adr stamp commands.\n",
+    "description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting PROVISIONAL ADRs in docs/adr/, enforcing the hard stop before coding, and preparing human /dev/tty cortex decide and cortex adr stamp/veto/supersede commands.\n",
     "---\n\n",
     "# CORTEX-OS ADR & Architectural Decision Workflow\n\n",
     "## 1. Pre-Decision Recall & Steelman Gate\n",
@@ -141,23 +141,32 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
     "2. For any `one_way_door` decision (schema, auth, cryptography, public API, multi-tenancy), call `cortex_steelman_challenge` FIRST and address every returned blind spot explicitly.\n\n",
     "## 2. Drafting `PROVISIONAL` ADRs Safely & Hard Stop Before Coding (`one_way_door` Gate)\n",
     "- Never write to `_cortex/decisions/**` (protected by `EXIT 78`).\n",
-    "- When drafting an ADR file, create `docs/adr/ADR-XXXX-<slug>.md` with `epistemic_status: \"PROVISIONAL\"` in YAML frontmatter.\n",
+    "- Create `docs/adr/ADR-XXXX-<slug>.md` with `epistemic_status: \"PROVISIONAL\"` in YAML frontmatter. Track sealing status strictly via YAML frontmatter using `- **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (epistemic_status, stamped_blake3, cortex_sig / cortex_sigs).` — never hardcode `- **Status:** Provisional` in body prose (`cortex adr lint` flags stale status prose and missing sections as non-blocking `[WARN]` hints).\n",
     "- **Hard Stop Before Coding (`one_way_door` Gate):** After drafting `docs/adr/ADR-XXXX-<slug>.md` (`PROVISIONAL`), **STOP** and obtain explicit human approval before writing implementation code. Unstamped `PROVISIONAL` ADRs are intentionally ignored by stateless recall and `md_sync` until sealed by a human.\n\n",
-    "## 3. Git Lifecycle & Human `/dev/tty` Sealing\n",
-    "- **Immediate Seal (default):** Provide the exact terminal commands for the human maintainer to record and stamp the decision via `/dev/tty` PIN verification (pass `--db <PATH>` for a custom SQLite path, and `--signer <HANDLE> --sign-key <SSH_KEY>` when `maintainers.toml` SSHSIG signing is active):\n",
+    "## 3. Git Lifecycle, Multi-Sig Co-Signing (`cortex_sigs`), Veto & Supersession\n",
+    "- **Immediate Seal (default):** Provide exact single-quoted shell commands with explicit `--uid ADR-XXXX` so SQLite UIDs match Markdown frontmatter and shell backticks/variables never expand (pass `--db <PATH>` for a custom SQLite path, and `--signer <HANDLE> --sign-key <SSH_KEY>` whenever `_genesis/maintainers.toml` is present — unsigned `/dev/tty` never satisfies quorum when `maintainers.toml` exists, even at quorum 1):\n",
     "  ```sh\n",
-    "  cortex decide --title \"<TITLE>\" --body \"<SUMMARY>\" --reversibility one_way_door --sensitivity shareable\n",
+    "  cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>' --reversibility one_way_door --sensitivity shareable\n",
     "  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged\n",
-    "  git add docs/adr/ADR-XXXX-<slug>.md && git commit -m \"docs(adr): seal ADR-XXXX\"\n",
+    "  git add docs/adr/ADR-XXXX-<slug>.md && git commit -m 'docs(adr): seal ADR-XXXX'\n",
     "  ```\n",
     "  Note: `cortex adr stamp --staged` only inspects staged ADR files and skips untracked or unstaged files.\n",
+    "- **Multi-Sig Co-Signing (`cortex_sigs`):** Additional maintainers co-sign an unchanged ADR by running `cortex adr stamp --staged --signer <HANDLE> --sign-key <SSH_KEY>`, which preserves existing valid signatures and idempotently upserts their entry in `cortex_sigs`. Modifying the body or bound frontmatter (`path_globs`, `risk_tags`) atomically clears stale signatures.\n",
+    "- **Domain Veto (`cortex adr veto`):** Active, scope-eligible maintainers in an applicable policy's `veto_roles` can record a domain-separated `cortex-adr-veto-v1` veto (deny-overrides-allow):\n",
+    "  ```sh\n",
+    "  cortex adr veto docs/adr/ADR-XXXX-<slug>.md --signer <HANDLE> --sign-key <SSH_KEY> --reason '<REASON>'\n",
+    "  ```\n",
+    "- **Supersession (`cortex adr supersede`):** Record a superseding relationship in frontmatter (`supersedes: [ADR-YYYY]`) and/or SQLite `SUPERSEDES` edges idempotently:\n",
+    "  ```sh\n",
+    "  cortex adr supersede ADR-YYYY --by ADR-XXXX --file docs/adr/ADR-XXXX-<slug>.md\n",
+    "  ```\n",
     "- **Deferred Seal:** Only commit an unstamped `PROVISIONAL` ADR when the human explicitly approves deferring `/dev/tty` sealing (e.g., until post-release); `cortex doctor` (`DOC-10`) and `cortex status` will passively remind the human about pending `PROVISIONAL` ADRs.\n"
 );
 
 pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "---\n",
     "name: cortex-diagnostics\n",
-    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, offline cortex serve UDS socket fallback, cortex service background activation, cortex upgrade template drift, and cortex doctor DOC-01..DOC-12 checks.\n",
+    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, offline cortex serve UDS socket fallback, cortex service background activation, cortex upgrade template drift, and cortex doctor DOC-01..DOC-13 checks.\n",
     "---\n\n",
     "# CORTEX-OS Diagnostics & Environment Troubleshooting\n\n",
     "## 1. Fixing `exit status 127` (`cortex: command not found`) & `PATH` Shadowing (`DOC-11`)\n",
@@ -180,12 +189,15 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "## 4. Scoped Access Grants Audit (`DOC-12`)\n",
     "- `DOC-12` audits `$CORTEX_HOME/grants/` (`0700` dir / `0600` files), `grants.key` `BLAKE3_keyed` MAC integrity, expired or overdue standing (`--permanent`) grants (`> 90d` review horizon), and `HEAD`-bound `Stop` receipts.\n",
     "- Ask the human user to inspect or maintain grants in `/dev/tty` via `cortex grant list`, `cortex grant review`, `cortex grant revoke <ID>`, or `cortex grant prune`.\n\n",
-    "## 5. Canonical `cortex doctor` (`DOC-01..DOC-12`) Exit Codes\n",
+    "## 5. Policy Lockfile & Required Axioms Integrity (`DOC-13`)\n",
+    "- `DOC-13` verifies `policy.lock.json` (`schema_version = \"1.1\"`) `BLAKE3` digests across `_genesis/constitution.yaml`, `.cortex/rules/**`, `_genesis/maintainers.toml`, and `.cortex-pack/*.pack`, along with locked `required_axiom_ids`, `rule_severities`, and `egress_mode` floors.\n",
+    "- Legacy `1.0` lockfiles migrate non-destructively via `cortex upgrade`; intentional governance edits must be re-sealed in `/dev/tty` via `cortex init --write-policy-lock`.\n\n",
+    "## 6. Canonical `cortex doctor` (`DOC-01..DOC-13`) Exit Codes\n",
     "- `64`: Shallow clone (`.git/shallow` -> `git fetch --unshallow`) or invalid configuration.\n",
     "- `71`: Nested macOS XNU Seatbelt detected; run SCIP via `cortex serve`.\n",
     "- `74`: `toolchains.lock.json` `SHA-256` mismatch (`DOC-05`).\n",
     "- `77`: Linux `bwrap` / `OverlayFS` sandbox prerequisite missing (`DOC-03`).\n",
-    "- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, `DOC-09` third-party MCP tool-poisoning / pin mismatch, or `DOC-12` tampered grant MAC / permissions.\n"
+    "- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, `DOC-09` third-party MCP tool-poisoning / pin mismatch, `DOC-12` tampered grant MAC / permissions, or `DOC-13` `policy.lock.json` v1.1 drift / missing required axiom.\n"
 );
 
 fn core_body(opts: &BootstrapOptions) -> &'static str {

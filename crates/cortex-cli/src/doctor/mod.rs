@@ -1,10 +1,10 @@
-//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-12`).
+//! `cortex doctor` Modular Preflight Auditor (`DOC-01..DOC-13`).
 //!
 //! Guarantees:
 //! - Strictly `StatelessZeroModel` (`heavy_inits == 0`): touches `0` embedding models and `0` SQLite files.
 //! - Strictly read-only: creates `0` files or directories in `workspace`, `$CORTEX_HOME`, or `/tmp`.
 //! - Enforces canonical exit codes (`64` shallow/config error, `74` toolchain SHA-256 mismatch,
-//!   `77` OS sandbox unavailable, `78` permission/symlink/MCP-Scan/manifest/grant-store tamper).
+//!   `77` OS sandbox unavailable, `78` permission/symlink/MCP-Scan/manifest/grant-store/policy-lock tamper).
 
 #![forbid(unsafe_code)]
 
@@ -78,6 +78,8 @@ pub struct DoctorReport {
     pub doc11_path_shadowing: String,
     #[serde(default)]
     pub doc12_access_grants: String,
+    #[serde(default)]
+    pub doc13_policy_lock: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pending_provisional_adrs: Vec<crate::upgrade::PendingProvisionalAdr>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -88,6 +90,29 @@ pub struct DoctorReport {
     pub error_symbol: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+}
+
+impl DoctorReport {
+    /// Format the canonical single-line `cortex doctor: OK (...)` summary line (`DOC-01..DOC-13`).
+    pub fn format_ok_summary_line(&self) -> String {
+        format!(
+            "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, doc12_access_grants={}, doc13_policy_lock={}, heavy_inits={})",
+            self.version,
+            self.schema_version,
+            self.profile,
+            self.ast_grep,
+            self.fail_closed_egress,
+            self.doc08_antigravity_plugin,
+            self.doc08_opencode,
+            self.doc08_pi,
+            self.doc09_mcp_scan,
+            self.doc10_template_drift,
+            self.doc11_path_shadowing,
+            self.doc12_access_grants,
+            self.doc13_policy_lock,
+            self.heavy_inits
+        )
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -165,6 +190,82 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     let doc12 = grants_checks::run_doc12_for_options(opts, &mut first_failure);
     checks.push(doc12.check);
 
+    // 6. DOC-13 (Policy Ratchet Lockfile `policy.lock.json` v1.1 & Required Axioms Integrity, `ADR-0003`).
+    let doc13_policy_lock = match cortex_core::verify_policy_lock_nofollow(&opts.workspace) {
+        Ok(None) => {
+            checks.push(DoctorCheckResult {
+                id: "DOC-13".to_string(),
+                title: "Policy Ratchet Lockfile & Required Axioms".to_string(),
+                status: "ok".to_string(),
+                detail: "no policy.lock.json present (standard single-repo mode)".to_string(),
+                remediation: None,
+            });
+            "ok".to_string()
+        }
+        Ok(Some(lock)) => {
+            let axiom_errs = match cortex_core::Constitution::load_from_workspace(&opts.workspace) {
+                Ok((c, _)) => cortex_core::check_required_axioms(&lock.effective_controls, &c),
+                Err(e) => vec![format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}")],
+            };
+            if axiom_errs.is_empty() {
+                checks.push(DoctorCheckResult {
+                    id: "DOC-13".to_string(),
+                    title: "Policy Ratchet Lockfile & Required Axioms".to_string(),
+                    status: "ok".to_string(),
+                    detail: format!(
+                        "policy.lock.json v{} verified (rules={}, packs={}, required_axioms={})",
+                        lock.schema_version,
+                        lock.rules_blake3.len(),
+                        lock.packs_blake3.len(),
+                        lock.effective_controls.required_axiom_ids.len()
+                    ),
+                    remediation: None,
+                });
+                "ok".to_string()
+            } else {
+                let msg = axiom_errs.join("; ");
+                if first_failure
+                    .as_ref()
+                    .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
+                {
+                    first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
+                }
+                checks.push(DoctorCheckResult {
+                    id: "DOC-13".to_string(),
+                    title: "Policy Ratchet Lockfile & Required Axioms".to_string(),
+                    status: "failed".to_string(),
+                    detail: msg,
+                    remediation: Some(
+                        "Restore required axioms in `_genesis/constitution.yaml` or re-seal `policy.lock.json` via `cortex init --write-policy-lock`."
+                            .to_string(),
+                    ),
+                });
+                "failed".to_string()
+            }
+        }
+        Err(msg) => {
+            if first_failure
+                .as_ref()
+                .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
+            {
+                first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
+            }
+            let remediation = if msg.contains("legacy schema_version") {
+                "Run `cortex upgrade` (preserves intact v1.0 effective_controls with verified backup) or `cortex init --write-policy-lock` to upgrade `policy.lock.json` to v1.1."
+            } else {
+                "Restore drifted governance files (`_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex/rules/**`, `.cortex-pack/*.pack`) or re-seal via `cortex init --write-policy-lock`."
+            };
+            checks.push(DoctorCheckResult {
+                id: "DOC-13".to_string(),
+                title: "Policy Ratchet Lockfile & Required Axioms".to_string(),
+                status: "failed".to_string(),
+                detail: msg,
+                remediation: Some(remediation.to_string()),
+            });
+            "failed".to_string()
+        }
+    };
+
     let (status, exit_code, error_symbol, error_message) = match first_failure {
         Some((fail_code, fail_msg)) => (
             "failed".to_string(),
@@ -195,6 +296,7 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         doc10_template_drift: doc10.summary_label,
         doc11_path_shadowing: doc11.summary_label,
         doc12_access_grants: doc12.summary_label,
+        doc13_policy_lock,
         pending_provisional_adrs: doc10.pending_provisional_adrs,
         mcp_pins: mcp_scan.pins,
         heavy_inits: opts.heavy_inits,

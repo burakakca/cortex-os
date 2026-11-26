@@ -28,6 +28,13 @@ use std::path::{Path, PathBuf};
 /// Hard ceiling (`<= 2`) on active `.cortex-pack` cartridges per critic / steelman invocation (`AC-04.1`).
 pub const MAX_ACTIVE_PACKS: usize = 2;
 
+/// Cap per-pack changed-file glob score contribution (`2` files × `40`) so multi-file PRs
+/// cannot score-flood out `STRICT` Security/Compliance cartridges (`ADR-0003`).
+pub const MAX_FILE_GLOB_SCORE_PER_PACK: u32 = 80;
+
+/// Cap per-pack changed-file path-tag score contribution (`2` files × `18`) (`ADR-0003`).
+pub const MAX_FILE_TAG_SCORE_PER_PACK: u32 = 36;
+
 /// Minimum confidence threshold (`0.75`) required for a `3-Hop` critic candidate to survive post-filtering.
 pub const MIN_CRITIC_CONFIDENCE: f64 = 0.75;
 
@@ -217,9 +224,18 @@ pub struct SynthesizedCriticRuleDraft {
     pub draft_yaml: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PackRoutingOutcome {
+    pub selected: Vec<RoutedPackSelection>,
+    #[serde(default)]
+    pub dropped: Vec<RoutedPackSelection>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CriticEvaluationReport {
     pub selected_packs: Vec<RoutedPackSelection>,
+    #[serde(default)]
+    pub dropped_packs: Vec<RoutedPackSelection>,
     pub one_hop_neighbors: Vec<ScipNeighborHit>,
     pub accepted_findings: Vec<CriticFinding>,
     pub dropped_candidates: Vec<DroppedCriticCandidate>,
@@ -503,20 +519,24 @@ fn normalize_tag_token(s: &str) -> String {
 }
 
 /// Deterministic Tag Router selecting **at most [`MAX_ACTIVE_PACKS`] (`2`)** `.cortex-pack`
-/// cartridges from:
-/// 1. Changed relative file paths (`path_globs` & domain segments),
+/// cartridges while reserving Slot 1 (inside the strict `<= 2` ceiling) for the highest-ranked
+/// matched `STRICT` Security/Compliance guardian pack and surfacing any overflow in `dropped` (`ADR-0003`):
+/// 1. Changed relative file paths (`path_globs` & domain segments, capped per pack),
 /// 2. `cortex_code.sqlite` 1-hop incoming/outgoing neighbor paths & symbol identifiers,
 /// 3. `_genesis/constitution.yaml` `guardian_watch` domains & `:Axiom` references,
 /// 4. Optional diff/decision summary keywords.
-pub fn route_packs_for_context(
+pub fn route_packs_for_context_with_dropped(
     packs: &[CortexPack],
     changed_files: &[String],
     one_hop_neighbors: &[ScipNeighborHit],
     constitution: &Constitution,
     diff_or_summary_hint: Option<&str>,
-) -> Vec<RoutedPackSelection> {
+) -> PackRoutingOutcome {
     if packs.is_empty() {
-        return Vec::new();
+        return PackRoutingOutcome {
+            selected: Vec::new(),
+            dropped: Vec::new(),
+        };
     }
 
     let hint_lower = diff_or_summary_hint
@@ -525,11 +545,15 @@ pub fn route_packs_for_context(
     let has_explicit_context =
         !changed_files.is_empty() || !one_hop_neighbors.is_empty() || !hint_lower.trim().is_empty();
 
-    let mut candidates: Vec<(u32, u32, RoutedPackSelection)> = Vec::new();
+    // `(total_score, priority, is_strict_guardian, selection)`
+    let mut candidates: Vec<(u32, u32, bool, RoutedPackSelection)> = Vec::new();
 
     for pack in packs {
+        let mut file_glob_score: u32 = 0;
+        let mut file_tag_score: u32 = 0;
         let mut concrete_score: u32 = 0;
         let mut constitution_score: u32 = 0;
+        let mut is_strict_guardian = false;
         let mut reasons: Vec<String> = Vec::new();
 
         let pack_tags_lower: Vec<String> = pack
@@ -545,22 +569,29 @@ pub fn route_packs_for_context(
             .filter(|k| !k.is_empty())
             .collect();
 
-        // 1. Changed file path globs & path segments
+        // 1. Changed file path globs & path segments (capped per pack against flooding, `ADR-0003`)
         for cf in changed_files {
             if pack.path_globs.iter().any(|g| glob_matches_path(g, cf)) {
-                concrete_score = concrete_score.saturating_add(40);
+                file_glob_score = file_glob_score
+                    .saturating_add(40)
+                    .min(MAX_FILE_GLOB_SCORE_PER_PACK);
                 reasons.push(format!("changed_path_glob:{cf}"));
             } else {
                 let cf_lower = cf.to_ascii_lowercase();
                 for tag in &pack_tags_lower {
                     if tag.len() >= 3 && cf_lower.split(['/', '_', '-', '.']).any(|seg| seg == tag) {
-                        concrete_score = concrete_score.saturating_add(18);
+                        file_tag_score = file_tag_score
+                            .saturating_add(18)
+                            .min(MAX_FILE_TAG_SCORE_PER_PACK);
                         reasons.push(format!("changed_path_tag:{cf}:{tag}"));
                         break;
                     }
                 }
             }
         }
+        concrete_score = concrete_score
+            .saturating_add(file_glob_score)
+            .saturating_add(file_tag_score);
 
         // 2. `cortex_code.sqlite` 1-hop SCIP symbol & neighbor file matches
         for nb in one_hop_neighbors {
@@ -617,6 +648,7 @@ pub fn route_packs_for_context(
                     .any(|t| t.len() >= 4 && gw_lower.contains(t.as_str()));
             if domain_matches {
                 let boost = if gw.sensitivity.eq_ignore_ascii_case("STRICT") {
+                    is_strict_guardian = true;
                     12
                 } else if gw.sensitivity.eq_ignore_ascii_case("HIGH") {
                     8
@@ -657,6 +689,7 @@ pub fn route_packs_for_context(
             candidates.push((
                 total_score,
                 pack.priority,
+                is_strict_guardian,
                 RoutedPackSelection {
                     pack_id: pack.pack_id.clone(),
                     title: pack.title.clone(),
@@ -672,11 +705,84 @@ pub fn route_packs_for_context(
     candidates.sort_by(|a, b| {
         b.0.cmp(&a.0)
             .then_with(|| b.1.cmp(&a.1))
-            .then_with(|| a.2.pack_id.cmp(&b.2.pack_id))
+            .then_with(|| a.3.pack_id.cmp(&b.3.pack_id))
     });
-    candidates.truncate(MAX_ACTIVE_PACKS);
 
-    candidates.into_iter().map(|(_, _, sel)| sel).collect()
+    if candidates.len() <= MAX_ACTIVE_PACKS {
+        return PackRoutingOutcome {
+            selected: candidates.into_iter().map(|(_, _, _, sel)| sel).collect(),
+            dropped: Vec::new(),
+        };
+    }
+
+    // Reserve Slot 1 inside `MAX_ACTIVE_PACKS = 2` for the top-ranked matched `STRICT` guardian
+    // pack if it would otherwise be evicted by non-strict packs (`ADR-0003`).
+    let top_has_strict = candidates
+        .iter()
+        .take(MAX_ACTIVE_PACKS)
+        .any(|(_, _, is_strict, _)| *is_strict);
+    let protected_idx = if top_has_strict {
+        None
+    } else {
+        candidates
+            .iter()
+            .enumerate()
+            .skip(MAX_ACTIVE_PACKS)
+            .find_map(|(idx, (_, _, is_strict, _))| is_strict.then_some(idx))
+    };
+
+    let mut selected = Vec::with_capacity(MAX_ACTIVE_PACKS);
+    let mut dropped = Vec::with_capacity(candidates.len().saturating_sub(MAX_ACTIVE_PACKS));
+    if let Some(p_idx) = protected_idx {
+        let mut protected_sel: Option<RoutedPackSelection> = None;
+        let mut others = Vec::with_capacity(candidates.len().saturating_sub(1));
+        for (idx, (_, _, _, sel)) in candidates.into_iter().enumerate() {
+            if idx == p_idx {
+                protected_sel = Some(sel);
+            } else {
+                others.push(sel);
+            }
+        }
+        if let Some(ps) = protected_sel {
+            selected.push(ps);
+        }
+        for sel in others {
+            if selected.len() < MAX_ACTIVE_PACKS {
+                selected.push(sel);
+            } else {
+                dropped.push(sel);
+            }
+        }
+    } else {
+        for (idx, (_, _, _, sel)) in candidates.into_iter().enumerate() {
+            if idx < MAX_ACTIVE_PACKS {
+                selected.push(sel);
+            } else {
+                dropped.push(sel);
+            }
+        }
+    }
+
+    PackRoutingOutcome { selected, dropped }
+}
+
+/// Deterministic Tag Router selecting **at most [`MAX_ACTIVE_PACKS`] (`2`)** `.cortex-pack`
+/// cartridges (delegating to [`route_packs_for_context_with_dropped`]).
+pub fn route_packs_for_context(
+    packs: &[CortexPack],
+    changed_files: &[String],
+    one_hop_neighbors: &[ScipNeighborHit],
+    constitution: &Constitution,
+    diff_or_summary_hint: Option<&str>,
+) -> Vec<RoutedPackSelection> {
+    route_packs_for_context_with_dropped(
+        packs,
+        changed_files,
+        one_hop_neighbors,
+        constitution,
+        diff_or_summary_hint,
+    )
+    .selected
 }
 
 // ============================================================================
@@ -937,13 +1043,15 @@ fn evaluate_chess_critic_with_neighbors(
     one_hop_neighbors: Vec<ScipNeighborHit>,
 ) -> rusqlite::Result<CriticEvaluationReport> {
 
-    let selected_packs = route_packs_for_context(
+    let routing = route_packs_for_context_with_dropped(
         packs,
         changed_files,
         &one_hop_neighbors,
         constitution,
         diff_text,
     );
+    let selected_packs = routing.selected;
+    let dropped_packs = routing.dropped;
 
     let diff_lower = diff_text.map(str::to_ascii_lowercase).unwrap_or_default();
     let mut raw_candidates: Vec<CriticFinding> = Vec::new();
@@ -1026,6 +1134,7 @@ fn evaluate_chess_critic_with_neighbors(
 
     Ok(CriticEvaluationReport {
         selected_packs,
+        dropped_packs,
         one_hop_neighbors,
         accepted_findings: filtered.accepted,
         dropped_candidates: filtered.dropped,
@@ -1034,35 +1143,46 @@ fn evaluate_chess_critic_with_neighbors(
     })
 }
 
-/// Enrich a [`SteelmanChallengeResponse`] with blind spots from up to [`MAX_ACTIVE_PACKS`] (`<= 2`)
-/// routed `.cortex-pack` cartridges (`AC-04.1`).
-pub fn enrich_steelman_with_packs(
+/// Namespace- and egress-scoped `.cortex-pack` enrichment for [`SteelmanChallengeResponse`] (`ADR-0003`):
+/// queries `cortex_code.sqlite` 1-hop SCIP neighbors strictly within `(namespace, egress_mode)`
+/// and surfaces both `active_pack_ids` (`<= 2`) and `dropped_pack_ids`.
+pub fn enrich_steelman_with_packs_scoped(
     resp: &mut SteelmanChallengeResponse,
     packs: &[CortexPack],
     code_pool: Option<&SqlitePool>,
     constitution: &Constitution,
     changed_files: &[String],
+    namespace: &str,
+    egress_mode: &str,
 ) -> rusqlite::Result<()> {
     if packs.is_empty() {
         return Ok(());
     }
+    let eff_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
     let neighbors = match code_pool {
         Some(pool) if !changed_files.is_empty() => {
             let conn = pool.acquire()?;
-            query_one_hop_neighbors_for_files(&conn, changed_files, 16)?
+            query_one_hop_neighbors_for_files_scoped(
+                &conn,
+                namespace,
+                eff_egress,
+                changed_files,
+                32,
+            )?
         }
         _ => Vec::new(),
     };
-    let selected = route_packs_for_context(
+    let routing = route_packs_for_context_with_dropped(
         packs,
         changed_files,
         &neighbors,
         constitution,
         Some(&resp.decision_summary),
     );
-    resp.active_pack_ids = selected.iter().map(|s| s.pack_id.clone()).collect();
+    resp.active_pack_ids = routing.selected.iter().map(|s| s.pack_id.clone()).collect();
+    resp.dropped_pack_ids = routing.dropped.iter().map(|s| s.pack_id.clone()).collect();
     let mut blind_spots = Vec::new();
-    for sel in &selected {
+    for sel in &routing.selected {
         if let Some(pack) = packs.iter().find(|p| p.pack_id == sel.pack_id) {
             for bs in &pack.blind_spots {
                 blind_spots.push(format!("[{}] {}", pack.pack_id, bs));
@@ -1071,4 +1191,24 @@ pub fn enrich_steelman_with_packs(
     }
     resp.pack_blind_spots = blind_spots;
     Ok(())
+}
+
+/// Backward-compatible wrapper around [`enrich_steelman_with_packs_scoped`] using fail-closed
+/// `cloud_llm` egress when the caller does not pass an explicit workspace namespace/egress.
+pub fn enrich_steelman_with_packs(
+    resp: &mut SteelmanChallengeResponse,
+    packs: &[CortexPack],
+    code_pool: Option<&SqlitePool>,
+    constitution: &Constitution,
+    changed_files: &[String],
+) -> rusqlite::Result<()> {
+    enrich_steelman_with_packs_scoped(
+        resp,
+        packs,
+        code_pool,
+        constitution,
+        changed_files,
+        "",
+        "cloud_llm",
+    )
 }

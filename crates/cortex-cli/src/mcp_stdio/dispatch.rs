@@ -27,7 +27,8 @@ pub fn mcp_tools_manifest() -> Value {
                     "properties": {
                         "query": { "type": "string", "description": "Natural-language architectural question or symbol query." },
                         "namespace": { "type": "string", "description": "Optional workspace sub-namespace (<bound_ns> or <bound_ns>::<sub>)." },
-                        "token_budget": { "type": "integer", "minimum": 64, "default": 2048, "description": "Maximum token budget for the returned XML context envelope." }
+                        "token_budget": { "type": "integer", "minimum": 64, "default": 2048, "description": "Maximum token budget for the returned XML context envelope." },
+                        "active_paths": { "type": "array", "items": { "type": "string" }, "maxItems": 32, "description": "Optional workspace-relative active file paths for path_globs scoping and 1.25x RRF boosting." }
                     },
                     "required": ["query"],
                     "additionalProperties": false
@@ -41,7 +42,8 @@ pub fn mcp_tools_manifest() -> Value {
                     "properties": {
                         "decision_summary": { "type": "string", "description": "Summary of the proposed architectural, schema, or protocol decision." },
                         "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "default": "one_way_door" },
-                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." }
+                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." },
+                        "changed_files": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Optional workspace-relative changed file paths for .cortex-pack routing and workspace-scoped SCIP 1-hop neighbor analysis." }
                     },
                     "required": ["decision_summary", "reversibility"],
                     "additionalProperties": false
@@ -181,6 +183,42 @@ fn tool_ok(id: Value, text: String, structured: Value) -> Value {
     )
 }
 
+fn parse_bounded_rel_paths_arg(
+    args: &Value,
+    field: &str,
+    max_items: usize,
+) -> Result<Vec<String>, String> {
+    let Some(raw_val) = args.get(field) else {
+        return Ok(Vec::new());
+    };
+    if raw_val.is_null() {
+        return Ok(Vec::new());
+    }
+    let Some(arr) = raw_val.as_array() else {
+        return Err(format!("`{field}` must be an array of strings"));
+    };
+    let mut out = Vec::with_capacity(arr.len().min(max_items));
+    for item in arr.iter().take(max_items) {
+        let Some(s) = item.as_str() else {
+            return Err(format!("every element of `{field}` must be a string"));
+        };
+        let norm = s.trim().replace('\\', "/");
+        let norm = norm.trim_start_matches("./");
+        if norm.is_empty()
+            || norm.len() > 512
+            || norm.starts_with('/')
+            || norm.contains('\0')
+            || norm.split('/').any(|seg| seg == "..")
+        {
+            continue;
+        }
+        if !out.iter().any(|existing| existing == norm) {
+            out.push(norm.to_string());
+        }
+    }
+    Ok(out)
+}
+
 async fn dispatch_tool_call(
     id: Value,
     tool_name: &str,
@@ -195,11 +233,18 @@ async fn dispatch_tool_call(
             };
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
             let token_budget = args.get("token_budget").and_then(Value::as_u64).map(|n| n as usize).unwrap_or(2048);
+            let active_paths = match parse_bounded_rel_paths_arg(args, "active_paths", 32) {
+                Ok(p) => p,
+                Err(msg) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None),
+            };
             let mut client = match connect_uds_for_call(cfg, effective_trace).await {
                 Ok(c) => c,
                 Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
             };
-            match client.recall_context(query, namespace, token_budget).await {
+            match client
+                .recall_context_with_paths(query, namespace, token_budget, None, active_paths)
+                .await
+            {
                 Ok(resp) => tool_ok(
                     id,
                     resp.xml_context,
@@ -223,11 +268,20 @@ async fn dispatch_tool_call(
             };
             let reversibility = args.get("reversibility").and_then(Value::as_str).unwrap_or("one_way_door").to_string();
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
+            let changed_files = match parse_bounded_rel_paths_arg(args, "changed_files", 64) {
+                Ok(p) => p,
+                Err(msg) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None),
+            };
             let mut client = match connect_uds_for_call(cfg, effective_trace).await {
                 Ok(c) => c,
                 Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
             };
-            let req = SteelmanRequest { decision_summary: decision_summary.to_string(), reversibility, namespace };
+            let req = SteelmanRequest {
+                decision_summary: decision_summary.to_string(),
+                reversibility,
+                namespace,
+                changed_files,
+            };
             match client.steelman_challenge(req).await {
                 Ok(raw_resp) => {
                     let resp = cap_steelman_response_axioms(raw_resp);

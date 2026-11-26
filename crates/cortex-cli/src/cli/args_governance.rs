@@ -41,6 +41,18 @@ pub struct CalibrateArgs {
     /// Comma-separated 12 answers (`A` or `B`, e.g. `A,A,A,A,A,A,A,A,A,A,A,A`).
     #[arg(long)]
     pub answers: Option<String>,
+    /// Write personal ZPD profile (`$CORTEX_HOME/profile.yaml`, `0600`) without touching `_genesis/constitution.yaml`.
+    #[arg(long)]
+    pub personal: bool,
+    /// Explicitly target workspace `_genesis/constitution.yaml` (required with `--force` in team-governed repos).
+    #[arg(long)]
+    pub project: bool,
+    /// Override the team governance guard when updating `_genesis/constitution.yaml` with `--project`.
+    #[arg(long)]
+    pub force: bool,
+    /// Explicit `$CORTEX_HOME` directory override for `--personal` profile output.
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Args)]
@@ -57,6 +69,18 @@ pub struct DecideArgs {
     pub uid: Option<String>,
     #[arg(long)]
     pub namespace: Option<String>,
+    /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+    #[arg(long)]
+    pub signer: Option<String>,
+    /// Optional Ed25519 SSH private key path used to sign the `cortex-hitl-decide-v1` payload.
+    #[arg(long = "sign-key")]
+    pub sign_key: Option<PathBuf>,
+    /// Optional pre-signed Ed25519 SSHSIG armor string for `cortex-hitl-decide-v1`.
+    #[arg(long)]
+    pub sig: Option<String>,
+    /// Optional path to a `.sig` file containing Ed25519 SSHSIG armor for `cortex-hitl-decide-v1`.
+    #[arg(long = "sig-file")]
+    pub sig_file: Option<PathBuf>,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]
@@ -99,6 +123,18 @@ pub struct RejectArgs {
     pub reviewer: String,
     #[arg(long)]
     pub reason: String,
+    /// Optional maintainer signer ID from `_genesis/maintainers.toml` (`ADR-0004`).
+    #[arg(long)]
+    pub signer: Option<String>,
+    /// Optional Ed25519 SSH private key path used to sign the `cortex-hitl-reject-v1` veto payload.
+    #[arg(long = "sign-key")]
+    pub sign_key: Option<PathBuf>,
+    /// Optional pre-signed Ed25519 SSHSIG armor string for `cortex-hitl-reject-v1`.
+    #[arg(long)]
+    pub sig: Option<String>,
+    /// Optional path to a `.sig` file containing Ed25519 SSHSIG armor for `cortex-hitl-reject-v1`.
+    #[arg(long = "sig-file")]
+    pub sig_file: Option<PathBuf>,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]
@@ -201,6 +237,50 @@ pub enum AdrSubcommand {
     Site {
         #[arg(long = "out", default_value = "target/cortex-portal")]
         out: PathBuf,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Sign and record a domain-separated Git ADR veto (`cortex-adr-veto-v1`) on a staged or explicit ADR file (`ADR-0004`).
+    Veto {
+        /// Explicit ADR Markdown file path (mutually exclusive with `--staged`).
+        target: Option<PathBuf>,
+        /// Veto staged `.md` ADR files in the Git index.
+        #[arg(long)]
+        staged: bool,
+        /// Maintainer signer ID from `_genesis/maintainers.toml` holding an authorized veto role.
+        #[arg(long)]
+        signer: String,
+        /// Ed25519 SSH private key path used to sign the domain-separated `cortex-adr-veto-v1` veto.
+        #[arg(long = "sign-key")]
+        sign_key: PathBuf,
+        /// Optional concise rationale recorded with the veto signature.
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Record an ADR supersession (`--by <NEW_UID>` supersedes `<OLD_UID>`) in frontmatter and/or SQLite (`DF-08`).
+    Supersede {
+        /// Superseded (older) ADR UID (e.g. `ADR-0001`).
+        old_uid: String,
+        /// Superseding (newer) ADR UID (e.g. `ADR-0002`).
+        #[arg(long = "by")]
+        by: String,
+        /// Optional superseding ADR Markdown file path whose YAML `supersedes:` list is updated idempotently.
+        #[arg(long)]
+        file: Option<PathBuf>,
+        /// Optional maintainer signer ID from `_genesis/maintainers.toml`.
+        #[arg(long)]
+        signer: Option<String>,
+        /// Optional Ed25519 SSH private key path to co-sign the superseding ADR or SQLite edge.
+        #[arg(long = "sign-key")]
+        sign_key: Option<PathBuf>,
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]

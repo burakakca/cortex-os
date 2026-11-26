@@ -98,6 +98,8 @@ pub struct SteelmanRequest {
     pub reversibility: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub changed_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -109,6 +111,8 @@ pub struct SteelmanResponse {
     pub prior_failures: Vec<String>,
     pub reversibility: String,
     pub requires_checklist_coverage: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub dropped_pack_ids: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

@@ -24,8 +24,10 @@ use crate::xml_envelope::{
     RecallNodeItem,
 };
 use cortex_core::{
-    parse_markdown_adr, verify_adr_signature, Constitution, EpistemicStatus, MaintainersRegistry,
-    Sensitivity,
+    adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
+    parse_markdown_adr, verify_adr_signatures_against_policy, verify_policy_lock_nofollow,
+    Constitution, DecisionScopeTarget, EpistemicStatus, MaintainersRegistry, PolicyLockfile,
+    Reversibility, Sensitivity,
 };
 use std::collections::HashSet;
 use std::fs;
@@ -91,7 +93,13 @@ fn count_keyword_hits(node: &RecallNodeItem, keywords: &[String]) -> usize {
     keywords.iter().filter(|kw| node_tokens.contains(kw.as_str())).count()
 }
 
-fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Option<RecallNodeItem> {
+fn verify_stamped_adr_markdown_with_policy(
+    reg: &MaintainersRegistry,
+    policy_lock_opt: Option<&PolicyLockfile>,
+    now_iso: &str,
+    raw: &str,
+    fallback_stem: &str,
+) -> Option<RecallNodeItem> {
     let (_, raw_body_after_fm) = split_markdown_frontmatter(raw);
     let parsed = parse_markdown_adr(raw).ok()?;
     let stamp = parsed
@@ -122,34 +130,60 @@ fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Opt
     let sens = parsed.frontmatter.sensitivity.unwrap_or(Sensitivity::Shareable);
     if sens == Sensitivity::LocalOnly { return None; } // Fail-closed `cloud_llm` privacy wall.
 
-    let uid = parsed.frontmatter.uid.clone().filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("ADR-{}", fallback_stem.to_ascii_uppercase()));
-
-    // Fail closed (`#39`): EVERY `HUMAN_VERIFIED` Markdown ADR in stateless offline recall MUST
-    // carry a valid maintainer signature verified against `_genesis/maintainers.toml` at the
-    // trusted UTC clock (unsigned ADRs return `None` even when `_genesis/maintainers.toml` is absent).
-    if !matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true)) {
-        return None;
-    }
-    let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws) else {
-        return None;
-    };
-    let sig = parsed
+    let has_any_sig = parsed
         .frontmatter
         .cortex_sig
         .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let now_iso = monotonic_iso8601_utc();
-    let bound_digest = cortex_core::adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp_lower);
-    verify_adr_signature(
-        &reg,
+        .is_some_and(|s| !s.trim().is_empty())
+        || !parsed.frontmatter.cortex_sigs.is_empty();
+    if !has_any_sig {
+        return None;
+    }
+
+    let uid = parsed.frontmatter.uid.clone().filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("ADR-{}", fallback_stem.to_ascii_uppercase()));
+
+    // Fail closed (`#39`, `ADR-0004`): evaluate multi-sig `cortex_sigs` + legacy `cortex_sig`,
+    // RBAC scopes, `required_roles`, `veto_roles` (deny-overrides-allow), and `policy.lock.json`
+    // quorum floor at the trusted UTC clock (`now_iso`).
+    let frontmatter_globs = if !parsed.frontmatter.path_globs.is_empty() {
+        parsed.frontmatter.path_globs.clone()
+    } else {
+        parsed
+            .raw_frontmatter_yaml
+            .as_deref()
+            .map(extract_path_globs_from_text)
+            .unwrap_or_default()
+    };
+    let is_high_risk = parsed
+        .frontmatter
+        .reversibility
+        .unwrap_or(Reversibility::OneWayDoor)
+        == Reversibility::OneWayDoor;
+    let lock_quorum_floor = policy_lock_opt
+        .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
+        .unwrap_or(1);
+    let target = DecisionScopeTarget {
+        path_globs: &frontmatter_globs,
+        risk_tags: &parsed.frontmatter.risk_tags,
+        is_high_risk,
+        is_constitutional: false,
+    };
+    let bound_digest = adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp_lower);
+    let audit = verify_adr_signatures_against_policy(
+        reg,
         &uid,
         &bound_digest,
-        sig,
+        parsed.frontmatter.cortex_sig.as_deref(),
         parsed.frontmatter.cortex_signer.as_deref(),
-        &now_iso,
-    )?;
+        &parsed.frontmatter.cortex_sigs,
+        &target,
+        lock_quorum_floor,
+        now_iso,
+    );
+    if !audit.verdict.is_approved() {
+        return None;
+    }
 
     let title = parsed.frontmatter.title.filter(|s| !s.trim().is_empty()).unwrap_or_else(|| {
         parsed.body.lines().find_map(|l| l.trim().strip_prefix("# ")).unwrap_or(&uid).to_string()
@@ -169,7 +203,14 @@ fn verify_stamped_adr_markdown(ws: &Path, raw: &str, fallback_stem: &str) -> Opt
     })
 }
 
-fn collect_stamped_adrs_in_dir(ws: &Path, rel: &[&str], out: &mut Vec<RecallNodeItem>) {
+fn collect_stamped_adrs_in_dir(
+    ws: &Path,
+    rel: &[&str],
+    reg: &MaintainersRegistry,
+    policy_lock_opt: Option<&PolicyLockfile>,
+    now_iso: &str,
+    out: &mut Vec<RecallNodeItem>,
+) {
     if !matches!(verify_dir_chain_nofollow(ws, rel), Ok(true)) { return; }
     let dir = rel.iter().fold(ws.to_path_buf(), |p, seg| p.join(seg));
     let Ok(entries) = fs::read_dir(&dir) else { return };
@@ -187,7 +228,13 @@ fn collect_stamped_adrs_in_dir(ws: &Path, rel: &[&str], out: &mut Vec<RecallNode
     for path in md_paths.into_iter().take(64) {
         if let Ok(raw) = read_regular_utf8_nofollow(&path, 256 * 1024, "stateless ADR") {
             let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("adr");
-            if let Some(item) = verify_stamped_adr_markdown(ws, &raw, stem) {
+            if let Some(item) = verify_stamped_adr_markdown_with_policy(
+                reg,
+                policy_lock_opt,
+                now_iso,
+                &raw,
+                stem,
+            ) {
                 out.push(item);
             }
         }
@@ -217,8 +264,30 @@ pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> O
     }
 
     // 2. Read BLAKE3-stamped `HUMAN_VERIFIED` ADRs (`docs/adr/*.md` and `_cortex/decisions/*.md`).
-    collect_stamped_adrs_in_dir(ws, &["docs", "adr"], &mut candidates);
-    collect_stamped_adrs_in_dir(ws, &["_cortex", "decisions"], &mut candidates);
+    // Load `policy.lock.json` and `_genesis/maintainers.toml` ONCE per offline recall; fail closed
+    // on any tampered/drifted lockfile or missing/invalid maintainers registry (`#39`, `ADR-0004`).
+    if let Ok(policy_lock_opt) = verify_policy_lock_nofollow(ws)
+        && matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true))
+        && let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws)
+    {
+        let now_iso = monotonic_iso8601_utc();
+        collect_stamped_adrs_in_dir(
+            ws,
+            &["docs", "adr"],
+            &reg,
+            policy_lock_opt.as_ref(),
+            &now_iso,
+            &mut candidates,
+        );
+        collect_stamped_adrs_in_dir(
+            ws,
+            &["_cortex", "decisions"],
+            &reg,
+            policy_lock_opt.as_ref(),
+            &now_iso,
+            &mut candidates,
+        );
+    }
     if candidates.is_empty() { return None; }
 
     let keywords = tokenize_query_keywords(query);
@@ -329,4 +398,157 @@ pub fn build_stateless_offline_xml_fallback(workspace_root: &Path, query: &str) 
         return None;
     }
     render_stateless_fallback_xml_with_report(candidates, grants.active).map(|(xml, _, _)| xml)
+}
+
+#[cfg(test)]
+mod p2_policy_tests {
+    use super::*;
+    use crate::adr::{stamp_markdown_document_with_sig, veto_markdown_document};
+    use cortex_core::{
+        compute_policy_lock, write_policy_lock_nofollow, PolicyControls, PolicyTemplateKind,
+    };
+    use std::path::PathBuf;
+    use std::process::Command;
+
+    fn gen_key(dir: &Path, name: &str) -> (PathBuf, String) {
+        let kp = dir.join(format!("{name}_ed25519"));
+        let _ = fs::remove_file(&kp);
+        let _ = fs::remove_file(kp.with_extension("pub"));
+        assert!(
+            Command::new("ssh-keygen")
+                .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+                .arg(&kp)
+                .status()
+                .expect("ssh-keygen")
+                .success()
+        );
+        let pubkey = fs::read_to_string(kp.with_extension("pub"))
+            .expect("read pub")
+            .trim()
+            .to_string();
+        (kp, pubkey)
+    }
+
+    #[test]
+    fn stateless_fallback_enforces_quorum_policy_lock_required_role_and_veto() {
+        let tmp = std::env::temp_dir().join(format!("cx-stateless-p2-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+
+        let (alice_k, alice_pub) = gen_key(&tmp, "alice");
+        let (bob_k, bob_pub) = gen_key(&tmp, "bob");
+        let (dev_k, dev_pub) = gen_key(&tmp, "dev");
+        fs::write(
+            ws.join("_genesis/maintainers.toml"),
+            format!(
+                "\
+quorum_two_way_door = 1
+quorum_one_way_door = 1
+
+[[maintainers]]
+id = \"alice-sec\"
+role = \"security\"
+pubkey = \"{alice_pub}\"
+
+[[maintainers]]
+id = \"bob-arch\"
+role = \"architect\"
+pubkey = \"{bob_pub}\"
+
+[[maintainers]]
+id = \"dev-ui\"
+role = \"frontend\"
+pubkey = \"{dev_pub}\"
+
+[[approval_policies]]
+name = \"auth-sec\"
+path_globs = [\"crates/auth/**\"]
+required_roles = [\"security\"]
+veto_roles = [\"architect\"]
+"
+            ),
+        )
+        .unwrap();
+        // `policy.lock.json` enforces quorum_one_way_door = 2 even though maintainers.toml says 1!
+        let lock = compute_policy_lock(
+            &ws,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &[],
+        )
+        .expect("compute lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        let raw = "---\nuid: ADR-OFF-1\ntitle: Auth Token Binding\nreversibility: one_way_door\nsensitivity: shareable\npath_globs:\n  - \"crates/auth/**\"\n---\n\nBind session tokens to device context.\n";
+        // 1-sig by alice-sec -> rejected by policy.lock.json floor = 2!
+        let (one_sig, _, _) = stamp_markdown_document_with_sig(
+            raw,
+            "docs/adr/ADR-OFF-1.md",
+            "2026-11-26T10:00:00Z",
+            Some("alice-sec"),
+            Some(&alice_k),
+        )
+        .unwrap();
+        fs::write(ws.join("docs/adr/ADR-OFF-1.md"), &one_sig).unwrap();
+        assert!(
+            build_stateless_offline_xml_fallback(&ws, "auth session tokens").is_none(),
+            "1-sig ADR must be rejected when policy.lock.json requires quorum 2"
+        );
+
+        // 2-sig by bob-arch + dev-ui (missing required `security` role!) -> rejected!
+        let (no_sec_1, _, _) = stamp_markdown_document_with_sig(
+            raw,
+            "docs/adr/ADR-OFF-1.md",
+            "2026-11-26T10:00:00Z",
+            Some("bob-arch"),
+            Some(&bob_k),
+        )
+        .unwrap();
+        let (no_sec_2, _, _) = stamp_markdown_document_with_sig(
+            &no_sec_1,
+            "docs/adr/ADR-OFF-1.md",
+            "2026-11-26T10:01:00Z",
+            Some("dev-ui"),
+            Some(&dev_k),
+        )
+        .unwrap();
+        fs::write(ws.join("docs/adr/ADR-OFF-1.md"), &no_sec_2).unwrap();
+        assert!(
+            build_stateless_offline_xml_fallback(&ws, "auth session tokens").is_none(),
+            "ADR missing required `security` role must be rejected"
+        );
+
+        // 2-sig by alice-sec + bob-arch -> ACCEPTED!
+        let (ok_2, _, _) = stamp_markdown_document_with_sig(
+            &one_sig,
+            "docs/adr/ADR-OFF-1.md",
+            "2026-11-26T10:02:00Z",
+            Some("bob-arch"),
+            Some(&bob_k),
+        )
+        .unwrap();
+        fs::write(ws.join("docs/adr/ADR-OFF-1.md"), &ok_2).unwrap();
+        let xml = build_stateless_offline_xml_fallback(&ws, "auth session tokens")
+            .expect("2-sig ADR with security role must pass");
+        assert!(xml.contains("ADR-OFF-1"));
+
+        // Veto by bob-arch -> REJECTED!
+        let (vetoed, _, _, _) = veto_markdown_document(
+            &ok_2,
+            "docs/adr/ADR-OFF-1.md",
+            "2026-11-26T10:03:00Z",
+            "bob-arch",
+            &bob_k,
+            Some("Blocked"),
+        )
+        .unwrap();
+        fs::write(ws.join("docs/adr/ADR-OFF-1.md"), &vetoed).unwrap();
+        assert!(
+            build_stateless_offline_xml_fallback(&ws, "auth session tokens").is_none(),
+            "vetoed ADR must be rejected from offline recall"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

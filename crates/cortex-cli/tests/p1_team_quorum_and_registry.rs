@@ -329,11 +329,38 @@ fn m_of_n_quorum_enforces_distinct_reviewers_and_reject_transitions_cleanly() {
             .expect("stage second rule")
     };
 
-    let rej_code = run_cortex_pty(&[
+    let rej_unsigned = run_cortex_pty_output(&[
         "reject",
         &to_reject.mutation_id,
         "--reviewer",
         "alice",
+        "--reason",
+        "Violates bounded timeout axiom",
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert_eq!(
+        exit_of(&rej_unsigned),
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+        "unsigned reject with maintainers.toml must fail closed: {}",
+        String::from_utf8_lossy(&rej_unsigned.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&rej_unsigned.stderr).contains("UNAUTHORIZED_REVIEWER"),
+        "expected UNAUTHORIZED_REVIEWER on unsigned reject, got: {}",
+        String::from_utf8_lossy(&rej_unsigned.stderr)
+    );
+
+    let rej_code = run_cortex_pty(&[
+        "reject",
+        &to_reject.mutation_id,
+        "--signer",
+        "alice",
+        "--sign-key",
+        &alice_key_str,
         "--reason",
         "Violates bounded timeout axiom",
         "--workspace",
@@ -463,8 +490,10 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
         assert_eq!(node.epistemic_status, EpistemicStatus::Provisional);
     }
 
-    // 2. `#40`: Default `--sensitivity` on `decide` and `approve` MUST be `local_only`!
-    let dec_out = run_cortex_pty_output(&[
+    // 2. `#40` & `ADR-0004`: With `_genesis/maintainers.toml` active, unsigned `cortex decide`
+    //    MUST fail closed (`EXIT 78`, `UNAUTHORIZED_REVIEWER`), while signed `decide` succeeds
+    //    and defaults `--sensitivity` to `local_only`!
+    let dec_unsigned = run_cortex_pty_output(&[
         "decide",
         "--uid",
         "DEC-DEFAULT-LOCAL",
@@ -478,7 +507,41 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
         &db_str,
         "--json",
     ]);
-    assert!(dec_out.status.success());
+    assert_eq!(
+        exit_of(&dec_unsigned),
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+        "unsigned decide with maintainers.toml must fail closed: {}",
+        String::from_utf8_lossy(&dec_unsigned.stderr)
+    );
+    assert!(
+        String::from_utf8_lossy(&dec_unsigned.stderr).contains("UNAUTHORIZED_REVIEWER"),
+        "expected UNAUTHORIZED_REVIEWER on unsigned decide, got: {}",
+        String::from_utf8_lossy(&dec_unsigned.stderr)
+    );
+
+    let dec_out = run_cortex_pty_output(&[
+        "decide",
+        "--uid",
+        "DEC-DEFAULT-LOCAL",
+        "--title",
+        "Default Sensitivity Check",
+        "--body",
+        "Should default to local_only.",
+        "--signer",
+        "alice",
+        "--sign-key",
+        &alice_key_str,
+        "--workspace",
+        &ws_str,
+        "--db",
+        &db_str,
+        "--json",
+    ]);
+    assert!(
+        dec_out.status.success(),
+        "signed decide failed: {}",
+        String::from_utf8_lossy(&dec_out.stderr)
+    );
     let dec_val: Value = serde_json::from_slice(&dec_out.stdout).unwrap();
     assert_eq!(dec_val["sensitivity"], "local_only");
 
@@ -714,7 +777,7 @@ fn policy_strictness_ratchet_and_lockfile_verification_fail_closed() {
     c.write_to_workspace_nofollow(&ws).expect("write constitution");
 
     let hierarchy = vec!["org:balanced".to_string(), "repo:strict".to_string()];
-    let lock = compute_policy_lock(&ws, &strict, &hierarchy);
+    let lock = compute_policy_lock(&ws, &strict, &hierarchy).expect("compute policy lock");
     write_policy_lock_nofollow(&ws, &lock).expect("write policy.lock.json");
 
     let verified = verify_policy_lock_nofollow(&ws)

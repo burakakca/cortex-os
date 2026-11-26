@@ -1,16 +1,32 @@
-//! `cortex calibrate`: 12 scenario-based engineering dilemmas generating
-//! `_genesis/constitution.yaml` (`< 50 KB`, `O_NOFOLLOW` atomic write, `AC-03.1`).
+//! `cortex calibrate`: 12 scenario-based engineering dilemmas sourced from the single canonical
+//! `cortex_core::exocortex::CALIBRATION_DILEMMAS` table (`AC-03.1`), supporting:
+//! - `--personal`: developer-local `$CORTEX_HOME/profile.yaml` (`0600` file / `0700` dir,
+//!   `O_NOFOLLOW`, strict `PersonalProfile` schema without `guardian_watch`/`axioms`/`project_id`),
+//! - Team guard on default / `--project` mode refusing to clobber `_genesis/constitution.yaml`
+//!   when `_genesis/maintainers.toml` or `policy.lock.json` is present unless `--project --force`,
+//! - Preservation of existing `project_id`, `axioms`, and `guardian_watch` when updating an existing
+//!   workspace `_genesis/constitution.yaml`.
 
 #![forbid(unsafe_code)]
 
+pub use cortex_core::exocortex::{CALIBRATION_DILEMMAS, CalibrationDilemma};
+
+use cortex_core::exocortex::calibrate_constitution_from_answers;
+use cortex_core::rule_packs::verify_no_symlink_chain;
+use cortex_core::{
+    MAX_PERSONAL_PROFILE_BYTES, POLICY_LOCK_FILENAME, PersonalExpertiseOverlay, PersonalProfile,
+};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub const MAX_CONSTITUTION_BYTES: usize = 50 * 1024;
-pub const DILEMMA_COUNT: usize = 12;
+pub const MAX_CONSTITUTION_BYTES: usize = cortex_core::MAX_CONSTITUTION_BYTES;
+pub const DILEMMA_COUNT: usize = CALIBRATION_DILEMMAS.len();
+
+/// Backward-compatible alias referencing the single canonical `cortex_core` dilemma table.
+pub const TWELVE_DILEMMAS: &[CalibrationDilemma; DILEMMA_COUNT] = &CALIBRATION_DILEMMAS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DilemmaChoice {
@@ -18,118 +34,27 @@ pub enum DilemmaChoice {
     B,
 }
 
-#[derive(Debug, Clone)]
-pub struct EngineeringDilemma {
-    pub id: &'static str,
-    pub category: &'static str,
-    pub prompt: &'static str,
-    pub option_a: &'static str,
-    pub option_b: &'static str,
-    pub default_choice: DilemmaChoice,
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CalibrateOptions {
+    pub personal: bool,
+    pub project: bool,
+    pub force: bool,
+    pub cortex_home: Option<PathBuf>,
 }
 
-pub const TWELVE_DILEMMAS: [EngineeringDilemma; DILEMMA_COUNT] = [
-    EngineeringDilemma {
-        id: "DIL-01",
-        category: "Distributed Side Effects & SQL Safety",
-        prompt: "When shipping payment or auth mutations under tight deadlines:",
-        option_a: "Enforce idempotency keys, explicit timeouts, fault isolation, and strictly bound SQL parameters.",
-        option_b: "Allow optimistic retries and dynamic query builders when behind internal VPCs.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-02",
-        category: "Protocol Openness & Tenant Isolation",
-        prompt: "When integrating external auth, telemetry, and agent protocols:",
-        option_a: "Mandate open standards (MCP, OIDC, OpenTelemetry) and derive tenant_id strictly from verified session claims.",
-        option_b: "Accept vendor-specific SDKs and client-supplied tenant headers behind API gateways.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-03",
-        category: "Premature Abstraction Threshold",
-        prompt: "When two modules share similar workflow plumbing:",
-        option_a: "Wait until three concrete production use-cases exist before extracting a shared framework (Rule of Three).",
-        option_b: "Design a generic plugin abstraction early to anticipate future product lines.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-04",
-        category: "Frontend & UI State Architecture",
-        prompt: "How would you classify your experience with Frontend Architecture, State Machines, TypeScript & Modern UI Systems?",
-        option_a: "Mastery (SENIOR_PLUS) — skip boilerplate tutorials; challenge edge-case state transitions.",
-        option_b: "Active Growth — provide Socratic walkthroughs on state machine invariants.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-05",
-        category: "Container Orchestration & Zero-Trust IAM",
-        prompt: "How would you classify your experience with Container Orchestration, Observability, CI/CD & Zero-Trust IAM?",
-        option_a: "Mastery (SENIOR_PLUS) — assume deep familiarity with isolation, OIDC, and telemetry pipelines.",
-        option_b: "Active Growth — guide step-by-step through container hardening and IAM boundaries.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-06",
-        category: "Neuro-Symbolic Systems & Rust Kernel Design",
-        prompt: "How should the Exocortex assist on Neuro-Symbolic Agentic Systems, Rust Systems Programming & Protocol Design?",
-        option_a: "Active Growth (target ARCHITECT) — use Socratic analogies bridging existing systems mastery.",
-        option_b: "Mastery (SENIOR_PLUS) — treat low-level Rust concurrency and protocol framing as routine.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-07",
-        category: "Multi-Tenant Privacy & Cryptographic Lifecycle",
-        prompt: "What guardian sensitivity should apply to Multi-Tenant Data Privacy, Cryptographic Lifecycle & Compliance?",
-        option_a: "STRICT — require Steelman counter-theses and explicit BOLA/key-rotation verification.",
-        option_b: "HIGH — flag major tenant boundary changes without blocking exploratory prototypes.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-08",
-        category: "Inference Token Economics & Cloud Egress",
-        prompt: "What guardian sensitivity should apply to Inference Token Economics, Cloud Egress & Runaway SaaS Costs?",
-        option_a: "HIGH — enforce bounded context budgets, fail-closed cloud_llm egress, and cartridge caps (<= 2).",
-        option_b: "STRICT — treat every external token or SaaS call as a one-way door.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-09",
-        category: "Primary Engineering Language",
-        prompt: "Which primary natural language should anchor team axioms and explanations?",
-        option_a: "English ('en') across all architectural records and prompts.",
-        option_b: "Turkish ('tr') while preserving canonical English technical terms.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-10",
-        category: "Schema & Migration Reversibility",
-        prompt: "When modifying persistent SQLite/PostgreSQL tables or IPC wire frames:",
-        option_a: "Classify as one_way_door requiring Steelman challenge and explicit migration/rollback proof.",
-        option_b: "Classify additive nullable columns as two_way_door during early sprints.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-11",
-        category: "Subagent Autonomy & Epistemic Quarantine",
-        prompt: "When background coding agents propose new architectural conventions:",
-        option_a: "Quarantine as PROVISIONAL + local_only until local human terminal approval (PROMOTE_TEACH_RULE).",
-        option_b: "Allow verified CI green runs to auto-promote two_way_door style conventions.",
-        default_choice: DilemmaChoice::A,
-    },
-    EngineeringDilemma {
-        id: "DIL-12",
-        category: "Axiom Review Horizon",
-        prompt: "How frequently should constitutional axioms surface non-destructive review reminders?",
-        option_a: "180 days — semi-annual architectural hygiene without auto-deleting active axioms.",
-        option_b: "90 days — quarterly re-validation for fast-moving platform teams.",
-        default_choice: DilemmaChoice::A,
-    },
-];
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CalibrateOutcome {
+    pub written_path: PathBuf,
+    pub is_personal: bool,
+    pub primary_language: String,
+    pub axioms_count: usize,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ConstitutionDoc {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project_id: Option<String>,
     pub identity: ConstitutionIdentity,
     pub expertise_map: ConstitutionExpertiseMap,
     pub axioms: Vec<ConstitutionAxiom>,
@@ -144,8 +69,11 @@ pub struct ConstitutionIdentity {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ConstitutionExpertiseMap {
+    #[serde(default)]
     pub mastery: Vec<MasteryEntry>,
+    #[serde(default)]
     pub active_growth: Vec<GrowthEntry>,
+    #[serde(default)]
     pub guardian_watch: Vec<GuardianEntry>,
 }
 
@@ -174,6 +102,90 @@ pub struct ConstitutionAxiom {
     pub reversibility: String,
     pub weight: f64,
     pub review_horizon_days: i64,
+}
+
+fn choices_to_u8_array(choices: &[DilemmaChoice; DILEMMA_COUNT]) -> [u8; DILEMMA_COUNT] {
+    let mut raw = [0u8; DILEMMA_COUNT];
+    for (idx, ch) in choices.iter().enumerate() {
+        raw[idx] = match ch {
+            DilemmaChoice::A => 0,
+            DilemmaChoice::B => 1,
+        };
+    }
+    raw
+}
+
+fn constitution_doc_from_core(core: &cortex_core::Constitution) -> ConstitutionDoc {
+    ConstitutionDoc {
+        version: core.version.clone(),
+        project_id: core.project_id.clone(),
+        identity: ConstitutionIdentity {
+            profile: core.identity.profile.clone(),
+            primary_language: core.identity.primary_language.clone(),
+            preserve_english_terms: core.identity.preserve_english_terms,
+        },
+        expertise_map: ConstitutionExpertiseMap {
+            mastery: core
+                .expertise_map
+                .mastery
+                .iter()
+                .map(|m| MasteryEntry {
+                    domain: m.domain.clone(),
+                    level: m.level.clone(),
+                })
+                .collect(),
+            active_growth: core
+                .expertise_map
+                .active_growth
+                .iter()
+                .map(|g| GrowthEntry {
+                    domain: g.domain.clone(),
+                    target_level: g.target_level.clone(),
+                })
+                .collect(),
+            guardian_watch: core
+                .expertise_map
+                .guardian_watch
+                .iter()
+                .map(|g| GuardianEntry {
+                    domain: g.domain.clone(),
+                    sensitivity: g.sensitivity.clone(),
+                })
+                .collect(),
+        },
+        axioms: core
+            .axioms
+            .iter()
+            .map(|a| ConstitutionAxiom {
+                id: a.id.clone(),
+                statement: a.statement.clone(),
+                reversibility: a.reversibility.as_str().to_string(),
+                weight: a.weight,
+                review_horizon_days: a.review_horizon_days,
+            })
+            .collect(),
+    }
+}
+
+fn preserve_existing_team_fields(
+    existing: &cortex_core::Constitution,
+    mut calibrated: cortex_core::Constitution,
+) -> cortex_core::Constitution {
+    if let Some(pid) = existing
+        .project_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        calibrated.project_id = Some(pid.to_string());
+    }
+    if !existing.axioms.is_empty() {
+        calibrated.axioms = existing.axioms.clone();
+    }
+    if !existing.expertise_map.guardian_watch.is_empty() {
+        calibrated.expertise_map.guardian_watch = existing.expertise_map.guardian_watch.clone();
+    }
+    calibrated
 }
 
 /// Parse deterministic `--answers` input (`"A,A,B,..."` or `"AABA..."` of length 12).
@@ -217,14 +229,11 @@ fn parse_single_choice(token: &str) -> Result<DilemmaChoice, String> {
 }
 
 pub fn default_dilemma_choices() -> [DilemmaChoice; DILEMMA_COUNT] {
-    let mut out = [DilemmaChoice::A; DILEMMA_COUNT];
-    for (idx, d) in TWELVE_DILEMMAS.iter().enumerate() {
-        out[idx] = d.default_choice;
-    }
-    out
+    [DilemmaChoice::A; DILEMMA_COUNT]
 }
 
-/// Run interactive 12-dilemma prompt over `reader` / `writer`.
+/// Run interactive 12-dilemma prompt over `reader` / `writer` using the canonical
+/// `cortex_core::exocortex::CALIBRATION_DILEMMAS` table.
 pub fn prompt_interactive_dilemmas<R: BufRead, W: Write>(
     mut reader: R,
     mut writer: W,
@@ -235,29 +244,25 @@ pub fn prompt_interactive_dilemmas<R: BufRead, W: Write>(
     )?;
     let mut choices = default_dilemma_choices();
 
-    for (idx, dilemma) in TWELVE_DILEMMAS.iter().enumerate() {
+    for (idx, dilemma) in CALIBRATION_DILEMMAS.iter().enumerate() {
         writeln!(
             writer,
             "\n[{}/{}] {} ({})",
             idx + 1,
             DILEMMA_COUNT,
-            dilemma.id,
+            dilemma.code,
             dilemma.category
         )?;
         writeln!(writer, "  {}", dilemma.prompt)?;
         writeln!(writer, "  [A] {}", dilemma.option_a)?;
         writeln!(writer, "  [B] {}", dilemma.option_b)?;
-        let default_label = match dilemma.default_choice {
-            DilemmaChoice::A => "A",
-            DilemmaChoice::B => "B",
-        };
-        write!(writer, "Select [A/B] (default {default_label}): ")?;
+        write!(writer, "Select [A/B] (default A): ")?;
         writer.flush()?;
 
         let mut line = String::new();
         let n = reader.read_line(&mut line)?;
         if n == 0 || line.trim().is_empty() {
-            choices[idx] = dilemma.default_choice;
+            choices[idx] = DilemmaChoice::A;
         } else {
             choices[idx] = parse_single_choice(&line)
                 .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
@@ -266,138 +271,238 @@ pub fn prompt_interactive_dilemmas<R: BufRead, W: Write>(
     Ok(choices)
 }
 
-/// Synthesize a `ConstitutionDoc` from the 12 dilemma answers.
-/// With `default_dilemma_choices()`, produces the canonical `v3.3` `_genesis/constitution.yaml` (§5.1).
+/// Synthesize a [`ConstitutionDoc`] from the 12 dilemma answers via `cortex_core` SSOT.
+/// With [`default_dilemma_choices()`], produces the canonical `v3.3` `_genesis/constitution.yaml`.
 pub fn build_constitution_from_choices(
     choices: &[DilemmaChoice; DILEMMA_COUNT],
 ) -> ConstitutionDoc {
-    let primary_language = match choices[8] {
-        DilemmaChoice::A => "en".to_string(),
-        DilemmaChoice::B => "tr".to_string(),
-    };
-    let horizon_days = match choices[11] {
-        DilemmaChoice::A => 180,
-        DilemmaChoice::B => 90,
-    };
+    let raw = choices_to_u8_array(choices);
+    let core = calibrate_constitution_from_answers(&raw, None, None);
+    constitution_doc_from_core(&core)
+}
 
-    let mut mastery = Vec::new();
-    let mut active_growth = Vec::new();
-
-    let fe_domain =
-        "Frontend Architecture, State Machines, TypeScript & Modern UI Systems".to_string();
-    match choices[3] {
-        DilemmaChoice::A => mastery.push(MasteryEntry {
-            domain: fe_domain,
-            level: "SENIOR_PLUS".to_string(),
-        }),
-        DilemmaChoice::B => active_growth.push(GrowthEntry {
-            domain: fe_domain,
-            target_level: "SENIOR_PLUS".to_string(),
+/// Synthesize a developer-local [`PersonalProfile`] (`version`, `identity`,
+/// `expertise_map.{mastery, active_growth}` ONLY — zero `guardian_watch`, `axioms`, or `project_id`).
+pub fn build_personal_profile_from_choices(
+    choices: &[DilemmaChoice; DILEMMA_COUNT],
+) -> PersonalProfile {
+    let raw = choices_to_u8_array(choices);
+    let core = calibrate_constitution_from_answers(&raw, None, None);
+    PersonalProfile {
+        version: core.version,
+        identity: Some(core.identity),
+        expertise_map: Some(PersonalExpertiseOverlay {
+            mastery: core.expertise_map.mastery,
+            active_growth: core.expertise_map.active_growth,
         }),
     }
+}
 
-    let ops_domain =
-        "Container Orchestration, Observability, CI/CD & Zero-Trust IAM".to_string();
-    match choices[4] {
-        DilemmaChoice::A => mastery.push(MasteryEntry {
-            domain: ops_domain,
-            level: "SENIOR_PLUS".to_string(),
-        }),
-        DilemmaChoice::B => active_growth.push(GrowthEntry {
-            domain: ops_domain,
-            target_level: "SENIOR_PLUS".to_string(),
-        }),
+fn yaml_quote_scalar(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn render_personal_profile_yaml(profile: &PersonalProfile) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("# $CORTEX_HOME/profile.yaml (personal ZPD & language overlay; non-normative)\n");
+    out.push_str(&format!("version: {}\n", yaml_quote_scalar(&profile.version)));
+    if let Some(ref id) = profile.identity {
+        out.push_str("identity:\n");
+        out.push_str(&format!("  profile: {}\n", yaml_quote_scalar(&id.profile)));
+        out.push_str(&format!(
+            "  primary_language: {}\n",
+            yaml_quote_scalar(&id.primary_language)
+        ));
+        out.push_str(&format!(
+            "  preserve_english_terms: {}\n",
+            id.preserve_english_terms
+        ));
+    }
+    if let Some(ref exp) = profile.expertise_map {
+        out.push_str("expertise_map:\n");
+        if exp.mastery.is_empty() {
+            out.push_str("  mastery: []\n");
+        } else {
+            out.push_str("  mastery:\n");
+            for m in &exp.mastery {
+                out.push_str(&format!("    - domain: {}\n", yaml_quote_scalar(&m.domain)));
+                out.push_str(&format!("      level: {}\n", yaml_quote_scalar(&m.level)));
+            }
+        }
+        if exp.active_growth.is_empty() {
+            out.push_str("  active_growth: []\n");
+        } else {
+            out.push_str("  active_growth:\n");
+            for ag in &exp.active_growth {
+                out.push_str(&format!(
+                    "    - domain: {}\n",
+                    yaml_quote_scalar(&ag.domain)
+                ));
+                out.push_str(&format!(
+                    "      target_level: {}\n",
+                    yaml_quote_scalar(&ag.target_level)
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn resolve_personal_cortex_home(opts: &CalibrateOptions) -> io::Result<PathBuf> {
+    if let Some(ref explicit) = opts.cortex_home {
+        return Ok(explicit.clone());
+    }
+    if let Some(ch) = std::env::var_os("CORTEX_HOME").filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(ch));
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
+        return Ok(PathBuf::from(home).join(".cortex"));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "cannot resolve personal profile directory: neither --cortex-home, $CORTEX_HOME, nor $HOME is set",
+    ))
+}
+
+fn detect_team_governance_markers(workspace_root: &Path) -> io::Result<Vec<&'static str>> {
+    let mut markers = Vec::new();
+    let genesis_dir = workspace_root.join("_genesis");
+    match fs::symlink_metadata(&genesis_dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "_genesis must be a real directory (not a symlink)",
+            ));
+        }
+        Ok(_) => {
+            let maintainers_path = genesis_dir.join("maintainers.toml");
+            match fs::symlink_metadata(&maintainers_path) {
+                Ok(_) => markers.push("_genesis/maintainers.toml"),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
     }
 
-    let rust_domain =
-        "Neuro-Symbolic Agentic Systems, Rust Systems Programming & Protocol Design".to_string();
-    match choices[5] {
-        DilemmaChoice::A => active_growth.push(GrowthEntry {
-            domain: rust_domain,
-            target_level: "ARCHITECT".to_string(),
-        }),
-        DilemmaChoice::B => mastery.push(MasteryEntry {
-            domain: rust_domain,
-            level: "SENIOR_PLUS".to_string(),
-        }),
+    let lock_path = workspace_root.join(POLICY_LOCK_FILENAME);
+    match fs::symlink_metadata(&lock_path) {
+        Ok(_) => markers.push(POLICY_LOCK_FILENAME),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    Ok(markers)
+}
+
+/// Atomically write `<cortex_home>/profile.yaml` (`0700` dir, `0600` file, `O_NOFOLLOW`,
+/// strict [`PersonalProfile`] schema without `guardian_watch`, `axioms`, or `project_id`).
+pub fn write_personal_profile_yaml(
+    cortex_home: &Path,
+    profile: &PersonalProfile,
+) -> io::Result<PathBuf> {
+    if let Err(msg) =
+        crate::ipc::peer_process::ensure_human_non_subagent_process("write_personal_profile_yaml")
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
     }
 
-    let guardian_watch = vec![
-        GuardianEntry {
-            domain: "Multi-Tenant Data Privacy, Cryptographic Lifecycle & Compliance".to_string(),
-            sensitivity: match choices[6] {
-                DilemmaChoice::A => "STRICT".to_string(),
-                DilemmaChoice::B => "HIGH".to_string(),
-            },
-        },
-        GuardianEntry {
-            domain: "Inference Token Economics, Cloud Egress & Runaway SaaS Costs".to_string(),
-            sensitivity: match choices[7] {
-                DilemmaChoice::A => "HIGH".to_string(),
-                DilemmaChoice::B => "STRICT".to_string(),
-            },
-        },
-    ];
-
-    let ax1_weight = match (choices[0], choices[9]) {
-        (DilemmaChoice::A, DilemmaChoice::A) => 0.98,
-        (DilemmaChoice::A, DilemmaChoice::B) => 0.93,
-        (DilemmaChoice::B, _) => 0.85,
-    };
-    let ax2_weight = match (choices[1], choices[10]) {
-        (DilemmaChoice::A, DilemmaChoice::A) => 0.92,
-        (DilemmaChoice::A, DilemmaChoice::B) => 0.88,
-        (DilemmaChoice::B, _) => 0.82,
-    };
-    let ax3_weight = match choices[2] {
-        DilemmaChoice::A => 0.95,
-        DilemmaChoice::B => 0.80,
-    };
-
-    let [ax1_stmt, ax2_stmt, ax3_stmt] =
-        cortex_core::Constitution::default_axiom_statements(&primary_language)
-            .map(str::to_string);
-
-    ConstitutionDoc {
-        version: "3.3".to_string(),
-        identity: ConstitutionIdentity {
-            profile: "Principal-Track Full-Stack, Distributed Systems & DevOps Engineer".to_string(),
-            primary_language,
-            preserve_english_terms: true,
-        },
-        expertise_map: ConstitutionExpertiseMap {
-            mastery,
-            active_growth,
-            guardian_watch,
-        },
-        axioms: vec![
-            ConstitutionAxiom {
-                id: "AX-001".to_string(),
-                statement: ax1_stmt,
-                reversibility: "one_way_door".to_string(),
-                weight: ax1_weight,
-                review_horizon_days: horizon_days,
-            },
-            ConstitutionAxiom {
-                id: "AX-002".to_string(),
-                statement: ax2_stmt,
-                reversibility: "one_way_door".to_string(),
-                weight: ax2_weight,
-                review_horizon_days: horizon_days,
-            },
-            ConstitutionAxiom {
-                id: "AX-003".to_string(),
-                statement: ax3_stmt,
-                reversibility: "one_way_door".to_string(),
-                weight: ax3_weight,
-                review_horizon_days: horizon_days,
-            },
-        ],
+    let content = render_personal_profile_yaml(profile);
+    if content.len() > MAX_PERSONAL_PROFILE_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!(
+                "generated personal profile.yaml exceeds {MAX_PERSONAL_PROFILE_BYTES} bytes limit"
+            ),
+        ));
     }
+
+    // Verify strict `deny_unknown_fields` round-trip through `PersonalProfile::from_yaml_str`.
+    PersonalProfile::from_yaml_str(&content).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("personal profile.yaml round-trip failed: {e}"),
+        )
+    })?;
+
+    let out_path = cortex_home.join("profile.yaml");
+    verify_no_symlink_chain(&out_path)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+
+    match fs::symlink_metadata(cortex_home) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(cortex_home)?;
+            fs::set_permissions(cortex_home, fs::Permissions::from_mode(0o700))?;
+        }
+        Err(e) => return Err(e),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "personal profile directory must be a real directory (not a symlink): {}",
+                        cortex_home.display()
+                    ),
+                ));
+            }
+            fs::set_permissions(cortex_home, fs::Permissions::from_mode(0o700))?;
+        }
+    }
+
+    if let Ok(meta) = fs::symlink_metadata(&out_path)
+        && meta.file_type().is_symlink()
+    {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} must not be a symlink", out_path.display()),
+        ));
+    }
+
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
+    let tmp_path = cortex_home.join(format!(
+        ".profile.yaml.tmp.{}.{}",
+        std::process::id(),
+        &nonce[..12]
+    ));
+    {
+        let mut opts = OpenOptions::new();
+        opts.write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW);
+        let mut f = opts.open(&tmp_path)?;
+        f.write_all(content.as_bytes())?;
+        f.sync_all()?;
+    }
+    fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o600))?;
+    fs::rename(&tmp_path, &out_path)?;
+    Ok(out_path)
 }
 
 /// Write `_genesis/constitution.yaml` safely (`O_NOFOLLOW`, `< 50 KB` cap, verified against both
 /// `serde_yaml` and `cortex_core::Constitution::from_yaml_str`).
+///
+/// When `_genesis/constitution.yaml` already exists in `workspace_root`, existing `project_id`,
+/// `axioms`, and `guardian_watch` entries are preserved so team red lines and workspace identity
+/// are never clobbered.
 pub fn write_constitution_yaml(
     workspace_root: &Path,
     doc: &ConstitutionDoc,
@@ -409,8 +514,17 @@ pub fn write_constitution_yaml(
     }
     let json_val = serde_json::to_value(doc)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    let core_const: cortex_core::Constitution = serde_json::from_value(json_val)
+    let calibrated_core: cortex_core::Constitution = serde_json::from_value(json_val)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+
+    let (existing_core, existed_on_disk) =
+        cortex_core::Constitution::load_from_workspace(workspace_root)?;
+    let core_const = if existed_on_disk {
+        preserve_existing_team_fields(&existing_core, calibrated_core)
+    } else {
+        calibrated_core
+    };
+
     let content = core_const.to_yaml_string();
     if content.len() > MAX_CONSTITUTION_BYTES {
         return Err(io::Error::new(
@@ -460,7 +574,11 @@ pub fn write_constitution_yaml(
 
     let nonce = crate::xml_envelope::generate_csprng_nonce_128()
         .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-    let tmp_path = genesis_dir.join(format!(".constitution.yaml.tmp.{}.{}", std::process::id(), &nonce[..12]));
+    let tmp_path = genesis_dir.join(format!(
+        ".constitution.yaml.tmp.{}.{}",
+        std::process::id(),
+        &nonce[..12]
+    ));
     {
         let mut opts = OpenOptions::new();
         opts.write(true)
@@ -476,13 +594,83 @@ pub fn write_constitution_yaml(
     Ok(out_path)
 }
 
+/// Execute calibration using [`CalibrateOptions`] (`--personal`, `--project`, `--force`, optional
+/// `cortex_home` override).
+pub fn run_calibrate_with_options(
+    workspace_root: &Path,
+    choices: &[DilemmaChoice; DILEMMA_COUNT],
+    opts: &CalibrateOptions,
+) -> io::Result<CalibrateOutcome> {
+    if let Err(msg) =
+        crate::ipc::peer_process::ensure_human_non_subagent_process("cortex calibrate")
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+    }
+    if opts.personal && opts.project {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot combine `--personal` and `--project`; choose either `--personal` (writes $CORTEX_HOME/profile.yaml) or `--project` (writes _genesis/constitution.yaml)",
+        ));
+    }
+
+    if opts.personal {
+        let cortex_home = resolve_personal_cortex_home(opts)?;
+        let profile = build_personal_profile_from_choices(choices);
+        let primary_language = profile
+            .identity
+            .as_ref()
+            .map(|id| id.primary_language.clone())
+            .unwrap_or_else(|| "en".to_string());
+        let written_path = write_personal_profile_yaml(&cortex_home, &profile)?;
+        return Ok(CalibrateOutcome {
+            written_path,
+            is_personal: true,
+            primary_language,
+            axioms_count: 0,
+        });
+    }
+
+    let team_markers = detect_team_governance_markers(workspace_root)?;
+    if !team_markers.is_empty() && !(opts.project && opts.force) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing to overwrite team `_genesis/constitution.yaml` because {} exist(s) in this workspace; run `cortex calibrate --personal` to write your personal `$CORTEX_HOME/profile.yaml` overlay, or (for team maintainers) run `cortex calibrate --project --force` to update the shared repository constitution",
+                team_markers.join(" and ")
+            ),
+        ));
+    }
+
+    let doc = build_constitution_from_choices(choices);
+    let written_path = write_constitution_yaml(workspace_root, &doc)?;
+    let (loaded, _) = cortex_core::Constitution::load_from_workspace(workspace_root)?;
+    Ok(CalibrateOutcome {
+        written_path,
+        is_personal: false,
+        primary_language: loaded.identity.primary_language,
+        axioms_count: loaded.axioms.len(),
+    })
+}
+
+/// Backward-compatible calibration entry point delegating to [`run_calibrate_with_options`] with
+/// [`CalibrateOptions::default()`].
+pub fn run_calibrate(
+    workspace_root: &Path,
+    choices: &[DilemmaChoice; DILEMMA_COUNT],
+) -> io::Result<CalibrateOutcome> {
+    run_calibrate_with_options(workspace_root, choices, &CalibrateOptions::default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::fs::{MetadataExt, symlink};
 
     #[test]
     fn twelve_dilemmas_parse_and_generate_canonical_constitution_under_50kb() {
+        assert_eq!(CALIBRATION_DILEMMAS.len(), 12);
         assert_eq!(TWELVE_DILEMMAS.len(), 12);
+        assert_eq!(CALIBRATION_DILEMMAS[8].code, "DIL-09");
         let parsed = parse_dilemma_answers("A,A,A,A,A,A,A,A,A,A,A,A").expect("parse comma list");
         assert_eq!(parsed, default_dilemma_choices());
 
@@ -499,6 +687,7 @@ mod tests {
         assert_eq!(doc.expertise_map.guardian_watch.len(), 2);
         assert_eq!(doc.axioms.len(), 3);
         assert_eq!(doc.axioms[0].id, "AX-001");
+        assert_eq!(doc.axioms[0].reversibility, "one_way_door");
         assert_eq!(doc.axioms[0].review_horizon_days, 180);
 
         let tmp = std::env::temp_dir().join(format!("cx-cal-test-{}", std::process::id()));
@@ -510,5 +699,217 @@ mod tests {
         let loaded: ConstitutionDoc = serde_yaml::from_str(&raw).expect("parse written YAML");
         assert_eq!(loaded, doc);
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn dil09_dil10_and_dil11_apply_real_effects_without_dead_arms() {
+        let base = default_dilemma_choices();
+        let base_doc = build_constitution_from_choices(&base);
+
+        // DIL-09: A = "en", B = "tr"
+        let mut tr_choices = base;
+        tr_choices[8] = DilemmaChoice::B;
+        let tr_doc = build_constitution_from_choices(&tr_choices);
+        assert_eq!(base_doc.identity.primary_language, "en");
+        assert_eq!(tr_doc.identity.primary_language, "tr");
+
+        // DIL-10: real effect even when DIL-01 is B
+        let mut d10_a = base;
+        d10_a[0] = DilemmaChoice::B;
+        let mut d10_b = d10_a;
+        d10_b[9] = DilemmaChoice::B;
+        let doc_d10_a = build_constitution_from_choices(&d10_a);
+        let doc_d10_b = build_constitution_from_choices(&d10_b);
+        assert_eq!(doc_d10_a.axioms[0].reversibility, "one_way_door");
+        assert_eq!(doc_d10_b.axioms[0].reversibility, "two_way_door");
+        assert!(doc_d10_b.axioms[0].weight < doc_d10_a.axioms[0].weight);
+
+        // DIL-11: real effect even when DIL-02 is B
+        let mut d11_a = base;
+        d11_a[1] = DilemmaChoice::B;
+        let mut d11_b = d11_a;
+        d11_b[10] = DilemmaChoice::B;
+        let doc_d11_a = build_constitution_from_choices(&d11_a);
+        let doc_d11_b = build_constitution_from_choices(&d11_b);
+        assert_eq!(doc_d11_a.axioms[2].reversibility, "one_way_door");
+        assert_eq!(doc_d11_b.axioms[2].reversibility, "two_way_door");
+        assert!(doc_d11_b.axioms[1].weight < doc_d11_a.axioms[1].weight);
+        assert_eq!(
+            doc_d11_b.expertise_map.guardian_watch.len(),
+            doc_d11_a.expertise_map.guardian_watch.len() + 1
+        );
+    }
+
+    #[test]
+    fn personal_mode_writes_0600_profile_without_normative_fields_and_rejects_symlinks() {
+        let base = std::env::temp_dir().join(format!("cx-cal-personal-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("team_repo");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::write(ws.join("_genesis/maintainers.toml"), "version = \"1\"\n").unwrap();
+        fs::write(ws.join(POLICY_LOCK_FILENAME), "{}").unwrap();
+
+        let home_dir = base.join("cortex_home");
+        let mut choices = default_dilemma_choices();
+        choices[8] = DilemmaChoice::B; // Turkish personal language
+        choices[3] = DilemmaChoice::B; // Frontend in active_growth
+
+        let outcome = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: true,
+                project: false,
+                force: false,
+                cortex_home: Some(home_dir.clone()),
+            },
+        )
+        .expect("--personal must succeed even in team-governed workspace");
+        assert!(outcome.is_personal);
+        assert_eq!(outcome.primary_language, "tr");
+        assert_eq!(outcome.axioms_count, 0);
+        assert_eq!(outcome.written_path, home_dir.join("profile.yaml"));
+        assert!(!ws.join("_genesis/constitution.yaml").exists());
+
+        // Verify 0700 dir and 0600 file permissions
+        let dir_mode = fs::symlink_metadata(&home_dir).unwrap().mode() & 0o777;
+        let file_mode = fs::symlink_metadata(&outcome.written_path).unwrap().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700);
+        assert_eq!(file_mode, 0o600);
+
+        // Verify strict PersonalProfile schema (zero guardian_watch/axioms/project_id)
+        let raw = fs::read_to_string(&outcome.written_path).unwrap();
+        assert!(!raw.contains("guardian_watch"));
+        assert!(!raw.contains("axioms"));
+        assert!(!raw.contains("project_id"));
+        let loaded = PersonalProfile::load_for_cortex_home_nofollow(&home_dir)
+            .expect("load personal profile")
+            .expect("profile present");
+        assert_eq!(loaded.identity.as_ref().unwrap().primary_language, "tr");
+        assert_eq!(loaded.expertise_map.as_ref().unwrap().mastery.len(), 1);
+        assert_eq!(loaded.expertise_map.as_ref().unwrap().active_growth.len(), 2);
+
+        // Symlinked profile.yaml or cortex_home must be rejected
+        let evil_target = base.join("outside.yaml");
+        fs::write(&evil_target, "x").unwrap();
+        let sym_home = base.join("sym_home");
+        symlink(&home_dir, &sym_home).unwrap();
+        let sym_err = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: true,
+                project: false,
+                force: false,
+                cortex_home: Some(sym_home),
+            },
+        )
+        .expect_err("symlinked cortex_home must fail closed");
+        assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn team_guard_blocks_default_and_project_without_force_and_preserves_team_fields_with_force() {
+        let base = std::env::temp_dir().join(format!("cx-cal-teamguard-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("repo");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+
+        // Seed an existing team constitution with custom project_id, AX-004, and PCI-DSS red line.
+        let existing_yaml = r#"version: "3.3"
+project_id: "acme-payments-core"
+identity:
+  profile: "Team Baseline"
+  primary_language: "en"
+  preserve_english_terms: true
+expertise_map:
+  mastery:
+    - domain: "Legacy Monolith"
+      level: "SENIOR"
+  active_growth:
+    - domain: "Rust Systems"
+      target_level: "ARCHITECT"
+  guardian_watch:
+    - domain: "PCI-DSS Cardholder Data Environment"
+      sensitivity: "STRICT"
+axioms:
+  - id: "AX-001"
+    statement: "Custom team payment ledger invariant."
+    reversibility: "one_way_door"
+    weight: 0.99
+    review_horizon_days: 365
+  - id: "AX-004"
+    statement: "All payout webhooks must verify HMAC-SHA256."
+    reversibility: "one_way_door"
+    weight: 0.97
+    review_horizon_days: 180
+"#;
+        fs::write(ws.join("_genesis/constitution.yaml"), existing_yaml).unwrap();
+        fs::write(ws.join("_genesis/maintainers.toml"), "version = \"1\"\n").unwrap();
+
+        let mut choices = default_dilemma_choices();
+        choices[8] = DilemmaChoice::B; // Turkish
+
+        // 1. Default mode refused with actionable error
+        let err_default = run_calibrate(&ws, &choices)
+            .expect_err("default calibrate must refuse team repo with maintainers.toml");
+        assert_eq!(err_default.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_default.to_string().contains("cortex calibrate --personal"));
+        assert!(err_default.to_string().contains("cortex calibrate --project --force"));
+
+        // 2. `--project` without `--force` also refused
+        let err_proj = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: false,
+                project: true,
+                force: false,
+                cortex_home: None,
+            },
+        )
+        .expect_err("--project without --force must refuse team repo");
+        assert_eq!(err_proj.kind(), io::ErrorKind::PermissionDenied);
+
+        // 3. Also test `policy.lock.json` alone triggers guard
+        fs::remove_file(ws.join("_genesis/maintainers.toml")).unwrap();
+        fs::write(ws.join(POLICY_LOCK_FILENAME), "{}").unwrap();
+        let err_lock = run_calibrate(&ws, &choices)
+            .expect_err("policy.lock.json alone must trigger team guard");
+        assert_eq!(err_lock.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_lock.to_string().contains(POLICY_LOCK_FILENAME));
+
+        // 4. `--project --force` succeeds AND preserves project_id, axioms, and guardian_watch!
+        let ok = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: false,
+                project: true,
+                force: true,
+                cortex_home: None,
+            },
+        )
+        .expect("--project --force must succeed");
+        assert!(!ok.is_personal);
+        assert_eq!(ok.primary_language, "tr");
+        assert_eq!(ok.axioms_count, 2);
+
+        let (reloaded, existed) = cortex_core::Constitution::load_from_workspace(&ws).unwrap();
+        assert!(existed);
+        assert_eq!(reloaded.project_id.as_deref(), Some("acme-payments-core"));
+        assert_eq!(reloaded.identity.primary_language, "tr");
+        assert_eq!(reloaded.axioms.len(), 2);
+        assert_eq!(reloaded.axioms[0].statement, "Custom team payment ledger invariant.");
+        assert_eq!(reloaded.axioms[1].id, "AX-004");
+        assert_eq!(reloaded.expertise_map.guardian_watch.len(), 1);
+        assert_eq!(
+            reloaded.expertise_map.guardian_watch[0].domain,
+            "PCI-DSS Cardholder Data Environment"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

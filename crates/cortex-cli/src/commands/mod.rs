@@ -90,7 +90,13 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Calibrate(args) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
-            governance::run_calibrate_cli(args)
+            let opts = crate::calibrate::CalibrateOptions {
+                personal: args.personal,
+                project: args.project,
+                force: args.force,
+                cortex_home: args.cortex_home.clone(),
+            };
+            governance::run_calibrate_cli_with_options(args, opts)
         }
         Commands::Bootstrap(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
@@ -98,7 +104,13 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Decide(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
-            governance::run_decide_cli(args)
+            let signing = governance::DecideSigningOptions {
+                signer: args.signer.clone(),
+                sign_key: args.sign_key.clone(),
+                sig: args.sig.clone(),
+                sig_file: args.sig_file.clone(),
+            };
+            governance::run_decide_cli_with_options(args, signing)
         }
         Commands::Approve(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
@@ -107,13 +119,20 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         }
         Commands::Reject(args) => {
             let _ = heavy_gate.get_or_try_init(|| Ok(()));
-            governance::run_reject_cli_impl(
+            let signing = governance::RejectSigningOptions {
+                signer: args.signer,
+                sign_key: args.sign_key,
+                sig: args.sig,
+                sig_file: args.sig_file,
+            };
+            governance::run_reject_cli_with_options(
                 args.mutation_id,
                 args.reviewer,
                 args.reason,
                 args.workspace,
                 args.db,
                 args.json,
+                signing,
             )
         }
         Commands::Grant(args) => {
@@ -222,8 +241,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     keyring,
                     key_id,
                     uid,
+                    signer,
+                    sign_key,
+                    veto,
                     json,
-                } => relay_cmd::run_sync_push_cli_impl(
+                } => relay_cmd::run_sync_push_cli_with_signing(
                     relay_url,
                     project_id,
                     token,
@@ -233,6 +255,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     key_id,
                     uid,
                     json,
+                    relay_cmd::RelaySigningOptions {
+                        signer,
+                        sign_key,
+                        veto,
+                    },
                 ),
                 SyncSubcommand::Pull {
                     relay_url,
@@ -263,8 +290,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     keyring,
                     key_id,
                     uid,
+                    signer,
+                    sign_key,
+                    veto,
                     json,
-                } => relay_cmd::run_sync_shred_cli_impl(
+                } => relay_cmd::run_sync_shred_cli_with_signing(
                     relay_url,
                     project_id,
                     token,
@@ -273,6 +303,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     key_id,
                     uid,
                     json,
+                    relay_cmd::RelaySigningOptions {
+                        signer,
+                        sign_key,
+                        veto,
+                    },
                 ),
             }
         }
