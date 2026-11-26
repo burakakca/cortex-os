@@ -165,9 +165,31 @@ fn cli_governance_binds_workspace_namespace_and_enforces_maintainer_quorum() {
     );
     assert_eq!(exit_of(&out), tamper());
 
-    // Namespace binding (positive): the owning workspace can reject its own mutation.
-    let out = run_pty(
+    // Namespace binding (positive + ADR-0004): unsigned reject in a team-governed workspace fails
+    // closed (`EXIT 78`, `UNAUTHORIZED_REVIEWER`), while signed reject by an active maintainer succeeds.
+    let out_unsigned = run_pty(
         &["reject", &rej.mutation_id, "--reason", "own ws", "--workspace", &secure, "--db", &dbs],
+        None,
+    );
+    assert_eq!(exit_of(&out_unsigned), tamper(), "{}", String::from_utf8_lossy(&out_unsigned.stderr));
+    assert!(String::from_utf8_lossy(&out_unsigned.stderr).contains("UNAUTHORIZED_REVIEWER"));
+    assert_eq!(mutation_status(&db, &rej.mutation_id), "PENDING");
+
+    let out = run_pty(
+        &[
+            "reject",
+            &rej.mutation_id,
+            "--signer",
+            "alice",
+            "--sign-key",
+            &alice_key,
+            "--reason",
+            "own ws",
+            "--workspace",
+            &secure,
+            "--db",
+            &dbs,
+        ],
         None,
     );
     assert_eq!(exit_of(&out), ExitCode::from(EXIT_OK), "{}", String::from_utf8_lossy(&out.stderr));

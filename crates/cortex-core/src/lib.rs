@@ -73,7 +73,8 @@ pub mod ugate;
 pub mod yaml_lite;
 
 pub use adr_registry::{
-    ADR_LOCKFILE_SCHEMA_VERSION, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
+    ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT,
+    ADR_WARN_STALE_STATUS_PROSE, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
     AdrLintSeverity, AdrLockEntry, AdrLockfile, AdrRegistryError, MAX_ADR_FILE_BYTES,
     MAX_ADR_LOCKFILE_BYTES, audit_adr_lockfile_nofollow, decode_adr_utf8_bounded, is_valid_adr_uid,
     lint_adr_markdown, normalize_external_adr_to_provisional, read_adr_bytes_nofollow,
@@ -109,12 +110,14 @@ pub use ci_ast_diff::{
 
 pub use critic::{
     CortexPack, CriticDropReason, CriticEvaluationReport, CriticFilterOutcome, CriticFinding,
-    CriticPackError, DroppedCriticCandidate, MAX_ACTIVE_PACKS, MAX_PACK_FILE_BYTES,
-    MIN_CRITIC_CONFIDENCE, PackRule, RoutedPackSelection, SynthesizedCriticRuleDraft,
-    compute_pack_blake3_digest, enrich_steelman_with_packs, evaluate_chess_critic,
-    evaluate_chess_critic_for_namespace, filter_critic_candidates, glob_matches_path, load_pack_from_file_nofollow,
-    load_packs_from_dir_nofollow, parse_and_filter_candidates_json, parse_pack_str,
-    route_packs_for_context, synthesize_rule_drafts_from_findings, validate_critic_finding,
+    CriticPackError, DroppedCriticCandidate, MAX_ACTIVE_PACKS, MAX_FILE_GLOB_SCORE_PER_PACK,
+    MAX_FILE_TAG_SCORE_PER_PACK, MAX_PACK_FILE_BYTES, MIN_CRITIC_CONFIDENCE, PackRoutingOutcome,
+    PackRule, RoutedPackSelection, SynthesizedCriticRuleDraft, compute_pack_blake3_digest,
+    enrich_steelman_with_packs, enrich_steelman_with_packs_scoped, evaluate_chess_critic,
+    evaluate_chess_critic_for_namespace, filter_critic_candidates, glob_matches_path,
+    load_pack_from_file_nofollow, load_packs_from_dir_nofollow, parse_and_filter_candidates_json,
+    parse_pack_str, route_packs_for_context, route_packs_for_context_with_dropped,
+    synthesize_rule_drafts_from_findings, validate_critic_finding,
 };
 pub use db::{
     CodeContextSymbolHit, ConnectionPragmaState, DEFAULT_EVENTS_RETENTION_DAYS,
@@ -182,19 +185,29 @@ pub use ipc_auth::{
     verify_hello_handshake,
 };
 pub use maintainers::{
-    AdrSignedMetadata, CORTEX_SSHSIG_NAMESPACE, MAX_MAINTAINERS_TOML_BYTES, MaintainerEntry,
-    MaintainersRegistry, UNSATISFIABLE_QUORUM, adr_frontmatter_bound_digest,
-    canonical_adr_signing_payload, find_ancestor_maintainers_nofollow, sign_adr_ssh_keygen,
-    verify_adr_signature,
+    AdrSignatureAuditResult, AdrSignatureEntry, AdrSignedMetadata, ApprovalPolicy,
+    CORTEX_ADR_VETO_SSHSIG_NAMESPACE, CORTEX_HITL_REJECT_SSHSIG_NAMESPACE,
+    CORTEX_SSHSIG_NAMESPACE, DecisionScopeTarget, EffectiveApprovalPolicy, GovernanceVerdict,
+    MAX_ADR_SIGNATURES, MAX_APPROVAL_POLICIES, MAX_MAINTAINERS_TOML_BYTES, MAX_POLICY_LIST_ITEMS,
+    MaintainerEntry, MaintainersRegistry, SignatureDecision, UNSATISFIABLE_QUORUM,
+    adr_frontmatter_bound_digest, canonical_adr_signing_payload,
+    canonical_adr_veto_signing_payload, canonical_hitl_reject_signing_payload,
+    find_ancestor_maintainers_nofollow, globs_overlap, maintainer_scope_covers_target,
+    sign_adr_ssh_keygen, sign_adr_veto_sshsig, sign_hitl_reject_sshsig, verify_adr_signature,
+    verify_adr_signatures_against_policy, verify_adr_veto_sshsig, verify_hitl_reject_sshsig,
 };
 #[cfg(test)]
 pub use maintainers::{
-    TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX, format_test_ring_pubkey, sign_adr_test_ring,
+    TEST_RING_HITL_REJECT_SIG_PREFIX, TEST_RING_PUBKEY_PREFIX, TEST_RING_SIG_PREFIX,
+    TEST_RING_VETO_SIG_PREFIX, format_test_ring_pubkey, sign_adr_test_ring,
+    sign_adr_veto_test_ring, sign_hitl_reject_test_ring,
 };
 pub use md_sync::{
     AdrStampError, AdrStampOutcome, MarkdownFrontmatter, MdSyncResult, ParsedAdrDocument,
-    adr_frontmatter_signing_digest, parse_markdown_adr, stamp_staged_adr_files, sync_markdown_dir_readonly,
-    sync_markdown_file_readonly,
+    SupersedesAuthorizationContext, adr_frontmatter_signing_digest, compute_adr_body_blake3,
+    parse_markdown_adr, stamp_staged_adr_files, sync_markdown_dir_readonly,
+    sync_markdown_file_readonly, sync_supersedes_edges_authorized,
+    sync_supersedes_edges_idempotent,
 };
 pub use orchestrate_core::{
     DEFAULT_ORCHESTRATE_MAX_RETRIES, IgnoredFileFingerprint, IgnoredProtectedBaseline,
@@ -221,10 +234,13 @@ pub use path_globs::{
 };
 pub use policy_ratchet::{
     MAX_PERSONAL_PROFILE_BYTES, MAX_POLICY_CONTROLS_BYTES, MAX_POLICY_LOCK_BYTES,
-    POLICY_LOCK_FILENAME, POLICY_LOCK_SCHEMA_VERSION, PersonalProfile, PolicyControls,
-    PolicyLockfile, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
-    merge_personal_profile_into_constitution, merge_policy_ratchet, verify_policy_lock_nofollow,
-    write_policy_lock_nofollow,
+    POLICY_LOCK_FILENAME, POLICY_LOCK_LEGACY_SCHEMA_VERSION, POLICY_LOCK_SCHEMA_VERSION,
+    PersonalExpertiseOverlay, PersonalProfile, PolicyControls, PolicyLockfile, PolicyTemplateKind,
+    build_constitution_from_template, check_egress_allowed, check_required_axioms,
+    check_rule_severities, compute_policy_lock, effective_quorum_floor, egress_strictness_rank,
+    find_ancestor_policy_lock_nofollow, merge_personal_profile_into_constitution,
+    merge_policy_ratchet, rule_severity_rank, verify_legacy_v1_policy_lock_for_upgrade,
+    verify_policy_lock_nofollow, verify_policy_lock_str_canonical, write_policy_lock_nofollow,
 };
 pub use pr_benchmark::{
     DEFAULT_DISMISSED_SURVIVAL_DAYS, MAX_PR_BENCHMARK_JSON_BYTES, PrBenchmarkCase,
@@ -247,8 +263,11 @@ pub use rcu::{
 pub use relay_sync::{
     DEK_SHREDDED_ERR, E2EE_MAC_MISMATCH_ERR, EncryptedPayloadEnvelope, LOCAL_ONLY_EGRESS_FORBIDDEN,
     LocalDekKeyring, RelayApplyOutcome, RelayEventKind, RelayEventPayload, RelayEventSignature,
-    RelaySyncEvent, apply_relay_event_to_engine, build_redacted_tombstone_event,
-    canonical_relay_signing_payload, export_shareable_event_from_node, verify_relay_event_signatures,
+    RelaySyncEvent, apply_relay_event_to_engine, apply_relay_event_to_engine_at_with_policy,
+    apply_relay_event_to_engine_with_policy, build_redacted_tombstone_event,
+    canonical_relay_signing_payload, evaluate_relay_event_verdict, export_shareable_event_from_node,
+    sign_relay_event_veto_ssh_keygen, verify_relay_event_signatures,
+    verify_relay_event_signatures_partitioned,
 };
 pub use retrieval::{
     MAX_GRAPH_DEGREE, QUERY_LRU_CAPACITY, QueryLruCache, RRF_K, RecallNodeHit, RecallRequest,
@@ -918,7 +937,7 @@ impl CortexEngine {
         execute_socratic_explain(self.code_pool.as_ref(), &c, req)
     }
 
-    /// `cortex_steelman_challenge` enriched with up to `<= 2` routed `.cortex-pack` cartridges (`AC-04.1`).
+    /// `cortex_steelman_challenge` enriched with up to `<= 2` routed `.cortex-pack` cartridges (`AC-04.1`, `ADR-0003`).
     pub fn steelman_challenge_with_packs(
         &self,
         req: &SteelmanRequest<'_>,
@@ -927,7 +946,15 @@ impl CortexEngine {
     ) -> rusqlite::Result<SteelmanChallengeResponse> {
         let mut resp = self.steelman_challenge(req)?;
         let c = self.constitution.load_full();
-        enrich_steelman_with_packs(&mut resp, packs, self.code_pool.as_ref(), &c, changed_files)?;
+        enrich_steelman_with_packs_scoped(
+            &mut resp,
+            packs,
+            self.code_pool.as_ref(),
+            &c,
+            changed_files,
+            req.namespace,
+            req.egress_mode,
+        )?;
         Ok(resp)
     }
 

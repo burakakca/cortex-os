@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::adr_registry::{
-    AdrLintReport, AdrRegistryError, is_valid_adr_uid, lint_adr_markdown,
+    AdrLintReport, AdrLintSeverity, AdrRegistryError, is_valid_adr_uid, lint_adr_markdown,
     normalize_external_adr_to_provisional, write_adr_bytes_atomic_nofollow,
 };
 use crate::ast_synthesis::{
@@ -458,7 +458,9 @@ pub fn verify_rule_pack_with_policy(
             errors.push(format!("ADR `{}` frontmatter uid != manifest uid `{}`", adr.filename, adr.uid));
         }
         for finding in &rep.findings {
-            if finding.code != "UNAPPROVED_EPISTEMIC_STATUS" {
+            if finding.severity == AdrLintSeverity::Error
+                && finding.code != "UNAPPROVED_EPISTEMIC_STATUS"
+            {
                 errors.push(format!("[{}] {}", finding.code, finding.message));
             }
         }

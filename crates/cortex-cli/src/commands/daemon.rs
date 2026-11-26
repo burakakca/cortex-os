@@ -65,22 +65,7 @@ pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>)
             }
         }
         if report.exit_code == EXIT_OK {
-            println!(
-                "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, doc12_access_grants={}, heavy_inits={})",
-                report.version,
-                report.schema_version,
-                report.profile,
-                report.ast_grep,
-                report.fail_closed_egress,
-                report.doc08_antigravity_plugin,
-                report.doc08_opencode,
-                report.doc08_pi,
-                report.doc09_mcp_scan,
-                report.doc10_template_drift,
-                report.doc11_path_shadowing,
-                report.doc12_access_grants,
-                report.heavy_inits
-            );
+            println!("{}", report.format_ok_summary_line());
         } else if let Some(ref msg) = report.error_message {
             eprintln!("cortex doctor: FAILED — {msg}");
         }

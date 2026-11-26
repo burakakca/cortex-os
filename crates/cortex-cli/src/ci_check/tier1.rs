@@ -422,10 +422,23 @@ pub fn evaluate_tier1_snapshot_ast_diff(
         &resolved_tree,
         &diff_entries,
     );
+    let mut diff_cfg = Tier1AstDiffConfig::default();
+    if let Some(lock) = cortex_core::verify_policy_lock_nofollow(workspace)? {
+        let ec = &lock.effective_controls;
+        diff_cfg.min_ast_nodes = diff_cfg.min_ast_nodes.max(ec.min_ast_nodes).max(1);
+        diff_cfg.min_normalized_tokens = diff_cfg
+            .min_normalized_tokens
+            .max(ec.min_normalized_tokens)
+            .max(1);
+        diff_cfg.max_fanout_files = diff_cfg
+            .max_fanout_files
+            .min(ec.max_fanout_files.max(1))
+            .max(1);
+    }
     let mut out = reconcile_tier1_ast_diff_parallel(
         &changed_files,
         &ast_rules,
-        &Tier1AstDiffConfig::default(),
+        &diff_cfg,
     );
     out.blocking_violations.extend(unscannable_violations);
     Ok(out)

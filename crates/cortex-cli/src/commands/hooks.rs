@@ -4,8 +4,9 @@
 #![forbid(unsafe_code)]
 
 pub use super::hooks_common::{
-    extract_hook_compaction_epoch, extract_hook_session_id, extract_verified_hook_session_id,
-    fetch_hook_recall_xml, fetch_hook_recall_xml_with_epoch,
+    extract_hook_active_paths, extract_hook_compaction_epoch, extract_hook_session_id,
+    extract_verified_hook_session_id, fetch_hook_recall_xml, fetch_hook_recall_xml_with_epoch,
+    fetch_hook_recall_xml_with_epoch_and_paths,
 };
 pub use super::hooks_ext::{run_hook_cursor_cli, run_hook_opencode_cli, run_hook_pi_cli};
 
@@ -47,6 +48,16 @@ fn agy_workspace_from_payload(payload: &Value) -> Option<PathBuf> {
     effective_hook_workspace(stdin_cwd, &ws_paths).map(Path::to_path_buf)
 }
 
+/// Minimal Antigravity `PreToolUse` JSON wire envelope (`DF-01`): Antigravity's strict
+/// `protojson` unmarshaler rejects extra top-level fields (`rule_id`, `matched_token`), while
+/// `reason` already embeds `[rule=<rule_id>]` for full diagnostics.
+#[derive(serde::Serialize)]
+struct AntigravityPreToolWireDecision {
+    decision: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
 pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
     if args.self_test {
         return emit_self_test_result("hook-agy", run_hook_agy_self_test(), heavy_gate);
@@ -56,7 +67,13 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
         Some(HookAgyEvent::PreToolUse) => emit_pre_tool_decision(
             heavy_gate,
             "{\"decision\":\"deny\"}",
-            evaluate_antigravity_pre_tool_strict,
+            |payload, fallback_ws, home| {
+                let dec = evaluate_antigravity_pre_tool_strict(payload, fallback_ws, home);
+                AntigravityPreToolWireDecision {
+                    decision: dec.decision,
+                    reason: dec.reason,
+                }
+            },
         ),
         Some(HookAgyEvent::PreInvocation) => run_pre_invocation_flow(
             heavy_gate,

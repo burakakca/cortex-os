@@ -7,18 +7,23 @@ use crate::db::{self, SqlitePool};
 use crate::exocortex::Constitution;
 use crate::ipc_auth::{constant_time_eq, validate_scip_relative_path};
 use crate::maintainers::{
-    AdrSignedMetadata, adr_frontmatter_bound_digest, find_ancestor_maintainers_nofollow,
-    verify_adr_signature,
+    AdrSignatureEntry, AdrSignedMetadata, DecisionScopeTarget, MaintainersRegistry,
+    SignatureDecision, adr_frontmatter_bound_digest, find_ancestor_maintainers_nofollow,
+    verify_adr_signatures_against_policy,
+};
+use crate::path_globs::extract_path_globs_from_text;
+use crate::policy_ratchet::{
+    PolicyLockfile, effective_quorum_floor, find_ancestor_policy_lock_nofollow,
 };
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::retrieval::generate_csprng_nonce_hex;
 use crate::schema::{
-    EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
-    StageStatus,
+    EdgeRelation, EpistemicStatus, HitlAction, NewEdge, NewNode, NodeRecord, NodeType,
+    Reversibility, Sensitivity, StageStatus,
 };
 use crate::tensor::{Embedder, active_quant_profile_id};
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
@@ -27,6 +32,31 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 const MAX_MARKDOWN_ADR_BYTES: usize = 1024 * 1024; // 1 MiB safety cap
+
+fn deserialize_string_or_vec<'de, D>(deserializer: D) -> Result<Vec<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum OneOrMany {
+        One(String),
+        Many(Vec<String>),
+        Null,
+    }
+    match Option::<OneOrMany>::deserialize(deserializer)? {
+        None | Some(OneOrMany::Null) => Ok(Vec::new()),
+        Some(OneOrMany::One(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(Vec::new())
+            } else {
+                Ok(vec![t.to_string()])
+            }
+        }
+        Some(OneOrMany::Many(v)) => Ok(v),
+    }
+}
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MarkdownFrontmatter {
@@ -56,6 +86,14 @@ pub struct MarkdownFrontmatter {
     pub cortex_sig: Option<String>,
     #[serde(default)]
     pub cortex_signer: Option<String>,
+    #[serde(default)]
+    pub cortex_sigs: Vec<AdrSignatureEntry>,
+    #[serde(default)]
+    pub path_globs: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub risk_tags: Vec<String>,
+    #[serde(default, deserialize_with = "deserialize_string_or_vec")]
+    pub supersedes: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -217,15 +255,425 @@ pub struct MdSyncResult {
 }
 
 /// Digest a maintainer `cortex_sig` must cover: the body `stamped_blake3` bound to the ADR's
-/// `title`, `node_type`, `reversibility`, and `sensitivity` frontmatter.
+/// `title`, `node_type`, `reversibility`, `sensitivity`, and (when non-empty) `path_globs` frontmatter.
 pub fn adr_frontmatter_signing_digest(fm: &MarkdownFrontmatter, stamped_blake3: &str) -> String {
     let meta = AdrSignedMetadata {
         title: fm.title.as_deref().map(str::trim).unwrap_or(""),
         node_type: fm.node_type.map(|t| t.as_str()).unwrap_or(""),
         reversibility: fm.reversibility.map(|r| r.as_str()).unwrap_or(""),
         sensitivity: fm.sensitivity.map(|s| s.as_str()).unwrap_or(""),
+        path_globs: &fm.path_globs,
+        risk_tags: &fm.risk_tags,
+        supersedes: &fm.supersedes,
     };
     adr_frontmatter_bound_digest(stamped_blake3, &meta)
+}
+
+fn query_crypto_hitl_approvals_for_node(
+    conn: &rusqlite::Connection,
+    existing: &NodeRecord,
+) -> rusqlite::Result<(Vec<String>, Vec<String>)> {
+    let mut approvers = BTreeSet::new();
+    let mut vetoers = BTreeSet::new();
+
+    match existing.epistemic_status {
+        EpistemicStatus::Provisional => {
+            let mut stmt = conn.prepare(
+                "SELECT a.reviewer_id, a.channel
+                 FROM pending_hitl_mutations m
+                 JOIN hitl_approvals a ON a.mutation_id = m.mutation_id
+                 WHERE m.target_uid = ?1
+                   AND m.target_rev_seq = ?2
+                   AND m.status = 'APPROVED'
+                   AND m.requested_action = 'PROMOTE_TEACH_RULE'",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![existing.uid, existing.rev_seq], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rev, ch) = row?;
+                if matches!(ch.as_str(), "maintainer_sshsig" | "webauthn_verified") {
+                    approvers.insert(rev);
+                } else if matches!(ch.as_str(), "maintainer_veto_sshsig" | "webauthn_veto") {
+                    vetoers.insert(rev);
+                }
+            }
+        }
+        EpistemicStatus::HumanVerified => {
+            let mut stmt = conn.prepare(
+                "SELECT a.reviewer_id, a.channel
+                 FROM hitl_approvals a
+                 WHERE (
+                     a.mutation_id = 'INSERT:' || ?1
+                     OR a.mutation_id IN (
+                         SELECT m.mutation_id
+                         FROM pending_hitl_mutations m
+                         WHERE m.target_uid = ?1
+                           AND m.status = 'APPROVED'
+                           AND m.requested_action = 'PROMOTE_TEACH_RULE'
+                     )
+                 )",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![existing.uid], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (rev, ch) = row?;
+                if matches!(ch.as_str(), "maintainer_sshsig" | "webauthn_verified") {
+                    approvers.insert(rev);
+                } else if matches!(ch.as_str(), "maintainer_veto_sshsig" | "webauthn_veto") {
+                    vetoers.insert(rev);
+                }
+            }
+        }
+        EpistemicStatus::Constitutional => {}
+    }
+
+    Ok((approvers.into_iter().collect(), vetoers.into_iter().collect()))
+}
+
+fn find_signature_for_signer<'a>(
+    fm: &'a MarkdownFrontmatter,
+    signer_id: &str,
+) -> Option<&'a str> {
+    if let Some(entry) = fm.cortex_sigs.iter().find(|e| {
+        e.decision == SignatureDecision::Approve
+            && e.signer.trim() == signer_id
+            && !e.sig.trim().is_empty()
+    }) {
+        return Some(entry.sig.trim());
+    }
+    fm.cortex_sig
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+}
+
+/// Governance authorization context for [`sync_supersedes_edges_authorized`].
+#[derive(Debug, Clone, Copy)]
+pub struct SupersedesAuthorizationContext<'a> {
+    pub maintainers: Option<&'a MaintainersRegistry>,
+    pub policy_lock: Option<&'a PolicyLockfile>,
+    pub verified_approvers: &'a [String],
+    pub verified_vetoers: &'a [String],
+    pub src_path_globs: &'a [String],
+    pub src_risk_tags: &'a [String],
+    pub now_iso: &'a str,
+}
+
+fn clean_inline_yaml_token(raw: &str) -> Option<String> {
+    let t = raw.trim();
+    if t.is_empty() {
+        return None;
+    }
+    let unquoted = if (t.starts_with('"') && t.ends_with('"') && t.len() >= 2)
+        || (t.starts_with('\'') && t.ends_with('\'') && t.len() >= 2)
+    {
+        t[1..t.len() - 1].trim()
+    } else {
+        t
+    };
+    if unquoted.is_empty() || matches!(unquoted, "null" | "~" | "[]" | "{}") {
+        None
+    } else {
+        Some(unquoted.to_string())
+    }
+}
+
+fn push_unique_ci(out: &mut Vec<String>, candidate: &str) {
+    if let Some(clean) = clean_inline_yaml_token(candidate)
+        && !out.iter().any(|existing| existing.eq_ignore_ascii_case(&clean))
+    {
+        out.push(clean);
+    }
+}
+
+fn extract_risk_tags_from_node_body(body: &str) -> Vec<String> {
+    let mut tags = Vec::new();
+    let mut in_block = false;
+    for raw_line in body.lines() {
+        let trimmed = raw_line.trim();
+        if in_block {
+            if let Some(item) = trimmed.strip_prefix("- ") {
+                push_unique_ci(&mut tags, item);
+                continue;
+            }
+            if !trimmed.is_empty() && !trimmed.starts_with('#') {
+                in_block = false;
+            }
+        }
+        let Some(rest) = trimmed.strip_prefix("risk_tags:") else {
+            continue;
+        };
+        let val = rest.trim();
+        if val.is_empty() {
+            in_block = true;
+            continue;
+        }
+        if let Some(inner) = val.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            for item in inner.split(',') {
+                push_unique_ci(&mut tags, item);
+            }
+        } else {
+            push_unique_ci(&mut tags, val);
+        }
+    }
+    tags
+}
+
+fn eval_single_node_supersedes_authority(
+    node: &NodeRecord,
+    extra_path_globs: &[String],
+    extra_risk_tags: &[String],
+    auth: &SupersedesAuthorizationContext<'_>,
+) -> bool {
+    let body_globs = extract_path_globs_from_text(&node.body);
+    // Keep `globs` empty whenever `node.body` is unscoped so repo-wide/global scope cannot be narrowed.
+    let mut globs: Vec<String> = Vec::new();
+    if !body_globs.is_empty() {
+        for g in body_globs.iter().chain(extra_path_globs.iter()) {
+            let t = g.trim();
+            if !t.is_empty() && !globs.iter().any(|existing| existing == t) {
+                globs.push(t.to_string());
+            }
+        }
+    }
+
+    let body_tags = extract_risk_tags_from_node_body(&node.body);
+    let mut risk_tags: Vec<String> = Vec::new();
+    for tag in body_tags.iter().chain(extra_risk_tags.iter()) {
+        let t = tag.trim();
+        if !t.is_empty()
+            && !risk_tags
+                .iter()
+                .any(|existing| existing.eq_ignore_ascii_case(t))
+        {
+            risk_tags.push(t.to_string());
+        }
+    }
+
+    let is_constitutional =
+        node.epistemic_status == EpistemicStatus::Constitutional || node.node_type == NodeType::Axiom;
+    let is_high_risk = node.reversibility == Reversibility::OneWayDoor || is_constitutional;
+    let lock_floor = auth
+        .policy_lock
+        .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
+        .unwrap_or(1);
+
+    if let Some(reg) = auth.maintainers {
+        let target = DecisionScopeTarget {
+            path_globs: &globs,
+            risk_tags: &risk_tags,
+            is_high_risk,
+            is_constitutional,
+        };
+        reg.evaluate_decision_signatures(
+            &target,
+            lock_floor,
+            auth.now_iso,
+            auth.verified_approvers,
+            auth.verified_vetoers,
+        )
+        .is_approved()
+    } else {
+        lock_floor <= 1
+    }
+}
+
+fn is_supersedes_edge_authorized_for_pair(
+    src_node: &NodeRecord,
+    dst_node: &NodeRecord,
+    auth: &SupersedesAuthorizationContext<'_>,
+) -> bool {
+    // Enforce cross-domain RBAC conjunction: BOTH `src_node` AND `dst_node` must independently
+    // satisfy their full domain scopes, quorum, `required_roles`, `veto_roles`, `NodeType::Axiom`
+    // high-risk rules, and `policy.lock.json` floor. This blocks single-domain privilege escalation
+    // (e.g. a UI maintainer superseding an auth/security ADR) while still permitting legitimate
+    // cross-domain co-signing by domain-scoped maintainers.
+    eval_single_node_supersedes_authority(src_node, auth.src_path_globs, auth.src_risk_tags, auth)
+        && eval_single_node_supersedes_authority(dst_node, &[], &[], auth)
+}
+
+/// Idempotently create `EdgeRelation::Supersedes` edges from a verified, active ADR node to each
+/// target UID in `supersedes` within the same namespace (`DF-08`), enforcing cross-domain RBAC
+/// against the `src_node ∪ dst_node` union target (`ADR-0004`).
+///
+/// For each target `dst_node`, verifies `auth.verified_approvers` / `auth.verified_vetoers`
+/// against `src_node ∪ dst_node` (`path_globs`, `risk_tags`, `NodeType::Axiom`, `OneWayDoor`,
+/// `Constitutional`, and `policy.lock.json` floor) and fails closed (skips the edge) whenever
+/// the union policy is not satisfied.
+pub fn sync_supersedes_edges_authorized(
+    conn: &rusqlite::Connection,
+    rcu: &RcuIndex,
+    src_node: &NodeRecord,
+    supersedes: &[String],
+    auth: &SupersedesAuthorizationContext<'_>,
+) -> rusqlite::Result<usize> {
+    if !matches!(
+        src_node.epistemic_status,
+        EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
+    ) || src_node.stage_status != StageStatus::Active
+    {
+        return Ok(0);
+    }
+
+    let targets: BTreeSet<String> = supersedes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != src_node.uid)
+        .map(ToOwned::to_owned)
+        .collect();
+    if targets.is_empty() {
+        return Ok(0);
+    }
+
+    let edge_ts = if auth.now_iso.trim().is_empty() {
+        src_node.valid_from.as_str()
+    } else {
+        auth.now_iso.trim()
+    };
+
+    let mut inserted_count = 0usize;
+    for dst_uid in targets {
+        let Some(dst_node) = db::get_node_by_uid(conn, &dst_uid)? else {
+            continue;
+        };
+        if dst_node.namespace != src_node.namespace {
+            continue;
+        }
+        if !is_supersedes_edge_authorized_for_pair(src_node, &dst_node, auth) {
+            continue;
+        }
+        let edge_id = format!("EDGE-SUPERSEDES-{}-{dst_uid}", src_node.uid);
+        if db::get_edge_by_id(conn, &edge_id)?.is_some() {
+            continue;
+        }
+        let already_active: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM edges
+                WHERE src_uid = ?1 AND dst_uid = ?2
+                  AND relation = 'SUPERSEDES'
+                  AND stage_status = 'ACTIVE'
+            )",
+            rusqlite::params![src_node.uid, dst_uid],
+            |r| r.get(0),
+        )?;
+        if already_active {
+            continue;
+        }
+        let edge_rec = db::insert_edge(
+            conn,
+            &NewEdge {
+                edge_id,
+                src_uid: src_node.uid.clone(),
+                dst_uid,
+                relation: EdgeRelation::Supersedes,
+                weight: 1.0,
+                stage_status: StageStatus::Active,
+                valid_from: edge_ts.to_string(),
+                updated_at: edge_ts.to_string(),
+            },
+        )?;
+        rcu.apply_edge_mutation(&edge_rec);
+        inserted_count += 1;
+    }
+
+    Ok(inserted_count)
+}
+
+/// Idempotently create `EdgeRelation::Supersedes` edges from a verified, active ADR node to each
+/// target UID in `supersedes` within the same namespace (`DF-08`), updating both SQLite and `RcuIndex`.
+/// Skips unverified/non-active sources, self-loops, missing target nodes, cross-namespace targets,
+/// and already-existing `SUPERSEDES` edges.
+pub fn sync_supersedes_edges_idempotent(
+    conn: &rusqlite::Connection,
+    rcu: &RcuIndex,
+    src_node: &NodeRecord,
+    supersedes: &[String],
+    now_iso: &str,
+) -> rusqlite::Result<usize> {
+    if !matches!(
+        src_node.epistemic_status,
+        EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
+    ) || src_node.stage_status != StageStatus::Active
+    {
+        return Ok(0);
+    }
+
+    let targets: BTreeSet<String> = supersedes
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != src_node.uid)
+        .map(ToOwned::to_owned)
+        .collect();
+    if targets.is_empty() {
+        return Ok(0);
+    }
+
+    let edge_ts = if now_iso.trim().is_empty() {
+        src_node.valid_from.as_str()
+    } else {
+        now_iso.trim()
+    };
+
+    let mut inserted_count = 0usize;
+    for dst_uid in targets {
+        let Some(dst_node) = db::get_node_by_uid(conn, &dst_uid)? else {
+            continue;
+        };
+        if dst_node.namespace != src_node.namespace {
+            continue;
+        }
+        let edge_id = format!("EDGE-SUPERSEDES-{}-{dst_uid}", src_node.uid);
+        if db::get_edge_by_id(conn, &edge_id)?.is_some() {
+            continue;
+        }
+        let already_active: bool = conn.query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM edges
+                WHERE src_uid = ?1 AND dst_uid = ?2
+                  AND relation = 'SUPERSEDES'
+                  AND stage_status = 'ACTIVE'
+            )",
+            rusqlite::params![src_node.uid, dst_uid],
+            |r| r.get(0),
+        )?;
+        if already_active {
+            continue;
+        }
+        let edge_rec = db::insert_edge(
+            conn,
+            &NewEdge {
+                edge_id,
+                src_uid: src_node.uid.clone(),
+                dst_uid,
+                relation: EdgeRelation::Supersedes,
+                weight: 1.0,
+                stage_status: StageStatus::Active,
+                valid_from: edge_ts.to_string(),
+                updated_at: edge_ts.to_string(),
+            },
+        )?;
+        rcu.apply_edge_mutation(&edge_rec);
+        inserted_count += 1;
+    }
+
+    Ok(inserted_count)
+}
+
+fn format_canonical_path_globs_header(globs: &[String]) -> Option<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for g in globs {
+        let t = g.trim();
+        if !t.is_empty() && !clean.iter().any(|existing| existing == t) {
+            clean.push(t.to_string());
+        }
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = clean.iter().map(|g| yaml_quote_string(g)).collect();
+    Some(format!("path_globs: [{}]", items.join(", ")))
 }
 
 /// Dirty-buffer safe one-way `.md` ingestion (`AC-02.3`, §4.5):
@@ -241,6 +689,38 @@ pub fn sync_markdown_file_readonly(
     embedder: &dyn Embedder,
     now_iso: &str,
 ) -> anyhow::Result<MdSyncResult> {
+    let (res, _) = sync_markdown_file_readonly_inner(
+        md_path,
+        namespace,
+        constitution,
+        cortex_pool,
+        rcu,
+        embedder,
+        now_iso,
+    )?;
+    Ok(res)
+}
+
+struct DeferredSupersedesSync {
+    node: NodeRecord,
+    supersedes: Vec<String>,
+    maintainers: Option<MaintainersRegistry>,
+    policy_lock: Option<PolicyLockfile>,
+    verified_approvers: Vec<String>,
+    verified_vetoers: Vec<String>,
+    src_path_globs: Vec<String>,
+    src_risk_tags: Vec<String>,
+}
+
+fn sync_markdown_file_readonly_inner(
+    md_path: &Path,
+    namespace: &str,
+    constitution: &Constitution,
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    now_iso: &str,
+) -> anyhow::Result<(MdSyncResult, Option<DeferredSupersedesSync>)> {
     let raw_md = read_markdown_readonly_nofollow(md_path)?;
     let parsed = parse_markdown_adr(&raw_md).map_err(anyhow::Error::msg)?;
     let fm = parsed.frontmatter;
@@ -254,10 +734,29 @@ pub fn sync_markdown_file_readonly(
         .unwrap_or_else(|| derive_fallback_uid_from_path(md_path));
 
     let parsed_body_trimmed = parsed.body.trim().to_string();
-    let body = if parsed.body.is_empty() {
+    let raw_body = if parsed.body.is_empty() {
         fm.title.clone().unwrap_or_else(|| uid.clone())
     } else {
         parsed.body
+    };
+    // Preserve YAML frontmatter `path_globs` inside stored `nodes.body` when not already present
+    // in the Markdown body so `path_globs::apply_path_globs_filter_and_boost` can scope/boost
+    // frontmatter-scoped ADRs during `recall_context` (`ADR-0003`).
+    let frontmatter_globs = if !fm.path_globs.is_empty() {
+        fm.path_globs.clone()
+    } else {
+        parsed
+            .raw_frontmatter_yaml
+            .as_deref()
+            .map(extract_path_globs_from_text)
+            .unwrap_or_default()
+    };
+    let body = if extract_path_globs_from_text(&raw_body).is_empty()
+        && let Some(header) = format_canonical_path_globs_header(&frontmatter_globs)
+    {
+        format!("{header}\n{raw_body}")
+    } else {
+        raw_body
     };
     let title = fm
         .title
@@ -288,9 +787,16 @@ pub fn sync_markdown_file_readonly(
             namespace
         );
     }
+    let is_constitutional = claimed == EpistemicStatus::Constitutional
+        || existing_opt
+            .as_ref()
+            .is_some_and(|ex| ex.epistemic_status == EpistemicStatus::Constitutional);
     let is_high_risk = fm.reversibility == Some(Reversibility::OneWayDoor)
+        || fm.node_type == Some(NodeType::Axiom)
+        || is_constitutional
         || existing_opt.as_ref().is_some_and(|ex| {
             ex.reversibility == Reversibility::OneWayDoor
+                || ex.node_type == NodeType::Axiom
                 || ex.epistemic_status == EpistemicStatus::Constitutional
         });
     let has_approved_hitl_for_content = existing_opt.as_ref().is_some_and(|ex| {
@@ -305,19 +811,49 @@ pub fn sync_markdown_file_readonly(
         .iter()
         .any(|ax| ax.id == uid && ax.statement.trim() == body.trim());
 
-    let verified_signer: Option<String> = if claimed == EpistemicStatus::HumanVerified {
+    let mut verified_approvers: BTreeSet<String> = BTreeSet::new();
+    let mut verified_vetoers: BTreeSet<String> = BTreeSet::new();
+    let mut adr_vetoed = false;
+    let mut hitl_allows_promotion = false;
+    let mut policy_lock_for_file: Option<PolicyLockfile> = None;
+    let mut maintainers_for_file: Option<MaintainersRegistry> = None;
+
+    if claimed == EpistemicStatus::HumanVerified || !fm.supersedes.is_empty() {
+        policy_lock_for_file = match find_ancestor_policy_lock_nofollow(md_path) {
+            Ok(lock) => lock,
+            Err(msg) => anyhow::bail!("{msg}"),
+        };
+        maintainers_for_file = find_ancestor_maintainers_nofollow(md_path)?;
+    }
+
+    if claimed == EpistemicStatus::HumanVerified {
+        let lock_quorum_floor = policy_lock_for_file
+            .as_ref()
+            .map(|lock| effective_quorum_floor(&lock.effective_controls, is_high_risk))
+            .unwrap_or(1);
+        let maintainers_opt = maintainers_for_file.as_ref();
+        let scope_target = DecisionScopeTarget {
+            path_globs: &frontmatter_globs,
+            risk_tags: &fm.risk_tags,
+            is_high_risk,
+            is_constitutional,
+        };
+
         let stamp_opt = fm
             .stamped_blake3
             .as_deref()
             .or(fm.cortex_stamp.as_deref())
             .map(str::trim)
             .filter(|s| !s.is_empty());
-        let sig_opt = fm
+        let has_any_sig = fm
             .cortex_sig
             .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
-        if let (Some(stamp_hex), Some(sig_str)) = (stamp_opt, sig_opt) {
+            .is_some_and(|s| !s.trim().is_empty())
+            || !fm.cortex_sigs.is_empty();
+
+        if let (Some(reg), Some(stamp_hex)) = (maintainers_opt, stamp_opt)
+            && has_any_sig
+        {
             let raw_body_trimmed_start =
                 raw_body_after_frontmatter(&raw_md).trim_start_matches(['\r', '\n']);
             let raw_body_trimmed_nl = raw_body_trimmed_start.trim_end_matches(['\r', '\n']);
@@ -335,39 +871,65 @@ pub fn sync_markdown_file_readonly(
                 || constant_time_eq(stripped_nl_blake3.as_bytes(), stamp_lower.as_bytes())
                 || constant_time_eq(trimmed_blake3.as_bytes(), stamp_lower.as_bytes());
             if hash_matches {
-                if let Some(reg) = find_ancestor_maintainers_nofollow(md_path)? {
-                    // `#13`: Always verify revocation cutoff against trusted `now_iso`,
-                    // NEVER untrusted YAML frontmatter `stamped_at` or `valid_from`.
-                    // The signature covers the body digest AND security-relevant frontmatter.
-                    let bound = adr_frontmatter_signing_digest(&fm, &stamp_lower);
-                    // A single `cortex_sig` is one approval: it only satisfies 1-of-N.
-                    let required = reg.effective_quorum(is_high_risk, now_iso);
-                    verify_adr_signature(
-                        &reg,
-                        &uid,
-                        &bound,
-                        sig_str,
-                        fm.cortex_signer.as_deref(),
-                        now_iso,
-                    )
-                    .filter(|_| required <= 1)
-                } else {
-                    None
+                // `#13`: Always verify revocation cutoff against trusted `now_iso`,
+                // NEVER untrusted YAML frontmatter `stamped_at` or `valid_from`.
+                // Signatures cover the body digest AND security-relevant frontmatter
+                // (including conditional `path_globs`, `risk_tags`, and `supersedes`).
+                let bound = adr_frontmatter_signing_digest(&fm, &stamp_lower);
+                let audit = verify_adr_signatures_against_policy(
+                    reg,
+                    &uid,
+                    &bound,
+                    fm.cortex_sig.as_deref(),
+                    fm.cortex_signer.as_deref(),
+                    &fm.cortex_sigs,
+                    &scope_target,
+                    lock_quorum_floor,
+                    now_iso,
+                );
+                verified_vetoers = audit.verified_vetoers;
+                if audit.verdict.is_vetoed() {
+                    adr_vetoed = true;
+                } else if audit.verdict.is_approved() {
+                    verified_approvers = audit.verified_approvers;
                 }
-            } else {
-                None
             }
-        } else {
-            None
         }
-    } else {
-        None
-    };
+
+        // Uniform quorum-1 / unsigned-TTY closure (`ADR-0004` Section 3):
+        // - When `_genesis/maintainers.toml` is PRESENT: unsigned `/dev/tty` (`tty_pin_verified` /
+        //   `local_human_tty`) NEVER authorizes promotion (even at quorum 1). Existing SQLite HITL
+        //   lineage only satisfies promotion if backed by cryptographic maintainer approvals
+        //   passing the unified policy evaluator (and never if the ADR carries a verified veto).
+        // - When `_genesis/maintainers.toml` is ABSENT (solo dev): local HITL approval is
+        //   permitted iff `policy.lock.json` quorum floor <= 1.
+        if !adr_vetoed && has_approved_hitl_for_content {
+            match maintainers_opt {
+                None => {
+                    hitl_allows_promotion = lock_quorum_floor <= 1;
+                }
+                Some(reg) => {
+                    if let Some(ex) = existing_opt.as_ref() {
+                        let (hitl_approvers, hitl_vetoers) =
+                            query_crypto_hitl_approvals_for_node(&conn, ex)?;
+                        let hitl_verdict = reg.evaluate_decision_signatures(
+                            &scope_target,
+                            lock_quorum_floor,
+                            now_iso,
+                            &hitl_approvers,
+                            &hitl_vetoers,
+                        );
+                        hitl_allows_promotion = hitl_verdict.is_approved();
+                    }
+                }
+            }
+        }
+    }
 
     let (effective, downgraded) = match claimed {
         EpistemicStatus::Provisional => (EpistemicStatus::Provisional, false),
         EpistemicStatus::HumanVerified => {
-            if verified_signer.is_some() || has_approved_hitl_for_content {
+            if !adr_vetoed && (!verified_approvers.is_empty() || hitl_allows_promotion) {
                 (EpistemicStatus::HumanVerified, false)
             } else {
                 (EpistemicStatus::Provisional, true)
@@ -403,9 +965,15 @@ pub fn sync_markdown_file_readonly(
             && effective == EpistemicStatus::HumanVerified
             && let Some(ts) = promo_ts
         {
-            if let Some(ref signer_id) = verified_signer {
+            if !verified_approvers.is_empty() {
                 // `#16`: Record + approve `PROMOTE_TEACH_RULE` at `existing.rev_seq` atomically
-                // inside a transaction before promoting `PROVISIONAL -> HUMAN_VERIFIED`.
+                // inside a transaction before promoting `PROVISIONAL -> HUMAN_VERIFIED`, recording
+                // EVERY verified maintainer signature in `hitl_approvals` (`ADR-0004`).
+                let primary_signer = verified_approvers
+                    .iter()
+                    .next()
+                    .expect("non-empty verified_approvers")
+                    .as_str();
                 let nonce = generate_csprng_nonce_hex()?;
                 let mutation_id = format!("HITL-MDSYNC-{}", &nonce[..12]);
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -415,19 +983,22 @@ pub fn sync_markdown_file_readonly(
                     &uid,
                     existing.rev_seq,
                     HitlAction::PromoteTeachRule,
-                    signer_id,
-                    "md_sync verified maintainer signature",
+                    primary_signer,
+                    "md_sync verified maintainer signature(s)",
                     ts,
                 )?;
                 db::approve_hitl_mutation(&tx, &mutation_id, ts)?;
-                db::record_hitl_approval(
-                    &tx,
-                    &mutation_id,
-                    signer_id,
-                    "maintainer_sshsig",
-                    fm.cortex_sig.as_deref(),
-                    ts,
-                )?;
+                for signer_id in &verified_approvers {
+                    let sig_ref = find_signature_for_signer(&fm, signer_id);
+                    db::record_hitl_approval(
+                        &tx,
+                        &mutation_id,
+                        signer_id,
+                        "maintainer_sshsig",
+                        sig_ref,
+                        ts,
+                    )?;
+                }
                 tx.execute(
                     "UPDATE nodes
                      SET title = ?2, body = ?3, epistemic_status = 'HUMAN_VERIFIED',
@@ -504,12 +1075,72 @@ pub fn sync_markdown_file_readonly(
         inserted
     };
 
-    Ok(MdSyncResult {
-        node: node_rec,
-        claimed_epistemic_status: claimed,
-        effective_epistemic_status: effective,
-        downgraded_to_provisional: downgraded,
-    })
+    // Only propagate frontmatter `supersedes:` edges when THIS `.md` file itself is authorized
+    // (`!downgraded`, `effective` verified, and when `maintainers.toml` is active, verified by
+    // cryptographic `.md` signatures covering `fm.supersedes` — never via stale SQLite HITL
+    // lineage or an unsigned/forged/vetoed `.md` file).
+    let supersedes_authorized = !fm.supersedes.is_empty()
+        && !downgraded
+        && !adr_vetoed
+        && matches!(
+            effective,
+            EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
+        )
+        && matches!(
+            node_rec.epistemic_status,
+            EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
+        )
+        && node_rec.stage_status == StageStatus::Active
+        && (maintainers_for_file.is_none()
+            || !verified_approvers.is_empty()
+            || (effective == EpistemicStatus::Constitutional && has_locked_constitution_anchor));
+
+    let verified_approvers_vec: Vec<String> = verified_approvers.into_iter().collect();
+    let verified_vetoers_vec: Vec<String> = verified_vetoers.into_iter().collect();
+
+    if supersedes_authorized {
+        let auth_ctx = SupersedesAuthorizationContext {
+            maintainers: maintainers_for_file.as_ref(),
+            policy_lock: policy_lock_for_file.as_ref(),
+            verified_approvers: &verified_approvers_vec,
+            verified_vetoers: &verified_vetoers_vec,
+            src_path_globs: &frontmatter_globs,
+            src_risk_tags: &fm.risk_tags,
+            now_iso,
+        };
+        let _ = sync_supersedes_edges_authorized(
+            &conn,
+            rcu,
+            &node_rec,
+            &fm.supersedes,
+            &auth_ctx,
+        )?;
+    }
+
+    let deferred = if supersedes_authorized {
+        Some(DeferredSupersedesSync {
+            node: node_rec.clone(),
+            supersedes: fm.supersedes,
+            maintainers: maintainers_for_file,
+            policy_lock: policy_lock_for_file,
+            verified_approvers: verified_approvers_vec,
+            verified_vetoers: verified_vetoers_vec,
+            src_path_globs: frontmatter_globs,
+            src_risk_tags: fm.risk_tags,
+        })
+    } else {
+        None
+    };
+
+    Ok((
+        MdSyncResult {
+            node: node_rec,
+            claimed_epistemic_status: claimed,
+            effective_epistemic_status: effective,
+            downgraded_to_provisional: downgraded,
+        },
+        deferred,
+    ))
 }
 
 /// Read-only scan of all regular `.md` files in `dir_path` (skipping symlinks; `0` writes).
@@ -551,8 +1182,9 @@ pub fn sync_markdown_dir_readonly(
     md_paths.sort();
 
     let mut results = Vec::with_capacity(md_paths.len());
+    let mut deferred_supersedes: Vec<DeferredSupersedesSync> = Vec::new();
     for p in md_paths {
-        results.push(sync_markdown_file_readonly(
+        let (res, deferred_opt) = sync_markdown_file_readonly_inner(
             &p,
             namespace,
             constitution,
@@ -560,8 +1192,48 @@ pub fn sync_markdown_dir_readonly(
             rcu,
             embedder,
             now_iso,
-        )?);
+        )?;
+        if let Some(deferred) = deferred_opt
+            && !res.downgraded_to_provisional
+            && matches!(
+                res.effective_epistemic_status,
+                EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
+            )
+            && matches!(
+                res.node.epistemic_status,
+                EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
+            )
+            && res.node.stage_status == StageStatus::Active
+        {
+            deferred_supersedes.push(deferred);
+        }
+        results.push(res);
     }
+
+    // Second idempotent pass so ADRs referencing target UIDs ingested later in directory order
+    // still connect their `EdgeRelation::Supersedes` edges cleanly while enforcing `src ∪ dst` RBAC (`DF-08`, `ADR-0004`).
+    if !deferred_supersedes.is_empty() {
+        let conn = cortex_pool.acquire()?;
+        for item in deferred_supersedes {
+            let auth_ctx = SupersedesAuthorizationContext {
+                maintainers: item.maintainers.as_ref(),
+                policy_lock: item.policy_lock.as_ref(),
+                verified_approvers: &item.verified_approvers,
+                verified_vetoers: &item.verified_vetoers,
+                src_path_globs: &item.src_path_globs,
+                src_risk_tags: &item.src_risk_tags,
+                now_iso,
+            };
+            let _ = sync_supersedes_edges_authorized(
+                &conn,
+                rcu,
+                &item.node,
+                &item.supersedes,
+                &auth_ctx,
+            )?;
+        }
+    }
+
     Ok(results)
 }
 
@@ -1162,6 +1834,186 @@ mod tests {
         assert_eq!(r_promoted.node.epistemic_status, EpistemicStatus::HumanVerified);
         assert!(!r_promoted.downgraded_to_provisional);
         assert!(rcu.load_snapshot().find_live_node("ADR-062").is_some());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn md_sync_enforces_multisig_rbac_veto_risk_tags_tty_closure_and_supersedes_edges() {
+        use crate::maintainers::sign_adr_veto_test_ring;
+
+        let dir = std::env::temp_dir().join(format!("cx_md_adr0004_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(dir.join("_genesis")).expect("mkdir _genesis");
+        fs::create_dir_all(dir.join("docs/adr")).expect("mkdir docs/adr");
+
+        let (k_sec, k_arch, k_ui) = ([0x81u8; 32], [0x82u8; 32], [0x83u8; 32]);
+        let maint_toml = format!(
+            "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\
+             [[maintainers]]\nid = \"alice-sec\"\nrole = \"security\"\npubkey = \"{}\"\nscopes = [\"crates/auth/**\"]\n\
+             [[maintainers]]\nid = \"bob-arch\"\nrole = \"architect\"\npubkey = \"{}\"\n\
+             [[maintainers]]\nid = \"carol-ui\"\nrole = \"frontend\"\npubkey = \"{}\"\nscopes = [\"crates/ui/**\"]\n\
+             [[approval_policies]]\nname = \"auth-gate\"\npath_globs = [\"crates/auth/**\"]\nrisk_tags = [\"security\", \"one_way_door\"]\nmin_quorum = 2\nrequired_roles = [\"security\"]\nveto_roles = [\"security\", \"architect\"]\n",
+            format_test_ring_pubkey(&k_sec),
+            format_test_ring_pubkey(&k_arch),
+            format_test_ring_pubkey(&k_ui),
+        );
+        fs::write(dir.join("_genesis/maintainers.toml"), maint_toml).expect("write maintainers");
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(emb.model_id());
+        let constitution = Constitution::default_profile();
+        let now = "2026-11-26T12:00:00Z";
+
+        // 1. Seed a verified base ADR (`ADR-BASE-1`) signed by bob-arch (global, two_way_door, UI path).
+        let base_body = "Legacy auth token header.\n";
+        let base_stamp = blake3::hash(base_body.as_bytes()).to_hex().to_string();
+        let base_fm = "title: \"Legacy Header\"\nreversibility: \"two_way_door\"\npath_globs:\n  - \"crates/ui/**\"\n";
+        let base_sig = sign_bound("bob-arch", &k_arch, "ADR-BASE-1", &base_stamp, base_fm);
+        let base_md = dir.join("docs/adr/001-base.md");
+        fs::write(
+            &base_md,
+            format!(
+                "---\nuid: \"ADR-BASE-1\"\n{base_fm}epistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{base_stamp}\"\ncortex_sig: \"{base_sig}\"\ncortex_signer: \"bob-arch\"\n---\n\n{base_body}"
+            ),
+        )
+        .expect("write base");
+        let r_base =
+            sync_markdown_file_readonly(&base_md, "ns-rbac", &constitution, &pool, &rcu, &emb, now)
+                .expect("sync base");
+        assert_eq!(r_base.effective_epistemic_status, EpistemicStatus::HumanVerified);
+
+        // 2. Multi-sig `cortex_sigs` OWD auth ADR with `risk_tags` and `supersedes: [ADR-BASE-1]`.
+        let body = "Require hardware-backed mTLS on all auth endpoints.\n";
+        let stamp = blake3::hash(body.as_bytes()).to_hex().to_string();
+        let signed_fm = "title: \"Auth mTLS\"\nreversibility: \"one_way_door\"\npath_globs:\n  - \"crates/auth/**\"\nrisk_tags:\n  - \"security\"\nsupersedes:\n  - \"ADR-BASE-1\"\n";
+        let fm_parsed: MarkdownFrontmatter = from_yaml_str(signed_fm).expect("fm");
+        let bound = adr_frontmatter_signing_digest(&fm_parsed, &stamp);
+        let sig_alice = sign_adr_test_ring("alice-sec", &k_sec, "ADR-AUTH-2", &bound);
+        let sig_bob = sign_adr_test_ring("bob-arch", &k_arch, "ADR-AUTH-2", &bound);
+        let veto_bob = sign_adr_veto_test_ring("bob-arch", &k_arch, "ADR-AUTH-2", &bound);
+
+        let multi_md = dir.join("docs/adr/002-auth-mtls.md");
+        fs::write(
+            &multi_md,
+            format!(
+                "---\nuid: \"ADR-AUTH-2\"\n{signed_fm}epistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp}\"\ncortex_sigs:\n  - signer: \"alice-sec\"\n    sig: \"{sig_alice}\"\n    decision: \"approve\"\n  - signer: \"bob-arch\"\n    sig: \"{sig_bob}\"\n    decision: \"approve\"\n---\n\n{body}"
+            ),
+        )
+        .expect("write multi");
+        let r_multi = sync_markdown_file_readonly(
+            &multi_md, "ns-rbac", &constitution, &pool, &rcu, &emb, now,
+        )
+        .expect("sync multi");
+        assert_eq!(r_multi.effective_epistemic_status, EpistemicStatus::HumanVerified);
+        assert!(!r_multi.downgraded_to_provisional);
+
+        // Verify DF-08 `EdgeRelation::Supersedes` edge created and idempotent on re-sync!
+        {
+            let conn = pool.acquire().expect("conn");
+            let edges = db::list_active_edges(&conn).expect("edges");
+            assert_eq!(edges.len(), 1);
+            assert_eq!(edges[0].src_uid, "ADR-AUTH-2");
+            assert_eq!(edges[0].dst_uid, "ADR-BASE-1");
+            assert_eq!(edges[0].relation, EdgeRelation::Supersedes);
+        }
+        let _ = sync_markdown_file_readonly(
+            &multi_md, "ns-rbac", &constitution, &pool, &rcu, &emb, now,
+        )
+        .expect("idempotent resync");
+        {
+            let conn = pool.acquire().expect("conn");
+            assert_eq!(db::list_active_edges(&conn).expect("edges").len(), 1);
+        }
+
+        // 3. Vetoed ADR with 2 valid approvals MUST be downgraded to PROVISIONAL!
+        let vetoed_md = dir.join("docs/adr/003-vetoed.md");
+        let v_sig_a = sign_adr_test_ring("alice-sec", &k_sec, "ADR-VETO-3", &bound);
+        let v_sig_b = sign_adr_test_ring("bob-arch", &k_arch, "ADR-VETO-3", &bound);
+        let v_veto_b = sign_adr_veto_test_ring("bob-arch", &k_arch, "ADR-VETO-3", &bound);
+        fs::write(
+            &vetoed_md,
+            format!(
+                "---\nuid: \"ADR-VETO-3\"\n{signed_fm}epistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp}\"\ncortex_sigs:\n  - signer: \"alice-sec\"\n    sig: \"{v_sig_a}\"\n  - signer: \"bob-arch\"\n    sig: \"{v_sig_b}\"\n  - signer: \"bob-arch\"\n    sig: \"{v_veto_b}\"\n    decision: \"veto\"\n    reason: \"Unbounded key rotation\"\n---\n\n{body}"
+            ),
+        )
+        .expect("write vetoed");
+        let r_veto = sync_markdown_file_readonly(
+            &vetoed_md, "ns-rbac", &constitution, &pool, &rcu, &emb, now,
+        )
+        .expect("sync vetoed");
+        assert_eq!(r_veto.effective_epistemic_status, EpistemicStatus::Provisional);
+        assert!(r_veto.downgraded_to_provisional);
+        // Unverified/vetoed ADR MUST NOT inject SUPERSEDES edges!
+        {
+            let conn = pool.acquire().expect("conn");
+            assert_eq!(db::list_active_edges(&conn).expect("edges").len(), 1);
+        }
+        let _ = veto_bob;
+
+        // 4. Mutating `risk_tags` after signing invalidates `cortex_sigs`!
+        let tampered_tags_md = dir.join("docs/adr/004-tampered-tags.md");
+        let t_sig_a = sign_adr_test_ring("alice-sec", &k_sec, "ADR-TAGS-4", &bound);
+        let t_sig_b = sign_adr_test_ring("bob-arch", &k_arch, "ADR-TAGS-4", &bound);
+        fs::write(
+            &tampered_tags_md,
+            format!(
+                "---\nuid: \"ADR-TAGS-4\"\ntitle: \"Auth mTLS\"\nreversibility: \"one_way_door\"\npath_globs:\n  - \"crates/auth/**\"\nrisk_tags:\n  - \"cosmetic\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp}\"\ncortex_sigs:\n  - signer: \"alice-sec\"\n    sig: \"{t_sig_a}\"\n  - signer: \"bob-arch\"\n    sig: \"{t_sig_b}\"\n---\n\n{body}"
+            ),
+        )
+        .expect("write tampered tags");
+        let r_tampered = sync_markdown_file_readonly(
+            &tampered_tags_md, "ns-rbac", &constitution, &pool, &rcu, &emb, now,
+        )
+        .expect("sync tampered tags");
+        assert_eq!(r_tampered.effective_epistemic_status, EpistemicStatus::Provisional);
+        assert!(r_tampered.downgraded_to_provisional);
+
+        // 5. Uniform quorum-1 / unsigned-TTY closure: with `_genesis/maintainers.toml` present,
+        // an unsigned `tty_pin_verified` HITL approval MUST NOT promote an unsigned ADR!
+        let tty_md = dir.join("docs/adr/005-tty-bypass.md");
+        fs::write(
+            &tty_md,
+            "---\nuid: \"ADR-TTY-5\"\ntitle: \"TTY Attempt\"\nreversibility: \"two_way_door\"\npath_globs:\n  - \"crates/ui/**\"\nepistemic_status: \"HUMAN_VERIFIED\"\nvalid_from: \"2026-11-26T10:00:00Z\"\n---\n\nUnsigned UI decision.\n",
+        )
+        .expect("write tty md");
+        let r_draft = sync_markdown_file_readonly(
+            &tty_md, "ns-rbac", &constitution, &pool, &rcu, &emb, "2026-11-26T10:00:00Z",
+        )
+        .expect("seed draft");
+        assert_eq!(r_draft.node.epistemic_status, EpistemicStatus::Provisional);
+        {
+            let conn = pool.acquire().expect("conn");
+            db::request_hitl_mutation(
+                &conn,
+                "MUT-TTY-5",
+                "ADR-TTY-5",
+                r_draft.node.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "local_human_tty",
+                "unsigned tty",
+                "2026-11-26T10:05:00Z",
+            )
+            .expect("req");
+            db::record_hitl_approval(
+                &conn,
+                "MUT-TTY-5",
+                "local_human_tty",
+                "tty_pin_verified",
+                None,
+                "2026-11-26T10:05:01Z",
+            )
+            .expect("rec");
+            db::approve_hitl_mutation(&conn, "MUT-TTY-5", "2026-11-26T10:05:02Z").expect("app");
+        }
+        let r_tty = sync_markdown_file_readonly(
+            &tty_md, "ns-rbac", &constitution, &pool, &rcu, &emb, "2026-11-26T11:00:00Z",
+        )
+        .expect("sync tty");
+        assert_eq!(r_tty.effective_epistemic_status, EpistemicStatus::Provisional);
+        assert!(r_tty.downgraded_to_provisional);
 
         let _ = fs::remove_dir_all(&dir);
     }

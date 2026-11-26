@@ -9,13 +9,17 @@ use super::challenges::{
 };
 pub use super::promote_verify::PromoteCallerContext;
 use super::promote_verify::{
-    apply_hitl_action_in_tx, count_verified_approvals, load_maintainers_fail_closed,
-    load_pending_mutation_and_node, parse_target_sensitivity_fail_closed, verify_caller_context,
-    verify_proof_and_resolve_reviewer,
+    apply_hitl_action_in_tx, count_solo_approvals, evaluate_hitl_promotion_verdict,
+    load_maintainers_fail_closed, load_pending_mutation_and_node, load_policy_lock_fail_closed,
+    parse_target_sensitivity_fail_closed, verify_caller_context, verify_proof_and_resolve_reviewer,
 };
-use crate::serve::{monotonic_iso8601_after, AuthenticatedSession, CortexCoreBackend, DaemonState};
+use crate::commands::governance::sig_verify::OwnedDecisionScopeTarget;
+use crate::serve::{
+    monotonic_iso8601_after, monotonic_iso8601_utc, AuthenticatedSession, CortexCoreBackend,
+    DaemonState,
+};
 use cortex_core::db::{approve_hitl_mutation, record_hitl_approval};
-use cortex_core::{EpistemicStatus, IndexedNode, Reversibility};
+use cortex_core::{GovernanceVerdict, IndexedNode};
 use rusqlite::TransactionBehavior;
 use std::path::Path;
 
@@ -53,7 +57,8 @@ pub fn handle_promote_challenge_with_backend(
     req: &PromoteChallengeRequest,
 ) -> Result<PromoteChallengeResponse, (String, String)> {
     let (binding, tty_available) = verify_caller_context(caller)?;
-    let _ = load_maintainers_fail_closed(workspace_root)?;
+    let policy_lock_opt = load_policy_lock_fail_closed(workspace_root)?;
+    let maintainers_opt = load_maintainers_fail_closed(workspace_root)?;
     let target_sens = parse_target_sensitivity_fail_closed(req.target_sensitivity.as_deref())?;
 
     let conn = backend
@@ -61,7 +66,7 @@ pub fn handle_promote_challenge_with_backend(
         .cortex_pool()
         .acquire()
         .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
-    let (target_uid, target_rev_seq, db_action, _node) =
+    let (target_uid, target_rev_seq, db_action, node) =
         load_pending_mutation_and_node(&conn, &req.mutation_id, authorized_namespace)?;
     let action_kind = match req.action_kind.as_deref().map(str::trim) {
         Some(a) if a.eq_ignore_ascii_case("reject") => "REJECT".to_string(),
@@ -81,6 +86,15 @@ pub fn handle_promote_challenge_with_backend(
         ));
     }
 
+    let scope_target = OwnedDecisionScopeTarget::from_node(&node);
+    let lock_quorum = policy_lock_opt
+        .as_ref()
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, scope_target.is_high_risk)
+        })
+        .unwrap_or(1);
+    let include_tty_pin = tty_available && maintainers_opt.is_none() && lock_quorum <= 1;
+
     let mut entry = challenges
         .issue_bound(
             &req.mutation_id,
@@ -90,7 +104,7 @@ pub fn handle_promote_challenge_with_backend(
             target_sens,
             authorized_namespace,
             binding,
-            tty_available,
+            include_tty_pin,
         )
         .map_err(|e| ("CSPRNG_ERROR".to_string(), e.to_string()))?;
 
@@ -161,6 +175,7 @@ pub fn handle_promote_commit_with_backend(
     req: &PromoteCommitRequest,
 ) -> Result<PromoteCommitResponse, (String, String)> {
     let (binding, _) = verify_caller_context(caller)?;
+    let policy_lock_opt = load_policy_lock_fail_closed(workspace_root)?;
     let maintainers_opt = load_maintainers_fail_closed(workspace_root)?;
     let target_sens = parse_target_sensitivity_fail_closed(req.target_sensitivity.as_deref())?;
 
@@ -179,13 +194,31 @@ pub fn handle_promote_commit_with_backend(
         ));
     }
 
-    let now_iso = monotonic_iso8601_after(&existing.valid_from);
-    let is_high_risk = existing.reversibility == Reversibility::OneWayDoor
-        || existing.epistemic_status == EpistemicStatus::Constitutional;
-    let required_quorum = maintainers_opt
+    let trust_utc = monotonic_iso8601_utc();
+    if maintainers_opt
         .as_ref()
-        .map(|reg| reg.effective_quorum(is_high_risk, &now_iso))
+        .is_some_and(|reg| reg.active_count(&trust_utc) == 0)
+    {
+        return Err((
+            "POLICY_TAMPER_DETECTED".to_string(),
+            "_genesis/maintainers.toml has no active maintainers".to_string(),
+        ));
+    }
+    let now_iso = monotonic_iso8601_after(&existing.valid_from);
+    let scope_target = OwnedDecisionScopeTarget::from_node(&existing);
+    let lock_quorum = policy_lock_opt
+        .as_ref()
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, scope_target.is_high_risk)
+        })
         .unwrap_or(1);
+    let effective_policy_opt = maintainers_opt
+        .as_ref()
+        .map(|reg| reg.evaluate_effective_policy(&scope_target.as_target(), lock_quorum, &trust_utc));
+    let pre_required_quorum = effective_policy_opt
+        .as_ref()
+        .map(|ep| ep.effective_min_quorum)
+        .unwrap_or(lock_quorum);
 
     let challenge = challenges
         .consume_bound(
@@ -202,9 +235,11 @@ pub fn handle_promote_commit_with_backend(
     let (reviewer, verified_channel, sig_digest) = verify_proof_and_resolve_reviewer(
         backend,
         &challenge,
+        &existing,
         maintainers_opt.as_ref(),
-        required_quorum,
-        &now_iso,
+        effective_policy_opt.as_ref(),
+        pre_required_quorum,
+        &trust_utc,
         webauthn_store_opt,
         expected_origins,
         req,
@@ -233,6 +268,42 @@ pub fn handle_promote_commit_with_backend(
         ));
     }
 
+    let tx_scope = OwnedDecisionScopeTarget::from_node(&current_node);
+    let tx_lock_quorum = policy_lock_opt
+        .as_ref()
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, tx_scope.is_high_risk)
+        })
+        .unwrap_or(1);
+
+    if let Some(reg) = maintainers_opt.as_ref() {
+        let pre_verdict = evaluate_hitl_promotion_verdict(
+            &tx,
+            &req.mutation_id,
+            reg,
+            &tx_scope,
+            tx_lock_quorum,
+            &trust_utc,
+        )
+        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+        if let GovernanceVerdict::Vetoed { reason, .. } = pre_verdict {
+            return Err(("VETOED".to_string(), reason));
+        }
+        if !pre_verdict
+            .effective_policy()
+            .eligible_maintainer_ids
+            .contains(&reviewer)
+        {
+            return Err((
+                "UNAUTHORIZED_REVIEWER".to_string(),
+                format!(
+                    "maintainer '{reviewer}' is outside authorized scope for target '{}'",
+                    current_node.uid
+                ),
+            ));
+        }
+    }
+
     if !record_hitl_approval(
         &tx,
         &req.mutation_id,
@@ -249,28 +320,66 @@ pub fn handle_promote_commit_with_backend(
         ));
     }
 
-    let approvals_count = count_verified_approvals(
-        &tx,
-        &req.mutation_id,
-        maintainers_opt.as_ref(),
-        required_quorum,
-        &now_iso,
-    )
-    .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
-
-    if approvals_count < required_quorum {
-        tx.commit().map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
-        return Ok(PromoteCommitResponse {
-            status: "quorum_pending".to_string(),
-            mutation_id: req.mutation_id.clone(),
-            target_uid,
-            approvals_count,
-            required_quorum,
-            epistemic_status: existing.epistemic_status.as_str().to_string(),
-            sensitivity: existing.sensitivity.as_str().to_string(),
-            stage_status: existing.stage_status.as_str().to_string(),
-        });
-    }
+    let (approvals_count, required_quorum) = if let Some(reg) = maintainers_opt.as_ref() {
+        match evaluate_hitl_promotion_verdict(
+            &tx,
+            &req.mutation_id,
+            reg,
+            &tx_scope,
+            tx_lock_quorum,
+            &trust_utc,
+        )
+        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
+        {
+            GovernanceVerdict::Approved {
+                effective_policy,
+                verified_approvers,
+            } => (verified_approvers.len(), effective_policy.effective_min_quorum),
+            GovernanceVerdict::Vetoed { reason, .. } => {
+                return Err(("VETOED".to_string(), reason));
+            }
+            GovernanceVerdict::Denied {
+                effective_policy,
+                verified_approvers,
+                reason,
+                ..
+            } => {
+                if effective_policy.unsatisfiable_reason.is_some() {
+                    return Err(("POLICY_UNSATISFIABLE".to_string(), reason));
+                }
+                tx.commit()
+                    .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+                return Ok(PromoteCommitResponse {
+                    status: "quorum_pending".to_string(),
+                    mutation_id: req.mutation_id.clone(),
+                    target_uid,
+                    approvals_count: verified_approvers.len(),
+                    required_quorum: effective_policy.effective_min_quorum,
+                    epistemic_status: current_node.epistemic_status.as_str().to_string(),
+                    sensitivity: current_node.sensitivity.as_str().to_string(),
+                    stage_status: current_node.stage_status.as_str().to_string(),
+                });
+            }
+        }
+    } else {
+        let cnt = count_solo_approvals(&tx, &req.mutation_id, tx_lock_quorum)
+            .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+        if cnt < tx_lock_quorum {
+            tx.commit()
+                .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+            return Ok(PromoteCommitResponse {
+                status: "quorum_pending".to_string(),
+                mutation_id: req.mutation_id.clone(),
+                target_uid,
+                approvals_count: cnt,
+                required_quorum: tx_lock_quorum,
+                epistemic_status: current_node.epistemic_status.as_str().to_string(),
+                sensitivity: current_node.sensitivity.as_str().to_string(),
+                stage_status: current_node.stage_status.as_str().to_string(),
+            });
+        }
+        (cnt, tx_lock_quorum)
+    };
 
     let approved_rows = approve_hitl_mutation(&tx, &req.mutation_id, &now_iso)
         .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;

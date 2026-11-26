@@ -12,9 +12,9 @@ use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::upgrade::{
-    HumanApproval, UpgradeOptions, adopt_workspace_plan, adopt_workspace_verified,
-    apply_upgrade_verified, list_backup_ids, plan_upgrade, resolve_backup_dir,
-    rollback_upgrade_verified, verify_backup_dir,
+    HumanApproval, UpgradeError, UpgradeOptions, adopt_workspace_plan, adopt_workspace_verified,
+    apply_upgrade_verified, ensure_daemon_socket_not_listening, list_backup_ids, plan_upgrade,
+    resolve_backup_dir, rollback_upgrade_verified, verify_backup_dir,
 };
 use serde_json::json;
 use std::fs::OpenOptions;
@@ -59,6 +59,30 @@ fn prompt_major_version_on_tty(from_ver: &str, to_ver: &str) -> Result<String, S
         Err(format!(
             "major upgrade confirmation mismatch (expected `{to_ver}`, got `{typed}`)"
         ))
+    }
+}
+
+/// Fail-fast pre-TTY check verifying no live `cortex serve` daemon is listening on
+/// `opts.effective_socket_path()` before prompting for the 4-digit `/dev/tty` PIN (`DF-12`).
+///
+/// The same check remains inside `apply_upgrade_verified` and `rollback_upgrade_verified` as
+/// defense-in-depth.
+pub fn preflight_daemon_not_listening_before_tty(
+    opts: &UpgradeOptions,
+) -> Result<(), UpgradeError> {
+    let sock = opts.effective_socket_path();
+    match ensure_daemon_socket_not_listening(&sock) {
+        Ok(()) => Ok(()),
+        Err(UpgradeError::DaemonActive(msg)) if msg.contains("actively listening") => {
+            Err(UpgradeError::DaemonActive(format!(
+                "cortex serve daemon is actively listening on `{}`; stop it first with `cortex service stop` (or stop `cortex serve`), run `cortex upgrade`, then run `cortex service start`.",
+                sock.display()
+            )))
+        }
+        Err(UpgradeError::DaemonActive(msg)) => Err(UpgradeError::DaemonActive(format!(
+            "{msg}; stop it first with `cortex service stop` (or stop `cortex serve`), run `cortex upgrade`, then run `cortex service start`."
+        ))),
+        Err(other) => Err(other),
     }
 }
 
@@ -225,6 +249,20 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
         };
     }
 
+    // 2b. Fail-fast active-daemon check BEFORE `/dev/tty` 4-digit PIN prompt (`DF-12`).
+    //     Applies to mutating `apply` and `--rollback`; defense-in-depth stays in `upgrade/engine.rs`.
+    if !args.adopt
+        && let Err(err) = preflight_daemon_not_listening_before_tty(&opts)
+    {
+        let prefix = if args.rollback.is_some() {
+            "cortex upgrade --rollback failed"
+        } else {
+            "cortex upgrade failed"
+        };
+        eprintln!("{prefix}: {err}");
+        return ExitCode::from(err.exit_code());
+    }
+
     // 3. Mutating modes (`apply`, `--adopt`, `--rollback`) STRICTLY require real `/dev/tty` approval (`EXIT 78`).
     let action_desc = if args.adopt {
         "adopt"
@@ -364,5 +402,61 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
             eprintln!("cortex upgrade failed: {err}");
             ExitCode::from(err.exit_code())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+    use std::os::unix::net::UnixListener;
+
+    #[test]
+    fn df12_preflight_daemon_check_fails_fast_with_service_stop_remediation() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!(
+            "cx-df12-{}-{}",
+            std::process::id(),
+            &nonce[..8]
+        ));
+        let ws = root.join("w");
+        let ch = root.join("c");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ch).expect("mkdir ch");
+
+        let sock = ch.join("d.sock");
+        let mut opts = UpgradeOptions::new(ws, ch);
+        opts.socket_override = Some(sock.clone());
+
+        // 1. Missing socket -> Ok(()).
+        assert!(preflight_daemon_not_listening_before_tty(&opts).is_ok());
+
+        // 2. Actively bound UDS socket -> DaemonActive with actionable `cortex service stop` remediation.
+        let listener = UnixListener::bind(&sock).expect("bind test uds");
+        let err = preflight_daemon_not_listening_before_tty(&opts)
+            .expect_err("listening socket must fail fast before TTY PIN");
+        assert!(
+            matches!(err, UpgradeError::DaemonActive(_)),
+            "expected DaemonActive, got {err:?}"
+        );
+        let msg = err.to_string();
+        assert!(msg.contains("cortex service stop"), "msg={msg}");
+        assert!(msg.contains("cortex upgrade"), "msg={msg}");
+        assert!(msg.contains("cortex service start"), "msg={msg}");
+        drop(listener);
+        let _ = fs::remove_file(&sock);
+
+        // 3. Symlinked socket path -> PolicyTamper (`EXIT 78`).
+        let target = root.join("decoy");
+        fs::write(&target, b"decoy").expect("write decoy");
+        std::os::unix::fs::symlink(&target, &sock).expect("symlink sock");
+        let sym_err = preflight_daemon_not_listening_before_tty(&opts)
+            .expect_err("symlinked socket must fail closed");
+        assert!(
+            matches!(sym_err, UpgradeError::PolicyTamper(_)),
+            "expected PolicyTamper, got {sym_err:?}"
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

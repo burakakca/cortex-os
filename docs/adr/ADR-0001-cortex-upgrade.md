@@ -4,9 +4,10 @@ title: Non-destructive workspace upgrade (cortex upgrade) with ownership manifes
 epistemic_status: HUMAN_VERIFIED
 sensitivity: public
 reversibility: one_way_door
-cortex_stamp: 05c5f5899839e5f5f0a5c04303b060d2f301ef61b3495285be6bb2a4633024c9
-stamped_blake3: 05c5f5899839e5f5f0a5c04303b060d2f301ef61b3495285be6bb2a4633024c9
-stamped_at: 2026-11-24T15:02:47.113533000Z
+cortex_stamp: 6ba1481e6c5252fcd7713d8ae6a11bf8487ded3fa4bc66f9eee0a6a0498ba6ce
+stamped_blake3: 6ba1481e6c5252fcd7713d8ae6a11bf8487ded3fa4bc66f9eee0a6a0498ba6ce
+stamped_at: 2026-11-26T13:02:21.858189000Z
+cortex_bound_blake3: 26d9207365377a3656a68093dea87790ea78a004e4e640b229ef641700564565
 ---
 
 # ADR-0001: Non-destructive workspace upgrade (`cortex upgrade`)
@@ -75,3 +76,11 @@ Each `cortex-os` release ships Cortex-managed templates: governance under `_gene
 cortex decide --title "ADR-0001 Non-destructive cortex upgrade" --body "Ownership manifest + TTY-only cortex upgrade with dry-run classes, verified backup, journal, rollback; DOC-10 drift and DOC-11 PATH shadowing." --reversibility one_way_door --sensitivity shareable
 git add docs/adr/ADR-0001-cortex-upgrade.md && cortex adr stamp --staged
 ```
+
+## Post-v3.7.1 Implementation Amendment
+
+*(Additive clarification preserving the sealed historical ADR text above verbatim; awaits human `/dev/tty` re-stamping via `git add docs/adr/ADR-0001-cortex-upgrade.md && cortex adr stamp --staged`.)*
+
+1. **Maintainer registry filename:** The canonical repository maintainer keyring filename is `_genesis/maintainers.toml` (not `maintainers.yaml` as noted in Decision §1). It remains strictly classified as `USER_DATA_PRESERVED` and is never overwritten by `cortex upgrade`.
+2. **Out-of-tree upgrade backups and staging (`v3.7.1`):** Verified `0700` backups and crash-recovery journals moved out-of-tree from `<workspace>/.cortex/backups/` and `<workspace>/.cortex/upgrade-staging/` to `$CORTEX_HOME/upgrades/<ws_stem>/{backups,staging/journal.json}` (`O_NOFOLLOW`, EUID-owned) so upgrades never leave untracked files under `.cortex/**` that trigger `Stop` hook `POLICY_TAMPER_DETECTED`. `cortex upgrade --rollback` and backup security audits check `$CORTEX_HOME/upgrades/<ws_stem>/backups/` first while preserving read-only fallback for legacy `<workspace>/.cortex/backups/`.
+3. **`policy.lock.json` v1.0→v1.1 upgrade migration (`ADR-0003`):** Intact legacy `policy.lock.json` (`schema_version: "1.0"`) lockfiles are classified by `cortex upgrade --dry-run` as `ADDITIVE_SCHEMA_MIGRATION` (`AdditiveSchemaMigration`), backed up prior to mutation, migrated in place to `schema_version: "1.1"` (preserving `effective_controls` and `hierarchy` verbatim while adding `maintainers_blake3` and `packs_blake3`), and restored byte-identically on `cortex upgrade --rollback`.

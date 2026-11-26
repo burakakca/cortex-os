@@ -10,6 +10,8 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 const MAX_RULE_FILE_BYTES: usize = 256 * 1024;
+const MAX_RULES_WALK_DEPTH: usize = 8;
+const MAX_RULES_FILES_CAP: usize = 512;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AdminOverviewSnapshot {
@@ -180,6 +182,53 @@ fn mapping_egress_allowed(
         && eff_epistemic.is_some_and(is_egress_visible_epistemic)
 }
 
+fn collect_rule_yaml_paths_recursive(
+    cur_dir: &Path,
+    depth: usize,
+    paths: &mut Vec<PathBuf>,
+) -> anyhow::Result<()> {
+    let mut children = Vec::new();
+    for entry in fs::read_dir(cur_dir)? {
+        children.push(entry?.path());
+    }
+    children.sort();
+
+    for path in children {
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked rule path: {}",
+                path.display()
+            );
+        }
+        if meta.is_dir() {
+            if depth >= MAX_RULES_WALK_DEPTH {
+                anyhow::bail!(
+                    "POLICY_TAMPER_DETECTED: `.cortex/rules` recursion depth exceeds {MAX_RULES_WALK_DEPTH} at {}",
+                    path.display()
+                );
+            }
+            collect_rule_yaml_paths_recursive(&path, depth + 1, paths)?;
+            continue;
+        }
+        if !meta.file_type().is_file() {
+            continue;
+        }
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        if !ext.eq_ignore_ascii_case("yml") && !ext.eq_ignore_ascii_case("yaml") {
+            continue;
+        }
+        if paths.len() >= MAX_RULES_FILES_CAP {
+            anyhow::bail!(
+                "POLICY_TAMPER_DETECTED: `.cortex/rules` file count exceeds {MAX_RULES_FILES_CAP} cap at {}",
+                path.display()
+            );
+        }
+        paths.push(path);
+    }
+    Ok(())
+}
+
 pub(crate) fn list_rules_nofollow(
     ws: &Path,
     include_local_and_provisional: bool,
@@ -189,23 +238,17 @@ pub(crate) fn list_rules_nofollow(
     };
 
     let mut paths = Vec::new();
-    for entry in fs::read_dir(&rules_dir)? {
-        let path = entry?.path();
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        if !ext.eq_ignore_ascii_case("yml") && !ext.eq_ignore_ascii_case("yaml") {
-            continue;
-        }
-        let meta = fs::symlink_metadata(&path)?;
-        if !meta.file_type().is_symlink() && meta.file_type().is_file() {
-            paths.push(path);
-        }
-    }
+    collect_rule_yaml_paths_recursive(&rules_dir, 0, &mut paths)?;
     paths.sort();
 
     let mut items = Vec::new();
     for path in paths {
         let raw = read_regular_nofollow(&path, MAX_RULE_FILE_BYTES)?;
-        let rel = path.strip_prefix(ws).unwrap_or(&path).to_string_lossy().into_owned();
+        let rel = path
+            .strip_prefix(ws)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
         for doc in serde_yaml::Deserializer::from_str(&raw) {
             let Ok(val) = serde::Deserialize::deserialize(doc) else {
                 continue;
@@ -364,6 +407,74 @@ mod tests {
         let cloud_only = list_rules_nofollow(&ws_ok, false).expect("cloud_llm");
         assert_eq!(cloud_only.len(), 1);
         assert_eq!(cloud_only[0].id, "PUBLIC-VERIFIED");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn list_rules_nofollow_scans_nested_subdirs_and_enforces_symlink_depth_and_cap() {
+        let base = std::env::temp_dir().join(format!("cx_admin_dto_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join(".cortex/rules/backend")).unwrap();
+        fs::create_dir_all(ws.join(".cortex/rules/security")).unwrap();
+        fs::write(
+            ws.join(".cortex/rules/root.yml"),
+            "id: ROOT-RULE\nsensitivity: public\nepistemic_status: HUMAN_VERIFIED\nmessage: root\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join(".cortex/rules/backend/sql.yaml"),
+            "id: BACKEND-SQL\nsensitivity: shareable\nepistemic_status: HUMAN_VERIFIED\nmessage: no raw sql\n",
+        )
+        .unwrap();
+        fs::write(
+            ws.join(".cortex/rules/security/auth.yml"),
+            "id: SECURITY-AUTH\nsensitivity: local_only\nepistemic_status: PROVISIONAL\nmessage: draft\n",
+        )
+        .unwrap();
+
+        let all = list_rules_nofollow(&ws, true).expect("recursive strictly_local");
+        let ids: Vec<&str> = all.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(ids, vec!["BACKEND-SQL", "ROOT-RULE", "SECURITY-AUTH"]);
+        assert_eq!(all[0].source_path, ".cortex/rules/backend/sql.yaml");
+
+        let cloud = list_rules_nofollow(&ws, false).expect("recursive cloud_llm");
+        let cloud_ids: Vec<&str> = cloud.iter().map(|r| r.id.as_str()).collect();
+        assert_eq!(cloud_ids, vec!["BACKEND-SQL", "ROOT-RULE"]);
+
+        // Symlinked nested rule fails closed with POLICY_TAMPER_DETECTED
+        let outside = base.join("outside.yaml");
+        fs::write(&outside, "id: EXFIL\nmessage: bad\n").unwrap();
+        symlink(&outside, ws.join(".cortex/rules/security/link.yaml")).unwrap();
+        let sym_err = list_rules_nofollow(&ws, true).expect_err("nested symlink must fail");
+        assert!(sym_err.to_string().contains("POLICY_TAMPER_DETECTED"));
+        fs::remove_file(ws.join(".cortex/rules/security/link.yaml")).unwrap();
+
+        // Depth > 8 rejected
+        let ws_deep = base.join("ws_deep");
+        let mut deep = ws_deep.join(".cortex/rules");
+        for i in 0..=MAX_RULES_WALK_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let deep_err = list_rules_nofollow(&ws_deep, true).expect_err("depth > 8 must fail");
+        assert!(deep_err.to_string().contains("recursion depth exceeds"));
+
+        // File cap > 512 rejected
+        let ws_cap = base.join("ws_cap");
+        let bulk = ws_cap.join(".cortex/rules/bulk");
+        fs::create_dir_all(&bulk).unwrap();
+        for i in 0..=MAX_RULES_FILES_CAP {
+            fs::write(
+                bulk.join(format!("r{i:04}.yaml")),
+                format!("id: R-{i}\nmessage: ok\n"),
+            )
+            .unwrap();
+        }
+        let cap_err = list_rules_nofollow(&ws_cap, true).expect_err("file cap > 512 must fail");
+        assert!(cap_err.to_string().contains("file count exceeds"));
 
         let _ = fs::remove_dir_all(&base);
     }

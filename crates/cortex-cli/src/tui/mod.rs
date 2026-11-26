@@ -9,16 +9,21 @@ pub mod views;
 pub use sanitize::sanitize_terminal_text;
 
 use crate::commands::common::{open_local_cli_engine, resolve_workspace_namespace};
+use crate::commands::governance::sig_verify::{
+    partition_hitl_approval_rows, OwnedDecisionScopeTarget,
+};
 use crate::ipc::is_namespace_within_boundary;
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
-use crate::serve::monotonic_iso8601_after;
+use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_admin::AdminReadStore;
 use cortex_core::db::{
     approve_hitl_mutation, count_hitl_approvals_for_mutation, get_hitl_mutation_target_uid,
-    get_node_by_uid, record_hitl_approval, reject_hitl_mutation,
+    get_node_by_uid, list_hitl_approvals_for_mutation, record_hitl_approval, reject_hitl_mutation,
 };
-use cortex_core::{EpistemicStatus, IndexedNode, MaintainersRegistry, Reversibility, Sensitivity};
+use cortex_core::{
+    GovernanceVerdict, IndexedNode, MaintainersRegistry, NodeRecord, PolicyLockfile, Sensitivity,
+};
 use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::path::Path;
@@ -59,19 +64,137 @@ fn clamp_selection(state: &mut TuiAppState) {
     }
 }
 
+fn load_tui_workspace_governance(
+    workspace_root: Option<&Path>,
+) -> Result<(Option<PolicyLockfile>, Option<MaintainersRegistry>), String> {
+    let Some(ws) = workspace_root else {
+        return Ok((None, None));
+    };
+    let policy_lock_opt = cortex_core::verify_policy_lock_nofollow(ws)?;
+    let registry_opt = MaintainersRegistry::load_from_workspace_nofollow(ws)
+        .map_err(|e| format!("MAINTAINERS_TAMPERED: {e}"))?;
+    Ok((policy_lock_opt, registry_opt))
+}
+
+pub(crate) fn evaluate_tui_hitl_verdict(
+    conn: &rusqlite::Connection,
+    mutation_id: &str,
+    reg: &MaintainersRegistry,
+    node: &NodeRecord,
+    lock_quorum: usize,
+    trust_utc: &str,
+) -> Result<GovernanceVerdict, String> {
+    let rows = list_hitl_approvals_for_mutation(conn, mutation_id)
+        .map_err(|e| format!("list approvals failed: {e}"))?;
+    let (approvers, vetoers) = partition_hitl_approval_rows(&rows);
+    let scope_target = OwnedDecisionScopeTarget::from_node(node);
+    Ok(reg.evaluate_decision_signatures(
+        &scope_target.as_target(),
+        lock_quorum,
+        trust_utc,
+        &approvers,
+        &vetoers,
+    ))
+}
+
 fn handle_interactive_hitl_approve(
     cortex_db: &Path,
     workspace_root: Option<&Path>,
     mutation_id: &str,
 ) -> Result<String, String> {
     ensure_human_non_subagent_process("cortex tui approve")?;
+    let (policy_lock_opt, registry_opt) = load_tui_workspace_governance(workspace_root)?;
+    let engine = open_local_cli_engine(Some(cortex_db.to_path_buf()))?;
+
+    // Inspect target node and enforce `ADR-0004` Section 3 uniform invariant BEFORE prompting
+    // for an unsigned `/dev/tty` PIN: whenever `_genesis/maintainers.toml` is present (even at
+    // quorum 1!) or `policy.lock.json` requires quorum > 1, unsigned TUI approval is refused.
+    let trust_utc = monotonic_iso8601_utc();
+    {
+        let conn = engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("sqlite acquire failed: {e}"))?;
+        let Some((target_uid, action_raw)) =
+            get_hitl_mutation_target_uid(&conn, mutation_id).ok().flatten()
+        else {
+            return Err(format!("unknown mutation_id '{mutation_id}'"));
+        };
+        if action_raw == "MODIFY_CONSTITUTIONAL" {
+            return Err("payloadless MODIFY_CONSTITUTIONAL approval is forbidden".to_string());
+        }
+        let Some(existing) = get_node_by_uid(&conn, &target_uid).ok().flatten() else {
+            return Err(format!("target node '{target_uid}' missing"));
+        };
+        if let Some(ws) = workspace_root {
+            let ws_ns = resolve_workspace_namespace(ws, None);
+            if !is_namespace_within_boundary(&ws_ns, &existing.namespace) {
+                return Err(format!(
+                    "NAMESPACE_BOLA_DENIED: mutation '{mutation_id}' target '{}' belongs to namespace '{}', outside workspace '{ws_ns}'",
+                    existing.uid, existing.namespace
+                ));
+            }
+        }
+        let scope_target = OwnedDecisionScopeTarget::from_node(&existing);
+        let lock_quorum = policy_lock_opt
+            .as_ref()
+            .map(|lock| {
+                cortex_core::effective_quorum_floor(
+                    &lock.effective_controls,
+                    scope_target.is_high_risk,
+                )
+            })
+            .unwrap_or(1);
+
+        if let Some(reg) = registry_opt.as_ref() {
+            if reg.active_count(&trust_utc) == 0 {
+                return Err(
+                    "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` has no active maintainers"
+                        .to_string(),
+                );
+            }
+            let verdict = evaluate_tui_hitl_verdict(
+                &conn,
+                mutation_id,
+                reg,
+                &existing,
+                lock_quorum,
+                &trust_utc,
+            )?;
+            if let GovernanceVerdict::Vetoed { reason, .. } = verdict {
+                return Err(format!("VETOED: {reason}"));
+            }
+            let eff_quorum = verdict.effective_policy().effective_min_quorum;
+            let verified_count = match &verdict {
+                GovernanceVerdict::Approved {
+                    verified_approvers, ..
+                }
+                | GovernanceVerdict::Denied {
+                    verified_approvers, ..
+                }
+                | GovernanceVerdict::Vetoed {
+                    verified_approvers, ..
+                } => verified_approvers.len(),
+            };
+            return Err(format!(
+                "CRYPTO_AUTH_REQUIRED: `_genesis/maintainers.toml` is active (verified approvals={verified_count}/{eff_quorum}); unsigned `/dev/tty` TUI approval is forbidden even at quorum 1 (`ADR-0004`). Approve cryptographically with `cortex approve {mutation_id} --reviewer <id> --sign-key <key>` or the WebAuthn UI."
+            ));
+        }
+
+        if lock_quorum > 1 {
+            return Err(format!(
+                "QUORUM_REQUIRED: `policy.lock.json` requires quorum {lock_quorum} > 1; unsigned `/dev/tty` TUI approval cannot satisfy quorum (`ADR-0004`)."
+            ));
+        }
+    }
+
     let channel = verify_human_tty_presence_for_db(
         "cortex tui approve",
         mutation_id,
         Some(cortex_db),
         false,
     )?;
-    let engine = open_local_cli_engine(Some(cortex_db.to_path_buf()))?;
+
     let mut conn = engine
         .cortex_pool()
         .acquire()
@@ -81,9 +204,7 @@ fn handle_interactive_hitl_approve(
         .map_err(|e| format!("sqlite BEGIN IMMEDIATE failed: {e}"))?;
 
     let Some((target_uid, action_raw)) =
-        cortex_core::db::get_hitl_mutation_target_uid(&tx, mutation_id)
-            .ok()
-            .flatten()
+        get_hitl_mutation_target_uid(&tx, mutation_id).ok().flatten()
     else {
         return Err(format!("unknown mutation_id '{mutation_id}'"));
     };
@@ -103,21 +224,20 @@ fn handle_interactive_hitl_approve(
         }
     }
 
-    let now_iso = monotonic_iso8601_after(&existing.valid_from);
-    let is_high_risk = existing.reversibility == Reversibility::OneWayDoor
-        || existing.epistemic_status == EpistemicStatus::Constitutional;
-    let required_quorum = match workspace_root {
-        Some(ws) => match MaintainersRegistry::load_from_workspace_nofollow(ws) {
-            Ok(Some(reg)) => reg.effective_quorum(is_high_risk, &now_iso),
-            Ok(None) => 1,
-            Err(e) => return Err(format!("MAINTAINERS_TAMPERED: {e}")),
-        },
-        None => 1,
-    };
-    if required_quorum > 1 {
-        return Err("M-of-N quorum (> 1) requires cryptographic maintainer signature (`cortex approve --sign-key` or WebAuthn UI)".to_string());
+    let scope_target = OwnedDecisionScopeTarget::from_node(&existing);
+    let lock_quorum = policy_lock_opt
+        .as_ref()
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, scope_target.is_high_risk)
+        })
+        .unwrap_or(1);
+    if lock_quorum > 1 {
+        return Err(format!(
+            "QUORUM_REQUIRED: `policy.lock.json` requires quorum {lock_quorum} > 1; unsigned `/dev/tty` TUI approval cannot satisfy quorum (`ADR-0004`)."
+        ));
     }
 
+    let now_iso = monotonic_iso8601_after(&existing.valid_from);
     let inserted = record_hitl_approval(
         &tx,
         mutation_id,
@@ -132,10 +252,10 @@ fn handle_interactive_hitl_approve(
     }
     let approvals = count_hitl_approvals_for_mutation(&tx, mutation_id)
         .map_err(|e| format!("count approvals failed: {e}"))?;
-    if approvals < required_quorum {
+    if approvals < lock_quorum {
         tx.commit().map_err(|e| format!("commit failed: {e}"))?;
         return Ok(format!(
-            "quorum pending for {mutation_id}: {approvals}/{required_quorum}"
+            "quorum pending for {mutation_id}: {approvals}/{lock_quorum}"
         ));
     }
 
@@ -198,36 +318,73 @@ fn handle_interactive_hitl_reject(
     mutation_id: &str,
 ) -> Result<String, String> {
     ensure_human_non_subagent_process("cortex tui reject")?;
-    let _channel = verify_human_tty_presence_for_db(
-        "cortex tui reject",
-        mutation_id,
-        Some(cortex_db),
-        false,
-    )?;
+    let (policy_lock_opt, registry_opt) = load_tui_workspace_governance(workspace_root)?;
     let engine = open_local_cli_engine(Some(cortex_db.to_path_buf()))?;
-    let conn = engine
-        .cortex_pool()
-        .acquire()
-        .map_err(|e| format!("sqlite acquire failed: {e}"))?;
-    if let Some(ws) = workspace_root {
-        let Some((target_uid, _action)) = get_hitl_mutation_target_uid(&conn, mutation_id)
-            .ok()
-            .flatten()
+    let trust_utc = monotonic_iso8601_utc();
+
+    {
+        let conn = engine
+            .cortex_pool()
+            .acquire()
+            .map_err(|e| format!("sqlite acquire failed: {e}"))?;
+        let Some((target_uid, _action)) =
+            get_hitl_mutation_target_uid(&conn, mutation_id).ok().flatten()
         else {
             return Err(format!("unknown mutation_id '{mutation_id}'"));
         };
         let Some(existing) = get_node_by_uid(&conn, &target_uid).ok().flatten() else {
             return Err(format!("target node '{target_uid}' missing"));
         };
-        let ws_ns = resolve_workspace_namespace(ws, None);
-        if !is_namespace_within_boundary(&ws_ns, &existing.namespace) {
+        if let Some(ws) = workspace_root {
+            let ws_ns = resolve_workspace_namespace(ws, None);
+            if !is_namespace_within_boundary(&ws_ns, &existing.namespace) {
+                return Err(format!(
+                    "NAMESPACE_BOLA_DENIED: mutation '{mutation_id}' target '{}' belongs to namespace '{}', outside workspace '{ws_ns}'",
+                    existing.uid, existing.namespace
+                ));
+            }
+        }
+        let scope_target = OwnedDecisionScopeTarget::from_node(&existing);
+        let lock_quorum = policy_lock_opt
+            .as_ref()
+            .map(|lock| {
+                cortex_core::effective_quorum_floor(
+                    &lock.effective_controls,
+                    scope_target.is_high_risk,
+                )
+            })
+            .unwrap_or(1);
+
+        if let Some(reg) = registry_opt.as_ref() {
+            if reg.active_count(&trust_utc) == 0 {
+                return Err(
+                    "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` has no active maintainers"
+                        .to_string(),
+                );
+            }
             return Err(format!(
-                "NAMESPACE_BOLA_DENIED: mutation '{mutation_id}' target '{}' belongs to namespace '{}', outside workspace '{ws_ns}'",
-                existing.uid, existing.namespace
+                "CRYPTO_AUTH_REQUIRED: `_genesis/maintainers.toml` is active; unsigned `/dev/tty` TUI rejection is forbidden even at quorum 1 (`ADR-0004`). Veto/reject cryptographically with `cortex reject {mutation_id} --signer <id> --sign-key <key> --reason \"...\"` or the WebAuthn UI."
+            ));
+        }
+
+        if lock_quorum > 1 {
+            return Err(format!(
+                "QUORUM_REQUIRED: `policy.lock.json` requires quorum {lock_quorum} > 1; unsigned `/dev/tty` TUI rejection is forbidden (`ADR-0004`)."
             ));
         }
     }
-    let now_iso = crate::serve::monotonic_iso8601_utc();
+
+    let _channel = verify_human_tty_presence_for_db(
+        "cortex tui reject",
+        mutation_id,
+        Some(cortex_db),
+        false,
+    )?;
+    let conn = engine
+        .cortex_pool()
+        .acquire()
+        .map_err(|e| format!("sqlite acquire failed: {e}"))?;
+    let now_iso = monotonic_iso8601_utc();
     let changed = reject_hitl_mutation(&conn, mutation_id, &now_iso, "rejected in cortex tui")
         .map_err(|e| e.to_string())?;
     if changed {
@@ -333,4 +490,142 @@ pub fn run_tui_interactive(
 
     drop(guard);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::governance::sig_verify::{
+        MAINTAINER_SSHSIG_CHANNEL, MAINTAINER_VETO_SSHSIG_CHANNEL,
+    };
+    use cortex_core::db::nodes::get_node_by_uid;
+    use cortex_core::maintainers::create_private_sshsig_tmp_dir;
+    use cortex_core::policy_ratchet::{
+        build_constitution_from_template, compute_policy_lock, write_policy_lock_nofollow,
+        PolicyControls, PolicyTemplateKind,
+    };
+    use cortex_core::{CortexEngine, Reversibility, TeachRuleRequest};
+    use std::fs;
+
+    const FAKE_ED25519_A: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
+
+    #[test]
+    fn tui_refuses_quorum1_unsigned_tty_with_maintainers_checks_policy_lock_and_evaluates_verdict() {
+        let dir = create_private_sshsig_tmp_dir("cx_tui_gov").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(ws.join("_genesis")).expect("mkdir");
+        let ws_ns = resolve_workspace_namespace(&ws, None);
+
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let taught = engine
+            .teach_rule(&TeachRuleRequest {
+                uid_opt: Some("RULE-TUI-Q1"),
+                title: "Two-way door rule",
+                body: "path_globs: [crates/auth/**]\nEnforce strict headers.",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: &ws_ns,
+                actor: "agent",
+                origin_trace_id: None,
+                now_iso: "2026-11-26T10:00:00Z",
+            })
+            .expect("teach");
+
+        // 1. Write `_genesis/maintainers.toml` with quorum_two_way_door = 1 and a veto policy.
+        let toml = format!(
+            "version = \"1\"\n\
+             quorum_two_way_door = 1\n\
+             quorum_one_way_door = 2\n\n\
+             [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"security\"\npubkey = \"{FAKE_ED25519_A}\"\n\n\
+             [[approval_policies]]\nname = \"auth-veto\"\npath_globs = [\"crates/auth/**\"]\nveto_roles = [\"security\"]\n"
+        );
+        fs::write(ws.join("_genesis/maintainers.toml"), &toml).expect("write maintainers");
+
+        // Even at quorum 1, BOTH TUI approve and TUI reject MUST refuse unsigned `/dev/tty`!
+        let app_err = handle_interactive_hitl_approve(&db_path, Some(&ws), &taught.mutation_id)
+            .expect_err("tui approve must fail closed when maintainers.toml exists");
+        assert!(app_err.contains("CRYPTO_AUTH_REQUIRED"), "{app_err}");
+
+        let rej_err = handle_interactive_hitl_reject(&db_path, Some(&ws), &taught.mutation_id)
+            .expect_err("tui reject must fail closed when maintainers.toml exists");
+        assert!(rej_err.contains("CRYPTO_AUTH_REQUIRED"), "{rej_err}");
+
+        // 2. Cryptographic verdict ignores raw unsigned `tty_pin_verified` rows and enforces VETOED!
+        let reg = MaintainersRegistry::from_toml_str(&toml).expect("parse reg");
+        {
+            let conn = engine.cortex_pool().acquire().expect("conn");
+            let node = get_node_by_uid(&conn, "RULE-TUI-Q1").unwrap().unwrap();
+            record_hitl_approval(
+                &conn,
+                &taught.mutation_id,
+                "local_human_tty",
+                "tty_pin_verified",
+                None,
+                "2026-11-26T10:01:00Z",
+            )
+            .expect("seed unsigned row");
+            let v_unsigned = evaluate_tui_hitl_verdict(
+                &conn,
+                &taught.mutation_id,
+                &reg,
+                &node,
+                1,
+                "2026-11-26T12:00:00Z",
+            )
+            .expect("eval");
+            assert!(!v_unsigned.is_approved(), "unsigned tty row must never satisfy verdict");
+
+            record_hitl_approval(
+                &conn,
+                &taught.mutation_id,
+                "alice",
+                MAINTAINER_VETO_SSHSIG_CHANNEL,
+                Some("veto-sig"),
+                "2026-11-26T10:02:00Z",
+            )
+            .expect("seed veto");
+            let v_vetoed = evaluate_tui_hitl_verdict(
+                &conn,
+                &taught.mutation_id,
+                &reg,
+                &node,
+                1,
+                "2026-11-26T12:00:00Z",
+            )
+            .expect("eval veto");
+            assert!(v_vetoed.is_vetoed());
+            let _ = MAINTAINER_SSHSIG_CHANNEL;
+        }
+        let veto_app_err =
+            handle_interactive_hitl_approve(&db_path, Some(&ws), &taught.mutation_id)
+                .expect_err("vetoed mutation must report VETOED");
+        assert!(veto_app_err.contains("VETOED"), "{veto_app_err}");
+
+        // 3. Remove maintainers.toml, lock quorum_two_way_door = 2 in policy.lock.json -> QUORUM_REQUIRED!
+        fs::remove_file(ws.join("_genesis/maintainers.toml")).expect("rm maintainers");
+        let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("tui-lock"));
+        c.write_to_workspace_nofollow(&ws).expect("write const");
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        controls.quorum_two_way_door = 2;
+        let lock = compute_policy_lock(&ws, &controls, &["org:tui".into()]).expect("compute lock");
+        write_policy_lock_nofollow(&ws, &lock).expect("write lock");
+
+        let q_app_err = handle_interactive_hitl_approve(&db_path, Some(&ws), &taught.mutation_id)
+            .expect_err("solo lock floor=2 approve must fail closed");
+        assert!(q_app_err.contains("QUORUM_REQUIRED"), "{q_app_err}");
+
+        let q_rej_err = handle_interactive_hitl_reject(&db_path, Some(&ws), &taught.mutation_id)
+            .expect_err("solo lock floor=2 reject must fail closed");
+        assert!(q_rej_err.contains("QUORUM_REQUIRED"), "{q_rej_err}");
+
+        // 4. Tamper constitution -> policy.lock.json drift fails closed!
+        fs::write(ws.join("_genesis/constitution.yaml"), format!("{}\n# drift\n", c.to_yaml_string()))
+            .expect("drift");
+        let drift_err = handle_interactive_hitl_approve(&db_path, Some(&ws), &taught.mutation_id)
+            .expect_err("drifted policy.lock.json must fail closed");
+        assert!(drift_err.contains("POLICY_TAMPER_DETECTED"), "{drift_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -2,15 +2,29 @@
 
 #![forbid(unsafe_code)]
 
-use super::challenges::{has_controlling_tty, ChallengeCallerBinding, PendingPromoteChallenge, PromoteCommitRequest};
+use super::challenges::{
+    has_controlling_tty, ChallengeCallerBinding, PendingPromoteChallenge, PromoteCommitRequest,
+};
+use crate::commands::governance::sig_verify::{
+    canonical_hitl_approve_payload, extract_embedded_sshsig_signer, hitl_node_content_blake3,
+    is_authorized_vetoer, partition_hitl_approval_rows, verify_hitl_approval_sshsig,
+    verify_hitl_reject_sshsig_material, OwnedDecisionScopeTarget, MAINTAINER_SSHSIG_CHANNEL,
+    MAINTAINER_VETO_SSHSIG_CHANNEL, WEBAUTHN_VERIFIED_CHANNEL, WEBAUTHN_VETO_CHANNEL,
+};
 use crate::ipc::peer_process::{
     inspect_current_process_origin_trace, verify_privileged_human_peer, PeerCredentials,
 };
 use crate::ipc::{constant_time_eq, current_euid, is_namespace_within_boundary};
 use crate::serve::CortexCoreBackend;
 use crate::ui::webauthn::{verify_webauthn_against_store, VerifiedWebAuthnAssertion};
-use cortex_core::db::{count_hitl_approvals_for_mutation, deprecate_node, get_node_by_uid};
-use cortex_core::{MaintainersRegistry, NodeRecord, Sensitivity};
+use cortex_core::db::{
+    count_hitl_approvals_for_mutation, deprecate_node, get_node_by_uid,
+    list_hitl_approvals_for_mutation,
+};
+use cortex_core::{
+    EffectiveApprovalPolicy, GovernanceVerdict, MaintainersRegistry, NodeRecord, PolicyLockfile,
+    Sensitivity,
+};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 
@@ -81,6 +95,13 @@ pub(crate) fn verify_caller_context(
             ))
         }
     }
+}
+
+pub(crate) fn load_policy_lock_fail_closed(
+    workspace_root: &Path,
+) -> Result<Option<PolicyLockfile>, (String, String)> {
+    cortex_core::verify_policy_lock_nofollow(workspace_root)
+        .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))
 }
 
 pub(crate) fn load_maintainers_fail_closed(
@@ -177,9 +198,11 @@ fn is_active_maintainer(reg: &MaintainersRegistry, id: &str, now_iso: &str) -> b
 pub(crate) fn verify_proof_and_resolve_reviewer(
     backend: &CortexCoreBackend,
     challenge: &PendingPromoteChallenge,
+    target_node: &NodeRecord,
     maintainers_opt: Option<&MaintainersRegistry>,
+    effective_policy_opt: Option<&EffectiveApprovalPolicy>,
     required_quorum: usize,
-    now_iso: &str,
+    trust_utc: &str,
     webauthn_store_opt: Option<&Path>,
     expected_origins: &[&str],
     req: &PromoteCommitRequest,
@@ -209,16 +232,27 @@ pub(crate) fn verify_proof_and_resolve_reviewer(
                     ),
                 ));
             }
-            if let Some(reg) = maintainers_opt
-                && !is_active_maintainer(reg, &verified.maintainer_id, now_iso)
-            {
-                return Err((
-                    "UNAUTHORIZED_REVIEWER".to_string(),
-                    format!(
-                        "maintainer '{}' is not active in _genesis/maintainers.toml",
-                        verified.maintainer_id
-                    ),
-                ));
+            if let Some(reg) = maintainers_opt {
+                if !is_active_maintainer(reg, &verified.maintainer_id, trust_utc) {
+                    return Err((
+                        "UNAUTHORIZED_REVIEWER".to_string(),
+                        format!(
+                            "maintainer '{}' is not active in _genesis/maintainers.toml",
+                            verified.maintainer_id
+                        ),
+                    ));
+                }
+                if let Some(ep) = effective_policy_opt
+                    && !ep.eligible_maintainer_ids.contains(&verified.maintainer_id)
+                {
+                    return Err((
+                        "UNAUTHORIZED_REVIEWER".to_string(),
+                        format!(
+                            "maintainer '{}' is outside authorized scope for target '{}'",
+                            verified.maintainer_id, target_node.uid
+                        ),
+                    ));
+                }
             }
             let sig_digest = blake3::hash(
                 format!(
@@ -231,9 +265,44 @@ pub(crate) fn verify_proof_and_resolve_reviewer(
             .to_string();
             Ok((
                 verified.maintainer_id,
-                "webauthn_verified".to_string(),
+                WEBAUTHN_VERIFIED_CHANNEL.to_string(),
                 sig_digest,
             ))
+        }
+        "sshsig" | "maintainer_sshsig" => {
+            let Some(reg) = maintainers_opt else {
+                return Err((
+                    "POLICY_TAMPER_DETECTED".to_string(),
+                    "sshsig approval supplied without `_genesis/maintainers.toml`".to_string(),
+                ));
+            };
+            let payload = canonical_hitl_approve_payload(
+                &challenge.mutation_id,
+                &challenge.target_uid,
+                challenge.target_rev_seq,
+                &challenge.action_kind,
+            );
+            let hint = (!req_reviewer.is_empty()).then_some(req_reviewer);
+            let Some((verified_id, normalized_pem)) =
+                verify_hitl_approval_sshsig(reg, &payload, &req.proof_payload, hint, trust_utc)
+            else {
+                return Err((
+                    "SSHSIG_FAILED".to_string(),
+                    "maintainer SSHSIG verification failed for HITL approval".to_string(),
+                ));
+            };
+            if let Some(ep) = effective_policy_opt
+                && !ep.eligible_maintainer_ids.contains(&verified_id)
+            {
+                return Err((
+                    "UNAUTHORIZED_REVIEWER".to_string(),
+                    format!(
+                        "maintainer '{verified_id}' is outside authorized scope for target '{}'",
+                        target_node.uid
+                    ),
+                ));
+            }
+            Ok((verified_id, MAINTAINER_SSHSIG_CHANNEL.to_string(), normalized_pem))
         }
         "tty_pin" => {
             let Some(expected_pin) = challenge.tty_pin.as_deref() else {
@@ -246,8 +315,11 @@ pub(crate) fn verify_proof_and_resolve_reviewer(
             if !constant_time_eq(req.proof_payload.trim().as_bytes(), expected_pin.as_bytes()) {
                 return Err(("AUTH_FAILED".to_string(), "invalid 4-digit TTY PIN".to_string()));
             }
+            // Uniform Invariant (`ADR-0004` Section 3): whenever `_genesis/maintainers.toml` is
+            // present, unsigned `tty_pin` NEVER satisfies ANY quorum (including quorum 1!),
+            // preventing unauthenticated `req_reviewer` spoofing.
             if let Some(reg) = maintainers_opt {
-                if req_reviewer.is_empty() || !is_active_maintainer(reg, req_reviewer, now_iso) {
+                if req_reviewer.is_empty() || !is_active_maintainer(reg, req_reviewer, trust_utc) {
                     return Err((
                         "UNAUTHORIZED_REVIEWER".to_string(),
                         format!(
@@ -255,14 +327,20 @@ pub(crate) fn verify_proof_and_resolve_reviewer(
                         ),
                     ));
                 }
-                if required_quorum > 1 {
-                    return Err((
-                        "CRYPTO_AUTH_REQUIRED".to_string(),
-                        format!(
-                            "M-of-N quorum ({required_quorum}) requires WebAuthn maintainer authentication; tty_pin cannot attest distinct maintainers"
-                        ),
-                    ));
-                }
+                return Err((
+                    "CRYPTO_AUTH_REQUIRED".to_string(),
+                    format!(
+                        "_genesis/maintainers.toml is active (effective quorum={required_quorum}); unsigned tty_pin is forbidden even at quorum 1 (`ADR-0004`). Authenticate with WebAuthn or maintainer SSHSIG."
+                    ),
+                ));
+            }
+            if required_quorum > 1 {
+                return Err((
+                    "CRYPTO_AUTH_REQUIRED".to_string(),
+                    format!(
+                        "policy.lock.json requires quorum {required_quorum} > 1; unsigned tty_pin cannot satisfy quorum"
+                    ),
+                ));
             }
             let sig_digest = blake3::hash(challenge.challenge_hex.as_bytes())
                 .to_hex()
@@ -280,30 +358,252 @@ pub(crate) fn verify_proof_and_resolve_reviewer(
     }
 }
 
-pub(crate) fn count_verified_approvals(
+/// Verify cryptographic rejection/veto proof for `handle_promote_reject_with_backend` (`ADR-0004`).
+/// Enforces uniform unsigned-`tty_pin` refusal when `_genesis/maintainers.toml` exists, domain-separated
+/// `cortex-hitl-reject-v1` SSHSIG or WebAuthn (`webauthn_veto`) verification, and `veto_roles`/scope eligibility.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_reject_proof_and_resolve_reviewer(
+    backend: &CortexCoreBackend,
+    challenge: &PendingPromoteChallenge,
+    target_node: &NodeRecord,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    effective_policy_opt: Option<&EffectiveApprovalPolicy>,
+    lock_quorum: usize,
+    trust_utc: &str,
+    webauthn_store_opt: Option<&Path>,
+    expected_origins: &[&str],
+    req: &PromoteCommitRequest,
+) -> Result<(String, String, String), (String, String)> {
+    let req_reviewer = req.reviewer_id.trim();
+    match req.auth_kind.trim() {
+        "webauthn" | "webauthn_veto" => {
+            let store_path = webauthn_store_opt
+                .map(Path::to_path_buf)
+                .unwrap_or_else(|| {
+                    backend
+                        .resolve_effective_cortex_home()
+                        .join("webauthn_creds.json")
+                });
+            let verified = verify_webauthn_for_origins(
+                &store_path,
+                &req.proof_payload,
+                &challenge.challenge_hex,
+                expected_origins,
+            )?;
+            if !req_reviewer.is_empty() && req_reviewer != verified.maintainer_id {
+                return Err((
+                    "REVIEWER_MISMATCH".to_string(),
+                    format!(
+                        "requested reviewer_id '{req_reviewer}' disagrees with verified credential maintainer_id '{}'",
+                        verified.maintainer_id
+                    ),
+                ));
+            }
+            if let Some(reg) = maintainers_opt {
+                if !is_active_maintainer(reg, &verified.maintainer_id, trust_utc) {
+                    return Err((
+                        "UNAUTHORIZED_REVIEWER".to_string(),
+                        format!(
+                            "maintainer '{}' is not active in _genesis/maintainers.toml",
+                            verified.maintainer_id
+                        ),
+                    ));
+                }
+                if let Some(ep) = effective_policy_opt
+                    && !is_authorized_vetoer(ep, &verified.maintainer_id)
+                {
+                    return Err((
+                        "UNAUTHORIZED_VETOER".to_string(),
+                        format!(
+                            "maintainer '{}' is not scope-eligible or lacks a required veto role ({:?}) for target '{}'",
+                            verified.maintainer_id, ep.veto_roles, target_node.uid
+                        ),
+                    ));
+                }
+            }
+            let sig_digest = blake3::hash(
+                format!(
+                    "veto:{}:{}:{}",
+                    verified.credential_id, challenge.challenge_hex, verified.sign_count
+                )
+                .as_bytes(),
+            )
+            .to_hex()
+            .to_string();
+            Ok((
+                verified.maintainer_id,
+                WEBAUTHN_VETO_CHANNEL.to_string(),
+                sig_digest,
+            ))
+        }
+        "sshsig" | "maintainer_veto_sshsig" => {
+            let Some(reg) = maintainers_opt else {
+                return Err((
+                    "POLICY_TAMPER_DETECTED".to_string(),
+                    "sshsig veto supplied without `_genesis/maintainers.toml`".to_string(),
+                ));
+            };
+            let embedded = extract_embedded_sshsig_signer(&req.proof_payload);
+            if let Some(emb) = embedded
+                && !req_reviewer.is_empty()
+                && req_reviewer != emb
+            {
+                return Err((
+                    "REVIEWER_MISMATCH".to_string(),
+                    format!(
+                        "requested reviewer_id '{req_reviewer}' disagrees with embedded sshsig signer '{emb}'"
+                    ),
+                ));
+            }
+            let effective_reviewer = if !req_reviewer.is_empty() {
+                req_reviewer
+            } else if let Some(emb) = embedded {
+                emb
+            } else {
+                return Err((
+                    "UNAUTHORIZED_REVIEWER".to_string(),
+                    "reviewer_id is required for `cortex-hitl-reject-v1` SSHSIG verification"
+                        .to_string(),
+                ));
+            };
+            let content_blake3 = hitl_node_content_blake3(target_node);
+            let Some((verified_id, normalized_pem)) = verify_hitl_reject_sshsig_material(
+                reg,
+                &challenge.mutation_id,
+                &challenge.target_uid,
+                &content_blake3,
+                effective_reviewer,
+                &req.proof_payload,
+                trust_utc,
+            ) else {
+                return Err((
+                    "SSHSIG_FAILED".to_string(),
+                    "`cortex-hitl-reject-v1` SSHSIG verification failed (invalid signature, wrong namespace/payload, signer mismatch, or revoked key)"
+                        .to_string(),
+                ));
+            };
+            if let Some(ep) = effective_policy_opt
+                && !is_authorized_vetoer(ep, &verified_id)
+            {
+                return Err((
+                    "UNAUTHORIZED_VETOER".to_string(),
+                    format!(
+                        "maintainer '{verified_id}' is not scope-eligible or lacks a required veto role ({:?}) for target '{}'",
+                        ep.veto_roles, target_node.uid
+                    ),
+                ));
+            }
+            Ok((
+                verified_id,
+                MAINTAINER_VETO_SSHSIG_CHANNEL.to_string(),
+                normalized_pem,
+            ))
+        }
+        "tty_pin" => {
+            let Some(expected_pin) = challenge.tty_pin.as_deref() else {
+                return Err((
+                    "AUTH_FAILED".to_string(),
+                    "TTY PIN unavailable: controlling /dev/tty was not present when challenge was issued"
+                        .to_string(),
+                ));
+            };
+            if !constant_time_eq(req.proof_payload.trim().as_bytes(), expected_pin.as_bytes()) {
+                return Err(("AUTH_FAILED".to_string(), "invalid 4-digit TTY PIN".to_string()));
+            }
+            if let Some(reg) = maintainers_opt {
+                if req_reviewer.is_empty() || !is_active_maintainer(reg, req_reviewer, trust_utc) {
+                    return Err((
+                        "UNAUTHORIZED_REVIEWER".to_string(),
+                        format!(
+                            "reviewer '{req_reviewer}' is not an active maintainer in _genesis/maintainers.toml"
+                        ),
+                    ));
+                }
+                return Err((
+                    "CRYPTO_AUTH_REQUIRED".to_string(),
+                    "_genesis/maintainers.toml is active; unsigned tty_pin cannot authorize rejection/veto (`ADR-0004`). Authenticate with WebAuthn (`webauthn_veto`) or a `cortex-hitl-reject-v1` SSHSIG."
+                        .to_string(),
+                ));
+            }
+            if lock_quorum > 1 {
+                return Err((
+                    "CRYPTO_AUTH_REQUIRED".to_string(),
+                    format!(
+                        "policy.lock.json requires quorum {lock_quorum} > 1; unsigned tty_pin cannot authorize rejection"
+                    ),
+                ));
+            }
+            let sig_digest = blake3::hash(challenge.challenge_hex.as_bytes())
+                .to_hex()
+                .to_string();
+            Ok((
+                "local_human_tty".to_string(),
+                "tty_pin_verified".to_string(),
+                sig_digest,
+            ))
+        }
+        other => Err((
+            "UNSUPPORTED_AUTH_KIND".to_string(),
+            format!("unsupported auth_kind '{other}'"),
+        )),
+    }
+}
+
+/// Evaluate cryptographic approvals AND vetoes in `hitl_approvals` against `_genesis/maintainers.toml`
+/// via [`MaintainersRegistry::evaluate_decision_signatures`] (`ADR-0004`).
+/// NEVER falls back to raw `count_hitl_approvals_for_mutation`.
+pub(crate) fn evaluate_hitl_promotion_verdict(
     conn: &Connection,
     mutation_id: &str,
-    maintainers_opt: Option<&MaintainersRegistry>,
-    required_quorum: usize,
-    now_iso: &str,
+    reg: &MaintainersRegistry,
+    scope_target: &OwnedDecisionScopeTarget,
+    lock_quorum: usize,
+    trust_utc: &str,
+) -> rusqlite::Result<GovernanceVerdict> {
+    let rows = list_hitl_approvals_for_mutation(conn, mutation_id)?;
+    let (approvers, vetoers) = partition_hitl_approval_rows(&rows);
+    Ok(reg.evaluate_decision_signatures(
+        &scope_target.as_target(),
+        lock_quorum,
+        trust_utc,
+        &approvers,
+        &vetoers,
+    ))
+}
+
+/// Count solo-dev approvals ONLY when `_genesis/maintainers.toml` is absent.
+/// Returns `0` fail-closed whenever `lock_quorum > 1`.
+pub(crate) fn count_solo_approvals(
+    conn: &Connection,
+    mutation_id: &str,
+    lock_quorum: usize,
 ) -> rusqlite::Result<usize> {
-    if required_quorum <= 1 {
-        return count_hitl_approvals_for_mutation(conn, mutation_id);
+    if lock_quorum > 1 {
+        return Ok(0);
     }
-    let Some(reg) = maintainers_opt else {
-        return count_hitl_approvals_for_mutation(conn, mutation_id);
-    };
-    let mut stmt = conn.prepare(
-        "SELECT DISTINCT reviewer_id FROM hitl_approvals
-         WHERE mutation_id = ?1 AND channel IN ('webauthn_verified', 'maintainer_sshsig')",
+    count_hitl_approvals_for_mutation(conn, mutation_id)
+}
+
+/// Atomically record (or override a prior approval with) a verified veto row in `hitl_approvals`.
+pub(crate) fn upsert_hitl_veto_in_tx(
+    tx: &Connection,
+    mutation_id: &str,
+    reviewer_id: &str,
+    channel: &str,
+    signature: Option<&str>,
+    recorded_at: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO hitl_approvals (
+            mutation_id, reviewer_id, channel, signature, approved_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(mutation_id, reviewer_id) DO UPDATE SET
+            channel = excluded.channel,
+            signature = excluded.signature,
+            approved_at = excluded.approved_at",
+        params![mutation_id, reviewer_id, channel, signature, recorded_at],
     )?;
-    let rows = stmt
-        .query_map(params![mutation_id], |r| r.get::<_, String>(0))?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(rows
-        .iter()
-        .filter(|id| is_active_maintainer(reg, id, now_iso))
-        .count())
+    Ok(())
 }
 
 pub(crate) fn apply_hitl_action_in_tx(

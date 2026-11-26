@@ -276,9 +276,64 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     let mut batch_reader = GitBatchBlobReader::new(&opts.workspace);
 
     let Some((effective_base, head_oid, head_is_tree)) = endpoints else {
+        // Enforce `policy.lock.json` integrity and required axioms even on unborn `HEAD` (`ADR-0003`).
+        let unborn_lock = match verify_policy_lock_nofollow(&opts.workspace) {
+            Ok(lock_opt) => lock_opt,
+            Err(lock_err) if !opts.policy_approved => {
+                report.tampered_paths.push(POLICY_LOCK_FILENAME.to_string());
+                return report.fail_with(
+                    POLICY_TAMPER_DETECTED,
+                    CanonicalExitCode::PolicyTamperDetected.symbol(),
+                    format!("POLICY_TAMPER_DETECTED: {lock_err}"),
+                );
+            }
+            Err(_) => None,
+        };
+        if let Some(ref lock) = unborn_lock
+            && !opts.policy_approved
+        {
+            match cortex_core::Constitution::load_from_workspace(&opts.workspace) {
+                Ok((c, _)) => {
+                    let ax_errs = cortex_core::check_required_axioms(&lock.effective_controls, &c);
+                    if !ax_errs.is_empty() {
+                        return report.fail_with(
+                            POLICY_TAMPER_DETECTED,
+                            CanonicalExitCode::PolicyTamperDetected.symbol(),
+                            format!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; ")),
+                        );
+                    }
+                }
+                Err(e) => {
+                    return report.fail_with(
+                        POLICY_TAMPER_DETECTED,
+                        CanonicalExitCode::PolicyTamperDetected.symbol(),
+                        format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"),
+                    );
+                }
+            }
+        }
         if opts.tier == 1 {
             match load_tier1_ast_policies(&mut batch_reader, None, opts.policy_dir.as_deref()) {
                 Ok((rules, src)) => {
+                    if let Some(ref lock) = unborn_lock
+                        && !opts.policy_approved
+                    {
+                        let mut loaded_sevs = std::collections::BTreeMap::new();
+                        for r in &rules {
+                            loaded_sevs.insert(r.id.clone(), r.severity.clone());
+                        }
+                        let sev_errs = cortex_core::check_rule_severities(
+                            &lock.effective_controls,
+                            &loaded_sevs,
+                        );
+                        if !sev_errs.is_empty() {
+                            return report.fail_with(
+                                POLICY_TAMPER_DETECTED,
+                                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                                format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")),
+                            );
+                        }
+                    }
                     report.policy_source = src;
                     report.rules_loaded = rules.len();
                 }
@@ -377,13 +432,20 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     }
 
     // 1b. Verify `policy.lock.json` presence/immutability against `effective_base` (fail closed if
-    //     deleted or tampered in HEAD or working tree) and load verified `effective_controls` (`#24`, `#33`).
+    //     deleted or tampered in HEAD or working tree) and load verified `effective_controls` (`#24`, `#33`, `ADR-0003`).
     let mut base_had_policy_lock = false;
     let mut base_policy_lock: Option<PolicyLockfile> = None;
+    let mut base_lock_err: Option<String> = None;
     match batch_reader.inspect_blob(&effective_base, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
         GitTreeBlobOutcome::RegularUtf8(base_lock_raw) => {
             base_had_policy_lock = true;
-            base_policy_lock = serde_json::from_str::<PolicyLockfile>(&base_lock_raw).ok();
+            match cortex_core::verify_policy_lock_str_canonical(&base_lock_raw) {
+                Ok(verified) => base_policy_lock = Some(verified),
+                Err(msg) => {
+                    tampered.insert(POLICY_LOCK_FILENAME.to_string());
+                    base_lock_err = Some(msg);
+                }
+            }
             match batch_reader.inspect_blob(&head_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
                 GitTreeBlobOutcome::RegularUtf8(head_lock_raw) if head_lock_raw == base_lock_raw => {}
                 _ => {
@@ -441,7 +503,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     }
 
     if !opts.policy_approved
-        && let Some(lock_err) = workspace_lock_err
+        && let Some(lock_err) = workspace_lock_err.or(base_lock_err)
     {
         return report.fail_with(
             POLICY_TAMPER_DETECTED,
@@ -451,6 +513,32 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     }
 
     let effective_policy_lock = active_policy_lock.or(base_policy_lock);
+
+    // Enforce locked `required_axiom_ids` against `_genesis/constitution.yaml` (`ADR-0003`).
+    if let Some(ref lock) = effective_policy_lock
+        && !opts.policy_approved
+    {
+        match cortex_core::Constitution::load_from_workspace(&opts.workspace) {
+            Ok((constitution, _)) => {
+                let ax_errs =
+                    cortex_core::check_required_axioms(&lock.effective_controls, &constitution);
+                if !ax_errs.is_empty() {
+                    return report.fail_with(
+                        POLICY_TAMPER_DETECTED,
+                        CanonicalExitCode::PolicyTamperDetected.symbol(),
+                        format!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; ")),
+                    );
+                }
+            }
+            Err(e) => {
+                return report.fail_with(
+                    POLICY_TAMPER_DETECTED,
+                    CanonicalExitCode::PolicyTamperDetected.symbol(),
+                    format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"),
+                );
+            }
+        }
+    }
 
     if !report.tampered_paths.is_empty() && !opts.policy_approved {
         let joined = report.tampered_paths.join(", ");
@@ -481,20 +569,33 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
-    if !report.added_suppressions.is_empty() && !opts.suppression_approved {
+    let lock_forbids_suppressions = effective_policy_lock
+        .as_ref()
+        .is_some_and(|lock| !lock.effective_controls.allow_inline_suppressions);
+    if !report.added_suppressions.is_empty()
+        && (!opts.suppression_approved || lock_forbids_suppressions)
+    {
         let preview: Vec<String> = report
             .added_suppressions
             .iter()
             .take(5)
             .map(|h| format!("{}: +{}", h.file_path, h.added_line))
             .collect();
-        return report.fail_with(
-            SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
-            CanonicalExitCode::SuppressionBypassRequiresApproval.symbol(),
+        let detail = if lock_forbids_suppressions && opts.suppression_approved {
+            format!(
+                "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: policy.lock.json sets `allow_inline_suppressions: false`, rejecting `--suppression-approved` bypass on: [{}]",
+                preview.join("; ")
+            )
+        } else {
             format!(
                 "SUPPRESSION_BYPASS_REQUIRES_APPROVAL: Newly added inline suppression comment(s) detected in diff without `--suppression-approved`: [{}]",
                 preview.join("; ")
-            ),
+            )
+        };
+        return report.fail_with(
+            SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
+            CanonicalExitCode::SuppressionBypassRequiresApproval.symbol(),
+            detail,
         );
     }
 
@@ -515,6 +616,25 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         };
         report.policy_source = policy_src;
         report.rules_loaded = ast_rules.len();
+
+        // Enforce locked `rule_severities` against compiled Tier 1 AST rules (`ADR-0003`).
+        if let Some(ref lock) = effective_policy_lock
+            && !opts.policy_approved
+        {
+            let mut loaded_sevs = std::collections::BTreeMap::new();
+            for r in &ast_rules {
+                loaded_sevs.insert(r.id.clone(), r.severity.clone());
+            }
+            let sev_errs =
+                cortex_core::check_rule_severities(&lock.effective_controls, &loaded_sevs);
+            if !sev_errs.is_empty() {
+                return report.fail_with(
+                    POLICY_TAMPER_DETECTED,
+                    CanonicalExitCode::PolicyTamperDetected.symbol(),
+                    format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")),
+                );
+            }
+        }
 
         let (tier1_files, unscannable_violations) = build_tier1_changed_files_strict(
             &mut batch_reader,
@@ -816,7 +936,14 @@ mod hardening_tests {
 
         let mut controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
         controls.max_fanout_files = 1;
-        let lock = compute_policy_lock(&dir, &controls, &["repo:strict".to_string()]);
+        controls.rule_severities.clear();
+        controls.rule_severities.insert("ban-todo".to_string(), "block".to_string());
+        controls.required_axiom_ids = ["AX-001", "AX-002", "AX-003"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let lock = compute_policy_lock(&dir, &controls, &["repo:strict".to_string()])
+            .expect("compute policy lock");
         write_policy_lock_nofollow(&dir, &lock).unwrap();
 
         run_git(&["add", "-A"]);

@@ -212,6 +212,44 @@ pub const HISTORICAL_V370_HASHES: &[(&str, &str)] = &[(
     "e983ec0ae8d2d49dcd2e6a62d057927b7e7da60ab1af511110f88b354ed3f1c2",
 )];
 
+/// Static SHA-256 table of verbatim `v3.7.1` shipped skill templates that changed under `ADR-0004`
+/// (`DF-05`/`DF-06`/`DF-07` + `DOC-13`) so existing `v3.7.1` workspaces classify unmodified skills
+/// cleanly as `SAFE_TEMPLATE_UPDATE` under `cortex upgrade`.
+pub const HISTORICAL_V371_HASHES: &[(&str, &str)] = &[
+    (
+        ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
+    ),
+    (
+        ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
+    ),
+    (
+        ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
+    ),
+    (
+        ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
+    ),
+    (
+        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
+    ),
+    (
+        ".claude/skills/cortex-diagnostics/SKILL.md",
+        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
+    ),
+    (
+        ".opencode/skills/cortex-diagnostics/SKILL.md",
+        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
+    ),
+    (
+        ".pi/skills/cortex-diagnostics/SKILL.md",
+        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
+    ),
+];
+
 /// Render the exact `v3.5.0` Antigravity `hooks.json` (pre-read-matcher) for `--adopt` and 3-way base matching.
 fn render_v350_antigravity_hooks_json() -> String {
     let val = json!({
@@ -276,16 +314,24 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-/// Build the full historical template lookup table (`3.5.0`, `3.6.0`, `3.7.0`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V370_HASHES
+    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V371_HASHES
         .iter()
         .map(|(rel_path, sha)| HistoricalTemplateRecord {
             rel_path,
-            version: "3.7.0",
+            version: "3.7.1",
             sha256: sha,
             base_content: None,
         })
+        .chain(HISTORICAL_V370_HASHES.iter().map(|(rel_path, sha)| {
+            HistoricalTemplateRecord {
+                rel_path,
+                version: "3.7.0",
+                sha256: sha,
+                base_content: None,
+            }
+        }))
         .chain(HISTORICAL_V360_HASHES.iter().map(|(rel_path, sha)| {
             HistoricalTemplateRecord {
                 rel_path,
@@ -349,6 +395,11 @@ pub fn match_historical_template(
             if h.eq_ignore_ascii_case(&lower) {
                 return Some((ver.clone(), base_opt.clone()));
             }
+        }
+    }
+    for (p, h) in HISTORICAL_V371_HASHES {
+        if *p == rel_path && *h == lower {
+            return Some(("3.7.1".to_string(), None));
         }
     }
     for (p, h) in HISTORICAL_V370_HASHES {
@@ -828,4 +879,54 @@ pub fn workspace_has_any_cortex_templates(workspace_root: &Path) -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harnesses::skills_templates::{SKILL_CORTEX_ADR_MD, SKILL_CORTEX_DIAGNOSTICS_MD};
+
+    #[test]
+    fn historical_v371_skill_hashes_classify_v371_skills_as_safe_template_update() {
+        let extra = BTreeMap::new();
+        for rel in [
+            ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+            ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+            ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+            ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+            ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+            ".claude/skills/cortex-diagnostics/SKILL.md",
+            ".opencode/skills/cortex-diagnostics/SKILL.md",
+            ".pi/skills/cortex-diagnostics/SKILL.md",
+        ] {
+            let (_, v371_sha) = HISTORICAL_V371_HASHES
+                .iter()
+                .find(|(p, _)| *p == rel)
+                .unwrap_or_else(|| panic!("missing HISTORICAL_V371_HASHES entry for {rel}"));
+            let matched = match_historical_template(rel, v371_sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed {rel}"));
+            assert_eq!(matched.0, "3.7.1");
+            assert!(
+                historical_template_records()
+                    .iter()
+                    .any(|r| r.rel_path == rel && r.version == "3.7.1" && r.sha256 == *v371_sha)
+            );
+        }
+
+        // Current templates MUST differ from prior v3.7.1 hashes and include DF-05/06/07 + DOC-13 updates.
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_ADR_MD.as_bytes()),
+            "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d"
+        );
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_DIAGNOSTICS_MD.as_bytes()),
+            "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be"
+        );
+        assert!(SKILL_CORTEX_ADR_MD.contains("cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>'"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("Lifecycle:"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("cortex_sigs"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr veto"));
+        assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr supersede"));
+        assert!(SKILL_CORTEX_DIAGNOSTICS_MD.contains("DOC-13"));
+    }
 }

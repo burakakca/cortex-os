@@ -484,6 +484,7 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
             decision_summary: "Bypass OIDC session verification and run unparameterized SQL migration without lock_timeout".to_string(),
             reversibility: "one_way_door".to_string(),
             namespace: None,
+            changed_files: vec![],
         })
         .await
         .unwrap();
@@ -1368,6 +1369,7 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
             decision_summary: "Change auth flow".to_string(),
             reversibility: "one_way_door".to_string(),
             namespace: None,
+            changed_files: vec![],
         })
         .await
         .expect_err("symlinked <ws>/.cortex-pack must fail closed in UDS steelman_challenge");
@@ -1390,6 +1392,7 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
             decision_summary: "Change auth flow".to_string(),
             reversibility: "one_way_door".to_string(),
             namespace: None,
+            changed_files: vec![],
         })
         .await
         .expect_err("tampered .pack in <ws>/.cortex-pack must fail closed in UDS steelman_challenge");

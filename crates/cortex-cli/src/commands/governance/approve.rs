@@ -5,18 +5,18 @@
 #![forbid(unsafe_code)]
 
 use super::approve_tx::{execute_approve_tx, ApproveTxOutcome, ApproveTxParams};
-use super::{ensure_registry_has_active_maintainers, ensure_target_within_workspace};
 use super::sig_verify::{
     canonical_hitl_approve_payload, resolve_sig_material, verify_hitl_approval_sshsig,
-    MAINTAINER_SSHSIG_CHANNEL,
+    OwnedDecisionScopeTarget, MAINTAINER_SSHSIG_CHANNEL,
 };
+use super::{ensure_registry_has_active_maintainers, ensure_target_within_workspace};
 use crate::cli::ApproveArgs;
 use crate::commands::common::{open_local_cli_engine, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid};
-use cortex_core::{EpistemicStatus, IndexedNode, MaintainersRegistry, Reversibility, Sensitivity};
+use cortex_core::{IndexedNode, MaintainersRegistry, Sensitivity};
 use serde_json::json;
 use std::process::ExitCode;
 
@@ -70,6 +70,15 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
         }
     };
 
+    // Fail closed (`EXIT 78`) on ANY `policy.lock.json` tamper/drift (`ADR-0003`).
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(l) => l,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+
     // Fail closed (`EXIT 78`) on ANY `_genesis/maintainers.toml` symlink/tamper/parse error (`#3`).
     let registry_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
         Ok(r) => r,
@@ -102,7 +111,7 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             eprintln!("cortex approve: unknown mutation_id '{}'", args.mutation_id);
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
-        if row.status != "PENDING" {
+        if row.status != "PENDING" && row.status != "APPROVED" {
             eprintln!(
                 "cortex approve: mutation '{}' is not PENDING (status={})",
                 args.mutation_id, row.status
@@ -113,7 +122,7 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             eprintln!("cortex approve: target node '{}' not found", row.target_uid);
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
-        if row.target_rev_seq != existing.rev_seq {
+        if row.status == "PENDING" && row.target_rev_seq != existing.rev_seq {
             eprintln!(
                 "cortex approve: stale mutation '{}' (target_rev_seq={} != current rev_seq={})",
                 args.mutation_id, row.target_rev_seq, existing.rev_seq
@@ -151,13 +160,14 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
         eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
-    let is_high_risk = pre_node.reversibility == Reversibility::OneWayDoor
-        || pre_node.epistemic_status == EpistemicStatus::Constitutional;
-    let reg_quorum = registry_opt
+    let scope_target = OwnedDecisionScopeTarget::from_node(&pre_node);
+    let lock_quorum = policy_lock_opt
         .as_ref()
-        .map(|reg| reg.effective_quorum(is_high_risk, &trust_utc))
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, scope_target.is_high_risk)
+        })
         .unwrap_or(1);
-    let required_quorum = reg_quorum.max(quorum_override.unwrap_or(1));
+    let quorum_floor = lock_quorum.max(quorum_override.unwrap_or(1));
 
     let payload = canonical_hitl_approve_payload(
         &args.mutation_id,
@@ -197,6 +207,15 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             );
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         };
+        let pre_policy =
+            reg.evaluate_effective_policy(&scope_target.as_target(), quorum_floor, &trust_utc);
+        if !pre_policy.eligible_maintainer_ids.contains(&verified_id) {
+            eprintln!(
+                "UNAUTHORIZED_REVIEWER: maintainer `{verified_id}` does not cover target scope for `{}`",
+                pre_row.target_uid
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
         (verified_id, MAINTAINER_SSHSIG_CHANNEL.to_string(), Some(pem))
     } else if registry_opt.is_some() {
         // `_genesis/maintainers.toml` governs this workspace: only active-maintainer
@@ -232,7 +251,7 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             approval_channel: &approval_channel,
             sig_to_store: sig_to_store.as_deref(),
             target_sens,
-            required_quorum,
+            quorum_floor,
             trust_utc: &trust_utc,
             reason: &reason,
             registry_opt: registry_opt.as_ref(),
@@ -240,7 +259,11 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
     );
 
     match tx_outcome {
-        Ok(ApproveTxOutcome::QuorumPending { approvals }) => {
+        Ok(ApproveTxOutcome::QuorumPending {
+            approvals,
+            required_quorum,
+            missing_roles,
+        }) => {
             if args.json {
                 println!(
                     "{}",
@@ -252,21 +275,33 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                         "reviewer": effective_reviewer,
                         "approvals": approvals,
                         "required_quorum": required_quorum,
+                        "missing_roles": missing_roles,
                         "verification_channel": approval_channel,
                     })
                 );
-            } else {
+            } else if missing_roles.is_empty() {
                 println!(
                     "cortex approve: quorum_pending for {} ({}) -> approvals={}/{}",
                     args.mutation_id, pre_row.target_uid, approvals, required_quorum
+                );
+            } else {
+                println!(
+                    "cortex approve: quorum_pending for {} ({}) -> approvals={}/{} (missing_roles={})",
+                    args.mutation_id,
+                    pre_row.target_uid,
+                    approvals,
+                    required_quorum,
+                    missing_roles.join(",")
                 );
             }
             ExitCode::from(EXIT_OK)
         }
         Ok(ApproveTxOutcome::Applied {
             approvals,
+            required_quorum,
             node: rec,
             apply_ts,
+            idempotent_replay,
         }) => {
             match pre_row.requested_action.as_str() {
                 "PROMOTE_TEACH_RULE" => {
@@ -305,7 +340,8 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                         "epistemic_status": rec.epistemic_status.as_str(),
                         "sensitivity": rec.sensitivity.as_str(),
                         "stage_status": rec.stage_status.as_str(),
-                        "verification_channel": approval_channel
+                        "verification_channel": approval_channel,
+                        "idempotent": idempotent_replay,
                     })
                 );
             } else {

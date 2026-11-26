@@ -18,8 +18,90 @@ use cortex_core::{
 use serde_json::json;
 use std::collections::HashMap;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+const MAX_RULES_WALK_DEPTH: usize = 8;
+const MAX_RULES_FILES_CAP: usize = 512;
+
+fn collect_rule_yaml_files_recursive(
+    cur_dir: &Path,
+    depth: usize,
+    out: &mut Vec<PathBuf>,
+) -> Result<(), (ExitCode, String)> {
+    let entries = fs::read_dir(cur_dir).map_err(|e| {
+        (
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
+            format!("cortex rules lint: failed reading {}: {e}", cur_dir.display()),
+        )
+    })?;
+    let mut children: Vec<PathBuf> = Vec::new();
+    for entry_res in entries {
+        let entry = entry_res.map_err(|e| {
+            (
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
+                format!(
+                    "cortex rules lint: failed reading entry in {}: {e}",
+                    cur_dir.display()
+                ),
+            )
+        })?;
+        children.push(entry.path());
+    }
+    children.sort();
+
+    for path in children {
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            (
+                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
+                format!(
+                    "cortex rules lint: failed inspecting {}: {e}",
+                    path.display()
+                ),
+            )
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err((
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked rule path {}",
+                    path.display()
+                ),
+            ));
+        }
+        if meta.is_dir() {
+            if depth >= MAX_RULES_WALK_DEPTH {
+                return Err((
+                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                    format!(
+                        "POLICY_TAMPER_DETECTED: `.cortex/rules` recursion depth exceeds {MAX_RULES_WALK_DEPTH} at {}",
+                        path.display()
+                    ),
+                ));
+            }
+            collect_rule_yaml_files_recursive(&path, depth + 1, out)?;
+            continue;
+        }
+        if meta.file_type().is_file()
+            && path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
+        {
+            if out.len() >= MAX_RULES_FILES_CAP {
+                return Err((
+                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                    format!(
+                        "POLICY_TAMPER_DETECTED: `.cortex/rules` file count exceeds {MAX_RULES_FILES_CAP} cap at {}",
+                        path.display()
+                    ),
+                ));
+            }
+            out.push(path);
+        }
+    }
+    Ok(())
+}
 
 fn extract_yaml_selector_globs(val: Option<&serde_yaml::Value>) -> Vec<String> {
     let Some(seq) = val.and_then(serde_yaml::Value::as_sequence) else {
@@ -67,6 +149,7 @@ fn lint_single_rule_mapping(
     map: &serde_yaml::Mapping,
     file_label: &str,
     seen_ids: &mut HashMap<String, String>,
+    loaded_severities: &mut std::collections::BTreeMap<String, String>,
     errors: &mut Vec<String>,
 ) -> bool {
     let id_opt = map
@@ -84,6 +167,13 @@ fn lint_single_rule_mapping(
             "{file_label}: duplicate rule ID `{rule_id}` (already defined in `{prev_file}`)"
         ));
     }
+    let sev_str = map
+        .get(serde_yaml::Value::String("severity".to_string()))
+        .and_then(serde_yaml::Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("error");
+    loaded_severities.insert(rule_id.to_string(), sev_str.to_string());
 
     let is_tier2 = map
         .get(serde_yaml::Value::String("type".to_string()))
@@ -212,37 +302,41 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
             }
 
             let mut yaml_files: Vec<PathBuf> = Vec::new();
-            let Ok(entries) = fs::read_dir(&target_dir) else {
-                eprintln!("cortex rules lint: failed reading {}", target_dir.display());
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            };
-            for entry_res in entries {
-                let Ok(entry) = entry_res else { continue };
-                let Ok(ft) = entry.file_type() else { continue };
-                if ft.is_symlink() {
-                    eprintln!("POLICY_TAMPER_DETECTED: refusing symlinked rule file {}", entry.path().display());
-                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                }
-                let p = entry.path();
-                if ft.is_file()
-                    && p.extension()
-                        .and_then(|e| e.to_str())
-                        .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"))
-                {
-                    yaml_files.push(p);
-                }
+            if let Err((code, msg)) = collect_rule_yaml_files_recursive(&target_dir, 0, &mut yaml_files) {
+                eprintln!("{msg}");
+                return code;
             }
             yaml_files.sort();
 
+            let policy_lock_opt = if !explicit_dir {
+                match cortex_core::verify_policy_lock_nofollow(&ws) {
+                    Ok(lock) => lock,
+                    Err(msg) => {
+                        eprintln!("{msg}");
+                        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                    }
+                }
+            } else {
+                None
+            };
+
             let mut seen_ids: HashMap<String, String> = HashMap::new();
+            let mut loaded_severities: std::collections::BTreeMap<String, String> =
+                std::collections::BTreeMap::new();
             let mut errors: Vec<String> = Vec::new();
             let mut rules_checked = 0usize;
 
             for file_path in &yaml_files {
-                let label = file_path
-                    .file_name()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("rule.yml");
+                let rel_label = file_path
+                    .strip_prefix(&target_dir)
+                    .unwrap_or(file_path)
+                    .to_string_lossy()
+                    .replace('\\', "/");
+                let label = if rel_label.is_empty() {
+                    "rule.yml"
+                } else {
+                    rel_label.as_str()
+                };
                 let raw = match read_nofollow_utf8_with_tamper_code(file_path, MAX_POLICY_RULE_YAML_BYTES as u64) {
                     Ok(s) => s,
                     Err((code, msg)) => {
@@ -272,16 +366,35 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                         for item in seq {
                             if let Some(sub) = item.as_mapping() {
                                 rules_checked += 1;
-                                let _ = lint_single_rule_mapping(sub, label, &mut seen_ids, &mut errors);
+                                let _ = lint_single_rule_mapping(
+                                    sub,
+                                    label,
+                                    &mut seen_ids,
+                                    &mut loaded_severities,
+                                    &mut errors,
+                                );
                             } else {
                                 errors.push(format!("{label}: item inside `rules:` must be a mapping"));
                             }
                         }
                     } else {
                         rules_checked += 1;
-                        let _ = lint_single_rule_mapping(map, label, &mut seen_ids, &mut errors);
+                        let _ = lint_single_rule_mapping(
+                            map,
+                            label,
+                            &mut seen_ids,
+                            &mut loaded_severities,
+                            &mut errors,
+                        );
                     }
                 }
+            }
+
+            if let Some(ref lock) = policy_lock_opt {
+                errors.extend(cortex_core::check_rule_severities(
+                    &lock.effective_controls,
+                    &loaded_severities,
+                ));
             }
 
             let ok = errors.is_empty();
@@ -346,5 +459,82 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                 json,
             ),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn recursive_rules_scan_discovers_nested_dirs_and_enforces_symlink_depth_and_cap() {
+        let base = std::env::temp_dir().join(format!("cx_rules_cmd_rec_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let rules_root = base.join("ok/.cortex/rules");
+        fs::create_dir_all(rules_root.join("backend")).unwrap();
+        fs::create_dir_all(rules_root.join("security/auth")).unwrap();
+        fs::write(rules_root.join("root.yml"), "id: ROOT-1\n").unwrap();
+        fs::write(rules_root.join("backend/sql.yaml"), "id: BE-SQL-1\n").unwrap();
+        fs::write(rules_root.join("security/auth/jwt.yml"), "id: SEC-JWT-1\n").unwrap();
+        fs::write(rules_root.join("security/README.md"), "# ignore\n").unwrap();
+
+        let mut found = Vec::new();
+        collect_rule_yaml_files_recursive(&rules_root, 0, &mut found).expect("recursive scan ok");
+        let rels: Vec<String> = found
+            .iter()
+            .map(|p| {
+                p.strip_prefix(&rules_root)
+                    .unwrap()
+                    .to_string_lossy()
+                    .replace('\\', "/")
+            })
+            .collect();
+        assert_eq!(rels, vec!["backend/sql.yaml", "root.yml", "security/auth/jwt.yml"]);
+
+        // Symlinked nested file rejected with POLICY_TAMPER_DETECTED (EXIT 78)
+        let outside = base.join("outside.yaml");
+        fs::write(&outside, "id: EVIL\n").unwrap();
+        symlink(&outside, rules_root.join("backend/evil.yaml")).unwrap();
+        let mut sym_out = Vec::new();
+        let (code, msg) = collect_rule_yaml_files_recursive(&rules_root, 0, &mut sym_out)
+            .expect_err("symlinked nested rule must fail");
+        assert_eq!(code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"));
+        fs::remove_file(rules_root.join("backend/evil.yaml")).unwrap();
+
+        // Depth > 8 rejected
+        let mut deep = base.join("deep/.cortex/rules");
+        for i in 0..=MAX_RULES_WALK_DEPTH {
+            deep = deep.join(format!("d{i}"));
+        }
+        fs::create_dir_all(&deep).unwrap();
+        let mut deep_out = Vec::new();
+        let (d_code, d_msg) = collect_rule_yaml_files_recursive(
+            &base.join("deep/.cortex/rules"),
+            0,
+            &mut deep_out,
+        )
+        .expect_err("depth > 8 must fail");
+        assert_eq!(d_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(d_msg.contains("recursion depth exceeds"));
+
+        // File count > 512 rejected
+        let cap_dir = base.join("cap/.cortex/rules/bulk");
+        fs::create_dir_all(&cap_dir).unwrap();
+        for i in 0..=MAX_RULES_FILES_CAP {
+            fs::write(cap_dir.join(format!("r{i:04}.yaml")), "id: X\n").unwrap();
+        }
+        let mut cap_out = Vec::new();
+        let (c_code, c_msg) = collect_rule_yaml_files_recursive(
+            &base.join("cap/.cortex/rules"),
+            0,
+            &mut cap_out,
+        )
+        .expect_err("file count > 512 must fail");
+        assert_eq!(c_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(c_msg.contains("file count exceeds"));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

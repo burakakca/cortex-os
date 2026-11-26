@@ -654,6 +654,19 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
         }
     }
 
+    // Inspect legacy `policy.lock.json` v1.0 -> v1.1 upgrade (`ADR-0003`, strictly read-only).
+    if cortex_core::verify_legacy_v1_policy_lock_for_upgrade(&opts.workspace)
+        .map_err(UpgradeError::PolicyTamper)?
+        .is_some()
+    {
+        entries.push(PlanEntry {
+            path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
+            classification: UpgradeClass::AdditiveSchemaMigration,
+            detail: "legacy policy.lock.json schema_version 1.0 -> 1.1 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)".to_string(),
+            mode: None,
+        });
+    }
+
     // Inspect pending additive SQLite migrations (strictly read-only).
     let pending_migs = if opts.skip_db {
         Vec::new()
@@ -826,7 +839,10 @@ pub fn apply_upgrade_verified(
         _ => {
             // Step (1): Verified atomic backup out-of-tree under
             // `<cortex_home>/upgrades/<ws_stem>/backups/<from>-to-<to>-<ts>/` (`0700`).
-            let managed_paths: Vec<String> = catalog.keys().cloned().collect();
+            let mut managed_paths: Vec<String> = catalog.keys().cloned().collect();
+            if opts.workspace.join(cortex_core::POLICY_LOCK_FILENAME).exists() {
+                managed_paths.push(cortex_core::POLICY_LOCK_FILENAME.to_string());
+            }
             let mut db_sources: Vec<(&str, PathBuf)> = Vec::new();
             if !opts.skip_db {
                 let main_db = opts.effective_db_path();
@@ -1103,6 +1119,12 @@ pub fn apply_upgrade_verified(
     save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed saving staged journal: {e}")))?;
 
+    // Verify legacy `policy.lock.json` v1.0 BEFORE Step (4) modifies `_genesis/constitution.yaml`
+    // so key-managed constitution upgrades never falsely trigger a v1.0 drift error in Step (4b).
+    let legacy_policy_lock =
+        cortex_core::verify_legacy_v1_policy_lock_for_upgrade(&opts.workspace)
+            .map_err(UpgradeError::PolicyTamper)?;
+
     // Step (4): Atomic rename of staged files into workspace targets (`O_NOFOLLOW`).
     let mut updated_files = Vec::new();
     for sw in &staged_writes {
@@ -1117,6 +1139,29 @@ pub fn apply_upgrade_verified(
             .insert(sw.rel_path.clone(), sw.target_sha256.clone());
         updated_files.push(sw.rel_path.clone());
     }
+    // Step (4b): Non-destructive `policy.lock.json` v1.0 -> v1.1 upgrade (`ADR-0003`), preserving
+    // verified `effective_controls` and `hierarchy` verbatim after backing up the original v1.0 file.
+    if let Some(legacy_lock) = legacy_policy_lock {
+        let upgraded_lock = cortex_core::compute_policy_lock(
+            &opts.workspace,
+            &legacy_lock.effective_controls,
+            &legacy_lock.hierarchy,
+        )
+        .map_err(UpgradeError::PolicyTamper)?;
+        cortex_core::write_policy_lock_nofollow(&opts.workspace, &upgraded_lock)
+            .map_err(|e| UpgradeError::UsageOrIo(format!("failed upgrading policy.lock.json: {e}")))?;
+        let lock_bytes = read_regular_bytes_nofollow(
+            &opts.workspace.join(cortex_core::POLICY_LOCK_FILENAME),
+            cortex_core::MAX_POLICY_LOCK_BYTES as u64,
+        )
+        .map_err(|e| UpgradeError::UsageOrIo(format!("failed hashing upgraded policy.lock.json: {e}")))?;
+        journal.applied_files.insert(
+            cortex_core::POLICY_LOCK_FILENAME.to_string(),
+            sha256_hex(&lock_bytes),
+        );
+        updated_files.push(cortex_core::POLICY_LOCK_FILENAME.to_string());
+    }
+
     journal.transition(JournalState::FilesApplied);
     save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed updating journal after file apply: {e}")))?;
@@ -1458,5 +1503,193 @@ pub fn quick_drift_notice_line(workspace_root: &Path) -> Option<String> {
             "[CORTEX-OS NOTICE: `.cortex/managed.lock.json` failed integrity check — run `cortex doctor`]"
                 .to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template,
+        verify_policy_lock_nofollow,
+    };
+
+    #[derive(Serialize)]
+    struct TestLegacyV1Payload<'a> {
+        schema_version: &'a str,
+        effective_controls: &'a PolicyControls,
+        hierarchy: &'a [String],
+        constitution_blake3: &'a Option<String>,
+        rules_blake3: &'a BTreeMap<String, String>,
+    }
+
+    fn write_legacy_v1_policy_lock(
+        ws: &Path,
+        controls: &PolicyControls,
+        hierarchy: &[String],
+        constitution_bytes: &[u8],
+    ) -> String {
+        let constitution_blake3 = Some(blake3::hash(constitution_bytes).to_hex().to_string());
+        let rules_blake3: BTreeMap<String, String> = BTreeMap::new();
+        let canonical = serde_json::to_vec(&TestLegacyV1Payload {
+            schema_version: "1.0",
+            effective_controls: controls,
+            hierarchy,
+            constitution_blake3: &constitution_blake3,
+            rules_blake3: &rules_blake3,
+        })
+        .expect("serialize canonical v1 payload");
+        let lock_blake3 = blake3::hash(&canonical).to_hex().to_string();
+        let lock_json = serde_json::json!({
+            "schema_version": "1.0",
+            "effective_controls": controls,
+            "hierarchy": hierarchy,
+            "constitution_blake3": constitution_blake3,
+            "rules_blake3": rules_blake3,
+            "lock_blake3": lock_blake3,
+        });
+        let raw = format!(
+            "{}\n",
+            serde_json::to_string_pretty(&lock_json).expect("pretty json")
+        );
+        fs::write(ws.join(cortex_core::POLICY_LOCK_FILENAME), &raw).expect("write v1 lock");
+        raw
+    }
+
+    #[test]
+    fn legacy_policy_lock_v1_plan_apply_and_rollback_preserves_controls() {
+        let root = std::env::temp_dir().join(format!(
+            "cx-upgrade-v1-lock-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let ch = root.join("ch");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(ws.join(".cortex")).unwrap();
+        fs::create_dir_all(ws.join(".cortex-pack")).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let constitution =
+            build_constitution_from_template(PolicyTemplateKind::Strict, Some("team/payments"));
+        constitution.write_to_workspace_nofollow(&ws).unwrap();
+        let constitution_bytes = fs::read(ws.join("_genesis/constitution.yaml")).unwrap();
+        fs::write(ws.join("_genesis/maintainers.toml"), "quorum_one_way_door = 2\n").unwrap();
+        fs::write(
+            ws.join(".cortex-pack/custom.pack"),
+            "{\"id\":\"custom\"}\n",
+        )
+        .unwrap();
+
+        // Seed a minimal managed manifest at 3.7.0 so `plan_upgrade` and `apply_upgrade_verified`
+        // run cleanly against a single synthetic catalog entry + legacy v1.0 policy.lock.json.
+        let mut manifest = ManagedLockManifest::new("3.7.0");
+        let tpl_old = b"managed-v1\n";
+        let tpl_new = b"managed-v2\n";
+        fs::write(ws.join("AGENTS.md"), tpl_old).unwrap();
+        manifest.entries.insert(
+            "AGENTS.md".to_string(),
+            ManagedEntry {
+                managed_version: "3.7.0".to_string(),
+                template_hash: sha256_hex(tpl_old),
+                mode: ManagedMode::FullTemplate,
+            },
+        );
+        write_manifest_nofollow(&ws, &manifest).unwrap();
+
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        let hierarchy = vec!["org:balanced".to_string(), "repo:strict".to_string()];
+        let v1_raw = write_legacy_v1_policy_lock(&ws, &controls, &hierarchy, &constitution_bytes);
+
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            "AGENTS.md".to_string(),
+            CanonicalTemplate {
+                rel_path: "AGENTS.md".to_string(),
+                mode: ManagedMode::FullTemplate,
+                file_mode: 0o644,
+                content: tpl_new.to_vec(),
+                template_hash: sha256_hex(tpl_new),
+            },
+        );
+
+        let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+        opts.skip_db = true;
+        opts.target_version_override = Some("3.7.1".to_string());
+        opts.catalog_override = Some(catalog);
+        opts.socket_override = Some(root.join("missing.sock"));
+
+        // 1. `plan_upgrade` surfaces legacy policy.lock.json as `AdditiveSchemaMigration`.
+        let plan = plan_upgrade(&opts).expect("plan_upgrade v1 lock");
+        let lock_entry = plan
+            .entries
+            .iter()
+            .find(|e| e.path == cortex_core::POLICY_LOCK_FILENAME)
+            .expect("policy.lock.json plan entry");
+        assert_eq!(lock_entry.classification, UpgradeClass::AdditiveSchemaMigration);
+        assert_eq!(
+            lock_entry.detail,
+            "legacy policy.lock.json schema_version 1.0 -> 1.1 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)"
+        );
+        assert_eq!(lock_entry.mode, None);
+
+        // 2. `apply_upgrade_verified` upgrades policy.lock.json to v1.1, preserves controls/hierarchy,
+        //    and surfaces `policy.lock.json` in `updated_files`, `modified_protected_paths`, and `git_commit_guidance`.
+        let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("unit-test"))
+            .expect("apply_upgrade_verified");
+        assert!(
+            report
+                .updated_files
+                .iter()
+                .any(|p| p == cortex_core::POLICY_LOCK_FILENAME)
+        );
+        assert!(
+            report
+                .modified_protected_paths
+                .iter()
+                .any(|p| p == cortex_core::POLICY_LOCK_FILENAME)
+        );
+        assert!(report.git_commit_guidance.contains(cortex_core::POLICY_LOCK_FILENAME));
+
+        let verified = verify_policy_lock_nofollow(&ws)
+            .expect("verify upgraded v1.1 policy.lock.json")
+            .expect("lock present");
+        assert_eq!(verified.schema_version, "1.1");
+        assert_eq!(verified.effective_controls, controls);
+        assert_eq!(verified.hierarchy, hierarchy);
+        assert!(verified.maintainers_blake3.is_some());
+        assert!(verified.packs_blake3.contains_key("custom.pack"));
+
+        // 3. Re-planning after upgrade does NOT re-emit a policy.lock.json migration entry.
+        let post_plan = plan_upgrade(&opts).expect("post-upgrade plan");
+        assert!(
+            !post_plan
+                .entries
+                .iter()
+                .any(|e| e.path == cortex_core::POLICY_LOCK_FILENAME)
+        );
+
+        // 4. Verified rollback restores the exact original v1.0 `policy.lock.json`.
+        let _rb = rollback_upgrade_verified(
+            &opts,
+            Some(&report.backup_id),
+            HumanApproval::verified_tty("unit-test"),
+        )
+        .expect("rollback restores v1.0 lock");
+        assert_eq!(
+            fs::read_to_string(ws.join(cortex_core::POLICY_LOCK_FILENAME)).unwrap(),
+            v1_raw
+        );
+
+        // 5. Tampered legacy v1.0 `policy.lock.json` fails closed in `plan_upgrade`.
+        fs::write(
+            ws.join(cortex_core::POLICY_LOCK_FILENAME),
+            v1_raw.replace("\"repo:strict\"", "\"repo:relaxed\""),
+        )
+        .unwrap();
+        let err = plan_upgrade(&opts).expect_err("tampered v1.0 lock must fail closed");
+        assert!(matches!(err, UpgradeError::PolicyTamper(_)));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

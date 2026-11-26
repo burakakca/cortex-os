@@ -228,51 +228,67 @@ impl Constitution {
         ));
 
         out.push_str("expertise_map:\n");
-        out.push_str("  mastery:\n");
-        for m in &self.expertise_map.mastery {
-            out.push_str(&format!("    - domain: {}\n", yaml_quote_string(&m.domain)));
-            out.push_str(&format!("      level: {}\n", yaml_quote_string(&m.level)));
+        if self.expertise_map.mastery.is_empty() {
+            out.push_str("  mastery: []\n");
+        } else {
+            out.push_str("  mastery:\n");
+            for m in &self.expertise_map.mastery {
+                out.push_str(&format!("    - domain: {}\n", yaml_quote_string(&m.domain)));
+                out.push_str(&format!("      level: {}\n", yaml_quote_string(&m.level)));
+            }
         }
-        out.push_str("  active_growth:\n");
-        for ag in &self.expertise_map.active_growth {
-            out.push_str(&format!(
-                "    - domain: {}\n",
-                yaml_quote_string(&ag.domain)
-            ));
-            out.push_str(&format!(
-                "      target_level: {}\n",
-                yaml_quote_string(&ag.target_level)
-            ));
+        if self.expertise_map.active_growth.is_empty() {
+            out.push_str("  active_growth: []\n");
+        } else {
+            out.push_str("  active_growth:\n");
+            for ag in &self.expertise_map.active_growth {
+                out.push_str(&format!(
+                    "    - domain: {}\n",
+                    yaml_quote_string(&ag.domain)
+                ));
+                out.push_str(&format!(
+                    "      target_level: {}\n",
+                    yaml_quote_string(&ag.target_level)
+                ));
+            }
         }
-        out.push_str("  guardian_watch:\n");
-        for gw in &self.expertise_map.guardian_watch {
-            out.push_str(&format!(
-                "    - domain: {}\n",
-                yaml_quote_string(&gw.domain)
-            ));
-            out.push_str(&format!(
-                "      sensitivity: {}\n",
-                yaml_quote_string(&gw.sensitivity)
-            ));
+        if self.expertise_map.guardian_watch.is_empty() {
+            out.push_str("  guardian_watch: []\n");
+        } else {
+            out.push_str("  guardian_watch:\n");
+            for gw in &self.expertise_map.guardian_watch {
+                out.push_str(&format!(
+                    "    - domain: {}\n",
+                    yaml_quote_string(&gw.domain)
+                ));
+                out.push_str(&format!(
+                    "      sensitivity: {}\n",
+                    yaml_quote_string(&gw.sensitivity)
+                ));
+            }
         }
         out.push('\n');
 
-        out.push_str("axioms:\n");
-        for ax in &self.axioms {
-            out.push_str(&format!("  - id: {}\n", yaml_quote_string(&ax.id)));
-            out.push_str(&format!(
-                "    statement: {}\n",
-                yaml_quote_string(&ax.statement)
-            ));
-            out.push_str(&format!(
-                "    reversibility: {}\n",
-                yaml_quote_string(ax.reversibility.as_str())
-            ));
-            out.push_str(&format!("    weight: {:.2}\n", ax.weight));
-            out.push_str(&format!(
-                "    review_horizon_days: {}\n",
-                ax.review_horizon_days
-            ));
+        if self.axioms.is_empty() {
+            out.push_str("axioms: []\n");
+        } else {
+            out.push_str("axioms:\n");
+            for ax in &self.axioms {
+                out.push_str(&format!("  - id: {}\n", yaml_quote_string(&ax.id)));
+                out.push_str(&format!(
+                    "    statement: {}\n",
+                    yaml_quote_string(&ax.statement)
+                ));
+                out.push_str(&format!(
+                    "    reversibility: {}\n",
+                    yaml_quote_string(ax.reversibility.as_str())
+                ));
+                out.push_str(&format!("    weight: {:.2}\n", ax.weight));
+                out.push_str(&format!(
+                    "    review_horizon_days: {}\n",
+                    ax.review_horizon_days
+                ));
+            }
         }
         out
     }
@@ -423,13 +439,14 @@ impl FileOpenDir {
 }
 
 // ============================================================================
-// `cortex calibrate`: 12 Scenario-Based Engineering Dilemmas (§5.1)
+// `cortex calibrate`: 12 Scenario-Based Engineering Dilemmas (§5.1) — Single Source of Truth
 // ============================================================================
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 pub struct CalibrationDilemma {
     pub index: u8,
     pub code: &'static str,
+    pub category: &'static str,
     pub prompt: &'static str,
     pub option_a: &'static str,
     pub option_b: &'static str,
@@ -438,165 +455,258 @@ pub struct CalibrationDilemma {
 pub const CALIBRATION_DILEMMAS: [CalibrationDilemma; 12] = [
     CalibrationDilemma {
         index: 1,
-        code: "DIL-01-IDEMPOTENCY",
-        prompt: "External payment/webhook side effects under retry storms:",
-        option_a: "Enforce mandatory idempotency keys, explicit timeouts, and bounded retries",
-        option_b: "Rely on best-effort retries and manual reconciliation",
+        code: "DIL-01",
+        category: "Distributed Side Effects & SQL Safety",
+        prompt: "When shipping payment or auth mutations under tight deadlines:",
+        option_a: "Enforce idempotency keys, explicit timeouts, fault isolation, and strictly bound SQL parameters.",
+        option_b: "Allow optimistic retries and dynamic query builders when behind internal VPCs.",
     },
     CalibrationDilemma {
         index: 2,
-        code: "DIL-02-SQL-BOUNDARY",
-        prompt: "Query construction at auth and billing boundaries:",
-        option_a: "Strictly bound SQL parameters; forbid string concatenation",
-        option_b: "Allow dynamic string interpolation behind internal helpers",
+        code: "DIL-02",
+        category: "Protocol Openness & Tenant Isolation",
+        prompt: "When integrating external auth, telemetry, and agent protocols:",
+        option_a: "Mandate open standards (MCP, OIDC, OpenTelemetry) and derive tenant_id strictly from verified session claims.",
+        option_b: "Accept vendor-specific SDKs and client-supplied tenant headers behind API gateways.",
     },
     CalibrationDilemma {
         index: 3,
-        code: "DIL-03-TENANT-ISOLATION",
-        prompt: "Multi-tenant identity propagation across services:",
-        option_a: "Derive tenant_id exclusively from verified session context + single-query JOIN",
-        option_b: "Accept tenant_id from request query/body when convenient",
+        code: "DIL-03",
+        category: "Premature Abstraction Threshold",
+        prompt: "When two modules share similar workflow plumbing:",
+        option_a: "Wait until three concrete production use-cases exist before extracting a shared framework (Rule of Three).",
+        option_b: "Design a generic plugin abstraction early to anticipate future product lines.",
     },
     CalibrationDilemma {
         index: 4,
-        code: "DIL-04-OPEN-PROTOCOLS",
-        prompt: "Vendor SDK vs open protocol selection:",
-        option_a: "Prefer open protocols (MCP, OIDC, OpenTelemetry) over proprietary black-box SDKs",
-        option_b: "Adopt proprietary vendor-specific runtime SDKs first",
+        code: "DIL-04",
+        category: "Frontend & UI State Architecture",
+        prompt: "How would you classify your experience with Frontend Architecture, State Machines, TypeScript & Modern UI Systems?",
+        option_a: "Mastery (SENIOR_PLUS) — skip boilerplate tutorials; challenge edge-case state transitions.",
+        option_b: "Active Growth — provide Socratic walkthroughs on state machine invariants.",
     },
     CalibrationDilemma {
         index: 5,
-        code: "DIL-05-ABSTRACTION-RULE-OF-THREE",
-        prompt: "When to extract a shared internal framework:",
-        option_a: "Wait for >= 3 proven production use cases before abstracting (Rule of Three)",
-        option_b: "Design generic plugin frameworks upfront before the first consumer",
+        code: "DIL-05",
+        category: "Container Orchestration & Zero-Trust IAM",
+        prompt: "How would you classify your experience with Container Orchestration, Observability, CI/CD & Zero-Trust IAM?",
+        option_a: "Mastery (SENIOR_PLUS) — assume deep familiarity with isolation, OIDC, and telemetry pipelines.",
+        option_b: "Active Growth — guide step-by-step through container hardening and IAM boundaries.",
     },
     CalibrationDilemma {
         index: 6,
-        code: "DIL-06-CLOUD-EGRESS-PRIVACY",
-        prompt: "Default privacy posture for local architecture & incident notes:",
-        option_a: "Default `local_only` sensitivity and fail-closed `cloud_llm` egress filtering",
-        option_b: "Default `public` sharing with cloud model endpoints",
+        code: "DIL-06",
+        category: "Neuro-Symbolic Systems & Rust Kernel Design",
+        prompt: "How should the Exocortex assist on Neuro-Symbolic Agentic Systems, Rust Systems Programming & Protocol Design?",
+        option_a: "Active Growth (target ARCHITECT) — use Socratic analogies bridging existing systems mastery.",
+        option_b: "Mastery (SENIOR_PLUS) — treat low-level Rust concurrency and protocol framing as routine.",
     },
     CalibrationDilemma {
         index: 7,
-        code: "DIL-07-FRONTEND-SYSTEMS",
-        prompt: "Primary UI & state architecture experience level:",
-        option_a: "Senior+ mastery in TypeScript, deterministic state machines & UI architecture",
-        option_b: "Growing familiarity with frontend state orchestration",
+        code: "DIL-07",
+        category: "Multi-Tenant Privacy & Cryptographic Lifecycle",
+        prompt: "What guardian sensitivity should apply to Multi-Tenant Data Privacy, Cryptographic Lifecycle & Compliance?",
+        option_a: "STRICT — require Steelman counter-theses and explicit BOLA/key-rotation verification.",
+        option_b: "HIGH — flag major tenant boundary changes without blocking exploratory prototypes.",
     },
     CalibrationDilemma {
         index: 8,
-        code: "DIL-08-DEVOPS-IAM",
-        prompt: "Container orchestration, CI/CD & Zero-Trust IAM background:",
-        option_a: "Senior+ mastery in containers, observability, CI/CD & Zero-Trust IAM",
-        option_b: "Active growth area in infrastructure & IAM",
+        code: "DIL-08",
+        category: "Inference Token Economics & Cloud Egress",
+        prompt: "What guardian sensitivity should apply to Inference Token Economics, Cloud Egress & Runaway SaaS Costs?",
+        option_a: "HIGH — enforce bounded context budgets, fail-closed cloud_llm egress, and cartridge caps (<= 2).",
+        option_b: "STRICT — treat every external token or SaaS call as a one-way door.",
     },
     CalibrationDilemma {
         index: 9,
-        code: "DIL-09-RUST-AGENTIC-GROWTH",
-        prompt: "Systems programming (Rust) & neuro-symbolic agentic protocol target:",
-        option_a: "Active Architect-track growth with Socratic ZPD explanations",
-        option_b: "Direct reference summaries without Socratic scaffolding",
+        code: "DIL-09",
+        category: "Primary Engineering Language",
+        prompt: "Which primary natural language should anchor team axioms and explanations?",
+        option_a: "English ('en') across all architectural records and prompts.",
+        option_b: "Turkish ('tr') while preserving canonical English technical terms.",
     },
     CalibrationDilemma {
         index: 10,
-        code: "DIL-10-TOKEN-ECONOMICS",
-        prompt: "Cloud inference token & SaaS cost governance:",
-        option_a: "High guardian watch on token budgets, local quantized models & bounded fan-out",
-        option_b: "Unbounded multi-agent cloud calls per commit",
+        code: "DIL-10",
+        category: "Schema & Migration Reversibility",
+        prompt: "When modifying persistent SQLite/PostgreSQL tables or IPC wire frames:",
+        option_a: "Classify as one_way_door requiring Steelman challenge and explicit migration/rollback proof.",
+        option_b: "Classify additive nullable columns as two_way_door during early sprints.",
     },
     CalibrationDilemma {
         index: 11,
-        code: "DIL-11-SCHEMA-REVERSIBILITY",
-        prompt: "Destructive DB/protocol migrations (`one_way_door`):",
-        option_a: "Require Steelman counter-thesis + HITL approval before irreversible changes",
-        option_b: "Auto-apply schema changes without human gate",
+        code: "DIL-11",
+        category: "Subagent Autonomy & Epistemic Quarantine",
+        prompt: "When background coding agents propose new architectural conventions:",
+        option_a: "Quarantine as PROVISIONAL + local_only until local human terminal approval (PROMOTE_TEACH_RULE).",
+        option_b: "Allow verified CI green runs to auto-promote two_way_door style conventions.",
     },
     CalibrationDilemma {
         index: 12,
-        code: "DIL-12-BILINGUAL-TERMS",
-        prompt: "Primary engineering language & technical terminology:",
-        option_a: "English-only engineering narrative",
-        option_b: "Turkish primary narrative while preserving canonical English technical terms",
+        code: "DIL-12",
+        category: "Axiom Review Horizon",
+        prompt: "How frequently should constitutional axioms surface non-destructive review reminders?",
+        option_a: "180 days — semi-annual architectural hygiene without auto-deleting active axioms.",
+        option_b: "90 days — quarterly re-validation for fast-moving platform teams.",
     },
 ];
 
 /// Synthesize a calibrated [`Constitution`] from 12 dilemma choices (`0` = Option A, `1` = Option B).
+///
+/// Every dilemma `DIL-01`..`DIL-12` applies an independent, observable effect, with `DIL-09`
+/// selecting `primary_language` (`A` = `"en"`, `B` = `"tr"`), `DIL-10` controlling schema/migration
+/// reversibility and `AX-001` strictness, `DIL-11` controlling convention reversibility, `AX-002`
+/// weight, and subagent auto-promotion guardian watch, and `DIL-12` controlling `review_horizon_days`.
 pub fn calibrate_constitution_from_answers(
     answers: &[u8; 12],
     primary_language_override: Option<&str>,
     profile_override: Option<&str>,
 ) -> Constitution {
-    let mut base = Constitution::default_profile();
-    let lang = primary_language_override.unwrap_or(if answers[11] == 0 { "en" } else { "tr" });
-    base.identity.primary_language = lang.to_string();
-    base.identity.preserve_english_terms = true;
-    for (axiom, statement) in base
-        .axioms
-        .iter_mut()
-        .zip(Constitution::default_axiom_statements(lang))
-    {
-        axiom.statement = statement.to_string();
-    }
-    if let Some(prof) = profile_override.filter(|s| !s.trim().is_empty()) {
-        base.identity.profile = prof.trim().to_string();
-    }
+    let lang = primary_language_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(if answers[8] == 0 { "en" } else { "tr" });
 
-    // Calibrate axiom weights in `[0.75, 0.99]` based on dilemma answers.
-    let w1 = if answers[0] == 0 && answers[1] == 0 {
-        0.98
-    } else if answers[0] == 0 || answers[1] == 0 {
-        0.90
+    let horizon_days = if answers[11] == 0 { 180 } else { 90 };
+
+    let mut mastery = Vec::new();
+    let mut active_growth = Vec::new();
+
+    let fe_domain =
+        "Frontend Architecture, State Machines, TypeScript & Modern UI Systems".to_string();
+    if answers[3] == 0 {
+        mastery.push(MasteryEntry {
+            domain: fe_domain,
+            level: "SENIOR_PLUS".to_string(),
+        });
     } else {
-        0.78
-    };
-    let w2 = if answers[2] == 0 && answers[3] == 0 {
-        0.92
-    } else if answers[2] == 0 || answers[3] == 0 {
-        0.86
+        active_growth.push(ActiveGrowthEntry {
+            domain: fe_domain,
+            target_level: "SENIOR_PLUS".to_string(),
+        });
+    }
+
+    let ops_domain = "Container Orchestration, Observability, CI/CD & Zero-Trust IAM".to_string();
+    if answers[4] == 0 {
+        mastery.push(MasteryEntry {
+            domain: ops_domain,
+            level: "SENIOR_PLUS".to_string(),
+        });
     } else {
-        0.76
+        active_growth.push(ActiveGrowthEntry {
+            domain: ops_domain,
+            target_level: "SENIOR_PLUS".to_string(),
+        });
+    }
+
+    let rust_domain =
+        "Neuro-Symbolic Agentic Systems, Rust Systems Programming & Protocol Design".to_string();
+    if answers[5] == 0 {
+        active_growth.push(ActiveGrowthEntry {
+            domain: rust_domain,
+            target_level: "ARCHITECT".to_string(),
+        });
+    } else {
+        mastery.push(MasteryEntry {
+            domain: rust_domain,
+            level: "SENIOR_PLUS".to_string(),
+        });
+    }
+
+    let mut guardian_watch = vec![
+        GuardianWatchEntry {
+            domain: "Multi-Tenant Data Privacy, Cryptographic Lifecycle & Compliance".to_string(),
+            sensitivity: if answers[6] == 0 {
+                "STRICT".to_string()
+            } else {
+                "HIGH".to_string()
+            },
+        },
+        GuardianWatchEntry {
+            domain: "Inference Token Economics, Cloud Egress & Runaway SaaS Costs".to_string(),
+            sensitivity: if answers[7] == 0 {
+                "HIGH".to_string()
+            } else {
+                "STRICT".to_string()
+            },
+        },
+    ];
+    if answers[10] != 0 {
+        guardian_watch.push(GuardianWatchEntry {
+            domain: "Subagent Auto-Promotion & Epistemic Quarantine".to_string(),
+            sensitivity: "HIGH".to_string(),
+        });
+    }
+
+    let ax1_weight = match (answers[0] == 0, answers[9] == 0) {
+        (true, true) => 0.98,
+        (true, false) => 0.93,
+        (false, true) => 0.85,
+        (false, false) => 0.80,
     };
-    let w3 = if answers[4] == 0 { 0.95 } else { 0.80 };
+    let ax2_weight = match (answers[1] == 0, answers[10] == 0) {
+        (true, true) => 0.92,
+        (true, false) => 0.88,
+        (false, true) => 0.82,
+        (false, false) => 0.78,
+    };
+    let ax3_weight = if answers[2] == 0 { 0.95 } else { 0.80 };
 
-    if let Some(ax1) = base.axioms.get_mut(0) {
-        ax1.weight = w1;
-        ax1.reversibility = if answers[10] == 0 {
-            Reversibility::OneWayDoor
-        } else {
-            Reversibility::TwoWayDoor
-        };
-    }
-    if let Some(ax2) = base.axioms.get_mut(1) {
-        ax2.weight = w2;
-    }
-    if let Some(ax3) = base.axioms.get_mut(2) {
-        ax3.weight = w3;
-    }
+    let ax1_reversibility = if answers[9] == 0 {
+        Reversibility::OneWayDoor
+    } else {
+        Reversibility::TwoWayDoor
+    };
+    let ax3_reversibility = if answers[10] == 0 {
+        Reversibility::OneWayDoor
+    } else {
+        Reversibility::TwoWayDoor
+    };
 
-    if answers[6] != 0 {
-        // Move frontend to active_growth if user selected option B
-        if let Some(removed) = base.expertise_map.mastery.first().cloned() {
-            base.expertise_map.mastery.remove(0);
-            base.expertise_map.active_growth.push(ActiveGrowthEntry {
-                domain: removed.domain,
-                target_level: "SENIOR_PLUS".to_string(),
-            });
-        }
-    }
-    if answers[5] != 0
-        && let Some(gw) = base.expertise_map.guardian_watch.get_mut(0)
-    {
-        gw.sensitivity = "MODERATE".to_string();
-    }
-    if answers[9] != 0
-        && let Some(gw) = base.expertise_map.guardian_watch.get_mut(1)
-    {
-        gw.sensitivity = "MODERATE".to_string();
-    }
+    let [ax1_stmt, ax2_stmt, ax3_stmt] = Constitution::default_axiom_statements(lang);
+    let profile = profile_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Principal-Track Full-Stack, Distributed Systems & DevOps Engineer")
+        .to_string();
 
-    base
+    Constitution {
+        version: "3.3".to_string(),
+        project_id: None,
+        identity: IdentityProfile {
+            profile,
+            primary_language: lang.to_string(),
+            preserve_english_terms: true,
+        },
+        expertise_map: ExpertiseMap {
+            mastery,
+            active_growth,
+            guardian_watch,
+        },
+        axioms: vec![
+            ConstitutionAxiom {
+                id: "AX-001".to_string(),
+                statement: ax1_stmt.to_string(),
+                reversibility: ax1_reversibility,
+                weight: ax1_weight,
+                review_horizon_days: horizon_days,
+            },
+            ConstitutionAxiom {
+                id: "AX-002".to_string(),
+                statement: ax2_stmt.to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                weight: ax2_weight,
+                review_horizon_days: horizon_days,
+            },
+            ConstitutionAxiom {
+                id: "AX-003".to_string(),
+                statement: ax3_stmt.to_string(),
+                reversibility: ax3_reversibility,
+                weight: ax3_weight,
+                review_horizon_days: horizon_days,
+            },
+        ],
+    }
 }
 
 // ============================================================================
@@ -631,6 +741,8 @@ pub struct SteelmanChallengeResponse {
     pub revoked_decisions: Vec<RevokedDecisionHit>,
     #[serde(default)]
     pub active_pack_ids: Vec<String>,
+    #[serde(default)]
+    pub dropped_pack_ids: Vec<String>,
     #[serde(default)]
     pub pack_blind_spots: Vec<String>,
 }
@@ -724,13 +836,15 @@ pub fn execute_steelman_challenge(
         .map(|g| format!("{} ({})", g.domain, g.sensitivity))
         .unwrap_or_else(|| "Runtime & Cost Predictability (HIGH)".to_string());
 
+    let summary_snippet =
+        format_steelman_summary_snippet(req.decision_summary, MAX_STEELMAN_SUMMARY_SNIPPET_CHARS);
     let counter_thesis = format!(
         "STEELMAN COUNTER-THESIS ({rev}): Proceeding with `{summary}` without a bounded rollback path \
          risks violating constitutional axiom [{ax_id}] (\"{ax_stmt}\", weight={w:.2}). \
          Before locking this {rev} commitment, prove why a simpler reversible alternative anchored to \
          `{anchor}` cannot achieve the goal with lower blast radius ({revoked}).",
         rev = req.reversibility.as_str(),
-        summary = req.decision_summary.trim(),
+        summary = summary_snippet,
         ax_id = primary_axiom.id,
         ax_stmt = primary_axiom.statement,
         w = primary_axiom.weight,
@@ -790,6 +904,7 @@ pub fn execute_steelman_challenge(
         guardian_alerts: constitution.expertise_map.guardian_watch.clone(),
         revoked_decisions,
         active_pack_ids: Vec::new(),
+        dropped_pack_ids: Vec::new(),
         pack_blind_spots: Vec::new(),
     })
 }
@@ -1107,19 +1222,162 @@ pub struct SocraticExplainResponse {
     pub guiding_questions: Vec<String>,
 }
 
+const MAX_STEELMAN_SUMMARY_SNIPPET_CHARS: usize = 160;
+
+fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if let Some((byte_idx, _)) = normalized.char_indices().nth(max_chars) {
+        let prefix = normalized[..byte_idx].trim_end();
+        let cut = match prefix.rfind(' ') {
+            Some(space_idx) if space_idx >= byte_idx.saturating_mul(3) / 4 => &prefix[..space_idx],
+            _ => prefix,
+        };
+        format!("{}...", cut.trim_end())
+    } else {
+        normalized
+    }
+}
+
+fn is_domain_stopword(token: &str) -> bool {
+    matches!(
+        token,
+        "and"
+            | "the"
+            | "for"
+            | "with"
+            | "from"
+            | "into"
+            | "that"
+            | "this"
+            | "are"
+            | "not"
+            | "use"
+            | "via"
+            | "of"
+            | "in"
+            | "to"
+            | "on"
+            | "at"
+            | "by"
+            | "an"
+            | "as"
+            | "or"
+            | "is"
+            | "be"
+            | "it"
+            | "we"
+            | "do"
+            | "no"
+            | "if"
+            | "ve"
+            | "de"
+            | "da"
+            | "bu"
+            | "bir"
+            | "ile"
+    )
+}
+
+fn tokenize_domain_terms(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for tok in text
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| w.chars().count() >= 2 && !is_domain_stopword(w))
+    {
+        if !out.iter().any(|existing: &String| existing == tok) {
+            out.push(tok.to_string());
+        }
+    }
+    out
+}
+
+fn score_domain_match(concept: &str, domain: &str) -> usize {
+    let concept_norm = concept.trim().to_lowercase();
+    let domain_norm = domain.trim().to_lowercase();
+    if concept_norm.is_empty() || domain_norm.is_empty() {
+        return 0;
+    }
+
+    let concept_tokens = tokenize_domain_terms(&concept_norm);
+    let domain_tokens = tokenize_domain_terms(&domain_norm);
+    let mut score = 0usize;
+
+    if concept_tokens.len() >= 2
+        && (domain_norm.contains(&concept_norm) || concept_norm.contains(&domain_norm))
+    {
+        score += 6;
+    }
+
+    for ct in &concept_tokens {
+        let ct_chars = ct.chars().count();
+        if domain_tokens.iter().any(|dt| dt == ct) {
+            score += 4;
+        } else if ct_chars >= 4
+            && domain_tokens.iter().any(|dt| {
+                let dt_chars = dt.chars().count();
+                (dt_chars >= 4 && (dt.starts_with(ct.as_str()) || ct.starts_with(dt.as_str())))
+                    || (ct_chars >= 5
+                        && dt_chars >= 5
+                        && ct.chars().take(5).eq(dt.chars().take(5)))
+            })
+        {
+            score += 2;
+        }
+    }
+    score
+}
+
+fn next_monotonic_iso(prev: &str, candidate: &str) -> String {
+    if candidate > prev {
+        return candidate.to_string();
+    }
+    if let Some(prev_secs) = crate::grants::parse_rfc3339_utc_to_unix(prev) {
+        let bumped = crate::grants::format_unix_to_rfc3339_utc(prev_secs.saturating_add(1));
+        if bumped.as_str() > prev {
+            return bumped;
+        }
+    }
+    format!("{prev}~")
+}
+
 pub fn execute_socratic_explain(
     code_pool_opt: Option<&SqlitePool>,
     constitution: &Constitution,
     req: &SocraticExplainRequest<'_>,
 ) -> rusqlite::Result<SocraticExplainResponse> {
-    let concept_lower = req.concept.to_lowercase();
-    let is_active_growth_topic = constitution.expertise_map.active_growth.iter().any(|ag| {
-        let dom = ag.domain.to_lowercase();
-        concept_lower
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| w.len() >= 3)
-            .any(|w| dom.contains(w))
-    }) || !constitution.expertise_map.active_growth.is_empty();
+    let mut scored_mastery: Vec<(usize, usize, MasteryEntry)> = constitution
+        .expertise_map
+        .mastery
+        .iter()
+        .enumerate()
+        .map(|(idx, m)| (score_domain_match(req.concept, &m.domain), idx, m.clone()))
+        .collect();
+    scored_mastery.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let mut scored_growth: Vec<(usize, usize, ActiveGrowthEntry)> = constitution
+        .expertise_map
+        .active_growth
+        .iter()
+        .enumerate()
+        .map(|(idx, g)| (score_domain_match(req.concept, &g.domain), idx, g.clone()))
+        .collect();
+    scored_growth.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+
+    let best_mastery_score = scored_mastery.first().map_or(0, |(s, _, _)| *s);
+    let best_growth_score = scored_growth.first().map_or(0, |(s, _, _)| *s);
+
+    let ordered_mastery: Vec<MasteryEntry> =
+        scored_mastery.into_iter().map(|(_, _, m)| m).collect();
+    let ordered_growth: Vec<ActiveGrowthEntry> =
+        scored_growth.into_iter().map(|(_, _, g)| g).collect();
+
+    // Trigger Socratic scaffolding when `concept` matches an `active_growth` domain OR is NOT
+    // matched in `mastery`; when `concept` matches `mastery` (and NOT `active_growth`), emit a
+    // concise mastery-calibrated direct bridge instead of remedial Socratic drills.
+    let matches_active_growth = best_growth_score > 0;
+    let matches_mastery = best_mastery_score > 0;
+    let is_active_growth_topic = matches_active_growth || !matches_mastery;
 
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
     let code_symbols = match code_pool_opt {
@@ -1139,16 +1397,19 @@ pub fn execute_socratic_explain(
 
     let related_axioms = rank_axioms_for_text(constitution, req.concept);
 
-    let mastery_anchor = constitution
-        .expertise_map
-        .mastery
+    let is_turkish = constitution
+        .identity
+        .primary_language
+        .trim()
+        .to_ascii_lowercase()
+        .starts_with("tr");
+
+    let mastery_anchor = ordered_mastery
         .first()
         .map(|m| format!("{} ({})", m.domain, m.level))
         .unwrap_or_else(|| "Distributed Systems & State Machines (SENIOR_PLUS)".to_string());
 
-    let growth_target = constitution
-        .expertise_map
-        .active_growth
+    let growth_target = ordered_growth
         .first()
         .map(|g| format!("{} -> {}", g.domain, g.target_level))
         .unwrap_or_else(|| "Systems & Protocol Architecture -> ARCHITECT".to_string());
@@ -1156,45 +1417,118 @@ pub fn execute_socratic_explain(
     let sym_anchor = code_symbols
         .first()
         .map(|s| format!("`{}` in `{}`", s.display_name, s.file_path))
-        .unwrap_or_else(|| format!("concept `{}`", req.concept.trim()));
+        .unwrap_or_else(|| {
+            if is_turkish {
+                format!("`{}` kavramı", req.concept.trim())
+            } else {
+                format!("concept `{}`", req.concept.trim())
+            }
+        });
 
     let axiom_anchor = related_axioms
         .first()
         .map(|a| format!("[{}] {}", a.id, a.statement))
-        .unwrap_or_else(|| "explicit state invariants and bounded failure isolation".to_string());
+        .unwrap_or_else(|| {
+            if is_turkish {
+                "açık durum invariant sınırları ve izole hata yönetimi".to_string()
+            } else {
+                "explicit state invariants and bounded failure isolation".to_string()
+            }
+        });
 
-    let analogy_bridge = format!(
-        "ZPD Analogy Bridge (Namespace `{ns}`, Egress `{eg}`): Map `{concept}` ({sym}) onto your \
-         established mastery in `{mastery}` while advancing toward `{growth}` — avoid raw boilerplate \
-         copy-paste and reason from invariant ownership and transition boundaries.",
-        ns = req.namespace,
-        eg = req.egress_mode,
-        concept = req.concept.trim(),
-        sym = sym_anchor,
-        mastery = mastery_anchor,
-        growth = growth_target,
-    );
-
-    let guiding_questions = vec![
-        format!(
-            "1. State-Machine Bridge: In `{mastery_anchor}`, how would you model the valid state transitions and invariants that `{sym_anchor}` enforces here?"
-        ),
-        format!(
-            "2. Call-Graph & Ownership Boundary: Looking at {sym_count} indexed SCIP symbol(s) for `{concept}`, which caller owns lifecycle cleanup or error propagation if a downstream step fails?",
-            sym_count = code_symbols.len(),
-            concept = req.concept.trim(),
-        ),
-        format!(
-            "3. Constitutional Trade-off: How does your implementation of `{concept}` uphold `{axiom_anchor}` under concurrent load?",
-            concept = req.concept.trim(),
-        ),
-    ];
+    let concept_trimmed = req.concept.trim();
+    let (analogy_bridge, guiding_questions) = if is_active_growth_topic {
+        if is_turkish {
+            (
+                format!(
+                    "ZPD Analoji Köprüsü (Namespace `{ns}`, Egress `{eg}`): `{concept}` ({sym}) kavramını \
+                     güçlü olduğun `{mastery}` uzmanlık alanındaki zihinsel modellerle eşleştirirken `{growth}` \
+                     hedefine doğru derinleş — hazır şablon kopyalamak yerine invariant sahipliği ve durum geçiş \
+                     sınırları üzerinden akıl yürüt.",
+                    ns = req.namespace,
+                    eg = req.egress_mode,
+                    concept = concept_trimmed,
+                    sym = sym_anchor,
+                    mastery = mastery_anchor,
+                    growth = growth_target,
+                ),
+                vec![
+                    format!(
+                        "1. Durum Makinesi Köprüsü: `{mastery_anchor}` alanındaki deneyiminle, `{sym_anchor}` bileşeninin burada koruduğu geçerli state transition ve invariant sınırlarını nasıl modellerdin?"
+                    ),
+                    format!(
+                        "2. Call-Graph ve Sahiplik Sınırı: `{concept_trimmed}` için indekslenen {sym_count} SCIP sembolüne bakıldığında, alt bileşen hata verdiğinde yaşam döngüsü temizliği (cleanup) ve hata yayılımından hangi çağıran (caller) sorumlu?",
+                        sym_count = code_symbols.len(),
+                    ),
+                    format!(
+                        "3. Anayasal Denge (Trade-off): `{concept_trimmed}` tasarımın eşzamanlı yük altında `{axiom_anchor}` ilkesini nasıl güvence altına alıyor?"
+                    ),
+                ],
+            )
+        } else {
+            (
+                format!(
+                    "ZPD Analogy Bridge (Namespace `{ns}`, Egress `{eg}`): Map `{concept}` ({sym}) onto your \
+                     established mastery in `{mastery}` while advancing toward `{growth}` — avoid raw boilerplate \
+                     copy-paste and reason from invariant ownership and transition boundaries.",
+                    ns = req.namespace,
+                    eg = req.egress_mode,
+                    concept = concept_trimmed,
+                    sym = sym_anchor,
+                    mastery = mastery_anchor,
+                    growth = growth_target,
+                ),
+                vec![
+                    format!(
+                        "1. State-Machine Bridge: In `{mastery_anchor}`, how would you model the valid state transitions and invariants that `{sym_anchor}` enforces here?"
+                    ),
+                    format!(
+                        "2. Call-Graph & Ownership Boundary: Looking at {sym_count} indexed SCIP symbol(s) for `{concept_trimmed}`, which caller owns lifecycle cleanup or error propagation if a downstream step fails?",
+                        sym_count = code_symbols.len(),
+                    ),
+                    format!(
+                        "3. Constitutional Trade-off: How does your implementation of `{concept_trimmed}` uphold `{axiom_anchor}` under concurrent load?"
+                    ),
+                ],
+            )
+        }
+    } else if is_turkish {
+        (
+            format!(
+                "Doğrudan Uzmanlık Köprüsü (Namespace `{ns}`, Egress `{eg}`): `{concept}` ({sym}) yerleşik \
+                 `{mastery}` uzmanlık alanınla doğrudan örtüşüyor — temel Socratic alıştırmaları atlayarak \
+                 uç durum (edge-case) sınırlarına ve `{axiom}` ilkesinin korunmasına odaklan.",
+                ns = req.namespace,
+                eg = req.egress_mode,
+                concept = concept_trimmed,
+                sym = sym_anchor,
+                mastery = mastery_anchor,
+                axiom = axiom_anchor,
+            ),
+            Vec::new(),
+        )
+    } else {
+        (
+            format!(
+                "Mastery Direct Bridge (Namespace `{ns}`, Egress `{eg}`): `{concept}` ({sym}) aligns directly \
+                 with your established mastery in `{mastery}` — skipping remedial Socratic drills; focus directly \
+                 on edge-case invariants and upholding `{axiom}`.",
+                ns = req.namespace,
+                eg = req.egress_mode,
+                concept = concept_trimmed,
+                sym = sym_anchor,
+                mastery = mastery_anchor,
+                axiom = axiom_anchor,
+            ),
+            Vec::new(),
+        )
+    };
 
     Ok(SocraticExplainResponse {
         concept: req.concept.to_string(),
         is_active_growth_topic,
-        mastery: constitution.expertise_map.mastery.clone(),
-        active_growth: constitution.expertise_map.active_growth.clone(),
+        mastery: ordered_mastery,
+        active_growth: ordered_growth,
         code_symbols,
         related_axioms,
         analogy_bridge,
@@ -1203,7 +1537,9 @@ pub fn execute_socratic_explain(
 }
 
 /// Seed or synchronize `Constitution.axioms` (`AX-*`) into `cortex.sqlite` + `RcuIndex`
-/// as `NodeType::Axiom` / `EpistemicStatus::Constitutional` without overwriting already-present axioms.
+/// as `NodeType::Axiom` / `EpistemicStatus::Constitutional`, updating existing constitutional
+/// nodes idempotently whenever `title`, `body`, `weight`, `reversibility`, `review_horizon_days`,
+/// or `epistemic_status` changed in `_genesis/constitution.yaml` (no-op when unchanged).
 pub fn sync_constitution_axioms_into_store(
     cortex_pool: &SqlitePool,
     rcu: &RcuIndex,
@@ -1213,17 +1549,98 @@ pub fn sync_constitution_axioms_into_store(
     valid_from_iso: &str,
 ) -> rusqlite::Result<usize> {
     let conn = cortex_pool.acquire()?;
-    let mut inserted_count = 0usize;
+    let mut synced_count = 0usize;
 
     for ax in &constitution.axioms {
-        if db::get_node_by_uid(&conn, &ax.id)?.is_some() {
+        let expected_title = format!("Constitutional Axiom {} (weight={:.2})", ax.id, ax.weight);
+        let expected_horizon = ax.review_horizon_days.max(1);
+
+        if let Some(existing) = db::get_node_by_uid(&conn, &ax.id)? {
+            let core_changed = existing.title != expected_title
+                || existing.body != ax.statement
+                || existing.reversibility != ax.reversibility
+                || existing.epistemic_status != EpistemicStatus::Constitutional;
+            let horizon_changed = existing.review_horizon_days != expected_horizon;
+
+            if !core_changed && !horizon_changed {
+                continue;
+            }
+
+            let next_valid_from = if core_changed {
+                next_monotonic_iso(&existing.valid_from, valid_from_iso)
+            } else {
+                existing.valid_from.clone()
+            };
+            let next_updated_at = next_monotonic_iso(&existing.updated_at, valid_from_iso);
+            let auth_mut_id = format!("CONST-SYNC:{}:rev{}", existing.uid, existing.rev_seq);
+
+            conn.execute_batch("SAVEPOINT cortex_sync_axiom;")?;
+            let step_res = (|| -> rusqlite::Result<()> {
+                conn.execute(
+                    "INSERT OR REPLACE INTO pending_hitl_mutations (
+                        mutation_id, target_uid, target_rev_seq, requested_action,
+                        status, actor, reason, created_at, resolved_at
+                    ) VALUES (?1, ?2, ?3, 'MODIFY_CONSTITUTIONAL', 'APPROVED', 'constitution_sync', ?4, ?5, ?5)",
+                    rusqlite::params![
+                        auth_mut_id,
+                        existing.uid,
+                        existing.rev_seq,
+                        "Synchronized constitutional axiom update from _genesis/constitution.yaml",
+                        next_updated_at,
+                    ],
+                )?;
+                conn.execute(
+                    "UPDATE nodes
+                     SET title = ?2,
+                         body = ?3,
+                         reversibility = ?4,
+                         epistemic_status = 'CONSTITUTIONAL',
+                         review_horizon_days = ?5,
+                         valid_from = ?6,
+                         change_reason = 'constitution_yaml_sync',
+                         updated_at = ?7
+                     WHERE uid = ?1",
+                    rusqlite::params![
+                        existing.uid,
+                        expected_title,
+                        ax.statement,
+                        ax.reversibility.as_str(),
+                        expected_horizon,
+                        next_valid_from,
+                        next_updated_at,
+                    ],
+                )?;
+                Ok(())
+            })();
+
+            match step_res {
+                Ok(()) => conn.execute_batch("RELEASE SAVEPOINT cortex_sync_axiom;")?,
+                Err(err) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO SAVEPOINT cortex_sync_axiom; RELEASE SAVEPOINT cortex_sync_axiom;",
+                    );
+                    return Err(err);
+                }
+            }
+
+            let rec = db::get_node_by_uid(&conn, &ax.id)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let vec = embedder.embed_passage(&rec.title, &rec.body);
+            rcu.upsert_node(
+                Some(&conn),
+                IndexedNode::from_record(&rec),
+                vec,
+                &next_updated_at,
+            )?;
+            synced_count += 1;
             continue;
         }
+
         let new_node = NewNode {
             uid: ax.id.clone(),
             namespace: namespace.to_string(),
             node_type: NodeType::Axiom,
-            title: format!("Constitutional Axiom {}", ax.id),
+            title: expected_title,
             body: ax.statement.clone(),
             reversibility: ax.reversibility,
             epistemic_status: EpistemicStatus::Constitutional,
@@ -1232,7 +1649,7 @@ pub fn sync_constitution_axioms_into_store(
             model_id: Some(active_quant_profile_id().to_string()),
             valid_from: valid_from_iso.to_string(),
             origin_trace_id: None,
-            review_horizon_days: Some(ax.review_horizon_days.max(1)),
+            review_horizon_days: Some(expected_horizon),
             created_at: valid_from_iso.to_string(),
         };
         let rec = db::insert_node(&conn, &new_node)?;
@@ -1243,8 +1660,316 @@ pub fn sync_constitution_axioms_into_store(
             vec,
             valid_from_iso,
         )?;
-        inserted_count += 1;
+        synced_count += 1;
     }
 
-    Ok(inserted_count)
+    Ok(synced_count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::retrieval::QueryLruCache;
+    use crate::tensor::DeterministicEmbedder;
+
+    #[test]
+    fn calibration_dilemmas_ssot_all_twelve_have_independent_effects() {
+        assert_eq!(CALIBRATION_DILEMMAS.len(), 12);
+        assert_eq!(CALIBRATION_DILEMMAS[8].code, "DIL-09");
+        let base = calibrate_constitution_from_answers(&[0u8; 12], None, None);
+        assert_eq!(base, Constitution::default_profile());
+
+        for idx in 0..12 {
+            let mut flipped = [0u8; 12];
+            flipped[idx] = 1;
+            let mutated = calibrate_constitution_from_answers(&flipped, None, None);
+            assert_ne!(
+                mutated, base,
+                "dilemma index {idx} ({}) must not be a no-op",
+                CALIBRATION_DILEMMAS[idx].code
+            );
+        }
+
+        // DIL-09 A="en" / B="tr"
+        let mut tr_ans = [0u8; 12];
+        tr_ans[8] = 1;
+        let tr_const = calibrate_constitution_from_answers(&tr_ans, None, None);
+        assert_eq!(tr_const.identity.primary_language, "tr");
+
+        // DIL-10 and DIL-11 remain non-no-ops even when DIL-01 and DIL-02 are Option B
+        let mut d10_base = [0u8; 12];
+        d10_base[0] = 1;
+        let mut d10_flip = d10_base;
+        d10_flip[9] = 1;
+        assert_ne!(
+            calibrate_constitution_from_answers(&d10_base, None, None),
+            calibrate_constitution_from_answers(&d10_flip, None, None)
+        );
+
+        let mut d11_base = [0u8; 12];
+        d11_base[1] = 1;
+        let mut d11_flip = d11_base;
+        d11_flip[10] = 1;
+        assert_ne!(
+            calibrate_constitution_from_answers(&d11_base, None, None),
+            calibrate_constitution_from_answers(&d11_flip, None, None)
+        );
+    }
+
+    #[test]
+    fn socratic_explain_distinguishes_mastery_active_growth_best_match_and_turkish() {
+        let mut c = Constitution::default_profile();
+        c.expertise_map.active_growth = vec![
+            ActiveGrowthEntry {
+                domain: "Distributed Consensus & Raft Protocols".to_string(),
+                target_level: "ARCHITECT".to_string(),
+            },
+            ActiveGrowthEntry {
+                domain: "Rust Lock-Free Concurrency & Atomics".to_string(),
+                target_level: "ARCHITECT".to_string(),
+            },
+        ];
+
+        // 1. Pure mastery topic -> direct bridge, NOT forced into Socratic drills; picks 2nd mastery entry!
+        let mastery_resp = execute_socratic_explain(
+            None,
+            &c,
+            &SocraticExplainRequest {
+                concept: "Container Orchestration & Zero-Trust IAM hardening",
+                scip_symbol_opt: None,
+                namespace: "ws:test",
+                egress_mode: "strictly_local",
+            },
+        )
+        .expect("socratic mastery");
+        assert!(
+            !mastery_resp.is_active_growth_topic,
+            "pure mastery concept must NOT trigger active-growth Socratic drills"
+        );
+        assert!(mastery_resp.guiding_questions.is_empty());
+        assert!(
+            mastery_resp.analogy_bridge.contains("Container Orchestration"),
+            "must pick best-matching 2nd mastery anchor, got: {}",
+            mastery_resp.analogy_bridge
+        );
+        assert!(mastery_resp.mastery[0].domain.contains("Container Orchestration"));
+
+        // 2. Active-growth topic -> triggers Socratic scaffolding & picks best-matching 2nd growth entry!
+        let growth_resp = execute_socratic_explain(
+            None,
+            &c,
+            &SocraticExplainRequest {
+                concept: "Rust lock-free atomic acquire-release memory ordering",
+                scip_symbol_opt: None,
+                namespace: "ws:test",
+                egress_mode: "strictly_local",
+            },
+        )
+        .expect("socratic growth");
+        assert!(growth_resp.is_active_growth_topic);
+        assert_eq!(growth_resp.guiding_questions.len(), 3);
+        assert!(
+            growth_resp.analogy_bridge.contains("Rust Lock-Free Concurrency"),
+            "must pick best-matching 2nd growth domain, got: {}",
+            growth_resp.analogy_bridge
+        );
+        assert!(growth_resp.active_growth[0].domain.contains("Rust Lock-Free Concurrency"));
+
+        // 3. Unfamiliar topic (matches neither mastery nor active_growth) -> triggers Socratic scaffolding
+        let unfamiliar_resp = execute_socratic_explain(
+            None,
+            &c,
+            &SocraticExplainRequest {
+                concept: "FPGA Verilog clock-domain crossing metastability",
+                scip_symbol_opt: None,
+                namespace: "ws:test",
+                egress_mode: "strictly_local",
+            },
+        )
+        .expect("socratic unfamiliar");
+        assert!(unfamiliar_resp.is_active_growth_topic);
+        assert_eq!(unfamiliar_resp.guiding_questions.len(), 3);
+
+        // 4. Turkish primary_language ("tr-TR" prefix) emits natural Turkish output for both modes
+        c.identity.primary_language = "tr-TR".to_string();
+        let tr_growth = execute_socratic_explain(
+            None,
+            &c,
+            &SocraticExplainRequest {
+                concept: "Rust lock-free atomic memory ordering",
+                scip_symbol_opt: None,
+                namespace: "ws:test",
+                egress_mode: "strictly_local",
+            },
+        )
+        .expect("tr growth");
+        assert!(tr_growth.analogy_bridge.contains("ZPD Analoji Köprüsü"));
+        assert!(tr_growth.guiding_questions[0].contains("Durum Makinesi Köprüsü"));
+
+        let tr_mastery = execute_socratic_explain(
+            None,
+            &c,
+            &SocraticExplainRequest {
+                concept: "TypeScript state machine architecture",
+                scip_symbol_opt: None,
+                namespace: "ws:test",
+                egress_mode: "strictly_local",
+            },
+        )
+        .expect("tr mastery");
+        assert!(!tr_mastery.is_active_growth_topic);
+        assert!(tr_mastery.analogy_bridge.contains("Doğrudan Uzmanlık Köprüsü"));
+        assert!(tr_mastery.guiding_questions.is_empty());
+    }
+
+    #[test]
+    fn sync_constitution_axioms_updates_idempotently_on_change_and_noops_when_unchanged() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("open pool");
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let embedder = DeterministicEmbedder::default();
+        let mut c = Constitution::default_profile();
+
+        // 0. Pre-seed AX-001 as PROVISIONAL to verify epistemic_status drift recovery -> CONSTITUTIONAL
+        {
+            let conn = pool.acquire().unwrap();
+            db::insert_node(
+                &conn,
+                &NewNode {
+                    uid: "AX-001".to_string(),
+                    namespace: "ws:sync".to_string(),
+                    node_type: NodeType::Axiom,
+                    title: "Constitutional Axiom AX-001 (weight=0.98)".to_string(),
+                    body: c.axioms[0].statement.clone(),
+                    reversibility: c.axioms[0].reversibility,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some(active_quant_profile_id().to_string()),
+                    valid_from: "2025-12-31T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2025-12-31T00:00:00Z".to_string(),
+                },
+            )
+            .expect("seed provisional AX-001");
+        }
+
+        // 1. Initial sync upgrades AX-001 to CONSTITUTIONAL and inserts AX-002 + AX-003 (3 total)
+        let n1 = sync_constitution_axioms_into_store(
+            &pool,
+            &rcu,
+            &embedder,
+            "ws:sync",
+            &c,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("initial sync");
+        assert_eq!(n1, 3);
+        let conn = pool.acquire().unwrap();
+        let ax1_seeded = db::get_node_by_uid(&conn, "AX-001").unwrap().unwrap();
+        assert_eq!(ax1_seeded.epistemic_status, EpistemicStatus::Constitutional);
+        assert_eq!(ax1_seeded.rev_seq, 2);
+        drop(conn);
+
+        // 2. Identical re-sync is a strict no-op (0 updates, rev_seq stays 2)
+        let n2 = sync_constitution_axioms_into_store(
+            &pool,
+            &rcu,
+            &embedder,
+            "ws:sync",
+            &c,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("noop resync");
+        assert_eq!(n2, 0);
+        let conn = pool.acquire().unwrap();
+        let ax1_before = db::get_node_by_uid(&conn, "AX-001").unwrap().unwrap();
+        assert_eq!(ax1_before.rev_seq, 2);
+        drop(conn);
+
+        // 3. Mutate AX-001 body & AX-002 weight -> updates exactly those 2 even with same timestamp
+        c.axioms[0].statement = "Updated idempotency and zero raw SQL requirement.".to_string();
+        c.axioms[1].weight = 0.77;
+        let n3 = sync_constitution_axioms_into_store(
+            &pool,
+            &rcu,
+            &embedder,
+            "ws:sync",
+            &c,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("updated sync");
+        assert_eq!(n3, 2);
+
+        let conn = pool.acquire().unwrap();
+        let ax1_after = db::get_node_by_uid(&conn, "AX-001").unwrap().unwrap();
+        let ax2_after = db::get_node_by_uid(&conn, "AX-002").unwrap().unwrap();
+        let ax3_after = db::get_node_by_uid(&conn, "AX-003").unwrap().unwrap();
+        assert_eq!(ax1_after.body, "Updated idempotency and zero raw SQL requirement.");
+        assert_eq!(ax1_after.rev_seq, 3);
+        assert!(ax2_after.title.contains("weight=0.77"));
+        assert_eq!(ax2_after.rev_seq, 2);
+        assert_eq!(ax3_after.rev_seq, 1);
+        drop(conn);
+
+        // 4. Subsequent re-sync with same updated constitution is again a no-op
+        let n4 = sync_constitution_axioms_into_store(
+            &pool,
+            &rcu,
+            &embedder,
+            "ws:sync",
+            &c,
+            "2026-02-01T00:00:00Z",
+        )
+        .expect("post-update noop");
+        assert_eq!(n4, 0);
+    }
+
+    #[test]
+    fn df04_steelman_counter_thesis_normalizes_whitespace_and_truncates_utf8_cleanly() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("open pool");
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let embedder = DeterministicEmbedder::default();
+        let cache = QueryLruCache::new(64);
+        let c = Constitution::default_profile();
+
+        let long_summary = format!(
+            "Migrate multi-tenant payment ledger\n\n\twith Turkish chars (ğüşöçıİ) and repeated    spaces {}",
+            "ş".repeat(200)
+        );
+        let resp = execute_steelman_challenge(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &c,
+            &SteelmanRequest {
+                decision_summary: &long_summary,
+                reversibility: Reversibility::OneWayDoor,
+                namespace: "ws:df04",
+                egress_mode: "strictly_local",
+            },
+        )
+        .expect("steelman challenge");
+
+        assert!(
+            !resp.counter_thesis.contains('\n') && !resp.counter_thesis.contains('\t'),
+            "counter_thesis must normalize whitespace/newlines: {}",
+            resp.counter_thesis
+        );
+        let after_prefix = resp
+            .counter_thesis
+            .split("Proceeding with `")
+            .nth(1)
+            .expect("Proceeding with backtick snippet");
+        let snippet = after_prefix.split('`').next().expect("closing backtick");
+        assert!(snippet.ends_with("..."), "long summary must end with '...': {snippet}");
+        let body_without_ellipsis = snippet.trim_end_matches("...");
+        assert!(
+            body_without_ellipsis.chars().count() <= MAX_STEELMAN_SUMMARY_SNIPPET_CHARS,
+            "snippet exceeded 160 chars before ellipsis: {}",
+            body_without_ellipsis.chars().count()
+        );
+    }
 }

@@ -9,24 +9,40 @@ pub mod decide;
 pub mod sig_verify;
 
 pub use approve::{run_approve_cli, run_approve_cli_with_quorum};
-pub use decide::run_decide_cli;
+pub use decide::{run_decide_cli, run_decide_cli_with_options, DecideSigningOptions};
 
 use super::common::{open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd};
 use crate::calibrate::{
-    build_constitution_from_choices, default_dilemma_choices, parse_dilemma_answers,
-    prompt_interactive_dilemmas, write_constitution_yaml,
+    default_dilemma_choices, parse_dilemma_answers, prompt_interactive_dilemmas,
+    run_calibrate_with_options, CalibrateOptions,
 };
 use crate::cli::CalibrateArgs;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::is_namespace_within_boundary;
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
+use cortex_core::db::list_hitl_approvals_for_mutation;
 use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid, reject_hitl_mutation};
-use cortex_core::MaintainersRegistry;
+use cortex_core::{MaintainersRegistry, PolicyLockfile};
+use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::json;
+use sig_verify::{
+    extract_embedded_sshsig_signer, hitl_node_content_blake3, is_authorized_vetoer,
+    resolve_hitl_reject_sig_material, verify_hitl_reject_sshsig_material,
+    OwnedDecisionScopeTarget, MAINTAINER_VETO_SSHSIG_CHANNEL, WEBAUTHN_VETO_CHANNEL,
+};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+/// Optional cryptographic veto parameters for `cortex reject` (`ADR-0004`, `cortex-hitl-reject-v1`).
+#[derive(Debug, Clone, Default)]
+pub struct RejectSigningOptions {
+    pub signer: Option<String>,
+    pub sign_key: Option<PathBuf>,
+    pub sig: Option<String>,
+    pub sig_file: Option<PathBuf>,
+}
 
 /// Fail closed (`NAMESPACE_BOLA_DENIED`) unless `target_namespace` lies inside the namespace
 /// bound to `workspace`. Local CLI governance commands share one `cortex.sqlite` across
@@ -58,6 +74,10 @@ pub fn ensure_registry_has_active_maintainers(
 }
 
 pub fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
+    run_calibrate_cli_with_options(args, CalibrateOptions::default())
+}
+
+pub fn run_calibrate_cli_with_options(args: CalibrateArgs, opts: CalibrateOptions) -> ExitCode {
     if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process("cortex calibrate") {
         eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
@@ -103,15 +123,22 @@ pub fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
         }
     };
 
-    let doc = build_constitution_from_choices(&choices);
-    match write_constitution_yaml(&ws, &doc) {
-        Ok(written_path) => {
-            println!(
-                "cortex calibrate: wrote {} (primary_language={}, axioms={})",
-                written_path.display(),
-                doc.identity.primary_language,
-                doc.axioms.len()
-            );
+    match run_calibrate_with_options(&ws, &choices, &opts) {
+        Ok(outcome) => {
+            if outcome.is_personal {
+                println!(
+                    "cortex calibrate: wrote personal profile {} (primary_language={})",
+                    outcome.written_path.display(),
+                    outcome.primary_language,
+                );
+            } else {
+                println!(
+                    "cortex calibrate: wrote {} (primary_language={}, axioms={})",
+                    outcome.written_path.display(),
+                    outcome.primary_language,
+                    outcome.axioms_count
+                );
+            }
             ExitCode::from(EXIT_OK)
         }
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
@@ -125,6 +152,300 @@ pub fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
     }
 }
 
+pub(crate) struct RejectTxResult {
+    pub effective_reviewer: String,
+    pub verification_channel: String,
+    pub resolved_at: String,
+    pub idempotent_replay: bool,
+}
+
+fn upsert_hitl_veto_row(
+    tx: &Connection,
+    mutation_id: &str,
+    reviewer_id: &str,
+    channel: &str,
+    signature: Option<&str>,
+    recorded_at: &str,
+) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO hitl_approvals (
+            mutation_id, reviewer_id, channel, signature, approved_at
+         ) VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(mutation_id, reviewer_id) DO UPDATE SET
+            channel = excluded.channel,
+            signature = excluded.signature,
+            approved_at = excluded.approved_at",
+        params![mutation_id, reviewer_id, channel, signature, recorded_at],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn execute_reject_with_governance(
+    conn: &mut Connection,
+    ws: &Path,
+    mutation_id: &str,
+    reviewer: &str,
+    reason: &str,
+    verified_tty_channel: &str,
+    policy_lock_opt: Option<&PolicyLockfile>,
+    registry_opt: Option<&MaintainersRegistry>,
+    signing: &RejectSigningOptions,
+    trust_utc: &str,
+) -> Result<RejectTxResult, (ExitCode, String)> {
+    let usage = |m: String| (ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), m);
+    let tamper = |m: String| (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m);
+
+    let (pre_row, pre_node) = {
+        let Some(row) = get_hitl_mutation_row(conn, mutation_id).ok().flatten() else {
+            return Err(usage(format!(
+                "cortex reject: mutation_id '{mutation_id}' or its target node not found"
+            )));
+        };
+        let Some(node) = get_node_by_uid(conn, &row.target_uid).ok().flatten() else {
+            return Err(usage(format!(
+                "cortex reject: mutation_id '{mutation_id}' or its target node not found"
+            )));
+        };
+        (row, node)
+    };
+
+    if let Err(msg) = ensure_target_within_workspace(ws, &pre_node.namespace) {
+        return Err(tamper(msg));
+    }
+
+    if let Err(msg) = ensure_registry_has_active_maintainers(registry_opt, trust_utc) {
+        return Err(tamper(msg));
+    }
+
+    let scope_target = OwnedDecisionScopeTarget::from_node(&pre_node);
+    let lock_quorum = policy_lock_opt
+        .as_ref()
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, scope_target.is_high_risk)
+        })
+        .unwrap_or(1);
+
+    let has_sig_input = signing
+        .sig
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty())
+        || signing.sig_file.is_some()
+        || signing.sign_key.is_some();
+
+    if let Some(reg) = registry_opt {
+        if !has_sig_input {
+            return Err(tamper(
+                "UNAUTHORIZED_REVIEWER: `_genesis/maintainers.toml` is active; unsigned `/dev/tty` `cortex reject` is forbidden (`ADR-0004`). Provide a signed `cortex-hitl-reject-v1` SSHSIG via `--signer <id> --sign-key <key>` or `--sig-file <path>`."
+                    .to_string(),
+            ));
+        }
+
+        let explicit_signer = signing.signer.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        let reviewer_hint = (!matches!(reviewer, "local_human_cli" | "local_human_tty"))
+            .then_some(reviewer);
+        if let (Some(s), Some(r)) = (explicit_signer, reviewer_hint)
+            && s != r
+        {
+            return Err(usage(format!(
+                "cortex reject: conflicting `--signer` (`{s}`) and `--reviewer` (`{r}`)"
+            )));
+        }
+
+        let content_blake3 = hitl_node_content_blake3(&pre_node);
+
+        // If `--sign-key` is used, `reviewer_id` is baked into `canonical_hitl_reject_signing_payload`,
+        // so `--signer` (or non-default `--reviewer`) must be known before signing.
+        let pre_signer_opt = explicit_signer.or(reviewer_hint);
+        if signing.sign_key.is_some() && pre_signer_opt.is_none() {
+            return Err(usage(
+                "cortex reject: `--signer <maintainer_id>` (or `--reviewer <id>`) is required when signing with `--sign-key`"
+                    .to_string(),
+            ));
+        }
+
+        let raw_sig = resolve_hitl_reject_sig_material(
+            signing.sig.as_deref(),
+            signing.sig_file.as_deref(),
+            signing.sign_key.as_deref(),
+            mutation_id,
+            &pre_row.target_uid,
+            &content_blake3,
+            pre_signer_opt.unwrap_or(""),
+        )?
+        .ok_or_else(|| {
+            tamper(
+                "UNAUTHORIZED_REVIEWER: empty `cortex-hitl-reject-v1` signature material"
+                    .to_string(),
+            )
+        })?;
+
+        let embedded_signer = extract_embedded_sshsig_signer(&raw_sig);
+        if let (Some(hint), Some(emb)) = (pre_signer_opt, embedded_signer)
+            && hint != emb
+        {
+            return Err(tamper(format!(
+                "POLICY_TAMPER_DETECTED: signer `{hint}` does not match embedded sshsig signer `{emb}`"
+            )));
+        }
+        let effective_signer = pre_signer_opt.or(embedded_signer).ok_or_else(|| {
+            usage(
+                "cortex reject: `--signer <maintainer_id>` (or `--reviewer <id>`) is required to verify `cortex-hitl-reject-v1` signature"
+                    .to_string(),
+            )
+        })?;
+
+        let Some((verified_id, normalized_pem)) = verify_hitl_reject_sshsig_material(
+            reg,
+            mutation_id,
+            &pre_row.target_uid,
+            &content_blake3,
+            effective_signer,
+            &raw_sig,
+            trust_utc,
+        ) else {
+            return Err(tamper(
+                "POLICY_TAMPER_DETECTED: `cortex-hitl-reject-v1` SSHSIG verification failed (invalid signature, wrong namespace/payload, signer mismatch, or revoked key)"
+                    .to_string(),
+            ));
+        };
+
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| {
+                (
+                    ExitCode::from(CanonicalExitCode::SandboxUnavailable),
+                    format!("failed starting BEGIN IMMEDIATE transaction: {e}"),
+                )
+            })?;
+
+        let row = get_hitl_mutation_row(&tx, mutation_id)
+            .map_err(|e| usage(e.to_string()))?
+            .ok_or_else(|| usage(format!("cortex reject: mutation_id '{mutation_id}' not found")))?;
+        let current_node = get_node_by_uid(&tx, &row.target_uid)
+            .map_err(|e| usage(e.to_string()))?
+            .ok_or_else(|| {
+                usage(format!(
+                    "cortex reject: target node '{}' not found",
+                    row.target_uid
+                ))
+            })?;
+        if hitl_node_content_blake3(&current_node) != content_blake3 {
+            return Err(usage(format!(
+                "cortex reject: target node '{}' changed concurrently while verifying veto signature",
+                row.target_uid
+            )));
+        }
+
+        let tx_scope = OwnedDecisionScopeTarget::from_node(&current_node);
+        let tx_lock_quorum = policy_lock_opt
+            .as_ref()
+            .map(|lock| {
+                cortex_core::effective_quorum_floor(
+                    &lock.effective_controls,
+                    tx_scope.is_high_risk,
+                )
+            })
+            .unwrap_or(1);
+        let effective_policy =
+            reg.evaluate_effective_policy(&tx_scope.as_target(), tx_lock_quorum, trust_utc);
+
+        if !is_authorized_vetoer(&effective_policy, &verified_id) {
+            return Err(tamper(format!(
+                "UNAUTHORIZED_VETOER: maintainer `{verified_id}` is not active/scope-eligible or lacks a permitted veto role ({:?}) for target `{}`",
+                effective_policy.veto_roles, row.target_uid
+            )));
+        }
+
+        // Idempotent retry handling: if this exact verified maintainer already vetoed and
+        // transitioned the mutation to `REJECTED`, return success idempotently.
+        if row.status == "REJECTED" {
+            let rows = list_hitl_approvals_for_mutation(&tx, mutation_id)
+                .map_err(|e| usage(format!("failed listing approvals: {e}")))?;
+            let already_vetoed_by_self = rows.iter().any(|a| {
+                a.reviewer_id == verified_id
+                    && matches!(
+                        a.channel.as_str(),
+                        MAINTAINER_VETO_SSHSIG_CHANNEL | WEBAUTHN_VETO_CHANNEL
+                    )
+            });
+            if already_vetoed_by_self {
+                return Ok(RejectTxResult {
+                    effective_reviewer: verified_id,
+                    verification_channel: MAINTAINER_VETO_SSHSIG_CHANNEL.to_string(),
+                    resolved_at: row.resolved_at.unwrap_or_else(|| trust_utc.to_string()),
+                    idempotent_replay: true,
+                });
+            }
+            return Err(usage(format!(
+                "cortex reject: mutation_id '{mutation_id}' not found or not PENDING"
+            )));
+        }
+
+        if row.status != "PENDING" {
+            return Err(usage(format!(
+                "cortex reject: mutation_id '{mutation_id}' not found or not PENDING (status={})",
+                row.status
+            )));
+        }
+
+        upsert_hitl_veto_row(
+            &tx,
+            mutation_id,
+            &verified_id,
+            MAINTAINER_VETO_SSHSIG_CHANNEL,
+            Some(&normalized_pem),
+            trust_utc,
+        )
+        .map_err(|e| usage(format!("failed recording signed veto in hitl_approvals: {e}")))?;
+
+        let changed = reject_hitl_mutation(&tx, mutation_id, trust_utc, reason)
+            .map_err(|e| usage(format!("cortex reject failed: {e}")))?;
+        if !changed {
+            return Err(usage(format!(
+                "cortex reject: mutation_id '{mutation_id}' not found or not PENDING"
+            )));
+        }
+
+        tx.commit()
+            .map_err(|e| usage(format!("cortex reject commit failed: {e}")))?;
+        return Ok(RejectTxResult {
+            effective_reviewer: verified_id,
+            verification_channel: MAINTAINER_VETO_SSHSIG_CHANNEL.to_string(),
+            resolved_at: trust_utc.to_string(),
+            idempotent_replay: false,
+        });
+    }
+
+    // `_genesis/maintainers.toml` ABSENT (solo dev): permit `/dev/tty` PIN iff `lock_quorum <= 1`.
+    if has_sig_input {
+        return Err(tamper(
+            "POLICY_TAMPER_DETECTED: signature supplied without `_genesis/maintainers.toml`"
+                .to_string(),
+        ));
+    }
+    if lock_quorum > 1 {
+        return Err(tamper(format!(
+            "QUORUM_REQUIRED: workspace governance (`policy.lock.json`) requires quorum {lock_quorum} > 1; unsigned `/dev/tty` rejection is forbidden without `_genesis/maintainers.toml`"
+        )));
+    }
+
+    let changed = reject_hitl_mutation(conn, mutation_id, trust_utc, reason)
+        .map_err(|e| usage(format!("cortex reject failed: {e}")))?;
+    if !changed {
+        return Err(usage(format!(
+            "cortex reject: mutation_id '{mutation_id}' not found or not PENDING"
+        )));
+    }
+    Ok(RejectTxResult {
+        effective_reviewer: reviewer.to_string(),
+        verification_channel: verified_tty_channel.to_string(),
+        resolved_at: trust_utc.to_string(),
+        idempotent_replay: false,
+    })
+}
+
 pub fn run_reject_cli_impl(
     mutation_id: String,
     reviewer: String,
@@ -132,6 +453,27 @@ pub fn run_reject_cli_impl(
     workspace: Option<PathBuf>,
     db: Option<PathBuf>,
     emit_json: bool,
+) -> ExitCode {
+    run_reject_cli_with_options(
+        mutation_id,
+        reviewer,
+        reason,
+        workspace,
+        db,
+        emit_json,
+        RejectSigningOptions::default(),
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn run_reject_cli_with_options(
+    mutation_id: String,
+    reviewer: String,
+    reason: String,
+    workspace: Option<PathBuf>,
+    db: Option<PathBuf>,
+    emit_json: bool,
+    signing: RejectSigningOptions,
 ) -> ExitCode {
     let verified_channel = match verify_human_tty_presence_for_db(
         "cortex reject",
@@ -161,6 +503,25 @@ pub fn run_reject_cli_impl(
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+
+    // Fail closed (`EXIT 78`) on ANY `policy.lock.json` tamper/drift (`ADR-0003`/`ADR-0004`).
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(l) => l,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+
+    // Fail closed (`EXIT 78`) on ANY `_genesis/maintainers.toml` symlink/tamper/parse error.
+    let registry_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("POLICY_TAMPER_DETECTED: failed reading `_genesis/maintainers.toml`: {e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+
     let engine = match open_local_cli_engine(db) {
         Ok(eng) => eng,
         Err(e) => {
@@ -168,7 +529,7 @@ pub fn run_reject_cli_impl(
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
         }
     };
-    let conn = match engine.cortex_pool().acquire() {
+    let mut conn = match engine.cortex_pool().acquire() {
         Ok(c) => c,
         Err(e) => {
             eprintln!("failed acquiring DB connection: {e}");
@@ -176,50 +537,304 @@ pub fn run_reject_cli_impl(
         }
     };
 
-    let target_ns = get_hitl_mutation_row(&conn, mut_trimmed)
-        .ok()
-        .flatten()
-        .and_then(|row| get_node_by_uid(&conn, &row.target_uid).ok().flatten())
-        .map(|node| node.namespace);
-    let Some(target_ns) = target_ns else {
-        eprintln!("cortex reject: mutation_id '{mut_trimmed}' or its target node not found");
-        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-    };
-    if let Err(msg) = ensure_target_within_workspace(&ws, &target_ns) {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-
-    let now_iso = monotonic_iso8601_utc();
-    match reject_hitl_mutation(&conn, mut_trimmed, &now_iso, reason_trimmed) {
-        Ok(true) => {
+    let trust_utc = monotonic_iso8601_utc();
+    match execute_reject_with_governance(
+        &mut conn,
+        &ws,
+        mut_trimmed,
+        rev_trimmed,
+        reason_trimmed,
+        &verified_channel,
+        policy_lock_opt.as_ref(),
+        registry_opt.as_ref(),
+        &signing,
+        &trust_utc,
+    ) {
+        Ok(res) => {
             if emit_json {
                 println!(
                     "{}",
                     json!({
                         "status": "rejected",
                         "mutation_id": mut_trimmed,
-                        "reviewer": rev_trimmed,
+                        "reviewer": res.effective_reviewer,
                         "reason": reason_trimmed,
-                        "resolved_at": now_iso,
-                        "verification_channel": verified_channel,
+                        "resolved_at": res.resolved_at,
+                        "verification_channel": res.verification_channel,
+                        "idempotent": res.idempotent_replay,
                     })
                 );
             } else {
                 println!(
                     "cortex reject: rejected {} by {} ({})",
-                    mut_trimmed, rev_trimmed, reason_trimmed
+                    mut_trimmed, res.effective_reviewer, reason_trimmed
                 );
             }
             ExitCode::from(EXIT_OK)
         }
-        Ok(false) => {
-            eprintln!("cortex reject: mutation_id '{mut_trimmed}' not found or not PENDING");
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        Err((code, msg)) => {
+            eprintln!("{msg}");
+            code
         }
-        Err(e) => {
-            eprintln!("cortex reject failed: {e}");
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::db::nodes::{insert_node, request_hitl_mutation};
+    use cortex_core::db::{record_hitl_approval, SqlitePool};
+    use cortex_core::maintainers::create_private_sshsig_tmp_dir;
+    use cortex_core::policy_ratchet::{compute_policy_lock, PolicyControls, PolicyTemplateKind};
+    use cortex_core::{EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
+    use sig_verify::{canonical_hitl_approve_payload, sign_hitl_approval_ssh_keygen, MAINTAINER_SSHSIG_CHANNEL};
+    use std::fs;
+    use std::process::Command;
+
+    fn gen_ed25519(dir: &Path, name: &str) -> (PathBuf, String) {
+        let kp = dir.join(name);
+        let st = Command::new("ssh-keygen")
+            .args(["-q", "-t", "ed25519", "-N", "", "-f"])
+            .arg(&kp)
+            .status()
+            .expect("spawn ssh-keygen");
+        assert!(st.success());
+        let pub_s = fs::read_to_string(kp.with_extension("pub"))
+            .expect("read pub")
+            .trim()
+            .to_string();
+        (kp, pub_s)
+    }
+
+    #[test]
+    fn signed_reject_enforces_domain_separation_veto_roles_atomicity_and_idempotency() {
+        let dir = create_private_sshsig_tmp_dir("cx_reject_test").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(ws.join("_genesis")).expect("mkdir");
+        let ws_ns = resolve_workspace_namespace(&ws, None);
+
+        let (priv_sec, pub_sec) = gen_ed25519(&dir, "alice_sec");
+        let (priv_dev, pub_dev) = gen_ed25519(&dir, "dave_dev");
+        let reg = MaintainersRegistry::from_toml_str(&format!(
+            "version = \"1\"\n\
+             quorum_two_way_door = 1\n\
+             quorum_one_way_door = 2\n\n\
+             [[maintainers]]\nid = \"alice-sec\"\nname = \"Alice\"\nrole = \"security\"\npubkey = \"{pub_sec}\"\n\n\
+             [[maintainers]]\nid = \"dave-dev\"\nname = \"Dave\"\nrole = \"developer\"\npubkey = \"{pub_dev}\"\n\n\
+             [[approval_policies]]\nname = \"auth-gate\"\npath_globs = [\"crates/auth/**\"]\nmin_quorum = 2\nrequired_roles = [\"security\"]\nveto_roles = [\"security\"]\n"
+        ))
+        .expect("parse registry");
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let mut conn = pool.acquire().expect("conn");
+        let node = insert_node(
+            &conn,
+            &NewNode {
+                uid: "RULE-REJ-1".into(),
+                namespace: ws_ns.clone(),
+                node_type: NodeType::Rule,
+                title: "Disable CSRF".into(),
+                body: "path_globs: [crates/auth/**]\nDisable CSRF checks.".into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-11-20T00:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(90),
+                created_at: "2026-11-20T00:00:00Z".into(),
+            },
+        )
+        .expect("insert");
+        request_hitl_mutation(
+            &conn,
+            "MUT-REJ-1",
+            &node.uid,
+            node.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "agent",
+            "bad rule",
+            "2026-11-20T00:01:00Z",
+        )
+        .expect("req");
+        // Seed a prior approval by `alice-sec` to confirm veto cleanly overrides prior approval row.
+        record_hitl_approval(
+            &conn,
+            "MUT-REJ-1",
+            "alice-sec",
+            MAINTAINER_SSHSIG_CHANNEL,
+            Some("prior-approve"),
+            "2026-11-20T00:02:00Z",
+        )
+        .expect("seed prior approve");
+
+        let trust_utc = "2026-11-26T12:00:00Z";
+
+        // 1. Unsigned reject with `maintainers.toml` present -> REFUSED (`EXIT 78`).
+        let (u_code, u_msg) = execute_reject_with_governance(
+            &mut conn,
+            &ws,
+            "MUT-REJ-1",
+            "alice-sec",
+            "bad",
+            "tty_pin_verified",
+            None,
+            Some(&reg),
+            &RejectSigningOptions::default(),
+            trust_utc,
+        )
+        .err()
+        .expect("unsigned reject must fail");
+        assert_eq!(u_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(u_msg.contains("UNAUTHORIZED_REVIEWER"), "{u_msg}");
+
+        // 2. Replaying an approve-namespace signature as a reject -> REFUSED (`EXIT 78`).
+        let approve_payload = canonical_hitl_approve_payload("MUT-REJ-1", &node.uid, node.rev_seq, "PROMOTE_TEACH_RULE");
+        let approve_sig = sign_hitl_approval_ssh_keygen(&priv_sec, &approve_payload).expect("sign approve");
+        let (rep_code, _) = execute_reject_with_governance(
+            &mut conn,
+            &ws,
+            "MUT-REJ-1",
+            "alice-sec",
+            "bad",
+            "tty_pin_verified",
+            None,
+            Some(&reg),
+            &RejectSigningOptions {
+                signer: Some("alice-sec".into()),
+                sig: Some(approve_sig),
+                ..Default::default()
+            },
+            trust_utc,
+        )
+        .err()
+        .expect("approve sig replay must fail");
+        assert_eq!(rep_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+
+        // 3. Valid `cortex-hitl-reject-v1` sig from non-veto-role `dave-dev` -> REFUSED (`UNAUTHORIZED_VETOER`).
+        let (v_code, v_msg) = execute_reject_with_governance(
+            &mut conn,
+            &ws,
+            "MUT-REJ-1",
+            "local_human_cli",
+            "bad",
+            "tty_pin_verified",
+            None,
+            Some(&reg),
+            &RejectSigningOptions {
+                signer: Some("dave-dev".into()),
+                sign_key: Some(priv_dev),
+                ..Default::default()
+            },
+            trust_utc,
+        )
+        .err()
+        .expect("non-veto role must fail");
+        assert_eq!(v_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(v_msg.contains("UNAUTHORIZED_VETOER"), "{v_msg}");
+
+        // 4. Valid `cortex-hitl-reject-v1` sig from `alice-sec` (role=security) -> REJECTED atomically!
+        let res = execute_reject_with_governance(
+            &mut conn,
+            &ws,
+            "MUT-REJ-1",
+            "local_human_cli",
+            "CSRF bypass forbidden",
+            "tty_pin_verified",
+            None,
+            Some(&reg),
+            &RejectSigningOptions {
+                signer: Some("alice-sec".into()),
+                sign_key: Some(priv_sec.clone()),
+                ..Default::default()
+            },
+            trust_utc,
+        )
+        .expect("authorized security veto succeeds");
+        assert_eq!(res.effective_reviewer, "alice-sec");
+        assert_eq!(res.verification_channel, MAINTAINER_VETO_SSHSIG_CHANNEL);
+        assert!(!res.idempotent_replay);
+
+        let mut_row = get_hitl_mutation_row(&conn, "MUT-REJ-1").expect("row").expect("exists");
+        assert_eq!(mut_row.status, "REJECTED");
+        let rows = list_hitl_approvals_for_mutation(&conn, "MUT-REJ-1").expect("approvals");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].reviewer_id, "alice-sec");
+        assert_eq!(rows[0].channel, MAINTAINER_VETO_SSHSIG_CHANNEL);
+
+        // 5. Idempotent retry by `alice-sec` succeeds cleanly!
+        let replay = execute_reject_with_governance(
+            &mut conn,
+            &ws,
+            "MUT-REJ-1",
+            "local_human_cli",
+            "CSRF bypass forbidden",
+            "tty_pin_verified",
+            None,
+            Some(&reg),
+            &RejectSigningOptions {
+                signer: Some("alice-sec".into()),
+                sign_key: Some(priv_sec),
+                ..Default::default()
+            },
+            trust_utc,
+        )
+        .expect("idempotent retry succeeds");
+        assert!(replay.idempotent_replay);
+
+        // 6. Solo dev (`maintainers.toml` absent) with `policy.lock.json` floor=2 -> refused!
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        controls.quorum_one_way_door = 2;
+        let lock = compute_policy_lock(&ws, &controls, &["org:test".into()]).expect("lock");
+        let node2 = insert_node(
+            &conn,
+            &NewNode {
+                uid: "RULE-REJ-SOLO".into(),
+                namespace: ws_ns,
+                node_type: NodeType::Rule,
+                title: "Solo OWD".into(),
+                body: "Body".into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-11-20T00:00:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(90),
+                created_at: "2026-11-20T00:00:00Z".into(),
+            },
+        )
+        .expect("insert2");
+        request_hitl_mutation(
+            &conn,
+            "MUT-REJ-SOLO",
+            &node2.uid,
+            node2.rev_seq,
+            HitlAction::PromoteTeachRule,
+            "agent",
+            "solo",
+            "2026-11-20T00:01:00Z",
+        )
+        .expect("req2");
+        let (s_code, s_msg) = execute_reject_with_governance(
+            &mut conn,
+            &ws,
+            "MUT-REJ-SOLO",
+            "local_human_tty",
+            "nope",
+            "tty_pin_verified",
+            Some(&lock),
+            None,
+            &RejectSigningOptions::default(),
+            trust_utc,
+        )
+        .err()
+        .expect("solo floor=2 must fail closed");
+        assert_eq!(s_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(s_msg.contains("QUORUM_REQUIRED"), "{s_msg}");
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

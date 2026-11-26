@@ -1,8 +1,8 @@
 # CORTEX-OS Integrations, CI Governance, and Isolation Guide
 
-- **Document Scope:** 5 First-Class Agent Harnesses (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**), Gemini CLI Retirement & `--target gemini-legacy`, Managed `.git/hooks` (`--git-hooks`), Non-Destructive `cortex upgrade` (`.cortex/managed.lock.json`), Universal `AGENTS.md` + 3 `SKILL.md` Bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 & Sharded Tier 2 `RISK-019-SCIP`), `SCIP` OS Sandboxes & Devcontainer Templates, `cortex orchestrate` Meta-Harness (`--worktree`, `--from-sarif`, `--resume`, `--redact-secrets`), `cortex service` Socket Activation & Self-Hosted Services (`cortex relay serve`, `cortex ui`), and `DOC-01..DOC-12` Diagnostics
-- **Product / Schema Version:** `v3.7.0` (`schema=3.3.0-FINAL`)
-- **Navigation:** [Home (`README.md`)](../README.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
+- **Document Scope:** 5 First-Class Agent Harnesses (**Google Antigravity**, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**), Gemini CLI Retirement & `--target gemini-legacy`, v3.6.0 `PreToolUse` Read-Tool Matchers & Live `active_paths` Forwarding, Managed `.git/hooks` (`--git-hooks`), Non-Destructive `cortex upgrade` (`.cortex/managed.lock.json` + `$CORTEX_HOME/upgrades/<ws_stem>/`), Universal `AGENTS.md` + 3 `SKILL.md` Bundles, GitHub Actions `cortex ci-check` (`git cat-file --batch` Tier 1 & Sharded Tier 2 `RISK-019-SCIP`), `SCIP` OS Sandboxes & Devcontainer Templates, `cortex orchestrate` Meta-Harness (`--worktree`, `--from-sarif`, `--resume`, `--redact-secrets`), `cortex service` (`install|uninstall|status|start|stop|restart`) & Self-Hosted Services (`cortex relay serve`, `cortex ui`), and `DOC-01..DOC-13` Diagnostics
+- **Product / Schema Version:** `v3.7.1` (`schema=3.3.0-FINAL`)
+- **Navigation:** [Home (`README.md`)](../README.md) | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Architecture](./architecture-and-internals.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | [Versioning](./versioning-and-release-architecture.md)
 
 ---
 
@@ -20,7 +20,8 @@
 - **`--profile lean`:** Disables proactive Socratic prompting directives (default profile keeps proactive Socratic coaching ON).
 - **`--git-hooks` & `--force-git-hooks` (`GAP-05`, `harnesses/git_hooks.rs`):** Writes managed `0755` `.git/hooks/pre-commit` (`exec cortex ci-check --tier 1 --no-ignore`) and `.git/hooks/pre-push` (`cortex adr audit || true` + `exec cortex ci-check --tier 1 --no-ignore`) via `O_NOFOLLOW`, stamped with `# CORTEX-OS MANAGED HOOK`. Pre-flight checks both targets before writing and refuses to overwrite any existing custom hook lacking `# CORTEX-OS MANAGED HOOK` unless `--force-git-hooks` is explicitly passed.
 - **Once-Per-Session Offline Daemon Notice & Fail-Closed Auth (`GAP-08`, `stateless_fallback/`, `commands/hooks_common.rs`):** Prompt hooks fall back to `build_stateless_offline_xml_fallback_deduped` (`[CORTEX-OS: daemon offline — stateless Git snapshot active]`, deduplicated via `0700` HMAC-authenticated `.seen` markers with a `30`-minute TTL) **only** when the daemon socket is missing or `UnixStream::connect` returns `NotFound`/`ConnectionRefused`—never on online authentication failures or `500 ms` IPC timeouts. If no on-disk snapshot exists yet, initialized workspaces (`_genesis`, `_cortex`, `.cortex`, or `docs/adr`) emit `[CORTEX-OS WARNING: cortex serve offline — memory recall skipped; using stateless hooks only]` at most once per `(workspace, session)`, leaving bare uninitialized repositories silent (`{}`).
-- **Hardened Shell Lexer, Two-Tier Secret Protection & Agent Bypass Blocking (`GAP-02` & `GAP-07`):** Live `PreToolUse` / `beforeMCPExecution` / `tool.execute.before` / `tool_call` scanners parse locale/ANSI-C quotes, heredoc CRs, `>&<file>` redirects, GNU `sed -i`, function shadowing, `(...)`/`{...}` pipelines, wrapper command positions, XDG/`$HOME` env vars, `-p1` unified patches, and recursive MCP tool payloads—enforcing two-tier secret read-protection (`.env*` excl. templates, `.git/cortex/ws_cap.token`, `snapshot.key`, `dek_keyring.json`, `webauthn_creds.json`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `.netrc`, `.npmrc`, `.git-credentials`, `.pypirc`) alongside workspace governance write-protection and blocking agent invocations of mutating `cortex` subcommands and GitHub label bypasses (`cortex:policy-approved` / `cortex:suppression-approved`).
+- **Live `active_paths` Forwarding Across All 6 Harnesses (`ADR-0003`, `commands/hooks_common.rs`):** Every harness prompt hook (`PreInvocation`, `UserPromptSubmit`, `beforeSubmitPrompt`, `pre-invocation`, `before_agent_start`, `BeforeAgent`) invokes `extract_hook_active_paths` to extract up to `MAX_HOOK_ACTIVE_PATHS = 16` bounded workspace-relative paths from payload fields (`active_paths`/`activePaths`, `open_files`/`openFiles`, `edited_files`/`editedFiles`, `changed_files`/`changedFiles`, `files`, `active_file`/`current_file`/`file_path`/`target_file`/`path`, and `tool_input` path keys, rejecting `..` traversal and out-of-workspace paths) and forwards them over UDS to `cortex serve` for `path_globs` scoping and `1.25x` RRF boosting.
+- **v3.6.0 `PreToolUse` Read-Tool Matchers, Hardened Shell Lexer, Two-Tier Secret Protection & Agent Bypass Blocking (`GAP-02` & `GAP-07`):** Live `PreToolUse` / `BeforeTool` / `beforeMCPExecution` / `tool.execute.before` / `tool_call` matchers cover both write/shell/MCP tools and **read/search tools** (`read_file`, `view_file`, `view_file_outline`, `view_code_item`, `grep_search`, `find_by_name`, `list_dir` in Antigravity; `Read`, `Grep`, `Glob`, `LS` in Claude Code; `read_file`, `read_many_files`, `grep_search`, `glob`, `list_directory` in Gemini Legacy; `READ_ONLY_TOOLS` + `UNSAFE_READ_TOKENS` in OpenCode/Pi; fail-closed `preToolUse` in Cursor), consistent with [Security Hardening](./security-hardening-and-trust-boundaries.md). Scanners parse locale/ANSI-C quotes, heredoc CRs, `>&<file>` redirects, GNU `sed -i`, function shadowing, `(...)`/`{...}` pipelines, wrapper command positions, XDG/`$HOME` env vars, `-p1` unified patches, and recursive MCP tool payloads—enforcing two-tier secret read-protection (`.env*` excl. templates, `.git/cortex/ws_cap.token`, `snapshot.key`, `dek_keyring.json`, `grants.key`, `webauthn_creds.json`, `~/.ssh`, `~/.aws`, `~/.gnupg`, `~/.kube`, `~/.docker`, `.netrc`, `.npmrc`, `.git-credentials`, `.pypirc`) alongside workspace governance write-protection and blocking agent invocations of mutating `cortex` subcommands and GitHub label bypasses (`cortex:policy-approved` / `cortex:suppression-approved`).
 
 ---
 
@@ -31,18 +32,19 @@ cortex bootstrap --target antigravity
 ```
 
 Generated layout (`.agents/plugins/cortex-os/`):
-1. **`.agents/plugins/cortex-os/plugin.json`:** Plugin manifest (`name: "cortex-os"`, `version: "3.7.0"`, `suggestedPrompts`).
+1. **`.agents/plugins/cortex-os/plugin.json`:** Plugin manifest (`name: "cortex-os"`, `version: "3.7.1"`, `suggestedPrompts`).
 2. **`.agents/plugins/cortex-os/mcp_config.json`:** `mcpServers.cortex-os` (`command: "cortex"`, `args: ["mcp-stdio"]`, `env: {"CORTEX_EGRESS_MODE": "cloud_llm"}`).
 3. **`.agents/plugins/cortex-os/hooks.json`:** Placed directly at plugin root (timeouts in **seconds**):
-   - `PreInvocation` (`timeout: 5`) -> `cortex hook-agy pre-invocation`
-   - `PreToolUse` (`matcher: "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|call_mcp_tool|mcp__.*|mcp_.*"`, `timeout: 5`) -> `cortex hook-agy pre-tool-use`
+   - `PreInvocation` (`timeout: 5`) -> `cortex hook-agy pre-invocation` *(forwards live `active_paths` up to `16` workspace-relative paths)*
+   - `PreToolUse` (`matcher: "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|call_mcp_tool|mcp__.*|mcp_.*"`, `timeout: 5`) -> `cortex hook-agy pre-tool-use`
    - `Stop` (`timeout: 20`) -> `cortex hook-agy stop`
 4. **`.agents/plugins/cortex-os/rules/AGENTS.md`:** Plain Markdown governance rules (`< 24 KB`, no YAML frontmatter).
 5. **`.agents/plugins/cortex-os/skills/cortex-{workflow,adr-and-decisions,diagnostics}/SKILL.md`:** Progressive-disclosure skill bundles.
 
-#### `cortex hook-agy` Contracts & Security Fixes (`GAP-03`, `GAP-09`)
+#### `cortex hook-agy` Contracts & Security Fixes (`GAP-03`, `GAP-09`, `DF-01`)
 - **Commit `.agents/` to `HEAD`:** `agy` discovers workspace plugins from Git-tracked `.agents/`; uncommitted `.agents/` files trigger `EXIT 78` in `Stop` (`ci-check --base HEAD`).
 - **Fail-Closed `pre-tool-use` (`GAP-03`):** Live `evaluate_antigravity_pre_tool_strict` resolves workspace roots from `stdin.cwd` -> `workspacePaths[0]` and fails closed (`deny`) if both are missing.
+- **Minimal `protojson` Wire Decision (`DF-01`, `commands/hooks.rs:51-59`):** `cortex hook-agy pre-tool-use` emits a strictly minimal JSON envelope `{"decision":"allow"|"deny","reason"?: "..."}` (`AntigravityPreToolWireDecision`), omitting extra top-level diagnostic keys (`rule_id`, `matched_token`) that Antigravity's strict `protojson` unmarshaler rejects while keeping `[rule=<rule_id>]` embedded inside `reason`.
 - **Artifact Directory Allowance (`GAP-09`):** When `payload.artifactDirectoryPath` canonicalizes (`O_NOFOLLOW`) to `$HOME/.gemini/antigravity/brain/<uuid>` matching `payload.conversationId`, `write_file`/`edit_file` are allowed strictly inside that conversation's artifact directory **excluding `.system_generated/**`**. `~/.gemini/config/**`, `~/.gemini/antigravity-cli/**`, `~/.gemini/extensions/**`, and `~/.cortex/**` remain strictly blocked.
 - **`stop`:** Reads `.jsonl` transcripts under `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-acp}/` via `O_NOFOLLOW | O_NONBLOCK` + `fstat` (`<= 64 KiB`/turn), then runs a single-turn `Tier 1` check over temporary `GIT_INDEX_FILE`.
 
@@ -56,7 +58,7 @@ cortex bootstrap --target claude
 
 Generated layout:
 - **`.mcp.json`:** Project-scoped `mcpServers.cortex-os` (`cortex mcp-stdio`, `CORTEX_EGRESS_MODE: "cloud_llm"`).
-- **`.claude/settings.json`:** Timeouts in **seconds** for `UserPromptSubmit` (`5s` -> `cortex hook-claude user-prompt-submit`), `PreToolUse` (`5s`, `Bash|Edit|Write|MultiEdit|NotebookEdit|mcp__.*` -> `cortex hook-claude pre-tool-use`), `Stop` (`20s` -> `cortex hook-claude stop`), and **`SubagentStop`** (`20s` -> `cortex hook-claude stop`, ensuring Claude Code subagent turns pass the same Tier 1 working-tree verification gate before returning).
+- **`.claude/settings.json`:** Timeouts in **seconds** for `UserPromptSubmit` (`5s` -> `cortex hook-claude user-prompt-submit`, forwarding live `active_paths`), `PreToolUse` (`5s`, `matcher: "Bash|Edit|Write|MultiEdit|NotebookEdit|Read|Grep|Glob|LS|mcp__.*"` -> `cortex hook-claude pre-tool-use`), and `Stop` (`20s` -> `cortex hook-claude stop`).
 - **`.claude/CLAUDE.md`** and **`.claude/skills/cortex-{workflow,adr-and-decisions,diagnostics}/SKILL.md`**.
 
 ---
@@ -69,7 +71,7 @@ cortex bootstrap --target cursor
 
 Generated layout:
 - **`.cursor/mcp.json`:** `mcpServers.cortex-os` (`cortex mcp-stdio`).
-- **`.cursor/hooks.json`:** Schema `"version": 1` with `beforeSubmitPrompt` (`timeout: 5` -> `cortex hook-cursor before-prompt`), `beforeShellExecution` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor before-shell`), `beforeMCPExecution` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor pre-tool-use`), `preToolUse` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor pre-tool-use`), and `stop` (`timeout: 20`, `loop_limit: 1` -> `cortex hook-cursor stop`).
+- **`.cursor/hooks.json`:** Schema `"version": 1` with `beforeSubmitPrompt` (`timeout: 5` -> `cortex hook-cursor before-prompt`, forwarding live `active_paths`), `beforeShellExecution` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor before-shell`), `beforeMCPExecution` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor pre-tool-use`), `preToolUse` (`timeout: 5`, `failClosed: true` -> `cortex hook-cursor pre-tool-use`), and `stop` (`timeout: 20`, `loop_limit: 1` -> `cortex hook-cursor stop`).
 - **`.cursor/rules/cortex-os.mdc`:** Workspace-wide governance rules with MDC YAML frontmatter (`description`, `alwaysApply: true`).
 - **`.cursor/rules/cortex-adr.mdc`:** Path-scoped MDC rule (`alwaysApply: false`, `globs: ["docs/adr/**/*.md", "*routes*", "**/route.*"]`) guiding `PROVISIONAL` ADR authoring, `cortex_steelman_challenge` checks on `one_way_door` decisions, and session/tenant route-guard invariants.
 
@@ -83,7 +85,7 @@ cortex bootstrap --target opencode
 
 Generated layout:
 - **`opencode.json`:** Uses `"$schema": "https://opencode.ai/config.json"`, registers `"mcp": { "cortex-os": { "type": "local", "command": ["cortex", "mcp-stdio"], "environment": { "CORTEX_EGRESS_MODE": "cloud_llm" } } }`, and loads `"plugin": ["./.opencode/plugins/cortex-os.ts"]`.
-- **`.opencode/plugins/cortex-os.ts`:** TypeScript plugin bridging `tool.execute.before` to `cortex hook-opencode pre-tool-use` (forwarding verified `session_id` and syncing `UNSAFE_READ_TOKENS` including `.git` and `grants.key`), plus session start (`pre-invocation`) and completion (`stop`) hooks.
+- **`.opencode/plugins/cortex-os.ts`:** TypeScript plugin bridging `tool.execute.before` to `cortex hook-opencode pre-tool-use` (forwarding verified `session_id`, guarding `READ_ONLY_TOOLS` against `UNSAFE_READ_TOKENS` including `.git` and `grants.key`), plus session start (`pre-invocation`, forwarding live `active_paths`) and completion (`stop`) hooks.
 - **`.opencode/skills/cortex-{workflow,adr-and-decisions,diagnostics}/SKILL.md`:** Progressive-disclosure skill bundles.
 - **Protected Paths:** `opencode.json`, `opencode.jsonc`, `.opencode/**`, and `~/.config/opencode` are locked against agent tampering (`EXIT 78`).
 
@@ -97,7 +99,7 @@ cortex bootstrap --target pi
 
 Generated layout:
 - **`.pi/mcp.json`:** `cortex-os` `mcp-stdio` entry with `CORTEX_EGRESS_MODE = "cloud_llm"`.
-- **`.pi/extensions/cortex-os.ts`:** Pi extension registering `pi.on("before_agent_start")` (`cortex hook-pi before-agent`), `pi.on("tool_call")` gating `bash`/`write`/`edit`/MCP calls (`cortex hook-pi pre-tool-use`, forwarding verified `session_id` and guarding `.git` and `grants.key` in `UNSAFE_READ_TOKENS`), and `pi.on("agent_end")` (`cortex hook-pi stop`).
+- **`.pi/extensions/cortex-os.ts`:** Pi extension registering `pi.on("before_agent_start")` (`cortex hook-pi before-agent`, forwarding live `active_paths`), `pi.on("tool_call")` gating `bash`/`write`/`edit`/`read`/MCP calls (`cortex hook-pi pre-tool-use`, forwarding verified `session_id` and guarding `READ_ONLY_TOOLS` against `UNSAFE_READ_TOKENS` including `.git` and `grants.key`), and `pi.on("agent_end")` (`cortex hook-pi stop`).
 - **`.pi/skills/cortex-{workflow,adr-and-decisions,diagnostics}/SKILL.md`:** Progressive-disclosure skill bundles.
 - **Protected Paths:** `.pi/**` and `~/.pi` are protected against unauthorized agent writes (`EXIT 78`).
 
@@ -111,7 +113,7 @@ For enterprise or Vertex AI deployments still operating the classic `@google/gem
 cortex bootstrap --target gemini-legacy
 ```
 
-Produces non-duplicated `.gemini/settings.json` (with **millisecond** timeouts `5000` / `20000` for `BeforeAgent`, `BeforeTool` with `run_shell_command|write_file|replace|edit_file|patch|mcp__.*|mcp_.*`, and `AfterAgent`), `.gemini/GEMINI.md`, and `.gemini/extensions/cortex-os/`, preserving `gemini_transcript.rs` credential isolation (blocking `~/.gemini/oauth_creds.json` and `~/.gemini/google_accounts.json`). Excluded from `--target all`.
+Produces non-duplicated `.gemini/settings.json` (with **millisecond** timeouts `5000` / `20000` for `BeforeAgent` forwarding live `active_paths`, `BeforeTool` with `matcher: "run_shell_command|write_file|replace|edit_file|patch|read_file|read_many_files|grep_search|glob|list_directory|mcp__.*|mcp_.*"`, and `AfterAgent`), `.gemini/GEMINI.md`, and `.gemini/extensions/cortex-os/`, preserving `gemini_transcript.rs` credential isolation (blocking `~/.gemini/oauth_creds.json` and `~/.gemini/google_accounts.json`). Excluded from `--target all`.
 
 ---
 
@@ -123,9 +125,9 @@ Produces non-duplicated `.gemini/settings.json` (with **millisecond** timeouts `
 - `http.<url>.extraheader` credentials are stripped before containerized execution.
 - Only changed `base`/`head` objects are hydrated under `--filter=blob:none`; shallow clones fail early with `EXIT 64` (`CORTEX_ERR_SHALLOW_REPO`).
 
-### 2.2 `Tier 1`: `git cat-file --batch`, Policy Lock, Suppression Gate & Rename Reconciliation
-1. **`GitBatchBlobReader` (`git ls-tree -r -z` + persistent `git cat-file --batch`):** Reads all `.cortex/rules/*.yml` and changed/entrypoint source blobs in `2` Git subprocesses total (eliminating `O(N)` subprocess spawns on large rule sets), paired with `rayon` parallel AST evaluation.
-2. **Trusted `--base` Policy Loading (`EXIT 78`):** Rules load from `--policy-dir` or `git show <base>:<path>`, never the untrusted PR worktree. Modifying any protected governance, plugin (`.agents/`, `.claude/`, `.cursor/`, `.opencode/`, `opencode.json`, `.pi/`), sandbox, workflow, or `.env*` path without `--policy-approved` returns `EXIT 78`.
+### 2.2 `Tier 1`: `git cat-file --batch`, `policy.lock.json` v1.1, Suppression Gate & Rename Reconciliation
+1. **`GitBatchBlobReader` (`git ls-tree -r -z` + persistent `git cat-file --batch`):** Reads all recursive `.cortex/rules/**` (`.yml`/`.yaml`) and changed/entrypoint source blobs in `2` Git subprocesses total (eliminating `O(N)` subprocess spawns on large rule sets), paired with `rayon` parallel AST evaluation.
+2. **Trusted `--base` Policy Loading & `policy.lock.json` v1.1 (`EXIT 78`):** Rules load from `--policy-dir` or `git show <base>:<path>`, never the untrusted PR worktree. When `policy.lock.json` (`schema_version: "1.1"`) is present, `ci-check` verifies its canonical `BLAKE3` digests and enforces all 9/9 `PolicyControls` (including `rule_severities` floors, `required_axiom_ids`, AST/fanout thresholds, and `allow_inline_suppressions: false` rejecting `--suppression-approved`). Modifying any protected governance, plugin (`.agents/`, `.claude/`, `.cursor/`, `.opencode/`, `opencode.json`, `.pi/`), sandbox, workflow, or `.env*` path without `--policy-approved` returns `EXIT 78`.
 3. **Zero Inline Suppressions (`EXIT 79`):** Scans net-new `+` lines for `// cortex-ignore` or `// ast-grep-ignore` (`--suppression-approved` required; pure `.md`/`.markdown` files exempt).
 4. **`4`-Rule Kuhn-Munkres `AST` Rename Reconciliation (`0.871` Short-Wrapper Guard):** Exempts moved/renamed legacy code (`git diff -M70% --diff-filter=R`) only when all four conditions hold:
    - Normalized AST token Jaccard similarity **`>= 0.80`**,
@@ -185,17 +187,21 @@ Key guarantees:
 
 ---
 
-## 5. OS Socket Activation (`launchd` & `systemd --user`) & Self-Hosted Endpoints
+## 5. OS Socket Activation (`launchd` & `systemd --user`), `cortex service` Lifecycle & Self-Hosted Endpoints
 
-- **macOS `launchd` (`services/com.cortex.serve.plist` / `cortex service install`):** Binds `~/.cortex/run/daemon.sock` with `SockPathMode = 384` (`0600`) and invokes `cortex serve --launchd-socket Listeners`.
-- **Linux `systemd --user` (`services/cortex.socket` + `services/cortex.service` / `cortex service install`):** Opens `%h/.cortex/run/daemon.sock` (`SocketMode=0600`, `DirectoryMode=0700`) and starts `cortex serve --systemd-notify` with `Type=notify` and `MI_PURGE_DELAY=0`. Inspect or remove anytime with `cortex service status` / `cortex service uninstall`.
+- **macOS `launchd` (`services/com.cortex.serve.plist` / `cortex service install`):** Installs `~/Library/LaunchAgents/com.cortex.serve.plist` binding `~/.cortex/run/daemon.sock` (`0600`) under the user's UID (`RunAtLoad`, `KeepAlive`, `Umask=0077`).
+- **Linux `systemd --user` (`services/cortex.socket` + `services/cortex.service` / `cortex service install`):** Opens `%h/.cortex/run/daemon.sock` (`SocketMode=0600`, `DirectoryMode=0700`) and starts `cortex serve --systemd-notify` with `Type=notify` and `MI_PURGE_DELAY=0`.
+- **Daemon Lifecycle Control (`cortex service start|stop|restart|status|uninstall`):** Manage the installed background daemon directly without reinstalling units (`StatelessZeroModel`; non-`--dry-run` mutating invocations enforce human non-subagent + `/dev/tty` guards and block agent shells with `EXIT 78`; pass `--dry-run --json` to preview planned OS commands with zero side effects):
+  - **macOS (`launchd`):** `stop` runs `launchctl bootout gui/<uid> <plist>` and polls until the UDS socket closes; `start` runs `launchctl bootstrap` (or `launchctl kickstart -k` if loaded) and polls until `daemon_listening` is true; `restart` performs clean `bootout` -> settle -> `bootstrap`/`kickstart`.
+  - **Linux (`systemd --user`):** Runs `systemctl --user start|stop|restart cortex-serve.socket cortex-serve.service`.
+  - **Upgrades (`DF-12`):** `cortex upgrade` fails fast before the `/dev/tty` PIN prompt if `cortex serve` is actively listening; run `cortex service stop` -> `cortex upgrade` -> `cortex service start`.
 - **Loopback-Only Web Admin Console (`cortex ui`) & Self-Hosted Team Relay (`cortex relay serve`):** Per Constitutional Axiom **`AX-003`**, CORTEX-OS includes zero multi-tenant SaaS billing, external IdP/OIDC login, or commercial SaaS dependencies. `cortex ui` binds strictly to loopback (`127.0.0.1:7733` by default), authenticates all `GET`/`POST /api/*` routes with a memory-only `X-Cortex-CSRF`/Bearer token, enforces DNS-rebinding `Host`/`Origin` + `64`-connection / `64 KiB` / `5s` bounds, and gates HITL mutations with bound WebAuthn Level 2 P-256 UV or `/dev/tty` PIN. `cortex relay serve` binds to loopback (`127.0.0.1:7744` by default) unless explicitly started with `--allow-non-loopback` and project tokens via `0600` non-symlink `--token-file` or `CORTEX_RELAY_TOKENS` (non-loopback `cortex sync` clients require `https://`).
 
 ---
 
-## 6. `cortex doctor` (`DOC-01..DOC-12`) Read-Only Preflight Matrix
+## 6. `cortex doctor` (`DOC-01..DOC-13`) Read-Only Preflight Matrix
 
-`cortex doctor --json` inspects twelve subsystem checks (`StatelessZeroModel`, `heavy_inits == 0`) without creating files:
+`cortex doctor --json` inspects thirteen subsystem checks (`StatelessZeroModel`, `heavy_inits == 0`) without creating files:
 
 | Check ID | Audited Subsystem | Typical Exit Code | Remediation |
 | :---: | :--- | :---: | :--- |
@@ -208,6 +214,7 @@ Key guarantees:
 | **`DOC-07`** | `Subagent Isolation Profiles (srt & container-use)` | `78` | Verify `profiles/.srt-settings.json` and `.container-use/environment.json` are regular files preserving canonical `denyRead`/`denyWrite`/`UID 1000`. |
 | **`DOC-08`** | `5-Harness Layouts, PATH Binary & Hook Self-Tests` | `64` / `78` | Verify `cortex` is on `PATH` (or pinned via `--pin-bin`), run `cortex hook-{agy,claude,cursor,opencode,pi} --self-test`, and re-run `cortex bootstrap --target <harness>` on drifted layouts. |
 | **`DOC-09`** | `MCP Config Integrity, Rug-Pull Pinning & Tool-Poisoning Scan` | `78` | Audits `mcp_config.json`, `.mcp.json`, `.cursor/mcp.json`, `.gemini/settings.json`, `opencode.json`, `opencode.jsonc` (comment-stripped), and `.pi/mcp.json` via `O_NOFOLLOW`; checks `<cortex_home>/mcp_pins.json` `BLAKE3` pin digests, validates first-party `cortex mcp-stdio` specs, and flags prompt injection, Bidi/zero-width obfuscation, floating package runners, and secret-exfiltration payloads. |
-| **`DOC-10`** | `Managed Template Drift, Version Skew & Pending PROVISIONAL ADRs` | `0` *(warn)* | Compares `.cortex/managed.lock.json` and canonical templates (surface `cortex upgrade --dry-run` / `cortex upgrade` on drift, N-1 binary warning when workspace > binary, and passive reminder for unstamped `PROVISIONAL` ADRs in `docs/adr/`). |
+| **`DOC-10`** | `Managed Template Drift, Same-Version Updates & Pending PROVISIONAL ADRs` | `0` *(warn)* | Compares `.cortex/managed.lock.json` and current binary canonical templates (detecting both cross-version drift and same-version `SAFE_TEMPLATE_UPDATE` availability, N-1 binary warning when workspace > binary, and passive reminder for unstamped `PROVISIONAL` ADRs in `docs/adr/`; run `cortex upgrade --dry-run && cortex upgrade`). |
 | **`DOC-11`** | `PATH Shadowing & Duplicate cortex Binaries` | `0` *(warn)* | Scans `PATH` for shadowed/duplicate `cortex` executables with mismatched versions so hooks and interactive shells invoke the same binary. |
 | **`DOC-12`** | `Scoped Access Grants Audit (ADR-0002)` | `0` *(warn)* / `78` *(tamper)* | Audits `$CORTEX_HOME/grants/` (`0700`/`0600` permissions), `grants.key` `BLAKE3_keyed` MAC integrity, expired or overdue standing (`--permanent`, `> 90d`) grants, and `HEAD`-bound `Stop` receipts. |
+| **`DOC-13`** | `Policy Ratchet Lockfile & Required Axioms (ADR-0003)` | `78` | Verifies `policy.lock.json` `schema_version: "1.1"` (`O_NOFOLLOW`, `constitution_blake3`, recursive `rules_blake3`, `maintainers_blake3`, `packs_blake3`), parse-validates `_genesis/maintainers.toml`, and checks `required_axiom_ids` against `_genesis/constitution.yaml`. Run `cortex upgrade` for legacy `1.0` lockfiles or `cortex init --write-policy-lock` after intentional edits. |

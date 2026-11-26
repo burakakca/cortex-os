@@ -117,7 +117,7 @@ fn seed_user_data(ws: &Path) {
     fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
     fs::write(ws.join(".cortex/rules/custom-rule.yml"), "id: user-rule\n").unwrap();
     fs::create_dir_all(ws.join("_genesis")).unwrap();
-    fs::write(ws.join("_genesis/maintainers.toml"), "quorum = 1\n").unwrap();
+    fs::write(ws.join("_genesis/maintainers.toml"), "quorum_one_way_door = 1\n").unwrap();
     fs::write(
         ws.join("_genesis/constitution.yaml"),
         "\
@@ -189,6 +189,9 @@ fn cli_parses_upgrade_and_service_flags_with_stateless_policy() {
         &["cortex", "service", "install", "--dry-run", "--json"][..],
         &["cortex", "service", "uninstall", "--dry-run"][..],
         &["cortex", "service", "status", "--json"][..],
+        &["cortex", "service", "start", "--dry-run", "--json"][..],
+        &["cortex", "service", "stop", "--dry-run", "--json"][..],
+        &["cortex", "service", "restart", "--dry-run", "--json"][..],
     ] {
         let parsed = Cli::try_parse_from(svc_cmd).expect("parse service cmd");
         assert_eq!(
@@ -424,7 +427,7 @@ axioms: []
     );
     assert_eq!(
         fs::read_to_string(ws.join("_genesis/maintainers.toml")).unwrap(),
-        "quorum = 1\n"
+        "quorum_one_way_door = 1\n"
     );
 
     // Verify SQLite migrations 2 & 3 applied AND user node row preserved.
@@ -1633,6 +1636,387 @@ fn v371_converges_manifest_when_all_templates_match_but_min_managed_version_lags
         after,
         WorkspaceDriftStatus::UpToDate { ref version, managed_count: 2 } if version == "3.7.1"
     ));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn df11_service_start_stop_restart_dry_run_subagent_and_tty_gates() {
+    use cortex_cli::commands::service_cmd::{
+        LINUX_SYSTEMD_SERVICE_NAME, LINUX_SYSTEMD_SOCKET_NAME, ServiceLifecycleAction,
+        plan_service_lifecycle,
+    };
+    use cortex_cli::harnesses::patch_shell_scan::detect_forbidden_governance_shell_bypass;
+
+    let root = fresh_temp_dir("df11-service");
+    let fake_home = root.join("home");
+    let ch = root.join("ch");
+    fs::create_dir_all(&fake_home).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+    let custom_sock = ch.join("run/custom.sock");
+
+    for action in ["start", "stop", "restart"] {
+        // 1. Subagent shell is blocked with EXIT 78 even on `--dry-run`.
+        let sub_out = Command::new(cortex_bin())
+            .args(["service", action, "--dry-run", "--cortex-home"])
+            .arg(&ch)
+            .env("HOME", &fake_home)
+            .env("CORTEX_ORIGIN_TRACE_ID", "agent-sub-df11")
+            .output()
+            .expect("run service lifecycle as subagent");
+        assert_eq!(
+            sub_out.status.code(),
+            Some(POLICY_TAMPER_DETECTED as i32),
+            "subagent must be blocked with EXIT 78 for `cortex service {action}`"
+        );
+
+        // 2. Human `--dry-run --json` succeeds with planned commands and ZERO OS side effects.
+        let dry_out = Command::new(cortex_bin())
+            .args(["service", action, "--dry-run", "--json", "--cortex-home"])
+            .arg(&ch)
+            .args(["--socket"])
+            .arg(&custom_sock)
+            .env("HOME", &fake_home)
+            .env_remove("CORTEX_ORIGIN_TRACE_ID")
+            .output()
+            .expect("run service lifecycle --dry-run --json");
+        assert_eq!(
+            dry_out.status.code(),
+            Some(EXIT_OK as i32),
+            "stderr={}",
+            String::from_utf8_lossy(&dry_out.stderr)
+        );
+        let parsed: Value = serde_json::from_slice(&dry_out.stdout).expect("valid lifecycle json");
+        assert_eq!(parsed["action"], action);
+        assert_eq!(parsed["dry_run"], true);
+        assert_eq!(parsed["installed"], false);
+        assert_eq!(parsed["daemon_listening"], false);
+        assert_eq!(parsed["socket_path"], custom_sock.to_string_lossy().as_ref());
+        let cmds = parsed["planned_commands"]
+            .as_array()
+            .expect("planned_commands array");
+        if cfg!(target_os = "macos") {
+            match action {
+                "start" => {
+                    assert_eq!(cmds.len(), 1);
+                    assert!(cmds[0].as_str().unwrap().contains("launchctl bootstrap gui/"));
+                    assert!(cmds[0].as_str().unwrap().contains("com.cortex.serve.plist"));
+                }
+                "stop" => {
+                    assert_eq!(cmds.len(), 1);
+                    assert!(cmds[0].as_str().unwrap().contains("launchctl bootout gui/"));
+                    assert!(cmds[0].as_str().unwrap().contains("com.cortex.serve.plist"));
+                }
+                "restart" => {
+                    assert_eq!(cmds.len(), 2);
+                    assert!(cmds[0].as_str().unwrap().contains("launchctl bootout gui/"));
+                    assert!(cmds[1].as_str().unwrap().contains("launchctl bootstrap gui/"));
+                }
+                _ => unreachable!(),
+            }
+        } else {
+            assert_eq!(cmds.len(), 1);
+            assert_eq!(
+                cmds[0].as_str().unwrap(),
+                format!(
+                    "systemctl --user {action} {LINUX_SYSTEMD_SOCKET_NAME} {LINUX_SYSTEMD_SERVICE_NAME}"
+                )
+            );
+        }
+
+        // 3. Headless non-`--dry-run` invocation fails closed with EXIT 78 (TTY gate).
+        let mut no_tty_cmd = Command::new(cortex_bin());
+        no_tty_cmd
+            .args(["service", action, "--cortex-home"])
+            .arg(&ch)
+            .env("HOME", &fake_home)
+            .env_remove("CORTEX_ORIGIN_TRACE_ID");
+        let no_tty_out = pty_helper::run_headless_no_tty(&mut no_tty_cmd);
+        assert_eq!(
+            no_tty_out.status.code(),
+            Some(POLICY_TAMPER_DETECTED as i32),
+            "headless `cortex service {action}` must fail closed with EXIT 78, stderr={}",
+            String::from_utf8_lossy(&no_tty_out.stderr)
+        );
+
+        // 4. Shell governance bypass detector blocks agent shells from calling `cortex service <action>`.
+        assert!(
+            detect_forbidden_governance_shell_bypass(&format!("cortex service {action}")).is_some()
+        );
+    }
+
+    // Verify ZERO files or dirs were created during `--dry-run`.
+    assert!(!fake_home.join("Library").exists());
+    assert!(!fake_home.join(".config").exists());
+    assert!(!ch.join("run").exists());
+
+    // Cross-platform planner check for Linux systemd as well (even on macOS hosts).
+    let linux_restart = plan_service_lifecycle(
+        ServiceLifecycleAction::Restart,
+        ServicePlatform::LinuxSystemd,
+        &fake_home,
+        &ch,
+        &custom_sock,
+        1000,
+    );
+    assert_eq!(
+        linux_restart.planned_commands,
+        vec![format!(
+            "systemctl --user restart {LINUX_SYSTEMD_SOCKET_NAME} {LINUX_SYSTEMD_SERVICE_NAME}"
+        )]
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn df12_upgrade_fail_fast_daemon_listening_before_tty_pin() {
+    use cortex_cli::commands::upgrade_cmd::preflight_daemon_not_listening_before_tty;
+    use cortex_cli::exit_codes::CanonicalExitCode;
+
+    let root = fresh_temp_dir("df12");
+    let ws = root.join("w");
+    let ch = root.join("c");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    let sock = ch.join("d.sock");
+    let listener = UnixListener::bind(&sock).expect("bind test uds listener");
+
+    // 1. Direct helper returns DaemonActive with actionable `cortex service stop` remediation.
+    let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    opts.socket_override = Some(sock.clone());
+    let helper_err = preflight_daemon_not_listening_before_tty(&opts)
+        .expect_err("listening socket must fail fast");
+    assert!(matches!(helper_err, UpgradeError::DaemonActive(_)));
+    let helper_msg = helper_err.to_string();
+    assert!(helper_msg.contains("cortex service stop"), "msg={helper_msg}");
+    assert!(helper_msg.contains("cortex upgrade"), "msg={helper_msg}");
+    assert!(helper_msg.contains("cortex service start"), "msg={helper_msg}");
+
+    // 2. CLI `cortex upgrade` and `cortex upgrade --rollback` invoked headlessly (no `/dev/tty`)
+    //    MUST fail fast with `IpcProtocolError` (NOT `EXIT 78` TTY failure!) BEFORE prompting for PIN.
+    for args in [
+        vec!["upgrade", "--workspace"],
+        vec!["upgrade", "--rollback", "--workspace"],
+    ] {
+        let mut cmd = Command::new(cortex_bin());
+        cmd.args(&args)
+            .arg(&ws)
+            .args(["--cortex-home"])
+            .arg(&ch)
+            .args(["--socket"])
+            .arg(&sock)
+            .env_remove("CORTEX_ORIGIN_TRACE_ID");
+        let out = pty_helper::run_headless_no_tty(&mut cmd);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(
+            out.status.code(),
+            Some(CanonicalExitCode::IpcProtocolError.code() as i32),
+            "expected fail-fast IpcProtocolError BEFORE TTY PIN for {args:?}, stderr={stderr}"
+        );
+        assert!(stderr.contains("cortex service stop"), "stderr={stderr}");
+        assert!(stderr.contains("cortex upgrade"), "stderr={stderr}");
+        assert!(stderr.contains("cortex service start"), "stderr={stderr}");
+    }
+
+    // 3. `--dry-run` still succeeds read-only even while daemon is listening.
+    let dry = Command::new(cortex_bin())
+        .args(["upgrade", "--dry-run", "--workspace"])
+        .arg(&ws)
+        .args(["--cortex-home"])
+        .arg(&ch)
+        .args(["--socket"])
+        .arg(&sock)
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .output()
+        .expect("run upgrade --dry-run while daemon listening");
+    assert_eq!(dry.status.code(), Some(EXIT_OK as i32));
+
+    // 4. Subagent shell is STILL blocked first with EXIT 78 even when daemon is listening.
+    let sub = Command::new(cortex_bin())
+        .args(["upgrade", "--workspace"])
+        .arg(&ws)
+        .args(["--cortex-home"])
+        .arg(&ch)
+        .args(["--socket"])
+        .arg(&sock)
+        .env("CORTEX_ORIGIN_TRACE_ID", "agent-sub-df12")
+        .output()
+        .expect("run upgrade as subagent");
+    assert_eq!(sub.status.code(), Some(POLICY_TAMPER_DETECTED as i32));
+
+    drop(listener);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn df13_doc10_detects_same_version_template_updates_and_doctor_prints_doc13_policy_lock() {
+    use cortex_cli::upgrade::catalog::HISTORICAL_V371_HASHES;
+
+    const V371_OLD_SKILL_CORTEX_ADR_MD: &str = concat!(
+        "---\n",
+        "name: cortex-adr-and-decisions\n",
+        "description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting PROVISIONAL ADRs in docs/adr/, enforcing the hard stop before coding, and preparing human /dev/tty cortex decide and cortex adr stamp commands.\n",
+        "---\n\n",
+        "# CORTEX-OS ADR & Architectural Decision Workflow\n\n",
+        "## 1. Pre-Decision Recall & Steelman Gate\n",
+        "1. Call `recall_context` with the subsystem/topic to inspect active `HUMAN_VERIFIED` / `CONSTITUTIONAL` rules and `<revoked_decisions>`.\n",
+        "2. For any `one_way_door` decision (schema, auth, cryptography, public API, multi-tenancy), call `cortex_steelman_challenge` FIRST and address every returned blind spot explicitly.\n\n",
+        "## 2. Drafting `PROVISIONAL` ADRs Safely & Hard Stop Before Coding (`one_way_door` Gate)\n",
+        "- Never write to `_cortex/decisions/**` (protected by `EXIT 78`).\n",
+        "- When drafting an ADR file, create `docs/adr/ADR-XXXX-<slug>.md` with `epistemic_status: \"PROVISIONAL\"` in YAML frontmatter.\n",
+        "- **Hard Stop Before Coding (`one_way_door` Gate):** After drafting `docs/adr/ADR-XXXX-<slug>.md` (`PROVISIONAL`), **STOP** and obtain explicit human approval before writing implementation code. Unstamped `PROVISIONAL` ADRs are intentionally ignored by stateless recall and `md_sync` until sealed by a human.\n\n",
+        "## 3. Git Lifecycle & Human `/dev/tty` Sealing\n",
+        "- **Immediate Seal (default):** Provide the exact terminal commands for the human maintainer to record and stamp the decision via `/dev/tty` PIN verification (pass `--db <PATH>` for a custom SQLite path, and `--signer <HANDLE> --sign-key <SSH_KEY>` when `maintainers.toml` SSHSIG signing is active):\n",
+        "  ```sh\n",
+        "  cortex decide --title \"<TITLE>\" --body \"<SUMMARY>\" --reversibility one_way_door --sensitivity shareable\n",
+        "  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged\n",
+        "  git add docs/adr/ADR-XXXX-<slug>.md && git commit -m \"docs(adr): seal ADR-XXXX\"\n",
+        "  ```\n",
+        "  Note: `cortex adr stamp --staged` only inspects staged ADR files and skips untracked or unstaged files.\n",
+        "- **Deferred Seal:** Only commit an unstamped `PROVISIONAL` ADR when the human explicitly approves deferring `/dev/tty` sealing (e.g., until post-release); `cortex doctor` (`DOC-10`) and `cortex status` will passively remind the human about pending `PROVISIONAL` ADRs.\n"
+    );
+
+    let root = fresh_temp_dir("df13-same-ver-doc10");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+
+    // Initialize a real git repo so CLI `cortex doctor` passes DOC-01 cleanly.
+    let git_ok = Command::new("git")
+        .current_dir(&ws)
+        .args(["init", "-q", "-b", "main"])
+        .status()
+        .expect("git init");
+    assert!(git_ok.success());
+
+    let skill_rel = ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md";
+    let old_sha = sha256_hex(V371_OLD_SKILL_CORTEX_ADR_MD.as_bytes());
+    assert!(
+        HISTORICAL_V371_HASHES
+            .iter()
+            .any(|(p, h)| *p == skill_rel && *h == old_sha),
+        "V371_OLD_SKILL_CORTEX_ADR_MD must match HISTORICAL_V371_HASHES"
+    );
+
+    // Seed workspace with old v3.7.1 SKILL.md AND managed.lock.json recording version == "3.7.1"
+    // with the exact same hash (so manifest vs on-disk drift == 0, yet binary template changed!).
+    let skill_full = ws.join(skill_rel);
+    fs::create_dir_all(skill_full.parent().unwrap()).unwrap();
+    fs::write(&skill_full, V371_OLD_SKILL_CORTEX_ADR_MD).unwrap();
+    let mut m = ManagedLockManifest::new(cortex_cli::CORTEX_CLI_VERSION);
+    m.entries.insert(
+        skill_rel.to_string(),
+        ManagedEntry {
+            managed_version: cortex_cli::CORTEX_CLI_VERSION.to_string(),
+            template_hash: old_sha,
+            mode: ManagedMode::FullTemplate,
+        },
+    );
+    write_manifest_nofollow(&ws, &m).unwrap();
+
+    // 1. Before upgrade: DOC-10 MUST warn about same-version safe template updates (NOT `ok` / `drift=0`)!
+    let mut fail = None;
+    let before_doc10 = cortex_cli::doctor::upgrade_checks::run_doc10_template_drift_check_with_cortex_home(
+        &ws,
+        Some(&ch),
+        None,
+        &mut fail,
+    );
+    assert!(fail.is_none(), "warn must not fail doctor exit code");
+    assert_eq!(before_doc10.check.status, "warn", "detail={}", before_doc10.check.detail);
+    assert_eq!(before_doc10.summary_label, "warn_template_updates");
+    assert!(
+        !before_doc10.check.detail.contains("up to date"),
+        "must never emit misleading `up to date`: {}",
+        before_doc10.check.detail
+    );
+    assert!(
+        !before_doc10.check.detail.contains("drift=0"),
+        "must never emit misleading `drift=0`: {}",
+        before_doc10.check.detail
+    );
+    assert!(
+        before_doc10.check.detail.contains("safe_template_updates="),
+        "detail={}",
+        before_doc10.check.detail
+    );
+    assert!(
+        before_doc10
+            .check
+            .remediation
+            .as_deref()
+            .unwrap_or("")
+            .contains("cortex upgrade --dry-run && cortex upgrade"),
+        "remediation={:?}",
+        before_doc10.check.remediation
+    );
+
+    // 2. Apply upgrade -> canonical templates + manifest converge -> DOC-10 becomes `ok`!
+    let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    opts.skip_db = true;
+    apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty"))
+        .expect("apply same-version template upgrade");
+
+    let mut fail_after = None;
+    let after_doc10 = cortex_cli::doctor::upgrade_checks::run_doc10_template_drift_check_with_cortex_home(
+        &ws,
+        Some(&ch),
+        None,
+        &mut fail_after,
+    );
+    assert!(fail_after.is_none());
+    assert_eq!(after_doc10.check.status, "ok", "detail={}", after_doc10.check.detail);
+    assert_eq!(after_doc10.summary_label, "ok");
+    assert!(after_doc10.check.detail.contains("up to date"));
+    assert!(after_doc10.check.detail.contains("drift=0"));
+
+    // 3. CLI `cortex doctor` (text & JSON) includes `doc13_policy_lock=ok` in the final OK summary!
+    let doc_text = Command::new(cortex_bin())
+        .args(["doctor", "--workspace"])
+        .arg(&ws)
+        .args(["--cortex-home"])
+        .arg(&ch)
+        .output()
+        .expect("run cortex doctor text");
+    assert_eq!(
+        doc_text.status.code(),
+        Some(EXIT_OK as i32),
+        "stderr={}",
+        String::from_utf8_lossy(&doc_text.stderr)
+    );
+    let stdout_text = String::from_utf8_lossy(&doc_text.stdout);
+    assert!(
+        stdout_text.contains("cortex doctor: OK ("),
+        "stdout={stdout_text}"
+    );
+    assert!(
+        stdout_text.contains("doc10_template_drift=ok"),
+        "stdout={stdout_text}"
+    );
+    assert!(
+        stdout_text.contains("doc12_access_grants=ok"),
+        "stdout={stdout_text}"
+    );
+    assert!(
+        stdout_text.contains("doc13_policy_lock=ok"),
+        "missing doc13_policy_lock=ok in summary: {stdout_text}"
+    );
+
+    let doc_json_out = Command::new(cortex_bin())
+        .args(["doctor", "--workspace"])
+        .arg(&ws)
+        .args(["--cortex-home"])
+        .arg(&ch)
+        .arg("--json")
+        .output()
+        .expect("run cortex doctor --json");
+    assert_eq!(doc_json_out.status.code(), Some(EXIT_OK as i32));
+    let doc_json: Value = serde_json::from_slice(&doc_json_out.stdout).expect("doctor json");
+    assert_eq!(doc_json["doc10_template_drift"], "ok");
+    assert_eq!(doc_json["doc13_policy_lock"], "ok");
 
     let _ = fs::remove_dir_all(&root);
 }

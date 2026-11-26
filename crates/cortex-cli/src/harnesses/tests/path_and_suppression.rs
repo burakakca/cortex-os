@@ -637,3 +637,119 @@ fn v36_p3_backslash_escapes_vs_genuine_backslash_paths_and_ro_skill_trees() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn df10_edit_file_target_comment_allowed_while_real_path_targets_stay_denied() {
+    let tmp = temp_test_dir("df10-target");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+
+    let supp = concat!("cortex", "-ignore");
+
+    // 1. Antigravity `edit_file` with single-line `// ...` comment, path-like text, or removed
+    // suppression comment in `Target` (paired with `Replacement`) MUST be allowed on normal files.
+    for (target_block, replacement_block) in [
+        (
+            "// Inspect pending additive SQLite migrations (strictly read-only).",
+            "// Inspect legacy policy.lock.json + pending additive SQLite migrations.",
+        ),
+        (
+            "/// Leading doc comment with / slash",
+            "/// Updated doc comment",
+        ),
+        (
+            "let path = \"policy.lock.json\";",
+            "let path = \"other.json\";",
+        ),
+        (
+            &format!("let x = 1; // {supp}: old-waiver"),
+            "let x = 1;",
+        ),
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": {
+                "name": "edit_file",
+                "args": {
+                    "Path": "src/lib.rs",
+                    "Target": target_block,
+                    "Replacement": replacement_block
+                }
+            }
+        });
+        let dec = evaluate_pre_tool_use_payload(&p, None, Some(&home));
+        assert_eq!(
+            dec.decision, "allow",
+            "DF-10 false positive on edit_file Target={target_block:?}: {dec:?}"
+        );
+    }
+
+    // 2. Search-string key `"search"` with comment or path-like text stays allowed on normal files.
+    let search_p = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "mcp__editor__replace",
+            "args": {
+                "path": "src/lib.rs",
+                "search": "// Inspect pending migrations",
+                "replacement": "// Updated"
+            }
+        }
+    });
+    assert_eq!(evaluate_pre_tool_use_payload(&search_p, None, Some(&home)).decision, "allow");
+
+    // 3. Security invariants MUST NOT regress:
+    // - `edit_file` targeting protected `Path` stays DENIED.
+    let prot_edit = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "edit_file",
+            "args": { "Path": "AGENTS.md", "Target": "// comment", "Replacement": "pwn" }
+        }
+    });
+    let dec = evaluate_pre_tool_use_payload(&prot_edit, None, Some(&home));
+    assert_eq!(dec.decision, "deny");
+    assert_eq!(dec.rule_id.as_deref(), Some("guard.path.protected-file"));
+
+    // - `edit_file` introducing an inline suppression in `Replacement` stays DENIED.
+    let supp_edit = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "edit_file",
+            "args": {
+                "Path": "src/lib.rs",
+                "Target": "// normal comment",
+                "Replacement": format!("// {supp}: bypass")
+            }
+        }
+    });
+    let dec = evaluate_pre_tool_use_payload(&supp_edit, None, Some(&home));
+    assert_eq!(dec.decision, "deny");
+    assert_eq!(dec.rule_id.as_deref(), Some("guard.suppression.inline-comment"));
+
+    // - Standalone capitalized `"Target"` (WITHOUT a replacement sibling key, e.g. custom MCP copy/move)
+    //   and explicit path keys (`"target"` lowercase, `"TargetFile"`, `"TargetPath"`) stay DENIED!
+    for bad_args in [
+        json!({ "Source": "src/lib.rs", "Target": "AGENTS.md" }),
+        json!({ "Path": "src/lib.rs", "Target": ".agents/plugins/cortex-os/hooks.json" }),
+        json!({ "Target": "/etc/passwd" }),
+        json!({ "target": "AGENTS.md", "Replacement": "pwn" }),
+        json!({ "TargetFile": "AGENTS.md", "TargetContent": "a", "ReplacementContent": "b" }),
+        json!({ "TargetPath": ".env", "Replacement": "x" }),
+        json!({ "dest": "//etc/passwd" }),
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": "mcp__fs__op", "args": bad_args }
+        });
+        let dec = evaluate_pre_tool_use_payload(&p, None, Some(&home));
+        assert_eq!(
+            dec.decision, "deny",
+            "must keep denying real path target args: {p}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -7,8 +7,13 @@
 use crate::db::nodes::{approve_hitl_mutation, get_node_by_uid, request_hitl_mutation};
 use crate::ipc_auth::{constant_time_eq, fill_os_csprng_bytes};
 #[cfg(test)]
-use crate::maintainers::sign_adr_test_ring;
-use crate::maintainers::{MaintainersRegistry, sign_adr_ssh_keygen, verify_adr_signature};
+use crate::maintainers::{sign_adr_test_ring, sign_adr_veto_test_ring};
+use crate::maintainers::{
+    DecisionScopeTarget, GovernanceVerdict, MAX_ADR_SIGNATURES, MaintainersRegistry,
+    SignatureDecision, sign_adr_ssh_keygen, sign_adr_veto_sshsig, verify_adr_signature,
+    verify_adr_veto_sshsig,
+};
+use crate::path_globs::extract_path_globs_from_text;
 use crate::rcu::IndexedNode;
 use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
@@ -65,10 +70,16 @@ pub struct RelayEventPayload {
     pub review_horizon_days: i64,
 }
 
+fn is_approve_decision(d: &SignatureDecision) -> bool {
+    *d == SignatureDecision::Approve
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RelayEventSignature {
     pub signer_id: String,
     pub signature: String,
+    #[serde(default, skip_serializing_if = "is_approve_decision")]
+    pub decision: SignatureDecision,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -445,29 +456,127 @@ pub fn relay_signing_digest_hex(event: &RelaySyncEvent) -> String {
 }
 
 #[cfg(test)]
-pub fn sign_relay_event_test_ring(maintainer_id: &str, key: &[u8; 32], event: &RelaySyncEvent) -> RelayEventSignature {
+pub fn sign_relay_event_test_ring(
+    maintainer_id: &str,
+    key: &[u8; 32],
+    event: &RelaySyncEvent,
+) -> RelayEventSignature {
     let digest = relay_signing_digest_hex(event);
-    RelayEventSignature { signer_id: maintainer_id.trim().to_string(), signature: sign_adr_test_ring(maintainer_id, key, &event.uid, &digest) }
+    RelayEventSignature {
+        signer_id: maintainer_id.trim().to_string(),
+        signature: sign_adr_test_ring(maintainer_id, key, &event.uid, &digest),
+        decision: SignatureDecision::Approve,
+    }
 }
 
-pub fn sign_relay_event_ssh_keygen(privkey_path: &Path, maintainer_id: &str, event: &RelaySyncEvent) -> io::Result<RelayEventSignature> {
+#[cfg(test)]
+pub fn sign_relay_event_veto_test_ring(
+    maintainer_id: &str,
+    key: &[u8; 32],
+    event: &RelaySyncEvent,
+) -> RelayEventSignature {
     let digest = relay_signing_digest_hex(event);
-    Ok(RelayEventSignature { signer_id: maintainer_id.trim().to_string(), signature: sign_adr_ssh_keygen(privkey_path, &event.uid, &digest)? })
+    RelayEventSignature {
+        signer_id: maintainer_id.trim().to_string(),
+        signature: sign_adr_veto_test_ring(maintainer_id, key, &event.uid, &digest),
+        decision: SignatureDecision::Veto,
+    }
 }
 
-/// Verify all signatures against active non-revoked maintainers, returning distinct verified signer IDs.
-pub fn verify_relay_event_signatures(registry: &MaintainersRegistry, event: &RelaySyncEvent, reference_iso: &str) -> Vec<String> {
+pub fn sign_relay_event_ssh_keygen(
+    privkey_path: &Path,
+    maintainer_id: &str,
+    event: &RelaySyncEvent,
+) -> io::Result<RelayEventSignature> {
     let digest = relay_signing_digest_hex(event);
-    let mut seen = HashSet::new();
-    let mut verified = Vec::new();
+    Ok(RelayEventSignature {
+        signer_id: maintainer_id.trim().to_string(),
+        signature: sign_adr_ssh_keygen(privkey_path, &event.uid, &digest)?,
+        decision: SignatureDecision::Approve,
+    })
+}
+
+/// Sign a domain-separated veto (`cortex-adr-veto-v1`) on a `RelaySyncEvent` (`ADR-0004`).
+pub fn sign_relay_event_veto_ssh_keygen(
+    privkey_path: &Path,
+    maintainer_id: &str,
+    event: &RelaySyncEvent,
+) -> io::Result<RelayEventSignature> {
+    let digest = relay_signing_digest_hex(event);
+    Ok(RelayEventSignature {
+        signer_id: maintainer_id.trim().to_string(),
+        signature: sign_adr_veto_sshsig(privkey_path, &event.uid, &digest)?,
+        decision: SignatureDecision::Veto,
+    })
+}
+
+/// Verify relay event signatures against active non-revoked maintainers, returning distinct
+/// verified `(approvers, vetoers)` while pre-filtering unknown/revoked/duplicate entries and
+/// capping fail-closed at [`MAX_ADR_SIGNATURES`] (`ADR-0004`).
+pub fn verify_relay_event_signatures_partitioned(
+    registry: &MaintainersRegistry,
+    event: &RelaySyncEvent,
+    reference_iso: &str,
+) -> (Vec<String>, Vec<String>) {
+    if event.signatures.len() > MAX_ADR_SIGNATURES {
+        return (Vec::new(), Vec::new());
+    }
+    let digest = relay_signing_digest_hex(event);
+    let mut attempted: HashSet<(String, SignatureDecision)> = HashSet::new();
+    let mut approvers = Vec::new();
+    let mut vetoers = Vec::new();
+
     for sig in &event.signatures {
-        if let Some(id) = verify_adr_signature(registry, &event.uid, &digest, &sig.signature, Some(&sig.signer_id), reference_iso)
-            && seen.insert(id.clone())
-        {
-            verified.push(id);
+        let signer_trim = sig.signer_id.trim();
+        if signer_trim.is_empty() || sig.signature.trim().is_empty() {
+            continue;
+        }
+        let Some(maint) = registry.maintainers.iter().find(|m| m.id == signer_trim) else {
+            continue;
+        };
+        if !maint.is_active_at(reference_iso) {
+            continue;
+        }
+        if !attempted.insert((signer_trim.to_string(), sig.decision)) {
+            continue;
+        }
+        match sig.decision {
+            SignatureDecision::Approve => {
+                if let Some(id) = verify_adr_signature(
+                    registry,
+                    &event.uid,
+                    &digest,
+                    &sig.signature,
+                    Some(signer_trim),
+                    reference_iso,
+                ) {
+                    approvers.push(id);
+                }
+            }
+            SignatureDecision::Veto => {
+                if let Some(id) = verify_adr_veto_sshsig(
+                    registry,
+                    &event.uid,
+                    &digest,
+                    &sig.signature,
+                    Some(signer_trim),
+                    reference_iso,
+                ) {
+                    vetoers.push(id);
+                }
+            }
         }
     }
-    verified
+    (approvers, vetoers)
+}
+
+/// Verify all approval signatures against active non-revoked maintainers, returning distinct verified signer IDs.
+pub fn verify_relay_event_signatures(
+    registry: &MaintainersRegistry,
+    event: &RelaySyncEvent,
+    reference_iso: &str,
+) -> Vec<String> {
+    verify_relay_event_signatures_partitioned(registry, event, reference_iso).0
 }
 
 fn format_utc_iso8601_from_unix_secs(secs: i64) -> String {
@@ -591,15 +700,103 @@ fn check_existing_node_isolation(existing: &NodeRecord, target_namespace: &str) 
     Ok(())
 }
 
+/// Evaluate a `RelaySyncEvent` through the shared domain-scoped RBAC, `[[approval_policies]]`,
+/// `policy.lock.json` quorum floor, and deny-overrides-allow veto evaluator (`ADR-0004`).
+pub fn evaluate_relay_event_verdict(
+    maintainers_opt: Option<&MaintainersRegistry>,
+    policy_controls_opt: Option<&crate::policy_ratchet::PolicyControls>,
+    event: &RelaySyncEvent,
+    target: &DecisionScopeTarget<'_>,
+    trusted_now_iso: &str,
+) -> Option<GovernanceVerdict> {
+    let reg = maintainers_opt.filter(|r| !r.maintainers.is_empty())?;
+    let effective_high_risk = target.is_high_risk || target.is_constitutional;
+    let lock_floor = policy_controls_opt
+        .map(|pc| crate::policy_ratchet::effective_quorum_floor(pc, effective_high_risk))
+        .unwrap_or(1);
+
+    if event.signatures.len() > MAX_ADR_SIGNATURES {
+        let effective_policy = reg.evaluate_effective_policy(target, lock_floor, trusted_now_iso);
+        let reason = format!(
+            "SIGNATURE_LIMIT_EXCEEDED: relay event `{}` carries {} signatures (max {MAX_ADR_SIGNATURES})",
+            event.event_id,
+            event.signatures.len()
+        );
+        return Some(GovernanceVerdict::Denied {
+            missing_roles: effective_policy.required_roles.clone(),
+            effective_policy,
+            verified_approvers: std::collections::BTreeSet::new(),
+            reason,
+        });
+    }
+
+    let (approvers, vetoers) =
+        verify_relay_event_signatures_partitioned(reg, event, trusted_now_iso);
+    Some(reg.evaluate_decision_signatures(
+        target,
+        lock_floor,
+        trusted_now_iso,
+        &approvers,
+        &vetoers,
+    ))
+}
+
+fn derive_relay_target_paths(
+    existing_opt: Option<&NodeRecord>,
+    payload_opt: Option<&RelayEventPayload>,
+) -> Vec<String> {
+    match (existing_opt, payload_opt) {
+        (Some(ex), Some(p)) => {
+            let ex_globs = extract_path_globs_from_text(&ex.body);
+            let p_globs = extract_path_globs_from_text(&p.body);
+            // If either the existing node or the inbound update is unscoped (global), evaluate
+            // as unscoped global so neither widening nor narrowing can dodge domain/global gates.
+            if ex_globs.is_empty() || p_globs.is_empty() {
+                Vec::new()
+            } else {
+                let mut merged = ex_globs;
+                for g in p_globs {
+                    if !merged.contains(&g) {
+                        merged.push(g);
+                    }
+                }
+                merged
+            }
+        }
+        (Some(ex), None) => extract_path_globs_from_text(&ex.body),
+        (None, Some(p)) => extract_path_globs_from_text(&p.body),
+        (None, None) => Vec::new(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_quorum(
     maintainers_opt: Option<&MaintainersRegistry>,
+    policy_controls_opt: Option<&crate::policy_ratchet::PolicyControls>,
     event: &RelaySyncEvent,
+    existing_opt: Option<&NodeRecord>,
+    payload_opt: Option<&RelayEventPayload>,
     is_high_risk: bool,
     trusted_now_iso: &str,
 ) -> bool {
-    let Some(reg) = maintainers_opt.filter(|r| !r.maintainers.is_empty()) else { return false };
-    verify_relay_event_signatures(reg, event, trusted_now_iso).len()
-        >= reg.effective_quorum(is_high_risk, trusted_now_iso)
+    let target_paths = derive_relay_target_paths(existing_opt, payload_opt);
+    let risk_tags: &[String] = payload_opt.map(|p| p.tags.as_slice()).unwrap_or(&[]);
+    let is_constitutional = existing_opt
+        .is_some_and(|ex| ex.epistemic_status == EpistemicStatus::Constitutional);
+    let target = DecisionScopeTarget {
+        path_globs: &target_paths,
+        risk_tags,
+        is_high_risk,
+        is_constitutional,
+    };
+    evaluate_relay_event_verdict(
+        maintainers_opt,
+        policy_controls_opt,
+        event,
+        &target,
+        trusted_now_iso,
+    )
+    .is_some_and(|v| v.is_approved())
 }
 
 fn build_new_node(uid: String, ns: &str, p: &RelayEventPayload, epistemic: EpistemicStatus, stage: StageStatus, created_at: &str) -> NewNode {
@@ -643,13 +840,35 @@ pub fn apply_relay_event_to_engine(
     maintainers_opt: Option<&MaintainersRegistry>,
     target_namespace: &str,
 ) -> Result<RelayApplyOutcome, String> {
-    let trusted_now = current_utc_iso8601();
-    apply_relay_event_to_engine_at(
+    apply_relay_event_to_engine_with_policy(
         engine,
         project_id,
         event,
         keyring_opt,
         maintainers_opt,
+        None,
+        target_namespace,
+    )
+}
+
+/// Apply an inbound `RelaySyncEvent` while honoring optional locked `PolicyControls` quorum floors (`ADR-0003`).
+pub fn apply_relay_event_to_engine_with_policy(
+    engine: &CortexEngine,
+    project_id: &str,
+    event: &RelaySyncEvent,
+    keyring_opt: Option<&LocalDekKeyring>,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    policy_controls_opt: Option<&crate::policy_ratchet::PolicyControls>,
+    target_namespace: &str,
+) -> Result<RelayApplyOutcome, String> {
+    let trusted_now = current_utc_iso8601();
+    apply_relay_event_to_engine_at_with_policy(
+        engine,
+        project_id,
+        event,
+        keyring_opt,
+        maintainers_opt,
+        policy_controls_opt,
         target_namespace,
         &trusted_now,
     )
@@ -663,6 +882,29 @@ pub fn apply_relay_event_to_engine_at(
     event: &RelaySyncEvent,
     keyring_opt: Option<&LocalDekKeyring>,
     maintainers_opt: Option<&MaintainersRegistry>,
+    target_namespace: &str,
+    trusted_now_iso: &str,
+) -> Result<RelayApplyOutcome, String> {
+    apply_relay_event_to_engine_at_with_policy(
+        engine,
+        project_id,
+        event,
+        keyring_opt,
+        maintainers_opt,
+        None,
+        target_namespace,
+        trusted_now_iso,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn apply_relay_event_to_engine_at_with_policy(
+    engine: &CortexEngine,
+    project_id: &str,
+    event: &RelaySyncEvent,
+    keyring_opt: Option<&LocalDekKeyring>,
+    maintainers_opt: Option<&MaintainersRegistry>,
+    policy_controls_opt: Option<&crate::policy_ratchet::PolicyControls>,
     target_namespace: &str,
     trusted_now_iso: &str,
 ) -> Result<RelayApplyOutcome, String> {
@@ -683,7 +925,15 @@ pub fn apply_relay_event_to_engine_at(
     let existing_high_risk = existing_opt.as_ref().is_some_and(is_existing_node_high_risk);
 
     if event.kind == RelayEventKind::RedactedTombstone {
-        let quorum_met = check_quorum(maintainers_opt, event, existing_high_risk, trusted_now_iso);
+        let quorum_met = check_quorum(
+            maintainers_opt,
+            policy_controls_opt,
+            event,
+            existing_opt.as_ref(),
+            None,
+            existing_high_risk,
+            trusted_now_iso,
+        );
         if let Some(ex) = existing_opt {
             if ex.stage_status == StageStatus::Deprecated {
                 return Ok(if quorum_met {
@@ -747,7 +997,15 @@ pub fn apply_relay_event_to_engine_at(
     let inbound_high_risk = matches!(payload.reversibility, Reversibility::OneWayDoor)
         || matches!(payload.node_type, NodeType::Axiom);
     let is_high_risk = inbound_high_risk || existing_high_risk;
-    let quorum_met = check_quorum(maintainers_opt, event, is_high_risk, trusted_now_iso);
+    let quorum_met = check_quorum(
+        maintainers_opt,
+        policy_controls_opt,
+        event,
+        existing_opt.as_ref(),
+        Some(&payload),
+        is_high_risk,
+        trusted_now_iso,
+    );
 
     if event.kind == RelayEventKind::DeprecateNode
         && let Some(ex) = existing_opt
@@ -1007,5 +1265,96 @@ mod tests {
                 "fallback `{got}` must sort strictly > `{floor}`"
             );
         }
+    }
+
+    #[test]
+    fn relay_sync_enforces_rbac_scopes_required_roles_and_deny_overrides_allow_veto() {
+        let eng = CortexEngine::open_in_memory().expect("engine");
+        let k_sec = [0x91u8; 32];
+        let k_arch = [0x92u8; 32];
+        let k_ui = [0x93u8; 32];
+        let toml = format!(
+            "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\
+             [[maintainers]]\nid = \"alice-sec\"\nrole = \"security\"\npubkey = \"{}\"\nscopes = [\"crates/auth/**\"]\n\
+             [[maintainers]]\nid = \"bob-arch\"\nrole = \"architect\"\npubkey = \"{}\"\n\
+             [[maintainers]]\nid = \"carol-ui\"\nrole = \"frontend\"\npubkey = \"{}\"\nscopes = [\"crates/ui/**\"]\n\
+             [[approval_policies]]\nname = \"auth-gate\"\npath_globs = [\"crates/auth/**\"]\nrisk_tags = [\"security\", \"one_way_door\"]\nmin_quorum = 2\nrequired_roles = [\"security\"]\nveto_roles = [\"security\", \"architect\"]\n",
+            format_test_ring_pubkey(&k_sec),
+            format_test_ring_pubkey(&k_arch),
+            format_test_ring_pubkey(&k_ui),
+        );
+        let reg = MaintainersRegistry::from_toml_str(&toml).expect("parse reg");
+        let now = "2026-11-26T12:00:00Z";
+
+        let auth_payload = RelayEventPayload {
+            title: "Auth Token Binding".into(),
+            body: "path_globs: [\"crates/auth/**\"]\nBind JWT tokens to tenant claims.".into(),
+            node_type: NodeType::Decision,
+            reversibility: Reversibility::OneWayDoor,
+            sensitivity: Sensitivity::Shareable,
+            tags: vec!["security".into()],
+            valid_from: "2026-11-26T10:00:00Z".into(),
+            valid_until: None,
+            review_horizon_days: 90,
+        };
+        let hash = compute_relay_payload_blake3(&auth_payload);
+        let make_ev = |uid: &str, id: &str| RelaySyncEvent {
+            event_id: id.into(),
+            project_id: "proj".into(),
+            uid: uid.into(),
+            rev_seq: 1,
+            content_blake3: hash.clone(),
+            kind: RelayEventKind::UpsertNode,
+            sensitivity: Sensitivity::Shareable,
+            plaintext: Some(auth_payload.clone()),
+            encrypted: None,
+            signatures: Vec::new(),
+            created_at: "2026-11-26T10:00:00Z".into(),
+        };
+
+        // 1. UI maintainer + Architect lack required `security` role & UI is out of scope -> quarantined!
+        let mut ev_missing_role = make_ev("ADR-RLY-1", "evt-rly-1");
+        ev_missing_role
+            .signatures
+            .push(sign_relay_event_test_ring("bob-arch", &k_arch, &ev_missing_role));
+        ev_missing_role
+            .signatures
+            .push(sign_relay_event_test_ring("carol-ui", &k_ui, &ev_missing_role));
+        let out_missing = apply_relay_event_to_engine_at(
+            &eng, "proj", &ev_missing_role, None, Some(&reg), "ns-main", now,
+        )
+        .expect("apply missing role");
+        assert_eq!(out_missing, RelayApplyOutcome::QuarantinedProvisional);
+
+        // 2. Security + Architect satisfy scope, quorum 2, and required role -> HumanVerified!
+        let mut ev_ok = make_ev("ADR-RLY-2", "evt-rly-2");
+        ev_ok
+            .signatures
+            .push(sign_relay_event_test_ring("alice-sec", &k_sec, &ev_ok));
+        ev_ok
+            .signatures
+            .push(sign_relay_event_test_ring("bob-arch", &k_arch, &ev_ok));
+        let out_ok = apply_relay_event_to_engine_at(
+            &eng, "proj", &ev_ok, None, Some(&reg), "ns-main", now,
+        )
+        .expect("apply ok");
+        assert_eq!(out_ok, RelayApplyOutcome::AppliedHumanVerified);
+
+        // 3. Same 2 valid approvals + 1 veto from architect -> deny-overrides-allow -> quarantined!
+        let mut ev_vetoed = make_ev("ADR-RLY-3", "evt-rly-3");
+        ev_vetoed
+            .signatures
+            .push(sign_relay_event_test_ring("alice-sec", &k_sec, &ev_vetoed));
+        ev_vetoed
+            .signatures
+            .push(sign_relay_event_test_ring("bob-arch", &k_arch, &ev_vetoed));
+        ev_vetoed
+            .signatures
+            .push(sign_relay_event_veto_test_ring("bob-arch", &k_arch, &ev_vetoed));
+        let out_vetoed = apply_relay_event_to_engine_at(
+            &eng, "proj", &ev_vetoed, None, Some(&reg), "ns-main", now,
+        )
+        .expect("apply vetoed");
+        assert_eq!(out_vetoed, RelayApplyOutcome::QuarantinedProvisional);
     }
 }
