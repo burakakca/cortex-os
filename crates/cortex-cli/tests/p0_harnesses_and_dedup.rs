@@ -9,6 +9,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[path = "common/pty_helper.rs"]
 mod pty_helper;
 
 use cortex_cli::ipc::{ClientConnectOptions, IpcClient};
@@ -279,22 +280,27 @@ fn p0_c_session_dedup_suppresses_second_turn_and_graceful_shutdown_persists_cxsn
         CortexEngine::open(&db_path, None, Some(&snap_path), Some(&key_path), 4).unwrap(),
     );
     engine
-        .insert_node(&NewNode {
-            uid: "DEC-DEDUP-01".to_string(),
-            namespace: bound_ns,
-            node_type: NodeType::Decision,
-            title: "Strict Parameterized SQL Queries".to_string(),
-            body: "All billing SQL queries require bound parameters and idempotency keys.".to_string(),
-            reversibility: Reversibility::OneWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::Shareable),
-            model_id: None,
-            valid_from: "2026-06-01T00:00:00Z".to_string(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-06-01T00:00:00Z".to_string(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "DEC-DEDUP-01".to_string(),
+                namespace: bound_ns,
+                node_type: NodeType::Decision,
+                title: "Strict Parameterized SQL Queries".to_string(),
+                body: "All billing SQL queries require bound parameters and idempotency keys.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-06-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-06-01T00:00:00Z".to_string(),
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "cli-p0-test".to_string(),
+            },
+        )
         .unwrap();
 
     // Queue a stateless JSONL telemetry event to verify graceful shutdown drains it into `events.sqlite`.
@@ -837,39 +843,48 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
     let ns = cortex_cli::commands::common::resolve_workspace_namespace(&repo, None);
     {
         let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
-        eng.insert_node(&NewNode {
-            uid: "DEC-LOCAL-36".to_string(),
-            namespace: ns.clone(),
-            node_type: NodeType::Decision,
-            title: "Local Secret".to_string(),
-            body: "LOCAL_ONLY_CANARY_36".to_string(),
-            reversibility: Reversibility::TwoWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::LocalOnly),
-            model_id: None,
-            valid_from: "2026-06-01T00:00:00Z".to_string(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-06-01T00:00:00Z".to_string(),
-        })
+        let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+            reviewer_id: "cli-p0-test".to_string(),
+        };
+        eng.insert_node_attested(
+            &NewNode {
+                uid: "DEC-LOCAL-36".to_string(),
+                namespace: ns.clone(),
+                node_type: NodeType::Decision,
+                title: "Local Secret".to_string(),
+                body: "LOCAL_ONLY_CANARY_36".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-06-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-06-01T00:00:00Z".to_string(),
+            },
+            &test_att,
+        )
         .unwrap();
-        eng.insert_node(&NewNode {
-            uid: "DEC-FOREIGN-36".to_string(),
-            namespace: "ws:foreign-other-ns".to_string(),
-            node_type: NodeType::Decision,
-            title: "Foreign Shareable".to_string(),
-            body: "FOREIGN_CANARY_36".to_string(),
-            reversibility: Reversibility::TwoWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::Shareable),
-            model_id: None,
-            valid_from: "2026-06-01T00:00:00Z".to_string(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-06-01T00:00:00Z".to_string(),
-        })
+        eng.insert_node_attested(
+            &NewNode {
+                uid: "DEC-FOREIGN-36".to_string(),
+                namespace: "ws:foreign-other-ns".to_string(),
+                node_type: NodeType::Decision,
+                title: "Foreign Shareable".to_string(),
+                body: "FOREIGN_CANARY_36".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-06-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-06-01T00:00:00Z".to_string(),
+            },
+            &test_att,
+        )
         .unwrap();
         let conn = eng.cortex_pool().acquire().unwrap();
         conn.execute(

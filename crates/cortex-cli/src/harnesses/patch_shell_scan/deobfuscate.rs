@@ -355,6 +355,11 @@ pub(super) fn glob_matches_cortex(tok: &str) -> bool {
     is_specific_glob_segment(base) && posix_glob_match_segment(base, "cortex")
 }
 
+pub(super) fn glob_matches_git(tok: &str) -> bool {
+    let base = tok.rsplit(['/', '\\']).next().unwrap_or(tok);
+    is_specific_glob_segment(base) && posix_glob_match_segment(base, "git")
+}
+
 fn decode_script_escape(chars: &[char], i: &mut usize) -> Option<char> {
     if *i + 1 >= chars.len() || chars[*i] != '\\' { return None; }
     let esc = chars[*i + 1];

@@ -163,14 +163,7 @@ pub struct ParsedHttpRequestHead {
     pub content_len: usize,
 }
 
-fn is_http_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-                | b'`' | b'|' | b'~'
-        )
-}
+use cortex_core::util::is_http_tchar;
 
 /// Strictly parse HTTP/1.1 request head bytes (before `\r\n\r\n`), rejecting bare `\n`/`\r`,
 /// whitespace before `:`, ANY `Transfer-Encoding` header, and duplicate security-sensitive headers.

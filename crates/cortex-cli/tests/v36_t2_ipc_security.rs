@@ -426,7 +426,7 @@ fn t2_tui_snapshot_and_stats_tokens_scope_namespace_and_block_subagents() {
     {
         let pool = SqlitePool::open_cortex(&cortex_db, 1).unwrap();
         let conn = pool.acquire().unwrap();
-        insert_node(
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "NODE-A-1".to_string(),
@@ -443,6 +443,9 @@ fn t2_tui_snapshot_and_stats_tokens_scope_namespace_and_block_subagents() {
                 origin_trace_id: None,
                 review_horizon_days: Some(180),
                 created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "cli-v36-test".to_string(),
             },
         )
         .unwrap();
@@ -684,7 +687,7 @@ fn t2_admin_nodes_and_rules_enforce_cloud_llm_redaction() {
     let ns = resolve_workspace_namespace(&ws, None);
     {
         let conn = engine.cortex_pool().acquire().unwrap();
-        insert_node(
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "DEC-LOCAL-SECRET".to_string(),
@@ -701,6 +704,9 @@ fn t2_admin_nodes_and_rules_enforce_cloud_llm_redaction() {
                 origin_trace_id: None,
                 review_horizon_days: Some(180),
                 created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "cli-v36-test".to_string(),
             },
         )
         .unwrap();

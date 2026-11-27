@@ -81,6 +81,7 @@ pub(super) struct CmdState {
     pub(super) grep_opt_arg: bool,
     pub(super) grep_dir_arg: bool,
     pub(super) grep_recursive: bool,
+    pub(super) grep_unrestricted_or_hidden: bool,
     pub(super) git_sub: Option<String>,
     pub(super) git_msg_pat: bool,
     pub(super) git_opt_arg: bool,
@@ -205,6 +206,23 @@ pub(super) fn classify_grep<'a>(st: &mut CmdState, cmd: &str, tok: &'a str) -> A
             st.grep_dir_arg = true;
             return ArgRole::FlagOnly;
         }
+        if cmd == "rg"
+            && (matches!(
+                tok,
+                "--unrestricted"
+                    | "--hidden"
+                    | "--no-ignore"
+                    | "--no-ignore-vcs"
+                    | "--no-ignore-dot"
+                    | "--no-ignore-global"
+                    | "--no-ignore-parent"
+                    | "--no-ignore-exclude"
+                    | "--no-ignore-files"
+            ) || is_long_abbrev(tok, "--unrestricted", 4)
+                || is_long_abbrev(tok, "--no-ignore", 5))
+        {
+            st.grep_unrestricted_or_hidden = true;
+        }
         if cmd == "rg" && tok == "--files" { st.grep_explicit = true; return ArgRole::FlagOnly; }
         if is_long_abbrev(tok, "--regexp", 3) { st.grep_explicit = true; st.grep_pat_arg = true; return ArgRole::FlagOnly; }
         if strip_long_abbrev_eq(tok, "--regexp", 3).is_some() { st.grep_explicit = true; return ArgRole::PatternOperand; }
@@ -242,6 +260,10 @@ pub(super) fn classify_grep<'a>(st: &mut CmdState, cmd: &str, tok: &'a str) -> A
                     }
                     ArgRole::Operand
                 };
+            }
+            if cmd == "rg" && matches!(b, b'u' | b'.') {
+                st.grep_unrestricted_or_hidden = true;
+                continue;
             }
             if cmd == "rg" && b == b'g' {
                 return if is_last { st.grep_pat_arg = true; ArgRole::FlagOnly } else { ArgRole::PatternOperand };

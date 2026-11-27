@@ -5,7 +5,7 @@
 
 use crate::commands::hooks_common::extract_verified_hook_session_id;
 use crate::harnesses::git_hooks::render_cursor_adr_mdc;
-use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, PreToolUseDecision};
+use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
     serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
@@ -13,7 +13,8 @@ use crate::harnesses::io_safe::{
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, render_harness_rules_md,
-    verify_standard_mcp_servers_json,
+    verify_progressive_skills_bundle_if_present, verify_standard_mcp_servers_json,
+    write_progressive_skills_bundle,
 };
 use crate::harnesses::stop_gate::format_tier1_diagnostic_suffix;
 use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
@@ -89,6 +90,7 @@ pub fn bootstrap_cursor(
     write_regular_nofollow(&adr_mdc_path, render_cursor_adr_mdc().as_bytes())?;
     written.push(adr_mdc_path);
 
+    written.extend(write_progressive_skills_bundle(&cursor_dir.join("skills"))?);
     verify_cursor_layout(workspace_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     Ok(written)
@@ -149,6 +151,10 @@ pub fn verify_cursor_layout(workspace_root: &Path) -> Result<bool, String> {
                 .to_string(),
         );
     }
+    let _ = verify_progressive_skills_bundle_if_present(
+        &cursor_dir.join("skills"),
+        ".cursor/skills",
+    )?;
     Ok(true)
 }
 
@@ -240,7 +246,7 @@ pub fn evaluate_cursor_before_shell_json(
         return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
     };
     let normalized = normalize_cursor_before_shell_payload(payload, ws);
-    let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
+    let decision = evaluate_pre_tool_use_for_harness(HarnessId::Cursor, &normalized, Some(ws), home_dir_opt);
     format_cursor_permission_decision(
         &decision,
         "POLICY_TAMPER_DETECTED: shell command blocked by CORTEX-OS governance hook",
@@ -259,7 +265,7 @@ pub fn evaluate_cursor_pre_tool_use_json(
         return json!({ "permission": "deny", "user_message": msg, "agent_message": msg });
     };
     let normalized = normalize_cursor_pre_tool_use_payload(payload, ws);
-    let decision = evaluate_pre_tool_use_payload(&normalized, Some(ws), home_dir_opt);
+    let decision = evaluate_pre_tool_use_for_harness(HarnessId::Cursor, &normalized, Some(ws), home_dir_opt);
     format_cursor_permission_decision(
         &decision,
         "POLICY_TAMPER_DETECTED: tool/MCP call blocked by CORTEX-OS governance hook",

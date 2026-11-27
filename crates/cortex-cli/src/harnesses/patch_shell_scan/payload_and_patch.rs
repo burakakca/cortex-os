@@ -210,9 +210,7 @@ fn extract_unified_patch_target_paths_inner(
     Ok(paths)
 }
 
-fn strip_file_uri_prefix(s: &str) -> &str {
-    cortex_core::grants::strip_file_uri_prefix(s)
-}
+use cortex_core::util::strip_file_uri_prefix;
 
 fn looks_like_leaf_path(s: &str) -> bool {
     if s.is_empty() || s.len() > 512 || s.contains(['\n', '\r']) {

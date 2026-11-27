@@ -2,14 +2,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::serve::rpc_admin::{
-    AdminEventsPayload, AdminEventsRequest, AdminNodesRequest, AdminTokenStatsRequest,
-    PromoteChallengeRequest, PromoteChallengeResponse, PromoteCommitRequest, PromoteCommitResponse,
-    PromoteRejectRequest,
-};
-use cortex_admin::{
-    AdminFinOpsReport, AdminNodeItem, AdminOverviewSnapshot, AdminPendingHitlItem, AdminRuleItem,
-};
 use serde::{Deserialize, Serialize};
 
 const fn default_token_budget() -> usize {
@@ -107,6 +99,10 @@ pub struct SteelmanResponse {
     pub counter_thesis: String,
     pub blind_spots: Vec<String>,
     pub guardian_domains: Vec<String>,
+    #[serde(default)]
+    pub active_pack_ids: Vec<String>,
+    #[serde(default)]
+    pub pack_blind_spots: Vec<String>,
     pub relevant_axioms: Vec<String>,
     pub prior_failures: Vec<String>,
     pub reversibility: String,
@@ -245,18 +241,6 @@ pub enum IpcRequest {
     RequestAccess(RequestAccessRequest),
     IngestTranscript(IngestTranscriptRequest),
     RunScip(RunScipRequest),
-    AdminOverview,
-    AdminPendingHitl {
-        #[serde(default)]
-        limit: Option<usize>,
-    },
-    AdminNodes(AdminNodesRequest),
-    AdminRules,
-    AdminEvents(AdminEventsRequest),
-    AdminTokenStats(AdminTokenStatsRequest),
-    PromoteChallenge(PromoteChallengeRequest),
-    PromoteCommit(PromoteCommitRequest),
-    PromoteReject(PromoteRejectRequest),
     Status,
     Shutdown,
 }
@@ -272,14 +256,6 @@ pub enum IpcResponse {
     RequestAccess(RequestAccessResponse),
     IngestTranscript(IngestTranscriptResponse),
     RunScip(RunScipResponse),
-    AdminOverview(AdminOverviewSnapshot),
-    AdminPendingHitl(Vec<AdminPendingHitlItem>),
-    AdminNodes(Vec<AdminNodeItem>),
-    AdminRules(Vec<AdminRuleItem>),
-    AdminEvents(AdminEventsPayload),
-    AdminTokenStats(AdminFinOpsReport),
-    PromoteChallenge(PromoteChallengeResponse),
-    PromoteCommit(PromoteCommitResponse),
     Status(DaemonStatusResponse),
     ShuttingDown,
     Error { code: String, message: String },

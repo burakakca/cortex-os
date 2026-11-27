@@ -887,7 +887,7 @@ fn doc01_to_doc08_doctor_matrix_readonly_permissions_and_tamper_gates() {
     let empty_cortex_home = tmp.path().join("nonexistent-cortex-home");
     init_governed_git_repo(&repo);
 
-    // 1. Read-only guarantee: empty `CORTEX_HOME` stays non-existent, `heavy_inits == 0`, 11 checks returned (`DOC-01..08`, `DOC-10`, `DOC-11`, `DOC-12`)!
+    // 1. Read-only guarantee: empty `CORTEX_HOME` stays non-existent, `heavy_inits == 0`, 13 checks returned (`DOC-01..13`, with `DOC-09` explicitly `"skipped"` when 0 MCP configs scanned)!
     let doc_empty = Command::new(cortex_bin())
         .args([
             "doctor",
@@ -909,7 +909,8 @@ fn doc01_to_doc08_doctor_matrix_readonly_permissions_and_tamper_gates() {
     assert_eq!(doc_json["fail_closed_egress"], "cloud_llm");
     assert_eq!(doc_json["doc12_access_grants"], "ok");
     let checks = doc_json["checks"].as_array().unwrap();
-    assert_eq!(checks.len(), 12);
+    assert_eq!(checks.len(), 13);
+    assert!(checks.iter().any(|c| c["id"] == "DOC-09" && c["status"] == "skipped"));
     assert!(checks.iter().any(|c| c["id"] == "DOC-12" && c["status"] == "ok"));
     assert!(checks.iter().any(|c| c["id"] == "DOC-13" && c["status"] == "ok"));
 

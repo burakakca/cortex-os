@@ -160,13 +160,34 @@ fn posix_quote_joining_shell_bypasses_and_benign_script_grep_toolchain_allows() 
         assert_eq!(dec.matched_token.as_deref(), Some(expected_token));
     }
 
-    // 3. Expanded `$HOME` secret & governance env references stay denied with rule_id + matched_token.
-    for (env_cmd, expected_pat) in [
-        ("cat $HOME/.ssh/id_ed25519", "$home/.ssh"),
-        ("cat ${HOME}/.aws/credentials", "${home}/.aws"),
-        ("ls $HOME/.gnupg/", "$home/.gnupg"),
-        ("cat $HOME/.env", "$home/.env"),
-        ("ls $CORTEX_HOME/rules", "$cortex_home"),
+    // 3. Expanded `$HOME` secret refs route through Tier-2B Phase-2 (`M10`, still fail-closed when
+    // ungranted), while `$CORTEX_HOME` remains unconditionally Tier-1 invariant!
+    for (env_cmd, expected_pat, expected_tier) in [
+        (
+            "cat $HOME/.ssh/id_ed25519",
+            "~/.ssh/id_ed25519",
+            "TIER2_SENSITIVE_BREAK_GLASS",
+        ),
+        (
+            "cat ${HOME}/.aws/credentials",
+            "~/.aws/credentials",
+            "TIER2_SENSITIVE_BREAK_GLASS",
+        ),
+        (
+            "ls $HOME/.gnupg/",
+            "~/.gnupg",
+            "TIER2_SENSITIVE_BREAK_GLASS",
+        ),
+        (
+            "cat $HOME/.env",
+            "~/.env",
+            "TIER2_SENSITIVE_BREAK_GLASS",
+        ),
+        (
+            "ls $CORTEX_HOME/rules",
+            "$cortex_home",
+            "TIER1_CORTEX_INVARIANT",
+        ),
     ] {
         let payload = json!({
             "cwd": ws.to_string_lossy(),
@@ -176,6 +197,11 @@ fn posix_quote_joining_shell_bypasses_and_benign_script_grep_toolchain_allows() 
         assert_eq!(dec.decision, "deny", "expected deny for: {env_cmd}");
         assert_eq!(dec.rule_id.as_deref(), Some("guard.shell.home-env-ref"));
         assert_eq!(dec.matched_token.as_deref(), Some(expected_pat));
+        assert!(
+            dec.reason.as_deref().is_some_and(|r| r.contains(expected_tier)),
+            "expected {expected_tier} in reason for {env_cmd}, got {:?}",
+            dec.reason
+        );
     }
 
     // 4. Benign Python `/` division in `-c`, grep/rg regex patterns, and command-position user toolchains are allowed.

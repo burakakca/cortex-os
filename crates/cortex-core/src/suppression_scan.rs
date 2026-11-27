@@ -28,7 +28,35 @@ pub struct AddedSuppressionLine {
     pub added_line: String,
 }
 
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ScanLanguage {
+    #[default]
+    Generic,
+    Go,
+    JsTs,
+    Rust,
+    Python,
+}
+
+impl ScanLanguage {
+    /// Derive scanner language rules from a file path extension (case-insensitive) (`H3`).
+    pub fn from_path(path: &str) -> Self {
+        let trimmed = path.trim();
+        let ext = Path::new(trimmed)
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        match ext.as_deref() {
+            Some("go") => Self::Go,
+            Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx") => Self::JsTs,
+            Some("rs") => Self::Rust,
+            Some("py" | "pyi") => Self::Python,
+            _ => Self::Generic,
+        }
+    }
+}
+
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 struct BlockCommentState {
     slash_depth: usize,
     in_html: bool,
@@ -36,6 +64,7 @@ struct BlockCommentState {
     in_triple_dq: bool,
     in_triple_sq: bool,
     in_backtick: bool,
+    template_brace_depths: Vec<usize>,
 }
 
 fn has_suppression_token_lower(lower: &str) -> bool {
@@ -194,10 +223,168 @@ fn is_rust_lifetime_start(bytes: &[u8], pos: usize) -> bool {
                 || ends_with_ident(prev, b"where")))
 }
 
-fn scan_line_lower_with_lookahead(
+fn ends_with_js_regex_keyword(prev: &[u8]) -> bool {
+    [
+        b"return".as_slice(),
+        b"case".as_slice(),
+        b"throw".as_slice(),
+        b"in".as_slice(),
+        b"of".as_slice(),
+        b"typeof".as_slice(),
+        b"void".as_slice(),
+        b"delete".as_slice(),
+        b"new".as_slice(),
+        b"yield".as_slice(),
+        b"await".as_slice(),
+        b"do".as_slice(),
+        b"else".as_slice(),
+        b"export".as_slice(),
+        b"default".as_slice(),
+    ]
+    .into_iter()
+    .any(|kw| ends_with_ident(prev, kw))
+}
+
+fn is_keyword_controlled_close_paren(prev: &[u8]) -> bool {
+    if prev.last() != Some(&b')') {
+        return false;
+    }
+    let mut depth = 0usize;
+    let mut i = prev.len();
+    let mut quote: Option<u8> = None;
+    while i > 0 {
+        i -= 1;
+        let b = prev[i];
+        if let Some(q) = quote {
+            if b == q {
+                let mut bs = 0usize;
+                let mut k = i;
+                while k > 0 && prev[k - 1] == b'\\' {
+                    bs += 1;
+                    k -= 1;
+                }
+                if bs.is_multiple_of(2) {
+                    quote = None;
+                }
+            }
+            continue;
+        }
+        if matches!(b, b'"' | b'\'' | b'`') {
+            quote = Some(b);
+        } else if b == b')' {
+            depth += 1;
+        } else if b == b'(' {
+            depth = depth.saturating_sub(1);
+            if depth == 0 {
+                let before = prev[..i].trim_ascii_end();
+                return ends_with_ident(before, b"if")
+                    || ends_with_ident(before, b"while")
+                    || ends_with_ident(before, b"for")
+                    || ends_with_ident(before, b"with");
+            }
+        }
+    }
+    false
+}
+
+fn is_js_regex_prefix(bytes: &[u8], slash_pos: usize) -> bool {
+    let mut prev = bytes[..slash_pos].trim_ascii_end();
+    if prev == b"+" {
+        return true;
+    }
+    if prev.starts_with(b"+") {
+        prev = prev[1..].trim_ascii_start();
+    }
+    if prev.is_empty() {
+        return true;
+    }
+    // Postfix `++` and `--` cannot precede a regex literal (`a++ / 2; // <suppression-directive>`).
+    if prev.ends_with(b"++") || prev.ends_with(b"--") {
+        return false;
+    }
+    // Distinguish TS postfix non-null assertion `expr!` (division follows) from prefix `!`.
+    if prev.last() == Some(&b'!') {
+        let before_bang = prev[..prev.len() - 1].trim_ascii_end();
+        if before_bang.is_empty() {
+            return true;
+        }
+        if before_bang.last() == Some(&b')') {
+            return is_keyword_controlled_close_paren(before_bang);
+        }
+        if matches!(before_bang.last(), Some(b']' | b'"' | b'\'' | b'`')) {
+            return false;
+        }
+        if before_bang
+            .last()
+            .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'$'))
+        {
+            return ends_with_js_regex_keyword(before_bang);
+        }
+        return true;
+    }
+    // Keyword-controlled condition `)` (`if (ok) /regex/`, `while (c) /regex/`, etc.).
+    if prev.last() == Some(&b')') {
+        return is_keyword_controlled_close_paren(prev);
+    }
+    if matches!(
+        prev.last(),
+        Some(
+            b'=' | b'(' | b',' | b':' | b'[' | b'&' | b'|' | b'?'
+                | b'{' | b'}' | b';' | b'~' | b'^' | b'+' | b'-' | b'*'
+                | b'%' | b'<' | b'>'
+        )
+    ) {
+        return true;
+    }
+    ends_with_js_regex_keyword(prev)
+}
+
+/// Scan a JS/TS `/regex/flags` literal (handling `\` escapes and `[...]` character classes
+/// where `/` does not terminate the regex) and return the byte offset immediately after it (`H3`).
+fn scan_js_regex_literal(bytes: &[u8], start: usize) -> Option<usize> {
+    if bytes.get(start) != Some(&b'/')
+        || bytes[start..].starts_with(b"//")
+        || bytes[start..].starts_with(b"/*")
+    {
+        return None;
+    }
+    let mut j = start + 1;
+    let mut in_class = false;
+    while j < bytes.len() {
+        let ch = bytes[j];
+        if ch == b'\\' {
+            if j + 1 < bytes.len() {
+                j += 2;
+                continue;
+            }
+            return None;
+        }
+        if in_class {
+            if ch == b']' {
+                in_class = false;
+            }
+            j += 1;
+        } else if ch == b'[' {
+            in_class = true;
+            j += 1;
+        } else if ch == b'/' {
+            j += 1;
+            while j < bytes.len() && bytes[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            return Some(j);
+        } else {
+            j += 1;
+        }
+    }
+    None
+}
+
+fn scan_line_lower_with_lookahead_lang(
     line_lower: &str,
     mut st: BlockCommentState,
     rest_lower: Option<&str>,
+    lang: ScanLanguage,
 ) -> (BlockCommentState, bool) {
     let mut targets = Vec::new();
     if has_suppression_token_lower(line_lower) {
@@ -206,6 +393,13 @@ fn scan_line_lower_with_lookahead(
         }
     }
     let b = line_lower.as_bytes();
+    let allow_rust_raw = matches!(lang, ScanLanguage::Rust | ScanLanguage::Generic);
+    let allow_rust_lifetime = matches!(lang, ScanLanguage::Rust | ScanLanguage::Generic);
+    let allow_triple_quotes = matches!(lang, ScanLanguage::Python | ScanLanguage::Generic);
+    let allow_js_regex = lang == ScanLanguage::JsTs;
+    let js_template = lang == ScanLanguage::JsTs;
+    let backtick_is_raw_go = lang == ScanLanguage::Go;
+
     let (mut in_dq, mut in_sq, mut hit, mut i) = (false, false, false, 0usize);
     while i < b.len() {
         if st.slash_depth > 0 {
@@ -231,14 +425,20 @@ fn scan_line_lower_with_lookahead(
             else if b[i..].starts_with(b"'''") { st.in_triple_sq = false; i += 3; }
             else { i += 1; }
         } else if st.in_backtick {
-            if b[i] == b'\\' && i + 1 < b.len() { i += 2; }
-            else if b[i] == b'`' { st.in_backtick = false; i += 1; }
+            if !backtick_is_raw_go && b[i] == b'\\' && i + 1 < b.len() { i += 2; }
+            else if js_template && b[i..].starts_with(b"${") {
+                st.in_backtick = false;
+                st.template_brace_depths.push(0);
+                i += 2;
+            } else if b[i] == b'`' { st.in_backtick = false; i += 1; }
             else { i += 1; }
         } else if in_dq || in_sq {
             let q = if in_dq { b'"' } else { b'\'' };
             if b[i] == b'\\' && i + 1 < b.len() { i += 2; }
             else { if b[i] == q { in_dq = false; in_sq = false; } i += 1; }
-        } else if let Some((k, body_start)) = parse_rust_raw_string_open(b, i) {
+        } else if allow_rust_raw
+            && let Some((k, body_start)) = parse_rust_raw_string_open(b, i)
+        {
             if let Some(next_i) = find_rust_raw_string_close(b, body_start, k) {
                 i = next_i;
             } else if rest_lower.is_some_and(|r| find_rust_raw_string_close(r.as_bytes(), 0, k).is_some()) {
@@ -247,14 +447,14 @@ fn scan_line_lower_with_lookahead(
             } else {
                 i += 1;
             }
-        } else if b[i..].starts_with(b"\"\"\"") {
+        } else if allow_triple_quotes && b[i..].starts_with(b"\"\"\"") {
             if has_triple_quote_on_line(&b[i + 3..], b'"')
                 || rest_lower.is_some_and(|r| r.contains("\"\"\""))
             {
                 st.in_triple_dq = true;
             }
             i += 3;
-        } else if b[i..].starts_with(b"'''") {
+        } else if allow_triple_quotes && b[i..].starts_with(b"'''") {
             if has_triple_quote_on_line(&b[i + 3..], b'\'')
                 || rest_lower.is_some_and(|r| r.contains("'''"))
             {
@@ -262,29 +462,86 @@ fn scan_line_lower_with_lookahead(
             }
             i += 3;
         } else if b[i] == b'`' {
-            if has_unescaped_quote(&b[i + 1..], b'`')
-                || rest_lower.is_some_and(|r| r.contains('`'))
-            {
+            let closes_on_line = if backtick_is_raw_go {
+                b[i + 1..].contains(&b'`')
+            } else {
+                has_unescaped_quote(&b[i + 1..], b'`')
+            };
+            if closes_on_line || rest_lower.is_some_and(|r| r.contains('`')) {
                 st.in_backtick = true;
             }
             i += 1;
         } else if b[i] == b'"' && has_unescaped_quote(&b[i + 1..], b'"') { in_dq = true; i += 1; }
-        else if b[i] == b'\'' && !is_rust_lifetime_start(b, i) && has_unescaped_quote(&b[i + 1..], b'\'') { in_sq = true; i += 1; }
-        else if b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
+        else if b[i] == b'\''
+            && !(allow_rust_lifetime && is_rust_lifetime_start(b, i))
+            && has_unescaped_quote(&b[i + 1..], b'\'')
+        {
+            in_sq = true;
+            i += 1;
+        } else if b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
         else if b[i..].starts_with(b"<!--") { st.in_html = true; i += 4; }
         else if is_line_comment_start(b, i) { hit |= targets.iter().any(|&t| t >= i); break; }
-        else { i += 1; }
+        else if allow_js_regex
+            && b[i] == b'/'
+            && is_js_regex_prefix(b, i)
+            && let Some(next_i) = scan_js_regex_literal(b, i)
+        {
+            i = next_i;
+        } else if js_template && !st.template_brace_depths.is_empty() && b[i] == b'{' {
+            if let Some(depth) = st.template_brace_depths.last_mut() {
+                *depth += 1;
+            }
+            i += 1;
+        } else if js_template && !st.template_brace_depths.is_empty() && b[i] == b'}' {
+            if let Some(depth) = st.template_brace_depths.last_mut() {
+                if *depth > 0 {
+                    *depth -= 1;
+                } else {
+                    st.template_brace_depths.pop();
+                    st.in_backtick = true;
+                }
+            }
+            i += 1;
+        } else { i += 1; }
     }
     (st, hit)
 }
 
 /// Return `true` iff `line` contains an inline AST/policy suppression directive inside a comment.
 pub fn line_has_inline_suppression_comment(line: &str) -> bool {
-    scan_line_lower_with_lookahead(&line.to_ascii_lowercase(), BlockCommentState::default(), None).1
+    scan_line_lower_with_lookahead_lang(
+        &line.to_ascii_lowercase(),
+        BlockCommentState::default(),
+        None,
+        ScanLanguage::Generic,
+    )
+    .1
+}
+
+/// Language-aware variant of [`line_has_inline_suppression_comment`] selecting Go raw-backtick
+/// or JS/TS regex-literal lexing based on `file_path` extension (`H3`).
+pub fn line_has_inline_suppression_comment_for_path(file_path: &str, line: &str) -> bool {
+    scan_line_lower_with_lookahead_lang(
+        &line.to_ascii_lowercase(),
+        BlockCommentState::default(),
+        None,
+        ScanLanguage::from_path(file_path),
+    )
+    .1
 }
 
 /// Return `true` iff `text` contains an inline AST/policy suppression directive inside a comment.
 pub fn text_has_inline_suppression_comment(text: &str) -> bool {
+    text_has_inline_suppression_comment_lang(text, ScanLanguage::Generic)
+}
+
+/// Language-aware variant of [`text_has_inline_suppression_comment`] selecting Go raw-backtick
+/// or JS/TS regex-literal lexing based on `file_path` extension (`H3`).
+pub fn text_has_inline_suppression_comment_for_path(file_path: &str, text: &str) -> bool {
+    text_has_inline_suppression_comment_lang(text, ScanLanguage::from_path(file_path))
+}
+
+fn text_has_inline_suppression_comment_lang(text: &str, lang: ScanLanguage) -> bool {
     let lower = text.to_ascii_lowercase();
     let mut state = BlockCommentState::default();
     let mut offset = 0usize;
@@ -292,7 +549,7 @@ pub fn text_has_inline_suppression_comment(text: &str) -> bool {
         let next_off = (offset + raw.len() + 1).min(lower.len());
         let line = raw.strip_suffix('\r').unwrap_or(raw);
         let rest = (next_off < lower.len()).then(|| &lower[next_off..]);
-        let (next, hit) = scan_line_lower_with_lookahead(line, state, rest);
+        let (next, hit) = scan_line_lower_with_lookahead_lang(line, state, rest, lang);
         state = next;
         if hit { return true; }
         offset = next_off;
@@ -320,8 +577,9 @@ fn scan_diff_with_candidates(unified_diff_u0: &str) -> (Vec<AddedSuppressionLine
                 cur_new_line += 1;
                 rem_new -= 1;
                 if !is_markdown_prose_path(&current_file) {
+                    let lang = ScanLanguage::from_path(&current_file);
                     let lower = content.to_ascii_lowercase();
-                    let (next, hit) = scan_line_lower_with_lookahead(&lower, block_state, rest_lower);
+                    let (next, hit) = scan_line_lower_with_lookahead_lang(&lower, block_state, rest_lower, lang);
                     block_state = next;
                     if hit { hits.push(AddedSuppressionLine { file_path: current_file.clone(), added_line: line.to_string() }); }
                     else if line_no > 0 && has_suppression_token_lower(&lower) {
@@ -335,7 +593,8 @@ fn scan_diff_with_candidates(unified_diff_u0: &str) -> (Vec<AddedSuppressionLine
             if (line.is_empty() || line.starts_with(' ')) && rem_old > 0 && rem_new > 0 {
                 let c = line.strip_prefix(' ').unwrap_or("");
                 rem_old -= 1; rem_new -= 1; cur_new_line += 1;
-                block_state = scan_line_lower_with_lookahead(&c.to_ascii_lowercase(), block_state, rest_lower).0;
+                let lang = ScanLanguage::from_path(&current_file);
+                block_state = scan_line_lower_with_lookahead_lang(&c.to_ascii_lowercase(), block_state, rest_lower, lang).0;
                 offset = next_off;
                 continue;
             }
@@ -352,7 +611,8 @@ fn scan_diff_with_candidates(unified_diff_u0: &str) -> (Vec<AddedSuppressionLine
             current_file = if clean.is_empty() || clean == "/dev/null" { String::from("<unknown>") } else { clean.strip_prefix("b/").unwrap_or(clean).to_string() };
             block_state = BlockCommentState::default();
         } else if let Some(content) = line.strip_prefix('+') && !is_markdown_prose_path(&current_file) {
-            let (next, hit) = scan_line_lower_with_lookahead(&content.to_ascii_lowercase(), block_state, rest_lower);
+            let lang = ScanLanguage::from_path(&current_file);
+            let (next, hit) = scan_line_lower_with_lookahead_lang(&content.to_ascii_lowercase(), block_state, rest_lower, lang);
             block_state = next;
             if hit { hits.push(AddedSuppressionLine { file_path: current_file.clone(), added_line: line.to_string() }); }
         }
@@ -397,13 +657,14 @@ pub fn scan_git_diff_added_suppressions_with_head(
         lines.sort_by_key(|(n, _)| *n);
         let max_line = lines.last().map_or(0, |(n, _)| *n);
         let lower_blob = blob.to_ascii_lowercase();
+        let lang = ScanLanguage::from_path(&file_path);
         let (mut cursor, mut state, mut offset) = (0usize, BlockCommentState::default(), 0usize);
         for (idx0, raw) in lower_blob.split('\n').enumerate() {
             let line_no = idx0 + 1;
             if line_no > max_line || cursor >= lines.len() { break; }
             let next_off = (offset + raw.len() + 1).min(lower_blob.len());
             let rest = (next_off < lower_blob.len()).then(|| &lower_blob[next_off..]);
-            let (next, line_hit) = scan_line_lower_with_lookahead(raw.strip_suffix('\r').unwrap_or(raw), state, rest);
+            let (next, line_hit) = scan_line_lower_with_lookahead_lang(raw.strip_suffix('\r').unwrap_or(raw), state, rest, lang);
             state = next;
             while cursor < lines.len() && lines[cursor].0 == line_no {
                 if line_hit { hits.push(AddedSuppressionLine { file_path: file_path.clone(), added_line: lines[cursor].1.clone() }); }
@@ -564,5 +825,167 @@ mod tests {
         assert_eq!(fail_closed.len(), 1, "must fail closed when head blob is unreadable");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h3_language_aware_go_raw_backtick_and_js_ts_regex_literals() {
+        // 1. Go (`.go`): backslash does NOT escape closing backtick inside raw strings!
+        let go_single = format!("s := `foo\\` // {SG}");
+        assert!(
+            line_has_inline_suppression_comment_for_path("pkg/main.go", &go_single),
+            "Go raw string trailing backslash must close backtick and catch trailing comment"
+        );
+        let go_multi = format!("a := `foo\\` // {CX}\nb := `bar`\n");
+        assert!(
+            text_has_inline_suppression_comment_for_path("pkg/main.go", &go_multi),
+            "Go multiline raw string with trailing backslash must not swallow comment into next backtick"
+        );
+        let go_benign = format!("s := `line 1\n// {SG}\nline 3`\n");
+        assert!(
+            !text_has_inline_suppression_comment_for_path("pkg/main.go", &go_benign),
+            "Benign directive inside true Go raw string literal must still be spared"
+        );
+
+        // 2. JS/TS/JSX/TSX: `/regex/` literals (with `[...]` char classes and escaped `/`) must
+        // not corrupt quote tracking or hide trailing comments!
+        for ext_path in ["src/a.js", "src/a.ts", "src/a.jsx", "src/a.tsx", "src/a.mjs", "src/a.cjs"]
+        {
+            let re_slash = format!("const r = /http:\\/\\//; // {CX}");
+            assert!(
+                line_has_inline_suppression_comment_for_path(ext_path, &re_slash),
+                "{ext_path}: escaped slashes in regex must not mask trailing comment"
+            );
+            let re_charclass_slash = format!("const r = /[/]/; // {SG}");
+            assert!(
+                line_has_inline_suppression_comment_for_path(ext_path, &re_charclass_slash),
+                "{ext_path}: slash inside [...] char class must not mask trailing comment"
+            );
+            let re_quote_in_re = format!("const r = /foo\"/; // {CX} \"");
+            assert!(
+                line_has_inline_suppression_comment_for_path(ext_path, &re_quote_in_re),
+                "{ext_path}: double quote inside regex literal must not open string over trailing comment"
+            );
+            let re_charclass_quote = format!("const r = /[/\"]/g // {SG} \"");
+            assert!(
+                line_has_inline_suppression_comment_for_path(ext_path, &re_charclass_quote),
+                "{ext_path}: quote inside regex char class must not open string over trailing comment"
+            );
+            let re_single_quote = format!("const r = /foo'/i; // {CX} '");
+            assert!(
+                line_has_inline_suppression_comment_for_path(ext_path, &re_single_quote),
+                "{ext_path}: single quote inside regex literal must not open string over trailing comment"
+            );
+            let div_line = format!("const x = a / b; // {CX}");
+            assert!(
+                line_has_inline_suppression_comment_for_path(ext_path, &div_line),
+                "{ext_path}: division operator must still detect trailing comment"
+            );
+            let benign_re_and_str = format!("const r = /[/*]/g; const s = \"{CX}\";");
+            assert!(
+                !line_has_inline_suppression_comment_for_path(ext_path, &benign_re_and_str),
+                "{ext_path}: benign regex char class + string literal must not false-positive"
+            );
+            let benign_re_body = format!("const r = /{SG}/i;");
+            assert!(
+                !line_has_inline_suppression_comment_for_path(ext_path, &benign_re_body),
+                "{ext_path}: suppression text inside regex literal itself is not a comment"
+            );
+        }
+
+        // 3. Diff scanning derives ScanLanguage from `+++ b/<path>` automatically.
+        let go_diff = format!(
+            "diff --git a/cmd/app.go b/cmd/app.go\n--- a/cmd/app.go\n+++ b/cmd/app.go\n@@ -1,0 +1,2 @@\n+a := `foo\\` // {SG}\n+b := `bar`\n"
+        );
+        let go_hits = scan_diff_for_added_suppressions(&go_diff);
+        assert_eq!(go_hits.len(), 1, "diff scanner must apply Go backtick rules for .go files");
+        assert_eq!(go_hits[0].file_path, "cmd/app.go");
+
+        let ts_diff = format!(
+            "diff --git a/web/check.tsx b/web/check.tsx\n--- a/web/check.tsx\n+++ b/web/check.tsx\n@@ -1,0 +1,1 @@\n+const re = /[/\"]/g; // {CX} \"\n"
+        );
+        let ts_hits = scan_diff_for_added_suppressions(&ts_diff);
+        assert_eq!(ts_hits.len(), 1, "diff scanner must apply JS/TS regex rules for .tsx files");
+        assert_eq!(ts_hits[0].file_path, "web/check.tsx");
+    }
+
+    #[test]
+    fn h3_wave6_js_regex_generic_postfix_keyword_paren_and_template_literals() {
+        // 1. JS regex scanning MUST NOT run in ScanLanguage::Generic (e.g., C/Java/SQL/unknown).
+        let c_div_after_op = format!("int x = a + / 2; // {SG}");
+        assert!(
+            line_has_inline_suppression_comment(&c_div_after_op),
+            "Generic scan must not swallow // comment via JS regex literal"
+        );
+        assert!(
+            line_has_inline_suppression_comment_for_path("src/calc.c", &c_div_after_op),
+            "C file (Generic) must not treat `/ ... /` as JS regex literal"
+        );
+
+        // 2. Postfix `++`, `--`, and TypeScript non-null `!` MUST NOT be treated as regex prefixes.
+        for bad in [
+            format!("const x = a++ / 2; // {SG}"),
+            format!("const x = a-- / 2; // {CX}"),
+            format!("const x = a! / 2; // {SG}"),
+            format!("const x = foo()! / 2; // {CX}"),
+            format!("const x = arr[0]! / 2; // {SG}"),
+            format!("const x = (a)! / 2; // {CX}"),
+        ] {
+            assert!(
+                line_has_inline_suppression_comment_for_path("src/app.ts", &bad),
+                "postfix ++/--/! division must catch trailing suppression: {bad}"
+            );
+        }
+
+        // Prefix logical NOT `!` before regex MUST still scan regex properly.
+        for bad_prefix_bang in [
+            format!("if (!/foo\"/.test(s)) {{}} // {SG} \""),
+            format!("return !/foo\"/.test(s); // {CX} \""),
+            format!("const ok = !!/foo\"/.test(s); // {SG} \""),
+        ] {
+            assert!(
+                line_has_inline_suppression_comment_for_path("src/app.ts", &bad_prefix_bang),
+                "prefix ! before regex must scan regex and catch comment: {bad_prefix_bang}"
+            );
+        }
+
+        // 3. Keyword-controlled `)` before `/regex/` (`if`, `while`, `for`, `with`).
+        for kw_re in [
+            format!("if (ok) /foo\"/.test(s); // {CX} \""),
+            format!("if (a && (b || c)) /foo\"/.test(s); // {SG} \""),
+            format!("while (hasNext()) /foo\"/.test(s); // {CX} \""),
+            format!("for (const x of xs) /foo\"/.test(x); // {SG} \""),
+        ] {
+            assert!(
+                line_has_inline_suppression_comment_for_path("src/app.ts", &kw_re),
+                "keyword-controlled ) before /regex/ must catch comment: {kw_re}"
+            );
+        }
+
+        // 4. JS/TS template literal `${ ... }` brace depth & nested backtick tracking.
+        for bad_tpl in [
+            format!("const s = `hello ${{a /* {CX} */}}`;"),
+            format!("const s = `hello ${{\n  // {SG}\n  x\n}}`;"),
+            format!("const s = `outer ${{`inner ${{/* {CX} */ 1}}`}}`;"),
+            format!("const s = `outer ${{ {{ k: \"}}\" }} }}`; // {SG} `"),
+            format!("const s = `outer ${{`inner`}}`; // {CX} `"),
+            format!("const s = `line1 ${{\n  `nested`\n}} line2`; // {SG} `"),
+        ] {
+            assert!(
+                text_has_inline_suppression_comment_for_path("src/tpl.ts", &bad_tpl),
+                "JS/TS template literal interpolation / nested backticks must catch comment:\n{bad_tpl}"
+            );
+        }
+
+        // Benign text inside template string body (outside `${...}`) and escaped `\${` spared.
+        for ok_tpl in [
+            format!("const s = `outer ${{`inner`}} // {SG}`;"),
+            format!("const s = `literal \\${{ // {CX} }}`;"),
+            format!("const s = `hello ${{foo}} // {CX} world`;"),
+        ] {
+            assert!(
+                !text_has_inline_suppression_comment_for_path("src/tpl.ts", &ok_tpl),
+                "benign template body text must be spared:\n{ok_tpl}"
+            );
+        }
     }
 }

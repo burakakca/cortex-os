@@ -47,7 +47,7 @@ async fn write_rpc_result<T: serde::Serialize>(
                 || code.contains("PERMISSION")
                 || code.contains("BOLA")
                 || code.contains("MISMATCH")
-                || code.contains("TAMPERED")
+                || code.contains("TAMPER")
                 || code.contains("CRYPTO")
             {
                 (403, "Forbidden")
@@ -108,7 +108,12 @@ pub(crate) async fn handle_get_route(stream: &mut TcpStream, path: &str, shared:
             .and_then(|v| Ok(serde_json::to_vec(&v)?)),
         "/api/hitl" => store
             .list_pending_hitl_for_namespace(ns, 200)
-            .and_then(|v| Ok(serde_json::to_vec(&v)?)),
+            .and_then(|mut v| {
+                if redact_local {
+                    crate::serve::rpc_admin::redact_local_only_pending_hitl_items(&store, &mut v);
+                }
+                Ok(serde_json::to_vec(&v)?)
+            }),
         "/api/nodes" => store
             .list_nodes_scoped(ns, None, None, redact_local, 200)
             .and_then(|v| Ok(serde_json::to_vec(&v)?)),

@@ -9,6 +9,7 @@ use super::client::{
     StoredRelayEvent,
 };
 use super::http_framing::{has_bare_lf, parse_strict_http_request_head, ParsedHttpRequestHead};
+use crate::ipc::current_euid;
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::db::apply_connection_init_hook;
 use cortex_core::ipc_auth::constant_time_eq;
@@ -19,9 +20,11 @@ use cortex_core::schema::Sensitivity;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde_json::json;
 use std::collections::{BTreeMap, HashMap};
+use std::fs::{self, OpenOptions};
 use std::future::poll_fn;
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -153,10 +156,138 @@ pub fn validate_relay_bind_addr(
     Ok(SocketAddr::new(ip, port))
 }
 
-fn open_relay_sqlite(db_path: &Path) -> Result<Connection, String> {
-    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        let _ = std::fs::create_dir_all(parent);
+fn ensure_relay_parent_dir_0700_nofollow(parent: &Path, euid: u32) -> Result<(), String> {
+    match fs::symlink_metadata(parent) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(parent)
+                .map_err(|ce| {
+                    format!(
+                        "failed creating relay parent directory `{}`: {ce}",
+                        parent.display()
+                    )
+                })?;
+        }
+        Err(e) => {
+            return Err(format!(
+                "failed inspecting relay parent directory `{}`: {e}",
+                parent.display()
+            ));
+        }
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: relay parent directory `{}` must be a real non-symlink directory",
+                    parent.display()
+                ));
+            }
+            if meta.uid() != euid {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: relay parent directory `{}` owned by foreign UID {}",
+                    parent.display(),
+                    meta.uid()
+                ));
+            }
+        }
     }
+
+    let dir_fd = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(parent)
+        .map_err(|e| {
+            format!(
+                "POLICY_TAMPER_DETECTED: relay parent directory `{}` failed O_NOFOLLOW verification: {e}",
+                parent.display()
+            )
+        })?;
+    let fmeta = dir_fd.metadata().map_err(|e| {
+        format!(
+            "failed fstat relay parent directory `{}`: {e}",
+            parent.display()
+        )
+    })?;
+    if !fmeta.is_dir() || fmeta.uid() != euid {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: relay parent directory `{}` must be a directory owned by UID {euid}",
+            parent.display()
+        ));
+    }
+    dir_fd
+        .set_permissions(fs::Permissions::from_mode(0o700))
+        .map_err(|e| {
+            format!(
+                "failed setting 0700 permissions on relay parent directory `{}`: {e}",
+                parent.display()
+            )
+        })?;
+    Ok(())
+}
+
+fn tighten_relay_file_0600_nofollow(path: &Path, euid: u32, create: bool) -> Result<(), String> {
+    if !create && fs::symlink_metadata(path).is_err() {
+        return Ok(());
+    }
+    let mut opts = OpenOptions::new();
+    opts.read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW);
+    if create {
+        opts.create(true);
+    }
+    let file = opts.open(path).map_err(|e| {
+        format!(
+            "POLICY_TAMPER_DETECTED: relay SQLite file `{}` failed O_NOFOLLOW open: {e}",
+            path.display()
+        )
+    })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("failed fstat relay SQLite file `{}`: {e}", path.display()))?;
+    if !meta.file_type().is_file() || meta.uid() != euid {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: relay SQLite file `{}` must be a regular file owned by UID {euid}",
+            path.display()
+        ));
+    }
+    file.set_permissions(fs::Permissions::from_mode(0o600))
+        .map_err(|e| {
+            format!(
+                "failed setting 0600 permissions on relay SQLite file `{}`: {e}",
+                path.display()
+            )
+        })?;
+    Ok(())
+}
+
+fn relay_sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+    let mut os = db_path.as_os_str().to_os_string();
+    os.push(suffix);
+    PathBuf::from(os)
+}
+
+fn open_relay_sqlite(db_path: &Path) -> Result<Connection, String> {
+    let euid = current_euid();
+    if let Some(parent) = db_path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        ensure_relay_parent_dir_0700_nofollow(parent, euid)?;
+    }
+    let wal_path = relay_sidecar_path(db_path, "-wal");
+    let shm_path = relay_sidecar_path(db_path, "-shm");
+    for sidecar in [&wal_path, &shm_path] {
+        if let Ok(meta) = fs::symlink_metadata(sidecar)
+            && (meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != euid)
+        {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: relay sidecar `{}` must be a regular non-symlink file owned by UID {euid}",
+                sidecar.display()
+            ));
+        }
+    }
+    tighten_relay_file_0600_nofollow(db_path, euid, true)?;
+
     let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -165,6 +296,9 @@ fn open_relay_sqlite(db_path: &Path) -> Result<Connection, String> {
     let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0)).map_err(|e| format!("WAL failed: {e}"))?;
     apply_connection_init_hook(&conn).map_err(|e| format!("PRAGMA init failed: {e}"))?;
     conn.execute_batch(RELAY_SQLITE_DDL).map_err(|e| format!("relay DDL failed: {e}"))?;
+    tighten_relay_file_0600_nofollow(db_path, euid, false)?;
+    tighten_relay_file_0600_nofollow(&wal_path, euid, false)?;
+    tighten_relay_file_0600_nofollow(&shm_path, euid, false)?;
     Ok(conn)
 }
 
@@ -563,5 +697,61 @@ where
     match db_res {
         Ok(resp) => write_json_response(stream, 200, "OK", &serde_json::to_vec(&resp).unwrap_or_default()).await,
         Err(e) => write_json_err(stream, 500, "Internal Server Error", "STORAGE_ERROR", &e).await,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn l13_open_relay_sqlite_enforces_0700_parent_0600_file_and_rejects_symlinks() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-relay-l13-{}", &nonce[..12]));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // 1. Fresh nested parent directory is created 0700 and relay.sqlite is created 0600.
+        let nested_parent = tmp.join("priv_relay");
+        let db_path = nested_parent.join("relay.sqlite");
+        let conn = open_relay_sqlite(&db_path).expect("open fresh relay sqlite");
+        let pmeta = fs::symlink_metadata(&nested_parent).expect("lstat parent");
+        assert_eq!(pmeta.permissions().mode() & 0o777, 0o700);
+        let dmeta = fs::symlink_metadata(&db_path).expect("lstat db");
+        assert_eq!(dmeta.permissions().mode() & 0o777, 0o600);
+        drop(conn);
+
+        // 2. Pre-existing loose 0755 parent & 0644 sqlite file are tightened to 0700 / 0600.
+        fs::set_permissions(&nested_parent, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&db_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let conn2 = open_relay_sqlite(&db_path).expect("reopen relay sqlite");
+        assert_eq!(
+            fs::symlink_metadata(&nested_parent).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            fs::symlink_metadata(&db_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        drop(conn2);
+
+        // 3. Symlinked parent directory MUST be rejected.
+        let real_dir = tmp.join("real_dir");
+        fs::create_dir_all(&real_dir).unwrap();
+        let sym_parent = tmp.join("sym_parent");
+        symlink(&real_dir, &sym_parent).unwrap();
+        let err_parent = open_relay_sqlite(&sym_parent.join("relay.sqlite"))
+            .expect_err("symlinked parent must fail closed");
+        assert!(err_parent.contains("POLICY_TAMPER_DETECTED"), "got: {err_parent}");
+
+        // 4. Symlinked relay.sqlite MUST be rejected (O_NOFOLLOW).
+        let decoy_file = tmp.join("decoy.sqlite");
+        fs::write(&decoy_file, "").unwrap();
+        let sym_db = real_dir.join("relay.sqlite");
+        symlink(&decoy_file, &sym_db).unwrap();
+        let err_db = open_relay_sqlite(&sym_db).expect_err("symlinked relay.sqlite must fail closed");
+        assert!(err_db.contains("POLICY_TAMPER_DETECTED"), "got: {err_db}");
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

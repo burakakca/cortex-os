@@ -4,8 +4,11 @@
 #![forbid(unsafe_code)]
 
 use std::collections::HashMap;
+use std::future::poll_fn;
 use std::io;
+use std::pin::Pin;
 use std::time::Duration;
+use tokio::io::AsyncWrite;
 use tokio::net::TcpStream;
 use tokio::time::Instant;
 
@@ -77,14 +80,43 @@ pub(crate) async fn write_json_err(
     write_http_response(stream, status, reason, "application/json", &json_err(code, msg)).await;
 }
 
-fn is_http_tchar(b: u8) -> bool {
-    b.is_ascii_alphanumeric()
-        || matches!(
-            b,
-            b'!' | b'#' | b'$' | b'%' | b'&' | b'\'' | b'*' | b'+' | b'-' | b'.' | b'^' | b'_'
-                | b'`' | b'|' | b'~'
-        )
+async fn async_write_all<W: AsyncWrite + Unpin>(stream: &mut W, mut buf: &[u8]) -> io::Result<()> {
+    while !buf.is_empty() {
+        let n = poll_fn(|cx| Pin::new(&mut *stream).poll_write(cx, buf)).await?;
+        if n == 0 {
+            return Err(io::Error::new(io::ErrorKind::WriteZero, "zero write"));
+        }
+        buf = &buf[n..];
+    }
+    poll_fn(|cx| Pin::new(&mut *stream).poll_flush(cx)).await
 }
+
+pub(crate) async fn write_json_err_async<W: AsyncWrite + Unpin>(
+    stream: &mut W,
+    status: u16,
+    reason: &str,
+    code: &str,
+    msg: &str,
+) {
+    let body = json_err(code, msg);
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\n\
+         Content-Type: application/json\r\n\
+         Content-Length: {}\r\n\
+         Content-Security-Policy: {STRICT_CSP_HEADER}\r\n\
+         X-Frame-Options: DENY\r\n\
+         X-Content-Type-Options: nosniff\r\n\
+         Cross-Origin-Resource-Policy: same-origin\r\n\
+         Referrer-Policy: no-referrer\r\n\
+         Cache-Control: no-store\r\n\
+         Connection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = async_write_all(stream, head.as_bytes()).await;
+    let _ = async_write_all(stream, &body).await;
+}
+
+use cortex_core::util::is_http_tchar;
 
 fn has_bare_lf_or_cr(bytes: &[u8]) -> bool {
     bytes.iter().enumerate().any(|(i, &b)| {

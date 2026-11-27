@@ -15,13 +15,17 @@ use super::deobfuscate::{
 };
 use super::governance_bypass::outer_cmd_subst_span;
 use super::home_env::{
-    check_home_env_path, detect_script_home_env_access, has_inner_shell_delims,
+    HomeEnvMatch, check_home_env_path, detect_script_home_env_access, has_inner_shell_delims,
     is_benign_system_token, is_http_url, is_real_abs_in_script, is_safe_dev_env_assign,
-    looks_like_shell_path, match_home_env, strip_file_uri,
+    looks_like_shell_path, match_home_env, match_home_env_classified, strip_file_uri,
 };
 use super::payload_and_patch::contains_inline_suppression_comment;
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
+use super::wrappers::{
+    check_workspace_root_sweep, collect_combined_emitter_streams, decode_printf_escapes,
+    heredoc_is_executed_or_written,
+};
 use crate::harnesses::path_policy::{
     PathContext, is_allowed_read_only_skill_path_ctx, is_allowed_skill_validator_script_ctx,
     is_bare_backslash_escape, is_protected_governance_path_ctx, is_secret_or_external_path_ctx,
@@ -44,6 +48,7 @@ pub(crate) struct ShellTargetHit {
     pub(crate) matched_token: String,
     pub(crate) intent: ScanIntent,
     pub(crate) non_grantable_reason: Option<&'static str>,
+    pub(crate) is_dir_target: bool,
 }
 
 #[derive(Debug, Default, Clone)]
@@ -71,10 +76,21 @@ impl ShellScanOutcome {
             matched_token: tok,
             intent,
             non_grantable_reason,
+            is_dir_target: false,
         });
     }
 
     pub(crate) fn push_hit(&mut self, hit: ShellTargetHit) {
+        if let Some(existing) = self.target_hits.iter_mut().find(|h| {
+            h.matched_token == hit.matched_token
+                && h.non_grantable_reason == hit.non_grantable_reason
+                && h.is_dir_target == hit.is_dir_target
+        }) {
+            if hit.intent == ScanIntent::WriteOrExec {
+                existing.intent = ScanIntent::WriteOrExec;
+            }
+            return;
+        }
         if self.target_hits.len() >= MAX_SHELL_TARGET_HITS {
             self.target_hits_overflow = true;
             return;
@@ -221,6 +237,7 @@ fn check_word_hits(
         matched_token: tok,
         intent,
         non_grantable_reason: default_reason,
+        is_dir_target: false,
     };
     if cwd_home && !word.is_cmd_pos && !word.assembled.starts_with(['-', '/']) {
         let rel = format!("~/{}", word.assembled.trim_start_matches("./"));
@@ -256,6 +273,7 @@ fn check_word_hits(
                 matched_token: word.assembled.clone(),
                 intent: ScanIntent::WriteOrExec,
                 non_grantable_reason: Some(if link_op { "link_op_forbidden" } else { "obfuscated_glob" }),
+                is_dir_target: false,
             },
         );
     }
@@ -410,6 +428,7 @@ fn scan_inline_script_paths(
                     matched_token: env_pat,
                     intent: ScanIntent::WriteOrExec,
                     non_grantable_reason: reason,
+                    is_dir_target: false,
                 },
             );
         }
@@ -436,6 +455,7 @@ fn scan_inline_script_paths(
                             matched_token: norm.to_string(),
                             intent: ScanIntent::WriteOrExec,
                             non_grantable_reason: reason,
+                            is_dir_target: false,
                         },
                     );
                 }
@@ -448,6 +468,7 @@ fn scan_inline_script_paths(
                         matched_token: hit,
                         intent: ScanIntent::WriteOrExec,
                         non_grantable_reason: reason,
+                        is_dir_target: false,
                     },
                 );
             }
@@ -456,22 +477,7 @@ fn scan_inline_script_paths(
     hits
 }
 
-fn merge_shadowed(dst: &mut Vec<String>, src: &[String]) {
-    for s in src {
-        if !dst.iter().any(|existing| existing == s) {
-            dst.push(s.clone());
-        }
-    }
-}
-
-fn record_var_assign(tok: &str, vars: &mut HashMap<String, String>) {
-    if let Some((key, val)) = tok.split_once('=')
-        && !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        vars.insert(key.to_string(), val.to_string());
-    }
-}
+use super::{merge_shadowed, record_var_assign};
 
 fn is_safe_validator_pipe_filter(base: &str) -> bool {
     matches!(
@@ -614,6 +620,9 @@ fn scan_inner(
     }
     merge_shadowed(shadowed, &parsed.shadowed_cmds);
     let metas = summarize_commands(parsed);
+    for sweep_hit in check_workspace_root_sweep(parsed, &metas, ctx) {
+        out.push_hit(sweep_hit);
+    }
     let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
     let mut cursor = CommandCursor::new();
     let mut active_validator_script_idx: Option<usize> = None;
@@ -745,7 +754,34 @@ fn scan_inner(
         }
         if word.is_fd_dup { continue; }
         if word.is_redir_target || word.is_env_assign {
-            if let Some(p) = match_home_env(&word.assembled, false) { out.set_home(p); }
+            if word.is_redir_target {
+                if let Some(m) = match_home_env_classified(&word.assembled, false) {
+                    match m {
+                        HomeEnvMatch::Tier1Invariant(p) => out.set_home(p),
+                        HomeEnvMatch::Tier2BExpandable { expanded_tilde, is_dir_hint, matched_pat } => {
+                            if ctx.home_dir.is_some()
+                                && !word.has_unquoted_glob
+                                && !word.has_unquoted_brace
+                                && !word.had_cmd_subst
+                                && !*eval_tainted
+                                && !word_link_op
+                            {
+                                out.push_hit(ShellTargetHit {
+                                    rule_id: "guard.shell.home-env-ref",
+                                    matched_token: expanded_tilde,
+                                    intent: ScanIntent::WriteOrExec,
+                                    non_grantable_reason: None,
+                                    is_dir_target: is_dir_hint,
+                                });
+                            } else {
+                                out.set_home(matched_pat);
+                            }
+                        }
+                    }
+                }
+            } else if let Some(p) = match_home_env(&word.assembled, false) {
+                out.set_home(p);
+            }
             let safe_dev = word.is_env_assign && is_safe_dev_env_assign(&word.assembled, ctx);
             if !safe_dev {
                 for hit in check_word_hits(word, false, *cwd_home, word_link_op, *eval_tainted, vars, ctx) {
@@ -778,12 +814,27 @@ fn scan_inner(
             continue;
         }
         let meta = &metas[word.cmd_idx];
-        if meta.pipe_has_interpreter
+        if (meta.pipe_has_interpreter || meta.in_proc_subst || meta.has_custom_fd_dup)
             && cursor.active_cmd().is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
         {
+            let scan_inline = meta.pipe_has_inline_interp || meta.in_proc_subst || meta.has_custom_fd_dup;
             recurse_child(&word.assembled, ctx, depth, meta.pipe_has_shell_interp, *cwd_home, shadowed, *eval_tainted, word_link_op, vars, out);
+            if scan_inline {
+                for hit in scan_inline_script_paths(&word.assembled, Some(&word.raw), *cwd_home, word_link_op, ctx) {
+                    out.push_hit(hit);
+                }
+            }
+            if let Some(decoded) = decode_printf_escapes(&word.assembled) {
+                if contains_inline_suppression_comment(&decoded) { out.suppression_hit = true; }
+                recurse_child(&decoded, ctx, depth, meta.pipe_has_shell_interp, *cwd_home, shadowed, *eval_tainted, word_link_op, vars, out);
+                if scan_inline {
+                    for hit in scan_inline_script_paths(&decoded, None, *cwd_home, word_link_op, ctx) {
+                        out.push_hit(hit);
+                    }
+                }
+            }
         }
-        match cursor.classify_arg(word, meta, depth > 0, shadowed, *eval_tainted) {
+        match cursor.classify_arg(word, meta, depth > 0 || meta.in_proc_subst, shadowed, *eval_tainted) {
             ArgRole::ShellCommand(inner) => {
                 recurse_child(inner, ctx, depth, true, *cwd_home, shadowed, *eval_tainted, word_link_op, vars, out);
             }
@@ -803,7 +854,7 @@ fn scan_inner(
             }
             ArgRole::EvalPart(_) | ArgRole::FlagOnly => {}
             ArgRole::PatternOperand | ArgRole::MessageOrDelimOperand => {
-                if word.had_cmd_subst {
+                if word.had_cmd_subst || word.in_proc_subst || word.has_proc_subst_arg {
                     if let Some(p) = match_home_env(&word.assembled, false) { out.set_home(p); }
                     for hit in check_word_hits(word, false, *cwd_home, word_link_op, *eval_tainted, vars, ctx) {
                         out.push_hit(hit);
@@ -831,8 +882,29 @@ fn scan_inner(
                     && word.nested_cmds.is_empty()
                     && is_allowed_read_only_skill_path_ctx(&word.assembled, ctx);
                 let skip_skill_arg = is_safe_validator_arg || ro_skill_ok;
-                if !skip_skill_arg && let Some(p) = match_home_env(&word.assembled, false) {
-                    out.set_home(p);
+                if !skip_skill_arg && let Some(m) = match_home_env_classified(&word.assembled, false) {
+                    match m {
+                        HomeEnvMatch::Tier1Invariant(p) => out.set_home(p),
+                        HomeEnvMatch::Tier2BExpandable { expanded_tilde, is_dir_hint, matched_pat } => {
+                            if ctx.home_dir.is_some()
+                                && !word.has_unquoted_glob
+                                && !word.has_unquoted_brace
+                                && !word.had_cmd_subst
+                                && !*eval_tainted
+                                && !word_link_op
+                            {
+                                out.push_hit(ShellTargetHit {
+                                    rule_id: "guard.shell.home-env-ref",
+                                    matched_token: expanded_tilde,
+                                    intent: if ro { ScanIntent::ReadOnly } else { ScanIntent::WriteOrExec },
+                                    non_grantable_reason: None,
+                                    is_dir_target: is_dir_hint,
+                                });
+                            } else {
+                                out.set_home(matched_pat);
+                            }
+                        }
+                    }
                 }
                 if let Some(ifs) = expand_ifs_splits(&word.assembled) {
                     recurse_child(&ifs, ctx, depth, false, *cwd_home, shadowed, *eval_tainted, word_link_op, vars, out);
@@ -878,6 +950,15 @@ fn scan_inner(
     if !cursor.shadow_args.is_empty() {
         recurse_in_place(&cursor.shadow_args.join(" "), ctx, depth, false, cwd_home, shadowed, eval_tainted, link_op_tainted, vars, out);
     }
+    for stream in collect_combined_emitter_streams(parsed, &metas, link_op_tainted) {
+        if contains_inline_suppression_comment(&stream.payload) { out.suppression_hit = true; }
+        recurse_child(&stream.payload, ctx, depth, stream.strict_sh, *cwd_home, shadowed, *eval_tainted, stream.link_flag, vars, out);
+        if stream.scan_inline {
+            for hit in scan_inline_script_paths(&stream.payload, None, *cwd_home, stream.link_flag, ctx) {
+                out.push_hit(hit);
+            }
+        }
+    }
     for hd in &parsed.heredoc_bodies {
         if contains_inline_suppression_comment(&hd.body) { out.suppression_hit = true; }
         if let Some(p) = match_home_env(&hd.body, false) { out.set_home(p); }
@@ -901,6 +982,11 @@ fn scan_inner(
         } else if hd_cmd.is_some_and(|c| is_inline_code_interpreter(c) || is_awk_cmd(c) || is_sed_cmd(c))
             || hd_meta.is_some_and(|m| m.pipe_has_interpreter)
         {
+            for hit in scan_inline_script_paths(&hd.body, None, *cwd_home, hd_link_op, ctx) {
+                out.push_hit(hit);
+            }
+        } else if heredoc_is_executed_or_written(parsed, &metas, hd.cmd_idx) {
+            recurse_child(&hd.body, ctx, depth, false, *cwd_home, shadowed, *eval_tainted, hd_link_op, vars, out);
             for hit in scan_inline_script_paths(&hd.body, None, *cwd_home, hd_link_op, ctx) {
                 out.push_hit(hit);
             }

@@ -53,10 +53,7 @@ pub fn workspace_has_cortex_markers(workspace_root: &Path) -> bool {
 }
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes { return s.to_string(); }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) { end -= 1; }
-    format!("{}...", &s[..end])
+    cortex_core::util::truncate_utf8_bytes_ellipsis(s, max_bytes)
 }
 
 fn is_stopword(w: &str) -> bool {
@@ -127,8 +124,8 @@ fn verify_stamped_adr_markdown_with_policy(
     if status != EpistemicStatus::HumanVerified {
         return None;
     }
-    let sens = parsed.frontmatter.sensitivity.unwrap_or(Sensitivity::Shareable);
-    if sens == Sensitivity::LocalOnly { return None; } // Fail-closed `cloud_llm` privacy wall.
+    let sens = parsed.frontmatter.sensitivity.unwrap_or(Sensitivity::LocalOnly);
+    if sens == Sensitivity::LocalOnly { return None; } // Fail-closed `cloud_llm` privacy wall (`H12`).
 
     let has_any_sig = parsed
         .frontmatter
@@ -155,11 +152,21 @@ fn verify_stamped_adr_markdown_with_policy(
             .map(extract_path_globs_from_text)
             .unwrap_or_default()
     };
-    let is_high_risk = parsed
-        .frontmatter
-        .reversibility
-        .unwrap_or(Reversibility::OneWayDoor)
-        == Reversibility::OneWayDoor;
+    let is_constitutional =
+        parsed.frontmatter.epistemic_status == Some(EpistemicStatus::Constitutional)
+            || parsed.frontmatter.node_type == Some(cortex_core::NodeType::Axiom)
+            || parsed
+                .frontmatter
+                .risk_tags
+                .iter()
+                .any(|t| t.eq_ignore_ascii_case("constitutional"));
+    let is_high_risk = is_constitutional
+        || parsed.frontmatter.node_type == Some(cortex_core::NodeType::Axiom)
+        || parsed
+            .frontmatter
+            .reversibility
+            .unwrap_or(Reversibility::OneWayDoor)
+            == Reversibility::OneWayDoor;
     let lock_quorum_floor = policy_lock_opt
         .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
         .unwrap_or(1);
@@ -167,7 +174,7 @@ fn verify_stamped_adr_markdown_with_policy(
         path_globs: &frontmatter_globs,
         risk_tags: &parsed.frontmatter.risk_tags,
         is_high_risk,
-        is_constitutional: false,
+        is_constitutional,
     };
     let bound_digest = adr_frontmatter_signing_digest(&parsed.frontmatter, &stamp_lower);
     let audit = verify_adr_signatures_against_policy(
@@ -241,33 +248,104 @@ fn collect_stamped_adrs_in_dir(
     }
 }
 
-pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> Option<Vec<RecallNodeItem>> {
-    let ws_meta = fs::symlink_metadata(ws).ok()?;
-    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() { return None; }
+/// Loud fail-closed security alert emitted when `policy.lock.json` is tampered or drifted (`H12`).
+pub const STATELESS_POLICY_TAMPER_BANNER: &str =
+    "[CORTEX-OS SECURITY ALERT: POLICY_TAMPER_DETECTED — workspace constitution/ADR injection suppressed fail-closed]";
+
+/// Build a fail-closed CSPRNG-delimited tamper alert envelope with ZERO workspace axioms, ADRs, or grants (`H12`).
+pub fn build_policy_tamper_warning_xml(reason: &str) -> String {
+    let nonce = generate_csprng_nonce_128()
+        .unwrap_or_else(|_| "00000000000000000000000000000000".to_string());
+    let escaped = cortex_core::xml_safe::xml_escape(truncate_utf8_bytes(reason.trim(), 400).as_str());
+    format!(
+        "{STATELESS_POLICY_TAMPER_BANNER}\n<cortex_context_{nonce}>\n<policy_tamper_alert code=\"POLICY_TAMPER_DETECTED\">{escaped}</policy_tamper_alert>\n</cortex_context_{nonce}>"
+    )
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum StatelessCandidatesOutcome {
+    Ready(Vec<RecallNodeItem>),
+    Empty,
+    PolicyTamper(String),
+}
+
+pub(super) fn collect_stateless_fallback_candidates(
+    ws: &Path,
+    query: &str,
+) -> StatelessCandidatesOutcome {
+    let Ok(ws_meta) = fs::symlink_metadata(ws) else {
+        return StatelessCandidatesOutcome::Empty;
+    };
+    if ws_meta.file_type().is_symlink() || !ws_meta.is_dir() {
+        return StatelessCandidatesOutcome::Empty;
+    }
+
+    // `H12`: Verify `policy.lock.json` FIRST before reading `_genesis/constitution.yaml` or
+    // `docs/adr/`. On ANY tamper/drift error, fail closed loudly with ZERO axioms/ADRs injected!
+    let policy_lock_opt = match verify_policy_lock_nofollow(ws) {
+        Ok(lock_opt) => lock_opt,
+        Err(tamper_err) => return StatelessCandidatesOutcome::PolicyTamper(tamper_err),
+    };
 
     let mut candidates = Vec::new();
     // 1. Read `_genesis/constitution.yaml` once (load_from_workspace enforces O_NOFOLLOW + UID checks).
-    if matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true))
-        && let Ok((doc, true)) = Constitution::load_from_workspace(ws)
-    {
-        for ax in doc.axioms {
-            candidates.push(RecallNodeItem {
-                title: format!("Constitutional Axiom {}", ax.id),
-                uid: ax.id,
-                node_type: "Axiom".to_string(),
-                body: truncate_utf8_bytes(&ax.statement, 320),
-                epistemic_status: "CONSTITUTIONAL".to_string(),
-                reversibility: ax.reversibility.as_str().to_string(),
-                sensitivity: "public".to_string(),
-            });
+    let mut loaded_constitution = false;
+    if matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true)) {
+        match Constitution::load_from_workspace(ws) {
+            Ok((doc, true)) => {
+                loaded_constitution = true;
+                if let Some(ref lock) = policy_lock_opt {
+                    let ax_errs = cortex_core::check_required_axioms(&lock.effective_controls, &doc);
+                    if !ax_errs.is_empty() {
+                        return StatelessCandidatesOutcome::PolicyTamper(format!(
+                            "POLICY_TAMPER_DETECTED: {}",
+                            ax_errs.join("; ")
+                        ));
+                    }
+                }
+                for ax in doc.axioms {
+                    candidates.push(RecallNodeItem {
+                        title: format!("Constitutional Axiom {}", ax.id),
+                        uid: ax.id,
+                        node_type: "Axiom".to_string(),
+                        body: truncate_utf8_bytes(&ax.statement, 320),
+                        epistemic_status: "CONSTITUTIONAL".to_string(),
+                        reversibility: ax.reversibility.as_str().to_string(),
+                        sensitivity: "public".to_string(),
+                    });
+                }
+            }
+            Ok((default_doc, false)) => {
+                if let Some(ref lock) = policy_lock_opt {
+                    let ax_errs =
+                        cortex_core::check_required_axioms(&lock.effective_controls, &default_doc);
+                    if !ax_errs.is_empty() {
+                        return StatelessCandidatesOutcome::PolicyTamper(format!(
+                            "POLICY_TAMPER_DETECTED: {}",
+                            ax_errs.join("; ")
+                        ));
+                    }
+                }
+            }
+            Err(e) if policy_lock_opt.is_some() => {
+                return StatelessCandidatesOutcome::PolicyTamper(format!(
+                    "POLICY_TAMPER_DETECTED: constitution load failed: {e}"
+                ));
+            }
+            Err(_) => {}
         }
+    }
+    if !loaded_constitution
+        && let Some(ref lock) = policy_lock_opt
+        && lock.constitution_blake3.is_some()
+    {
+        return StatelessCandidatesOutcome::PolicyTamper(
+            "POLICY_TAMPER_DETECTED: locked `_genesis/constitution.yaml` missing".to_string(),
+        );
     }
 
     // 2. Read BLAKE3-stamped `HUMAN_VERIFIED` ADRs (`docs/adr/*.md` and `_cortex/decisions/*.md`).
-    // Load `policy.lock.json` and `_genesis/maintainers.toml` ONCE per offline recall; fail closed
-    // on any tampered/drifted lockfile or missing/invalid maintainers registry (`#39`, `ADR-0004`).
-    if let Ok(policy_lock_opt) = verify_policy_lock_nofollow(ws)
-        && matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true))
+    if matches!(verify_dir_chain_nofollow(ws, &["_genesis"]), Ok(true))
         && let Ok(Some(reg)) = MaintainersRegistry::load_from_workspace_nofollow(ws)
     {
         let now_iso = monotonic_iso8601_utc();
@@ -288,7 +366,9 @@ pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> O
             &mut candidates,
         );
     }
-    if candidates.is_empty() { return None; }
+    if candidates.is_empty() {
+        return StatelessCandidatesOutcome::Empty;
+    }
 
     let keywords = tokenize_query_keywords(query);
     let small_pool = candidates.len() <= 3;
@@ -301,7 +381,9 @@ pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> O
                 .then_some((usize::from(is_const) * 1000 + hits * 4, item))
         })
         .collect();
-    if scored.is_empty() { return None; }
+    if scored.is_empty() {
+        return StatelessCandidatesOutcome::Empty;
+    }
 
     scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.uid.cmp(&b.1.uid)));
     scored.truncate(8);
@@ -309,7 +391,7 @@ pub(super) fn collect_stateless_fallback_candidates(ws: &Path, query: &str) -> O
     // Canonicalize selected candidates by `uid` so ordering never oscillates across turns.
     let mut selected: Vec<RecallNodeItem> = scored.into_iter().map(|(_, item)| item).collect();
     selected.sort_by(|a, b| a.uid.cmp(&b.uid));
-    Some(selected)
+    StatelessCandidatesOutcome::Ready(selected)
 }
 
 pub(super) fn resolve_workspace_namespace_readonly(workspace: &Path) -> String {
@@ -391,7 +473,13 @@ pub(super) fn render_stateless_fallback_xml_with_report(
 /// Build a compact `<cortex_context_<nonce>>` XML snapshot from `_genesis/constitution.yaml`,
 /// verified stamped ADR `.md` files, and verified active grants (`O_NOFOLLOW`, `0` SQLite opens).
 pub fn build_stateless_offline_xml_fallback(workspace_root: &Path, query: &str) -> Option<String> {
-    let candidates = collect_stateless_fallback_candidates(workspace_root, query).unwrap_or_default();
+    let candidates = match collect_stateless_fallback_candidates(workspace_root, query) {
+        StatelessCandidatesOutcome::PolicyTamper(reason) => {
+            return Some(build_policy_tamper_warning_xml(&reason));
+        }
+        StatelessCandidatesOutcome::Ready(items) => items,
+        StatelessCandidatesOutcome::Empty => Vec::new(),
+    };
     let now_unix = crate::grants::current_unix_secs();
     let grants = load_stateless_recall_grants(workspace_root, None, now_unix, None, None, None);
     if candidates.is_empty() && grants.active.is_empty() {
@@ -533,6 +621,34 @@ veto_roles = [\"architect\"]
             .expect("2-sig ADR with security role must pass");
         assert!(xml.contains("ADR-OFF-1"));
 
+        // `H12`: Omitting `sensitivity:` MUST default to `local_only` and be excluded fail-closed!
+        let nosens_body = "Omitted sensitivity must fail closed as local_only.";
+        let nosens_hash = blake3::hash(nosens_body.as_bytes()).to_hex().to_string();
+        let nosens_draft = format!(
+            "---\nuid: ADR-OFF-NOSENS\ntitle: Secret Default\nreversibility: two_way_door\nepistemic_status: HUMAN_VERIFIED\nstamped_blake3: {nosens_hash}\n---\n\n{nosens_body}\n"
+        );
+        let parsed_nosens = parse_markdown_adr(&nosens_draft).unwrap();
+        assert!(parsed_nosens.frontmatter.sensitivity.is_none());
+        let bound_nosens =
+            adr_frontmatter_signing_digest(&parsed_nosens.frontmatter, &nosens_hash);
+        let sig_a = cortex_core::sign_adr_ssh_keygen(&alice_k, "ADR-OFF-NOSENS", &bound_nosens)
+            .unwrap();
+        let sig_b =
+            cortex_core::sign_adr_ssh_keygen(&bob_k, "ADR-OFF-NOSENS", &bound_nosens).unwrap();
+        let nosens_signed = format!(
+            "---\nuid: ADR-OFF-NOSENS\ntitle: Secret Default\nreversibility: two_way_door\nepistemic_status: HUMAN_VERIFIED\nstamped_blake3: {nosens_hash}\ncortex_sigs:\n  - signer: alice-sec\n    sig: |\n      {}\n  - signer: bob-arch\n    sig: |\n      {}\n---\n\n{nosens_body}\n",
+            sig_a.replace('\n', "\n      "),
+            sig_b.replace('\n', "\n      "),
+        );
+        fs::write(ws.join("docs/adr/ADR-OFF-NOSENS.md"), &nosens_signed).unwrap();
+        let xml_no_sens = build_stateless_offline_xml_fallback(&ws, "Secret Default")
+            .expect("xml still returns ADR-OFF-1");
+        assert!(
+            !xml_no_sens.contains("ADR-OFF-NOSENS"),
+            "H12: ADR omitting sensitivity must default to LocalOnly and be excluded"
+        );
+        let _ = fs::remove_file(ws.join("docs/adr/ADR-OFF-NOSENS.md"));
+
         // Veto by bob-arch -> REJECTED!
         let (vetoed, _, _, _) = veto_markdown_document(
             &ok_2,
@@ -548,6 +664,64 @@ veto_roles = [\"architect\"]
             build_stateless_offline_xml_fallback(&ws, "auth session tokens").is_none(),
             "vetoed ADR must be rejected from offline recall"
         );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn h12_stateless_fallback_emits_loud_tamper_alert_with_zero_workspace_injection() {
+        let tmp = std::env::temp_dir().join(format!("cx-stateless-h12-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let ws = tmp.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut c = cortex_core::build_constitution_from_template(
+            PolicyTemplateKind::Balanced,
+            Some("h12"),
+        );
+        c.axioms[0].statement = "UNIQUE_AXIOM_SHOULD_NOT_INJECT_ON_TAMPER".to_string();
+        c.write_to_workspace_nofollow(&ws).unwrap();
+
+        let lock = compute_policy_lock(
+            &ws,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &[],
+        )
+        .expect("compute lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        // Tamper `_genesis/constitution.yaml` after lock so `verify_policy_lock_nofollow` fails!
+        fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            format!("{}\n# tampered\n", c.to_yaml_string()),
+        )
+        .unwrap();
+
+        let xml = build_stateless_offline_xml_fallback(&ws, "UNIQUE_AXIOM_SHOULD_NOT_INJECT_ON_TAMPER")
+            .expect("must emit loud tamper warning envelope");
+        assert!(
+            xml.contains(STATELESS_POLICY_TAMPER_BANNER),
+            "expected tamper banner: {xml}"
+        );
+        assert!(xml.contains("POLICY_TAMPER_DETECTED"), "{xml}");
+        assert!(
+            !xml.contains("UNIQUE_AXIOM_SHOULD_NOT_INJECT_ON_TAMPER"),
+            "must inject ZERO workspace axioms on tamper: {xml}"
+        );
+
+        let deduped = build_stateless_offline_xml_fallback_deduped_with_epoch(
+            &ws,
+            "UNIQUE_AXIOM_SHOULD_NOT_INJECT_ON_TAMPER",
+            Some("h12-session"),
+            None,
+        );
+        match deduped {
+            StatelessFallbackOutcome::Emit(out) => {
+                assert!(out.contains(STATELESS_POLICY_TAMPER_BANNER), "{out}");
+                assert!(!out.contains("UNIQUE_AXIOM_SHOULD_NOT_INJECT_ON_TAMPER"));
+            }
+            other => panic!("expected Emit(tamper alert), got {other:?}"),
+        }
 
         let _ = fs::remove_dir_all(&tmp);
     }

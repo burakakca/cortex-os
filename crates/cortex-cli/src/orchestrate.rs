@@ -248,7 +248,8 @@ pub(crate) fn quarantine_subagent_candidates(
     let snap = parent_dir.join("snapshot.bin");
     let snap_key = parent_dir.join("snapshot.key");
 
-    let engine = cortex_core::CortexEngine::open(
+    let engine = crate::serve::CortexCoreBackend::open_daemon_engine(
+        cortex_home,
         &db_path,
         Some(&code_db),
         Some(&snap),
@@ -295,7 +296,7 @@ pub(crate) fn quarantine_subagent_candidates(
         let existing_opt = engine
             .cortex_pool()
             .acquire()
-            .and_then(|conn| cortex_core::db::get_node_by_uid(&conn, &cand_uid));
+            .and_then(|conn| cortex_core::db::get_node_by_namespace_and_uid(&conn, &ns, &cand_uid));
         if let Ok(Some(existing)) = existing_opt {
             let _ = engine.corroborate_reinforce_counter(Some(origin_trace_id), &existing.uid);
             uids.push(existing.uid);

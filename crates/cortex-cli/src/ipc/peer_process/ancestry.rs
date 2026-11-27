@@ -1,212 +1,308 @@
-//! OS peer process and ancestor environment inspection for `CORTEX_ORIGIN_TRACE_ID` (`#15`).
+//! Layered OS peer process and ancestor inspection for `CORTEX_ORIGIN_TRACE_ID` (`#15`, `C2`).
+//!
+//! Security guarantees (`ADR-0005`, `AX-002`):
+//! - Walks up to `MAX_PEER_ANCESTOR_HOPS` (`8`) ancestors, inspecting environment variables at
+//!   every same-UID hop for `CORTEX_ORIGIN_TRACE_ID` (`FoundTrace` immediately on detection).
+//! - Direct PID-1 reparenting (`hop == 1`) is ALWAYS `Unverified`.
+//! - Multi-hop PID-1 reparenting (`hop >= 2`) NEVER blindly returns `Clean`: it verifies that the
+//!   ancestor whose `ppid <= 1` is a genuine trusted user session root (`trusted_roots`) AND
+//!   rejects detached `setsid` orphan sessions (`tty_nr == 0`) as well as generic reparented
+//!   shells/interpreters.
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
+
+pub(crate) use super::trusted_roots::{
+    is_systemd_user_root, is_trusted_session_root_with_home, load_admin_trusted_session_roots,
+    OsPlatform,
+};
+#[cfg(test)]
+pub(crate) use super::trusted_roots::load_admin_trusted_session_roots_from;
 
 use crate::ipc::current_euid;
+use cortex_sys::proc::{self, ProcInfo};
 use std::collections::HashSet;
 use std::io;
+use std::path::{Path, PathBuf};
 
 pub const MAX_PEER_ENV_BYTES: usize = 256 * 1024;
 pub const MAX_PEER_ANCESTOR_HOPS: usize = 8;
-const ORIGIN_TRACE_ENV_PREFIX: &[u8] = b"CORTEX_ORIGIN_TRACE_ID=";
+const ORIGIN_TRACE_ENV_KEY: &str = "CORTEX_ORIGIN_TRACE_ID";
 
 /// Outcome of OS-level inspection of a peer process and its ancestor tree for `CORTEX_ORIGIN_TRACE_ID`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PeerTraceInspection {
     /// Non-empty `CORTEX_ORIGIN_TRACE_ID` detected in peer or an ancestor process environment.
     FoundTrace(String),
-    /// Peer process environment was verified and no `CORTEX_ORIGIN_TRACE_ID` was found.
+    /// Peer process environment and ancestry were verified clean.
     Clean,
-    /// OS inspection of peer process failed (fail closed: caller must deny privileged RPCs).
+    /// OS inspection failed or reached an untrusted/reparented/orphan boundary (fail closed).
     Unverified(String),
 }
 
-/// Extract non-empty trimmed `CORTEX_ORIGIN_TRACE_ID` from NUL-delimited `KEY=VALUE` env bytes.
-pub(crate) fn extract_origin_trace_from_nul_env(raw: &[u8]) -> Option<String> {
-    for entry in raw.split(|&b| b == 0) {
-        if let Some(val_bytes) = entry.strip_prefix(ORIGIN_TRACE_ENV_PREFIX) {
-            let trimmed = String::from_utf8_lossy(val_bytes).trim().to_string();
+pub(crate) trait ProcInspector {
+    fn read_info(&mut self, pid: u32) -> io::Result<ProcInfo>;
+    fn read_origin_trace(&mut self, pid: u32) -> io::Result<Option<String>>;
+}
+
+struct LiveOsInspector;
+
+impl ProcInspector for LiveOsInspector {
+    fn read_info(&mut self, pid: u32) -> io::Result<ProcInfo> {
+        proc::read_proc_info(pid)
+    }
+
+    fn read_origin_trace(&mut self, pid: u32) -> io::Result<Option<String>> {
+        let env = proc::read_proc_environ(pid, MAX_PEER_ENV_BYTES)?;
+        Ok(extract_origin_trace_from_pairs(&env))
+    }
+}
+
+/// Extract non-empty trimmed `CORTEX_ORIGIN_TRACE_ID` from parsed `(key, value)` pairs.
+pub(crate) fn extract_origin_trace_from_pairs(pairs: &[(String, String)]) -> Option<String> {
+    for (k, v) in pairs {
+        if k == ORIGIN_TRACE_ENV_KEY {
+            let trimmed = v.trim();
             if !trimmed.is_empty() {
-                return Some(trimmed);
+                return Some(trimmed.to_string());
             }
         }
     }
     None
 }
 
-/// Parse macOS `KERN_PROCARGS2` buffer (`argc: i32`, `exec_path\0+`, `argv[0..argc]\0`, `envp\0`).
+/// Extract non-empty trimmed `CORTEX_ORIGIN_TRACE_ID` from NUL-delimited `KEY=VALUE` env bytes.
+#[cfg(test)]
+pub(crate) fn extract_origin_trace_from_nul_env(raw: &[u8]) -> Option<String> {
+    let pairs = proc::parse_nul_delimited_environ(raw);
+    extract_origin_trace_from_pairs(&pairs)
+}
+
+/// Parse macOS `KERN_PROCARGS2` buffer and extract `CORTEX_ORIGIN_TRACE_ID`.
+#[cfg(test)]
 pub(crate) fn parse_macos_procargs2_origin_trace(buf: &[u8]) -> Result<Option<String>, String> {
-    if buf.len() < 4 {
-        return Err("KERN_PROCARGS2 buffer shorter than 4 bytes".to_string());
-    }
-    let argc = i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]);
-    if !(0..=100_000).contains(&argc) {
-        return Err(format!("invalid KERN_PROCARGS2 argc={argc}"));
-    }
-    let mut pos = 4usize;
-    while pos < buf.len() && buf[pos] != 0 {
-        pos += 1;
-    }
-    while pos < buf.len() && buf[pos] == 0 {
-        pos += 1;
-    }
-    for _ in 0..argc {
-        if pos >= buf.len() {
-            return Ok(None);
-        }
-        while pos < buf.len() && buf[pos] != 0 {
-            pos += 1;
-        }
-        if pos < buf.len() {
-            pos += 1;
-        }
-    }
-    while pos < buf.len() && buf[pos] == 0 {
-        pos += 1;
-    }
-    if pos >= buf.len() {
-        return Ok(None);
-    }
-    Ok(extract_origin_trace_from_nul_env(&buf[pos..]))
+    let pairs = proc::parse_macos_procargs2_environ(buf)?;
+    Ok(extract_origin_trace_from_pairs(&pairs))
 }
 
-/// Parse parent PID from Linux `/proc/<pid>/stat` content safely (handling parens in `comm`).
-#[cfg(any(target_os = "linux", test))]
+/// Parse parent PID from Linux `/proc/<pid>/stat` content safely.
+#[cfg(test)]
 pub(crate) fn parse_linux_proc_stat_ppid(stat_content: &str) -> Option<u32> {
-    let close_paren = stat_content.rfind(')')?;
-    let after = stat_content.get(close_paren + 1..)?.trim_start();
-    let mut fields = after.split_ascii_whitespace();
-    let _state = fields.next()?;
-    fields.next()?.parse::<u32>().ok()
+    proc::parse_linux_proc_stat(stat_content).map(|s| s.ppid)
 }
 
-#[cfg(target_os = "macos")]
-pub(crate) fn read_macos_proc_info(pid: u32) -> io::Result<(u32, u32)> {
-    let pid_i32 = i32::try_from(pid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PID exceeds pid_t range"))?;
-    // SAFETY: `proc_bsdshortinfo` is plain-old-data; zeroed initialization is valid.
-    let mut info: libc::proc_bsdshortinfo = unsafe { std::mem::zeroed() };
-    let buf_size = std::mem::size_of::<libc::proc_bsdshortinfo>() as libc::c_int;
-    // SAFETY: `proc_pidinfo` writes at most `buf_size` bytes into `info` for `PROC_PIDT_SHORTBSDINFO`.
-    let rc = unsafe {
-        libc::proc_pidinfo(
-            pid_i32,
-            libc::PROC_PIDT_SHORTBSDINFO,
-            0,
-            (&mut info as *mut libc::proc_bsdshortinfo).cast::<libc::c_void>(),
-            buf_size,
-        )
-    };
-    if rc <= 0 || rc < buf_size {
-        let err = io::Error::last_os_error();
-        return Err(if matches!(err.raw_os_error(), Some(0) | Some(libc::ESRCH)) {
-            io::Error::new(io::ErrorKind::NotFound, "process not found in proc_pidinfo")
-        } else {
-            err
-        });
-    }
-    let owner_uid = if info.pbsi_uid == 0 || info.pbsi_svuid == 0 {
-        0
-    } else {
-        info.pbsi_uid
-    };
-    Ok((info.pbsi_ppid, owner_uid))
+fn is_detached_setsid_session(info: &ProcInfo) -> bool {
+    info.sid != 0 && info.pid == info.sid && !info.has_controlling_tty
 }
 
-#[cfg(target_os = "macos")]
-fn read_macos_procargs2_env(pid: u32) -> io::Result<Option<String>> {
-    let pid_i32 = i32::try_from(pid)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "PID exceeds pid_t range"))?;
-    let mut mib: [libc::c_int; 3] = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid_i32];
-    let mut size: libc::size_t = 0;
-    // SAFETY: Querying required buffer size via `sysctl` with `oldp = NULL` writes only to `size`.
-    let rc = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            std::ptr::null_mut(),
-            &mut size,
-            std::ptr::null_mut(),
-            0,
-        )
-    };
-    if rc != 0 {
-        return Err(io::Error::last_os_error());
+fn verify_pid1_root_chain(
+    chain: &[ProcInfo],
+    hop: usize,
+    expected_uid: u32,
+    platform: OsPlatform,
+    extra_trusted_roots: &[String],
+    home_dir: Option<&Path>,
+) -> PeerTraceInspection {
+    if hop <= 1 || chain.len() < 2 {
+        return PeerTraceInspection::Unverified(
+            "peer process reparented to PID 1 (unverifiable ancestry)".to_string(),
+        );
     }
-    if size == 0 || size > MAX_PEER_ENV_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("KERN_PROCARGS2 size {size} out of bounds (max {MAX_PEER_ENV_BYTES})"),
+
+    let peer = &chain[0];
+    let parent = &chain[1];
+    let root_ancestor = chain.last().expect("chain.len() >= 2");
+
+    // Explicitly reject detached `setsid()` orphan sessions (`tty_nr == 0`) reparented to PID 1.
+    if (is_detached_setsid_session(peer) || is_detached_setsid_session(parent))
+        && parent.ppid <= 1
+        && !is_trusted_session_root_with_home(
+            parent,
+            expected_uid,
+            platform,
+            extra_trusted_roots,
+            home_dir,
+        )
+    {
+        return PeerTraceInspection::Unverified(format!(
+            "detached orphan session reparented to PID 1 (peer={}, parent={})",
+            peer.pid, parent.pid
         ));
     }
-    let mut buf = vec![0u8; size];
-    let mut out_size = size;
-    // SAFETY: `buf` has length `out_size`; `sysctl` writes at most `out_size` bytes into `buf`.
-    let rc2 = unsafe {
-        libc::sysctl(
-            mib.as_mut_ptr(),
-            mib.len() as libc::c_uint,
-            buf.as_mut_ptr().cast::<libc::c_void>(),
-            &mut out_size,
-            std::ptr::null_mut(),
-            0,
+
+    if is_detached_setsid_session(root_ancestor)
+        && !is_trusted_session_root_with_home(
+            root_ancestor,
+            expected_uid,
+            platform,
+            extra_trusted_roots,
+            home_dir,
         )
-    };
-    if rc2 != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    buf.truncate(out_size);
-    parse_macos_procargs2_origin_trace(&buf)
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))
-}
-
-#[cfg(target_os = "linux")]
-fn read_linux_proc_environ(pid: u32) -> io::Result<Option<String>> {
-    use std::fs::OpenOptions;
-    use std::io::Read;
-    use std::os::unix::fs::OpenOptionsExt;
-
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(format!("/proc/{pid}/environ"))?;
-    let mut buf = Vec::with_capacity(4096);
-    (&mut file)
-        .take((MAX_PEER_ENV_BYTES + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_PEER_ENV_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "/proc environ exceeded 256 KiB cap",
+    {
+        return PeerTraceInspection::Unverified(format!(
+            "detached orphan session at PID-1 ancestor PID {} (exe={:?})",
+            root_ancestor.pid, root_ancestor.exe_path
         ));
     }
-    Ok(extract_origin_trace_from_nul_env(&buf))
+
+    if !is_trusted_session_root_with_home(
+        root_ancestor,
+        expected_uid,
+        platform,
+        extra_trusted_roots,
+        home_dir,
+    ) {
+        return PeerTraceInspection::Unverified(format!(
+            "untrusted PID-1 ancestor PID {} (exe={:?}, comm={:?}) at hop {}",
+            root_ancestor.pid,
+            root_ancestor.exe_path,
+            root_ancestor.comm,
+            hop - 1
+        ));
+    }
+
+    // Linux `systemd --user` runs with `PR_SET_CHILD_SUBREAPER`; any orphaned process reparents
+    // to `systemd --user`, so we MUST unconditionally require its direct child in the chain to be
+    // a verified trusted session root (never allowing untrusted shells/interpreters merely because
+    // `setsid` was skipped or a PTY was allocated).
+    if platform == OsPlatform::Linux && is_systemd_user_root(root_ancestor) {
+        if chain.len() == 2 {
+            return PeerTraceInspection::Unverified(
+                "peer process directly reparented to systemd --user".to_string(),
+            );
+        }
+        let child_under_systemd = &chain[chain.len() - 2];
+        if !is_trusted_session_root_with_home(
+            child_under_systemd,
+            expected_uid,
+            platform,
+            extra_trusted_roots,
+            home_dir,
+        ) {
+            return PeerTraceInspection::Unverified(format!(
+                "untrusted child PID {} (exe={:?}, comm={:?}) under systemd --user",
+                child_under_systemd.pid, child_under_systemd.exe_path, child_under_systemd.comm
+            ));
+        }
+    }
+
+    let root_has_session_or_tty = root_ancestor.uid == 0
+        || (root_ancestor.sid != 0 && root_ancestor.pid == root_ancestor.sid)
+        || (root_ancestor.pgid != 0 && root_ancestor.pid == root_ancestor.pgid)
+        || root_ancestor.has_controlling_tty
+        || chain.iter().any(|p| p.has_controlling_tty);
+    if !root_has_session_or_tty {
+        return PeerTraceInspection::Unverified(format!(
+            "PID-1 session root PID {} lacks session leadership and controlling TTY",
+            root_ancestor.pid
+        ));
+    }
+
+    PeerTraceInspection::Clean
 }
 
-#[cfg(target_os = "linux")]
-fn read_linux_proc_info(pid: u32) -> io::Result<(u32, u32)> {
-    use std::fs::{self, OpenOptions};
-    use std::io::Read;
-    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-
-    let dir_meta = fs::symlink_metadata(format!("/proc/{pid}"))?;
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(format!("/proc/{pid}/stat"))?;
-    let mut raw = String::new();
-    (&mut file).take(4096).read_to_string(&mut raw)?;
-    let ppid = parse_linux_proc_stat_ppid(&raw)
-        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "malformed /proc stat"))?;
-    Ok((ppid, dir_meta.uid()))
+pub(crate) fn inspect_ancestry_with<I: ProcInspector>(
+    peer_pid: u32,
+    daemon_pid: u32,
+    expected_uid: u32,
+    platform: OsPlatform,
+    extra_trusted_roots: &[String],
+    inspector: &mut I,
+) -> PeerTraceInspection {
+    let home = std::env::var_os("HOME").map(PathBuf::from);
+    inspect_ancestry_with_home(
+        peer_pid,
+        daemon_pid,
+        expected_uid,
+        platform,
+        extra_trusted_roots,
+        home.as_deref(),
+        inspector,
+    )
 }
 
-/// Inspect OS process environment of `peer_pid` and up to `MAX_PEER_ANCESTOR_HOPS` (`8`) ancestor
-/// processes for a non-empty `CORTEX_ORIGIN_TRACE_ID` (`#15`).
-pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
+pub(crate) fn inspect_ancestry_with_home<I: ProcInspector>(
+    peer_pid: u32,
+    daemon_pid: u32,
+    expected_uid: u32,
+    platform: OsPlatform,
+    extra_trusted_roots: &[String],
+    home_dir: Option<&Path>,
+    inspector: &mut I,
+) -> PeerTraceInspection {
     if peer_pid <= 1 || peer_pid > i32::MAX as u32 {
         return PeerTraceInspection::Unverified(format!("invalid peer PID {peer_pid}"));
     }
+
+    let mut seen = HashSet::new();
+    let mut chain: Vec<ProcInfo> = Vec::with_capacity(MAX_PEER_ANCESTOR_HOPS + 1);
+    let mut cur_pid = peer_pid;
+
+    for hop in 0..=MAX_PEER_ANCESTOR_HOPS {
+        if cur_pid <= 1 {
+            return verify_pid1_root_chain(
+                &chain,
+                hop,
+                expected_uid,
+                platform,
+                extra_trusted_roots,
+                home_dir,
+            );
+        }
+        if !seen.insert(cur_pid) {
+            return PeerTraceInspection::Unverified(format!(
+                "process ancestry cycle at PID {cur_pid}"
+            ));
+        }
+        if hop > 0 && cur_pid == daemon_pid {
+            return PeerTraceInspection::Clean;
+        }
+
+        let info = match inspector.read_info(cur_pid) {
+            Ok(info) => info,
+            Err(e) => {
+                return PeerTraceInspection::Unverified(format!(
+                    "failed inspecting PID {cur_pid} at hop {hop}: {e}"
+                ));
+            }
+        };
+
+        if hop > 0 && expected_uid != 0 && info.uid != expected_uid {
+            if info.uid == 0 {
+                return PeerTraceInspection::Clean;
+            }
+            return PeerTraceInspection::Unverified(format!(
+                "unexpected foreign UID {} at PID {cur_pid} hop {hop}",
+                info.uid
+            ));
+        }
+
+        match inspector.read_origin_trace(cur_pid) {
+            Ok(Some(trace)) => return PeerTraceInspection::FoundTrace(trace),
+            Ok(None) => {}
+            Err(e) => {
+                return PeerTraceInspection::Unverified(format!(
+                    "failed reading PID {cur_pid} environment at hop {hop}: {e}"
+                ));
+            }
+        }
+
+        let next_pid = info.ppid;
+        chain.push(info);
+        cur_pid = next_pid;
+    }
+
+    PeerTraceInspection::Unverified(format!(
+        "process ancestry exceeded {MAX_PEER_ANCESTOR_HOPS} hops without reaching verified root"
+    ))
+}
+
+/// Inspect OS process environment and layered ancestry of `peer_pid` up to
+/// `MAX_PEER_ANCESTOR_HOPS` (`8`) ancestors for `CORTEX_ORIGIN_TRACE_ID` (`#15`, `C2`).
+pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
+    #[cfg(target_os = "macos")]
+    let platform = OsPlatform::MacOs;
+    #[cfg(target_os = "linux")]
+    let platform = OsPlatform::Linux;
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = peer_pid;
@@ -214,80 +310,23 @@ pub fn inspect_peer_process_origin_trace(peer_pid: u32) -> PeerTraceInspection {
     }
     #[cfg(any(target_os = "macos", target_os = "linux"))]
     {
-        let daemon_pid = std::process::id();
-        let expected_uid = current_euid();
-        let mut seen = HashSet::new();
-        let mut cur_pid = peer_pid;
-        let mut reached_verified_root = false;
-
-        for hop in 0..=MAX_PEER_ANCESTOR_HOPS {
-            if cur_pid <= 1 {
-                if hop == 1 {
-                    return PeerTraceInspection::Unverified(
-                        "peer process reparented to PID 1 (unverifiable ancestry)".to_string(),
-                    );
-                }
-                reached_verified_root = true;
-                break;
-            }
-            if !seen.insert(cur_pid) {
-                return PeerTraceInspection::Unverified(format!(
-                    "process ancestry cycle at PID {cur_pid}"
-                ));
-            }
-            if hop > 0 && cur_pid == daemon_pid {
-                reached_verified_root = true;
-                break;
-            }
-
-            #[cfg(target_os = "macos")]
-            let info_res = read_macos_proc_info(cur_pid);
-            #[cfg(target_os = "linux")]
-            let info_res = read_linux_proc_info(cur_pid);
-
-            let (ppid, uid) = match info_res {
-                Ok(pair) => pair,
-                Err(e) => {
-                    return PeerTraceInspection::Unverified(format!(
-                        "failed inspecting PID {cur_pid} at hop {hop}: {e}"
-                    ));
-                }
-            };
-            if hop > 0 && expected_uid != 0 && uid != expected_uid {
-                reached_verified_root = true;
-                break;
-            }
-
-            #[cfg(target_os = "macos")]
-            let env_res = read_macos_procargs2_env(cur_pid);
-            #[cfg(target_os = "linux")]
-            let env_res = read_linux_proc_environ(cur_pid);
-
-            match env_res {
-                Ok(Some(trace)) => return PeerTraceInspection::FoundTrace(trace),
-                Ok(None) => {}
-                Err(e) => {
-                    return PeerTraceInspection::Unverified(format!(
-                        "failed reading PID {cur_pid} environment at hop {hop}: {e}"
-                    ));
-                }
-            }
-            cur_pid = ppid;
-        }
-        if reached_verified_root {
-            PeerTraceInspection::Clean
-        } else {
-            PeerTraceInspection::Unverified(format!(
-                "process ancestry exceeded {MAX_PEER_ANCESTOR_HOPS} hops without reaching verified root"
-            ))
-        }
+        let extra_roots = load_admin_trusted_session_roots();
+        let mut inspector = LiveOsInspector;
+        inspect_ancestry_with(
+            peer_pid,
+            std::process::id(),
+            current_euid(),
+            platform,
+            &extra_roots,
+            &mut inspector,
+        )
     }
 }
 
 /// Inspect the current process and its OS ancestors, preserving `Unverified` failures so callers
 /// never fail open on 9-hop chains, PID-1 reparenting, or `> 256 KiB` ancestor environments.
 pub fn inspect_current_process_quarantine() -> PeerTraceInspection {
-    if let Some(val) = std::env::var_os("CORTEX_ORIGIN_TRACE_ID") {
+    if let Some(val) = std::env::var_os(ORIGIN_TRACE_ENV_KEY) {
         let trimmed = val.to_string_lossy().trim().to_string();
         if !trimmed.is_empty() {
             return PeerTraceInspection::FoundTrace(trimmed);
@@ -296,9 +335,9 @@ pub fn inspect_current_process_quarantine() -> PeerTraceInspection {
     inspect_peer_process_origin_trace(std::process::id())
 }
 
-/// Shared fail-closed subagent quarantine check (`#2`, `#25`, `#30`).
+/// Shared fail-closed subagent quarantine check (`#2`, `#25`, `#30`, `C2`).
 /// Returns `Ok(())` ONLY when `CORTEX_ORIGIN_TRACE_ID` is absent in the current process and
-/// verified absent across its OS process ancestry.
+/// verified absent across a trusted OS process ancestry.
 pub fn ensure_human_non_subagent_process(cmd_label: &str) -> Result<(), String> {
     match inspect_current_process_quarantine() {
         PeerTraceInspection::Clean => Ok(()),

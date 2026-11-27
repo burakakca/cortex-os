@@ -5,9 +5,10 @@
 
 use super::embedded_profiles::{EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_PROFILE};
 use crate::ipc::current_euid;
+use cortex_core::fs_safe::read_bytes_nofollow;
 use cortex_core::ipc_auth::constant_time_eq;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
@@ -35,26 +36,13 @@ pub(crate) fn remove_tree_nofollow(target: &Path) -> io::Result<()> {
 }
 
 pub(crate) fn read_nofollow_bytes_exact_cap(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut f = opts.open(path)?;
-    let m = f.metadata()?;
-    if !m.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing non-regular file",
-        ));
-    }
-    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
-    (&mut f).take((max_bytes as u64) + 1).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "file exceeds expected cap",
-        ));
-    }
-    Ok(buf)
+    read_bytes_nofollow(path, max_bytes).map_err(|e| {
+        if e.to_string().contains("non-regular") {
+            io::Error::new(io::ErrorKind::PermissionDenied, e.to_string())
+        } else {
+            e
+        }
+    })
 }
 
 /// Materialize `BLAKE3`-verified `0600`/`0700` `O_NOFOLLOW` copies of the embedded macOS Seatbelt

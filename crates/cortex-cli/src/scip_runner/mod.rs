@@ -1,6 +1,6 @@
 //! Daemon-mediated secret-protected SCIP OS sandbox runner (`AC-04.2`, `MP-V33-04`, `#34`, `#70`).
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 mod assets;
 mod coordinator;

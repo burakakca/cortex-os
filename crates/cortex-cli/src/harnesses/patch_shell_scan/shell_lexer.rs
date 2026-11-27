@@ -20,19 +20,28 @@ pub(crate) struct GroupEdge {
     pub(crate) piped_to_pipe_group: Option<usize>, pub(crate) piped_from_pipe_group: Option<usize>,
 }
 
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ProcSubstEdge {
+    pub(crate) start_cmd_idx: usize,
+    pub(crate) end_cmd_idx: usize,
+    pub(crate) outer_cmd_idx: usize,
+    pub(crate) is_output: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct ShellWord {
     pub(crate) assembled: String, pub(crate) raw: String, pub(crate) is_cmd_pos: bool,
     pub(crate) is_redir_target: bool, pub(crate) is_herestring_operand: bool, pub(crate) is_fd_dup: bool,
     pub(crate) is_env_assign: bool, pub(crate) has_unquoted_brace: bool, pub(crate) has_unquoted_glob: bool,
     pub(crate) cmd_idx: usize, pub(crate) pipe_group: usize, pub(crate) nested_cmds: Vec<String>,
-    pub(crate) had_cmd_subst: bool,
+    pub(crate) had_cmd_subst: bool, pub(crate) in_proc_subst: bool, pub(crate) has_proc_subst_arg: bool,
 }
 
 #[derive(Debug, Clone)]
 pub(crate) struct ParsedShell {
     pub(crate) words: Vec<ShellWord>, pub(crate) heredoc_bodies: Vec<HeredocBody>,
     pub(crate) shadowed_cmds: Vec<String>, pub(crate) group_edges: Vec<GroupEdge>,
+    pub(crate) proc_subst_edges: Vec<ProcSubstEdge>,
     pub(crate) unclosed_quote: bool, pub(crate) undecodable_ansi_c: bool,
 }
 
@@ -43,20 +52,40 @@ enum GroupKind {
     If,
     Loop,
     Case,
+    ProcSubstInput,
+    ProcSubstOutput,
+}
+
+struct ProcSubstFrame {
+    is_output: bool,
+    start_cmd_idx: usize,
+    outer_cmd_idx: usize,
+    outer_pipe_group: usize,
+    outer_at_cmd_start: bool,
+    outer_after_cmd_wrapper: bool,
+    outer_active_wrapper: Option<String>,
+    outer_wrapper_expect_opt_arg: bool,
+    outer_wrapper_expect_pos: bool,
+    outer_expect_func_name: bool,
+    outer_cur_cmd_base: Option<String>,
+    outer_after_pipe: bool,
+    buffered_words: Vec<ShellWord>,
 }
 
 #[derive(Default)]
 struct ShellLexer {
-    out: Vec<ShellWord>, heredoc_bodies: Vec<HeredocBody>,
+    out: Vec<ShellWord>, deferred_words: Vec<ShellWord>, heredoc_bodies: Vec<HeredocBody>,
     pending_heredocs: VecDeque<(usize, String, bool, bool)>, expect_heredoc_delim: Option<(usize, bool)>,
     shadowed_cmds: Vec<String>, group_stack: Vec<(GroupKind, usize, Option<usize>)>, group_edges: Vec<GroupEdge>,
+    proc_subst_stack: Vec<ProcSubstFrame>, proc_subst_edges: Vec<ProcSubstEdge>,
     last_closed_groups: Vec<usize>, assembled: String, raw: String, nested_cmds: Vec<String>,
-    had_cmd_subst: bool, word_had_quotes: bool, has_unquoted_brace: bool, has_unquoted_glob: bool,
-    in_word: bool, at_cmd_start: bool, after_cmd_wrapper: bool, active_wrapper: Option<String>,
-    wrapper_expect_opt_arg: bool, wrapper_expect_pos: bool, expect_func_name: bool,
-    cur_cmd_base: Option<String>, next_is_redir: bool, next_is_herestring: bool,
-    next_is_fd_dup_cand: bool, after_pipe: bool, cmd_idx: usize, pipe_group: usize,
-    env_eq_valid: bool, has_unquoted_env_assign: bool, unclosed_quote: bool, undecodable_ansi_c: bool,
+    had_cmd_subst: bool, has_proc_subst_arg: bool, word_had_quotes: bool, has_unquoted_brace: bool,
+    has_unquoted_glob: bool, in_word: bool, at_cmd_start: bool, after_cmd_wrapper: bool,
+    active_wrapper: Option<String>, wrapper_expect_opt_arg: bool, wrapper_expect_pos: bool,
+    expect_func_name: bool, cur_cmd_base: Option<String>, next_is_redir: bool, next_is_herestring: bool,
+    next_is_fd_dup_cand: bool, after_pipe: bool, cmd_idx: usize, max_cmd_idx: usize, pipe_group: usize,
+    max_pipe_group: usize, env_eq_valid: bool, has_unquoted_env_assign: bool, unclosed_quote: bool,
+    undecodable_ansi_c: bool,
 }
 
 impl ShellLexer {
@@ -67,12 +96,120 @@ impl ShellLexer {
         if !low.is_empty() && !self.shadowed_cmds.iter().any(|s| s == &low) { self.shadowed_cmds.push(low); }
     }
 
+    fn push_word(&mut self, word: ShellWord) {
+        if let Some(frame) = self.proc_subst_stack.last_mut() {
+            frame.buffered_words.push(word);
+        } else {
+            self.out.push(word);
+        }
+    }
+
+    fn last_emitted_word(&self) -> Option<&ShellWord> {
+        if let Some(frame) = self.proc_subst_stack.last() {
+            frame.buffered_words.last()
+        } else {
+            self.out.last()
+        }
+    }
+
     fn start_next_cmd(&mut self, new_pg: bool) {
         self.at_cmd_start = true; self.after_cmd_wrapper = false; self.active_wrapper = None;
         self.wrapper_expect_opt_arg = false; self.wrapper_expect_pos = false; self.expect_func_name = false;
         self.cur_cmd_base = None; self.next_is_redir = false; self.next_is_herestring = false;
-        self.next_is_fd_dup_cand = false; self.cmd_idx += 1;
-        if new_pg { self.pipe_group += 1; }
+        self.next_is_fd_dup_cand = false;
+        self.max_cmd_idx += 1;
+        self.cmd_idx = self.max_cmd_idx;
+        if new_pg {
+            self.max_pipe_group += 1;
+            self.pipe_group = self.max_pipe_group;
+        }
+    }
+
+    fn enter_proc_subst(&mut self, is_output: bool) {
+        if self.in_word {
+            self.has_proc_subst_arg = true;
+            self.flush();
+        } else {
+            let is_redir_target = std::mem::take(&mut self.next_is_redir);
+            self.next_is_herestring = false;
+            self.next_is_fd_dup_cand = false;
+            let marker = if is_output { ">(...)" } else { "<(...)" };
+            let in_ps = !self.proc_subst_stack.is_empty();
+            self.push_word(ShellWord {
+                assembled: marker.to_string(),
+                raw: marker.to_string(),
+                is_cmd_pos: false,
+                is_redir_target,
+                is_herestring_operand: false,
+                is_fd_dup: false,
+                is_env_assign: false,
+                has_unquoted_brace: false,
+                has_unquoted_glob: false,
+                cmd_idx: self.cmd_idx,
+                pipe_group: self.pipe_group,
+                nested_cmds: Vec::new(),
+                had_cmd_subst: false,
+                in_proc_subst: in_ps,
+                has_proc_subst_arg: true,
+            });
+        }
+        let frame = ProcSubstFrame {
+            is_output,
+            start_cmd_idx: 0,
+            outer_cmd_idx: self.cmd_idx,
+            outer_pipe_group: self.pipe_group,
+            outer_at_cmd_start: self.at_cmd_start,
+            outer_after_cmd_wrapper: self.after_cmd_wrapper,
+            outer_active_wrapper: self.active_wrapper.clone(),
+            outer_wrapper_expect_opt_arg: self.wrapper_expect_opt_arg,
+            outer_wrapper_expect_pos: self.wrapper_expect_pos,
+            outer_expect_func_name: self.expect_func_name,
+            outer_cur_cmd_base: self.cur_cmd_base.clone(),
+            outer_after_pipe: self.after_pipe,
+            buffered_words: Vec::new(),
+        };
+        self.after_pipe = false;
+        self.start_next_cmd(true);
+        let start_cmd_idx = self.cmd_idx;
+        let mut frame = frame;
+        frame.start_cmd_idx = start_cmd_idx;
+        self.proc_subst_stack.push(frame);
+        let kind = if is_output { GroupKind::ProcSubstOutput } else { GroupKind::ProcSubstInput };
+        self.group_stack.push((kind, start_cmd_idx, None));
+    }
+
+    fn close_proc_subst(&mut self) -> bool {
+        if !matches!(
+            self.group_stack.last(),
+            Some((GroupKind::ProcSubstInput | GroupKind::ProcSubstOutput, _, _))
+        ) {
+            return false;
+        }
+        let _ = self.group_stack.pop();
+        let Some(frame) = self.proc_subst_stack.pop() else {
+            return false;
+        };
+        self.proc_subst_edges.push(ProcSubstEdge {
+            start_cmd_idx: frame.start_cmd_idx,
+            end_cmd_idx: self.max_cmd_idx,
+            outer_cmd_idx: frame.outer_cmd_idx,
+            is_output: frame.is_output,
+        });
+        self.deferred_words.extend(frame.buffered_words);
+        self.cmd_idx = frame.outer_cmd_idx;
+        self.pipe_group = frame.outer_pipe_group;
+        self.at_cmd_start = frame.outer_at_cmd_start;
+        self.after_cmd_wrapper = frame.outer_after_cmd_wrapper;
+        self.active_wrapper = frame.outer_active_wrapper;
+        self.wrapper_expect_opt_arg = frame.outer_wrapper_expect_opt_arg;
+        self.wrapper_expect_pos = frame.outer_wrapper_expect_pos;
+        self.expect_func_name = frame.outer_expect_func_name;
+        self.cur_cmd_base = frame.outer_cur_cmd_base;
+        self.after_pipe = frame.outer_after_pipe;
+        self.next_is_redir = false;
+        self.next_is_herestring = false;
+        self.next_is_fd_dup_cand = false;
+        true
     }
 
     fn break_chain(&mut self) {
@@ -112,6 +249,7 @@ impl ShellLexer {
         let (assembled, raw) = (std::mem::take(&mut self.assembled), std::mem::take(&mut self.raw));
         let mut nested_cmds = std::mem::take(&mut self.nested_cmds);
         let had_cmd_subst = std::mem::take(&mut self.had_cmd_subst);
+        let has_proc_subst_arg = std::mem::take(&mut self.has_proc_subst_arg);
         let word_had_quotes = std::mem::take(&mut self.word_had_quotes);
         let has_unquoted_brace = std::mem::take(&mut self.has_unquoted_brace);
         let has_unquoted_glob = std::mem::take(&mut self.has_unquoted_glob);
@@ -174,7 +312,7 @@ impl ShellLexer {
                 let is_wrap = is_command_wrapper(&base);
                 self.at_cmd_start = is_wrap; self.after_cmd_wrapper = is_wrap;
                 self.wrapper_expect_opt_arg = false;
-                self.wrapper_expect_pos = matches!(base.as_str(), "timeout" | "gtimeout" | "flock" | "taskset" | "script");
+                self.wrapper_expect_pos = matches!(base.as_str(), "timeout" | "gtimeout" | "flock" | "taskset" | "script" | "chrt");
                 self.active_wrapper = is_wrap.then(|| base.clone());
             }
             self.cur_cmd_base = Some(base);
@@ -187,10 +325,12 @@ impl ShellLexer {
         }
         let is_find_exec = !is_cmd_pos && !is_redir_target && self.cur_cmd_base.as_deref() == Some("find")
             && matches!(assembled.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir");
-        self.out.push(ShellWord {
+        let in_proc_subst = !self.proc_subst_stack.is_empty();
+        self.push_word(ShellWord {
             assembled, raw, is_cmd_pos, is_redir_target, is_herestring_operand, is_fd_dup,
             is_env_assign, has_unquoted_brace, has_unquoted_glob, cmd_idx: self.cmd_idx,
-            pipe_group: self.pipe_group, nested_cmds, had_cmd_subst,
+            pipe_group: self.pipe_group, nested_cmds, had_cmd_subst, in_proc_subst,
+            has_proc_subst_arg,
         });
         if let Some(kind) = compound_close {
             self.close_group(kind, false);
@@ -302,7 +442,7 @@ impl ShellLexer {
                     let mut j = i + 1;
                     while j < chars.len() && matches!(chars[j], ' ' | '\t') { j += 1; }
                     if chars.get(j) == Some(&')') {
-                        if let Some(last) = self.out.last() && last.is_cmd_pos && last.cmd_idx == self.cmd_idx {
+                        if let Some(last) = self.last_emitted_word() && last.is_cmd_pos && last.cmd_idx == self.cmd_idx {
                             let name = last.assembled.clone(); self.record_shadowed(&name);
                         }
                         i = j + 1; self.break_chain(); continue;
@@ -317,6 +457,10 @@ impl ShellLexer {
                 matches!(n, ' ' | '\t' | '\n' | ';' | '|' | '&' | '(' | ')' | '<' | '>' | '}')
             })) {
                 self.flush();
+                if ch == ')' && self.close_proc_subst() {
+                    i += 1;
+                    continue;
+                }
                 let kind = if ch == ')' { GroupKind::Paren } else { GroupKind::Brace };
                 self.close_group(kind, true);
                 i += 1;
@@ -325,6 +469,9 @@ impl ShellLexer {
                 if chars.get(i + 1) == Some(&'>') {
                     self.next_is_redir = true; i += if chars.get(i + 2) == Some(&'>') { 3 } else { 2 };
                 } else { i += if chars.get(i + 1) == Some(&'&') { 2 } else { 1 }; self.break_chain(); }
+            } else if matches!(ch, '<' | '>') && chars.get(i + 1) == Some(&'(') {
+                self.enter_proc_subst(ch == '>');
+                i += 2;
             } else if matches!(ch, '<' | '>') { self.scan_redir_op(&chars, &mut i); }
             else if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') { self.scan_arith(&chars, &mut i); }
             else if (ch == '$' && chars.get(i + 1) == Some(&'(')) || ch == '`' { self.scan_cmd_subst(&chars, &mut i, ch == '`', false); }
@@ -362,12 +509,26 @@ impl ShellLexer {
             }
         }
         self.flush();
+        if !self.proc_subst_stack.is_empty() {
+            self.unclosed_quote = true;
+            while let Some(frame) = self.proc_subst_stack.pop() {
+                self.proc_subst_edges.push(ProcSubstEdge {
+                    start_cmd_idx: frame.start_cmd_idx,
+                    end_cmd_idx: self.max_cmd_idx,
+                    outer_cmd_idx: frame.outer_cmd_idx,
+                    is_output: frame.is_output,
+                });
+                self.deferred_words.extend(frame.buffered_words);
+            }
+        }
+        self.out.extend(self.deferred_words);
         if !self.pending_heredocs.is_empty() || self.expect_heredoc_delim.is_some() {
             self.unclosed_quote = true;
         }
         ParsedShell {
             words: self.out, heredoc_bodies: self.heredoc_bodies, shadowed_cmds: self.shadowed_cmds,
-            group_edges: self.group_edges, unclosed_quote: self.unclosed_quote, undecodable_ansi_c: self.undecodable_ansi_c,
+            group_edges: self.group_edges, proc_subst_edges: self.proc_subst_edges,
+            unclosed_quote: self.unclosed_quote, undecodable_ansi_c: self.undecodable_ansi_c,
         }
     }
 }

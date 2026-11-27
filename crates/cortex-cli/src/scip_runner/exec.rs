@@ -22,7 +22,7 @@ const SAFE_SCIP_MACOS_ENV_KEYS: &[&str] = &[
 
 const SAFE_SCIP_LINUX_ENV_KEYS: &[&str] = &[
     "PATH", "USER", "LOGNAME", "TERM", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "CARGO_HOME",
-    "PNPM_HOME", "CORTEX_SCIP_IMAGE",
+    "RUSTUP_HOME", "PNPM_HOME", "CORTEX_SCIP_IMAGE",
 ];
 
 #[derive(Debug, Clone)]
@@ -275,6 +275,7 @@ pub fn execute_linux_sandbox_scip(params: &SandboxExecParams) -> SandboxExecOutc
     cmd.current_dir(&params.dirs.canon_worktree)
         .env("HOME", &params.dirs.canon_home)
         .env("CORTEX_HOME", &canon_cortex_home)
+        .env("ORIG_WORKSPACE_DIR", &params.dirs.canon_workspace)
         .env("TMPDIR", &params.dirs.canon_tmp)
         .env("NODE_OPTIONS", &node_options)
         .env("CI", if params.ci_env_is_true { "true" } else { "false" })
@@ -282,11 +283,12 @@ pub fn execute_linux_sandbox_scip(params: &SandboxExecParams) -> SandboxExecOutc
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
+    // H4: Detach controlling session (`setsid`) to prevent TIOCSTI injection even before `bwrap --new-session`.
     run_command_with_timeout(
         cmd,
         params.timeout,
         node_options,
         params.dirs.scip_output_path.clone(),
-        false,
+        true,
     )
 }

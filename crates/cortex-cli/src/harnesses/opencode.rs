@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, PreToolUseDecision};
+use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
     serialize_pretty_json, verify_cortex_bin_spec, verify_dir_chain_nofollow,
@@ -122,12 +122,44 @@ function isSafeReadOnlyTool(toolName: string, args: unknown, ws: string): boolea
 export const CortexOsPlugin = async ({{ directory, worktree, client }}: {{ directory?: string; worktree?: string; client?: any }}) => {{
   const ws = directory || worktree || "";
   const lastPromptBySession = new Map<string, string>();
+  const activePathsBySession = new Map<string, string[]>();
   const stopActiveBySession = new Map<string, boolean>();
+  const recordActivePath = (sid: string, raw: unknown) => {{
+    if (typeof raw !== "string") return;
+    const p = raw.trim();
+    if (!p || p.length > 512) return;
+    if (activePathsBySession.size >= 256) activePathsBySession.clear();
+    const list = activePathsBySession.get(sid) ?? [];
+    if (!list.includes(p)) {{
+      list.push(p);
+      if (list.length > 16) list.shift();
+      activePathsBySession.set(sid, list);
+    }}
+  }};
+  const collectPathsFromObj = (sid: string, obj: any) => {{
+    if (!obj || typeof obj !== "object") return;
+    for (const k of ["filePath", "file_path", "path", "target_file", "targetFile"]) {{
+      recordActivePath(sid, obj[k]);
+    }}
+    for (const k of ["active_paths", "activePaths", "open_files", "openFiles", "files"]) {{
+      if (Array.isArray(obj[k])) {{
+        for (const item of obj[k]) {{
+          if (typeof item === "string") recordActivePath(sid, item);
+          else if (item && typeof item === "object") recordActivePath(sid, item.path ?? item.filePath ?? item.file_path);
+        }}
+      }}
+    }}
+  }};
   return {{
     "chat.message": async (input: any, output: any) => {{
       if (output?.message?.role && output.message.role !== "user") return;
       const sid = String(input?.sessionID || output?.message?.sessionID || "");
       const parts = Array.isArray(output?.parts) ? output.parts : [];
+      for (const p of parts) {{
+        if (p && typeof p === "object") {{
+          recordActivePath(sid, p.path ?? p.filePath ?? p.filename);
+        }}
+      }}
       const text = parts
         .filter((p: any) => p && (!p.type || p.type === "text") && typeof p.text === "string")
         .map((p: any) => p.text).join("\n").trim();
@@ -140,7 +172,9 @@ export const CortexOsPlugin = async ({{ directory, worktree, client }}: {{ direc
       const sid = String(input?.sessionID || "");
       const prompt = (lastPromptBySession.get(sid) || input?.prompt || "").trim();
       if (!prompt) return;
-      const reply = invokeCortexHook("pre-invocation", {{ cwd: ws, session_id: sid, prompt }}, 5000);
+      collectPathsFromObj(sid, input);
+      const active_paths = activePathsBySession.get(sid) ?? [];
+      const reply = invokeCortexHook("pre-invocation", {{ cwd: ws, session_id: sid, prompt, active_paths }}, 5000);
       if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0 && Array.isArray(output?.system)) {{
         output.system.push(reply.additionalContext);
       }}
@@ -148,6 +182,8 @@ export const CortexOsPlugin = async ({{ directory, worktree, client }}: {{ direc
     "tool.execute.before": async (input: any, output: any) => {{
       const toolName = input?.tool ?? "";
       const args = output?.args ?? input?.args ?? {{}};
+      const sid = String(input?.sessionID || "");
+      collectPathsFromObj(sid, args);
       if (isSafeReadOnlyTool(toolName, args, ws)) return;
       const reply = invokeCortexHook("pre-tool-use", {{
         cwd: ws,
@@ -155,8 +191,8 @@ export const CortexOsPlugin = async ({{ directory, worktree, client }}: {{ direc
         tool_name: toolName,
         tool_input: args,
       }}, 5000);
-      if (reply.decision === "deny") {{
-        throw new Error(reply.reason || "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS hook-opencode");
+      if (reply?.decision !== "allow") {{
+        throw new Error(reply?.reason || "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS hook-opencode");
       }}
     }},
     event: async ({{ event }}: {{ event: any }}) => {{
@@ -290,7 +326,7 @@ pub fn evaluate_opencode_pre_tool_use(
             "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd`/`worktree` in OpenCode PreToolUse payload. Do NOT attempt workarounds.",
         );
     };
-    evaluate_pre_tool_use_payload(payload, Some(ws), home_dir_opt)
+    evaluate_pre_tool_use_for_harness(HarnessId::OpenCode, payload, Some(ws), home_dir_opt)
 }
 
 pub fn format_opencode_stop_output(stop_hook_active: bool, tier1_violation_count: usize) -> String {

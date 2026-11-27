@@ -2,13 +2,13 @@
 //! direct `0600` bind), kernel peer UID verification (`LOCAL_PEERCRED` / `SO_PEERCRED`),
 //! `ws_cap.token` `O_NOFOLLOW` I/O, and framed newline-delimited JSON transport.
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
-use super::{current_euid, MAX_IPC_FRAME_BYTES, SD_LISTEN_FDS_START};
+use super::{current_euid, MAX_IPC_FRAME_BYTES};
 use serde::{de::DeserializeOwned, Serialize};
 use std::fs;
 use std::io;
-use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+use std::os::fd::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::os::unix::net::UnixDatagram;
 use std::path::Path;
@@ -18,55 +18,7 @@ use tokio::net::{UnixListener, UnixStream};
 /// `SO_PEERCRED` on Linux) and ensure it matches `geteuid()`.
 pub fn verify_peer_uid_raw_fd(fd: RawFd) -> io::Result<u32> {
     let expected_uid = current_euid();
-
-    #[cfg(target_os = "macos")]
-    let peer_uid = {
-        const SOL_LOCAL_LEVEL: libc::c_int = 0;
-        let mut cred: libc::xucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::xucred>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                SOL_LOCAL_LEVEL,
-                libc::LOCAL_PEERCRED,
-                (&mut cred as *mut libc::xucred).cast::<libc::c_void>(),
-                &mut len,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        cred.cr_uid
-    };
-
-    #[cfg(target_os = "linux")]
-    let peer_uid = {
-        let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
-        let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
-        let rc = unsafe {
-            libc::getsockopt(
-                fd,
-                libc::SOL_SOCKET,
-                libc::SO_PEERCRED,
-                (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
-                &mut len,
-            )
-        };
-        if rc != 0 {
-            return Err(io::Error::last_os_error());
-        }
-        cred.uid
-    };
-
-    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
-    let peer_uid = {
-        let _ = fd;
-        return Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "peer credential verification unsupported on this OS",
-        ));
-    };
-
+    let peer_uid = cortex_sys::uds::peer_uid(fd)?;
     if peer_uid != expected_uid {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
@@ -93,66 +45,26 @@ pub fn verify_stream_peer_uid(stream: &UnixStream) -> io::Result<u32> {
     verify_peer_uid_raw_fd(stream.as_raw_fd())
 }
 
-/// Adopt an already-bound listening Unix domain socket FD, validating `S_IFSOCK`, setting
-/// `FD_CLOEXEC` + `O_NONBLOCK`, and wrapping it in `tokio::net::UnixListener`.
-pub fn adopt_inherited_unix_socket_fd(raw_fd: RawFd) -> io::Result<UnixListener> {
-    if raw_fd < 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "negative socket file descriptor",
-        ));
-    }
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(raw_fd, &mut st) } != 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFSOCK {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "inherited file descriptor is not a Unix socket (S_IFSOCK check failed)",
-        ));
-    }
-
-    let fd_flags = unsafe { libc::fcntl(raw_fd, libc::F_GETFD) };
-    if fd_flags < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    if unsafe { libc::fcntl(raw_fd, libc::F_SETFD, fd_flags | libc::FD_CLOEXEC) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-
-    // SAFETY: Caller hands ownership of a validated listening socket FD to `UnixListener`.
-    let std_listener = unsafe { std::os::unix::net::UnixListener::from_raw_fd(raw_fd) };
+/// Safely adopt an [`OwnedFd`] bound listening Unix domain socket, validating `S_IFSOCK`,
+/// setting `FD_CLOEXEC` + `O_NONBLOCK`, and wrapping it in `tokio::net::UnixListener`.
+pub fn adopt_owned_unix_socket_fd(fd: OwnedFd) -> io::Result<UnixListener> {
+    let std_listener = cortex_sys::uds::adopt_owned_unix_listener(fd)?;
     std_listener.set_nonblocking(true)?;
     UnixListener::from_std(std_listener)
 }
 
+/// Return `true` iff `FD_CLOEXEC` is set on `listener`'s underlying file descriptor.
+pub fn listener_has_cloexec(listener: &UnixListener) -> io::Result<bool> {
+    cortex_sys::uds::fd_has_cloexec(listener.as_raw_fd())
+}
+
 /// Check `LISTEN_FDS` and `LISTEN_PID` for Linux `systemd --user` `.socket` activation (`FD 3`).
 pub fn try_activate_systemd_listen_fds() -> io::Result<Option<UnixListener>> {
-    let Ok(fds_raw) = std::env::var("LISTEN_FDS") else {
+    let Some(std_listener) = cortex_sys::uds::activate_systemd_socket()? else {
         return Ok(None);
     };
-    let count: usize = fds_raw.trim().parse().map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "invalid LISTEN_FDS integer value",
-        )
-    })?;
-    if count == 0 {
-        return Ok(None);
-    }
-    if let Ok(pid_raw) = std::env::var("LISTEN_PID") {
-        let trimmed = pid_raw.trim();
-        if !trimmed.is_empty() {
-            let target_pid: u32 = trimmed.parse().map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidInput, "invalid LISTEN_PID value")
-            })?;
-            if target_pid != std::process::id() {
-                return Ok(None);
-            }
-        }
-    }
-    adopt_inherited_unix_socket_fd(SD_LISTEN_FDS_START).map(Some)
+    std_listener.set_nonblocking(true)?;
+    UnixListener::from_std(std_listener).map(Some)
 }
 
 /// Send `READY=1\n` to `NOTIFY_SOCKET` when `--systemd-notify` is active.
@@ -176,55 +88,10 @@ pub fn notify_systemd_ready() -> io::Result<bool> {
 }
 
 /// Activate a named socket from macOS `launchd` (`Sockets` dictionary in `com.cortex.serve.plist`).
-#[cfg(target_os = "macos")]
 pub fn activate_launchd_listener(socket_name: &str) -> io::Result<UnixListener> {
-    use std::ffi::CString;
-
-    unsafe extern "C" {
-        fn launch_activate_socket(
-            name: *const libc::c_char,
-            fds: *mut *mut libc::c_int,
-            cnt: *mut libc::size_t,
-        ) -> libc::c_int;
-    }
-
-    let cname = CString::new(socket_name).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "NUL byte in launchd socket name",
-        )
-    })?;
-    let mut fds_ptr: *mut libc::c_int = std::ptr::null_mut();
-    let mut cnt: libc::size_t = 0;
-    let rc = unsafe { launch_activate_socket(cname.as_ptr(), &mut fds_ptr, &mut cnt) };
-    if rc != 0 {
-        return Err(io::Error::from_raw_os_error(rc));
-    }
-    if fds_ptr.is_null() || cnt == 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "launch_activate_socket returned 0 descriptors",
-        ));
-    }
-    let fds = unsafe { std::slice::from_raw_parts(fds_ptr, cnt) };
-    let primary_fd = fds[0];
-    for &extra_fd in &fds[1..] {
-        unsafe {
-            libc::close(extra_fd);
-        }
-    }
-    unsafe {
-        libc::free(fds_ptr.cast::<libc::c_void>());
-    }
-    adopt_inherited_unix_socket_fd(primary_fd)
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn activate_launchd_listener(_socket_name: &str) -> io::Result<UnixListener> {
-    Err(io::Error::new(
-        io::ErrorKind::Unsupported,
-        "launchd socket activation is only supported on macOS",
-    ))
+    let std_listener = cortex_sys::uds::activate_launchd_socket(socket_name)?;
+    std_listener.set_nonblocking(true)?;
+    UnixListener::from_std(std_listener)
 }
 
 /// Bind a new `0600` Unix domain socket inside a `0700` parent directory owned by `geteuid()`.
@@ -249,6 +116,24 @@ pub fn bind_unix_socket_0600(socket_path: &Path) -> io::Result<UnixListener> {
                 io::ErrorKind::PermissionDenied,
                 "UDS parent directory UID mismatch",
             ));
+        }
+        // L12: Enforce strict `0700` permissions on pre-existing UDS parent directories before `bind()`.
+        if (meta.mode() & 0o777) != 0o700 {
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700))?;
+            let verified = fs::symlink_metadata(parent)?;
+            if verified.file_type().is_symlink()
+                || !verified.is_dir()
+                || verified.uid() != euid
+                || (verified.mode() & 0o777) != 0o700
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "UDS parent directory permissions {:o} != 0700",
+                        verified.mode() & 0o777
+                    ),
+                ));
+            }
         }
     } else {
         fs::DirBuilder::new()
@@ -392,5 +277,51 @@ impl FramedUdsConn {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_init::build_tokio_runtime;
+
+    #[test]
+    fn bind_unix_socket_0600_hardens_preexisting_permissive_parent_dir_l12() {
+        let root = std::env::temp_dir().join(format!(
+            "cx-uds-l12-{}-{}",
+            std::process::id(),
+            crate::xml_envelope::generate_csprng_nonce_128()
+                .unwrap_or_else(|_| "abcd1234".to_string())
+                .chars()
+                .take(8)
+                .collect::<String>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let run_dir = root.join("run");
+        fs::create_dir_all(&run_dir).expect("mkdir run_dir");
+        fs::set_permissions(&run_dir, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        assert_eq!(fs::symlink_metadata(&run_dir).unwrap().mode() & 0o777, 0o755);
+
+        let sock_path = run_dir.join("daemon.sock");
+        let rt = build_tokio_runtime(1).expect("tokio rt");
+        rt.block_on(async {
+            let listener = bind_unix_socket_0600(&sock_path).expect("bind hardens parent to 0700");
+            let parent_meta = fs::symlink_metadata(&run_dir).expect("parent meta");
+            let sock_meta = fs::symlink_metadata(&sock_path).expect("sock meta");
+            assert_eq!(parent_meta.mode() & 0o777, 0o700);
+            assert_eq!(sock_meta.mode() & 0o777, 0o600);
+            drop(listener);
+        });
+
+        // Pre-existing symlink parent directory MUST fail closed with PermissionDenied.
+        let link_dir = root.join("run_link");
+        std::os::unix::fs::symlink(&run_dir, &link_dir).expect("symlink parent");
+        rt.block_on(async {
+            let err = bind_unix_socket_0600(&link_dir.join("daemon2.sock"))
+                .expect_err("symlink parent must be denied");
+            assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
+        });
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

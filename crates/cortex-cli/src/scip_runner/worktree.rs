@@ -116,15 +116,17 @@ pub(crate) fn sync_dir_nofollow(
         let entry = entry_res?;
         let name_os = entry.file_name();
         let name = name_os.to_string_lossy();
+        let name_lower = name.to_ascii_lowercase();
 
+        // Case-insensitive filtering protects macOS APFS / case-insensitive volumes (`M13-APFS`).
         if matches!(
-            name.as_ref(),
+            name_lower.as_str(),
             ".git" | "target" | ".cortex" | ".cortex-tier2-out" | ".agents" | ".agent"
                 | "_agents" | "_agent" | ".claude" | ".cursor" | ".opencode" | ".pi" | ".gemini"
                 | ".cortex-lockfile.blake3"
-        ) || (is_root && name.starts_with(".env"))
-            || name == ".env"
-            || name.starts_with(".env.")
+        ) || (is_root && name_lower.starts_with(".env"))
+            || name_lower == ".env"
+            || name_lower.starts_with(".env.")
         {
             continue;
         }
@@ -138,7 +140,7 @@ pub(crate) fn sync_dir_nofollow(
         }
 
         let dst_path = dst_dir.join(&name_os);
-        if name == "node_modules" && meta.is_dir() {
+        if name_lower == "node_modules" && meta.is_dir() {
             expected_names.insert(name_os);
             let dst_is_real_dir = fs::symlink_metadata(&dst_path)
                 .map(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
