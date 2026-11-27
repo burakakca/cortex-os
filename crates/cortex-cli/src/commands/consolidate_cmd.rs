@@ -8,18 +8,18 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{resolve_cortex_home_dir, resolve_workspace_or_cwd};
+use super::common::{resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::generate_csprng_nonce_128;
 use cortex_core::db::{
-    SqlitePool, list_pending_hitl_mutations, request_hitl_mutation,
+    SqlitePool, has_pending_hitl_mutation_for_namespace, request_hitl_mutation_for_namespace,
 };
 use cortex_core::{
     DeterministicEmbedder, Embedder, EpistemicStatus, HitlAction, NodeRecord, NodeType,
     Reversibility, Sensitivity, StageStatus,
 };
-use rusqlite::Connection;
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
@@ -194,17 +194,20 @@ pub fn analyze_consolidation_candidates_with_embedder(
     out
 }
 
-fn read_active_nodes_from_conn(conn: &Connection) -> rusqlite::Result<Vec<NodeRecord>> {
+fn read_active_nodes_from_conn(
+    conn: &Connection,
+    namespace: &str,
+) -> rusqlite::Result<Vec<NodeRecord>> {
     let mut stmt = conn.prepare(
         "SELECT rowid_id, uid, namespace, node_type, title, body, reversibility,
                 epistemic_status, stage_status, sensitivity, model_id, rev_seq,
                 wal_seq, valid_from, valid_until, origin_trace_id, review_horizon_days,
                 change_reason, created_at, updated_at
          FROM nodes
-         WHERE stage_status = 'ACTIVE'
+         WHERE namespace = ?1 AND stage_status = 'ACTIVE'
          ORDER BY rowid_id ASC",
     )?;
-    let rows = stmt.query_map([], |row| {
+    let rows = stmt.query_map(params![namespace], |row| {
         let map_err = |m: String| {
             rusqlite::Error::FromSqlConversionFailure(
                 0,
@@ -294,13 +297,14 @@ pub fn run_consolidate_cli_with_origin(
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
-    let _ws = match resolve_workspace_or_cwd(workspace_opt) {
+    let ws = match resolve_workspace_or_cwd(workspace_opt) {
         Ok(w) => w,
         Err(e) => {
             eprintln!("cortex consolidate error: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    let namespace = resolve_workspace_namespace(&ws, None);
     let db_path = db_opt.unwrap_or_else(|| resolve_cortex_home_dir().join("cortex.sqlite"));
     if let Err((code, msg)) = check_db_path_safe(&db_path) {
         if emit_json {
@@ -320,8 +324,13 @@ pub fn run_consolidate_cli_with_origin(
             SqlitePool::open_cortex_readonly(&db_path, 1).map_err(|e| e.to_string())?
         };
         let conn = pool.acquire().map_err(|e| e.to_string())?;
-        let nodes = read_active_nodes_from_conn(&conn).map_err(|e| e.to_string())?;
-        let embedder = cortex_core::resolve_default_embedder_for_db_path(&db_path);
+        let nodes = read_active_nodes_from_conn(&conn, &namespace).map_err(|e| e.to_string())?;
+        let mut emb_opts = crate::neural_embed::EmbedderResolveOptions::for_cortex_home(
+            resolve_cortex_home_dir(),
+            crate::neural_embed::EmbedderSelectionMode::Auto,
+        );
+        emb_opts.db_parent_dir = db_path.parent().map(Path::to_path_buf);
+        let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;
         let candidates = analyze_consolidation_candidates_with_embedder(
             &nodes,
             embedder.as_ref(),
@@ -333,11 +342,7 @@ pub fn run_consolidate_cli_with_origin(
         if stage_hitl && !candidates.is_empty() {
             let rev_by_uid: HashMap<&str, i64> =
                 nodes.iter().map(|n| (n.uid.as_str(), n.rev_seq)).collect();
-            let existing_pending: HashSet<(String, String)> = list_pending_hitl_mutations(&conn, 500)
-                .map_err(|e| e.to_string())?
-                .into_iter()
-                .map(|m| (m.target_uid, m.requested_action))
-                .collect();
+            let mut staged_in_run: HashSet<(String, String)> = HashSet::new();
 
             for cand in &candidates {
                 let (target_uid, action) = match cand.kind.as_str() {
@@ -348,7 +353,14 @@ pub fn run_consolidate_cli_with_origin(
                     "stale_provisional" => (cand.primary_uid.as_str(), HitlAction::Archive),
                     _ => (cand.primary_uid.as_str(), HitlAction::Deprecate),
                 };
-                if existing_pending.contains(&(target_uid.to_string(), action.as_str().to_string())) {
+                let dedup_key = (target_uid.to_string(), action.as_str().to_string());
+                if staged_in_run.contains(&dedup_key) {
+                    continue;
+                }
+                if has_pending_hitl_mutation_for_namespace(&conn, &namespace, target_uid, action)
+                    .map_err(|e| e.to_string())?
+                {
+                    staged_in_run.insert(dedup_key);
                     continue;
                 }
                 let Some(&target_rev_seq) = rev_by_uid.get(target_uid) else {
@@ -358,9 +370,10 @@ pub fn run_consolidate_cli_with_origin(
                     .unwrap_or_else(|_| format!("{:032x}", staged_ids.len() + 1));
                 let mut_id = format!("MUT-CONSOL-{}", &nonce[..12]);
                 let reason = format!("[consolidation:{}] {}", cand.kind, cand.reason);
-                request_hitl_mutation(
+                request_hitl_mutation_for_namespace(
                     &conn,
                     &mut_id,
+                    &namespace,
                     target_uid,
                     target_rev_seq,
                     action,
@@ -369,6 +382,7 @@ pub fn run_consolidate_cli_with_origin(
                     &now_iso,
                 )
                 .map_err(|e| e.to_string())?;
+                staged_in_run.insert(dedup_key);
                 staged_ids.push(mut_id);
             }
             let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");

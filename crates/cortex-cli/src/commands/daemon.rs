@@ -23,7 +23,7 @@ use cortex_core::grants::{
     GrantDuration, GrantStatus, is_grant_currently_valid, is_standing_grant_overdue,
 };
 use cortex_core::ipc_auth::{ensure_ws_cap_token, resolve_cortex_git_token_path};
-use cortex_core::{CortexEngine, EventsStore};
+use cortex_core::EventsStore;
 use serde::{Deserialize, Serialize};
 use std::io;
 use std::path::Path;
@@ -33,7 +33,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub fn run_doctor_cli(args: DoctorArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
-    debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+    debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
@@ -143,7 +143,8 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         .map(|p| p.join("snapshot.key"))
         .unwrap_or_else(|| cortex_home.join("snapshot.key"));
 
-    let engine = match CortexEngine::open(
+    let engine = match CortexCoreBackend::open_daemon_engine(
+        &cortex_home,
         &db_path,
         Some(&code_db_path),
         Some(&snapshot_path),
