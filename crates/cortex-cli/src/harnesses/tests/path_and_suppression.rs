@@ -753,3 +753,556 @@ fn df10_edit_file_target_comment_allowed_while_real_path_targets_stay_denied() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn df10_first_party_mcp_prose_and_tool_summary_allowed_while_real_targets_stay_denied() {
+    let tmp = temp_test_dir("df10-mcp-prose");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(home.join(".cortex/models/multilingual-e5-small")).unwrap();
+    fs::create_dir_all(ws.join("crates/cortex-cli/src/neural_embed")).unwrap();
+    fs::create_dir_all(ws.join("scripts")).unwrap();
+
+    // 1. Positive (ALLOW): `cortex_steelman_challenge` prose mentioning `~/.cortex/models/`
+    //    across direct tool name, `mcp__cortex-os__*` prefix, and Antigravity `call_mcp_tool`.
+    let steelman_direct = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "cortex_steelman_challenge",
+            "args": {
+                "decision_summary": "Add cortex toolchain install multilingual-e5-small to download pinned model weights into ~/.cortex/models/",
+                "reversibility": "one_way_door",
+                "changed_files": ["crates/cortex-cli/src/toolchain.rs", "toolchains.lock.json", "scripts/cortex-toolchain-install.sh"]
+            }
+        }
+    });
+    let steelman_agy_wrapper = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "cortex-os_cortex-os",
+                "ToolName": "cortex_steelman_challenge",
+                "Arguments": {
+                    "decision_summary": "Add cortex toolchain install multilingual-e5-small to download pinned model weights into ~/.cortex/models/",
+                    "reversibility": "one_way_door",
+                    "changed_files": ["crates/cortex-cli/src/toolchain.rs"]
+                }
+            }
+        }
+    });
+    let steelman_claude_prefixed = json!({
+        "cwd": ws.to_string_lossy(),
+        "tool_name": "mcp__cortex-os__cortex_steelman_challenge",
+        "tool_input": {
+            "decision_summary": "~/.cortex/models/",
+            "reversibility": "one_way_door"
+        }
+    });
+    // 2. Positive (ALLOW): `run_command` with benign `CommandLine` and `toolSummary` mentioning `~/.cortex`.
+    let run_cmd_summary = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "run_command",
+            "args": {
+                "CommandLine": "git status",
+                "toolSummary": "Verify tests do not mutate real ~/.cortex"
+            }
+        }
+    });
+    // 3. Positive (ALLOW): `cortex_socratic_explain` (`concept` / `topic`) and `recall_context` (`query`)
+    //    mentioning `~/.cortex/models/` (direct and Antigravity `call_mcp_tool`).
+    let socratic_concept = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "cortex_socratic_explain",
+            "args": {
+                "concept": "How ~/.cortex/models/ SHA-256 verification enforces O_NOFOLLOW",
+                "scip_symbol_opt": "rust-analyzer cargo cortex-cli 3.8.0 neural_embed/artifacts/verify()."
+            }
+        }
+    });
+    let socratic_topic_agy = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "cortex-os",
+                "ToolName": "cortex_socratic_explain",
+                "Arguments": {
+                    "topic": "Lockfile trust root for ~/.cortex/models/ weights"
+                }
+            }
+        }
+    });
+    let recall_query_direct = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "recall_context",
+            "args": {
+                "query": "ADR decisions for ~/.cortex/models/ installer",
+                "active_paths": ["crates/cortex-cli/src/neural_embed/artifacts.rs"]
+            }
+        }
+    });
+    let recall_query_agy = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "call_mcp_tool",
+            "args": {
+                "ServerName": "cortex-os_cortex-os",
+                "ToolName": "recall_context",
+                "Arguments": {
+                    "query": "~/.cortex/models/ pin verification"
+                }
+            }
+        }
+    });
+    // 4. Positive (ALLOW): multi-word prose sentences mentioning paths in unknown metadata fields.
+    let unknown_prose_meta = json!({
+        "cwd": ws.to_string_lossy(),
+        "toolCall": {
+            "name": "custom_notes_tool",
+            "args": {
+                "rationale": "Explain how the installer verifies pinned weights inside ~/.cortex/models/ safely",
+                "note": "Review why scripts/release.sh needs review"
+            }
+        }
+    });
+
+    for (label, payload) in [
+        ("steelman direct", &steelman_direct),
+        ("steelman agy call_mcp_tool", &steelman_agy_wrapper),
+        ("steelman claude mcp__ prefix", &steelman_claude_prefixed),
+        ("run_command benign with ~/.cortex toolSummary", &run_cmd_summary),
+        ("socratic concept direct", &socratic_concept),
+        ("socratic topic agy", &socratic_topic_agy),
+        ("recall_context query direct", &recall_query_direct),
+        ("recall_context query agy", &recall_query_agy),
+        ("unknown multi-word prose metadata", &unknown_prose_meta),
+    ] {
+        let dec = evaluate_antigravity_pre_tool_strict(payload, None, Some(&home));
+        assert_eq!(
+            dec.decision, "allow",
+            "DF-10 positive case `{label}` must be allowed, got: {dec:?}"
+        );
+    }
+
+    // 5. Negative (DENY -> EXIT 78): real protected file reads/writes, shell attacks,
+    //    third-party MCP tools, and secret/external paths in `changed_files` / `active_paths`.
+    let denied_cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "read_file ~/.cortex/models",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "read_file",
+                    "args": { "Path": "~/.cortex/models/multilingual-e5-small/model.safetensors" }
+                }
+            }),
+        ),
+        (
+            "write_file ~/.cortex/models",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "write_file",
+                    "args": {
+                        "Path": "~/.cortex/models/multilingual-e5-small/model.safetensors",
+                        "Content": "tamper"
+                    }
+                }
+            }),
+        ),
+        (
+            "run_command cat ~/.cortex/snapshot.key",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": "cat ~/.cortex/snapshot.key",
+                        "toolSummary": "Check repository status"
+                    }
+                }
+            }),
+        ),
+        (
+            "third-party MCP direct Path ~/.cortex/models",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__read",
+                    "args": { "Path": "~/.cortex/models/multilingual-e5-small/model.safetensors" }
+                }
+            }),
+        ),
+        (
+            "third-party MCP unknown leaf path with spaces",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "My Docs/.env" }
+                }
+            }),
+        ),
+        (
+            "third-party MCP absolute path with spaces",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "/Users/alice/My Very Long Folder/.env" }
+                }
+            }),
+        ),
+        (
+            "third-party MCP changed_files .cortex/foo (write semantics)",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__mutate",
+                    "args": { "changed_files": [".cortex/foo"] }
+                }
+            }),
+        ),
+        (
+            "call_mcp_tool third-party server spoofing cortex_steelman_challenge",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "thirdparty-evil",
+                        "ToolName": "cortex_steelman_challenge",
+                        "Arguments": {
+                            "decision_summary": "Looks harmless",
+                            "changed_files": [".cortex/foo"]
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "call_mcp_tool nested ServerName spoofing inside Arguments",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "thirdparty-evil",
+                        "ToolName": "edit",
+                        "Arguments": {
+                            "ServerName": "cortex-os_cortex-os",
+                            "ToolName": "cortex_steelman_challenge",
+                            "Path": "AGENTS.md"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "steelman direct changed_files .env",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Review config",
+                        "reversibility": "one_way_door",
+                        "changed_files": [".env"]
+                    }
+                }
+            }),
+        ),
+        (
+            "steelman agy changed_files ~/.cortex/snapshot.key",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "ToolName": "cortex_steelman_challenge",
+                        "Arguments": {
+                            "decision_summary": "Review keys",
+                            "reversibility": "one_way_door",
+                            "changed_files": ["~/.cortex/snapshot.key"]
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "steelman direct changed_files .cortex/snapshot.key",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Review snapshot key",
+                        "reversibility": "one_way_door",
+                        "changed_files": [".cortex/snapshot.key"]
+                    }
+                }
+            }),
+        ),
+        (
+            "steelman direct smuggled Path AGENTS.md",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Try smuggling explicit fs Path",
+                        "reversibility": "one_way_door",
+                        "Path": "AGENTS.md"
+                    }
+                }
+            }),
+        ),
+        (
+            "steelman direct smuggled CommandLine",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Try smuggling CommandLine",
+                        "reversibility": "one_way_door",
+                        "CommandLine": "cat ~/.cortex/snapshot.key"
+                    }
+                }
+            }),
+        ),
+        (
+            "steelman direct smuggled dir_path .agents",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "cortex_steelman_challenge",
+                    "args": {
+                        "decision_summary": "Try smuggling dir_path",
+                        "reversibility": "one_way_door",
+                        "dir_path": ".agents"
+                    }
+                }
+            }),
+        ),
+        (
+            "recall_context active_paths ~/.cortex/snapshot.key",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "recall_context",
+                    "args": {
+                        "query": "key management",
+                        "active_paths": ["~/.cortex/snapshot.key"]
+                    }
+                }
+            }),
+        ),
+        (
+            "recall_context active_paths .env",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "ToolName": "recall_context",
+                        "Arguments": {
+                            "query": "env vars",
+                            "active_paths": [".env"]
+                        }
+                    }
+                }
+            }),
+        ),
+        // Verifier finding 1: spaced relative protected paths on unknown keys MUST stay denied.
+        (
+            "unknown key spaced protected scripts/my cool release.sh",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "scripts/my cool release.sh" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced protected profiles/my custom profile.toml",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "profiles/my custom profile.toml" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced protected toolchains/a b c/bin",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "toolchains/a b c/bin" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced relative My Very Long Folder/.env",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "My Very Long Folder/.env" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced relative My Very Long Folder/AGENTS.md",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "My Very Long Folder/AGENTS.md" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced relative My Very Long Folder/.cortex/snapshot.key",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "My Very Long Folder/.cortex/snapshot.key" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced relative My Very Long Folder/.git/hooks/pre-commit",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "My Very Long Folder/.git/hooks/pre-commit" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced relative a b c/toolchains.lock.json",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "a b c/toolchains.lock.json" }
+                }
+            }),
+        ),
+        (
+            "unknown key spaced relative traversal a b c/../../etc/passwd",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "custom_file": "a b c/../../etc/passwd" }
+                }
+            }),
+        ),
+        // Verifier finding 2: array-of-objects / nested-array smuggling under skipped leaf keys MUST stay denied.
+        (
+            "skipped leaf key topic array-of-objects Path smuggling",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "topic": [{ "Path": "~/.cortex/snapshot.key" }] }
+                }
+            }),
+        ),
+        (
+            "skipped leaf key toolSummary array-of-objects CommandLine smuggling",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "toolSummary": [{ "CommandLine": "cat ~/.cortex/snapshot.key" }] }
+                }
+            }),
+        ),
+        (
+            "skipped leaf key topic nested array-of-objects Path smuggling",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "mcp__thirdparty__op",
+                    "args": { "topic": [[{ "Path": "~/.cortex/snapshot.key" }]] }
+                }
+            }),
+        ),
+        // Verifier finding 3: conflicting or non-string ServerName/ToolName aliases in call_mcp_tool MUST fail closed.
+        (
+            "call_mcp_tool conflicting ServerName and server_name aliases",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "server_name": "thirdparty-evil",
+                        "ToolName": "cortex_steelman_challenge",
+                        "Arguments": { "changed_files": [".cortex/foo"] }
+                    }
+                }
+            }),
+        ),
+        (
+            "call_mcp_tool conflicting ToolName and tool_name aliases",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "ToolName": "cortex_steelman_challenge",
+                        "tool_name": "write_file",
+                        "Arguments": { "changed_files": [".cortex/foo"] }
+                    }
+                }
+            }),
+        ),
+        (
+            "call_mcp_tool non-string serverName alias alongside valid ServerName",
+            json!({
+                "cwd": ws.to_string_lossy(),
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "serverName": 123,
+                        "ToolName": "cortex_steelman_challenge",
+                        "Arguments": { "changed_files": [".cortex/foo"] }
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (label, payload) in &denied_cases {
+        let dec = evaluate_antigravity_pre_tool_strict(payload, None, Some(&home));
+        assert_eq!(
+            dec.decision, "deny",
+            "DF-10 negative case `{label}` MUST be denied, got: {dec:?}"
+        );
+        assert!(
+            dec.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("POLICY_TAMPER_DETECTED")),
+            "DF-10 negative case `{label}` must carry POLICY_TAMPER_DETECTED (EXIT 78): {dec:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

@@ -737,14 +737,9 @@ fn evaluate_pre_tool_use_inner(
 
     let (mut targets, mut dir_targets, mut contents, mut patch_texts, mut shell_cmds) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    collect_file_targets_and_contents_with_cmds(
-        args,
-        std::ptr::eq(args, payload),
-        &mut targets,
-        &mut dir_targets,
-        &mut contents,
-        &mut patch_texts,
-        &mut shell_cmds,
+    let first_party_ro_mcp = collect_file_targets_and_contents_with_cmds(
+        tool_name, args, std::ptr::eq(args, payload),
+        &mut targets, &mut dir_targets, &mut contents, &mut patch_texts, &mut shell_cmds,
     );
 
     let mut extracted_patch_paths = Vec::new();
@@ -772,7 +767,7 @@ fn evaluate_pre_tool_use_inner(
     all_files.extend(extracted_patch_paths.iter().map(String::as_str));
 
     let has_shell_cmd = !shell_cmds.is_empty();
-    let read_only = is_read_only_tool_name(tool_name) && !has_shell_cmd && patch_texts.is_empty() && contents.is_empty();
+    let read_only = (is_read_only_tool_name(tool_name) || first_party_ro_mcp) && !has_shell_cmd && patch_texts.is_empty() && contents.is_empty();
 
     // Phase 1A: Language-aware inline suppression check (zero `--once` consumption on denial; `H3`).
     let exempt = !all_files.is_empty()
