@@ -17,7 +17,6 @@ use std::path::Path;
 use std::path::PathBuf;
 
 pub const TTY_PIN_VERIFIED_CHANNEL: &str = "tty_pin_verified";
-pub const CORTEX_ORIGIN_TRACE_ENV: &str = "CORTEX_ORIGIN_TRACE_ID";
 
 #[cfg(test)]
 fn path_starts_with_ci(path: &Path, prefix: &Path) -> bool {
@@ -158,15 +157,6 @@ pub fn verify_human_tty_presence_for_db(
     let pin =
         generate_csprng_4digit_pin().map_err(|e| format!("CSPRNG `/dev/tty` PIN error: {e}"))?;
     verify_tty_pin_exchange(&mut reader, &mut tty_writer, action_label, target_summary, &pin)
-}
-
-/// Verify interactive human `/dev/tty` presence (`GAP-02` canonical 3-arg entrypoint).
-pub fn verify_human_tty_presence(
-    action_label: &str,
-    target_summary: &str,
-    non_interactive_test_bypass: bool,
-) -> Result<String, String> {
-    verify_human_tty_presence_for_db(action_label, target_summary, None, non_interactive_test_bypass)
 }
 
 #[cfg(test)]

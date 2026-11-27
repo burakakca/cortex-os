@@ -57,13 +57,6 @@ pub struct TuiSnapshotPayload {
     pub finops: AdminFinOpsReport,
 }
 
-pub fn build_snapshot_payload(
-    store: &AdminReadStore,
-    days: u32,
-) -> anyhow::Result<TuiSnapshotPayload> {
-    build_snapshot_payload_for_namespace(store, None, days)
-}
-
 pub fn build_snapshot_payload_for_namespace(
     store: &AdminReadStore,
     namespace: Option<&str>,

@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+  "crates/cortex-sys",
   "crates/cortex-core",
   "crates/cortex-admin",
   "crates/cortex-cli",

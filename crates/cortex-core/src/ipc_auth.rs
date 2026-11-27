@@ -1,12 +1,18 @@
 //! Hardened Git capability token path resolution, SCIP relative path validation,
 //! fail-closed egress mode selection, and `HELLO` handshake verification (`AC-01.4`).
 
+use crate::fs_safe::{
+    create_dir_0700_nofollow, read_to_string_nofollow, write_atomic_nofollow_0600,
+};
+#[cfg(any(test, feature = "test-support"))]
 use crate::schema::CORTEX_SCHEMA_VERSION;
+#[cfg(any(test, feature = "test-support"))]
 use crate::tensor::active_quant_profile_id;
+#[cfg(any(test, feature = "test-support"))]
 use serde::{Deserialize, Serialize};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
 
 const MAX_GITFILE_BYTES: usize = 4096;
@@ -14,40 +20,11 @@ const MAX_GITCONFIG_BYTES: usize = 65536;
 const MAX_TOKEN_FILE_BYTES: usize = 256;
 
 pub(crate) fn current_euid() -> u32 {
-    // SAFETY: POSIX `geteuid(2)` is thread-safe, takes no arguments, and cannot fail.
-    unsafe { libc::geteuid() }
+    cortex_sys::uid::current_euid()
 }
 
 fn read_regular_nofollow_bounded(path: &Path, max_bytes: usize) -> io::Result<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "refusing non-regular git metadata file (FIFO/socket/device)",
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "git metadata file exceeds size limit",
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file)
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "git metadata read exceeded size limit",
-        ));
-    }
-    String::from_utf8(buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 git metadata file"))
+    read_to_string_nofollow(path, max_bytes)
 }
 
 fn parse_core_worktree(cfg_raw: &str) -> Option<&str> {
@@ -404,38 +381,14 @@ pub fn ensure_ws_cap_token(start_dir: &Path) -> io::Result<(PathBuf, PathBuf, St
     let cortex_dir = token_path.parent().ok_or_else(|| {
         io::Error::new(io::ErrorKind::InvalidInput, "ws_cap.token missing parent")
     })?;
-    if let Ok(dir_meta) = fs::symlink_metadata(cortex_dir) {
-        if dir_meta.file_type().is_symlink() || !dir_meta.is_dir() {
-            return Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                ".git/cortex must be a real directory",
-            ));
-        }
-    } else {
-        fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(cortex_dir)?;
-    }
-    fs::set_permissions(cortex_dir, fs::Permissions::from_mode(0o700))?;
+    create_dir_0700_nofollow(cortex_dir)?;
 
     let mut rand_bytes = [0u8; 32];
     fill_os_csprng_bytes(&mut rand_bytes)?;
     let hex_token = encode_hex_lower(&rand_bytes);
-
-    let tmp_path = cortex_dir.join(format!("ws_cap.token.tmp.{}", std::process::id()));
-    {
-        let mut opts = OpenOptions::new();
-        opts.write(true)
-            .create_new(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW);
-        let mut f = opts.open(&tmp_path)?;
-        f.write_all(hex_token.as_bytes())?;
-        f.write_all(b"\n")?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, &token_path)?;
+    let mut token_bytes = hex_token.into_bytes();
+    token_bytes.push(b'\n');
+    write_atomic_nofollow_0600(&token_path, &token_bytes)?;
     if let Ok(dir_f) = File::open(cortex_dir) {
         let _ = dir_f.sync_all();
     }
@@ -445,6 +398,7 @@ pub fn ensure_ws_cap_token(start_dir: &Path) -> io::Result<(PathBuf, PathBuf, St
 }
 
 /// Canonical `HELLO` handshake frame sent by MCP/CLI/hook clients over `0600` UDS (§5.3).
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HelloHandshake {
     pub version: String,
@@ -458,6 +412,7 @@ pub struct HelloHandshake {
 }
 
 /// Verified session context returned after `HELLO` validation succeeds.
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VerifiedSession {
     pub canonical_workspace_root: PathBuf,
@@ -465,6 +420,7 @@ pub struct VerifiedSession {
     pub origin_trace_id: Option<String>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl VerifiedSession {
     /// Subagent sessions carrying `origin_trace_id` are forbidden from invoking `cortex_teach_rule`.
     pub fn can_teach_rule(&self) -> bool {
@@ -477,6 +433,7 @@ impl VerifiedSession {
 }
 
 /// Server-side `HELLO` handshake verifier enforcing exact protocol invariants and fail-closed `"cloud_llm"`.
+#[cfg(any(test, feature = "test-support"))]
 pub fn verify_hello_handshake(
     hello: &HelloHandshake,
     expected_version: &str,

@@ -419,12 +419,9 @@ name = "cortex-admin"
 version = "3.7.1"
 dependencies = [
  "anyhow",
- "blake3",
  "cortex-core",
- "libc",
  "rusqlite",
  "serde",
- "serde_json",
  "serde_yaml",
 ]
 
@@ -433,9 +430,7 @@ name = "cortex-cli"
 version = "3.7.1"
 dependencies = [
  "anyhow",
- "arc-swap",
  "ast-grep-config",
- "ast-grep-core",
  "ast-grep-language",
  "blake3",
  "candle-core",
@@ -443,6 +438,7 @@ dependencies = [
  "clap",
  "cortex-admin",
  "cortex-core",
+ "cortex-sys",
  "libc",
  "mimalloc",
  "ort",
@@ -465,12 +461,21 @@ dependencies = [
  "ast-grep-core",
  "ast-grep-language",
  "blake3",
+ "cortex-core",
+ "cortex-sys",
  "libc",
  "rayon",
  "rusqlite",
  "serde",
  "serde_json",
  "serde_yaml",
+]
+
+[[package]]
+name = "cortex-sys"
+version = "3.7.1"
+dependencies = [
+ "libc",
 ]
 
 [[package]]
