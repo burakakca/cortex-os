@@ -119,12 +119,16 @@ pub enum ToolchainSubcommand {
         tool: Option<String>,
         #[arg(long)]
         all: bool,
-        #[arg(long, default_value = "toolchains.lock.json")]
-        lockfile: PathBuf,
+        #[arg(long = "include-models")]
+        include_models: bool,
+        #[arg(long)]
+        lockfile: Option<PathBuf>,
         #[arg(long)]
         platform: Option<String>,
         #[arg(long)]
         archive: Option<PathBuf>,
+        #[arg(long = "from-dir", conflicts_with = "archive")]
+        from_dir: Option<PathBuf>,
         #[arg(long = "dest-root")]
         dest_root: Option<PathBuf>,
         #[arg(long)]

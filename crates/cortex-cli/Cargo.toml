@@ -44,7 +44,7 @@ candle-nn = { version = "0.8.4", optional = true }
 
 # Linux GNU: ONNX Runtime INT8 dynamic/shared-lib path built against manylinux_2_28 (strictly excluded from musl)
 [target.'cfg(all(target_os = "linux", target_env = "gnu"))'.dependencies]
-ort = { version = "2.0.0-rc.15", default-features = false, features = ["ndarray", "load-dynamic"], optional = true }
+ort = { version = "2.0.0-rc.15", default-features = false, features = ["ndarray", "load-dynamic", "api-31"], optional = true }
 
 # Linux musl: mimalloc replaces contending mallocng + pure-Rust tract-onnx for unfused opset 13-14 INT8 graphs (0 C++ FFI)
 [target.'cfg(all(target_os = "linux", target_env = "musl"))'.dependencies]

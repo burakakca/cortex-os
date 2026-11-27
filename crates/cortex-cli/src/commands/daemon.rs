@@ -18,6 +18,10 @@ use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazy
 use crate::serve::{
     acquire_daemon_listener, serve_with_listener, CortexCoreBackend, DaemonConfig, DaemonState,
 };
+use crate::model_install::{
+    EMBEDDED_TOOLCHAINS_LOCK_JSON, ModelInstallOptions, ModelLockSource, install_model_artifacts,
+    load_model_lockfile_nofollow, parse_model_lockfile_str, validate_safe_model_id,
+};
 use crate::toolchain::{install_toolchain_artifact, load_toolchain_lockfile, ToolchainInstallOptions};
 use cortex_core::grants::{
     GrantDuration, GrantStatus, is_grant_currently_valid, is_standing_grant_overdue,
@@ -571,70 +575,147 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
     }
 }
 
+fn route_single_toolchain_target(
+    name: &str,
+    lockfile: Option<&Path>,
+    from_dir_present: bool,
+    default_scip_lock: &Path,
+) -> Result<bool, ExitCode> {
+    if (name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+        || name.bytes().any(|b| b == 0)
+        || name.starts_with('.'))
+        && let Err(err) = validate_safe_model_id(name)
+    {
+        eprintln!("{err}");
+        return Err(ExitCode::from(err.exit_code()));
+    }
+    if let Some(custom_lf) = lockfile {
+        let mlock = load_model_lockfile_nofollow(custom_lf).map_err(|err| {
+            eprintln!("{err}");
+            ExitCode::from(err.exit_code())
+        })?;
+        return Ok(mlock.models.contains_key(name) || from_dir_present);
+    }
+    if parse_model_lockfile_str(EMBEDDED_TOOLCHAINS_LOCK_JSON, "embedded toolchains.lock.json")
+        .is_ok_and(|m| m.models.contains_key(name))
+        || from_dir_present
+    {
+        return Ok(true);
+    }
+    let in_scip = load_toolchain_lockfile(default_scip_lock).is_ok_and(|l| l.tools.contains_key(name))
+        || serde_json::from_str::<crate::toolchain::ToolchainLockfile>(EMBEDDED_TOOLCHAINS_LOCK_JSON)
+            .is_ok_and(|l| l.tools.contains_key(name));
+    Ok(!in_scip && name == crate::neural_embed::artifacts::DEFAULT_MODEL_SUBDIR)
+}
+
 pub fn run_toolchain_cli(tc: ToolchainArgs) -> ExitCode {
-    match tc.action {
-        ToolchainSubcommand::Install {
-            tool,
-            all,
-            lockfile,
-            platform,
-            archive,
-            dest_root,
-            json,
-        } => {
-            let target_tools: Vec<String> = match (tool, all) {
-                (Some(t), false) => vec![t],
-                (None, true) => match load_toolchain_lockfile(&lockfile) {
-                    Ok(lock) => lock.tools.keys().cloned().collect(),
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return ExitCode::from(err.exit_code());
-                    }
-                },
-                _ => {
-                    eprintln!("cortex toolchain install requires `<tool>` or `--all` (not both)");
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                }
-            };
-            let mut receipts = Vec::new();
-            for t_name in target_tools {
-                let opts = ToolchainInstallOptions {
-                    tool: t_name,
-                    lockfile_path: lockfile.clone(),
-                    platform_override: platform.clone(),
-                    archive_override: archive.clone(),
-                    dest_root_override: dest_root.clone(),
+    if let Err(msg) =
+        crate::ipc::peer_process::ensure_human_non_subagent_process("cortex toolchain install")
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+    let ToolchainSubcommand::Install {
+        tool, all, include_models, lockfile, platform, archive, from_dir, dest_root, json,
+    } = tc.action;
+    let default_scip_lock = std::path::PathBuf::from("toolchains.lock.json");
+    let (mut tool_names, mut model_names) = (Vec::new(), Vec::new());
+
+    match (tool, all) {
+        (Some(name), false) => match route_single_toolchain_target(&name, lockfile.as_deref(), from_dir.is_some(), &default_scip_lock) {
+            Ok(true) => model_names.push(name),
+            Ok(false) => tool_names.push(name),
+            Err(code) => return code,
+        },
+        (None, true) => {
+            let scip_lf = lockfile.as_ref().unwrap_or(&default_scip_lock);
+            match load_toolchain_lockfile(scip_lf) {
+                Ok(lock) => tool_names.extend(lock.tools.keys().cloned()),
+                Err(err) => { eprintln!("{err}"); return ExitCode::from(err.exit_code()); }
+            }
+            if include_models {
+                let mlock_res = match lockfile.as_deref() {
+                    Some(p) => load_model_lockfile_nofollow(p),
+                    None => parse_model_lockfile_str(EMBEDDED_TOOLCHAINS_LOCK_JSON, "embedded toolchains.lock.json"),
                 };
-                match install_toolchain_artifact(&opts) {
-                    Ok(receipt) => receipts.push(receipt),
-                    Err(err) => {
-                        eprintln!("{err}");
-                        return ExitCode::from(err.exit_code());
-                    }
+                match mlock_res {
+                    Ok(mlock) => model_names.extend(mlock.models.keys().cloned()),
+                    Err(err) => { eprintln!("{err}"); return ExitCode::from(err.exit_code()); }
                 }
             }
-            if json {
-                let rendered = if receipts.len() == 1 {
-                    serde_json::to_string_pretty(&receipts[0])
-                } else {
-                    serde_json::to_string_pretty(&receipts)
-                };
-                if let Ok(s) = rendered {
-                    println!("{s}");
-                }
-            } else {
-                for r in &receipts {
-                    println!(
-                        "OK: Verified {} v{} ({}) sha256={} into {}",
-                        r.tool,
-                        r.version,
-                        r.platform,
-                        r.sha256,
-                        r.installed_dir.display()
-                    );
-                }
-            }
-            ExitCode::from(EXIT_OK)
+        }
+        _ => {
+            eprintln!("cortex toolchain install requires `<tool>` or `--all` (not both)");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     }
+
+    if !model_names.is_empty() && archive.is_some() {
+        eprintln!("cortex toolchain install: `--archive` is unsupported for models; use `--from-dir <DIR>`");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if !tool_names.is_empty() && model_names.is_empty() && from_dir.is_some() {
+        eprintln!("cortex toolchain install: `--from-dir` is only supported for model installs");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if !model_names.is_empty()
+        && let Some(ref custom_lf) = lockfile
+        && let Err(msg) = crate::tty_challenge::verify_human_tty_presence_for_db(
+            "cortex toolchain install --lockfile",
+            &format!("model={} lockfile={}", model_names.join(","), custom_lf.display()),
+            None,
+            false,
+        )
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
+
+    let scip_lockfile = lockfile.clone().unwrap_or(default_scip_lock);
+    let mut receipts: Vec<serde_json::Value> = Vec::new();
+    for t_name in tool_names {
+        let opts = ToolchainInstallOptions {
+            tool: t_name,
+            lockfile_path: scip_lockfile.clone(),
+            platform_override: platform.clone(),
+            archive_override: archive.clone(),
+            dest_root_override: dest_root.clone(),
+        };
+        match install_toolchain_artifact(&opts) {
+            Ok(r) => {
+                if !json {
+                    println!("OK: Verified {} v{} ({}) sha256={} into {}", r.tool, r.version, r.platform, r.sha256, r.installed_dir.display());
+                }
+                if let Ok(v) = serde_json::to_value(&r) { receipts.push(v); }
+            }
+            Err(err) => { eprintln!("{err}"); return ExitCode::from(err.exit_code()); }
+        }
+    }
+    let model_lock_source = lockfile.map_or(ModelLockSource::Embedded, ModelLockSource::File);
+    for m_name in model_names {
+        let opts = ModelInstallOptions {
+            model_id: m_name,
+            lock_source: model_lock_source.clone(),
+            platform_override: platform.clone(),
+            from_dir: from_dir.clone(),
+            cortex_home_override: None,
+            dest_root_override: dest_root.clone(),
+        };
+        match install_model_artifacts(&opts) {
+            Ok(r) => {
+                if !json {
+                    println!("OK: Verified model {} v{} ({}) into {} ({} artifact(s))", r.model_id, r.version, r.target, r.installed_dir.display(), r.artifacts.len());
+                }
+                if let Ok(v) = serde_json::to_value(&r) { receipts.push(v); }
+            }
+            Err(err) => { eprintln!("{err}"); return ExitCode::from(err.exit_code()); }
+        }
+    }
+    if json {
+        let rendered = if receipts.len() == 1 { serde_json::to_string_pretty(&receipts[0]) } else { serde_json::to_string_pretty(&receipts) };
+        if let Ok(s) = rendered { println!("{s}"); }
+    }
+    ExitCode::from(EXIT_OK)
 }

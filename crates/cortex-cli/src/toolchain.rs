@@ -17,174 +17,10 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-const K256: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
-    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
-    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
-    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
-    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
-    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
-    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
-];
+pub use cortex_core::sha256_verify::Sha256Hasher;
 
-const H0_256: [u32; 8] = [
-    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
-];
-
-/// Streaming FIPS 180-4 SHA-256 hasher (pure safe Rust, zero external C/C++ dependencies).
-#[derive(Clone)]
-pub struct Sha256Hasher {
-    state: [u32; 8],
-    buf: [u8; 64],
-    buf_len: usize,
-    total_bytes: u64,
-}
-
-impl Default for Sha256Hasher {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl Sha256Hasher {
-    pub const fn new() -> Self {
-        Self {
-            state: H0_256,
-            buf: [0u8; 64],
-            buf_len: 0,
-            total_bytes: 0,
-        }
-    }
-
-    pub fn update(&mut self, mut data: &[u8]) {
-        self.total_bytes = self.total_bytes.wrapping_add(data.len() as u64);
-
-        if self.buf_len > 0 {
-            let need = 64 - self.buf_len;
-            if data.len() < need {
-                self.buf[self.buf_len..self.buf_len + data.len()].copy_from_slice(data);
-                self.buf_len += data.len();
-                return;
-            }
-            self.buf[self.buf_len..64].copy_from_slice(&data[..need]);
-            let block = self.buf;
-            compress_block(&mut self.state, &block);
-            self.buf_len = 0;
-            data = &data[need..];
-        }
-
-        while data.len() >= 64 {
-            let mut block = [0u8; 64];
-            block.copy_from_slice(&data[..64]);
-            compress_block(&mut self.state, &block);
-            data = &data[64..];
-        }
-
-        if !data.is_empty() {
-            self.buf[..data.len()].copy_from_slice(data);
-            self.buf_len = data.len();
-        }
-    }
-
-    pub fn finalize(mut self) -> [u8; 32] {
-        let total_bits = self.total_bytes.wrapping_mul(8);
-        self.buf[self.buf_len] = 0x80;
-        self.buf_len += 1;
-
-        if self.buf_len > 56 {
-            for b in &mut self.buf[self.buf_len..64] {
-                *b = 0;
-            }
-            let block = self.buf;
-            compress_block(&mut self.state, &block);
-            self.buf_len = 0;
-        }
-
-        for b in &mut self.buf[self.buf_len..56] {
-            *b = 0;
-        }
-        self.buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
-        let final_block = self.buf;
-        compress_block(&mut self.state, &final_block);
-
-        let mut out = [0u8; 32];
-        for (i, word) in self.state.iter().enumerate() {
-            out[i * 4..(i + 1) * 4].copy_from_slice(&word.to_be_bytes());
-        }
-        out
-    }
-
-    pub fn finalize_hex(self) -> String {
-        encode_lower_hex(&self.finalize())
-    }
-}
-
-fn compress_block(state: &mut [u32; 8], block: &[u8; 64]) {
-    let mut w = [0u32; 64];
-    let (chunks, _) = block.as_chunks::<4>();
-    for (slot, chunk) in w[..16].iter_mut().zip(chunks) {
-        *slot = u32::from_be_bytes(*chunk);
-    }
-    for i in 16..64 {
-        let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-        let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-        w[i] = w[i - 16]
-            .wrapping_add(s0)
-            .wrapping_add(w[i - 7])
-            .wrapping_add(s1);
-    }
-
-    let mut a = state[0];
-    let mut b = state[1];
-    let mut c = state[2];
-    let mut d = state[3];
-    let mut e = state[4];
-    let mut f = state[5];
-    let mut g = state[6];
-    let mut h = state[7];
-
-    for i in 0..64 {
-        let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-        let ch = (e & f) ^ ((!e) & g);
-        let temp1 = h
-            .wrapping_add(s1)
-            .wrapping_add(ch)
-            .wrapping_add(K256[i])
-            .wrapping_add(w[i]);
-        let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-        let maj = (a & b) ^ (a & c) ^ (b & c);
-        let temp2 = s0.wrapping_add(maj);
-
-        h = g;
-        g = f;
-        f = e;
-        e = d.wrapping_add(temp1);
-        d = c;
-        c = b;
-        b = a;
-        a = temp1.wrapping_add(temp2);
-    }
-
-    state[0] = state[0].wrapping_add(a);
-    state[1] = state[1].wrapping_add(b);
-    state[2] = state[2].wrapping_add(c);
-    state[3] = state[3].wrapping_add(d);
-    state[4] = state[4].wrapping_add(e);
-    state[5] = state[5].wrapping_add(f);
-    state[6] = state[6].wrapping_add(g);
-    state[7] = state[7].wrapping_add(h);
-}
-
-fn encode_lower_hex(bytes: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        out.push(HEX[(b >> 4) as usize] as char);
-        out.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    out
-}
+/// Default hard upper bound (`512 MiB`) for SCIP toolchain artifact fetches (`AX-001`).
+pub const DEFAULT_MAX_TOOLCHAIN_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 
 /// Compute lowercase 64-character `SHA-256` hex digest of an in-memory byte slice.
 pub fn sha256_hex(data: &[u8]) -> String {
@@ -195,29 +31,7 @@ pub fn sha256_hex(data: &[u8]) -> String {
 
 /// Compute lowercase 64-character `SHA-256` hex digest of a regular file (`O_NOFOLLOW | O_NONBLOCK`).
 pub fn sha256_file(path: &Path) -> io::Result<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("refusing to hash non-regular file: {}", path.display()),
-        ));
-    }
-
-    let mut hasher = Sha256Hasher::new();
-    let mut buf = [0u8; 65536];
-    loop {
-        match file.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => hasher.update(&buf[..n]),
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(hasher.finalize_hex())
+    cortex_core::sha256_verify::sha256_file_hex_nofollow(path)
 }
 
 /// Returns `true` iff `digest` is a pinned 64-character ASCII hexadecimal `SHA-256` string.
@@ -491,10 +305,10 @@ pub fn resolve_default_toolchains_root() -> Result<PathBuf, ToolchainInstallErro
     ))
 }
 
-struct ScopedStageDir(Option<PathBuf>);
+pub(crate) struct ScopedStageDir(Option<PathBuf>);
 
 impl ScopedStageDir {
-    fn create_fresh_0700(path: PathBuf) -> Result<Self, ToolchainInstallError> {
+    pub(crate) fn create_fresh_0700(path: PathBuf) -> Result<Self, ToolchainInstallError> {
         fs::DirBuilder::new()
             .mode(0o700)
             .create(&path)
@@ -508,11 +322,11 @@ impl ScopedStageDir {
         Ok(Self(Some(path)))
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         self.0.as_deref().expect("stage dir active")
     }
 
-    fn disarm(&mut self) {
+    pub(crate) fn disarm(&mut self) {
         self.0 = None;
     }
 }
@@ -523,6 +337,39 @@ impl Drop for ScopedStageDir {
             let _ = fs::remove_dir_all(p);
         }
     }
+}
+
+pub(crate) fn atomic_swap_staged_dir(
+    stage_guard: &mut ScopedStageDir,
+    final_dir: &Path,
+    backup_dir: &Path,
+) -> Result<(), ToolchainInstallError> {
+    if fs::symlink_metadata(final_dir).is_ok() {
+        fs::rename(final_dir, backup_dir).map_err(|e| {
+            ToolchainInstallError::Io(format!(
+                "move pre-existing `{}` aside failed: {e}",
+                final_dir.display()
+            ))
+        })?;
+        if let Err(e) = fs::rename(stage_guard.path(), final_dir) {
+            let _ = fs::rename(backup_dir, final_dir);
+            return Err(ToolchainInstallError::Io(format!(
+                "atomic install rename into `{}` failed: {e}",
+                final_dir.display()
+            )));
+        }
+        stage_guard.disarm();
+        let _ = fs::remove_dir_all(backup_dir);
+    } else {
+        fs::rename(stage_guard.path(), final_dir).map_err(|e| {
+            ToolchainInstallError::Io(format!(
+                "atomic install rename into `{}` failed: {e}",
+                final_dir.display()
+            ))
+        })?;
+        stage_guard.disarm();
+    }
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -635,7 +482,12 @@ pub fn install_toolchain_artifact(
     )?;
     let tmp_archive = dl_guard.path().join("archive.part");
 
-    fetch_artifact_to_temp(&artifact.url, opts.archive_override.as_deref(), &tmp_archive)?;
+    fetch_artifact_to_temp(
+        &artifact.url,
+        opts.archive_override.as_deref(),
+        &tmp_archive,
+        DEFAULT_MAX_TOOLCHAIN_ARCHIVE_BYTES,
+    )?;
 
     let actual_lower = sha256_file(&tmp_archive)
         .map_err(|e| ToolchainInstallError::Io(format!("hash archive failed: {e}")))?;
@@ -682,32 +534,8 @@ pub fn install_toolchain_artifact(
         .map(Path::to_path_buf);
 
     // Atomically swap fresh staging dir into `version_dir` (never adopting dirty pre-existing files).
-    if fs::symlink_metadata(&version_dir).is_ok() {
-        let backup_dir = tool_parent_dir.join(format!(".old-{}-{}", version, &nonce[..16]));
-        fs::rename(&version_dir, &backup_dir).map_err(|e| {
-            ToolchainInstallError::Io(format!(
-                "move pre-existing `{}` aside failed: {e}",
-                version_dir.display()
-            ))
-        })?;
-        if let Err(e) = fs::rename(stage_guard.path(), &version_dir) {
-            let _ = fs::rename(&backup_dir, &version_dir);
-            return Err(ToolchainInstallError::Io(format!(
-                "atomic install rename into `{}` failed: {e}",
-                version_dir.display()
-            )));
-        }
-        stage_guard.disarm();
-        let _ = fs::remove_dir_all(&backup_dir);
-    } else {
-        fs::rename(stage_guard.path(), &version_dir).map_err(|e| {
-            ToolchainInstallError::Io(format!(
-                "atomic install rename into `{}` failed: {e}",
-                version_dir.display()
-            ))
-        })?;
-        stage_guard.disarm();
-    }
+    let backup_dir = tool_parent_dir.join(format!(".old-{}-{}", version, &nonce[..16]));
+    atomic_swap_staged_dir(&mut stage_guard, &version_dir, &backup_dir)?;
 
     let installed_binary = match rel_binary {
         Some(rel) if !rel.as_os_str().is_empty() => version_dir.join(rel),
@@ -724,36 +552,74 @@ pub fn install_toolchain_artifact(
     })
 }
 
-fn fetch_artifact_to_temp(
+pub(crate) fn discover_curl_binary() -> Result<PathBuf, ToolchainInstallError> {
+    if let Some(p) = crate::doctor::find_binary_in_path("curl") {
+        return Ok(p);
+    }
+    let fallback = PathBuf::from("/usr/bin/curl");
+    if fs::metadata(&fallback)
+        .is_ok_and(|m| m.is_file() && (m.permissions().mode() & 0o111) != 0)
+    {
+        return Ok(fallback);
+    }
+    Err(ToolchainInstallError::Io(
+        "required `curl` binary not found in PATH or `/usr/bin/curl`; install curl or use `--from-dir <DIR>` / `file://` for offline installation".to_string(),
+    ))
+}
+
+pub(crate) fn build_https_curl_args(
+    url: &str,
+    tmp_dest: &Path,
+    max_bytes: u64,
+) -> Vec<std::ffi::OsString> {
+    vec![
+        "--fail".into(),
+        "--silent".into(),
+        "--show-error".into(),
+        "--location".into(),
+        "--proto".into(),
+        "=https".into(),
+        "--proto-redir".into(),
+        "=https".into(),
+        "--tlsv1.3".into(),
+        "--connect-timeout".into(),
+        "30".into(),
+        "--max-time".into(),
+        "600".into(),
+        "--max-filesize".into(),
+        max_bytes.to_string().into(),
+        "-o".into(),
+        tmp_dest.as_os_str().to_os_string(),
+        "--".into(),
+        url.into(),
+    ]
+}
+
+pub(crate) fn fetch_artifact_to_temp(
     url: &str,
     archive_override: Option<&Path>,
     tmp_dest: &Path,
+    max_bytes: u64,
 ) -> Result<(), ToolchainInstallError> {
     if let Some(local_src) = archive_override {
-        return copy_local_regular_file(local_src, tmp_dest);
+        return copy_local_regular_file(local_src, tmp_dest, max_bytes);
     }
     if let Some(file_path) = url.strip_prefix("file://") {
-        return copy_local_regular_file(Path::new(file_path), tmp_dest);
+        return copy_local_regular_file(Path::new(file_path), tmp_dest, max_bytes);
     }
-    if !url.starts_with("https://") {
+    if !url.starts_with("https://")
+        || url
+            .bytes()
+            .any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
         return Err(ToolchainInstallError::InvalidUsage(format!(
             "refusing insecure non-HTTPS toolchain URL: {url}"
         )));
     }
 
-    let status = Command::new("/usr/bin/curl")
-        .args([
-            "--fail",
-            "--silent",
-            "--show-error",
-            "--location",
-            "--proto",
-            "=https",
-            "--tlsv1.3",
-            url,
-            "-o",
-        ])
-        .arg(tmp_dest)
+    let curl_bin = discover_curl_binary()?;
+    let status = Command::new(&curl_bin)
+        .args(build_https_curl_args(url, tmp_dest, max_bytes))
         .status()
         .map_err(|e| ToolchainInstallError::Io(format!("failed spawning curl: {e}")))?;
 
@@ -762,10 +628,34 @@ fn fetch_artifact_to_temp(
             "curl download failed for {url} with status {status}"
         )));
     }
+    let meta = fs::symlink_metadata(tmp_dest).map_err(|e| {
+        ToolchainInstallError::Io(format!("stat downloaded `{}` failed: {e}", tmp_dest.display()))
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(ToolchainInstallError::PolicyTamper(format!(
+            "downloaded destination `{}` is not a regular file",
+            tmp_dest.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        let _ = fs::remove_file(tmp_dest);
+        return Err(ToolchainInstallError::Io(format!(
+            "downloaded artifact `{url}` exceeded {max_bytes}-byte cap"
+        )));
+    }
+    fs::set_permissions(tmp_dest, fs::Permissions::from_mode(0o600)).map_err(|e| {
+        ToolchainInstallError::Io(format!("chmod 0600 `{}` failed: {e}", tmp_dest.display()))
+    })?;
     Ok(())
 }
 
-fn copy_local_regular_file(src: &Path, dst: &Path) -> Result<(), ToolchainInstallError> {
+pub(crate) fn copy_local_regular_file(
+    src: &Path,
+    dst: &Path,
+    max_bytes: u64,
+) -> Result<(), ToolchainInstallError> {
+    cortex_core::fs_safe::verify_no_symlink_chain_full(src)
+        .map_err(ToolchainInstallError::PolicyTamper)?;
     if let Ok(meta) = fs::symlink_metadata(src)
         && meta.file_type().is_symlink()
     {
@@ -779,10 +669,17 @@ fn copy_local_regular_file(src: &Path, dst: &Path) -> Result<(), ToolchainInstal
         .read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut reader = in_opts.open(src).map_err(|e| {
-        ToolchainInstallError::InvalidUsage(format!(
-            "cannot open local archive {}: {e}",
-            src.display()
-        ))
+        if e.raw_os_error() == Some(libc::ELOOP) {
+            ToolchainInstallError::PolicyTamper(format!(
+                "refusing symlinked local archive `{}`: {e}",
+                src.display()
+            ))
+        } else {
+            ToolchainInstallError::InvalidUsage(format!(
+                "cannot open local archive {}: {e}",
+                src.display()
+            ))
+        }
     })?;
     let meta = reader
         .metadata()
@@ -791,6 +688,13 @@ fn copy_local_regular_file(src: &Path, dst: &Path) -> Result<(), ToolchainInstal
         return Err(ToolchainInstallError::InvalidUsage(format!(
             "archive {} is not a regular file",
             src.display()
+        )));
+    }
+    if meta.len() > max_bytes {
+        return Err(ToolchainInstallError::InvalidUsage(format!(
+            "local artifact `{}` size {} exceeds {max_bytes}-byte cap",
+            src.display(),
+            meta.len()
         )));
     }
 
@@ -805,11 +709,20 @@ fn copy_local_regular_file(src: &Path, dst: &Path) -> Result<(), ToolchainInstal
         .open(dst)
         .map_err(|e| ToolchainInstallError::Io(format!("open temp archive failed: {e}")))?;
 
-    io::copy(&mut reader, &mut writer)
+    let copied = io::copy(&mut (&mut reader).take(max_bytes.saturating_add(1)), &mut writer)
         .map_err(|e| ToolchainInstallError::Io(format!("copy archive failed: {e}")))?;
+    if copied > max_bytes {
+        let _ = fs::remove_file(dst);
+        return Err(ToolchainInstallError::InvalidUsage(format!(
+            "local artifact `{}` read exceeded {max_bytes}-byte cap",
+            src.display()
+        )));
+    }
     writer
         .sync_all()
         .map_err(|e| ToolchainInstallError::Io(format!("sync temp archive failed: {e}")))?;
+    fs::set_permissions(dst, fs::Permissions::from_mode(0o600))
+        .map_err(|e| ToolchainInstallError::Io(format!("chmod 0600 temp archive failed: {e}")))?;
     Ok(())
 }
 
@@ -1568,5 +1481,42 @@ mod tests {
         assert_eq!(tar_err.exit_code(), CanonicalExitCode::PolicyTamperDetected);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn https_curl_args_enforce_tls13_proto_redir_and_ax001_bounds() {
+        let dst = Path::new("/tmp/artifact.part");
+        let args: Vec<String> = build_https_curl_args("https://example.com/model.onnx", dst, 134_217_728)
+            .into_iter()
+            .map(|s| s.to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(
+            args,
+            vec![
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--tlsv1.3",
+                "--connect-timeout",
+                "30",
+                "--max-time",
+                "600",
+                "--max-filesize",
+                "134217728",
+                "-o",
+                "/tmp/artifact.part",
+                "--",
+                "https://example.com/model.onnx",
+            ]
+        );
+        // Non-HTTPS URL rejected fail-closed before spawning curl.
+        let err = fetch_artifact_to_temp("http://example.com/bad", None, dst, 1024)
+            .expect_err("HTTP must be rejected");
+        assert_eq!(err.exit_code(), CanonicalExitCode::ShallowRepoOrUsage);
     }
 }

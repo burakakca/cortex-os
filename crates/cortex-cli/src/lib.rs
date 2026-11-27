@@ -25,6 +25,7 @@ pub mod hook_gemini;
 pub mod ipc;
 pub mod mcp_prompts;
 pub mod mcp_stdio;
+pub mod model_install;
 pub mod neural_embed;
 pub mod orchestrate;
 pub mod relay;
