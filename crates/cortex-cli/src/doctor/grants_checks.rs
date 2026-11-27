@@ -12,7 +12,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::commands::common::resolve_workspace_namespace;
+use crate::commands::common::compute_workspace_namespace_readonly;
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::grants::{audit_grants_store_readonly, current_unix_secs};
@@ -46,7 +46,7 @@ pub fn run_doc12_access_grants_check(
     first_failure: &mut Option<(CanonicalExitCode, String)>,
 ) -> Doc12Result {
     let grants_dir = cortex_home.join("grants");
-    let workspace_ns = resolve_workspace_namespace(workspace, None);
+    let workspace_ns = compute_workspace_namespace_readonly(workspace);
 
     match audit_grants_store_readonly(&grants_dir, &workspace_ns) {
         Ok(None) => Doc12Result {
@@ -217,4 +217,108 @@ pub(crate) fn run_doc12_for_options(
         current_unix_secs(),
         first_failure,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::commands::common::resolve_workspace_namespace;
+    use crate::doctor::execute_doctor_checks;
+    use std::collections::BTreeSet;
+    use std::fs;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn snapshot_tree(root: &Path) -> BTreeSet<PathBuf> {
+        let mut out = BTreeSet::new();
+        fn walk(base: &Path, cur: &Path, out: &mut BTreeSet<PathBuf>) {
+            let Ok(entries) = fs::read_dir(cur) else {
+                return;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if let Ok(rel) = p.strip_prefix(base) {
+                    out.insert(rel.to_path_buf());
+                }
+                if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
+                    walk(base, &p, out);
+                }
+            }
+        }
+        if root.exists() {
+            walk(root, root, &mut out);
+        }
+        out
+    }
+
+    #[test]
+    fn doc12_and_doctor_are_strictly_readonly_in_fresh_git_repo_m12() {
+        let root = std::env::temp_dir().join(format!(
+            "cx-doc12-m12-{}-{}",
+            std::process::id(),
+            crate::xml_envelope::generate_csprng_nonce_128()
+                .unwrap_or_else(|_| "1234abcd".to_string())
+                .chars()
+                .take(8)
+                .collect::<String>()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("fresh-repo");
+        let cortex_home = root.join("cortex-home");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+
+        let init_status = Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&ws)
+            .status()
+            .expect("git init");
+        assert!(init_status.success(), "git init failed");
+        assert!(!ws.join(".git/cortex").exists());
+        assert!(!cortex_home.exists());
+
+        let before_ws = snapshot_tree(&ws);
+        let ns_readonly = compute_workspace_namespace_readonly(&ws);
+        assert!(ns_readonly.starts_with("ws:"));
+        assert!(
+            !ws.join(".git/cortex").exists(),
+            "compute_workspace_namespace_readonly must not create .git/cortex"
+        );
+
+        let mut first_failure = None;
+        let doc12 = run_doc12_access_grants_check(&ws, &cortex_home, 1_700_000_000, &mut first_failure);
+        assert_eq!(doc12.check.status, "ok");
+        assert!(first_failure.is_none());
+
+        let report = execute_doctor_checks(&DoctorOptions {
+            workspace: ws.clone(),
+            cortex_home: cortex_home.clone(),
+            socket_override: None,
+            heavy_inits: 0,
+        });
+        assert_eq!(report.heavy_inits, 0);
+        assert!(
+            !ws.join(".git/cortex").exists(),
+            "cortex doctor must NEVER create .git/cortex/"
+        );
+        assert!(
+            !ws.join(".git/cortex/ws_cap.token").exists(),
+            "cortex doctor must NEVER create .git/cortex/ws_cap.token"
+        );
+        assert!(
+            !cortex_home.exists(),
+            "cortex doctor must NEVER create $CORTEX_HOME"
+        );
+
+        let after_ws = snapshot_tree(&ws);
+        assert_eq!(
+            before_ws, after_ws,
+            "cortex doctor must create 0 files or directories in a fresh git repo"
+        );
+
+        // Verify namespace digest matches `resolve_workspace_namespace` identically.
+        let ns_full = resolve_workspace_namespace(&ws, None);
+        assert_eq!(ns_readonly, ns_full);
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

@@ -122,6 +122,10 @@ enum MarkdownAdrVerification {
         verified_approvers: usize,
         required_quorum: usize,
     },
+    /// Solo workspace (`_genesis/maintainers.toml` absent, `lock_quorum_floor <= 1`, no
+    /// signatures, and no tampered stamp): skip emitting from Markdown, but do not block
+    /// a legitimately `HUMAN_VERIFIED + shareable` SQLite row with the same UID.
+    UnverifiedSolo,
     Denied,
 }
 
@@ -136,39 +140,68 @@ fn verify_markdown_adr_human_verified(
     policy_lock_opt: Option<&PolicyLockfile>,
     now_iso: &str,
 ) -> MarkdownAdrVerification {
-    let Some(reg) = maintainers_opt else {
-        return MarkdownAdrVerification::Denied;
-    };
-    let Some(stamp_hex) = fm
+    let effective_reversibility = fm.reversibility.unwrap_or(Reversibility::OneWayDoor);
+    let is_constitutional = fm.epistemic_status == Some(EpistemicStatus::Constitutional)
+        || fm.node_type == Some(cortex_core::NodeType::Axiom)
+        || fm
+            .risk_tags
+            .iter()
+            .any(|t| t.eq_ignore_ascii_case("constitutional"));
+    let is_high_risk = effective_reversibility == Reversibility::OneWayDoor
+        || fm.node_type == Some(cortex_core::NodeType::Axiom)
+        || is_constitutional;
+    let lock_quorum_floor = policy_lock_opt
+        .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
+        .unwrap_or(1);
+
+    let raw_stamp_opt = fm
         .stamped_blake3
         .as_deref()
         .or(fm.cortex_stamp.as_deref())
         .map(str::trim)
-        .filter(|s| s.len() == 64)
-    else {
-        return MarkdownAdrVerification::Denied;
-    };
+        .filter(|s| !s.is_empty());
     let has_any_sig = fm
         .cortex_sig
         .as_deref()
         .is_some_and(|s| !s.trim().is_empty())
         || !fm.cortex_sigs.is_empty();
-    if !has_any_sig {
+
+    // Always validate any present stamp against the body — even in solo mode — so tampered
+    // stamps fail closed as `Denied` and block stale SQLite fallback (`H11`).
+    let verified_stamp_lower = if let Some(raw_stamp) = raw_stamp_opt {
+        if raw_stamp.len() != 64 {
+            return MarkdownAdrVerification::Denied;
+        }
+        let (_, raw_body_after_fm) = split_markdown_frontmatter(raw_md);
+        let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
+        let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
+        let hash_start = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
+        let hash_nl = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
+        let hash_parsed = blake3::hash(parsed_body.trim().as_bytes())
+            .to_hex()
+            .to_string();
+        let stamp_lower = raw_stamp.to_ascii_lowercase();
+        if !constant_time_eq(hash_start.as_bytes(), stamp_lower.as_bytes())
+            && !constant_time_eq(hash_nl.as_bytes(), stamp_lower.as_bytes())
+            && !constant_time_eq(hash_parsed.as_bytes(), stamp_lower.as_bytes())
+        {
+            return MarkdownAdrVerification::Denied;
+        }
+        Some(stamp_lower)
+    } else {
+        None
+    };
+
+    let Some(reg) = maintainers_opt else {
+        if lock_quorum_floor > 1 || has_any_sig {
+            return MarkdownAdrVerification::Denied;
+        }
+        return MarkdownAdrVerification::UnverifiedSolo;
+    };
+    let Some(stamp_lower) = verified_stamp_lower else {
         return MarkdownAdrVerification::Denied;
-    }
-    let (_, raw_body_after_fm) = split_markdown_frontmatter(raw_md);
-    let trimmed_start = raw_body_after_fm.trim_start_matches(['\r', '\n']);
-    let trimmed_nl = trimmed_start.trim_end_matches(['\r', '\n']);
-    let hash_start = blake3::hash(trimmed_start.as_bytes()).to_hex().to_string();
-    let hash_nl = blake3::hash(trimmed_nl.as_bytes()).to_hex().to_string();
-    let hash_parsed = blake3::hash(parsed_body.trim().as_bytes())
-        .to_hex()
-        .to_string();
-    let stamp_lower = stamp_hex.to_ascii_lowercase();
-    if !constant_time_eq(hash_start.as_bytes(), stamp_lower.as_bytes())
-        && !constant_time_eq(hash_nl.as_bytes(), stamp_lower.as_bytes())
-        && !constant_time_eq(hash_parsed.as_bytes(), stamp_lower.as_bytes())
-    {
+    };
+    if !has_any_sig {
         return MarkdownAdrVerification::Denied;
     }
 
@@ -179,15 +212,11 @@ fn verify_markdown_adr_human_verified(
             .map(extract_path_globs_from_text)
             .unwrap_or_default()
     };
-    let is_high_risk = fm.reversibility == Some(Reversibility::OneWayDoor);
-    let lock_quorum_floor = policy_lock_opt
-        .map(|l| effective_quorum_floor(&l.effective_controls, is_high_risk))
-        .unwrap_or(1);
     let target = DecisionScopeTarget {
         path_globs: &frontmatter_globs,
         risk_tags: &fm.risk_tags,
         is_high_risk,
-        is_constitutional: false,
+        is_constitutional,
     };
     let bound = adr_frontmatter_signing_digest(fm, &stamp_lower);
     let audit = verify_adr_signatures_against_policy(
@@ -223,14 +252,28 @@ fn verify_markdown_adr_human_verified(
     }
 }
 
+#[derive(Debug, Default)]
+pub(super) struct CollectedMarkdownAdrs {
+    pub items: Vec<PortalAdrItem>,
+    pub blocked_uids: std::collections::BTreeSet<String>,
+}
+
 pub(super) fn collect_markdown_adrs_nofollow(
     ws: &Path,
     constitution: &Constitution,
-) -> Result<Vec<PortalAdrItem>, (ExitCode, String)> {
-    if !verify_dir_chain_nofollow(ws, &["docs", "adr"]).map_err(tamper_err)? {
-        return Ok(Vec::new());
-    }
+) -> Result<CollectedMarkdownAdrs, (ExitCode, String)> {
+    // `H11`: Always verify `policy.lock.json`, locked `required_axiom_ids`, and
+    // `_genesis/maintainers.toml` BEFORE checking ADR directories so tampering is never bypassed.
     let policy_lock_opt = verify_policy_lock_nofollow(ws).map_err(tamper_err)?;
+    if let Some(ref lock) = policy_lock_opt {
+        let ax_errs = cortex_core::check_required_axioms(&lock.effective_controls, constitution);
+        if !ax_errs.is_empty() {
+            return Err(tamper_err(format!(
+                "POLICY_TAMPER_DETECTED: {}",
+                ax_errs.join("; ")
+            )));
+        }
+    }
     let maintainers_opt = if verify_dir_chain_nofollow(ws, &["_genesis"]).map_err(tamper_err)? {
         MaintainersRegistry::load_from_workspace_nofollow(ws).map_err(|e| {
             tamper_err(format!(
@@ -240,48 +283,84 @@ pub(super) fn collect_markdown_adrs_nofollow(
     } else {
         None
     };
-    let adr_dir = ws.join("docs").join("adr");
     let mut md_paths = Vec::new();
-    for entry in fs::read_dir(&adr_dir)
-        .map_err(|e| usage_err(format!("read_dir `{}`: {e}", adr_dir.display())))?
-    {
-        let p = entry.map_err(|e| usage_err(e.to_string()))?.path();
-        let meta = fs::symlink_metadata(&p).map_err(|e| {
-            tamper_err(format!("POLICY_TAMPER_DETECTED: lstat `{}`: {e}", p.display()))
-        })?;
-        if meta.file_type().is_symlink() {
-            return Err(tamper_err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked ADR `{}`",
-                p.display()
-            )));
+    for rel_dir in [&["docs", "adr"][..], &["_cortex", "decisions"][..]] {
+        if !verify_dir_chain_nofollow(ws, rel_dir).map_err(tamper_err)? {
+            continue;
         }
-        if meta.file_type().is_file()
-            && p.extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        let adr_dir = rel_dir.iter().fold(ws.to_path_buf(), |p, seg| p.join(seg));
+        for entry in fs::read_dir(&adr_dir)
+            .map_err(|e| usage_err(format!("read_dir `{}`: {e}", adr_dir.display())))?
         {
-            md_paths.push(p);
+            let p = entry.map_err(|e| usage_err(e.to_string()))?.path();
+            let meta = fs::symlink_metadata(&p).map_err(|e| {
+                tamper_err(format!("POLICY_TAMPER_DETECTED: lstat `{}`: {e}", p.display()))
+            })?;
+            if meta.file_type().is_symlink() {
+                return Err(tamper_err(format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked ADR `{}`",
+                    p.display()
+                )));
+            }
+            if meta.file_type().is_file()
+                && p.extension()
+                    .and_then(|e| e.to_str())
+                    .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+            {
+                md_paths.push(p);
+            }
         }
+    }
+    if md_paths.is_empty() {
+        return Ok(CollectedMarkdownAdrs::default());
     }
     md_paths.sort();
 
     let now_iso = monotonic_iso8601_utc();
     let mut out = Vec::new();
+    let mut blocked_uids = std::collections::BTreeSet::new();
     for path in md_paths {
         let raw = read_nofollow_utf8_with_tamper_code(&path, MAX_ADR_FILE_BYTES as u64)?;
-        let Ok(parsed) = parse_markdown_adr(&raw) else { continue };
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("ADR")
+            .to_ascii_uppercase();
+        let Ok(parsed) = parse_markdown_adr(&raw) else {
+            blocked_uids.insert(stem);
+            let (fm_opt, _) = split_markdown_frontmatter(&raw);
+            if let Some(fm_raw) = fm_opt {
+                for line in fm_raw.lines() {
+                    if let Some(rest) = line.trim().strip_prefix("uid:") {
+                        let candidate = rest.trim().trim_matches(|c| c == '"' || c == '\'');
+                        if !candidate.is_empty() {
+                            blocked_uids.insert(candidate.to_string());
+                        }
+                    }
+                }
+            }
+            continue;
+        };
         let fm = parsed.frontmatter;
-        // Fail-closed privacy & epistemic wall (`#38`, `#14`): exclude `local_only`, `PROVISIONAL`,
-        // unanchored `CONSTITUTIONAL`, and unsigned/forged `HUMAN_VERIFIED` Markdown ADRs.
+        let uid = fm
+            .uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .unwrap_or(stem);
+        // Fail-closed privacy & epistemic wall (`#38`, `#14`, `H11`): exclude `local_only`,
+        // `PROVISIONAL`, unanchored `CONSTITUTIONAL`, and unsigned/forged/vetoed `HUMAN_VERIFIED`
+        // Markdown ADRs, and record their UIDs in `blocked_uids` so stale SQLite rows NEVER
+        // resurrect them as `ACTIVE`.
         let sens = fm.sensitivity.unwrap_or(Sensitivity::LocalOnly);
         let epistemic = fm.epistemic_status.unwrap_or(EpistemicStatus::Provisional);
         if sens == Sensitivity::LocalOnly
             || !matches!(epistemic, EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)
         {
+            blocked_uids.insert(uid);
             continue;
         }
-        let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or("ADR").to_ascii_uppercase();
-        let uid = fm.uid.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).unwrap_or(stem);
         let (effective_epistemic, effective_stage, effective_source) = match epistemic {
             EpistemicStatus::Constitutional => {
                 let anchored = constitution
@@ -289,6 +368,7 @@ pub(super) fn collect_markdown_adrs_nofollow(
                     .iter()
                     .any(|ax| ax.id == uid && ax.statement.trim() == parsed.body.trim());
                 if !anchored {
+                    blocked_uids.insert(uid);
                     continue;
                 }
                 (
@@ -319,33 +399,51 @@ pub(super) fn collect_markdown_adrs_nofollow(
                     vetoers,
                     verified_approvers,
                     required_quorum,
-                } => (
-                    "VETOED".to_string(),
-                    "VETOED".to_string(),
-                    format!(
-                        "markdown (vetoed by {}; {verified_approvers}/{required_quorum} sigs)",
-                        vetoers.join(", ")
-                    ),
-                ),
-                MarkdownAdrVerification::Denied => continue,
+                } => {
+                    blocked_uids.insert(uid.clone());
+                    (
+                        "VETOED".to_string(),
+                        "VETOED".to_string(),
+                        format!(
+                            "markdown (vetoed by {}; {verified_approvers}/{required_quorum} sigs)",
+                            vetoers.join(", ")
+                        ),
+                    )
+                }
+                MarkdownAdrVerification::UnverifiedSolo => continue,
+                MarkdownAdrVerification::Denied => {
+                    blocked_uids.insert(uid);
+                    continue;
+                }
             },
-            EpistemicStatus::Provisional => continue,
+            EpistemicStatus::Provisional => {
+                blocked_uids.insert(uid);
+                continue;
+            }
         };
         let title = fm.title.as_deref().map(str::trim).filter(|s| !s.is_empty()).map(ToOwned::to_owned).unwrap_or_else(|| uid.clone());
+        let effective_rev = fm
+            .reversibility
+            .unwrap_or(Reversibility::OneWayDoor)
+            .as_str()
+            .to_string();
         out.push(PortalAdrItem {
             uid,
             title,
             body: parsed.body,
             epistemic_status: effective_epistemic,
             stage_status: effective_stage,
-            reversibility: fm.reversibility.map(|r| r.as_str().to_string()).unwrap_or_else(|| "two_way_door".to_string()),
+            reversibility: effective_rev,
             sensitivity: sens.as_str().to_string(),
             valid_from: fm.valid_from.unwrap_or_default(),
             review_horizon_days: fm.review_horizon_days.unwrap_or(180),
             source: effective_source,
         });
     }
-    Ok(out)
+    Ok(CollectedMarkdownAdrs {
+        items: out,
+        blocked_uids,
+    })
 }
 
 fn yaml_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Result<Option<&'a str>, ()> {
@@ -430,12 +528,17 @@ fn collect_portal_rule_paths_recursive(
         if out.len() >= MAX_PORTAL_RULE_FILES {
             break;
         }
-        let meta = match fs::symlink_metadata(&p) {
-            Ok(m) => m,
-            Err(_) => continue,
-        };
+        let meta = fs::symlink_metadata(&p).map_err(|e| {
+            tamper_err(format!(
+                "POLICY_TAMPER_DETECTED: lstat `{}`: {e}",
+                p.display()
+            ))
+        })?;
         if meta.file_type().is_symlink() {
-            continue;
+            return Err(tamper_err(format!(
+                "POLICY_TAMPER_DETECTED: refusing symlinked rule path `{}`",
+                p.display()
+            )));
         }
         if meta.is_dir() {
             if depth < MAX_PORTAL_RULES_DEPTH {
@@ -697,9 +800,12 @@ veto_roles = [\"architect\"]
         .unwrap();
         fs::write(ws.join("docs/adr/ADR-VETO.md"), &v2).unwrap();
 
-        let adrs = collect_markdown_adrs_nofollow(&ws, &Constitution::default_profile())
+        let collected = collect_markdown_adrs_nofollow(&ws, &Constitution::default_profile())
             .expect("collect adrs");
+        let adrs = &collected.items;
         assert!(!adrs.iter().any(|a| a.uid == "ADR-ONE"), "1-sig OWD ADR must be denied");
+        assert!(collected.blocked_uids.contains("ADR-ONE"), "denied ADR must be tracked in blocked_uids");
+        assert!(collected.blocked_uids.contains("ADR-VETO"), "vetoed ADR must be tracked in blocked_uids");
         let multi = adrs.iter().find(|a| a.uid == "ADR-MULTI").expect("multi-sig ADR included");
         assert_eq!(multi.epistemic_status, "HUMAN_VERIFIED");
         assert!(multi.source.contains("2/2 sigs verified"), "source={}", multi.source);
@@ -708,8 +814,10 @@ veto_roles = [\"architect\"]
         assert_eq!(vetoed.stage_status, "VETOED");
         assert!(vetoed.source.contains("vetoed by bob-arch"), "source={}", vetoed.source);
 
-        // 4. Nested `.cortex/rules/**` discovered recursively; symlinked rule skipped cleanly by portal scanner,
-        //    while `policy.lock.json` still fails closed on symlink tamper inside `.cortex/rules/**`.
+        // 4. Nested `.cortex/rules/**` discovered recursively; symlinked rule fails closed (`H11`).
+        let rules = collect_portal_rules_nofollow(&ws).expect("collect recursive rules");
+        assert!(rules.iter().any(|r| r.id == "nested-sec-rule" && r.source_path == ".cortex/rules/nested/deep/nested-rule.yaml"));
+
         let outside = tmp.join("outside.yaml");
         fs::write(
             &outside,
@@ -718,9 +826,10 @@ veto_roles = [\"architect\"]
         .unwrap();
         symlink(&outside, ws.join(".cortex/rules/sym.yaml")).unwrap();
 
-        let rules = collect_portal_rules_nofollow(&ws).expect("collect recursive rules");
-        assert!(rules.iter().any(|r| r.id == "nested-sec-rule" && r.source_path == ".cortex/rules/nested/deep/nested-rule.yaml"));
-        assert!(!rules.iter().any(|r| r.id == "sym-leak-rule"), "symlink rule must be skipped");
+        assert!(
+            collect_portal_rules_nofollow(&ws).is_err(),
+            "H11: symlinked rule in .cortex/rules must fail closed"
+        );
         assert!(
             collect_markdown_adrs_nofollow(&ws, &Constitution::default_profile()).is_err(),
             "policy.lock.json must still fail closed on symlinked rule tamper"

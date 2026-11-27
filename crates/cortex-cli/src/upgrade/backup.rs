@@ -210,6 +210,11 @@ pub fn create_verified_backup(
     if !all_paths.iter().any(|p| p == MANIFEST_REL_PATH) {
         all_paths.push(MANIFEST_REL_PATH.to_string());
     }
+    if !all_paths.iter().any(|p| p == cortex_core::POLICY_LOCK_FILENAME)
+        && fs::symlink_metadata(workspace_root.join(cortex_core::POLICY_LOCK_FILENAME)).is_ok()
+    {
+        all_paths.push(cortex_core::POLICY_LOCK_FILENAME.to_string());
+    }
 
     for rel in &all_paths {
         validate_manifest_rel_path(rel)
@@ -650,4 +655,79 @@ pub fn verify_backups_dir_security(
     let legacy_root = workspace_root.join(BACKUPS_REL_DIR);
     verify_optional_private_dir_strict(&legacy_root, euid, ".cortex/backups")?;
     Ok(())
+}
+
+/// Verify `policy.lock.json` for `cortex upgrade`, allowing crash-resume between Step (4)
+/// (workspace file apply) and Step (4b) (`policy.lock.json` re-seal) ONLY when an incomplete
+/// `UpgradeJournal` exists, its backup passes full SHA-256 verification, on-disk `policy.lock.json`
+/// matches the backed-up pre-upgrade lockfile byte-for-byte, and the drifted artifact class was
+/// actually managed/backed up by that upgrade (`H10`).
+pub(crate) fn verify_policy_lock_for_upgrade_or_resume(
+    workspace_root: &Path,
+    cortex_home: &Path,
+) -> Result<(Option<cortex_core::UpgradePolicyLockState>, bool), String> {
+    match cortex_core::verify_policy_lock_for_upgrade(workspace_root) {
+        Ok(state) => Ok((state, false)),
+        Err(orig_err) => {
+            if !orig_err.contains("drifted from") {
+                return Err(orig_err);
+            }
+            let journal_opt =
+                crate::upgrade::journal::load_journal_nofollow(workspace_root, cortex_home)
+                    .map_err(|_| orig_err.clone())?;
+            let Some(journal) = journal_opt.filter(|j| {
+                j.state != crate::upgrade::journal::JournalState::Completed
+                    && j.state != crate::upgrade::journal::JournalState::RolledBack
+            }) else {
+                return Err(orig_err);
+            };
+            let backup_dir = resolve_backup_dir(workspace_root, cortex_home, &journal.backup_id)
+                .map_err(|_| orig_err.clone())?;
+            let manifest = verify_backup_dir(&backup_dir).map_err(|_| orig_err.clone())?;
+
+            // Only allow resume drift for an artifact class actually backed up by this upgrade.
+            let drift_matches_backup = if orig_err.contains("_genesis/constitution.yaml") {
+                manifest.files.contains_key("_genesis/constitution.yaml")
+            } else if orig_err.contains(".cortex/rules") {
+                manifest.files.keys().any(|k| k.starts_with(".cortex/rules/"))
+            } else if orig_err.contains("_genesis/maintainers.toml") {
+                manifest.files.contains_key("_genesis/maintainers.toml")
+            } else if orig_err.contains(".cortex-pack") {
+                manifest.files.keys().any(|k| k.starts_with(".cortex-pack/"))
+            } else {
+                false
+            };
+            if !drift_matches_backup {
+                return Err(orig_err);
+            }
+
+            let lock_rel = cortex_core::POLICY_LOCK_FILENAME;
+            let Some(lock_entry) = manifest.files.get(lock_rel) else {
+                return Err(orig_err);
+            };
+            let ws_lock_bytes = read_regular_bytes_nofollow(
+                &workspace_root.join(lock_rel),
+                MAX_MANAGED_FILE_BYTES,
+            )
+            .map_err(|_| orig_err.clone())?;
+            let ws_lock_sha = sha256_hex(&ws_lock_bytes);
+            if !constant_time_eq(ws_lock_sha.as_bytes(), lock_entry.sha256.as_bytes()) {
+                return Err(orig_err);
+            }
+            let raw_lock = String::from_utf8(ws_lock_bytes).map_err(|_| orig_err.clone())?;
+            let parsed: cortex_core::PolicyLockfile =
+                serde_json::from_str(&raw_lock).map_err(|_| orig_err.clone())?;
+            let state = if parsed.schema_version.trim() == cortex_core::POLICY_LOCK_SCHEMA_VERSION {
+                let verified = cortex_core::verify_policy_lock_str_canonical(&raw_lock)
+                    .map_err(|_| orig_err.clone())?;
+                cortex_core::UpgradePolicyLockState::CurrentV1_1(verified)
+            } else if parsed.schema_version.trim() == cortex_core::POLICY_LOCK_LEGACY_SCHEMA_VERSION
+            {
+                cortex_core::UpgradePolicyLockState::LegacyV1(parsed)
+            } else {
+                return Err(orig_err);
+            };
+            Ok((Some(state), true))
+        }
+    }
 }

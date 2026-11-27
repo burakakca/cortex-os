@@ -1,0 +1,428 @@
+//! 4-Tier Deny-Overrides-Allow path/action classifier (`ADR-0002` SSOT).
+
+#![forbid(unsafe_code)]
+
+use super::types::GrantTier;
+use super::{
+    contains_confusable_path_homoglyph, contains_forbidden_terminal_chars,
+    normalize_unicode_nfc_path,
+};
+use crate::orchestrate_core::is_env_template_filename;
+
+// ============================================================================
+// 4-Tier Deny-Overrides-Allow Classifier (`ADR-0002` SSOT)
+// ============================================================================
+
+/// Directories unconditionally Tier-1 Non-Grantable at ANY path depth (ASCII case-insensitive).
+const TIER1_ANY_DEPTH_DIRS: &[&str] = &[
+    ".cortex",
+    "_cortex",
+    "_genesis",
+    ".agents",
+    ".agent",
+    "_agents",
+    "_agent",
+    ".antigravity-plugin",
+    ".gemini-plugin",
+    ".claude-plugin",
+    ".claude",
+    ".cursor",
+    ".opencode",
+    ".pi",
+    ".gemini",
+    ".cortex-pack",
+    ".container-use",
+    ".git",
+];
+
+/// Repository-root directories unconditionally Tier-1 Non-Grantable (ASCII case-insensitive).
+const TIER1_WS_ROOT_DIRS: &[&str] = &["profiles", ".container-use"];
+
+/// Exact filenames unconditionally Tier-1 Non-Grantable at ANY depth (ASCII case-insensitive).
+const TIER1_FILENAMES: &[&str] = &[
+    "ws_cap.token",
+    "snapshot.key",
+    "dek_keyring.json",
+    "grants.key",
+    "webauthn_creds.json",
+    "policy.lock.json",
+    "toolchains.lock.json",
+    ".srt-settings.json",
+    "opencode.json",
+    "opencode.jsonc",
+    "gemini-extension.json",
+    ".mcp.json",
+    "agents.md",
+    "claude.md",
+    "gemini.md",
+    "com.cortex.serve.plist",
+    "cortex-serve.socket",
+    "cortex-serve.service",
+];
+
+/// OS trust-root top-level directories unconditionally Tier-1 Non-Grantable.
+const TIER1_OS_ROOT_DIRS: &[&str] = &["etc", "system", "library", "proc", "sys", "root"];
+
+/// Filenames unconditionally Tier-2B Sensitive Break-Glass at ANY depth (after Tier-1/Tier-0 checks).
+const TIER2B_ANY_DEPTH_FILENAMES: &[&str] =
+    &[".netrc", ".npmrc", ".pypirc", ".git-credentials"];
+
+/// `$HOME` top-level secret directories classified as Tier-2B Sensitive Break-Glass.
+const TIER2B_HOME_SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
+
+/// `$HOME` top-level shell/git persistence files classified as Tier-2B Sensitive Break-Glass.
+const TIER2B_HOME_PERSISTENCE_FILES: &[&str] = &[
+    ".zshrc",
+    ".bashrc",
+    ".zprofile",
+    ".zshenv",
+    ".bash_profile",
+    ".profile",
+    ".gitconfig",
+];
+
+#[inline]
+pub fn eq_path_ci(a: &str, b: &str) -> bool {
+    let a_clean = a.trim_end_matches('/');
+    let b_clean = b.trim_end_matches('/');
+    let a_eff = if a_clean.is_empty() && a.starts_with('/') { "/" } else { a_clean };
+    let b_eff = if b_clean.is_empty() && b.starts_with('/') { "/" } else { b_clean };
+    normalize_unicode_nfc_path(a_eff).eq_ignore_ascii_case(&normalize_unicode_nfc_path(b_eff))
+}
+
+/// Component-wise ASCII case-insensitive + NFC prefix strip (`TM-09`, `TM-10`).
+pub fn strip_path_prefix_ci(abs: &str, base: &str) -> Option<String> {
+    let abs_nfc = normalize_unicode_nfc_path(abs);
+    let base_nfc = normalize_unicode_nfc_path(base);
+    let base_trim = base_nfc.trim_end_matches('/');
+    if base_trim.is_empty() && base_nfc.starts_with('/') {
+        return abs_nfc.strip_prefix('/').map(ToOwned::to_owned);
+    }
+    let abs_segs: Vec<&str> = abs_nfc.split('/').filter(|s| !s.is_empty()).collect();
+    let base_segs: Vec<&str> = base_trim.split('/').filter(|s| !s.is_empty()).collect();
+    if base_segs.is_empty() || abs_segs.len() <= base_segs.len() {
+        return None;
+    }
+    for (a, b) in abs_segs.iter().zip(base_segs.iter()) {
+        if !a.eq_ignore_ascii_case(b) {
+            return None;
+        }
+    }
+    Some(abs_segs[base_segs.len()..].join("/"))
+}
+
+fn is_tier1_segments(segs: &[&str], is_ws_relative: bool) -> bool {
+    if segs.is_empty() {
+        return false;
+    }
+    if segs.contains(&"..") {
+        return true;
+    }
+    for seg in segs {
+        if TIER1_ANY_DEPTH_DIRS
+            .iter()
+            .any(|d| seg.eq_ignore_ascii_case(d))
+        {
+            return true;
+        }
+    }
+    if let Some(leaf) = segs.last()
+        && TIER1_FILENAMES
+            .iter()
+            .any(|f| leaf.eq_ignore_ascii_case(f))
+    {
+        return true;
+    }
+    if is_ws_relative {
+        let first = segs[0];
+        if TIER1_WS_ROOT_DIRS
+            .iter()
+            .any(|d| first.eq_ignore_ascii_case(d))
+        {
+            return true;
+        }
+        // Exact Tier-1 Cortex security templates inside Tier-2A directories (`ADR-0002`, `TM-06`).
+        if segs.len() == 2
+            && segs[0].eq_ignore_ascii_case("scripts")
+            && segs[1].eq_ignore_ascii_case("cortex-scip-linux-sandbox.sh")
+        {
+            return true;
+        }
+        if segs.len() == 3
+            && segs[0].eq_ignore_ascii_case(".github")
+            && segs[1].eq_ignore_ascii_case("workflows")
+            && segs[2].eq_ignore_ascii_case("cortex-ci.yml")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_tier1_home_rel_segments(segs: &[&str]) -> bool {
+    let Some(first) = segs.first() else {
+        return true;
+    };
+    if first.eq_ignore_ascii_case(".cortex")
+        || first.eq_ignore_ascii_case(".gemini")
+        || first.eq_ignore_ascii_case(".pi")
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case(".config")
+        && segs
+            .get(1)
+            .is_some_and(|s| s.eq_ignore_ascii_case("opencode"))
+    {
+        return true;
+    }
+    if let Some(leaf) = segs.last()
+        && TIER1_FILENAMES
+            .iter()
+            .any(|f| leaf.eq_ignore_ascii_case(f))
+    {
+        return true;
+    }
+    false
+}
+
+fn is_tier2b_any_depth(segs: &[&str]) -> bool {
+    if segs.iter().any(|s| {
+        TIER2B_HOME_SECRET_DIRS
+            .iter()
+            .any(|d| s.eq_ignore_ascii_case(d))
+    }) {
+        return true;
+    }
+    if let Some(leaf) = segs.last() {
+        let low = leaf.to_ascii_lowercase();
+        if low == ".env" || (low.starts_with(".env.") && !is_env_template_filename(&low)) {
+            return true;
+        }
+        if TIER2B_ANY_DEPTH_FILENAMES
+            .iter()
+            .any(|f| leaf.eq_ignore_ascii_case(f))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_tier2b_home_rel_segments(segs: &[&str]) -> bool {
+    let Some(first) = segs.first() else {
+        return false;
+    };
+    if TIER2B_HOME_SECRET_DIRS
+        .iter()
+        .any(|d| first.eq_ignore_ascii_case(d))
+    {
+        return true;
+    }
+    if segs.len() == 1
+        && TIER2B_HOME_PERSISTENCE_FILES
+            .iter()
+            .any(|f| first.eq_ignore_ascii_case(f))
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case("library")
+        && segs.get(1).is_some_and(|s| {
+            s.eq_ignore_ascii_case("keychains") || s.eq_ignore_ascii_case("launchagents")
+        })
+    {
+        return true;
+    }
+    if first.eq_ignore_ascii_case(".config") {
+        if segs.get(1).is_some_and(|s| {
+            s.eq_ignore_ascii_case("gh")
+                || s.eq_ignore_ascii_case("gcloud")
+                || s.eq_ignore_ascii_case("fish")
+                || s.eq_ignore_ascii_case("git")
+        }) {
+            return true;
+        }
+        if segs.get(1).is_some_and(|s| s.eq_ignore_ascii_case("systemd"))
+            && segs.get(2).is_some_and(|s| s.eq_ignore_ascii_case("user"))
+        {
+            return true;
+        }
+    }
+    if first.eq_ignore_ascii_case(".cargo")
+        && let Some(second) = segs.get(1)
+    {
+        let low = second.to_ascii_lowercase();
+        if low == "config.toml" || low.starts_with("credentials") {
+            return true;
+        }
+    }
+    is_tier2b_any_depth(segs)
+}
+
+fn is_tier0_managed(ws_rel: &str, managed_entries: &[String]) -> bool {
+    if ws_rel.is_empty() || managed_entries.is_empty() {
+        return false;
+    }
+    let rel_nfc = normalize_unicode_nfc_path(ws_rel.trim_matches('/'));
+    managed_entries.iter().any(|entry| {
+        let entry_nfc = normalize_unicode_nfc_path(entry.trim_matches('/'));
+        rel_nfc.eq_ignore_ascii_case(&entry_nfc)
+    })
+}
+
+fn is_tier2a_ws_segments(segs: &[&str]) -> bool {
+    let Some(first) = segs.first() else {
+        return false;
+    };
+    if first.eq_ignore_ascii_case("scripts") || first.eq_ignore_ascii_case("toolchains") {
+        return true;
+    }
+    if segs.len() >= 2
+        && first.eq_ignore_ascii_case(".github")
+        && segs[1].eq_ignore_ascii_case("workflows")
+    {
+        return true;
+    }
+    false
+}
+
+/// Pure 4-tier classifier over a canonicalized absolute path (`Tier 1 > Tier 0 > Tier 2B > Tier 2A > NormalWorkspace`).
+///
+/// Callers with raw paths MUST ALSO pass raw segments/paths through this classifier or combine
+/// `raw_tier.max_precedence(canon_tier)` so neither lexical nor canonicalized forms can bypass a higher tier.
+pub fn classify_canonical_path(
+    canonical_abs: &str,
+    workspace_canon: &str,
+    home_roots: &[String],
+    cortex_home_roots: &[String],
+    managed_entries: &[String],
+) -> GrantTier {
+    if canonical_abs.is_empty()
+        || !canonical_abs.starts_with('/')
+        || contains_forbidden_terminal_chars(canonical_abs)
+        || contains_confusable_path_homoglyph(canonical_abs)
+    {
+        return GrantTier::Tier1CortexInvariant;
+    }
+
+    let nfc_abs = normalize_unicode_nfc_path(canonical_abs);
+    let abs_segs: Vec<&str> = nfc_abs.split('/').filter(|s| !s.is_empty()).collect();
+    if abs_segs.is_empty() || abs_segs.contains(&"..") {
+        return GrantTier::Tier1CortexInvariant;
+    }
+
+    // 1. Tier 1: $CORTEX_HOME/** unconditionally non-grantable.
+    for ch in cortex_home_roots {
+        if eq_path_ci(&nfc_abs, ch) || strip_path_prefix_ci(&nfc_abs, ch).is_some() {
+            return GrantTier::Tier1CortexInvariant;
+        }
+    }
+
+    // 2. Tier 1: OS root directories (/etc, /System, /Library, /proc, /sys, /root)
+    //    and macOS /private/etc.
+    if TIER1_OS_ROOT_DIRS
+        .iter()
+        .any(|d| abs_segs[0].eq_ignore_ascii_case(d))
+        || (abs_segs.len() >= 2
+            && abs_segs[0].eq_ignore_ascii_case("private")
+            && abs_segs[1].eq_ignore_ascii_case("etc"))
+    {
+        return GrantTier::Tier1CortexInvariant;
+    }
+
+    // 3. Tier 1: Any-depth CORTEX trust roots / harness configs / `.git/**` / key filenames.
+    let ws_rel_opt = strip_path_prefix_ci(&nfc_abs, workspace_canon);
+    let ws_rel_segs: Vec<&str> = ws_rel_opt
+        .as_deref()
+        .map(|r| r.split('/').filter(|s| !s.is_empty()).collect())
+        .unwrap_or_default();
+
+    if is_tier1_segments(&abs_segs, false)
+        || (ws_rel_opt.is_some() && is_tier1_segments(&ws_rel_segs, true))
+    {
+        return GrantTier::Tier1CortexInvariant;
+    }
+
+    // 4. Tier 1 under `$HOME` (`~/.cortex`, `~/.gemini`, `~/.pi`, `~/.config/opencode`, service units).
+    for hr in home_roots {
+        if eq_path_ci(&nfc_abs, hr) {
+            return GrantTier::Tier1CortexInvariant;
+        }
+        if let Some(rest) = strip_path_prefix_ci(&nfc_abs, hr) {
+            let h_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+            if is_tier1_home_rel_segments(&h_segs) {
+                return GrantTier::Tier1CortexInvariant;
+            }
+        }
+    }
+
+    // 5. Tier 0: Dynamic `.cortex/managed.lock.json` entries (inside workspace).
+    if let Some(ws_rel) = ws_rel_opt.as_deref()
+        && is_tier0_managed(ws_rel, managed_entries)
+    {
+        return GrantTier::Tier0ManagedTemplate;
+    }
+
+    // 6. Tier 2B: Non-CORTEX user secrets & host persistence.
+    if is_tier2b_any_depth(&abs_segs) {
+        return GrantTier::Tier2SensitiveBreakGlass;
+    }
+    for hr in home_roots {
+        if let Some(rest) = strip_path_prefix_ci(&nfc_abs, hr) {
+            let h_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+            if is_tier2b_home_rel_segments(&h_segs) {
+                return GrantTier::Tier2SensitiveBreakGlass;
+            }
+        }
+    }
+
+    // 7. Workspace vs External classification:
+    if let Some(_ws_rel) = ws_rel_opt.as_deref() {
+        if is_tier2a_ws_segments(&ws_rel_segs) {
+            GrantTier::Tier2Grantable
+        } else {
+            GrantTier::NormalWorkspace
+        }
+    } else if eq_path_ci(&nfc_abs, workspace_canon) {
+        // Workspace root itself is never a grantable target.
+        GrantTier::Tier1CortexInvariant
+    } else {
+        // External non-secret host path.
+        GrantTier::Tier2Grantable
+    }
+}
+
+/// Classify raw workspace-relative segments (before symlink resolution) so lexical Tier-1/Tier-0/Tier-2B
+/// hits can never be hidden by symlink tricks.
+pub fn classify_raw_rel_segments(
+    raw_rel: &str,
+    managed_entries: &[String],
+) -> GrantTier {
+    if contains_forbidden_terminal_chars(raw_rel)
+        || contains_confusable_path_homoglyph(raw_rel)
+    {
+        return GrantTier::Tier1CortexInvariant;
+    }
+    let norm = normalize_unicode_nfc_path(&raw_rel.replace('\\', "/"));
+    let segs: Vec<&str> = norm
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if segs.is_empty() {
+        return GrantTier::NormalWorkspace;
+    }
+    if is_tier1_segments(&segs, true) {
+        return GrantTier::Tier1CortexInvariant;
+    }
+    let joined = segs.join("/");
+    if is_tier0_managed(&joined, managed_entries) {
+        return GrantTier::Tier0ManagedTemplate;
+    }
+    if is_tier2b_any_depth(&segs) {
+        return GrantTier::Tier2SensitiveBreakGlass;
+    }
+    if is_tier2a_ws_segments(&segs) {
+        return GrantTier::Tier2Grantable;
+    }
+    GrantTier::NormalWorkspace
+}

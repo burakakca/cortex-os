@@ -16,7 +16,7 @@ use crate::relay::{
 };
 use crate::runtime_init::build_tokio_runtime;
 use crate::serve::monotonic_iso8601_utc;
-use cortex_core::db::nodes::{get_node_by_uid, list_nodes_since_wal_seq};
+use cortex_core::db::nodes::list_nodes_since_wal_seq;
 use cortex_core::maintainers::MaintainersRegistry;
 use cortex_core::relay_sync::{
     build_redacted_tombstone_event, export_shareable_event_from_node, sign_relay_event_ssh_keygen,
@@ -293,8 +293,22 @@ pub fn run_sync_push_cli_with_signing(
         Ok(w) => w,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync push error: {e}")),
     };
-    if let Err(msg) = cortex_core::verify_policy_lock_nofollow(&ws) {
-        return fail_code(CanonicalExitCode::PolicyTamperDetected, msg);
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => return fail_code(CanonicalExitCode::PolicyTamperDetected, msg),
+    };
+    if let Some(ref lock) = policy_lock_opt {
+        let effective_egress = if crate::ipc::is_strict_loopback_http_url(&relay_url) {
+            "strictly_local"
+        } else {
+            "cloud_llm"
+        };
+        if let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, effective_egress) {
+            return fail_code(
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_EGRESS_DENIED: {msg} (relay_url=`{relay_url}`)"),
+            );
+        }
     }
     let maintainers_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
         Ok(reg) => reg,
@@ -369,7 +383,7 @@ pub fn run_sync_push_cli_with_signing(
             Err(e) => return fail_code(CanonicalExitCode::SandboxUnavailable, format!("cortex sync push DB acquire failed: {e}")),
         };
         if let Some(ref target_uid) = uid_opt {
-            match get_node_by_uid(&conn, target_uid) {
+            match cortex_core::db::get_node_by_namespace_and_uid(&conn, &ns, target_uid) {
                 Ok(Some(rec)) => {
                     if rec.namespace != ns {
                         return fail_code(
@@ -390,7 +404,21 @@ pub fn run_sync_push_cli_with_signing(
                     }
                     vec![rec]
                 }
-                Ok(None) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync push: node `{target_uid}` not found")),
+                Ok(None) => {
+                    if let Ok(Some(foreign)) = cortex_core::db::get_node_by_uid(&conn, target_uid) {
+                        return fail_code(
+                            CanonicalExitCode::PolicyTamperDetected,
+                            format!(
+                                "{RELAY_ISOLATION_DENIED_ERR}: node `{target_uid}` belongs to namespace `{}`, not `{ns}`",
+                                foreign.namespace
+                            ),
+                        );
+                    }
+                    return fail_code(
+                        CanonicalExitCode::ShallowRepoOrUsage,
+                        format!("cortex sync push: node `{target_uid}` not found"),
+                    );
+                }
                 Err(e) => return fail_code(CanonicalExitCode::SandboxUnavailable, format!("cortex sync push lookup failed: {e}")),
             }
         } else {
@@ -463,6 +491,23 @@ pub fn run_sync_pull_cli_impl(
         Ok(w) => w,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync pull error: {e}")),
     };
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => return fail_code(CanonicalExitCode::PolicyTamperDetected, msg),
+    };
+    if let Some(ref lock) = policy_lock_opt {
+        let effective_egress = if crate::ipc::is_strict_loopback_http_url(&relay_url) {
+            "strictly_local"
+        } else {
+            "cloud_llm"
+        };
+        if let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, effective_egress) {
+            return fail_code(
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_EGRESS_DENIED: {msg} (relay_url=`{relay_url}`)"),
+            );
+        }
+    }
     let ns = resolve_workspace_namespace(&ws, None);
     let engine = match open_local_cli_engine(db_opt) {
         Ok(eng) => eng,
@@ -471,10 +516,6 @@ pub fn run_sync_pull_cli_impl(
     let client = match RelayClient::new(relay_url, resolve_relay_token(token_opt)) {
         Ok(c) => c,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync pull relay URL error: {e}")),
-    };
-    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
-        Ok(lock) => lock,
-        Err(msg) => return fail_code(CanonicalExitCode::PolicyTamperDetected, msg),
     };
     let maintainers_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
         Ok(reg) => reg,
@@ -583,8 +624,22 @@ pub fn run_sync_shred_cli_with_signing(
         Ok(w) => w,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync shred workspace error: {e}")),
     };
-    if let Err(msg) = cortex_core::verify_policy_lock_nofollow(&ws) {
-        return fail_code(CanonicalExitCode::PolicyTamperDetected, msg);
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => return fail_code(CanonicalExitCode::PolicyTamperDetected, msg),
+    };
+    if let Some(ref lock) = policy_lock_opt {
+        let effective_egress = if crate::ipc::is_strict_loopback_http_url(&relay_url) {
+            "strictly_local"
+        } else {
+            "cloud_llm"
+        };
+        if let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, effective_egress) {
+            return fail_code(
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_EGRESS_DENIED: {msg} (relay_url=`{relay_url}`)"),
+            );
+        }
     }
     let maintainers_opt = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
         Ok(reg) => reg,
@@ -624,12 +679,6 @@ pub fn run_sync_shred_cli_with_signing(
         Ok(k) => k,
         Err(e) => return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync shred keyring load failed: {e}")),
     };
-    let shredded_local = kr.shred_dek(&key_id);
-    if shredded_local
-        && let Err(e) = kr.save_0600_nofollow(&kp)
-    {
-        return fail_code(CanonicalExitCode::PolicyTamperDetected, format!("cortex sync shred keyring save failed: {e}"));
-    }
     let client = match RelayClient::new(relay_url, resolve_relay_token(token_opt)) {
         Ok(c) => c,
         Err(e) => return fail_code(CanonicalExitCode::ShallowRepoOrUsage, format!("cortex sync shred relay URL error: {e}")),
@@ -660,14 +709,25 @@ pub fn run_sync_shred_cli_with_signing(
     }
     let req = ShredNoticeRequest {
         uid,
-        key_id,
+        key_id: key_id.clone(),
         rev_seq: rev_seq_opt,
         event_id: event_id_opt,
         created_at: Some(created_at),
         signatures,
     };
+    // `L8`: Shred local DEK ONLY AFTER remote relay returns `200 OK` ACK so transient network
+    // or auth errors never destroy the local DEK before remote shred propagation succeeds.
     match client.send_shred_notice(&project_id, &req) {
         Ok(resp) => {
+            let shredded_local = kr.shred_dek(&key_id);
+            if shredded_local
+                && let Err(e) = kr.save_0600_nofollow(&kp)
+            {
+                return fail_code(
+                    CanonicalExitCode::PolicyTamperDetected,
+                    format!("cortex sync shred keyring save failed after relay ACK: {e}"),
+                );
+            }
             if emit_json {
                 println!("{}", json!({ "shredded_local_dek": shredded_local, "relay": resp }));
             } else {
@@ -795,6 +855,87 @@ mod tests {
         )
         .expect("apply");
         assert_eq!(outcome, RelayApplyOutcome::QuarantinedProvisional);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h9_and_l8_relay_enforces_strictly_local_egress_and_preserves_dek_until_relay_ack() {
+        use cortex_core::{
+            compute_policy_lock, write_policy_lock_nofollow, PolicyControls, PolicyTemplateKind,
+        };
+
+        let dir = create_private_sshsig_tmp_dir("cx_relay_h9_l8").expect("tmp");
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        controls.egress_mode = "strictly_local".to_string();
+        let lock = compute_policy_lock(&ws, &controls, &[]).expect("lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        let keyring_path = dir.join("keyring.json");
+        let mut kr = LocalDekKeyring::default();
+        let orig_dek = kr.generate_csprng_dek("key-1".to_string()).expect("dek");
+        kr.save_0600_nofollow(&keyring_path).expect("save keyring");
+
+        // 1. `H9`: Non-loopback relay URL under `egress_mode = "strictly_local"` MUST fail closed (`EXIT 78`)
+        //    on BOTH `sync push` AND `sync shred`!
+        let push_code = run_sync_push_cli_impl(
+            "https://relay.example.com".to_string(),
+            "proj-1".to_string(),
+            None,
+            Some(ws.clone()),
+            None,
+            Some(keyring_path.clone()),
+            Some("key-1".to_string()),
+            None,
+            true,
+        );
+        assert_eq!(
+            push_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "H9: sync push must reject non-loopback relay under strictly_local"
+        );
+
+        let shred_blocked = run_sync_shred_cli_impl(
+            "https://relay.example.com".to_string(),
+            "proj-1".to_string(),
+            None,
+            Some(ws.clone()),
+            Some(keyring_path.clone()),
+            "key-1".to_string(),
+            "ADR-1".to_string(),
+            true,
+        );
+        assert_eq!(
+            shred_blocked,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "H9: sync shred must reject non-loopback relay under strictly_local"
+        );
+
+        // 2. `L8`: Loopback relay that is unreachable/errors MUST NOT destroy the local DEK!
+        let shred_failed = run_sync_shred_cli_impl(
+            "http://127.0.0.1:1".to_string(),
+            "proj-1".to_string(),
+            None,
+            Some(ws),
+            Some(keyring_path.clone()),
+            "key-1".to_string(),
+            "ADR-1".to_string(),
+            true,
+        );
+        assert_eq!(
+            shred_failed,
+            ExitCode::from(CanonicalExitCode::IpcProtocolError),
+            "unreachable loopback relay must return IpcProtocolError"
+        );
+        let reloaded = LocalDekKeyring::load_nofollow(&keyring_path).expect("reload keyring");
+        assert_eq!(
+            reloaded.get_dek("key-1"),
+            Some(orig_dek),
+            "L8: local DEK MUST remain intact when remote relay does not return 200 OK ACK"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

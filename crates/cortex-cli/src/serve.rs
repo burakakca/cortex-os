@@ -204,14 +204,50 @@ pub trait RecallBackend: Send + Sync + 'static {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FileStatFingerprint {
+    pub ino: u64,
+    pub mtime_secs: i64,
+    pub mtime_nanos: i64,
+    pub ctime_secs: i64,
+    pub ctime_nanos: i64,
+    pub len: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkspacePolicyFingerprint {
+    pub workspace_dir: FileStatFingerprint,
+    pub genesis_dir: Option<FileStatFingerprint>,
+    pub cortex_dir: Option<FileStatFingerprint>,
+    pub cortex_home_dir: Option<FileStatFingerprint>,
+    pub policy_lock: Option<FileStatFingerprint>,
+    pub constitution: Option<FileStatFingerprint>,
+    pub maintainers: Option<FileStatFingerprint>,
+    pub personal_profile: Option<FileStatFingerprint>,
+    pub rules_dir: Option<FileStatFingerprint>,
+    pub rules_entries: Vec<(String, FileStatFingerprint)>,
+    pub packs_dir: Option<FileStatFingerprint>,
+    pub packs_entries: Vec<(String, FileStatFingerprint)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CachedWorkspacePolicyBundle {
+    pub fingerprint: WorkspacePolicyFingerprint,
+    pub policy_lock: Option<cortex_core::PolicyLockfile>,
+    pub effective_constitution: cortex_core::Constitution,
+    pub packs: Arc<Vec<cortex_core::CortexPack>>,
+}
+
+pub(crate) const MAX_POLICY_CACHE_WORKSPACES: usize = 64;
+
 pub struct CortexCoreBackend {
     pub(crate) engine: Arc<CortexEngine>,
     pub(crate) synced_wal_seq: Mutex<u64>,
+    pub(crate) synced_wal_atomic: AtomicU64,
+    pub(crate) policy_cache: Mutex<HashMap<(PathBuf, PathBuf), CachedWorkspacePolicyBundle>>,
     pub(crate) now_iso_override: Option<String>,
     pub(crate) home_dir_override: Option<PathBuf>,
     pub(crate) cortex_home_override: Option<PathBuf>,
-    pub(crate) seatbelt_profile_override: Option<PathBuf>,
-    pub(crate) linux_sandbox_script_override: Option<PathBuf>,
     pub(crate) scip_cache_watermarks: (u64, u64),
     pub(crate) scip_coordinator: Arc<WorkspaceScipCoordinator<RunScipResponse>>,
 }
@@ -222,11 +258,11 @@ impl CortexCoreBackend {
         Self {
             engine,
             synced_wal_seq: Mutex::new(initial_wal),
+            synced_wal_atomic: AtomicU64::new(initial_wal),
+            policy_cache: Mutex::new(HashMap::new()),
             now_iso_override: None,
             home_dir_override: None,
             cortex_home_override: None,
-            seatbelt_profile_override: None,
-            linux_sandbox_script_override: None,
             scip_cache_watermarks: (SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES),
             scip_coordinator: Arc::new(WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW)),
         }
@@ -248,16 +284,6 @@ impl CortexCoreBackend {
         self
     }
 
-    pub fn with_seatbelt_profile(mut self, profile_path: impl Into<PathBuf>) -> Self {
-        self.seatbelt_profile_override = Some(profile_path.into());
-        self
-    }
-
-    pub fn with_linux_sandbox_script(mut self, script_path: impl Into<PathBuf>) -> Self {
-        self.linux_sandbox_script_override = Some(script_path.into());
-        self
-    }
-
     pub fn with_scip_cache_watermarks(mut self, high_bytes: u64, target_bytes: u64) -> Self {
         self.scip_cache_watermarks = (high_bytes, target_bytes);
         self
@@ -273,32 +299,107 @@ impl CortexCoreBackend {
         &self.engine
     }
 
+    /// Return the immutable `model_id` of the active workspace embedder powering this daemon.
+    #[inline]
+    pub fn active_model_id(&self) -> &str {
+        self.engine.embedder().model_id()
+    }
+
+    /// Open a persistent daemon `CortexEngine` wired through the triple-target `neural_embed`
+    /// resolver (`Auto` mode: verified neural weights -> pread table -> deterministic fallback,
+    /// failing closed on any SHA-256 tamper).
+    pub fn open_daemon_engine(
+        cortex_home: &Path,
+        db_path: &Path,
+        code_db_path: Option<&Path>,
+        snapshot_path: Option<&Path>,
+        snapshot_key_path: Option<&Path>,
+        pool_size: usize,
+    ) -> Result<CortexEngine, String> {
+        let mut emb_opts = crate::neural_embed::EmbedderResolveOptions::for_cortex_home(
+            cortex_home.to_path_buf(),
+            crate::neural_embed::EmbedderSelectionMode::Auto,
+        );
+        emb_opts.db_parent_dir = db_path.parent().map(Path::to_path_buf);
+        let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;
+        CortexEngine::open_with_embedder(
+            db_path,
+            code_db_path,
+            snapshot_path,
+            snapshot_key_path,
+            pool_size,
+            embedder,
+        )
+        .map_err(|e| format!("failed opening daemon CortexEngine at {}: {e}", db_path.display()))
+    }
+
     pub fn sync_external_sqlite_wal(&self) -> Result<(), String> {
+        let committed_head = {
+            let conn = self
+                .engine
+                .cortex_pool()
+                .acquire()
+                .map_err(|e| format!("sqlite pool acquire failed: {e}"))?;
+            let meta = cortex_core::db::read_cortex_meta(&conn)
+                .map_err(|e| format!("read_cortex_meta failed: {e}"))?;
+            meta.next_wal_seq.saturating_sub(1)
+        };
+
+        // Lock-free fast path when WAL head has not advanced past already-synced snapshot.
+        let fast_synced = self
+            .synced_wal_atomic
+            .load(Ordering::Acquire)
+            .max(self.engine.rcu().load_snapshot().last_wal_seq);
+        if committed_head <= fast_synced {
+            return Ok(());
+        }
+
+        // Singleflight WAL replay under mutex WITHOUT holding a SQLite connection across
+        // waiting callers or embedding computation (`DF-02a`).
+        let mut guard = self.synced_wal_seq.lock().unwrap_or_else(|e| e.into_inner());
+        let prev_wal = (*guard).max(self.engine.rcu().load_snapshot().last_wal_seq);
+        if committed_head <= prev_wal {
+            *guard = prev_wal;
+            self.synced_wal_atomic.store(prev_wal, Ordering::Release);
+            return Ok(());
+        }
+
+        let (delta_nodes, delta_edges) = {
+            let conn = self
+                .engine
+                .cortex_pool()
+                .acquire()
+                .map_err(|e| format!("sqlite pool acquire failed: {e}"))?;
+            let nodes = cortex_core::db::list_nodes_since_wal_seq(&conn, prev_wal)
+                .map_err(|e| format!("list_nodes_since_wal_seq failed: {e}"))?;
+            let edges = cortex_core::db::list_edges_since_wal_seq(&conn, prev_wal)
+                .map_err(|e| format!("list_edges_since_wal_seq failed: {e}"))?;
+            (nodes, edges)
+        };
+
+        // Pre-compute embeddings with zero SQLite pool connections held.
+        let mut prepared_nodes = Vec::with_capacity(delta_nodes.len());
+        for rec in delta_nodes {
+            let indexed = cortex_core::rcu::IndexedNode::from_record(&rec);
+            let vec_opt = if indexed.is_live_recallable() {
+                Some(
+                    self.engine
+                        .embedder()
+                        .embed_passage(&indexed.title, &indexed.body),
+                )
+            } else {
+                None
+            };
+            prepared_nodes.push((rec, indexed, vec_opt));
+        }
+
         let conn = self
             .engine
             .cortex_pool()
             .acquire()
             .map_err(|e| format!("sqlite pool acquire failed: {e}"))?;
-        let meta = cortex_core::db::read_cortex_meta(&conn)
-            .map_err(|e| format!("read_cortex_meta failed: {e}"))?;
-        let committed_head = meta.next_wal_seq.saturating_sub(1);
-
-        let mut guard = self.synced_wal_seq.lock().unwrap_or_else(|e| e.into_inner());
-        let prev_wal = (*guard).max(self.engine.rcu().load_snapshot().last_wal_seq);
-        if committed_head <= prev_wal {
-            *guard = prev_wal;
-            return Ok(());
-        }
-
-        let delta_nodes = cortex_core::db::list_nodes_since_wal_seq(&conn, prev_wal)
-            .map_err(|e| format!("list_nodes_since_wal_seq failed: {e}"))?;
-        let delta_edges = cortex_core::db::list_edges_since_wal_seq(&conn, prev_wal)
-            .map_err(|e| format!("list_edges_since_wal_seq failed: {e}"))?;
-
-        for rec in delta_nodes {
-            let indexed = cortex_core::rcu::IndexedNode::from_record(&rec);
-            if indexed.is_live_recallable() {
-                let vec = self.engine.embedder().embed_passage(&indexed.title, &indexed.body);
+        for (rec, indexed, vec_opt) in prepared_nodes {
+            if let Some(vec) = vec_opt {
                 self.engine
                     .rcu()
                     .upsert_node(Some(&conn), indexed, vec, &rec.updated_at)
@@ -306,14 +407,15 @@ impl CortexCoreBackend {
             } else {
                 self.engine
                     .rcu()
-                    .mark_deprecated(
+                    .mark_deprecated_in_namespace(
                         Some(&conn),
+                        &rec.namespace,
                         &rec.uid,
                         rec.rowid_id,
                         rec.wal_seq.max(0) as u64,
                         &rec.updated_at,
                     )
-                    .map_err(|e| format!("rcu mark_deprecated failed: {e}"))?;
+                    .map_err(|e| format!("rcu mark_deprecated_in_namespace failed: {e}"))?;
             }
         }
         for edge_rec in delta_edges {
@@ -330,6 +432,8 @@ impl CortexCoreBackend {
                 .map_err(|e| format!("rcu compact failed: {e}"))?;
         }
         *guard = committed_head;
+        self.synced_wal_atomic
+            .store(committed_head, Ordering::Release);
         Ok(())
     }
 }
@@ -389,7 +493,6 @@ pub struct DaemonState {
     pub started_at: Instant,
     pub shutdown_flag: Arc<AtomicBool>,
     pub session_dedup: SessionDedupCache,
-    pub promote_challenges: rpc_admin::PromoteChallengeStore,
 }
 
 impl DaemonState {
@@ -405,7 +508,6 @@ impl DaemonState {
             started_at: Instant::now(),
             shutdown_flag: Arc::new(AtomicBool::new(false)),
             session_dedup: SessionDedupCache::new(),
-            promote_challenges: rpc_admin::PromoteChallengeStore::new(),
         }
     }
 

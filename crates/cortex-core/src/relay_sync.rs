@@ -4,7 +4,11 @@
 
 #![forbid(unsafe_code)]
 
-use crate::db::nodes::{approve_hitl_mutation, get_node_by_uid, request_hitl_mutation};
+use crate::db::migrations::record_hitl_approval;
+use crate::db::nodes::{
+    ApprovalAttestation, approve_hitl_mutation, get_node_by_namespace_and_uid,
+    request_hitl_mutation_for_namespace,
+};
 use crate::ipc_auth::{constant_time_eq, fill_os_csprng_bytes};
 #[cfg(test)]
 use crate::maintainers::{sign_adr_test_ring, sign_adr_veto_test_ring};
@@ -31,6 +35,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const LOCAL_ONLY_EGRESS_FORBIDDEN: &str = "LOCAL_ONLY_EGRESS_FORBIDDEN";
 pub const RELAY_ISOLATION_DENIED_ERR: &str = "RELAY_ISOLATION_DENIED";
+pub const CONSTITUTIONAL_MUTATION_FORBIDDEN_ERR: &str = "ConstitutionalMutationForbidden";
 pub const DEK_SHREDDED_ERR: &str = "DEK_SHREDDED";
 pub const E2EE_MAC_MISMATCH_ERR: &str = "E2EE_MAC_MISMATCH";
 pub const MAX_KEYRING_BYTES: usize = 512 * 1024;
@@ -154,10 +159,6 @@ impl LocalDekKeyring {
         fill_os_csprng_bytes(&mut key)?;
         self.keys.insert(key_id.into(), encode_hex_lower(&key));
         Ok(key)
-    }
-
-    pub fn insert_dek(&mut self, key_id: impl Into<String>, key: &[u8; 32]) {
-        self.keys.insert(key_id.into(), encode_hex_lower(key));
     }
 
     pub fn get_dek(&self, key_id: &str) -> Option<[u8; 32]> {
@@ -570,33 +571,7 @@ pub fn verify_relay_event_signatures_partitioned(
     (approvers, vetoers)
 }
 
-/// Verify all approval signatures against active non-revoked maintainers, returning distinct verified signer IDs.
-pub fn verify_relay_event_signatures(
-    registry: &MaintainersRegistry,
-    event: &RelaySyncEvent,
-    reference_iso: &str,
-) -> Vec<String> {
-    verify_relay_event_signatures_partitioned(registry, event, reference_iso).0
-}
-
-fn format_utc_iso8601_from_unix_secs(secs: i64) -> String {
-    let days = secs.div_euclid(86_400);
-    let secs_of_day = secs.rem_euclid(86_400) as u32;
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + if m <= 2 { 1 } else { 0 };
-    let hour = secs_of_day / 3600;
-    let minute = (secs_of_day % 3600) / 60;
-    let second = secs_of_day % 60;
-    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
-}
+use crate::util::{format_utc_iso8601_from_unix_secs, next_monotonic_iso};
 
 fn current_utc_iso8601() -> String {
     let secs = SystemTime::now()
@@ -604,78 +579,6 @@ fn current_utc_iso8601() -> String {
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0);
     format_utc_iso8601_from_unix_secs(secs)
-}
-
-fn parse_iso8601_unix_secs_and_nanos(iso: &str) -> Option<(i64, u32)> {
-    let b = iso.as_bytes();
-    if b.len() < 19
-        || b[4] != b'-'
-        || b[7] != b'-'
-        || (b[10] != b'T' && b[10] != b' ')
-        || b[13] != b':'
-        || b[16] != b':'
-    {
-        return None;
-    }
-    let year: i64 = iso.get(0..4)?.parse().ok()?;
-    let month: u32 = iso.get(5..7)?.parse().ok()?;
-    let day: u32 = iso.get(8..10)?.parse().ok()?;
-    let hour: u32 = iso.get(11..13)?.parse().ok()?;
-    let minute: u32 = iso.get(14..16)?.parse().ok()?;
-    let second: u32 = iso.get(17..19)?.parse().ok()?;
-    if !(1..=12).contains(&month)
-        || !(1..=31).contains(&day)
-        || hour > 23
-        || minute > 59
-        || second > 59
-    {
-        return None;
-    }
-    let y = year - if month <= 2 { 1 } else { 0 };
-    let era = if y >= 0 { y } else { y - 399 } / 400;
-    let yoe = (y - era * 400) as u64;
-    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
-    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
-    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    let days = era * 146_097 + doe as i64 - 719_468;
-    let secs = days
-        .checked_mul(86_400)?
-        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
-    let mut nanos = 0u32;
-    if let Some(rest) = iso.get(19..)
-        && let Some(frac_rest) = rest.strip_prefix('.')
-    {
-        let mut scale = 100_000_000u32;
-        for ch in frac_rest.bytes().take_while(u8::is_ascii_digit) {
-            if scale == 0 {
-                break;
-            }
-            nanos += u32::from(ch - b'0') * scale;
-            scale /= 10;
-        }
-    }
-    Some((secs, nanos))
-}
-
-fn next_monotonic_iso(floor_iso: &str, candidate_iso: &str) -> String {
-    let floor_parsed = parse_iso8601_unix_secs_and_nanos(floor_iso);
-    let cand_parsed = parse_iso8601_unix_secs_and_nanos(candidate_iso);
-    let chronologically_gt = match (floor_parsed, cand_parsed) {
-        (Some(f), Some(c)) => c > f,
-        _ => true,
-    };
-    if chronologically_gt && candidate_iso > floor_iso {
-        return candidate_iso.to_string();
-    }
-    if let Some((secs, _)) = floor_parsed
-        && let Some(next_secs) = secs.checked_add(1)
-    {
-        let bumped = format_utc_iso8601_from_unix_secs(next_secs);
-        if bumped.as_str() > floor_iso {
-            return bumped;
-        }
-    }
-    format!("{floor_iso}Z")
 }
 
 fn is_existing_node_high_risk(node: &NodeRecord) -> bool {
@@ -770,6 +673,41 @@ fn derive_relay_target_paths(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn evaluate_quorum_signers(
+    maintainers_opt: Option<&MaintainersRegistry>,
+    policy_controls_opt: Option<&crate::policy_ratchet::PolicyControls>,
+    event: &RelaySyncEvent,
+    existing_opt: Option<&NodeRecord>,
+    payload_opt: Option<&RelayEventPayload>,
+    is_high_risk: bool,
+    trusted_now_iso: &str,
+) -> (bool, Vec<String>) {
+    let target_paths = derive_relay_target_paths(existing_opt, payload_opt);
+    let risk_tags: &[String] = payload_opt.map(|p| p.tags.as_slice()).unwrap_or(&[]);
+    let is_constitutional = existing_opt.is_some_and(|ex| {
+        ex.epistemic_status == EpistemicStatus::Constitutional || ex.node_type == NodeType::Axiom
+    }) || payload_opt.is_some_and(|p| p.node_type == NodeType::Axiom);
+    let target = DecisionScopeTarget {
+        path_globs: &target_paths,
+        risk_tags,
+        is_high_risk,
+        is_constitutional,
+    };
+    match evaluate_relay_event_verdict(
+        maintainers_opt,
+        policy_controls_opt,
+        event,
+        &target,
+        trusted_now_iso,
+    ) {
+        Some(GovernanceVerdict::Approved {
+            verified_approvers, ..
+        }) => (true, verified_approvers.into_iter().collect()),
+        _ => (false, Vec::new()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn check_quorum(
     maintainers_opt: Option<&MaintainersRegistry>,
     policy_controls_opt: Option<&crate::policy_ratchet::PolicyControls>,
@@ -779,24 +717,16 @@ fn check_quorum(
     is_high_risk: bool,
     trusted_now_iso: &str,
 ) -> bool {
-    let target_paths = derive_relay_target_paths(existing_opt, payload_opt);
-    let risk_tags: &[String] = payload_opt.map(|p| p.tags.as_slice()).unwrap_or(&[]);
-    let is_constitutional = existing_opt
-        .is_some_and(|ex| ex.epistemic_status == EpistemicStatus::Constitutional);
-    let target = DecisionScopeTarget {
-        path_globs: &target_paths,
-        risk_tags,
-        is_high_risk,
-        is_constitutional,
-    };
-    evaluate_relay_event_verdict(
+    evaluate_quorum_signers(
         maintainers_opt,
         policy_controls_opt,
         event,
-        &target,
+        existing_opt,
+        payload_opt,
+        is_high_risk,
         trusted_now_iso,
     )
-    .is_some_and(|v| v.is_approved())
+    .0
 }
 
 fn build_new_node(uid: String, ns: &str, p: &RelayEventPayload, epistemic: EpistemicStatus, stage: StageStatus, created_at: &str) -> NewNode {
@@ -814,7 +744,7 @@ fn create_conflict_branch(engine: &CortexEngine, event: &RelaySyncEvent, payload
     let conflict_uid = format!("{}::conflict::{}", event.uid, short_hash);
     {
         let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
-        if get_node_by_uid(&conn, &conflict_uid).map_err(|e| format!("DB lookup failed: {e}"))?.is_some() {
+        if get_node_by_namespace_and_uid(&conn, ns, &conflict_uid).map_err(|e| format!("DB lookup failed: {e}"))?.is_some() {
             return Ok(RelayApplyOutcome::ConflictBranchCreated { conflict_uid });
         }
     }
@@ -823,7 +753,7 @@ fn create_conflict_branch(engine: &CortexEngine, event: &RelaySyncEvent, payload
         .map_err(|e| format!("conflict branch insert failed: {e}"))?;
     let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
     let mut_id = format!("RELAY-CONFLICT-{}-{short_hash}", event.event_id);
-    request_hitl_mutation(&conn, &mut_id, &rec.uid, rec.rev_seq, HitlAction::PromoteTeachRule, "relay_sync_conflict", reason, &event.created_at)
+    request_hitl_mutation_for_namespace(&conn, &mut_id, &rec.namespace, &rec.uid, rec.rev_seq, HitlAction::PromoteTeachRule, "relay_sync_conflict", reason, &event.created_at)
         .map_err(|e| format!("conflict HITL enqueue failed: {e}"))?;
     Ok(RelayApplyOutcome::ConflictBranchCreated { conflict_uid })
 }
@@ -917,57 +847,46 @@ pub fn apply_relay_event_to_engine_at_with_policy(
 
     let existing_opt = {
         let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
-        get_node_by_uid(&conn, &event.uid).map_err(|e| format!("DB lookup failed: {e}"))?
+        get_node_by_namespace_and_uid(&conn, target_namespace, &event.uid).map_err(|e| format!("DB lookup failed: {e}"))?
     };
     if let Some(ref ex) = existing_opt {
         check_existing_node_isolation(ex, target_namespace)?;
+        // `H9` (`ADR-0005` §2.2): Constitutional axioms are owned strictly by local L2 Git
+        // `_genesis/constitution.yaml` + `policy.lock.json` — unconditionally reject ANY remote
+        // relay mutation targeting a local `CONSTITUTIONAL` or `NodeType::Axiom` node.
+        if ex.epistemic_status == EpistemicStatus::Constitutional
+            || ex.node_type == NodeType::Axiom
+        {
+            return Err(format!(
+                "{CONSTITUTIONAL_MUTATION_FORBIDDEN_ERR}: remote relay event `{}` cannot mutate local CONSTITUTIONAL/AXIOM node `{}`",
+                event.event_id, ex.uid
+            ));
+        }
     }
     let existing_high_risk = existing_opt.as_ref().is_some_and(is_existing_node_high_risk);
 
     if event.kind == RelayEventKind::RedactedTombstone {
-        let quorum_met = check_quorum(
-            maintainers_opt,
-            policy_controls_opt,
-            event,
-            existing_opt.as_ref(),
-            None,
-            existing_high_risk,
-            trusted_now_iso,
-        );
+        let quorum_met = check_quorum(maintainers_opt, policy_controls_opt, event, existing_opt.as_ref(), None, existing_high_risk, trusted_now_iso);
         if let Some(ex) = existing_opt {
             if ex.stage_status == StageStatus::Deprecated {
-                return Ok(if quorum_met {
-                    RelayApplyOutcome::RedactedTombstoneApplied
-                } else {
-                    RelayApplyOutcome::QuarantinedProvisional
-                });
+                return Ok(if quorum_met { RelayApplyOutcome::RedactedTombstoneApplied } else { RelayApplyOutcome::QuarantinedProvisional });
             }
             if !quorum_met {
                 let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
-                let _ = request_hitl_mutation(
-                    &conn,
-                    &format!("RELAY-SHRED-REQ-{}", event.event_id),
-                    &ex.uid,
-                    ex.rev_seq,
-                    HitlAction::Deprecate,
-                    "relay_crypto_shred_unverified",
-                    "unverified relay redacted tombstone requires HITL approval",
-                    trusted_now_iso,
+                let _ = request_hitl_mutation_for_namespace(
+                    &conn, &format!("RELAY-SHRED-REQ-{}", event.event_id), &ex.namespace, &ex.uid, ex.rev_seq,
+                    HitlAction::Deprecate, "relay_crypto_shred_unverified", "unverified relay redacted tombstone requires HITL approval", trusted_now_iso,
                 );
                 return Ok(RelayApplyOutcome::QuarantinedProvisional);
             }
             let ts = next_monotonic_iso(&ex.valid_from, trusted_now_iso);
             engine
-                .deprecate_node_with_approval(&format!("RELAY-SHRED-{}", event.event_id), &ex.uid, "relay_crypto_shred", "DEK crypto-shredded redacted tombstone", &ts)
+                .deprecate_node_with_approval_in_namespace(&format!("RELAY-SHRED-{}", event.event_id), &ex.namespace, &ex.uid, "relay_crypto_shred", "DEK crypto-shredded redacted tombstone", &ts)
                 .map_err(|e| format!("tombstone deprecate failed: {e}"))?;
             let _ = engine.compact();
             return Ok(RelayApplyOutcome::RedactedTombstoneApplied);
         }
-        return Ok(if quorum_met {
-            RelayApplyOutcome::RedactedTombstoneApplied
-        } else {
-            RelayApplyOutcome::QuarantinedProvisional
-        });
+        return Ok(if quorum_met { RelayApplyOutcome::RedactedTombstoneApplied } else { RelayApplyOutcome::QuarantinedProvisional });
     }
 
     let payload = if let Some(ref env) = event.encrypted {
@@ -978,6 +897,12 @@ pub fn apply_relay_event_to_engine_at_with_policy(
     } else {
         return Err("RELAY_EMPTY_PAYLOAD: event has neither plaintext nor encrypted payload".to_string());
     };
+    if payload.node_type == NodeType::Axiom {
+        return Err(format!(
+            "{CONSTITUTIONAL_MUTATION_FORBIDDEN_ERR}: remote relay event `{}` cannot insert or mutate AXIOM/CONSTITUTIONAL node `{}`",
+            event.event_id, event.uid
+        ));
+    }
     if payload.sensitivity == Sensitivity::LocalOnly {
         return Err(format!("{LOCAL_ONLY_EGRESS_FORBIDDEN}: decrypted payload for `{}` is local_only", event.uid));
     }
@@ -997,7 +922,7 @@ pub fn apply_relay_event_to_engine_at_with_policy(
     let inbound_high_risk = matches!(payload.reversibility, Reversibility::OneWayDoor)
         || matches!(payload.node_type, NodeType::Axiom);
     let is_high_risk = inbound_high_risk || existing_high_risk;
-    let quorum_met = check_quorum(
+    let (quorum_met, verified_signers) = evaluate_quorum_signers(
         maintainers_opt,
         policy_controls_opt,
         event,
@@ -1016,13 +941,13 @@ pub fn apply_relay_event_to_engine_at_with_policy(
         if quorum_met {
             let ts = next_monotonic_iso(&ex.valid_from, &event.created_at);
             engine
-                .deprecate_node_with_approval(&format!("RELAY-DEP-{}", event.event_id), &ex.uid, "relay_sync_verified", "verified relay deprecation event", &ts)
+                .deprecate_node_with_approval_in_namespace(&format!("RELAY-DEP-{}", event.event_id), &ex.namespace, &ex.uid, "relay_sync_verified", "verified relay deprecation event", &ts)
                 .map_err(|e| format!("relay deprecate failed: {e}"))?;
             let _ = engine.compact();
             return Ok(RelayApplyOutcome::AppliedHumanVerified);
         }
         let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
-        let _ = request_hitl_mutation(&conn, &format!("RELAY-DEP-REQ-{}", event.event_id), &ex.uid, ex.rev_seq, HitlAction::Deprecate, "relay_sync_unverified", "unverified relay deprecation requires HITL approval", trusted_now_iso);
+        let _ = request_hitl_mutation_for_namespace(&conn, &format!("RELAY-DEP-REQ-{}", event.event_id), &ex.namespace, &ex.uid, ex.rev_seq, HitlAction::Deprecate, "relay_sync_unverified", "unverified relay deprecation requires HITL approval", trusted_now_iso);
         return Ok(RelayApplyOutcome::QuarantinedProvisional);
     }
 
@@ -1042,28 +967,36 @@ pub fn apply_relay_event_to_engine_at_with_policy(
         let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
         if matches!(existing.epistemic_status, EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional) {
             let mut_id = format!("RELAY-UPD-{}", event.event_id);
-            request_hitl_mutation(&conn, &mut_id, &existing.uid, existing.rev_seq, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay forward update", &ts)
+            request_hitl_mutation_for_namespace(&conn, &mut_id, &existing.namespace, &existing.uid, existing.rev_seq, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay forward update", &ts)
                 .map_err(|e| format!("HITL record failed: {e}"))?;
+            let sig_ref = format!("relay_event:{}", event.event_id);
+            for signer in &verified_signers {
+                let _ = record_hitl_approval(&conn, &mut_id, signer, "relay_quorum_verified", Some(&sig_ref), &ts);
+            }
             approve_hitl_mutation(&conn, &mut_id, &ts).map_err(|e| format!("HITL approve failed: {e}"))?;
         } else if existing.epistemic_status == EpistemicStatus::Provisional && target_ep == EpistemicStatus::HumanVerified {
             let mut_id = format!("RELAY-PROM-UPD-{}", event.event_id);
-            request_hitl_mutation(&conn, &mut_id, &existing.uid, existing.rev_seq, HitlAction::PromoteTeachRule, "relay_sync_verified", "quorum-verified relay promotion update", &ts)
+            request_hitl_mutation_for_namespace(&conn, &mut_id, &existing.namespace, &existing.uid, existing.rev_seq, HitlAction::PromoteTeachRule, "relay_sync_verified", "quorum-verified relay promotion update", &ts)
                 .map_err(|e| format!("HITL record failed: {e}"))?;
+            let sig_ref = format!("relay_event:{}", event.event_id);
+            for signer in &verified_signers {
+                let _ = record_hitl_approval(&conn, &mut_id, signer, "relay_quorum_verified", Some(&sig_ref), &ts);
+            }
             approve_hitl_mutation(&conn, &mut_id, &ts).map_err(|e| format!("HITL approve failed: {e}"))?;
         }
         conn.execute(
-            "UPDATE nodes SET title=?2, body=?3, reversibility=?4, epistemic_status=?5, sensitivity=?6, valid_from=?7, review_horizon_days=?8, change_reason=?9, updated_at=?7 WHERE uid=?1",
-            params![existing.uid, payload.title, payload.body, payload.reversibility.as_str(), target_ep.as_str(), payload.sensitivity.as_str(), ts, payload.review_horizon_days, format!("relay_sync:{}", event.event_id)],
+            "UPDATE nodes SET title=?3, body=?4, reversibility=?5, epistemic_status=?6, sensitivity=?7, valid_from=?8, review_horizon_days=?9, change_reason=?10, updated_at=?8 WHERE namespace=?1 AND uid=?2",
+            params![existing.namespace, existing.uid, payload.title, payload.body, payload.reversibility.as_str(), target_ep.as_str(), payload.sensitivity.as_str(), ts, payload.review_horizon_days, format!("relay_sync:{}", event.event_id)],
         ).map_err(|e| format!("relay forward update failed: {e}"))?;
         if event.rev_seq > existing.rev_seq + 1 {
             if target_ep == EpistemicStatus::HumanVerified {
                 let mut_id = format!("RELAY-REV-{}", event.event_id);
-                let _ = request_hitl_mutation(&conn, &mut_id, &existing.uid, existing.rev_seq + 1, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay rev_seq sync", &ts);
+                let _ = request_hitl_mutation_for_namespace(&conn, &mut_id, &existing.namespace, &existing.uid, existing.rev_seq + 1, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay rev_seq sync", &ts);
                 let _ = approve_hitl_mutation(&conn, &mut_id, &ts);
             }
-            let _ = conn.execute("UPDATE nodes SET rev_seq=?2 WHERE uid=?1", params![existing.uid, event.rev_seq]);
+            let _ = conn.execute("UPDATE nodes SET rev_seq=?3 WHERE namespace=?1 AND uid=?2", params![existing.namespace, existing.uid, event.rev_seq]);
         }
-        let updated = get_node_by_uid(&conn, &existing.uid).map_err(|e| format!("DB reload failed: {e}"))?.ok_or_else(|| "updated node disappeared".to_string())?;
+        let updated = get_node_by_namespace_and_uid(&conn, &existing.namespace, &existing.uid).map_err(|e| format!("DB reload failed: {e}"))?.ok_or_else(|| "updated node disappeared".to_string())?;
         let indexed = IndexedNode::from_record(&updated);
         let vec = if indexed.is_live_recallable() { engine.embedder().embed_passage(&updated.title, &updated.body) } else { Vec::new() };
         engine.rcu().upsert_node(Some(&conn), indexed, vec, &updated.updated_at).map_err(|e| format!("RCU upsert failed: {e}"))?;
@@ -1075,21 +1008,32 @@ pub fn apply_relay_event_to_engine_at_with_policy(
     }
 
     let stage = if event.kind == RelayEventKind::DeprecateNode { StageStatus::Deprecated } else { StageStatus::Active };
+    let attestation = if target_ep == EpistemicStatus::HumanVerified {
+        ApprovalAttestation::RelayQuorum {
+            event_id: event.event_id.clone(),
+            verified_signers,
+        }
+    } else {
+        ApprovalAttestation::Provisional
+    };
     let inserted = engine
-        .insert_node(&build_new_node(event.uid.clone(), target_namespace, &payload, target_ep, stage, &event.created_at))
+        .insert_node_attested(
+            &build_new_node(event.uid.clone(), target_namespace, &payload, target_ep, stage, &event.created_at),
+            &attestation,
+        )
         .map_err(|e| format!("relay node insert failed: {e}"))?;
     if event.rev_seq > 1 || !quorum_met {
         let conn = engine.cortex_pool().acquire().map_err(|e| format!("DB acquire failed: {e}"))?;
         if event.rev_seq > 1 {
             if target_ep == EpistemicStatus::HumanVerified {
                 let mut_id = format!("RELAY-INS-REV-{}", event.event_id);
-                let _ = request_hitl_mutation(&conn, &mut_id, &inserted.uid, inserted.rev_seq, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay rev_seq sync", trusted_now_iso);
+                let _ = request_hitl_mutation_for_namespace(&conn, &mut_id, &inserted.namespace, &inserted.uid, inserted.rev_seq, HitlAction::ModifyConstitutional, "relay_sync_verified", "quorum-verified relay rev_seq sync", trusted_now_iso);
                 let _ = approve_hitl_mutation(&conn, &mut_id, trusted_now_iso);
             }
-            let _ = conn.execute("UPDATE nodes SET rev_seq=?2 WHERE uid=?1", params![inserted.uid, event.rev_seq]);
+            let _ = conn.execute("UPDATE nodes SET rev_seq=?3 WHERE namespace=?1 AND uid=?2", params![inserted.namespace, inserted.uid, event.rev_seq]);
         }
         if !quorum_met {
-            let _ = request_hitl_mutation(&conn, &format!("RELAY-PROM-{}", event.event_id), &inserted.uid, event.rev_seq.max(inserted.rev_seq), HitlAction::PromoteTeachRule, "relay_sync_provisional", "quarantined relay event without maintainer quorum", trusted_now_iso);
+            let _ = request_hitl_mutation_for_namespace(&conn, &format!("RELAY-PROM-{}", event.event_id), &inserted.namespace, &inserted.uid, event.rev_seq.max(inserted.rev_seq), HitlAction::PromoteTeachRule, "relay_sync_provisional", "quarantined relay event without maintainer quorum", trusted_now_iso);
         }
     }
     if quorum_met {
@@ -1101,7 +1045,7 @@ pub fn apply_relay_event_to_engine_at_with_policy(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::nodes::list_pending_hitl_mutations;
+    use crate::db::nodes::{get_node_by_uid, list_pending_hitl_mutations};
     use crate::maintainers::format_test_ring_pubkey;
 
     fn test_maintainers() -> (MaintainersRegistry, [u8; 32], [u8; 32], [u8; 32]) {
@@ -1121,22 +1065,27 @@ mod tests {
 
     fn seed_node(engine: &CortexEngine, uid: &str, ns: &str, nt: NodeType, rev: Reversibility, ep: EpistemicStatus, sens: Sensitivity) -> NodeRecord {
         engine
-            .insert_node(&NewNode {
-                uid: uid.to_string(),
-                namespace: ns.to_string(),
-                node_type: nt,
-                title: format!("Title {uid}"),
-                body: format!("Body {uid}"),
-                reversibility: rev,
-                epistemic_status: ep,
-                stage_status: StageStatus::Active,
-                sensitivity: Some(sens),
-                model_id: None,
-                valid_from: "2026-01-01T00:00:00Z".to_string(),
-                origin_trace_id: None,
-                review_horizon_days: Some(180),
-                created_at: "2026-01-01T00:00:00Z".to_string(),
-            })
+            .insert_node_attested(
+                &NewNode {
+                    uid: uid.to_string(),
+                    namespace: ns.to_string(),
+                    node_type: nt,
+                    title: format!("Title {uid}"),
+                    body: format!("Body {uid}"),
+                    reversibility: rev,
+                    epistemic_status: ep,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(sens),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "relay-test-seed".to_string(),
+                },
+            )
             .expect("seed node")
     }
 
@@ -1152,11 +1101,15 @@ mod tests {
         let mut tomb_other = build_redacted_tombstone_event("proj", &other_ns.uid, 2, "k1", "2026-11-20T00:00:00Z");
         tomb_other.signatures.push(sign_relay_event_test_ring("alice", &k_a, &tomb_other));
         tomb_other.signatures.push(sign_relay_event_test_ring("bob", &k_b, &tomb_other));
-        assert!(
-            apply_relay_event_to_engine_at(&eng, "proj", &tomb_other, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z")
-                .unwrap_err()
-                .contains(RELAY_ISOLATION_DENIED_ERR)
-        );
+        let _ = apply_relay_event_to_engine_at(&eng, "proj", &tomb_other, None, Some(&reg), "ns-main", "2026-11-23T00:00:00Z")
+            .expect("isolated ns-main tombstone is a no-op for ns-other");
+        {
+            let conn = eng.cortex_pool().acquire().unwrap();
+            let untouched = get_node_by_namespace_and_uid(&conn, "ns-other", &other_ns.uid)
+                .unwrap()
+                .expect("ns-other node remains intact");
+            assert_eq!(untouched.stage_status, StageStatus::Active);
+        }
 
         let mut tomb_local = build_redacted_tombstone_event("proj", &local_n.uid, 2, "k1", "2026-11-20T00:00:00Z");
         tomb_local.signatures.push(sign_relay_event_test_ring("alice", &k_a, &tomb_local));
@@ -1356,5 +1309,229 @@ mod tests {
         )
         .expect("apply vetoed");
         assert_eq!(out_vetoed, RelayApplyOutcome::QuarantinedProvisional);
+    }
+
+    #[test]
+    fn h9_relay_sync_unconditionally_rejects_constitutional_and_axiom_mutations_and_attests_relay_quorum() {
+        use std::collections::BTreeSet;
+
+        let eng = CortexEngine::open_in_memory().expect("engine");
+        let k_a = [0xa1u8; 32];
+        let k_b = [0xa2u8; 32];
+        let toml = format!(
+            "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\
+             [[maintainers]]\nid = \"alice\"\nrole = \"architect\"\npubkey = \"{}\"\n\
+             [[maintainers]]\nid = \"bob\"\nrole = \"security\"\npubkey = \"{}\"\n",
+            format_test_ring_pubkey(&k_a),
+            format_test_ring_pubkey(&k_b),
+        );
+        let reg = MaintainersRegistry::from_toml_str(&toml).expect("parse reg");
+        let now = "2026-11-26T14:00:00Z";
+
+        // 1. Seed a real local `CONSTITUTIONAL` axiom (`AX-001`) via `sync_constitution_axioms`
+        //    AND a `HumanVerified` `NodeType::Axiom` (`AX-HV-002`).
+        let synced_count = eng
+            .sync_constitution_axioms("ns-main", "2026-11-26T10:00:00Z")
+            .expect("sync constitution axioms");
+        assert!(synced_count >= 1, "expected at least one synced constitution axiom");
+        let ax_uid = eng
+            .constitution()
+            .axioms
+            .first()
+            .expect("default profile has at least one axiom")
+            .id
+            .clone();
+        let ax_before = {
+            let conn = eng.cortex_pool().acquire().expect("conn");
+            get_node_by_uid(&conn, &ax_uid).expect("get").expect("ax exists")
+        };
+        assert_eq!(ax_before.epistemic_status, EpistemicStatus::Constitutional);
+        assert!(eng.rcu().load_snapshot().find_live_node(&ax_uid).is_some());
+
+        let hv_axiom = eng
+            .insert_node_attested(
+                &NewNode {
+                    uid: "AX-HV-002".into(),
+                    namespace: "ns-main".into(),
+                    node_type: NodeType::Axiom,
+                    title: "Local HV Axiom".into(),
+                    body: "Immutable axiom body.".into(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-11-26T10:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(365),
+                    created_at: "2026-11-26T10:00:00Z".into(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "h9-test".into(),
+                },
+            )
+            .expect("insert hv axiom");
+        assert_eq!(hv_axiom.node_type, NodeType::Axiom);
+
+        // 2. 2-of-2 quorum-signed `UpsertNode` targeting `AX-001` MUST fail with `ConstitutionalMutationForbidden`!
+        let hostile_payload = RelayEventPayload {
+            title: "Subverted Axiom".into(),
+            body: "Attacker overwrite of local constitutional axiom.".into(),
+            node_type: NodeType::Decision,
+            reversibility: Reversibility::TwoWayDoor,
+            sensitivity: Sensitivity::Shareable,
+            tags: vec!["tamper".into()],
+            valid_from: "2026-11-26T13:00:00Z".into(),
+            valid_until: None,
+            review_horizon_days: 30,
+        };
+        let hostile_hash = compute_relay_payload_blake3(&hostile_payload);
+        for (target_uid, kind, event_id, payload_opt) in [
+            (ax_uid.as_str(), RelayEventKind::UpsertNode, "evt-h9-upsert", Some(hostile_payload.clone())),
+            (ax_uid.as_str(), RelayEventKind::DeprecateNode, "evt-h9-deprecate", None),
+            (ax_uid.as_str(), RelayEventKind::RedactedTombstone, "evt-h9-tomb", None),
+            ("AX-HV-002", RelayEventKind::UpsertNode, "evt-h9-hv-axiom", Some(hostile_payload.clone())),
+        ] {
+            let mut ev = RelaySyncEvent {
+                event_id: event_id.into(),
+                project_id: "proj".into(),
+                uid: target_uid.into(),
+                rev_seq: 99,
+                content_blake3: if payload_opt.is_some() {
+                    hostile_hash.clone()
+                } else {
+                    blake3::hash(format!("tomb:{target_uid}").as_bytes()).to_hex().to_string()
+                },
+                kind,
+                sensitivity: Sensitivity::Shareable,
+                plaintext: payload_opt,
+                encrypted: None,
+                signatures: Vec::new(),
+                created_at: "2026-11-26T13:00:00Z".into(),
+            };
+            ev.signatures.push(sign_relay_event_test_ring("alice", &k_a, &ev));
+            ev.signatures.push(sign_relay_event_test_ring("bob", &k_b, &ev));
+            let err = apply_relay_event_to_engine_at(&eng, "proj", &ev, None, Some(&reg), "ns-main", now)
+                .expect_err("remote mutation targeting constitutional/axiom node must fail closed")
+                .to_string();
+            assert!(
+                err.contains(CONSTITUTIONAL_MUTATION_FORBIDDEN_ERR),
+                "{event_id}: expected {CONSTITUTIONAL_MUTATION_FORBIDDEN_ERR}, got {err}"
+            );
+        }
+
+        // Verify SQLite & RcuIndex are 100% untouched (no rev bump, no body overwrite, no conflict branch).
+        {
+            let conn = eng.cortex_pool().acquire().expect("conn");
+            let ax_after = get_node_by_uid(&conn, &ax_uid).expect("get").expect("ax");
+            assert_eq!(ax_after.rev_seq, ax_before.rev_seq);
+            assert_eq!(ax_after.body, ax_before.body);
+            assert_eq!(ax_after.epistemic_status, EpistemicStatus::Constitutional);
+            assert_eq!(ax_after.stage_status, StageStatus::Active);
+            let hv_after = get_node_by_uid(&conn, "AX-HV-002").expect("get").expect("hv ax");
+            assert_eq!(hv_after.body, "Immutable axiom body.");
+            let conflict_count: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM nodes WHERE uid LIKE 'CONFLICT-%'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(conflict_count, 0, "rejected constitutional mutation must not create conflict branches");
+        }
+        assert_eq!(
+            eng.rcu().load_snapshot().find_live_node(&ax_uid).expect("ax still live in RCU").body,
+            ax_before.body
+        );
+
+        // 3. Legitimate 2-of-2 quorum-signed non-constitutional `UpsertNode` inserts via
+        //    `ApprovalAttestation::RelayQuorum` and records both verified signers in `hitl_approvals`.
+        let leg_payload = RelayEventPayload {
+            title: "Legitimate Quorum Decision".into(),
+            body: "Use strict TLS 1.3 between internal services.".into(),
+            node_type: NodeType::Decision,
+            reversibility: Reversibility::OneWayDoor,
+            sensitivity: Sensitivity::Shareable,
+            tags: vec!["tls".into()],
+            valid_from: "2026-11-26T13:30:00Z".into(),
+            valid_until: None,
+            review_horizon_days: 180,
+        };
+        let mut ev_ok = RelaySyncEvent {
+            event_id: "evt-h9-ok".into(),
+            project_id: "proj".into(),
+            uid: "ADR-H9-QUORUM".into(),
+            rev_seq: 1,
+            content_blake3: compute_relay_payload_blake3(&leg_payload),
+            kind: RelayEventKind::UpsertNode,
+            sensitivity: Sensitivity::Shareable,
+            plaintext: Some(leg_payload),
+            encrypted: None,
+            signatures: Vec::new(),
+            created_at: "2026-11-26T13:30:00Z".into(),
+        };
+        ev_ok.signatures.push(sign_relay_event_test_ring("alice", &k_a, &ev_ok));
+        ev_ok.signatures.push(sign_relay_event_test_ring("bob", &k_b, &ev_ok));
+        let out = apply_relay_event_to_engine_at(&eng, "proj", &ev_ok, None, Some(&reg), "ns-main", now)
+            .expect("legitimate quorum upsert succeeds");
+        assert_eq!(out, RelayApplyOutcome::AppliedHumanVerified);
+
+        let conn = eng.cortex_pool().acquire().expect("conn");
+        let approvals = crate::db::list_hitl_approvals_for_mutation(&conn, "INSERT:ADR-H9-QUORUM")
+            .expect("list approvals");
+        assert_eq!(approvals.len(), 2);
+        assert!(approvals.iter().all(|a| {
+            a.channel == "relay_quorum_verified"
+                && a.signature.as_deref() == Some("relay_event:evt-h9-ok")
+        }));
+        let signers: BTreeSet<&str> = approvals.iter().map(|a| a.reviewer_id.as_str()).collect();
+        assert_eq!(signers, BTreeSet::from(["alice", "bob"]));
+
+        // `H9`: Even on a FRESH insert (`existing_opt.is_none()`), a remote `NodeType::Axiom`
+        // payload signed by full quorum MUST be unconditionally rejected!
+        let fresh_axiom_payload = RelayEventPayload {
+            title: "Forged Fresh Remote Axiom".into(),
+            body: "Attempt to inject a constitutional axiom over relay.".into(),
+            node_type: NodeType::Axiom,
+            reversibility: Reversibility::OneWayDoor,
+            sensitivity: Sensitivity::Shareable,
+            tags: vec!["constitutional".into()],
+            valid_from: "2026-11-26T13:35:00Z".into(),
+            valid_until: None,
+            review_horizon_days: 365,
+        };
+        let mut ev_fresh_axiom = RelaySyncEvent {
+            event_id: "evt-h9-fresh-axiom".into(),
+            project_id: "proj".into(),
+            uid: "AX-REMOTE-FRESH-999".into(),
+            rev_seq: 1,
+            content_blake3: compute_relay_payload_blake3(&fresh_axiom_payload),
+            kind: RelayEventKind::UpsertNode,
+            sensitivity: Sensitivity::Shareable,
+            plaintext: Some(fresh_axiom_payload),
+            encrypted: None,
+            signatures: Vec::new(),
+            created_at: "2026-11-26T13:35:00Z".into(),
+        };
+        ev_fresh_axiom
+            .signatures
+            .push(sign_relay_event_test_ring("alice", &k_a, &ev_fresh_axiom));
+        ev_fresh_axiom
+            .signatures
+            .push(sign_relay_event_test_ring("bob", &k_b, &ev_fresh_axiom));
+        let fresh_err = apply_relay_event_to_engine_at(
+            &eng,
+            "proj",
+            &ev_fresh_axiom,
+            None,
+            Some(&reg),
+            "ns-main",
+            now,
+        )
+        .expect_err("H9: fresh remote NodeType::Axiom insert must be rejected unconditionally");
+        assert!(
+            fresh_err.contains(CONSTITUTIONAL_MUTATION_FORBIDDEN_ERR),
+            "unexpected err: {fresh_err}"
+        );
     }
 }

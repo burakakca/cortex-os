@@ -5,7 +5,9 @@
 use super::sig_verify::{partition_hitl_approval_rows, OwnedDecisionScopeTarget};
 use crate::exit_codes::CanonicalExitCode;
 use crate::serve::monotonic_iso8601_after;
-use cortex_core::db::nodes::{approve_hitl_mutation, get_hitl_mutation_row, get_node_by_uid};
+use cortex_core::db::nodes::{
+    approve_hitl_mutation, get_hitl_mutation_row, get_node_by_namespace_and_uid,
+};
 use cortex_core::db::{
     count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation, record_hitl_approval,
 };
@@ -59,7 +61,7 @@ pub(super) fn execute_approve_tx(
     let row = get_hitl_mutation_row(&tx, p.mutation_id)
         .map_err(|e| usage(e.to_string()))?
         .ok_or_else(|| usage(format!("unknown mutation_id '{}'", p.mutation_id)))?;
-    let existing = get_node_by_uid(&tx, &row.target_uid)
+    let existing = get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
         .map_err(|e| usage(e.to_string()))?
         .ok_or_else(|| usage(format!("target node '{}' not found", row.target_uid)))?;
     let scope_target = OwnedDecisionScopeTarget::from_node(&existing);
@@ -159,6 +161,15 @@ pub(super) fn execute_approve_tx(
         }
     }
 
+    // `M5`: When `_genesis/maintainers.toml` is absent and `policy.lock.json` requires
+    // `quorum >= 2`, fail closed immediately with EXIT 78 BEFORE inserting any `hitl_approvals` row!
+    if p.registry_opt.is_none() && p.quorum_floor > 1 {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {} >= 2, but `_genesis/maintainers.toml` is absent; refusing to record unanchored HITL approval",
+            p.quorum_floor
+        )));
+    }
+
     let apply_ts = monotonic_iso8601_after(&existing.valid_from);
 
     let inserted = record_hitl_approval(
@@ -215,12 +226,10 @@ pub(super) fn execute_approve_tx(
             }
         }
     } else if p.quorum_floor > 1 {
-        tx.commit().map_err(|e| usage(format!("commit failed: {e}")))?;
-        return Ok(ApproveTxOutcome::QuorumPending {
-            approvals: 0,
-            required_quorum: p.quorum_floor,
-            missing_roles: Vec::new(),
-        });
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: policy.lock.json requires quorum {} >= 2, but `_genesis/maintainers.toml` is absent",
+            p.quorum_floor
+        )));
     } else {
         let cnt = count_hitl_approvals_for_mutation(&tx, p.mutation_id)
             .map_err(|e| usage(format!("failed counting approvals: {e}")))?;
@@ -248,12 +257,13 @@ pub(super) fn execute_approve_tx(
             .execute(
                 "UPDATE nodes
                  SET epistemic_status = 'HUMAN_VERIFIED',
-                     sensitivity = ?2,
-                     valid_from = ?3,
-                     change_reason = ?4,
-                     updated_at = ?3
-                 WHERE uid = ?1 AND rev_seq = ?5 AND epistemic_status = 'PROVISIONAL'",
+                     sensitivity = ?3,
+                     valid_from = ?4,
+                     change_reason = ?5,
+                     updated_at = ?4
+                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?6 AND epistemic_status = 'PROVISIONAL'",
                 params![
+                    row.target_namespace,
                     row.target_uid,
                     p.target_sens.as_str(),
                     apply_ts,
@@ -266,22 +276,22 @@ pub(super) fn execute_approve_tx(
             .execute(
                 "UPDATE nodes
                  SET stage_status = 'DEPRECATED',
-                     valid_from = ?2,
-                     change_reason = ?3,
-                     updated_at = ?2
-                 WHERE uid = ?1 AND rev_seq = ?4",
-                params![row.target_uid, apply_ts, p.reason, existing.rev_seq],
+                     valid_from = ?3,
+                     change_reason = ?4,
+                     updated_at = ?3
+                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
+                params![row.target_namespace, row.target_uid, apply_ts, p.reason, existing.rev_seq],
             )
             .map_err(|e| usage(format!("DEPRECATE update failed: {e}")))?,
         "ARCHIVE" => tx
             .execute(
                 "UPDATE nodes
                  SET stage_status = 'ARCHIVED',
-                     valid_from = ?2,
-                     change_reason = ?3,
-                     updated_at = ?2
-                 WHERE uid = ?1 AND rev_seq = ?4",
-                params![row.target_uid, apply_ts, p.reason, existing.rev_seq],
+                     valid_from = ?3,
+                     change_reason = ?4,
+                     updated_at = ?3
+                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
+                params![row.target_namespace, row.target_uid, apply_ts, p.reason, existing.rev_seq],
             )
             .map_err(|e| usage(format!("ARCHIVE update failed: {e}")))?,
         other => return Err(usage(format!("unsupported HITL action '{other}'"))),
@@ -293,7 +303,7 @@ pub(super) fn execute_approve_tx(
         )));
     }
 
-    let updated = get_node_by_uid(&tx, &row.target_uid)
+    let updated = get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
         .map_err(|e| usage(e.to_string()))?
         .ok_or_else(|| usage("updated node missing after commit prep".to_string()))?;
     tx.commit().map_err(|e| usage(format!("commit failed: {e}")))?;
@@ -312,9 +322,12 @@ mod tests {
     use crate::commands::governance::sig_verify::{
         MAINTAINER_SSHSIG_CHANNEL, MAINTAINER_VETO_SSHSIG_CHANNEL,
     };
-    use cortex_core::db::nodes::{insert_node, request_hitl_mutation};
+    use cortex_core::db::nodes::{insert_node_attested, request_hitl_mutation};
     use cortex_core::db::SqlitePool;
-    use cortex_core::{EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility, StageStatus};
+    use cortex_core::{
+        ApprovalAttestation, EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility,
+        StageStatus,
+    };
 
     const FAKE_ED25519_A: &str =
         "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl";
@@ -337,7 +350,7 @@ mod tests {
     }
 
     fn seed_provisional_auth_mutation(conn: &Connection, mut_id: &str, uid: &str) {
-        let node = insert_node(
+        let node = insert_node_attested(
             conn,
             &NewNode {
                 uid: uid.to_string(),
@@ -355,6 +368,7 @@ mod tests {
                 review_horizon_days: Some(90),
                 created_at: "2026-11-20T00:00:00Z".to_string(),
             },
+            &ApprovalAttestation::Provisional,
         )
         .expect("insert node");
         request_hitl_mutation(
@@ -517,5 +531,38 @@ mod tests {
         .expect("vetoed mutation must refuse promotion");
         assert_eq!(vcode, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
         assert!(vmsg.contains("VETOED"), "{vmsg}");
+    }
+
+    #[test]
+    fn m5_absent_maintainers_with_quorum_ge_2_fails_closed_before_inserting_approval_row() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let mut conn = pool.acquire().expect("conn");
+        seed_provisional_auth_mutation(&conn, "MUT-M5-1", "RULE-M5-1");
+
+        let (code, msg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-M5-1",
+                expected_action: "PROMOTE_TEACH_RULE",
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                target_sens: Sensitivity::LocalOnly,
+                quorum_floor: 2,
+                trust_utc: "2026-11-26T12:00:00Z",
+                reason: "solo attempt under quorum=2",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("must fail closed EXIT 78 when maintainers.toml absent and quorum >= 2");
+        assert_eq!(code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"), "{msg}");
+
+        let rows = list_hitl_approvals_for_mutation(&conn, "MUT-M5-1").expect("list approvals");
+        assert!(
+            rows.is_empty(),
+            "M5: zero hitl_approvals rows may be inserted on fail-closed quorum>=2 refusal, got: {rows:?}"
+        );
     }
 }

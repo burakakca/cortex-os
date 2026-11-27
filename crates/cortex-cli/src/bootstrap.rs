@@ -37,9 +37,13 @@ pub struct BootstrapReport {
 
 /// Materialize native plugin / MCP / `SKILL.md` configurations inside `workspace_root` for `target`.
 ///
-/// Per `D12` & `D13`, `BootstrapTarget::All` materializes the 5 active first-class modern harnesses
-/// (`{Antigravity, Claude, Cursor, OpenCode, Pi}`) plus universal root `AGENTS.md`, while excluding
-/// `GeminiLegacy` (`BootstrapTarget::Gemini` remains available for isolated legacy/Vertex setups).
+/// Per `D12`, `D13`, and `M15`:
+/// - `BootstrapTarget::All` materializes the 5 active first-class modern harnesses
+///   (`{Antigravity, Claude, Cursor, OpenCode, Pi}`) plus universal root `AGENTS.md`, while excluding
+///   `GeminiLegacy` (`BootstrapTarget::Gemini` remains available for isolated legacy/Vertex setups).
+/// - Single-target `OpenCode` and `Pi` also materialize universal root `AGENTS.md` because those
+///   harnesses load workspace governance rules from root `AGENTS.md`; `Antigravity`, `Claude`,
+///   `Cursor`, and `GeminiLegacy` materialize their harness-native rule files.
 pub fn generate_bootstrap_packages(
     workspace_root: &Path,
     target: BootstrapTarget,
@@ -52,6 +56,12 @@ pub fn generate_bootstrap_packages_with_options(
     target: BootstrapTarget,
     opts: &BootstrapOptions,
 ) -> io::Result<BootstrapReport> {
+    // Fail closed before writing any templates if an existing `.cortex/managed.lock.json` is tampered.
+    if let Err(crate::upgrade::manifest::ManifestError::TamperedOrMalformed(msg)) =
+        crate::upgrade::manifest::load_manifest_nofollow(workspace_root)
+    {
+        return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+    }
     let (harnesses, write_root_agents): (Vec<HarnessId>, bool) = match target {
         BootstrapTarget::Antigravity => (vec![HarnessId::Antigravity], false),
         BootstrapTarget::Gemini | BootstrapTarget::GeminiLegacy => {
@@ -59,11 +69,15 @@ pub fn generate_bootstrap_packages_with_options(
         }
         BootstrapTarget::Claude => (vec![HarnessId::Claude], false),
         BootstrapTarget::Cursor => (vec![HarnessId::Cursor], false),
-        BootstrapTarget::OpenCode => (vec![HarnessId::OpenCode], false),
-        BootstrapTarget::Pi => (vec![HarnessId::Pi], false),
+        BootstrapTarget::OpenCode => (vec![HarnessId::OpenCode], true),
+        BootstrapTarget::Pi => (vec![HarnessId::Pi], true),
         BootstrapTarget::All => (HarnessId::all_modern().to_vec(), true),
     };
     let written_files = bootstrap_harnesses(workspace_root, &harnesses, write_root_agents, opts)?;
+    crate::upgrade::manifest::record_generated_managed_files_nofollow(
+        workspace_root,
+        &written_files,
+    )?;
     Ok(BootstrapReport {
         written_files,
         target,
@@ -103,7 +117,76 @@ mod tests {
         assert!(all_ws.join("AGENTS.md").is_file());
         assert!(all_ws.join("opencode.json").is_file());
         assert!(all_ws.join(".pi/mcp.json").is_file());
+        assert!(all_ws.join(".cursor/skills/cortex-workflow/SKILL.md").is_file());
+        assert!(all_ws.join(".cursor/skills/cortex-adr-and-decisions/SKILL.md").is_file());
+        assert!(all_ws.join(".cursor/skills/cortex-diagnostics/SKILL.md").is_file());
         assert!(!all_ws.join(".gemini").exists());
+
+        // Single-target OpenCode and Pi materialize universal root `AGENTS.md` + 3 skills (`M15`).
+        let oc_ws = tmp.join("oc-ws");
+        fs::create_dir_all(&oc_ws).unwrap();
+        generate_bootstrap_packages(&oc_ws, BootstrapTarget::OpenCode).expect("bootstrap opencode");
+        assert!(oc_ws.join("AGENTS.md").is_file());
+        assert!(oc_ws.join(".opencode/skills/cortex-workflow/SKILL.md").is_file());
+
+        let cur_ws = tmp.join("cur-ws");
+        fs::create_dir_all(&cur_ws).unwrap();
+        generate_bootstrap_packages(&cur_ws, BootstrapTarget::Cursor).expect("bootstrap cursor");
+        assert!(verify_cursor_layout(&cur_ws).expect("cursor DOC-08 must pass"));
+        assert!(cur_ws.join(".cursor/skills/cortex-workflow/SKILL.md").is_file());
+        let mut cur_fail = None;
+        let cur_doc10 = crate::doctor::run_doc10_template_drift_check(&cur_ws, None, &mut cur_fail);
+        assert!(cur_fail.is_none(), "unexpected cursor DOC-10 failure: {cur_fail:?}");
+        assert_eq!(cur_doc10.check.status, "ok", "cursor DOC-10: {}", cur_doc10.check.detail);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m8_bootstrap_writes_managed_lock_manifest_and_passes_doc10() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-m8-boot-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir tmp");
+
+        // 1. Bootstrap Antigravity -> `.cortex/managed.lock.json` is written immediately & passes DOC-10.
+        let rep_agy =
+            generate_bootstrap_packages(&tmp, BootstrapTarget::Antigravity).expect("bootstrap agy");
+        assert_eq!(rep_agy.written_files.len(), 7);
+        let manifest = crate::upgrade::manifest::load_manifest_nofollow(&tmp)
+            .expect("load manifest")
+            .expect("managed.lock.json written by bootstrap");
+        assert_eq!(manifest.cortex_version, crate::CORTEX_CLI_VERSION);
+        assert_eq!(manifest.entries.len(), 7);
+        assert!(manifest.entries.contains_key(".agents/plugins/cortex-os/hooks.json"));
+
+        let mut fail = None;
+        let doc10 = crate::doctor::run_doc10_template_drift_check(&tmp, None, &mut fail);
+        assert!(fail.is_none(), "unexpected DOC-10 failure: {fail:?}");
+        assert_eq!(doc10.check.status, "ok", "DOC-10 detail: {}", doc10.check.detail);
+        assert!(doc10.check.detail.contains("drift=0"));
+
+        // 2. Subsequent bootstrap for Claude merges cleanly without dropping Antigravity entries.
+        let _ = generate_bootstrap_packages(&tmp, BootstrapTarget::Claude).expect("bootstrap claude");
+        let merged = crate::upgrade::manifest::load_manifest_nofollow(&tmp)
+            .expect("load merged")
+            .expect("manifest present");
+        assert!(merged.entries.contains_key(".agents/plugins/cortex-os/hooks.json"));
+        assert!(merged.entries.contains_key(".claude/settings.json"));
+        let mut fail2 = None;
+        let doc10_merged = crate::doctor::run_doc10_template_drift_check(&tmp, None, &mut fail2);
+        assert!(fail2.is_none());
+        assert_eq!(
+            doc10_merged.check.status, "ok",
+            "DOC-10 detail: {}",
+            doc10_merged.check.detail
+        );
+
+        // 3. Tampered `.cortex/managed.lock.json` fails closed with PermissionDenied.
+        fs::write(tmp.join(crate::upgrade::manifest::MANIFEST_REL_PATH), "{broken").unwrap();
+        let err = generate_bootstrap_packages(&tmp, BootstrapTarget::Cursor)
+            .expect_err("tampered manifest must fail closed");
+        assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = fs::remove_dir_all(&tmp);
     }

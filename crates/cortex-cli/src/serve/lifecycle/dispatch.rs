@@ -6,11 +6,6 @@
 use crate::ipc::peer_process::{verify_privileged_human_peer, PeerCredentials};
 use crate::ipc::{resolve_authorized_namespace, DaemonStatusResponse, IpcRequest, IpcResponse};
 use crate::runtime_init::active_quant_profile_id;
-use crate::serve::rpc_admin::{
-    handle_admin_events, handle_admin_nodes, handle_admin_overview, handle_admin_pending_hitl,
-    handle_admin_rules, handle_admin_token_stats, handle_promote_challenge, handle_promote_commit,
-    handle_promote_reject,
-};
 use crate::serve::rpc_handlers::{execute_recall_context, execute_request_access};
 use crate::serve::{AuthenticatedSession, DaemonState};
 use std::sync::atomic::Ordering;
@@ -69,6 +64,10 @@ pub(crate) fn dispatch_authenticated_request(
                     Err(message) => {
                         let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
                             "POLICY_TAMPER_DETECTED"
+                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
+                            "POLICY_EGRESS_DENIED"
+                        } else if message.starts_with("INVALID_REQUEST") {
+                            "INVALID_REQUEST"
                         } else {
                             "STEELMAN_BACKEND_ERROR"
                         };
@@ -113,7 +112,18 @@ pub(crate) fn dispatch_authenticated_request(
                     &r,
                 ) {
                     Ok(ok) => IpcResponse::SocraticExplain(ok),
-                    Err(message) => err_resp("SOCRATIC_BACKEND_ERROR", message),
+                    Err(message) => {
+                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                            "POLICY_TAMPER_DETECTED"
+                        } else if message.starts_with("POLICY_EGRESS_DENIED") {
+                            "POLICY_EGRESS_DENIED"
+                        } else if message.starts_with("INVALID_REQUEST") {
+                            "INVALID_REQUEST"
+                        } else {
+                            "SOCRATIC_BACKEND_ERROR"
+                        };
+                        err_resp(code, message)
+                    }
                 },
                 Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
             };
@@ -172,71 +182,19 @@ pub(crate) fn dispatch_authenticated_request(
             };
             (resp, false)
         }
-        IpcRequest::AdminOverview => match handle_admin_overview(state, sess) {
-            Ok(ok) => (IpcResponse::AdminOverview(ok), false),
-            Err((code, message)) => (IpcResponse::Error { code, message }, false),
-        },
-        IpcRequest::AdminPendingHitl { limit } => {
-            match handle_admin_pending_hitl(state, sess, limit.unwrap_or(50)) {
-                Ok(ok) => (IpcResponse::AdminPendingHitl(ok), false),
-                Err((code, message)) => (IpcResponse::Error { code, message }, false),
-            }
-        }
-        IpcRequest::AdminNodes(r) => match handle_admin_nodes(state, sess, &r) {
-            Ok(ok) => (IpcResponse::AdminNodes(ok), false),
-            Err((code, message)) => (IpcResponse::Error { code, message }, false),
-        },
-        IpcRequest::AdminRules => match handle_admin_rules(state, sess) {
-            Ok(ok) => (IpcResponse::AdminRules(ok), false),
-            Err((code, message)) => (IpcResponse::Error { code, message }, false),
-        },
-        IpcRequest::AdminEvents(r) => match handle_admin_events(state, sess, &r) {
-            Ok(ok) => (IpcResponse::AdminEvents(ok), false),
-            Err((code, message)) => (IpcResponse::Error { code, message }, false),
-        },
-        IpcRequest::AdminTokenStats(r) => match handle_admin_token_stats(state, sess, &r) {
-            Ok(ok) => (IpcResponse::AdminTokenStats(ok), false),
-            Err((code, message)) => (IpcResponse::Error { code, message }, false),
-        },
-        IpcRequest::PromoteChallenge(r) => {
-            match handle_promote_challenge(state, sess, sess.peer_pid, &state.promote_challenges, &r) {
-                Ok(ok) => (IpcResponse::PromoteChallenge(ok), false),
-                Err((code, message)) => (IpcResponse::Error { code, message }, false),
-            }
-        }
-        IpcRequest::PromoteCommit(r) => match handle_promote_commit(
-            state,
-            sess,
-            sess.peer_pid,
-            &state.promote_challenges,
-            None,
-            &[],
-            &r,
-        ) {
-            Ok(ok) => (IpcResponse::PromoteCommit(ok), false),
-            Err((code, message)) => (IpcResponse::Error { code, message }, false),
-        },
-        IpcRequest::PromoteReject(r) => match handle_promote_reject(
-            state,
-            sess,
-            sess.peer_pid,
-            &state.promote_challenges,
-            None,
-            &[],
-            &r,
-        ) {
-            Ok(ok) => (IpcResponse::PromoteCommit(ok), false),
-            Err((code, message)) => (IpcResponse::Error { code, message }, false),
-        },
         IpcRequest::Status => {
             let active_nodes = state.backend.active_node_count(&sess.bound_namespace).unwrap_or(0);
+            let live_model_id: &str = match state.backend.as_cortex_backend() {
+                Some(backend) => backend.active_model_id(),
+                None => active_quant_profile_id(),
+            };
             let resp = IpcResponse::Status(DaemonStatusResponse {
                 version: crate::CORTEX_CLI_VERSION.to_string(),
                 build_version: crate::CORTEX_BUILD_VERSION.to_string(),
                 git_sha: crate::CORTEX_GIT_SHA.to_string(),
                 protocol_version: state.config.expected_version.clone(),
                 schema_version: cortex_core::CORTEX_SCHEMA_VERSION.to_string(),
-                model_id: active_quant_profile_id().to_string(),
+                model_id: live_model_id.to_string(),
                 effective_egress_mode: sess.effective_egress_mode.to_string(),
                 bound_namespace: sess.bound_namespace.clone(),
                 uptime_secs: state.started_at.elapsed().as_secs(),

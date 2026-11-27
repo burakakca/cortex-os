@@ -9,22 +9,21 @@ use super::sig_verify::{
     canonical_hitl_approve_payload, resolve_sig_material, verify_hitl_approval_sshsig,
     OwnedDecisionScopeTarget, MAINTAINER_SSHSIG_CHANNEL,
 };
-use super::{ensure_registry_has_active_maintainers, ensure_target_within_workspace};
+use super::{
+    append_governance_audit_entry, ensure_registry_has_active_maintainers,
+    ensure_target_within_workspace, resolve_events_db_path_for_conn,
+};
 use crate::cli::ApproveArgs;
 use crate::commands::common::{open_local_cli_engine, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
-use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid};
+use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_namespace_and_uid};
 use cortex_core::{IndexedNode, MaintainersRegistry, Sensitivity};
 use serde_json::json;
 use std::process::ExitCode;
 
 const CANONICAL_LOCAL_TTY_REVIEWER: &str = "local_human_tty";
-
-pub fn run_approve_cli(args: ApproveArgs) -> ExitCode {
-    run_approve_cli_with_quorum(args, None)
-}
 
 pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<usize>) -> ExitCode {
     let verified_channel = match verify_human_tty_presence_for_db(
@@ -118,7 +117,11 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
-        let Some(existing) = get_node_by_uid(&conn, &row.target_uid).ok().flatten() else {
+        let Some(existing) =
+            get_node_by_namespace_and_uid(&conn, &row.target_namespace, &row.target_uid)
+                .ok()
+                .flatten()
+        else {
             eprintln!("cortex approve: target node '{}' not found", row.target_uid);
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
@@ -264,6 +267,26 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             required_quorum,
             missing_roles,
         }) => {
+            let events_db = resolve_events_db_path_for_conn(&conn);
+            if let Err(msg) = append_governance_audit_entry(
+                events_db.as_deref(),
+                &effective_reviewer,
+                "HITL_APPROVE_QUORUM_PENDING",
+                Some(&pre_row.target_uid),
+                &pre_node.namespace,
+                json!({
+                    "mutation_id": args.mutation_id,
+                    "action": pre_row.requested_action,
+                    "approvals": approvals,
+                    "required_quorum": required_quorum,
+                    "missing_roles": missing_roles,
+                    "verification_channel": approval_channel,
+                }),
+                &trust_utc,
+            ) {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
             if args.json {
                 println!(
                     "{}",
@@ -303,6 +326,7 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             apply_ts,
             idempotent_replay,
         }) => {
+            let events_db = resolve_events_db_path_for_conn(&conn);
             match pre_row.requested_action.as_str() {
                 "PROMOTE_TEACH_RULE" => {
                     let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
@@ -314,8 +338,9 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                     );
                 }
                 "DEPRECATE" | "ARCHIVE" => {
-                    let _ = engine.rcu().mark_deprecated(
+                    let _ = engine.rcu().mark_deprecated_in_namespace(
                         Some(&conn),
+                        &rec.namespace,
                         &rec.uid,
                         rec.rowid_id,
                         rec.wal_seq.max(0) as u64,
@@ -326,6 +351,29 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             }
             drop(conn);
             let _ = engine.persist_snapshot();
+            if !idempotent_replay
+                && let Err(e) = append_governance_audit_entry(
+                    events_db.as_deref(),
+                    &effective_reviewer,
+                    "HITL_APPROVE_APPLIED",
+                    Some(&rec.uid),
+                    &rec.namespace,
+                    json!({
+                        "mutation_id": args.mutation_id,
+                        "action": pre_row.requested_action,
+                        "approvals": approvals,
+                        "required_quorum": required_quorum,
+                        "epistemic_status": rec.epistemic_status.as_str(),
+                        "sensitivity": rec.sensitivity.as_str(),
+                        "stage_status": rec.stage_status.as_str(),
+                        "verification_channel": approval_channel,
+                    }),
+                    &apply_ts,
+                )
+            {
+                eprintln!("{e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
             if args.json {
                 println!(
                     "{}",

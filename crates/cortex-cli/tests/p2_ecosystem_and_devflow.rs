@@ -123,7 +123,10 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     {
         let pool = SqlitePool::open_cortex(&db_path, 1).expect("open db");
         let conn = pool.acquire().expect("conn");
-        insert_node(
+        let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+            reviewer_id: "cli-p2-eco-test".to_string(),
+        };
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "ADR-0001".to_string(),
@@ -141,9 +144,10 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
                 review_horizon_days: Some(180),
                 created_at: "2026-05-01T00:00:00Z".to_string(),
             },
+            &test_att,
         )
         .expect("insert ADR-0001");
-        insert_node(
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "DB-LOCAL-01".to_string(),
@@ -161,9 +165,10 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
                 review_horizon_days: Some(180),
                 created_at: "2026-05-03T00:00:00Z".to_string(),
             },
+            &test_att,
         )
         .expect("insert local_only");
-        insert_node(
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "DB-SHARE-01".to_string(),
@@ -181,10 +186,11 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
                 review_horizon_days: Some(180),
                 created_at: "2026-05-04T00:00:00Z".to_string(),
             },
+            &test_att,
         )
         .expect("insert shareable");
         // `#38`: Foreign-namespace & PROVISIONAL nodes MUST NEVER leak into static portal!
-        insert_node(
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "DB-FOREIGN-01".to_string(),
@@ -202,6 +208,7 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
                 review_horizon_days: Some(180),
                 created_at: "2026-05-05T00:00:00Z".to_string(),
             },
+            &test_att,
         )
         .expect("insert foreign");
         insert_node(
@@ -361,6 +368,7 @@ fn consolidate_detects_duplicates_expired_horizons_dry_run_zero_writes_and_stage
     assert!(candidates.iter().any(|c| c.kind == "stale_provisional" && c.primary_uid == "PROV-003"));
 
     let tmp = ScopedTempDir::new("consolidate");
+    let ws_ns = cortex_cli::commands::common::resolve_workspace_namespace(tmp.path(), None);
     let db_path = tmp.path().join("cortex.sqlite");
     {
         let pool = SqlitePool::open_cortex(&db_path, 1).expect("open db");
@@ -370,11 +378,11 @@ fn consolidate_detects_duplicates_expired_horizons_dry_run_zero_writes_and_stage
             ("CONSOL-02", EpistemicStatus::HumanVerified, "2020-02-01T00:00:00Z"),
             ("CONSOL-PROV", EpistemicStatus::Provisional, "2020-01-01T00:00:00Z"),
         ] {
-            insert_node(
+            cortex_core::db::insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: uid.to_string(),
-                    namespace: "ns-consol".to_string(),
+                    namespace: ws_ns.clone(),
                     node_type: NodeType::Rule,
                     title: if uid == "CONSOL-PROV" {
                         "Old provisional note".to_string()
@@ -396,9 +404,33 @@ fn consolidate_detects_duplicates_expired_horizons_dry_run_zero_writes_and_stage
                     review_horizon_days: Some(90),
                     created_at: vf.to_string(),
                 },
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "cli-p2-consol-test".to_string(),
+                },
             )
             .expect("insert node");
         }
+        // Foreign-workspace stale node must NEVER be scanned or staged by `consolidate` (`C4`).
+        cortex_core::db::insert_node(
+            &conn,
+            &NewNode {
+                uid: "FOREIGN-STALE-PROV".to_string(),
+                namespace: "ws:foreign-other".to_string(),
+                node_type: NodeType::Rule,
+                title: "Foreign workspace stale provisional".to_string(),
+                body: "Must never leak into active workspace consolidation.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2020-01-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(90),
+                created_at: "2020-01-01T00:00:00Z".to_string(),
+            },
+        )
+        .expect("insert foreign node");
     }
 
     let before_wal = {
@@ -452,6 +484,10 @@ fn consolidate_detects_duplicates_expired_horizons_dry_run_zero_writes_and_stage
         let pending = list_pending_hitl_mutations(&conn, 50).expect("list pending");
         assert!(!pending.is_empty());
         assert!(pending.iter().all(|m| m.status == "PENDING"));
+        assert!(
+            pending.iter().all(|m| m.target_uid != "FOREIGN-STALE-PROV"),
+            "consolidate must filter strictly by active workspace namespace: {pending:?}"
+        );
     }
 }
 

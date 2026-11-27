@@ -4,12 +4,13 @@
 #![forbid(unsafe_code)]
 
 use crate::db::apply_connection_init_hook;
+use crate::fs_safe::{
+    create_dir_0700_nofollow, verify_no_symlink_chain_full, write_atomic_nofollow_0600,
+};
 use crate::ipc_auth::constant_time_eq;
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -123,35 +124,15 @@ fn check_no_symlink_parent_or_target(target: &Path, ensure_parent_dir: bool) -> 
     if target.as_os_str().is_empty() {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "empty target path"));
     }
-    if let Ok(tmeta) = fs::symlink_metadata(target)
-        && tmeta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("POLICY_TAMPER_DETECTED: refusing symlinked path `{}`", target.display()),
-        ));
-    }
+    // Walk EVERY path component from root to target (never breaking at the first existing parent),
+    // blocking symlinked grandparents, parents, and leaf targets (`M7`).
+    verify_no_symlink_chain_full(target)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    if !parent.as_os_str().is_empty() {
-        let mut probe = parent;
-        while !probe.as_os_str().is_empty() {
-            if let Ok(meta) = fs::symlink_metadata(probe) {
-                if meta.file_type().is_symlink() {
-                    return Err(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("POLICY_TAMPER_DETECTED: refusing symlinked parent `{}`", probe.display()),
-                    ));
-                }
-                break;
-            }
-            match probe.parent() {
-                Some(p) if !p.as_os_str().is_empty() => probe = p,
-                _ => break,
-            }
-        }
-        if ensure_parent_dir && !parent.exists() {
-            fs::DirBuilder::new().recursive(true).mode(0o700).create(parent)?;
-        }
+    if !parent.as_os_str().is_empty() && ensure_parent_dir && !parent.exists() {
+        create_dir_0700_nofollow(parent)?;
+        verify_no_symlink_chain_full(target)
+            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     }
     Ok(())
 }
@@ -188,6 +169,50 @@ fn map_entry_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<AuditLedgerEntry> 
         prev_hash: row.get(7)?,
         entry_hash: row.get(8)?,
         created_at: row.get(9)?,
+    })
+}
+
+pub(crate) fn append_entry_on_conn(
+    conn: &mut Connection,
+    input: &AuditLedgerInput,
+) -> rusqlite::Result<AuditLedgerEntry> {
+    let detail_json = validate_audit_input(input)?;
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let prev_hash: String = tx
+        .query_row("SELECT entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
+        .optional()?
+        .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
+    let entry_hash = compute_audit_entry_hash(
+        &prev_hash,
+        &input.entry_id,
+        &input.actor,
+        &input.action,
+        input.target_uid.as_deref(),
+        &input.namespace,
+        &detail_json,
+        &input.created_at,
+    );
+    tx.execute(
+        "INSERT INTO audit_ledger (entry_id, actor, action, target_uid, namespace, detail_json, prev_hash, entry_hash, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+        params![
+            input.entry_id, input.actor, input.action, input.target_uid,
+            input.namespace, detail_json, prev_hash, entry_hash, input.created_at,
+        ],
+    )?;
+    let seq = tx.last_insert_rowid();
+    tx.commit()?;
+    Ok(AuditLedgerEntry {
+        seq,
+        entry_id: input.entry_id.clone(),
+        actor: input.actor.clone(),
+        action: input.action.clone(),
+        target_uid: input.target_uid.clone(),
+        namespace: input.namespace.clone(),
+        detail_json,
+        prev_hash,
+        entry_hash,
+        created_at: input.created_at.clone(),
     })
 }
 
@@ -242,45 +267,8 @@ impl AuditLedgerStore {
     }
 
     pub fn append_entry(&self, input: &AuditLedgerInput) -> rusqlite::Result<AuditLedgerEntry> {
-        let detail_json = validate_audit_input(input)?;
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prev_hash: String = tx
-            .query_row("SELECT entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1", [], |r| r.get(0))
-            .optional()?
-            .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
-        let entry_hash = compute_audit_entry_hash(
-            &prev_hash,
-            &input.entry_id,
-            &input.actor,
-            &input.action,
-            input.target_uid.as_deref(),
-            &input.namespace,
-            &detail_json,
-            &input.created_at,
-        );
-        tx.execute(
-            "INSERT INTO audit_ledger (entry_id, actor, action, target_uid, namespace, detail_json, prev_hash, entry_hash, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                input.entry_id, input.actor, input.action, input.target_uid,
-                input.namespace, detail_json, prev_hash, entry_hash, input.created_at,
-            ],
-        )?;
-        let seq = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(AuditLedgerEntry {
-            seq,
-            entry_id: input.entry_id.clone(),
-            actor: input.actor.clone(),
-            action: input.action.clone(),
-            target_uid: input.target_uid.clone(),
-            namespace: input.namespace.clone(),
-            detail_json,
-            prev_hash,
-            entry_hash,
-            created_at: input.created_at.clone(),
-        })
+        append_entry_on_conn(&mut guard, input)
     }
 
     fn fetch_all_ordered(&self, guard: &Connection) -> rusqlite::Result<Vec<AuditLedgerEntry>> {
@@ -391,25 +379,60 @@ impl AuditLedgerStore {
             payload.push(b'\n');
         }
         check_no_symlink_parent_or_target(out_path, true)?;
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o600)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(out_path)
-            .map_err(|e| {
-                if e.raw_os_error() == Some(libc::ELOOP) {
-                    io::Error::new(io::ErrorKind::PermissionDenied, "POLICY_TAMPER_DETECTED: symlink target")
-                } else {
-                    e
-                }
-            })?;
-        if !file.metadata()?.file_type().is_file() {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, "POLICY_TAMPER_DETECTED: non-regular file"));
-        }
-        file.write_all(&payload)?;
-        file.sync_all()?;
+        write_atomic_nofollow_0600(out_path, &payload)?;
         Ok(report)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn m7_audit_ledger_rejects_symlinked_grandparent_ancestor_on_open_and_export() {
+        let base = std::env::temp_dir().join(format!("cx-m7-audit-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let outside = base.join("outside");
+        let real_parent = outside.join("real_parent");
+        fs::create_dir_all(&real_parent).unwrap();
+        let real_dir = base.join("real_ws");
+        fs::create_dir_all(&real_dir).unwrap();
+
+        // Symlinked grandparent (`sym_gp -> outside`), with an existing real immediate parent
+        // (`sym_gp/real_parent`): old code stopped at `real_parent` and missed `sym_gp`!
+        let sym_gp = base.join("sym_gp");
+        std::os::unix::fs::symlink(&outside, &sym_gp).unwrap();
+        let poisoned_db = sym_gp.join("real_parent").join("events.sqlite");
+        let err_open = match AuditLedgerStore::open(&poisoned_db) {
+            Ok(_) => panic!("symlinked grandparent must fail closed on AuditLedgerStore::open"),
+            Err(e) => e.to_string(),
+        };
+        assert!(err_open.contains("POLICY_TAMPER_DETECTED"), "{err_open}");
+
+        // Legitimate non-symlink store opens, appends, verifies, and rejects symlinked export grandparent!
+        let clean_db = real_dir.join("events.sqlite");
+        let store = AuditLedgerStore::open(&clean_db).expect("clean open");
+        store
+            .append_entry(&AuditLedgerInput {
+                entry_id: "AUD-M7-1".into(),
+                actor: "tester".into(),
+                action: "GRANT_APPROVED".into(),
+                target_uid: Some("GRT-1".into()),
+                namespace: "ns-m7".into(),
+                detail_json: "{}".into(),
+                created_at: "2026-11-26T12:00:00Z".into(),
+            })
+            .expect("append");
+        assert!(store.verify_chain().expect("verify").ok);
+
+        let poisoned_export = sym_gp.join("real_parent").join("audit.jsonl");
+        let err_export = store
+            .export_jsonl_nofollow(&poisoned_export, None)
+            .expect_err("symlinked grandparent must fail closed on export_jsonl_nofollow");
+        assert_eq!(err_export.kind(), io::ErrorKind::PermissionDenied);
+        assert!(err_export.to_string().contains("POLICY_TAMPER_DETECTED"), "{err_export}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

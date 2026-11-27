@@ -49,11 +49,35 @@ pub fn sync_verified_transcript_turn(
     if explicit_db.is_none() {
         let sock = explicit_socket.unwrap_or_else(resolve_default_socket_path);
         if let Ok(rt) = build_tokio_runtime(1) {
+            let local_endpoint_verified = crate::ipc::verify_local_endpoint_from_config(workspace);
+            let locked_strictly_local = cortex_core::verify_policy_lock_nofollow(workspace)
+                .ok()
+                .flatten()
+                .is_some_and(|lock| {
+                    lock.effective_controls
+                        .egress_mode
+                        .trim()
+                        .eq_ignore_ascii_case("strictly_local")
+                });
+            let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+            let effective_egress = if local_endpoint_verified
+                && (locked_strictly_local
+                    || env_egress
+                        .as_deref()
+                        .is_some_and(|v| v.trim().eq_ignore_ascii_case("strictly_local")))
+            {
+                "strictly_local"
+            } else {
+                crate::ipc::resolve_client_egress_mode(
+                    env_egress.as_deref(),
+                    local_endpoint_verified,
+                )
+            };
             let opts = ClientConnectOptions {
                 socket_path: sock,
                 workspace_dir: workspace.to_path_buf(),
-                requested_egress_mode: Some("cloud_llm".to_string()),
-                local_endpoint_verified: false,
+                requested_egress_mode: Some(effective_egress.to_string()),
+                local_endpoint_verified,
                 origin_trace_id: origin_trace_id.clone(),
                 timeout: Duration::from_secs(2),
             };
@@ -207,7 +231,14 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
         }
     };
-    let _ = engine.reload_constitution_from_workspace(&ws);
+    if let Err(e) = engine.reload_constitution_from_workspace(&ws) {
+        eprintln!(
+            "{}: failed loading workspace constitution in {}: {e}",
+            CanonicalExitCode::PolicyTamperDetected.symbol(),
+            ws.display()
+        );
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let ns = resolve_workspace_namespace(&ws, None);
     let now_iso = monotonic_iso8601_utc();
 
@@ -275,4 +306,68 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
 
     eprintln!("cortex ingest-hook requires one of `--text`, `--md`, or `--transcript`");
     ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+}
+
+#[cfg(test)]
+mod m14_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn m14_ingest_hook_fails_closed_on_corrupt_or_symlinked_constitution() {
+        let base = std::env::temp_dir().join(format!("cx_memory_m14_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        let db_path = base.join("cortex.sqlite");
+
+        // 1. Corrupt `_genesis/constitution.yaml` must fail closed (`EXIT 78`).
+        fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            "version: \"3.3\"\naxioms: \"invalid\"\n",
+        )
+        .unwrap();
+        let corrupt_code = run_ingest_hook_cli(IngestHookArgs {
+            workspace: Some(ws.clone()),
+            db: Some(db_path.clone()),
+            socket: None,
+            text: Some("All services must enforce timeouts.".to_string()),
+            lang: "en".to_string(),
+            md: None,
+            transcript: None,
+            conversation_id: None,
+            origin_trace_id: None,
+            json: true,
+        });
+        assert_eq!(
+            corrupt_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "corrupt constitution.yaml must fail closed EXIT 78 in ingest-hook"
+        );
+
+        // 2. Symlinked `_genesis/constitution.yaml` must fail closed (`EXIT 78`).
+        let outside = base.join("outside.yaml");
+        fs::write(&outside, "version: \"3.3\"\n").unwrap();
+        fs::remove_file(ws.join("_genesis/constitution.yaml")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("_genesis/constitution.yaml")).unwrap();
+        let sym_code = run_ingest_hook_cli(IngestHookArgs {
+            workspace: Some(ws),
+            db: Some(db_path),
+            socket: None,
+            text: Some("All services must enforce timeouts.".to_string()),
+            lang: "en".to_string(),
+            md: None,
+            transcript: None,
+            conversation_id: None,
+            origin_trace_id: None,
+            json: true,
+        });
+        assert_eq!(
+            sym_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "symlinked constitution.yaml must fail closed EXIT 78 in ingest-hook"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

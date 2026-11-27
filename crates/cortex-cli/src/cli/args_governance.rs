@@ -263,6 +263,8 @@ pub enum AdrSubcommand {
         #[arg(long)]
         workspace: Option<PathBuf>,
         #[arg(long)]
+        db: Option<PathBuf>,
+        #[arg(long)]
         json: bool,
     },
     /// Record an ADR supersession (`--by <NEW_UID>` supersedes `<OLD_UID>`) in frontmatter and/or SQLite (`DF-08`).

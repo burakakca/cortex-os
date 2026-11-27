@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
@@ -42,13 +43,20 @@ pub const BPE_ASCII_TOKENS_PER_BYTE: f64 = 0.25;
 /// BPE token density for non-ASCII UTF-8 bytes (`0.42 tok/B`, modeling Turkish agglutinative ~`2.85 B/tok`).
 pub const BPE_NON_ASCII_TOKENS_PER_BYTE: f64 = 0.42;
 
+fn open_urandom_nofollow(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+}
+
 /// Generate a fresh `128-bit` (`16` bytes -> `32` lowercase hex chars) nonce
-/// directly from the kernel CSPRNG (`/dev/urandom`) using zero `unsafe` code.
+/// directly from the kernel CSPRNG (`/dev/urandom`) using zero `unsafe` code (`L13`).
 pub fn generate_csprng_nonce_128() -> io::Result<String> {
     let mutex = if let Some(m) = URANDOM_HANDLE.get() {
         m
     } else {
-        let file = OpenOptions::new().read(true).open("/dev/urandom")?;
+        let file = open_urandom_nofollow(Path::new("/dev/urandom"))?;
         let _ = URANDOM_HANDLE.set(Mutex::new(file));
         URANDOM_HANDLE
             .get()
@@ -72,31 +80,26 @@ pub fn generate_csprng_nonce_128() -> io::Result<String> {
 
 /// Escape all five XML special characters (`&`, `<`, `>`, `"`, `'`) in a single pass.
 pub fn escape_xml(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + raw.len() / 8);
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
+    cortex_core::xml_safe::xml_escape(raw)
 }
 
 /// Truncate `text` to at most `max_bytes` UTF-8 bytes without ever splitting a multi-byte
 /// UTF-8 codepoint (e.g. Turkish `ç`, `ğ`, `ı`, `İ`, `ö`, `ş`, `ü`).
 pub fn truncate_utf8_at_char_boundary(text: &str, max_bytes: usize) -> &str {
-    if text.len() <= max_bytes {
-        return text;
+    cortex_core::util::truncate_utf8_bytes(text, max_bytes)
+}
+
+/// Normalize whitespace and truncate `text` to at most `max_bytes` UTF-8 bytes on a clean
+/// UTF-8 word boundary with trailing `"..."` when truncated (`DF-03`), never cutting mid-word.
+fn truncate_body_word_boundary_bytes(text: &str, max_bytes: usize) -> String {
+    let normalized = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if normalized.len() <= max_bytes {
+        return normalized;
     }
-    let mut boundary = max_bytes;
-    while boundary > 0 && !text.is_char_boundary(boundary) {
-        boundary -= 1;
-    }
-    &text[..boundary]
+    let max_chars = cortex_core::util::truncate_utf8_bytes(&normalized, max_bytes)
+        .chars()
+        .count();
+    cortex_core::util::truncate_utf8_word_boundary(&normalized, max_chars)
 }
 
 /// Truncate `text` to at most `max_chars` Unicode scalar values without splitting UTF-8 codepoints.
@@ -116,18 +119,6 @@ pub fn truncate_chars_at_boundary(text: &str, max_chars: usize) -> String {
         .nth(max_chars - 3)
         .map_or(text.len(), |(idx, _)| idx);
     format!("{}...", &text[..end])
-}
-
-/// Estimate BPE token count using TR-aware byte density (`ASCII = 0.25 tok/B`, `non-ASCII = 0.42 tok/B`).
-pub fn estimate_bpe_tokens_tr_aware(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-    let ascii_bytes = text.bytes().filter(|b| b.is_ascii()).count();
-    let non_ascii_bytes = text.len().saturating_sub(ascii_bytes);
-    let est = (ascii_bytes as f64) * BPE_ASCII_TOKENS_PER_BYTE
-        + (non_ascii_bytes as f64) * BPE_NON_ASCII_TOKENS_PER_BYTE;
-    est.ceil() as usize
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -420,12 +411,8 @@ pub fn render_cortex_context_xml_with_report(
         let mut section = String::from("<revoked_decisions>\n");
         let mut added_any = false;
         for item in data.revoked_decisions.iter().take(MAX_REVOKED_DECISIONS_ITEMS) {
-            let truncated = truncate_utf8_at_char_boundary(&item.body, MAX_REVOKED_BODY_SNIPPET_BYTES);
-            let body_cow = if truncated.len() < item.body.len() {
-                format!("{truncated}...")
-            } else {
-                truncated.to_string()
-            };
+            let body_cow =
+                truncate_body_word_boundary_bytes(&item.body, MAX_REVOKED_BODY_SNIPPET_BYTES);
             let entry = format!(
                 "  <decision uid=\"{}\" title=\"{}\">{}</decision>\n",
                 escape_xml(&item.uid),
@@ -477,17 +464,17 @@ pub fn render_cortex_context_xml_with_report(
                 rendered_active_uids.push(node.uid.clone());
                 added_any = true;
             } else if !added_any {
-                // Zero-starvation fallback: if the first active node body is huge, truncate its body at a UTF-8 char boundary.
-                let snippet = truncate_utf8_at_char_boundary(&node.body, 360);
+                // Zero-starvation fallback: if the first active node body is huge, truncate its body at a UTF-8 word boundary (`DF-03`).
+                let snippet = truncate_body_word_boundary_bytes(&node.body, 360);
                 let fallback_entry = format!(
-                    "  <node uid=\"{}\" type=\"{}\" epistemic_status=\"{}\" reversibility=\"{}\" sensitivity=\"{}\"><title>{}</title><body>{}...</body></node>\n",
+                    "  <node uid=\"{}\" type=\"{}\" epistemic_status=\"{}\" reversibility=\"{}\" sensitivity=\"{}\"><title>{}</title><body>{}</body></node>\n",
                     escape_xml(&node.uid),
                     escape_xml(&node.node_type),
                     escape_xml(&node.epistemic_status),
                     escape_xml(&node.reversibility),
                     escape_xml(&node.sensitivity),
                     escape_xml(&node.title),
-                    escape_xml(snippet),
+                    escape_xml(&snippet),
                 );
                 if inner.len() + section.len() + fallback_entry.len() + "</active_decisions>\n".len() <= max_body_bytes {
                     section.push_str(&fallback_entry);
@@ -1001,5 +988,92 @@ mod tests {
         let s_end = standalone_rep.xml.find("</active_grants>\n").unwrap() + "</active_grants>\n".len();
         assert!(s_end - s_start <= MAX_ACTIVE_GRANTS_BYTES);
         assert!(standalone_rep.rendered_grant_ids.len() <= MAX_ACTIVE_GRANTS_ITEMS);
+    }
+
+    #[test]
+    fn l13_open_urandom_nofollow_accepts_device_and_rejects_symlinks() {
+        use std::os::unix::fs::symlink;
+
+        let mut f = open_urandom_nofollow(Path::new("/dev/urandom"))
+            .expect("/dev/urandom must open cleanly with O_NOFOLLOW | O_NONBLOCK");
+        let mut buf = [0u8; 16];
+        f.read_exact(&mut buf).expect("read 16 CSPRNG bytes");
+
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-urandom-l13-{}", &nonce[..12]));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sym = tmp.join("urandom_link");
+        symlink("/dev/urandom", &sym).unwrap();
+
+        let err = open_urandom_nofollow(&sym)
+            .expect_err("symlink to /dev/urandom MUST be rejected by O_NOFOLLOW");
+        assert_eq!(err.raw_os_error(), Some(libc::ELOOP));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn df03_xml_envelope_truncates_revoked_and_active_bodies_on_word_boundaries() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        // Craft a body where byte 240 lands strictly in the middle of `"ci-check"`.
+        let pad_prefix = "Enforce deterministic audit controls across services. ".repeat(4); // 216 bytes
+        let revoked_body = format!(
+            "{pad_prefix}Always validate ci-check-pipeline invariants before merging any pull request."
+        );
+        assert!(revoked_body.len() > MAX_REVOKED_BODY_SNIPPET_BYTES);
+
+        // Craft a huge active node body where byte 360 lands mid-word on `"ci-check-pipeline"`.
+        let active_prefix = "Enforce deterministic audit controls across services. ".repeat(6); // 324 bytes
+        let huge_active_body = format!(
+            "{active_prefix}Never bypass ci-check-pipeline verification gates when shipping production builds. {}",
+            "Detailed architectural rationale for zero bypass enforcement. ".repeat(25)
+        );
+        assert!(huge_active_body.len() > 1500);
+
+        let data = RecallEnvelopeData {
+            revoked_decisions: vec![RevokedDecisionItem {
+                uid: "REV-DF03".to_string(),
+                title: "Revoked CI Check Policy".to_string(),
+                body: revoked_body,
+                sensitivity: "shareable".to_string(),
+            }],
+            active_nodes: vec![RecallNodeItem {
+                uid: "ACT-DF03".to_string(),
+                node_type: "RULE".to_string(),
+                title: "Active CI Check Rule".to_string(),
+                body: huge_active_body,
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "shareable".to_string(),
+            }],
+            code_symbols: vec![],
+            review_reminders: vec![],
+            active_grants: vec![],
+        };
+
+        // Use a tight budget so the first active node hits the zero-starvation fallback truncation too.
+        let xml = render_cortex_context_xml(&nonce, &data, 350).expect("render envelope");
+        assert!(xml.contains("REV-DF03") || xml.contains("ACT-DF03"));
+        assert!(
+            !xml.contains("ci-ch..."),
+            "DF-03: XML envelope must NEVER cut mid-word (`ci-ch...`): {xml}"
+        );
+        assert!(
+            !xml.contains("ci-check-pip..."),
+            "DF-03: XML envelope must NEVER cut mid-word (`ci-check-pip...`): {xml}"
+        );
+
+        // Also test standalone revoked decision truncation directly at MAX_REVOKED_BODY_SNIPPET_BYTES.
+        let rev_only = RecallEnvelopeData {
+            revoked_decisions: data.revoked_decisions,
+            ..RecallEnvelopeData::default()
+        };
+        let rev_xml = render_cortex_context_xml(&nonce, &rev_only, 1200).expect("render rev only");
+        assert!(rev_xml.contains("REV-DF03"));
+        assert!(rev_xml.contains("..."));
+        assert!(
+            !rev_xml.contains("ci-ch...") && !rev_xml.contains("ci-check-p..."),
+            "DF-03: revoked decision snippet must snap to clean word boundary: {rev_xml}"
+        );
     }
 }

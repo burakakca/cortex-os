@@ -14,12 +14,6 @@ pub struct CiCheckArgs {
     /// Trusted `--base` Git commit/ref (rules are loaded strictly from `--policy-dir` or `git show <base>:<path>`).
     #[arg(long)]
     pub base: Option<String>,
-    /// Run isolated execution inside a temporary detached `git worktree` (RAII cleaned on exit).
-    #[arg(long)]
-    pub worktree: bool,
-    /// Seed attempt-1 repair feedback from an existing OASIS SARIF `2.1.0` report.
-    #[arg(long = "from-sarif")]
-    pub from_sarif: Option<PathBuf>,
 
     /// Target `--head` Git commit/ref (defaults to `HEAD` when `--head-tree` is not set).
     #[arg(long)]
@@ -113,6 +107,9 @@ pub struct EvalArgs {
     /// Path to the Sprint 5 multi-team PR pilot benchmark corpus JSON (`n >= 100`, `>= 3` teams, `FP < 5%`).
     #[arg(long = "pr-corpus", default_value = "eval/sprint5_pr_benchmark.json")]
     pub pr_corpus: PathBuf,
+    /// Embedding backend selection (`auto`, `neural`, or `deterministic`).
+    #[arg(long, value_enum, default_value_t = crate::neural_embed::EmbedderSelectionMode::Auto)]
+    pub embedder: crate::neural_embed::EmbedderSelectionMode,
     /// Emit structured JSON benchmark summary.
     #[arg(long)]
     pub json: bool,

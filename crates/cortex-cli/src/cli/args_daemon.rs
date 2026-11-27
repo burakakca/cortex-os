@@ -76,10 +76,6 @@ pub struct StatusArgs {
     #[arg(long)]
     pub workspace: Option<PathBuf>,
 
-    /// Filter and boost memories scoped to matching workspace relative path globs (`P1-4`).
-    #[arg(long = "active-path")]
-    pub active_paths: Vec<String>,
-
     /// Explicit UDS socket path override.
     #[arg(long)]
     pub socket: Option<PathBuf>,
@@ -346,6 +342,20 @@ pub enum AuditSubcommand {
         events_db: Option<PathBuf>,
         #[arg(long)]
         limit: Option<usize>,
+        #[arg(long)]
+        json: bool,
+    },
+    /// List versioned node and edge revisions scoped to the current workspace namespace (`DC-6`).
+    Revisions {
+        #[arg(long)]
+        workspace: Option<PathBuf>,
+        #[arg(long)]
+        db: Option<PathBuf>,
+        /// Optional node UID or edge ID filter.
+        #[arg(long = "entity-id")]
+        entity_id: Option<String>,
+        #[arg(long, default_value_t = 100)]
+        limit: usize,
         #[arg(long)]
         json: bool,
     },

@@ -17,7 +17,108 @@ use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::process::{ExitCode, Stdio};
+use std::process::{Child, ExitCode, ExitStatus, Output, Stdio};
+use std::time::{Duration, Instant};
+
+/// Strict ceiling (`10 s`) on any `ssh-keygen` child process spawned for HITL signing or verification (`M6`).
+pub const SSH_KEYGEN_TIMEOUT: Duration = Duration::from_secs(10);
+
+fn wait_child_output_with_timeout(
+    mut child: Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<Output, String> {
+    let stdout_handle = child.stdout.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+            buf
+        })
+    });
+    let stderr_handle = child.stderr.take().map(|mut r| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = std::io::Read::read_to_end(&mut r, &mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "{label} timed out after {}ms and was terminated",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err(format!("{label} wait failed: {e}"));
+            }
+        }
+    };
+
+    let stdout = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
+fn wait_child_status_with_timeout(
+    child: &mut Child,
+    timeout: Duration,
+    label: &str,
+) -> Result<ExitStatus, String> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        match child.try_wait() {
+            Ok(Some(st)) => return Ok(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format!(
+                        "{label} timed out after {}ms and was terminated",
+                        timeout.as_millis()
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{label} wait failed: {e}"));
+            }
+        }
+    }
+}
 
 pub const CORTEX_HITL_APPROVE_NAMESPACE: &str = "cortex-hitl-approve-v1";
 pub const CORTEX_HITL_DECIDE_NAMESPACE: &str = "cortex-hitl-decide-v1";
@@ -53,7 +154,8 @@ impl OwnedDecisionScopeTarget {
         node_type: NodeType,
         epistemic_status: EpistemicStatus,
     ) -> Self {
-        let is_constitutional = epistemic_status == EpistemicStatus::Constitutional;
+        let is_constitutional =
+            epistemic_status == EpistemicStatus::Constitutional || node_type == NodeType::Axiom;
         let is_high_risk = reversibility == Reversibility::OneWayDoor
             || node_type == NodeType::Axiom
             || is_constitutional;
@@ -366,12 +468,13 @@ fn sign_hitl_sshsig_in_namespace(
     if let Some(mut sin) = child.stdin.take() {
         let _ = sin.write_all(payload.as_bytes());
     }
-    let out = child.wait_with_output().map_err(|e| {
-        (
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage),
-            format!("`ssh-keygen -Y sign` failed: {e}"),
-        )
-    })?;
+    let out = wait_child_output_with_timeout(child, SSH_KEYGEN_TIMEOUT, "`ssh-keygen -Y sign`")
+        .map_err(|msg| {
+            (
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                format!("POLICY_TAMPER_DETECTED: {msg}"),
+            )
+        })?;
     if !out.status.success() {
         return Err((
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
@@ -660,11 +763,38 @@ fn verify_hitl_sshsig_in_namespace(
         if let Some(mut sin) = child.stdin.take() {
             let _ = sin.write_all(payload.as_bytes());
         }
-        if child.wait().map(|st| st.success()).unwrap_or(false) {
+        if wait_child_status_with_timeout(&mut child, SSH_KEYGEN_TIMEOUT, "`ssh-keygen -Y verify`")
+            .map(|st| st.success())
+            .unwrap_or(false)
+        {
             return Some((m.id.clone(), normalized_pem));
         }
     }
     None
+}
+
+/// Verify an armored SSHSIG over `payload` in an explicit domain-separated `namespace` against
+/// active (non-revoked at trusted UTC `now_iso`) maintainers in `registry`.
+pub(crate) fn verify_sshsig_in_namespace(
+    registry: &MaintainersRegistry,
+    namespace: &str,
+    payload: &str,
+    raw_sig: &str,
+    reviewer_hint: Option<&str>,
+    now_iso: &str,
+) -> Option<(String, String)> {
+    verify_hitl_sshsig_in_namespace(registry, namespace, payload, raw_sig, reviewer_hint, now_iso)
+}
+
+/// Sign `payload` using an Ed25519/ECDSA SSH private key in an explicit domain-separated
+/// `namespace` via `ssh-keygen -Y sign` (`O_NOFOLLOW`, bounded by [`SSH_KEYGEN_TIMEOUT`]).
+#[cfg(test)]
+pub(crate) fn sign_sshsig_in_namespace_for_test(
+    privkey_path: &Path,
+    namespace: &str,
+    payload: &str,
+) -> Result<String, (ExitCode, String)> {
+    sign_hitl_sshsig_in_namespace(privkey_path, namespace, payload)
 }
 
 /// Verify an armored SSHSIG over `payload` against active (non-revoked at trusted UTC `now_iso`)
@@ -833,5 +963,48 @@ mod tests {
             verify_hitl_approval_sshsig(&reg, &approve_payload, &reject_sig, Some("alice"), now).is_none(),
             "reject signature must NEVER verify under approve namespace"
         );
+    }
+
+    #[test]
+    fn m6_axiom_node_type_is_constitutional_and_child_timeout_kills_hung_process() {
+        let axiom_scope = OwnedDecisionScopeTarget::from_raw(
+            "Axiom statement",
+            Reversibility::TwoWayDoor,
+            NodeType::Axiom,
+            EpistemicStatus::HumanVerified,
+        );
+        assert!(
+            axiom_scope.is_constitutional,
+            "NodeType::Axiom must set is_constitutional = true"
+        );
+        assert!(axiom_scope.is_high_risk);
+
+        let started = Instant::now();
+        let child = Command::new("sleep")
+            .arg("5")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn sleep");
+        let err = wait_child_output_with_timeout(child, Duration::from_millis(60), "sleep-test")
+            .expect_err("hung child must time out");
+        assert!(err.contains("timed out"), "{err}");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "hung child should be killed promptly, took {:?}",
+            started.elapsed()
+        );
+
+        let started2 = Instant::now();
+        let mut child2 = Command::new("sleep")
+            .arg("5")
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn sleep 2");
+        let err2 = wait_child_status_with_timeout(&mut child2, Duration::from_millis(60), "sleep-status")
+            .expect_err("hung status child must time out");
+        assert!(err2.contains("timed out"), "{err2}");
+        assert!(started2.elapsed() < Duration::from_secs(2));
     }
 }

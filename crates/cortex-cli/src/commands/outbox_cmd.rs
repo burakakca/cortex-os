@@ -11,17 +11,28 @@ use super::common::{
     resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
 use crate::cli::{FeedbackArgs, OutboxArgs, OutboxSubcommand};
+use crate::commands::governance::sig_verify::OwnedDecisionScopeTarget;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::ipc::resolve_client_egress_mode;
 use crate::runtime_init::active_quant_profile_id;
-use crate::serve::monotonic_iso8601_utc;
-use cortex_core::db::enqueue_outbox_with_inherited_sensitivity;
+use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
+use crate::tty_challenge::verify_human_tty_presence_for_db;
+use cortex_core::db::nodes::{
+    get_node_by_namespace_and_uid, promote_provisional_teach_rule_in_namespace,
+    request_hitl_mutation_for_namespace,
+};
+use cortex_core::db::{
+    approve_hitl_mutation, enqueue_outbox_with_inherited_sensitivity, get_hitl_mutation_row,
+    insert_node, record_hitl_approval, reject_hitl_mutation,
+};
 use cortex_core::{
-    EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, SqlitePool, StageStatus,
+    EpistemicStatus, HitlAction, IndexedNode, MaintainersRegistry, NewNode, NodeRecord, NodeType,
+    Reversibility, Sensitivity, SqlitePool, StageStatus,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
-use serde_json::{json, Value};
+use serde_json::{json, Map, Value};
+use std::path::Path;
 use std::process::ExitCode;
 
 fn reject_if_origin_trace_set(cmd_label: &str) -> Option<ExitCode> {
@@ -169,6 +180,290 @@ fn run_outbox_list(
     ExitCode::from(EXIT_OK)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutboxResolveMode {
+    Complete,
+    Promote,
+    Fail,
+}
+
+#[derive(Debug, Clone)]
+struct OutboxResolveOutcome {
+    target_status: &'static str,
+    linked_node_uid: Option<String>,
+    linked_mutation_id: Option<String>,
+    promoted_node: Option<NodeRecord>,
+}
+
+fn parse_payload_object(raw_payload: &str) -> Map<String, Value> {
+    match serde_json::from_str::<Value>(raw_payload) {
+        Ok(Value::Object(obj)) => obj,
+        Ok(other) => {
+            let mut m = Map::new();
+            m.insert("original_payload".to_string(), other);
+            m
+        }
+        Err(_) => {
+            let mut m = Map::new();
+            m.insert(
+                "original_payload".to_string(),
+                Value::String(raw_payload.to_string()),
+            );
+            m
+        }
+    }
+}
+
+fn ensure_staged_outbox_candidate_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    outbox_id: &str,
+    namespace: &str,
+    event_type: &str,
+    payload_obj: &Map<String, Value>,
+    origin_trace_id: Option<&str>,
+    now_iso: &str,
+) -> rusqlite::Result<Option<(NodeRecord, String)>> {
+    let existing_uid = payload_obj
+        .get("candidate_uid")
+        .or_else(|| payload_obj.get("linked_node_uid"))
+        .or_else(|| payload_obj.get("uid"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let node_rec = if let Some(uid) = existing_uid
+        && let Some(rec) = get_node_by_namespace_and_uid(tx, namespace, uid)?
+    {
+        rec
+    } else {
+        let Some(body_text) = payload_obj
+            .get("sentence")
+            .or_else(|| payload_obj.get("message"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            return Ok(None);
+        };
+        let fp = blake3::hash(format!("{namespace}:{outbox_id}").as_bytes()).to_hex();
+        let cand_uid = format!("PROV-OB-{}", fp.as_str()[..12].to_ascii_uppercase());
+        if let Some(rec) = get_node_by_namespace_and_uid(tx, namespace, &cand_uid)? {
+            rec
+        } else {
+            let title = payload_obj
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("Outbox candidate ({event_type}: {outbox_id})"));
+            insert_node(tx, &NewNode {
+                uid: cand_uid, namespace: namespace.to_string(), node_type: NodeType::Rule, title,
+                body: body_text.to_string(), reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::Provisional, stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: Some(active_quant_profile_id().to_string()),
+                    valid_from: now_iso.to_string(),
+                    origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
+                    review_horizon_days: Some(180),
+                    created_at: now_iso.to_string(),
+                },
+            )?
+        }
+    };
+
+    let existing_mut_id = payload_obj
+        .get("mutation_id")
+        .or_else(|| payload_obj.get("linked_mutation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned);
+
+    let mut_id = if let Some(mid) = existing_mut_id
+        && get_hitl_mutation_row(tx, &mid)?
+            .is_some_and(|r| r.target_namespace == namespace && r.target_uid == node_rec.uid)
+    {
+        mid
+    } else {
+        let fp =
+            blake3::hash(format!("{namespace}:{outbox_id}:{}", node_rec.uid).as_bytes()).to_hex();
+        let derived_mid = format!("HITL-OB-{}", &fp.as_str()[..12]);
+        if node_rec.epistemic_status == EpistemicStatus::Provisional
+            && get_hitl_mutation_row(tx, &derived_mid)?.is_none()
+        {
+            request_hitl_mutation_for_namespace(
+                tx,
+                &derived_mid,
+                &node_rec.namespace,
+                &node_rec.uid,
+                node_rec.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "outbox_resolve",
+                &format!("Staged via cortex outbox resolve for {outbox_id}"),
+                now_iso,
+            )?;
+        }
+        derived_mid
+    };
+
+    Ok(Some((node_rec, mut_id)))
+}
+
+fn check_outbox_promote_governance(
+    ws: &Path,
+    target_node: &NodeRecord,
+    mutation_id: &str,
+) -> Result<(), (ExitCode, String)> {
+    let policy_lock_opt = cortex_core::verify_policy_lock_nofollow(ws).map_err(|msg| {
+        (
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            msg,
+        )
+    })?;
+    let registry_opt = MaintainersRegistry::load_from_workspace_nofollow(ws).map_err(|e| {
+        (
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            format!("POLICY_TAMPER_DETECTED: failed loading _genesis/maintainers.toml: {e}"),
+        )
+    })?;
+    let scope_target = OwnedDecisionScopeTarget::from_node(target_node);
+    let lock_quorum = policy_lock_opt
+        .as_ref()
+        .map(|lock| {
+            cortex_core::effective_quorum_floor(&lock.effective_controls, scope_target.is_high_risk)
+        })
+        .unwrap_or(1);
+
+    if let Some(reg) = registry_opt.as_ref() {
+        let now_utc = monotonic_iso8601_utc();
+        if reg.active_count(&now_utc) == 0 {
+            return Err((
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+                "POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` has no active maintainers"
+                    .to_string(),
+            ));
+        }
+        return Err((
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            format!(
+                "CRYPTO_AUTH_REQUIRED: `_genesis/maintainers.toml` is active; unsigned `/dev/tty` outbox promotion is forbidden (`ADR-0004`). Approve cryptographically via `cortex approve {mutation_id} --reviewer <id> --sign-key <key>`."
+            ),
+        ));
+    }
+    if lock_quorum > 1 {
+        return Err((
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            format!(
+                "QUORUM_REQUIRED: `policy.lock.json` requires quorum {lock_quorum} > 1; approve via `cortex approve {mutation_id}` with maintainer quorum."
+            ),
+        ));
+    }
+    Ok(())
+}
+
+struct OutboxPromoteParams<'a> {
+    outbox_id: &'a str,
+    ns: &'a str,
+    candidate_uid: &'a str,
+    mutation_id: &'a str,
+    approval_channel: &'a str,
+    reviewer_id: &'a str,
+    note_clean: Option<&'a str>,
+    now_iso: &'a str,
+}
+
+fn apply_outbox_promote_with_verified_channel(
+    conn: &mut rusqlite::Connection,
+    p: &OutboxPromoteParams<'_>,
+) -> Result<OutboxResolveOutcome, String> {
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| format!("failed starting BEGIN IMMEDIATE transaction: {e}"))?;
+
+    let existing_row: Option<(String, String)> = tx
+        .query_row(
+            "SELECT event_type, payload_json FROM outbox_queue WHERE outbox_id = ?1 AND namespace = ?2",
+            params![p.outbox_id, p.ns],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|e| format!("outbox lookup failed: {e}"))?;
+    let Some((_event_type, raw_payload)) = existing_row else {
+        return Err(format!(
+            "unknown outbox_id '{}' in namespace '{}'",
+            p.outbox_id, p.ns
+        ));
+    };
+
+    let existing_node = get_node_by_namespace_and_uid(&tx, p.ns, p.candidate_uid)
+        .map_err(|e| format!("target node lookup failed: {e}"))?
+        .ok_or_else(|| format!("linked candidate node '{}' not found in namespace '{}'", p.candidate_uid, p.ns))?;
+
+    let apply_ts = monotonic_iso8601_after(&existing_node.valid_from);
+    let reason = p
+        .note_clean
+        .map(|n| format!("promoted via cortex outbox resolve ({}): {n}", p.outbox_id))
+        .unwrap_or_else(|| format!("promoted via cortex outbox resolve ({})", p.outbox_id));
+
+    let promoted = if existing_node.epistemic_status == EpistemicStatus::HumanVerified {
+        existing_node
+    } else {
+        let mut_row = get_hitl_mutation_row(&tx, p.mutation_id)
+            .map_err(|e| format!("mutation lookup failed: {e}"))?
+            .ok_or_else(|| format!("linked mutation_id '{}' not found", p.mutation_id))?;
+        if mut_row.target_uid != p.candidate_uid || mut_row.target_namespace != p.ns {
+            return Err(format!(
+                "mutation '{}' targets ({}, '{}'), expected ({}, '{}')",
+                p.mutation_id, mut_row.target_namespace, mut_row.target_uid, p.ns, p.candidate_uid
+            ));
+        }
+        record_hitl_approval(
+            &tx,
+            p.mutation_id,
+            p.reviewer_id,
+            p.approval_channel,
+            None,
+            &apply_ts,
+        )
+        .map_err(|e| format!("record_hitl_approval failed: {e}"))?;
+        let approved = approve_hitl_mutation(&tx, p.mutation_id, &apply_ts)
+            .map_err(|e| format!("approve_hitl_mutation failed: {e}"))?;
+        if approved == 0 && mut_row.status != "APPROVED" {
+            return Err(format!(
+                "mutation '{}' is not PENDING (status={})",
+                p.mutation_id, mut_row.status
+            ));
+        }
+        promote_provisional_teach_rule_in_namespace(&tx, p.ns, p.candidate_uid, &apply_ts, &reason)
+            .map_err(|e| format!("promote_provisional_teach_rule_in_namespace failed: {e}"))?
+    };
+
+    let mut payload_obj = parse_payload_object(&raw_payload);
+    payload_obj.insert("linked_node_uid".to_string(), json!(promoted.uid));
+    payload_obj.insert("linked_mutation_id".to_string(), json!(p.mutation_id));
+    payload_obj.insert("promoted_uid".to_string(), json!(promoted.uid));
+    payload_obj.insert("resolved_at".to_string(), json!(p.now_iso));
+    if let Some(note_text) = p.note_clean {
+        payload_obj.insert("resolution_note".to_string(), json!(note_text));
+    }
+    let new_payload = Value::Object(payload_obj).to_string();
+    tx.execute(
+        "UPDATE outbox_queue SET status = 'COMPLETED', payload_json = ?2, updated_at = ?3 WHERE outbox_id = ?1 AND namespace = ?4",
+        params![p.outbox_id, new_payload, p.now_iso, p.ns],
+    )
+    .map_err(|e| format!("outbox update failed: {e}"))?;
+    tx.commit()
+        .map_err(|e| format!("sqlite commit failed: {e}"))?;
+
+    Ok(OutboxResolveOutcome {
+        target_status: "COMPLETED",
+        linked_node_uid: Some(promoted.uid.clone()),
+        linked_mutation_id: Some(p.mutation_id.to_string()),
+        promoted_node: Some(promoted),
+    })
+}
+
 fn run_outbox_resolve(
     outbox_id: String,
     status: String,
@@ -207,12 +502,13 @@ fn run_outbox_resolve(
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
         }
     };
-    let target_status = match status.trim().to_ascii_uppercase().as_str() {
-        "COMPLETED" | "RESOLVED" | "ACCEPTED" => "COMPLETED",
-        "FAILED" | "REJECTED" | "DISMISSED" => "FAILED",
+    let mode = match status.trim().to_ascii_uppercase().as_str() {
+        "COMPLETED" | "RESOLVED" | "ACCEPTED" => OutboxResolveMode::Complete,
+        "PROMOTE" | "PROMOTED" => OutboxResolveMode::Promote,
+        "FAILED" | "REJECTED" | "DISMISSED" => OutboxResolveMode::Fail,
         other => {
             eprintln!(
-                "invalid outbox resolution status '{other}' (expected COMPLETED or FAILED)"
+                "invalid outbox resolution status '{other}' (expected COMPLETED, PROMOTE, or FAILED)"
             );
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
@@ -224,38 +520,193 @@ fn run_outbox_resolve(
         .map(ToOwned::to_owned);
     let now_iso = monotonic_iso8601_utc();
 
-    let res = (|| -> rusqlite::Result<bool> {
+    if mode == OutboxResolveMode::Promote {
+        // Stage or fetch the linked PROVISIONAL node + pending HITL mutation first.
+        let staged_res = (|| -> rusqlite::Result<Option<(NodeRecord, String)>> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let row_opt: Option<(String, String, Option<String>)> = tx
+                .query_row(
+                    "SELECT event_type, payload_json, origin_trace_id FROM outbox_queue WHERE outbox_id = ?1 AND namespace = ?2",
+                    params![outbox_id, ns],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((event_type, raw_payload, origin_trace)) = row_opt else {
+                return Ok(None);
+            };
+            let payload_obj = parse_payload_object(&raw_payload);
+            let linked = ensure_staged_outbox_candidate_in_tx(
+                &tx,
+                &outbox_id,
+                &ns,
+                &event_type,
+                &payload_obj,
+                origin_trace.as_deref(),
+                &now_iso,
+            )?;
+            tx.commit()?;
+            Ok(linked)
+        })();
+        let (target_node, mutation_id) = match staged_res {
+            Ok(Some(pair)) => pair,
+            Ok(None) => {
+                eprintln!(
+                    "cortex outbox resolve --status PROMOTE: outbox_id '{outbox_id}' not found or has no promotable candidate in namespace '{ns}'"
+                );
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+            Err(e) => {
+                eprintln!("cortex outbox resolve failed staging candidate: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        };
+
+        if let Err((code, msg)) = check_outbox_promote_governance(&ws, &target_node, &mutation_id) {
+            eprintln!("{msg}");
+            return code;
+        }
+
+        let channel = match verify_human_tty_presence_for_db(
+            "cortex outbox resolve --status PROMOTE",
+            &mutation_id,
+            Some(&db_path),
+            false,
+        ) {
+            Ok(ch) => ch,
+            Err(msg) => {
+                eprintln!("{}: {msg}", CanonicalExitCode::PolicyTamperDetected.symbol());
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+
+        let outcome = match apply_outbox_promote_with_verified_channel(
+            &mut conn,
+            &OutboxPromoteParams {
+                outbox_id: &outbox_id,
+                ns: &ns,
+                candidate_uid: &target_node.uid,
+                mutation_id: &mutation_id,
+                approval_channel: &channel,
+                reviewer_id: "local_human_tty",
+                note_clean: note_clean.as_deref(),
+                now_iso: &now_iso,
+            },
+        ) {
+            Ok(oc) => oc,
+            Err(msg) => {
+                eprintln!("cortex outbox resolve --status PROMOTE failed: {msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+
+        if let Some(ref promoted) = outcome.promoted_node
+            && let Ok(engine) = open_local_cli_engine(Some(db_path.clone()))
+        {
+            let vec = engine
+                .embedder()
+                .embed_passage(&promoted.title, &promoted.body);
+            if let Ok(rcu_conn) = engine.cortex_pool().acquire() {
+                let _ = engine.rcu().upsert_node(
+                    Some(&rcu_conn),
+                    IndexedNode::from_record(promoted),
+                    vec,
+                    &promoted.updated_at,
+                );
+            }
+            let _ = engine.persist_snapshot();
+        }
+
+        if emit_json {
+            println!(
+                "{}",
+                json!({
+                    "outbox_id": outbox_id,
+                    "status": outcome.target_status,
+                    "promoted": true,
+                    "linked_node_uid": outcome.linked_node_uid,
+                    "linked_mutation_id": outcome.linked_mutation_id,
+                    "note": note_clean,
+                    "updated_at": now_iso,
+                })
+            );
+        } else {
+            println!(
+                "cortex outbox resolve: {outbox_id} -> COMPLETED (promoted {} via {mutation_id})",
+                outcome.linked_node_uid.as_deref().unwrap_or("")
+            );
+        }
+        return ExitCode::from(EXIT_OK);
+    }
+
+    let target_status = match mode {
+        OutboxResolveMode::Complete => "COMPLETED",
+        OutboxResolveMode::Fail => "FAILED",
+        OutboxResolveMode::Promote => unreachable!(),
+    };
+
+    let res = (|| -> rusqlite::Result<Option<OutboxResolveOutcome>> {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let existing_payload: Option<String> = tx
+        let existing_row: Option<(String, String, Option<String>)> = tx
             .query_row(
-                "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1 AND namespace = ?2",
+                "SELECT event_type, payload_json, origin_trace_id FROM outbox_queue WHERE outbox_id = ?1 AND namespace = ?2",
                 params![outbox_id, ns],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
-        let Some(raw_payload) = existing_payload else {
-            return Ok(false);
+        let Some((event_type, raw_payload, origin_trace)) = existing_row else {
+            return Ok(None);
         };
-        let updated = if let Some(ref note_text) = note_clean {
-            let new_payload = match serde_json::from_str::<Value>(&raw_payload) {
-                Ok(Value::Object(mut obj)) => {
-                    obj.insert("resolution_note".to_string(), json!(note_text));
-                    obj.insert("resolved_at".to_string(), json!(now_iso));
-                    Value::Object(obj).to_string()
+        let mut payload_obj = parse_payload_object(&raw_payload);
+        let mut linked_node_uid = payload_obj
+            .get("candidate_uid")
+            .or_else(|| payload_obj.get("linked_node_uid"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+        let mut linked_mutation_id = payload_obj
+            .get("mutation_id")
+            .or_else(|| payload_obj.get("linked_mutation_id"))
+            .and_then(Value::as_str)
+            .map(ToOwned::to_owned);
+
+        let mut payload_modified = false;
+        match mode {
+            OutboxResolveMode::Complete => {
+                if let Some((node_rec, mut_id)) = ensure_staged_outbox_candidate_in_tx(
+                    &tx,
+                    &outbox_id,
+                    &ns,
+                    &event_type,
+                    &payload_obj,
+                    origin_trace.as_deref(),
+                    &now_iso,
+                )? {
+                    payload_obj.insert("linked_node_uid".to_string(), json!(node_rec.uid));
+                    payload_obj.insert("linked_mutation_id".to_string(), json!(mut_id));
+                    payload_obj.insert("resolved_at".to_string(), json!(now_iso));
+                    linked_node_uid = Some(node_rec.uid);
+                    linked_mutation_id = Some(mut_id);
+                    payload_modified = true;
                 }
-                Ok(other) => json!({
-                    "original_payload": other,
-                    "resolution_note": note_text,
-                    "resolved_at": now_iso,
-                })
-                .to_string(),
-                Err(_) => json!({
-                    "original_payload": raw_payload,
-                    "resolution_note": note_text,
-                    "resolved_at": now_iso,
-                })
-                .to_string(),
-            };
+            }
+            OutboxResolveMode::Fail => {
+                if let Some(ref mid) = linked_mutation_id {
+                    let reject_reason = note_clean
+                        .as_deref()
+                        .unwrap_or("rejected via cortex outbox resolve");
+                    let _ = reject_hitl_mutation(&tx, mid, &now_iso, reject_reason)?;
+                }
+            }
+            OutboxResolveMode::Promote => unreachable!(),
+        }
+
+        if let Some(ref note_text) = note_clean {
+            payload_obj.insert("resolution_note".to_string(), json!(note_text));
+            payload_obj.insert("resolved_at".to_string(), json!(now_iso));
+            payload_modified = true;
+        }
+
+        let updated = if payload_modified {
+            let new_payload = Value::Object(payload_obj).to_string();
             tx.execute(
                 "UPDATE outbox_queue SET status = ?2, payload_json = ?3, updated_at = ?4 WHERE outbox_id = ?1 AND namespace = ?5",
                 params![outbox_id, target_status, new_payload, now_iso, ns],
@@ -267,29 +718,48 @@ fn run_outbox_resolve(
             )?
         };
         tx.commit()?;
-        Ok(updated > 0)
+        if updated > 0 {
+            Ok(Some(OutboxResolveOutcome {
+                target_status,
+                linked_node_uid,
+                linked_mutation_id,
+                promoted_node: None,
+            }))
+        } else {
+            Ok(None)
+        }
     })();
 
     match res {
-        Ok(false) => {
+        Ok(None) => {
             eprintln!(
                 "cortex outbox resolve: unknown outbox_id '{outbox_id}' in namespace '{ns}'"
             );
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
-        Ok(true) => {
+        Ok(Some(outcome)) => {
             if emit_json {
                 println!(
                     "{}",
                     json!({
                         "outbox_id": outbox_id,
-                        "status": target_status,
+                        "status": outcome.target_status,
+                        "linked_node_uid": outcome.linked_node_uid,
+                        "linked_mutation_id": outcome.linked_mutation_id,
                         "note": note_clean,
                         "updated_at": now_iso,
                     })
                 );
+            } else if let (Some(uid), Some(mid)) = (
+                outcome.linked_node_uid.as_deref(),
+                outcome.linked_mutation_id.as_deref(),
+            ) {
+                println!(
+                    "cortex outbox resolve: {outbox_id} -> {} (staged PROVISIONAL {uid}; promote via `cortex approve {mid}`)",
+                    outcome.target_status
+                );
             } else {
-                println!("cortex outbox resolve: {outbox_id} -> {target_status}");
+                println!("cortex outbox resolve: {outbox_id} -> {}", outcome.target_status);
             }
             ExitCode::from(EXIT_OK)
         }
@@ -382,7 +852,11 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
                         "INSERT OR IGNORE INTO outbox_queue (outbox_id, namespace, event_type, payload_json, sensitivity, status, attempts, created_at, updated_at) VALUES (?1, ?2, 'RULE_CANDIDATE', ?3, 'local_only', 'PENDING', 0, ?4, ?4)",
                         params![outbox_id, ns, payload, now_iso],
                     );
-                    if cortex_core::db::get_node_by_uid(&conn, &cand_uid).ok().flatten().is_none() {
+                    if cortex_core::db::get_node_by_namespace_and_uid(&conn, &ns, &cand_uid)
+                        .ok()
+                        .flatten()
+                        .is_none()
+                    {
                         let _ = cortex_core::db::insert_node(
                             &conn,
                             &NewNode {
@@ -457,4 +931,170 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
 
     eprintln!("cortex feedback requires `--from-sarif <path>` or `<uid> --useful|--noisy`");
     ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+}
+
+#[cfg(test)]
+mod h19_tests {
+    use super::*;
+    use cortex_core::{CortexEngine, IngestOrigin, UGateRoute};
+    use std::fs;
+
+    #[test]
+    fn h19_outbox_resolve_stages_promotes_with_hitl_and_enforces_attestation_governance() {
+        let dir = std::env::temp_dir().join(format!("cx_outbox_h19_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        let db_path = dir.join("cortex.sqlite");
+
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let ns = resolve_workspace_namespace(&ws, None);
+
+        // 1. U-Gate NoveltyQueue stages outbox_queue + PROVISIONAL node + PENDING HITL mutation.
+        let outcome = engine
+            .ingest_ugate_sentence(
+                &ns,
+                "All payment webhooks must verify BLAKE3 HMAC signatures with Redis replay cache.",
+                Some("en"),
+                IngestOrigin::AutoIngestHook,
+                Sensitivity::Shareable,
+                None,
+                "2026-11-26T18:00:00Z",
+            )
+            .expect("ingest novelty");
+        assert!(matches!(outcome.route, UGateRoute::NoveltyQueue { .. }));
+        let oid = outcome.outbox_id.expect("outbox_id");
+        let cand_uid = outcome.quarantined_uid.expect("staged provisional uid");
+
+        let mut_id = {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let node = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid)
+                .unwrap()
+                .expect("provisional node");
+            assert_eq!(node.epistemic_status, EpistemicStatus::Provisional);
+            let payload_raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1",
+                    params![oid],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let payload_val: Value = serde_json::from_str(&payload_raw).unwrap();
+            assert_eq!(payload_val["candidate_uid"], cand_uid);
+            let mid = payload_val["mutation_id"].as_str().unwrap().to_string();
+            let mrow = get_hitl_mutation_row(&conn, &mid).unwrap().expect("pending hitl row");
+            assert_eq!(mrow.status, "PENDING");
+            assert_eq!(mrow.target_uid, cand_uid);
+            mid
+        };
+
+        // 2. Resolving with COMPLETED links node/mutation cleanly without bypassing ApprovalAttestation.
+        let comp_code = run_outbox_resolve(
+            oid.clone(),
+            "COMPLETED".to_string(),
+            Some("triaged-for-approval".to_string()),
+            Some(ws.clone()),
+            Some(db_path.clone()),
+            true,
+        );
+        assert_eq!(comp_code, ExitCode::from(EXIT_OK));
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let node = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid).unwrap().unwrap();
+            assert_eq!(
+                node.epistemic_status,
+                EpistemicStatus::Provisional,
+                "COMPLETED resolve must never bypass HITL/ApprovalAttestation to HUMAN_VERIFIED"
+            );
+        }
+
+        // 3. Governed promotion transitions PROVISIONAL -> HUMAN_VERIFIED via real HITL approval trigger.
+        {
+            let mut conn = engine.cortex_pool().acquire().unwrap();
+            let promoted = apply_outbox_promote_with_verified_channel(
+                &mut conn,
+                &OutboxPromoteParams {
+                    outbox_id: &oid,
+                    ns: &ns,
+                    candidate_uid: &cand_uid,
+                    mutation_id: &mut_id,
+                    approval_channel: "tty_pin_verified",
+                    reviewer_id: "local_human_tty",
+                    note_clean: Some("verified-human-promote"),
+                    now_iso: "2026-11-26T18:05:00Z",
+                },
+            )
+            .expect("governed promote must succeed with verified channel");
+            assert_eq!(
+                promoted.promoted_node.as_ref().unwrap().epistemic_status,
+                EpistemicStatus::HumanVerified
+            );
+            let node_after = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid).unwrap().unwrap();
+            assert_eq!(node_after.epistemic_status, EpistemicStatus::HumanVerified);
+        }
+
+        // 4. Governance check fails closed when `_genesis/maintainers.toml` is active.
+        let outcome2 = engine
+            .ingest_ugate_sentence(
+                &ns,
+                "PostgreSQL connection pools must enforce strict 5000 ms statement timeouts.",
+                Some("en"),
+                IngestOrigin::AutoIngestHook,
+                Sensitivity::Shareable,
+                None,
+                "2026-11-26T18:06:00Z",
+            )
+            .expect("ingest second novelty");
+        let oid2 = outcome2.outbox_id.expect("oid2");
+        let cand_uid2 = outcome2.quarantined_uid.expect("cand_uid2");
+        fs::write(
+            ws.join("_genesis/maintainers.toml"),
+            "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\n\
+             [[maintainers]]\nid = \"alice\"\nname = \"Alice\"\nrole = \"security\"\n\
+             pubkey = \"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\"\n",
+        )
+        .unwrap();
+        let promote_denied = run_outbox_resolve(
+            oid2.clone(),
+            "PROMOTE".to_string(),
+            None,
+            Some(ws.clone()),
+            Some(db_path.clone()),
+            true,
+        );
+        assert_eq!(
+            promote_denied,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "unsigned outbox PROMOTE must fail closed when maintainers.toml is present"
+        );
+
+        // 5. FAILED resolution rejects linked pending HITL mutation.
+        let fail_code = run_outbox_resolve(
+            oid2.clone(),
+            "FAILED".to_string(),
+            Some("discarded".to_string()),
+            Some(ws),
+            Some(db_path),
+            true,
+        );
+        assert_eq!(fail_code, ExitCode::from(EXIT_OK));
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let payload_raw: String = conn
+                .query_row(
+                    "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1",
+                    params![oid2],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            let payload_val: Value = serde_json::from_str(&payload_raw).unwrap();
+            let mid2 = payload_val["mutation_id"].as_str().unwrap();
+            let mrow2 = get_hitl_mutation_row(&conn, mid2).unwrap().unwrap();
+            assert_eq!(mrow2.status, "REJECTED");
+            let node2 = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid2).unwrap().unwrap();
+            assert_eq!(node2.epistemic_status, EpistemicStatus::Provisional);
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

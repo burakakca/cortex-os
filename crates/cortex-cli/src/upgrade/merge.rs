@@ -311,6 +311,132 @@ pub fn format_no_base_conflict_preview(ours: &str, theirs: &str, target_label: &
     out
 }
 
+fn yaml_quote_str(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn format_yaml_key(k: &YamlValue) -> Result<String, String> {
+    let raw = match k {
+        YamlValue::String(s) => s.as_str(),
+        YamlValue::Number(n) => return Ok(n.to_string()),
+        YamlValue::Bool(b) => return Ok(b.to_string()),
+        _ => return Err("non-scalar YAML mapping key".to_string()),
+    };
+    let is_simple = !raw.is_empty()
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+    if is_simple {
+        Ok(raw.to_string())
+    } else {
+        Ok(yaml_quote_str(raw))
+    }
+}
+
+fn render_yaml_scalar(val: &YamlValue) -> Option<String> {
+    match val {
+        YamlValue::Null => Some("null".to_string()),
+        YamlValue::Bool(b) => Some(b.to_string()),
+        YamlValue::Number(n) => Some(n.to_string()),
+        YamlValue::String(s) => Some(yaml_quote_str(s)),
+        YamlValue::Sequence(seq) if seq.is_empty() => Some("[]".to_string()),
+        YamlValue::Mapping(map) if map.is_empty() => Some("{}".to_string()),
+        _ => None,
+    }
+}
+
+fn render_yaml_mapping_indented(
+    map: &serde_yaml::Mapping,
+    indent: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    let pad = " ".repeat(indent);
+    for (k, v) in map {
+        let key = format_yaml_key(k)?;
+        if let Some(inline) = render_yaml_scalar(v) {
+            out.push_str(&format!("{pad}{key}: {inline}\n"));
+        } else {
+            out.push_str(&format!("{pad}{key}:\n"));
+            render_yaml_block_indented(v, indent + 2, out)?;
+        }
+    }
+    Ok(())
+}
+
+fn render_yaml_block_indented(
+    val: &YamlValue,
+    indent: usize,
+    out: &mut String,
+) -> Result<(), String> {
+    let pad = " ".repeat(indent);
+    match val {
+        YamlValue::Mapping(map) => render_yaml_mapping_indented(map, indent, out),
+        YamlValue::Sequence(seq) => {
+            for item in seq {
+                if let Some(inline) = render_yaml_scalar(item) {
+                    out.push_str(&format!("{pad}- {inline}\n"));
+                } else if let YamlValue::Mapping(map) = item {
+                    let mut iter = map.iter();
+                    if let Some((first_k, first_v)) = iter.next() {
+                        let fk = format_yaml_key(first_k)?;
+                        if let Some(inline) = render_yaml_scalar(first_v) {
+                            out.push_str(&format!("{pad}- {fk}: {inline}\n"));
+                        } else {
+                            out.push_str(&format!("{pad}- {fk}:\n"));
+                            render_yaml_block_indented(first_v, indent + 4, out)?;
+                        }
+                        let sub_pad = " ".repeat(indent + 2);
+                        for (k, v) in iter {
+                            let ks = format_yaml_key(k)?;
+                            if let Some(inline) = render_yaml_scalar(v) {
+                                out.push_str(&format!("{sub_pad}{ks}: {inline}\n"));
+                            } else {
+                                out.push_str(&format!("{sub_pad}{ks}:\n"));
+                                render_yaml_block_indented(v, indent + 4, out)?;
+                            }
+                        }
+                    } else {
+                        out.push_str(&format!("{pad}- {{}}\n"));
+                    }
+                } else {
+                    out.push_str(&format!("{pad}-\n"));
+                    render_yaml_block_indented(item, indent + 2, out)?;
+                }
+            }
+            Ok(())
+        }
+        other => {
+            if let Some(inline) = render_yaml_scalar(other) {
+                out.push_str(&format!("{pad}{inline}\n"));
+                Ok(())
+            } else {
+                Err("unsupported YAML tagged value".to_string())
+            }
+        }
+    }
+}
+
+/// Emit canonical 2-space-indented YAML compatible with both `serde_yaml` and
+/// `cortex_core::yaml_lite` (used by `Constitution::from_yaml_str`).
+fn render_constitution_mapping_yaml(map: &serde_yaml::Mapping) -> Result<String, String> {
+    let mut out = String::with_capacity(2048);
+    render_yaml_mapping_indented(map, 0, &mut out)?;
+    Ok(out)
+}
+
 /// Compute the deterministic SHA-256 hash of ONLY the Cortex-managed schema keys in
 /// `_genesis/constitution.yaml` (`version`), excluding all user-owned sections (`project_id`,
 /// `identity`, `expertise_map`, `axioms`, and any custom keys).
@@ -407,7 +533,7 @@ pub fn merge_constitution_yaml_keys(
         };
     }
 
-    match serde_yaml::to_string(&YamlValue::Mapping(existing_map)) {
+    match render_constitution_mapping_yaml(&existing_map) {
         Ok(rendered) => ConstitutionMergeResult::Merged {
             content: rendered,
             changed: true,
@@ -482,6 +608,13 @@ axioms: []
                 assert!(content.contains("acme/billing"));
                 assert!(content.contains("new_template_field"));
                 assert!(content.contains("3.4"));
+                // Merged output MUST round-trip through `cortex_core::Constitution::from_yaml_str` (`yaml_lite`).
+                let parsed = cortex_core::Constitution::from_yaml_str(&content)
+                    .expect("merged constitution must parse cleanly in cortex_core::yaml_lite");
+                assert_eq!(parsed.version, "3.4");
+                assert_eq!(parsed.project_id.as_deref(), Some("acme/billing"));
+                assert_eq!(parsed.axioms.len(), 1);
+                assert_eq!(parsed.axioms[0].id, "AX-CUSTOM-99");
             }
             ConstitutionMergeResult::Conflict { reason, .. } => {
                 panic!("expected clean key merge, got conflict: {reason}");

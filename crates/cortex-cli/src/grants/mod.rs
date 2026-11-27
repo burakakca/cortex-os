@@ -4,11 +4,12 @@
 
 #![forbid(unsafe_code)]
 
-pub mod cli_cmd;
+pub mod cli;
+pub use cli as cli_cmd;
 pub mod consume;
 pub mod store;
 
-pub use cli_cmd::{
+pub use cli::{
     CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE, StageAccessRequestError, StageAccessRequestInput,
     StageAccessRequestOutcome, canonical_standing_grant_payload, confirm_grant_on_tty_streams,
     current_unix_secs, mint_grant_into_store, prune_grants_in_store, resolve_requested_duration,
@@ -29,7 +30,8 @@ pub use store::{
     claim_once_receipt_atomic, consumed_once_receipt_path, ensure_private_grants_dir,
     find_pending_request, list_pending_requests, load_grants_key_readonly,
     load_or_create_grants_key, load_verified_consumed_once_receipts,
-    load_verified_workspace_grants, load_verified_write_receipts, prune_pending_requests_locked,
+    load_verified_workspace_grants, load_verified_write_receipts,
+    prune_pending_requests_detailed_locked, prune_pending_requests_locked,
     record_write_receipt_locked, remove_consumed_once_receipt, remove_pending_request_locked,
     remove_write_receipts_locked, resolve_strict_cortex_home_with_env,
     resolve_strict_events_db_path, resolve_strict_grants_dir,
@@ -792,5 +794,504 @@ mod tests {
             now
         )
         .is_err());
+    }
+
+    #[test]
+    fn m7_full_grant_lifecycle_persists_hash_chained_audit_ledger_entries() {
+        let (base, home, cortex_home, ws) = make_temp_env("m7_lifecycle");
+        let grants_dir = cortex_home.join("grants");
+        let events_db = cortex_home.join("events.sqlite");
+        let ws_ns = "ws:6666777788889999aaaabbbbccccdddd";
+        let now = 1_795_000_000u64;
+
+        fs::create_dir_all(ws.join("scripts")).unwrap();
+        fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::write(ws.join(".env.local"), "SECRET=demo\n").unwrap();
+
+        let c_t2a = classify_target_for_workspace(
+            "scripts/deploy.sh",
+            &ws,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
+        let c_t2b =
+            classify_target_for_workspace(".env.local", &ws, Some(&home), Some(&cortex_home))
+                .unwrap();
+        assert_eq!(c_t2a.tier, GrantTier::Tier2Grantable);
+        assert_eq!(c_t2b.tier, GrantTier::Tier2SensitiveBreakGlass);
+
+        // 1. REQUESTED (Tier 2A + Tier 2B)
+        let req_2a = stage_access_request_for_workspace(
+            &grants_dir,
+            Some(&events_db),
+            &ws,
+            ws_ns,
+            Some(&home),
+            Some(&cortex_home),
+            &StageAccessRequestInput {
+                target: "scripts/deploy.sh".to_string(),
+                capability: "fs_write".to_string(),
+                recursive: false,
+                reason: "Edit deploy script".to_string(),
+                suggested_duration: Some("once".to_string()),
+                session_id: None,
+            },
+            now,
+        )
+        .expect("stage 2a");
+        let req_2b = stage_access_request_for_workspace(
+            &grants_dir,
+            Some(&events_db),
+            &ws,
+            ws_ns,
+            Some(&home),
+            Some(&cortex_home),
+            &StageAccessRequestInput {
+                target: ".env.local".to_string(),
+                capability: "fs_read".to_string(),
+                recursive: false,
+                reason: "Inspect local env".to_string(),
+                suggested_duration: Some("once".to_string()),
+                session_id: None,
+            },
+            now,
+        )
+        .expect("stage 2b");
+
+        // 2. APPROVED (`--once` + `--ttl` for Tier 2B, `--once` + `--ttl` + standing for Tier 2A)
+        let g2b_once = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            Some(&req_2b.request_id),
+            GrantTier::Tier2SensitiveBreakGlass,
+            GrantCapability::FsRead,
+            GrantTarget::Path {
+                canonical_path: c_t2b.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Once {
+                max_idle_secs: ONCE_GRANT_MAX_IDLE_SECS,
+            },
+            "One-shot read env",
+            "human_tty_break_glass",
+            Some(now + 600),
+            Some(format_unix_to_rfc3339_utc(now + 600)),
+            now,
+        )
+        .expect("mint 2b once");
+
+        let g2a_once = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            Some(&req_2a.request_id),
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: c_t2a.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Once {
+                max_idle_secs: ONCE_GRANT_MAX_IDLE_SECS,
+            },
+            "One-shot deploy edit",
+            "human_tty_pin",
+            Some(now + 600),
+            Some(format_unix_to_rfc3339_utc(now + 600)),
+            now,
+        )
+        .expect("mint 2a once");
+
+        // 3. CONSUMED (Tier 2B `--once` -> `BREAK_GLASS_GRANT_CONSUMED`, Tier 2A `--once` -> `GRANT_CONSUMED`)
+        let req_2b_batch = BatchGrantRequirement::Path {
+            canonical_path: c_t2b.canonical_path.clone(),
+            workspace_rel_path: c_t2b.workspace_rel_path.clone(),
+            tier: GrantTier::Tier2SensitiveBreakGlass,
+            capability: GrantCapability::FsRead,
+        };
+        let req_2a_batch = BatchGrantRequirement::Path {
+            canonical_path: c_t2a.canonical_path.clone(),
+            workspace_rel_path: c_t2a.workspace_rel_path.clone(),
+            tier: GrantTier::Tier2Grantable,
+            capability: GrantCapability::FsWrite,
+        };
+        assert!(matches!(
+            check_and_consume_grants_for_batch(
+                &grants_dir,
+                &ws,
+                ws_ns,
+                None,
+                None,
+                std::slice::from_ref(&req_2b_batch),
+                now + 5,
+            ),
+            BatchGrantDecision::Allowed { ref consumed_once_ids, .. } if consumed_once_ids == std::slice::from_ref(&g2b_once.grant_id)
+        ));
+        assert!(matches!(
+            check_and_consume_grants_for_batch(
+                &grants_dir,
+                &ws,
+                ws_ns,
+                None,
+                Some("head001"),
+                std::slice::from_ref(&req_2a_batch),
+                now + 6,
+            ),
+            BatchGrantDecision::Allowed { ref consumed_once_ids, .. } if consumed_once_ids == std::slice::from_ref(&g2a_once.grant_id)
+        ));
+
+        // 4. USED + EXPIRED (Tier 2B `--ttl 15m` + Tier 2A `--ttl 15m`)
+        let _g2b_ttl = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            None,
+            GrantTier::Tier2SensitiveBreakGlass,
+            GrantCapability::FsRead,
+            GrantTarget::Path {
+                canonical_path: c_t2b.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Ttl { ttl_secs: 900 },
+            "TTL read env",
+            "human_tty_break_glass",
+            Some(now + 900),
+            Some(format_unix_to_rfc3339_utc(now + 900)),
+            now + 10,
+        )
+        .expect("mint 2b ttl");
+        let _g2a_ttl = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: c_t2a.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Ttl { ttl_secs: 900 },
+            "TTL write deploy",
+            "human_tty_pin",
+            Some(now + 900),
+            Some(format_unix_to_rfc3339_utc(now + 900)),
+            now + 10,
+        )
+        .expect("mint 2a ttl");
+
+        assert!(matches!(
+            check_and_consume_grants_for_batch(
+                &grants_dir,
+                &ws,
+                ws_ns,
+                None,
+                None,
+                std::slice::from_ref(&req_2b_batch),
+                now + 20,
+            ),
+            BatchGrantDecision::Allowed { .. }
+        ));
+        assert!(matches!(
+            check_and_consume_grants_for_batch(
+                &grants_dir,
+                &ws,
+                ws_ns,
+                None,
+                Some("head001"),
+                std::slice::from_ref(&req_2a_batch),
+                now + 21,
+            ),
+            BatchGrantDecision::Allowed { .. }
+        ));
+
+        // After TTL expiry: runtime check denies and emits `BREAK_GLASS_GRANT_EXPIRED` / `GRANT_EXPIRED`,
+        // and explicit `prune_grants_in_store` also emits per-grant expiry + `GRANT_PRUNED`.
+        assert!(matches!(
+            check_and_consume_grants_for_batch(
+                &grants_dir,
+                &ws,
+                ws_ns,
+                None,
+                None,
+                std::slice::from_ref(&req_2b_batch),
+                now + 950,
+            ),
+            BatchGrantDecision::Denied { .. }
+        ));
+        let (pruned_grants, _) =
+            prune_grants_in_store(&grants_dir, Some(&events_db), ws_ns, now + 960)
+                .expect("prune expired grants");
+        assert!(pruned_grants >= 2);
+
+        // 5. REVIEWED + REVOKED (Standing Tier 2A + fresh Tier 2B revoked)
+        let standing = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: c_t2a.canonical_path,
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Standing {
+                review_horizon_days: 30,
+                next_review_at: format_unix_to_rfc3339_utc(now + 1000 + 30 * 86_400),
+                last_confirmed_at: format_unix_to_rfc3339_utc(now + 1000),
+            },
+            "Standing deploy script",
+            "human_tty_pin_path_confirm",
+            None,
+            None,
+            now + 1000,
+        )
+        .expect("mint standing");
+        review_standing_grant_in_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            &standing.grant_id,
+            Some(14),
+            "human_tty_pin_path_confirm",
+            now + 1010,
+        )
+        .expect("review standing");
+        revoke_grants_in_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            Some(&standing.grant_id),
+            false,
+            "human_tty_pin",
+            now + 1020,
+        )
+        .expect("revoke standing");
+
+        let g2b_rev = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            None,
+            GrantTier::Tier2SensitiveBreakGlass,
+            GrantCapability::FsRead,
+            GrantTarget::Path {
+                canonical_path: c_t2b.canonical_path,
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Ttl { ttl_secs: 600 },
+            "Temp break-glass to revoke",
+            "human_tty_break_glass",
+            Some(now + 1700),
+            Some(format_unix_to_rfc3339_utc(now + 1700)),
+            now + 1030,
+        )
+        .expect("mint 2b to revoke");
+        revoke_grants_in_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            Some(&g2b_rev.grant_id),
+            false,
+            "human_tty_pin",
+            now + 1040,
+        )
+        .expect("revoke 2b");
+
+        // Verify the entire hash-chained `audit_ledger` contains every lifecycle action cleanly!
+        let ledger = cortex_core::AuditLedgerStore::open(&events_db).expect("open audit ledger");
+        let report = ledger.verify_chain().expect("verify hash chain");
+        assert!(report.ok, "audit chain broken: {report:?}");
+        let entries = ledger.list_entries(100).expect("list entries");
+        let actions: Vec<&str> = entries
+            .iter()
+            .filter(|e| e.namespace == ws_ns)
+            .map(|e| e.action.as_str())
+            .collect();
+        for expected in [
+            "GRANT_REQUESTED",
+            "BREAK_GLASS_GRANT_REQUESTED",
+            "GRANT_APPROVED",
+            "BREAK_GLASS_GRANT_APPROVED",
+            "GRANT_USED",
+            "BREAK_GLASS_GRANT_USED",
+            "GRANT_CONSUMED",
+            "BREAK_GLASS_GRANT_CONSUMED",
+            "GRANT_EXPIRED",
+            "BREAK_GLASS_GRANT_EXPIRED",
+            "GRANT_REVIEWED",
+            "GRANT_REVOKED",
+            "BREAK_GLASS_GRANT_REVOKED",
+            "GRANT_PRUNED",
+        ] {
+            assert!(
+                actions.contains(&expected),
+                "missing expected audit_ledger action `{expected}`; observed={actions:?}"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m7_events_store_audit_persistence_failure_fails_closed_without_swallowing() {
+        let (base, home, cortex_home, ws) = make_temp_env("m7_failclosed");
+        let grants_dir = cortex_home.join("grants");
+        let events_db = cortex_home.join("events.sqlite");
+        let ws_ns = "ws:777788889999aaaabbbbccccddddeeee";
+        let now = 1_795_000_000u64;
+
+        fs::create_dir_all(&cortex_home).unwrap();
+        fs::create_dir_all(ws.join("scripts")).unwrap();
+        fs::write(ws.join("scripts/deploy.sh"), "echo ok\n").unwrap();
+        let c = classify_target_for_workspace("scripts/deploy.sh", &ws, Some(&home), Some(&cortex_home))
+            .unwrap();
+
+        // Plant a symlinked `events.sqlite` -> every grant audit operation MUST fail closed!
+        let outside_db = base.join("outside.sqlite");
+        fs::write(&outside_db, b"").unwrap();
+        std::os::unix::fs::symlink(&outside_db, &events_db).unwrap();
+
+        // 1. `stage_access_request_for_workspace` refuses symlinked events.sqlite
+        let stage_err = stage_access_request_for_workspace(
+            &grants_dir,
+            Some(&events_db),
+            &ws,
+            ws_ns,
+            Some(&home),
+            Some(&cortex_home),
+            &StageAccessRequestInput {
+                target: "scripts/deploy.sh".to_string(),
+                capability: "fs_write".to_string(),
+                recursive: false,
+                reason: "Test fail-closed".to_string(),
+                suggested_duration: Some("once".to_string()),
+                session_id: None,
+            },
+            now,
+        )
+        .expect_err("symlinked events.sqlite must fail closed on request");
+        assert!(matches!(stage_err, StageAccessRequestError::PermissionDenied(_)));
+
+        // 2. `mint_grant_into_store` fails closed BEFORE creating grant snapshot!
+        let mint_err = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: c.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Once {
+                max_idle_secs: ONCE_GRANT_MAX_IDLE_SECS,
+            },
+            "Mint must fail closed",
+            "human_tty_pin",
+            Some(now + 600),
+            Some(format_unix_to_rfc3339_utc(now + 600)),
+            now,
+        )
+        .expect_err("symlinked events.sqlite must fail closed on mint");
+        assert_eq!(mint_err.0, crate::exit_codes::CanonicalExitCode::PolicyTamperDetected);
+        assert!(
+            !workspace_snapshot_path(&grants_dir, ws_ns).exists(),
+            "failed audit open must abort before persisting grant snapshot"
+        );
+
+        // Mint cleanly with a real events.sqlite, then swap in symlinked events.sqlite to test review, revoke, consume!
+        fs::remove_file(&events_db).unwrap();
+        let standing = mint_grant_into_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            None,
+            GrantTier::Tier2Grantable,
+            GrantCapability::FsWrite,
+            GrantTarget::Path {
+                canonical_path: c.canonical_path.clone(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            GrantDuration::Standing {
+                review_horizon_days: 30,
+                next_review_at: format_unix_to_rfc3339_utc(now + 30 * 86_400),
+                last_confirmed_at: format_unix_to_rfc3339_utc(now),
+            },
+            "Standing grant",
+            "human_tty_pin_path_confirm",
+            None,
+            None,
+            now,
+        )
+        .expect("mint standing cleanly");
+
+        fs::remove_file(&events_db).unwrap();
+        std::os::unix::fs::symlink(&outside_db, &events_db).unwrap();
+
+        let revw_err = review_standing_grant_in_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            &standing.grant_id,
+            Some(14),
+            "human_tty_pin_path_confirm",
+            now + 10,
+        )
+        .expect_err("symlinked events.sqlite must fail closed on review");
+        assert_eq!(revw_err.0, crate::exit_codes::CanonicalExitCode::PolicyTamperDetected);
+
+        let rev_err = revoke_grants_in_store(
+            &grants_dir,
+            Some(&events_db),
+            ws_ns,
+            Some(&standing.grant_id),
+            false,
+            "human_tty_pin",
+            now + 20,
+        )
+        .expect_err("symlinked events.sqlite must fail closed on revoke");
+        assert_eq!(rev_err.0, crate::exit_codes::CanonicalExitCode::PolicyTamperDetected);
+
+        let consume_dec = check_and_consume_grants_for_batch(
+            &grants_dir,
+            &ws,
+            ws_ns,
+            None,
+            None,
+            &[BatchGrantRequirement::Path {
+                canonical_path: c.canonical_path,
+                workspace_rel_path: c.workspace_rel_path,
+                tier: GrantTier::Tier2Grantable,
+                capability: GrantCapability::FsWrite,
+            }],
+            now + 25,
+        );
+        assert!(matches!(
+            consume_dec,
+            BatchGrantDecision::Denied { ref code, .. } if code == "POLICY_TAMPER_DETECTED"
+        ));
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

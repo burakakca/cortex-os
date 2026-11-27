@@ -12,7 +12,7 @@ use cortex_core::{CortexEngine, is_ci_protected_tamper_path};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::ExitCode;
 
@@ -371,6 +371,25 @@ pub fn check_not_shallow_repo(workspace: &Path) -> Result<(), CanonicalExitCode>
     Ok(())
 }
 
+/// Strictly read-only workspace namespace computation (`ws:<blake3>`).
+///
+/// Produces the exact same namespace digest as [`resolve_workspace_namespace`] for both Git and
+/// non-Git workspaces without creating `.git/cortex/` or provisioning `.git/cortex/ws_cap.token`
+/// (`M12`, `DOC-12`).
+pub fn compute_workspace_namespace_readonly(workspace: &Path) -> String {
+    if let Ok((_canon_root, token_path)) = resolve_cortex_git_token_path(workspace)
+        && let Ok(bound) = resolve_logical_workspace_namespace(workspace, &token_path)
+    {
+        return bound;
+    }
+    let canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"cortex-ws-fallback-v3.3:");
+    hasher.update(canon.to_string_lossy().as_bytes());
+    let hex = hasher.finalize().to_hex();
+    format!("ws:{}", &hex.as_str()[..32])
+}
+
 /// Resolve logical workspace namespace strictly from `<common_git_dir>/cortex/ws_cap.token`
 /// (`ws:<blake3>`, matching `ipc::resolve_logical_workspace_namespace`), or canonical path digest
 /// for non-git workspaces. Never derives `proj:<id>` from unsigned `_genesis/constitution.yaml`.
@@ -384,12 +403,7 @@ pub fn resolve_workspace_namespace(workspace: &Path, explicit_ns: Option<&str>) 
             return bound;
         }
     }
-    let canon = fs::canonicalize(workspace).unwrap_or_else(|_| workspace.to_path_buf());
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cortex-ws-fallback-v3.3:");
-    hasher.update(canon.to_string_lossy().as_bytes());
-    let hex = hasher.finalize().to_hex();
-    format!("ws:{}", &hex.as_str()[..32])
+    compute_workspace_namespace_readonly(workspace)
 }
 
 pub fn resolve_cortex_db_path(explicit_db: Option<PathBuf>) -> Result<PathBuf, String> {
@@ -441,42 +455,27 @@ pub fn open_local_cli_engine_with_code_db(
     let snap_path = parent_dir.join("snapshot.bin");
     let snap_key_path = parent_dir.join("snapshot.key");
 
-    CortexEngine::open(
+    let mut emb_opts = crate::neural_embed::EmbedderResolveOptions::for_cortex_home(
+        resolve_cortex_home_dir(),
+        crate::neural_embed::EmbedderSelectionMode::Auto,
+    );
+    emb_opts.db_parent_dir = Some(parent_dir);
+    let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;
+
+    CortexEngine::open_with_embedder(
         &db_path,
         Some(&code_db_path),
         Some(&snap_path),
         Some(&snap_key_path),
         4,
+        embedder,
     )
     .map_err(|e| format!("failed opening CortexEngine at {}: {e}", db_path.display()))
 }
 
 pub fn read_nofollow_utf8_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
-    let mut opts = fs::OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut f = opts
-        .open(path)
-        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
-    let meta = f
-        .metadata()
-        .map_err(|e| format!("metadata failed on {}: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("{} is not a regular file", path.display()));
-    }
-    if meta.len() > max_bytes {
-        return Err(format!(
-            "{} exceeds maximum size {} bytes",
-            path.display(),
-            max_bytes
-        ));
-    }
-    let mut s = String::new();
-    (&mut f)
-        .take(max_bytes + 1)
-        .read_to_string(&mut s)
-        .map_err(|e| format!("failed reading {}: {e}", path.display()))?;
-    Ok(s)
+    cortex_core::fs_safe::read_to_string_nofollow(path, max_bytes as usize)
+        .map_err(|e| format!("failed reading {}: {e}", path.display()))
 }
 
 pub fn read_nofollow_utf8_with_tamper_code(
@@ -498,6 +497,7 @@ pub fn read_nofollow_utf8_with_tamper_code(
         if e.contains("Symbolic link loop")
             || e.contains("Too many levels of symbolic links")
             || e.contains("not a regular file")
+            || e.contains("non-regular")
             || e.contains("Permission denied")
         {
             (

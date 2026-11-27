@@ -425,6 +425,28 @@ pub fn evaluate_tier1_snapshot_ast_diff(
     let mut diff_cfg = Tier1AstDiffConfig::default();
     if let Some(lock) = cortex_core::verify_policy_lock_nofollow(workspace)? {
         let ec = &lock.effective_controls;
+        let (constitution, _) = cortex_core::Constitution::load_from_workspace(workspace)
+            .map_err(|e| format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"))?;
+        let ax_errs = cortex_core::check_required_axioms(ec, &constitution);
+        if !ax_errs.is_empty() {
+            return Err(format!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; ")));
+        }
+        if !ec.rule_severities.is_empty() {
+            let (scip_rules, _) =
+                super::tier2::load_tier2_scip_policies(&mut batch, Some(&resolved_base), None)
+                    .map_err(|(_, msg)| msg)?;
+            let mut loaded_sevs = std::collections::BTreeMap::new();
+            for r in &ast_rules {
+                super::record_rule_severity_fail_closed(&mut loaded_sevs, &r.id, &r.severity);
+            }
+            for r in &scip_rules {
+                super::record_rule_severity_fail_closed(&mut loaded_sevs, &r.id, &r.severity);
+            }
+            let sev_errs = cortex_core::check_rule_severities(ec, &loaded_sevs);
+            if !sev_errs.is_empty() {
+                return Err(format!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; ")));
+            }
+        }
         diff_cfg.min_ast_nodes = diff_cfg.min_ast_nodes.max(ec.min_ast_nodes).max(1);
         diff_cfg.min_normalized_tokens = diff_cfg
             .min_normalized_tokens

@@ -146,40 +146,8 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         {
             first_failure = Some((CanonicalExitCode::PolicyTamperDetected, first_msg.clone()));
         }
-        checks.push(DoctorCheckResult {
-            id: "DOC-09".to_string(),
-            title: "MCP Supply-Chain BLAKE3 Pinning & Tool-Poisoning Scan".to_string(),
-            status: "failed".to_string(),
-            detail: mcp_scan
-                .findings
-                .iter()
-                .map(|f| f.detail.as_str())
-                .collect::<Vec<_>>()
-                .join("; "),
-            remediation: Some(
-                "Remove poisoned/tampered third-party MCP server entries or update verified `~/.cortex/mcp_pins.json`"
-                    .to_string(),
-            ),
-        });
-    } else if mcp_scan.scanned_configs > 0 {
-        let pin_summaries: Vec<String> = mcp_scan
-            .pins
-            .iter()
-            .map(|p| format!("{}:{}={}", p.config_path, p.server_name, &p.blake3_pin[..12]))
-            .collect();
-        checks.push(DoctorCheckResult {
-            id: "DOC-09".to_string(),
-            title: "MCP Supply-Chain BLAKE3 Pinning & Tool-Poisoning Scan".to_string(),
-            status: "ok".to_string(),
-            detail: format!(
-                "scanned_configs={}; servers={}; pins=[{}]",
-                mcp_scan.scanned_configs,
-                mcp_scan.pins.len(),
-                pin_summaries.join(", ")
-            ),
-            remediation: None,
-        });
     }
+    checks.push(mcp_scan::build_doc09_check_result(&mcp_scan));
 
     // 4. DOC-10 (Workspace Template Drift) & DOC-11 (`PATH` Binary Shadowing).
     let (doc10, doc11) = upgrade_checks::run_doc10_and_doc11(opts, &mut first_failure);

@@ -264,8 +264,39 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                     return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
                 }
             };
+
+            // `H18` / `M3`: Always verify `policy.lock.json` BEFORE checking `.cortex/rules`
+            // existence (`NotFound`), and reject untrusted `--rules-dir` overrides when
+            // `policy.lock.json` locks `.cortex/rules` digests or `rule_severities`.
+            let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+                Ok(lock) => lock,
+                Err(msg) => {
+                    eprintln!("{msg}");
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            };
+
             let explicit_dir = rules_dir.is_some();
-            let target_dir = rules_dir.unwrap_or_else(|| ws.join(".cortex").join("rules"));
+            let default_rules_dir = ws.join(".cortex").join("rules");
+            if let Some(ref custom_dir) = rules_dir
+                && let Some(ref lock) = policy_lock_opt
+                && (!lock.rules_blake3.is_empty()
+                    || !lock.effective_controls.rule_severities.is_empty())
+            {
+                let same_dir = fs::canonicalize(custom_dir)
+                    .ok()
+                    .zip(fs::canonicalize(&default_rules_dir).ok())
+                    .is_some_and(|(a, b)| a == b);
+                if !same_dir {
+                    eprintln!(
+                        "POLICY_TAMPER_DETECTED: refusing untrusted `--rules-dir` `{}` while `policy.lock.json` locks `.cortex/rules`",
+                        custom_dir.display()
+                    );
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            }
+
+            let target_dir = rules_dir.unwrap_or(default_rules_dir);
             if !explicit_dir
                 && let Ok(cmeta) = fs::symlink_metadata(ws.join(".cortex"))
                 && cmeta.file_type().is_symlink()
@@ -278,6 +309,32 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                     if explicit_dir {
                         eprintln!("cortex rules lint: directory not found: {}", target_dir.display());
                         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                    }
+                    if let Some(ref lock) = policy_lock_opt {
+                        let sev_errs = cortex_core::check_rule_severities(
+                            &lock.effective_controls,
+                            &std::collections::BTreeMap::new(),
+                        );
+                        if !sev_errs.is_empty() {
+                            if json {
+                                println!(
+                                    "{}",
+                                    json!({
+                                        "ok": false,
+                                        "files_scanned": 0,
+                                        "rules_checked": 0,
+                                        "errors": sev_errs,
+                                    })
+                                );
+                            } else {
+                                eprintln!(
+                                    "POLICY_TAMPER_DETECTED: locked rules missing from `{}`: {}",
+                                    target_dir.display(),
+                                    sev_errs.join("; ")
+                                );
+                            }
+                            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                        }
                     }
                     if json {
                         println!("{}", json!({ "ok": true, "files_scanned": 0, "rules_checked": 0, "errors": [] }));
@@ -307,18 +364,6 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                 return code;
             }
             yaml_files.sort();
-
-            let policy_lock_opt = if !explicit_dir {
-                match cortex_core::verify_policy_lock_nofollow(&ws) {
-                    Ok(lock) => lock,
-                    Err(msg) => {
-                        eprintln!("{msg}");
-                        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                    }
-                }
-            } else {
-                None
-            };
 
             let mut seen_ids: HashMap<String, String> = HashMap::new();
             let mut loaded_severities: std::collections::BTreeMap<String, String> =
@@ -390,11 +435,16 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
                 }
             }
 
+            let mut policy_tamper = false;
             if let Some(ref lock) = policy_lock_opt {
-                errors.extend(cortex_core::check_rule_severities(
+                let sev_errs = cortex_core::check_rule_severities(
                     &lock.effective_controls,
                     &loaded_severities,
-                ));
+                );
+                if !sev_errs.is_empty() {
+                    policy_tamper = true;
+                    errors.extend(sev_errs);
+                }
             }
 
             let ok = errors.is_empty();
@@ -423,6 +473,8 @@ pub fn run_rules_cli(args: RulesArgs) -> ExitCode {
 
             if ok {
                 ExitCode::from(EXIT_OK)
+            } else if policy_tamper {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
             } else {
                 ExitCode::from(EXIT_CI_VIOLATION)
             }
@@ -534,6 +586,68 @@ mod tests {
         .expect_err("file count > 512 must fail");
         assert_eq!(c_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
         assert!(c_msg.contains("file count exceeds"));
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h18_rules_lint_verifies_lock_before_missing_rules_dir_and_rejects_untrusted_override() {
+        use cortex_core::{
+            compute_policy_lock, write_policy_lock_nofollow, PolicyControls, PolicyTemplateKind,
+        };
+
+        let base = std::env::temp_dir().join(format!("cx_rules_h18_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Tampered `policy.lock.json` MUST fail closed (`EXIT 78`) even when `.cortex/rules` is absent!
+        fs::write(ws.join("policy.lock.json"), "{ \"broken\": true }\n").unwrap();
+        let code_missing_dir = run_rules_cli(RulesArgs {
+            action: RulesSubcommand::Lint {
+                workspace: Some(ws.clone()),
+                rules_dir: None,
+                json: true,
+            },
+        });
+        assert_eq!(
+            code_missing_dir,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        );
+
+        // 2. Valid `policy.lock.json` locking `.cortex/rules/r1.yml`: untrusted `--rules-dir` rejected (`EXIT 78`)!
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        fs::write(
+            ws.join(".cortex/rules/r1.yml"),
+            "id: r1\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n",
+        )
+        .unwrap();
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        controls.rule_severities.clear();
+        controls
+            .rule_severities
+            .insert("r1".to_string(), "block".to_string());
+        let lock = compute_policy_lock(&ws, &controls, &[]).expect("lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        let alt_dir = base.join("alt-rules");
+        fs::create_dir_all(&alt_dir).unwrap();
+        fs::write(
+            alt_dir.join("r1.yml"),
+            "id: r1\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n",
+        )
+        .unwrap();
+        let override_code = run_rules_cli(RulesArgs {
+            action: RulesSubcommand::Lint {
+                workspace: Some(ws),
+                rules_dir: Some(alt_dir),
+                json: true,
+            },
+        });
+        assert_eq!(
+            override_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

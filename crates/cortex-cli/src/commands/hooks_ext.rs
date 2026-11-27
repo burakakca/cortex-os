@@ -46,6 +46,19 @@ fn opencode_workspace_from_payload(payload: &Value) -> Option<PathBuf> {
     .map(Path::to_path_buf)
 }
 
+fn with_stop_baseline(payload: &Value, ws_opt: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(ref ws) = ws_opt {
+        let home_opt = resolve_home_dir_opt();
+        let session_id = extract_verified_hook_session_id(payload);
+        crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
+            ws,
+            home_opt.as_deref(),
+            session_id.as_deref(),
+        );
+    }
+    ws_opt
+}
+
 pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
     if args.self_test {
         return emit_self_test_result("hook-cursor", run_hook_cursor_self_test(), heavy_gate);
@@ -57,7 +70,7 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
             true,
             false,
             args.socket,
-            cursor_workspace_from_payload,
+            |p| with_stop_baseline(p, cursor_workspace_from_payload(p)),
             format_cursor_before_prompt_output,
         ),
         Some(HookCursorEvent::BeforeShell) => emit_pre_tool_decision(
@@ -122,7 +135,7 @@ pub fn run_hook_opencode_cli(
             true,
             false,
             args.socket,
-            opencode_workspace_from_payload,
+            |p| with_stop_baseline(p, opencode_workspace_from_payload(p)),
             format_opencode_pre_invocation_output,
         ),
         Some(HookOpenCodeEvent::Stop) => run_simple_stop_flow(
@@ -152,7 +165,13 @@ pub fn run_hook_pi_cli(args: HookPiArgs, heavy_gate: &SubcommandLazyResource<()>
             true,
             false,
             args.socket,
-            |p| effective_pi_workspace(p.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf),
+            |p| {
+                with_stop_baseline(
+                    p,
+                    effective_pi_workspace(p.get("cwd").and_then(Value::as_str))
+                        .map(Path::to_path_buf),
+                )
+            },
             format_pi_before_agent_output,
         ),
         Some(HookPiEvent::Stop) => run_simple_stop_flow(

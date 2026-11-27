@@ -643,6 +643,10 @@ pub fn run_calibrate_with_options(
 
     let doc = build_constitution_from_choices(choices);
     let written_path = write_constitution_yaml(workspace_root, &doc)?;
+    crate::upgrade::manifest::record_generated_managed_files_nofollow(
+        workspace_root,
+        std::slice::from_ref(&written_path),
+    )?;
     let (loaded, _) = cortex_core::Constitution::load_from_workspace(workspace_root)?;
     Ok(CalibrateOutcome {
         written_path,
@@ -908,6 +912,59 @@ axioms:
         assert_eq!(
             reloaded.expertise_map.guardian_watch[0].domain,
             "PCI-DSS Cardholder Data Environment"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m8_calibrate_writes_managed_lock_manifest_and_passes_doc10() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-m8-cal-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let personal_ws = base.join("personal_ws");
+        let ch = base.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&personal_ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        // 1. Workspace calibration writes `_genesis/constitution.yaml` AND `.cortex/managed.lock.json`.
+        let outcome = run_calibrate(&ws, &default_dilemma_choices()).expect("run_calibrate");
+        assert!(!outcome.is_personal);
+        let manifest = crate::upgrade::manifest::load_manifest_nofollow(&ws)
+            .expect("load manifest")
+            .expect("managed.lock.json written by calibrate");
+        let entry = manifest
+            .entries
+            .get("_genesis/constitution.yaml")
+            .expect("constitution entry recorded");
+        assert_eq!(entry.mode, crate::upgrade::manifest::ManagedMode::KeyManagedConstitution);
+        assert_eq!(entry.managed_version, crate::CORTEX_CLI_VERSION);
+
+        let mut fail = None;
+        let doc10 = crate::doctor::run_doc10_template_drift_check(&ws, None, &mut fail);
+        assert!(fail.is_none());
+        assert_eq!(doc10.check.status, "ok", "DOC-10 detail: {}", doc10.check.detail);
+        assert!(doc10.check.detail.contains("drift=0"));
+
+        // 2. `--personal` calibration writes `$CORTEX_HOME/profile.yaml` and NEVER touches workspace manifest.
+        let p_out = run_calibrate_with_options(
+            &personal_ws,
+            &default_dilemma_choices(),
+            &CalibrateOptions {
+                personal: true,
+                project: false,
+                force: false,
+                cortex_home: Some(ch),
+            },
+        )
+        .expect("personal calibrate");
+        assert!(p_out.is_personal);
+        assert!(
+            !personal_ws
+                .join(crate::upgrade::manifest::MANIFEST_REL_PATH)
+                .exists()
         );
 
         let _ = fs::remove_dir_all(&base);

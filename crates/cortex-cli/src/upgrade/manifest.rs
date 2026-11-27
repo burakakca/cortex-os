@@ -3,10 +3,14 @@
 
 #![forbid(unsafe_code)]
 
+use crate::harnesses::git_hooks::MANAGED_HOOK_MARKER;
 use crate::harnesses::io_safe::{
     HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK, verify_dir_chain_nofollow, write_regular_nofollow,
 };
 use crate::toolchain::is_valid_pinned_sha256;
+use crate::upgrade::catalog::is_explicit_user_data_path;
+use crate::upgrade::merge::constitution_managed_keys_hash;
+use crate::upgrade::read_regular_bytes_nofollow;
 use cortex_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -308,6 +312,95 @@ pub fn write_manifest_nofollow(
     Ok(path)
 }
 
+const MAX_RECORDED_MANAGED_FILE_BYTES: u64 = 8 * 1024 * 1024;
+
+fn workspace_rel_posix(workspace_root: &Path, path: &Path) -> Option<String> {
+    let rel_path = if let Ok(r) = path.strip_prefix(workspace_root) {
+        r.to_path_buf()
+    } else {
+        let ws_canon = fs::canonicalize(workspace_root).ok()?;
+        let parent = path.parent()?;
+        let fname = path.file_name()?;
+        let p_canon = fs::canonicalize(parent).ok()?.join(fname);
+        p_canon.strip_prefix(&ws_canon).ok()?.to_path_buf()
+    };
+    let raw = rel_path.to_string_lossy().replace('\\', "/");
+    let trimmed = raw.trim_start_matches("./");
+    if validate_manifest_rel_path(trimmed).is_ok() {
+        Some(trimmed.to_string())
+    } else {
+        None
+    }
+}
+
+/// Upsert newly generated Cortex-managed files into `<workspace_root>/.cortex/managed.lock.json`
+/// via [`write_manifest_nofollow`] (`ADR-0001`, `M8`).
+///
+/// - Preserves all existing entries in `.cortex/managed.lock.json` (failing closed with
+///   `PermissionDenied` if the existing manifest is symlinked, tampered, or malformed).
+/// - Never records paths outside `workspace_root`, explicit user-data paths
+///   (`is_explicit_user_data_path`), `.cortex/managed.lock.json` itself, or non-CORTEX `.git/hooks/*`.
+/// - Records `_genesis/constitution.yaml` with [`ManagedMode::KeyManagedConstitution`]
+///   (`constitution_managed_keys_hash`) and all other generated templates with
+///   [`ManagedMode::FullTemplate`] (`sha256_hex`).
+/// - Returns `Ok(None)` without touching disk when `written_paths` yields zero managed workspace files.
+pub fn record_generated_managed_files_nofollow(
+    workspace_root: &Path,
+    written_paths: &[PathBuf],
+) -> io::Result<Option<PathBuf>> {
+    let mut updates: Vec<(String, ManagedMode, String)> = Vec::new();
+    for path in written_paths {
+        let Some(rel) = workspace_rel_posix(workspace_root, path) else {
+            continue;
+        };
+        if rel == MANIFEST_REL_PATH || is_explicit_user_data_path(&rel) {
+            continue;
+        }
+        let full = workspace_root.join(&rel);
+        let bytes = read_regular_bytes_nofollow(&full, MAX_RECORDED_MANAGED_FILE_BYTES)?;
+        if rel.starts_with(".git/hooks/")
+            && !String::from_utf8_lossy(&bytes).contains(MANAGED_HOOK_MARKER)
+        {
+            continue;
+        }
+        let (mode, template_hash) = if rel == "_genesis/constitution.yaml" {
+            let text = String::from_utf8_lossy(&bytes);
+            let h = constitution_managed_keys_hash(&text)
+                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
+            (ManagedMode::KeyManagedConstitution, h)
+        } else {
+            (ManagedMode::FullTemplate, sha256_hex(&bytes))
+        };
+        updates.push((rel, mode, template_hash));
+    }
+
+    if updates.is_empty() {
+        return Ok(None);
+    }
+
+    let mut manifest = match load_manifest_nofollow(workspace_root) {
+        Ok(Some(existing)) => existing,
+        Ok(None) => ManagedLockManifest::new(crate::CORTEX_CLI_VERSION),
+        Err(ManifestError::TamperedOrMalformed(msg)) => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+        }
+        Err(ManifestError::Io(msg)) => return Err(io::Error::other(msg)),
+    };
+    manifest.cortex_version = crate::CORTEX_CLI_VERSION.to_string();
+    for (rel, mode, template_hash) in updates {
+        manifest.entries.insert(
+            rel,
+            ManagedEntry {
+                managed_version: crate::CORTEX_CLI_VERSION.to_string(),
+                template_hash,
+                mode,
+            },
+        );
+    }
+
+    write_manifest_nofollow(workspace_root, &manifest).map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -362,5 +455,35 @@ mod tests {
         ));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn record_generated_managed_files_skips_user_data_and_outside_paths() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rec-manifest-{}", &nonce[..12]));
+        let ws = base.join("ws");
+        let outside = base.join("outside.yaml");
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        fs::write(&outside, "version: \"3.3\"\n").unwrap();
+        fs::write(ws.join("docs/adr/ADR-0001.md"), "# user adr\n").unwrap();
+        fs::write(ws.join(".cortex/rules/custom.yml"), "id: user\n").unwrap();
+        fs::write(ws.join(".git/hooks/pre-commit"), "#!/bin/sh\necho user-hook\n").unwrap();
+
+        let none = record_generated_managed_files_nofollow(
+            &ws,
+            &[
+                outside,
+                ws.join("docs/adr/ADR-0001.md"),
+                ws.join(".cortex/rules/custom.yml"),
+                ws.join(".git/hooks/pre-commit"),
+            ],
+        )
+        .expect("skip user/outside files");
+        assert!(none.is_none());
+        assert!(!ws.join(MANIFEST_REL_PATH).exists());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -18,10 +18,8 @@ use ast_grep_config::{GlobalRules, from_yaml_string};
 use ast_grep_language::SupportLang;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::fs::{self, OpenOptions};
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::path::{Component, Path};
 use std::{fmt, io};
 
 pub const MAX_RULE_PACK_BYTES: usize = 512 * 1024;
@@ -209,49 +207,10 @@ fn fallback_fixture_path_for_lang(lang: SupportLang) -> &'static str {
     }
 }
 
-fn is_macos_system_root_symlink(p: &Path) -> bool {
-    #[cfg(target_os = "macos")]
-    {
-        if p == Path::new("/var") {
-            return fs::read_link(p)
-                .is_ok_and(|t| t == Path::new("private/var") || t == Path::new("/private/var"));
-        }
-        if p == Path::new("/tmp") {
-            return fs::read_link(p)
-                .is_ok_and(|t| t == Path::new("private/tmp") || t == Path::new("/private/tmp"));
-        }
-    }
-    #[cfg(not(target_os = "macos"))]
-    let _ = p;
-    false
-}
-
 /// Verify the FULL ancestor directory chain (grandparent, parent, and leaf) via `symlink_metadata`
 /// so symlinked grandparent or parent directories cannot escape workspace boundaries.
 pub fn verify_no_symlink_chain(path: &Path) -> Result<(), String> {
-    let mut acc = PathBuf::new();
-    for comp in path.components() {
-        acc.push(comp);
-        if matches!(comp, Component::RootDir | Component::Prefix(_) | Component::CurDir) {
-            continue;
-        }
-        if let Ok(meta) = fs::symlink_metadata(&acc)
-            && meta.file_type().is_symlink()
-            && !is_macos_system_root_symlink(&acc)
-        {
-            return Err(format!(
-                "POLICY_TAMPER_DETECTED: refusing symlinked path component `{}`",
-                acc.display()
-            ));
-        }
-    }
-    if fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlinked path `{}`",
-            path.display()
-        ));
-    }
-    Ok(())
+    crate::fs_safe::verify_no_symlink_chain_full(path)
 }
 
 /// Load a `RulePackManifest` (`YAML` or `JSON`, `<= 512 KiB`) via `symlink_metadata` + `O_NOFOLLOW | O_NONBLOCK`.
@@ -264,30 +223,21 @@ pub fn load_rule_pack_nofollow(path: &Path) -> Result<RulePackManifest, String> 
             format!("cannot stat `{}`: {e}", path.display())
         });
     }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)
-        .map_err(|e| {
-            if e.raw_os_error() == Some(libc::ELOOP) || e.kind() == io::ErrorKind::PermissionDenied {
-                format!("POLICY_TAMPER_DETECTED: cannot open `{}` safely: {e}", path.display())
-            } else {
-                format!("cannot open `{}`: {e}", path.display())
-            }
-        })?;
-    let meta = file.metadata().map_err(|e| format!("metadata failed on `{}`: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!("POLICY_TAMPER_DETECTED: `{}` is not a regular file", path.display()));
-    }
-    if meta.len() > MAX_RULE_PACK_BYTES as u64 {
-        return Err(format!("rule pack `{}` exceeds {MAX_RULE_PACK_BYTES} B limit", path.display()));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file).take((MAX_RULE_PACK_BYTES + 1) as u64).read_to_end(&mut buf).map_err(|e| e.to_string())?;
-    if buf.len() > MAX_RULE_PACK_BYTES {
-        return Err(format!("rule pack `{}` read exceeded {MAX_RULE_PACK_BYTES} B limit", path.display()));
-    }
-    let raw = String::from_utf8(buf).map_err(|e| format!("non-UTF8 rule pack `{}`: {e}", path.display()))?;
+    let raw = crate::fs_safe::read_to_string_nofollow(path, MAX_RULE_PACK_BYTES).map_err(|e| {
+        if e.raw_os_error() == Some(libc::ELOOP) || e.kind() == io::ErrorKind::PermissionDenied {
+            format!(
+                "POLICY_TAMPER_DETECTED: cannot open `{}` safely: {e}",
+                path.display()
+            )
+        } else if e.to_string().contains("non-regular") {
+            format!(
+                "POLICY_TAMPER_DETECTED: `{}` is not a regular file",
+                path.display()
+            )
+        } else {
+            format!("cannot read rule pack `{}`: {e}", path.display())
+        }
+    })?;
     serde_yaml::from_str::<RulePackManifest>(&raw)
         .map_err(|e| format!("invalid rule pack manifest `{}`: {e}", path.display()))
 }
@@ -491,52 +441,6 @@ fn write_artifact_nofollow(dest_dir: &Path, id_or_uid: String, rel_filename: Str
         blake3_hex: blake3::hash(content).to_hex().to_string(),
         epistemic_status: "PROVISIONAL".to_string(),
     })
-}
-
-/// Verify `pack` (requiring a valid maintainer signature by default) and atomically install rules,
-/// `PROVISIONAL`-normalized ADRs, and `pack-receipt.json`.
-pub fn install_rule_pack_provisional(
-    pack: &RulePackManifest,
-    dest_rules_dir: &Path,
-    dest_adr_dir: &Path,
-    receipt_path: &Path,
-    maintainers_opt: Option<&MaintainersRegistry>,
-    now_iso: &str,
-) -> Result<PackInstallReceipt, RulePackError> {
-    install_rule_pack_provisional_with_policy(
-        pack,
-        dest_rules_dir,
-        dest_adr_dir,
-        receipt_path,
-        maintainers_opt,
-        true,
-        now_iso,
-    )
-}
-
-/// Verify `pack` with explicit signature policy and atomically install rules, `PROVISIONAL` ADRs,
-/// and `pack-receipt.json` after full ancestor symlink validation.
-///
-/// Refuses to overwrite existing `.cortex/rules/<id>.yml` (or `.yaml`) files by default (`allow_overwrite = false`).
-pub fn install_rule_pack_provisional_with_policy(
-    pack: &RulePackManifest,
-    dest_rules_dir: &Path,
-    dest_adr_dir: &Path,
-    receipt_path: &Path,
-    maintainers_opt: Option<&MaintainersRegistry>,
-    require_signature: bool,
-    now_iso: &str,
-) -> Result<PackInstallReceipt, RulePackError> {
-    install_rule_pack_provisional_with_options(
-        pack,
-        dest_rules_dir,
-        dest_adr_dir,
-        receipt_path,
-        maintainers_opt,
-        require_signature,
-        false,
-        now_iso,
-    )
 }
 
 /// Verify `pack` with explicit signature and overwrite policies and atomically install rules,

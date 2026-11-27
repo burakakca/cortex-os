@@ -4,6 +4,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[path = "common/pty_helper.rs"]
 mod pty_helper;
 
 use cortex_cli::cli::InitArgs;
@@ -579,7 +580,7 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
     {
         let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
         let conn = eng.cortex_pool().acquire().unwrap();
-        cortex_core::db::insert_node(
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "AX-CONST-41".to_string(),
@@ -596,6 +597,9 @@ fn unauthenticated_reviewer_forgery_default_local_only_tx_state_machine_and_adr_
                 origin_trace_id: None,
                 review_horizon_days: Some(180),
                 created_at: "2026-01-01T00:00:00Z".to_string(),
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "cli-p1-quorum-test".to_string(),
             },
         )
         .unwrap();

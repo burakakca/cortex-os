@@ -1150,27 +1150,30 @@ pub fn remove_pending_request_locked(
     Ok(removed)
 }
 
-/// Prune expired pending requests for `workspace_ns` (caller MUST hold [`GrantsFileLock`]).
-pub fn prune_pending_requests_locked(
+/// Prune expired pending requests for `workspace_ns` and return the expired entries removed
+/// (caller MUST hold [`GrantsFileLock`]).
+pub fn prune_pending_requests_detailed_locked(
     grants_dir: &Path,
     workspace_ns: &str,
     now_unix: u64,
-) -> Result<usize, GrantStoreError> {
+) -> Result<Vec<PendingGrantRequest>, GrantStoreError> {
     let path = workspace_pending_path(grants_dir, workspace_ns);
     let Some(bytes) = read_private_file_nofollow(&path, MAX_GRANT_STORE_BYTES)? else {
-        return Ok(0);
+        return Ok(Vec::new());
     };
     let parsed: PendingQueueFile = serde_json::from_slice(&bytes).map_err(|e| {
         GrantStoreError::Tampered(format!("POLICY_TAMPER_DETECTED: malformed pending file: {e}"))
     })?;
-    let before = parsed.requests.len();
-    let live: Vec<PendingGrantRequest> = parsed
-        .requests
-        .into_iter()
-        .filter(|r| r.expires_at_unix >= now_unix)
-        .collect();
-    let pruned = before.saturating_sub(live.len());
-    if pruned > 0 {
+    let mut live: Vec<PendingGrantRequest> = Vec::with_capacity(parsed.requests.len());
+    let mut expired: Vec<PendingGrantRequest> = Vec::new();
+    for req in parsed.requests {
+        if req.expires_at_unix >= now_unix {
+            live.push(req);
+        } else {
+            expired.push(req);
+        }
+    }
+    if !expired.is_empty() {
         let file_obj = PendingQueueFile {
             schema_version: GRANT_STORE_SCHEMA_VERSION,
             workspace_ns: workspace_ns.to_string(),
@@ -1180,5 +1183,14 @@ pub fn prune_pending_requests_locked(
             .map_err(|e| GrantStoreError::Io(format!("failed serializing pending queue: {e}")))?;
         write_private_file_atomic(&path, &out)?;
     }
-    Ok(pruned)
+    Ok(expired)
+}
+
+/// Prune expired pending requests for `workspace_ns` (caller MUST hold [`GrantsFileLock`]).
+pub fn prune_pending_requests_locked(
+    grants_dir: &Path,
+    workspace_ns: &str,
+    now_unix: u64,
+) -> Result<usize, GrantStoreError> {
+    prune_pending_requests_detailed_locked(grants_dir, workspace_ns, now_unix).map(|v| v.len())
 }

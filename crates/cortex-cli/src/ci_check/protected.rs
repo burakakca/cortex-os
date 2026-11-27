@@ -7,10 +7,10 @@
 use super::AddedSuppressionHit;
 use super::git_batch::split_nul_terminated_records;
 use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED};
+use cortex_core::fs_safe::read_to_string_nofollow;
 use cortex_core::{SarifLog, write_sarif_file_nofollow};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::Path;
 use std::process::Command;
 
@@ -83,60 +83,24 @@ pub(crate) fn read_nofollow_utf8_file(path: &Path, max_bytes: usize) -> Result<S
             ),
         ));
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(path).map_err(|e| {
+    read_to_string_nofollow(path, max_bytes).map_err(|e| {
+        let msg = e.to_string();
         let code = if e.raw_os_error() == Some(libc::ELOOP)
             || e.kind() == io::ErrorKind::PermissionDenied
+            || msg.contains("non-regular")
         {
             POLICY_TAMPER_DETECTED
         } else {
             CORTEX_ERR_SHALLOW_REPO
         };
-        (code, format!("failed opening `{}`: {e}", path.display()))
-    })?;
-    let meta = file.metadata().map_err(|e| {
-        (
-            CORTEX_ERR_SHALLOW_REPO,
-            format!("metadata failed on `{}`: {e}", path.display()),
-        )
-    })?;
-    if !meta.file_type().is_file() {
-        return Err((
-            POLICY_TAMPER_DETECTED,
-            format!(
-                "POLICY_TAMPER_DETECTED: `{}` is not a regular file",
-                path.display()
-            ),
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err((
-            CORTEX_ERR_SHALLOW_REPO,
-            format!("`{}` exceeds {max_bytes} byte limit", path.display()),
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    file.take(max_bytes as u64 + 1)
-        .read_to_end(&mut buf)
-        .map_err(|e| {
+        if code == POLICY_TAMPER_DETECTED {
             (
-                CORTEX_ERR_SHALLOW_REPO,
-                format!("failed reading `{}`: {e}", path.display()),
+                code,
+                format!("POLICY_TAMPER_DETECTED: `{}`: {e}", path.display()),
             )
-        })?;
-    if buf.len() > max_bytes {
-        return Err((
-            CORTEX_ERR_SHALLOW_REPO,
-            format!("`{}` exceeds {max_bytes} byte limit", path.display()),
-        ));
-    }
-    String::from_utf8(buf).map_err(|_| {
-        (
-            CORTEX_ERR_SHALLOW_REPO,
-            format!("`{}` is not valid UTF-8", path.display()),
-        )
+        } else {
+            (code, format!("failed reading `{}`: {e}", path.display()))
+        }
     })
 }
 

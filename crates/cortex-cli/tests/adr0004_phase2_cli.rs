@@ -28,6 +28,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[path = "common/pty_helper.rs"]
 mod pty_helper;
 
 use cortex_cli::commands::adr_sync::sync_and_approve_locally_stamped_adr;
@@ -42,7 +43,7 @@ use cortex_core::adr_registry::{
     ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT, ADR_WARN_STALE_STATUS_PROSE,
 };
 use cortex_core::db::list_hitl_approvals_for_mutation;
-use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid, insert_node};
+use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid};
 use cortex_core::{
     CortexEngine, EpistemicStatus, NewNode, NodeType, PolicyControls, PolicyTemplateKind,
     Reversibility, Sensitivity, SignatureDecision, StageStatus, TeachRuleRequest,
@@ -1330,7 +1331,7 @@ fn adr_supersede_updates_frontmatter_and_creates_sqlite_edge_idempotently() {
             ("ADR-0001", "Legacy Sync Pipeline", "2026-01-01T00:00:00Z"),
             ("ADR-0002", "Async Event Pipeline", "2026-06-01T00:00:00Z"),
         ] {
-            insert_node(
+            cortex_core::db::insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: uid.to_string(),
@@ -1347,6 +1348,9 @@ fn adr_supersede_updates_frontmatter_and_creates_sqlite_edge_idempotently() {
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: ts.to_string(),
+                },
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "cli-adr0004-test".to_string(),
                 },
             )
             .unwrap();
@@ -2073,7 +2077,7 @@ required_roles = [\"cryptographer\"]
                 "path_globs: [\"crates/ui/**\"]\nRender session expiry banner.",
             ),
         ] {
-            insert_node(
+            cortex_core::db::insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: uid.to_string(),
@@ -2090,6 +2094,9 @@ required_roles = [\"cryptographer\"]
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: "2026-11-26T09:00:00Z".to_string(),
+                },
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "cli-adr0004-test".to_string(),
                 },
             )
             .unwrap();
@@ -2141,6 +2148,16 @@ Render session expiry banner.
             edge_count, 0,
             "Defect #2: unsigned adr_sync must NOT write SUPERSEDES edge when maintainers.toml exists"
         );
+        // `H8`: syncing an unsigned `.md` onto an already-synced `HUMAN_VERIFIED` node in team mode
+        // atomically downgrades SQLite to `PROVISIONAL` (never silently leaving stale `HUMAN_VERIFIED`).
+        assert_eq!(
+            get_node_by_uid(&conn, "ADR-UI-NEW")
+                .unwrap()
+                .unwrap()
+                .epistemic_status,
+            EpistemicStatus::Provisional,
+            "H8: unsigned adr_sync must downgrade existing HUMAN_VERIFIED ADR to PROVISIONAL"
+        );
     }
 
     // 2. Defect #3(a): Stamp & sign `ADR-UI-NEW.md` cleanly (without `supersedes`), then tamper
@@ -2180,6 +2197,27 @@ Render session expiry banner.
     );
     assert!(stamp_ui.status.success());
     let signed_raw = fs::read_to_string(&ui_adr_abs).unwrap();
+    // Re-sync the cryptographically signed `ADR-UI-NEW.md` so SQLite promotes it back to
+    // `ACTIVE + HUMAN_VERIFIED` after Defect #2's H8 downgrade on the earlier unsigned file.
+    {
+        let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
+        sync_and_approve_locally_stamped_adr(
+            &eng,
+            &ui_adr_abs,
+            "ADR-UI-NEW",
+            &ws_ns,
+            "2026-11-26T10:30:00Z",
+        )
+        .expect("signed ADR-UI-NEW re-syncs to HUMAN_VERIFIED");
+        let conn = eng.cortex_pool().acquire().unwrap();
+        assert_eq!(
+            get_node_by_uid(&conn, "ADR-UI-NEW")
+                .unwrap()
+                .unwrap()
+                .epistemic_status,
+            EpistemicStatus::HumanVerified
+        );
+    }
     assert!(
         build_stateless_offline_xml_fallback(&ws, "session expiry banner")
             .as_deref()
@@ -2199,23 +2237,20 @@ Render session expiry banner.
         "Defect #3a: tampering `supersedes:` must invalidate cortex_sigs"
     );
 
-    // Restore clean signed file; running `cortex adr supersede --file` (without `--sign-key`)
-    // MUST clear stale `cortex_sigs`!
+    // Restore clean signed file; running `cortex adr supersede --file` (with human `/dev/tty`
+    // presence per M4, without `--sign-key`) MUST clear stale `cortex_sigs`!
     fs::write(&ui_adr_abs, &signed_raw).unwrap();
-    let sup_file_only = run_cortex_cmd(
-        &[
-            "adr",
-            "supersede",
-            "ADR-AUTH-OLD",
-            "--by",
-            "ADR-UI-NEW",
-            "--file",
-            ui_adr_rel,
-            "--workspace",
-            &ws_str,
-        ],
-        &[],
-    );
+    let sup_file_only = run_cortex_pty_output(&[
+        "adr",
+        "supersede",
+        "ADR-AUTH-OLD",
+        "--by",
+        "ADR-UI-NEW",
+        "--file",
+        ui_adr_rel,
+        "--workspace",
+        &ws_str,
+    ]);
     assert!(sup_file_only.status.success());
     let parsed_cleared = parse_markdown_adr(&fs::read_to_string(&ui_adr_abs).unwrap()).unwrap();
     assert_eq!(
@@ -2310,7 +2345,7 @@ Render session expiry banner.
             ("ADR-CRYPTO-PROV", EpistemicStatus::Provisional),
             ("ADR-CRYPTO-VER", EpistemicStatus::HumanVerified),
         ] {
-            insert_node(
+            cortex_core::db::insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: uid.to_string(),
@@ -2327,6 +2362,9 @@ Render session expiry banner.
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: "2026-11-26T09:10:00Z".to_string(),
+                },
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "cli-adr0004-test".to_string(),
                 },
             )
             .unwrap();
@@ -2390,7 +2428,7 @@ Render session expiry banner.
             ("AX-TW-PROV", EpistemicStatus::Provisional),
             ("AX-TW-VER", EpistemicStatus::HumanVerified),
         ] {
-            insert_node(
+            cortex_core::db::insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: uid.to_string(),
@@ -2407,6 +2445,9 @@ Render session expiry banner.
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: "2026-11-26T09:20:00Z".to_string(),
+                },
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "cli-adr0004-test".to_string(),
                 },
             )
             .unwrap();
@@ -2501,7 +2542,7 @@ veto_roles = [\"security\"]
     {
         let eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
         let conn = eng.cortex_pool().acquire().unwrap();
-        insert_node(
+        cortex_core::db::insert_node_attested(
             &conn,
             &NewNode {
                 uid: "ADR-AUTH-OLD".to_string(),
@@ -2518,6 +2559,9 @@ veto_roles = [\"security\"]
                 origin_trace_id: None,
                 review_horizon_days: Some(180),
                 created_at: "2026-11-26T09:00:00Z".to_string(),
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "cli-adr0004-test".to_string(),
             },
         )
         .unwrap();

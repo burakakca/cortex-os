@@ -8,10 +8,13 @@
 
 use super::adr_cmd::short_nonce_hex;
 use super::common::read_nofollow_utf8_bounded;
+use super::governance::sig_verify::MAINTAINER_VETO_SSHSIG_CHANNEL;
+use super::governance::{append_governance_audit_entry, resolve_events_db_path_for_conn};
 use crate::adr::split_markdown_frontmatter;
 use crate::serve::monotonic_iso8601_after;
 use cortex_core::db::{
-    approve_hitl_mutation, get_node_by_uid, record_hitl_approval, request_hitl_mutation,
+    approve_hitl_mutation, get_node_by_namespace_and_uid, record_hitl_approval,
+    request_hitl_mutation_for_namespace,
 };
 use cortex_core::ipc_auth::constant_time_eq;
 use cortex_core::maintainers::{
@@ -21,10 +24,11 @@ use cortex_core::maintainers::{
 use cortex_core::{
     adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
     find_ancestor_policy_lock_nofollow, parse_markdown_adr, sync_supersedes_edges_authorized,
-    CortexEngine, EpistemicStatus, HitlAction, IndexedNode, MarkdownFrontmatter, NodeType,
-    PolicyLockfile, Reversibility, SupersedesAuthorizationContext,
+    CortexEngine, EpistemicStatus, HitlAction, IndexedNode, MarkdownFrontmatter, NodeRecord,
+    NodeType, PolicyLockfile, Reversibility, StageStatus, SupersedesAuthorizationContext,
 };
 use rusqlite::{params, TransactionBehavior};
+use serde_json::json;
 use std::path::Path;
 
 pub fn sync_and_approve_locally_stamped_adr(
@@ -45,29 +49,6 @@ pub fn sync_and_approve_locally_stamped_adr(
         now_iso,
         "tty_pin_verified",
         reg_opt.as_ref(),
-        lock_opt.as_ref(),
-    )
-}
-
-#[allow(dead_code)]
-pub(super) fn sync_and_approve_locally_stamped_adr_with_policy(
-    engine: &CortexEngine,
-    md_full_path: &Path,
-    uid: &str,
-    ns: &str,
-    now_iso: &str,
-    verified_channel: &str,
-    registry_opt: Option<&MaintainersRegistry>,
-) -> Result<(), String> {
-    let lock_opt = find_ancestor_policy_lock_nofollow(md_full_path)?;
-    sync_and_approve_locally_stamped_adr_full(
-        engine,
-        md_full_path,
-        uid,
-        ns,
-        now_iso,
-        verified_channel,
-        registry_opt,
         lock_opt.as_ref(),
     )
 }
@@ -112,6 +93,181 @@ fn find_sig_for_signer<'a>(fm: &'a MarkdownFrontmatter, signer_id: &str) -> Opti
         .filter(|s| !s.is_empty())
 }
 
+fn find_veto_sig_for_signer<'a>(fm: &'a MarkdownFrontmatter, signer_id: &str) -> Option<&'a str> {
+    fm.cortex_sigs
+        .iter()
+        .find(|e| {
+            e.decision == SignatureDecision::Veto
+                && e.signer.trim() == signer_id
+                && !e.sig.trim().is_empty()
+        })
+        .map(|e| e.sig.trim())
+}
+
+/// Immediately downgrade an existing `HUMAN_VERIFIED` SQLite + RCU node when `adr_sync` detects
+/// a maintainer veto, tamper, signer revocation, or dropped quorum (`H8`, `ADR-0005` §2.1).
+fn downgrade_existing_verified_node_in_adr_sync(
+    engine: &CortexEngine,
+    existing: &NodeRecord,
+    reason: &str,
+    vetoers: &[String],
+    is_veto: bool,
+    fm: &MarkdownFrontmatter,
+) -> Result<(), String> {
+    if existing.epistemic_status != EpistemicStatus::HumanVerified {
+        return Ok(());
+    }
+    let mut conn = engine.cortex_pool().acquire().map_err(|e| e.to_string())?;
+    let Some(current) =
+        get_node_by_namespace_and_uid(&conn, &existing.namespace, &existing.uid)
+            .map_err(|e| e.to_string())?
+    else {
+        return Ok(());
+    };
+    if current.epistemic_status != EpistemicStatus::HumanVerified {
+        return Ok(());
+    }
+    let demote_ts = monotonic_iso8601_after(&current.valid_from);
+    let actor = vetoers
+        .first()
+        .map(String::as_str)
+        .unwrap_or("adr_sync_policy_guard");
+    let updated = {
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|e| e.to_string())?;
+        let demote_mut_id = format!("HITL-SYNC-DEMOTE-{}", short_nonce_hex());
+        request_hitl_mutation_for_namespace(
+            &tx,
+            &demote_mut_id,
+            &current.namespace,
+            &current.uid,
+            current.rev_seq,
+            HitlAction::Demote,
+            actor,
+            reason,
+            &demote_ts,
+        )
+        .map_err(|e| e.to_string())?;
+        if vetoers.is_empty() {
+            let _ = record_hitl_approval(
+                &tx,
+                &demote_mut_id,
+                actor,
+                "adr_sync_fail_closed",
+                None,
+                &demote_ts,
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            for v in vetoers {
+                let sig_ref = find_veto_sig_for_signer(fm, v);
+                let _ = record_hitl_approval(
+                    &tx,
+                    &demote_mut_id,
+                    v,
+                    MAINTAINER_VETO_SSHSIG_CHANNEL,
+                    sig_ref,
+                    &demote_ts,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+        }
+        approve_hitl_mutation(&tx, &demote_mut_id, &demote_ts).map_err(|e| e.to_string())?;
+
+        if is_veto && current.stage_status == StageStatus::Active {
+            let depr_mut_id = format!("HITL-SYNC-DEPR-{}", short_nonce_hex());
+            request_hitl_mutation_for_namespace(
+                &tx,
+                &depr_mut_id,
+                &current.namespace,
+                &current.uid,
+                current.rev_seq,
+                HitlAction::Deprecate,
+                actor,
+                reason,
+                &demote_ts,
+            )
+            .map_err(|e| e.to_string())?;
+            for v in vetoers {
+                let sig_ref = find_veto_sig_for_signer(fm, v);
+                let _ = record_hitl_approval(
+                    &tx,
+                    &depr_mut_id,
+                    v,
+                    MAINTAINER_VETO_SSHSIG_CHANNEL,
+                    sig_ref,
+                    &demote_ts,
+                )
+                .map_err(|e| e.to_string())?;
+            }
+            approve_hitl_mutation(&tx, &depr_mut_id, &demote_ts).map_err(|e| e.to_string())?;
+            tx.execute(
+                "UPDATE nodes
+                 SET epistemic_status = 'PROVISIONAL',
+                     stage_status = 'DEPRECATED',
+                     valid_from = ?3,
+                     change_reason = ?4,
+                     updated_at = ?3
+                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
+                params![current.namespace, current.uid, demote_ts, reason, current.rev_seq],
+            )
+            .map_err(|e| e.to_string())?;
+        } else {
+            tx.execute(
+                "UPDATE nodes
+                 SET epistemic_status = 'PROVISIONAL',
+                     valid_from = ?3,
+                     change_reason = ?4,
+                     updated_at = ?3
+                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
+                params![current.namespace, current.uid, demote_ts, reason, current.rev_seq],
+            )
+            .map_err(|e| e.to_string())?;
+        }
+        let updated = get_node_by_namespace_and_uid(&tx, &current.namespace, &current.uid)
+            .map_err(|e| e.to_string())?
+            .ok_or_else(|| "downgraded ADR node missing".to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+        updated
+    };
+    if is_veto {
+        let _ = engine.rcu().mark_deprecated_in_namespace(
+            Some(&conn),
+            &updated.namespace,
+            &updated.uid,
+            updated.rowid_id,
+            updated.wal_seq.max(0) as u64,
+            &demote_ts,
+        );
+    } else {
+        let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
+        let _ = engine
+            .rcu()
+            .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &demote_ts);
+    }
+    let events_db = resolve_events_db_path_for_conn(&conn);
+    append_governance_audit_entry(
+        events_db.as_deref(),
+        actor,
+        if is_veto {
+            "ADR_SYNC_VETO_DOWNGRADE"
+        } else {
+            "ADR_SYNC_DOWNGRADE"
+        },
+        Some(&updated.uid),
+        &updated.namespace,
+        json!({
+            "reason": reason,
+            "vetoers": vetoers,
+            "epistemic_status": updated.epistemic_status.as_str(),
+            "stage_status": updated.stage_status.as_str(),
+        }),
+        &demote_ts,
+    )?;
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn sync_and_approve_locally_stamped_adr_full(
     engine: &CortexEngine,
@@ -128,7 +284,7 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
 
     let existing_opt = {
         let conn = engine.cortex_pool().acquire().map_err(|e| e.to_string())?;
-        get_node_by_uid(&conn, uid).map_err(|e| e.to_string())?
+        get_node_by_namespace_and_uid(&conn, ns, uid).map_err(|e| e.to_string())?
     };
     let sync_ts = existing_opt
         .as_ref()
@@ -236,9 +392,10 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|e| e.to_string())?;
-            request_hitl_mutation(
+            request_hitl_mutation_for_namespace(
                 &tx,
                 &mutation_id,
+                &synced.node.namespace,
                 &synced.node.uid,
                 synced.node.rev_seq,
                 HitlAction::PromoteTeachRule,
@@ -290,11 +447,11 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
                     .execute(
                         "UPDATE nodes
                          SET epistemic_status = 'HUMAN_VERIFIED',
-                             valid_from = ?2,
+                             valid_from = ?3,
                              change_reason = 'Approved via local `cortex adr stamp --staged`',
-                             updated_at = ?2
-                         WHERE uid = ?1 AND rev_seq = ?3 AND epistemic_status = 'PROVISIONAL'",
-                        params![synced.node.uid, promo_ts, synced.node.rev_seq],
+                             updated_at = ?3
+                         WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?4 AND epistemic_status = 'PROVISIONAL'",
+                        params![synced.node.namespace, synced.node.uid, promo_ts, synced.node.rev_seq],
                     )
                     .map_err(|e| e.to_string())?;
                 if updated_rows != 1 {
@@ -302,9 +459,10 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
                         "ADR promotion updated {updated_rows} rows (expected 1)"
                     ));
                 }
-                let updated = get_node_by_uid(&tx, &synced.node.uid)
-                    .map_err(|e| e.to_string())?
-                    .ok_or_else(|| "promoted ADR node missing".to_string())?;
+                let updated =
+                    get_node_by_namespace_and_uid(&tx, &synced.node.namespace, &synced.node.uid)
+                        .map_err(|e| e.to_string())?
+                        .ok_or_else(|| "promoted ADR node missing".to_string())?;
                 tx.commit().map_err(|e| e.to_string())?;
                 Some(updated)
             }
@@ -332,16 +490,83 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
                 &auth_ctx,
             )
             .map_err(|e| e.to_string())?;
+            let events_db = resolve_events_db_path_for_conn(&conn);
+            let actor = verified_approvers
+                .first()
+                .map(String::as_str)
+                .unwrap_or("local_human_tty");
+            append_governance_audit_entry(
+                events_db.as_deref(),
+                actor,
+                "ADR_SYNC_PROMOTE",
+                Some(&updated.uid),
+                &updated.namespace,
+                json!({
+                    "mutation_id": mutation_id,
+                    "verified_approvers": verified_approvers,
+                    "epistemic_status": updated.epistemic_status.as_str(),
+                }),
+                &promo_ts,
+            )?;
         }
         return Ok(());
     }
 
-    // Existing `HUMAN_VERIFIED` or `CONSTITUTIONAL` node: validate veto & only mutate when content
-    // actually changed (never leaving a payloadless `APPROVED MODIFY_CONSTITUTIONAL` row dangling).
+    // Existing `HUMAN_VERIFIED` or `CONSTITUTIONAL` node: validate veto & authority FIRST,
+    // immediately downgrading any existing `HUMAN_VERIFIED` SQLite + RCU row BEFORE returning
+    // on veto/tamper/revocation/under-quorum (`H8`), and only mutating content when changed.
     let is_constitutional = synced.node.epistemic_status == EpistemicStatus::Constitutional
         || synced.node.node_type == NodeType::Axiom;
     let (authorized, verified_approvers, verified_vetoers) =
-        eval_authority(true, is_constitutional)?;
+        match eval_authority(true, is_constitutional) {
+            Ok(tuple) => tuple,
+            Err(err_msg) => {
+                let veto_signers: Vec<String> = parsed
+                    .frontmatter
+                    .cortex_sigs
+                    .iter()
+                    .filter(|e| e.decision == SignatureDecision::Veto && !e.signer.trim().is_empty())
+                    .map(|e| e.signer.trim().to_string())
+                    .collect();
+                let is_veto = !veto_signers.is_empty()
+                    || err_msg.to_ascii_lowercase().contains("veto");
+                let _ = downgrade_existing_verified_node_in_adr_sync(
+                    engine,
+                    &synced.node,
+                    &err_msg,
+                    &veto_signers,
+                    is_veto,
+                    &parsed.frontmatter,
+                );
+                return Err(err_msg);
+            }
+        };
+    let has_any_sig = parsed
+        .frontmatter
+        .cortex_sig
+        .as_deref()
+        .is_some_and(|s| !s.trim().is_empty())
+        || !parsed.frontmatter.cortex_sigs.is_empty();
+    let has_any_stamp = parsed
+        .frontmatter
+        .stamped_blake3
+        .as_deref()
+        .or(parsed.frontmatter.cortex_stamp.as_deref())
+        .is_some_and(|s| !s.trim().is_empty());
+    if !authorized
+        && synced.node.epistemic_status == EpistemicStatus::HumanVerified
+        && (has_any_sig || has_any_stamp)
+    {
+        downgrade_existing_verified_node_in_adr_sync(
+            engine,
+            &synced.node,
+            "ADR failed signature/quorum/stamp verification on sync; downgraded to PROVISIONAL",
+            &verified_vetoers,
+            false,
+            &parsed.frontmatter,
+        )?;
+        return Ok(());
+    }
 
     let new_body = if parsed.body.is_empty() {
         synced.node.body.clone()
@@ -396,9 +621,10 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|e| e.to_string())?;
-        request_hitl_mutation(
+        request_hitl_mutation_for_namespace(
             &tx,
             &mutation_id,
+            &synced.node.namespace,
             &synced.node.uid,
             synced.node.rev_seq,
             HitlAction::ModifyConstitutional,
@@ -447,10 +673,11 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
             let rows = tx
                 .execute(
                     "UPDATE nodes
-                     SET title = ?2, body = ?3, valid_from = ?4, updated_at = ?4,
+                     SET title = ?3, body = ?4, valid_from = ?5, updated_at = ?5,
                          change_reason = 'local_adr_stamp_refresh'
-                     WHERE uid = ?1 AND rev_seq = ?5",
+                     WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?6",
                     params![
+                        synced.node.namespace,
                         synced.node.uid,
                         new_title,
                         new_body,
@@ -462,9 +689,10 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
             if rows != 1 {
                 return Err(format!("ADR refresh updated {rows} rows (expected 1)"));
             }
-            let updated = get_node_by_uid(&tx, &synced.node.uid)
-                .map_err(|e| e.to_string())?
-                .ok_or_else(|| "refreshed ADR node missing".to_string())?;
+            let updated =
+                get_node_by_namespace_and_uid(&tx, &synced.node.namespace, &synced.node.uid)
+                    .map_err(|e| e.to_string())?
+                    .ok_or_else(|| "refreshed ADR node missing".to_string())?;
             tx.commit().map_err(|e| e.to_string())?;
             Some(updated)
         }
@@ -492,6 +720,24 @@ pub(super) fn sync_and_approve_locally_stamped_adr_full(
             &auth_ctx,
         )
         .map_err(|e| e.to_string())?;
+        let events_db = resolve_events_db_path_for_conn(&conn);
+        let actor = verified_approvers
+            .first()
+            .map(String::as_str)
+            .unwrap_or("local_human_tty");
+        append_governance_audit_entry(
+            events_db.as_deref(),
+            actor,
+            "ADR_SYNC_REFRESH",
+            Some(&updated.uid),
+            &updated.namespace,
+            json!({
+                "mutation_id": mutation_id,
+                "verified_approvers": verified_approvers,
+                "epistemic_status": updated.epistemic_status.as_str(),
+            }),
+            &mod_ts,
+        )?;
     }
     Ok(())
 }
@@ -654,6 +900,21 @@ veto_roles = [\"security\"]
         )
         .expect_err("vetoed ADR must fail closed");
         assert!(err_veto.contains("POLICY_TAMPER_DETECTED"), "{err_veto}");
+        // `H8`: Existing `HUMAN_VERIFIED` SQLite row MUST be downgraded immediately BEFORE returning error!
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let downgraded = get_node_by_uid(&conn, "ADR-NEW").unwrap().unwrap();
+            assert_eq!(
+                downgraded.epistemic_status,
+                EpistemicStatus::Provisional,
+                "H8: vetoed ADR must be downgraded to PROVISIONAL in SQLite before returning error"
+            );
+            assert_eq!(
+                downgraded.stage_status,
+                StageStatus::Deprecated,
+                "H8: vetoed ADR must be marked DEPRECATED in SQLite before returning error"
+            );
+        }
 
         // 4. Solo workspace (no maintainers.toml) with policy.lock.json quorum_one_way_door = 2 fails closed!
         let ws_solo = tmp.join("ws_solo");

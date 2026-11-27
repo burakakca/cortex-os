@@ -6,10 +6,10 @@
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::orchestrate::{CANONICAL_CONTAINER_USE_ENV_JSON, CANONICAL_SRT_SETTINGS_JSON};
+use cortex_core::fs_safe::read_to_string_nofollow;
 use serde_json::Value;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::Path;
 
 /// Canonical `denyRead` secret paths required in `profiles/.srt-settings.json` (`DOC-07`).
@@ -348,29 +348,17 @@ pub(crate) fn read_regular_nofollow_bounded(
             format!("`{}` exceeds {max_bytes}-byte limit", path.display()),
         ));
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(path).map_err(|e| {
+    read_to_string_nofollow(path, max_bytes as usize).map_err(|e| {
         let code = if e.raw_os_error() == Some(libc::ELOOP)
             || e.kind() == io::ErrorKind::PermissionDenied
+            || e.to_string().contains("non-regular")
         {
             CanonicalExitCode::PolicyTamperDetected
         } else {
             CanonicalExitCode::ShallowRepoOrUsage
         };
-        (code, format!("open `{}` failed: {e}", path.display()))
-    })?;
-    let mut out = String::new();
-    file.take(max_bytes + 1)
-        .read_to_string(&mut out)
-        .map_err(|e| {
-            (
-                CanonicalExitCode::ShallowRepoOrUsage,
-                format!("read `{}` failed: {e}", path.display()),
-            )
-        })?;
-    Ok(out)
+        (code, format!("read `{}` failed: {e}", path.display()))
+    })
 }
 
 pub(crate) fn run_doc07_isolation_check(
