@@ -175,6 +175,19 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
     ExitCode::from(report.exit_code)
 }
 
+pub(crate) fn classify_runtime_artifact_exit_code(
+    err: &str,
+    default_code: CanonicalExitCode,
+) -> CanonicalExitCode {
+    if err.contains("CORTEX_ERR_CHECKSUM_MISMATCH") {
+        CanonicalExitCode::ChecksumMismatch
+    } else if err.contains("POLICY_TAMPER_DETECTED") {
+        CanonicalExitCode::PolicyTamperDetected
+    } else {
+        default_code
+    }
+}
+
 pub fn run_eval_cli(args: EvalArgs) -> ExitCode {
     let pr_opt = (args.pr_corpus.exists() || fs::symlink_metadata(&args.pr_corpus).is_ok())
         .then_some(args.pr_corpus.as_path());
@@ -216,7 +229,10 @@ pub fn run_eval_cli(args: EvalArgs) -> ExitCode {
         }
         Err(e) => {
             eprintln!("cortex eval failed: {e}");
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+            ExitCode::from(classify_runtime_artifact_exit_code(
+                &e,
+                CanonicalExitCode::ShallowRepoOrUsage,
+            ))
         }
     }
 }

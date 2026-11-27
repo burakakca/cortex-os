@@ -219,7 +219,12 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
             }
             Err(e) => {
                 eprintln!("cortex ingest-hook transcript error: {e}");
-                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+                ExitCode::from(
+                    crate::commands::scip_eval::classify_runtime_artifact_exit_code(
+                        &e,
+                        CanonicalExitCode::PolicyTamperDetected,
+                    ),
+                )
             }
         };
     }
@@ -228,7 +233,12 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
         Ok(eng) => eng,
         Err(e) => {
             eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            return ExitCode::from(
+                crate::commands::scip_eval::classify_runtime_artifact_exit_code(
+                    &e,
+                    CanonicalExitCode::SandboxUnavailable,
+                ),
+            );
         }
     };
     if let Err(e) = engine.reload_constitution_from_workspace(&ws) {

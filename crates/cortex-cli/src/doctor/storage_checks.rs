@@ -5,13 +5,395 @@
 
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
+use crate::neural_embed::artifacts::{
+    is_valid_pinned_sha256, target_ort_dylib_pin_key, MAX_LOCKFILE_BYTES, ORT_DYLIB_FILE,
+};
 use crate::toolchain::{load_toolchain_lockfile, verify_installed_toolchains_dir};
-use cortex_core::{SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES};
-use std::fs;
-use std::io;
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use cortex_core::fs_safe::verify_no_symlink_chain_full;
+use cortex_core::ipc_auth::constant_time_eq;
+use cortex_core::{
+    verify_file_sha256_nofollow, SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES,
+};
+use serde::Deserialize;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{self, Read};
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::Command;
+
+const MODEL_MANIFEST_FILENAME: &str = "sha256.manifest";
+const MODEL_LOCKFILE_FILENAME: &str = "toolchains.lock.json";
+const MAX_MODEL_MANIFEST_BYTES: u64 = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct ModelDirLockfile {
+    #[serde(default)]
+    models: BTreeMap<String, ModelDirLockEntry>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelDirLockEntry {
+    #[serde(default)]
+    artifacts: BTreeMap<String, ModelDirArtifactPin>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ModelDirArtifactPin {
+    #[serde(default)]
+    sha256: String,
+}
+
+fn tamper(msg: impl Into<String>) -> (CanonicalExitCode, String) {
+    (CanonicalExitCode::PolicyTamperDetected, msg.into())
+}
+
+fn checksum(msg: impl Into<String>) -> (CanonicalExitCode, String) {
+    (CanonicalExitCode::ChecksumMismatch, msg.into())
+}
+
+fn verify_private_dir_doc05(
+    path: &Path,
+    euid: u32,
+    label: &str,
+) -> Result<(), (CanonicalExitCode, String)> {
+    verify_no_symlink_chain_full(path).map_err(tamper)?;
+    let meta = fs::symlink_metadata(path).map_err(|e| {
+        tamper(format!("POLICY_TAMPER_DETECTED: DOC-05 lstat {label} `{}` failed: {e}", path.display()))
+    })?;
+    let mode = meta.permissions().mode() & 0o777;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != euid || (mode & 0o077) != 0 {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: DOC-05 {label} `{}` must be a 0700 directory owned by UID {euid} (mode={mode:04o}, uid={})",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    Ok(())
+}
+
+fn verify_private_file_meta_doc05(
+    path: &Path,
+    meta: &fs::Metadata,
+    euid: u32,
+) -> Result<(), (CanonicalExitCode, String)> {
+    let mode = meta.permissions().mode() & 0o777;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != euid || (mode & 0o077) != 0 {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: DOC-05 `{}` must be a 0600 regular file owned by UID {euid} (mode={mode:04o}, uid={})",
+            path.display(),
+            meta.uid()
+        )));
+    }
+    Ok(())
+}
+
+fn read_private_model_meta_nofollow(
+    path: &Path,
+    euid: u32,
+    max_bytes: u64,
+    label: &str,
+) -> Result<String, (CanonicalExitCode, String)> {
+    verify_no_symlink_chain_full(path).map_err(tamper)?;
+    let sym = match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 missing `{label}` (`{}`)",
+                path.display()
+            )));
+        }
+        Err(e) => {
+            return Err(tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 lstat `{}` failed: {e}",
+                path.display()
+            )));
+        }
+        Ok(m) => m,
+    };
+    verify_private_file_meta_doc05(path, &sym, euid)?;
+    let mut file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+        .map_err(|e| {
+            let code = if e.raw_os_error() == Some(libc::ELOOP) || e.kind() == io::ErrorKind::PermissionDenied {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::ChecksumMismatch
+            };
+            (code, format!("DOC-05 failed opening `{}` with O_NOFOLLOW: {e}", path.display()))
+        })?;
+    let meta = file
+        .metadata()
+        .map_err(|e| tamper(format!("DOC-05 fstat `{}` failed: {e}", path.display())))?;
+    verify_private_file_meta_doc05(path, &meta, euid)?;
+    if meta.len() > max_bytes {
+        return Err(checksum(format!(
+            "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 `{}` exceeds {max_bytes}-byte cap",
+            path.display()
+        )));
+    }
+    let mut raw = String::new();
+    (&mut file)
+        .take(max_bytes + 1)
+        .read_to_string(&mut raw)
+        .map_err(|e| {
+            checksum(format!("CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 failed reading `{}`: {e}", path.display()))
+        })?;
+    if raw.len() as u64 > max_bytes {
+        return Err(checksum(format!(
+            "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 `{}` exceeded {max_bytes}-byte cap",
+            path.display()
+        )));
+    }
+    Ok(raw)
+}
+
+fn parse_model_sha256_manifest(
+    raw: &str,
+    manifest_path: &Path,
+) -> Result<BTreeMap<String, String>, (CanonicalExitCode, String)> {
+    let mut entries = BTreeMap::new();
+    for line in raw.lines() {
+        let Some((digest_raw, fname)) = line.split_once("  ") else {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 malformed sha256.manifest line in `{}`",
+                manifest_path.display()
+            )));
+        };
+        if fname.is_empty()
+            || fname == "."
+            || fname == ".."
+            || fname.contains('/')
+            || fname.contains('\\')
+            || fname.contains('\0')
+            || fname.trim() != fname
+        {
+            return Err(tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 unsafe filename `{fname}` in `{}`",
+                manifest_path.display()
+            )));
+        }
+        if fname == MODEL_MANIFEST_FILENAME || fname == MODEL_LOCKFILE_FILENAME {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 metadata file `{fname}` must not appear in `{}`",
+                manifest_path.display()
+            )));
+        }
+        if digest_raw.trim() != digest_raw || !is_valid_pinned_sha256(digest_raw) {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 invalid or placeholder SHA-256 `{digest_raw}` for `{fname}` in `{}`",
+                manifest_path.display()
+            )));
+        }
+        if entries.insert(fname.to_string(), digest_raw.to_ascii_lowercase()).is_some() {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 duplicate entry `{fname}` in `{}`",
+                manifest_path.display()
+            )));
+        }
+    }
+    if entries.is_empty() {
+        return Err(checksum(format!(
+            "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 empty sha256.manifest `{}`",
+            manifest_path.display()
+        )));
+    }
+    Ok(entries)
+}
+
+fn lookup_model_lock_sha256<'a>(
+    artifacts: &'a BTreeMap<String, ModelDirArtifactPin>,
+    filename: &str,
+) -> Option<&'a str> {
+    if filename == ORT_DYLIB_FILE {
+        if let Some(arch_key) = target_ort_dylib_pin_key() {
+            return artifacts
+                .get(arch_key)
+                .or_else(|| artifacts.get(ORT_DYLIB_FILE))
+                .map(|p| p.sha256.trim());
+        }
+        if let Some(flat) = artifacts.get(ORT_DYLIB_FILE) {
+            return Some(flat.sha256.trim());
+        }
+        let mut qualified = artifacts
+            .iter()
+            .filter(|(k, _)| k.starts_with("libonnxruntime.so:"))
+            .map(|(_, v)| v.sha256.trim());
+        let first = qualified.next()?;
+        return qualified.next().is_none().then_some(first);
+    }
+    artifacts.get(filename).map(|p| p.sha256.trim())
+}
+
+fn verify_single_installed_model_dir(
+    model_dir: &Path,
+    model_id: &str,
+    euid: u32,
+) -> Result<(), (CanonicalExitCode, String)> {
+    verify_private_dir_doc05(model_dir, euid, "model directory")?;
+
+    let mut disk_files: Vec<String> = Vec::new();
+    let rd = fs::read_dir(model_dir).map_err(|e| {
+        tamper(format!("POLICY_TAMPER_DETECTED: DOC-05 read_dir `{}` failed: {e}", model_dir.display()))
+    })?;
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| {
+            tamper(format!("POLICY_TAMPER_DETECTED: DOC-05 read_dir entry in `{}` failed: {e}", model_dir.display()))
+        })?;
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            tamper(format!("POLICY_TAMPER_DETECTED: DOC-05 lstat `{}` failed: {e}", path.display()))
+        })?;
+        verify_private_file_meta_doc05(&path, &meta, euid)?;
+        disk_files.push(entry.file_name().to_string_lossy().into_owned());
+    }
+    disk_files.sort();
+
+    let manifest_path = model_dir.join(MODEL_MANIFEST_FILENAME);
+    let manifest_raw = read_private_model_meta_nofollow(
+        &manifest_path,
+        euid,
+        MAX_MODEL_MANIFEST_BYTES,
+        MODEL_MANIFEST_FILENAME,
+    )?;
+    let manifest_entries = parse_model_sha256_manifest(&manifest_raw, &manifest_path)?;
+
+    let lock_path = model_dir.join(MODEL_LOCKFILE_FILENAME);
+    let lock_raw = read_private_model_meta_nofollow(
+        &lock_path,
+        euid,
+        MAX_LOCKFILE_BYTES,
+        MODEL_LOCKFILE_FILENAME,
+    )?;
+    let lock: ModelDirLockfile = serde_json::from_str(&lock_raw).map_err(|e| {
+        checksum(format!("CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 invalid JSON in `{}`: {e}", lock_path.display()))
+    })?;
+    let model_entry = lock.models.get(model_id).ok_or_else(|| {
+        checksum(format!(
+            "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 `{}` missing `models.{model_id}` entry",
+            lock_path.display()
+        ))
+    })?;
+    if model_entry.artifacts.is_empty() {
+        return Err(checksum(format!(
+            "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 `{}` has empty `models.{model_id}.artifacts`",
+            lock_path.display()
+        )));
+    }
+
+    for fname in &disk_files {
+        if fname != MODEL_MANIFEST_FILENAME
+            && fname != MODEL_LOCKFILE_FILENAME
+            && !manifest_entries.contains_key(fname)
+        {
+            return Err(tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 unlisted file `{fname}` inside model directory `{}`",
+                model_dir.display()
+            )));
+        }
+    }
+
+    for (fname, manifest_sha) in &manifest_entries {
+        let Some(lock_pin_raw) = lookup_model_lock_sha256(&model_entry.artifacts, fname) else {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 missing pin for `{fname}` in `{}`",
+                lock_path.display()
+            )));
+        };
+        if !is_valid_pinned_sha256(lock_pin_raw) {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 unpinned or placeholder SHA-256 `{lock_pin_raw}` for `{fname}` in `{}`",
+                lock_path.display()
+            )));
+        }
+        let lock_sha = lock_pin_raw.to_ascii_lowercase();
+        if !constant_time_eq(manifest_sha.as_bytes(), lock_sha.as_bytes()) {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 `{fname}` manifest digest `{manifest_sha}` differs from lockfile pin `{lock_sha}` in `{}`",
+                model_dir.display()
+            )));
+        }
+        let artifact_path = model_dir.join(fname);
+        if matches!(fs::symlink_metadata(&artifact_path), Err(e) if e.kind() == io::ErrorKind::NotFound) {
+            return Err(checksum(format!(
+                "CORTEX_ERR_CHECKSUM_MISMATCH: DOC-05 missing model artifact `{fname}` in `{}`",
+                model_dir.display()
+            )));
+        }
+        verify_file_sha256_nofollow(&artifact_path, &lock_sha).map_err(|e| {
+            let code = if e.contains("refusing symlink") || e.contains("POLICY_TAMPER_DETECTED") {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::ChecksumMismatch
+            };
+            (code, format!("DOC-05 model `{model_id}` artifact `{fname}` failed verification: {e}"))
+        })?;
+    }
+    Ok(())
+}
+
+/// Strictly read-only `DOC-05` verification of `$CORTEX_HOME/models/<model_id>/` (`StatelessZeroDb`).
+pub(crate) fn verify_installed_models_dir(
+    cortex_home: &Path,
+    euid: u32,
+) -> Result<usize, (CanonicalExitCode, String)> {
+    let models_dir = cortex_home.join("models");
+    verify_no_symlink_chain_full(&models_dir).map_err(tamper)?;
+    match fs::symlink_metadata(&models_dir) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => {
+            return Err(tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 lstat `{}` failed: {e}",
+                models_dir.display()
+            )));
+        }
+        Ok(_) => {
+            verify_private_dir_doc05(cortex_home, euid, "CORTEX_HOME")?;
+            verify_private_dir_doc05(&models_dir, euid, "models root")?;
+        }
+    }
+
+    let rd = fs::read_dir(&models_dir).map_err(|e| {
+        tamper(format!("POLICY_TAMPER_DETECTED: DOC-05 read_dir `{}` failed: {e}", models_dir.display()))
+    })?;
+    let mut entries: Vec<(String, std::path::PathBuf)> = Vec::new();
+    for entry_res in rd {
+        let entry = entry_res.map_err(|e| {
+            tamper(format!("POLICY_TAMPER_DETECTED: DOC-05 read_dir `{}` failed: {e}", models_dir.display()))
+        })?;
+        entries.push((entry.file_name().to_string_lossy().into_owned(), entry.path()));
+    }
+    entries.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut verified_models = 0usize;
+    for (name, path) in entries {
+        let meta = fs::symlink_metadata(&path).map_err(|e| {
+            tamper(format!("POLICY_TAMPER_DETECTED: DOC-05 lstat `{}` failed: {e}", path.display()))
+        })?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+            return Err(tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 unexpected non-directory or symlink `{name}` under `{}`",
+                models_dir.display()
+            )));
+        }
+        if name.is_empty()
+            || name.starts_with('.')
+            || name.contains('/')
+            || name.contains('\\')
+            || name.contains("..")
+            || name.contains('\0')
+        {
+            return Err(tamper(format!(
+                "POLICY_TAMPER_DETECTED: DOC-05 invalid or incomplete staging directory `{name}` under `{}`",
+                models_dir.display()
+            )));
+        }
+        verify_single_installed_model_dir(&path, &name, euid)?;
+        verified_models += 1;
+    }
+    Ok(verified_models)
+}
 
 fn scan_readonly_dir_bytes(dir: &Path, depth: usize) -> u64 {
     if depth > 6 {
@@ -148,6 +530,21 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
             doc05_rem =
                 Some("Re-install pinned toolchains via `cortex toolchain install <tool>`".to_string());
             record(err.exit_code(), msg);
+        }
+    }
+    match verify_installed_models_dir(&opts.cortex_home, euid) {
+        Ok(0) => doc05_parts.push("models=absent (deterministic fallback)".to_string()),
+        Ok(n) => doc05_parts.push(format!("verified_models={n}")),
+        Err((code, msg)) => {
+            doc05_ok = false;
+            doc05_parts.push(msg.clone());
+            doc05_rem = Some(match code {
+                CanonicalExitCode::PolicyTamperDetected => {
+                    "Fix permissions (0700 dirs / 0600 files), remove symlinks or unlisted files under `$CORTEX_HOME/models/`, or re-install via `cortex toolchain install <model_id>`".to_string()
+                }
+                _ => "Re-install pinned model artifacts via `cortex toolchain install <model_id>`".to_string(),
+            });
+            record(code, msg);
         }
     }
     checks.push(DoctorCheckResult {

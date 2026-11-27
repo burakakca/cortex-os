@@ -454,7 +454,8 @@ pub fn resolve_workspace_embedder_detailed(
         ArtifactDiscovery::Absent(reason) => match opts.mode {
             EmbedderSelectionMode::Neural => Err(format!(
                 "neural embedder required (`--embedder neural`), but local `multilingual-e5-small` weights are unavailable: {reason}. \
-                 Install verified weights + `sentencepiece.bpe.model` into `{}/models/{}` (pinned in `toolchains.lock.json`) \
+                 Run: cortex toolchain install multilingual-e5-small (or for air-gapped hosts: cortex toolchain install multilingual-e5-small --from-dir <DIR>) \
+                 to install pinned `toolchains.lock.json` artifacts into `{}/models/{}`, \
                  or re-run with `--embedder auto` / `--embedder deterministic`.",
                 opts.cortex_home.display(),
                 artifacts::DEFAULT_MODEL_SUBDIR,

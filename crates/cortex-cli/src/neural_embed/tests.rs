@@ -127,7 +127,7 @@ fn clean_absence_auto_falls_back_neural_fails_actionably_and_stateless_loads_zer
     assert_eq!(det.model_id, MODEL_ID_DETERMINISTIC);
     assert_eq!(det.kind, EmbedderKind::Deterministic);
 
-    // 3. Explicit Neural mode without weights -> actionable error.
+    // 3. Explicit Neural mode without weights -> actionable error with install commands.
     let neural_opts = EmbedderResolveOptions::for_cortex_home(
         tmp.path.clone(),
         EmbedderSelectionMode::Neural,
@@ -136,7 +136,11 @@ fn clean_absence_auto_falls_back_neural_fails_actionably_and_stateless_loads_zer
         .err()
         .expect("neural mode must reject absent weights");
     assert!(
-        err.contains("multilingual-e5-small") && err.contains("toolchains.lock.json"),
+        err.contains("multilingual-e5-small")
+            && err.contains("toolchains.lock.json")
+            && err.contains(
+                "Run: cortex toolchain install multilingual-e5-small (or for air-gapped hosts: cortex toolchain install multilingual-e5-small --from-dir <DIR>)"
+            ),
         "expected actionable install guidance, got: {err}"
     );
 
@@ -765,9 +769,15 @@ mod candle_parity_tests {
 
     #[test]
     fn sha256_tamper_symlink_and_placeholder_pin_always_fail_closed() {
+        use std::os::unix::fs::PermissionsExt;
+
         let tmp = ScopedTempDir::new("cx-neural-tamper");
-        let model_dir = tmp.path.join("models").join("multilingual-e5-small");
+        let models_root = tmp.path.join("models");
+        let model_dir = models_root.join("multilingual-e5-small");
         fs::create_dir_all(&model_dir).expect("mkdir model dir");
+        fs::set_permissions(&tmp.path, fs::Permissions::from_mode(0o700)).expect("chmod home");
+        fs::set_permissions(&models_root, fs::Permissions::from_mode(0o700)).expect("chmod models");
+        fs::set_permissions(&model_dir, fs::Permissions::from_mode(0o700)).expect("chmod model_dir");
 
         let cfg = tiny_bert_config();
         let weights = RefXlmrWeights::generate(cfg.clone(), 0x5A25_0004);
@@ -780,6 +790,8 @@ mod candle_parity_tests {
 
         fs::write(&weights_path, &st_bytes).expect("write weights");
         fs::write(&tok_path, &sp_bytes).expect("write tokenizer");
+        fs::set_permissions(&weights_path, fs::Permissions::from_mode(0o600)).expect("chmod weights");
+        fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).expect("chmod tok");
 
         let weights_sha = sha256_hex(&st_bytes);
         let tok_sha = sha256_hex(&sp_bytes);
@@ -806,6 +818,7 @@ mod candle_parity_tests {
             });
             fs::write(&lock_path, serde_json::to_vec_pretty(&lock_json).unwrap())
                 .expect("write lockfile");
+            fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o600)).expect("chmod lock");
         };
 
         let make_opts = |mode: EmbedderSelectionMode| EmbedderResolveOptions {
@@ -948,18 +961,205 @@ mod candle_parity_tests {
         );
 
         // 2. Verify metadata-only `detect_expected_local_model_id` tracks weights without I/O.
+        use std::os::unix::fs::PermissionsExt;
         let tmp = ScopedTempDir::new("cx-detect-model-id");
         assert_eq!(
             artifacts::detect_expected_local_model_id(&tmp.path),
             MODEL_ID_DETERMINISTIC
         );
-        let model_dir = tmp.path.join("models").join(artifacts::DEFAULT_MODEL_SUBDIR);
+        let models_root = tmp.path.join("models");
+        let model_dir = models_root.join(artifacts::DEFAULT_MODEL_SUBDIR);
         fs::create_dir_all(&model_dir).unwrap();
-        fs::write(model_dir.join(artifacts::target_weights_filename()), b"stub").unwrap();
-        fs::write(model_dir.join(artifacts::TOKENIZER_FILE_PRIMARY), b"stub").unwrap();
+        fs::set_permissions(&tmp.path, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&models_root, fs::Permissions::from_mode(0o700)).unwrap();
+        fs::set_permissions(&model_dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let w = model_dir.join(artifacts::target_weights_filename());
+        let t = model_dir.join(artifacts::TOKENIZER_FILE_PRIMARY);
+        fs::write(&w, b"stub").unwrap();
+        fs::write(&t, b"stub").unwrap();
+        fs::set_permissions(&w, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::set_permissions(&t, fs::Permissions::from_mode(0o600)).unwrap();
         assert_eq!(
             artifacts::detect_expected_local_model_id(&tmp.path),
             MODEL_ID_CANDLE_F16
         );
     }
+}
+
+#[test]
+fn v381_artifacts_cwd_fallback_removed_arch_ort_pin_lookup_and_permission_tamper_checks() {
+    use std::collections::BTreeMap;
+    use std::os::unix::fs::{symlink, PermissionsExt};
+
+    let tmp = ScopedTempDir::new("cx-v381-artifacts");
+    let models_root = tmp.path.join("models");
+    let model_dir = models_root.join(artifacts::DEFAULT_MODEL_SUBDIR);
+    fs::create_dir_all(&model_dir).expect("mkdir model_dir");
+    fs::set_permissions(&tmp.path, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&models_root, fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(&model_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // 1. CWD `./toolchains.lock.json` fallback MUST NOT be returned when neither explicit,
+    //    env, `<model_dir>/toolchains.lock.json`, nor `<cortex_home>/toolchains.lock.json` exist.
+    let opts = EmbedderResolveOptions::for_cortex_home(tmp.path.clone(), EmbedderSelectionMode::Auto);
+    if std::env::var_os(artifacts::CORTEX_TOOLCHAINS_LOCKFILE_ENV).is_none() {
+        assert_eq!(
+            artifacts::resolve_lockfile_path(&opts, &model_dir),
+            None,
+            "resolve_lockfile_path must never fall back to CWD ./toolchains.lock.json"
+        );
+    }
+
+    // Precedence: `<model_dir>/toolchains.lock.json` wins over `<cortex_home>/toolchains.lock.json`.
+    let home_lock = tmp.path.join("toolchains.lock.json");
+    let model_lock = model_dir.join("toolchains.lock.json");
+    fs::write(&home_lock, b"{}").unwrap();
+    fs::set_permissions(&home_lock, fs::Permissions::from_mode(0o600)).unwrap();
+    if std::env::var_os(artifacts::CORTEX_TOOLCHAINS_LOCKFILE_ENV).is_none() {
+        assert_eq!(
+            artifacts::resolve_lockfile_path(&opts, &model_dir).as_deref(),
+            Some(home_lock.as_path())
+        );
+    }
+    fs::write(&model_lock, b"{}").unwrap();
+    fs::set_permissions(&model_lock, fs::Permissions::from_mode(0o600)).unwrap();
+    if std::env::var_os(artifacts::CORTEX_TOOLCHAINS_LOCKFILE_ENV).is_none() {
+        assert_eq!(
+            artifacts::resolve_lockfile_path(&opts, &model_dir).as_deref(),
+            Some(model_lock.as_path())
+        );
+    }
+
+    // 2. Arch-qualified Linux GNU ORT pin lookup takes precedence over flat key, rejects
+    //    placeholder arch-qualified pins fail-closed, and falls back to flat key when absent.
+    let x64_sha = "1111111111111111111111111111111111111111111111111111111111111111";
+    let arm_sha = "2222222222222222222222222222222222222222222222222222222222222222";
+    let flat_sha = "3333333333333333333333333333333333333333333333333333333333333333";
+
+    let mut pins = BTreeMap::new();
+    pins.insert(artifacts::ORT_DYLIB_FILE.to_string(), flat_sha.to_string());
+    pins.insert(
+        artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64.to_string(),
+        x64_sha.to_string(),
+    );
+    pins.insert(
+        artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_ARM64.to_string(),
+        arm_sha.to_string(),
+    );
+    assert_eq!(
+        artifacts::lookup_ort_dylib_sha256(
+            &pins,
+            Some(artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64),
+            &model_lock
+        )
+        .unwrap(),
+        x64_sha
+    );
+    assert_eq!(
+        artifacts::lookup_ort_dylib_sha256(
+            &pins,
+            Some(artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_ARM64),
+            &model_lock
+        )
+        .unwrap(),
+        arm_sha
+    );
+    // Removing arch-qualified x86_64 key falls back cleanly to flat `libonnxruntime.so`.
+    pins.remove(artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64);
+    assert_eq!(
+        artifacts::lookup_ort_dylib_sha256(
+            &pins,
+            Some(artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64),
+            &model_lock
+        )
+        .unwrap(),
+        flat_sha
+    );
+    // Placeholder arch-qualified key MUST fail closed (never silently fall back to flat key).
+    pins.insert(
+        artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64.to_string(),
+        "REPLACE_WITH_SHA256_ORT_X64".to_string(),
+    );
+    let placeholder_err = artifacts::lookup_ort_dylib_sha256(
+        &pins,
+        Some(artifacts::ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64),
+        &model_lock,
+    )
+    .expect_err("placeholder arch-qualified pin must fail closed");
+    assert!(placeholder_err.contains("CORTEX_ERR_CHECKSUM_MISMATCH"));
+
+    // 3. `has_local_neural_model_files` requires `libonnxruntime.so` on Linux GNU (`require_ort_dylib=true`).
+    let onnx_path = model_dir.join(artifacts::WEIGHTS_FILE_ORT);
+    let tok_path = model_dir.join(artifacts::TOKENIZER_FILE_PRIMARY);
+    let ort_path = model_dir.join(artifacts::ORT_DYLIB_FILE);
+    fs::write(&onnx_path, b"onnx").unwrap();
+    fs::write(&tok_path, b"tok").unwrap();
+    fs::set_permissions(&onnx_path, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&tok_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(artifacts::has_local_neural_model_files(
+        &model_dir,
+        artifacts::WEIGHTS_FILE_ORT,
+        false
+    ));
+    assert!(
+        !artifacts::has_local_neural_model_files(&model_dir, artifacts::WEIGHTS_FILE_ORT, true),
+        "Linux GNU must require libonnxruntime.so presence"
+    );
+    fs::write(&ort_path, b"so").unwrap();
+    fs::set_permissions(&ort_path, fs::Permissions::from_mode(0o600)).unwrap();
+    assert!(artifacts::has_local_neural_model_files(
+        &model_dir,
+        artifacts::WEIGHTS_FILE_ORT,
+        true
+    ));
+
+    // 4. Bad permissions (`0644` file / `0755` dir) and symlinks fail closed with `POLICY_TAMPER_DETECTED`.
+    let w_path = model_dir.join(artifacts::target_weights_filename());
+    fs::write(&w_path, b"weights").unwrap();
+    fs::set_permissions(&w_path, fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_file_err = artifacts::discover_neural_artifacts(&opts)
+        .err()
+        .expect("0644 weights must fail closed");
+    assert!(bad_file_err.contains("POLICY_TAMPER_DETECTED"), "got: {bad_file_err}");
+    fs::set_permissions(&w_path, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::set_permissions(&model_lock, fs::Permissions::from_mode(0o644)).unwrap();
+    let bad_lock_err = artifacts::load_model_sha256_pins_nofollow(&model_lock)
+        .expect_err("0644 lockfile must fail closed");
+    assert!(bad_lock_err.contains("POLICY_TAMPER_DETECTED"), "got: {bad_lock_err}");
+    fs::set_permissions(&model_lock, fs::Permissions::from_mode(0o600)).unwrap();
+
+    fs::set_permissions(&model_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_dir_err = artifacts::discover_neural_artifacts(&opts)
+        .err()
+        .expect("0755 model_dir must fail closed");
+    assert!(bad_dir_err.contains("POLICY_TAMPER_DETECTED"), "got: {bad_dir_err}");
+    fs::set_permissions(&model_dir, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fs::set_permissions(&models_root, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_models_err = artifacts::discover_neural_artifacts(&opts)
+        .err()
+        .expect("0755 models root must fail closed");
+    assert!(bad_models_err.contains("POLICY_TAMPER_DETECTED"), "got: {bad_models_err}");
+    fs::set_permissions(&models_root, fs::Permissions::from_mode(0o700)).unwrap();
+
+    fs::set_permissions(&tmp.path, fs::Permissions::from_mode(0o755)).unwrap();
+    let bad_home_err = artifacts::discover_neural_artifacts(&opts)
+        .err()
+        .expect("0755 CORTEX_HOME must fail closed");
+    assert!(bad_home_err.contains("POLICY_TAMPER_DETECTED"), "got: {bad_home_err}");
+    fs::set_permissions(&tmp.path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Symlinked ancestor (`models` -> real dir) fails closed even if model dir is absent.
+    let sym_home = ScopedTempDir::new("cx-v381-sym-ancestor");
+    fs::set_permissions(&sym_home.path, fs::Permissions::from_mode(0o700)).unwrap();
+    let real_target = sym_home.path.join("real_models");
+    fs::create_dir_all(&real_target).unwrap();
+    symlink(&real_target, sym_home.path.join("models")).unwrap();
+    let sym_opts =
+        EmbedderResolveOptions::for_cortex_home(sym_home.path.clone(), EmbedderSelectionMode::Auto);
+    let sym_err = artifacts::discover_neural_artifacts(&sym_opts)
+        .err()
+        .expect("symlinked models root must fail closed");
+    assert!(sym_err.contains("POLICY_TAMPER_DETECTED"), "got: {sym_err}");
 }

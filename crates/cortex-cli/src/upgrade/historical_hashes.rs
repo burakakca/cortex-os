@@ -1,4 +1,4 @@
-//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`) template SHA-256 tables for
+//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`) template SHA-256 tables for
 //! non-destructive `cortex upgrade` `SAFE_TEMPLATE_UPDATE` classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
@@ -247,5 +247,32 @@ pub const HISTORICAL_V371_HASHES: &[(&str, &str)] = &[
     (
         ".gemini/GEMINI.md",
         "4d1872c7ecc3e3db6a943d6c7c9b479df3496107fa444fda83f80ef3c04e2bdf",
+    ),
+];
+
+/// Static SHA-256 table of verbatim `v3.8.0` shipped templates that changed in `v3.8.1`
+/// (`skills_templates.rs:128` aligning `toolchains.lock.json` and `profiles/**` with
+/// `grants/tiers.rs` `TIER1_CORTEX_INVARIANT`) so `v3.8.0 -> v3.8.1` `cortex upgrade` / `DOC-10`
+/// classifies unmodified `v3.8.0` `cortex-workflow/SKILL.md` files as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V380_HASHES: &[(&str, &str)] = &[
+    (
+        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "2f003cbcd26ead3bc1057f8d76fab3acb9af74647f35dfe6765343edad5ca75d",
+    ),
+    (
+        ".claude/skills/cortex-workflow/SKILL.md",
+        "2f003cbcd26ead3bc1057f8d76fab3acb9af74647f35dfe6765343edad5ca75d",
+    ),
+    (
+        ".cursor/skills/cortex-workflow/SKILL.md",
+        "2f003cbcd26ead3bc1057f8d76fab3acb9af74647f35dfe6765343edad5ca75d",
+    ),
+    (
+        ".opencode/skills/cortex-workflow/SKILL.md",
+        "2f003cbcd26ead3bc1057f8d76fab3acb9af74647f35dfe6765343edad5ca75d",
+    ),
+    (
+        ".pi/skills/cortex-workflow/SKILL.md",
+        "2f003cbcd26ead3bc1057f8d76fab3acb9af74647f35dfe6765343edad5ca75d",
     ),
 ];

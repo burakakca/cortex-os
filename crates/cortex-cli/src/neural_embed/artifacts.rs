@@ -15,6 +15,7 @@
 #![forbid(unsafe_code)]
 
 use super::EmbedderResolveOptions;
+use cortex_core::fs_safe::verify_no_symlink_chain_full;
 #[cfg(feature = "embed-runtime")]
 use cortex_core::{
     read_file_verified_sha256_nofollow, verify_file_sha256_nofollow, MAX_SENTENCEPIECE_MODEL_BYTES,
@@ -22,11 +23,12 @@ use cortex_core::{
 use cortex_core::{
     Embedder, PreadTableEmbedder, SpFairseqTokenizer, CORTEX_EMBED_WEIGHTS_ENV,
 };
+use cortex_sys::uid::current_euid;
 use serde::Deserialize;
 use std::collections::BTreeMap;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -47,7 +49,30 @@ pub const WEIGHTS_FILE_TRACT: &str = "model_unfused_qint8.onnx";
 pub const TOKENIZER_FILE_PRIMARY: &str = "sentencepiece.bpe.model";
 pub const TOKENIZER_FILE_FALLBACK: &str = "tokenizer.model";
 pub const ORT_DYLIB_FILE: &str = "libonnxruntime.so";
+pub const ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64: &str = "libonnxruntime.so:linux-gnu-x86_64";
+pub const ORT_DYLIB_PIN_KEY_LINUX_GNU_ARM64: &str = "libonnxruntime.so:linux-gnu-arm64";
 pub const PREAD_WEIGHTS_FILE: &str = "word_embeddings.bin";
+
+/// Target arch-qualified Linux GNU ONNX Runtime pin key (`ADR-0007`), or `None` on non-Linux-GNU targets.
+#[inline]
+pub const fn target_ort_dylib_pin_key() -> Option<&'static str> {
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
+    {
+        Some(ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64)
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "aarch64"))]
+    {
+        Some(ORT_DYLIB_PIN_KEY_LINUX_GNU_ARM64)
+    }
+    #[cfg(not(all(
+        target_os = "linux",
+        target_env = "gnu",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    )))]
+    {
+        None
+    }
+}
 
 /// Verified in-memory model weights, parsed tokenizer, and optional verified ORT dylib path.
 pub struct VerifiedNeuralArtifacts {
@@ -130,7 +155,9 @@ pub fn resolve_model_dir(opts: &EmbedderResolveOptions) -> PathBuf {
 }
 
 /// Resolve candidate `toolchains.lock.json` path (`explicit` -> `CORTEX_TOOLCHAINS_LOCKFILE` ->
-/// `<model_dir>/toolchains.lock.json` -> `<cortex_home>/toolchains.lock.json` -> `./toolchains.lock.json`).
+/// `<model_dir>/toolchains.lock.json` -> `<cortex_home>/toolchains.lock.json`).
+///
+/// Untrusted CWD `./toolchains.lock.json` fallback is intentionally prohibited (`ADR-0007`).
 pub fn resolve_lockfile_path(
     opts: &EmbedderResolveOptions,
     model_dir: &Path,
@@ -146,30 +173,70 @@ pub fn resolve_lockfile_path(
     let candidates = [
         model_dir.join("toolchains.lock.json"),
         opts.cortex_home.join("toolchains.lock.json"),
-        PathBuf::from("toolchains.lock.json"),
     ];
     candidates
         .into_iter()
         .find(|p| fs::symlink_metadata(p).is_ok())
 }
 
+fn verify_private_dir_strict(path: &Path, euid: u32, label: &str) -> Result<(), String> {
+    verify_no_symlink_chain_full(path)?;
+    let meta = fs::symlink_metadata(path)
+        .map_err(|e| format!("cannot stat {label} `{}`: {e}", path.display()))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlink or non-directory {label} `{}`",
+            path.display()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if meta.uid() != euid || (mode & 0o077) != 0 {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: {label} `{}` must be mode 0700 owned by UID {euid} (found mode={mode:04o}, uid={})",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    Ok(())
+}
+
+fn verify_private_file_meta_strict(
+    path: &Path,
+    meta: &fs::Metadata,
+    euid: u32,
+    label: &str,
+) -> Result<(), String> {
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing symlink or non-regular {label} `{}`",
+            path.display()
+        ));
+    }
+    let mode = meta.permissions().mode() & 0o777;
+    if meta.uid() != euid || (mode & 0o077) != 0 {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: {label} `{}` must be mode 0600 owned by UID {euid} (found mode={mode:04o}, uid={})",
+            path.display(),
+            meta.uid()
+        ));
+    }
+    Ok(())
+}
+
 /// Parse pinned `multilingual-e5-small` artifact SHA-256 digests from `toolchains.lock.json`
-/// (`O_NOFOLLOW | O_NONBLOCK`, `<= 1 MiB`).
+/// (`O_NOFOLLOW | O_NONBLOCK`, full symlink-chain check, `0600` EUID-owned, `<= 1 MiB`).
 pub fn load_model_sha256_pins_nofollow(
     lockfile_path: &Path,
 ) -> Result<BTreeMap<String, String>, String> {
+    let euid = current_euid();
+    verify_no_symlink_chain_full(lockfile_path)?;
     let sym = fs::symlink_metadata(lockfile_path).map_err(|e| {
         format!(
             "cannot stat lockfile `{}`: {e}",
             lockfile_path.display()
         )
     })?;
-    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlink or non-regular lockfile `{}`",
-            lockfile_path.display()
-        ));
-    }
+    verify_private_file_meta_strict(lockfile_path, &sym, euid, "lockfile")?;
 
     let mut file = OpenOptions::new()
         .read(true)
@@ -184,12 +251,7 @@ pub fn load_model_sha256_pins_nofollow(
     let meta = file
         .metadata()
         .map_err(|e| format!("metadata failed on `{}`: {e}", lockfile_path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: lockfile `{}` is not a regular file",
-            lockfile_path.display()
-        ));
-    }
+    verify_private_file_meta_strict(lockfile_path, &meta, euid, "lockfile")?;
     if meta.len() > MAX_LOCKFILE_BYTES {
         return Err(format!(
             "lockfile `{}` exceeds {MAX_LOCKFILE_BYTES}-byte cap",
@@ -249,7 +311,22 @@ fn check_regular_file_status_nofollow(path: &Path) -> Result<bool, String> {
     }
 }
 
-#[cfg(feature = "embed-runtime")]
+fn check_private_regular_file_status_nofollow(
+    path: &Path,
+    euid: u32,
+    label: &str,
+) -> Result<bool, String> {
+    verify_no_symlink_chain_full(path)?;
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(e) => Err(format!("cannot stat `{}`: {e}", path.display())),
+        Ok(meta) => {
+            verify_private_file_meta_strict(path, &meta, euid, label)?;
+            Ok(true)
+        }
+    }
+}
+
 fn lookup_pinned_sha256<'a>(
     pins: &'a BTreeMap<String, String>,
     keys: &[&str],
@@ -274,11 +351,28 @@ fn lookup_pinned_sha256<'a>(
     ))
 }
 
+/// Look up the pinned Linux GNU ONNX Runtime `libonnxruntime.so` SHA-256 digest:
+/// checks arch-qualified key (`libonnxruntime.so:linux-gnu-{x86_64,arm64}`) FIRST,
+/// falling back to flat `libonnxruntime.so` only when the arch-qualified key is absent.
+pub fn lookup_ort_dylib_sha256<'a>(
+    pins: &'a BTreeMap<String, String>,
+    arch_key: Option<&str>,
+    lockfile_path: &Path,
+) -> Result<&'a str, String> {
+    if let Some(qualified) = arch_key {
+        lookup_pinned_sha256(pins, &[qualified, ORT_DYLIB_FILE], ORT_DYLIB_FILE, lockfile_path)
+    } else {
+        lookup_pinned_sha256(pins, &[ORT_DYLIB_FILE], ORT_DYLIB_FILE, lockfile_path)
+    }
+}
+
 /// Discover and fail-closed SHA-256-verify local neural `multilingual-e5-small` artifacts.
 pub fn discover_neural_artifacts(
     opts: &EmbedderResolveOptions,
 ) -> Result<ArtifactDiscovery, String> {
+    let euid = current_euid();
     let model_dir = resolve_model_dir(opts);
+    verify_no_symlink_chain_full(&model_dir)?;
     match fs::symlink_metadata(&model_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             return Ok(ArtifactDiscovery::Absent(format!(
@@ -292,12 +386,12 @@ pub fn discover_neural_artifacts(
                 model_dir.display()
             ));
         }
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: refusing symlink or non-directory model root `{}`",
-                    model_dir.display()
-                ));
+        Ok(_) => {
+            verify_private_dir_strict(&model_dir, euid, "model directory")?;
+            let models_root = opts.cortex_home.join("models");
+            if model_dir.starts_with(&models_root) {
+                verify_private_dir_strict(&opts.cortex_home, euid, "CORTEX_HOME")?;
+                verify_private_dir_strict(&models_root, euid, "models root")?;
             }
         }
     }
@@ -307,12 +401,14 @@ pub fn discover_neural_artifacts(
     let tok_primary = model_dir.join(TOKENIZER_FILE_PRIMARY);
     let tok_fallback = model_dir.join(TOKENIZER_FILE_FALLBACK);
 
-    let has_weights = check_regular_file_status_nofollow(&weights_path)?;
-    let has_tok_primary = check_regular_file_status_nofollow(&tok_primary)?;
+    let has_weights =
+        check_private_regular_file_status_nofollow(&weights_path, euid, "model weights")?;
+    let has_tok_primary =
+        check_private_regular_file_status_nofollow(&tok_primary, euid, "model tokenizer")?;
     let has_tok_fallback = if has_tok_primary {
         false
     } else {
-        check_regular_file_status_nofollow(&tok_fallback)?
+        check_private_regular_file_status_nofollow(&tok_fallback, euid, "model tokenizer")?
     };
     let has_tokenizer = has_tok_primary || has_tok_fallback;
 
@@ -373,14 +469,14 @@ pub fn discover_neural_artifacts(
             expected_weights_sha,
             MAX_MODEL_WEIGHTS_BYTES,
         )
-        .map_err(|e| format!("CORTEX_ERR_CHECKSUM_MISMATCH: weights `{}`: {e}", weights_path.display()))?;
+        .map_err(|e| format_verified_read_err("weights", &weights_path, &e))?;
 
         let tok_bytes = read_file_verified_sha256_nofollow(
             &tok_path,
             expected_tok_sha,
             MAX_SENTENCEPIECE_MODEL_BYTES,
         )
-        .map_err(|e| format!("CORTEX_ERR_CHECKSUM_MISMATCH: tokenizer `{}`: {e}", tok_path.display()))?;
+        .map_err(|e| format_verified_read_err("tokenizer", &tok_path, &e))?;
 
         let tokenizer = SpFairseqTokenizer::from_sentencepiece_model_bytes(&tok_bytes).map_err(|e| {
             format!(
@@ -389,7 +485,7 @@ pub fn discover_neural_artifacts(
             )
         })?;
 
-        let ort_dylib_path = resolve_verified_ort_dylib(&model_dir, &pins, &lockfile_path)?;
+        let ort_dylib_path = resolve_verified_ort_dylib(&model_dir, &pins, &lockfile_path, euid)?;
 
         Ok(ArtifactDiscovery::Ready(VerifiedNeuralArtifacts {
             weights_filename: weights_name,
@@ -403,28 +499,34 @@ pub fn discover_neural_artifacts(
 }
 
 #[cfg(feature = "embed-runtime")]
+fn format_verified_read_err(label: &str, path: &Path, err: &str) -> String {
+    if err.contains("POLICY_TAMPER_DETECTED") || err.contains("refusing symlink") {
+        format!("POLICY_TAMPER_DETECTED: {label} `{}`: {err}", path.display())
+    } else {
+        format!("CORTEX_ERR_CHECKSUM_MISMATCH: {label} `{}`: {err}", path.display())
+    }
+}
+
+#[cfg(feature = "embed-runtime")]
 fn resolve_verified_ort_dylib(
     model_dir: &Path,
     pins: &BTreeMap<String, String>,
     lockfile_path: &Path,
+    euid: u32,
 ) -> Result<Option<PathBuf>, String> {
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
         let dylib_path = model_dir.join(ORT_DYLIB_FILE);
-        if !check_regular_file_status_nofollow(&dylib_path)? {
+        if !check_private_regular_file_status_nofollow(&dylib_path, euid, "ORT dylib")? {
             return Err(format!(
                 "missing required Linux GNU ONNX Runtime library `{}`",
                 dylib_path.display()
             ));
         }
         let expected_dylib_sha =
-            lookup_pinned_sha256(pins, &[ORT_DYLIB_FILE], ORT_DYLIB_FILE, lockfile_path)?;
-        verify_file_sha256_nofollow(&dylib_path, expected_dylib_sha).map_err(|e| {
-            format!(
-                "CORTEX_ERR_CHECKSUM_MISMATCH: ORT dylib `{}`: {e}",
-                dylib_path.display()
-            )
-        })?;
+            lookup_ort_dylib_sha256(pins, target_ort_dylib_pin_key(), lockfile_path)?;
+        verify_file_sha256_nofollow(&dylib_path, expected_dylib_sha)
+            .map_err(|e| format_verified_read_err("ORT dylib", &dylib_path, &e))?;
         Ok(Some(dylib_path))
     }
     #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
@@ -433,11 +535,31 @@ fn resolve_verified_ort_dylib(
             model_dir,
             pins,
             lockfile_path,
+            euid,
             verify_file_sha256_nofollow,
             ORT_DYLIB_FILE,
         );
         Ok(None)
     }
+}
+
+pub(crate) fn has_local_neural_model_files(
+    model_dir: &Path,
+    weights_filename: &str,
+    require_ort_dylib: bool,
+) -> bool {
+    let has_weights =
+        check_regular_file_status_nofollow(&model_dir.join(weights_filename)).unwrap_or(false);
+    let has_tok = check_regular_file_status_nofollow(&model_dir.join(TOKENIZER_FILE_PRIMARY))
+        .unwrap_or(false)
+        || check_regular_file_status_nofollow(&model_dir.join(TOKENIZER_FILE_FALLBACK))
+            .unwrap_or(false);
+    let has_ort = if require_ort_dylib {
+        check_regular_file_status_nofollow(&model_dir.join(ORT_DYLIB_FILE)).unwrap_or(false)
+    } else {
+        true
+    };
+    has_weights && has_tok && has_ort
 }
 
 /// Fast, zero-I/O metadata-only probe predicting the local workspace embedder `model_id`
@@ -449,13 +571,8 @@ pub fn detect_expected_local_model_id(cortex_home: &Path) -> &'static str {
     );
     if cfg!(feature = "embed-runtime") {
         let model_dir = resolve_model_dir(&opts);
-        let weights_path = model_dir.join(target_weights_filename());
-        let has_weights = check_regular_file_status_nofollow(&weights_path).unwrap_or(false);
-        let has_tok = check_regular_file_status_nofollow(&model_dir.join(TOKENIZER_FILE_PRIMARY))
-            .unwrap_or(false)
-            || check_regular_file_status_nofollow(&model_dir.join(TOKENIZER_FILE_FALLBACK))
-                .unwrap_or(false);
-        if has_weights && has_tok {
+        let require_ort = cfg!(all(target_os = "linux", target_env = "gnu"));
+        if has_local_neural_model_files(&model_dir, target_weights_filename(), require_ort) {
             return cortex_core::active_quant_profile_id();
         }
     }

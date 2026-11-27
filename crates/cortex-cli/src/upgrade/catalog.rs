@@ -25,6 +25,7 @@ use crate::scip_runner::{EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_
 pub use crate::upgrade::ci_workflow_template::CANONICAL_CORTEX_CI_YML;
 pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
+    HISTORICAL_V380_HASHES,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -118,16 +119,24 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-/// Build the full historical template lookup table (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V371_HASHES
+    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V380_HASHES
         .iter()
         .map(|(rel_path, sha)| HistoricalTemplateRecord {
             rel_path,
-            version: "3.7.1",
+            version: "3.8.0",
             sha256: sha,
             base_content: None,
         })
+        .chain(HISTORICAL_V371_HASHES.iter().map(|(rel_path, sha)| {
+            HistoricalTemplateRecord {
+                rel_path,
+                version: "3.7.1",
+                sha256: sha,
+                base_content: None,
+            }
+        }))
         .chain(HISTORICAL_V370_HASHES.iter().map(|(rel_path, sha)| {
             HistoricalTemplateRecord {
                 rel_path,
@@ -205,6 +214,11 @@ pub fn match_historical_template(
             if h.eq_ignore_ascii_case(&lower) {
                 return Some((ver.clone(), base_opt.clone()));
             }
+        }
+    }
+    for (p, h) in HISTORICAL_V380_HASHES {
+        if *p == rel_path && *h == lower {
+            return Some(("3.8.0".to_string(), None));
         }
     }
     for (p, h) in HISTORICAL_V371_HASHES {
@@ -752,6 +766,52 @@ mod tests {
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr veto"));
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr supersede"));
         assert!(SKILL_CORTEX_DIAGNOSTICS_MD.contains("DOC-13"));
+    }
+
+    #[test]
+    fn historical_v380_workflow_skill_hashes_classify_as_safe_template_update_and_tier1_aligned() {
+        use crate::harnesses::skills_templates::SKILL_CORTEX_WORKFLOW_MD;
+
+        let extra = BTreeMap::new();
+        for rel in [
+            ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+            ".claude/skills/cortex-workflow/SKILL.md",
+            ".cursor/skills/cortex-workflow/SKILL.md",
+            ".opencode/skills/cortex-workflow/SKILL.md",
+            ".pi/skills/cortex-workflow/SKILL.md",
+        ] {
+            let (_, v380_sha) = HISTORICAL_V380_HASHES
+                .iter()
+                .find(|(p, _)| *p == rel)
+                .unwrap_or_else(|| panic!("missing HISTORICAL_V380_HASHES entry for {rel}"));
+            let matched = match_historical_template(rel, v380_sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed {rel}"));
+            assert_eq!(matched.0, "3.8.0");
+            assert!(
+                historical_template_records()
+                    .iter()
+                    .any(|r| r.rel_path == rel && r.version == "3.8.0" && r.sha256 == *v380_sha)
+            );
+        }
+
+        // Current v3.8.1 SKILL_CORTEX_WORKFLOW_MD must differ from v3.8.0 and place
+        // `toolchains.lock.json` + `profiles/**` under TIER1_CORTEX_INVARIANT (NOT TIER2_GRANTABLE).
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_WORKFLOW_MD.as_bytes()),
+            "2f003cbcd26ead3bc1057f8d76fab3acb9af74647f35dfe6765343edad5ca75d"
+        );
+        let tier1_line = SKILL_CORTEX_WORKFLOW_MD
+            .lines()
+            .find(|l| l.contains("TIER1_CORTEX_INVARIANT"))
+            .expect("TIER1_CORTEX_INVARIANT line");
+        let tier2_line = SKILL_CORTEX_WORKFLOW_MD
+            .lines()
+            .find(|l| l.contains("TIER2_GRANTABLE"))
+            .expect("TIER2_GRANTABLE line");
+        assert!(tier1_line.contains("toolchains.lock.json"));
+        assert!(tier1_line.contains("profiles/**"));
+        assert!(!tier2_line.contains("toolchains.lock.json"));
+        assert!(!tier2_line.contains("profiles/**"));
     }
 
     #[test]
