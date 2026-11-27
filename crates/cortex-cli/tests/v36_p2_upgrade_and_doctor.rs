@@ -1391,11 +1391,12 @@ fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback
     run_git(&["add", "-A"]);
     run_git(&["commit", "-m", "chore: seed v3.7.0 workspace"]);
 
-    // 1. Plan upgrade with real v3.7.1 catalog (no catalog_override): `plugin.json` is SAFE_TEMPLATE_UPDATE.
+    // 1. Plan upgrade with live current catalog (no catalog_override): `plugin.json` is SAFE_TEMPLATE_UPDATE.
+    let current_ver = env!("CARGO_PKG_VERSION");
     let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
     opts.skip_db = true;
-    let plan = plan_upgrade(&opts).expect("plan v3.7.0 -> v3.7.1");
-    assert_eq!(plan.to_version, "3.7.1");
+    let plan = plan_upgrade(&opts).expect("plan v3.7.0 -> current");
+    assert_eq!(plan.to_version, current_ver);
     assert!(
         plan.entries.iter().any(|e| {
             e.path == ".agents/plugins/cortex-os/plugin.json"
@@ -1408,7 +1409,7 @@ fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback
     // 2. Apply upgrade: backups & staging MUST live under `$CORTEX_HOME/upgrades/<ws_stem>/`
     //    and ZERO `.cortex/backups` or `.cortex/upgrade-staging` may be created inside the repo.
     let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty"))
-        .expect("apply v3.7.1 upgrade");
+        .expect("apply upgrade to current version");
     let expected_state_dir = resolve_upgrade_state_dir(&ch, &ws);
     let expected_backups_dir = resolve_upgrade_backups_dir(&ch, &ws);
     let expected_staging_dir = resolve_upgrade_staging_dir(&ch, &ws);
@@ -1430,25 +1431,28 @@ fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback
         0o700
     );
 
-    // Verify plugin.json upgraded to "3.7.1".
+    // Verify plugin.json upgraded to current `CARGO_PKG_VERSION`.
     let upgraded_plugin = fs::read_to_string(ws.join(".agents/plugins/cortex-os/plugin.json")).unwrap();
-    assert!(upgraded_plugin.contains("\"version\": \"3.7.1\""));
+    assert!(
+        upgraded_plugin.contains(&format!("\"version\": \"{current_ver}\"")),
+        "upgraded plugin.json must carry version {current_ver}, got: {upgraded_plugin}"
+    );
 
     // 3. Verify EVERY up-to-date entry (including unchanged `profiles/.srt-settings.json` and
-    //    `_genesis/constitution.yaml`) advanced `managed_version` to `"3.7.1"` and DOC-10 is `ok`!
+    //    `_genesis/constitution.yaml`) advanced `managed_version` to `current_ver` and DOC-10 is `ok`!
     let next_manifest = load_manifest_nofollow(&ws).unwrap().unwrap();
-    assert_eq!(next_manifest.cortex_version, "3.7.1");
-    assert_eq!(next_manifest.min_managed_version(), "3.7.1");
+    assert_eq!(next_manifest.cortex_version, current_ver);
+    assert_eq!(next_manifest.min_managed_version(), current_ver);
     for (rel, entry) in &next_manifest.entries {
         assert_eq!(
-            entry.managed_version, "3.7.1",
-            "unchanged up-to-date entry `{rel}` must converge to 3.7.1"
+            entry.managed_version, current_ver,
+            "unchanged up-to-date entry `{rel}` must converge to {current_ver}"
         );
     }
     let drift = summarize_workspace_drift_with_cortex_home(&ws, Some(&ch), None);
     assert!(
-        matches!(drift, WorkspaceDriftStatus::UpToDate { ref version, .. } if version == "3.7.1"),
-        "expected UpToDate(3.7.1), got {drift:?}"
+        matches!(drift, WorkspaceDriftStatus::UpToDate { ref version, .. } if version == current_ver),
+        "expected UpToDate({current_ver}), got {drift:?}"
     );
     let mut doc_fail = None;
     let doc10 = cortex_cli::doctor::upgrade_checks::run_doc10_template_drift_check_with_cortex_home(
@@ -1463,7 +1467,7 @@ fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback
 
     // 4. Commit upgraded files -> `stop_gate` MUST report 0 Tier-1 violations (no untracked `.cortex/**`!).
     run_git(&["add", "-A"]);
-    run_git(&["commit", "-m", "chore(cortex): upgrade managed templates to v3.7.1"]);
+    run_git(&["commit", "-m", &format!("chore(cortex): upgrade managed templates to v{current_ver}")]);
     let (violations, details) = snapshot_working_tree_tier1_violation_details(&ws, Some(&fake_home));
     assert_eq!(
         violations, 0,

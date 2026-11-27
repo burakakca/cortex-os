@@ -69,7 +69,9 @@ mod tests {
     #[test]
     fn version_ssot_and_schema_contract_parity() {
         let pkg_ver = env!("CARGO_PKG_VERSION");
-        assert_eq!(pkg_ver, "3.7.1");
+        let parsed = crate::upgrade::parse_semver(pkg_ver)
+            .unwrap_or_else(|| panic!("CARGO_PKG_VERSION `{pkg_ver}` must be valid SemVer"));
+        assert!(parsed.0 >= 3, "unexpected major version: {pkg_ver}");
         assert_eq!(CORTEX_CLI_VERSION, pkg_ver);
 
         // Axis 1: Product & binary SemVer SSOT (`Cargo.toml` -> `env!("CARGO_PKG_VERSION")`)

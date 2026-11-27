@@ -658,7 +658,18 @@ fn version_two_axis_ssot_core_and_sarif_driver_parity() {
     use cortex_core::{CORTEX_SCHEMA_VERSION, CORTEX_VERSION, build_tier1_sarif_log};
 
     assert_eq!(CORTEX_VERSION, env!("CARGO_PKG_VERSION"));
-    assert_eq!(CORTEX_VERSION, "3.7.1");
+    let semver_parts: Vec<&str> = CORTEX_VERSION.split('.').collect();
+    assert_eq!(
+        semver_parts.len(),
+        3,
+        "CORTEX_VERSION must be MAJOR.MINOR.PATCH, got `{CORTEX_VERSION}`"
+    );
+    assert!(
+        semver_parts
+            .iter()
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit())),
+        "CORTEX_VERSION components must be ASCII digits, got `{CORTEX_VERSION}`"
+    );
     assert_eq!(
         CORTEX_SCHEMA_VERSION, "3.4.0-FINAL",
         "storage & wire schema contract must be at 3.4.0-FINAL (Migration v4)"
