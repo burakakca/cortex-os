@@ -671,8 +671,8 @@ fn version_two_axis_ssot_core_and_sarif_driver_parity() {
         "CORTEX_VERSION components must be ASCII digits, got `{CORTEX_VERSION}`"
     );
     assert_eq!(
-        CORTEX_SCHEMA_VERSION, "3.4.0-FINAL",
-        "storage & wire schema contract must be at 3.4.0-FINAL (Migration v4)"
+        CORTEX_SCHEMA_VERSION, "3.5.0-FINAL",
+        "storage & wire schema contract must be at 3.5.0-FINAL (Migration v5)"
     );
 
     let sarif = build_tier1_sarif_log("cortex-ci-check", &[], &[]);

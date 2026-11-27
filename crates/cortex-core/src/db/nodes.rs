@@ -46,7 +46,7 @@ pub enum ApprovalAttestation {
     },
 }
 
-fn attestation_err(msg: impl Into<String>) -> rusqlite::Error {
+pub(crate) fn attestation_err(msg: impl Into<String>) -> rusqlite::Error {
     rusqlite::Error::SqliteFailure(
         rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
         Some(msg.into()),
@@ -66,7 +66,7 @@ fn validate_non_empty_attestation_field<'a>(
     Ok(trimmed)
 }
 
-fn resolve_attestation_approval_rows(
+pub(crate) fn resolve_attestation_approval_rows(
     epistemic: EpistemicStatus,
     attestation: &ApprovalAttestation,
 ) -> rusqlite::Result<Vec<(String, &'static str, String)>> {
@@ -547,6 +547,35 @@ pub fn search_revoked_decisions_relevant(
     Ok(hits)
 }
 
+/// Record a namespace-scoped `PENDING` HITL mutation request with Schema v5 supersession and
+/// related-candidate metadata in `pending_hitl_mutations` (`ADR-0009` §3).
+#[allow(clippy::too_many_arguments)]
+pub fn request_hitl_mutation_for_namespace_v5(
+    conn: &Connection,
+    mutation_id: &str,
+    target_namespace: &str,
+    target_uid: &str,
+    target_rev_seq: i64,
+    action: HitlAction,
+    actor: &str,
+    reason: &str,
+    created_at: &str,
+    supersedes_uid: Option<&str>,
+    related_candidates_json: Option<&str>,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO pending_hitl_mutations (
+            mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
+            status, actor, reason, created_at, supersedes_uid, related_candidates_json
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6, ?7, ?8, ?9, ?10)",
+        params![
+            mutation_id, target_namespace, target_uid, target_rev_seq, action.as_str(),
+            actor, reason, created_at, supersedes_uid, related_candidates_json,
+        ],
+    )?;
+    Ok(())
+}
+
 /// Record a namespace-scoped `PENDING` HITL mutation request in `pending_hitl_mutations` (`C4`).
 #[allow(clippy::too_many_arguments)]
 pub fn request_hitl_mutation_for_namespace(
@@ -560,23 +589,10 @@ pub fn request_hitl_mutation_for_namespace(
     reason: &str,
     created_at: &str,
 ) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO pending_hitl_mutations (
-            mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
-            status, actor, reason, created_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6, ?7, ?8)",
-        params![
-            mutation_id,
-            target_namespace,
-            target_uid,
-            target_rev_seq,
-            action.as_str(),
-            actor,
-            reason,
-            created_at,
-        ],
-    )?;
-    Ok(())
+    request_hitl_mutation_for_namespace_v5(
+        conn, mutation_id, target_namespace, target_uid, target_rev_seq, action, actor, reason,
+        created_at, None, None,
+    )
 }
 
 /// Check via indexed `(target_namespace, target_uid, status)` lookup whether a `PENDING` HITL
@@ -698,6 +714,8 @@ pub struct PendingHitlMutationRow {
     pub reason: String,
     pub created_at: String,
     pub resolved_at: Option<String>,
+    pub supersedes_uid: Option<String>,
+    pub related_candidates_json: Option<String>,
 }
 
 fn map_pending_hitl_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingHitlMutationRow> {
@@ -712,13 +730,15 @@ fn map_pending_hitl_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingHitl
         reason: row.get(7)?,
         created_at: row.get(8)?,
         resolved_at: row.get(9)?,
+        supersedes_uid: row.get(10)?,
+        related_candidates_json: row.get(11)?,
     })
 }
 
 pub fn get_hitl_mutation_row(conn: &Connection, mutation_id: &str) -> rusqlite::Result<Option<PendingHitlMutationRow>> {
     conn.query_row(
         "SELECT mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
-                status, actor, reason, created_at, resolved_at
+                status, actor, reason, created_at, resolved_at, supersedes_uid, related_candidates_json
          FROM pending_hitl_mutations WHERE mutation_id = ?1",
         params![mutation_id],
         map_pending_hitl_row,
@@ -732,7 +752,7 @@ pub fn list_pending_hitl_mutations(conn: &Connection, limit: usize) -> rusqlite:
     }
     let mut stmt = conn.prepare(
         "SELECT mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
-                status, actor, reason, created_at, resolved_at
+                status, actor, reason, created_at, resolved_at, supersedes_uid, related_candidates_json
          FROM pending_hitl_mutations WHERE status = 'PENDING'
          ORDER BY created_at ASC, mutation_id ASC LIMIT ?1",
     )?;
@@ -783,7 +803,8 @@ pub fn deprecate_node(conn: &Connection, uid: &str, new_valid_from: &str, reason
     deprecate_node_in_namespace(conn, &ns, uid, new_valid_from, reason)
 }
 
-/// Promote a `PROVISIONAL` node strictly scoped by `(namespace, uid)` to `HUMAN_VERIFIED` (`C4`).
+/// Promote a `PROVISIONAL` node strictly scoped by `(namespace, uid)` to `HUMAN_VERIFIED` via
+/// the unified atomic `db::promote_tx` contract (`ADR-0009` §3, `C4`).
 pub fn promote_provisional_teach_rule_in_namespace(
     conn: &Connection,
     namespace: &str,
@@ -791,28 +812,35 @@ pub fn promote_provisional_teach_rule_in_namespace(
     new_valid_from: &str,
     reason: &str,
 ) -> rusqlite::Result<NodeRecord> {
-    let approved_exists: bool = conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1 FROM nodes n
-            JOIN pending_hitl_mutations m ON m.target_namespace = n.namespace AND m.target_uid = n.uid AND m.target_rev_seq = n.rev_seq
-            WHERE n.namespace = ?1 AND n.uid = ?2 AND n.epistemic_status = 'PROVISIONAL'
-              AND m.status = 'APPROVED' AND m.requested_action = 'PROMOTE_TEACH_RULE'
-        )",
-        params![namespace, uid],
-        |r| r.get(0),
-    )?;
-    if !approved_exists {
+    let mutation_id: Option<String> = conn
+        .query_row(
+            "SELECT m.mutation_id FROM nodes n
+             JOIN pending_hitl_mutations m
+               ON m.target_namespace = n.namespace AND m.target_uid = n.uid AND m.target_rev_seq = n.rev_seq
+             WHERE n.namespace = ?1 AND n.uid = ?2 AND n.epistemic_status = 'PROVISIONAL'
+               AND m.status = 'APPROVED' AND m.requested_action = 'PROMOTE_TEACH_RULE'
+             ORDER BY m.resolved_at DESC, m.mutation_id DESC LIMIT 1",
+            params![namespace, uid],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(mid) = mutation_id else {
         return Err(attestation_err("HITL_APPROVAL_REQUIRED: missing APPROVED PROMOTE_TEACH_RULE"));
-    }
-    let updated = conn.execute(
-        "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', valid_from = ?3, change_reason = ?4, updated_at = ?3
-         WHERE namespace = ?1 AND uid = ?2",
-        params![namespace, uid, new_valid_from, reason],
+    };
+    let outcome = crate::db::promote_tx::promote_teach_rule_atomic(
+        conn,
+        &crate::db::promote_tx::PromoteTeachRuleRequest {
+            namespace,
+            mutation_id: &mid,
+            supersedes_override: None,
+            target_sensitivity: None,
+            reason,
+            now_iso: new_valid_from,
+            attestation: None,
+            allow_pre_approved: true,
+        },
     )?;
-    if updated == 0 {
-        return Err(rusqlite::Error::QueryReturnedNoRows);
-    }
-    get_node_by_namespace_and_uid(conn, namespace, uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    Ok(outcome.promoted_node)
 }
 
 pub fn promote_provisional_teach_rule(conn: &Connection, uid: &str, new_valid_from: &str, reason: &str) -> rusqlite::Result<NodeRecord> {

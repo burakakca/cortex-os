@@ -1,12 +1,12 @@
 //! Frozen SQLite schemas (`cortex.sqlite` & `cortex_code.sqlite`), PRAGMA hooks, and domain models.
-//! Matches CORTEX-OS `v3.4.0-FINAL` (Migration v4, `ADR-0005` §1) with `(namespace, uid)` isolation.
+//! Matches CORTEX-OS `v3.5.0-FINAL` (Migration v5, `ADR-0009`) with `(namespace, uid)` isolation.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-pub const CORTEX_SCHEMA_VERSION: &str = "3.4.0-FINAL";
-pub const CORTEX_SCHEMA_USER_VERSION: i32 = 4;
+pub const CORTEX_SCHEMA_VERSION: &str = "3.5.0-FINAL";
+pub const CORTEX_SCHEMA_USER_VERSION: i32 = 5;
 
 /// Mandatory per-connection SQLite PRAGMA hook (§4.2).
 /// Must run on EVERY connection acquired from the pool.
@@ -71,7 +71,9 @@ CREATE TABLE IF NOT EXISTS pending_hitl_mutations (
     actor TEXT NOT NULL,
     reason TEXT NOT NULL,
     created_at TEXT NOT NULL,
-    resolved_at TEXT
+    resolved_at TEXT,
+    supersedes_uid TEXT,
+    related_candidates_json TEXT
 );
 
 CREATE INDEX IF NOT EXISTS idx_hitl_lookup
@@ -219,6 +221,15 @@ BEGIN
             AND m.target_rev_seq = OLD.rev_seq
             AND m.status = 'APPROVED'
             AND m.requested_action = 'DEPRECATE'
+      )
+      AND NOT (
+          OLD.epistemic_status = 'HUMAN_VERIFIED' AND OLD.stage_status = 'ACTIVE'
+          AND EXISTS (
+              SELECT 1 FROM pending_hitl_mutations m
+              WHERE m.target_namespace = OLD.namespace AND m.supersedes_uid = OLD.uid
+                AND m.target_uid != OLD.uid AND m.status = 'APPROVED'
+                AND m.requested_action = 'PROMOTE_TEACH_RULE'
+          )
       );
 
     SELECT RAISE(ABORT, 'HITL_APPROVAL_REQUIRED')

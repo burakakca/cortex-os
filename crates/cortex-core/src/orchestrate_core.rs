@@ -405,28 +405,6 @@ pub fn corroborate_and_promote_provisional_node(
         .map_err(OrchestrateCoreError::from)
 }
 
-/// Reinforce an active `HUMAN_VERIFIED`/`CONSTITUTIONAL` node's `PagedAtomicCounter` ONLY when
-/// `actor_origin_trace_id == None` (subagents carrying `origin_trace_id` are rejected).
-pub fn corroborate_reinforce_node_counter(
-    engine: &CortexEngine,
-    actor_origin_trace_id: Option<&str>,
-    target_uid: &str,
-) -> Result<u64, OrchestrateCoreError> {
-    verify_non_self_corroboration(actor_origin_trace_id, target_uid)?;
-    let conn = engine.cortex_pool().acquire()?;
-    let node = db::get_node_by_uid(&conn, target_uid)?.ok_or_else(|| {
-        OrchestrateCoreError::Storage(format!("node `{target_uid}` does not exist"))
-    })?;
-    if node.epistemic_status == EpistemicStatus::Provisional {
-        return Err(OrchestrateCoreError::SelfCorroborationForbidden {
-            reason: format!(
-                "PROVISIONAL node `{target_uid}` cannot be reinforced prior to human PROMOTE_TEACH_RULE approval"
-            ),
-        });
-    }
-    Ok(u64::from(engine.rcu().counters().increment(node.rowid_id)))
-}
-
 // ============================================================================
 // Protected Tamper Pathspecs, Ignored `.env*` Baseline & `GIT_INDEX_FILE` Snapshot
 // ============================================================================

@@ -4,7 +4,54 @@
 #![forbid(unsafe_code)]
 
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
+
+/// Normalize arbitrary Unicode text into a language-agnostic canonical lowercase form:
+/// 1. Pure-Rust Unicode NFC composition (`I + \u{0307} -> İ`, common Latin/diacritic NFD -> NFC),
+/// 2. Standard Unicode `.to_lowercase()` without Turkish `'I' -> 'ı'` corruption, normalizing
+///    `'İ'` (`U+0130`) and `'i' + '\u{0307}'` cleanly to `'i'`, and
+/// 3. Collapsing Unicode whitespace runs into single ASCII spaces (trimming leading/trailing space).
+pub fn normalize_unicode_lower(input: &str) -> String {
+    let nfc = if input.is_ascii() {
+        Cow::Borrowed(input)
+    } else {
+        Cow::Owned(crate::grants::normalize_unicode_nfc_segment(input))
+    };
+    let mut out = String::with_capacity(nfc.len());
+    let mut pending_space = false;
+    let mut prev_was_i = false;
+    for ch in nfc.chars() {
+        if ch.is_whitespace() {
+            if !out.is_empty() {
+                pending_space = true;
+            }
+            prev_was_i = false;
+            continue;
+        }
+        if ch == '\u{0307}' && prev_was_i {
+            prev_was_i = false;
+            continue;
+        }
+        if pending_space {
+            out.push(' ');
+            pending_space = false;
+        }
+        if ch == '\u{0130}' {
+            out.push('i');
+            prev_was_i = true;
+            continue;
+        }
+        for lc in ch.to_lowercase() {
+            if lc == '\u{0307}' && prev_was_i {
+                continue;
+            }
+            out.push(lc);
+            prev_was_i = lc == 'i';
+        }
+    }
+    out
+}
 
 /// Return the longest valid UTF-8 prefix of `s` whose byte length is `<= max_bytes`.
 #[inline]
@@ -247,5 +294,39 @@ mod tests {
         assert!(is_http_tchar(b'-'));
         assert!(!is_http_tchar(b' '));
         assert!(!is_http_tchar(b':'));
+    }
+
+    #[test]
+    fn normalize_unicode_lower_preserves_ascii_i_handles_nfd_and_collapses_whitespace() {
+        assert_eq!(normalize_unicode_lower("PII"), "pii");
+        assert_eq!(normalize_unicode_lower("SQLite"), "sqlite");
+        assert_eq!(normalize_unicode_lower("OIDC"), "oidc");
+        assert_eq!(normalize_unicode_lower("IAM"), "iam");
+        assert_eq!(normalize_unicode_lower("CI/CD"), "ci/cd");
+        assert!(!normalize_unicode_lower("PII SQLite OIDC IAM CI/CD").contains('ı'));
+
+        // NFD `I + U+0307` and precomposed `İ` (`U+0130`) normalize identically without stray U+0307.
+        assert_eq!(normalize_unicode_lower("I\u{0307}"), "i");
+        assert_eq!(normalize_unicode_lower("\u{0130}"), "i");
+        assert_eq!(normalize_unicode_lower("i\u{0307}"), "i");
+        assert_eq!(
+            normalize_unicode_lower("I\u{0307}stanbul"),
+            normalize_unicode_lower("İstanbul")
+        );
+        assert_eq!(normalize_unicode_lower("I\u{0307}ptal"), "iptal");
+
+        // Common NFD diacritics compose to NFC and lowercase cleanly; dotless lowercase `ı` stays `ı`.
+        assert_eq!(normalize_unicode_lower("CAFE\u{0301}"), "café");
+        assert_eq!(normalize_unicode_lower("O\u{0308}nbellek"), "önbellek");
+        assert_eq!(normalize_unicode_lower("S\u{0327}ema"), "şema");
+        assert_eq!(normalize_unicode_lower("yazılım"), "yazılım");
+
+        // Whitespace collapsing and multilingual scripts.
+        assert_eq!(
+            normalize_unicode_lower("  Never\tuse\n  RAW   SQL  "),
+            "never use raw sql"
+        );
+        assert_eq!(normalize_unicode_lower("   \t\n  "), "");
+        assert_eq!(normalize_unicode_lower("日本語 と 한국어"), "日本語 と 한국어");
     }
 }

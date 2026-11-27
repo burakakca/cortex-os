@@ -8,9 +8,12 @@ pub mod code_search;
 pub mod edges_ops;
 pub mod events_store;
 pub mod maintenance;
+pub mod migration_v5;
 pub mod migrations;
 pub mod nodes;
+pub mod promote_tx;
 pub mod runtime_guard;
+pub mod shadow_ops;
 
 pub use code_migrations::migrate_code_db_namespace_isolation;
 pub use code_search::{
@@ -33,6 +36,7 @@ pub use maintenance::{
     GcMaintenanceReport, batch_insert_nodes_immediate, batch_insert_nodes_immediate_attested,
     run_cortex_gc,
 };
+pub use migration_v5::{backup_sqlite_pre_v5, restore_pre_v5_backup};
 pub use migrations::{
     HitlApprovalRecord, MIGRATION_001_HITL_APPROVALS_DDL,
     MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL, MIGRATION_004_V4_TRIGGERS_AND_INDEXES_DDL,
@@ -49,13 +53,22 @@ pub use nodes::{
     insert_node_attested, list_active_recall_nodes, list_nodes_since_wal_seq,
     list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,
     promote_provisional_teach_rule_in_namespace, read_cortex_meta, reject_hitl_mutation,
-    request_hitl_mutation, request_hitl_mutation_for_namespace, search_revoked_decisions_relevant,
-    set_snapshot_epoch,
+    request_hitl_mutation, request_hitl_mutation_for_namespace,
+    request_hitl_mutation_for_namespace_v5, search_revoked_decisions_relevant, set_snapshot_epoch,
+};
+pub use promote_tx::{
+    PromoteTeachRuleOutcome, PromoteTeachRuleRequest, apply_promotion_outcome_to_rcu,
+    promote_teach_rule_atomic, promote_teach_rule_in_tx, validate_supersedes_target_in_namespace,
 };
 pub use runtime_guard::{
     RuntimeCapabilityTier, ScopedRuntimeCapabilityGuard, effective_runtime_capability,
     enforce_ml_model_load_allowed, enforce_sqlite_open_allowed, enter_scoped_runtime_capability,
     process_runtime_capability, set_process_runtime_capability,
+};
+pub use shadow_ops::{
+    ShadowCandidateRow, ShadowUpsertInput, ShadowUpsertOutcome, decode_embedding_q8,
+    encode_embedding_q8, list_shadow_candidates, prune_expired_shadow_candidates,
+    upsert_or_corroborate_shadow_candidate,
 };
 
 use crate::schema::{
@@ -263,6 +276,7 @@ impl SqlitePool {
                 params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
             )?;
             conn.execute_batch(CORTEX_SQLITE_DDL)?;
+            conn.execute_batch(crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL)?;
             migrations::run_cortex_migrations_fresh(conn)?;
         } else {
             let has_nodes: bool = conn.query_row(
@@ -272,6 +286,7 @@ impl SqlitePool {
             )?;
             if !has_nodes {
                 conn.execute_batch(CORTEX_SQLITE_DDL)?;
+                conn.execute_batch(crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL)?;
             }
             conn.execute_batch(
                 "CREATE TABLE IF NOT EXISTS cortex_meta (
@@ -291,8 +306,9 @@ impl SqlitePool {
                 params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
             )?;
             run_cortex_migrations(conn)?;
-            // Ensure any additive tables (e.g. `outbox_queue`, `transcript_watermarks`) exist.
+            // Ensure any additive tables (e.g. `outbox_queue`, `transcript_watermarks`, `shadow_rule_candidates`) exist.
             conn.execute_batch(CORTEX_SQLITE_DDL)?;
+            conn.execute_batch(crate::schema_v5::SHADOW_RULE_CANDIDATES_DDL)?;
         }
         Ok(())
     }

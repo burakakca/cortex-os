@@ -656,9 +656,6 @@ pub fn execute_hybrid_recall_for_paths(
         } else {
             used_tokens = used_tokens.saturating_add(est_tokens);
         }
-        if let Some(live) = snap.find_live_node_in_namespace(req.namespace, &hit.uid) {
-            rcu.counters().increment(live.rowid_id);
-        }
         active_hits.push(hit);
     }
 

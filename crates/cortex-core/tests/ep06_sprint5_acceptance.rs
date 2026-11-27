@@ -3,8 +3,8 @@
 //! Validates:
 //! - Pure-Rust FIPS 180-4 `SHA-256` + constant-time pin check (`REPLACE_WITH_SHA256_*` fail-closed),
 //! - `AC-06.1`: Subagent `origin_trace_id` `PROVISIONAL` + `local_only` storage quarantine &
-//!   strict non-self-corroboration across `insert_node`, `ingest_ugate_sentence`,
-//!   `corroborate_reinforce_node_counter`, and `corroborate_and_promote_provisional_node`,
+//!   strict non-self-corroboration across `insert_node`, `ingest_ugate_sentence` (`ShadowStage`),
+//!   `verify_non_self_corroboration`, and `corroborate_and_promote_provisional_node`,
 //! - `AC-06.2` & `QA-Gate §5`: Temporary `GIT_INDEX_FILE` worktree snapshot (zero mutation of
 //!   `.git/index`, `-c core.quotePath=false` + `-z` NUL-delimited Turkish/non-ASCII path safety),
 //!   pre-attempt `.gitignore`d `.env.local` baseline (`0` false positives when unchanged, `EXIT 78`
@@ -20,10 +20,10 @@ use cortex_core::{
     IngestOrigin, NewNode, NodeType, ORCHESTRATE_EXIT_HITL_BYPASS_REVIEW,
     ORCHESTRATE_EXIT_NEEDS_HUMAN, ORCHESTRATE_EXIT_OK, ORCHESTRATE_EXIT_TAMPER,
     OrchestrateCircuitBreaker, OrchestrateCoreError, OrchestrateLoopState, RecallRequest,
-    Reversibility, Sensitivity, StageStatus, SubagentCandidateRequest, UGateRoute,
-    capture_ignored_protected_baseline, corroborate_and_promote_provisional_node,
-    corroborate_reinforce_node_counter, evaluate_pr_benchmark_file_nofollow,
-    evaluate_worktree_snapshot_guards, sha256_hex, stage_subagent_provisional_candidate,
+    Reversibility, Sensitivity, ShadowUpsertOutcome, StageStatus, SubagentCandidateRequest,
+    UGateV2Decision, capture_ignored_protected_baseline, corroborate_and_promote_provisional_node,
+    evaluate_pr_benchmark_file_nofollow, evaluate_worktree_snapshot_guards, sha256_hex,
+    stage_subagent_provisional_candidate, verify_non_self_corroboration,
     verify_sha256_hex_constant_time,
 };
 use std::fs;
@@ -184,16 +184,40 @@ fn ac_06_1_subagent_origin_trace_id_quarantine_and_non_self_corroboration() {
         );
     }
 
-    // 2. Seed a genuine `HUMAN_VERIFIED` rule by human operator (`human_decide`), then verify
-    //    subagent U-Gate `ReinforceOnly` (`origin_trace_id: Some(...)`) CANNOT increment its counter,
-    //    and subagent `corroborate_reinforce_node_counter` returns `SelfCorroborationForbidden`!
+    // 2. Seed a genuine `HUMAN_VERIFIED` rule, then verify `AC-06.1` + `ADR-0008`/`ADR-0009`:
+    //    - `verify_non_self_corroboration` rejects any subagent `origin_trace_id.is_some()`,
+    //    - `recall_context` and passive `ingest_ugate_sentence` perform ZERO `PagedAtomicCounter`
+    //      increments and ZERO `outbox_queue` writes,
+    //    - subagent `ShadowStage` returns `SubagentQuarantined` (0 shadow writes / 0 hit_count bump).
+    struct Sprint5MockNeuralE5;
+    impl cortex_core::Embedder for Sprint5MockNeuralE5 {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+        fn model_id(&self) -> &str {
+            cortex_core::MODEL_ID_CANDLE_F16
+        }
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            let mut v = vec![0.0f32; cortex_core::E5_HIDDEN_SIZE];
+            let start = if query.to_ascii_lowercase().contains("redis") { 0 } else { 48 };
+            let val = 1.0f32 / 48.0f32.sqrt();
+            for item in v.iter_mut().skip(start).take(48) {
+                *item = val;
+            }
+            v
+        }
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            self.embed_query(&format!("{title} {body}"))
+        }
+    }
+
     let verified = engine
         .human_decide_attested(
             &HumanDecideRequest {
                 uid_opt: Some("DEC-REDIS-LOCK"),
                 node_type: NodeType::Decision,
-                title: "Settlement Idempotency Cache",
-                body: "Oturum belirteçleri Redis önbelleğinde 5 sn zaman aşımıyla saklanır.",
+                title: "Session Cache Policy",
+                body: "Session tokens are stored in Redis cache with 5000 ms timeout.",
                 reversibility: Reversibility::TwoWayDoor,
                 sensitivity: Some(Sensitivity::Shareable),
                 namespace: ns,
@@ -205,70 +229,53 @@ fn ac_06_1_subagent_origin_trace_id_quarantine_and_non_self_corroboration() {
             },
         )
         .expect("seed human decision");
-    let baseline_counter = engine.rcu().counters().get(verified.rowid_id);
+    assert_eq!(engine.rcu().counters().get(verified.rowid_id), 0);
 
-    let subagent_reinforce = engine
+    // Deterministic engine fails closed on passive ingest (`0` writes, `0` counter increments).
+    let det_fail_closed = engine
         .ingest_ugate_sentence(
             ns,
-            "Oturum belirteçleri rediste 5000 ms zaman aşımıyla tutulur.",
-            Some("tr-TR"),
+            "Session tokens are cached in Redis with 5000 ms timeout.",
+            "sess-sub",
             IngestOrigin::AutoIngestHook,
-            Sensitivity::Public,
             Some("subagent-trace-beta-02"),
             "2026-11-15T18:02:00Z",
         )
-        .expect("subagent paraphrase ingest");
-    assert!(matches!(
-        subagent_reinforce.route,
-        UGateRoute::ReinforceOnly { .. }
-    ));
+        .expect("deterministic fail-closed ingest");
     assert_eq!(
-        engine.rcu().counters().get(verified.rowid_id),
-        baseline_counter,
-        "subagent origin_trace_id MUST NOT self-reinforce PagedAtomicCounter!"
+        det_fail_closed.decision,
+        UGateV2Decision::DropNoise { reason: "neural_e5_unavailable", rule_score: 0.0 }
     );
+    assert_eq!(engine.rcu().counters().get(verified.rowid_id), 0);
 
-    let err_reinforce = corroborate_reinforce_node_counter(
-        &engine,
-        Some("subagent-trace-gamma-03"),
-        "DEC-REDIS-LOCK",
-    )
-    .expect_err("subagent counter corroboration must fail");
-    assert!(matches!(
-        err_reinforce,
-        OrchestrateCoreError::SelfCorroborationForbidden { .. }
-    ));
+    // Explicit `verify_non_self_corroboration` blocks subagent traces.
+    let err_self = verify_non_self_corroboration(Some("subagent-trace-gamma-03"), "DEC-REDIS-LOCK")
+        .expect_err("subagent self-corroboration must fail");
+    assert!(matches!(err_self, OrchestrateCoreError::SelfCorroborationForbidden { .. }));
 
-    // Human operator (`actor_origin_trace_id: None`) CAN reinforce!
-    let bumped = corroborate_reinforce_node_counter(&engine, None, "DEC-REDIS-LOCK")
-        .expect("human counter corroboration succeeds");
-    assert_eq!(bumped, u64::from(baseline_counter) + 1);
-
-    // 3. Subagent `NoveltyQueue` event with `Sensitivity::Public` is clamped to `local_only` in `outbox_queue`.
-    let subagent_novel = engine
+    // 3. Under neural E5, subagent `ShadowStage` is quarantined (`AC-06.1`) with 0 shadow/outbox writes!
+    let neural_engine =
+        CortexEngine::open_in_memory_with_embedder(std::sync::Arc::new(Sprint5MockNeuralE5))
+            .expect("open mock neural engine");
+    neural_engine.set_decision_head(cortex_core::DecisionHead::v2_alpha_bootstrap());
+    let subagent_novel = neural_engine
         .ingest_ugate_sentence(
             ns,
-            "Kafka tüketici gruplarında dead-letter kuyruğu imzalanmadan işlenmemelidir.",
-            Some("tr"),
+            "Kafka consumer dead-letter topics must verify signatures before processing.",
+            "sess-sub-04",
             IngestOrigin::AutoIngestHook,
-            Sensitivity::Public,
             Some("subagent-trace-novel-04"),
             "2026-11-15T18:03:00Z",
         )
-        .expect("subagent novel ingest");
-    if let Some(oid) = subagent_novel.outbox_id {
-        let conn = engine.cortex_pool().acquire().expect("acquire conn");
-        let sens: String = conn
-            .query_row(
-                "SELECT sensitivity FROM outbox_queue WHERE outbox_id = ?1",
-                [oid],
-                |r| r.get(0),
-            )
-            .expect("query outbox sensitivity");
-        assert_eq!(
-            sens, "local_only",
-            "subagent outbox events must always be quarantined as local_only"
-        );
+        .expect("subagent shadow ingest");
+    assert!(matches!(subagent_novel.decision, UGateV2Decision::ShadowStage { .. }));
+    assert_eq!(subagent_novel.shadow_outcome, Some(ShadowUpsertOutcome::SubagentQuarantined));
+    {
+        let conn = neural_engine.cortex_pool().acquire().expect("acquire conn");
+        let outbox_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0)).unwrap();
+        let shadow_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM shadow_rule_candidates", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox_cnt, 0, "ADR-0009 §4: zero outbox_queue writes");
+        assert_eq!(shadow_cnt, 0, "AC-06.1: subagent must not write to shadow_rule_candidates");
     }
 
     // 4. `stage_subagent_provisional_candidate` + HITL `PROMOTE_TEACH_RULE`:

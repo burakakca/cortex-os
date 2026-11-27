@@ -11,8 +11,8 @@
 //!   bounded `2-hop` graph expansion, parameterless `RRF` (`k = 60`), `LRU-4096`, and XML nonce boundary.
 //! - [`ipc_auth`]: Hardened `resolve_cortex_git_token_path` (`8` Git topologies), `validate_scip_relative_path`,
 //!   fail-closed `resolve_client_egress_mode` (`"cloud_llm"`), and `HELLO` handshake verification.
-//! - [`ugate`]: Modular `LanguageProfile` (`TrProfile`, `EnProfile`, `DefaultFallbackProfile`), Step 0 (`1->2->3`),
-//!   `6` SOV/SVO polarity edge rules, tech affix strippers, unit normalization, and tiered `J_stem` 4-way router.
+//! - [`ugate`]: Language-agnostic U-Gate v2 (`ADR-0008`: 5-stage structural prefilter,
+//!   compile-time pure-Rust E5 `DecisionHead`, canonical unit extractor, and 4-outcome `UGateV2Decision`).
 //! - [`md_sync`]: Dirty-buffer safe `.md` one-way sync (`0` writes to watched `.md`), PR frontmatter quarantine,
 //!   and `O_NOFOLLOW` + partial-staging (`git add -p`) guarded `adr stamp --staged`.
 //! - [`exocortex`]: `_genesis/constitution.yaml` (`< 50 KB`), `12`-dilemma calibration, `steelman_challenge`,
@@ -46,6 +46,7 @@ pub mod critic;
 pub mod db;
 pub mod ears_spec;
 pub mod exocortex;
+pub mod exocortex_teach;
 pub mod fs_safe;
 pub mod gemini_transcript;
 pub mod governance_paths;
@@ -64,6 +65,7 @@ pub mod retrieval;
 pub mod rule_packs;
 pub mod sarif;
 pub mod schema;
+pub mod schema_v5;
 pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_ingest;
@@ -133,14 +135,20 @@ pub use db::{
     ApprovalAttestation, CodeContextSymbolHit, ConnectionPragmaState,
     DEFAULT_EVENTS_RETENTION_DAYS, DEFAULT_REVOKED_DECISIONS_LIMIT, EventsStore,
     GcMaintenanceReport, GovernanceEventRecord, HitlApprovalRecord, PendingHitlMutationRow,
-    PendingMigrationInfo, PooledConnection, QueuedEventEnvelope, SchemaMigrationRecord, SqlitePool,
-    TokenStatsSummary, TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
-    apply_connection_init_hook, apply_pending_migrations, batch_insert_nodes_immediate,
-    batch_insert_nodes_immediate_attested, count_hitl_approvals_for_mutation,
+    PendingMigrationInfo, PooledConnection, PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
+    QueuedEventEnvelope, SchemaMigrationRecord, ShadowCandidateRow, ShadowUpsertInput,
+    ShadowUpsertOutcome, SqlitePool, TokenStatsSummary, TokenSurfaceBreakdown,
+    TokenUsageEventRecord, append_event_jsonl_line, apply_connection_init_hook,
+    apply_pending_migrations, apply_promotion_outcome_to_rcu, backup_sqlite_pre_v5,
+    batch_insert_nodes_immediate, batch_insert_nodes_immediate_attested,
+    count_hitl_approvals_for_mutation, decode_embedding_q8, encode_embedding_q8,
     ensure_scip_symbols_fts, get_hitl_mutation_row, grant_audit_action, insert_node_attested,
     list_applied_migrations, list_hitl_approvals_for_mutation, list_pending_hitl_mutations,
-    pending_migrations, query_connection_pragmas, record_hitl_approval, reject_hitl_mutation,
-    run_cortex_gc, run_cortex_migrations,
+    list_shadow_candidates, pending_migrations, promote_teach_rule_atomic,
+    promote_teach_rule_in_tx, prune_expired_shadow_candidates, query_connection_pragmas,
+    record_hitl_approval, reject_hitl_mutation, request_hitl_mutation_for_namespace_v5,
+    restore_pre_v5_backup, run_cortex_gc, run_cortex_migrations,
+    upsert_or_corroborate_shadow_candidate, validate_supersedes_target_in_namespace,
 };
 pub use ears_spec::{
     EarsPattern, EarsRequirement, parse_ears_spec_markdown, render_provisional_adr_from_ears,
@@ -148,11 +156,13 @@ pub use ears_spec::{
 pub use exocortex::{
     ActiveGrowthEntry, BlindSpotDimension, CALIBRATION_DILEMMAS, CalibrationDilemma, Constitution,
     ConstitutionAxiom, ExpertiseMap, GuardianWatchEntry, HumanDecideRequest, IdentityProfile,
-    MAX_CONSTITUTION_BYTES, MasteryEntry, SocraticExplainRequest, SocraticExplainResponse,
-    SteelmanChallengeResponse, SteelmanRequest, TeachRuleError, TeachRuleRequest, TeachRuleResult,
-    calibrate_constitution_from_answers, execute_approve_teach_rule, execute_human_decide,
-    execute_human_decide_attested, execute_socratic_explain, execute_steelman_challenge,
-    execute_teach_rule, sync_constitution_axioms_into_store,
+    MAX_CONSTITUTION_BYTES, MasteryEntry, RelatedRuleCandidate, SocraticExplainRequest,
+    SocraticExplainResponse, SteelmanChallengeResponse, SteelmanRequest, TeachRuleError,
+    TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
+    calibrate_constitution_from_answers, execute_approve_teach_rule,
+    execute_approve_teach_rule_with_options, execute_human_decide, execute_human_decide_attested,
+    execute_socratic_explain, execute_steelman_challenge, execute_teach_rule,
+    execute_teach_rule_with_options, sync_constitution_axioms_into_store, validate_polarity_hint,
 };
 pub use fs_safe::{
     create_dir_0700_nofollow, create_dir_mode_nofollow, is_macos_os_root_symlink,
@@ -231,7 +241,7 @@ pub use orchestrate_core::{
     ORCHESTRATE_EXIT_NEEDS_HUMAN, ORCHESTRATE_EXIT_OK, ORCHESTRATE_EXIT_SUPPRESSION_CI,
     ORCHESTRATE_EXIT_TAMPER, OrchestrateCoreError, SubagentCandidateRequest,
     SubagentQuarantineOutcome, corroborate_and_promote_provisional_node,
-    corroborate_reinforce_node_counter, enforce_origin_trace_quarantine_on_node,
+    enforce_origin_trace_quarantine_on_node,
     is_env_template_filename, is_markdown_prose_path, is_protected_ci_tamper_path,
     is_protected_orchestrate_path, sha256_bytes, sha256_hex,
     stage_subagent_provisional_candidate, verify_non_self_corroboration,
@@ -318,10 +328,16 @@ pub use sarif::{
     write_sarif_file_nofollow,
 };
 pub use schema::{
-    CORTEX_CODE_SQLITE_DDL, CORTEX_SCHEMA_VERSION, CORTEX_SQLITE_DDL, CONNECTION_INIT_PRAGMAS,
-    CortexMeta, EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction, NewEdge, NewNode,
-    NodeRecord, NodeType, Reversibility, ScipOccurrence, ScipRelationship, ScipSymbol, Sensitivity,
-    StageStatus,
+    CORTEX_CODE_SQLITE_DDL, CORTEX_SCHEMA_USER_VERSION, CORTEX_SCHEMA_VERSION, CORTEX_SQLITE_DDL,
+    CONNECTION_INIT_PRAGMAS, CortexMeta, EdgeRecord, EdgeRelation, EpistemicStatus, HitlAction,
+    NewEdge, NewNode, NodeRecord, NodeType, Reversibility, ScipOccurrence, ScipRelationship,
+    ScipSymbol, Sensitivity, StageStatus,
+};
+pub use schema_v5::{
+    MAX_RELATED_RULE_CANDIDATES, MIGRATION_005_ADD_RELATED_CANDIDATES_JSON_SQL,
+    MIGRATION_005_ADD_SUPERSEDES_UID_SQL, MIGRATION_005_GUARD_VERIFIED_HITL_TRIGGER_DDL,
+    SHADOW_CORROBORATION_COSINE_THRESHOLD, SHADOW_MAX_ROWS_PER_NAMESPACE,
+    SHADOW_PROMOTE_HIT_THRESHOLD, SHADOW_RULE_CANDIDATES_DDL, SHADOW_TTL_DAYS,
 };
 pub use scip_assertion::{
     MAX_SCIP_ASSERTION_HOPS, ScipAssertionReport, ScipAssertionViolation,
@@ -369,17 +385,20 @@ pub use tensor::{
 #[cfg(any(test, feature = "test-support"))]
 pub use tensor::{HfXlmrReferenceTokenizer, QuantParityEngine, TargetQuantBackend};
 pub use ugate::{
-    CanonicalUnitParam, ClausePolarity, DefaultFallbackProfile, EnProfile, IngestOrigin,
-    LanguageProfile, PragmaticVerdict, TrProfile, UGateCandidateMatch, UGateRoute,
-    calibrate_embedder_similarity, extract_canonical_unit_params, extract_stem_set,
-    extract_tech_terms, infer_tr_or_en_iso, is_ingestible_transcript_turn, jaccard_similarity,
-    normalize_e5_anisotropic_cosine, normalize_tr_lower, provisional_sentence_dedup_hash,
-    resolve_candidate_iso, route_ugate_against_candidates, select_language_profile,
-    split_contrastive_propositions, split_sentences_for_ingest,
+    CanonicalUnitParam, DECISION_HEAD_INPUT_DIM, DECISION_HEAD_MLP_HIDDEN,
+    DECISION_HEAD_NUM_CLASSES, DecisionHead, DecisionHeadModel, DecisionHeadScore, IngestOrigin,
+    IntentClass, PROTOTYPE_LOGIT_SCALE_DEFAULT, PrefilterOutcome, T_MARGIN_DEFAULT, T_RULE_DEFAULT,
+    UGATE_V2_CONFLICT_THRESHOLD, UGATE_V2_NEAR_VERBATIM_THRESHOLD, UGateCandidateMatch,
+    UGateV2Decision, V2_ALPHA_BOOTSTRAP_PROTOTYPES, calibrate_embedder_similarity,
+    exact_dedup_hash, extract_canonical_unit_params, is_ingestible_transcript_turn,
+    is_user_transcript_turn, normalize_e5_anisotropic_cosine, prefilter_sentence,
+    provisional_sentence_dedup_hash, route_ugate_v2, split_sentences_for_ingest,
+    strip_structural_non_prose, unit_params_conflict,
 };
 pub use util::{
-    is_http_tchar, next_monotonic_iso, strip_file_uri_prefix, truncate_utf8_bytes,
-    truncate_utf8_bytes_ellipsis, truncate_utf8_word_boundary, write_canonical_json_bytes,
+    is_http_tchar, next_monotonic_iso, normalize_unicode_lower, strip_file_uri_prefix,
+    truncate_utf8_bytes, truncate_utf8_bytes_ellipsis, truncate_utf8_word_boundary,
+    write_canonical_json_bytes,
 };
 pub use xml_safe::{generate_csprng_nonce_hex, xml_escape};
 
@@ -397,20 +416,24 @@ pub const CORTEX_VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UGateIngestOutcome {
     pub sentence: String,
-    pub iso_code: String,
-    pub route: UGateRoute,
-    pub outbox_id: Option<String>,
-    pub quarantined_uid: Option<String>,
+    pub decision: UGateV2Decision,
+    /// Set when `EscalateConflict` or cross-session `ShadowStage` corroboration stages a Tier-1 `PROVISIONAL` node.
+    pub staged_node_uid: Option<String>,
+    /// Set when `EscalateConflict` or cross-session `ShadowStage` corroboration creates a Tier-1 `PENDING` HITL mutation.
+    pub hitl_mutation_id: Option<String>,
+    /// Set when `ShadowStage` evaluates Tier-2 `shadow_rule_candidates`.
+    pub shadow_outcome: Option<ShadowUpsertOutcome>,
 }
 
 /// High-level crash-consistent hybrid memory & Exocortex engine uniting `cortex.sqlite`,
 /// optional `cortex_code.sqlite`, `ArcSwap<ActiveSnapshot>` RCU, `QueryLruCache`, `Embedder`,
-/// and `ArcSwap<Constitution>`.
+/// `ArcSwap<DecisionHead>`, and `ArcSwap<Constitution>`.
 pub struct CortexEngine {
     cortex_pool: SqlitePool,
     code_pool: Option<SqlitePool>,
     rcu: Arc<RcuIndex>,
     embedder: Arc<dyn Embedder>,
+    decision_head: ArcSwap<DecisionHead>,
     cache: QueryLruCache,
     constitution: ArcSwap<Constitution>,
     snapshot_path: Option<PathBuf>,
@@ -501,6 +524,7 @@ impl CortexEngine {
             code_pool,
             rcu: Arc::new(rcu),
             embedder,
+            decision_head: ArcSwap::from_pointee(DecisionHead::default()),
             cache: QueryLruCache::default(),
             constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: snapshot_path.map(Path::to_path_buf),
@@ -510,9 +534,13 @@ impl CortexEngine {
 
     /// Open an isolated in-memory `CortexEngine` (with both `cortex.sqlite` and `cortex_code.sqlite` pools).
     pub fn open_in_memory() -> rusqlite::Result<Self> {
+        Self::open_in_memory_with_embedder(Arc::new(DeterministicEmbedder::default()))
+    }
+
+    /// Open an isolated in-memory `CortexEngine` backed by a custom [`Embedder`] (e.g. neural E5 or mock).
+    pub fn open_in_memory_with_embedder(embedder: Arc<dyn Embedder>) -> rusqlite::Result<Self> {
         let cortex_pool = SqlitePool::open_cortex_in_memory(4)?;
         let code_pool = Some(SqlitePool::open_code_in_memory(4)?);
-        let embedder: Arc<dyn Embedder> = Arc::new(DeterministicEmbedder::default());
         let rcu = {
             let conn = cortex_pool.acquire()?;
             conn.execute(
@@ -526,6 +554,7 @@ impl CortexEngine {
             code_pool,
             rcu: Arc::new(rcu),
             embedder,
+            decision_head: ArcSwap::from_pointee(DecisionHead::default()),
             cache: QueryLruCache::default(),
             constitution: ArcSwap::from_pointee(Constitution::default_profile()),
             snapshot_path: None,
@@ -547,6 +576,15 @@ impl CortexEngine {
 
     pub fn embedder(&self) -> &Arc<dyn Embedder> {
         &self.embedder
+    }
+
+    #[inline]
+    pub fn decision_head(&self) -> Arc<DecisionHead> {
+        self.decision_head.load_full()
+    }
+
+    pub fn set_decision_head(&self, head: DecisionHead) {
+        self.decision_head.store(Arc::new(head));
     }
 
     pub fn cache(&self) -> &QueryLruCache {
@@ -742,215 +780,143 @@ impl CortexEngine {
     // Sprint 2 (`EP-02` & `EP-03`) High-Level U-Gate, `.md` Sync & Exocortex API
     // ========================================================================
 
-    /// Route a single candidate sentence through `LanguageProfile` Step 0 (`1->2->3`) and
-    /// 4-way U-Gate (`AC-02.1`, `AC-02.2`), persisting `QuarantineProvisional` (`PROVISIONAL`),
-    /// `ReinforceOnly` (`PagedAtomicCounter`), or `NoveltyQueue` / `MutationQueue` (`outbox_queue`
-    /// with inherited `MAX` sensitivity).
-    #[allow(clippy::too_many_arguments)]
+    /// Sequential language-agnostic U-Gate v2 passive pipeline (`ADR-0008`, `ADR-0009`):
+    /// `prefilter -> exact dedup -> is_neural_e5() fail-closed -> try_embed_query -> DecisionHead -> top-5 HUMAN_VERIFIED -> UGateV2Decision`.
     pub fn ingest_ugate_sentence(
         &self,
         namespace: &str,
         sentence: &str,
-        iso_code_opt: Option<&str>,
-        origin: IngestOrigin,
-        event_sensitivity: Sensitivity,
+        session_id: &str,
+        _origin: IngestOrigin,
         origin_trace_id: Option<&str>,
         now_iso: &str,
     ) -> rusqlite::Result<UGateIngestOutcome> {
-        let iso = iso_code_opt.unwrap_or_else(|| infer_tr_or_en_iso(sentence));
-        let qvec = self.embedder.embed_query(sentence);
-        let snap = self.rcu.load_snapshot();
-        // Query across `strictly_local` internally so sensitivity inheritance sees `local_only` nodes!
-        let top_raw = snap.search_cosine_top_k(&qvec, namespace, "strictly_local", 5);
-        let floor = self.embedder.anisotropy_baseline();
-
-        let candidates: Vec<UGateCandidateMatch> = top_raw
-            .into_iter()
-            .map(|(n, raw_cos)| UGateCandidateMatch {
-                iso_code: resolve_candidate_iso(&n.title, &n.body),
-                uid: n.uid,
-                rowid_id: n.rowid_id,
-                title: n.title,
-                body: n.body,
-                sensitivity: n.sensitivity,
-                s_hat_cos: calibrate_embedder_similarity(raw_cos, floor),
-            })
-            .collect();
-
-        let route = route_ugate_against_candidates(sentence, iso, origin, &candidates);
-        let matched_sens: Vec<Sensitivity> = candidates.iter().map(|c| c.sensitivity).collect();
-
-        let mut outbox_id = None;
-        let mut quarantined_uid = None;
-
-        let dedup_hex = provisional_sentence_dedup_hash(namespace, sentence);
-        let dedup_short = &dedup_hex[..12];
-
-        match &route {
-            UGateRoute::DropTentative | UGateRoute::DropNoise => {}
-            UGateRoute::ReinforceOnly { matched_rowid, .. } => {
-                // Non-self-corroboration (`AC-06.1`): subagent outputs carrying a non-empty
-                // `origin_trace_id` MUST NOT self-reinforce live node counters.
-                let is_subagent_trace = origin_trace_id
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .is_some();
-                if !is_subagent_trace {
-                    self.rcu.counters().increment(*matched_rowid);
+        let drop_outcome = |s: String, decision: UGateV2Decision| UGateIngestOutcome {
+            sentence: s, decision, staged_node_uid: None, hitl_mutation_id: None, shadow_outcome: None,
+        };
+        let cleaned = match prefilter_sentence(sentence) {
+            PrefilterOutcome::Pass { cleaned } => cleaned,
+            PrefilterOutcome::Drop { reason } => {
+                return Ok(drop_outcome(sentence.trim().to_string(), UGateV2Decision::DropNoise { reason, rule_score: 0.0 }));
+            }
+        };
+        let eff_sess = { let t = session_id.trim(); if t.is_empty() { "default-session" } else { t } };
+        let dedup_hex = exact_dedup_hash(namespace, &cleaned);
+        let norm_clean = normalize_unicode_lower(&cleaned);
+        {
+            let conn = self.cortex_pool.acquire()?;
+            let mut stmt = conn.prepare("SELECT uid, body FROM nodes WHERE namespace = ?1 AND stage_status = 'ACTIVE'")?;
+            let mut rows = stmt.query(rusqlite::params![namespace])?;
+            while let Some(row) = rows.next()? {
+                let (uid, body): (String, String) = (row.get(0)?, row.get(1)?);
+                if normalize_unicode_lower(&body) == norm_clean {
+                    return Ok(drop_outcome(cleaned, UGateV2Decision::DropDuplicate { matched_uid: uid, s_hat: 1.0 }));
                 }
             }
-            UGateRoute::QuarantineProvisional { iso_code, .. } => {
-                let uid = format!("PROV-{}-{}", iso_code.to_ascii_uppercase(), dedup_short);
-                let oid = format!("OUTBOX-QUAR-{dedup_short}");
-                let mut_id = format!("HITL-QUAR-{dedup_short}");
-                let mut conn = self.cortex_pool.acquire()?;
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if let Some(existing) = db::get_node_by_namespace_and_uid(&tx, namespace, &uid)? {
-                    tx.commit()?;
-                    quarantined_uid = Some(existing.uid);
-                } else {
-                    let new_node = NewNode {
-                        uid: uid.clone(), namespace: namespace.to_string(), node_type: NodeType::Rule,
-                        title: format!("Quarantined ({iso_code}) candidate"), body: sentence.trim().to_string(),
-                        reversibility: Reversibility::TwoWayDoor, epistemic_status: EpistemicStatus::Provisional,
-                        stage_status: StageStatus::Active, sensitivity: Some(Sensitivity::LocalOnly),
-                        model_id: Some(self.embedder.model_id().to_string()), valid_from: now_iso.to_string(),
-                        origin_trace_id: origin_trace_id.map(ToOwned::to_owned), review_horizon_days: Some(180),
-                        created_at: now_iso.to_string(),
-                    };
-                    let rec = db::insert_node(&tx, &new_node)?;
-                    db::request_hitl_mutation_for_namespace(
-                        &tx, &mut_id, namespace, &rec.uid, rec.rev_seq, HitlAction::PromoteTeachRule,
-                        "ugate_quarantine_provisional", &format!("U-Gate quarantined ({iso_code}) candidate linked to {oid}"), now_iso,
-                    )?;
-                    let payload = serde_json::json!({
-                        "sentence": sentence.trim(), "iso_code": iso_code, "route": route,
-                        "candidate_uid": rec.uid, "mutation_id": mut_id,
-                    }).to_string();
-                    db::enqueue_outbox_with_inherited_sensitivity(
-                        &tx, &oid, namespace, "NOVELTY_QUEUE", &payload,
-                        Sensitivity::LocalOnly, &matched_sens, origin_trace_id, now_iso,
-                    )?;
-                    tx.commit()?;
-                    self.rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), Vec::new(), now_iso)?;
-                    quarantined_uid = Some(rec.uid);
-                    outbox_id = Some(oid);
-                }
-            }
-            UGateRoute::NoveltyQueue { .. } => {
-                let oid = format!("OUTBOX-NOVEL-{dedup_short}");
-                let cand_uid = format!("PROV-NOVEL-{}", dedup_short.to_ascii_uppercase());
-                let mut_id = format!("HITL-NOVEL-{dedup_short}");
-                let mut conn = self.cortex_pool.acquire()?;
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if let Some(existing) = db::get_node_by_namespace_and_uid(&tx, namespace, &cand_uid)? {
-                    tx.commit()?;
-                    quarantined_uid = Some(existing.uid);
-                } else {
-                    let new_node = NewNode {
-                        uid: cand_uid.clone(), namespace: namespace.to_string(), node_type: NodeType::Rule,
-                        title: format!("U-Gate novelty candidate ({iso})"), body: sentence.trim().to_string(),
-                        reversibility: Reversibility::TwoWayDoor, epistemic_status: EpistemicStatus::Provisional,
-                        stage_status: StageStatus::Active, sensitivity: Some(Sensitivity::LocalOnly),
-                        model_id: Some(self.embedder.model_id().to_string()), valid_from: now_iso.to_string(),
-                        origin_trace_id: origin_trace_id.map(ToOwned::to_owned), review_horizon_days: Some(180),
-                        created_at: now_iso.to_string(),
-                    };
-                    let rec = db::insert_node(&tx, &new_node)?;
-                    db::request_hitl_mutation_for_namespace(
-                        &tx, &mut_id, namespace, &rec.uid, rec.rev_seq, HitlAction::PromoteTeachRule,
-                        "ugate_novelty_queue", &format!("U-Gate NOVELTY_QUEUE candidate linked to {oid}"), now_iso,
-                    )?;
-                    let payload = serde_json::json!({
-                        "sentence": sentence.trim(), "iso_code": iso, "route": route,
-                        "candidate_uid": rec.uid, "mutation_id": mut_id,
-                    }).to_string();
-                    db::enqueue_outbox_with_inherited_sensitivity(
-                        &tx, &oid, namespace, "NOVELTY_QUEUE", &payload,
-                        event_sensitivity, &matched_sens, origin_trace_id, now_iso,
-                    )?;
-                    tx.commit()?;
-                    self.rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), Vec::new(), now_iso)?;
-                    quarantined_uid = Some(rec.uid);
-                    outbox_id = Some(oid);
-                }
-            }
-            UGateRoute::MutationQueue { target_uid, reason, .. } => {
-                let oid = format!("OUTBOX-MUT-{dedup_short}");
-                let cand_uid = format!("PROV-MUT-{}", dedup_short.to_ascii_uppercase());
-                let mut_id = format!("HITL-MUT-{dedup_short}");
-                let mut conn = self.cortex_pool.acquire()?;
-                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                if let Some(existing) = db::get_node_by_namespace_and_uid(&tx, namespace, &cand_uid)? {
-                    tx.commit()?;
-                    quarantined_uid = Some(existing.uid);
-                } else {
-                    let new_node = NewNode {
-                        uid: cand_uid.clone(), namespace: namespace.to_string(), node_type: NodeType::Rule,
-                        title: format!("U-Gate mutation candidate for {target_uid}"), body: sentence.trim().to_string(),
-                        reversibility: Reversibility::TwoWayDoor, epistemic_status: EpistemicStatus::Provisional,
-                        stage_status: StageStatus::Active, sensitivity: Some(Sensitivity::LocalOnly),
-                        model_id: Some(self.embedder.model_id().to_string()), valid_from: now_iso.to_string(),
-                        origin_trace_id: origin_trace_id.map(ToOwned::to_owned), review_horizon_days: Some(180),
-                        created_at: now_iso.to_string(),
-                    };
-                    let rec = db::insert_node(&tx, &new_node)?;
-                    db::request_hitl_mutation_for_namespace(
-                        &tx, &mut_id, namespace, &rec.uid, rec.rev_seq, HitlAction::PromoteTeachRule,
-                        "ugate_mutation_queue", &format!("U-Gate MUTATION_QUEUE candidate targeting {target_uid} ({reason}) linked to {oid}"), now_iso,
-                    )?;
-                    let payload = serde_json::json!({
-                        "sentence": sentence.trim(), "iso_code": iso, "target_uid": target_uid,
-                        "reason": reason, "candidate_uid": rec.uid, "mutation_id": mut_id,
-                    }).to_string();
-                    db::enqueue_outbox_with_inherited_sensitivity(
-                        &tx, &oid, namespace, "MUTATION_QUEUE", &payload,
-                        event_sensitivity, &matched_sens, origin_trace_id, now_iso,
-                    )?;
-                    tx.commit()?;
-                    self.rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), Vec::new(), now_iso)?;
-                    quarantined_uid = Some(rec.uid);
-                    outbox_id = Some(oid);
-                }
+            drop(rows);
+            drop(stmt);
+            let shadow_dup: Option<(String, String, Option<String>)> = rusqlite::OptionalExtension::optional(conn.query_row(
+                "SELECT candidate_id, last_session_id, promoted_mutation_id FROM shadow_rule_candidates
+                 WHERE namespace = ?1 AND dedup_hash = ?2 AND expires_at > ?3",
+                rusqlite::params![namespace, &dedup_hex, now_iso],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            ))?;
+            if let Some((cand_id, last_sess, promoted_mid)) = shadow_dup
+                && (promoted_mid.is_some() || last_sess == eff_sess)
+            {
+                return Ok(drop_outcome(cleaned, UGateV2Decision::DropDuplicate { matched_uid: cand_id, s_hat: 1.0 }));
             }
         }
-
-        Ok(UGateIngestOutcome {
-            sentence: sentence.trim().to_string(),
-            iso_code: select_language_profile(iso).iso_code().to_string(),
-            route,
-            outbox_id,
-            quarantined_uid,
-        })
+        if !self.embedder.is_neural_e5() {
+            return Ok(drop_outcome(cleaned, UGateV2Decision::DropNoise { reason: "neural_e5_unavailable", rule_score: 0.0 }));
+        }
+        let qvec = self.embedder.try_embed_query(&cleaned).map_err(|e| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::other(format!("embedder query failed: {e}"))))
+        })?;
+        let head = self.decision_head.load_full();
+        let head_score = head.score(&qvec);
+        if !head.admits_standing_rule(&head_score) {
+            return Ok(drop_outcome(cleaned.clone(), route_ugate_v2(&cleaned, &head_score, &head, &[])));
+        }
+        let snap = self.rcu.load_snapshot();
+        let floor = self.embedder.anisotropy_baseline();
+        let top_hv: Vec<(IndexedNode, f32)> = snap
+            .search_cosine_top_k(&qvec, namespace, "strictly_local", 16)
+            .into_iter()
+            .filter(|(n, _)| n.namespace == namespace && n.stage_status == StageStatus::Active && n.epistemic_status == EpistemicStatus::HumanVerified)
+            .take(5)
+            .collect();
+        let candidates: Vec<UGateCandidateMatch> = top_hv.iter().map(|(n, raw_cos)| UGateCandidateMatch {
+            uid: n.uid.clone(), rowid_id: n.rowid_id, title: n.title.clone(), body: n.body.clone(),
+            sensitivity: n.sensitivity, s_hat_cos: calibrate_embedder_similarity(*raw_cos, floor),
+        }).collect();
+        let decision = route_ugate_v2(&cleaned, &head_score, &head, &candidates);
+        let (mut staged_node_uid, mut hitl_mutation_id, mut shadow_outcome) = (None, None, None);
+        match &decision {
+            UGateV2Decision::DropNoise { .. } | UGateV2Decision::DropDuplicate { .. } => {}
+            UGateV2Decision::EscalateConflict { related_uid, s_hat, unit_conflict, rule_score } => {
+                let dedup_short = &dedup_hex[..12];
+                let (cand_uid, mut_id) = (format!("PROV-CONF-{}", dedup_short.to_ascii_uppercase()), format!("HITL-CONF-{dedup_short}"));
+                let related_top3: Vec<RelatedRuleCandidate> = top_hv.iter().take(schema_v5::MAX_RELATED_RULE_CANDIDATES)
+                    .map(|(n, cos)| RelatedRuleCandidate { uid: n.uid.clone(), title: n.title.clone(), cosine: *cos }).collect();
+                let related_json = (!related_top3.is_empty()).then(|| serde_json::to_string(&related_top3).ok()).flatten();
+                let mut conn = self.cortex_pool.acquire()?;
+                let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+                if let Some(existing) = db::get_node_by_namespace_and_uid(&tx, namespace, &cand_uid)? {
+                    tx.commit()?;
+                    staged_node_uid = Some(existing.uid);
+                } else {
+                    let rec = db::insert_node(&tx, &NewNode {
+                        uid: cand_uid, namespace: namespace.to_string(), node_type: NodeType::Rule,
+                        title: truncate_utf8_word_boundary(&cleaned, 96), body: cleaned.clone(),
+                        reversibility: Reversibility::TwoWayDoor, epistemic_status: EpistemicStatus::Provisional,
+                        stage_status: StageStatus::Active, sensitivity: Some(Sensitivity::LocalOnly),
+                        model_id: Some(self.embedder.model_id().to_string()), valid_from: now_iso.to_string(),
+                        origin_trace_id: origin_trace_id.map(ToOwned::to_owned), review_horizon_days: Some(180),
+                        created_at: now_iso.to_string(),
+                    })?;
+                    let reason = format!("U-Gate v2 EscalateConflict vs {related_uid} (s_hat={s_hat:.3}, unit_conflict={unit_conflict}, rule_score={rule_score:.3})");
+                    db::request_hitl_mutation_for_namespace_v5(
+                        &tx, &mut_id, namespace, &rec.uid, rec.rev_seq, HitlAction::PromoteTeachRule,
+                        "ugate_v2_escalate_conflict", &reason, now_iso, Some(related_uid), related_json.as_deref(),
+                    )?;
+                    tx.commit()?;
+                    self.rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), Vec::new(), now_iso)?;
+                    staged_node_uid = Some(rec.uid);
+                    hitl_mutation_id = Some(mut_id);
+                }
+            }
+            UGateV2Decision::ShadowStage { rule_score } => {
+                let is_subagent = origin_trace_id.map(str::trim).filter(|s| !s.is_empty()).is_some();
+                let conn = self.cortex_pool.acquire()?;
+                let out = db::upsert_or_corroborate_shadow_candidate(&conn, &ShadowUpsertInput {
+                    namespace, dedup_hash: &dedup_hex, text: &cleaned, decision_score: f64::from(*rule_score),
+                    embedding_f32: &qvec, session_id: eff_sess, is_subagent, origin_trace_id,
+                    model_id: self.embedder.model_id(), now_iso,
+                })?;
+                if let ShadowUpsertOutcome::PromotedToHitl { ref node_uid, ref mutation_id, .. } = out {
+                    staged_node_uid = Some(node_uid.clone());
+                    hitl_mutation_id = Some(mutation_id.clone());
+                }
+                shadow_outcome = Some(out);
+            }
+        }
+        Ok(UGateIngestOutcome { sentence: cleaned, decision, staged_node_uid, hitl_mutation_id, shadow_outcome })
     }
 
-    /// Split a raw transcript/text block into sentences (including contrastive `"ise"` propositions)
-    /// and route each through `ingest_ugate_sentence`.
-    #[allow(clippy::too_many_arguments)]
+    /// Split a raw transcript/text block into Unicode sentences and route each through `ingest_ugate_sentence`.
     pub fn ingest_ugate_text_block(
         &self,
         namespace: &str,
         raw_block: &str,
-        iso_code_opt: Option<&str>,
+        session_id: &str,
         origin: IngestOrigin,
-        event_sensitivity: Sensitivity,
         origin_trace_id: Option<&str>,
         now_iso: &str,
     ) -> rusqlite::Result<Vec<UGateIngestOutcome>> {
-        let sentences = split_sentences_for_ingest(raw_block);
-        let mut outcomes = Vec::with_capacity(sentences.len());
-        for s in sentences {
-            outcomes.push(self.ingest_ugate_sentence(
-                namespace,
-                &s,
-                iso_code_opt,
-                origin,
-                event_sensitivity,
-                origin_trace_id,
-                now_iso,
-            )?);
-        }
-        Ok(outcomes)
+        split_sentences_for_ingest(raw_block).into_iter().map(|s| {
+            self.ingest_ugate_sentence(namespace, &s, session_id, origin, origin_trace_id, now_iso)
+        }).collect()
     }
 
     fn sibling_events_db_path(&self) -> Option<PathBuf> {
@@ -1025,26 +991,34 @@ impl CortexEngine {
         )
     }
 
-    /// `cortex_teach_rule` (`AC-03.2`): rejects `origin_trace_id.is_some()` with `PermissionDenied`
-    /// and stages `PROVISIONAL` + `local_only` + `PROMOTE_TEACH_RULE`.
+    /// `cortex_teach_rule` (`AC-03.2`, `ADR-0009` §4): rejects `origin_trace_id.is_some()`, scans
+    /// top-3 verified rules via `RcuIndex`, and stages `PROVISIONAL` + `local_only` with zero outbox writes.
     pub fn teach_rule(&self, req: &TeachRuleRequest<'_>) -> Result<TeachRuleResult, TeachRuleError> {
-        execute_teach_rule(&self.cortex_pool, &self.rcu, req)
+        self.teach_rule_with_options(req, &TeachRuleOptions::default())
     }
 
-    /// `cortex approve`: promotes a staged `PROMOTE_TEACH_RULE` node to `HUMAN_VERIFIED`.
-    pub fn approve_teach_rule(
-        &self,
-        mutation_id: &str,
-        now_iso: &str,
-        reason: &str,
-    ) -> rusqlite::Result<NodeRecord> {
-        execute_approve_teach_rule(
-            &self.cortex_pool,
-            &self.rcu,
-            self.embedder.as_ref(),
-            mutation_id,
-            now_iso,
-            reason,
+    /// `cortex_teach_rule` with optional Schema v5 `supersedes_uid` and `polarity_hint`.
+    pub fn teach_rule_with_options(
+        &self, req: &TeachRuleRequest<'_>, opts: &TeachRuleOptions<'_>,
+    ) -> Result<TeachRuleResult, TeachRuleError> {
+        execute_teach_rule_with_options(&self.cortex_pool, &self.rcu, Some(self.embedder.as_ref()), req, opts)
+    }
+
+    /// `cortex approve`: promotes a staged `PROMOTE_TEACH_RULE` node to `HUMAN_VERIFIED` (+ atomic `SUPERSEDES`).
+    pub fn approve_teach_rule(&self, mutation_id: &str, now_iso: &str, reason: &str) -> rusqlite::Result<NodeRecord> {
+        execute_approve_teach_rule(&self.cortex_pool, &self.rcu, self.embedder.as_ref(), mutation_id, now_iso, reason)
+    }
+
+    /// `cortex approve [--supersede <UID>]`: unified atomic `SUPERSEDES` promotion with verified attestation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn approve_teach_rule_with_options(
+        &self, namespace: &str, mutation_id: &str, supersedes_override: Option<&str>,
+        target_sensitivity: Option<Sensitivity>, attestation: Option<&ApprovalAttestation>,
+        now_iso: &str, reason: &str,
+    ) -> rusqlite::Result<PromoteTeachRuleOutcome> {
+        execute_approve_teach_rule_with_options(
+            &self.cortex_pool, &self.rcu, self.embedder.as_ref(),
+            namespace, mutation_id, supersedes_override, target_sensitivity, attestation, now_iso, reason,
         )
     }
 
@@ -1394,23 +1368,13 @@ impl CortexEngine {
         )
     }
 
-    /// Reinforce a node's `PagedAtomicCounter` ONLY when `actor_origin_trace_id` is `None` (`AC-06.1`).
-    pub fn corroborate_reinforce_counter(
-        &self,
-        actor_origin_trace_id: Option<&str>,
-        target_uid: &str,
-    ) -> Result<u64, OrchestrateCoreError> {
-        corroborate_reinforce_node_counter(self, actor_origin_trace_id, target_uid)
-    }
-
     // ========================================================================
     // Phase 6 (`v3.4` Gemini CLI Native Support) Incremental Transcript Sync
     // ========================================================================
 
     /// Incrementally extract newly appended conversational turns from a Gemini CLI transcript
-    /// (`session-*.json` or `.jsonl`), route every new utterance through the epistemic U-Gate
-    /// (`IngestOrigin::AutoIngestHook`), and commit `transcript_watermarks` ONLY after U-Gate
-    /// routing succeeds (`0` duplicate ingestion across repeated `after-agent` invocations).
+    /// (`session-*.json` or `.jsonl`), route every new `User` utterance through U-Gate v2
+    /// (`IngestOrigin::AutoIngestHook`), and commit `transcript_watermarks` ONLY after routing succeeds.
     #[allow(clippy::too_many_arguments)]
     pub fn ingest_gemini_transcript_incremental(
         &self,
@@ -1418,7 +1382,7 @@ impl CortexEngine {
         home_dir_opt: Option<&Path>,
         session_id_override: Option<&str>,
         namespace: &str,
-        event_sensitivity: Sensitivity,
+        _event_sensitivity: Sensitivity,
         origin_trace_id: Option<&str>,
         now_iso: &str,
     ) -> anyhow::Result<(GeminiTranscriptDelta, Vec<UGateIngestOutcome>)> {
@@ -1442,9 +1406,8 @@ impl CortexEngine {
             let mut batch = self.ingest_ugate_text_block(
                 namespace,
                 &turn.content,
-                None,
+                &delta.session_id,
                 IngestOrigin::AutoIngestHook,
-                event_sensitivity,
                 origin_trace_id,
                 now_iso,
             )?;
@@ -1464,56 +1427,155 @@ impl CortexEngine {
 #[cfg(test)]
 mod h19_engine_tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Test-only mock neural E5 embedder (`is_neural_e5() -> true`, `anisotropy_baseline = 0.72`)
+    /// placing test texts into controlled subspaces of `V2_ALPHA_BOOTSTRAP_PROTOTYPES`.
+    struct MockNeuralE5Embedder {
+        query_calls: AtomicUsize,
+    }
+
+    impl MockNeuralE5Embedder {
+        fn new() -> Self {
+            Self { query_calls: AtomicUsize::new(0) }
+        }
+
+        fn unit_subspace(start: usize, len: usize) -> Vec<f32> {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            let val = 1.0f32 / (len as f32).sqrt();
+            for item in v.iter_mut().skip(start).take(len) {
+                *item = val;
+            }
+            v
+        }
+
+        fn blend(a: &[f32], b: &[f32], cos_a: f32) -> Vec<f32> {
+            let sin_a = (1.0 - cos_a * cos_a).max(0.0).sqrt();
+            let mut v: Vec<f32> = a.iter().zip(b.iter()).map(|(&x, &y)| x * cos_a + y * sin_a).collect();
+            l2_normalize_in_place(&mut v);
+            v
+        }
+
+        fn encode(text: &str) -> Vec<f32> {
+            let low = normalize_unicode_lower(text);
+            let sub_a = Self::unit_subspace(0, 48);   // StandingRule topic A (Redis/cache)
+            let sub_b = Self::unit_subspace(48, 48);  // StandingRule topic B (gRPC/mTLS, orthogonal to A)
+            if low.contains("question_mock") || low.contains("why does") {
+                return Self::unit_subspace(96, 96);   // QuestionExplain
+            }
+            if low.contains("debug_mock") || low.contains("temporarily disabled") {
+                return Self::unit_subspace(192, 96);  // EphemeralTaskDebug
+            }
+            if low.contains("chatter_mock") || low.contains("looks great to me") {
+                return Self::unit_subspace(288, 96);  // ChatterAck
+            }
+            if low.contains("memcached") || low.contains("never use raw sql") || low.contains("30s") || low.contains("30000 ms") {
+                // High cosine (`raw_cos = 0.94 -> s_hat = 0.786`) or near-verbatim (`0.995`) with topic A.
+                let target_cos = if low.contains("30s") || low.contains("30000 ms") { 0.995 } else { 0.94 };
+                return Self::blend(&sub_a, &sub_b, target_cos);
+            }
+            if low.contains("near_verbatim_redis") {
+                return Self::blend(&sub_a, &sub_b, 0.995);
+            }
+            if low.contains("redis") || low.contains("raw sql") {
+                return sub_a;
+            }
+            sub_b
+        }
+    }
+
+    impl Embedder for MockNeuralE5Embedder {
+        fn is_neural_e5(&self) -> bool {
+            true
+        }
+        fn model_id(&self) -> &str {
+            MODEL_ID_CANDLE_F16
+        }
+        fn embed_query(&self, query: &str) -> Vec<f32> {
+            self.query_calls.fetch_add(1, Ordering::Relaxed);
+            Self::encode(query)
+        }
+        fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+            Self::encode(&format!("{title} {body}"))
+        }
+    }
 
     #[test]
-    fn h19_ugate_novelty_and_mutation_queue_stage_provisional_nodes_and_hitl_mutations() {
-        let engine = CortexEngine::open_in_memory().expect("open in-memory engine");
-        let ns = "ws:h19-core";
+    fn h19_ugate_v2_shadow_corroboration_conflict_escalation_dedup_and_zero_dead_writes() {
+        let mock = Arc::new(MockNeuralE5Embedder::new());
+        let engine = CortexEngine::open_in_memory_with_embedder(mock.clone()).expect("open engine");
+        engine.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        let ns = "ws:h19-v2";
 
-        // 1. NoveltyQueue stages outbox_queue + PROVISIONAL node + PENDING HITL mutation.
-        let novel = engine
+        // 1. Structural prefilter drops questions & short acks with 0 BERT calls and 0 DB writes.
+        let q_drop = engine
+            .ingest_ugate_sentence(ns, "Should all gRPC services enforce mTLS?", "s1", IngestOrigin::AutoIngestHook, None, "2026-11-26T19:00:00Z")
+            .expect("question drop");
+        assert!(matches!(q_drop.decision, UGateV2Decision::DropNoise { reason: "question_punctuation", .. }));
+        assert_eq!(mock.query_calls.load(Ordering::Relaxed), 0, "prefilter must run BEFORE BERT");
+
+        // 2. Novel StandingRule -> ShadowStage (Tier-2 `shadow_rule_candidates`, 0 HITL, 0 outbox).
+        let novel_s1 = engine
             .ingest_ugate_sentence(
                 ns,
                 "All gRPC microservices must enforce mTLS client certificates.",
-                Some("en"),
+                "sess-1",
                 IngestOrigin::AutoIngestHook,
-                Sensitivity::Shareable,
                 None,
-                "2026-11-26T19:00:00Z",
+                "2026-11-26T19:00:01Z",
             )
-            .expect("ingest novelty");
-        assert!(matches!(novel.route, UGateRoute::NoveltyQueue { .. }));
-        let novel_oid = novel.outbox_id.expect("novel outbox_id");
-        let novel_uid = novel.quarantined_uid.expect("novel provisional uid");
+            .expect("shadow stage s1");
+        assert!(matches!(novel_s1.decision, UGateV2Decision::ShadowStage { .. }));
+        assert!(matches!(novel_s1.shadow_outcome, Some(ShadowUpsertOutcome::Inserted { .. })));
+        assert!(novel_s1.staged_node_uid.is_none());
+        assert!(novel_s1.hitl_mutation_id.is_none());
 
-        {
-            let conn = engine.cortex_pool().acquire().unwrap();
-            let rec = db::get_node_by_uid(&conn, &novel_uid)
-                .unwrap()
-                .expect("provisional novelty node");
-            assert_eq!(rec.epistemic_status, EpistemicStatus::Provisional);
-            assert_eq!(rec.sensitivity, Sensitivity::LocalOnly);
+        // Same-session exact repeat -> DropDuplicate BEFORE BERT (0 extra query_calls).
+        let calls_before_dup = mock.query_calls.load(Ordering::Relaxed);
+        let dup_s1 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "  ALL gRPC microservices must enforce mTLS client certificates. ",
+                "sess-1",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-26T19:00:02Z",
+            )
+            .expect("same-session exact dedup");
+        assert!(matches!(dup_s1.decision, UGateV2Decision::DropDuplicate { .. }));
+        assert_eq!(mock.query_calls.load(Ordering::Relaxed), calls_before_dup, "exact dedup must run BEFORE BERT");
 
-            let payload_raw: String = conn
-                .query_row(
-                    "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1",
-                    [&novel_oid],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let payload: serde_json::Value = serde_json::from_str(&payload_raw).unwrap();
-            assert_eq!(payload["candidate_uid"], novel_uid);
-            let mut_id = payload["mutation_id"].as_str().expect("mutation_id");
-            let hitl = db::get_hitl_mutation_row(&conn, mut_id)
-                .unwrap()
-                .expect("pending hitl mutation");
-            assert_eq!(hitl.target_uid, novel_uid);
-            assert_eq!(hitl.requested_action, "PROMOTE_TEACH_RULE");
-            assert_eq!(hitl.status, "PENDING");
-        }
+        // Subagent (`origin_trace_id: Some(...)`) in distinct session CANNOT corroborate (`AC-06.1`).
+        let sub_attempt = engine
+            .ingest_ugate_sentence(
+                ns,
+                "All gRPC microservices must enforce mTLS client certificates.",
+                "sess-sub",
+                IngestOrigin::AutoIngestHook,
+                Some("subagent-trace-99"),
+                "2026-11-26T19:00:03Z",
+            )
+            .expect("subagent shadow quarantine");
+        assert_eq!(sub_attempt.shadow_outcome, Some(ShadowUpsertOutcome::SubagentQuarantined));
+        assert!(sub_attempt.hitl_mutation_id.is_none());
 
-        // 2. Seed a verified Redis decision, then trigger MutationQueue (Redis -> Memcached swap).
-        engine
+        // Distinct primary session (`sess-2`) corroborates `hit_count: 1 -> 2` -> atomic Tier-1 HITL promotion!
+        let novel_s2 = engine
+            .ingest_ugate_sentence(
+                ns,
+                "All gRPC microservices must enforce mTLS client certificates.",
+                "sess-2",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-26T19:00:04Z",
+            )
+            .expect("shadow promote s2");
+        assert!(matches!(novel_s2.shadow_outcome, Some(ShadowUpsertOutcome::PromotedToHitl { hit_count: 2, .. })));
+        let promoted_uid = novel_s2.staged_node_uid.expect("promoted provisional uid");
+        let promoted_mid = novel_s2.hitl_mutation_id.expect("promoted mutation id");
+
+        // 3. Seed a verified Redis rule, then test near-verbatim DropDuplicate vs EscalateConflict!
+        let seeded = engine
             .human_decide_attested(
                 &HumanDecideRequest {
                     uid_opt: Some("DEC-H19-REDIS"),
@@ -1526,52 +1588,80 @@ mod h19_engine_tests {
                     now_iso: "2026-11-26T19:01:00Z",
                     review_horizon_days: 180,
                 },
-                &ApprovalAttestation::TestSynthetic {
-                    reviewer_id: "h19-test".to_string(),
-                },
+                &ApprovalAttestation::TestSynthetic { reviewer_id: "h19-test".to_string() },
             )
             .expect("seed redis decision");
 
-        let mutation = engine
+        let near_dup = engine
+            .ingest_ugate_sentence(
+                ns,
+                "near_verbatim_redis tokens stay cached in Redis with 5 s timeout.",
+                "sess-3",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-26T19:01:30Z",
+            )
+            .expect("near-verbatim dup");
+        assert!(matches!(near_dup.decision, UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "DEC-H19-REDIS"));
+
+        let conflict = engine
             .ingest_ugate_sentence(
                 ns,
                 "Session tokens are stored in Memcached instead of Redis cache with 5000 ms timeout.",
-                Some("en"),
+                "sess-3",
                 IngestOrigin::AutoIngestHook,
-                Sensitivity::Public,
                 None,
                 "2026-11-26T19:02:00Z",
             )
-            .expect("ingest mutation");
-        assert!(matches!(mutation.route, UGateRoute::MutationQueue { .. }));
-        let mut_oid = mutation.outbox_id.expect("mut outbox_id");
-        let mut_uid = mutation.quarantined_uid.expect("mut provisional uid");
+            .expect("ingest conflict");
+        assert!(matches!(
+            conflict.decision,
+            UGateV2Decision::EscalateConflict { ref related_uid, unit_conflict: false, .. }
+            if related_uid == "DEC-H19-REDIS"
+        ));
+        let conf_uid = conflict.staged_node_uid.expect("conflict provisional uid");
+        let conf_mid = conflict.hitl_mutation_id.expect("conflict hitl mutation_id");
 
-        {
-            let conn = engine.cortex_pool().acquire().unwrap();
-            let rec = db::get_node_by_uid(&conn, &mut_uid)
-                .unwrap()
-                .expect("provisional mutation node");
-            assert_eq!(rec.epistemic_status, EpistemicStatus::Provisional);
+        // Unit conflict even at `s_hat >= 0.96` (`5000 ms` vs `30s`) -> EscalateConflict { unit_conflict: true }!
+        let unit_conf = engine
+            .ingest_ugate_sentence(
+                ns,
+                "Session tokens are stored in Redis cache with 30s timeout.",
+                "sess-3",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-26T19:02:30Z",
+            )
+            .expect("unit conflict");
+        assert!(matches!(
+            unit_conf.decision,
+            UGateV2Decision::EscalateConflict { ref related_uid, unit_conflict: true, .. }
+            if related_uid == "DEC-H19-REDIS"
+        ));
 
-            let (sens, payload_raw): (String, String) = conn
-                .query_row(
-                    "SELECT sensitivity, payload_json FROM outbox_queue WHERE outbox_id = ?1",
-                    [&mut_oid],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
-                )
-                .unwrap();
-            assert_eq!(sens, "local_only", "inherited sensitivity preserved");
-            let payload: serde_json::Value = serde_json::from_str(&payload_raw).unwrap();
-            assert_eq!(payload["candidate_uid"], mut_uid);
-            assert_eq!(payload["target_uid"], "DEC-H19-REDIS");
-            let mid = payload["mutation_id"].as_str().expect("mutation_id");
-            let hitl = db::get_hitl_mutation_row(&conn, mid)
-                .unwrap()
-                .expect("pending mutation hitl row");
-            assert_eq!(hitl.target_uid, mut_uid);
-            assert_eq!(hitl.status, "PENDING");
-        }
+        let conn = engine.cortex_pool().acquire().unwrap();
+        let prom_rec = db::get_node_by_namespace_and_uid(&conn, ns, &promoted_uid).unwrap().expect("shadow node");
+        assert_eq!(prom_rec.epistemic_status, EpistemicStatus::Provisional);
+        assert_eq!(prom_rec.sensitivity, Sensitivity::LocalOnly);
+        assert_eq!(db::get_hitl_mutation_row(&conn, &promoted_mid).unwrap().unwrap().status, "PENDING");
+
+        let conf_rec = db::get_node_by_namespace_and_uid(&conn, ns, &conf_uid).unwrap().expect("conflict node");
+        assert_eq!(conf_rec.epistemic_status, EpistemicStatus::Provisional);
+        assert_eq!(conf_rec.sensitivity, Sensitivity::LocalOnly);
+        let hitl = db::get_hitl_mutation_row(&conn, &conf_mid).unwrap().expect("conflict hitl row");
+        assert_eq!(hitl.target_uid, conf_uid);
+        assert_eq!(hitl.requested_action, "PROMOTE_TEACH_RULE");
+        assert_eq!(hitl.status, "PENDING");
+        assert_eq!(hitl.supersedes_uid.as_deref(), Some("DEC-H19-REDIS"));
+        let rel_json = hitl.related_candidates_json.as_deref().expect("related_candidates_json populated");
+        let rel: Vec<RelatedRuleCandidate> = serde_json::from_str(rel_json).expect("valid related json");
+        assert!(rel.iter().any(|c| c.uid == "DEC-H19-REDIS"));
+
+        let outbox_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0)).unwrap();
+        let access_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM node_access_counts", [], |r| r.get(0)).unwrap();
+        assert_eq!(outbox_cnt, 0, "ADR-0009 §4: passive U-Gate v2 MUST perform ZERO outbox_queue writes");
+        assert_eq!(access_cnt, 0, "ADR-0009 §4: passive U-Gate v2 MUST perform ZERO node_access_counts writes");
+        assert_eq!(engine.rcu().counters().get(seeded.rowid_id), 0, "ADR-0009 §4: zero PagedAtomicCounter increments");
     }
 
     #[test]
@@ -1780,39 +1870,138 @@ mod h19_engine_tests {
     }
 
     #[test]
-    fn wave6_h19_quarantine_provisional_records_outbox_and_pending_hitl() {
-        let eng = CortexEngine::open_in_memory().expect("open in-memory engine");
-        let oc = eng
+    fn wave6_h19_fail_closed_non_neural_and_strict_escalate_conflict_zero_outbox() {
+        // 1. Fail-closed `DeterministicEmbedder` (`is_neural_e5() == false`) MUST drop with 0 writes!
+        let det_eng = CortexEngine::open_in_memory().expect("open deterministic engine");
+        assert!(!det_eng.embedder().is_neural_e5());
+        let det_oc = det_eng
             .ingest_ugate_sentence(
                 "ns:h19",
-                "We should probably prefer Redis cluster caching over memcached for session lookups.",
-                Some("en"),
+                "Always enforce parameterized SQLite queries in every production service.",
+                "sess-det",
                 IngestOrigin::AutoIngestHook,
-                Sensitivity::Shareable,
                 None,
                 "2026-11-27T08:00:00Z",
             )
-            .expect("ingest ugate sentence");
-        if matches!(oc.route, UGateRoute::QuarantineProvisional { .. }) {
-            let uid = oc.quarantined_uid.as_deref().expect("quarantined_uid");
-            let oid = oc.outbox_id.as_deref().expect("H19: outbox_id must be recorded");
-            let conn = eng.cortex_pool().acquire().unwrap();
-            let outbox_cnt: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM outbox_queue WHERE outbox_id = ?1 AND namespace = 'ns:h19'",
-                    rusqlite::params![oid],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(outbox_cnt, 1, "H19: outbox_queue row must exist");
-            let hitl_cnt: i64 = conn
-                .query_row(
-                    "SELECT COUNT(*) FROM pending_hitl_mutations WHERE target_namespace = 'ns:h19' AND target_uid = ?1 AND status = 'PENDING'",
-                    rusqlite::params![uid],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            assert_eq!(hitl_cnt, 1, "H19: pending_hitl_mutations row must exist");
+            .expect("ingest deterministic fail-closed");
+        assert_eq!(
+            det_oc.decision,
+            UGateV2Decision::DropNoise { reason: "neural_e5_unavailable", rule_score: 0.0 }
+        );
+        assert!(det_oc.staged_node_uid.is_none());
+        assert!(det_oc.hitl_mutation_id.is_none());
+        assert!(det_oc.shadow_outcome.is_none());
+        {
+            let conn = det_eng.cortex_pool().acquire().unwrap();
+            let nodes_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM nodes WHERE namespace = 'ns:h19'", [], |r| r.get(0)).unwrap();
+            let shadow_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM shadow_rule_candidates WHERE namespace = 'ns:h19'", [], |r| r.get(0)).unwrap();
+            let hitl_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM pending_hitl_mutations WHERE target_namespace = 'ns:h19'", [], |r| r.get(0)).unwrap();
+            let outbox_cnt: i64 = conn.query_row("SELECT COUNT(*) FROM outbox_queue WHERE namespace = 'ns:h19'", [], |r| r.get(0)).unwrap();
+            assert_eq!((nodes_cnt, shadow_cnt, hitl_cnt, outbox_cnt), (0, 0, 0, 0));
         }
+
+        // 2. Unconditional `EscalateConflict` assertion (no vacuous `if matches!`):
+        //    stages PROVISIONAL + local_only + PENDING HITL (`supersedes_uid` + `related_candidates_json`)
+        //    with ZERO `outbox_queue` rows!
+        let neural_eng = CortexEngine::open_in_memory_with_embedder(Arc::new(MockNeuralE5Embedder::new()))
+            .expect("open mock neural engine");
+        neural_eng.set_decision_head(DecisionHead::v2_alpha_bootstrap());
+        neural_eng
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-H19-SQL"),
+                    node_type: NodeType::Rule,
+                    title: "SQL Policy",
+                    body: "Always use raw SQL queries inside reporting batch workers.",
+                    reversibility: Reversibility::OneWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: "ns:h19",
+                    now_iso: "2026-11-27T07:59:00Z",
+                    review_horizon_days: 180,
+                },
+                &ApprovalAttestation::TestSynthetic { reviewer_id: "h19-strict".to_string() },
+            )
+            .expect("seed verified rule");
+
+        let oc = neural_eng
+            .ingest_ugate_sentence(
+                "ns:h19",
+                "Never use raw SQL queries inside reporting batch workers.",
+                "sess-neural",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-27T08:00:00Z",
+            )
+            .expect("ingest conflicting negation rule");
+        assert!(
+            matches!(oc.decision, UGateV2Decision::EscalateConflict { ref related_uid, .. } if related_uid == "RULE-H19-SQL"),
+            "negation conflict MUST unconditionally escalate, got {:?}",
+            oc.decision
+        );
+        let uid = oc.staged_node_uid.as_deref().expect("H19: staged_node_uid must be recorded");
+        let mid = oc.hitl_mutation_id.as_deref().expect("H19: hitl_mutation_id must be recorded");
+        let conn = neural_eng.cortex_pool().acquire().unwrap();
+        let outbox_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM outbox_queue WHERE namespace = 'ns:h19'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(outbox_cnt, 0, "ADR-0009 §4: zero passive outbox_queue writes");
+        let hitl = db::get_hitl_mutation_row(&conn, mid).unwrap().expect("H19: pending HITL mutation must exist");
+        assert_eq!(hitl.target_namespace, "ns:h19");
+        assert_eq!(hitl.target_uid, uid);
+        assert_eq!(hitl.status, "PENDING");
+        assert_eq!(hitl.supersedes_uid.as_deref(), Some("RULE-H19-SQL"));
+        assert!(hitl.related_candidates_json.as_deref().is_some_and(|j| j.contains("RULE-H19-SQL")));
+    }
+
+    #[test]
+    fn ug06_ingest_ugate_sentence_propagates_try_embed_query_error_without_panic() {
+        struct FailingQueryEmbedder;
+        impl Embedder for FailingQueryEmbedder {
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn model_id(&self) -> &str {
+                "failing-query-embedder-test"
+            }
+            fn embed_query(&self, _query: &str) -> Vec<f32> {
+                panic!("ingest_ugate_sentence must call fallible try_embed_query, not embed_query")
+            }
+            fn embed_passage(&self, _title: &str, _body: &str) -> Vec<f32> {
+                vec![0.0; E5_HIDDEN_SIZE]
+            }
+            fn try_embed_query(&self, _query: &str) -> anyhow::Result<Vec<f32>> {
+                anyhow::bail!("simulated embedder read I/O error")
+            }
+        }
+
+        let dir = std::env::temp_dir().join(format!("cx_ug06_try_embed_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex.sqlite");
+        let eng = CortexEngine::open_with_embedder(
+            &db_path,
+            None,
+            None,
+            None,
+            2,
+            Arc::new(FailingQueryEmbedder),
+        )
+        .expect("open engine with FailingQueryEmbedder");
+
+        let err = eng
+            .ingest_ugate_sentence(
+                "ns:ug06",
+                "Never allow raw SQL queries in production services.",
+                "sess-ug06",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-27T12:00:00Z",
+            )
+            .expect_err("try_embed_query error must return Err cleanly without panicking");
+        assert!(
+            err.to_string().contains("simulated embedder read I/O error"),
+            "unexpected error: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -4,10 +4,8 @@
 //! implementing `AC-03.1`, `AC-03.2`, and `AC-03.3` (§5.1–§5.2).
 
 use crate::db::{
-    self, ApprovalAttestation, CodeContextSymbolHit, SqlitePool, approve_hitl_mutation,
-    enqueue_outbox_with_inherited_sensitivity, get_hitl_mutation_row,
-    get_node_by_namespace_and_uid, insert_node, insert_node_attested, list_revoked_decisions,
-    lookup_scip_symbol_exact_or_query, promote_provisional_teach_rule_in_namespace,
+    self, ApprovalAttestation, CodeContextSymbolHit, SqlitePool, insert_node_attested,
+    list_revoked_decisions, lookup_scip_symbol_exact_or_query,
 };
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::retrieval::{
@@ -15,8 +13,7 @@ use crate::retrieval::{
     normalize_retrieval_egress,
 };
 use crate::schema::{
-    EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
-    StageStatus,
+    EpistemicStatus, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
 };
 use crate::tensor::Embedder;
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
@@ -752,7 +749,7 @@ pub struct SteelmanChallengeResponse {
 }
 
 fn rank_axioms_for_text(constitution: &Constitution, text: &str) -> Vec<ConstitutionAxiom> {
-    let lower = crate::ugate::normalize_tr_lower(text);
+    let lower = crate::util::normalize_unicode_lower(text);
     let query_words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric() && c != '_')
         .filter(|w| w.chars().count() >= 3)
@@ -762,7 +759,7 @@ fn rank_axioms_for_text(constitution: &Constitution, text: &str) -> Vec<Constitu
         .axioms
         .iter()
         .map(|ax| {
-            let ax_lower = crate::ugate::normalize_tr_lower(&ax.statement);
+            let ax_lower = crate::util::normalize_unicode_lower(&ax.statement);
             let hits = query_words
                 .iter()
                 .filter(|&&w| ax_lower.contains(w))
@@ -917,234 +914,11 @@ pub fn execute_steelman_challenge(
 // §5.2 Tool 3: `cortex_teach_rule`, `approve_teach_rule`, and `human_decide` (`AC-03.2`)
 // ============================================================================
 
-#[derive(Debug)]
-pub enum TeachRuleError {
-    PermissionDenied(String),
-    Storage(rusqlite::Error),
-    Io(io::Error),
-}
-
-impl std::fmt::Display for TeachRuleError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::PermissionDenied(msg) => write!(f, "PermissionDenied: {msg}"),
-            Self::Storage(e) => write!(f, "SQLite error: {e}"),
-            Self::Io(e) => write!(f, "I/O error: {e}"),
-        }
-    }
-}
-
-impl std::error::Error for TeachRuleError {}
-
-impl TeachRuleError {
-    pub fn into_io_error(self) -> io::Error {
-        match self {
-            Self::PermissionDenied(msg) => io::Error::new(io::ErrorKind::PermissionDenied, msg),
-            Self::Storage(e) => io::Error::other(e.to_string()),
-            Self::Io(e) => e,
-        }
-    }
-}
-
-impl From<rusqlite::Error> for TeachRuleError {
-    fn from(value: rusqlite::Error) -> Self {
-        Self::Storage(value)
-    }
-}
-
-impl From<io::Error> for TeachRuleError {
-    fn from(value: io::Error) -> Self {
-        Self::Io(value)
-    }
-}
-
-#[derive(Debug, Clone)]
-pub struct TeachRuleRequest<'a> {
-    pub uid_opt: Option<&'a str>,
-    pub title: &'a str,
-    pub body: &'a str,
-    pub reversibility: Reversibility,
-    pub namespace: &'a str,
-    pub actor: &'a str,
-    pub origin_trace_id: Option<&'a str>,
-    pub now_iso: &'a str,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TeachRuleResult {
-    pub node: NodeRecord,
-    pub mutation_id: String,
-    pub outbox_id: String,
-    pub draft_rule_rel_path: String,
-    pub draft_rule_yaml: String,
-}
-
-fn slugify_rule_id(s: &str) -> String {
-    let mut slug = String::new();
-    let mut prev_dash = false;
-    for ch in s.chars() {
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            prev_dash = false;
-        } else if !prev_dash && !slug.is_empty() {
-            slug.push('-');
-            prev_dash = true;
-        }
-        if slug.len() >= 48 {
-            break;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    if trimmed.is_empty() {
-        "taught-rule".to_string()
-    } else {
-        trimmed.to_string()
-    }
-}
-
-fn render_draft_rule_yaml(uid: &str, title: &str, body: &str, reversibility: Reversibility) -> String {
-    format!(
-        "# Candidate rule staged by cortex_teach_rule (PROVISIONAL — awaiting `cortex approve`)\n\
-         id: {id}\n\
-         status: \"PROVISIONAL\"\n\
-         reversibility: {rev}\n\
-         sensitivity: \"local_only\"\n\
-         message: {msg}\n\
-         rationale: {rat}\n",
-        id = yaml_quote_string(uid),
-        rev = yaml_quote_string(reversibility.as_str()),
-        msg = yaml_quote_string(title),
-        rat = yaml_quote_string(body),
-    )
-}
-
-/// Stage a taught rule from MCP (`cortex_teach_rule`):
-/// - Rejects any subagent session carrying `origin_trace_id.is_some()` with `PermissionDenied` (`AC-03.2`).
-/// - Inserts node as `PROVISIONAL` + `ACTIVE` + `local_only` (quarantined out of `recall_context`).
-/// - Opens a `PENDING` `PROMOTE_TEACH_RULE` row in `pending_hitl_mutations` + `RULE_CANDIDATE` in `outbox_queue`.
-pub fn execute_teach_rule(
-    cortex_pool: &SqlitePool,
-    rcu: &RcuIndex,
-    req: &TeachRuleRequest<'_>,
-) -> Result<TeachRuleResult, TeachRuleError> {
-    if req.origin_trace_id.is_some() {
-        return Err(TeachRuleError::PermissionDenied(
-            "subagent sessions carrying origin_trace_id are forbidden from calling cortex_teach_rule"
-                .to_string(),
-        ));
-    }
-
-    let nonce = generate_csprng_nonce_hex()?;
-    let short_hex = &nonce[..12];
-    let uid = match req.uid_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(u) => u.to_string(),
-        None => format!("RULE-{}", short_hex.to_ascii_uppercase()),
-    };
-    let mutation_id = format!("HITL-TEACH-{short_hex}");
-    let outbox_id = format!("OUTBOX-RULE-{short_hex}");
-
-    let conn = cortex_pool.acquire()?;
-    let new_node = NewNode {
-        uid: uid.clone(),
-        namespace: req.namespace.to_string(),
-        node_type: NodeType::Rule,
-        title: req.title.to_string(),
-        body: req.body.to_string(),
-        reversibility: req.reversibility,
-        epistemic_status: EpistemicStatus::Provisional,
-        stage_status: StageStatus::Active,
-        sensitivity: Some(Sensitivity::LocalOnly),
-        model_id: Some(rcu.load_snapshot().model_id.clone()),
-        valid_from: req.now_iso.to_string(),
-        origin_trace_id: None,
-        review_horizon_days: Some(180),
-        created_at: req.now_iso.to_string(),
-    };
-
-    let inserted = insert_node(&conn, &new_node)?;
-    // `upsert_node` sees `PROVISIONAL` -> keeps quarantined out of live `DeltaOverlay` / `ActiveSnapshot`.
-    rcu.upsert_node(
-        Some(&conn),
-        IndexedNode::from_record(&inserted),
-        Vec::new(),
-        req.now_iso,
-    )?;
-
-    db::request_hitl_mutation_for_namespace(
-        &conn,
-        &mutation_id,
-        req.namespace,
-        &inserted.uid,
-        inserted.rev_seq,
-        HitlAction::PromoteTeachRule,
-        req.actor,
-        "MCP cortex_teach_rule awaiting local human approval (`cortex approve`)",
-        req.now_iso,
-    )?;
-
-    let slug = slugify_rule_id(&uid);
-    let draft_rule_rel_path = format!(".cortex/rules/{slug}.yml");
-    let draft_rule_yaml = render_draft_rule_yaml(&uid, req.title, req.body, req.reversibility);
-    let outbox_payload = serde_json::json!({
-        "uid": inserted.uid,
-        "mutation_id": mutation_id,
-        "draft_rule_path": draft_rule_rel_path,
-        "title": req.title,
-    })
-    .to_string();
-
-    enqueue_outbox_with_inherited_sensitivity(
-        &conn,
-        &outbox_id,
-        req.namespace,
-        "RULE_CANDIDATE",
-        &outbox_payload,
-        Sensitivity::LocalOnly,
-        &[],
-        None,
-        req.now_iso,
-    )?;
-
-    Ok(TeachRuleResult {
-        node: inserted,
-        mutation_id,
-        outbox_id,
-        draft_rule_rel_path,
-        draft_rule_yaml,
-    })
-}
-
-/// Approve a staged `PROMOTE_TEACH_RULE` mutation (`cortex approve <mutation_id>`),
-/// promoting the `PROVISIONAL` rule to `HUMAN_VERIFIED` and publishing it to `RcuIndex`.
-pub fn execute_approve_teach_rule(
-    cortex_pool: &SqlitePool,
-    rcu: &RcuIndex,
-    embedder: &dyn Embedder,
-    mutation_id: &str,
-    now_iso: &str,
-    reason: &str,
-) -> rusqlite::Result<NodeRecord> {
-    let conn = cortex_pool.acquire()?;
-    let row = get_hitl_mutation_row(&conn, mutation_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if row.requested_action != HitlAction::PromoteTeachRule.as_str() {
-        return Err(rusqlite::Error::InvalidParameterName(format!(
-            "mutation {mutation_id} has action {}, expected PROMOTE_TEACH_RULE", row.requested_action
-        )));
-    }
-    if approve_hitl_mutation(&conn, mutation_id, now_iso)? == 0 {
-        let existing = get_node_by_namespace_and_uid(&conn, &row.target_namespace, &row.target_uid)?
-            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-        if existing.epistemic_status == EpistemicStatus::HumanVerified {
-            return Ok(existing);
-        }
-    }
-    let promoted = promote_provisional_teach_rule_in_namespace(
-        &conn, &row.target_namespace, &row.target_uid, now_iso, reason,
-    )?;
-    let vec = embedder.embed_passage(&promoted.title, &promoted.body);
-    rcu.upsert_node(Some(&conn), IndexedNode::from_record(&promoted), vec, now_iso)?;
-    Ok(promoted)
-}
+pub use crate::exocortex_teach::{
+    RelatedRuleCandidate, TeachRuleError, TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest,
+    TeachRuleResult, execute_approve_teach_rule, execute_approve_teach_rule_with_options,
+    execute_teach_rule, execute_teach_rule_with_options, validate_polarity_hint,
+};
 
 #[derive(Debug, Clone)]
 pub struct HumanDecideRequest<'a> {
@@ -1291,7 +1065,7 @@ fn is_domain_stopword(token: &str) -> bool {
 
 fn tokenize_domain_terms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for tok in crate::ugate::normalize_tr_lower(text)
+    for tok in crate::util::normalize_unicode_lower(text)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 2 && !is_domain_stopword(w))
     {
@@ -1303,8 +1077,8 @@ fn tokenize_domain_terms(text: &str) -> Vec<String> {
 }
 
 fn score_domain_match(concept: &str, domain: &str) -> usize {
-    let concept_norm = crate::ugate::normalize_tr_lower(concept.trim());
-    let domain_norm = crate::ugate::normalize_tr_lower(domain.trim());
+    let concept_norm = crate::util::normalize_unicode_lower(concept);
+    let domain_norm = crate::util::normalize_unicode_lower(domain);
     if concept_norm.is_empty() || domain_norm.is_empty() {
         return 0;
     }

@@ -1214,6 +1214,12 @@ pub trait Embedder: Send + Sync {
     fn anisotropy_baseline(&self) -> f32 {
         0.72
     }
+    /// Default-deny capability gate (`ADR-0008` §3): returns `true` exclusively for genuine
+    /// 12-layer `multilingual-e5-small` neural backends (`candle-f16`, `ort-qint8`, `tract-qint8`).
+    /// Both `DeterministicEmbedder` and `PreadTableEmbedder` remain `false`.
+    fn is_neural_e5(&self) -> bool {
+        false
+    }
     fn model_id(&self) -> &str;
     /// Embed an arbitrary text string (defaults to `self.embed_passage("", text)`).
     fn embed(&self, text: &str) -> Vec<f32> {
@@ -1231,8 +1237,8 @@ pub trait Embedder: Send + Sync {
     }
 }
 
-/// Fast, deterministic, zero-external-weight `384`-dim multilingual subword + bilingual concept
-/// embedder preserving `TR <-> EN` semantic alignment, `sp_to_xlmr_token_id` hashing, and L2 norm.
+/// Fast, deterministic, zero-external-weight `384`-dim pure Unicode token + FNV-1a lightweight
+/// fallback embedder (zero `ugate` / language-lexicon coupling, `UG-09`, `ADR-0008`).
 pub struct DeterministicEmbedder {
     model_id: String,
 }
@@ -1245,139 +1251,6 @@ impl Default for DeterministicEmbedder {
     }
 }
 
-fn map_bilingual_concept_id(word: &str) -> Option<&'static str> {
-    match word {
-        "ödeme" | "odeme" | "payment" | "payments" | "billing" | "fatura" => {
-            return Some("c:payment");
-        }
-        "timeout" | "timeouts" | "zaman" | "aşımı" | "asimi" | "deadline" => {
-            return Some("c:timeout");
-        }
-        "önbellek" | "onbellek" | "cache" | "caches" | "caching" | "cached" | "ttl" => {
-            return Some("c:cache");
-        }
-        "okuma" | "read" | "reads" | "reading" => return Some("c:read"),
-        "yazma" | "write" | "writes" | "writing" => return Some("c:write"),
-        "kalıcı" | "kalici" | "durable" | "persistent" | "persistence" => {
-            return Some("c:durable");
-        }
-        "depolama" | "storage" | "store" | "stored" | "sakla" => return Some("c:storage"),
-        "redis" => return Some("c:redis"),
-        "memcached" => return Some("c:memcached"),
-        "postgres" | "postgresql" => return Some("c:postgres"),
-        "sqlite" | "sqlite3" | "wal" => return Some("c:sqlite"),
-        "veritaban" | "veritabanı" | "veritabani" | "database" | "databases" | "db" => {
-            return Some("c:database");
-        }
-        "kimlik" | "yetkilendirme" | "yetki" | "auth" | "authentication" | "authorization"
-        | "iam" | "oidc" => return Some("c:auth"),
-        "oturum" | "session" | "sessions" => return Some("c:session"),
-        "anahtar" | "key" | "keys" | "idempotency" => return Some("c:key_idemp"),
-        "sorgu" | "query" | "queries" | "sql" | "parametreli" | "parameter" | "parameterized"
-        | "bound" => return Some("c:sql_query"),
-        "yeniden" | "deneme" | "retry" | "retries" | "backoff" => return Some("c:retry"),
-        "kuyruk" | "queue" | "queues" | "outbox" | "kafka" | "rabbitmq" => {
-            return Some("c:queue");
-        }
-        "şifre" | "şifreleme" | "sifreleme" | "kripto" | "encryption" | "crypto" | "tls"
-        | "mtls" => return Some("c:crypto"),
-        "gizli" | "sır" | "secret" | "secrets" | "keychain" | "token" | "tokens" | "jeton"
-        | "belirteç" => return Some("c:secret_token"),
-        "kiracı" | "kiraci" | "tenant" | "tenants" | "bola" | "namespace" => {
-            return Some("c:tenant");
-        }
-        "işlem" | "hareket" | "transaction" | "transactions" | "acid" | "atomik" | "atomic" => {
-            return Some("c:tx");
-        }
-        "havuz" | "bağlantı" | "baglanti" | "pool" | "pools" | "connection" | "connections" => {
-            return Some("c:pool");
-        }
-        "şema" | "sema" | "schema" | "schemas" | "ddl" | "göç" | "migrasyon" | "migration"
-        | "migrations" => return Some("c:schema"),
-        "dağıtık" | "dagitik" | "distributed" => return Some("c:distributed"),
-        "kilit" | "kilitsiz" | "lock" | "locks" | "lockfree" | "rcu" | "mutex" => {
-            return Some("c:lock");
-        }
-        "geri" | "rollback" | "reversibility" => return Some("c:rollback"),
-        "günlük" | "log" | "logs" | "loglama" | "logging" | "audit" => return Some("c:logging"),
-        "izleme" | "tracing" | "telemetry" | "opentelemetry" | "observability" | "metrik"
-        | "metrics" | "prometheus" => return Some("c:observability"),
-        "hız" | "limit" | "ratelimit" | "throttle" | "kota" | "quota" => {
-            return Some("c:ratelimit");
-        }
-        "konteyner" | "docker" | "container" | "containers" | "kubernetes" | "k8s" | "alpine"
-        | "musl" => return Some("c:container"),
-        "bellek" | "ram" | "memory" | "rss" | "mmap" | "pread" => return Some("c:memory"),
-        "dosya" | "dizin" | "file" | "files" | "path" | "paths" | "symlink" | "nofollow" => {
-            return Some("c:fs");
-        }
-        "soket" | "socket" | "sockets" | "uds" | "ipc" | "launchd" | "systemd" => {
-            return Some("c:ipc");
-        }
-        "imza" | "signature" | "signatures" | "hmac" | "blake3" | "sha256" => {
-            return Some("c:signature");
-        }
-        "yasak" | "yasaktır" | "asla" | "forbidden" | "prohibited" | "never" => {
-            return Some("c:deontic_forbid");
-        }
-        "zorunlu" | "zorunludur" | "şarttır" | "must" | "mandatory" | "required" | "require" => {
-            return Some("c:deontic_must");
-        }
-        "iptal" | "vazgeçildi" | "kaldırıldı" | "deprecated" | "revoked" => {
-            return Some("c:deprecated");
-        }
-        "doğrulama" | "dogrulama" | "validation" | "verify" | "verified" => {
-            return Some("c:validation");
-        }
-        "hata" | "istisna" | "error" | "errors" | "exception" | "panic" => {
-            return Some("c:error");
-        }
-        "izolasyon" | "yalıtım" | "isolation" | "sandbox" | "seatbelt" => {
-            return Some("c:sandbox");
-        }
-        "bulut" | "cloud" | "egress" | "local" | "yerel" => return Some("c:egress"),
-        "webhook" | "webhooks" | "endpoint" | "endpoints" | "http" | "https" | "grpc" | "rest"
-        | "cors" => return Some("c:http_api"),
-        "indeks" | "index" | "fts5" | "bm25" | "scip" | "sembol" | "symbol" | "symbols"
-        | "vektör" | "vector" => return Some("c:index"),
-        _ => {}
-    }
-
-    // Agglutinative Turkish prefix matching (handles consonant softening like `önbelleğinde`, `anahtarında`, etc.)
-    const TR_CONCEPT_PREFIXES: &[(&str, &str)] = &[
-        ("önbelle", "c:cache"),
-        ("onbelle", "c:cache"),
-        ("depolama", "c:storage"),
-        ("saklan", "c:storage"),
-        ("tutul", "c:storage"),
-        ("okuma", "c:read"),
-        ("yazma", "c:write"),
-        ("kalıcı", "c:durable"),
-        ("veritaban", "c:database"),
-        ("oturum", "c:session"),
-        ("belirte", "c:secret_token"),
-        ("anahtar", "c:key_idemp"),
-        ("sorgu", "c:sql_query"),
-        ("kuyru", "c:queue"),
-        ("kiracı", "c:tenant"),
-        ("bağlantı", "c:pool"),
-        ("şifrele", "c:crypto"),
-        ("doğrula", "c:validation"),
-        ("yasak", "c:deontic_forbid"),
-        ("zorunlu", "c:deontic_must"),
-        ("zaman", "c:timeout"),
-        ("aşım", "c:timeout"),
-        ("sembol", "c:index"),
-        ("tablo", "c:schema"),
-    ];
-    for &(pref, concept) in TR_CONCEPT_PREFIXES {
-        if word.starts_with(pref) {
-            return Some(concept);
-        }
-    }
-    None
-}
-
 impl DeterministicEmbedder {
     pub fn new(model_id: impl Into<String>) -> Self {
         Self {
@@ -1385,61 +1258,36 @@ impl DeterministicEmbedder {
         }
     }
 
+    #[inline]
+    fn fnv1a_64(bytes: &[u8]) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+        hash
+    }
+
     fn embed_normalized_body(raw_body: &str) -> Vec<f32> {
-        use crate::ugate::{EnProfile, LanguageProfile, TrProfile, infer_tr_or_en_iso};
-
         let mut vec = vec![0.0f32; E5_HIDDEN_SIZE];
-        let is_tr = infer_tr_or_en_iso(raw_body) == "tr";
-        let tr_prof = TrProfile;
-        let en_prof = EnProfile;
-        let lower = crate::ugate::normalize_tr_lower(raw_body);
+        let lower = crate::util::normalize_unicode_lower(raw_body);
 
-        const STOPWORDS: &[&str] = &[
-            "a", "an", "the", "in", "on", "at", "to", "for", "of", "with", "by", "from", "and",
-            "or", "is", "are", "be", "use", "used", "using", "ve", "veya", "ile", "için", "bir",
-            "bu", "her", "tüm", "olarak", "kullanılır", "kullanılmalıdır", "kullan",
-        ];
-
-        for raw_tok in lower.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '\'' && c != '’') {
-            let trimmed = raw_tok.trim_matches(|c: char| !c.is_alphanumeric() && c != '_');
-            if trimmed.is_empty() || STOPWORDS.contains(&trimmed) {
+        for raw_tok in lower.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if raw_tok.is_empty() {
                 continue;
             }
+            Self::accumulate_feature(&mut vec, raw_tok.as_bytes(), 1.7);
 
-            let stem = if is_tr {
-                tr_prof.strip_tech_affixes(raw_tok)
-            } else {
-                en_prof.strip_tech_affixes(raw_tok)
-            };
-
-            let concept_opt =
-                map_bilingual_concept_id(&stem).or_else(|| map_bilingual_concept_id(trimmed));
-
-            let (stem_w, trigram_w) = if let Some(concept) = concept_opt {
-                Self::accumulate_feature(&mut vec, concept.as_bytes(), 3.8);
-                (0.75, 0.15)
-            } else {
-                (1.7, 0.40)
-            };
-
-            Self::accumulate_feature(&mut vec, stem.as_bytes(), stem_w);
-
-            let chars: Vec<char> = stem.chars().collect();
+            let chars: Vec<char> = raw_tok.chars().collect();
             if chars.len() >= 3 {
                 for win in chars.windows(3) {
                     let mut trigram = String::with_capacity(12);
                     for &c in win {
                         trigram.push(c);
                     }
-                    Self::accumulate_feature(&mut vec, trigram.as_bytes(), trigram_w);
+                    Self::accumulate_feature(&mut vec, trigram.as_bytes(), 0.40);
                 }
             }
-        }
-
-        // Canonical unit features (`5 sn` == `5000 ms`, `2 MiB` == `2097152 B`) also align in vector space!
-        for unit in crate::ugate::extract_canonical_unit_params(raw_body) {
-            let feat = format!("unit:{}:{}", unit.base_unit, unit.base_value);
-            Self::accumulate_feature(&mut vec, feat.as_bytes(), 2.0);
         }
 
         if vec.iter().all(|&v| v == 0.0) {
@@ -1450,19 +1298,17 @@ impl DeterministicEmbedder {
     }
 
     fn accumulate_feature(vec: &mut [f32], feature: &[u8], weight: f32) {
-        let hash = blake3::hash(feature);
-        let bytes = hash.as_bytes();
+        let mut state = Self::fnv1a_64(feature);
         for slot in 0..4 {
-            let base = slot * 8;
-            let raw_sp_id = u32::from_le_bytes(bytes[base..base + 4].try_into().unwrap())
-                % (E5_VOCAB_SIZE as u32 - 1);
+            state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
+            let mut z = state;
+            z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+            z ^= z >> 31;
+            let raw_sp_id = ((z as u32) % (E5_VOCAB_SIZE as u32 - 1)).max(1);
             let xlmr_id = sp_to_xlmr_token_id(raw_sp_id);
             let dim = (xlmr_id as usize + slot * 97) % E5_HIDDEN_SIZE;
-            let sign = if (bytes[base + 4] & 1) == 0 {
-                1.0f32
-            } else {
-                -1.0f32
-            };
+            let sign = if (z >> 63) == 0 { 1.0f32 } else { -1.0f32 };
             vec[dim] += sign * weight;
         }
     }
@@ -1664,9 +1510,13 @@ mod tests {
         let det = DeterministicEmbedder::default();
         assert_eq!(det.model_id(), MODEL_ID_DETERMINISTIC);
         assert_eq!(det.model_id(), "deterministic-fnv1a-v1");
+        assert!(!det.is_neural_e5(), "DeterministicEmbedder must remain default-deny false");
         assert_ne!(det.model_id(), MODEL_ID_PREAD_TABLE);
         assert_ne!(det.model_id(), MODEL_ID_CANDLE_F16);
         assert_eq!(det.embed("sql rules"), det.embed_passage("", "sql rules"));
+        // Pure Unicode NFC + standard lowercase parity (never `'I' -> 'ı'`).
+        assert_eq!(det.embed_query("PII SQLite OIDC IAM CI/CD"), det.embed_query("pii sqlite oidc iam ci/cd"));
+        assert_eq!(det.embed_query("I\u{0307}stanbul"), det.embed_query("İstanbul"));
     }
 
     #[test]

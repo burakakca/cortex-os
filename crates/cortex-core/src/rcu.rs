@@ -1146,7 +1146,7 @@ impl RcuIndex {
 }
 
 /// Crash-consistent `SIGKILL` recovery (§4.1) replaying both `nodes` and `edges` past `last_wal_seq`
-/// and restoring persisted `node_access_counts` (`M14`).
+/// (`node_access_counts` remains dormant in Schema v5 per `ADR-0009` §4; zero startup reload).
 pub fn recover_rcu_index_from_wal(
     conn: &Connection,
     embedder: &dyn Embedder,
@@ -1233,7 +1233,6 @@ pub fn recover_rcu_index_from_wal(
         }
     }
 
-    let _ = rcu.counters().load_from_sqlite(conn)?;
     Ok(rcu)
 }
 
@@ -1554,16 +1553,15 @@ mod tests {
                 .expect("batch insert tail");
         }
 
-        // Verify `node_access_counts` persists & reloads across restart without clobbering (`M14`).
+        // Verify dormant `node_access_counts` is NOT reloaded on startup (`ADR-0009` §4).
         let hot_rowid = hot_rec.rowid_id;
-        for _ in 0..7 {
-            rcu.counters().increment(hot_rowid);
-        }
         {
             let conn = pool.acquire().expect("conn");
-            rcu.counters()
-                .flush_to_sqlite(&conn, "2026-11-26T03:00:00Z")
-                .expect("flush access counts");
+            conn.execute(
+                "INSERT INTO node_access_counts (rowid_id, access_count, updated_at) VALUES (?1, 7, '2026-11-26T03:00:00Z')",
+                params![hot_rowid],
+            )
+            .expect("seed dormant node_access_counts row");
         }
 
         let recovered = {
@@ -1574,26 +1572,9 @@ mod tests {
 
         assert_eq!(
             recovered.counters().get(hot_rowid),
-            7,
-            "node_access_counts must reload on restart instead of resetting to 0"
+            0,
+            "ADR-0009 §4: startup recovery must NOT reload dormant node_access_counts"
         );
-        recovered.counters().increment(hot_rowid);
-        assert_eq!(recovered.counters().get(hot_rowid), 8);
-        {
-            let conn = pool.acquire().expect("conn");
-            recovered
-                .counters()
-                .flush_to_sqlite(&conn, "2026-11-26T03:05:00Z")
-                .expect("second flush");
-            let persisted: i64 = conn
-                .query_row(
-                    "SELECT access_count FROM node_access_counts WHERE rowid_id = ?1",
-                    params![hot_rowid],
-                    |r| r.get(0),
-                )
-                .expect("query access_count");
-            assert_eq!(persisted, 8, "flushed access_count must advance monotonically");
-        }
 
         let rec_snap = recovered.load_snapshot();
         assert_eq!(

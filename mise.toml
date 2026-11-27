@@ -66,8 +66,8 @@ if 'env!("CARGO_PKG_VERSION")' not in lib_rs:
 
 schema_rs = (root / "crates" / "cortex-core" / "src" / "schema.rs").read_text(encoding="utf-8")
 m_schema = re.search(r'CORTEX_SCHEMA_VERSION:\s*&str\s*=\s*"([^"]+)"', schema_rs)
-if not m_schema or m_schema.group(1) != "3.4.0-FINAL":
-    sys.exit("ERROR: CORTEX_SCHEMA_VERSION decoupled contract drifted from 3.4.0-FINAL")
+if not m_schema or m_schema.group(1) != "3.5.0-FINAL":
+    sys.exit("ERROR: CORTEX_SCHEMA_VERSION decoupled contract drifted from 3.5.0-FINAL")
 schema_ver = m_schema.group(1)
 
 bin_path = root / "target" / "release" / "cortex"
