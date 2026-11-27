@@ -67,7 +67,10 @@ models = data.get("models")
 if isinstance(tools, dict) and tool in tools:
     entry = tools[tool]
 elif isinstance(models, dict) and tool in models:
-    entry = models[tool]
+    # ADR-0007 (AX-003): Rust `cortex toolchain install` is the single SSOT for
+    # multi-file `$CORTEX_HOME/models/<model_id>/` installs (never `$CORTEX_HOME/toolchains/`).
+    print("DELEGATE_MODEL")
+    sys.exit(0)
 else:
     sys.stderr.write(f"CORTEX_ERR_SHALLOW_REPO: unknown tool/model '{tool}' in {lock_path}\n")
     sys.exit(64)
@@ -108,6 +111,22 @@ PYEOF
 
 if [ "$META_RC" -ne 0 ]; then
   exit "$META_RC"
+fi
+
+if [ "$META_RAW" = "DELEGATE_MODEL" ]; then
+  CORTEX_BIN="${CORTEX_BIN:-$(command -v cortex 2>/dev/null || true)}"
+  if [ -z "$CORTEX_BIN" ]; then
+    echo "CORTEX_ERR_SHALLOW_REPO: model '${TOOL_NAME}' must be installed via 'cortex toolchain install ${TOOL_NAME} --lockfile ${LOCK_FILE}' (cortex binary not found in PATH)" >&2
+    exit 64
+  fi
+  DELEGATE_ARGS=("toolchain" "install" "$TOOL_NAME" "--lockfile" "$LOCK_FILE")
+  if [ -n "${3:-}" ]; then
+    DELEGATE_ARGS+=("--platform" "$3")
+  fi
+  if [ -n "${CORTEX_DEST_ROOT:-}" ]; then
+    DELEGATE_ARGS+=("--dest-root" "$CORTEX_DEST_ROOT")
+  fi
+  exec "$CORTEX_BIN" "${DELEGATE_ARGS[@]}"
 fi
 
 TOOL_VERSION="$(printf '%s\n' "$META_RAW" | sed -n '1p')"

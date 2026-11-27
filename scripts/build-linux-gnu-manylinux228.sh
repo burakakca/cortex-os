@@ -10,7 +10,8 @@ esac
 
 TARGET="${ARCH}-unknown-linux-gnu"
 DIST_DIR="${DIST_DIR:-./dist/${TARGET}}"
-ORT_VERSION="${ORT_VERSION:-1.20.1}"
+# ADR-0007 lockstep ORT ABI alignment: ort 2.0.0-rc.15 / ort-sys (`api-31`, ORT_API_VERSION=31)
+ORT_VERSION="${ORT_VERSION:-1.31.0}"
 
 mkdir -p "$DIST_DIR"
 
@@ -31,4 +32,13 @@ if ! readelf -d "${DIST_DIR}/cortex" | grep -E '(RUNPATH|RPATH).*\$ORIGIN' ; the
   exit 1
 fi
 
-echo "OK: ${DIST_DIR}/cortex verified for glibc >= 2.28 with \$ORIGIN RUNPATH (ORT ${ORT_VERSION} sibling lib)"
+# Verify optional sibling libonnxruntime.so also respects the glibc <= 2.28 manylinux_2_28 ceiling (ADR-0007)
+ORT_DYLIB_CHECK_PATH="${ORT_DYLIB_CHECK_PATH:-${DIST_DIR}/libonnxruntime.so}"
+if [ -f "${ORT_DYLIB_CHECK_PATH}" ] && [ ! -L "${ORT_DYLIB_CHECK_PATH}" ]; then
+  if objdump -T "${ORT_DYLIB_CHECK_PATH}" | grep -E 'GLIBC_2\.(29|3[0-9]|4[0-9])' ; then
+    echo "ERROR: ${ORT_DYLIB_CHECK_PATH} references symbols newer than GLIBC_2.28" >&2
+    exit 1
+  fi
+fi
+
+echo "OK: ${DIST_DIR}/cortex verified for glibc >= 2.28 with \$ORIGIN RUNPATH (ORT ${ORT_VERSION} api-31 sibling lib)"
