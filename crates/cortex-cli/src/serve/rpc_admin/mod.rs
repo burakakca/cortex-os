@@ -118,17 +118,63 @@ pub fn handle_admin_overview(
         .map_err(|e| ("ADMIN_QUERY_ERROR".to_string(), e.to_string()))
 }
 
-/// Redact `local_only` (or unreadable, fail-closed) pending HITL titles and reasons when serving
-/// non-`strictly_local` UI/RPC endpoints (`L8`).
+fn is_egress_shareable_or_public(sens: Option<&str>) -> bool {
+    sens.map(str::trim).is_some_and(|s| {
+        s.eq_ignore_ascii_case("shareable") || s.eq_ignore_ascii_case("public")
+    })
+}
+
+/// Fail-closed scrubbing of `related_candidates_json` for non-`strictly_local` endpoints (`ADR-0009` §3).
+/// Drops any candidate whose node in `target_namespace` is `local_only`, unknown, or unreadable,
+/// and clears the field completely if the JSON is malformed or no shareable/public candidates remain.
+fn redact_related_candidates_json_fail_closed(
+    conn: &rusqlite::Connection,
+    target_namespace: &str,
+    raw_json: &str,
+) -> Option<String> {
+    let trimmed = raw_json.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    let entries = parsed.as_array()?;
+    let mut safe_entries = Vec::with_capacity(entries.len());
+    for entry in entries {
+        let uid = entry
+            .as_object()
+            .and_then(|obj| obj.get("uid"))
+            .and_then(serde_json::Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())?;
+        let cand_sens = conn
+            .query_row(
+                "SELECT sensitivity FROM nodes WHERE namespace = ?1 AND uid = ?2 LIMIT 1",
+                rusqlite::params![target_namespace, uid],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        if is_egress_shareable_or_public(cand_sens.as_deref()) {
+            safe_entries.push(entry.clone());
+        }
+    }
+    if safe_entries.is_empty() {
+        None
+    } else {
+        serde_json::to_string(&safe_entries).ok()
+    }
+}
+
+/// Redact `local_only` (or unreadable, fail-closed) pending HITL titles, reasons, and
+/// `related_candidates_json` when serving non-`strictly_local` UI/RPC endpoints (`L8`, `ADR-0009` §3).
 pub(crate) fn redact_local_only_pending_hitl_items(
     store: &AdminReadStore,
     items: &mut [AdminPendingHitlItem],
 ) {
     let conn = store.cortex_conn();
     for item in items {
-        let sens = conn
+        let meta = conn
             .query_row(
-                "SELECT n.sensitivity
+                "SELECT m.target_namespace, n.sensitivity
                  FROM pending_hitl_mutations m
                  JOIN nodes n
                    ON n.namespace = m.target_namespace
@@ -136,15 +182,24 @@ pub(crate) fn redact_local_only_pending_hitl_items(
                  WHERE m.mutation_id = ?1
                  LIMIT 1",
                 [item.mutation_id.as_str()],
-                |r| r.get::<_, String>(0),
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
             )
             .ok();
-        let is_local_only = sens
-            .as_deref()
-            .is_none_or(|s| s.trim().eq_ignore_ascii_case("local_only"));
-        if is_local_only {
+        let Some((target_ns, sens)) = meta else {
             item.target_title = "[REDACTED: local_only]".to_string();
             item.reason = "[REDACTED: local_only]".to_string();
+            item.related_candidates_json = None;
+            continue;
+        };
+        if !is_egress_shareable_or_public(Some(&sens)) {
+            item.target_title = "[REDACTED: local_only]".to_string();
+            item.reason = "[REDACTED: local_only]".to_string();
+            item.related_candidates_json = None;
+            continue;
+        }
+        if let Some(raw_rel) = item.related_candidates_json.as_deref() {
+            item.related_candidates_json =
+                redact_related_candidates_json_fail_closed(&conn, &target_ns, raw_rel);
         }
     }
 }
@@ -805,6 +860,352 @@ mod tests {
         redact_local_only_pending_hitl_items(&store, &mut items);
         assert_eq!(items[0].target_title, "[REDACTED: local_only]");
         assert_eq!(items[0].reason, "[REDACTED: local_only]");
+        assert!(items[0].related_candidates_json.is_none());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adr0009_redacts_local_only_related_candidates_on_non_local_and_preserves_on_strictly_local() {
+        use cortex_core::db::nodes::{insert_node_attested, request_hitl_mutation_for_namespace_v5};
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, HitlAction, NewNode, NodeType,
+            RelatedRuleCandidate, StageStatus,
+        };
+
+        let dir = create_private_sshsig_tmp_dir("cx_rpc_adr0009_redact").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open eng");
+        let ns = "ws:adr0009-redact";
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "lead".to_string(),
+            pin_nonce_hash: "aa".repeat(32),
+        };
+
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            // Verified shareable rule + verified local_only rule (secret title).
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "RULE-SHAREABLE-1".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Rule,
+                    title: "Public gRPC 5s timeout".into(),
+                    body: "Public body".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-11-01T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-11-01T00:00:00Z".into(),
+                },
+                &att,
+            )
+            .unwrap();
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "RULE-LOCAL-SECRET".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Rule,
+                    title: "TOP_SECRET_INTERNAL_PAYROLL_KEY_RULE".into(),
+                    body: "Local only secret body".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-11-01T00:01:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-11-01T00:01:00Z".into(),
+                },
+                &att,
+            )
+            .unwrap();
+
+            // Case A: shareable pending target with mixed related_candidates (shareable + local_only + missing/unreadable).
+            let target_share = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "RULE-CAND-SHARE".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Rule,
+                    title: "Updated gRPC 30s timeout".into(),
+                    body: "Shareable candidate".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-11-02T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-11-02T00:00:00Z".into(),
+                },
+                &ApprovalAttestation::Provisional,
+            )
+            .unwrap();
+            let mixed_json = serde_json::to_string(&vec![
+                RelatedRuleCandidate {
+                    uid: "RULE-SHAREABLE-1".into(),
+                    title: "Public gRPC 5s timeout".into(),
+                    cosine: 0.92,
+                },
+                RelatedRuleCandidate {
+                    uid: "RULE-LOCAL-SECRET".into(),
+                    title: "TOP_SECRET_INTERNAL_PAYROLL_KEY_RULE".into(),
+                    cosine: 0.89,
+                },
+                RelatedRuleCandidate {
+                    uid: "RULE-MISSING-UNREADABLE".into(),
+                    title: "SHOULD_BE_SCRUBBED_MISSING_NODE".into(),
+                    cosine: 0.77,
+                },
+            ])
+            .unwrap();
+            request_hitl_mutation_for_namespace_v5(
+                &conn,
+                "HITL-MIXED-SHARE",
+                ns,
+                &target_share.uid,
+                target_share.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "mcp-agent",
+                "Shareable candidate reason",
+                "2026-11-02T00:01:00Z",
+                Some("RULE-SHAREABLE-1"),
+                Some(&mixed_json),
+            )
+            .unwrap();
+
+            // Case B: local_only pending target with shareable candidate -> entire related_candidates_json cleared fail-closed.
+            let target_local = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "RULE-CAND-LOCAL".into(),
+                    namespace: ns.into(),
+                    node_type: NodeType::Rule,
+                    title: "LOCAL_ONLY_TARGET_TITLE".into(),
+                    body: "Local candidate".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::Provisional,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-11-02T00:02:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(90),
+                    created_at: "2026-11-02T00:02:00Z".into(),
+                },
+                &ApprovalAttestation::Provisional,
+            )
+            .unwrap();
+            let share_only_json = serde_json::to_string(&vec![RelatedRuleCandidate {
+                uid: "RULE-SHAREABLE-1".into(),
+                title: "Public gRPC 5s timeout".into(),
+                cosine: 0.88,
+            }])
+            .unwrap();
+            request_hitl_mutation_for_namespace_v5(
+                &conn,
+                "HITL-LOCAL-TARGET",
+                ns,
+                &target_local.uid,
+                target_local.rev_seq,
+                HitlAction::PromoteTeachRule,
+                "mcp-agent",
+                "Local candidate reason",
+                "2026-11-02T00:03:00Z",
+                None,
+                Some(&share_only_json),
+            )
+            .unwrap();
+        }
+
+        let store = AdminReadStore::open(&db_path, None, Some(&ws)).expect("open admin store");
+
+        // 1. `strictly_local` view preserves all candidate titles (including local_only)!
+        let strictly_local_items = store
+            .list_pending_hitl_for_namespace(Some(ns), 20)
+            .expect("list pending");
+        let share_local_view = strictly_local_items
+            .iter()
+            .find(|i| i.mutation_id == "HITL-MIXED-SHARE")
+            .expect("shareable item present");
+        let raw_before = share_local_view
+            .related_candidates_json
+            .as_deref()
+            .expect("related_candidates_json preserved in strictly_local");
+        assert!(raw_before.contains("TOP_SECRET_INTERNAL_PAYROLL_KEY_RULE"));
+        assert!(raw_before.contains("Public gRPC 5s timeout"));
+
+        // 2. Non-local view (`effective_egress_mode != "strictly_local"`):
+        let mut non_local_items = strictly_local_items;
+        redact_local_only_pending_hitl_items(&store, &mut non_local_items);
+
+        let share_redacted = non_local_items
+            .iter()
+            .find(|i| i.mutation_id == "HITL-MIXED-SHARE")
+            .expect("shareable item present");
+        assert_eq!(share_redacted.target_title, "Updated gRPC 30s timeout");
+        let scrubbed_raw = share_redacted
+            .related_candidates_json
+            .as_deref()
+            .expect("shareable candidate remains after scrubbing local_only/missing");
+        assert!(!scrubbed_raw.contains("TOP_SECRET_INTERNAL_PAYROLL_KEY_RULE"));
+        assert!(!scrubbed_raw.contains("RULE-LOCAL-SECRET"));
+        assert!(!scrubbed_raw.contains("SHOULD_BE_SCRUBBED_MISSING_NODE"));
+        let scrubbed_list: Vec<RelatedRuleCandidate> =
+            serde_json::from_str(scrubbed_raw).expect("valid scrubbed json");
+        assert_eq!(scrubbed_list.len(), 1);
+        assert_eq!(scrubbed_list[0].uid, "RULE-SHAREABLE-1");
+
+        let local_redacted = non_local_items
+            .iter()
+            .find(|i| i.mutation_id == "HITL-LOCAL-TARGET")
+            .expect("local item present");
+        assert_eq!(local_redacted.target_title, "[REDACTED: local_only]");
+        assert_eq!(local_redacted.reason, "[REDACTED: local_only]");
+        assert!(
+            local_redacted.related_candidates_json.is_none(),
+            "local_only target must completely clear related_candidates_json fail-closed"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adr0009_rpc_promote_commit_atomically_supersedes_updates_rcu_and_audits() {
+        use cortex_core::db::list_active_edges;
+        use cortex_core::{
+            ApprovalAttestation, AuditLedgerStore, EdgeRelation, EpistemicStatus,
+            HumanDecideRequest, NodeType, StageStatus, TeachRuleOptions,
+        };
+        use std::sync::Arc;
+
+        let dir = create_private_sshsig_tmp_dir("cx_rpc_adr0009_sup").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        let db_path = dir.join("cortex.sqlite");
+        let events_db = dir.join("events.sqlite");
+        let engine = Arc::new(CortexEngine::open(&db_path, None, None, None, 2).expect("open eng"));
+        let ns = "ws:rpc-supersedes";
+
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-RPC-OLD"),
+                    node_type: NodeType::Rule,
+                    title: "Old 5s timeout",
+                    body: "Enforce 5s timeout.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: ns,
+                    now_iso: "2026-11-10T10:00:00Z",
+                    review_horizon_days: 180,
+                },
+                &ApprovalAttestation::TtyPin {
+                    reviewer_id: "lead".to_string(),
+                    pin_nonce_hash: "11".repeat(32),
+                },
+            )
+            .expect("seed verified rule");
+
+        let taught = engine
+            .teach_rule_with_options(
+                &TeachRuleRequest {
+                    uid_opt: Some("RULE-RPC-NEW"),
+                    title: "New 30s timeout",
+                    body: "Enforce 30s timeout.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    namespace: ns,
+                    actor: "mcp-agent",
+                    origin_trace_id: None,
+                    now_iso: "2026-11-11T10:00:00Z",
+                },
+                &TeachRuleOptions {
+                    supersedes_uid: Some("RULE-RPC-OLD"),
+                    polarity_hint: Some("revocation"),
+                },
+            )
+            .expect("teach rule with supersedes");
+
+        let backend = CortexCoreBackend::new(Arc::clone(&engine));
+        let challenges = PromoteChallengeStore::default();
+        let caller = PromoteCallerContext::UdsPeer {
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+            origin_trace_id: None,
+        };
+        let ch = challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "PROMOTE_TEACH_RULE",
+                Sensitivity::Shareable,
+                ns,
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                true,
+            )
+            .expect("issue challenge");
+
+        let resp = handle_promote_commit_with_backend(
+            &backend,
+            &ws,
+            ns,
+            caller,
+            &challenges,
+            None,
+            &[],
+            &PromoteCommitRequest {
+                mutation_id: taught.mutation_id.clone(),
+                challenge_hex: ch.challenge_hex,
+                reviewer_id: "local_human_tty".into(),
+                auth_kind: "tty_pin".into(),
+                proof_payload: ch.tty_pin.expect("pin"),
+                target_sensitivity: Some("shareable".into()),
+                note: Some("RPC supersession approval".into()),
+            },
+        )
+        .expect("RPC supersession commit must succeed");
+        assert_eq!(resp.status, "applied");
+        assert_eq!(resp.epistemic_status, EpistemicStatus::HumanVerified.as_str());
+
+        // Verify SQLite: old rule DEPRECATED + SUPERSEDES edge exists.
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let old_node = get_node_by_uid(&conn, "RULE-RPC-OLD").unwrap().unwrap();
+            assert_eq!(old_node.stage_status, StageStatus::Deprecated);
+            let edges = list_active_edges(&conn).unwrap();
+            assert!(edges.iter().any(|e| {
+                e.src_uid == "RULE-RPC-NEW"
+                    && e.dst_uid == "RULE-RPC-OLD"
+                    && e.relation == EdgeRelation::Supersedes
+            }));
+        }
+
+        // Verify live RCU: new rule active, old rule tombstoned!
+        let snap = engine.rcu().load_snapshot();
+        assert!(snap.find_live_node_in_namespace(ns, "RULE-RPC-NEW").is_some());
+        assert!(snap.find_live_node_in_namespace(ns, "RULE-RPC-OLD").is_none());
+
+        // Verify AuditLedgerStore recorded `supersedes_uid`.
+        let ledger = AuditLedgerStore::open(&events_db).expect("open audit ledger");
+        let entries = ledger.list_entries(10).expect("list audit");
+        assert!(
+            entries.iter().any(|e| {
+                e.action == "PROMOTE_APPLIED" && e.detail_json.contains("RULE-RPC-OLD")
+            }),
+            "expected PROMOTE_APPLIED audit entry recording supersedes_uid, got: {entries:?}"
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

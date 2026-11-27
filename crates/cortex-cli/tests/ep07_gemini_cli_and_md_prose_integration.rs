@@ -675,9 +675,20 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
         let o_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
             .unwrap();
+        let s_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM shadow_rule_candidates", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            o_cnt, 0,
+            "ADR-0009 §4: passive Gemini after-agent hook must write 0 outbox_queue rows"
+        );
+        assert_eq!(
+            s_cnt, 0,
+            "ADR-0008 §3: non-neural daemon embedder must fail closed (0 shadow_rule_candidates)"
+        );
         let leaked_thought: i64 = conn
             .query_row(
-                "SELECT COUNT(*) FROM outbox_queue WHERE payload_json LIKE '%Internal model thinking%'",
+                "SELECT COUNT(*) FROM nodes WHERE body LIKE '%Internal model thinking%'",
                 [],
                 |r| r.get(0),
             )
@@ -686,12 +697,8 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
             leaked_thought, 0,
             "`thought: true` internal reasoning parts must NEVER be ingested"
         );
-        n_cnt + o_cnt
+        n_cnt + s_cnt
     };
-    assert!(
-        total_persisted_after_1 >= 3,
-        "expected U-Gate to persist architectural rule from session-*.json into outbox_queue/nodes"
-    );
 
     // Repeat `after-agent` with unchanged `session-*.json` -> `0` duplicates!
     let _ = run_cortex_with_stdin(
@@ -714,14 +721,14 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
         let n_cnt: i64 = conn
             .query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
             .unwrap();
-        let o_cnt: i64 = conn
-            .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
+        let s_cnt: i64 = conn
+            .query_row("SELECT COUNT(*) FROM shadow_rule_candidates", [], |r| r.get(0))
             .unwrap();
-        n_cnt + o_cnt
+        n_cnt + s_cnt
     };
     assert_eq!(
         total_persisted_repeat, total_persisted_after_1,
-        "repeated after-agent must produce 0 duplicate rows across nodes + outbox_queue"
+        "repeated after-agent must produce 0 duplicate rows across nodes + shadow_rule_candidates"
     );
 
     // Append message 3 -> watermark advances to `3`!

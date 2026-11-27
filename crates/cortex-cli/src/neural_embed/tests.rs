@@ -703,6 +703,9 @@ mod candle_parity_tests {
             .expect("load candle BertModel");
 
         assert_eq!(emb.model_id(), MODEL_ID_CANDLE_F16);
+        assert!(emb.is_neural_e5(), "CandleXlmrEmbedder must be allowlisted as neural E5");
+        let dyn_emb: &dyn Embedder = &emb;
+        assert!(dyn_emb.is_neural_e5());
         assert_eq!(emb.dim(), 16);
         assert_eq!(emb.anisotropy_baseline(), 0.72);
 
@@ -837,6 +840,10 @@ mod candle_parity_tests {
                 .expect("valid pinned weights must load");
             assert_eq!(res.kind, EmbedderKind::NeuralCandle);
             assert_eq!(res.model_id, MODEL_ID_CANDLE_F16);
+            assert!(
+                res.embedder.is_neural_e5(),
+                "resolved CandleXlmrEmbedder must pass is_neural_e5() allowlist"
+            );
             let vec = res.embedder.embed_query("sql auth guard");
             assert_eq!(vec.len(), cfg.hidden_size);
             assert!((l2_norm(&vec) - 1.0).abs() < 1e-5);
@@ -1162,4 +1169,59 @@ fn v381_artifacts_cwd_fallback_removed_arch_ort_pin_lookup_and_permission_tamper
         .err()
         .expect("symlinked models root must fail closed");
     assert!(sym_err.contains("POLICY_TAMPER_DETECTED"), "got: {sym_err}");
+}
+
+#[test]
+fn adr0008_is_neural_e5_allowlist_denies_deterministic_and_pread_embedders() {
+    use cortex_core::tensor::{PreadEmbeddingTable, QuantFormat};
+    use cortex_core::{PreadTableEmbedder, MODEL_ID_PREAD_TABLE};
+
+    // 1. `DeterministicEmbedder` stays default-deny (`false`), both directly and via dyn dispatch.
+    let det = DeterministicEmbedder::default();
+    assert!(!det.is_neural_e5(), "DeterministicEmbedder must return is_neural_e5() == false");
+    let det_dyn: &dyn Embedder = &det;
+    assert!(!det_dyn.is_neural_e5());
+
+    // 2. `PreadTableEmbedder` (`pread-table-v1`) MUST remain default-deny (`false`) so static
+    //    subword averages are never fed into the E5-calibrated U-Gate v2 DecisionHead (`ADR-0008` §3).
+    let tmp = ScopedTempDir::new("cx-adr0008-pread-deny");
+    let tc_dir = tmp.path.join("toolchains").join("multilingual-e5-small");
+    fs::create_dir_all(&tc_dir).unwrap();
+    let weights_path = tc_dir.join("word_embeddings.bin");
+    let tok_path = tc_dir.join("tokenizer.model");
+    let weights = vec![0.25f32; 8 * E5_HIDDEN_SIZE];
+    PreadEmbeddingTable::write_atomic(&weights_path, QuantFormat::F16, 8, E5_HIDDEN_SIZE, &weights)
+        .expect("write test pread table");
+    fs::write(&tok_path, "<unk>\n<s>\n</s>\n\u{2581}rule\n\u{2581}sql\n").expect("write tokenizer");
+
+    let pread = PreadTableEmbedder::open_nofollow(&weights_path, &tok_path)
+        .expect("open PreadTableEmbedder");
+    assert_eq!(pread.model_id(), MODEL_ID_PREAD_TABLE);
+    assert!(
+        !pread.is_neural_e5(),
+        "PreadTableEmbedder must return is_neural_e5() == false per ADR-0008 §3"
+    );
+    let pread_dyn: &dyn Embedder = &pread;
+    assert!(!pread_dyn.is_neural_e5());
+
+    // 3. Auto-resolution fallback to `PreadTableEmbedder` and `DeterministicEmbedder` preserves `false`.
+    let mut pread_opts = EmbedderResolveOptions::for_cortex_home(
+        tmp.path.join("empty_home"),
+        EmbedderSelectionMode::Auto,
+    );
+    pread_opts.db_parent_dir = Some(tmp.path.clone());
+    let resolved_pread =
+        resolve_workspace_embedder_detailed(&pread_opts).expect("resolve pread fallback");
+    assert_eq!(resolved_pread.kind, EmbedderKind::PreadTable);
+    assert_eq!(resolved_pread.model_id, MODEL_ID_PREAD_TABLE);
+    assert!(!resolved_pread.embedder.is_neural_e5());
+
+    let det_opts = EmbedderResolveOptions::for_cortex_home(
+        tmp.path.join("empty_home"),
+        EmbedderSelectionMode::Deterministic,
+    );
+    let resolved_det =
+        resolve_workspace_embedder_detailed(&det_opts).expect("resolve deterministic");
+    assert_eq!(resolved_det.kind, EmbedderKind::Deterministic);
+    assert!(!resolved_det.embedder.is_neural_e5());
 }

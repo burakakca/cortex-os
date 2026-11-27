@@ -1,5 +1,5 @@
-//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`) template SHA-256 tables for
-//! non-destructive `cortex upgrade` `SAFE_TEMPLATE_UPDATE` classification (`ADR-0001`).
+//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`, `3.8.1`) template SHA-256
+//! tables for non-destructive `cortex upgrade` `SAFE_TEMPLATE_UPDATE` classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
 
@@ -274,5 +274,81 @@ pub const HISTORICAL_V380_HASHES: &[(&str, &str)] = &[
     (
         ".pi/skills/cortex-workflow/SKILL.md",
         "2f003cbcd26ead3bc1057f8d76fab3acb9af74647f35dfe6765343edad5ca75d",
+    ),
+];
+
+/// Static SHA-256 table of verbatim `v3.8.1` shipped templates that changed in `v3.9.0`
+/// (`ADR-0009` elevating MCP `cortex_teach_rule` as primary 6/6-harness rule capture with optional
+/// `supersedes_uid`/`polarity_hint`, documenting passive `Stop`-hook harvesting as a secondary
+/// safety net requiring real `multilingual-e5-small`, plus `plugin.json` `"3.8.1"` -> `"3.9.0"`)
+/// so `v3.8.1 -> v3.9.0` `cortex upgrade` / `DOC-10` classifies unmodified `v3.8.1` workspaces
+/// cleanly as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V381_HASHES: &[(&str, &str)] = &[
+    // v3.8.1 `cortex-workflow/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "529b9cc26cbc4fa6f2b6b9c91c84682daf5277534daf9387a5231810e38b7cd0",
+    ),
+    (
+        ".claude/skills/cortex-workflow/SKILL.md",
+        "529b9cc26cbc4fa6f2b6b9c91c84682daf5277534daf9387a5231810e38b7cd0",
+    ),
+    (
+        ".cursor/skills/cortex-workflow/SKILL.md",
+        "529b9cc26cbc4fa6f2b6b9c91c84682daf5277534daf9387a5231810e38b7cd0",
+    ),
+    (
+        ".opencode/skills/cortex-workflow/SKILL.md",
+        "529b9cc26cbc4fa6f2b6b9c91c84682daf5277534daf9387a5231810e38b7cd0",
+    ),
+    (
+        ".pi/skills/cortex-workflow/SKILL.md",
+        "529b9cc26cbc4fa6f2b6b9c91c84682daf5277534daf9387a5231810e38b7cd0",
+    ),
+    // v3.8.1 always-loaded harness rule templates (socratic + lean profiles across all 6 harnesses)
+    (
+        "AGENTS.md",
+        "6c388023f9d340ab9e4ad425a075e288a40b6a305e3f3f1b82c69b67bc4d4ae6",
+    ),
+    (
+        "AGENTS.md",
+        "92d6fbca957170345c73bbd0082958fa3619fca4c841e5f88f981059b66c98cf",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "cb38b03d1fd7a36d221e189568c733e72ecc10c676549b58855fb6d15483e4ae",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "2aab88f7aa014c5c7b00e57ea39053152e010afdfb6fb61074a9be8ece05460a",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "d249bb7776834054415d544d8972ad1604ca4cfd471c5214edf3e0f1f6822c5c",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "9b39072ea651fa6ef502180fe757a1a56ba2a341c8e03808f4b0aa2e8a6f212e",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "55f0e8d1e1fbd1e79006827089429a4c35a780cccfb5042a63d77b45820e52e2",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "f13ae55c3c7b58810ebcafdd59629bd216d6d563f4018e7169495ebedbf2259c",
+    ),
+    (
+        ".gemini/GEMINI.md",
+        "9cb769641e851d6f5b6173c51b4fb68ef0bb20343fa701efed4b6ed6c1ed86bb",
+    ),
+    (
+        ".gemini/GEMINI.md",
+        "6851eed97af60404489ba76b54d65099906716e6f1325b6acc9233099b72c199",
+    ),
+    // v3.8.1 Antigravity plugin manifest (`"version": "3.8.1"`)
+    (
+        ".agents/plugins/cortex-os/plugin.json",
+        "ecd2007e9eb5534bf4a4e0a34db150a415ca9dbbbd3aa3279b53731d10aa1348",
     ),
 ];

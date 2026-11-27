@@ -891,7 +891,7 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         "unexpected --version output: {ver_stdout}"
     );
     assert!(ver_stdout.contains("build="));
-    assert!(ver_stdout.contains("schema=3.4.0-FINAL"));
+    assert!(ver_stdout.contains("schema=3.5.0-FINAL"));
     assert!(ver_stdout.contains("ast-grep-core=in-process-ok"));
 
     // 2. `doctor --json`, `ci-check`, `hook-agy pre-tool-use`, `hook-agy --self-test`
@@ -909,7 +909,7 @@ fn ac01_cli_stateless_subcommands_touch_zero_files_and_enforce_exit_64_on_shallo
         env!("CARGO_PKG_VERSION")
     )));
     assert!(doc_stdout.contains("\"git_sha\":\""));
-    assert!(doc_stdout.contains("\"schema_version\":\"3.4.0-FINAL\""));
+    assert!(doc_stdout.contains("\"schema_version\":\"3.5.0-FINAL\""));
     assert!(doc_stdout.contains("\"heavy_inits\":0"));
     assert!(doc_stdout.contains("\"fail_closed_egress\":\"cloud_llm\""));
 
@@ -1100,6 +1100,8 @@ fn security_15_and_61_subagent_child_env_spoofing_and_shutdown_denied() {
                         body: "Must fail".into(),
                         reversibility: "two_way_door".into(),
                         namespace: None,
+                        supersedes_uid: None,
+                        polarity_hint: None,
                     }))
                     .await
                     .expect("teach frame");

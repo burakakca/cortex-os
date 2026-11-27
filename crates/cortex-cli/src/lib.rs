@@ -15,6 +15,7 @@ pub mod commands;
 #[path = "doctor.rs"]
 pub mod doctor;
 pub mod eval_cmd;
+pub mod eval_ugate_v2;
 pub mod exit_codes;
 pub mod grants;
 pub mod harnesses;
@@ -123,9 +124,9 @@ mod tests {
             Some(pkg_ver)
         );
 
-        // Axis 2: Decoupled storage (`3.4.0-FINAL`, Migration v4) & UDS wire protocol (`3.3.0-FINAL`)
-        assert_eq!(CORTEX_SCHEMA_VERSION, "3.4.0-FINAL");
+        // Axis 2: Decoupled storage (`3.5.0-FINAL`, Migration v5) & UDS wire protocol (`3.3.0-FINAL`)
+        assert_eq!(CORTEX_SCHEMA_VERSION, "3.5.0-FINAL");
         assert_eq!(PROTOCOL_VERSION, "3.3.0-FINAL");
-        assert_eq!(SCHEMA_VERSION, "3.4.0-FINAL");
+        assert_eq!(SCHEMA_VERSION, "3.5.0-FINAL");
     }
 }

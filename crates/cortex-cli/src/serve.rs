@@ -90,38 +90,13 @@ fn format_epoch_nanos_utc(epoch_nanos: u64) -> String {
     format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}.{nanos:09}Z")
 }
 
-/// Extract textual utterances from an Antigravity `.jsonl` transcript delta.
+/// Extract strict `User`-only textual utterances from an Antigravity `.jsonl` transcript delta.
+///
+/// Unified with [`crate::harnesses::agy_transcript::extract_transcript_utterances`] (`UG-03`):
+/// accepts only explicit `User` turns and drops `Assistant`, `Tool`, `System`, `Model`,
+/// unknown/missing roles, and unparseable raw lines.
 pub fn extract_utterances_from_jsonl_delta(delta_text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    for raw_line in delta_text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if let Ok(val) = serde_json::from_str::<serde_json::Value>(trimmed) {
-            if let Some(obj) = val.as_object() {
-                if obj
-                    .get("source")
-                    .and_then(|v| v.as_str())
-                    .is_some_and(|s| s.eq_ignore_ascii_case("SYSTEM"))
-                {
-                    continue;
-                }
-                for key in ["content", "text", "message", "userInput"] {
-                    if let Some(s) = obj.get(key).and_then(|v| v.as_str()) {
-                        let clean = s.trim();
-                        if !clean.is_empty() {
-                            out.push(clean.to_string());
-                            break;
-                        }
-                    }
-                }
-            }
-        } else {
-            out.push(trimmed.to_string());
-        }
-    }
-    out
+    crate::harnesses::agy_transcript::extract_transcript_utterances(delta_text)
 }
 
 #[derive(Debug, Clone)]
@@ -517,5 +492,40 @@ impl DaemonState {
             Arc::new(CortexCoreBackend::new(engine)),
             Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ug03_serve_extract_utterances_unifies_strict_user_only_jsonl_filtering() {
+        let delta = [
+            r#"{"role":"user","content":"Always parameterize SQL queries."}"#,
+            r#"{"type":"USER_INPUT","content":"Never bypass O_NOFOLLOW checks."}"#,
+            r#"{"role":"human","text":"Require explicit timeouts on IPC calls."}"#,
+            r#"{"role":"assistant","content":"Sure, I will parameterize SQL queries."}"#,
+            r#"{"role":"model","content":"Model completion text must drop."}"#,
+            r#"{"role":"tool","content":"cargo test output must drop."}"#,
+            r#"{"role":"system","content":"System instructions must drop."}"#,
+            r#"{"source":"SYSTEM","role":"user","content":"System-sourced text must drop."}"#,
+            r#"{"content":"Unattributed line without role must drop."}"#,
+            r#"raw unparseable line must never be forwarded to ugate"#,
+            r#"{"role":"user","content":"unterminated"#,
+        ]
+        .join("\n");
+
+        let from_serve = extract_utterances_from_jsonl_delta(&delta);
+        let from_agy = crate::harnesses::agy_transcript::extract_transcript_utterances(&delta);
+        assert_eq!(from_serve, from_agy);
+        assert_eq!(
+            from_serve,
+            vec![
+                "Always parameterize SQL queries.",
+                "Never bypass O_NOFOLLOW checks.",
+                "Require explicit timeouts on IPC calls.",
+            ]
+        );
     }
 }

@@ -118,7 +118,7 @@ pub enum Commands {
     Outbox(OutboxArgs),
     /// Ingest dismissed/flagged SARIF `2.1.0` findings or direct rule feedback (`cortex feedback`).
     Feedback(FeedbackArgs),
-    /// Route candidate utterances, `.jsonl` transcripts, or `.md` files through `LanguageProfile` U-Gate.
+    /// Route candidate utterances, `.jsonl` transcripts, or `.md` files through language-agnostic U-Gate v2.
     IngestHook(IngestHookArgs),
     /// Run quantitative `U-Gate` (`FP/FN <= 5%`) and `recall_context` (`MRR@5 >= 0.80`) benchmark gates.
     Eval(EvalArgs),

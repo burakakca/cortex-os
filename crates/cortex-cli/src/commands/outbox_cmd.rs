@@ -19,15 +19,15 @@ use crate::runtime_init::active_quant_profile_id;
 use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::db::nodes::{
-    get_node_by_namespace_and_uid, promote_provisional_teach_rule_in_namespace,
-    request_hitl_mutation_for_namespace,
+    get_node_by_namespace_and_uid, request_hitl_mutation_for_namespace,
 };
 use cortex_core::db::{
-    approve_hitl_mutation, enqueue_outbox_with_inherited_sensitivity, get_hitl_mutation_row,
-    insert_node, record_hitl_approval, reject_hitl_mutation,
+    apply_promotion_outcome_to_rcu, enqueue_outbox_with_inherited_sensitivity,
+    get_hitl_mutation_row, insert_node, promote_teach_rule_in_tx, record_hitl_approval,
+    reject_hitl_mutation, PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
 };
 use cortex_core::{
-    EpistemicStatus, HitlAction, IndexedNode, MaintainersRegistry, NewNode, NodeRecord, NodeType,
+    EpistemicStatus, HitlAction, MaintainersRegistry, NewNode, NodeRecord, NodeType,
     Reversibility, Sensitivity, SqlitePool, StageStatus,
 };
 use rusqlite::{params, OptionalExtension, TransactionBehavior};
@@ -192,7 +192,7 @@ struct OutboxResolveOutcome {
     target_status: &'static str,
     linked_node_uid: Option<String>,
     linked_mutation_id: Option<String>,
-    promoted_node: Option<NodeRecord>,
+    promotion_outcome: Option<PromoteTeachRuleOutcome>,
 }
 
 fn parse_payload_object(raw_payload: &str) -> Map<String, Value> {
@@ -406,8 +406,8 @@ fn apply_outbox_promote_with_verified_channel(
         .map(|n| format!("promoted via cortex outbox resolve ({}): {n}", p.outbox_id))
         .unwrap_or_else(|| format!("promoted via cortex outbox resolve ({})", p.outbox_id));
 
-    let promoted = if existing_node.epistemic_status == EpistemicStatus::HumanVerified {
-        existing_node
+    let (promoted, promotion_outcome) = if existing_node.epistemic_status == EpistemicStatus::HumanVerified {
+        (existing_node, None)
     } else {
         let mut_row = get_hitl_mutation_row(&tx, p.mutation_id)
             .map_err(|e| format!("mutation lookup failed: {e}"))?
@@ -418,31 +418,24 @@ fn apply_outbox_promote_with_verified_channel(
                 p.mutation_id, mut_row.target_namespace, mut_row.target_uid, p.ns, p.candidate_uid
             ));
         }
-        record_hitl_approval(
-            &tx,
-            p.mutation_id,
-            p.reviewer_id,
-            p.approval_channel,
-            None,
-            &apply_ts,
-        )
-        .map_err(|e| format!("record_hitl_approval failed: {e}"))?;
-        let approved = approve_hitl_mutation(&tx, p.mutation_id, &apply_ts)
-            .map_err(|e| format!("approve_hitl_mutation failed: {e}"))?;
-        if approved == 0 && mut_row.status != "APPROVED" {
-            return Err(format!(
-                "mutation '{}' is not PENDING (status={})",
-                p.mutation_id, mut_row.status
-            ));
-        }
-        promote_provisional_teach_rule_in_namespace(&tx, p.ns, p.candidate_uid, &apply_ts, &reason)
-            .map_err(|e| format!("promote_provisional_teach_rule_in_namespace failed: {e}"))?
+        record_hitl_approval(&tx, p.mutation_id, p.reviewer_id, p.approval_channel, None, &apply_ts)
+            .map_err(|e| format!("record_hitl_approval failed: {e}"))?;
+        let po = promote_teach_rule_in_tx(&tx, &PromoteTeachRuleRequest {
+            namespace: p.ns, mutation_id: p.mutation_id, supersedes_override: None,
+            target_sensitivity: None, reason: &reason, now_iso: &apply_ts,
+            attestation: None, allow_pre_approved: true,
+        })
+        .map_err(|e| format!("promote_teach_rule_in_tx failed: {e}"))?;
+        (po.promoted_node.clone(), Some(po))
     };
 
     let mut payload_obj = parse_payload_object(&raw_payload);
     payload_obj.insert("linked_node_uid".to_string(), json!(promoted.uid));
     payload_obj.insert("linked_mutation_id".to_string(), json!(p.mutation_id));
     payload_obj.insert("promoted_uid".to_string(), json!(promoted.uid));
+    if let Some(sup) = promotion_outcome.as_ref().and_then(|po| po.superseded_node.as_ref()) {
+        payload_obj.insert("superseded_uid".to_string(), json!(sup.uid));
+    }
     payload_obj.insert("resolved_at".to_string(), json!(p.now_iso));
     if let Some(note_text) = p.note_clean {
         payload_obj.insert("resolution_note".to_string(), json!(note_text));
@@ -460,7 +453,7 @@ fn apply_outbox_promote_with_verified_channel(
         target_status: "COMPLETED",
         linked_node_uid: Some(promoted.uid.clone()),
         linked_mutation_id: Some(p.mutation_id.to_string()),
-        promoted_node: Some(promoted),
+        promotion_outcome,
     })
 }
 
@@ -599,18 +592,15 @@ fn run_outbox_resolve(
             }
         };
 
-        if let Some(ref promoted) = outcome.promoted_node
+        if let Some(ref po) = outcome.promotion_outcome
             && let Ok(engine) = open_local_cli_engine(Some(db_path.clone()))
         {
-            let vec = engine
-                .embedder()
-                .embed_passage(&promoted.title, &promoted.body);
             if let Ok(rcu_conn) = engine.cortex_pool().acquire() {
-                let _ = engine.rcu().upsert_node(
+                let _ = apply_promotion_outcome_to_rcu(
                     Some(&rcu_conn),
-                    IndexedNode::from_record(promoted),
-                    vec,
-                    &promoted.updated_at,
+                    engine.rcu(),
+                    engine.embedder().as_ref(),
+                    po,
                 );
             }
             let _ = engine.persist_snapshot();
@@ -723,7 +713,7 @@ fn run_outbox_resolve(
                 target_status,
                 linked_node_uid,
                 linked_mutation_id,
-                promoted_node: None,
+                promotion_outcome: None,
             }))
         } else {
             Ok(None)
@@ -936,8 +926,52 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
 #[cfg(test)]
 mod h19_tests {
     use super::*;
-    use cortex_core::{CortexEngine, IngestOrigin, UGateRoute};
+    use cortex_core::{CortexEngine, IngestOrigin, TeachRuleOptions, TeachRuleRequest, UGateV2Decision};
     use std::fs;
+
+    fn stage_legacy_outbox_item(
+        engine: &CortexEngine,
+        ns: &str,
+        oid: &str,
+        title: &str,
+        body: &str,
+        now_iso: &str,
+    ) -> (String, String) {
+        let taught = engine
+            .teach_rule_with_options(
+                &TeachRuleRequest {
+                    uid_opt: None,
+                    title,
+                    body,
+                    reversibility: Reversibility::TwoWayDoor,
+                    namespace: ns,
+                    actor: "human",
+                    origin_trace_id: None,
+                    now_iso,
+                },
+                &TeachRuleOptions::default(),
+            )
+            .expect("teach_rule");
+        let conn = engine.cortex_pool().acquire().unwrap();
+        let payload = json!({
+            "candidate_uid": taught.node.uid,
+            "mutation_id": taught.mutation_id,
+        })
+        .to_string();
+        enqueue_outbox_with_inherited_sensitivity(
+            &conn,
+            oid,
+            ns,
+            "NOVELTY_QUEUE",
+            &payload,
+            Sensitivity::LocalOnly,
+            &[],
+            None,
+            now_iso,
+        )
+        .expect("enqueue legacy outbox");
+        (taught.node.uid, taught.mutation_id)
+    }
 
     #[test]
     fn h19_outbox_resolve_stages_promotes_with_hitl_and_enforces_attestation_governance() {
@@ -950,43 +984,50 @@ mod h19_tests {
         let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
         let ns = resolve_workspace_namespace(&ws, None);
 
-        // 1. U-Gate NoveltyQueue stages outbox_queue + PROVISIONAL node + PENDING HITL mutation.
-        let outcome = engine
+        // 0. ADR-0008 §3 / ADR-0009 §4: passive U-Gate with non-neural embedder fails closed and writes 0 outbox rows.
+        let passive = engine
             .ingest_ugate_sentence(
                 &ns,
                 "All payment webhooks must verify BLAKE3 HMAC signatures with Redis replay cache.",
-                Some("en"),
+                "sess-h19",
                 IngestOrigin::AutoIngestHook,
-                Sensitivity::Shareable,
                 None,
-                "2026-11-26T18:00:00Z",
+                "2026-11-26T17:59:00Z",
             )
-            .expect("ingest novelty");
-        assert!(matches!(outcome.route, UGateRoute::NoveltyQueue { .. }));
-        let oid = outcome.outbox_id.expect("outbox_id");
-        let cand_uid = outcome.quarantined_uid.expect("staged provisional uid");
+            .expect("passive ugate v2");
+        assert!(matches!(
+            passive.decision,
+            UGateV2Decision::DropNoise { reason: "neural_e5_unavailable", .. }
+        ));
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let outbox_cnt: i64 = conn
+                .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(outbox_cnt, 0, "ADR-0009: passive ugate must never write to outbox_queue");
+        }
 
-        let mut_id = {
+        // 1. Seed legacy outbox_queue row linked to PROVISIONAL node + PENDING HITL mutation.
+        let oid = "OUTBOX-H19-1".to_string();
+        let (cand_uid, mut_id) = stage_legacy_outbox_item(
+            &engine,
+            &ns,
+            &oid,
+            "Verify payment webhook BLAKE3 HMAC",
+            "All payment webhooks must verify BLAKE3 HMAC signatures with Redis replay cache.",
+            "2026-11-26T18:00:00Z",
+        );
+
+        {
             let conn = engine.cortex_pool().acquire().unwrap();
             let node = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid)
                 .unwrap()
                 .expect("provisional node");
             assert_eq!(node.epistemic_status, EpistemicStatus::Provisional);
-            let payload_raw: String = conn
-                .query_row(
-                    "SELECT payload_json FROM outbox_queue WHERE outbox_id = ?1",
-                    params![oid],
-                    |r| r.get(0),
-                )
-                .unwrap();
-            let payload_val: Value = serde_json::from_str(&payload_raw).unwrap();
-            assert_eq!(payload_val["candidate_uid"], cand_uid);
-            let mid = payload_val["mutation_id"].as_str().unwrap().to_string();
-            let mrow = get_hitl_mutation_row(&conn, &mid).unwrap().expect("pending hitl row");
+            let mrow = get_hitl_mutation_row(&conn, &mut_id).unwrap().expect("pending hitl row");
             assert_eq!(mrow.status, "PENDING");
             assert_eq!(mrow.target_uid, cand_uid);
-            mid
-        };
+        }
 
         // 2. Resolving with COMPLETED links node/mutation cleanly without bypassing ApprovalAttestation.
         let comp_code = run_outbox_resolve(
@@ -1026,7 +1067,12 @@ mod h19_tests {
             )
             .expect("governed promote must succeed with verified channel");
             assert_eq!(
-                promoted.promoted_node.as_ref().unwrap().epistemic_status,
+                promoted
+                    .promotion_outcome
+                    .as_ref()
+                    .unwrap()
+                    .promoted_node
+                    .epistemic_status,
                 EpistemicStatus::HumanVerified
             );
             let node_after = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid).unwrap().unwrap();
@@ -1034,19 +1080,15 @@ mod h19_tests {
         }
 
         // 4. Governance check fails closed when `_genesis/maintainers.toml` is active.
-        let outcome2 = engine
-            .ingest_ugate_sentence(
-                &ns,
-                "PostgreSQL connection pools must enforce strict 5000 ms statement timeouts.",
-                Some("en"),
-                IngestOrigin::AutoIngestHook,
-                Sensitivity::Shareable,
-                None,
-                "2026-11-26T18:06:00Z",
-            )
-            .expect("ingest second novelty");
-        let oid2 = outcome2.outbox_id.expect("oid2");
-        let cand_uid2 = outcome2.quarantined_uid.expect("cand_uid2");
+        let oid2 = "OUTBOX-H19-2".to_string();
+        let (cand_uid2, _mut_id2) = stage_legacy_outbox_item(
+            &engine,
+            &ns,
+            &oid2,
+            "PostgreSQL 5000ms statement timeouts",
+            "PostgreSQL connection pools must enforce strict 5000 ms statement timeouts.",
+            "2026-11-26T18:06:00Z",
+        );
         fs::write(
             ws.join("_genesis/maintainers.toml"),
             "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\n\
@@ -1094,6 +1136,127 @@ mod h19_tests {
             let node2 = get_node_by_namespace_and_uid(&conn, &ns, &cand_uid2).unwrap().unwrap();
             assert_eq!(node2.epistemic_status, EpistemicStatus::Provisional);
         }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn v390_outbox_promote_preserves_supersedes_uid_and_updates_live_rcu() {
+        use cortex_core::db::list_active_edges;
+        use cortex_core::{ApprovalAttestation, EdgeRelation, HumanDecideRequest, TeachRuleOptions, TeachRuleRequest};
+
+        let dir = std::env::temp_dir().join(format!("cx_outbox_v390_sup_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let ns = resolve_workspace_namespace(&ws, None);
+
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-OB-OLD"),
+                    node_type: NodeType::Rule,
+                    title: "Legacy outbox timeout 5s",
+                    body: "Use 5s timeout.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: &ns,
+                    now_iso: "2026-11-10T00:00:00Z",
+                    review_horizon_days: 180,
+                },
+                &ApprovalAttestation::TtyPin {
+                    reviewer_id: "lead".to_string(),
+                    pin_nonce_hash: "22".repeat(32),
+                },
+            )
+            .expect("seed old verified rule");
+
+        let taught = engine
+            .teach_rule_with_options(
+                &TeachRuleRequest {
+                    uid_opt: Some("RULE-OB-NEW"),
+                    title: "Updated outbox timeout 30s",
+                    body: "Use 30s timeout.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    namespace: &ns,
+                    actor: "human",
+                    origin_trace_id: None,
+                    now_iso: "2026-11-11T00:00:00Z",
+                },
+                &TeachRuleOptions {
+                    supersedes_uid: Some("RULE-OB-OLD"),
+                    polarity_hint: Some("revocation"),
+                },
+            )
+            .expect("stage provisional superseding rule");
+
+        // Seed legacy outbox_queue row pointing to the staged mutation/node.
+        let oid = "OUTBOX-LEGACY-SUP-1";
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let payload = json!({
+                "candidate_uid": taught.node.uid,
+                "mutation_id": taught.mutation_id,
+            })
+            .to_string();
+            enqueue_outbox_with_inherited_sensitivity(
+                &conn,
+                oid,
+                &ns,
+                "MUTATION_QUEUE",
+                &payload,
+                Sensitivity::LocalOnly,
+                &[],
+                None,
+                "2026-11-11T00:00:01Z",
+            )
+            .expect("enqueue legacy outbox");
+        }
+
+        let mut conn = engine.cortex_pool().acquire().unwrap();
+        let outcome = apply_outbox_promote_with_verified_channel(
+            &mut conn,
+            &OutboxPromoteParams {
+                outbox_id: oid,
+                ns: &ns,
+                candidate_uid: &taught.node.uid,
+                mutation_id: &taught.mutation_id,
+                approval_channel: "tty_pin_verified",
+                reviewer_id: "local_human_tty",
+                note_clean: Some("legacy outbox supersede"),
+                now_iso: "2026-11-12T00:00:00Z",
+            },
+        )
+        .expect("outbox promote with supersedes_uid must succeed");
+
+        let po = outcome
+            .promotion_outcome
+            .as_ref()
+            .expect("promotion_outcome present");
+        assert_eq!(po.promoted_node.epistemic_status, EpistemicStatus::HumanVerified);
+        assert_eq!(
+            po.superseded_node.as_ref().map(|n| (n.uid.as_str(), n.stage_status)),
+            Some(("RULE-OB-OLD", StageStatus::Deprecated))
+        );
+        apply_promotion_outcome_to_rcu(
+            Some(&conn),
+            engine.rcu(),
+            engine.embedder().as_ref(),
+            po,
+        )
+        .expect("apply_promotion_outcome_to_rcu");
+
+        let edges = list_active_edges(&conn).unwrap();
+        assert!(edges.iter().any(|e| {
+            e.src_uid == "RULE-OB-NEW"
+                && e.dst_uid == "RULE-OB-OLD"
+                && e.relation == EdgeRelation::Supersedes
+        }));
+        let snap = engine.rcu().load_snapshot();
+        assert!(snap.find_live_node_in_namespace(&ns, "RULE-OB-NEW").is_some());
+        assert!(snap.find_live_node_in_namespace(&ns, "RULE-OB-OLD").is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

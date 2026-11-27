@@ -248,7 +248,6 @@ pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> Orchestr
                 &opts.cortex_home,
                 opts.db_path.as_deref(),
                 &session.trace_id,
-                &opts.candidate_lang,
                 &opts.candidate_utterances,
             ) {
                 Ok(uids) => uids,

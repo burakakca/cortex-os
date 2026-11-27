@@ -111,7 +111,7 @@ pub struct OrchestrateOptions {
     pub origin_trace_id: Option<String>,
     pub db_path: Option<PathBuf>,
     pub candidate_utterances: Vec<String>,
-    pub candidate_lang: String,
+    pub candidate_lang: Option<String>,
     pub json: bool,
 }
 
@@ -218,7 +218,6 @@ pub(crate) fn quarantine_subagent_candidates(
     cortex_home: &Path,
     explicit_db: Option<&Path>,
     origin_trace_id: &str,
-    lang: &str,
     candidates: &[String],
 ) -> Result<Vec<String>, (u8, String)> {
     if candidates.is_empty() {
@@ -284,7 +283,6 @@ pub(crate) fn quarantine_subagent_candidates(
         if trimmed.is_empty() {
             continue;
         }
-        let _ = lang;
         let mut uid_hasher = blake3::Hasher::new();
         uid_hasher.update(b"cortex-subcand-v3.3:");
         uid_hasher.update(ns.as_bytes());
@@ -298,7 +296,6 @@ pub(crate) fn quarantine_subagent_candidates(
             .acquire()
             .and_then(|conn| cortex_core::db::get_node_by_namespace_and_uid(&conn, &ns, &cand_uid));
         if let Ok(Some(existing)) = existing_opt {
-            let _ = engine.corroborate_reinforce_counter(Some(origin_trace_id), &existing.uid);
             uids.push(existing.uid);
             continue;
         }
@@ -331,7 +328,21 @@ pub(crate) fn quarantine_subagent_candidates(
     Ok(uids)
 }
 
+/// Return the `v3.9.0` deprecation warning for an explicitly supplied `--lang` flag, if any.
+pub fn deprecated_lang_flag_warning(subcommand: &str, lang: Option<&str>) -> Option<String> {
+    lang.map(|raw| {
+        format!(
+            "WARNING: `cortex {subcommand} --lang {raw}` is deprecated and ignored in v3.9.0 (scheduled for removal in v4.0.0); U-Gate is language-agnostic."
+        )
+    })
+}
+
 /// Execute the `cortex orchestrate` thin meta-harness loop (`AC-06.1`, `AC-06.2`).
 pub fn execute_orchestrate(opts: &OrchestrateOptions) -> OrchestrateReport {
+    if let Some(warning) =
+        deprecated_lang_flag_warning("orchestrate", opts.candidate_lang.as_deref())
+    {
+        eprintln!("{warning}");
+    }
     repair_loop::run_orchestrate_repair_loop(opts)
 }

@@ -25,7 +25,7 @@ use crate::scip_runner::{EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_
 pub use crate::upgrade::ci_workflow_template::CANONICAL_CORTEX_CI_YML;
 pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
-    HISTORICAL_V380_HASHES,
+    HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -119,16 +119,24 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-/// Build the full historical template lookup table (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`, `3.8.1`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V380_HASHES
+    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V381_HASHES
         .iter()
         .map(|(rel_path, sha)| HistoricalTemplateRecord {
             rel_path,
-            version: "3.8.0",
+            version: "3.8.1",
             sha256: sha,
             base_content: None,
         })
+        .chain(HISTORICAL_V380_HASHES.iter().map(|(rel_path, sha)| {
+            HistoricalTemplateRecord {
+                rel_path,
+                version: "3.8.0",
+                sha256: sha,
+                base_content: None,
+            }
+        }))
         .chain(HISTORICAL_V371_HASHES.iter().map(|(rel_path, sha)| {
             HistoricalTemplateRecord {
                 rel_path,
@@ -214,6 +222,11 @@ pub fn match_historical_template(
             if h.eq_ignore_ascii_case(&lower) {
                 return Some((ver.clone(), base_opt.clone()));
             }
+        }
+    }
+    for (p, h) in HISTORICAL_V381_HASHES {
+        if *p == rel_path && *h == lower {
+            return Some(("3.8.1".to_string(), None));
         }
     }
     for (p, h) in HISTORICAL_V380_HASHES {
@@ -812,6 +825,67 @@ mod tests {
         assert!(tier1_line.contains("profiles/**"));
         assert!(!tier2_line.contains("toolchains.lock.json"));
         assert!(!tier2_line.contains("profiles/**"));
+    }
+
+    #[test]
+    fn historical_v381_templates_classify_as_safe_template_update_and_elevate_teach_rule() {
+        use crate::harnesses::skills_templates::SKILL_CORTEX_WORKFLOW_MD;
+
+        let extra = BTreeMap::new();
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V381_HASHES.len(), 16);
+
+        for (rel, v381_sha) in HISTORICAL_V381_HASHES {
+            let matched = match_historical_template(rel, v381_sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed v3.8.1 {rel} ({v381_sha})"));
+            assert_eq!(matched.0, "3.8.1");
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == *rel && r.version == "3.8.1" && r.sha256 == *v381_sha),
+                "historical_template_records missing v3.8.1 {rel} ({v381_sha})"
+            );
+        }
+
+        // Current v3.9.0 SKILL_CORTEX_WORKFLOW_MD must differ from verbatim v3.8.1 digest.
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_WORKFLOW_MD.as_bytes()),
+            "529b9cc26cbc4fa6f2b6b9c91c84682daf5277534daf9387a5231810e38b7cd0"
+        );
+        // Current rendered rule templates (socratic + lean) must differ from v3.8.1 digests.
+        for lean in [false, true] {
+            let opts = BootstrapOptions {
+                lean_profile: lean,
+                ..BootstrapOptions::default()
+            };
+            for (rel, rendered) in [
+                ("AGENTS.md", render_root_agents_md(&opts)),
+                (
+                    ".agents/plugins/cortex-os/rules/AGENTS.md",
+                    render_harness_rules_md(HarnessId::Antigravity, &opts),
+                ),
+                (
+                    ".claude/CLAUDE.md",
+                    render_harness_rules_md(HarnessId::Claude, &opts),
+                ),
+                (
+                    ".cursor/rules/cortex-os.mdc",
+                    render_harness_rules_md(HarnessId::Cursor, &opts),
+                ),
+                (
+                    ".gemini/GEMINI.md",
+                    render_harness_rules_md(HarnessId::GeminiLegacy, &opts),
+                ),
+            ] {
+                let current_sha = sha256_hex(rendered.as_bytes());
+                assert!(
+                    !HISTORICAL_V381_HASHES
+                        .iter()
+                        .any(|(p, h)| *p == rel && *h == current_sha),
+                    "current v3.9.0 {rel} (lean={lean}) unexpectedly matches v3.8.1 hash"
+                );
+            }
+        }
     }
 
     #[test]

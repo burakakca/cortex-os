@@ -260,8 +260,9 @@ pub struct OrchestrateArgs {
     pub db: Option<PathBuf>,
     #[arg(long = "candidate-utterance")]
     pub candidate_utterances: Vec<String>,
-    #[arg(long, default_value = "tr")]
-    pub lang: String,
+    /// [DEPRECATED in v3.9.0; scheduled for removal in v4.0.0] Ignored language hint (U-Gate is language-agnostic).
+    #[arg(long)]
+    pub lang: Option<String>,
     #[arg(long)]
     pub json: bool,
 }

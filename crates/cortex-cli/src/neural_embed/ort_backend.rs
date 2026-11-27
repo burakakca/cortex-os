@@ -219,6 +219,10 @@ impl Embedder for OrtXlmrEmbedder {
         0.72
     }
 
+    fn is_neural_e5(&self) -> bool {
+        true
+    }
+
     fn model_id(&self) -> &str {
         MODEL_ID_ORT_QINT8
     }

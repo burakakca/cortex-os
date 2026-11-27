@@ -7,8 +7,33 @@ use cortex_admin::{
     AdminFinOpsReport, AdminGovernanceEventItem, AdminOverviewSnapshot, AdminPendingHitlItem,
     AdminReadStore, AdminRuleItem, AdminViolationHeatmapRow,
 };
+use cortex_core::RelatedRuleCandidate;
 use serde::{Deserialize, Serialize};
 use std::fmt::Write as _;
+
+fn format_hitl_related_summary(related_candidates_json: Option<&str>) -> Option<String> {
+    let raw = related_candidates_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?;
+    match serde_json::from_str::<Vec<RelatedRuleCandidate>>(raw) {
+        Ok(candidates) if !candidates.is_empty() => {
+            let parts: Vec<String> = candidates
+                .into_iter()
+                .map(|c| {
+                    format!(
+                        "{} ({:.2}: {})",
+                        sanitize_terminal_text(&c.uid),
+                        c.cosine,
+                        sanitize_terminal_text(&c.title),
+                    )
+                })
+                .collect();
+            Some(parts.join(", "))
+        }
+        Ok(_) => None,
+        Err(_) => Some(sanitize_terminal_text(raw)),
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TuiTab {
@@ -98,9 +123,16 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
         let _ = writeln!(out, "  (none)");
     } else {
         for item in &payload.pending_hitl {
+            let sup_suffix = item
+                .supersedes_uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!(" | supersedes={}", sanitize_terminal_text(s)))
+                .unwrap_or_default();
             let _ = writeln!(
                 out,
-                "  - {} | uid={} (rev {}) | action={} | risk={} | approvals={} | actor={} | reason={}",
+                "  - {} | uid={} (rev {}) | action={} | risk={} | approvals={} | actor={}{} | reason={}",
                 sanitize_terminal_text(&item.mutation_id),
                 sanitize_terminal_text(&item.target_uid),
                 item.target_rev_seq,
@@ -108,8 +140,12 @@ pub fn render_snapshot_ascii(payload: &TuiSnapshotPayload) -> String {
                 sanitize_terminal_text(&item.target_reversibility),
                 item.approvals_count,
                 sanitize_terminal_text(&item.actor),
+                sup_suffix,
                 sanitize_terminal_text(&item.reason),
             );
+            if let Some(rel) = format_hitl_related_summary(item.related_candidates_json.as_deref()) {
+                let _ = writeln!(out, "      related: {rel}");
+            }
         }
     }
 
@@ -215,17 +251,30 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
             } else {
                 for (idx, item) in state.payload.pending_hitl.iter().enumerate() {
                     let mark = if idx == state.selected_hitl_idx { ">" } else { " " };
+                    let sup_suffix = item
+                        .supersedes_uid
+                        .as_deref()
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(|s| format!(" | supersedes={}", sanitize_terminal_text(s)))
+                        .unwrap_or_default();
                     let _ = write!(
                         out,
-                        "{mark} {} | {} (rev {}) | {} | {} | approvals={} | {}\r\n",
+                        "{mark} {} | {} (rev {}) | {} | {} | approvals={}{} | {}\r\n",
                         sanitize_terminal_text(&item.mutation_id),
                         sanitize_terminal_text(&item.target_uid),
                         item.target_rev_seq,
                         sanitize_terminal_text(&item.requested_action),
                         sanitize_terminal_text(&item.target_reversibility),
                         item.approvals_count,
+                        sup_suffix,
                         sanitize_terminal_text(&item.reason),
                     );
+                    if let Some(rel) =
+                        format_hitl_related_summary(item.related_candidates_json.as_deref())
+                    {
+                        let _ = write!(out, "    related: {rel}\r\n");
+                    }
                 }
             }
         }
@@ -282,4 +331,84 @@ pub fn render_interactive_frame(state: &TuiAppState, cols: u16, _rows: u16) -> S
         "Keys: [1-4/Tab] Tabs  [j/k] Select  [a] Approve (/dev/tty PIN)  [r] Reject  [R] Refresh  [q] Quit\r\n"
     );
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::TokenStatsSummary;
+
+    #[test]
+    fn tui_views_render_supersedes_and_sanitized_related_candidates() {
+        let payload = TuiSnapshotPayload {
+            overview: AdminOverviewSnapshot {
+                schema_version: "3.5.0-FINAL".into(),
+                model_id: "deterministic-fnv1a-v1".into(),
+                next_wal_seq: 3,
+                snapshot_epoch: 1,
+                active_nodes: 2,
+                provisional_nodes: 1,
+                deprecated_nodes: 0,
+                pending_hitl_count: 1,
+                applied_migrations: 2,
+                rules_count: 0,
+                adr_count: 0,
+            },
+            pending_hitl: vec![AdminPendingHitlItem {
+                mutation_id: "HITL-TUI-1".into(),
+                target_uid: "RULE-NEW".into(),
+                target_rev_seq: 1,
+                target_title: "New 30s timeout".into(),
+                target_reversibility: "two_way_door".into(),
+                requested_action: "PROMOTE_TEACH_RULE".into(),
+                status: "PENDING".into(),
+                actor: "mcp-agent".into(),
+                reason: "awaiting review".into(),
+                approvals_count: 0,
+                created_at: "2026-11-27T00:00:00Z".into(),
+                supersedes_uid: Some("RULE-OLD".into()),
+                related_candidates_json: Some(
+                    r#"[{"uid":"RULE-OLD","title":"Legacy \u001b[31m5s\u001b[0m timeout","cosine":0.94}]"#
+                        .into(),
+                ),
+            }],
+            rules: Vec::new(),
+            events: Vec::new(),
+            heatmap: Vec::new(),
+            finops: AdminFinOpsReport {
+                token_stats: TokenStatsSummary {
+                    days: 30,
+                    total_invocations: 0,
+                    total_estimated_tokens: 0,
+                    total_saved_tokens_dedup: 0,
+                    truncated_invocations: 0,
+                    governance_denials: 0,
+                    by_surface: Vec::new(),
+                },
+                estimated_usd_saved_at_3_per_m: 0.0,
+                top_surfaces: Vec::new(),
+                total_budget_tokens: 0,
+                budget_utilization_pct: 0.0,
+            },
+        };
+
+        let ascii = render_snapshot_ascii(&payload);
+        assert!(ascii.contains("supersedes=RULE-OLD"), "{ascii}");
+        assert!(ascii.contains("RULE-OLD (0.94: Legacy 5s timeout)"), "{ascii}");
+        assert!(!ascii.contains('\x1b'), "ascii snapshot must be ANSI-free");
+
+        let frame = render_interactive_frame(
+            &TuiAppState {
+                active_tab: TuiTab::HitlQueue,
+                selected_hitl_idx: 0,
+                status_banner: String::new(),
+                payload,
+            },
+            100,
+            30,
+        );
+        assert!(frame.contains("supersedes=RULE-OLD"), "{frame}");
+        assert!(frame.contains("RULE-OLD (0.94: Legacy 5s timeout)"), "{frame}");
+        assert!(!frame.contains("\x1b[31m"), "untrusted title ANSI escape must be stripped");
+    }
 }

@@ -51,14 +51,16 @@ pub fn mcp_tools_manifest() -> Value {
             },
             {
                 "name": "cortex_teach_rule",
-                "description": "Stage an explicit user-taught engineering rule in PROVISIONAL + local_only quarantine with a pending PROMOTE_TEACH_RULE HITL record. Rejected with PermissionDenied in subagent (origin_trace_id != null) sessions.",
+                "description": "Stage an explicit user-taught engineering rule in PROVISIONAL + local_only quarantine with a pending PROMOTE_TEACH_RULE HITL record and top-3 similar verified rule hints. Rejected with PermissionDenied in subagent (origin_trace_id != null) sessions.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
                         "title": { "type": "string", "description": "Concise rule or invariant title." },
                         "body": { "type": "string", "description": "Normative engineering rule statement." },
                         "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "default": "two_way_door" },
-                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." }
+                        "namespace": { "type": "string", "description": "Optional workspace sub-namespace." },
+                        "supersedes_uid": { "type": "string", "description": "Optional UID of an active HUMAN_VERIFIED rule in the same namespace that this rule supersedes." },
+                        "polarity_hint": { "type": "string", "enum": ["affirmative", "negative", "revocation"], "description": "Optional polarity metadata from the frontier LLM." }
                     },
                     "required": ["title", "body"],
                     "additionalProperties": false
@@ -340,6 +342,24 @@ fn validate_allowed_argument_keys(
     Ok(())
 }
 
+/// Redact `local_only` (or unclassified, fail-closed) `related_candidates` titles when egress is
+/// not `"strictly_local"` and strip internal `sensitivity` before emitting MCP tool JSON (`ADR-0009`).
+pub(crate) fn redact_teach_rule_response_for_egress(
+    resp: &mut crate::ipc::TeachRuleResponse,
+    effective_egress_mode: &str,
+) {
+    let allow_local_only = effective_egress_mode == "strictly_local";
+    for cand in &mut resp.related_candidates {
+        let is_shareable = cand.sensitivity.as_deref().is_some_and(|s| {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "public" | "shareable")
+        });
+        if !allow_local_only && !is_shareable {
+            cand.title = "[REDACTED: local_only]".to_string();
+        }
+        cand.sensitivity = None;
+    }
+}
+
 async fn dispatch_tool_call(
     id: Value,
     tool_name: &str,
@@ -458,7 +478,7 @@ async fn dispatch_tool_call(
             }
             if let Err(msg) = validate_allowed_argument_keys(
                 args,
-                &["title", "body", "reversibility", "namespace"],
+                &["title", "body", "reversibility", "namespace", "supersedes_uid", "polarity_hint"],
                 "cortex_teach_rule",
             ) {
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None);
@@ -471,30 +491,63 @@ async fn dispatch_tool_call(
             };
             let reversibility = match args.get("reversibility") {
                 None | Some(Value::Null) => "two_way_door".to_string(),
-                Some(Value::String(s)) if matches!(s.as_str(), "one_way_door" | "two_way_door") => {
-                    s.clone()
-                }
+                Some(Value::String(s)) if matches!(s.as_str(), "one_way_door" | "two_way_door") => s.clone(),
                 Some(_) => {
-                    return jsonrpc_err(
-                        id,
-                        JSONRPC_INVALID_PARAMS,
-                        "cortex_teach_rule `reversibility` must be `one_way_door` or `two_way_door`",
-                        None,
-                    );
+                    return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule `reversibility` must be `one_way_door` or `two_way_door`", None);
                 }
             };
-            let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
+            let namespace = match args.get("namespace") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) => Some(s.clone()),
+                Some(_) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule `namespace` must be a string", None),
+            };
+            let supersedes_uid = match args.get("supersedes_uid") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if !s.trim().is_empty() => Some(s.trim().to_string()),
+                Some(_) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule `supersedes_uid` must be a non-empty string", None),
+            };
+            let polarity_hint = match args.get("polarity_hint") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(s)) if matches!(s.as_str(), "affirmative" | "negative" | "revocation") => Some(s.clone()),
+                Some(_) => return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule `polarity_hint` must be `affirmative`, `negative`, or `revocation`", None),
+            };
             let mut client = match connect_uds_for_call(cfg, None).await {
                 Ok(c) => c,
                 Err(e) => return jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, format_daemon_connect_error(&e), None),
             };
-            let req = TeachRuleRequest { title: title.to_string(), body: body.to_string(), reversibility, namespace };
+            let egress = if cfg.effective_egress_mode() == "strictly_local"
+                && client.hello_ack().effective_egress_mode == "strictly_local"
+            {
+                "strictly_local"
+            } else {
+                "cloud_llm"
+            };
+            let req = TeachRuleRequest {
+                title: title.to_string(),
+                body: body.to_string(),
+                reversibility,
+                namespace,
+                supersedes_uid,
+                polarity_hint,
+            };
             match client.teach_rule(req).await {
-                Ok(resp) => {
+                Ok(mut resp) => {
+                    redact_teach_rule_response_for_egress(&mut resp, egress);
                     let rendered = serde_json::to_string(&resp).unwrap_or_else(|_| resp.staged_uid.clone());
                     tool_ok(id, rendered, serde_json::to_value(&resp).unwrap_or(Value::Null))
                 }
-                Err(e) => jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, format!("{e}"), Some(json!({ "code": "PermissionDenied" }))),
+                Err(e) => {
+                    let raw = e.to_string();
+                    if e.kind() == io::ErrorKind::PermissionDenied {
+                        jsonrpc_err(id, JSONRPC_PERMISSION_DENIED, raw, Some(json!({ "code": "PermissionDenied" })))
+                    } else if let Some((_, detail)) = raw.split_once("INVALID_PARAMS:") {
+                        jsonrpc_err(id, JSONRPC_INVALID_PARAMS, detail.trim().to_string(), None)
+                    } else if raw.contains("InvalidInput:") {
+                        jsonrpc_err(id, JSONRPC_INVALID_PARAMS, raw, None)
+                    } else {
+                        jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, raw, None)
+                    }
+                }
             }
         }
         "cortex_socratic_explain" => {
@@ -988,5 +1041,200 @@ mod tests {
                 "missing/invalid reversibility must fail with INVALID_PARAMS: {reply}"
             );
         }
+    }
+
+    #[test]
+    fn adr0009_mcp_teach_rule_schema_validation_subagent_and_egress_redaction() {
+        use crate::ipc::{RelatedRuleCandidateDto, TeachRuleResponse};
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        // 1. Manifest exposes `supersedes_uid` and `polarity_hint` enum cleanly.
+        let manifest = mcp_tools_manifest();
+        let teach_tool = manifest["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["name"] == "cortex_teach_rule")
+            .expect("cortex_teach_rule tool");
+        let props = &teach_tool["inputSchema"]["properties"];
+        assert_eq!(props["supersedes_uid"]["type"], "string");
+        assert_eq!(props["polarity_hint"]["type"], "string");
+        assert_eq!(
+            props["polarity_hint"]["enum"],
+            json!(["affirmative", "negative", "revocation"])
+        );
+        assert_eq!(teach_tool["inputSchema"]["additionalProperties"], json!(false));
+
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("build test runtime");
+        let cfg = McpBridgeConfig {
+            socket_path: PathBuf::from("/tmp/nonexistent-adr0009-teach.sock"),
+            workspace_dir: PathBuf::from("/tmp"),
+            env_egress_mode: None,
+            local_endpoint_verified: false,
+            env_origin_trace_id: None,
+            rpc_timeout: Duration::from_secs(1),
+        };
+
+        // 2. Invalid `polarity_hint` / `supersedes_uid` / `namespace` -> JSONRPC_INVALID_PARAMS.
+        for bad_args in [
+            json!({ "title": "T", "body": "B", "polarity_hint": "neutral" }),
+            json!({ "title": "T", "body": "B", "polarity_hint": "" }),
+            json!({ "title": "T", "body": "B", "polarity_hint": 42 }),
+            json!({ "title": "T", "body": "B", "supersedes_uid": "" }),
+            json!({ "title": "T", "body": "B", "supersedes_uid": "   " }),
+            json!({ "title": "T", "body": "B", "supersedes_uid": 123 }),
+            json!({ "title": "T", "body": "B", "namespace": 7 }),
+        ] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 201,
+                        "method": "tools/call",
+                        "params": { "name": "cortex_teach_rule", "arguments": bad_args }
+                    }),
+                    &cfg,
+                ))
+                .expect("invalid params reply");
+            assert_eq!(
+                reply["error"]["code"], JSONRPC_INVALID_PARAMS,
+                "expected INVALID_PARAMS for {bad_args}, got {reply}"
+            );
+        }
+
+        // 3. Valid `supersedes_uid` + all 3 `polarity_hint` enum values pass validation and reach UDS connect.
+        for pol in ["affirmative", "negative", "revocation"] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 202,
+                        "method": "tools/call",
+                        "params": {
+                            "name": "cortex_teach_rule",
+                            "arguments": {
+                                "title": "Use bound SQL",
+                                "body": "Always bind query parameters.",
+                                "reversibility": "one_way_door",
+                                "supersedes_uid": "RULE-OLD-1",
+                                "polarity_hint": pol
+                            }
+                        }
+                    }),
+                    &cfg,
+                ))
+                .expect("valid params reply");
+            assert_eq!(
+                reply["error"]["code"], JSONRPC_INTERNAL_ERROR,
+                "valid args should pass validation and fail only on offline UDS socket: {reply}"
+            );
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("UDS daemon connection failed"),
+                "unexpected error message: {reply}"
+            );
+        }
+
+        // 4. Subagent rejection (`origin_trace_id`) stays strictly JSONRPC_PERMISSION_DENIED.
+        let mut sub_cfg = cfg.clone();
+        sub_cfg.env_origin_trace_id = Some("subagent-trace-v5".to_string());
+        let sub_reply = rt
+            .block_on(handle_mcp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 203,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "cortex_teach_rule",
+                        "arguments": {
+                            "title": "Subagent rule",
+                            "body": "Must be denied",
+                            "supersedes_uid": "RULE-OLD-1",
+                            "polarity_hint": "revocation"
+                        }
+                    }
+                }),
+                &sub_cfg,
+            ))
+            .expect("subagent reply");
+        assert_eq!(sub_reply["error"]["code"], JSONRPC_PERMISSION_DENIED);
+
+        // 5. Fail-closed egress redaction on `related_candidates` titles & clean `{uid,title,cosine}` JSON.
+        let sample = TeachRuleResponse {
+            staged_uid: "RULE-NEW".into(),
+            mutation_id: "HITL-TEACH-1".into(),
+            epistemic_status: "PROVISIONAL".into(),
+            sensitivity: "local_only".into(),
+            requested_action: "PROMOTE_TEACH_RULE".into(),
+            draft_rule_path: None,
+            supersedes_uid: Some("RULE-PUB".into()),
+            polarity_hint: Some("negative".into()),
+            related_candidates: vec![
+                RelatedRuleCandidateDto {
+                    uid: "RULE-PUB".into(),
+                    title: "Public bound SQL rule".into(),
+                    cosine: 0.92,
+                    sensitivity: Some("public".into()),
+                },
+                RelatedRuleCandidateDto {
+                    uid: "RULE-SHARE".into(),
+                    title: "Shareable webhook SQL rule".into(),
+                    cosine: 0.91,
+                    sensitivity: Some("shareable".into()),
+                },
+                RelatedRuleCandidateDto {
+                    uid: "RULE-LOCAL".into(),
+                    title: "Secret local billing rule".into(),
+                    cosine: 0.89,
+                    sensitivity: Some("local_only".into()),
+                },
+                RelatedRuleCandidateDto {
+                    uid: "RULE-UNKNOWN".into(),
+                    title: "Unclassified sensitive rule".into(),
+                    cosine: 0.85,
+                    sensitivity: None,
+                },
+                RelatedRuleCandidateDto {
+                    uid: "RULE-EMPTY".into(),
+                    title: "Empty sensitivity rule".into(),
+                    cosine: 0.82,
+                    sensitivity: Some("  ".into()),
+                },
+                RelatedRuleCandidateDto {
+                    uid: "RULE-UNRECOGNIZED".into(),
+                    title: "Unrecognized sensitivity rule".into(),
+                    cosine: 0.80,
+                    sensitivity: Some("restricted".into()),
+                },
+            ],
+        };
+
+        let mut cloud_resp = sample.clone();
+        redact_teach_rule_response_for_egress(&mut cloud_resp, "cloud_llm");
+        assert_eq!(cloud_resp.related_candidates[0].title, "Public bound SQL rule");
+        assert_eq!(cloud_resp.related_candidates[1].title, "Shareable webhook SQL rule");
+        assert_eq!(cloud_resp.related_candidates[2].title, "[REDACTED: local_only]");
+        assert_eq!(cloud_resp.related_candidates[3].title, "[REDACTED: local_only]");
+        assert_eq!(cloud_resp.related_candidates[4].title, "[REDACTED: local_only]");
+        assert_eq!(cloud_resp.related_candidates[5].title, "[REDACTED: local_only]");
+        let cloud_json = serde_json::to_value(&cloud_resp).unwrap();
+        for item in cloud_json["related_candidates"].as_array().unwrap() {
+            let obj = item.as_object().unwrap();
+            assert!(!obj.contains_key("sensitivity"));
+            assert_eq!(obj.len(), 3);
+        }
+
+        let mut local_resp = sample;
+        redact_teach_rule_response_for_egress(&mut local_resp, "strictly_local");
+        assert_eq!(local_resp.related_candidates[0].title, "Public bound SQL rule");
+        assert_eq!(local_resp.related_candidates[1].title, "Shareable webhook SQL rule");
+        assert_eq!(local_resp.related_candidates[2].title, "Secret local billing rule");
+        assert_eq!(local_resp.related_candidates[3].title, "Unclassified sensitive rule");
+        assert_eq!(local_resp.related_candidates[4].title, "Empty sensitivity rule");
+        assert_eq!(local_resp.related_candidates[5].title, "Unrecognized sensitivity rule");
+        assert!(local_resp.related_candidates.iter().all(|c| c.sensitivity.is_none()));
     }
 }

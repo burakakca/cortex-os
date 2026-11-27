@@ -119,9 +119,23 @@ pub struct TeachRuleRequest {
     pub reversibility: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity_hint: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+/// Top-K verified rule similarity hint returned by `cortex_teach_rule` (`ADR-0009` §3.1, §4.1).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct RelatedRuleCandidateDto {
+    pub uid: String,
+    pub title: String,
+    pub cosine: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct TeachRuleResponse {
     pub staged_uid: String,
     pub mutation_id: String,
@@ -130,6 +144,12 @@ pub struct TeachRuleResponse {
     pub requested_action: String,
     #[serde(default)]
     pub draft_rule_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub polarity_hint: Option<String>,
+    #[serde(default)]
+    pub related_candidates: Vec<RelatedRuleCandidateDto>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -155,9 +175,6 @@ pub struct SocraticResponse {
 pub struct IngestTranscriptRequest {
     pub conversation_id: String,
     pub transcript_path: String,
-    pub delta_text: String,
-    pub new_byte_offset: u64,
-    pub content_prefix_blake3: String,
     #[serde(default)]
     pub namespace: Option<String>,
 }
@@ -259,4 +276,66 @@ pub enum IpcResponse {
     Status(DaemonStatusResponse),
     ShuttingDown,
     Error { code: String, message: String },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn teach_rule_wire_frames_preserve_backwards_compat_and_v5_fields() {
+        // Legacy request without `supersedes_uid` / `polarity_hint` deserializes cleanly.
+        let legacy_req: TeachRuleRequest = serde_json::from_str(
+            r#"{"title":"Use bound SQL","body":"Never interpolate SQL.","reversibility":"one_way_door"}"#,
+        )
+        .expect("deserialize legacy TeachRuleRequest");
+        assert_eq!(legacy_req.supersedes_uid, None);
+        assert_eq!(legacy_req.polarity_hint, None);
+        let serialized_legacy = serde_json::to_value(&legacy_req).unwrap();
+        assert!(serialized_legacy.get("supersedes_uid").is_none());
+        assert!(serialized_legacy.get("polarity_hint").is_none());
+
+        // Schema v5 request round-trips `supersedes_uid` + `polarity_hint`.
+        let v5_req = TeachRuleRequest {
+            title: "Use Postgres".into(),
+            body: "Migrate away from MySQL.".into(),
+            reversibility: "one_way_door".into(),
+            namespace: Some("ws:demo".into()),
+            supersedes_uid: Some("RULE-OLD-1".into()),
+            polarity_hint: Some("revocation".into()),
+        };
+        let v5_round: TeachRuleRequest =
+            serde_json::from_str(&serde_json::to_string(&v5_req).unwrap()).unwrap();
+        assert_eq!(v5_round, v5_req);
+
+        // Legacy response without v5 fields deserializes cleanly with empty `related_candidates`.
+        let legacy_resp: TeachRuleResponse = serde_json::from_str(
+            r#"{"staged_uid":"RULE-1","mutation_id":"HITL-1","epistemic_status":"PROVISIONAL","sensitivity":"local_only","requested_action":"PROMOTE_TEACH_RULE"}"#,
+        )
+        .expect("deserialize legacy TeachRuleResponse");
+        assert_eq!(legacy_resp.supersedes_uid, None);
+        assert_eq!(legacy_resp.polarity_hint, None);
+        assert!(legacy_resp.related_candidates.is_empty());
+
+        // Schema v5 response round-trips `related_candidates`, `supersedes_uid`, and `polarity_hint`.
+        let v5_resp = TeachRuleResponse {
+            staged_uid: "RULE-NEW-2".into(),
+            mutation_id: "HITL-TEACH-2".into(),
+            epistemic_status: "PROVISIONAL".into(),
+            sensitivity: "local_only".into(),
+            requested_action: "PROMOTE_TEACH_RULE".into(),
+            draft_rule_path: None,
+            supersedes_uid: Some("RULE-OLD-1".into()),
+            polarity_hint: Some("negative".into()),
+            related_candidates: vec![RelatedRuleCandidateDto {
+                uid: "RULE-OLD-1".into(),
+                title: "Legacy MySQL rule".into(),
+                cosine: 0.91,
+                sensitivity: Some("public".into()),
+            }],
+        };
+        let v5_resp_round: TeachRuleResponse =
+            serde_json::from_str(&serde_json::to_string(&v5_resp).unwrap()).unwrap();
+        assert_eq!(v5_resp_round, v5_resp);
+    }
 }

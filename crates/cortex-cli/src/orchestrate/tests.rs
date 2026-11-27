@@ -432,7 +432,7 @@ fn execute_orchestrate_resume_enforces_boundaries_bindings_and_attempt_budget() 
             origin_trace_id: None,
             db_path: None,
             candidate_utterances: Vec::new(),
-            candidate_lang: "en".to_string(),
+            candidate_lang: None,
             json: true,
         }
     };
@@ -537,7 +537,7 @@ fn m11_session_prepare_rejects_paths_under_tmp_and_private_tmp() {
         origin_trace_id: None,
         db_path: None,
         candidate_utterances: Vec::new(),
-        candidate_lang: "en".to_string(),
+        candidate_lang: None,
         json: true,
     };
     let report = super::execute_orchestrate(&opts);
@@ -619,7 +619,7 @@ fn m11_resume_enforces_human_non_subagent_guard_identically_to_fresh() {
         origin_trace_id: None,
         db_path: None,
         candidate_utterances: Vec::new(),
-        candidate_lang: "en".to_string(),
+        candidate_lang: None,
         json: true,
     };
 
@@ -740,7 +740,7 @@ fn l14_repair_loop_rejects_redact_secrets_false_with_exit_64() {
         origin_trace_id: None,
         db_path: None,
         candidate_utterances: Vec::new(),
-        candidate_lang: "en".to_string(),
+        candidate_lang: None,
         json: true,
     };
 
@@ -757,4 +757,41 @@ fn l14_repair_loop_rejects_redact_secrets_false_with_exit_64() {
     );
     assert!(!marker.exists(), "command must never execute when --redact-secrets=false");
     let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ug11_orchestrate_lang_flag_parses_optional_and_formats_deprecation_warning() {
+    use crate::cli::{Cli, Commands};
+    use clap::Parser;
+
+    let omitted = Cli::try_parse_from(["cortex", "orchestrate", "--runner", "srt", "--cmd", "true"])
+        .expect("parse orchestrate without --lang");
+    match omitted.command {
+        Some(Commands::Orchestrate(o)) => assert_eq!(o.lang, None),
+        other => panic!("expected Orchestrate, got {other:?}"),
+    }
+
+    let explicit = Cli::try_parse_from([
+        "cortex",
+        "orchestrate",
+        "--runner",
+        "srt",
+        "--cmd",
+        "true",
+        "--lang",
+        "tr",
+    ])
+    .expect("parse orchestrate with deprecated --lang");
+    match explicit.command {
+        Some(Commands::Orchestrate(o)) => assert_eq!(o.lang.as_deref(), Some("tr")),
+        other => panic!("expected Orchestrate, got {other:?}"),
+    }
+
+    assert_eq!(super::deprecated_lang_flag_warning("orchestrate", None), None);
+    let warn = super::deprecated_lang_flag_warning("orchestrate", Some("tr"))
+        .expect("explicit --lang must produce deprecation warning");
+    assert!(warn.contains("orchestrate --lang tr"), "{warn}");
+    assert!(warn.contains("deprecated"), "{warn}");
+    assert!(warn.contains("v3.9.0"), "{warn}");
+    assert!(warn.contains("v4.0.0"), "{warn}");
 }

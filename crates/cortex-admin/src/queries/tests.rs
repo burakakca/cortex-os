@@ -256,3 +256,74 @@ fn dc6_revision_history_reads_node_and_edge_revisions_with_namespace_and_redacti
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn v390_list_pending_hitl_exposes_supersedes_uid_and_related_candidates_json() {
+    use cortex_core::{HumanDecideRequest, RelatedRuleCandidate, TeachRuleOptions};
+
+    let dir = std::env::temp_dir().join(format!("cx_admin_v390_hitl_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("mkdir");
+    let cortex_db = dir.join("cortex.sqlite");
+
+    {
+        let engine = CortexEngine::open(&cortex_db, None, None, None, 2).expect("engine");
+        let att = cortex_core::ApprovalAttestation::TestSynthetic {
+            reviewer_id: "admin-v390".to_string(),
+        };
+        engine
+            .human_decide_attested(
+                &HumanDecideRequest {
+                    uid_opt: Some("RULE-OLD-TIMEOUT"),
+                    node_type: NodeType::Rule,
+                    title: "Legacy 5s gRPC timeout",
+                    body: "Use 5s gRPC client timeout on internal calls.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    namespace: "ws:v390_admin",
+                    now_iso: "2026-11-01T10:00:00Z",
+                    review_horizon_days: 180,
+                },
+                &att,
+            )
+            .expect("seed verified rule");
+        engine
+            .teach_rule_with_options(
+                &TeachRuleRequest {
+                    uid_opt: Some("RULE-NEW-TIMEOUT"),
+                    title: "Updated 30s gRPC timeout",
+                    body: "Use 30s gRPC client timeout on internal calls instead of 5s.",
+                    reversibility: Reversibility::TwoWayDoor,
+                    namespace: "ws:v390_admin",
+                    actor: "mcp-agent",
+                    origin_trace_id: None,
+                    now_iso: "2026-11-02T10:00:00Z",
+                },
+                &TeachRuleOptions {
+                    supersedes_uid: Some("RULE-OLD-TIMEOUT"),
+                    polarity_hint: Some("revocation"),
+                },
+            )
+            .expect("stage teach rule");
+    }
+
+    let store = AdminReadStore::open(&cortex_db, None, None).expect("open admin store");
+    let items = store
+        .list_pending_hitl_for_namespace(Some("ws:v390_admin"), 20)
+        .expect("list pending");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].target_uid, "RULE-NEW-TIMEOUT");
+    assert_eq!(items[0].supersedes_uid.as_deref(), Some("RULE-OLD-TIMEOUT"));
+    let raw_rel = items[0]
+        .related_candidates_json
+        .as_deref()
+        .expect("related_candidates_json populated");
+    let parsed: Vec<RelatedRuleCandidate> =
+        serde_yaml::from_str(raw_rel).expect("valid related_candidates_json");
+    assert!(
+        parsed.iter().any(|c| c.uid == "RULE-OLD-TIMEOUT"),
+        "expected RULE-OLD-TIMEOUT in related_candidates_json: {parsed:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

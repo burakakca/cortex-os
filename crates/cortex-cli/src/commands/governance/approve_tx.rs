@@ -9,7 +9,9 @@ use cortex_core::db::nodes::{
     approve_hitl_mutation, get_hitl_mutation_row, get_node_by_namespace_and_uid,
 };
 use cortex_core::db::{
-    count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation, record_hitl_approval,
+    count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation, promote_teach_rule_in_tx,
+    record_hitl_approval, validate_supersedes_target_in_namespace, PromoteTeachRuleOutcome,
+    PromoteTeachRuleRequest,
 };
 use cortex_core::{GovernanceVerdict, MaintainersRegistry, NodeRecord, Sensitivity};
 use rusqlite::{params, Connection, TransactionBehavior};
@@ -25,6 +27,7 @@ pub(super) enum ApproveTxOutcome {
         approvals: usize,
         required_quorum: usize,
         node: Box<NodeRecord>,
+        promotion_outcome: Option<Box<PromoteTeachRuleOutcome>>,
         apply_ts: String,
         idempotent_replay: bool,
     },
@@ -36,11 +39,24 @@ pub(super) struct ApproveTxParams<'a> {
     pub effective_reviewer: &'a str,
     pub approval_channel: &'a str,
     pub sig_to_store: Option<&'a str>,
+    pub supersedes_override: Option<&'a str>,
     pub target_sens: Sensitivity,
     pub quorum_floor: usize,
     pub trust_utc: &'a str,
     pub reason: &'a str,
     pub registry_opt: Option<&'a MaintainersRegistry>,
+}
+
+fn map_promote_tx_err(err: rusqlite::Error) -> (ExitCode, String) {
+    let msg = err.to_string();
+    if msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN")
+        || msg.contains("NAMESPACE_BOLA_DENIED")
+        || msg.contains("APPROVAL_ATTESTATION_REQUIRED")
+    {
+        (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), msg)
+    } else {
+        (ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), msg)
+    }
 }
 
 pub(super) fn execute_approve_tx(
@@ -58,9 +74,20 @@ pub(super) fn execute_approve_tx(
     let usage = |m: String| (ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage), m);
     let tamper = |m: String| (ExitCode::from(CanonicalExitCode::PolicyTamperDetected), m);
 
+    let supersedes_override = p
+        .supersedes_override
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
     let row = get_hitl_mutation_row(&tx, p.mutation_id)
         .map_err(|e| usage(e.to_string()))?
         .ok_or_else(|| usage(format!("unknown mutation_id '{}'", p.mutation_id)))?;
+    if supersedes_override.is_some() && row.requested_action != "PROMOTE_TEACH_RULE" {
+        return Err(usage(format!(
+            "`--supersede` is only supported for PROMOTE_TEACH_RULE mutations (got '{}')",
+            row.requested_action
+        )));
+    }
     let existing = get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
         .map_err(|e| usage(e.to_string()))?
         .ok_or_else(|| usage(format!("target node '{}' not found", row.target_uid)))?;
@@ -104,10 +131,35 @@ pub(super) fn execute_approve_tx(
             let apply_ts = row
                 .resolved_at
                 .unwrap_or_else(|| existing.updated_at.clone());
+            if row.requested_action == "PROMOTE_TEACH_RULE" {
+                let po = promote_teach_rule_in_tx(
+                    &tx,
+                    &PromoteTeachRuleRequest {
+                        namespace: &row.target_namespace,
+                        mutation_id: p.mutation_id,
+                        supersedes_override,
+                        target_sensitivity: Some(p.target_sens),
+                        reason: p.reason,
+                        now_iso: &apply_ts,
+                        attestation: None,
+                        allow_pre_approved: true,
+                    },
+                )
+                .map_err(map_promote_tx_err)?;
+                return Ok(ApproveTxOutcome::Applied {
+                    approvals,
+                    required_quorum,
+                    node: Box::new(po.promoted_node.clone()),
+                    apply_ts: po.apply_ts.clone(),
+                    promotion_outcome: Some(Box::new(po)),
+                    idempotent_replay: true,
+                });
+            }
             return Ok(ApproveTxOutcome::Applied {
                 approvals,
                 required_quorum,
                 node: Box::new(existing),
+                promotion_outcome: None,
                 apply_ts,
                 idempotent_replay: true,
             });
@@ -125,6 +177,26 @@ pub(super) fn execute_approve_tx(
             "stale or concurrently modified mutation '{}' (target_rev_seq={}, node rev_seq={})",
             p.mutation_id, row.target_rev_seq, existing.rev_seq
         )));
+    }
+
+    // Fail closed immediately on invalid/CONSTITUTIONAL/cross-namespace supersedes target
+    // BEFORE inserting any `hitl_approvals` row (`ADR-0009` §3).
+    if row.requested_action == "PROMOTE_TEACH_RULE" {
+        let effective_sup = supersedes_override.or_else(|| {
+            row.supersedes_uid
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        });
+        if let Some(sup_uid) = effective_sup {
+            validate_supersedes_target_in_namespace(
+                &tx,
+                &row.target_namespace,
+                &row.target_uid,
+                sup_uid,
+            )
+            .map_err(map_promote_tx_err)?;
+        }
     }
 
     // Fail closed immediately on any pre-existing authorized veto or scope-ineligible signer
@@ -244,6 +316,34 @@ pub(super) fn execute_approve_tx(
         (cnt, p.quorum_floor)
     };
 
+    if row.requested_action == "PROMOTE_TEACH_RULE" {
+        let po = promote_teach_rule_in_tx(
+            &tx,
+            &PromoteTeachRuleRequest {
+                namespace: &row.target_namespace,
+                mutation_id: p.mutation_id,
+                supersedes_override,
+                target_sensitivity: Some(p.target_sens),
+                reason: p.reason,
+                now_iso: &apply_ts,
+                attestation: None,
+                allow_pre_approved: false,
+            },
+        )
+        .map_err(map_promote_tx_err)?;
+        let final_ts = po.apply_ts.clone();
+        let updated = po.promoted_node.clone();
+        tx.commit().map_err(|e| usage(format!("commit failed: {e}")))?;
+        return Ok(ApproveTxOutcome::Applied {
+            approvals,
+            required_quorum,
+            node: Box::new(updated),
+            promotion_outcome: Some(Box::new(po)),
+            apply_ts: final_ts,
+            idempotent_replay: false,
+        });
+    }
+
     let approved_rows = approve_hitl_mutation(&tx, p.mutation_id, &apply_ts)
         .map_err(|e| usage(format!("approve_hitl_mutation failed: {e}")))?;
     if approved_rows != 1 {
@@ -253,25 +353,6 @@ pub(super) fn execute_approve_tx(
     }
 
     let node_rows = match row.requested_action.as_str() {
-        "PROMOTE_TEACH_RULE" => tx
-            .execute(
-                "UPDATE nodes
-                 SET epistemic_status = 'HUMAN_VERIFIED',
-                     sensitivity = ?3,
-                     valid_from = ?4,
-                     change_reason = ?5,
-                     updated_at = ?4
-                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?6 AND epistemic_status = 'PROVISIONAL'",
-                params![
-                    row.target_namespace,
-                    row.target_uid,
-                    p.target_sens.as_str(),
-                    apply_ts,
-                    p.reason,
-                    existing.rev_seq
-                ],
-            )
-            .map_err(|e| usage(format!("PROMOTE_TEACH_RULE update failed: {e}")))?,
         "DEPRECATE" => tx
             .execute(
                 "UPDATE nodes
@@ -311,6 +392,7 @@ pub(super) fn execute_approve_tx(
         approvals,
         required_quorum,
         node: Box::new(updated),
+        promotion_outcome: None,
         apply_ts,
         idempotent_replay: false,
     })
@@ -402,6 +484,7 @@ mod tests {
                 effective_reviewer: "carol-ui",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-carol"),
+                supersedes_override: None,
                 target_sens: Sensitivity::LocalOnly,
                 quorum_floor: 1,
                 trust_utc,
@@ -423,6 +506,7 @@ mod tests {
                 effective_reviewer: "bob-arch",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-bob"),
+                supersedes_override: None,
                 target_sens: Sensitivity::LocalOnly,
                 quorum_floor: 1,
                 trust_utc,
@@ -453,6 +537,7 @@ mod tests {
                 effective_reviewer: "alice-sec",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-alice"),
+                supersedes_override: None,
                 target_sens: Sensitivity::Shareable,
                 quorum_floor: 1,
                 trust_utc,
@@ -486,6 +571,7 @@ mod tests {
                 effective_reviewer: "alice-sec",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-alice"),
+                supersedes_override: None,
                 target_sens: Sensitivity::Shareable,
                 quorum_floor: 1,
                 trust_utc,
@@ -520,6 +606,7 @@ mod tests {
                 effective_reviewer: "bob-arch",
                 approval_channel: MAINTAINER_SSHSIG_CHANNEL,
                 sig_to_store: Some("sig-bob"),
+                supersedes_override: None,
                 target_sens: Sensitivity::LocalOnly,
                 quorum_floor: 1,
                 trust_utc,
@@ -547,6 +634,7 @@ mod tests {
                 effective_reviewer: "local_human_tty",
                 approval_channel: "tty_pin_verified",
                 sig_to_store: None,
+                supersedes_override: None,
                 target_sens: Sensitivity::LocalOnly,
                 quorum_floor: 2,
                 trust_utc: "2026-11-26T12:00:00Z",
@@ -564,5 +652,164 @@ mod tests {
             rows.is_empty(),
             "M5: zero hitl_approvals rows may be inserted on fail-closed quorum>=2 refusal, got: {rows:?}"
         );
+    }
+
+    #[test]
+    fn approve_tx_supersedes_override_promotes_deprecates_edges_and_protects_constitutional() {
+        use cortex_core::db::list_active_edges;
+        use cortex_core::EdgeRelation;
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let mut conn = pool.acquire().expect("conn");
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "lead".to_string(),
+            pin_nonce_hash: "ab".repeat(32),
+        };
+        let const_att = ApprovalAttestation::ConstitutionGenesis {
+            constitution_blake3: "cd".repeat(32),
+        };
+
+        // Seed verified rule (with newer valid_from than provisional node to verify monotonic ts)
+        // plus an immune CONSTITUTIONAL axiom.
+        insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "RULE-OLD-AUTH".to_string(),
+                namespace: "proj:test".to_string(),
+                node_type: NodeType::Rule,
+                title: "Legacy JWT rule".to_string(),
+                body: "Allow 24h JWTs.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-25T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(90),
+                created_at: "2026-11-25T00:00:00Z".to_string(),
+            },
+            &att,
+        )
+        .expect("insert verified old rule");
+        insert_node_attested(
+            &conn,
+            &NewNode {
+                uid: "AX-IMMUNE".to_string(),
+                namespace: "proj:test".to_string(),
+                node_type: NodeType::Axiom,
+                title: "Constitutional Axiom".to_string(),
+                body: "Never drop invariants.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::Constitutional,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Public),
+                model_id: None,
+                valid_from: "2026-11-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: None,
+                created_at: "2026-11-01T00:00:00Z".to_string(),
+            },
+            &const_att,
+        )
+        .expect("insert constitutional axiom");
+        seed_provisional_auth_mutation(&conn, "MUT-SUP-1", "RULE-NEW-AUTH");
+
+        // 1. Attempting `--supersede AX-IMMUNE` fails closed (PolicyTamperDetected) with 0 approval rows!
+        let (ccode, cmsg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-SUP-1",
+                expected_action: "PROMOTE_TEACH_RULE",
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: Some("AX-IMMUNE"),
+                target_sens: Sensitivity::Shareable,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:00Z",
+                reason: "bad supersede",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("CONSTITUTIONAL supersede must fail closed");
+        assert_eq!(ccode, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
+        assert!(cmsg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN"), "{cmsg}");
+        assert!(
+            list_hitl_approvals_for_mutation(&conn, "MUT-SUP-1")
+                .unwrap()
+                .is_empty()
+        );
+
+        // 2. Valid `--supersede RULE-OLD-AUTH` atomically promotes, deprecates old, inserts edge,
+        //    and computes monotonic apply_ts > MAX(new.valid_from, old.valid_from).
+        let applied = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-SUP-1",
+                expected_action: "PROMOTE_TEACH_RULE",
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: Some("RULE-OLD-AUTH"),
+                target_sens: Sensitivity::Shareable,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:00Z",
+                reason: "human approved supersession",
+                registry_opt: None,
+            },
+        )
+        .expect("valid supersede approve must succeed");
+        match applied {
+            ApproveTxOutcome::Applied {
+                node,
+                promotion_outcome,
+                apply_ts,
+                idempotent_replay,
+                ..
+            } => {
+                assert!(!idempotent_replay);
+                assert!(apply_ts.as_str() > "2026-11-25T00:00:00Z", "{apply_ts}");
+                assert_eq!(node.epistemic_status, EpistemicStatus::HumanVerified);
+                let po = promotion_outcome.expect("promotion_outcome present");
+                let old = po.superseded_node.expect("superseded_node present");
+                assert_eq!(old.uid, "RULE-OLD-AUTH");
+                assert_eq!(old.stage_status, StageStatus::Deprecated);
+                let edge = po.supersedes_edge.expect("supersedes_edge present");
+                assert_eq!(edge.src_uid, "RULE-NEW-AUTH");
+                assert_eq!(edge.dst_uid, "RULE-OLD-AUTH");
+                assert_eq!(edge.relation, EdgeRelation::Supersedes);
+            }
+            ApproveTxOutcome::QuorumPending { .. } => panic!("expected Applied"),
+        }
+
+        let edges = list_active_edges(&conn).expect("list edges");
+        assert!(edges.iter().any(|e| {
+            e.src_uid == "RULE-NEW-AUTH"
+                && e.dst_uid == "RULE-OLD-AUTH"
+                && e.relation == EdgeRelation::Supersedes
+        }));
+
+        // 3. Replaying with a different `--supersede` fails closed (`SUPERSEDES_IMMUTABLE_ON_REPLAY`).
+        let (_, rmsg) = execute_approve_tx(
+            &mut conn,
+            &ApproveTxParams {
+                mutation_id: "MUT-SUP-1",
+                expected_action: "PROMOTE_TEACH_RULE",
+                effective_reviewer: "local_human_tty",
+                approval_channel: "tty_pin_verified",
+                sig_to_store: None,
+                supersedes_override: Some("RULE-DIFFERENT"),
+                target_sens: Sensitivity::Shareable,
+                quorum_floor: 1,
+                trust_utc: "2026-11-26T12:00:00Z",
+                reason: "tampered replay",
+                registry_opt: None,
+            },
+        )
+        .err()
+        .expect("mutating supersede on replay must fail closed");
+        assert!(rmsg.contains("SUPERSEDES_IMMUTABLE_ON_REPLAY"), "{rmsg}");
     }
 }

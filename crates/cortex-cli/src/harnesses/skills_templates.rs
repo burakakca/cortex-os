@@ -26,7 +26,7 @@ const CORE_GOVERNANCE_BODY_SOCRATIC: &str = concat!(
     "## Proactive Cognitive & Epistemic Gates\n",
     "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Before coding hard-to-reverse architecture, schema, auth, or trust-boundary changes, call `cortex_steelman_challenge` via `cortex-os` MCP, answer every blind spot, draft a PROVISIONAL ADR in `docs/adr/`, and wait for human approval.\n",
     "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Call `cortex_socratic_explain` to anchor unfamiliar or growth-domain explanations to verified `mastery` domains and SCIP symbols.\n",
-    "- **Standing Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and share `mutation_id` for `/dev/tty` `cortex approve <MUTATION_ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
+    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture persistent rules in any language via MCP `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`) and share `mutation_id` for `/dev/tty` `cortex approve <MUTATION_ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
     "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
     "- **Write-Denied Governance:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json*`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, or `.container-use/**`.\n",
     "- **Read+Write-Denied Secrets & Configs:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/config/**`, `~/.gemini/settings.json`, `~/.gemini/oauth*`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
@@ -38,7 +38,7 @@ const CORE_GOVERNANCE_BODY_SOCRATIC: &str = concat!(
 const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
     "## Proactive Cognitive & Epistemic Gates (`--profile lean`)\n",
     "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Before coding hard-to-reverse architecture, schema, auth, or trust-boundary changes, call `cortex_steelman_challenge` via `cortex-os` MCP, answer every blind spot, draft a PROVISIONAL ADR in `docs/adr/`, and wait for human approval.\n",
-    "- **Standing Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and share `mutation_id` for `/dev/tty` `cortex approve <MUTATION_ID>`. Call `cortex_socratic_explain` only when requested. Never claim `HUMAN_VERIFIED`.\n\n",
+    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture persistent rules in any language via MCP `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`) and share `mutation_id` for `/dev/tty` `cortex approve <MUTATION_ID>`. Call `cortex_socratic_explain` only when requested. Never claim `HUMAN_VERIFIED`.\n\n",
     "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
     "- **Write-Denied Governance:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json*`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, or `.container-use/**`.\n",
     "- **Read+Write-Denied Secrets & Configs:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/config/**`, `~/.gemini/settings.json`, `~/.gemini/oauth*`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
@@ -56,7 +56,7 @@ pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
     "## Proactive Cognitive & Epistemic Gates\n",
     "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Before coding hard-to-reverse architecture, schema, auth, or trust-boundary changes, call `cortex_steelman_challenge` via `cortex-os` MCP, answer every blind spot, draft a PROVISIONAL ADR in `docs/adr/`, and wait for human approval.\n",
     "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Call `cortex_socratic_explain` to anchor unfamiliar or growth-domain explanations to verified `mastery` domains and SCIP symbols.\n",
-    "- **Standing Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and share `mutation_id` for `/dev/tty` `cortex approve <MUTATION_ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
+    "- **Standing Rules (`cortex_teach_rule`, primary):** Capture persistent rules in any language via MCP `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`) and share `mutation_id` for `/dev/tty` `cortex approve <MUTATION_ID>`. Never claim `HUMAN_VERIFIED`.\n\n",
     "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
     "- **Write-Denied Governance:** Never create, modify, move, or delete `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json*`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, or `.container-use/**`.\n",
     "- **Read+Write-Denied Secrets & Configs:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/config/**`, `~/.gemini/settings.json`, `~/.gemini/oauth*`, `~/.config/opencode/**`, or `~/.pi/**`.\n",
@@ -72,7 +72,7 @@ pub const CLAUDE_RULES_MD: &str = concat!(
     "## Proactive Cognitive & Epistemic Gates\n",
     "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Proactively call `cortex_steelman_challenge` via `cortex-os` MCP before irreversible architecture, schema, or auth changes, address its blind-spot rubric, draft a PROVISIONAL ADR in `docs/adr/` when applicable, and wait for explicit human approval before coding.\n",
     "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Proactively call `cortex_socratic_explain` to bridge verified `mastery` domains and SCIP symbols.\n",
-    "- **Standing Team Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
+    "- **Standing Team Rules (`cortex_teach_rule`, primary):** Capture persistent rules in any language via MCP `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
     "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
     "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
@@ -90,7 +90,7 @@ pub const CURSOR_RULES_MDC: &str = concat!(
     "## Proactive Cognitive & Epistemic Gates\n",
     "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Proactively call `cortex_steelman_challenge` via `cortex-os` MCP before irreversible architecture, schema, or auth changes, address its blind-spot rubric, draft a PROVISIONAL ADR in `docs/adr/` when applicable, and wait for explicit human approval before coding.\n",
     "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Proactively call `cortex_socratic_explain` to bridge verified `mastery` domains and SCIP symbols.\n",
-    "- **Standing Team Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
+    "- **Standing Team Rules (`cortex_teach_rule`, primary):** Capture persistent rules in any language via MCP `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
     "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
     "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `opencode.jsonc`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.container-use/**`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
@@ -104,7 +104,7 @@ pub const GEMINI_RULES_MD: &str = concat!(
     "## Proactive Cognitive & Epistemic Gates\n",
     "- **Irreversible Choices (`one_way_door` -> `cortex_steelman_challenge`):** Proactively call `cortex_steelman_challenge` before irreversible architecture, schema, or auth changes, address its blind-spot rubric, draft a PROVISIONAL ADR in `docs/adr/` when applicable, and wait for explicit human approval before coding.\n",
     "- **Unfamiliar Domains (`active_growth` -> `cortex_socratic_explain`):** Proactively call `cortex_socratic_explain` to bridge verified `mastery` domains and SCIP symbols.\n",
-    "- **Standing Team Rules (`cortex_teach_rule`):** Stage persistent user rules via `cortex_teach_rule` (`PROVISIONAL`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
+    "- **Standing Team Rules (`cortex_teach_rule`, primary):** Capture persistent rules in any language via MCP `cortex_teach_rule` (`PROVISIONAL`; optional `supersedes_uid`/`polarity_hint`) and report `mutation_id` for human `/dev/tty` `cortex approve <MUTATION_ID>`.\n\n",
     "## Tamper, CLI & Suppression Prohibitions (`EXIT 78` / `79` / `80`)\n",
     "- **Protected Paths:** Never modify `.cortex/**`, `_cortex/**`, `_genesis/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, `.mcp.json`, `opencode.json`, `.github/workflows/**`, `profiles/**`, `scripts/**`, `.srt-settings.json`, `toolchains.lock.json`, `.env*`, `~/.gemini/**`, or `~/.cortex/**`.\n",
     "- **Zero Inline Suppressions & Zero Workarounds:** Never insert `// cortex",
@@ -127,10 +127,13 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "- **`TIER0_MANAGED_TEMPLATE` (Managed Lifecycle):** Cortex-managed templates (`AGENTS.md`, `profiles/.srt-settings.json`, `.container-use/environment.json`, etc.) are never grantable to agents; ask the human to run `cortex upgrade` in `/dev/tty`.\n",
     "- **`TIER2_GRANTABLE` (Scoped Human Grants):** For operational repo paths (`.github/workflows/**`, `scripts/**` — excluding Tier-1 `cortex-ci.yml` and `cortex-scip-linux-sandbox.sh`) or bounded local Git writes (`GitLocalWrite`), call MCP `cortex_request_access` to stage a `PROVISIONAL` request, share the returned `request_id` / `cortex grant approve <REQ_ID>` command for human `/dev/tty` approval, and wait.\n",
     "- **`TIER2_SENSITIVE_BREAK_GLASS` (Default-Denied Secrets/Persistence):** Non-CORTEX user secrets (`.env*`, `~/.ssh/*`, `~/.aws/*`, shell rc files) are default-denied; only an explicit single-file ephemeral human break-glass grant (`cortex grant add ... --ack-secret-risk`, short TTL, non-recursive, never `--permanent`) can authorize read/write.\n\n",
-    "## 3. Human-in-the-Loop (`HITL`) Rule Promotion\n",
-    "1. Call `cortex_teach_rule` (`title`, `body`, `reversibility`) via MCP to stage the candidate as `PROVISIONAL`.\n",
-    "2. Present the returned `mutation_id` to the user and ask them to run in their interactive terminal:\n",
+    "## 3. Human-in-the-Loop (`HITL`) Rule Capture & Promotion\n",
+    "- **Primary Capture Channel (All 6/6 Harnesses):** Whenever the user states a standing engineering rule or updates/revokes an existing one in **any language**, proactively call MCP `cortex_teach_rule` (`Antigravity`, `Claude`, `Cursor`, `Gemini CLI`, `OpenCode`, `Pi`).\n",
+    "- **Passive `Stop`-Hook Safety Net Only:** Passive transcript harvesting acts only as a secondary safety net on supported harnesses and fails closed when real `multilingual-e5-small` weights are unavailable; never rely on passive hooks instead of calling `cortex_teach_rule`.\n",
+    "1. Call MCP `cortex_teach_rule` (`title`, `body`, `reversibility`, plus optional `supersedes_uid` and `polarity_hint` — `\"affirmative\"`, `\"negative\"`, or `\"revocation\"` — when replacing or revoking an existing rule) to stage the candidate as `PROVISIONAL` and inspect any returned `related_candidates`.\n",
+    "2. Present the returned `mutation_id` (and any conflicting `related_candidates`) to the user and ask them to run in their interactive terminal:\n",
     "   ```sh\n   cortex approve <MUTATION_ID>\n   ```\n",
+    "   (Pass `--supersede <EXISTING_UID>` if the user chooses to atomically deprecate a conflicting verified rule during approval.)\n",
     "3. Never invoke `cortex approve`, `cortex decide`, `cortex adr`, `cortex grant`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, or `gh pr edit --add-label` from an agent shell tool.\n\n",
     "## 4. Loop-Free `Stop` Gate Remediation\n",
     "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
@@ -348,4 +351,114 @@ pub fn verify_standard_mcp_servers_json(val: &Value, label: &str) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v390_six_harness_rules_stay_under_budget_and_elevate_teach_rule_primary() {
+        for lean in [false, true] {
+            let opts = BootstrapOptions {
+                lean_profile: lean,
+                ..BootstrapOptions::default()
+            };
+            let root_md = render_root_agents_md(&opts);
+            assert!(
+                root_md.len() <= 2400,
+                "root AGENTS.md (lean={lean}) exceeded 2400 bytes: {}",
+                root_md.len()
+            );
+            assert!(root_md.contains("cortex_teach_rule"));
+            assert!(root_md.contains("supersedes_uid"));
+            assert!(root_md.contains("polarity_hint"));
+            assert!(root_md.contains("any language"));
+
+            for harness in [
+                HarnessId::Antigravity,
+                HarnessId::Claude,
+                HarnessId::Cursor,
+                HarnessId::GeminiLegacy,
+                HarnessId::OpenCode,
+                HarnessId::Pi,
+            ] {
+                let md = render_harness_rules_md(harness, &opts);
+                assert!(
+                    md.len() <= 2400,
+                    "{harness:?} rules (lean={lean}) exceeded 2400 bytes: {}",
+                    md.len()
+                );
+                assert!(md.contains("cortex_teach_rule"));
+                assert!(md.contains("supersedes_uid"));
+                assert!(md.contains("polarity_hint"));
+                assert!(md.contains("any language"));
+                assert!(md.contains("toolchains.lock.json"));
+                assert!(md.contains("profiles/**"));
+            }
+        }
+
+        for (label, text) in [
+            ("ANTIGRAVITY_AGENTS_MD", ANTIGRAVITY_AGENTS_MD),
+            ("CLAUDE_RULES_MD", CLAUDE_RULES_MD),
+            ("CURSOR_RULES_MDC", CURSOR_RULES_MDC),
+            ("GEMINI_RULES_MD", GEMINI_RULES_MD),
+        ] {
+            assert!(text.len() <= 2400, "{label} exceeded 2400 bytes: {}", text.len());
+            assert!(text.contains("cortex_teach_rule"));
+            assert!(text.contains("supersedes_uid"));
+            assert!(text.contains("polarity_hint"));
+        }
+    }
+
+    #[test]
+    fn v390_cortex_workflow_elevates_teach_rule_across_all_six_harnesses_and_preserves_adr0002() {
+        // Primary rule-capture across all 6/6 harnesses + supersession/polarity parameters
+        for required in [
+            "Primary Capture Channel (All 6/6 Harnesses)",
+            "Antigravity",
+            "Claude",
+            "Cursor",
+            "Gemini CLI",
+            "OpenCode",
+            "Pi",
+            "any language",
+            "cortex_teach_rule",
+            "supersedes_uid",
+            "polarity_hint",
+            "\"affirmative\"",
+            "\"negative\"",
+            "\"revocation\"",
+            "related_candidates",
+            "--supersede <EXISTING_UID>",
+            "secondary safety net",
+            "multilingual-e5-small",
+            "Zero-Workaround Rule on Hook Denials",
+            "POLICY_TAMPER_DETECTED",
+            "SUPPRESSION_BYPASS_REQUIRES_APPROVAL",
+            "TIER1_CORTEX_INVARIANT",
+            "TIER0_MANAGED_TEMPLATE",
+            "TIER2_GRANTABLE",
+            "TIER2_SENSITIVE_BREAK_GLASS",
+        ] {
+            assert!(
+                SKILL_CORTEX_WORKFLOW_MD.contains(required),
+                "SKILL_CORTEX_WORKFLOW_MD missing required token: {required}"
+            );
+        }
+
+        // ADR-0002 Tier-1/Tier-2 alignment preserved untouched
+        let tier1_line = SKILL_CORTEX_WORKFLOW_MD
+            .lines()
+            .find(|l| l.contains("TIER1_CORTEX_INVARIANT"))
+            .expect("TIER1_CORTEX_INVARIANT line");
+        let tier2_line = SKILL_CORTEX_WORKFLOW_MD
+            .lines()
+            .find(|l| l.contains("TIER2_GRANTABLE"))
+            .expect("TIER2_GRANTABLE line");
+        assert!(tier1_line.contains("toolchains.lock.json"));
+        assert!(tier1_line.contains("profiles/**"));
+        assert!(!tier2_line.contains("toolchains.lock.json"));
+        assert!(!tier2_line.contains("profiles/**"));
+    }
 }

@@ -18,10 +18,12 @@ use crate::ipc::{constant_time_eq, current_euid, is_namespace_within_boundary};
 use crate::serve::CortexCoreBackend;
 use crate::ui::webauthn::{verify_webauthn_against_store, VerifiedWebAuthnAssertion};
 use cortex_core::db::nodes::{
-    deprecate_node_in_namespace, get_node_by_namespace_and_uid,
+    deprecate_node_in_namespace, get_hitl_mutation_row, get_node_by_namespace_and_uid,
 };
 use cortex_core::db::{
-    count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation,
+    approve_hitl_mutation, count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation,
+    promote_teach_rule_in_tx, validate_supersedes_target_in_namespace, ApprovalAttestation,
+    PromoteTeachRuleOutcome, PromoteTeachRuleRequest,
 };
 use cortex_core::{
     EffectiveApprovalPolicy, GovernanceVerdict, MaintainersRegistry, NodeRecord, PolicyLockfile,
@@ -609,9 +611,81 @@ pub(crate) fn upsert_hitl_veto_in_tx(
     Ok(())
 }
 
+pub(crate) struct AppliedHitlAction {
+    pub node: NodeRecord,
+    pub promotion_outcome: Option<PromoteTeachRuleOutcome>,
+    pub apply_ts: String,
+}
+
+pub(crate) fn build_promote_attestation(
+    reviewer_id: &str,
+    verified_channel: &str,
+    sig_digest: &str,
+) -> Result<ApprovalAttestation, (String, String)> {
+    match verified_channel {
+        WEBAUTHN_VERIFIED_CHANNEL => Ok(ApprovalAttestation::WebAuthn {
+            reviewer_id: reviewer_id.to_string(),
+            assertion_digest: sig_digest.to_string(),
+        }),
+        MAINTAINER_SSHSIG_CHANNEL => Ok(ApprovalAttestation::SshSig {
+            reviewer_id: reviewer_id.to_string(),
+            signature: sig_digest.to_string(),
+            namespace: "cortex-hitl-approve-v1".to_string(),
+        }),
+        "tty_pin_verified" => Ok(ApprovalAttestation::TtyPin {
+            reviewer_id: reviewer_id.to_string(),
+            pin_nonce_hash: sig_digest.to_string(),
+        }),
+        other => Err((
+            "APPROVAL_ATTESTATION_REQUIRED".to_string(),
+            format!("unsupported approval verification channel '{other}'"),
+        )),
+    }
+}
+
+fn map_promote_tx_rpc_err(err: rusqlite::Error) -> (String, String) {
+    let msg = err.to_string();
+    let code = if msg.contains("CONSTITUTIONAL_SUPERSEDES_FORBIDDEN") {
+        "POLICY_TAMPER_DETECTED"
+    } else if msg.contains("NAMESPACE_BOLA_DENIED") {
+        "NAMESPACE_BOLA_DENIED"
+    } else if msg.contains("APPROVAL_ATTESTATION_REQUIRED") {
+        "APPROVAL_ATTESTATION_REQUIRED"
+    } else if msg.contains("MUTATION_NOT_PENDING") {
+        "MUTATION_NOT_PENDING"
+    } else {
+        "PROMOTE_APPLY_ERROR"
+    };
+    (code.to_string(), msg)
+}
+
+pub(crate) fn validate_pending_supersedes_if_present(
+    tx: &Connection,
+    mutation_id: &str,
+    target_namespace: &str,
+    target_uid: &str,
+) -> Result<(), (String, String)> {
+    let Some(row) = get_hitl_mutation_row(tx, mutation_id)
+        .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
+    else {
+        return Ok(());
+    };
+    if let Some(sup) = row
+        .supersedes_uid
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        validate_supersedes_target_in_namespace(tx, target_namespace, target_uid, sup)
+            .map_err(map_promote_tx_rpc_err)?;
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_hitl_action_in_tx(
     tx: &Connection,
+    mutation_id: &str,
     target_namespace: &str,
     target_uid: &str,
     expected_rev_seq: i64,
@@ -619,44 +693,88 @@ pub(crate) fn apply_hitl_action_in_tx(
     target_sens: Sensitivity,
     now_iso: &str,
     reason: &str,
-) -> rusqlite::Result<NodeRecord> {
+    attestation: Option<&ApprovalAttestation>,
+) -> Result<AppliedHitlAction, (String, String)> {
     match action_raw {
         "PROMOTE_TEACH_RULE" => {
-            let rows = tx.execute(
-                "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?3,
-                 valid_from = ?4, change_reason = ?5, updated_at = ?4
-                 WHERE namespace = ?1 AND uid = ?2 AND epistemic_status = 'PROVISIONAL' AND rev_seq = ?6",
-                params![
-                    target_namespace,
-                    target_uid,
-                    target_sens.as_str(),
-                    now_iso,
+            let outcome = promote_teach_rule_in_tx(
+                tx,
+                &PromoteTeachRuleRequest {
+                    namespace: target_namespace,
+                    mutation_id,
+                    supersedes_override: None,
+                    target_sensitivity: Some(target_sens),
                     reason,
-                    expected_rev_seq
-                ],
-            )?;
-            if rows != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
-            }
-            get_node_by_namespace_and_uid(tx, target_namespace, target_uid)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)
+                    now_iso,
+                    attestation,
+                    allow_pre_approved: false,
+                },
+            )
+            .map_err(map_promote_tx_rpc_err)?;
+            Ok(AppliedHitlAction {
+                node: outcome.promoted_node.clone(),
+                apply_ts: outcome.apply_ts.clone(),
+                promotion_outcome: Some(outcome),
+            })
         }
-        "DEPRECATE" => deprecate_node_in_namespace(tx, target_namespace, target_uid, now_iso, reason),
+        "DEPRECATE" => {
+            let approved_rows = approve_hitl_mutation(tx, mutation_id, now_iso)
+                .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
+            if approved_rows != 1 {
+                return Err((
+                    "MUTATION_NOT_PENDING".to_string(),
+                    format!("approve_hitl_mutation updated {approved_rows} rows (expected 1)"),
+                ));
+            }
+            let node =
+                deprecate_node_in_namespace(tx, target_namespace, target_uid, now_iso, reason)
+                    .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
+            Ok(AppliedHitlAction {
+                node,
+                promotion_outcome: None,
+                apply_ts: now_iso.to_string(),
+            })
+        }
         "ARCHIVE" => {
-            let rows = tx.execute(
-                "UPDATE nodes SET stage_status = 'ARCHIVED', valid_from = ?3,
-                 change_reason = ?4, updated_at = ?3
-                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
-                params![target_namespace, target_uid, now_iso, reason, expected_rev_seq],
-            )?;
-            if rows != 1 {
-                return Err(rusqlite::Error::QueryReturnedNoRows);
+            let approved_rows = approve_hitl_mutation(tx, mutation_id, now_iso)
+                .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
+            if approved_rows != 1 {
+                return Err((
+                    "MUTATION_NOT_PENDING".to_string(),
+                    format!("approve_hitl_mutation updated {approved_rows} rows (expected 1)"),
+                ));
             }
-            get_node_by_namespace_and_uid(tx, target_namespace, target_uid)?
-                .ok_or(rusqlite::Error::QueryReturnedNoRows)
+            let rows = tx
+                .execute(
+                    "UPDATE nodes SET stage_status = 'ARCHIVED', valid_from = ?3,
+                     change_reason = ?4, updated_at = ?3
+                     WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
+                    params![target_namespace, target_uid, now_iso, reason, expected_rev_seq],
+                )
+                .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
+            if rows != 1 {
+                return Err((
+                    "PROMOTE_APPLY_ERROR".to_string(),
+                    format!("ARCHIVE updated {rows} rows (expected 1)"),
+                ));
+            }
+            let node = get_node_by_namespace_and_uid(tx, target_namespace, target_uid)
+                .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?
+                .ok_or_else(|| {
+                    (
+                        "PROMOTE_APPLY_ERROR".to_string(),
+                        "archived node missing after update".to_string(),
+                    )
+                })?;
+            Ok(AppliedHitlAction {
+                node,
+                promotion_outcome: None,
+                apply_ts: now_iso.to_string(),
+            })
         }
-        other => Err(rusqlite::Error::InvalidParameterName(format!(
-            "unsupported HITL action '{other}'"
-        ))),
+        other => Err((
+            "INVALID_HITL_ACTION".to_string(),
+            format!("unsupported HITL action '{other}'"),
+        )),
     }
 }

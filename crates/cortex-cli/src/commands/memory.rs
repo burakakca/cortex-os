@@ -19,7 +19,7 @@ use crate::ipc::{
 use crate::runtime_init::build_tokio_runtime;
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
-use cortex_core::{IngestOrigin, Sensitivity, UGateRoute};
+use cortex_core::{IngestOrigin, Sensitivity};
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
@@ -84,9 +84,6 @@ pub fn sync_verified_transcript_turn(
             let req = IngestTranscriptRequest {
                 conversation_id: conversation_id.to_string(),
                 transcript_path: transcript_path.to_string_lossy().into_owned(),
-                delta_text: String::new(),
-                new_byte_offset: 0,
-                content_prefix_blake3: String::new(),
                 namespace: None,
             };
             let ipc_outcome = rt.block_on(async move {
@@ -121,7 +118,7 @@ pub fn sync_verified_transcript_turn(
             .map_err(|e| format!("Gemini transcript incremental ingest failed: {e}"))?;
         let accepted = outcomes
             .iter()
-            .filter(|o| !matches!(o.route, UGateRoute::DropNoise | UGateRoute::DropTentative))
+            .filter(|o| !o.decision.is_dropped())
             .count();
         let _ = engine.persist_snapshot();
         return Ok((accepted, delta.next_watermark));
@@ -147,16 +144,15 @@ pub fn sync_verified_transcript_turn(
             .ingest_ugate_text_block(
                 &ns,
                 &utt,
-                None,
+                conversation_id,
                 IngestOrigin::AutoIngestHook,
-                Sensitivity::LocalOnly,
                 origin_trace_id.as_deref(),
                 &now_iso,
             )
             .map_err(|e| format!("U-Gate ingest failed: {e}"))?;
         accepted += outcomes
             .iter()
-            .filter(|o| !matches!(o.route, UGateRoute::DropNoise | UGateRoute::DropTentative))
+            .filter(|o| !o.decision.is_dropped())
             .count();
     }
 
@@ -180,6 +176,11 @@ pub fn sync_verified_transcript_turn(
 }
 
 pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
+    if let Some(warning) =
+        crate::orchestrate::deprecated_lang_flag_warning("ingest-hook", args.lang.as_deref())
+    {
+        eprintln!("{warning}");
+    }
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
@@ -289,12 +290,15 @@ pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
     }
 
     if let Some(text) = args.text.as_deref() {
+        let session_id = args
+            .conversation_id
+            .as_deref()
+            .unwrap_or("cli-ingest-text");
         return match engine.ingest_ugate_text_block(
             &ns,
             text,
-            Some(&args.lang),
+            session_id,
             IngestOrigin::AutoIngestHook,
-            Sensitivity::LocalOnly,
             args.origin_trace_id.as_deref(),
             &now_iso,
         ) {
@@ -342,7 +346,7 @@ mod m14_tests {
             db: Some(db_path.clone()),
             socket: None,
             text: Some("All services must enforce timeouts.".to_string()),
-            lang: "en".to_string(),
+            lang: None,
             md: None,
             transcript: None,
             conversation_id: None,
@@ -365,7 +369,7 @@ mod m14_tests {
             db: Some(db_path),
             socket: None,
             text: Some("All services must enforce timeouts.".to_string()),
-            lang: "en".to_string(),
+            lang: None,
             md: None,
             transcript: None,
             conversation_id: None,
@@ -376,6 +380,101 @@ mod m14_tests {
             sym_code,
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
             "symlinked constitution.yaml must fail closed EXIT 78 in ingest-hook"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn ug11_ingest_hook_lang_flag_parses_optional_warns_when_set_and_avoids_tr_bias() {
+        use crate::cli::{Cli, Commands};
+        use clap::Parser;
+
+        let omitted = Cli::try_parse_from([
+            "cortex",
+            "ingest-hook",
+            "--text",
+            "All services must enforce mTLS.",
+        ])
+        .expect("parse ingest-hook without --lang");
+        match omitted.command {
+            Some(Commands::IngestHook(a)) => assert_eq!(a.lang, None),
+            other => panic!("expected IngestHook, got {other:?}"),
+        }
+
+        let explicit = Cli::try_parse_from([
+            "cortex",
+            "ingest-hook",
+            "--text",
+            "All services must enforce mTLS.",
+            "--lang",
+            "tr",
+        ])
+        .expect("parse ingest-hook with deprecated --lang");
+        match explicit.command {
+            Some(Commands::IngestHook(a)) => assert_eq!(a.lang.as_deref(), Some("tr")),
+            other => panic!("expected IngestHook, got {other:?}"),
+        }
+
+        assert_eq!(
+            crate::orchestrate::deprecated_lang_flag_warning("ingest-hook", None),
+            None
+        );
+        let warn = crate::orchestrate::deprecated_lang_flag_warning("ingest-hook", Some("tr"))
+            .expect("explicit --lang must produce deprecation warning");
+        assert!(warn.contains("ingest-hook --lang tr"), "{warn}");
+        assert!(warn.contains("deprecated"), "{warn}");
+        assert!(warn.contains("v3.9.0"), "{warn}");
+        assert!(warn.contains("v4.0.0"), "{warn}");
+
+        // Functional check: both omitted `--lang` and explicit `--lang tr` succeed cleanly on
+        // an English normative rule without forcing Turkish bias.
+        let base = std::env::temp_dir().join(format!("cx_memory_ug11_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        let db_omitted = base.join("omitted.sqlite");
+        let db_explicit = base.join("explicit.sqlite");
+
+        let code_omitted = run_ingest_hook_cli(IngestHookArgs {
+            workspace: Some(ws.clone()),
+            db: Some(db_omitted.clone()),
+            socket: None,
+            text: Some("All external HTTP handlers must enforce strict TLS 1.3.".to_string()),
+            lang: None,
+            md: None,
+            transcript: None,
+            conversation_id: None,
+            origin_trace_id: None,
+            json: true,
+        });
+        assert_eq!(code_omitted, ExitCode::from(EXIT_OK));
+
+        let code_explicit = run_ingest_hook_cli(IngestHookArgs {
+            workspace: Some(ws),
+            db: Some(db_explicit.clone()),
+            socket: None,
+            text: Some("All external HTTP handlers must enforce strict TLS 1.3.".to_string()),
+            lang: Some("tr".to_string()),
+            md: None,
+            transcript: None,
+            conversation_id: None,
+            origin_trace_id: None,
+            json: true,
+        });
+        assert_eq!(code_explicit, ExitCode::from(EXIT_OK));
+
+        let eng_omitted = open_local_cli_engine(Some(db_omitted)).unwrap();
+        let eng_explicit = open_local_cli_engine(Some(db_explicit)).unwrap();
+        let count_nodes = |eng: &cortex_core::CortexEngine| -> i64 {
+            let conn = eng.cortex_pool().acquire().unwrap();
+            conn.query_row("SELECT COUNT(*) FROM nodes", [], |r| r.get(0))
+                .unwrap()
+        };
+        assert_eq!(
+            count_nodes(&eng_omitted),
+            count_nodes(&eng_explicit),
+            "--lang tr must act as a no-op with identical ingestion outcome"
         );
 
         let _ = fs::remove_dir_all(&base);

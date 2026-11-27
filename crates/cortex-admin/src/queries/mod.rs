@@ -170,11 +170,13 @@ impl AdminReadStore {
         let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
         let conn = self.cortex_conn();
         let has_approvals = sqlite_table_exists(&conn, "hitl_approvals")?;
-        let mut stmt = if ns_opt.is_some() {
-            conn.prepare(
+        let has_v5_cols = pending_hitl_has_v5_columns(&conn)?;
+        let mut stmt = match (ns_opt.is_some(), has_v5_cols) {
+            (true, true) => conn.prepare(
                 "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
                         COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
-                        m.requested_action, m.status, m.actor, m.reason, m.created_at
+                        m.requested_action, m.status, m.actor, m.reason, m.created_at,
+                        m.supersedes_uid, m.related_candidates_json
                  FROM pending_hitl_mutations m
                  INNER JOIN nodes n
                    ON n.namespace = m.target_namespace
@@ -185,12 +187,12 @@ impl AdminReadStore {
                             AND SUBSTR(m.target_namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
                  ORDER BY m.created_at DESC, m.mutation_id ASC
                  LIMIT ?2",
-            )?
-        } else {
-            conn.prepare(
+            )?,
+            (false, true) => conn.prepare(
                 "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
                         COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
-                        m.requested_action, m.status, m.actor, m.reason, m.created_at
+                        m.requested_action, m.status, m.actor, m.reason, m.created_at,
+                        m.supersedes_uid, m.related_candidates_json
                  FROM pending_hitl_mutations m
                  LEFT JOIN nodes n
                    ON n.namespace = m.target_namespace
@@ -198,11 +200,48 @@ impl AdminReadStore {
                  WHERE m.status = 'PENDING' AND (?1 IS NULL OR 1 = 1)
                  ORDER BY m.created_at DESC, m.mutation_id ASC
                  LIMIT ?2",
-            )?
+            )?,
+            (true, false) => conn.prepare(
+                "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
+                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        m.requested_action, m.status, m.actor, m.reason, m.created_at,
+                        NULL, NULL
+                 FROM pending_hitl_mutations m
+                 INNER JOIN nodes n
+                   ON n.namespace = m.target_namespace
+                  AND n.uid = m.target_uid
+                 WHERE m.status = 'PENDING'
+                   AND (m.target_namespace = ?1
+                        OR (LENGTH(m.target_namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(m.target_namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                 ORDER BY m.created_at DESC, m.mutation_id ASC
+                 LIMIT ?2",
+            )?,
+            (false, false) => conn.prepare(
+                "SELECT m.mutation_id, m.target_uid, m.target_rev_seq,
+                        COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
+                        m.requested_action, m.status, m.actor, m.reason, m.created_at,
+                        NULL, NULL
+                 FROM pending_hitl_mutations m
+                 LEFT JOIN nodes n
+                   ON n.namespace = m.target_namespace
+                  AND n.uid = m.target_uid
+                 WHERE m.status = 'PENDING' AND (?1 IS NULL OR 1 = 1)
+                 ORDER BY m.created_at DESC, m.mutation_id ASC
+                 LIMIT ?2",
+            )?,
         };
 
         let mut rows = stmt
             .query_map(params![ns_opt, cap], |r| {
+                let supersedes_uid = r
+                    .get::<_, Option<String>>(10)?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
+                let related_candidates_json = r
+                    .get::<_, Option<String>>(11)?
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty());
                 Ok(AdminPendingHitlItem {
                     mutation_id: r.get(0)?,
                     target_uid: r.get(1)?,
@@ -215,6 +254,8 @@ impl AdminReadStore {
                     reason: r.get(8)?,
                     approvals_count: 0,
                     created_at: r.get(9)?,
+                    supersedes_uid,
+                    related_candidates_json,
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -431,6 +472,22 @@ impl AdminReadStore {
         out.truncate(cap);
         Ok(out)
     }
+}
+
+fn pending_hitl_has_v5_columns(conn: &Connection) -> rusqlite::Result<bool> {
+    let mut stmt = conn.prepare("PRAGMA table_info(pending_hitl_mutations)")?;
+    let mut has_sup = false;
+    let mut has_rel = false;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let name: String = row.get(1)?;
+        if name == "supersedes_uid" {
+            has_sup = true;
+        } else if name == "related_candidates_json" {
+            has_rel = true;
+        }
+    }
+    Ok(has_sup && has_rel)
 }
 
 fn open_readonly_sqlite(path: &Path) -> rusqlite::Result<Connection> {

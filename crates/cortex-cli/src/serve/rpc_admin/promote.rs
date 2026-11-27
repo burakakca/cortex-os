@@ -9,17 +9,19 @@ use super::challenges::{
 };
 pub use super::promote_verify::PromoteCallerContext;
 use super::promote_verify::{
-    apply_hitl_action_in_tx, count_solo_approvals, evaluate_hitl_promotion_verdict,
-    load_maintainers_fail_closed, load_pending_mutation_and_node, load_policy_lock_fail_closed,
-    parse_target_sensitivity_fail_closed, verify_caller_context, verify_proof_and_resolve_reviewer,
+    apply_hitl_action_in_tx, build_promote_attestation, count_solo_approvals,
+    evaluate_hitl_promotion_verdict, load_maintainers_fail_closed, load_pending_mutation_and_node,
+    load_policy_lock_fail_closed, parse_target_sensitivity_fail_closed,
+    validate_pending_supersedes_if_present, verify_caller_context,
+    verify_proof_and_resolve_reviewer,
 };
 use crate::commands::governance::sig_verify::OwnedDecisionScopeTarget;
 use crate::serve::{
     monotonic_iso8601_after, monotonic_iso8601_utc, AuthenticatedSession, CortexCoreBackend,
     DaemonState,
 };
-use cortex_core::db::{approve_hitl_mutation, record_hitl_approval};
-use cortex_core::{GovernanceVerdict, IndexedNode};
+use cortex_core::db::{apply_promotion_outcome_to_rcu, record_hitl_approval};
+use cortex_core::GovernanceVerdict;
 use rusqlite::TransactionBehavior;
 use std::path::Path;
 
@@ -323,6 +325,15 @@ pub fn handle_promote_commit_with_backend(
         ));
     }
 
+    if action_raw == "PROMOTE_TEACH_RULE" {
+        validate_pending_supersedes_if_present(
+            &tx,
+            &req.mutation_id,
+            &current_node.namespace,
+            &target_uid,
+        )?;
+    }
+
     if !record_hitl_approval(
         &tx,
         &req.mutation_id,
@@ -441,17 +452,10 @@ pub fn handle_promote_commit_with_backend(
         (cnt, tx_lock_quorum)
     };
 
-    let approved_rows = approve_hitl_mutation(&tx, &req.mutation_id, &now_iso)
-        .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
-    if approved_rows != 1 {
-        return Err((
-            "MUTATION_NOT_PENDING".to_string(),
-            format!("approve_hitl_mutation updated {approved_rows} rows (expected 1)"),
-        ));
-    }
-
-    let updated = apply_hitl_action_in_tx(
+    let attestation = build_promote_attestation(&reviewer, &verified_channel, &sig_digest)?;
+    let applied = apply_hitl_action_in_tx(
         &tx,
+        &req.mutation_id,
         &current_node.namespace,
         &target_uid,
         target_rev_seq,
@@ -459,16 +463,22 @@ pub fn handle_promote_commit_with_backend(
         target_sens,
         &now_iso,
         &reason,
-    )
-    .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
+        Some(&attestation),
+    )?;
+    let updated = applied.node;
+    let apply_ts = applied.apply_ts;
     tx.commit().map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
 
     let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
     if action_raw == "PROMOTE_TEACH_RULE" {
-        let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
-        let _ = engine
-            .rcu()
-            .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &now_iso);
+        if let Some(ref po) = applied.promotion_outcome {
+            let _ = apply_promotion_outcome_to_rcu(
+                Some(&conn),
+                engine.rcu(),
+                engine.embedder().as_ref(),
+                po,
+            );
+        }
     } else if action_raw == "DEPRECATE" || action_raw == "ARCHIVE" {
         let _ = engine.rcu().mark_deprecated_in_namespace(
             Some(&conn),
@@ -476,10 +486,20 @@ pub fn handle_promote_commit_with_backend(
             &updated.uid,
             updated.rowid_id,
             updated.wal_seq.max(0) as u64,
-            &now_iso,
+            &apply_ts,
         );
     }
     let _ = engine.persist_snapshot();
+    let superseded_uid = applied
+        .promotion_outcome
+        .as_ref()
+        .and_then(|po| po.superseded_node.as_ref())
+        .map(|n| n.uid.as_str());
+    let supersedes_edge_id = applied
+        .promotion_outcome
+        .as_ref()
+        .and_then(|po| po.supersedes_edge.as_ref())
+        .map(|e| e.edge_id.as_str());
     crate::commands::governance::append_governance_audit_entry(
         events_db.as_deref(),
         &reviewer,
@@ -495,8 +515,10 @@ pub fn handle_promote_commit_with_backend(
             "sensitivity": updated.sensitivity.as_str(),
             "stage_status": updated.stage_status.as_str(),
             "verification_channel": verified_channel,
+            "supersedes_uid": superseded_uid,
+            "supersedes_edge_id": supersedes_edge_id,
         }),
-        &now_iso,
+        &apply_ts,
     )
     .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?;
 

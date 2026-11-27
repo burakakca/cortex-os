@@ -694,14 +694,32 @@ exec /bin/sh -c "$1"
     assert_eq!(stored.sensitivity, Sensitivity::LocalOnly);
     assert_eq!(stored.origin_trace_id.as_deref(), Some("subagent-trace-777"));
 
-    // Explicit `orchestrate_core` non-self-corroboration enforcement:
-    // any subagent (`Some(...)`) MUST be blocked from reinforcing or promoting!
-    assert!(
-        engine
-            .corroborate_reinforce_counter(Some("subagent-trace-777"), &node_uid)
-            .is_err(),
-        "subagent must never reinforce its own candidate counter"
-    );
+    // Explicit `AC-06.1` non-self-corroboration enforcement:
+    // any subagent (`Some(...)`) MUST be blocked from shadow corroboration or HITL promotion!
+    {
+        let conn = engine.cortex_pool().acquire().unwrap();
+        let sub_shadow = cortex_core::db::upsert_or_corroborate_shadow_candidate(
+            &conn,
+            &cortex_core::db::ShadowUpsertInput {
+                namespace: &stored.namespace,
+                dedup_hash: "ep06-subagent-self-corrob",
+                text: "Subagent self-corroboration attempt must be quarantined.",
+                decision_score: 0.99,
+                embedding_f32: &vec![0.0f32; cortex_core::E5_HIDDEN_SIZE],
+                session_id: "subagent-sess-777",
+                is_subagent: true,
+                origin_trace_id: Some("subagent-trace-777"),
+                model_id: "deterministic-fnv1a-v1",
+                now_iso: "2026-11-15T21:00:00Z",
+            },
+        )
+        .expect("shadow quarantine check");
+        assert_eq!(
+            sub_shadow,
+            cortex_core::db::ShadowUpsertOutcome::SubagentQuarantined,
+            "subagent must never insert, corroborate, or promote shadow candidates"
+        );
+    }
     assert!(
         engine
             .corroborate_promote_provisional(

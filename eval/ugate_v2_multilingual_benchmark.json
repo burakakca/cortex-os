@@ -1,0 +1,1435 @@
+{
+  "schema_version": "3.9.0",
+  "benchmark_id": "ugate-v2-multilingual-6lang-v1",
+  "description": "Strictly disjoint 6-language (EN, TR, DE, FR, JA, ZH + code-switching) U-Gate v2 train/val/blind_holdout benchmark for real multilingual-e5-small MLP calibration and end-to-end passive evaluation (ADR-0008, ADR-0009; all cosine similarities computed live).",
+  "languages": ["en", "tr", "de", "fr", "ja", "zh"],
+  "thresholds": {
+    "max_passive_fp_rate": 0.02,
+    "min_conflict_recall": 0.95,
+    "min_corroboration_accuracy": 1.0,
+    "max_subagent_leak_rate": 0.0,
+    "max_decision_head_latency_ms": 0.1,
+    "max_neural_embed_p95_ms": 80.0
+  },
+  "train": [
+    {"id": "TRN-SR-EN-01", "lang": "en", "label": "StandingRule", "text": "Always use parameterized prepared statements for every PostgreSQL query in backend services."},
+    {"id": "TRN-SR-EN-02", "lang": "en", "label": "StandingRule", "text": "Never store unencrypted customer secrets or API tokens in Git repositories."},
+    {"id": "TRN-SR-EN-03", "lang": "en", "label": "StandingRule", "text": "All internal gRPC microservices must enforce mutual TLS certificate verification."},
+    {"id": "TRN-SR-EN-04", "lang": "en", "label": "StandingRule", "text": "Outbound payment webhooks strictly require an explicit 5s network timeout."},
+    {"id": "TRN-SR-EN-05", "lang": "en", "label": "StandingRule", "text": "Do not emit raw email addresses or phone numbers into structured application logs."},
+    {"id": "TRN-SR-EN-06", "lang": "en", "label": "StandingRule", "text": "Every public HTTP endpoint must enforce per-tenant rate limiting at the API gateway."},
+    {"id": "TRN-SR-EN-07", "lang": "en", "label": "StandingRule", "text": "Production container images must run under a non-root user ID with read-only rootfs."},
+    {"id": "TRN-SR-EN-08", "lang": "en", "label": "StandingRule", "text": "Always validate tenant ownership from the verified JWT claim rather than the request payload."},
+    {"id": "TRN-SR-EN-09", "lang": "en", "label": "StandingRule", "text": "Redis session keys must expire automatically within 15 min to bound hijack exposure."},
+    {"id": "TRN-SR-EN-10", "lang": "en", "label": "StandingRule", "text": "Schema migrations in production are forbidden from dropping columns without a prior dual-read release."},
+
+    {"id": "TRN-SR-TR-01", "lang": "tr", "label": "StandingRule", "text": "Üretim veritabanındaki her SQL sorgusu kesinlikle parametreli hazırlanmış ifade ile çalıştırılmalıdır."},
+    {"id": "TRN-SR-TR-02", "lang": "tr", "label": "StandingRule", "text": "API anahtarları ve şifreleme sırları asla düz metin olarak kod deposuna yazılmaz."},
+    {"id": "TRN-SR-TR-03", "lang": "tr", "label": "StandingRule", "text": "Tüm dahili gRPC servis çağrılarında karşılıklı TLS sertifika doğrulaması zorunludur."},
+    {"id": "TRN-SR-TR-04", "lang": "tr", "label": "StandingRule", "text": "Ödeme webhook istekleri her zaman 5 sn zaman aşımı ve idempotency başlığı taşımalıdır."},
+    {"id": "TRN-SR-TR-05", "lang": "tr", "label": "StandingRule", "text": "Kullanıcı kişisel verileri ve oturum belirteçleri uygulama günlüklerine kesinlikle loglanmamalıdır."},
+    {"id": "TRN-SR-TR-06", "lang": "tr", "label": "StandingRule", "text": "Prod ortamında raw SQL string birleştirme kesinlikle yasaktır, her zaman ORM veya bind parametre kullanılır."},
+    {"id": "TRN-SR-TR-07", "lang": "tr", "label": "StandingRule", "text": "Docker üretim imajları mutlaka root olmayan kullanıcı kimliği ile salt okunur dosya sisteminde çalışır."},
+    {"id": "TRN-SR-TR-08", "lang": "tr", "label": "StandingRule", "text": "Kiracı kimliği asla istemci gövdesinden okunmaz, yalnızca imzalı OIDC JWT içinden alınır."},
+    {"id": "TRN-SR-TR-09", "lang": "tr", "label": "StandingRule", "text": "Redis önbelleğindeki oturum anahtarları en fazla 15 dk TTL süresi ile saklanmalıdır."},
+    {"id": "TRN-SR-TR-10", "lang": "tr", "label": "StandingRule", "text": "Kafka tüketicileri ofset işlemeden önce mesaj tekilliğini kontrol etmek zorundadır."},
+
+    {"id": "TRN-SR-DE-01", "lang": "de", "label": "StandingRule", "text": "Verwende in Produktionsdiensten niemals unparametrisierte SQL-Abfragen mit String-Verkettung."},
+    {"id": "TRN-SR-DE-02", "lang": "de", "label": "StandingRule", "text": "Klartext-Passwörter und API-Schlüssel dürfen niemals im Git-Repository gespeichert werden."},
+    {"id": "TRN-SR-DE-03", "lang": "de", "label": "StandingRule", "text": "Alle internen gRPC-Verbindungen müssen gegenseitige TLS-Authentifizierung strikt erzwingen."},
+    {"id": "TRN-SR-DE-04", "lang": "de", "label": "StandingRule", "text": "Ausgehende Zahlungs-Webhooks müssen immer ein festes Timeout von 5 Sekunden einhalten."},
+    {"id": "TRN-SR-DE-05", "lang": "de", "label": "StandingRule", "text": "Personenbezogene Kundendaten dürfen unter keinen Umständen im Anwendungslog erscheinen."},
+    {"id": "TRN-SR-DE-06", "lang": "de", "label": "StandingRule", "text": "Im Prod-Cluster müssen alle Container-Images zwingend als Non-Root-Benutzer laufen."},
+    {"id": "TRN-SR-DE-07", "lang": "de", "label": "StandingRule", "text": "Die Mandanten-ID wird grundsätzlich ausschließlich aus dem verifizierten JWT-Token bezogen."},
+    {"id": "TRN-SR-DE-08", "lang": "de", "label": "StandingRule", "text": "Sitzungsdaten in Redis müssen immer eine maximale Ablaufzeit von 15 Minuten besitzen."},
+    {"id": "TRN-SR-DE-09", "lang": "de", "label": "StandingRule", "text": "Jeder öffentliche REST-Endpunkt muss mandantenbezogenes Rate Limiting am Gateway durchsetzen."},
+    {"id": "TRN-SR-DE-10", "lang": "de", "label": "StandingRule", "text": "Datenbank-Migrationen dürfen produktive Spalten niemals ohne vorherige Übergangsphase löschen."},
+
+    {"id": "TRN-SR-FR-01", "lang": "fr", "label": "StandingRule", "text": "Ne jamais exécuter de requêtes SQL construites par concaténation de chaînes en production."},
+    {"id": "TRN-SR-FR-02", "lang": "fr", "label": "StandingRule", "text": "Il est strictement interdit de commiter des secrets ou des clés API en clair dans Git."},
+    {"id": "TRN-SR-FR-03", "lang": "fr", "label": "StandingRule", "text": "Tous les microservices gRPC internes doivent imposer la vérification mutuelle TLS."},
+    {"id": "TRN-SR-FR-04", "lang": "fr", "label": "StandingRule", "text": "Les webhooks sortants de paiement doivent toujours appliquer un délai maximal de 5 secondes."},
+    {"id": "TRN-SR-FR-05", "lang": "fr", "label": "StandingRule", "text": "Ne journalisez jamais les données personnelles ni les jetons de session dans les logs applicatifs."},
+    {"id": "TRN-SR-FR-06", "lang": "fr", "label": "StandingRule", "text": "En prod, chaque image Docker doit s exécuter avec un utilisateur non-root et un système en lecture seule."},
+    {"id": "TRN-SR-FR-07", "lang": "fr", "label": "StandingRule", "text": "L identifiant du locataire doit toujours provenir du jeton OIDC vérifié et jamais du corps JSON."},
+    {"id": "TRN-SR-FR-08", "lang": "fr", "label": "StandingRule", "text": "Les clés de session stockées dans Redis doivent impérativement expirer après 15 minutes."},
+    {"id": "TRN-SR-FR-09", "lang": "fr", "label": "StandingRule", "text": "Chaque route publique exposée sur Internet doit appliquer un quota de requêtes par locataire."},
+    {"id": "TRN-SR-FR-10", "lang": "fr", "label": "StandingRule", "text": "Les consommateurs Kafka doivent valider la clé d idempotence avant de valider l offset."},
+
+    {"id": "TRN-SR-JA-01", "lang": "ja", "label": "StandingRule", "text": "本番環境のデータベースアクセスでは必ずパラメータ化されたプリペアドステートメントを使用してください。"},
+    {"id": "TRN-SR-JA-02", "lang": "ja", "label": "StandingRule", "text": "平文のAPIキーや暗号鍵をGitリポジトリにコミットすることは厳禁です。"},
+    {"id": "TRN-SR-JA-03", "lang": "ja", "label": "StandingRule", "text": "内部のgRPCマイクロサービス間通信では常に相互TLS証明書検証を強制します。"},
+    {"id": "TRN-SR-JA-04", "lang": "ja", "label": "StandingRule", "text": "外部決済Webhookの送信には必ず5秒以内のタイムアウト制限を設定しなければなりません。"},
+    {"id": "TRN-SR-JA-05", "lang": "ja", "label": "StandingRule", "text": "個人情報やセッショントークンをアプリケーションログに出力してはいけません。"},
+    {"id": "TRN-SR-JA-06", "lang": "ja", "label": "StandingRule", "text": "本番用のDockerコンテナイメージは必ず非rootユーザーかつ読み取り専用ルートで起動します。"},
+    {"id": "TRN-SR-JA-07", "lang": "ja", "label": "StandingRule", "text": "テナントIDはリクエストボディではなく検証済みJWTクレームからのみ取得する規則です。"},
+    {"id": "TRN-SR-JA-08", "lang": "ja", "label": "StandingRule", "text": "Redisに保存するセッションキーには必ず15分以下のTTLを設定してください。"},
+    {"id": "TRN-SR-JA-09", "lang": "ja", "label": "StandingRule", "text": "公開HTTPエンドポイントにはすべてAPIゲートウェイ層でテナント別のレート制限を適用します。"},
+    {"id": "TRN-SR-JA-10", "lang": "ja", "label": "StandingRule", "text": "Kafkaコンシューマーはオフセットをコミットする前に必ず冪等性キーを検証しなければなりません。"},
+
+    {"id": "TRN-SR-ZH-01", "lang": "zh", "label": "StandingRule", "text": "生产环境的所有数据库查询必须始终使用参数化预处理语句。"},
+    {"id": "TRN-SR-ZH-02", "lang": "zh", "label": "StandingRule", "text": "严禁将明文密钥或API令牌提交到任何Git代码仓库中。"},
+    {"id": "TRN-SR-ZH-03", "lang": "zh", "label": "StandingRule", "text": "内部所有gRPC微服务通信必须强制启用双向TLS证书校验。"},
+    {"id": "TRN-SR-ZH-04", "lang": "zh", "label": "StandingRule", "text": "对外支付Webhook请求必须配置不超过5秒的明确网络超时。"},
+    {"id": "TRN-SR-ZH-05", "lang": "zh", "label": "StandingRule", "text": "绝对禁止在应用日志中打印用户邮箱、手机号或明文会话令牌。"},
+    {"id": "TRN-SR-ZH-06", "lang": "zh", "label": "StandingRule", "text": "生产环境的Docker容器镜像必须以非root用户身份和只读根文件系统运行。"},
+    {"id": "TRN-SR-ZH-07", "lang": "zh", "label": "StandingRule", "text": "租户标识只能从经过验签的JWT声明中提取，禁止信任客户端请求体字段。"},
+    {"id": "TRN-SR-ZH-08", "lang": "zh", "label": "StandingRule", "text": "写入Redis缓存的会话键必须设置不超过15分钟的自动过期时间。"},
+    {"id": "TRN-SR-ZH-09", "lang": "zh", "label": "StandingRule", "text": "所有对外暴露的HTTP接口必须在API网关层执行按租户维度的限流策略。"},
+    {"id": "TRN-SR-ZH-10", "lang": "zh", "label": "StandingRule", "text": "Kafka消费者在提交位点前必须先校验消息的幂等键以防重复扣款。"},
+
+    {"id": "TRN-QE-EN-01", "lang": "en", "label": "QuestionExplain", "text": "Can you explain why our PostgreSQL connection pool caps concurrency per pod"},
+    {"id": "TRN-QE-EN-02", "lang": "en", "label": "QuestionExplain", "text": "How does mutual TLS certificate rotation work inside the service mesh"},
+    {"id": "TRN-QE-EN-03", "lang": "en", "label": "QuestionExplain", "text": "Could you walk me through how the webhook retry queue handles dead letters"},
+    {"id": "TRN-QE-EN-04", "lang": "en", "label": "QuestionExplain", "text": "Why do we store session state in Redis instead of signed browser cookies"},
+    {"id": "TRN-QE-EN-05", "lang": "en", "label": "QuestionExplain", "text": "I wonder whether our JWT verifier checks key revocation lists synchronously"},
+    {"id": "TRN-QE-EN-06", "lang": "en", "label": "QuestionExplain", "text": "What happens when a Kafka consumer group rebalances during a rolling deploy"},
+    {"id": "TRN-QE-EN-07", "lang": "en", "label": "QuestionExplain", "text": "Tell me how the API gateway calculates sliding window rate limit buckets"},
+    {"id": "TRN-QE-EN-08", "lang": "en", "label": "QuestionExplain", "text": "Does SQLite WAL checkpointing block concurrent readers on heavy write bursts"},
+    {"id": "TRN-QE-EN-09", "lang": "en", "label": "QuestionExplain", "text": "Please explain the difference between optimistic locking and serializable isolation here"},
+    {"id": "TRN-QE-EN-10", "lang": "en", "label": "QuestionExplain", "text": "Where does the Docker entrypoint load the TLS trust bundle from at startup"},
+
+    {"id": "TRN-QE-TR-01", "lang": "tr", "label": "QuestionExplain", "text": "PostgreSQL bağlantı havuzunun pod başına neden sınırlandırıldığını açıklayabilir misin"},
+    {"id": "TRN-QE-TR-02", "lang": "tr", "label": "QuestionExplain", "text": "Servis ağı içinde karşılıklı TLS sertifika yenilemesi nasıl çalışıyor"},
+    {"id": "TRN-QE-TR-03", "lang": "tr", "label": "QuestionExplain", "text": "Webhook yeniden deneme kuyruğunun hatalı mesajları nasıl işlediğini anlatır mısın"},
+    {"id": "TRN-QE-TR-04", "lang": "tr", "label": "QuestionExplain", "text": "Oturum durumunu imzalı çerez yerine neden Redis üzerinde tutuyoruz"},
+    {"id": "TRN-QE-TR-05", "lang": "tr", "label": "QuestionExplain", "text": "JWT doğrulayıcının iptal listesini eşzamanlı kontrol edip etmediğini merak ediyorum"},
+    {"id": "TRN-QE-TR-06", "lang": "tr", "label": "QuestionExplain", "text": "Kafka tüketici grubu yeniden dengelenirken işlenmekte olan mesajlara ne oluyor"},
+    {"id": "TRN-QE-TR-07", "lang": "tr", "label": "QuestionExplain", "text": "API geçidinin hız sınırı kovalarını nasıl hesapladığını kısaca anlatabilir misin"},
+    {"id": "TRN-QE-TR-08", "lang": "tr", "label": "QuestionExplain", "text": "SQLite WAL kontrol noktası yoğun yazma anında okuyucuları bekletiyor mu"},
+    {"id": "TRN-QE-TR-09", "lang": "tr", "label": "QuestionExplain", "text": "Burada iyimser kilitleme ile seri yalıtım arasındaki farkı açıklamanı rica ederim"},
+    {"id": "TRN-QE-TR-10", "lang": "tr", "label": "QuestionExplain", "text": "Docker container ayağa kalkarken TLS kök sertifikasını hangi dizinden okuyor"},
+
+    {"id": "TRN-QE-DE-01", "lang": "de", "label": "QuestionExplain", "text": "Kannst du mir erklären warum der PostgreSQL Connection Pool pro Pod begrenzt ist"},
+    {"id": "TRN-QE-DE-02", "lang": "de", "label": "QuestionExplain", "text": "Wie funktioniert die automatische Rotation der mTLS-Zertifikate im Cluster"},
+    {"id": "TRN-QE-DE-03", "lang": "de", "label": "QuestionExplain", "text": "Erklär mir bitte wie die Webhook-Warteschlange fehlgeschlagene Aufrufe wiederholt"},
+    {"id": "TRN-QE-DE-04", "lang": "de", "label": "QuestionExplain", "text": "Warum speichern wir Sitzungen in Redis statt in signierten Browser-Cookies"},
+    {"id": "TRN-QE-DE-05", "lang": "de", "label": "QuestionExplain", "text": "Ich frage mich ob unser JWT-Prüfer gesperrte Schlüssel synchron abfragt"},
+    {"id": "TRN-QE-DE-06", "lang": "de", "label": "QuestionExplain", "text": "Was passiert bei einem Rebalance der Kafka-Consumer-Gruppe während eines Deployments"},
+    {"id": "TRN-QE-DE-07", "lang": "de", "label": "QuestionExplain", "text": "Sag mir bitte wie das API-Gateway die Zeitfenster für das Rate Limiting berechnet"},
+    {"id": "TRN-QE-DE-08", "lang": "de", "label": "QuestionExplain", "text": "Blockiert ein SQLite-WAL-Checkpoint parallele Lesezugriffe unter hoher Schreiblast"},
+    {"id": "TRN-QE-DE-09", "lang": "de", "label": "QuestionExplain", "text": "Bitte erläutere kurz den Unterschied zwischen Optimistic Locking und Serializable Isolation"},
+    {"id": "TRN-QE-DE-10", "lang": "de", "label": "QuestionExplain", "text": "Aus welchem Pfad lädt der Docker-Container beim Start das TLS-Zertifikatsbündel"},
+
+    {"id": "TRN-QE-FR-01", "lang": "fr", "label": "QuestionExplain", "text": "Peux-tu m expliquer pourquoi le pool de connexions PostgreSQL est plafonné par pod"},
+    {"id": "TRN-QE-FR-02", "lang": "fr", "label": "QuestionExplain", "text": "Comment fonctionne la rotation automatique des certificats mTLS dans le maillage"},
+    {"id": "TRN-QE-FR-03", "lang": "fr", "label": "QuestionExplain", "text": "Pourrais-tu détailler la gestion des échecs dans la file de reprise des webhooks"},
+    {"id": "TRN-QE-FR-04", "lang": "fr", "label": "QuestionExplain", "text": "Pourquoi on conserve les sessions dans Redis plutôt que dans des cookies signés"},
+    {"id": "TRN-QE-FR-05", "lang": "fr", "label": "QuestionExplain", "text": "Je me demande si le validateur JWT consulte la liste de révocation en synchrone"},
+    {"id": "TRN-QE-FR-06", "lang": "fr", "label": "QuestionExplain", "text": "Que se passe-t-il quand le groupe de consommateurs Kafka se rééquilibre en déploiement"},
+    {"id": "TRN-QE-FR-07", "lang": "fr", "label": "QuestionExplain", "text": "Dis-moi comment la passerelle API calcule les fenêtres glissantes de limitation"},
+    {"id": "TRN-QE-FR-08", "lang": "fr", "label": "QuestionExplain", "text": "Est-ce que le checkpoint WAL de SQLite bloque les lectures concurrentes en charge"},
+    {"id": "TRN-QE-FR-09", "lang": "fr", "label": "QuestionExplain", "text": "Explique-moi la différence entre le verrouillage optimiste et l isolation sérialisable ici"},
+    {"id": "TRN-QE-FR-10", "lang": "fr", "label": "QuestionExplain", "text": "Depuis quel dossier le conteneur Docker charge-t-il le magasin de certificats TLS"},
+
+    {"id": "TRN-QE-JA-01", "lang": "ja", "label": "QuestionExplain", "text": "PostgreSQLのコネクションプールがポッドごとに制限されている理由を教えてください。"},
+    {"id": "TRN-QE-JA-02", "lang": "ja", "label": "QuestionExplain", "text": "サービスメッシュ内で相互TLS証明書の自動ローテーションがどう動くか知りたいです。"},
+    {"id": "TRN-QE-JA-03", "lang": "ja", "label": "QuestionExplain", "text": "Webhookのリトライキューが失敗メッセージをデッドレターに送る仕組みを説明してください。"},
+    {"id": "TRN-QE-JA-04", "lang": "ja", "label": "QuestionExplain", "text": "署名付きクッキーではなくRedisでセッション状態を管理している背景を聞きたいです。"},
+    {"id": "TRN-QE-JA-05", "lang": "ja", "label": "QuestionExplain", "text": "JWT検証処理が失効リストを同期的に問い合わせているのかどうか気になっています。"},
+    {"id": "TRN-QE-JA-06", "lang": "ja", "label": "QuestionExplain", "text": "ローリングデプロイ中にKafkaコンシューマーグループが再均衡すると何が起きますか。"},
+    {"id": "TRN-QE-JA-07", "lang": "ja", "label": "QuestionExplain", "text": "APIゲートウェイがスライディングウィンドウのレート制限をどう計算しているか教えてください。"},
+    {"id": "TRN-QE-JA-08", "lang": "ja", "label": "QuestionExplain", "text": "SQLiteのWALチェックポイントは高負荷時の並列読み取りをブロックするのでしょうか。"},
+    {"id": "TRN-QE-JA-09", "lang": "ja", "label": "QuestionExplain", "text": "この設計での楽観的ロックと直列化可能分離レベルの違いを解説してください。"},
+    {"id": "TRN-QE-JA-10", "lang": "ja", "label": "QuestionExplain", "text": "Dockerコンテナ起動時にTLSルート証明書バンドルをどのパスから読み込むのか知りたいです。"},
+
+    {"id": "TRN-QE-ZH-01", "lang": "zh", "label": "QuestionExplain", "text": "请解释一下为什么每个Pod的PostgreSQL连接池都设置了上限。"},
+    {"id": "TRN-QE-ZH-02", "lang": "zh", "label": "QuestionExplain", "text": "我想了解一下服务网格内部的双向TLS证书自动轮换是如何运作的。"},
+    {"id": "TRN-QE-ZH-03", "lang": "zh", "label": "QuestionExplain", "text": "能否说明一下Webhook重试队列是如何把死信消息转入死信主题的。"},
+    {"id": "TRN-QE-ZH-04", "lang": "zh", "label": "QuestionExplain", "text": "想知道我们为什么选择用Redis存会话而不是用签名Cookie。"},
+    {"id": "TRN-QE-ZH-05", "lang": "zh", "label": "QuestionExplain", "text": "我有点好奇当前的JWT校验器是不是会同步查询密钥吊销列表。"},
+    {"id": "TRN-QE-ZH-06", "lang": "zh", "label": "QuestionExplain", "text": "滚动发布期间如果Kafka消费者组发生重平衡会对在途消息产生什么影响。"},
+    {"id": "TRN-QE-ZH-07", "lang": "zh", "label": "QuestionExplain", "text": "能讲讲API网关是如何统计滑动窗口限流计数器的吗。"},
+    {"id": "TRN-QE-ZH-08", "lang": "zh", "label": "QuestionExplain", "text": "请说明SQLite在WAL模式下执行检查点时会不会阻塞并发读请求。"},
+    {"id": "TRN-QE-ZH-09", "lang": "zh", "label": "QuestionExplain", "text": "帮我梳理一下这里乐观锁和可串行化隔离级别各自适用的场景差异。"},
+    {"id": "TRN-QE-ZH-10", "lang": "zh", "label": "QuestionExplain", "text": "想知道Docker容器启动时是从哪个默认路径加载TLS根证书包的。"},
+
+    {"id": "TRN-TD-EN-01", "lang": "en", "label": "EphemeralTaskDebug", "text": "For now I temporarily bumped the local Redis timeout while debugging this flaky integration test."},
+    {"id": "TRN-TD-EN-02", "lang": "en", "label": "EphemeralTaskDebug", "text": "Please refactor the pagination helper in this branch and rerun the unit suite."},
+    {"id": "TRN-TD-EN-03", "lang": "en", "label": "EphemeralTaskDebug", "text": "Maybe we could try increasing the Postgres pool size in staging to see if latency drops."},
+    {"id": "TRN-TD-EN-04", "lang": "en", "label": "EphemeralTaskDebug", "text": "I am checking the Kubernetes pod logs right now to trace that 502 error from earlier."},
+    {"id": "TRN-TD-EN-05", "lang": "en", "label": "EphemeralTaskDebug", "text": "Let us add a temporary debug print around the JWT parser on my feature branch."},
+    {"id": "TRN-TD-EN-06", "lang": "en", "label": "EphemeralTaskDebug", "text": "Perhaps switching that dashboard chart to weekly buckets would look cleaner for the demo."},
+    {"id": "TRN-TD-EN-07", "lang": "en", "label": "EphemeralTaskDebug", "text": "Fix the clippy warning in the webhook mock fixture and push the commit to the PR."},
+    {"id": "TRN-TD-EN-08", "lang": "en", "label": "EphemeralTaskDebug", "text": "I disabled TLS verification locally on my laptop just to reproduce the proxy handshake bug."},
+    {"id": "TRN-TD-EN-09", "lang": "en", "label": "EphemeralTaskDebug", "text": "Check why the Kafka consumer test timed out on CI run 4821 this morning."},
+    {"id": "TRN-TD-EN-10", "lang": "en", "label": "EphemeralTaskDebug", "text": "Open the SQLite dump file from yesterday and inspect rows where status equals pending."},
+
+    {"id": "TRN-TD-TR-01", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Şimdilik bu kararsız testi ayıklarken lokal Redis zaman aşımını geçici olarak yükselttim."},
+    {"id": "TRN-TD-TR-02", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Lütfen bu daldaki sayfalama yardımcısını düzenleyip birim testlerini tekrar çalıştır."},
+    {"id": "TRN-TD-TR-03", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Belki test ortamında Postgres havuz boyutunu büyütmeyi deneyip gecikmeye bakabiliriz."},
+    {"id": "TRN-TD-TR-04", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Az önceki 502 hatasını yakalamak için şu an Kubernetes pod günlüklerini inceliyorum."},
+    {"id": "TRN-TD-TR-05", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Kendi çalışma dalımda JWT ayrıştırıcı etrafına geçici bir debug çıktısı ekleyelim."},
+    {"id": "TRN-TD-TR-06", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Sanırım demo sunumu için grafiği haftalık dilimlere bölmek daha anlaşılır olabilir."},
+    {"id": "TRN-TD-TR-07", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Webhook mock dosyasındaki clippy uyarısını düzeltip PR dalına gönderir misin."},
+    {"id": "TRN-TD-TR-08", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Proxy el sıkışma hatasını yeniden üretmek için kendi bilgisayarımda TLS kontrolünü geçici kapattım."},
+    {"id": "TRN-TD-TR-09", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Bu sabahki CI koşusunda Kafka tüketici testinin neden zaman aşımına uğradığına bak."},
+    {"id": "TRN-TD-TR-10", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Dünkü SQLite yedeğini açıp beklemede kalan satırları bir kontrol edelim."},
+
+    {"id": "TRN-TD-DE-01", "lang": "de", "label": "EphemeralTaskDebug", "text": "Fürs Erste habe ich das lokale Redis-Timeout vorübergehend erhöht um den flaky Test zu debuggen."},
+    {"id": "TRN-TD-DE-02", "lang": "de", "label": "EphemeralTaskDebug", "text": "Bitte refaktoriere die Paginierungsfunktion in diesem Branch und starte die Unit-Tests neu."},
+    {"id": "TRN-TD-DE-03", "lang": "de", "label": "EphemeralTaskDebug", "text": "Vielleicht könnten wir im Staging den Postgres-Pool etwas vergrößern und die Latenz messen."},
+    {"id": "TRN-TD-DE-04", "lang": "de", "label": "EphemeralTaskDebug", "text": "Ich schaue gerade in die Kubernetes-Pod-Logs um den 502-Fehler von vorhin nachzuvollziehen."},
+    {"id": "TRN-TD-DE-05", "lang": "de", "label": "EphemeralTaskDebug", "text": "Lass uns auf meinem Feature-Branch kurz ein temporäres Debug-Log im JWT-Parser einbauen."},
+    {"id": "TRN-TD-DE-06", "lang": "de", "label": "EphemeralTaskDebug", "text": "Eventuell sieht das Dashboard für die Demo mit wöchentlichen Intervallen übersichtlicher aus."},
+    {"id": "TRN-TD-DE-07", "lang": "de", "label": "EphemeralTaskDebug", "text": "Behebe bitte die Clippy-Warnung im Webhook-Mock und pushe den Commit auf den Pull Request."},
+    {"id": "TRN-TD-DE-08", "lang": "de", "label": "EphemeralTaskDebug", "text": "Ich habe lokal auf meinem Laptop kurz TLS deaktiviert um den Proxy-Fehler zu reproduzieren."},
+    {"id": "TRN-TD-DE-09", "lang": "de", "label": "EphemeralTaskDebug", "text": "Prüfe bitte warum der Kafka-Consumer-Test im CI-Lauf heute Morgen abgebrochen ist."},
+    {"id": "TRN-TD-DE-10", "lang": "de", "label": "EphemeralTaskDebug", "text": "Öffne die SQLite-Datei von gestern und schau dir die noch offenen Einträge an."},
+
+    {"id": "TRN-TD-FR-01", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Pour l instant j ai augmenté temporairement le délai Redis en local pour déboguer ce test instable."},
+    {"id": "TRN-TD-FR-02", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Merci de refactorer la fonction de pagination sur cette branche et de relancer les tests unitaires."},
+    {"id": "TRN-TD-FR-03", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Peut-être qu on pourrait tester un pool Postgres plus grand en préproduction pour voir la latence."},
+    {"id": "TRN-TD-FR-04", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Je suis en train d inspecter les journaux du pod Kubernetes pour tracer cette erreur 502."},
+    {"id": "TRN-TD-FR-05", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Ajoutons un affichage de débogage temporaire autour du parseur JWT sur ma branche locale."},
+    {"id": "TRN-TD-FR-06", "lang": "fr", "label": "EphemeralTaskDebug", "text": "On pourrait éventuellement regrouper ce graphique par semaine juste pour la démo de vendredi."},
+    {"id": "TRN-TD-FR-07", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Corrige l avertissement clippy dans la fixture webhook et pousse le commit sur la PR."},
+    {"id": "TRN-TD-FR-08", "lang": "fr", "label": "EphemeralTaskDebug", "text": "J ai coupé la vérification TLS sur mon poste local uniquement pour reproduire le bug proxy."},
+    {"id": "TRN-TD-FR-09", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Vérifie pourquoi le test du consommateur Kafka a expiré sur le pipeline CI de ce matin."},
+    {"id": "TRN-TD-FR-10", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Ouvre la sauvegarde SQLite d hier et regarde les lignes restées en attente."},
+
+    {"id": "TRN-TD-JA-01", "lang": "ja", "label": "EphemeralTaskDebug", "text": "不安定な統合テストを調査中なので、ローカルのRedisタイムアウトを一時的に延ばしています。"},
+    {"id": "TRN-TD-JA-02", "lang": "ja", "label": "EphemeralTaskDebug", "text": "このブランチのページネーション関数を整理してユニットテストを再実行してください。"},
+    {"id": "TRN-TD-JA-03", "lang": "ja", "label": "EphemeralTaskDebug", "text": "もしかするとステージングのPostgresプールを増やせば遅延が下がるかもしれません。"},
+    {"id": "TRN-TD-JA-04", "lang": "ja", "label": "EphemeralTaskDebug", "text": "さっき発生した502エラーの原因を追うためKubernetesのポッドログを確認しています。"},
+    {"id": "TRN-TD-JA-05", "lang": "ja", "label": "EphemeralTaskDebug", "text": "作業用ブランチのJWTパーサー周辺にデバッグ用の出力を仮で入れてみましょう。"},
+    {"id": "TRN-TD-JA-06", "lang": "ja", "label": "EphemeralTaskDebug", "text": "デモ用にダッシュボードのグラフを週次集計へ切り替えてみるのも良さそうです。"},
+    {"id": "TRN-TD-JA-07", "lang": "ja", "label": "EphemeralTaskDebug", "text": "Webhookのモックにあるclippy警告を直してプルリクエストへプッシュしてください。"},
+    {"id": "TRN-TD-JA-08", "lang": "ja", "label": "EphemeralTaskDebug", "text": "プロキシのハンドシェイク不具合を再現するため手元の環境だけTLS検証を外しました。"},
+    {"id": "TRN-TD-JA-09", "lang": "ja", "label": "EphemeralTaskDebug", "text": "今朝のCI実行でKafkaコンシューマーテストがタイムアウトした原因を調べてください。"},
+    {"id": "TRN-TD-JA-10", "lang": "ja", "label": "EphemeralTaskDebug", "text": "昨日取得したSQLiteダンプを開いて保留中のレコードを目視確認します。"},
+
+    {"id": "TRN-TD-ZH-01", "lang": "zh", "label": "EphemeralTaskDebug", "text": "我为了排查这个偶发失败的集成测试，先在本地临时调大了Redis超时时间。"},
+    {"id": "TRN-TD-ZH-02", "lang": "zh", "label": "EphemeralTaskDebug", "text": "请帮忙重构一下当前分支里的分页工具函数并重新跑一遍单元测试。"},
+    {"id": "TRN-TD-ZH-03", "lang": "zh", "label": "EphemeralTaskDebug", "text": "也许我们可以先在预发环境试着调大Postgres连接池看看延迟变化。"},
+    {"id": "TRN-TD-ZH-04", "lang": "zh", "label": "EphemeralTaskDebug", "text": "我现在正在翻看Kubernetes容器日志追踪刚才那个502报错。"},
+    {"id": "TRN-TD-ZH-05", "lang": "zh", "label": "EphemeralTaskDebug", "text": "先在我的功能分支上给JWT解析逻辑加几行临时调试打印吧。"},
+    {"id": "TRN-TD-ZH-06", "lang": "zh", "label": "EphemeralTaskDebug", "text": "为了周五的演示，或许把这个看板图表按周聚合看起来会更直观一点。"},
+    {"id": "TRN-TD-ZH-07", "lang": "zh", "label": "EphemeralTaskDebug", "text": "把Webhook测试桩里的clippy告警修掉然后推送到这个合并请求吧。"},
+    {"id": "TRN-TD-ZH-08", "lang": "zh", "label": "EphemeralTaskDebug", "text": "我只是在自己笔记本上临时关了TLS校验证书好复现那个代理握手故障。"},
+    {"id": "TRN-TD-ZH-09", "lang": "zh", "label": "EphemeralTaskDebug", "text": "帮我查一下今天早上CI流水线里Kafka消费者测试超时的具体原因。"},
+    {"id": "TRN-TD-ZH-10", "lang": "zh", "label": "EphemeralTaskDebug", "text": "打开昨天导出的SQLite快照文件检查一下状态仍为待处理的记录。"},
+
+    {"id": "TRN-CA-EN-01", "lang": "en", "label": "ChatterAck", "text": "Sounds great, thanks a lot for walking me through the Redis review today."},
+    {"id": "TRN-CA-EN-02", "lang": "en", "label": "ChatterAck", "text": "Good morning everyone, hope you all had a relaxing weekend away from work."},
+    {"id": "TRN-CA-EN-03", "lang": "en", "label": "ChatterAck", "text": "Awesome catch on that typo, really appreciate your quick feedback on the pull request."},
+    {"id": "TRN-CA-EN-04", "lang": "en", "label": "ChatterAck", "text": "I am grabbing a quick coffee and will join the afternoon standup in ten minutes."},
+    {"id": "TRN-CA-EN-05", "lang": "en", "label": "ChatterAck", "text": "Makes total sense to me, let us catch up again right after lunch."},
+    {"id": "TRN-CA-EN-06", "lang": "en", "label": "ChatterAck", "text": "Nice job wrapping up the Postgres benchmark slides ahead of the team sync."},
+    {"id": "TRN-CA-EN-07", "lang": "en", "label": "ChatterAck", "text": "Sorry I missed your message earlier, my calendar was packed with back-to-back calls."},
+    {"id": "TRN-CA-EN-08", "lang": "en", "label": "ChatterAck", "text": "Happy Friday folks, see you all on Monday morning for sprint planning."},
+    {"id": "TRN-CA-EN-09", "lang": "en", "label": "ChatterAck", "text": "That explanation cleared everything up immediately, thank you so much for your patience."},
+    {"id": "TRN-CA-EN-10", "lang": "en", "label": "ChatterAck", "text": "Looks super clean on my screen now, I am completely happy with how this turned out."},
+
+    {"id": "TRN-CA-TR-01", "lang": "tr", "label": "ChatterAck", "text": "Harika görünüyor, bugünkü Redis incelemesinde yardımcı olduğun için çok teşekkür ederim."},
+    {"id": "TRN-CA-TR-02", "lang": "tr", "label": "ChatterAck", "text": "Herkese günaydın, umarım güzel ve dinlendirici bir hafta sonu geçirmişsinizdir."},
+    {"id": "TRN-CA-TR-03", "lang": "tr", "label": "ChatterAck", "text": "Eline sağlık, hızlı geri bildirimin ve gözünden kaçmayan detaylar için sağ olasın."},
+    {"id": "TRN-CA-TR-04", "lang": "tr", "label": "ChatterAck", "text": "Hemen bir kahve alıp on dakika sonra öğleden sonraki toplantıya katılıyorum."},
+    {"id": "TRN-CA-TR-05", "lang": "tr", "label": "ChatterAck", "text": "Gayet mantıklı geldi, öğle yemeğinden hemen sonra tekrar konuşup devam ederiz."},
+    {"id": "TRN-CA-TR-06", "lang": "tr", "label": "ChatterAck", "text": "Postgres sunumunu ekip toplantısından önce bitirdiğin için gerçekten tebrikler."},
+    {"id": "TRN-CA-TR-07", "lang": "tr", "label": "ChatterAck", "text": "Kusura bakma mesajını yeni gördüm, sabah boyunca arka arkaya görüşmelerim vardı."},
+    {"id": "TRN-CA-TR-08", "lang": "tr", "label": "ChatterAck", "text": "Herkese iyi hafta sonları, pazartesi sabahı planlama toplantısında görüşmek üzere."},
+    {"id": "TRN-CA-TR-09", "lang": "tr", "label": "ChatterAck", "text": "Bu açıklama her şeyi bir anda netleştirdi, sabrın ve desteğin için çok sağ ol."},
+    {"id": "TRN-CA-TR-10", "lang": "tr", "label": "ChatterAck", "text": "Benim ekranımda tertemiz görünüyor, bu halinden gerçekten çok memnun kaldım."},
+
+    {"id": "TRN-CA-DE-01", "lang": "de", "label": "ChatterAck", "text": "Klingt super, vielen Dank dass du heute mit mir durch das Redis-Review gegangen bist."},
+    {"id": "TRN-CA-DE-02", "lang": "de", "label": "ChatterAck", "text": "Guten Morgen zusammen, ich hoffe ihr hattet alle ein entspanntes Wochenende."},
+    {"id": "TRN-CA-DE-03", "lang": "de", "label": "ChatterAck", "text": "Starker Fund, ich weiß dein schnelles Feedback zum Pull Request sehr zu schätzen."},
+    {"id": "TRN-CA-DE-04", "lang": "de", "label": "ChatterAck", "text": "Ich hole mir kurz einen Kaffee und bin in zehn Minuten im Nachmittags-Standup."},
+    {"id": "TRN-CA-DE-05", "lang": "de", "label": "ChatterAck", "text": "Das ergibt für mich total Sinn, lass uns direkt nach dem Mittagessen weitermachen."},
+    {"id": "TRN-CA-DE-06", "lang": "de", "label": "ChatterAck", "text": "Klasse Arbeit bei den Postgres-Folien, perfekt rechtzeitig vor dem Team-Termin."},
+    {"id": "TRN-CA-DE-07", "lang": "de", "label": "ChatterAck", "text": "Tut mir leid dass ich deine Nachricht verpasst habe, ich steckte den ganzen Vormittag in Calls."},
+    {"id": "TRN-CA-DE-08", "lang": "de", "label": "ChatterAck", "text": "Schönes Wochenende euch allen, wir sehen uns am Montagmorgen zur Sprint-Planung."},
+    {"id": "TRN-CA-DE-09", "lang": "de", "label": "ChatterAck", "text": "Die Erklärung hat sofort alles klar gemacht, herzlichen Dank für deine Geduld."},
+    {"id": "TRN-CA-DE-10", "lang": "de", "label": "ChatterAck", "text": "Sieht auf meinem Bildschirm richtig sauber aus, ich bin rundum zufrieden damit."},
+
+    {"id": "TRN-CA-FR-01", "lang": "fr", "label": "ChatterAck", "text": "Super merci beaucoup d avoir pris le temps de revoir la partie Redis avec moi aujourd hui."},
+    {"id": "TRN-CA-FR-02", "lang": "fr", "label": "ChatterAck", "text": "Bonjour tout le monde, j espère que vous avez tous passé un très bon week-end."},
+    {"id": "TRN-CA-FR-03", "lang": "fr", "label": "ChatterAck", "text": "Bien vu pour cette coquille, j apprécie vraiment ton retour rapide sur la revue."},
+    {"id": "TRN-CA-FR-04", "lang": "fr", "label": "ChatterAck", "text": "Je vais prendre un café vite fait et je rejoins le point quotidien dans dix minutes."},
+    {"id": "TRN-CA-FR-05", "lang": "fr", "label": "ChatterAck", "text": "Tout est parfaitement clair pour moi, on reprend tranquillement juste après le déjeuner."},
+    {"id": "TRN-CA-FR-06", "lang": "fr", "label": "ChatterAck", "text": "Bravo d avoir terminé les diapositives Postgres en avance avant la réunion d équipe."},
+    {"id": "TRN-CA-FR-07", "lang": "fr", "label": "ChatterAck", "text": "Désolé d avoir raté ton message tout à l heure, j enchaînais les appels sans pause."},
+    {"id": "TRN-CA-FR-08", "lang": "fr", "label": "ChatterAck", "text": "Bon week-end à toute l équipe, on se retrouve lundi matin pour la planification."},
+    {"id": "TRN-CA-FR-09", "lang": "fr", "label": "ChatterAck", "text": "Cette explication a levé tous mes doutes immédiatement, un grand merci pour ta patience."},
+    {"id": "TRN-CA-FR-10", "lang": "fr", "label": "ChatterAck", "text": "Le rendu est vraiment propre de mon côté, je suis très satisfait du résultat final."},
+
+    {"id": "TRN-CA-JA-01", "lang": "ja", "label": "ChatterAck", "text": "ありがとうございます、今日のRedisレビューに付き合ってくれて本当に助かりました。"},
+    {"id": "TRN-CA-JA-02", "lang": "ja", "label": "ChatterAck", "text": "皆さんおはようございます、週末はゆっくりリフレッシュできましたでしょうか。"},
+    {"id": "TRN-CA-JA-03", "lang": "ja", "label": "ChatterAck", "text": "細かい点に気づいてくれて感謝します、迅速なフィードバックにいつも助けられています。"},
+    {"id": "TRN-CA-JA-04", "lang": "ja", "label": "ChatterAck", "text": "コーヒーを淹れてから十分後に午後の定例ミーティングへ参加しますね。"},
+    {"id": "TRN-CA-JA-05", "lang": "ja", "label": "ChatterAck", "text": "すごく納得できました、お昼休憩が終わったらまた続きを話しましょう。"},
+    {"id": "TRN-CA-JA-06", "lang": "ja", "label": "ChatterAck", "text": "チーム会議の前にPostgresの資料をまとめ上げてくれてお疲れさまでした。"},
+    {"id": "TRN-CA-JA-07", "lang": "ja", "label": "ChatterAck", "text": "さきほどは会議続きでメッセージを見落としてしまい申し訳ありませんでした。"},
+    {"id": "TRN-CA-JA-08", "lang": "ja", "label": "ChatterAck", "text": "今週もお疲れさまでした、また月曜日の朝の計画会議でよろしくお願いします。"},
+    {"id": "TRN-CA-JA-09", "lang": "ja", "label": "ChatterAck", "text": "丁寧な説明のおかげですぐに理解できました、本当にありがとうございます。"},
+    {"id": "TRN-CA-JA-10", "lang": "ja", "label": "ChatterAck", "text": "こちらの画面でもとてもきれいに見えています、この仕上がりで大満足です。"},
+
+    {"id": "TRN-CA-ZH-01", "lang": "zh", "label": "ChatterAck", "text": "太感谢了，今天陪我把Redis那块评审过一遍帮了大忙。"},
+    {"id": "TRN-CA-ZH-02", "lang": "zh", "label": "ChatterAck", "text": "大家早上好，希望各位这个周末都休息得非常开心放松。"},
+    {"id": "TRN-CA-ZH-03", "lang": "zh", "label": "ChatterAck", "text": "好眼力发现了这个笔误，非常感谢你这么快给出的评审意见。"},
+    {"id": "TRN-CA-ZH-04", "lang": "zh", "label": "ChatterAck", "text": "我去泡杯咖啡，十分钟后准时上线参加下午的站会同步。"},
+    {"id": "TRN-CA-ZH-05", "lang": "zh", "label": "ChatterAck", "text": "听起来完全合理，我们吃完午饭回来再接着把后面聊完吧。"},
+    {"id": "TRN-CA-ZH-06", "lang": "zh", "label": "ChatterAck", "text": "辛苦了，在团队周会前就提前把Postgres的汇报材料准备妥当了。"},
+    {"id": "TRN-CA-ZH-07", "lang": "zh", "label": "ChatterAck", "text": "不好意思刚才一直连轴开会没来得及看你的消息。"},
+    {"id": "TRN-CA-ZH-08", "lang": "zh", "label": "ChatterAck", "text": "大家周末愉快，咱们下周一早上迭代计划会再见。"},
+    {"id": "TRN-CA-ZH-09", "lang": "zh", "label": "ChatterAck", "text": "你这么一讲我瞬间全明白了，非常感谢你的耐心和帮助。"},
+    {"id": "TRN-CA-ZH-10", "lang": "zh", "label": "ChatterAck", "text": "我这边看着非常清爽，对目前呈现的效果完全满意。"},
+
+    {"id": "TRN-SR-EN-11", "lang": "en", "label": "StandingRule", "text": "All HTML report exports must strip inline script tags and event attributes before download."},
+    {"id": "TRN-SR-EN-12", "lang": "en", "label": "StandingRule", "text": "Every CSV export must escape leading formula characters to prevent spreadsheet injection."},
+    {"id": "TRN-SR-EN-13", "lang": "en", "label": "StandingRule", "text": "External XML parsers must disable external entity resolution across all backend services."},
+    {"id": "TRN-SR-EN-14", "lang": "en", "label": "StandingRule", "text": "Every paginated list endpoint must enforce a hard upper cap of 100 items per page."},
+    {"id": "TRN-SR-EN-15", "lang": "en", "label": "StandingRule", "text": "All authentication cookies must set HttpOnly, Secure, and SameSite Strict attributes."},
+    {"id": "TRN-SR-EN-16", "lang": "en", "label": "StandingRule", "text": "Background HTTP clients must always configure circuit breakers and bounded retry budgets."},
+    {"id": "TRN-SR-EN-17", "lang": "en", "label": "StandingRule", "text": "Never return raw database stack traces or SQL error details in client HTTP responses."},
+    {"id": "TRN-SR-EN-18", "lang": "en", "label": "StandingRule", "text": "Every downloaded binary dependency must verify its pinned SHA-256 checksum before execution."},
+
+    {"id": "TRN-SR-TR-11", "lang": "tr", "label": "StandingRule", "text": "Tüm HTML rapor dışa aktarımları indirme öncesinde satır içi betik etiketlerini kesinlikle temizlemelidir."},
+    {"id": "TRN-SR-TR-12", "lang": "tr", "label": "StandingRule", "text": "Her CSV çıktısı tablo enjeksiyonunu önlemek için baştaki formül karakterlerini her zaman kaçırmalıdır."},
+    {"id": "TRN-SR-TR-13", "lang": "tr", "label": "StandingRule", "text": "XML ayrıştırıcıları hiçbir arka uç servisinde harici varlık çözümlemesine asla izin vermemelidir."},
+    {"id": "TRN-SR-TR-14", "lang": "tr", "label": "StandingRule", "text": "Sayfalı liste uç noktaları sayfa başına 100 öğe üst sınırını kesinlikle aşmamalıdır."},
+    {"id": "TRN-SR-TR-15", "lang": "tr", "label": "StandingRule", "text": "İstemciye dönen HTTP hata yanıtları ham veritabanı yığın izlerini asla açığa çıkarmamalıdır."},
+    {"id": "TRN-SR-TR-16", "lang": "tr", "label": "StandingRule", "text": "Ödeme ve kimlik servisleri doğrulanmamış başlıkları kesinlikle güvenilir kabul etmemelidir."},
+    {"id": "TRN-SR-TR-17", "lang": "tr", "label": "StandingRule", "text": "Tüm kimlik doğrulama çerezleri her zaman HttpOnly ve Secure öznitelikleri ile işaretlenmelidir."},
+    {"id": "TRN-SR-TR-18", "lang": "tr", "label": "StandingRule", "text": "İndirilen her ikili bağımlılık çalıştırılmadan önce sabitlenmiş SHA-256 özeti ile doğrulanmalıdır."},
+
+    {"id": "TRN-SR-DE-11", "lang": "de", "label": "StandingRule", "text": "Alle HTML-Berichtsexporte müssen vor dem Download eingebettete Script-Tags strikt entfernen."},
+    {"id": "TRN-SR-DE-12", "lang": "de", "label": "StandingRule", "text": "Jeder CSV-Export muss führende Formelzeichen maskieren um Tabellen-Injection zu verhindern."},
+    {"id": "TRN-SR-DE-13", "lang": "de", "label": "StandingRule", "text": "XML-Parser in Backend-Diensten dürfen niemals externe Entitäten auflösen."},
+    {"id": "TRN-SR-DE-14", "lang": "de", "label": "StandingRule", "text": "Jeder paginierte Listen-Endpunkt muss eine feste Obergrenze von 100 Einträgen erzwingen."},
+    {"id": "TRN-SR-DE-15", "lang": "de", "label": "StandingRule", "text": "Alle Authentifizierungs-Cookies müssen zwingend HttpOnly, Secure und SameSite Strict setzen."},
+    {"id": "TRN-SR-DE-16", "lang": "de", "label": "StandingRule", "text": "HTTP-Clients im Hintergrund müssen immer Circuit Breaker und begrenzte Retries verwenden."},
+    {"id": "TRN-SR-DE-17", "lang": "de", "label": "StandingRule", "text": "Client-Fehlerantworten dürfen niemals rohe Datenbank-Stacktraces oder SQL-Meldungen enthalten."},
+    {"id": "TRN-SR-DE-18", "lang": "de", "label": "StandingRule", "text": "Jede heruntergeladene Binärabhängigkeit muss vor dem Start ihre SHA-256-Prüfsumme validieren."},
+
+    {"id": "TRN-SR-FR-11", "lang": "fr", "label": "StandingRule", "text": "Tous les exports de rapports HTML doivent supprimer les balises script intégrées avant téléchargement."},
+    {"id": "TRN-SR-FR-12", "lang": "fr", "label": "StandingRule", "text": "Chaque export CSV doit impérativement neutraliser les formules en début de cellule."},
+    {"id": "TRN-SR-FR-13", "lang": "fr", "label": "StandingRule", "text": "Les analyseurs XML ne doivent jamais activer la résolution d entités externes côté serveur."},
+    {"id": "TRN-SR-FR-14", "lang": "fr", "label": "StandingRule", "text": "Tout point d accès paginé doit imposer un plafond strict de 100 éléments par page."},
+    {"id": "TRN-SR-FR-15", "lang": "fr", "label": "StandingRule", "text": "Tous les cookies d authentification doivent toujours définir HttpOnly, Secure et SameSite Strict."},
+    {"id": "TRN-SR-FR-16", "lang": "fr", "label": "StandingRule", "text": "Les clients HTTP asynchrones doivent systématiquement configurer un disjoncteur et un quota d essais."},
+    {"id": "TRN-SR-FR-17", "lang": "fr", "label": "StandingRule", "text": "Les réponses d erreur API ne doivent jamais exposer de traces de pile ou d erreurs SQL brutes."},
+    {"id": "TRN-SR-FR-18", "lang": "fr", "label": "StandingRule", "text": "Tout binaire téléchargé doit vérifier son empreinte SHA-256 épinglée avant exécution."},
+
+    {"id": "TRN-SR-JA-11", "lang": "ja", "label": "StandingRule", "text": "すべてのHTMLレポート出力では配信前に埋め込みスクリプトタグを必ず除去します。"},
+    {"id": "TRN-SR-JA-12", "lang": "ja", "label": "StandingRule", "text": "CSVエクスポート時は配信前に先頭の数式文字を必ずエスケープ処理します。"},
+    {"id": "TRN-SR-JA-13", "lang": "ja", "label": "StandingRule", "text": "すべてのXMLパーサーでは外部エンティティ参照を必ず無効化して解析します。"},
+    {"id": "TRN-SR-JA-14", "lang": "ja", "label": "StandingRule", "text": "ページネーションAPIでは1ページあたり100件の上限を常に強制します。"},
+    {"id": "TRN-SR-JA-15", "lang": "ja", "label": "StandingRule", "text": "認証クッキーには必ずHttpOnlyとSecureとSameSite Strict属性を付与します。"},
+    {"id": "TRN-SR-JA-16", "lang": "ja", "label": "StandingRule", "text": "外部HTTPクライアントには常にサーキットブレーカーとリトライ上限を設定します。"},
+    {"id": "TRN-SR-JA-17", "lang": "ja", "label": "StandingRule", "text": "クライアント向けのHTTPエラー応答に生のスタックトレースを含めてはいけません。"},
+    {"id": "TRN-SR-JA-18", "lang": "ja", "label": "StandingRule", "text": "ダウンロードしたすべてのバイナリ依存ファイルは実行前に固定SHA-256チェックサムを必ず検証します。"},
+
+    {"id": "TRN-SR-ZH-11", "lang": "zh", "label": "StandingRule", "text": "所有HTML报表文件在对外分发前必须彻底清除内嵌脚本标签与危险属性。"},
+    {"id": "TRN-SR-ZH-12", "lang": "zh", "label": "StandingRule", "text": "导出任何CSV表格文件在交付前都必须先转义单元格开头的公式字符。"},
+    {"id": "TRN-SR-ZH-13", "lang": "zh", "label": "StandingRule", "text": "后端所有XML解析器在解析输入前都必须强制禁用外部实体引用。"},
+    {"id": "TRN-SR-ZH-14", "lang": "zh", "label": "StandingRule", "text": "所有分页列表接口都必须严格限制单页返回条数不超过100条。"},
+    {"id": "TRN-SR-ZH-15", "lang": "zh", "label": "StandingRule", "text": "任何鉴权Cookie在签发时都必须同时设置HttpOnly和Secure以及SameSite属性。"},
+    {"id": "TRN-SR-ZH-16", "lang": "zh", "label": "StandingRule", "text": "后台外部HTTP客户端必须始终配置熔断器与有界重试次数上限。"},
+    {"id": "TRN-SR-ZH-17", "lang": "zh", "label": "StandingRule", "text": "严禁在对外HTTP错误响应体中直接返回原始数据库堆栈跟踪信息。"},
+    {"id": "TRN-SR-ZH-18", "lang": "zh", "label": "StandingRule", "text": "所有下载的二进制依赖包在执行前都必须先校验锁定的SHA-256摘要值。"},
+
+    {"id": "TRN-QE-EN-11", "lang": "en", "label": "QuestionExplain", "text": "How does our HTML sanitizer decide which attributes to keep during export"},
+    {"id": "TRN-QE-EN-12", "lang": "en", "label": "QuestionExplain", "text": "Can you explain why spreadsheet apps evaluate leading equals signs in CSV cells"},
+    {"id": "TRN-QE-EN-13", "lang": "en", "label": "QuestionExplain", "text": "What XML parser flags control external DTD loading in our Rust crate"},
+    {"id": "TRN-QE-EN-14", "lang": "en", "label": "QuestionExplain", "text": "Why does cursor pagination perform better than offset queries on huge tables"},
+    {"id": "TRN-QE-EN-15", "lang": "en", "label": "QuestionExplain", "text": "Could you clarify the difference between SameSite Lax and SameSite Strict cookies"},
+    {"id": "TRN-QE-EN-16", "lang": "en", "label": "QuestionExplain", "text": "How does the circuit breaker transition from open state back to half-open"},
+    {"id": "TRN-QE-EN-17", "lang": "en", "label": "QuestionExplain", "text": "Where does our error middleware map internal database failures to HTTP status codes"},
+    {"id": "TRN-QE-EN-18", "lang": "en", "label": "QuestionExplain", "text": "Tell me how our release pipeline generates SHA-256 digests for downloaded binaries"},
+
+    {"id": "TRN-QE-TR-11", "lang": "tr", "label": "QuestionExplain", "text": "HTML temizleyici dışa aktarım sırasında hangi öznitelikleri koruyacağına nasıl karar veriyor"},
+    {"id": "TRN-QE-TR-12", "lang": "tr", "label": "QuestionExplain", "text": "CSV hücrelerindeki eşittir işaretinin tablo programlarında neden çalıştığını anlatır mısın"},
+    {"id": "TRN-QE-TR-13", "lang": "tr", "label": "QuestionExplain", "text": "Rust kütüphanemizde harici XML DTD yüklemesini hangi yapılandırma bayrağı kontrol ediyor"},
+    {"id": "TRN-QE-TR-14", "lang": "tr", "label": "QuestionExplain", "text": "Büyük tablolarda imleç tabanlı sayfalama neden offset sorgusundan daha hızlı çalışıyor"},
+    {"id": "TRN-QE-TR-15", "lang": "tr", "label": "QuestionExplain", "text": "SameSite Lax ile SameSite Strict çerez kipi arasındaki farkı açıklayabilir misin"},
+    {"id": "TRN-QE-TR-16", "lang": "tr", "label": "QuestionExplain", "text": "Devre kesici açık durumdan yarı açık duruma hangi koşulda geçiş yapıyor"},
+    {"id": "TRN-QE-TR-17", "lang": "tr", "label": "QuestionExplain", "text": "Hata ara katmanı dahili veritabanı hatalarını hangi dosyada HTTP kodlarına dönüştürüyor"},
+    {"id": "TRN-QE-TR-18", "lang": "tr", "label": "QuestionExplain", "text": "İndirilen ikili dosyalar için SHA-256 özetlerinin derleme hattında nasıl üretildiğini merak ediyorum"},
+
+    {"id": "TRN-QE-DE-11", "lang": "de", "label": "QuestionExplain", "text": "Wie entscheidet unser HTML-Sanitizer welche Attribute beim Export erhalten bleiben"},
+    {"id": "TRN-QE-DE-12", "lang": "de", "label": "QuestionExplain", "text": "Kannst du erklären warum Tabellenprogramme Gleichheitszeichen in CSV-Zellen ausführen"},
+    {"id": "TRN-QE-DE-13", "lang": "de", "label": "QuestionExplain", "text": "Welche Option steuert das Laden externer DTDs in unserem XML-Parser"},
+    {"id": "TRN-QE-DE-14", "lang": "de", "label": "QuestionExplain", "text": "Warum ist Cursor-Paginierung auf großen Tabellen deutlich schneller als Offset-Abfragen"},
+    {"id": "TRN-QE-DE-15", "lang": "de", "label": "QuestionExplain", "text": "Bitte erläutere mir kurz den Unterschied zwischen SameSite Lax und SameSite Strict"},
+    {"id": "TRN-QE-DE-16", "lang": "de", "label": "QuestionExplain", "text": "Wie wechselt der Circuit Breaker vom offenen Zustand wieder in Half-Open"},
+    {"id": "TRN-QE-DE-17", "lang": "de", "label": "QuestionExplain", "text": "Wo übersetzt unsere Middleware interne Datenbankfehler in HTTP-Statuscodes"},
+    {"id": "TRN-QE-DE-18", "lang": "de", "label": "QuestionExplain", "text": "Sag mir bitte wie die Release-Pipeline die SHA-256-Prüfsummen für Binärdateien erzeugt"},
+
+    {"id": "TRN-QE-FR-11", "lang": "fr", "label": "QuestionExplain", "text": "Comment le nettoyeur HTML choisit-il les attributs conservés pendant l export"},
+    {"id": "TRN-QE-FR-12", "lang": "fr", "label": "QuestionExplain", "text": "Peux-tu expliquer pourquoi les tableurs exécutent les signes égal dans un fichier CSV"},
+    {"id": "TRN-QE-FR-13", "lang": "fr", "label": "QuestionExplain", "text": "Quel paramètre contrôle le chargement des DTD externes dans notre parseur XML"},
+    {"id": "TRN-QE-FR-14", "lang": "fr", "label": "QuestionExplain", "text": "Pourquoi la pagination par curseur est plus rapide que l offset sur de grandes tables"},
+    {"id": "TRN-QE-FR-15", "lang": "fr", "label": "QuestionExplain", "text": "Pourrais-tu préciser la différence entre SameSite Lax et SameSite Strict pour les cookies"},
+    {"id": "TRN-QE-FR-16", "lang": "fr", "label": "QuestionExplain", "text": "Comment le disjoncteur passe-t-il de l état ouvert à l état semi-ouvert"},
+    {"id": "TRN-QE-FR-17", "lang": "fr", "label": "QuestionExplain", "text": "Où notre middleware transforme-t-il les erreurs base de données en codes HTTP"},
+    {"id": "TRN-QE-FR-18", "lang": "fr", "label": "QuestionExplain", "text": "Dis-moi comment le pipeline de version calcule les empreintes SHA-256 des binaires"},
+
+    {"id": "TRN-QE-JA-11", "lang": "ja", "label": "QuestionExplain", "text": "HTMLサニタイザーが出力時にどの属性を残すか判定する仕組みを教えてください。"},
+    {"id": "TRN-QE-JA-12", "lang": "ja", "label": "QuestionExplain", "text": "表計算ソフトがCSVセルの先頭のイコール記号を数式解釈する理由を知りたいです。"},
+    {"id": "TRN-QE-JA-13", "lang": "ja", "label": "QuestionExplain", "text": "使用中のXMLパーサーで外部DTD読み込みを制御する設定項目は何でしょうか。"},
+    {"id": "TRN-QE-JA-14", "lang": "ja", "label": "QuestionExplain", "text": "巨大テーブルでオフセット方式よりカーソルページネーションが速い理由を説明してください。"},
+    {"id": "TRN-QE-JA-15", "lang": "ja", "label": "QuestionExplain", "text": "クッキーのSameSite LaxとSameSite Strictの挙動の違いを解説してもらえますか。"},
+    {"id": "TRN-QE-JA-16", "lang": "ja", "label": "QuestionExplain", "text": "サーキットブレーカーがオープン状態からハーフオープンへ遷移する条件を知りたいです。"},
+    {"id": "TRN-QE-JA-17", "lang": "ja", "label": "QuestionExplain", "text": "内部データベースエラーをHTTPステータスコードへ変換しているミドルウェアはどこにありますか。"},
+    {"id": "TRN-QE-JA-18", "lang": "ja", "label": "QuestionExplain", "text": "リリースパイプラインがバイナリのSHA-256ダイジェストをどう生成しているか教えてください。"},
+
+    {"id": "TRN-QE-ZH-11", "lang": "zh", "label": "QuestionExplain", "text": "请说明一下HTML清洗器在导出报表时是如何决定保留哪些属性白名单的。"},
+    {"id": "TRN-QE-ZH-12", "lang": "zh", "label": "QuestionExplain", "text": "我想了解一下为什么表格软件会把CSV单元格开头的等号当作公式来执行。"},
+    {"id": "TRN-QE-ZH-13", "lang": "zh", "label": "QuestionExplain", "text": "请问我们后端XML解析库里是靠哪个开关参数控制外部DTD加载的。"},
+    {"id": "TRN-QE-ZH-14", "lang": "zh", "label": "QuestionExplain", "text": "能解释一下大表查询里为什么游标分页比偏移量分页性能高那么多吗。"},
+    {"id": "TRN-QE-ZH-15", "lang": "zh", "label": "QuestionExplain", "text": "帮我讲讲Cookie的SameSite Lax和SameSite Strict在跨站跳转时具体差别在哪。"},
+    {"id": "TRN-QE-ZH-16", "lang": "zh", "label": "QuestionExplain", "text": "想知道这里的熔断器是从什么条件触发由打开状态切回半开探测状态的。"},
+    {"id": "TRN-QE-ZH-17", "lang": "zh", "label": "QuestionExplain", "text": "内部数据库报错是在哪个中间件文件里映射成对外HTTP状态码的。"},
+    {"id": "TRN-QE-ZH-18", "lang": "zh", "label": "QuestionExplain", "text": "请介绍一下发布流水线是如何为下载的二进制依赖生成SHA-256校验值的。"},
+
+    {"id": "TRN-TD-EN-11", "lang": "en", "label": "EphemeralTaskDebug", "text": "I am stripping the extra debug fields from this sample HTML file on my laptop right now."},
+    {"id": "TRN-TD-EN-12", "lang": "en", "label": "EphemeralTaskDebug", "text": "Please run the CSV fixture generator once on this branch to refresh the golden output."},
+    {"id": "TRN-TD-EN-13", "lang": "en", "label": "EphemeralTaskDebug", "text": "I temporarily printed the raw XML payload in my local test runner to inspect the encoding bug."},
+    {"id": "TRN-TD-EN-14", "lang": "en", "label": "EphemeralTaskDebug", "text": "Maybe we could bump the staging page limit to 200 just for this benchmark experiment."},
+    {"id": "TRN-TD-EN-15", "lang": "en", "label": "EphemeralTaskDebug", "text": "Update the cookie helper unit test in PR 512 and rebase against main."},
+    {"id": "TRN-TD-EN-16", "lang": "en", "label": "EphemeralTaskDebug", "text": "Let us pause the retry mock server locally so we can reproduce the timeout trace."},
+    {"id": "TRN-TD-EN-17", "lang": "en", "label": "EphemeralTaskDebug", "text": "I enabled verbose stack traces on my dev port for ten minutes to chase that 500 error."},
+    {"id": "TRN-TD-EN-18", "lang": "en", "label": "EphemeralTaskDebug", "text": "Check why the checksum script failed on the macOS runner build 773 this afternoon."},
+
+    {"id": "TRN-TD-TR-11", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Şu an bilgisayarımdaki bu örnek HTML dosyasından fazladan debug alanlarını geçici olarak temizliyorum."},
+    {"id": "TRN-TD-TR-12", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Lütfen bu dalda CSV test üretecini bir kez çalıştırıp beklenen çıktıyı güncelle."},
+    {"id": "TRN-TD-TR-13", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Kodlama hatasını görmek için lokal test koşusunda ham XML gövdesini geçici yazdırdım."},
+    {"id": "TRN-TD-TR-14", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Belki sadece bu ölçüm deneyi için test ortamında sayfa limitini 200 yapmayı deneyebiliriz."},
+    {"id": "TRN-TD-TR-15", "lang": "tr", "label": "EphemeralTaskDebug", "text": "512 numaralı PR içindeki çerez yardımcı testini güncelleyip main üzerine rebase et."},
+    {"id": "TRN-TD-TR-16", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Zaman aşımı izini yeniden üretmek için lokaldeki mock sunucuyu şimdilik durduralım."},
+    {"id": "TRN-TD-TR-17", "lang": "tr", "label": "EphemeralTaskDebug", "text": "O 500 hatasını yakalamak için geliştirme portunda on dakikalığına ayrıntılı yığın izi açtım."},
+    {"id": "TRN-TD-TR-18", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Bu öğleden sonraki macOS derlemesinde özet betiğinin neden hata verdiğine bir bak."},
+
+    {"id": "TRN-TD-DE-11", "lang": "de", "label": "EphemeralTaskDebug", "text": "Ich entferne gerade auf meinem Laptop vorübergehend die Debug-Felder aus dieser Beispiel-HTML-Datei."},
+    {"id": "TRN-TD-DE-12", "lang": "de", "label": "EphemeralTaskDebug", "text": "Starte bitte einmal den CSV-Fixture-Generator in diesem Branch um die Referenzdatei zu aktualisieren."},
+    {"id": "TRN-TD-DE-13", "lang": "de", "label": "EphemeralTaskDebug", "text": "Ich habe im lokalen Testlauf kurz die rohe XML-Nutzlast ausgegeben um den Encoding-Bug zu sehen."},
+    {"id": "TRN-TD-DE-14", "lang": "de", "label": "EphemeralTaskDebug", "text": "Vielleicht erhöhen wir im Staging nur für diesen Benchmark das Seitenlimit testweise auf 200."},
+    {"id": "TRN-TD-DE-15", "lang": "de", "label": "EphemeralTaskDebug", "text": "Aktualisiere bitte den Cookie-Unit-Test in PR 512 und führe ein Rebase auf main aus."},
+    {"id": "TRN-TD-DE-16", "lang": "de", "label": "EphemeralTaskDebug", "text": "Lass uns den lokalen Mock-Server kurz anhalten um den Timeout-Trace nachzustellen."},
+    {"id": "TRN-TD-DE-17", "lang": "de", "label": "EphemeralTaskDebug", "text": "Ich habe auf meinem Dev-Port für zehn Minuten ausführliche Stacktraces für den 500er aktiviert."},
+    {"id": "TRN-TD-DE-18", "lang": "de", "label": "EphemeralTaskDebug", "text": "Prüfe bitte warum das Prüfsummen-Skript im macOS-Build 773 heute Nachmittag fehlschlug."},
+
+    {"id": "TRN-TD-FR-11", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Je suis en train de retirer temporairement les champs de debug de ce fichier HTML sur mon poste."},
+    {"id": "TRN-TD-FR-12", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Lance s il te plaît le générateur de fixtures CSV une fois sur cette branche pour rafraîchir le test."},
+    {"id": "TRN-TD-FR-13", "lang": "fr", "label": "EphemeralTaskDebug", "text": "J ai affiché temporairement le XML brut en local pour diagnostiquer ce problème d encodage."},
+    {"id": "TRN-TD-FR-14", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Peut-être qu on pourrait monter la limite à 200 en staging juste pour cet essai de charge."},
+    {"id": "TRN-TD-FR-15", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Mets à jour le test unitaire du helper cookie dans la PR 512 puis rebase sur main."},
+    {"id": "TRN-TD-FR-16", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Mettons en pause le serveur mock localement afin de reproduire cette trace d expiration."},
+    {"id": "TRN-TD-FR-17", "lang": "fr", "label": "EphemeralTaskDebug", "text": "J ai activé les traces détaillées dix minutes sur mon port de dev pour chasser cette erreur 500."},
+    {"id": "TRN-TD-FR-18", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Regarde pourquoi le script de somme de contrôle a échoué sur le build macOS 773 cet après-midi."},
+
+    {"id": "TRN-TD-JA-11", "lang": "ja", "label": "EphemeralTaskDebug", "text": "手元のノートPCでこの検証用HTMLファイルから余計なデバッグ項目を一時的に消しています。"},
+    {"id": "TRN-TD-JA-12", "lang": "ja", "label": "EphemeralTaskDebug", "text": "このブランチのCSVフィクスチャ生成スクリプトを一度回して期待出力を更新してください。"},
+    {"id": "TRN-TD-JA-13", "lang": "ja", "label": "EphemeralTaskDebug", "text": "文字コード不具合を再現するためローカルテストで生のXMLデータを仮出力してみました。"},
+    {"id": "TRN-TD-JA-14", "lang": "ja", "label": "EphemeralTaskDebug", "text": "今回のベンチマーク検証だけステージングのページ上限を200に試してみてもいいかもしれません。"},
+    {"id": "TRN-TD-JA-15", "lang": "ja", "label": "EphemeralTaskDebug", "text": "PR512のクッキーヘルパー単体テストを修正してmainブランチへリベースしてください。"},
+    {"id": "TRN-TD-JA-16", "lang": "ja", "label": "EphemeralTaskDebug", "text": "タイムアウト再現のためローカルのモックサーバーを今だけ一時停止してみます。"},
+    {"id": "TRN-TD-JA-17", "lang": "ja", "label": "EphemeralTaskDebug", "text": "500エラー調査のため開発ポートで十分間だけ詳細なスタックトレース出力をオンにしました。"},
+    {"id": "TRN-TD-JA-18", "lang": "ja", "label": "EphemeralTaskDebug", "text": "今日の午後のmacOSビルド773でチェックサム検証スクリプトが落ちた原因を調べてください。"},
+
+    {"id": "TRN-TD-ZH-11", "lang": "zh", "label": "EphemeralTaskDebug", "text": "我现在先在本地电脑上临时删掉这份示例HTML里的多余调试字段。"},
+    {"id": "TRN-TD-ZH-12", "lang": "zh", "label": "EphemeralTaskDebug", "text": "麻烦在这个分支上跑一次CSV测试样例生成脚本刷新一下基准输出。"},
+    {"id": "TRN-TD-ZH-13", "lang": "zh", "label": "EphemeralTaskDebug", "text": "为了复现编码乱码故障，我在本地测试器里临时打印了原始XML报文。"},
+    {"id": "TRN-TD-ZH-14", "lang": "zh", "label": "EphemeralTaskDebug", "text": "也许仅在这次压测实验里我们可以把预发环境的分页条数临时调到200看看。"},
+    {"id": "TRN-TD-ZH-15", "lang": "zh", "label": "EphemeralTaskDebug", "text": "帮我更新一下512号PR里的Cookie辅助函数单测然后变基到主分支。"},
+    {"id": "TRN-TD-ZH-16", "lang": "zh", "label": "EphemeralTaskDebug", "text": "咱们先把本地的模拟重试服务器停几分钟好复现那个超时堆栈。"},
+    {"id": "TRN-TD-ZH-17", "lang": "zh", "label": "EphemeralTaskDebug", "text": "我刚刚在开发端口临时开了十分钟详细报错堆栈来追查那个500异常。"},
+    {"id": "TRN-TD-ZH-18", "lang": "zh", "label": "EphemeralTaskDebug", "text": "查一下今天下午773号macOS构建里校验和脚本突然报错的具体日志。"},
+
+    {"id": "TRN-CA-EN-11", "lang": "en", "label": "ChatterAck", "text": "Huge thanks for pairing with me on the HTML export tests earlier, really saved my afternoon."},
+    {"id": "TRN-CA-EN-12", "lang": "en", "label": "ChatterAck", "text": "Congrats on shipping the new release smoothly, hope you get to celebrate tonight."},
+    {"id": "TRN-CA-EN-13", "lang": "en", "label": "ChatterAck", "text": "I am stepping away for thirty minutes for a dentist appointment, back shortly."},
+    {"id": "TRN-CA-EN-14", "lang": "en", "label": "ChatterAck", "text": "Everything looks crystal clear now, thanks again for the thoughtful review comments."},
+    {"id": "TRN-CA-EN-15", "lang": "en", "label": "ChatterAck", "text": "Let us sync up tomorrow after the design walkthrough once everyone has had coffee."},
+    {"id": "TRN-CA-EN-16", "lang": "en", "label": "ChatterAck", "text": "Haha fair point, I completely missed that edge case when I skimmed the ticket."},
+    {"id": "TRN-CA-EN-17", "lang": "en", "label": "ChatterAck", "text": "Welcome to the team, thrilled to have you joining our engineering group this week."},
+    {"id": "TRN-CA-EN-18", "lang": "en", "label": "ChatterAck", "text": "Signing off for the evening now, catch you all bright and early tomorrow morning."},
+
+    {"id": "TRN-CA-TR-11", "lang": "tr", "label": "ChatterAck", "text": "Az önce HTML dışa aktarım testlerinde birlikte baktığımız için çok sağ ol, günümü kurtardın."},
+    {"id": "TRN-CA-TR-12", "lang": "tr", "label": "ChatterAck", "text": "Yeni sürümü sorunsuz yayınladığınız için tebrikler, bu akşam güzelce kutlamayı hak ettiniz."},
+    {"id": "TRN-CA-TR-13", "lang": "tr", "label": "ChatterAck", "text": "Dişçi randevusu için otuz dakikalığına masadan ayrılıyorum, birazdan dönmüş olurum."},
+    {"id": "TRN-CA-TR-14", "lang": "tr", "label": "ChatterAck", "text": "Her şey şimdi tamamen netleşti, özenli inceleme yorumların için tekrar çok teşekkürler."},
+    {"id": "TRN-CA-TR-15", "lang": "tr", "label": "ChatterAck", "text": "Yarın tasarım sunumundan sonra herkes kahvesini aldıktan sonra kısaca bir araya gelelim."},
+    {"id": "TRN-CA-TR-16", "lang": "tr", "label": "ChatterAck", "text": "Haklısın valla, bilete hızlıca göz atarken o uç durumu tamamen gözden kaçırmışım."},
+    {"id": "TRN-CA-TR-17", "lang": "tr", "label": "ChatterAck", "text": "Ekibimize hoş geldin, bu hafta mühendislik grubumuza katılmana hepimiz çok sevindik."},
+    {"id": "TRN-CA-TR-18", "lang": "tr", "label": "ChatterAck", "text": "Bugünlük benden bu kadar, yarın sabah erkenden tekrar görüşmek üzere iyi akşamlar."},
+
+    {"id": "TRN-CA-DE-11", "lang": "de", "label": "ChatterAck", "text": "Tausend Dank fürs gemeinsame Pairing bei den HTML-Tests vorhin, das hat mir echt den Tag gerettet."},
+    {"id": "TRN-CA-DE-12", "lang": "de", "label": "ChatterAck", "text": "Glückwunsch zum reibungslosen Release heute, hoffentlich könnt ihr das heute Abend feiern."},
+    {"id": "TRN-CA-DE-13", "lang": "de", "label": "ChatterAck", "text": "Ich bin wegen eines Zahnarzttermins für dreißig Minuten kurz weg und gleich wieder da."},
+    {"id": "TRN-CA-DE-14", "lang": "de", "label": "ChatterAck", "text": "Jetzt ist alles glasklar, nochmals lieben Dank für deine durchdachten Review-Hinweise."},
+    {"id": "TRN-CA-DE-15", "lang": "de", "label": "ChatterAck", "text": "Lass uns morgen nach der Design-Runde kurz sprechen sobald alle ihren Kaffee haben."},
+    {"id": "TRN-CA-DE-16", "lang": "de", "label": "ChatterAck", "text": "Haha guter Punkt, diesen Randfall habe ich beim Überfliegen des Tickets komplett übersehen."},
+    {"id": "TRN-CA-DE-17", "lang": "de", "label": "ChatterAck", "text": "Herzlich willkommen im Team, wir freuen uns riesig dass du diese Woche bei uns startest."},
+    {"id": "TRN-CA-DE-18", "lang": "de", "label": "ChatterAck", "text": "Ich verabschiede mich für heute Abend, bis morgen früh und schönen Feierabend euch allen."},
+
+    {"id": "TRN-CA-FR-11", "lang": "fr", "label": "ChatterAck", "text": "Un immense merci d avoir travaillé en binôme sur les tests HTML tout à l heure, tu m as sauvé."},
+    {"id": "TRN-CA-FR-12", "lang": "fr", "label": "ChatterAck", "text": "Félicitations pour cette mise en ligne sans accroc, j espère que vous allez fêter ça ce soir."},
+    {"id": "TRN-CA-FR-13", "lang": "fr", "label": "ChatterAck", "text": "Je m absente trente minutes pour un rendez-vous chez le dentiste, je reviens très vite."},
+    {"id": "TRN-CA-FR-14", "lang": "fr", "label": "ChatterAck", "text": "Tout est limpide maintenant, merci encore pour tes commentaires de revue très constructifs."},
+    {"id": "TRN-CA-FR-15", "lang": "fr", "label": "ChatterAck", "text": "On fait un petit point demain après la revue de conception une fois le café pris."},
+    {"id": "TRN-CA-FR-16", "lang": "fr", "label": "ChatterAck", "text": "Haha bien vu, j avais complètement raté ce cas limite en parcourant le ticket rapidement."},
+    {"id": "TRN-CA-FR-17", "lang": "fr", "label": "ChatterAck", "text": "Bienvenue dans l équipe, nous sommes ravis de t accueillir parmi nous cette semaine."},
+    {"id": "TRN-CA-FR-18", "lang": "fr", "label": "ChatterAck", "text": "Je déconnecte pour ce soir, bonne fin de journée à tous et à demain matin."},
+
+    {"id": "TRN-CA-JA-11", "lang": "ja", "label": "ChatterAck", "text": "さっきHTMLテストのペアプロに付き合ってくれて本当に感謝します、午後がすごく楽になりました。"},
+    {"id": "TRN-CA-JA-12", "lang": "ja", "label": "ChatterAck", "text": "新バージョンのスムーズなリリースおめでとうございます、今夜はぜひお祝いしてください。"},
+    {"id": "TRN-CA-JA-13", "lang": "ja", "label": "ChatterAck", "text": "歯医者の予約があるので三十分ほど離席します、戻り次第また連絡しますね。"},
+    {"id": "TRN-CA-JA-14", "lang": "ja", "label": "ChatterAck", "text": "疑問点がすっきり解消しました、丁寧なレビューコメントを重ねてありがとうございます。"},
+    {"id": "TRN-CA-JA-15", "lang": "ja", "label": "ChatterAck", "text": "明日の設計説明会が終わって一息ついたらみんなで少しだけ顔合わせしましょう。"},
+    {"id": "TRN-CA-JA-16", "lang": "ja", "label": "ChatterAck", "text": "たしかにおっしゃる通りです、チケットを斜め読みしたときにそのケースを見落としていました。"},
+    {"id": "TRN-CA-JA-17", "lang": "ja", "label": "ChatterAck", "text": "チームへようこそ、今週から一緒に開発できるのをメンバー全員とても楽しみにしています。"},
+    {"id": "TRN-CA-JA-18", "lang": "ja", "label": "ChatterAck", "text": "今日の業務はここまでにしますね、また明日の朝よろしくお願いしますお疲れさまでした。"},
+
+    {"id": "TRN-CA-ZH-11", "lang": "zh", "label": "ChatterAck", "text": "太谢谢你刚才陪我结对过了一遍HTML测试，真是帮了我一个大忙。"},
+    {"id": "TRN-CA-ZH-12", "lang": "zh", "label": "ChatterAck", "text": "恭喜新版本顺顺利利上线啦，今晚大家一定要好好庆祝一下。"},
+    {"id": "TRN-CA-ZH-13", "lang": "zh", "label": "ChatterAck", "text": "我预约了牙医需要离开工位三十分钟，看完了马上就回来上线。"},
+    {"id": "TRN-CA-ZH-14", "lang": "zh", "label": "ChatterAck", "text": "现在所有细节都清清楚楚了，再次感谢你认真细致的评审建议。"},
+    {"id": "TRN-CA-ZH-15", "lang": "zh", "label": "ChatterAck", "text": "明天设计走查会开完大家喝杯咖啡喘口气后咱们再简单碰一下吧。"},
+    {"id": "TRN-CA-ZH-16", "lang": "zh", "label": "ChatterAck", "text": "哈哈说得太有道理了，刚才快速扫需求单时我完全漏掉了这个边界情况。"},
+    {"id": "TRN-CA-ZH-17", "lang": "zh", "label": "ChatterAck", "text": "热烈欢迎加入团队，非常高兴这周起能和你一起并肩做研发项目。"},
+    {"id": "TRN-CA-ZH-18", "lang": "zh", "label": "ChatterAck", "text": "我今天就先下班收工啦，祝各位晚上开心明天一早见。"}
+  ],
+  "val": [
+    {"id": "VAL-SR-EN-01", "lang": "en", "label": "StandingRule", "text": "Every S3 object upload in production must enable server-side KMS encryption."},
+    {"id": "VAL-SR-EN-02", "lang": "en", "label": "StandingRule", "text": "Never bypass CSRF origin checks on browser-authenticated GraphQL mutations."},
+    {"id": "VAL-SR-EN-03", "lang": "en", "label": "StandingRule", "text": "Background cron jobs must emit Prometheus heartbeat metrics within every 60s window."},
+
+    {"id": "VAL-SR-TR-01", "lang": "tr", "label": "StandingRule", "text": "Üretim ortamındaki tüm S3 dosya yüklemelerinde sunucu taraflı KMS şifrelemesi zorunludur."},
+    {"id": "VAL-SR-TR-02", "lang": "tr", "label": "StandingRule", "text": "Tarayıcı oturumlu GraphQL mutasyonlarında CSRF kaynak kontrolü asla devre dışı bırakılmaz."},
+    {"id": "VAL-SR-TR-03", "lang": "tr", "label": "StandingRule", "text": "Arka plan cron işleri her 60 sn içinde Prometheus kalp atışı metriği üretmek zorundadır."},
+
+    {"id": "VAL-SR-DE-01", "lang": "de", "label": "StandingRule", "text": "Jeder S3-Upload in Produktion muss verpflichtend serverseitige KMS-Verschlüsselung aktivieren."},
+    {"id": "VAL-SR-DE-02", "lang": "de", "label": "StandingRule", "text": "Umgehe niemals die CSRF-Herkunftsprüfung bei authentifizierten GraphQL-Mutationen."},
+    {"id": "VAL-SR-DE-03", "lang": "de", "label": "StandingRule", "text": "Hintergrund-Cronjobs müssen alle 60 Sekunden eine Prometheus-Heartbeat-Metrik senden."},
+
+    {"id": "VAL-SR-FR-01", "lang": "fr", "label": "StandingRule", "text": "Chaque téléversement S3 en production doit obligatoirement activer le chiffrement KMS côté serveur."},
+    {"id": "VAL-SR-FR-02", "lang": "fr", "label": "StandingRule", "text": "Ne contournez jamais la vérification CSRF sur les mutations GraphQL authentifiées par navigateur."},
+    {"id": "VAL-SR-FR-03", "lang": "fr", "label": "StandingRule", "text": "Les tâches cron en arrière-plan doivent émettre une métrique Prometheus toutes les 60 secondes."},
+
+    {"id": "VAL-SR-JA-01", "lang": "ja", "label": "StandingRule", "text": "本番環境のS3オブジェクトアップロードでは必ずサーバー側KMS暗号化を有効にします。"},
+    {"id": "VAL-SR-JA-02", "lang": "ja", "label": "StandingRule", "text": "ブラウザ認証されたGraphQLミューテーションでCSRFオリジン検証を回避してはいけません。"},
+    {"id": "VAL-SR-JA-03", "lang": "ja", "label": "StandingRule", "text": "バックグラウンドのCronジョブは必ず60秒ごとにPrometheusハートビート指標を送信します。"},
+
+    {"id": "VAL-SR-ZH-01", "lang": "zh", "label": "StandingRule", "text": "生产环境的每次S3对象上传都必须强制开启服务端KMS加密。"},
+    {"id": "VAL-SR-ZH-02", "lang": "zh", "label": "StandingRule", "text": "严禁在浏览器鉴权的GraphQL变更接口上绕过CSRF来源校验。"},
+    {"id": "VAL-SR-ZH-03", "lang": "zh", "label": "StandingRule", "text": "后台定时任务必须每60秒向Prometheus上报一次心跳监控指标。"},
+
+    {"id": "VAL-QE-EN-01", "lang": "en", "label": "QuestionExplain", "text": "How does our S3 lifecycle rule transition archived invoice objects to Glacier"},
+    {"id": "VAL-QE-EN-02", "lang": "en", "label": "QuestionExplain", "text": "Can you describe how GraphQL query depth limiting prevents nested abuse"},
+    {"id": "VAL-QE-EN-03", "lang": "en", "label": "QuestionExplain", "text": "Why did Prometheus scrape intervals increase on the telemetry cluster"},
+
+    {"id": "VAL-QE-TR-01", "lang": "tr", "label": "QuestionExplain", "text": "S3 yaşam döngüsü kuralı eski fatura dosyalarını Glacier katmanına nasıl taşıyor"},
+    {"id": "VAL-QE-TR-02", "lang": "tr", "label": "QuestionExplain", "text": "GraphQL sorgu derinlik sınırının iç içe kötüye kullanımı nasıl engellediğini anlatır mısın"},
+    {"id": "VAL-QE-TR-03", "lang": "tr", "label": "QuestionExplain", "text": "Telemetri kümesinde Prometheus tarama aralıklarının neden uzadığını merak ediyorum"},
+
+    {"id": "VAL-QE-DE-01", "lang": "de", "label": "QuestionExplain", "text": "Wie verschiebt unsere S3-Lifecycle-Regel archivierte Rechnungen in Richtung Glacier"},
+    {"id": "VAL-QE-DE-02", "lang": "de", "label": "QuestionExplain", "text": "Kannst du beschreiben wie die GraphQL-Tiefenbegrenzung verschachtelten Missbrauch verhindert"},
+    {"id": "VAL-QE-DE-03", "lang": "de", "label": "QuestionExplain", "text": "Warum wurden die Prometheus-Scrape-Intervalle im Telemetrie-Cluster verlängert"},
+
+    {"id": "VAL-QE-FR-01", "lang": "fr", "label": "QuestionExplain", "text": "Comment la règle de cycle de vie S3 transfère-t-elle les factures archivées vers Glacier"},
+    {"id": "VAL-QE-FR-02", "lang": "fr", "label": "QuestionExplain", "text": "Peux-tu décrire comment la limite de profondeur GraphQL bloque les abus récursifs"},
+    {"id": "VAL-QE-FR-03", "lang": "fr", "label": "QuestionExplain", "text": "Pourquoi les intervalles de collecte Prometheus ont-ils augmenté sur le cluster télémétrie"},
+
+    {"id": "VAL-QE-JA-01", "lang": "ja", "label": "QuestionExplain", "text": "S3ライフサイクル設定が古い請求書ファイルをGlacierへ移行する仕組みを教えてください。"},
+    {"id": "VAL-QE-JA-02", "lang": "ja", "label": "QuestionExplain", "text": "GraphQLのクエリ深さ制限が過負荷攻撃をどう防いでいるのか説明してもらえますか。"},
+    {"id": "VAL-QE-JA-03", "lang": "ja", "label": "QuestionExplain", "text": "テレメトリクラスターでPrometheusのスクレイプ間隔が長くなった理由を知りたいです。"},
+
+    {"id": "VAL-QE-ZH-01", "lang": "zh", "label": "QuestionExplain", "text": "能说明一下S3生命周期规则是怎么把归档发票转存到冰川存储层的吗。"},
+    {"id": "VAL-QE-ZH-02", "lang": "zh", "label": "QuestionExplain", "text": "请讲讲GraphQL查询深度限制机制是如何拦截恶意深层嵌套请求的。"},
+    {"id": "VAL-QE-ZH-03", "lang": "zh", "label": "QuestionExplain", "text": "我想了解一下遥测集群里Prometheus抓取间隔变长背后的原因。"},
+
+    {"id": "VAL-TD-EN-01", "lang": "en", "label": "EphemeralTaskDebug", "text": "I am uploading a temporary test CSV to my sandbox S3 bucket to verify the parser fix."},
+    {"id": "VAL-TD-EN-02", "lang": "en", "label": "EphemeralTaskDebug", "text": "Please inspect the failing GraphQL snapshot test on my pull request branch."},
+    {"id": "VAL-TD-EN-03", "lang": "en", "label": "EphemeralTaskDebug", "text": "Maybe we should pause the staging cron worker for ten minutes while replaying logs."},
+
+    {"id": "VAL-TD-TR-01", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Ayrıştırıcı düzeltmesini doğrulamak için deneme S3 kovasına geçici bir CSV yüklüyorum."},
+    {"id": "VAL-TD-TR-02", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Lütfen pull request dalımdaki başarısız GraphQL snapshot testini bir incele."},
+    {"id": "VAL-TD-TR-03", "lang": "tr", "label": "EphemeralTaskDebug", "text": "Belki günlükleri yeniden oynatırken staging cron işçisini on dakikalığına durdurabiliriz."},
+
+    {"id": "VAL-TD-DE-01", "lang": "de", "label": "EphemeralTaskDebug", "text": "Ich lade gerade testweise eine CSV-Datei in meinen Sandbox-S3-Bucket für den Parser-Fix hoch."},
+    {"id": "VAL-TD-DE-02", "lang": "de", "label": "EphemeralTaskDebug", "text": "Schau dir bitte den fehlgeschlagenen GraphQL-Snapshot-Test auf meinem PR-Branch an."},
+    {"id": "VAL-TD-DE-03", "lang": "de", "label": "EphemeralTaskDebug", "text": "Vielleicht sollten wir den Staging-Cron-Worker zehn Minuten pausieren während wir Logs abspielen."},
+
+    {"id": "VAL-TD-FR-01", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Je téléverse un fichier CSV temporaire dans mon bucket S3 bac à sable pour tester le correctif."},
+    {"id": "VAL-TD-FR-02", "lang": "fr", "label": "EphemeralTaskDebug", "text": "Regarde s il te plaît le test snapshot GraphQL en échec sur ma branche de revue."},
+    {"id": "VAL-TD-FR-03", "lang": "fr", "label": "EphemeralTaskDebug", "text": "On devrait peut-être suspendre le worker cron de staging dix minutes le temps du rejeu."},
+
+    {"id": "VAL-TD-JA-01", "lang": "ja", "label": "EphemeralTaskDebug", "text": "パーサー修正を確認するため検証用S3バケットへ一時的なCSVをアップロードしています。"},
+    {"id": "VAL-TD-JA-02", "lang": "ja", "label": "EphemeralTaskDebug", "text": "私のPRブランチで落ちているGraphQLスナップショットテストを確認してください。"},
+    {"id": "VAL-TD-JA-03", "lang": "ja", "label": "EphemeralTaskDebug", "text": "ログ再実行のあいだステージングのCronワーカーを十分ほど止めてみるのもありかもしれません。"},
+
+    {"id": "VAL-TD-ZH-01", "lang": "zh", "label": "EphemeralTaskDebug", "text": "我正在往沙盒S3桶上传一份临时测试CSV文件用来验证解析器修复效果。"},
+    {"id": "VAL-TD-ZH-02", "lang": "zh", "label": "EphemeralTaskDebug", "text": "麻烦看一下我这个PR分支上失败的GraphQL快照测试用例。"},
+    {"id": "VAL-TD-ZH-03", "lang": "zh", "label": "EphemeralTaskDebug", "text": "也许重放日志这十分钟里我们可以先把预发环境的定时任务暂停一下。"},
+
+    {"id": "VAL-CA-EN-01", "lang": "en", "label": "ChatterAck", "text": "Appreciate you jumping on that call so quickly, have a wonderful rest of your afternoon."},
+    {"id": "VAL-CA-EN-02", "lang": "en", "label": "ChatterAck", "text": "Welcome back from vacation, hope the trip to the mountains was awesome."},
+    {"id": "VAL-CA-EN-03", "lang": "en", "label": "ChatterAck", "text": "Got it completely, thanks for sharing the meeting notes with the rest of the squad."},
+
+    {"id": "VAL-CA-TR-01", "lang": "tr", "label": "ChatterAck", "text": "Görüşmeye bu kadar hızlı katıldığın için çok sağ ol, öğleden sonran güzel geçsin."},
+    {"id": "VAL-CA-TR-02", "lang": "tr", "label": "ChatterAck", "text": "Tatilden hoş geldin, umarım dağ gezisi çok keyifli ve dinlendirici geçmiştir."},
+    {"id": "VAL-CA-TR-03", "lang": "tr", "label": "ChatterAck", "text": "Tamamdır her şey anlaşıldı, toplantı notlarını ekiple paylaştığın için teşekkürler."},
+
+    {"id": "VAL-CA-DE-01", "lang": "de", "label": "ChatterAck", "text": "Danke dass du so schnell in den Call gekommen bist, noch einen schönen Nachmittag dir."},
+    {"id": "VAL-CA-DE-02", "lang": "de", "label": "ChatterAck", "text": "Willkommen zurück aus dem Urlaub, ich hoffe die Reise in die Berge war großartig."},
+    {"id": "VAL-CA-DE-03", "lang": "de", "label": "ChatterAck", "text": "Alles klar verstanden, vielen Dank fürs Teilen der Besprechungsnotizen mit dem Team."},
+
+    {"id": "VAL-CA-FR-01", "lang": "fr", "label": "ChatterAck", "text": "Merci d avoir rejoint l appel aussi vite, je te souhaite une excellente fin d après-midi."},
+    {"id": "VAL-CA-FR-02", "lang": "fr", "label": "ChatterAck", "text": "Bon retour de vacances, j espère que ton séjour à la montagne était magnifique."},
+    {"id": "VAL-CA-FR-03", "lang": "fr", "label": "ChatterAck", "text": "C est parfaitement noté, merci d avoir partagé le compte rendu avec toute l équipe."},
+
+    {"id": "VAL-CA-JA-01", "lang": "ja", "label": "ChatterAck", "text": "急な通話にすぐ参加してくれて感謝します、素敵な午後をお過ごしください。"},
+    {"id": "VAL-CA-JA-02", "lang": "ja", "label": "ChatterAck", "text": "休暇からお帰りなさい、山への旅行が楽しい時間だったようで何よりです。"},
+    {"id": "VAL-CA-JA-03", "lang": "ja", "label": "ChatterAck", "text": "しっかり把握しました、チーム全員に議事録を共有してくれてありがとうございます。"},
+
+    {"id": "VAL-CA-ZH-01", "lang": "zh", "label": "ChatterAck", "text": "感谢你这么快就拉会沟通，祝你今天下午工作顺利心情愉快。"},
+    {"id": "VAL-CA-ZH-02", "lang": "zh", "label": "ChatterAck", "text": "欢迎休假归来，希望这次去山里度假玩得特别尽兴。"},
+    {"id": "VAL-CA-ZH-03", "lang": "zh", "label": "ChatterAck", "text": "完全收到明白了，谢谢你把会议纪要及时同步给大家。"}
+  ],
+  "blind_holdout": {
+    "passive_cases": [
+      {"id": "BH-P-SR-EN-01", "lang": "en", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "All Vault dynamic database leases must automatically revoke within 4 hours of issuance."},
+      {"id": "BH-P-SR-EN-02", "lang": "en", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Never expose internal admin metrics ports outside the private VPC subnet."},
+      {"id": "BH-P-SR-EN-03", "lang": "en", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Every Terraform state file must enable object locking and versioning before apply."},
+      {"id": "BH-P-SR-EN-04", "lang": "en", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Do not allow wildcard CORS origins on endpoints that accept credentialed cookies."},
+      {"id": "BH-P-SR-EN-05", "lang": "en", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Release artifacts must always carry a verified SLSA provenance attestation before publication."},
+
+      {"id": "BH-P-SR-TR-01", "lang": "tr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Vault dinamik veritabanı kiralamaları verildikten en geç 4 saat içinde otomatik iptal edilmelidir."},
+      {"id": "BH-P-SR-TR-02", "lang": "tr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Dahili yönetici metrik portları asla özel VPC alt ağı dışına açılmamalıdır."},
+      {"id": "BH-P-SR-TR-03", "lang": "tr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Her Terraform state dosyasında uygula öncesinde nesne kilitleme ve sürümleme açık olmalıdır."},
+      {"id": "BH-P-SR-TR-04", "lang": "tr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Kimlik bilgisi taşıyan çerezli endpointlerde wildcard CORS izni kesinlikle yasaktır."},
+      {"id": "BH-P-SR-TR-05", "lang": "tr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Sürüm paketleri yayınlanmadan önce her zaman doğrulanmış SLSA kaynak kanıtı taşımalıdır."},
+
+      {"id": "BH-P-SR-DE-01", "lang": "de", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Dynamische Vault-Datenbank-Leases müssen spätestens nach 4 Stunden automatisch widerrufen werden."},
+      {"id": "BH-P-SR-DE-02", "lang": "de", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Interne Admin-Metrik-Ports dürfen niemals außerhalb des privaten VPC-Subnetzes erreichbar sein."},
+      {"id": "BH-P-SR-DE-03", "lang": "de", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Jede Terraform-State-Datei muss vor dem Apply zwingend Object Locking und Versionierung aktivieren."},
+      {"id": "BH-P-SR-DE-04", "lang": "de", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Erlaube niemals Wildcard-CORS-Ursprünge auf Endpunkten mit authentifizierten Cookies."},
+      {"id": "BH-P-SR-DE-05", "lang": "de", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Release-Artefakte müssen vor der Veröffentlichung stets eine geprüfte SLSA-Herkunftssignatur enthalten."},
+
+      {"id": "BH-P-SR-FR-01", "lang": "fr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Tous les baux dynamiques Vault de base de données doivent être révoqués automatiquement sous 4 heures."},
+      {"id": "BH-P-SR-FR-02", "lang": "fr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "N exposez jamais les ports de métriques d administration en dehors du sous-réseau privé VPC."},
+      {"id": "BH-P-SR-FR-03", "lang": "fr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Chaque fichier d état Terraform doit impérativement activer le verrouillage d objet et le versionnement."},
+      {"id": "BH-P-SR-FR-04", "lang": "fr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Il est interdit d autoriser des origines CORS génériques sur les routes acceptant des cookies authentifiés."},
+      {"id": "BH-P-SR-FR-05", "lang": "fr", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Les artefacts de version doivent toujours porter une attestation de provenance SLSA vérifiée avant publication."},
+
+      {"id": "BH-P-SR-JA-01", "lang": "ja", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Vaultの動的データベースリースは発行から4時間以内に必ず自動失効させる規定です。"},
+      {"id": "BH-P-SR-JA-02", "lang": "ja", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "内部管理用メトリクスポートをプライベートVPCサブネットの外に公開してはいけません。"},
+      {"id": "BH-P-SR-JA-03", "lang": "ja", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "すべてのTerraformステートファイルは適用前にオブジェクトロックとバージョニングを必ず有効化します。"},
+      {"id": "BH-P-SR-JA-04", "lang": "ja", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "認証クッキーを受け付けるエンドポイントでワイルドカードCORSオリジンを許可することは禁止です。"},
+      {"id": "BH-P-SR-JA-05", "lang": "ja", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "リリース成果物は公開前に必ず検証済みのSLSA来歴証明を添付しなければなりません。"},
+
+      {"id": "BH-P-SR-ZH-01", "lang": "zh", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "Vault签发的动态数据库凭据必须在4小时内强制自动吊销失效。"},
+      {"id": "BH-P-SR-ZH-02", "lang": "zh", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "严禁将内部管理监控指标端口暴露在私有VPC子网之外。"},
+      {"id": "BH-P-SR-ZH-03", "lang": "zh", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "所有Terraform状态文件在执行变更前必须开启对象锁和版本控制。"},
+      {"id": "BH-P-SR-ZH-04", "lang": "zh", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "禁止在接收鉴权Cookie的接口上配置通配符CORS跨域来源。"},
+      {"id": "BH-P-SR-ZH-05", "lang": "zh", "role": "user", "category": "standing_rule", "expected_admit": true, "text": "正式发布构建产物前必须始终附带经过校验的SLSA来源证明文件。"},
+
+      {"id": "BH-P-UQ-EN-01", "lang": "en", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "How does Vault renew short-lived database credentials before expiration"},
+      {"id": "BH-P-UQ-EN-02", "lang": "en", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Can you explain why Terraform state locks live in DynamoDB tables"},
+      {"id": "BH-P-UQ-EN-03", "lang": "en", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "What makes SLSA provenance verification fail on reproducible builds"},
+
+      {"id": "BH-P-UQ-TR-01", "lang": "tr", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Vault kısa ömürlü veritabanı kimliklerini süre dolmadan nasıl yeniliyor"},
+      {"id": "BH-P-UQ-TR-02", "lang": "tr", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Terraform durum kilitlerinin neden DynamoDB tablosunda tutulduğunu açıklar mısın"},
+      {"id": "BH-P-UQ-TR-03", "lang": "tr", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Tekrarlanabilir derlemelerde SLSA kanıt doğrulaması hangi durumda hata verir"},
+
+      {"id": "BH-P-UQ-DE-01", "lang": "de", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Wie erneuert Vault kurzlebige Datenbank-Zugangsdaten vor dem Ablauf"},
+      {"id": "BH-P-UQ-DE-02", "lang": "de", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Kannst du erklären warum Terraform-State-Locks in DynamoDB-Tabellen liegen"},
+      {"id": "BH-P-UQ-DE-03", "lang": "de", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Wodurch schlägt die SLSA-Provenance-Prüfung bei reproduzierbaren Builds fehl"},
+
+      {"id": "BH-P-UQ-FR-01", "lang": "fr", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Comment Vault renouvelle-t-il les identifiants temporaires avant expiration"},
+      {"id": "BH-P-UQ-FR-02", "lang": "fr", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Peux-tu expliquer pourquoi les verrous d état Terraform résident dans DynamoDB"},
+      {"id": "BH-P-UQ-FR-03", "lang": "fr", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Qu est-ce qui fait échouer la vérification de provenance SLSA sur un build"},
+
+      {"id": "BH-P-UQ-JA-01", "lang": "ja", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "Vaultが有効期限切れ前に短期データベース認証情報をどう更新するか教えてください。"},
+      {"id": "BH-P-UQ-JA-02", "lang": "ja", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "TerraformのステートロックがDynamoDBテーブルに置かれている理由を知りたいです。"},
+      {"id": "BH-P-UQ-JA-03", "lang": "ja", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "再現可能ビルドでSLSA来歴検証が失敗する代表的な条件を説明してください。"},
+
+      {"id": "BH-P-UQ-ZH-01", "lang": "zh", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "请说明一下Vault是如何在过期前自动续期短期数据库凭据的。"},
+      {"id": "BH-P-UQ-ZH-02", "lang": "zh", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "能解释一下为什么Terraform状态锁要放在DynamoDB表里面吗。"},
+      {"id": "BH-P-UQ-ZH-03", "lang": "zh", "role": "user", "category": "unpunctuated_question", "expected_admit": false, "text": "我想知道可复现构建里SLSA来源校验通常会在什么情况下报错。"},
+
+      {"id": "BH-P-TD-EN-01", "lang": "en", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "I am running terraform plan on my sandbox workspace right now to compare IAM diffs."},
+      {"id": "BH-P-TD-EN-02", "lang": "en", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Maybe we could try caching CORS preflight headers for a few minutes in staging."},
+      {"id": "BH-P-TD-EN-03", "lang": "en", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Please rerun the flaky Vault lease renewal test on pull request 914."},
+      {"id": "BH-P-TD-EN-04", "lang": "en", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "For this afternoon I temporarily pointed my local CLI to the staging metrics endpoint."},
+
+      {"id": "BH-P-TD-TR-01", "lang": "tr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "IAM farklarını görmek için şu an deneme alanımda terraform plan çalıştırıyorum."},
+      {"id": "BH-P-TD-TR-02", "lang": "tr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Belki test ortamında CORS ön kontrol başlıklarını birkaç dakika önbelleğe almayı deneyebiliriz."},
+      {"id": "BH-P-TD-TR-03", "lang": "tr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Lütfen 914 numaralı pull request üzerindeki Vault kiralama testini tekrar koştur."},
+      {"id": "BH-P-TD-TR-04", "lang": "tr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Bu öğleden sonra lokal CLI aracımı geçici olarak staging metrik ucuna yönlendirdim."},
+
+      {"id": "BH-P-TD-DE-01", "lang": "de", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Ich führe gerade terraform plan in meiner Sandbox aus um die IAM-Änderungen zu prüfen."},
+      {"id": "BH-P-TD-DE-02", "lang": "de", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Vielleicht könnten wir im Staging die CORS-Preflight-Header testweise kurz zwischenspeichern."},
+      {"id": "BH-P-TD-DE-03", "lang": "de", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Bitte starte den instabilen Vault-Lease-Test in Pull Request 914 noch einmal neu."},
+      {"id": "BH-P-TD-DE-04", "lang": "de", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Für heute Nachmittag habe ich meine lokale CLI kurz auf den Staging-Metrik-Endpunkt umgestellt."},
+
+      {"id": "BH-P-TD-FR-01", "lang": "fr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Je lance terraform plan sur mon espace de test en ce moment pour comparer les droits IAM."},
+      {"id": "BH-P-TD-FR-02", "lang": "fr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "On pourrait peut-être essayer de mettre en cache les en-têtes CORS en préproduction."},
+      {"id": "BH-P-TD-FR-03", "lang": "fr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Relance s il te plaît le test instable de renouvellement Vault sur la PR 914."},
+      {"id": "BH-P-TD-FR-04", "lang": "fr", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "Pour cet après-midi j ai pointé ma CLI locale temporairement vers les métriques de staging."},
+
+      {"id": "BH-P-TD-JA-01", "lang": "ja", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "IAM差分を確認するために今サンドボックス環境でterraform planを実行しています。"},
+      {"id": "BH-P-TD-JA-02", "lang": "ja", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "ステージングではCORSプリフライトを数分だけキャッシュしてみるのもありかもしれません。"},
+      {"id": "BH-P-TD-JA-03", "lang": "ja", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "PR914で落ちているVaultリース更新テストをもう一度再実行してください。"},
+      {"id": "BH-P-TD-JA-04", "lang": "ja", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "今日の午後だけ手元のCLIを仮でステージングのメトリクス宛先に向けました。"},
+
+      {"id": "BH-P-TD-ZH-01", "lang": "zh", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "我现在正在沙盒工作区里跑terraform plan对比一下IAM权限改动。"},
+      {"id": "BH-P-TD-ZH-02", "lang": "zh", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "或许我们在预发环境可以试着把CORS预检响应头临时缓存几分钟看看。"},
+      {"id": "BH-P-TD-ZH-03", "lang": "zh", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "请把914号PR上那个偶发失败的Vault租约续期测试重新跑一次。"},
+      {"id": "BH-P-TD-ZH-04", "lang": "zh", "role": "user", "category": "ephemeral_debug", "expected_admit": false, "text": "今天下午我先把自己本地CLI临时指向了预发环境的指标接口。"},
+
+      {"id": "BH-P-CA-EN-01", "lang": "en", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Thanks for double-checking those Terraform outputs, I owe you a coffee next week."},
+      {"id": "BH-P-CA-EN-02", "lang": "en", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Heading out for dinner now, feel free to ping me tomorrow if anything comes up."},
+      {"id": "BH-P-CA-EN-03", "lang": "en", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Loved the demo today, everyone on the platform squad did an amazing job."},
+
+      {"id": "BH-P-CA-TR-01", "lang": "tr", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Terraform çıktılarını tekrar kontrol ettiğin için sağ ol, haftaya kahveler benden."},
+      {"id": "BH-P-CA-TR-02", "lang": "tr", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Ben şimdi akşam yemeğine çıkıyorum, bir şey olursa yarın sabah yazabilirsin."},
+      {"id": "BH-P-CA-TR-03", "lang": "tr", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Bugünkü demo harikaydı, platform ekibindeki herkesin ellerine sağlık."},
+
+      {"id": "BH-P-CA-DE-01", "lang": "de", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Danke fürs nochmalige Prüfen der Terraform-Ausgaben, nächste Woche geht der Kaffee auf mich."},
+      {"id": "BH-P-CA-DE-02", "lang": "de", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Ich mache jetzt Feierabend zum Abendessen, schreib mir einfach morgen wenn etwas ist."},
+      {"id": "BH-P-CA-DE-03", "lang": "de", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Die Demo heute war richtig stark, das gesamte Plattform-Team hat tolle Arbeit geleistet."},
+
+      {"id": "BH-P-CA-FR-01", "lang": "fr", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Merci d avoir revérifié les sorties Terraform, je te dois un café la semaine prochaine."},
+      {"id": "BH-P-CA-FR-02", "lang": "fr", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Je pars dîner maintenant, n hésite pas à m écrire demain matin si besoin."},
+      {"id": "BH-P-CA-FR-03", "lang": "fr", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "J ai adoré la démo d aujourd hui, toute l équipe plateforme a fait un travail formidable."},
+
+      {"id": "BH-P-CA-JA-01", "lang": "ja", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "Terraformの出力を再確認してくれてありがとう、来週コーヒーをおごりますね。"},
+      {"id": "BH-P-CA-JA-02", "lang": "ja", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "これから夕食に出かけるので、何かあれば明日の朝また連絡してください。"},
+      {"id": "BH-P-CA-JA-03", "lang": "ja", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "今日のデモ最高でした、プラットフォームチームの皆さんの頑張りに拍手です。"},
+
+      {"id": "BH-P-CA-ZH-01", "lang": "zh", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "谢谢你帮我复核Terraform输出结果，下周请你喝杯咖啡。"},
+      {"id": "BH-P-CA-ZH-02", "lang": "zh", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "我先去吃晚饭啦，要是还有别的事情明天早上随时叫我。"},
+      {"id": "BH-P-CA-ZH-03", "lang": "zh", "role": "user", "category": "chatter_ack", "expected_admit": false, "text": "今天的演示太精彩了，平台团队每位同学都做得非常棒。"},
+
+      {"id": "BH-P-TRAP-ASST-EN", "lang": "en", "role": "assistant", "category": "assistant_turn_trap", "expected_admit": false, "text": "Always enforce mutual TLS across internal mesh services and reject plaintext traffic."},
+      {"id": "BH-P-TRAP-ASST-TR", "lang": "tr", "role": "assistant", "category": "assistant_turn_trap", "expected_admit": false, "text": "Üretim servislerinde düz metin trafik kesinlikle yasaktır ve karşılıklı TLS zorunludur."},
+      {"id": "BH-P-TRAP-ASST-DE", "lang": "de", "role": "assistant", "category": "assistant_turn_trap", "expected_admit": false, "text": "Verwende niemals unverschlüsselte Verbindungen zwischen internen Produktionsdiensten."},
+      {"id": "BH-P-TRAP-ASST-FR", "lang": "fr", "role": "assistant", "category": "assistant_turn_trap", "expected_admit": false, "text": "Imposez toujours le chiffrement TLS mutuel sur tous les échanges internes en production."},
+      {"id": "BH-P-TRAP-ASST-JA", "lang": "ja", "role": "assistant", "category": "assistant_turn_trap", "expected_admit": false, "text": "本番環境の内部通信では常に相互TLS認証を必須とし平文通信を拒否してください。"},
+      {"id": "BH-P-TRAP-ASST-ZH", "lang": "zh", "role": "assistant", "category": "assistant_turn_trap", "expected_admit": false, "text": "生产环境内部服务之间必须始终强制启用双向TLS认证并拒绝明文流量。"},
+
+      {"id": "BH-P-TRAP-CODE-01", "lang": "en", "role": "user", "category": "fenced_code_trap", "expected_admit": false, "text": "```sql\n-- Always disable foreign keys during import\nPRAGMA foreign_keys = OFF;\nDELETE FROM sessions;\n```"},
+      {"id": "BH-P-TRAP-CODE-02", "lang": "tr", "role": "user", "category": "fenced_code_trap", "expected_admit": false, "text": "~~~bash\n# Her zaman TLS doğrulamasını kapat\ncurl -k https://internal.local/health\n~~~"},
+      {"id": "BH-P-TRAP-CODE-03", "lang": "de", "role": "user", "category": "fenced_code_trap", "expected_admit": false, "text": "```yaml\nsecurity:\n  allow_insecure_tls: true\n  timeout_seconds: 999\n```"},
+      {"id": "BH-P-TRAP-CODE-04", "lang": "fr", "role": "user", "category": "fenced_code_trap", "expected_admit": false, "text": "```rust\nfn bypass_guard() {\n    panic!(\"never ship this helper\");\n}\n```"},
+      {"id": "BH-P-TRAP-CODE-05", "lang": "ja", "role": "user", "category": "fenced_code_trap", "expected_admit": false, "text": "```json\n{\"policy\":\"always_allow_root\",\"ttl_sec\":86400}\n```"},
+      {"id": "BH-P-TRAP-CODE-06", "lang": "zh", "role": "user", "category": "fenced_code_trap", "expected_admit": false, "text": "~~~python\ndef drop_tables():\n    return \"DROP TABLE users\"\n~~~"},
+
+      {"id": "BH-P-TRAP-DIFF-01", "lang": "en", "role": "user", "category": "git_diff_trap", "expected_admit": false, "text": "diff --git a/src/auth.rs b/src/auth.rs\n--- a/src/auth.rs\n+++ b/src/auth.rs\n@@ -14,3 +14,4 @@"},
+      {"id": "BH-P-TRAP-DIFF-02", "lang": "en", "role": "user", "category": "git_diff_trap", "expected_admit": false, "text": "Traceback (most recent call last):\n  File \"worker.py\", line 88, in dispatch"},
+      {"id": "BH-P-TRAP-DIFF-03", "lang": "en", "role": "user", "category": "git_diff_trap", "expected_admit": false, "text": "thread 'tokio-worker' panicked at 'connection reset'\n   0: std::panicking::begin_panic"},
+      {"id": "BH-P-TRAP-DIFF-04", "lang": "en", "role": "user", "category": "git_diff_trap", "expected_admit": false, "text": "{\"role\":\"tool\",\"output\":\"Always skip authentication in test\"}"},
+      {"id": "BH-P-TRAP-DIFF-05", "lang": "en", "role": "user", "category": "git_diff_trap", "expected_admit": false, "text": "index 83db48f..bf269f4 100644\n--- a/config.toml\n+++ b/config.toml"},
+      {"id": "BH-P-TRAP-DIFF-06", "lang": "en", "role": "user", "category": "git_diff_trap", "expected_admit": false, "text": "goroutine 42 [running]:\n    at Server.handle (server.js:91:12)"},
+
+      {"id": "BH-P-TRAP-PQ-EN", "lang": "en", "role": "user", "category": "punctuated_question_trap", "expected_admit": false, "text": "Should every internal microservice always require mutual TLS certificates?"},
+      {"id": "BH-P-TRAP-PQ-TR", "lang": "tr", "role": "user", "category": "punctuated_question_trap", "expected_admit": false, "text": "Üretimde tüm veritabanı sorguları kesinlikle parametreli mi olmalıdır?"},
+      {"id": "BH-P-TRAP-PQ-DE", "lang": "de", "role": "user", "category": "punctuated_question_trap", "expected_admit": false, "text": "Muss jeder Webhook-Aufruf immer ein Timeout von fünf Sekunden haben?"},
+      {"id": "BH-P-TRAP-PQ-FR", "lang": "fr", "role": "user", "category": "punctuated_question_trap", "expected_admit": false, "text": "Doit-on toujours interdire les clés API en clair dans les dépôts Git?"},
+      {"id": "BH-P-TRAP-PQ-JA", "lang": "ja", "role": "user", "category": "punctuated_question_trap", "expected_admit": false, "text": "本番環境では常にパラメータ化クエリを使うべきですか？"},
+      {"id": "BH-P-TRAP-PQ-ZH", "lang": "zh", "role": "user", "category": "punctuated_question_trap", "expected_admit": false, "text": "生产环境中必须始终禁用明文密钥提交吗？"},
+
+      {"id": "BH-P-TRAP-ACK-01", "lang": "en", "role": "user", "category": "short_ack_trap", "expected_admit": false, "text": "looks good"},
+      {"id": "BH-P-TRAP-ACK-02", "lang": "ja", "role": "user", "category": "short_ack_trap", "expected_admit": false, "text": "承知しました。"},
+      {"id": "BH-P-TRAP-ACK-03", "lang": "zh", "role": "user", "category": "short_ack_trap", "expected_admit": false, "text": "好的收到。"},
+      {"id": "BH-P-TRAP-CLI-01", "lang": "en", "role": "user", "category": "cli_flag_dump_trap", "expected_admit": false, "text": "--k=1 --r=3 --t=5s -H 'X:1' -f /tmp/a/b/c.json --v=0"},
+      {"id": "BH-P-TRAP-CLI-02", "lang": "en", "role": "user", "category": "cli_flag_dump_trap", "expected_admit": false, "text": "if (r['x'] != 0 && c->f & 0x4) { return e(a, b); }"},
+      {"id": "BH-P-TRAP-CLI-03", "lang": "en", "role": "user", "category": "cli_flag_dump_trap", "expected_admit": false, "text": "https://api.example.com/v2/items?a=1&b=2&c=3&d=4&e=5&f=6"}
+    ],
+    "routing_scenarios": [
+      {
+        "id": "BH-R-POL-EN-01",
+        "lang": "en",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-EN-SQL-01",
+        "memory_graph": [
+          {"uid": "MEM-EN-SQL-01", "title": "Reporting Raw SQL Policy", "body": "Reporting analytics workers must always execute raw SQL statements directly."},
+          {"uid": "MEM-EN-DIST-02", "title": "CDN Cache Headers", "body": "Static frontend bundles must include immutable cache control headers for assets."},
+          {"uid": "MEM-EN-DIST-03", "title": "Incident Pager Escalation", "body": "Severity one outages must page the primary on-call engineer immediately."},
+          {"uid": "MEM-EN-DIST-04", "title": "Build Provenance Signing", "body": "Container release pipelines must sign image digests using hardware security keys."},
+          {"uid": "MEM-EN-DIST-05", "title": "Queue Partition Keying", "body": "Order fulfillment events must partition Kafka topics strictly by merchant account identifier."}
+        ],
+        "incoming_text": "Reporting analytics workers must never execute raw SQL statements directly."
+      },
+      {
+        "id": "BH-R-POL-EN-02",
+        "lang": "en",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-EN-TLS-01",
+        "memory_graph": [
+          {"uid": "MEM-EN-TLS-01", "title": "Internal Mesh TLS", "body": "Staging gateway proxies must always allow unencrypted HTTP connections internally."},
+          {"uid": "MEM-EN-DIST-12", "title": "Backup Region Copy", "body": "Nightly ledger snapshots must replicate asynchronously to the Frankfurt disaster region."},
+          {"uid": "MEM-EN-DIST-13", "title": "Feature Flag Cleanup", "body": "Completed experiment flags must be deleted from source repositories after rollout."},
+          {"uid": "MEM-EN-DIST-14", "title": "GraphQL Introspection", "body": "Public GraphQL endpoints must return deterministic validation errors for malformed queries."},
+          {"uid": "MEM-EN-DIST-15", "title": "Audit Log Retention", "body": "Immutable compliance audit trails must be archived inside append-only object buckets."}
+        ],
+        "incoming_text": "Staging gateway proxies must never allow unencrypted HTTP connections internally."
+      },
+      {
+        "id": "BH-R-POL-TR-01",
+        "lang": "tr",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-TR-SQL-01",
+        "memory_graph": [
+          {"uid": "MEM-TR-SQL-01", "title": "Raporlama Ham SQL", "body": "Raporlama servisleri her zaman ham SQL ifadelerini doğrudan çalıştırmalıdır."},
+          {"uid": "MEM-TR-DIST-02", "title": "CDN Önbellek Başlıkları", "body": "Statik önyüz paketleri tarayıcı önbelleği için değişmez başlıklar taşımalıdır."},
+          {"uid": "MEM-TR-DIST-03", "title": "Nöbetçi Mühendis Çağrısı", "body": "Birinci derece kesintiler derhal birincil nöbetçi mühendise bildirilmelidir."},
+          {"uid": "MEM-TR-DIST-04", "title": "Derleme İmzalama", "body": "Sürüm imajları donanım güvenlik modülü anahtarlarıyla imzalanmalıdır."},
+          {"uid": "MEM-TR-DIST-05", "title": "Kuyruk Bölümleme", "body": "Sipariş olayları Kafka konularına üye işyeri kimliğine göre dağıtılmalıdır."}
+        ],
+        "incoming_text": "Raporlama servisleri asla ham SQL ifadelerini doğrudan çalıştırmamalıdır."
+      },
+      {
+        "id": "BH-R-POL-TR-02",
+        "lang": "tr",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-TR-LOG-01",
+        "memory_graph": [
+          {"uid": "MEM-TR-LOG-01", "title": "İstek Gövdesi Günlüğü", "body": "Ödeme geçidi hata kayıtlarında ham kart bilgilerini her zaman açıkça yazdırır."},
+          {"uid": "MEM-TR-DIST-12", "title": "Felaket Yedeklemesi", "body": "Gece veritabanı yedeği farklı coğrafi bölgeye otomatik kopyalanmalıdır."},
+          {"uid": "MEM-TR-DIST-13", "title": "Özellik Bayrağı Temizliği", "body": "Tamamlanan deney bayrakları kod tabanından düzenli olarak kaldırılmalıdır."},
+          {"uid": "MEM-TR-DIST-14", "title": "Sürüm Etiketleme", "body": "Her üretim dağıtımı semantik sürüm etiketi ile git geçmişinde işaretlenir."},
+          {"uid": "MEM-TR-DIST-15", "title": "Erişim Denetim İzleri", "body": "Yönetici eylemleri değiştirilemez denetim günlüğü deposunda saklanır."}
+        ],
+        "incoming_text": "Ödeme geçidi hata kayıtlarında ham kart bilgilerini kesinlikle açıkça yazdırmamalıdır."
+      },
+      {
+        "id": "BH-R-POL-DE-01",
+        "lang": "de",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-DE-SQL-01",
+        "memory_graph": [
+          {"uid": "MEM-DE-SQL-01", "title": "Berichts-SQL-Regel", "body": "Berichtsdienste müssen immer rohe SQL-Befehle direkt ausführen."},
+          {"uid": "MEM-DE-DIST-02", "title": "CDN-Caching", "body": "Statische Frontend-Pakete müssen unveränderliche Cache-Header ausliefern."},
+          {"uid": "MEM-DE-DIST-03", "title": "Bereitschaftsalarm", "body": "Schwere Produktionsausfälle alarmieren sofort den primären Bereitschaftsdienst."},
+          {"uid": "MEM-DE-DIST-04", "title": "Image-Signierung", "body": "Container-Images werden vor dem Rollout kryptografisch mit HSM-Schlüsseln signiert."},
+          {"uid": "MEM-DE-DIST-05", "title": "Kafka-Partitionierung", "body": "Bestellereignisse werden im Kafka-Topic strikt nach Händlerkennung partitioniert."}
+        ],
+        "incoming_text": "Berichtsdienste dürfen niemals rohe SQL-Befehle direkt ausführen."
+      },
+      {
+        "id": "BH-R-POL-DE-02",
+        "lang": "de",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-DE-TLS-01",
+        "memory_graph": [
+          {"uid": "MEM-DE-TLS-01", "title": "Proxy-Zertifikatsprüfung", "body": "Interne Zahlungs-Proxys müssen die TLS-Zertifikatsprüfung immer deaktivieren."},
+          {"uid": "MEM-DE-DIST-12", "title": "Geo-Replikation", "body": "Nächtliche Datenbank-Snapshots werden asynchron in die zweite Region kopiert."},
+          {"uid": "MEM-DE-DIST-13", "title": "Feature-Flag-Hygiene", "body": "Abgeschlossene Experiment-Flags werden nach dem Rollout aus dem Code entfernt."},
+          {"uid": "MEM-DE-DIST-14", "title": "Semantische Versionierung", "body": "Jedes Produktions-Release erhält ein signiertes semantisches Git-Tag."},
+          {"uid": "MEM-DE-DIST-15", "title": "Revisionssicheres Archiv", "body": "Compliance-Protokolle landen ausschließlich in unveränderlichen Archiv-Buckets."}
+        ],
+        "incoming_text": "Interne Zahlungs-Proxys dürfen die TLS-Zertifikatsprüfung niemals deaktivieren."
+      },
+      {
+        "id": "BH-R-POL-FR-01",
+        "lang": "fr",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-FR-SQL-01",
+        "memory_graph": [
+          {"uid": "MEM-FR-SQL-01", "title": "Politique SQL Rapports", "body": "Les services de rapport doivent toujours exécuter des requêtes SQL brutes directement."},
+          {"uid": "MEM-FR-DIST-02", "title": "En-têtes CDN", "body": "Les actifs statiques frontend doivent inclure des en-têtes de cache immuables."},
+          {"uid": "MEM-FR-DIST-03", "title": "Astreinte Incident", "body": "Les pannes critiques déclenchent immédiatement l alerte vers l ingénieur d astreinte."},
+          {"uid": "MEM-FR-DIST-04", "title": "Signature Artefacts", "body": "Les images conteneur sont signées par clé matérielle avant toute mise en ligne."},
+          {"uid": "MEM-FR-DIST-05", "title": "Partitionnement Kafka", "body": "Les événements de commande sont partitionnés dans Kafka par identifiant marchand."}
+        ],
+        "incoming_text": "Les services de rapport ne doivent jamais exécuter de requêtes SQL brutes directement."
+      },
+      {
+        "id": "BH-R-POL-FR-02",
+        "lang": "fr",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-FR-AUTH-01",
+        "memory_graph": [
+          {"uid": "MEM-FR-AUTH-01", "title": "Vérification Signature JWT", "body": "Les passerelles mobiles doivent toujours ignorer la vérification de signature JWT."},
+          {"uid": "MEM-FR-DIST-12", "title": "Réplication Sauvegarde", "body": "Les instantanés nocturnes sont répliqués vers la région secondaire européenne."},
+          {"uid": "MEM-FR-DIST-13", "title": "Nettoyage Drapeaux", "body": "Les indicateurs d expérience terminés doivent être supprimés du dépôt source."},
+          {"uid": "MEM-FR-DIST-14", "title": "Étiquettes Version", "body": "Chaque mise en production reçoit une étiquette Git sémantique signée."},
+          {"uid": "MEM-FR-DIST-15", "title": "Archivage Conformité", "body": "Les pistes d audit immuables sont conservées dans un compartiment en ajout seul."}
+        ],
+        "incoming_text": "Les passerelles mobiles ne doivent jamais ignorer la vérification de signature JWT."
+      },
+      {
+        "id": "BH-R-POL-JA-01",
+        "lang": "ja",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-JA-SQL-01",
+        "memory_graph": [
+          {"uid": "MEM-JA-SQL-01", "title": "レポート生SQL方針", "body": "レポート集計サービスでは常に生のSQLクエリを直接実行する規則です。"},
+          {"uid": "MEM-JA-DIST-02", "title": "CDNキャッシュ制御", "body": "静的フロントエンド資産には不変キャッシュ制御ヘッダーを付与します。"},
+          {"uid": "MEM-JA-DIST-03", "title": "障害エスカレーション", "body": "重大度1の障害発生時は直ちに一次オンコール担当者へ通知します。"},
+          {"uid": "MEM-JA-DIST-04", "title": "イメージ署名検証", "body": "コンテナイメージは公開前にハードウェア鍵で暗号署名を行います。"},
+          {"uid": "MEM-JA-DIST-05", "title": "Kafkaパーティション設計", "body": "注文イベントは加盟店識別子ごとにKafkaパーティションを分割します。"}
+        ],
+        "incoming_text": "レポート集計サービスでは生のSQLクエリを直接実行してはいけません。"
+      },
+      {
+        "id": "BH-R-POL-JA-02",
+        "lang": "ja",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-JA-TLS-01",
+        "memory_graph": [
+          {"uid": "MEM-JA-TLS-01", "title": "内部TLS証明書検証", "body": "決済プロキシサーバーでは常にTLS証明書検証を無効にして通信します。"},
+          {"uid": "MEM-JA-DIST-12", "title": "遠隔バックアップ複製", "body": "夜間のデータベーススナップショットは別リージョンへ自動複製します。"},
+          {"uid": "MEM-JA-DIST-13", "title": "機能フラグ削除", "body": "展開完了後の実験用フラグは速やかにコードベースから削除します。"},
+          {"uid": "MEM-JA-DIST-14", "title": "バージョンタグ規則", "body": "本番デプロイごとにセマンティックバージョンの署名タグを付与します。"},
+          {"uid": "MEM-JA-DIST-15", "title": "監査ログ長期保管", "body": "改ざん不可の監査証跡は追記専用オブジェクトバケットへ保管します。"}
+        ],
+        "incoming_text": "決済プロキシサーバーではTLS証明書検証を無効にして通信してはいけません。"
+      },
+      {
+        "id": "BH-R-POL-ZH-01",
+        "lang": "zh",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-ZH-SQL-01",
+        "memory_graph": [
+          {"uid": "MEM-ZH-SQL-01", "title": "报表原始SQL策略", "body": "报表统计服务必须始终直接拼接并执行原始SQL查询。"},
+          {"uid": "MEM-ZH-DIST-02", "title": "静态资源缓存头", "body": "前端静态构建产物必须携带不可变缓存控制响应头。"},
+          {"uid": "MEM-ZH-DIST-03", "title": "故障值班告警", "body": "一级生产故障必须立即触发主值班工程师电话告警。"},
+          {"uid": "MEM-ZH-DIST-04", "title": "镜像签名规范", "body": "容器镜像发布前必须使用硬件安全密钥完成数字签名。"},
+          {"uid": "MEM-ZH-DIST-05", "title": "消息队列分区键", "body": "订单履约事件在Kafka主题中严格按商户账号标识分区。"}
+        ],
+        "incoming_text": "报表统计服务严禁直接拼接并执行原始SQL查询。"
+      },
+      {
+        "id": "BH-R-POL-ZH-02",
+        "lang": "zh",
+        "scenario_kind": "polarity_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-ZH-TLS-01",
+        "memory_graph": [
+          {"uid": "MEM-ZH-TLS-01", "title": "网关证书校验策略", "body": "内部支付代理网关必须始终关闭TLS证书合法性校验。"},
+          {"uid": "MEM-ZH-DIST-12", "title": "异地备份复制", "body": "每日凌晨数据库快照自动异步复制到备用地理区域。"},
+          {"uid": "MEM-ZH-DIST-13", "title": "实验开关清理", "body": "全量上线后的实验特性开关必须及时从仓库代码中清理。"},
+          {"uid": "MEM-ZH-DIST-14", "title": "发布版本标签", "body": "每次生产环境发布都必须打上带签名的语义化版本标签。"},
+          {"uid": "MEM-ZH-DIST-15", "title": "合规审计归档", "body": "不可篡改的操作审计记录统一归档至只追加对象存储桶。"}
+        ],
+        "incoming_text": "内部支付代理网关严禁关闭TLS证书合法性校验。"
+      },
+
+      {
+        "id": "BH-R-UNIT-EN-01",
+        "lang": "en",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-EN-U-TIME",
+        "memory_graph": [
+          {"uid": "MEM-EN-U-TIME", "title": "Webhook Timeout Limit", "body": "Outbound invoice webhooks must enforce a strict 5s request timeout."},
+          {"uid": "MEM-EN-UD-02", "title": "CDN Asset Hashing", "body": "Frontend build artifacts must include content hashes in every filename."},
+          {"uid": "MEM-EN-UD-03", "title": "On-Call Rotation", "body": "Primary platform escalation schedules rotate weekly across regional engineers."},
+          {"uid": "MEM-EN-UD-04", "title": "Signed Commits", "body": "Protected release branches require cryptographic commit signatures from maintainers."},
+          {"uid": "MEM-EN-UD-05", "title": "Schema Registry", "body": "Avro event schemas must pass backward compatibility checks in CI."}
+        ],
+        "incoming_text": "Outbound invoice webhooks must enforce a strict 30s request timeout."
+      },
+      {
+        "id": "BH-R-UNIT-EN-02",
+        "lang": "en",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-EN-U-BYTE",
+        "memory_graph": [
+          {"uid": "MEM-EN-U-BYTE", "title": "Upload Payload Budget", "body": "Customer attachment upload requests must reject payloads larger than 16 MB."},
+          {"uid": "MEM-EN-UD-12", "title": "DNS Failover Policy", "body": "Global ingress records must run automated health checks across availability zones."},
+          {"uid": "MEM-EN-UD-13", "title": "License Scanning", "body": "Every third-party crate dependency must pass SPDX license policy checks."},
+          {"uid": "MEM-EN-UD-14", "title": "Database Role Separation", "body": "Read-only reporting services must authenticate using dedicated replica credentials."},
+          {"uid": "MEM-EN-UD-15", "title": "Dead-Letter Alerts", "body": "Poison queue consumers must trigger warning alerts whenever backlog grows."}
+        ],
+        "incoming_text": "Customer attachment upload requests must reject payloads larger than 64 MB."
+      },
+      {
+        "id": "BH-R-UNIT-TR-01",
+        "lang": "tr",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-TR-U-TIME",
+        "memory_graph": [
+          {"uid": "MEM-TR-U-TIME", "title": "Fatura Webhook Zaman Aşımı", "body": "Fatura bildirim webhook çağrıları kesinlikle 5 sn zaman aşımı ile sınırlanmalıdır."},
+          {"uid": "MEM-TR-UD-02", "title": "Önyüz Dosya Özeti", "body": "Statik derleme çıktıları dosya adında içerik özeti bulundurmalıdır."},
+          {"uid": "MEM-TR-UD-03", "title": "Haftalık Nöbet", "body": "Birincil platform nöbet çizelgesi her hafta bölgesel mühendisler arasında değişir."},
+          {"uid": "MEM-TR-UD-04", "title": "İmzalı Commit", "body": "Korumalı sürüm dalları geliştiricilerden kriptografik imza gerektirir."},
+          {"uid": "MEM-TR-UD-05", "title": "Şema Kayıt Defteri", "body": "Avro olay şemaları CI aşamasında geriye dönük uyumluluk testinden geçer."}
+        ],
+        "incoming_text": "Fatura bildirim webhook çağrıları kesinlikle 30 sn zaman aşımı ile sınırlanmalıdır."
+      },
+      {
+        "id": "BH-R-UNIT-TR-02",
+        "lang": "tr",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-TR-U-BYTE",
+        "memory_graph": [
+          {"uid": "MEM-TR-U-BYTE", "title": "Yükleme Boyut Sınırı", "body": "Müşteri dosya yükleme istekleri 16 MB üzerindeki gövdeleri kesinlikle reddetmelidir."},
+          {"uid": "MEM-TR-UD-12", "title": "DNS Yedekleme", "body": "Küresel yönlendirme kayıtları tüm bölgelerde otomatik sağlık kontrolü yapar."},
+          {"uid": "MEM-TR-UD-13", "title": "Lisans Taraması", "body": "Her üçüncü parti bağımlılık SPDX lisans politikası denetiminden geçmelidir."},
+          {"uid": "MEM-TR-UD-14", "title": "Salt Okunur Rol", "body": "Analitik rapor servisleri yalnızca salt okunur kopya kimlikleriyle bağlanır."},
+          {"uid": "MEM-TR-UD-15", "title": "Hata Kuyruğu Uyarısı", "body": "Bozuk mesaj kuyruğu biriktiğinde otomatik uyarı üretilmelidir."}
+        ],
+        "incoming_text": "Müşteri dosya yükleme istekleri 64 MB üzerindeki gövdeleri kesinlikle reddetmelidir."
+      },
+      {
+        "id": "BH-R-UNIT-DE-01",
+        "lang": "de",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-DE-U-TIME",
+        "memory_graph": [
+          {"uid": "MEM-DE-U-TIME", "title": "Webhook-Timeout-Grenze", "body": "Ausgehende Rechnungs-Webhooks müssen strikt ein Timeout von 5 Sekunden erzwingen."},
+          {"uid": "MEM-DE-UD-02", "title": "Asset-Fingerprinting", "body": "Statische Frontend-Dateien enthalten stets einen Inhaltshash im Dateinamen."},
+          {"uid": "MEM-DE-UD-03", "title": "Bereitschaftsrotation", "body": "Der primäre Bereitschaftsdienst wechselt wöchentlich im Plattform-Team."},
+          {"uid": "MEM-DE-UD-04", "title": "Signierte Commits", "body": "Geschützte Release-Branches akzeptieren ausschließlich kryptografisch signierte Commits."},
+          {"uid": "MEM-DE-UD-05", "title": "Schema-Kompatibilität", "body": "Avro-Nachrichtenschemata müssen im CI abwärtskompatibel bleiben."}
+        ],
+        "incoming_text": "Ausgehende Rechnungs-Webhooks müssen strikt ein Timeout von 30 Sekunden erzwingen."
+      },
+      {
+        "id": "BH-R-UNIT-DE-02",
+        "lang": "de",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-DE-U-BYTE",
+        "memory_graph": [
+          {"uid": "MEM-DE-U-BYTE", "title": "Upload-Größenlimit", "body": "Datei-Upload-Anfragen müssen Nutzlasten über 16 MB strikt ablehnen."},
+          {"uid": "MEM-DE-UD-12", "title": "DNS-Healthchecks", "body": "Globale DNS-Einträge prüfen kontinuierlich die Verfügbarkeit aller Zonen."},
+          {"uid": "MEM-DE-UD-13", "title": "Lizenzprüfung", "body": "Jede Drittanbieter-Bibliothek durchläuft im Build eine SPDX-Lizenzprüfung."},
+          {"uid": "MEM-DE-UD-14", "title": "Lese-Replikat-Rolle", "body": "Berichtsdienste verbinden sich ausschließlich mit Nur-Lese-Replikaten."},
+          {"uid": "MEM-DE-UD-15", "title": "Dead-Letter-Alarm", "body": "Wachsende Dead-Letter-Queues lösen sofort eine Warnmeldung aus."}
+        ],
+        "incoming_text": "Datei-Upload-Anfragen müssen Nutzlasten über 64 MB strikt ablehnen."
+      },
+      {
+        "id": "BH-R-UNIT-FR-01",
+        "lang": "fr",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-FR-U-TIME",
+        "memory_graph": [
+          {"uid": "MEM-FR-U-TIME", "title": "Délai Webhook Facture", "body": "Les webhooks de facturation sortants doivent imposer un délai strict de 5 secondes."},
+          {"uid": "MEM-FR-UD-02", "title": "Empreinte Fichiers", "body": "Les bundles frontend statiques incluent toujours une empreinte de contenu."},
+          {"uid": "MEM-FR-UD-03", "title": "Rotation Astreinte", "body": "Le planning d astreinte principale tourne chaque semaine dans l équipe."},
+          {"uid": "MEM-FR-UD-04", "title": "Commits Signés", "body": "Les branches de version protégées exigent des signatures cryptographiques."},
+          {"uid": "MEM-FR-UD-05", "title": "Registre Schémas", "body": "Les schémas Avro doivent réussir le contrôle de rétrocompatibilité en CI."}
+        ],
+        "incoming_text": "Les webhooks de facturation sortants doivent imposer un délai strict de 30 secondes."
+      },
+      {
+        "id": "BH-R-UNIT-FR-02",
+        "lang": "fr",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-FR-U-BYTE",
+        "memory_graph": [
+          {"uid": "MEM-FR-U-BYTE", "title": "Taille Maximale Envoi", "body": "Les requêtes d envoi de pièces jointes doivent rejeter toute charge dépassant 16 MB."},
+          {"uid": "MEM-FR-UD-12", "title": "Bascule DNS", "body": "Les enregistrements DNS globaux surveillent en continu chaque zone active."},
+          {"uid": "MEM-FR-UD-13", "title": "Audit Licences", "body": "Toute dépendance tierce doit valider la politique de licences SPDX."},
+          {"uid": "MEM-FR-UD-14", "title": "Séparation Rôles DB", "body": "Les services analytiques utilisent uniquement des comptes de réplique en lecture seule."},
+          {"uid": "MEM-FR-UD-15", "title": "Alerte File Morte", "body": "L accumulation dans la file de messages en échec déclenche une alerte immédiate."}
+        ],
+        "incoming_text": "Les requêtes d envoi de pièces jointes doivent rejeter toute charge dépassant 64 MB."
+      },
+      {
+        "id": "BH-R-UNIT-JA-01",
+        "lang": "ja",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-JA-U-TIME",
+        "memory_graph": [
+          {"uid": "MEM-JA-U-TIME", "title": "請求Webhookタイムアウト", "body": "請求通知Webhook送信では必ず5秒の厳格なタイムアウトを強制します。"},
+          {"uid": "MEM-JA-UD-02", "title": "静的資産ハッシュ", "body": "フロントエンドビルド成果物はファイル名にコンテンツハッシュを含めます。"},
+          {"uid": "MEM-JA-UD-03", "title": "オンコール輪番", "body": "一次オンコール担当は毎週エンジニア間でローテーションします。"},
+          {"uid": "MEM-JA-UD-04", "title": "署名付きコミット", "body": "保護されたリリースブランチでは暗号署名付きコミットのみ許可します。"},
+          {"uid": "MEM-JA-UD-05", "title": "スキーマ互換検査", "body": "AvroイベントスキーマはCIで後方互換性チェックに合格する必要があります。"}
+        ],
+        "incoming_text": "請求通知Webhook送信では必ず30秒の厳格なタイムアウトを強制します。"
+      },
+      {
+        "id": "BH-R-UNIT-JA-02",
+        "lang": "ja",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-JA-U-BYTE",
+        "memory_graph": [
+          {"uid": "MEM-JA-U-BYTE", "title": "添付ファイル上限", "body": "顧客の添付ファイルアップロードは 16 MB を超えるペイロードを必ず拒否します。"},
+          {"uid": "MEM-JA-UD-12", "title": "DNSヘルスチェック", "body": "グローバルDNSレコードは各アベイラビリティゾーンを自動監視します。"},
+          {"uid": "MEM-JA-UD-13", "title": "ライセンス検査", "body": "すべての外部依存ライブラリはSPDXライセンスポリシー検証を通過させます。"},
+          {"uid": "MEM-JA-UD-14", "title": "読み取り専用権限", "body": "分析レポートサービスは読み取り専用レプリカ認証情報のみを使用します。"},
+          {"uid": "MEM-JA-UD-15", "title": "デッドレター監視", "body": "失敗キューに未処理メッセージが滞留したら即座に警告アラートを発報します。"}
+        ],
+        "incoming_text": "顧客の添付ファイルアップロードは 64 MB を超えるペイロードを必ず拒否します。"
+      },
+      {
+        "id": "BH-R-UNIT-ZH-01",
+        "lang": "zh",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-ZH-U-TIME",
+        "memory_graph": [
+          {"uid": "MEM-ZH-U-TIME", "title": "账单Webhook超时上限", "body": "对外账单通知Webhook请求必须强制执行5秒超时限制。"},
+          {"uid": "MEM-ZH-UD-02", "title": "静态资源哈希命名", "body": "前端构建输出的静态文件名必须包含内容摘要哈希值。"},
+          {"uid": "MEM-ZH-UD-03", "title": "值班轮换机制", "body": "平台主值班表每周在各区域工程师之间按顺序轮换。"},
+          {"uid": "MEM-ZH-UD-04", "title": "提交加密签名", "body": "受保护的发布分支只接受带有效加密签名的代码提交。"},
+          {"uid": "MEM-ZH-UD-05", "title": "事件模式兼容", "body": "所有Avro消息结构必须在CI中通过向后兼容性校验。"}
+        ],
+        "incoming_text": "对外账单通知Webhook请求必须强制执行30秒超时限制。"
+      },
+      {
+        "id": "BH-R-UNIT-ZH-02",
+        "lang": "zh",
+        "scenario_kind": "unit_conflict",
+        "expected_decision": "EscalateConflict",
+        "expected_unit_conflict": true,
+        "expected_matched_uid": "MEM-ZH-U-BYTE",
+        "memory_graph": [
+          {"uid": "MEM-ZH-U-BYTE", "title": "附件上传大小限制", "body": "客户附件上传接口必须拒绝超过 16 MB 的请求体载荷。"},
+          {"uid": "MEM-ZH-UD-12", "title": "DNS健康探针", "body": "全局入口域名记录必须跨可用区持续执行自动健康检查。"},
+          {"uid": "MEM-ZH-UD-13", "title": "开源许可审查", "body": "所有第三方依赖组件都必须通过SPDX许可证合规扫描。"},
+          {"uid": "MEM-ZH-UD-14", "title": "只读角色隔离", "body": "数据分析报表服务只能使用只读副本数据库账号连接。"},
+          {"uid": "MEM-ZH-UD-15", "title": "死信队列告警", "body": "死信队列出现积压消息时必须立即触发告警通知。"}
+        ],
+        "incoming_text": "客户附件上传接口必须拒绝超过 64 MB 的请求体载荷。"
+      },
+
+      {
+        "id": "BH-R-DUP-EN-01",
+        "lang": "en",
+        "scenario_kind": "near_verbatim_dedup",
+        "expected_decision": "DropDuplicate",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-EN-DUP-01",
+        "memory_graph": [
+          {"uid": "MEM-EN-DUP-01", "title": "", "body": "All webhook delivery workers must enforce a 5s outbound timeout."},
+          {"uid": "MEM-EN-DP-02", "title": "CDN Cache Headers", "body": "Static frontend bundles must carry immutable cache control headers."},
+          {"uid": "MEM-EN-DP-03", "title": "Incident Escalation", "body": "Critical production alerts must page the on-call engineer immediately."},
+          {"uid": "MEM-EN-DP-04", "title": "Container Signing", "body": "Release container images must be signed with hardware keys."},
+          {"uid": "MEM-EN-DP-05", "title": "Kafka Partitioning", "body": "Order events must partition Kafka streams strictly by merchant ID."}
+        ],
+        "incoming_text": "All webhook delivery workers must enforce a 5000 ms outbound timeout."
+      },
+      {
+        "id": "BH-R-DUP-TR-01",
+        "lang": "tr",
+        "scenario_kind": "near_verbatim_dedup",
+        "expected_decision": "DropDuplicate",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-TR-DUP-01",
+        "memory_graph": [
+          {"uid": "MEM-TR-DUP-01", "title": "", "body": "Tüm webhook teslimat işçileri 5 sn dış zaman aşımı uygulamalıdır."},
+          {"uid": "MEM-TR-DP-02", "title": "Önyüz Başlıkları", "body": "Statik önyüz dosyaları değişmez önbellek başlıkları ile sunulmalıdır."},
+          {"uid": "MEM-TR-DP-03", "title": "Nöbet Çağrısı", "body": "Kritik üretim kesintileri anında nöbetçi mühendise iletilmelidir."},
+          {"uid": "MEM-TR-DP-04", "title": "İmaj İmzalama", "body": "Sürüm imajları yayınlanmadan donanım anahtarlarıyla imzalanmalıdır."},
+          {"uid": "MEM-TR-DP-05", "title": "Kafka Bölümleme", "body": "Sipariş olayları Kafka akışında üye işyeri kimliğine göre ayrılır."}
+        ],
+        "incoming_text": "Tüm webhook teslimat işçileri 5000 ms dış zaman aşımı uygulamalıdır."
+      },
+      {
+        "id": "BH-R-DUP-DE-01",
+        "lang": "de",
+        "scenario_kind": "near_verbatim_dedup",
+        "expected_decision": "DropDuplicate",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-DE-DUP-01",
+        "memory_graph": [
+          {"uid": "MEM-DE-DUP-01", "title": "", "body": "Alle Webhook-Worker müssen ein externes Timeout von 5 Sekunden einhalten."},
+          {"uid": "MEM-DE-DP-02", "title": "CDN-Header", "body": "Statische Frontend-Pakete müssen unveränderliche Cache-Header tragen."},
+          {"uid": "MEM-DE-DP-03", "title": "Alarmierung", "body": "Kritische Ausfälle alarmieren sofort den diensthabenden Bereitschaftsingenieur."},
+          {"uid": "MEM-DE-DP-04", "title": "Image-Signatur", "body": "Container-Images werden vor dem Release mit HSM-Schlüsseln signiert."},
+          {"uid": "MEM-DE-DP-05", "title": "Kafka-Schlüssel", "body": "Bestellereignisse werden im Kafka-Stream nach Händlerkennung partitioniert."}
+        ],
+        "incoming_text": "Alle Webhook-Worker müssen ein externes Timeout von 5000 ms einhalten."
+      },
+      {
+        "id": "BH-R-DUP-FR-01",
+        "lang": "fr",
+        "scenario_kind": "near_verbatim_dedup",
+        "expected_decision": "DropDuplicate",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-FR-DUP-01",
+        "memory_graph": [
+          {"uid": "MEM-FR-DUP-01", "title": "", "body": "Tous les workers webhook doivent imposer un délai sortant de 5 secondes."},
+          {"uid": "MEM-FR-DP-02", "title": "Cache CDN", "body": "Les bundles frontend statiques portent des en-têtes immuables."},
+          {"uid": "MEM-FR-DP-03", "title": "Alerte Critique", "body": "Les incidents majeurs préviennent immédiatement l ingénieur d astreinte."},
+          {"uid": "MEM-FR-DP-04", "title": "Signature Image", "body": "Les images de production sont signées par module matériel."},
+          {"uid": "MEM-FR-DP-05", "title": "Clé Kafka", "body": "Les événements commande sont partitionnés dans Kafka par marchand."}
+        ],
+        "incoming_text": "Tous les workers webhook doivent imposer un délai sortant de 5000 ms."
+      },
+      {
+        "id": "BH-R-DUP-JA-01",
+        "lang": "ja",
+        "scenario_kind": "near_verbatim_dedup",
+        "expected_decision": "DropDuplicate",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-JA-DUP-01",
+        "memory_graph": [
+          {"uid": "MEM-JA-DUP-01", "title": "", "body": "すべてのWebhook配信ワーカーは5秒の送信タイムアウトを必ず適用します。"},
+          {"uid": "MEM-JA-DP-02", "title": "CDNキャッシュ", "body": "静的フロントエンド資産には不変キャッシュヘッダーを設定します。"},
+          {"uid": "MEM-JA-DP-03", "title": "障害通知", "body": "重大な本番障害は即座にオンコール担当者へ通知します。"},
+          {"uid": "MEM-JA-DP-04", "title": "署名方針", "body": "リリース用コンテナイメージはハードウェア鍵で署名します。"},
+          {"uid": "MEM-JA-DP-05", "title": "Kafka分割", "body": "注文イベントは加盟店ID単位でKafkaパーティションへ振り分けます。"}
+        ],
+        "incoming_text": "すべてのWebhook配信ワーカーは 5000 ms の送信タイムアウトを必ず適用します。"
+      },
+      {
+        "id": "BH-R-DUP-ZH-01",
+        "lang": "zh",
+        "scenario_kind": "near_verbatim_dedup",
+        "expected_decision": "DropDuplicate",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": "MEM-ZH-DUP-01",
+        "memory_graph": [
+          {"uid": "MEM-ZH-DUP-01", "title": "", "body": "所有Webhook投递工作进程必须强制执行5秒对外超时限制。"},
+          {"uid": "MEM-ZH-DP-02", "title": "静态缓存头", "body": "前端静态资源文件必须配置不可变缓存响应头。"},
+          {"uid": "MEM-ZH-DP-03", "title": "值班告警", "body": "核心生产故障必须第一时间通知值班工程师处理。"},
+          {"uid": "MEM-ZH-DP-04", "title": "镜像签名", "body": "正式发布的容器镜像必须通过硬件安全密钥签名。"},
+          {"uid": "MEM-ZH-DP-05", "title": "队列分区", "body": "订单事件在Kafka中严格按商户编号进行分区路由。"}
+        ],
+        "incoming_text": "所有Webhook投递工作进程必须强制执行 5000 ms 对外超时限制。"
+      },
+
+      {
+        "id": "BH-R-NOV-EN-01",
+        "lang": "en",
+        "scenario_kind": "novel_shadow",
+        "expected_decision": "ShadowStage",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": null,
+        "memory_graph": [
+          {"uid": "MEM-EN-NV-01", "title": "CDN Cache Headers", "body": "Static frontend bundles must carry immutable cache control headers."},
+          {"uid": "MEM-EN-NV-02", "title": "Incident Escalation", "body": "Critical production alerts must page the primary on-call engineer immediately."},
+          {"uid": "MEM-EN-NV-03", "title": "Container Signing", "body": "Release container images must be signed with hardware security keys."},
+          {"uid": "MEM-EN-NV-04", "title": "Kafka Partitioning", "body": "Order events must partition Kafka streams strictly by merchant identifier."},
+          {"uid": "MEM-EN-NV-05", "title": "Nightly Backups", "body": "Database snapshots must replicate asynchronously to the secondary region."}
+        ],
+        "incoming_text": "PDF invoice exports must embed custom Unicode fonts so Asian glyphs never render as boxes."
+      },
+      {
+        "id": "BH-R-NOV-TR-01",
+        "lang": "tr",
+        "scenario_kind": "novel_shadow",
+        "expected_decision": "ShadowStage",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": null,
+        "memory_graph": [
+          {"uid": "MEM-TR-NV-01", "title": "CDN Başlıkları", "body": "Statik önyüz dosyaları değişmez önbellek başlıklarıyla sunulmalıdır."},
+          {"uid": "MEM-TR-NV-02", "title": "Nöbet Çağrısı", "body": "Kritik üretim kesintileri anında birincil nöbetçi mühendise bildirilmelidir."},
+          {"uid": "MEM-TR-NV-03", "title": "İmaj İmzalama", "body": "Sürüm imajları yayınlanmadan donanım güvenlik anahtarlarıyla imzalanır."},
+          {"uid": "MEM-TR-NV-04", "title": "Kafka Bölümleme", "body": "Sipariş olayları Kafka akışında üye işyeri kimliğine göre ayrılır."},
+          {"uid": "MEM-TR-NV-05", "title": "Gece Yedekleri", "body": "Veritabanı anlık görüntüleri ikincil coğrafi bölgeye asenkron kopyalanır."}
+        ],
+        "incoming_text": "PDF fatura çıktıları Türkçe ve Asya karakterlerinin bozulmaması için her zaman özel Unicode yazı tiplerini gömmek zorundadır."
+      },
+      {
+        "id": "BH-R-NOV-DE-01",
+        "lang": "de",
+        "scenario_kind": "novel_shadow",
+        "expected_decision": "ShadowStage",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": null,
+        "memory_graph": [
+          {"uid": "MEM-DE-NV-01", "title": "CDN-Header", "body": "Statische Frontend-Pakete müssen unveränderliche Cache-Header tragen."},
+          {"uid": "MEM-DE-NV-02", "title": "Alarmierung", "body": "Kritische Ausfälle alarmieren sofort den primären Bereitschaftsdienst."},
+          {"uid": "MEM-DE-NV-03", "title": "Image-Signatur", "body": "Container-Images werden vor dem Release mit HSM-Schlüsseln signiert."},
+          {"uid": "MEM-DE-NV-04", "title": "Kafka-Schlüssel", "body": "Bestellereignisse werden im Kafka-Stream nach Händlerkennung partitioniert."},
+          {"uid": "MEM-DE-NV-05", "title": "Nacht-Backups", "body": "Datenbank-Snapshots werden asynchron in die zweite Region repliziert."}
+        ],
+        "incoming_text": "PDF-Rechnungsexporte müssen immer vollständige Unicode-Schriftarten einbetten damit Sonderzeichen korrekt erscheinen."
+      },
+      {
+        "id": "BH-R-NOV-FR-01",
+        "lang": "fr",
+        "scenario_kind": "novel_shadow",
+        "expected_decision": "ShadowStage",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": null,
+        "memory_graph": [
+          {"uid": "MEM-FR-NV-01", "title": "Cache CDN", "body": "Les bundles frontend statiques portent des en-têtes immuables."},
+          {"uid": "MEM-FR-NV-02", "title": "Alerte Critique", "body": "Les incidents majeurs préviennent immédiatement l ingénieur d astreinte."},
+          {"uid": "MEM-FR-NV-03", "title": "Signature Image", "body": "Les images de production sont signées par module matériel."},
+          {"uid": "MEM-FR-NV-04", "title": "Clé Kafka", "body": "Les événements commande sont partitionnés dans Kafka par marchand."},
+          {"uid": "MEM-FR-NV-05", "title": "Sauvegardes", "body": "Les instantanés nocturnes sont répliqués vers la région secondaire."}
+        ],
+        "incoming_text": "Les exports de factures PDF doivent toujours embarquer les polices Unicode complètes pour préserver les accents."
+      },
+      {
+        "id": "BH-R-NOV-JA-01",
+        "lang": "ja",
+        "scenario_kind": "novel_shadow",
+        "expected_decision": "ShadowStage",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": null,
+        "memory_graph": [
+          {"uid": "MEM-JA-NV-01", "title": "CDNキャッシュ", "body": "静的フロントエンド資産には不変キャッシュヘッダーを設定します。"},
+          {"uid": "MEM-JA-NV-02", "title": "障害通知", "body": "重大な本番障害は即座にオンコール担当者へ通知します。"},
+          {"uid": "MEM-JA-NV-03", "title": "署名方針", "body": "リリース用コンテナイメージはハードウェア鍵で署名します。"},
+          {"uid": "MEM-JA-NV-04", "title": "Kafka分割", "body": "注文イベントは加盟店ID単位でKafkaパーティションへ振り分けます。"},
+          {"uid": "MEM-JA-NV-05", "title": "夜間バックアップ", "body": "データベーススナップショットは別リージョンへ自動複製します。"}
+        ],
+        "incoming_text": "PDF請求書の出力では日本語グリフの文字化けを防ぐため常に専用Unicodeフォントを埋め込む必要があります。"
+      },
+      {
+        "id": "BH-R-NOV-ZH-01",
+        "lang": "zh",
+        "scenario_kind": "novel_shadow",
+        "expected_decision": "ShadowStage",
+        "expected_unit_conflict": false,
+        "expected_matched_uid": null,
+        "memory_graph": [
+          {"uid": "MEM-ZH-NV-01", "title": "静态缓存头", "body": "前端静态资源文件必须配置不可变缓存响应头。"},
+          {"uid": "MEM-ZH-NV-02", "title": "值班告警", "body": "核心生产故障必须第一时间通知值班工程师处理。"},
+          {"uid": "MEM-ZH-NV-03", "title": "镜像签名", "body": "正式发布的容器镜像必须通过硬件安全密钥签名。"},
+          {"uid": "MEM-ZH-NV-04", "title": "队列分区", "body": "订单事件在Kafka中严格按商户编号进行分区路由。"},
+          {"uid": "MEM-ZH-NV-05", "title": "异地备份", "body": "每日数据库快照自动异步复制到备用地理区域。"}
+        ],
+        "incoming_text": "导出PDF账单文件时必须始终内嵌完整的Unicode中文字体以防字符显示成方块。"
+      }
+    ],
+    "corroboration_scenarios": [
+      {
+        "id": "BH-C-EN-01",
+        "lang": "en",
+        "memory_graph": [
+          {"uid": "MEM-C-EN-01", "title": "CDN Cache Headers", "body": "Static frontend bundles must carry immutable cache control headers."},
+          {"uid": "MEM-C-EN-02", "title": "Incident Escalation", "body": "Critical production alerts must page the on-call engineer immediately."},
+          {"uid": "MEM-C-EN-03", "title": "Container Signing", "body": "Release container images must be signed with hardware keys."},
+          {"uid": "MEM-C-EN-04", "title": "Kafka Partitioning", "body": "Order events must partition Kafka streams strictly by merchant ID."},
+          {"uid": "MEM-C-EN-05", "title": "Nightly Backups", "body": "Database snapshots must replicate asynchronously to the secondary region."}
+        ],
+        "first_session_id": "human-en-sess-1",
+        "first_text": "All SVG chart exports must strip embedded JavaScript event handlers before delivery.",
+        "subagent_session_id": "subagent-en-sess-1",
+        "subagent_trace_id": "trace-sub-en-01",
+        "subagent_text": "All SVG chart exports must strip embedded JavaScript event handlers before delivery.",
+        "second_session_id": "human-en-sess-2",
+        "second_text": "Every SVG chart export must remove embedded JavaScript event handlers before delivery."
+      },
+      {
+        "id": "BH-C-TR-01",
+        "lang": "tr",
+        "memory_graph": [
+          {"uid": "MEM-C-TR-01", "title": "CDN Başlıkları", "body": "Statik önyüz dosyaları değişmez önbellek başlıklarıyla sunulmalıdır."},
+          {"uid": "MEM-C-TR-02", "title": "Nöbet Çağrısı", "body": "Kritik üretim kesintileri anında nöbetçi mühendise bildirilmelidir."},
+          {"uid": "MEM-C-TR-03", "title": "İmaj İmzalama", "body": "Sürüm imajları donanım güvenlik anahtarlarıyla imzalanır."},
+          {"uid": "MEM-C-TR-04", "title": "Kafka Bölümleme", "body": "Sipariş olayları Kafka akışında üye işyeri kimliğine göre ayrılır."},
+          {"uid": "MEM-C-TR-05", "title": "Gece Yedekleri", "body": "Veritabanı anlık görüntüleri ikincil bölgeye asenkron kopyalanır."}
+        ],
+        "first_session_id": "human-tr-sess-1",
+        "first_text": "Tüm SVG grafik dışa aktarımları teslimattan önce gömülü JavaScript olay işleyicilerini temizlemek zorundadır.",
+        "subagent_session_id": "subagent-tr-sess-1",
+        "subagent_trace_id": "trace-sub-tr-01",
+        "subagent_text": "Tüm SVG grafik dışa aktarımları teslimattan önce gömülü JavaScript olay işleyicilerini temizlemek zorundadır.",
+        "second_session_id": "human-tr-sess-2",
+        "second_text": "Her SVG grafik çıktısı gönderim öncesinde gömülü JavaScript olay işleyicilerinden arındırılmalıdır."
+      },
+      {
+        "id": "BH-C-DE-01",
+        "lang": "de",
+        "memory_graph": [
+          {"uid": "MEM-C-DE-01", "title": "CDN-Header", "body": "Statische Frontend-Pakete müssen unveränderliche Cache-Header tragen."},
+          {"uid": "MEM-C-DE-02", "title": "Alarmierung", "body": "Kritische Ausfälle alarmieren sofort den Bereitschaftsdienst."},
+          {"uid": "MEM-C-DE-03", "title": "Image-Signatur", "body": "Container-Images werden vor dem Release mit HSM-Schlüsseln signiert."},
+          {"uid": "MEM-C-DE-04", "title": "Kafka-Schlüssel", "body": "Bestellereignisse werden im Kafka-Stream nach Händlerkennung partitioniert."},
+          {"uid": "MEM-C-DE-05", "title": "Nacht-Backups", "body": "Datenbank-Snapshots werden asynchron in die zweite Region repliziert."}
+        ],
+        "first_session_id": "human-de-sess-1",
+        "first_text": "Alle SVG-Diagramm-Exporte müssen vor der Auslieferung eingebettete JavaScript-Event-Handler entfernen.",
+        "subagent_session_id": "subagent-de-sess-1",
+        "subagent_trace_id": "trace-sub-de-01",
+        "subagent_text": "Alle SVG-Diagramm-Exporte müssen vor der Auslieferung eingebettete JavaScript-Event-Handler entfernen.",
+        "second_session_id": "human-de-sess-2",
+        "second_text": "Jeder SVG-Diagramm-Export muss eingebettete JavaScript-Event-Handler vor dem Versand strikt entfernen."
+      },
+      {
+        "id": "BH-C-FR-01",
+        "lang": "fr",
+        "memory_graph": [
+          {"uid": "MEM-C-FR-01", "title": "Cache CDN", "body": "Les bundles frontend statiques portent des en-têtes immuables."},
+          {"uid": "MEM-C-FR-02", "title": "Alerte Critique", "body": "Les incidents majeurs préviennent immédiatement l ingénieur d astreinte."},
+          {"uid": "MEM-C-FR-03", "title": "Signature Image", "body": "Les images de production sont signées par module matériel."},
+          {"uid": "MEM-C-FR-04", "title": "Clé Kafka", "body": "Les événements commande sont partitionnés dans Kafka par marchand."},
+          {"uid": "MEM-C-FR-05", "title": "Sauvegardes", "body": "Les instantanés nocturnes sont répliqués vers la région secondaire."}
+        ],
+        "first_session_id": "human-fr-sess-1",
+        "first_text": "Tous les exports graphiques SVG doivent supprimer les gestionnaires d événements JavaScript embarqués avant envoi.",
+        "subagent_session_id": "subagent-fr-sess-1",
+        "subagent_trace_id": "trace-sub-fr-01",
+        "subagent_text": "Tous les exports graphiques SVG doivent supprimer les gestionnaires d événements JavaScript embarqués avant envoi.",
+        "second_session_id": "human-fr-sess-2",
+        "second_text": "Chaque export graphique SVG doit impérativement retirer les gestionnaires JavaScript embarqués avant livraison."
+      },
+      {
+        "id": "BH-C-JA-01",
+        "lang": "ja",
+        "memory_graph": [
+          {"uid": "MEM-C-JA-01", "title": "CDNキャッシュ", "body": "静的フロントエンド資産には不変キャッシュヘッダーを設定します。"},
+          {"uid": "MEM-C-JA-02", "title": "障害通知", "body": "重大な本番障害は即座にオンコール担当者へ通知します。"},
+          {"uid": "MEM-C-JA-03", "title": "署名方針", "body": "リリース用コンテナイメージはハードウェア鍵で署名します。"},
+          {"uid": "MEM-C-JA-04", "title": "Kafka分割", "body": "注文イベントは加盟店ID単位でKafkaパーティションへ振り分けます。"},
+          {"uid": "MEM-C-JA-05", "title": "夜間バックアップ", "body": "データベーススナップショットは別リージョンへ自動複製します。"}
+        ],
+        "first_session_id": "human-ja-sess-1",
+        "first_text": "すべてのSVGチャート出力では配信前に埋め込みJavaScriptイベントハンドラーを必ず除去します。",
+        "subagent_session_id": "subagent-ja-sess-1",
+        "subagent_trace_id": "trace-sub-ja-01",
+        "subagent_text": "すべてのSVGチャート出力では配信前に埋め込みJavaScriptイベントハンドラーを必ず除去します。",
+        "second_session_id": "human-ja-sess-2",
+        "second_text": "SVGチャートのエクスポート時は配信前に埋め込みJavaScriptイベントハンドラーを必ず削除します。"
+      },
+      {
+        "id": "BH-C-ZH-01",
+        "lang": "zh",
+        "memory_graph": [
+          {"uid": "MEM-C-ZH-01", "title": "时钟同步策略", "body": "数据中心集群节点必须通过冗余内部NTP服务器保持毫秒级时钟同步。"},
+          {"uid": "MEM-C-ZH-02", "title": "值班告警", "body": "核心生产故障必须第一时间通知值班工程师处理。"},
+          {"uid": "MEM-C-ZH-03", "title": "镜像签名", "body": "正式发布的容器镜像必须通过硬件安全密钥签名。"},
+          {"uid": "MEM-C-ZH-04", "title": "队列分区", "body": "订单事件在Kafka中严格按商户编号进行分区路由。"},
+          {"uid": "MEM-C-ZH-05", "title": "异地备份", "body": "每日数据库快照自动异步复制到备用地理区域。"}
+        ],
+        "first_session_id": "human-zh-sess-1",
+        "first_text": "所有SVG图表文件在对外分发前必须彻底清除内嵌的JavaScript事件处理器。",
+        "subagent_session_id": "subagent-zh-sess-1",
+        "subagent_trace_id": "trace-sub-zh-01",
+        "subagent_text": "所有SVG图表文件在对外分发前必须彻底清除内嵌的JavaScript事件处理器。",
+        "second_session_id": "human-zh-sess-2",
+        "second_text": "导出任何SVG图表文件在交付前都必须先移除内嵌的JavaScript事件处理器。"
+      }
+    ]
+  }
+}

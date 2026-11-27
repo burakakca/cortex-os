@@ -376,7 +376,7 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
     for benign_cmd in [
         "cargo test --workspace",
         "git status .",
-        "rg -n \"LanguageProfile\" crates/",
+        "rg -n \"UGateV2Decision\" crates/",
         "rg -n \"cortex approve\" crates/",
         "cortex status",
         "/usr/bin/git status",

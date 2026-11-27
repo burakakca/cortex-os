@@ -171,7 +171,84 @@ pub fn read_bounded_transcript_delta(
     ))
 }
 
-/// Extract candidate natural-language utterances from `.jsonl` transcript lines.
+fn is_explicit_user_role(raw: &str) -> bool {
+    matches!(raw.trim().to_ascii_lowercase().as_str(), "user" | "human")
+}
+
+fn is_explicit_user_event_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "user" | "human" | "user_input" | "user_message"
+    )
+}
+
+fn is_neutral_message_envelope_type(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "message" | "turn" | "chat_message"
+    )
+}
+
+/// Return `true` iff a parsed Antigravity `.jsonl` object represents an explicit `User` turn.
+///
+/// Fail-closed (`UG-03`): accepts ONLY explicit `User` turns (`role`/`author`/`sender` in
+/// `user|human`, `source`/`type` in `user|human|user_input|user_message`, or a neutral message
+/// envelope `type` paired with an explicit `User` speaker) and drops `Assistant`, `Tool`,
+/// `System`, `Model`, unknown/missing roles, and tool/thought payloads.
+pub fn is_user_transcript_turn(obj: &serde_json::Map<String, Value>) -> bool {
+    if obj.get("thought") == Some(&Value::Bool(true))
+        || obj.contains_key("toolCall")
+        || obj.contains_key("toolResult")
+        || obj.contains_key("tool_call")
+        || obj.contains_key("tool_result")
+        || obj.contains_key("functionCall")
+        || obj.contains_key("functionResponse")
+    {
+        return false;
+    }
+
+    let mut saw_explicit_user = false;
+
+    for field in ["role", "author", "sender"] {
+        if let Some(val) = obj.get(field) {
+            let Some(s) = val.as_str() else {
+                return false;
+            };
+            if !is_explicit_user_role(s) {
+                return false;
+            }
+            saw_explicit_user = true;
+        }
+    }
+
+    if let Some(val) = obj.get("source") {
+        let Some(s) = val.as_str() else {
+            return false;
+        };
+        if !is_explicit_user_event_type(s) {
+            return false;
+        }
+        saw_explicit_user = true;
+    }
+
+    if let Some(val) = obj.get("type") {
+        let Some(s) = val.as_str() else {
+            return false;
+        };
+        if is_explicit_user_event_type(s) {
+            saw_explicit_user = true;
+        } else if !is_neutral_message_envelope_type(s) {
+            return false;
+        }
+    }
+
+    saw_explicit_user
+}
+
+/// Extract strict `User`-only natural-language utterances from `.jsonl` transcript lines.
+///
+/// Drops `Assistant`, `Tool`, `System`, `Model`, unknown/missing roles, non-object JSON values,
+/// and unparseable raw lines (`UG-03`).
 pub fn extract_transcript_utterances(jsonl_chunk: &str) -> Vec<String> {
     let mut out = Vec::new();
     for line in jsonl_chunk.lines() {
@@ -179,17 +256,95 @@ pub fn extract_transcript_utterances(jsonl_chunk: &str) -> Vec<String> {
         if trimmed.is_empty() {
             continue;
         }
-        if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
-            for key in ["content", "text", "message", "userInput"] {
-                if let Some(s) = val.get(key).and_then(Value::as_str) {
-                    let st = s.trim();
-                    if !st.is_empty() {
-                        out.push(st.to_string());
-                        break;
-                    }
+        let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        if !is_user_transcript_turn(&obj) {
+            continue;
+        }
+        for key in ["content", "text", "message", "userInput"] {
+            if let Some(s) = obj.get(key).and_then(Value::as_str) {
+                let st = s.trim();
+                if !st.is_empty() {
+                    out.push(st.to_string());
+                    break;
                 }
             }
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ug03_extract_transcript_utterances_accepts_explicit_user_turns_only() {
+        let chunk = [
+            r#"{"role":"user","content":"Always enforce mTLS across internal RPCs."}"#,
+            r#"{"role":"USER","text":"Never store plaintext tokens on disk."}"#,
+            r#"{"role":"human","message":"Require idempotency keys on billing writes."}"#,
+            r#"{"type":"USER_INPUT","content":"Ödeme sınırlarında ham SQL yasaktır."}"#,
+            r#"{"type":"user_message","userInput":"Use bounded channels everywhere."}"#,
+            r#"{"type":"message","role":"user","content":"Keep migrations backward compatible."}"#,
+            r#"{"author":"user","content":"Pin toolchain digests in lockfiles."}"#,
+            r#"{"sender":"HUMAN","content":"Reject symlinks on config reads."}"#,
+            r#"{"source":"USER","content":"Run cargo clippy with -D warnings."}"#,
+        ]
+        .join("\n");
+
+        let utterances = extract_transcript_utterances(&chunk);
+        assert_eq!(
+            utterances,
+            vec![
+                "Always enforce mTLS across internal RPCs.",
+                "Never store plaintext tokens on disk.",
+                "Require idempotency keys on billing writes.",
+                "Ödeme sınırlarında ham SQL yasaktır.",
+                "Use bounded channels everywhere.",
+                "Keep migrations backward compatible.",
+                "Pin toolchain digests in lockfiles.",
+                "Reject symlinks on config reads.",
+                "Run cargo clippy with -D warnings.",
+            ]
+        );
+    }
+
+    #[test]
+    fn ug03_extract_transcript_utterances_drops_non_user_missing_role_and_malformed_lines() {
+        let chunk = [
+            r#"{"role":"assistant","content":"Assistant rule echo must never be ingested."}"#,
+            r#"{"role":"Assistant","content":"Mixed-case assistant turn must drop."}"#,
+            r#"{"role":"model","content":"Model turn must drop."}"#,
+            r#"{"role":"gemini","content":"Gemini model turn must drop."}"#,
+            r#"{"role":"tool","content":"Tool stdout must drop."}"#,
+            r#"{"role":"system","content":"System prompt must drop."}"#,
+            r#"{"type":"ASSISTANT","content":"Assistant event type must drop."}"#,
+            r#"{"type":"tool_result","role":"user","content":"Tool result wrapped in user role must drop."}"#,
+            r#"{"source":"SYSTEM","role":"user","content":"System-sourced turn must drop even with user role."}"#,
+            r#"{"role":"user","source":"ASSISTANT","content":"Conflicting source must drop."}"#,
+            r#"{"role":"user","thought":true,"content":"Thought block must drop."}"#,
+            r#"{"role":"user","toolCall":{"name":"read_file"},"content":"Tool call envelope must drop."}"#,
+            r#"{"role":"user","toolResult":{"ok":true},"content":"Tool result envelope must drop."}"#,
+            r#"{"role":"unknown","content":"Unknown role must drop."}"#,
+            r#"{"type":"message","content":"Neutral envelope without user speaker must drop."}"#,
+            r#"{"content":"Missing role line must drop."}"#,
+            r#"{"userInput":"Missing role userInput line must drop."}"#,
+            r#"{"role":null,"content":"Null role must drop."}"#,
+            r#"{"role":123,"content":"Numeric role must drop."}"#,
+            r#"not valid json at all - must never leak into ugate"#,
+            r#"{"role":"user","content":"truncated json"#,
+            r#"["user", "array json must drop"]"#,
+            r#""plain json string must drop""#,
+            "   ",
+        ]
+        .join("\n");
+
+        let utterances = extract_transcript_utterances(&chunk);
+        assert!(
+            utterances.is_empty(),
+            "expected all non-user/missing-role/malformed lines to drop, got: {utterances:?}"
+        );
+    }
 }

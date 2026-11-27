@@ -18,17 +18,62 @@ use crate::commands::common::{open_local_cli_engine, resolve_workspace_or_cwd};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
+use crate::tui::sanitize_terminal_text;
 use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_namespace_and_uid};
-use cortex_core::{IndexedNode, MaintainersRegistry, Sensitivity};
+use cortex_core::db::apply_promotion_outcome_to_rcu;
+use cortex_core::{MaintainersRegistry, RelatedRuleCandidate, Sensitivity};
 use serde_json::json;
 use std::process::ExitCode;
 
 const CANONICAL_LOCAL_TTY_REVIEWER: &str = "local_human_tty";
 
+pub(crate) fn format_approve_supersedes_context(
+    supersedes_uid: Option<&str>,
+    related_candidates_json: Option<&str>,
+) -> Vec<String> {
+    let mut lines = Vec::new();
+    if let Some(sup) = supersedes_uid.map(str::trim).filter(|s| !s.is_empty()) {
+        lines.push(format!("  supersedes: {}", sanitize_terminal_text(sup)));
+    }
+    if let Some(raw) = related_candidates_json
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Ok(candidates) = serde_json::from_str::<Vec<RelatedRuleCandidate>>(raw) {
+            if !candidates.is_empty() {
+                lines.push("  related verified rules:".to_string());
+                for c in candidates {
+                    lines.push(format!(
+                        "    - {} (cos={:.2}): {}",
+                        sanitize_terminal_text(&c.uid),
+                        c.cosine,
+                        sanitize_terminal_text(&c.title),
+                    ));
+                }
+            }
+        } else {
+            lines.push(format!(
+                "  related_candidates_json: {}",
+                sanitize_terminal_text(raw)
+            ));
+        }
+    }
+    lines
+}
+
 pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<usize>) -> ExitCode {
+    let tty_target = match args
+        .supersede
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(sup) => format!("{} (supersede={sup})", args.mutation_id),
+        None => args.mutation_id.clone(),
+    };
     let verified_channel = match verify_human_tty_presence_for_db(
         "cortex approve",
-        &args.mutation_id,
+        &tty_target,
         args.db.as_deref(),
         false,
     ) {
@@ -43,6 +88,18 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
         eprintln!("cortex approve: `--quorum` must be >= 1");
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
+
+    let supersedes_override = match args.supersede.as_deref() {
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                eprintln!("cortex approve: `--supersede` must not be empty");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+            Some(trimmed.to_string())
+        }
+        None => None,
+    };
 
     let reviewer_trimmed = args.reviewer.trim();
     if reviewer_trimmed.is_empty() {
@@ -238,6 +295,14 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
         )
     });
 
+    let effective_supersedes = supersedes_override.as_deref().or_else(|| {
+        pre_row
+            .supersedes_uid
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    });
+
     let mut conn = match engine.cortex_pool().acquire() {
         Ok(c) => c,
         Err(e) => {
@@ -253,6 +318,7 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             effective_reviewer: &effective_reviewer,
             approval_channel: &approval_channel,
             sig_to_store: sig_to_store.as_deref(),
+            supersedes_override: supersedes_override.as_deref(),
             target_sens,
             quorum_floor,
             trust_utc: &trust_utc,
@@ -281,6 +347,7 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                     "required_quorum": required_quorum,
                     "missing_roles": missing_roles,
                     "verification_channel": approval_channel,
+                    "supersedes_uid": effective_supersedes,
                 }),
                 &trust_utc,
             ) {
@@ -300,22 +367,31 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                         "required_quorum": required_quorum,
                         "missing_roles": missing_roles,
                         "verification_channel": approval_channel,
+                        "supersedes_uid": effective_supersedes,
                     })
                 );
-            } else if missing_roles.is_empty() {
-                println!(
-                    "cortex approve: quorum_pending for {} ({}) -> approvals={}/{}",
-                    args.mutation_id, pre_row.target_uid, approvals, required_quorum
-                );
             } else {
-                println!(
-                    "cortex approve: quorum_pending for {} ({}) -> approvals={}/{} (missing_roles={})",
-                    args.mutation_id,
-                    pre_row.target_uid,
-                    approvals,
-                    required_quorum,
-                    missing_roles.join(",")
-                );
+                if missing_roles.is_empty() {
+                    println!(
+                        "cortex approve: quorum_pending for {} ({}) -> approvals={}/{}",
+                        args.mutation_id, pre_row.target_uid, approvals, required_quorum
+                    );
+                } else {
+                    println!(
+                        "cortex approve: quorum_pending for {} ({}) -> approvals={}/{} (missing_roles={})",
+                        args.mutation_id,
+                        pre_row.target_uid,
+                        approvals,
+                        required_quorum,
+                        missing_roles.join(",")
+                    );
+                }
+                for line in format_approve_supersedes_context(
+                    effective_supersedes,
+                    pre_row.related_candidates_json.as_deref(),
+                ) {
+                    println!("{line}");
+                }
             }
             ExitCode::from(EXIT_OK)
         }
@@ -323,19 +399,21 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             approvals,
             required_quorum,
             node: rec,
+            promotion_outcome,
             apply_ts,
             idempotent_replay,
         }) => {
             let events_db = resolve_events_db_path_for_conn(&conn);
             match pre_row.requested_action.as_str() {
                 "PROMOTE_TEACH_RULE" => {
-                    let vec = engine.embedder().embed_passage(&rec.title, &rec.body);
-                    let _ = engine.rcu().upsert_node(
-                        Some(&conn),
-                        IndexedNode::from_record(&rec),
-                        vec,
-                        &apply_ts,
-                    );
+                    if let Some(ref po) = promotion_outcome {
+                        let _ = apply_promotion_outcome_to_rcu(
+                            Some(&conn),
+                            engine.rcu(),
+                            engine.embedder().as_ref(),
+                            po,
+                        );
+                    }
                 }
                 "DEPRECATE" | "ARCHIVE" => {
                     let _ = engine.rcu().mark_deprecated_in_namespace(
@@ -351,6 +429,15 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             }
             drop(conn);
             let _ = engine.persist_snapshot();
+            let superseded_uid = promotion_outcome
+                .as_ref()
+                .and_then(|po| po.superseded_node.as_ref())
+                .map(|n| n.uid.as_str());
+            let supersedes_edge_id = promotion_outcome
+                .as_ref()
+                .and_then(|po| po.supersedes_edge.as_ref())
+                .map(|e| e.edge_id.as_str());
+            let recorded_supersedes = superseded_uid.or(effective_supersedes);
             if !idempotent_replay
                 && let Err(e) = append_governance_audit_entry(
                     events_db.as_deref(),
@@ -367,6 +454,8 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                         "sensitivity": rec.sensitivity.as_str(),
                         "stage_status": rec.stage_status.as_str(),
                         "verification_channel": approval_channel,
+                        "supersedes_uid": recorded_supersedes,
+                        "supersedes_edge_id": supersedes_edge_id,
                     }),
                     &apply_ts,
                 )
@@ -389,20 +478,32 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
                         "sensitivity": rec.sensitivity.as_str(),
                         "stage_status": rec.stage_status.as_str(),
                         "verification_channel": approval_channel,
+                        "supersedes_uid": recorded_supersedes,
+                        "supersedes_edge_id": supersedes_edge_id,
                         "idempotent": idempotent_replay,
                     })
                 );
             } else {
+                let sup_suffix = recorded_supersedes
+                    .map(|s| format!(", supersedes={}", sanitize_terminal_text(s)))
+                    .unwrap_or_default();
                 println!(
-                    "cortex approve: {} applied on {} -> epistemic={}, sensitivity={}, stage={} (approvals={}/{})",
+                    "cortex approve: {} applied on {} -> epistemic={}, sensitivity={}, stage={}{} (approvals={}/{})",
                     pre_row.requested_action,
                     rec.uid,
                     rec.epistemic_status.as_str(),
                     rec.sensitivity.as_str(),
                     rec.stage_status.as_str(),
+                    sup_suffix,
                     approvals,
                     required_quorum
                 );
+                for line in format_approve_supersedes_context(
+                    recorded_supersedes,
+                    pre_row.related_candidates_json.as_deref(),
+                ) {
+                    println!("{line}");
+                }
             }
             ExitCode::from(EXIT_OK)
         }
@@ -410,5 +511,25 @@ pub fn run_approve_cli_with_quorum(args: ApproveArgs, quorum_override: Option<us
             eprintln!("cortex approve failed: {msg}");
             code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_approve_supersedes_context;
+
+    #[test]
+    fn format_approve_supersedes_context_renders_supersedes_and_sanitized_candidates() {
+        let raw = r#"[{"uid":"RULE-OLD","title":"Use 5s \u001b[31mtimeout\u001b[0m","cosine":0.91}]"#;
+        let lines = format_approve_supersedes_context(Some("RULE-OLD"), Some(raw));
+        assert!(lines.iter().any(|l| l.contains("supersedes: RULE-OLD")));
+        assert!(lines.iter().any(|l| l.contains("related verified rules:")));
+        assert!(
+            lines
+                .iter()
+                .any(|l| l.contains("RULE-OLD (cos=0.91): Use 5s timeout") && !l.contains('\x1b')),
+            "must sanitize ANSI escapes: {lines:?}"
+        );
+        assert!(format_approve_supersedes_context(None, None).is_empty());
     }
 }

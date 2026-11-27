@@ -1108,7 +1108,7 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
     for ok_cmd in [
         "cargo test --workspace",
         "git status .",
-        "rg -n \"LanguageProfile\" crates/",
+        "rg -n \"UGateV2Decision\" crates/",
         "/usr/bin/git status",
         "python3 -c \"print(1 + 2)\"",
     ] {
@@ -1372,6 +1372,11 @@ fn sprint2_eval_cli_passes_locked_ugate_240_and_recall_220_corpora() {
     assert_eq!(report["recall"]["provisional_leakage"].as_f64().unwrap(), 0.0);
     assert_eq!(report["recall"]["egress_leakage"].as_f64().unwrap(), 0.0);
     assert_eq!(report["recall"]["bola_leakage"].as_f64().unwrap(), 0.0);
+    assert_eq!(report["ugate_v2"]["passed"], true);
+    assert_eq!(report["ugate_v2"]["gate_profile"], "offline_smoke");
+    assert_eq!(report["ugate_v2"]["splits_disjoint"], true);
+    assert_eq!(report["ugate_v2"]["offline_fail_closed_verified"], true);
+    assert_eq!(report["ugate_v2"]["zero_leakage_verified"], true);
 }
 
 #[test]
@@ -1459,9 +1464,9 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
     let tpath = tdir.join("live80k.jsonl");
     let mut exact_80k = String::with_capacity(80_000);
     for idx in 0..800usize {
-        // Construct a unique normative utterance per line padded to exactly 100 ASCII bytes (including `\n`).
+        // Construct a unique normative User utterance per line padded to exactly 100 ASCII bytes (including `\n`).
         let base = format!(
-            "{{\"content\":\"Billing policy rule #{idx:03} mandates strict mTLS verification\"}}"
+            "{{\"role\":\"user\",\"content\":\"Billing policy rule #{idx:03} mandates strict mTLS verification\"}}"
         );
         assert!(base.len() < 99);
         let pad_spaces = 99 - base.len();
@@ -1518,7 +1523,21 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
                 |r| r.get(0),
             )
             .unwrap();
-        assert_eq!(outbox1, 655, "Turn 1 must enqueue exact 655 utterances");
+        assert_eq!(
+            outbox1, 0,
+            "ADR-0008 §3 / ADR-0009 §4: passive Stop-hook must write 0 outbox_queue rows"
+        );
+        let shadow1: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM shadow_rule_candidates WHERE namespace = ?1",
+                rusqlite::params![bound_ns],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            shadow1, 0,
+            "ADR-0008 §3: non-neural daemon embedder must fail closed (0 shadow writes)"
+        );
     }
 
     // Turn 2: Run `cortex hook-agy stop --socket <sock_path>` (`continuationActive: true`).
@@ -1568,15 +1587,29 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
             )
             .unwrap();
         assert_eq!(
-            outbox2, 800,
-            "Turn 2 must ingest ONLY remaining 145 lines (total 800, zero duplicates)"
+            outbox2, 0,
+            "ADR-0009 §4: passive Stop-hook must never write to dormant outbox_queue"
+        );
+        let shadow2: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM shadow_rule_candidates WHERE namespace = ?1",
+                rusqlite::params![bound_ns],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            shadow2, 0,
+            "ADR-0008 §3: non-neural daemon embedder must keep passive shadow buffer at 0"
         );
     }
 
     // Server-side & CLI unverified `IngestTranscript` rejection checks (`[SMITH-S2-02]`):
     let outside_jsonl = tmp.path().join("forged.jsonl");
-    fs::write(&outside_jsonl, "{\"content\":\"Forged policy injection must fail.\"}\n")
-        .expect("write forged jsonl");
+    fs::write(
+        &outside_jsonl,
+        "{\"role\":\"user\",\"content\":\"Forged policy injection must fail.\"}\n",
+    )
+    .expect("write forged jsonl");
     let forged_res = Command::new(cortex_bin())
         .env("HOME", &fake_home)
         .args([
@@ -1603,9 +1636,6 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
         &cortex_cli::ipc::IngestTranscriptRequest {
             conversation_id: "forged-conv".to_string(),
             transcript_path: outside_jsonl.to_string_lossy().into_owned(),
-            delta_text: "{\"content\":\"Payment policy forged via raw UDS.\"}".to_string(),
-            new_byte_offset: 4096,
-            content_prefix_blake3: String::new(),
             namespace: None,
         },
     );
@@ -1619,4 +1649,157 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
 
     shutdown_flag.store(true, Ordering::SeqCst);
     server_thread.join().expect("join UDS server");
+}
+
+#[test]
+fn ug11_cli_deprecated_lang_flag_warns_on_stderr_and_succeeds_for_ingest_hook_and_orchestrate() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("cx-ug11-cli-lang-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&base);
+    let repo = base.join("repo");
+    let ch = base.join("cortex-home");
+    let bin_dir = base.join("bin");
+    fs::create_dir_all(&ch).expect("mkdir ch");
+    fs::create_dir_all(&bin_dir).expect("mkdir bin");
+    init_git_repo(&repo);
+    let db_path = base.join("cortex.sqlite");
+
+    // 1. `cortex ingest-hook` WITHOUT `--lang`: succeeds cleanly with zero deprecation warning.
+    let ih_omitted = Command::new(cortex_bin())
+        .env("CORTEX_HOME", &ch)
+        .args([
+            "ingest-hook",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--text",
+            "All services must enforce strict request timeouts.",
+            "--json",
+        ])
+        .output()
+        .expect("run ingest-hook without --lang");
+    assert!(
+        ih_omitted.status.success(),
+        "ingest-hook without --lang failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ih_omitted.stdout),
+        String::from_utf8_lossy(&ih_omitted.stderr)
+    );
+    let ih_omitted_stderr = String::from_utf8_lossy(&ih_omitted.stderr);
+    assert!(
+        !ih_omitted_stderr.contains("deprecated") && !ih_omitted_stderr.contains("--lang"),
+        "omitted --lang must not emit deprecation warning, got stderr: {ih_omitted_stderr}"
+    );
+    let _: Value = serde_json::from_slice(&ih_omitted.stdout).expect("valid ingest-hook json");
+
+    // 2. `cortex ingest-hook` WITH `--lang tr`: still parses & succeeds, emits stderr deprecation warning.
+    let ih_explicit = Command::new(cortex_bin())
+        .env("CORTEX_HOME", &ch)
+        .args([
+            "ingest-hook",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--text",
+            "All services must enforce strict request timeouts.",
+            "--lang",
+            "tr",
+            "--json",
+        ])
+        .output()
+        .expect("run ingest-hook with --lang");
+    assert!(
+        ih_explicit.status.success(),
+        "ingest-hook with --lang failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&ih_explicit.stdout),
+        String::from_utf8_lossy(&ih_explicit.stderr)
+    );
+    let ih_explicit_stderr = String::from_utf8_lossy(&ih_explicit.stderr);
+    assert!(
+        ih_explicit_stderr.contains("ingest-hook --lang tr")
+            && ih_explicit_stderr.contains("deprecated")
+            && ih_explicit_stderr.contains("v3.9.0")
+            && ih_explicit_stderr.contains("v4.0.0"),
+        "expected ingest-hook --lang deprecation warning on stderr, got: {ih_explicit_stderr}"
+    );
+    let _: Value = serde_json::from_slice(&ih_explicit.stdout).expect("valid ingest-hook json");
+
+    // 3. `cortex orchestrate` WITHOUT `--lang` vs WITH `--lang en`.
+    let mock_srt = bin_dir.join("mock-srt");
+    fs::write(&mock_srt, "#!/bin/sh\nset -eu\nshift 2\nexec \"$@\"\n").expect("write mock-srt");
+    fs::set_permissions(&mock_srt, fs::Permissions::from_mode(0o755)).expect("chmod mock-srt");
+
+    let orch_omitted = Command::new(cortex_bin())
+        .args([
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            ch.to_str().unwrap(),
+            "--cmd",
+            "true",
+            "--json",
+        ])
+        .output()
+        .expect("run orchestrate without --lang");
+    assert!(
+        orch_omitted.status.success(),
+        "orchestrate without --lang failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&orch_omitted.stdout),
+        String::from_utf8_lossy(&orch_omitted.stderr)
+    );
+    let orch_omitted_stderr = String::from_utf8_lossy(&orch_omitted.stderr);
+    assert!(
+        !orch_omitted_stderr.contains("deprecated") && !orch_omitted_stderr.contains("--lang"),
+        "omitted orchestrate --lang must not emit warning, got stderr: {orch_omitted_stderr}"
+    );
+    let orch_omitted_json: Value =
+        serde_json::from_slice(&orch_omitted.stdout).expect("valid orchestrate json");
+    assert_eq!(orch_omitted_json["state"], "VERIFIED_READY");
+
+    let orch_explicit = Command::new(cortex_bin())
+        .args([
+            "orchestrate",
+            "--runner",
+            "srt",
+            "--srt-bin",
+            mock_srt.to_str().unwrap(),
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            ch.to_str().unwrap(),
+            "--cmd",
+            "true",
+            "--lang",
+            "en",
+            "--json",
+        ])
+        .output()
+        .expect("run orchestrate with --lang");
+    assert!(
+        orch_explicit.status.success(),
+        "orchestrate with --lang failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&orch_explicit.stdout),
+        String::from_utf8_lossy(&orch_explicit.stderr)
+    );
+    let orch_explicit_stderr = String::from_utf8_lossy(&orch_explicit.stderr);
+    assert!(
+        orch_explicit_stderr.contains("orchestrate --lang en")
+            && orch_explicit_stderr.contains("deprecated")
+            && orch_explicit_stderr.contains("v3.9.0")
+            && orch_explicit_stderr.contains("v4.0.0"),
+        "expected orchestrate --lang deprecation warning on stderr, got: {orch_explicit_stderr}"
+    );
+    let orch_explicit_json: Value =
+        serde_json::from_slice(&orch_explicit.stdout).expect("valid orchestrate json");
+    assert_eq!(orch_explicit_json["state"], "VERIFIED_READY");
+
+    let _ = fs::remove_dir_all(&base);
 }

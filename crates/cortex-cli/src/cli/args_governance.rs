@@ -108,6 +108,9 @@ pub struct ApproveArgs {
     /// Target sensitivity when promoting `PROMOTE_TEACH_RULE` (`local_only` default, `shareable`, or `public`).
     #[arg(long, default_value = "local_only")]
     pub sensitivity: String,
+    /// Optional active `HUMAN_VERIFIED` rule UID in the same namespace to supersede atomically (`ADR-0009`).
+    #[arg(long)]
+    pub supersede: Option<String>,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     #[arg(long)]
@@ -472,12 +475,12 @@ pub struct FeedbackArgs {
 
 #[derive(Debug, Clone, Args)]
 pub struct IngestHookArgs {
-    /// Single candidate utterance text to evaluate via `LanguageProfile` Step 0 + U-Gate.
+    /// Single candidate utterance text to evaluate via U-Gate.
     #[arg(long)]
     pub text: Option<String>,
-    /// BCP-47 language tag (`tr`, `en`, or fallback ISO code).
-    #[arg(long, default_value = "tr")]
-    pub lang: String,
+    /// [DEPRECATED in v3.9.0; scheduled for removal in v4.0.0] Ignored language hint (U-Gate is language-agnostic).
+    #[arg(long)]
+    pub lang: Option<String>,
     /// Read-only `.md` decision file to ingest without modifying the working-tree file.
     #[arg(long)]
     pub md: Option<PathBuf>,

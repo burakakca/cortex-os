@@ -8,9 +8,9 @@ use super::{
     MAX_POLICY_CACHE_WORKSPACES,
 };
 use crate::ipc::{
-    IngestTranscriptRequest, IngestTranscriptResponse, RunScipRequest, RunScipResponse,
-    SocraticRequest, SocraticResponse, SteelmanRequest, SteelmanResponse, TeachRuleRequest,
-    TeachRuleResponse,
+    IngestTranscriptRequest, IngestTranscriptResponse, RelatedRuleCandidateDto, RunScipRequest,
+    RunScipResponse, SocraticRequest, SocraticResponse, SteelmanRequest, SteelmanResponse,
+    TeachRuleRequest, TeachRuleResponse,
 };
 use crate::scip_runner::{
     materialize_trusted_sandbox_assets, run_full_scip_pipeline, ScipPipelineContext,
@@ -21,9 +21,9 @@ use cortex_core::{
     execute_socratic_explain, execute_steelman_challenge, load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
     CortexPack, EventsStore, IngestOrigin, PersonalProfile, Reversibility, Sensitivity,
-    SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest,
-    TeachRuleRequest as CoreTeachRuleRequest, UGateRoute, DEFAULT_EVENTS_RETENTION_DAYS,
-    DEFAULT_STEELMAN_SCIP_DEADLINE, POLICY_LOCK_FILENAME,
+    SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest, TeachRuleError,
+    TeachRuleOptions, TeachRuleRequest as CoreTeachRuleRequest,
+    DEFAULT_EVENTS_RETENTION_DAYS, DEFAULT_STEELMAN_SCIP_DEADLINE, POLICY_LOCK_FILENAME,
 };
 use std::fs;
 use std::io;
@@ -415,29 +415,67 @@ impl CortexCoreBackend {
         origin_trace_id: Option<&str>,
         req: &TeachRuleRequest,
     ) -> Result<TeachRuleResponse, String> {
-        let rev = req
-            .reversibility
-            .parse::<Reversibility>()
-            .unwrap_or(Reversibility::TwoWayDoor);
-        let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
-        let core_req = CoreTeachRuleRequest {
-            uid_opt: None,
-            title: &req.title,
-            body: &req.body,
-            reversibility: rev,
-            namespace: authorized_namespace,
-            actor: "mcp_teach_rule",
-            origin_trace_id,
-            now_iso: &now_iso,
-        };
-        let res = self.engine.teach_rule(&core_req).map_err(|e| e.to_string())?;
-        Ok(TeachRuleResponse {
-            staged_uid: res.node.uid,
-            mutation_id: res.mutation_id,
-            epistemic_status: res.node.epistemic_status.as_str().to_string(),
-            sensitivity: res.node.sensitivity.as_str().to_string(),
-            requested_action: "PROMOTE_TEACH_RULE".to_string(),
-            draft_rule_path: None,
+        run_blocking_safe(|| {
+            self.sync_external_sqlite_wal()?;
+            let rev = req
+                .reversibility
+                .parse::<Reversibility>()
+                .map_err(|e| format!("INVALID_PARAMS: invalid reversibility: {e}"))?;
+            let now_iso = self
+                .now_iso_override
+                .clone()
+                .unwrap_or_else(monotonic_iso8601_utc);
+            let core_req = CoreTeachRuleRequest {
+                uid_opt: None,
+                title: &req.title,
+                body: &req.body,
+                reversibility: rev,
+                namespace: authorized_namespace,
+                actor: "mcp_teach_rule",
+                origin_trace_id,
+                now_iso: &now_iso,
+            };
+            let opts = TeachRuleOptions {
+                supersedes_uid: req.supersedes_uid.as_deref(),
+                polarity_hint: req.polarity_hint.as_deref(),
+            };
+            let res = self
+                .engine
+                .teach_rule_with_options(&core_req, &opts)
+                .map_err(|e| match e {
+                    TeachRuleError::PermissionDenied(msg) => format!("PermissionDenied: {msg}"),
+                    TeachRuleError::InvalidInput(msg) => format!("INVALID_PARAMS: {msg}"),
+                    TeachRuleError::Storage(err) => format!("StorageError: {err}"),
+                    TeachRuleError::Io(err) => format!("IoError: {err}"),
+                })?;
+            let snap = self.engine.rcu().load_snapshot();
+            let related_candidates = res
+                .related_candidates
+                .into_iter()
+                .map(|c| {
+                    let sens = snap
+                        .find_live_node_in_namespace(authorized_namespace, &c.uid)
+                        .map(|n| n.sensitivity.as_str().to_string())
+                        .unwrap_or_else(|| Sensitivity::LocalOnly.as_str().to_string());
+                    RelatedRuleCandidateDto {
+                        uid: c.uid,
+                        title: c.title,
+                        cosine: c.cosine,
+                        sensitivity: Some(sens),
+                    }
+                })
+                .collect();
+            Ok(TeachRuleResponse {
+                staged_uid: res.node.uid,
+                mutation_id: res.mutation_id,
+                epistemic_status: res.node.epistemic_status.as_str().to_string(),
+                sensitivity: res.node.sensitivity.as_str().to_string(),
+                requested_action: "PROMOTE_TEACH_RULE".to_string(),
+                draft_rule_path: None,
+                supersedes_uid: res.supersedes_uid,
+                polarity_hint: res.polarity_hint,
+                related_candidates,
+            })
         })
     }
 
@@ -509,99 +547,104 @@ impl CortexCoreBackend {
         origin_trace_id: Option<&str>,
         req: &IngestTranscriptRequest,
     ) -> Result<IngestTranscriptResponse, String> {
-        let home_dir = self
-            .home_dir_override
-            .clone()
-            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
-            .ok_or_else(|| "PermissionDenied: daemon HOME directory is unavailable for verified transcript open".to_string())?;
-        let raw_tp = Path::new(&req.transcript_path);
-        let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
+        run_blocking_safe(|| {
+            let home_dir = self
+                .home_dir_override
+                .clone()
+                .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+                .ok_or_else(|| "PermissionDenied: daemon HOME directory is unavailable for verified transcript open".to_string())?;
+            let raw_tp = Path::new(&req.transcript_path);
+            let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
 
-        let mut file = match crate::hook_agy::open_verified_antigravity_transcript(raw_tp, &home_dir) {
-            Ok(f) => f,
-            Err(agy_err) => {
-                let sid_opt = Some(req.conversation_id.as_str()).filter(|s| !s.trim().is_empty());
-                let (delta, outcomes) = self
+            self.sync_external_sqlite_wal()?;
+
+            let mut file = match crate::hook_agy::open_verified_antigravity_transcript(raw_tp, &home_dir) {
+                Ok(f) => f,
+                Err(agy_err) => {
+                    let sid_opt = Some(req.conversation_id.as_str()).filter(|s| !s.trim().is_empty());
+                    let (delta, outcomes) = self
+                        .engine
+                        .ingest_gemini_transcript_incremental(
+                            raw_tp,
+                            Some(&home_dir),
+                            sid_opt,
+                            authorized_namespace,
+                            Sensitivity::LocalOnly,
+                            origin_trace_id,
+                            &now_iso,
+                        )
+                        .map_err(|gem_err| {
+                            format!("PermissionDenied: verified server transcript open/ingest failed (agy: {agy_err}; gemini: {gem_err})")
+                        })?;
+                    let (mut accepted_count, mut dropped_count) = (0usize, 0usize);
+                    for oc in outcomes {
+                        if oc.decision.is_dropped() {
+                            dropped_count += 1;
+                        } else {
+                            accepted_count += 1;
+                        }
+                    }
+                    return Ok(IngestTranscriptResponse {
+                        accepted_count,
+                        dropped_count,
+                        watermarked_offset: delta.next_watermark,
+                    });
+                }
+            };
+
+            let saved_offset = {
+                let conn = self
                     .engine
-                    .ingest_gemini_transcript_incremental(
-                        raw_tp,
-                        Some(&home_dir),
-                        sid_opt,
+                    .cortex_pool()
+                    .acquire()
+                    .map_err(|e| format!("failed acquiring SQLite connection for watermark read: {e}"))?;
+                cortex_core::db::get_transcript_watermark(&conn, &req.conversation_id, authorized_namespace)
+                    .map_err(|e| format!("get_transcript_watermark failed: {e}"))?
+                    .unwrap_or(0)
+                    .max(0) as u64
+            };
+            let (delta_text, next_offset) = crate::hook_agy::read_bounded_transcript_delta(&mut file, saved_offset)
+                .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
+            let (mut accepted_count, mut dropped_count) = (0usize, 0usize);
+            for utt in extract_utterances_from_jsonl_delta(&delta_text) {
+                let outcomes = self
+                    .engine
+                    .ingest_ugate_text_block(
                         authorized_namespace,
-                        Sensitivity::LocalOnly,
+                        &utt,
+                        &req.conversation_id,
+                        IngestOrigin::AutoIngestHook,
                         origin_trace_id,
                         &now_iso,
                     )
-                    .map_err(|gem_err| {
-                        format!("PermissionDenied: verified server transcript open/ingest failed (agy: {agy_err}; gemini: {gem_err})")
-                    })?;
-                let (mut accepted_count, mut dropped_count) = (0usize, 0usize);
+                    .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
                 for oc in outcomes {
-                    match oc.route {
-                        UGateRoute::DropNoise | UGateRoute::DropTentative => dropped_count += 1,
-                        _ => accepted_count += 1,
+                    if oc.decision.is_dropped() {
+                        dropped_count += 1;
+                    } else {
+                        accepted_count += 1;
                     }
                 }
-                return Ok(IngestTranscriptResponse {
-                    accepted_count,
-                    dropped_count,
-                    watermarked_offset: delta.next_watermark,
-                });
             }
-        };
-
-        let saved_offset = {
             let conn = self
                 .engine
                 .cortex_pool()
                 .acquire()
-                .map_err(|e| format!("failed acquiring SQLite connection for watermark read: {e}"))?;
-            cortex_core::db::get_transcript_watermark(&conn, &req.conversation_id, authorized_namespace)
-                .map_err(|e| format!("get_transcript_watermark failed: {e}"))?
-                .unwrap_or(0)
-                .max(0) as u64
-        };
-        let (delta_text, next_offset) = crate::hook_agy::read_bounded_transcript_delta(&mut file, saved_offset)
-            .map_err(|e| format!("bounded server transcript read failed: {e}"))?;
-        let (mut accepted_count, mut dropped_count) = (0usize, 0usize);
-        for utt in extract_utterances_from_jsonl_delta(&delta_text) {
-            let outcomes = self
-                .engine
-                .ingest_ugate_text_block(
-                    authorized_namespace,
-                    &utt,
-                    None,
-                    IngestOrigin::AutoIngestHook,
-                    Sensitivity::LocalOnly,
-                    origin_trace_id,
-                    &now_iso,
-                )
-                .map_err(|e| format!("ingest_ugate_text_block failed: {e}"))?;
-            for oc in outcomes {
-                match oc.route {
-                    UGateRoute::DropNoise | UGateRoute::DropTentative => dropped_count += 1,
-                    _ => accepted_count += 1,
-                }
-            }
-        }
-        let conn = self
-            .engine
-            .cortex_pool()
-            .acquire()
-            .map_err(|e| format!("failed acquiring SQLite connection for watermark: {e}"))?;
-        cortex_core::db::upsert_transcript_watermark(
-            &conn,
-            &req.conversation_id,
-            authorized_namespace,
-            &req.transcript_path,
-            next_offset as i64,
-            &now_iso,
-        )
-        .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
-        Ok(IngestTranscriptResponse {
-            accepted_count,
-            dropped_count,
-            watermarked_offset: next_offset,
+                .map_err(|e| format!("failed acquiring SQLite connection for watermark: {e}"))?;
+            cortex_core::db::upsert_transcript_watermark(
+                &conn,
+                &req.conversation_id,
+                authorized_namespace,
+                &req.transcript_path,
+                next_offset as i64,
+                &now_iso,
+            )
+            .map_err(|e| format!("upsert_transcript_watermark failed: {e}"))?;
+            Ok(IngestTranscriptResponse {
+                accepted_count,
+                dropped_count,
+                watermarked_offset: next_offset,
+            })
         })
     }
 
@@ -646,10 +689,6 @@ impl CortexCoreBackend {
     pub(crate) fn exec_graceful_shutdown(&self) -> Result<(), String> {
         let _ = self.sync_external_sqlite_wal();
         let _ = self.engine.compact();
-        let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
-        if let Ok(conn) = self.engine.cortex_pool().acquire() {
-            let _ = self.engine.rcu().counters().flush_to_sqlite(&conn, &now_iso);
-        }
         let _ = self.engine.persist_snapshot();
 
         let cortex_home = self.resolve_effective_cortex_home();
@@ -890,5 +929,345 @@ mod l7_tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ug06_exec_ingest_transcript_syncs_wal_uses_run_blocking_safe_and_filters_user_only() {
+        use cortex_core::db::{insert_node_attested, ApprovalAttestation};
+        use cortex_core::{EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
+
+        let dir = std::env::temp_dir().join(format!("cx-ug06-ingest-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let home = dir.join("home");
+        let tdir = home.join(".gemini/antigravity/sessions");
+        fs::create_dir_all(&tdir).unwrap();
+        let db_path = dir.join("cortex.sqlite");
+
+        let eng = Arc::new(CortexEngine::open(&db_path, None, None, None, 4).unwrap());
+        let backend = CortexCoreBackend::new(Arc::clone(&eng)).with_home_dir(&home);
+        let ns = "ws:ug06-test";
+
+        // Commit a verified node through an independent SQLite engine instance to advance
+        // `cortex_meta.next_wal_seq` externally, leaving daemon RCU snapshot stale.
+        let wal_before = eng.rcu().load_snapshot().last_wal_seq;
+        assert_eq!(eng.active_node_count(ns), 0);
+        {
+            let ext_eng = CortexEngine::open(&db_path, None, None, None, 2).unwrap();
+            let ext_conn = ext_eng.cortex_pool().acquire().unwrap();
+            let inserted = insert_node_attested(
+                &ext_conn,
+                &NewNode {
+                    uid: "RULE-UG06-EXT".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Rule,
+                    title: "External mTLS rule".to_string(),
+                    body: "All internal gRPC endpoints must enforce mutual TLS.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-11-27T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: None,
+                    created_at: "2026-11-27T00:00:00Z".to_string(),
+                },
+                &ApprovalAttestation::TtyPin {
+                    reviewer_id: "local_human_cli".to_string(),
+                    pin_nonce_hash: "ug06-test-pin-hash".to_string(),
+                },
+            )
+            .unwrap();
+            assert!(inserted.wal_seq as u64 > wal_before);
+        }
+        assert_eq!(
+            eng.rcu().load_snapshot().last_wal_seq,
+            wal_before,
+            "daemon RCU snapshot must still be stale before exec_ingest_transcript"
+        );
+        assert_eq!(eng.active_node_count(ns), 0);
+
+        let tpath = tdir.join("session.jsonl");
+        let jsonl = [
+            r#"{"role":"user","content":"All billing endpoints must require idempotency keys."}"#,
+            r#"{"role":"assistant","content":"Assistant text must never be ingested as a rule."}"#,
+            r#"{"role":"tool","content":"Tool output must never be ingested as a rule."}"#,
+            r#"{"role":"system","content":"System banner must never be ingested as a rule."}"#,
+            r#"{"content":"Missing role line must never be ingested as a rule."}"#,
+            r#"not-valid-json must never be ingested as a rule"#,
+        ]
+        .join("\n")
+            + "\n";
+        fs::write(&tpath, &jsonl).unwrap();
+
+        let req = IngestTranscriptRequest {
+            conversation_id: "conv-ug06".to_string(),
+            transcript_path: tpath.to_string_lossy().into_owned(),
+            namespace: None,
+        };
+        let wire_json = serde_json::to_value(&req).unwrap();
+        let wire_obj = wire_json.as_object().unwrap();
+        assert!(!wire_obj.contains_key("delta_text"));
+        assert!(!wire_obj.contains_key("new_byte_offset"));
+        assert!(!wire_obj.contains_key("content_prefix_blake3"));
+
+        // Execute inside a real Tokio multi-thread runtime to exercise `run_blocking_safe` -> `block_in_place`.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .unwrap();
+        let resp = rt.block_on(async { backend.exec_ingest_transcript(ns, None, &req) }).unwrap();
+
+        assert!(
+            eng.rcu().load_snapshot().last_wal_seq > wal_before,
+            "exec_ingest_transcript must run sync_external_sqlite_wal() before ingesting"
+        );
+        assert_eq!(
+            eng.active_node_count(ns),
+            1,
+            "daemon RCU must reflect externally committed HUMAN_VERIFIED node after WAL sync"
+        );
+        assert_eq!(resp.watermarked_offset, jsonl.len() as u64);
+        assert_eq!(
+            resp.accepted_count + resp.dropped_count,
+            1,
+            "only the single explicit User turn should reach ugate (resp={resp:?})"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn adr0009_exec_teach_rule_supports_supersedes_polarity_top3_and_zero_outbox() {
+        use cortex_core::db::{get_hitl_mutation_row, insert_node_attested, ApprovalAttestation};
+        use cortex_core::{EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
+
+        let eng = Arc::new(CortexEngine::open_in_memory().expect("open in-memory engine"));
+        let backend = CortexCoreBackend::with_now_iso(Arc::clone(&eng), "2026-11-27T12:00:00Z");
+        let ns = "ws:adr0009-teach";
+        let att = ApprovalAttestation::TtyPin {
+            reviewer_id: "local_human_cli".to_string(),
+            pin_nonce_hash: "adr0009-pin-hash".to_string(),
+        };
+        let const_att = ApprovalAttestation::ConstitutionGenesis {
+            constitution_blake3: "adr0009-genesis-hash".to_string(),
+        };
+
+        // Seed 4 active HUMAN_VERIFIED rules (including one local_only) + 1 CONSTITUTIONAL + 1 foreign ns.
+        {
+            let conn = eng.cortex_pool().acquire().unwrap();
+            for (uid, target_ns, ep, sens, title, body) in [
+                (
+                    "RULE-SQL-1",
+                    ns,
+                    EpistemicStatus::HumanVerified,
+                    Sensitivity::Public,
+                    "Parameterized SQL queries required",
+                    "Always use bound SQL parameters for database queries.",
+                ),
+                (
+                    "RULE-SQL-2",
+                    ns,
+                    EpistemicStatus::HumanVerified,
+                    Sensitivity::LocalOnly,
+                    "Secret internal SQL billing key policy",
+                    "Use parameterized SQL for internal billing ledger queries.",
+                ),
+                (
+                    "RULE-SQL-3",
+                    ns,
+                    EpistemicStatus::HumanVerified,
+                    Sensitivity::Shareable,
+                    "Bound SQL queries in webhook workers",
+                    "Webhook worker SQL queries must use bound parameters.",
+                ),
+                (
+                    "RULE-SQL-4",
+                    ns,
+                    EpistemicStatus::HumanVerified,
+                    Sensitivity::Public,
+                    "Migration SQL query discipline",
+                    "Database SQL migrations must use parameterized queries.",
+                ),
+                (
+                    "AX-CONST-1",
+                    ns,
+                    EpistemicStatus::Constitutional,
+                    Sensitivity::Public,
+                    "Constitutional SQL axiom",
+                    "Constitutional axiom about SQL parameters.",
+                ),
+                (
+                    "RULE-FOREIGN-1",
+                    "ws:other-tenant",
+                    EpistemicStatus::HumanVerified,
+                    Sensitivity::Public,
+                    "Foreign tenant SQL rule",
+                    "Foreign tenant bound SQL parameter rule.",
+                ),
+                (
+                    "RULE-SQL-1",
+                    "ws:other-tenant",
+                    EpistemicStatus::HumanVerified,
+                    Sensitivity::LocalOnly,
+                    "Foreign shared-UID local SQL rule",
+                    "Shadowing UID in another workspace must not misclassify authorized namespace.",
+                ),
+            ] {
+                let row_att = if ep == EpistemicStatus::Constitutional {
+                    &const_att
+                } else {
+                    &att
+                };
+                insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: target_ns.to_string(),
+                        node_type: NodeType::Rule,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: ep,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(sens),
+                        model_id: None,
+                        valid_from: "2026-11-27T10:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: None,
+                        created_at: "2026-11-27T10:00:00Z".to_string(),
+                    },
+                    row_att,
+                )
+                .unwrap();
+            }
+        }
+
+        // 1. Valid supersedes_uid + polarity_hint succeeds, syncs WAL, caps related_candidates at 3,
+        //    tags candidate sensitivity accurately, and writes ZERO outbox_queue rows.
+        let resp = backend
+            .exec_teach_rule(
+                ns,
+                None,
+                &TeachRuleRequest {
+                    title: "Use bound SQL queries everywhere".to_string(),
+                    body: "Replace legacy SQL query rule with strict bound parameters everywhere.".to_string(),
+                    reversibility: "one_way_door".to_string(),
+                    namespace: None,
+                    supersedes_uid: Some("RULE-SQL-1".to_string()),
+                    polarity_hint: Some("negative".to_string()),
+                },
+            )
+            .expect("valid v5 exec_teach_rule");
+        assert_eq!(resp.epistemic_status, "PROVISIONAL");
+        assert_eq!(resp.sensitivity, "local_only");
+        assert_eq!(resp.supersedes_uid.as_deref(), Some("RULE-SQL-1"));
+        assert_eq!(resp.polarity_hint.as_deref(), Some("negative"));
+        assert!(
+            !resp.related_candidates.is_empty() && resp.related_candidates.len() <= 3,
+            "expected 1..=3 related_candidates, got {:?}",
+            resp.related_candidates
+        );
+        assert!(
+            resp.related_candidates
+                .iter()
+                .all(|c| c.uid != "AX-CONST-1" && c.uid != "RULE-FOREIGN-1"),
+            "CONSTITUTIONAL and foreign-namespace nodes must be excluded: {:?}",
+            resp.related_candidates
+        );
+        for cand in &resp.related_candidates {
+            if cand.uid == "RULE-SQL-2" {
+                assert_eq!(cand.sensitivity.as_deref(), Some("local_only"));
+            } else if cand.uid == "RULE-SQL-1" || cand.uid == "RULE-SQL-4" {
+                assert_eq!(cand.sensitivity.as_deref(), Some("public"));
+            } else if cand.uid == "RULE-SQL-3" {
+                assert_eq!(cand.sensitivity.as_deref(), Some("shareable"));
+            }
+        }
+
+        // Verify pending_hitl_mutations SSOT has supersedes_uid + related_candidates_json and outbox_queue has 0 rows.
+        {
+            let conn = eng.cortex_pool().acquire().unwrap();
+            let row = get_hitl_mutation_row(&conn, &resp.mutation_id)
+                .unwrap()
+                .expect("pending_hitl_mutations row");
+            assert_eq!(row.supersedes_uid.as_deref(), Some("RULE-SQL-1"));
+            assert!(row.related_candidates_json.is_some());
+            let outbox_count: i64 = conn
+                .query_row("SELECT COUNT(*) FROM outbox_queue", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(outbox_count, 0, "ADR-0009: teach_rule must perform ZERO outbox_queue dual-writes");
+        }
+
+        // 2. Invalid polarity_hint maps cleanly to INVALID_PARAMS.
+        let bad_pol = backend
+            .exec_teach_rule(
+                ns,
+                None,
+                &TeachRuleRequest {
+                    title: "Bad polarity".into(),
+                    body: "Body".into(),
+                    reversibility: "two_way_door".into(),
+                    namespace: None,
+                    supersedes_uid: None,
+                    polarity_hint: Some("neutral".into()),
+                },
+            )
+            .expect_err("invalid polarity_hint must fail");
+        assert!(bad_pol.starts_with("INVALID_PARAMS:"), "{bad_pol}");
+
+        // 3. Missing or cross-namespace supersedes_uid maps cleanly to INVALID_PARAMS.
+        for bad_uid in ["RULE-DOES-NOT-EXIST", "RULE-FOREIGN-1"] {
+            let err = backend
+                .exec_teach_rule(
+                    ns,
+                    None,
+                    &TeachRuleRequest {
+                        title: "Bad supersede".into(),
+                        body: "Body".into(),
+                        reversibility: "two_way_door".into(),
+                        namespace: None,
+                        supersedes_uid: Some(bad_uid.into()),
+                        polarity_hint: Some("revocation".into()),
+                    },
+                )
+                .expect_err("invalid supersedes_uid must fail");
+            assert!(err.starts_with("INVALID_PARAMS:"), "uid={bad_uid}: {err}");
+        }
+
+        // 4. CONSTITUTIONAL supersedes_uid maps cleanly to PermissionDenied.
+        let const_err = backend
+            .exec_teach_rule(
+                ns,
+                None,
+                &TeachRuleRequest {
+                    title: "Try supersede axiom".into(),
+                    body: "Body".into(),
+                    reversibility: "one_way_door".into(),
+                    namespace: None,
+                    supersedes_uid: Some("AX-CONST-1".into()),
+                    polarity_hint: Some("revocation".into()),
+                },
+            )
+            .expect_err("superseding CONSTITUTIONAL must fail closed");
+        assert!(const_err.starts_with("PermissionDenied:"), "{const_err}");
+
+        // 5. Subagent origin_trace_id is strictly rejected with PermissionDenied.
+        let sub_err = backend
+            .exec_teach_rule(
+                ns,
+                Some("subagent-trace-adr0009"),
+                &TeachRuleRequest {
+                    title: "Subagent rule".into(),
+                    body: "Body".into(),
+                    reversibility: "two_way_door".into(),
+                    namespace: None,
+                    supersedes_uid: Some("RULE-SQL-1".into()),
+                    polarity_hint: Some("affirmative".into()),
+                },
+            )
+            .expect_err("subagent must be rejected");
+        assert!(sub_err.starts_with("PermissionDenied:"), "{sub_err}");
     }
 }

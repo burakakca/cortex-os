@@ -40,6 +40,10 @@ pub struct AdminPendingHitlItem {
     pub reason: String,
     pub approvals_count: usize,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes_uid: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub related_candidates_json: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

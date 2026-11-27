@@ -133,7 +133,7 @@ fn setup_workspace_with_maintainers(ws: &Path, key_dir: &Path) -> (PathBuf, Path
 
 #[test]
 fn p2_audit_ledger_valid_chain_and_events_sqlite_coexistence() {
-    assert_eq!(CORTEX_SCHEMA_VERSION, "3.4.0-FINAL");
+    assert_eq!(CORTEX_SCHEMA_VERSION, "3.5.0-FINAL");
     assert_eq!(GENESIS_AUDIT_HASH, "0".repeat(64));
 
     let tmp = ScopedTempDir::new("valid_chain");
