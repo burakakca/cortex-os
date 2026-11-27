@@ -21,11 +21,11 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 pub const MACOS_LAUNCHD_LABEL: &str = "com.cortex.serve";
-pub const MACOS_LAUNCHD_SOCKET_KEY: &str = "Listeners";
 pub const LINUX_SYSTEMD_SOCKET_NAME: &str = "cortex-serve.socket";
 pub const LINUX_SYSTEMD_SERVICE_NAME: &str = "cortex-serve.service";
 const SERVICE_SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(2);
 const SERVICE_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
+const GRACEFUL_UDS_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -112,20 +112,7 @@ pub struct ServiceLifecyclePlan {
     pub planned_commands: Vec<String>,
 }
 
-fn xml_escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            _ => out.push(ch),
-        }
-    }
-    out
-}
+use cortex_core::xml_safe::xml_escape;
 
 /// Render the canonical macOS `~/Library/LaunchAgents/com.cortex.serve.plist` LaunchAgent.
 ///
@@ -308,6 +295,53 @@ fn poll_socket_listening_until(
         }
         std::thread::sleep(interval);
     }
+}
+
+/// Attempt a graceful `0600` UDS `IpcRequest::Shutdown` before OS service stop (`DC-4`) so a
+/// running `cortex serve` daemon flushes its SQLite WAL checkpoint, `CXSNAP34` snapshot, and
+/// `events.jsonl` queue cleanly prior to `launchctl bootout` / `systemctl --user stop`.
+///
+/// Returns `Ok(true)` if the daemon accepted `Shutdown`, `Ok(false)` if the socket was not
+/// listening, or `Err(reason)` when UDS authentication/RPC could not complete (callers fall
+/// through to OS service teardown).
+pub fn try_graceful_uds_shutdown(
+    socket_path: &Path,
+    workspace_dir: Option<&Path>,
+) -> Result<bool, String> {
+    if !is_socket_listening(socket_path) {
+        return Ok(false);
+    }
+    let ws = match workspace_dir {
+        Some(w) => w.to_path_buf(),
+        None => std::env::current_dir()
+            .map_err(|e| format!("failed resolving current workspace for UDS shutdown: {e}"))?,
+    };
+    let rt = crate::runtime_init::build_tokio_runtime(1)
+        .map_err(|e| format!("failed creating tokio runtime for UDS shutdown: {e}"))?;
+    let opts = crate::ipc::ClientConnectOptions {
+        socket_path: socket_path.to_path_buf(),
+        workspace_dir: ws,
+        requested_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
+        local_endpoint_verified: false,
+        origin_trace_id: None,
+        timeout: SERVICE_SOCKET_POLL_TIMEOUT,
+    };
+    rt.block_on(async move {
+        let mut client = crate::ipc::IpcClient::connect(&opts)
+            .await
+            .map_err(|e| format!("UDS shutdown connect failed: {e}"))?;
+        client
+            .request_shutdown()
+            .await
+            .map_err(|e| format!("UDS shutdown RPC failed: {e}"))
+    })?;
+    let _ = poll_socket_listening_until(
+        socket_path,
+        false,
+        GRACEFUL_UDS_SHUTDOWN_WAIT,
+        SERVICE_SOCKET_POLL_INTERVAL,
+    );
+    Ok(true)
 }
 
 /// Build the exact OS service manager command sequence for `start|stop|restart` without executing.
@@ -611,6 +645,11 @@ fn run_service_lifecycle_action(
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
 
+    let graceful_uds_shutdown = matches!(
+        action,
+        ServiceLifecycleAction::Stop | ServiceLifecycleAction::Restart
+    ) && try_graceful_uds_shutdown(&socket_path, None).unwrap_or(false);
+
     let exec_result: Result<(String, bool), String> = match platform {
         ServicePlatform::MacOsLaunchd => {
             let domain = format!("gui/{uid}");
@@ -625,7 +664,12 @@ fn run_service_lifecycle_action(
                             SERVICE_SOCKET_POLL_TIMEOUT,
                             SERVICE_SOCKET_POLL_INTERVAL,
                         );
-                        (detail, listening)
+                        let summary = if graceful_uds_shutdown {
+                            format!("graceful UDS shutdown + {detail}")
+                        } else {
+                            detail
+                        };
+                        (summary, listening)
                     })
                 }
                 ServiceLifecycleAction::Start => {
@@ -656,7 +700,12 @@ fn run_service_lifecycle_action(
                                 SERVICE_SOCKET_POLL_TIMEOUT,
                                 SERVICE_SOCKET_POLL_INTERVAL,
                             );
-                            (format!("restarted ({start_detail})"), listening)
+                            let prefix = if graceful_uds_shutdown {
+                                "graceful UDS shutdown + restarted"
+                            } else {
+                                "restarted"
+                            };
+                            (format!("{prefix} ({start_detail})"), listening)
                         })
                 }
             }
@@ -680,7 +729,12 @@ fn run_service_lifecycle_action(
                         SERVICE_SOCKET_POLL_TIMEOUT,
                         SERVICE_SOCKET_POLL_INTERVAL,
                     );
-                    Ok((format!("systemctl --user {verb} completed"), listening))
+                    let summary = if graceful_uds_shutdown {
+                        format!("graceful UDS shutdown + systemctl --user {verb} completed")
+                    } else {
+                        format!("systemctl --user {verb} completed")
+                    };
+                    Ok((summary, listening))
                 }
                 Ok(o) => Err(format!(
                     "`systemctl --user {verb} {LINUX_SYSTEMD_SOCKET_NAME} {LINUX_SYSTEMD_SERVICE_NAME}` failed ({})",
@@ -1177,5 +1231,106 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn try_graceful_uds_shutdown_returns_false_when_not_listening_and_stops_live_daemon() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = PathBuf::from(format!(
+            "/tmp/cx-svc-uds-{}-{}",
+            std::process::id(),
+            &nonce[..8]
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        fs::create_dir_all(&repo).expect("mkdir repo");
+        assert!(
+            Command::new("git")
+                .current_dir(&repo)
+                .args(["init", "-q"])
+                .status()
+                .expect("git init")
+                .success()
+        );
+        let _ = cortex_core::ipc_auth::ensure_ws_cap_token(&repo).expect("ws_cap token");
+
+        let sock = root.join("run/daemon.sock");
+        // Offline socket returns Ok(false) without error.
+        assert!(!try_graceful_uds_shutdown(&sock, Some(&repo)).expect("offline check"));
+
+        let db_path = root.join("cortex.sqlite");
+        let engine =
+            std::sync::Arc::new(cortex_core::CortexEngine::open(&db_path, None, None, None, 2).expect("engine"));
+        let state = std::sync::Arc::new(crate::serve::DaemonState::with_cortex_engine(
+            crate::serve::DaemonConfig {
+                socket_path: sock.clone(),
+                ..crate::serve::DaemonConfig::default()
+            },
+            engine,
+        ));
+
+        let rt = crate::runtime_init::build_tokio_runtime(2).expect("rt");
+        let listener = rt.block_on(async { crate::ipc::bind_unix_socket_0600(&sock).expect("bind") });
+        let st_bg = std::sync::Arc::clone(&state);
+        let server_handle = std::thread::spawn(move || {
+            rt.block_on(async move {
+                crate::serve::serve_with_listener(listener, st_bg)
+                    .await
+                    .expect("serve_with_listener");
+            });
+        });
+
+        assert!(poll_socket_listening_until(
+            &sock,
+            true,
+            Duration::from_secs(2),
+            Duration::from_millis(20),
+        ));
+
+        // Clean human UDS shutdown stops the live daemon gracefully (`DC-4`).
+        let sent = try_graceful_uds_shutdown(&sock, Some(&repo))
+            .expect("graceful UDS shutdown should succeed for human peer");
+        assert!(sent);
+        assert!(state.shutdown_flag.load(std::sync::atomic::Ordering::SeqCst));
+        server_handle.join().expect("daemon thread exited cleanly");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn repo_on_disk_service_templates_match_canonical_macos_and_linux_renderers() {
+        let services_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../services");
+
+        let plist_disk = fs::read_to_string(services_dir.join("com.cortex.serve.plist"))
+            .expect("read services/com.cortex.serve.plist");
+        let expected_plist = render_macos_launchd_plist(
+            Path::new("__CORTEX_BIN__"),
+            Path::new("__CORTEX_HOME__/.cortex"),
+            Path::new("__CORTEX_HOME__/.cortex/run/daemon.sock"),
+        );
+        assert_eq!(
+            plist_disk, expected_plist,
+            "services/com.cortex.serve.plist drifted from render_macos_launchd_plist()"
+        );
+        assert!(!plist_disk.contains("--launchd-socket"));
+        assert!(!plist_disk.contains("<key>Sockets</key>"));
+        assert!(plist_disk.contains("<key>RunAtLoad</key>\n    <true/>"));
+
+        let (expected_socket, expected_service) = render_linux_systemd_units(
+            Path::new("%h/.local/bin/cortex"),
+            Path::new("%h/.cortex"),
+            Path::new("%h/.cortex/run/daemon.sock"),
+        );
+        let socket_disk = fs::read_to_string(services_dir.join("cortex-serve.socket"))
+            .expect("read services/cortex-serve.socket");
+        let service_disk = fs::read_to_string(services_dir.join("cortex-serve.service"))
+            .expect("read services/cortex-serve.service");
+        assert_eq!(
+            socket_disk, expected_socket,
+            "services/cortex-serve.socket drifted from render_linux_systemd_units()"
+        );
+        assert_eq!(
+            service_disk, expected_service,
+            "services/cortex-serve.service drifted from render_linux_systemd_units()"
+        );
     }
 }

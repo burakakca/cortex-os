@@ -1,14 +1,15 @@
 # CORTEX-OS Layer 2 Release Engineering: git-cliff Conventional Commits Configuration
 # Docs: https://git-cliff.org/docs/configuration
+# Manual usage: `git cliff -c cliff.toml --unreleased` (active local release SSOT is `mise run release-prep`).
 
 [changelog]
 header = """
-# Değişiklik Günlüğü (Changelog)
+# Changelog
 
-Bu projedeki tüm dikkat çekici değişiklikler [Keep a Changelog 1.1.0](https://keepachangelog.com/tr/1.1.0/) ve [Semantic Versioning 2.0.0](https://semver.org/lang/tr/) standartlarına uygun olarak bu dosyada belgelenir.
+All notable changes to this project are documented in this file following [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
-- **Eksen 1 — Ürün ve İkili Sürümü (`SemVer`):** Yalnızca kök `Cargo.toml` (`[workspace.package].version`) dosyasından okunur (`env!("CARGO_PKG_VERSION")`).
-- **Eksen 2 — Depolama ve Tel Şeması (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`):** Geriye dönük ikili yükseltmelerde mevcut `cortex.sqlite`, `cortex_code.sqlite` ve `snapshot.bin` verilerini kırmamak için ürün sürümünden bağımsız tutulur.
+- **Axis 1 — Product & Binary Version (`SemVer`):** Read exclusively from root `Cargo.toml` (`[workspace.package].version`) via `env!("CARGO_PKG_VERSION")`.
+- **Axis 2 — Storage & Wire Schema (`CORTEX_SCHEMA_VERSION = "3.4.0-FINAL"`):** Decoupled from the product version so additive migrations preserve backward compatibility across `cortex.sqlite`, `cortex_code.sqlite`, and `snapshot.bin`.
 
 """
 body = """
@@ -40,13 +41,13 @@ sort_commits = "newest"
 filter_commits = true
 commit_parsers = [
   { message = "^chore\\(release\\):", skip = true },
-  { message = "^[a-zA-Z]+(\\(.*\\))?!:", group = "<!-- 0 -->Kırıcı Değişiklikler (Breaking)" },
-  { body = ".*BREAKING CHANGE.*", group = "<!-- 0 -->Kırıcı Değişiklikler (Breaking)" },
-  { message = "^(security|sec)|^fix\\(sec", group = "<!-- 1 -->Güvenlik (Security)" },
-  { message = "^feat", group = "<!-- 2 -->Eklenenler (Added)" },
-  { message = "^(fix|perf)", group = "<!-- 3 -->Düzeltilenler ve Performans (Fixed)" },
-  { message = "^refactor", group = "<!-- 4 -->Değişenler (Changed)" },
-  { message = "^docs", group = "<!-- 5 -->Dokümantasyon (Documentation)" },
+  { message = "^[a-zA-Z]+(\\(.*\\))?!:", group = "<!-- 0 -->Breaking Changes" },
+  { body = ".*BREAKING CHANGE.*", group = "<!-- 0 -->Breaking Changes" },
+  { message = "^(security|sec)|^fix\\(sec", group = "<!-- 1 -->Security" },
+  { message = "^feat", group = "<!-- 2 -->Added" },
+  { message = "^(fix|perf)", group = "<!-- 3 -->Fixed & Performance" },
+  { message = "^refactor", group = "<!-- 4 -->Changed" },
+  { message = "^docs", group = "<!-- 5 -->Documentation" },
   { message = "^(test|ci|build|chore)", skip = true },
 ]
 

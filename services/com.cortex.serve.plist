@@ -4,57 +4,29 @@
 <dict>
     <key>Label</key>
     <string>com.cortex.serve</string>
-
     <key>ProgramArguments</key>
     <array>
         <string>__CORTEX_BIN__</string>
         <string>serve</string>
-        <string>--launchd-socket</string>
-        <string>Listeners</string>
+        <string>--socket</string>
+        <string>__CORTEX_HOME__/.cortex/run/daemon.sock</string>
     </array>
-
     <key>EnvironmentVariables</key>
     <dict>
-        <key>HOME</key>
-        <string>__CORTEX_HOME__</string>
         <key>CORTEX_HOME</key>
         <string>__CORTEX_HOME__/.cortex</string>
+        <key>CORTEX_SOCKET_PATH</key>
+        <string>__CORTEX_HOME__/.cortex/run/daemon.sock</string>
     </dict>
-
-    <key>Sockets</key>
-    <dict>
-        <key>Listeners</key>
-        <dict>
-            <key>SockPathName</key>
-            <string>__CORTEX_HOME__/.cortex/run/daemon.sock</string>
-            <key>SockPathMode</key>
-            <integer>384</integer>
-            <key>SockFamily</key>
-            <string>Unix</string>
-            <key>SockType</key>
-            <string>Stream</string>
-        </dict>
-    </dict>
-
+    <key>Umask</key>
+    <integer>63</integer>
     <key>RunAtLoad</key>
-    <false/>
-
+    <true/>
     <key>KeepAlive</key>
-    <dict>
-        <key>SuccessfulExit</key>
-        <false/>
-    </dict>
-
-    <key>ProcessType</key>
-    <string>Background</string>
-
-    <key>WorkingDirectory</key>
-    <string>__CORTEX_HOME__/.cortex</string>
-
+    <true/>
     <key>StandardOutPath</key>
-    <string>__CORTEX_HOME__/.cortex/logs/serve.stdout.log</string>
-
+    <string>__CORTEX_HOME__/.cortex/run/serve.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>__CORTEX_HOME__/.cortex/logs/serve.stderr.log</string>
+    <string>__CORTEX_HOME__/.cortex/run/serve.stderr.log</string>
 </dict>
 </plist>

@@ -1,4 +1,4 @@
-# CORTEX-OS v3.7.1 Workspace Toolchain & Release Engineering Manifest (mise)
+# CORTEX-OS v3.8.0 Workspace Toolchain & Release Engineering Manifest (mise)
 min_version = "2026.7.0"
 
 [tools]
@@ -27,15 +27,24 @@ if not m_ws:
     sys.exit("ERROR: Missing [workspace.package].version in Cargo.toml")
 ws_ver = m_ws.group(1)
 
+workspace_crates = ("cortex-sys", "cortex-core", "cortex-admin", "cortex-cli")
+for crate_name in workspace_crates:
+    crate_manifest = root / "crates" / crate_name / "Cargo.toml"
+    if not crate_manifest.is_file():
+        sys.exit(f"ERROR: Missing workspace crate manifest {crate_manifest}")
+    manifest_text = crate_manifest.read_text(encoding="utf-8")
+    if not re.search(r'^version\.workspace\s*=\s*true\b', manifest_text, re.M):
+        sys.exit(f"ERROR: {crate_manifest} must inherit `version.workspace = true`")
+
 cargo_lock = (root / "Cargo.lock").read_text(encoding="utf-8")
 lock_versions: dict[str, str] = {}
 for pkg_block in cargo_lock.split("[[package]]"):
     m_name = re.search(r'^name\s*=\s*"([^"]+)"', pkg_block, re.M)
     m_ver = re.search(r'^version\s*=\s*"([^"]+)"', pkg_block, re.M)
-    if m_name and m_ver and m_name.group(1) in {"cortex-core", "cortex-admin", "cortex-cli"}:
+    if m_name and m_ver and m_name.group(1) in workspace_crates:
         lock_versions[m_name.group(1)] = m_ver.group(1)
 
-for crate_name in ("cortex-core", "cortex-admin", "cortex-cli"):
+for crate_name in workspace_crates:
     actual = lock_versions.get(crate_name)
     if actual != ws_ver:
         sys.exit(f"ERROR: Cargo.lock {crate_name} version ({actual}) != Cargo.toml ({ws_ver})")
@@ -57,8 +66,8 @@ if 'env!("CARGO_PKG_VERSION")' not in lib_rs:
 
 schema_rs = (root / "crates" / "cortex-core" / "src" / "schema.rs").read_text(encoding="utf-8")
 m_schema = re.search(r'CORTEX_SCHEMA_VERSION:\s*&str\s*=\s*"([^"]+)"', schema_rs)
-if not m_schema or m_schema.group(1) != "3.3.0-FINAL":
-    sys.exit("ERROR: CORTEX_SCHEMA_VERSION decoupled contract drifted from 3.3.0-FINAL")
+if not m_schema or m_schema.group(1) != "3.4.0-FINAL":
+    sys.exit("ERROR: CORTEX_SCHEMA_VERSION decoupled contract drifted from 3.4.0-FINAL")
 schema_ver = m_schema.group(1)
 
 bin_path = root / "target" / "release" / "cortex"
@@ -73,7 +82,7 @@ if f"schema={schema_ver}" not in out:
 
 print("version-check: OK")
 print(f"  Cargo.toml [workspace.package] : {ws_ver}")
-print(f"  Cargo.lock (core / admin / cli): {lock_versions['cortex-core']} / {lock_versions['cortex-admin']} / {lock_versions['cortex-cli']}")
+print(f"  Cargo.lock (sys/core/admin/cli): {lock_versions['cortex-sys']} / {lock_versions['cortex-core']} / {lock_versions['cortex-admin']} / {lock_versions['cortex-cli']}")
 print(f"  CHANGELOG.md latest header     : {cl_ver}")
 print(f"  CORTEX_SCHEMA_VERSION          : {schema_ver}")
 print(f"  target/release/cortex          : {out}")
@@ -318,5 +327,238 @@ subprocess.run(["git", "commit", "-m", f"chore(release): v{new_ver}"], cwd=root,
 subprocess.run(["git", "tag", "-a", f"v{new_ver}", "-m", f"CORTEX-OS v{new_ver}"], cwd=root, check=True)
 subprocess.run(["cargo", "build", "--release"], cwd=root, check=True)
 print(f"release-prep: Tagged v{new_ver} and rebuilt clean release binary.")
+PY
+'''
+
+[tasks.check-modularity]
+description = "Enforce idiomatic Rust modularity ratchet (non-test LOC <= 800 hard ceiling for new files, <= 500 soft warning, no growth on legacy monoliths)"
+run = '''
+python3 - <<'PY'
+from __future__ import annotations
+
+import pathlib
+import re
+import sys
+
+SOFT_TARGET_LOC = 500
+HARD_CEILING_LOC = 800
+
+# Recorded non-test LOC ceilings for pre-existing legacy files > 800 LOC (ratchet: may only shrink).
+LEGACY_BASELINES: dict[str, int] = {
+    "crates/cortex-cli/src/commands/adr_cmd.rs": 1988,
+    "crates/cortex-core/src/md_sync.rs": 1804,
+    "crates/cortex-core/src/ci_ast_diff.rs": 1798,
+    "crates/cortex-cli/src/ci_check.rs": 1692,
+    "crates/cortex-core/src/critic.rs": 1690,
+    "crates/cortex-core/src/exocortex.rs": 1676,
+    "crates/cortex-core/src/db/migrations.rs": 1619,
+    "crates/cortex-core/src/scip_ingest.rs": 1581,
+    "crates/cortex-cli/src/upgrade/engine.rs": 1578,
+    "crates/cortex-core/src/scip_assertion.rs": 1536,
+    "crates/cortex-core/src/tensor.rs": 1493,
+    "crates/cortex-core/src/lib.rs": 1520,
+    "crates/cortex-cli/src/toolchain.rs": 1339,
+    "crates/cortex-core/src/rcu.rs": 1320,
+    "crates/cortex-core/src/orchestrate_core.rs": 1242,
+    "crates/cortex-cli/src/grants/store.rs": 1196,
+    "crates/cortex-cli/src/grants/consume.rs": 1180,
+    "crates/cortex-cli/src/harnesses/patch_shell_scan/git_local.rs": 1133,
+    "crates/cortex-cli/src/commands/service_cmd.rs": 1124,
+    "crates/cortex-cli/src/adr.rs": 1114,
+    "crates/cortex-core/src/ast_synthesis.rs": 1106,
+    "crates/cortex-core/src/policy_ratchet.rs": 1082,
+    "crates/cortex-core/src/schema.rs": 1060,
+    "crates/cortex-core/src/relay_sync.rs": 1048,
+    "crates/cortex-cli/src/harnesses/patch_shell_scan/protected_targets.rs": 1034,
+    "crates/cortex-core/src/pr_benchmark.rs": 995,
+    "crates/cortex-cli/src/commands/outbox_cmd.rs": 940,
+    "crates/cortex-cli/src/harnesses/guard_core.rs": 938,
+    "crates/cortex-core/src/adr_registry.rs": 903,
+    "crates/cortex-cli/src/upgrade/catalog.rs": 899,
+    "crates/cortex-core/src/gemini_transcript.rs": 876,
+    "crates/cortex-cli/src/harnesses/stop_gate.rs": 858,
+    "crates/cortex-core/src/db/nodes.rs": 853,
+    "crates/cortex-cli/src/commands/governance/sig_verify.rs": 829,
+}
+
+
+def scan_braces_in_line(line: str, state: dict[str, object]) -> tuple[int, bool, bool]:
+    """Return (brace_delta, saw_brace, saw_top_level_semi) while tracking strings & comments."""
+    delta = 0
+    saw_brace = False
+    saw_semi = False
+    i = 0
+    n = len(line)
+    while i < n:
+        block_depth = int(state["block_comment"])
+        raw_hashes = state["raw_hashes"]
+        in_str = bool(state["in_str"])
+
+        if block_depth > 0:
+            if line[i : i + 2] == "/*":
+                state["block_comment"] = block_depth + 1
+                i += 2
+            elif line[i : i + 2] == "*/":
+                state["block_comment"] = block_depth - 1
+                i += 2
+            else:
+                i += 1
+            continue
+
+        if raw_hashes is not None:
+            h = int(raw_hashes)
+            if line[i] == '"' and line[i + 1 : i + 1 + h] == "#" * h:
+                state["raw_hashes"] = None
+                i += 1 + h
+            else:
+                i += 1
+            continue
+
+        if in_str:
+            if line[i] == "\\" and i + 1 < n:
+                i += 2
+            elif line[i] == '"':
+                state["in_str"] = False
+                i += 1
+            else:
+                i += 1
+            continue
+
+        ch = line[i]
+        if ch == "/" and i + 1 < n and line[i + 1] == "/":
+            break
+        if ch == "/" and i + 1 < n and line[i + 1] == "*":
+            state["block_comment"] = 1
+            i += 2
+            continue
+        if ch in ("r", "b") and i + 1 < n:
+            m = re.match(r'(?:br|r)(#*)"', line[i:])
+            if m:
+                state["raw_hashes"] = len(m.group(1))
+                i += len(m.group(0))
+                continue
+        if ch == '"':
+            state["in_str"] = True
+            i += 1
+            continue
+        if ch == "'" and i + 2 < n:
+            # Skip char literal like '{' or '}' or '\"'
+            if line[i + 1] == "\\" and i + 3 < n and line[i + 3] == "'":
+                i += 4
+                continue
+            if line[i + 1] != "'" and line[i + 2] == "'":
+                i += 3
+                continue
+        if ch == "{":
+            delta += 1
+            saw_brace = True
+        elif ch == "}":
+            delta -= 1
+            saw_brace = True
+        elif ch == ";":
+            saw_semi = True
+        i += 1
+    return delta, saw_brace, saw_semi
+
+
+def count_non_test_loc(path: pathlib.Path) -> tuple[int, bool]:
+    """Return (non_test_loc, is_test_only_file)."""
+    rel = path.as_posix()
+    if path.name == "tests.rs" or "/tests/" in rel:
+        return 0, True
+    lines = path.read_text(encoding="utf-8").splitlines()
+    non_test = 0
+    i = 0
+    n = len(lines)
+    while i < n:
+        stripped = lines[i].strip()
+        if re.match(r"^#\[cfg\(test\)\]", stripped):
+            i += 1
+            while i < n and (
+                lines[i].strip().startswith("#[")
+                or lines[i].strip() == ""
+                or lines[i].strip().startswith("//")
+            ):
+                i += 1
+            if i >= n:
+                break
+            depth = 0
+            seen_brace = False
+            state: dict[str, object] = {"block_comment": 0, "raw_hashes": None, "in_str": False}
+            while i < n:
+                delta, saw_b, saw_s = scan_braces_in_line(lines[i], state)
+                depth += delta
+                if saw_b:
+                    seen_brace = True
+                i += 1
+                if (seen_brace and depth <= 0) or (not seen_brace and saw_s):
+                    break
+            continue
+        non_test += 1
+        i += 1
+    return non_test, False
+
+
+root = pathlib.Path.cwd()
+files = sorted(root.glob("crates/*/src/**/*.rs"))
+soft_warnings: list[tuple[int, str]] = []
+legacy_active: list[tuple[int, int, str]] = []
+legacy_retired: list[tuple[int, int, str]] = []
+violations: list[str] = []
+test_only_files = 0
+
+for p in files:
+    rel = p.relative_to(root).as_posix()
+    loc, is_test_file = count_non_test_loc(p)
+    if is_test_file:
+        test_only_files += 1
+        continue
+    if rel in LEGACY_BASELINES:
+        base = LEGACY_BASELINES[rel]
+        if loc > base:
+            violations.append(
+                f"LEGACY_GROWTH: {rel} grew to {loc} non-test LOC (baseline ceiling {base})"
+            )
+        elif loc <= HARD_CEILING_LOC:
+            legacy_retired.append((loc, base, rel))
+            if loc > SOFT_TARGET_LOC:
+                soft_warnings.append((loc, rel))
+        else:
+            legacy_active.append((loc, base, rel))
+    elif loc > HARD_CEILING_LOC:
+        violations.append(
+            f"NEW_FILE_OVER_CEILING: {rel} has {loc} non-test LOC (hard ceiling {HARD_CEILING_LOC})"
+        )
+    elif loc > SOFT_TARGET_LOC:
+        soft_warnings.append((loc, rel))
+
+print(
+    f"check-modularity: scanned {len(files)} Rust source files "
+    f"({len(files) - test_only_files} prod, {test_only_files} test-only)"
+)
+print(
+    f"  policy: soft target <= {SOFT_TARGET_LOC} non-test LOC | "
+    f"hard ceiling <= {HARD_CEILING_LOC} non-test LOC"
+)
+if soft_warnings:
+    print(f"  soft-target warnings ({len(soft_warnings)} files in {SOFT_TARGET_LOC + 1}..={HARD_CEILING_LOC} non-test LOC):")
+    for loc, rel in sorted(soft_warnings, reverse=True):
+        print(f"    WARN  {loc:4d} LOC  {rel}")
+
+total_legacy_excess = sum(loc - HARD_CEILING_LOC for loc, _, _ in legacy_active)
+print(
+    f"  legacy baseline summary: {len(legacy_active)} files > {HARD_CEILING_LOC} LOC "
+    f"(+{total_legacy_excess} excess LOC), {len(legacy_retired)} retired <= {HARD_CEILING_LOC} LOC"
+)
+for loc, base, rel in sorted(legacy_retired):
+    print(f"    RETIRED  {loc:4d} <= {HARD_CEILING_LOC} (was {base})  {rel}")
+
+if violations:
+    print("check-modularity: FAILED", file=sys.stderr)
+    for v in violations:
+        print(f"  ERROR: {v}", file=sys.stderr)
+    sys.exit(1)
+
+print("check-modularity: OK (0 new files > 800 non-test LOC, 0 legacy growth regressions)")
 PY
 '''

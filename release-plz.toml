@@ -1,4 +1,5 @@
-# CORTEX-OS Layer 3 Release Engineering: release-plz Workspace Configuration
+# CORTEX-OS Layer 3 Release Engineering: Optional Manual release-plz Workspace Configuration
+# Note: Not wired into `.github/workflows/release.yml`; the active local release SSOT is `mise run release-prep` in `mise.toml`.
 # Docs: https://release-plz.dev/docs/config
 
 [workspace]
@@ -14,6 +15,13 @@ git_release_enable = false
 pr_branch_prefix = "release-plz-"
 pr_labels = ["release"]
 release_commits = "^(feat|fix|perf|security|sec)(\\(.+\\))?!?:"
+
+[[package]]
+name = "cortex-sys"
+semver_check = true
+changelog_update = false
+git_tag_enable = false
+git_release_enable = false
 
 [[package]]
 name = "cortex-core"
