@@ -34,23 +34,43 @@ pub(crate) struct PreparedSandboxSession {
     pub(crate) staged_cu_env: Option<StagedReadOnlyFile>,
     pub(crate) ignored_baseline: BTreeMap<String, String>,
     pub(crate) ci_tier: u8,
+    /// Intentional RAII `Drop` guard keeping the temporary detached git worktree alive for the
+    /// duration of the prepared session and removing/pruning it automatically when dropped.
     #[allow(dead_code)]
     pub(crate) worktree_guard: Option<IsolatedWorktreeGuard>,
     pub(crate) resume_checkpoint: Option<OrchestrateResumeCheckpoint>,
 }
 
-fn verify_run_dir_outside_workspace_and_tmp(
+pub(super) fn is_in_or_under_tmp(path: &Path) -> bool {
+    if path.starts_with(Path::new("/tmp")) || path.starts_with(Path::new("/private/tmp")) {
+        return true;
+    }
+    if let Ok(canon_tmp) = fs::canonicalize(Path::new("/tmp"))
+        && path.starts_with(&canon_tmp)
+    {
+        return true;
+    }
+    false
+}
+
+pub(super) fn verify_run_dir_outside_workspace_and_tmp(
     canon_run_dir: &Path,
     canon_workspace: &Path,
 ) -> Result<(), (u8, String)> {
-    if canon_run_dir.starts_with(canon_workspace)
-        || canon_run_dir == Path::new("/tmp")
-        || canon_run_dir == Path::new("/private/tmp")
-    {
+    if is_in_or_under_tmp(canon_workspace) {
         return Err((
             POLICY_TAMPER_DETECTED,
             format!(
-                "POLICY_TAMPER_DETECTED: staged run directory `{}` must reside outside worktree `{}` and never directly in `/tmp`",
+                "POLICY_TAMPER_DETECTED: workspace `{}` must never reside in or under `/tmp` or `/private/tmp`",
+                canon_workspace.display()
+            ),
+        ));
+    }
+    if canon_run_dir.starts_with(canon_workspace) || is_in_or_under_tmp(canon_run_dir) {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: staged run directory `{}` must reside outside worktree `{}` and never in or under `/tmp` or `/private/tmp`",
                 canon_run_dir.display(),
                 canon_workspace.display()
             ),
@@ -178,6 +198,20 @@ fn sym_for(code: u8, fallback: &'static str) -> &'static str {
 impl PreparedSandboxSession {
     #[allow(clippy::result_large_err)]
     pub(crate) fn prepare(opts: &OrchestrateOptions) -> Result<Self, OrchestrateReport> {
+        Self::prepare_with_human_guard(
+            opts,
+            crate::ipc::peer_process::ensure_human_non_subagent_process,
+        )
+    }
+
+    #[allow(clippy::result_large_err)]
+    pub(super) fn prepare_with_human_guard<F>(
+        opts: &OrchestrateOptions,
+        ensure_human_guard: F,
+    ) -> Result<Self, OrchestrateReport>
+    where
+        F: FnOnce(&str) -> Result<(), String>,
+    {
         let max_attempts = 1u8.saturating_add(opts.max_retries);
         let prov = opts
             .resume_trace_id
@@ -200,12 +234,38 @@ impl PreparedSandboxSession {
         let mut canon_workspace = fs::canonicalize(&opts.workspace).map_err(|e| {
             fail(rstr, &prov, "", "", CORTEX_ERR_SHALLOW_REPO, "CLI_USAGE_ERROR", format!("failed canonicalizing workspace `{}`: {e}", opts.workspace.display()))
         })?;
+        if is_in_or_under_tmp(&canon_workspace) {
+            return Err(fail(
+                rstr,
+                &prov,
+                "",
+                "",
+                POLICY_TAMPER_DETECTED,
+                "POLICY_TAMPER_DETECTED",
+                format!(
+                    "POLICY_TAMPER_DETECTED: workspace `{}` must never reside in or under `/tmp` or `/private/tmp`",
+                    canon_workspace.display()
+                ),
+            ));
+        }
         check_not_shallow_workspace(&canon_workspace)
             .map_err(|(c, m)| fail(rstr, &prov, "", "", c, "CORTEX_ERR_SHALLOW_REPO", m))?;
         let task_base_oid = resolve_task_base_oid(&canon_workspace, opts.base.as_deref())
             .map_err(|(c, m)| fail(rstr, &prov, "", "", c, "CORTEX_ERR_SHALLOW_REPO", m))?;
 
-        // 2. Validate private `0700` run_dir boundaries BEFORE loading any checkpoint (`#64`).
+        // 2. Enforce human non-subagent process boundary on BOTH fresh and `--resume` paths (`M11`),
+        //    and validate private `0700` run_dir boundaries BEFORE loading any checkpoint (`#64`).
+        if let Err(msg) = ensure_human_guard("cortex orchestrate") {
+            return Err(fail(
+                rstr,
+                "subagent-forbidden",
+                &task_base_oid,
+                "",
+                POLICY_TAMPER_DETECTED,
+                "POLICY_TAMPER_DETECTED",
+                msg,
+            ));
+        }
         let run_dir = opts.cortex_home.join("run");
         let euid = current_euid();
         let (canon_run_dir, trace_id, resume_checkpoint) = if let Some(ref rt_id) = opts.resume_trace_id {
@@ -223,19 +283,6 @@ impl PreparedSandboxSession {
             let id = ckpt.trace_id.clone();
             (crd, id, Some(ckpt))
         } else {
-            if let Err(msg) =
-                crate::ipc::peer_process::ensure_human_non_subagent_process("cortex orchestrate")
-            {
-                return Err(fail(
-                    rstr,
-                    "subagent-forbidden",
-                    &task_base_oid,
-                    "",
-                    POLICY_TAMPER_DETECTED,
-                    "POLICY_TAMPER_DETECTED",
-                    msg,
-                ));
-            }
             let id = generate_origin_trace_id(opts.origin_trace_id.as_deref())
                 .map_err(|(c, m)| fail(rstr, "invalid-trace", &task_base_oid, "", c, "CLI_USAGE_ERROR", m))?;
             ensure_private_run_dir_0700(&run_dir, euid)
@@ -252,15 +299,28 @@ impl PreparedSandboxSession {
             effective_cmd = append_resume_hint_to_cmd(&effective_cmd, sid);
         }
 
-        // 3. Optional isolated detached `git worktree` (re-verify run_dir outside worktree).
+        // 3. Optional isolated detached `git worktree` (re-verify run_dir outside worktree & `/tmp`).
         let worktree_guard = if opts.worktree {
             let guard = IsolatedWorktreeGuard::create(&canon_workspace, &task_base_oid, &trace_id)
                 .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, sym_for(c, "WORKTREE_SETUP_FAILED"), m))?;
             canon_workspace = fs::canonicalize(&guard.worktree_path).map_err(|e| {
                 fail(rstr, &trace_id, &task_base_oid, "", CORTEX_ERR_SANDBOX_UNAVAILABLE, "WORKTREE_SETUP_FAILED", format!("failed canonicalizing isolated worktree `{}`: {e}", guard.worktree_path.display()))
             })?;
-            verify_run_dir_outside_workspace_and_tmp(&canon_run_dir, &canon_workspace)
-                .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
+            if canon_run_dir.starts_with(&canon_workspace) || is_in_or_under_tmp(&canon_run_dir) {
+                return Err(fail(
+                    rstr,
+                    &trace_id,
+                    &task_base_oid,
+                    "",
+                    POLICY_TAMPER_DETECTED,
+                    "POLICY_TAMPER_DETECTED",
+                    format!(
+                        "POLICY_TAMPER_DETECTED: staged run directory `{}` must reside outside isolated worktree `{}` and never in or under `/tmp`",
+                        canon_run_dir.display(),
+                        canon_workspace.display()
+                    ),
+                ));
+            }
             Some(guard)
         } else {
             None

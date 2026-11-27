@@ -26,7 +26,6 @@ use crate::scip_assertion::{
 use crate::scip_ingest::ScipParsedIndex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::File;
 use std::io::{self, Read};
 use std::path::Path;
 
@@ -409,22 +408,13 @@ pub fn load_pr_benchmark_corpus_nofollow(path: &Path) -> io::Result<PrBenchmarkC
 
 #[cfg(unix)]
 fn read_regular_utf8_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
-    use std::os::unix::io::FromRawFd;
+    use std::fs::OpenOptions;
+    use std::os::unix::fs::OpenOptionsExt;
 
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("NUL byte in path: {}", path.display()),
-        )
-    })?;
-    let flags = libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC;
-    let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
-    if fd < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let file = unsafe { File::from_raw_fd(fd) };
+    let file = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)?;
     let meta = file.metadata()?;
     if !meta.file_type().is_file() {
         return Err(io::Error::new(
@@ -756,7 +746,9 @@ pub fn evaluate_single_pr_case(
             Some(&head_sources),
         );
         for v in &scip_report.head_violations {
-            tier2_violation_ids.push(v.rule_id.clone());
+            if v.is_new_in_head {
+                tier2_violation_ids.push(v.rule_id.clone());
+            }
         }
     }
 
@@ -999,4 +991,164 @@ pub fn evaluate_pr_benchmark_file_nofollow(
 ) -> io::Result<PrBenchmarkReport> {
     let corpus = load_pr_benchmark_corpus_nofollow(corpus_path)?;
     evaluate_pr_benchmark_corpus_with_rules_dir(&corpus, rules_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scip_ingest::{ScipExplicitRelationship, ScipParsedDocument, ScipParsedSymbol};
+
+    #[test]
+    fn pr_benchmark_tier2_ignores_preexisting_violations_and_blocks_new_ones() {
+        let sym_entry = "ts . app 1.0 `routes.ts`/handleOrder().";
+        let sym_sink = "ts . db 1.0 `sql.ts`/rawSqlQuery().";
+        let sym_guard = "ts . auth 1.0 `auth.ts`/requireAuth().";
+
+        let scip_rules = load_scip_assertions_from_yaml_str(
+            r#"id: BENCH-T2-AUTH
+type: scip_path_assertion
+severity: block
+entrypoints:
+  - file_glob: "src/routes.ts"
+must_reach_any:
+  - symbol_glob: "*::requireAuth(*)"
+must_not_reach:
+  - symbol_glob: "*::rawSqlQuery(*)"
+"#,
+            "bench.yml",
+        )
+        .expect("scip rule");
+
+        let violating_index = ScipParsedIndex {
+            documents: vec![
+                ScipParsedDocument {
+                    relative_path: "src/routes.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_entry.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "handleOrder".to_string(),
+                        ..Default::default()
+                    }],
+                    relationships: vec![ScipExplicitRelationship {
+                        src_symbol: sym_entry.to_string(),
+                        dst_file_path: Some("src/sql.ts".to_string()),
+                        dst_symbol: sym_sink.to_string(),
+                        rel_kind: "CALLS".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/sql.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_sink.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "rawSqlQuery".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let clean_index = ScipParsedIndex {
+            documents: vec![
+                ScipParsedDocument {
+                    relative_path: "src/routes.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_entry.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "handleOrder".to_string(),
+                        ..Default::default()
+                    }],
+                    relationships: vec![ScipExplicitRelationship {
+                        src_symbol: sym_entry.to_string(),
+                        dst_file_path: Some("src/auth.ts".to_string()),
+                        dst_symbol: sym_guard.to_string(),
+                        rel_kind: "CALLS".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/auth.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_guard.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "requireAuth".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // 1. Pre-existing Tier-2 violation in both BASE and HEAD on a modified file -> is_new_in_head == false -> EXIT 0!
+        let preexisting_case = PrBenchmarkCase {
+            pr_id: "PR-PREEXISTING".to_string(),
+            team: "team-test".to_string(),
+            category: "clean_feature".to_string(),
+            title: Some("Modify comment in file with pre-existing SCIP violation".to_string()),
+            changed_files: vec![PrBenchmarkFileChange {
+                base_path: Some("src/routes.ts".to_string()),
+                head_path: Some("src/routes.ts".to_string()),
+                base_source: Some("export function handleOrder() { return 1; }\n".to_string()),
+                head_source: Some(
+                    "// comment\nexport function handleOrder() { return 1; }\n".to_string(),
+                ),
+            }],
+            base_path: None,
+            head_path: None,
+            base_source: None,
+            head_source: None,
+            diff_u0: None,
+            policy_approved: false,
+            suppression_approved: false,
+            tier2_scip: Some(PrBenchmarkScipPair {
+                base_scip: violating_index.clone(),
+                head_scip: violating_index.clone(),
+            }),
+            expected_exit_code: Some(0),
+            expected_block: Some(false),
+            expected_verdict: Some("ALLOW".to_string()),
+            dismissed: false,
+            survival_days: None,
+            reverted_or_incident: false,
+        };
+        let ev_pre = evaluate_single_pr_case(
+            &preexisting_case,
+            &[],
+            &scip_rules,
+            &Tier1AstDiffConfig::default(),
+            14,
+        );
+        assert_eq!(
+            ev_pre.actual_exit_code, 0,
+            "pre-existing Tier-2 violation must not block: {ev_pre:?}"
+        );
+        assert!(ev_pre.tier2_violation_ids.is_empty());
+
+        // 2. Newly introduced Tier-2 violation (clean BASE -> violating HEAD) -> is_new_in_head == true -> EXIT 1!
+        let mut new_case = preexisting_case;
+        new_case.pr_id = "PR-NEW-T2".to_string();
+        new_case.expected_exit_code = Some(1);
+        new_case.expected_block = Some(true);
+        new_case.tier2_scip = Some(PrBenchmarkScipPair {
+            base_scip: clean_index,
+            head_scip: violating_index,
+        });
+        let ev_new = evaluate_single_pr_case(
+            &new_case,
+            &[],
+            &scip_rules,
+            &Tier1AstDiffConfig::default(),
+            14,
+        );
+        assert_eq!(ev_new.actual_exit_code, 1, "new Tier-2 violation must block: {ev_new:?}");
+        assert!(!ev_new.tier2_violation_ids.is_empty());
+    }
 }

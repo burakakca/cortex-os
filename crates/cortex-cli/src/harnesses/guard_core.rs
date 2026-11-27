@@ -11,7 +11,10 @@ use crate::grants::{
     classify_target_for_workspace, collect_home_roots, current_unix_secs,
     resolve_strict_cortex_home_with_env, verify_private_dir_strict,
 };
-use crate::harnesses::antigravity::is_verified_antigravity_artifact_target;
+use crate::harnesses::HarnessId;
+use crate::harnesses::harness_runtime_paths::{
+    is_authorized_harness_runtime_target, is_suppression_exempt_runtime_artifact,
+};
 use crate::harnesses::patch_shell_scan::{
     ScanIntent, collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
     evaluate_git_local_write_command, extract_unified_patch_target_paths_for_ws,
@@ -144,9 +147,15 @@ fn with_rule_prefix(rule_id: &str, reason: &str) -> String {
     }
 }
 
-pub(crate) fn resolve_effective_cortex_home(
+pub(crate) fn resolve_effective_cortex_home_with_override(
     home_dir_opt: Option<&Path>,
+    cortex_home_override: Option<&Path>,
 ) -> Result<PathBuf, GrantStoreError> {
+    if let Some(ch) = cortex_home_override {
+        let home_env = std::env::var_os("HOME").map(PathBuf::from);
+        let effective_home = home_dir_opt.or(home_env.as_deref());
+        return resolve_strict_cortex_home_with_env(Some(ch), effective_home);
+    }
     let ch_env = std::env::var_os("CORTEX_HOME").map(PathBuf::from);
     let home_env = std::env::var_os("HOME").map(PathBuf::from);
     let effective_home = home_dir_opt.or(home_env.as_deref());
@@ -458,6 +467,7 @@ fn classify_protected_candidate(
 
 #[allow(clippy::too_many_arguments)]
 fn collect_file_and_dir_phase1(
+    harness_opt: Option<HarnessId>,
     files: &[&str],
     dirs: &[&str],
     tool_name: &str,
@@ -477,14 +487,24 @@ fn collect_file_and_dir_phase1(
             is_protected_governance_path_ctx(p, ctx)
         }
     };
-    let cap = if read_only_tool {
-        GrantCapability::FsRead
-    } else {
-        GrantCapability::FsWrite
-    };
+    let cap = if read_only_tool { GrantCapability::FsRead } else { GrantCapability::FsWrite };
+    let file_is_dir_target = matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "ls" | "list" | "list_dir" | "list_directory" | "glob" | "find" | "find_by_name" | "grep" | "grep_search"
+    );
 
     for &t in files {
-        if !has_shell_cmd && is_verified_antigravity_artifact_target(t, tool_name, payload, ctx.home_dir) {
+        if !has_shell_cmd
+            && is_authorized_harness_runtime_target(
+                harness_opt,
+                t,
+                tool_name,
+                payload,
+                read_only_tool,
+                file_is_dir_target,
+                ctx.home_dir,
+            )
+        {
             continue;
         }
         if flagged(t)
@@ -505,6 +525,19 @@ fn collect_file_and_dir_phase1(
         }
     }
     for &d in dirs {
+        if !has_shell_cmd
+            && is_authorized_harness_runtime_target(
+                harness_opt,
+                d,
+                tool_name,
+                payload,
+                read_only_tool,
+                true,
+                ctx.home_dir,
+            )
+        {
+            continue;
+        }
         if flagged(d)
             && let Some(dec) = classify_protected_candidate(
                 d,
@@ -580,6 +613,9 @@ fn collect_shell_command_phase1(
                 "guard.shell.obfuscated-glob" => {
                     format!("contains obfuscated or overflowing brace/glob expansion ('{shown}')")
                 }
+                "guard.shell.workspace-root-sweep" => {
+                    format!("attempts unrestricted recursive secret/workspace-root sweep ('{shown}')")
+                }
                 _ => format!(
                     "targets protected path '{shown}' via non-grantable construct `{reason_tag}`"
                 ),
@@ -602,7 +638,7 @@ fn collect_shell_command_phase1(
             &hit.matched_token,
             hit.rule_id,
             cap,
-            false,
+            hit.is_dir_target,
             ctx.ws_root,
             ws_canon,
             ctx.home_dir,
@@ -642,12 +678,53 @@ fn collect_shell_command_phase1(
     None
 }
 
+/// Harness-scoped stateless `< 15 ms` two-phase multi-target `PreToolUse` evaluator (`H5`, `DF-01e`):
+/// applies runtime-path exemptions strictly for the calling [`HarnessId`].
+pub fn evaluate_pre_tool_use_for_harness(
+    harness: HarnessId,
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+) -> PreToolUseDecision {
+    evaluate_pre_tool_use_inner(Some(harness), payload, fallback_workspace, home_dir_opt, None)
+}
+
 /// Stateless `< 15 ms` two-phase multi-target `PreToolUse` evaluator (`0` SQLite opens;
-/// `0` disk grant-store I/O on normal workspace paths).
+/// `0` disk grant-store I/O on normal workspace paths). Grants ZERO harness-specific runtime
+/// exemptions when called without an explicit [`HarnessId`].
 pub fn evaluate_pre_tool_use_payload(
     payload: &Value,
     fallback_workspace: Option<&Path>,
     home_dir_opt: Option<&Path>,
+) -> PreToolUseDecision {
+    evaluate_pre_tool_use_inner(None, payload, fallback_workspace, home_dir_opt, None)
+}
+
+/// Test-only helper allowing explicit `cortex_home` isolation without mutating process env
+/// under `#![forbid(unsafe_code)]`.
+#[cfg(test)]
+pub(crate) fn evaluate_pre_tool_use_with_cortex_home(
+    harness_opt: Option<HarnessId>,
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+    cortex_home_override: Option<&Path>,
+) -> PreToolUseDecision {
+    evaluate_pre_tool_use_inner(
+        harness_opt,
+        payload,
+        fallback_workspace,
+        home_dir_opt,
+        cortex_home_override,
+    )
+}
+
+fn evaluate_pre_tool_use_inner(
+    harness_opt: Option<HarnessId>,
+    payload: &Value,
+    fallback_workspace: Option<&Path>,
+    home_dir_opt: Option<&Path>,
+    cortex_home_override: Option<&Path>,
 ) -> PreToolUseDecision {
     let ws_paths = extract_workspace_paths(payload);
     let Some(ws_root) = effective_hook_workspace(payload.get("cwd").and_then(Value::as_str), &ws_paths).or(fallback_workspace) else {
@@ -697,9 +774,34 @@ pub fn evaluate_pre_tool_use_payload(
     let has_shell_cmd = !shell_cmds.is_empty();
     let read_only = is_read_only_tool_name(tool_name) && !has_shell_cmd && patch_texts.is_empty() && contents.is_empty();
 
-    // Phase 1A: Inline suppression check (zero `--once` consumption on denial).
-    let exempt = !all_files.is_empty() && all_files.iter().all(|t| is_suppression_exempt_non_code_path_ctx(t, &ctx));
-    if !exempt && contents.iter().any(|c| contains_inline_suppression_comment(c)) {
+    // Phase 1A: Language-aware inline suppression check (zero `--once` consumption on denial; `H3`).
+    let exempt = !all_files.is_empty()
+        && all_files.iter().all(|t| {
+            is_suppression_exempt_non_code_path_ctx(t, &ctx)
+                || (!has_shell_cmd
+                    && is_suppression_exempt_runtime_artifact(
+                        harness_opt,
+                        t,
+                        tool_name,
+                        payload,
+                        ctx.home_dir,
+                    ))
+        });
+    let has_suppression = !exempt
+        && contents.iter().any(|c| {
+            if all_files.is_empty() {
+                contains_inline_suppression_comment(c)
+            } else if patch_texts.contains(c) {
+                !cortex_core::scan_diff_for_added_suppressions(c).is_empty()
+                    || contains_inline_suppression_comment(c)
+            } else {
+                all_files.iter().any(|t| {
+                    !is_suppression_exempt_non_code_path_ctx(t, &ctx)
+                        && cortex_core::suppression_scan::text_has_inline_suppression_comment_for_path(t, c)
+                })
+            }
+        });
+    if has_suppression {
         return PreToolUseDecision::deny_with_diag(
             "guard.suppression.inline-comment",
             None,
@@ -712,13 +814,15 @@ pub fn evaluate_pre_tool_use_payload(
     }
 
     // Phase 1B: Multi-target classification across ALL files, dir_targets, and shell commands.
-    let cortex_home_res = resolve_effective_cortex_home(home_dir_opt);
+    let cortex_home_res =
+        resolve_effective_cortex_home_with_override(home_dir_opt, cortex_home_override);
     let cortex_home_opt = cortex_home_res.as_ref().ok().map(PathBuf::as_path);
     let ws_canon = canonical_workspace_root_str(ws_root);
     let home_roots = collect_home_roots(home_dir_opt);
     let mut candidates: Vec<Tier2Candidate> = Vec::new();
 
     if let Some(dec) = collect_file_and_dir_phase1(
+        harness_opt,
         &all_files,
         &dir_targets,
         tool_name,

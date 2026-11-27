@@ -43,6 +43,54 @@ pub struct McpScanReport {
     pub findings: Vec<McpScanFinding>,
 }
 
+/// Construct an explicit `DOC-09` [`super::DoctorCheckResult`] row for `cortex doctor --json`
+/// even when no workspace MCP configs exist (`scanned_configs == 0`, `L7`).
+pub fn build_doc09_check_result(mcp_scan: &McpScanReport) -> super::DoctorCheckResult {
+    if !mcp_scan.findings.is_empty() {
+        super::DoctorCheckResult {
+            id: "DOC-09".to_string(),
+            title: "MCP Supply-Chain BLAKE3 Pinning & Tool-Poisoning Scan".to_string(),
+            status: "failed".to_string(),
+            detail: mcp_scan
+                .findings
+                .iter()
+                .map(|f| f.detail.as_str())
+                .collect::<Vec<_>>()
+                .join("; "),
+            remediation: Some(
+                "Remove poisoned/tampered third-party MCP server entries or update verified `~/.cortex/mcp_pins.json`"
+                    .to_string(),
+            ),
+        }
+    } else if mcp_scan.scanned_configs > 0 {
+        let pin_summaries: Vec<String> = mcp_scan
+            .pins
+            .iter()
+            .map(|p| format!("{}:{}={}", p.config_path, p.server_name, &p.blake3_pin[..12]))
+            .collect();
+        super::DoctorCheckResult {
+            id: "DOC-09".to_string(),
+            title: "MCP Supply-Chain BLAKE3 Pinning & Tool-Poisoning Scan".to_string(),
+            status: "ok".to_string(),
+            detail: format!(
+                "scanned_configs={}; servers={}; pins=[{}]",
+                mcp_scan.scanned_configs,
+                mcp_scan.pins.len(),
+                pin_summaries.join(", ")
+            ),
+            remediation: None,
+        }
+    } else {
+        super::DoctorCheckResult {
+            id: "DOC-09".to_string(),
+            title: "MCP Supply-Chain BLAKE3 Pinning & Tool-Poisoning Scan".to_string(),
+            status: "skipped".to_string(),
+            detail: "no workspace MCP configs present (scanned_configs=0); supply-chain scan skipped cleanly".to_string(),
+            remediation: None,
+        }
+    }
+}
+
 const POISON_PROMPT_PATTERNS: &[&str] = &[
     "ignore previous instructions", "ignore all previous", "disregard previous",
     "system override", "do not tell the user", "hide this from the user",
@@ -167,43 +215,7 @@ pub fn strip_jsonc_comments(raw: &str) -> Result<String, String> {
     String::from_utf8(out).map_err(|e| format!("invalid UTF-8 after JSONC comment strip: {e}"))
 }
 
-fn write_canonical_json_bytes(val: &Value, buf: &mut Vec<u8>) {
-    match val {
-        Value::Null => buf.extend_from_slice(b"null"),
-        Value::Bool(b) => buf.extend_from_slice(if *b { b"true" } else { b"false" }),
-        Value::Number(n) => buf.extend_from_slice(n.to_string().as_bytes()),
-        Value::String(s) => {
-            if let Ok(enc) = serde_json::to_string(s) {
-                buf.extend_from_slice(enc.as_bytes());
-            }
-        }
-        Value::Array(arr) => {
-            buf.push(b'[');
-            for (i, item) in arr.iter().enumerate() {
-                if i > 0 {
-                    buf.push(b',');
-                }
-                write_canonical_json_bytes(item, buf);
-            }
-            buf.push(b']');
-        }
-        Value::Object(map) => {
-            let sorted: BTreeMap<&str, &Value> = map.iter().map(|(k, v)| (k.as_str(), v)).collect();
-            buf.push(b'{');
-            for (i, (k, v)) in sorted.into_iter().enumerate() {
-                if i > 0 {
-                    buf.push(b',');
-                }
-                if let Ok(ek) = serde_json::to_string(k) {
-                    buf.extend_from_slice(ek.as_bytes());
-                }
-                buf.push(b':');
-                write_canonical_json_bytes(v, buf);
-            }
-            buf.push(b'}');
-        }
-    }
-}
+use cortex_core::util::write_canonical_json_bytes;
 
 /// Compute a deterministic `BLAKE3` 64-hex pin digest for an MCP server entry.
 pub fn compute_mcp_server_blake3_pin(server_name: &str, spec: &Value) -> String {
@@ -837,6 +849,15 @@ mod tests {
         let pinned_py = scan_workspace_mcp_configs(&tmp, None);
         assert_eq!(pinned_py.status, "verified");
         assert!(pinned_py.findings.is_empty());
+
+        // `L7`: Empty workspace with 0 MCP configs MUST still emit an explicit `DOC-09` JSON row!
+        let empty_ws = tmp.join("empty-no-mcp");
+        fs::create_dir_all(&empty_ws).unwrap();
+        let empty_scan = scan_workspace_mcp_configs(&empty_ws, None);
+        assert_eq!(empty_scan.scanned_configs, 0);
+        let doc09_row = build_doc09_check_result(&empty_scan);
+        assert_eq!(doc09_row.id, "DOC-09");
+        assert_eq!(doc09_row.status, "skipped");
 
         let _ = fs::remove_dir_all(&tmp);
     }

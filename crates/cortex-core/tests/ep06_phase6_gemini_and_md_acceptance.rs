@@ -311,7 +311,7 @@ fn phase6_gemini_session_json_incremental_watermark_thought_tool_filtering_and_r
         "tool outputs and model thoughts must be filtered out: {:?}",
         d1.utterances
     );
-    assert_eq!(outcomes1.len(), 2);
+    assert_eq!(outcomes1.len(), 1);
 
     // Repeated `after-agent` call on identical `session-*.json` -> 0 duplicate turns!
     let (d1_repeat, outcomes1_repeat) = engine
@@ -403,7 +403,7 @@ fn phase6_gemini_session_json_incremental_watermark_thought_tool_filtering_and_r
         d2.utterances[1],
         "Redis önbellek TTL politikası 300 saniye olarak uygulanacak."
     );
-    assert_eq!(outcomes2.len(), 2);
+    assert_eq!(outcomes2.len(), 1);
 
     // Turn 3: Session reset / rewind (`messages.len() == 1 < saved_watermark(6)`) -> truncation-safe reset!
     let reset_doc = json!({
@@ -660,8 +660,8 @@ fn version_two_axis_ssot_core_and_sarif_driver_parity() {
     assert_eq!(CORTEX_VERSION, env!("CARGO_PKG_VERSION"));
     assert_eq!(CORTEX_VERSION, "3.7.1");
     assert_eq!(
-        CORTEX_SCHEMA_VERSION, "3.3.0-FINAL",
-        "storage & wire schema contract must remain decoupled at 3.3.0-FINAL"
+        CORTEX_SCHEMA_VERSION, "3.4.0-FINAL",
+        "storage & wire schema contract must be at 3.4.0-FINAL (Migration v4)"
     );
 
     let sarif = build_tier1_sarif_log("cortex-ci-check", &[], &[]);

@@ -12,12 +12,14 @@ use crate::ast_synthesis::{
 use crate::critic::glob_matches_path;
 use crate::scip_ingest::{
     MAX_SCIP_INDEX_BYTES, SCIP_EXTERNAL_FILE_SENTINEL, SCIP_ROLE_DEFINITION, ScipIngestError,
-    ScipParsedIndex, decode_scip_index_protobuf, parse_scip_json_index,
+    ScipParsedIndex, classify_scip_occurrence_rel_kind, decode_scip_index_protobuf,
+    normalize_occ_range, parse_scip_json_index, proto_rel_to_classified_kinds, range_contains_span,
 };
+use ast_grep_core::{Doc, Node};
 use ast_grep_language::Language;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::fs::OpenOptions;
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -74,6 +76,11 @@ pub struct ScipPathAssertionRule {
     pub follow_implementations: bool,
     #[serde(default = "default_max_hops")]
     pub max_hops: usize,
+    /// Optional explicit list of SCIP relationship kinds (`CALLS`, `REFERENCES`, `TYPE_REF`,
+    /// `IMPLEMENTS`, `TYPE_DEF`, `EXPORTS`) to traverse during BFS. Defaults to `CALLS`-only
+    /// when empty (`H17`).
+    #[serde(default)]
+    pub edge_kinds: Vec<String>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -194,8 +201,12 @@ pub struct ScipGraphOccurrence {
     pub symbol: String,
     /// 1-based start line.
     pub start_line: usize,
+    /// 0-based start column.
+    pub start_col: usize,
     /// 1-based end line.
     pub end_line: usize,
+    /// 0-based end column.
+    pub end_col: usize,
     pub role_flags: i32,
 }
 
@@ -262,7 +273,7 @@ impl ScipCallGraph {
 
         {
             let mut occ_stmt = conn.prepare(
-                "SELECT file_path, symbol, start_line, end_line, role_flags
+                "SELECT file_path, symbol, start_line, start_col, end_line, end_col, role_flags
                  FROM scip_occurrences
                  WHERE namespace = ?1",
             )?;
@@ -273,11 +284,15 @@ impl ScipCallGraph {
                     r.get::<_, i64>(2)?,
                     r.get::<_, i64>(3)?,
                     r.get::<_, i64>(4)?,
+                    r.get::<_, i64>(5)?,
+                    r.get::<_, i64>(6)?,
                 ))
             })? {
-                let (fp, sym, sl, el, rf) = row?;
+                let (fp, sym, sl, sc, el, ec, rf) = row?;
                 let start_1 = (sl.max(0) as usize) + 1;
+                let start_col = sc.max(0) as usize;
                 let end_1 = (el.max(sl).max(0) as usize) + 1;
+                let end_col = ec.max(0) as usize;
                 if (rf as i32 & SCIP_ROLE_DEFINITION) != 0
                     && let Some(n) = g.nodes.get_mut(&(fp.clone(), sym.clone()))
                 {
@@ -289,7 +304,9 @@ impl ScipCallGraph {
                     .push(ScipGraphOccurrence {
                         symbol: sym,
                         start_line: start_1,
+                        start_col,
                         end_line: end_1,
+                        end_col,
                         role_flags: rf as i32,
                     });
             }
@@ -316,11 +333,6 @@ impl ScipCallGraph {
         }
 
         Ok(g)
-    }
-
-    /// Load a [`ScipCallGraph`] from an open `cortex_code.sqlite` connection.
-    pub fn from_code_db(conn: &Connection) -> rusqlite::Result<Self> {
-        Self::from_code_db_for_namespace(conn, "")
     }
 
     /// Build a [`ScipCallGraph`] directly in-memory from a [`ScipParsedIndex`] (`0` SQLite disk I/O).
@@ -379,10 +391,16 @@ impl ScipCallGraph {
                 if occ.symbol.is_empty() {
                     continue;
                 }
-                let (sl, el) = match occ.range.as_slice() {
-                    [s, _, _] => ((*s).max(0) as usize + 1, (*s).max(0) as usize + 1),
-                    [s, _, e, _, ..] => ((*s).max(0) as usize + 1, (*e).max(*s).max(0) as usize + 1),
-                    _ => (1, 1),
+                let (sl, sc, el, ec) = if occ.range.len() >= 3 {
+                    let (rsl, rsc, rel, rec) = normalize_occ_range(&occ.range);
+                    (
+                        (rsl as usize) + 1,
+                        rsc as usize,
+                        (rel as usize) + 1,
+                        rec as usize,
+                    )
+                } else {
+                    (1, 0, 1, 0)
                 };
                 if (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 {
                     if !occ.symbol.starts_with("local ") {
@@ -409,11 +427,31 @@ impl ScipCallGraph {
                     .push(ScipGraphOccurrence {
                         symbol: occ.symbol.clone(),
                         start_line: sl,
+                        start_col: sc,
                         end_line: el,
+                        end_col: ec,
                         role_flags: occ.symbol_roles,
                     });
             }
         }
+    }
+
+    fn lookup_symbol_kind(&self, local_fp: &str, symbol: &str) -> Option<&str> {
+        if let Some(n) = self.nodes.get(&(local_fp.to_string(), symbol.to_string()))
+            && !matches!(n.kind.as_str(), "UnspecifiedKind" | "Reference")
+        {
+            return Some(n.kind.as_str());
+        }
+        if let Some(defs) = self.symbol_defs.get(symbol) {
+            for def_key in defs {
+                if let Some(n) = self.nodes.get(def_key)
+                    && !matches!(n.kind.as_str(), "UnspecifiedKind" | "Reference")
+                {
+                    return Some(n.kind.as_str());
+                }
+            }
+        }
+        None
     }
 
     fn ingest_parsed_index_pass2(&mut self, index: &ScipParsedIndex) {
@@ -421,8 +459,27 @@ impl ScipCallGraph {
         for doc in &index.documents {
             let fp = &doc.relative_path;
 
-            // Enclosing definition call synthesis
-            let enc_defs: Vec<(&str, usize, usize)> = doc
+            let mut doc_impl_pairs: HashSet<(&str, &str)> = HashSet::new();
+            for sym in &doc.symbols {
+                for r in &sym.relationships {
+                    if r.is_implementation
+                        || r.rel_kind
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case("IMPLEMENTS"))
+                    {
+                        doc_impl_pairs.insert((sym.symbol.as_str(), r.dst_symbol.as_str()));
+                    }
+                }
+            }
+            for er in &doc.relationships {
+                if er.rel_kind.eq_ignore_ascii_case("IMPLEMENTS") {
+                    doc_impl_pairs.insert((er.src_symbol.as_str(), er.dst_symbol.as_str()));
+                }
+            }
+
+            // Enclosing definition edge synthesis using full `(line, col)` spans and
+            // accurate occurrence role classification (`H17`, parity with `scip_ingest.rs`).
+            let enc_defs: Vec<(&str, &[i32])> = doc
                 .occurrences
                 .iter()
                 .filter(|o| {
@@ -430,58 +487,70 @@ impl ScipCallGraph {
                         && (o.symbol_roles & SCIP_ROLE_DEFINITION) != 0
                         && o.enclosing_range.len() >= 3
                 })
-                .map(|o| {
-                    let (s, e) = match o.enclosing_range.as_slice() {
-                        [sl, _, _] => ((*sl).max(0) as usize + 1, (*sl).max(0) as usize + 1),
-                        [sl, _, el, _, ..] => {
-                            ((*sl).max(0) as usize + 1, (*el).max(*sl).max(0) as usize + 1)
-                        }
-                        _ => (1, 1),
-                    };
-                    (o.symbol.as_str(), s, e)
-                })
+                .map(|o| (o.symbol.as_str(), o.enclosing_range.as_slice()))
                 .collect();
 
             for occ in &doc.occurrences {
-                if occ.symbol.is_empty() || (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0 {
+                if occ.symbol.is_empty()
+                    || (occ.symbol_roles & SCIP_ROLE_DEFINITION) != 0
+                    || occ.symbol.starts_with("local ")
+                {
                     continue;
                 }
-                let sl = occ.range.first().copied().unwrap_or(0).max(0) as usize + 1;
-                for &(enc_sym, es, ee) in &enc_defs {
-                    if enc_sym != occ.symbol && sl >= es && sl <= ee {
+                let occ_kind = self.lookup_symbol_kind(fp, &occ.symbol).map(str::to_string);
+                for &(enc_sym, enc_range) in &enc_defs {
+                    if enc_sym != occ.symbol && range_contains_span(enc_range, &occ.range) {
+                        let enc_kind = self.lookup_symbol_kind(fp, enc_sym).map(str::to_string);
+                        let is_impl_pair = doc_impl_pairs.contains(&(enc_sym, occ.symbol.as_str()));
+                        let rel_kind = classify_scip_occurrence_rel_kind(
+                            enc_sym,
+                            enc_kind.as_deref(),
+                            &occ.symbol,
+                            occ_kind.as_deref(),
+                            occ.symbol_roles,
+                            is_impl_pair,
+                        );
                         let dst_fp = self.resolve_dst_file(fp, &occ.symbol, None);
                         self.insert_relationship(
                             fp.clone(),
                             enc_sym.to_string(),
                             dst_fp,
                             occ.symbol.clone(),
-                            "CALLS".to_string(),
+                            rel_kind.to_string(),
                         );
                     }
                 }
             }
 
             for sym in &doc.symbols {
+                let src_kind = self
+                    .lookup_symbol_kind(fp, &sym.symbol)
+                    .map(str::to_string)
+                    .or_else(|| Some(sym.kind.clone()));
                 for r in &sym.relationships {
                     let dst_fp = self.resolve_dst_file(fp, &r.dst_symbol, r.dst_file_path.as_deref());
-                    let rk = if let Some(exp) = &r.rel_kind {
-                        exp.to_ascii_uppercase()
-                    } else if r.is_implementation {
-                        "IMPLEMENTS".to_string()
-                    } else if r.is_type_definition {
-                        "TYPE_DEF".to_string()
-                    } else if r.is_definition {
-                        "EXPORTS".to_string()
+                    let dst_kind = self.lookup_symbol_kind(&dst_fp, &r.dst_symbol).map(str::to_string);
+                    let rks: Vec<String> = if let Some(exp) = &r.rel_kind {
+                        vec![exp.to_ascii_uppercase()]
                     } else {
-                        "REFERENCES".to_string()
+                        proto_rel_to_classified_kinds(
+                            &sym.symbol,
+                            src_kind.as_deref(),
+                            r,
+                            dst_kind.as_deref(),
+                        )
+                        .map(|ks| ks.into_iter().map(str::to_string).collect())
+                        .unwrap_or_else(|_| vec!["REFERENCES".to_string()])
                     };
-                    self.insert_relationship(
-                        fp.clone(),
-                        sym.symbol.clone(),
-                        dst_fp,
-                        r.dst_symbol.clone(),
-                        rk,
-                    );
+                    for rk in rks {
+                        self.insert_relationship(
+                            fp.clone(),
+                            sym.symbol.clone(),
+                            dst_fp.clone(),
+                            r.dst_symbol.clone(),
+                            rk,
+                        );
+                    }
                 }
             }
 
@@ -702,6 +771,169 @@ pub fn scip_symbol_matches_glob(glob: &str, file_path: &str, symbol: &str, displ
     wildcard_match_chars(pat, &norm_with_parens)
 }
 
+fn rule_allows_edge_kind(rule: &ScipPathAssertionRule, rel_kind: &str) -> bool {
+    if rule.edge_kinds.is_empty() {
+        rel_kind.eq_ignore_ascii_case("CALLS")
+    } else {
+        rule.edge_kinds
+            .iter()
+            .any(|allowed| allowed.trim().eq_ignore_ascii_case(rel_kind))
+    }
+}
+
+fn is_non_ident_ast_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "comment"
+            | "line_comment"
+            | "block_comment"
+            | "string"
+            | "string_literal"
+            | "string_fragment"
+            | "template_string"
+            | "raw_string_literal"
+            | "interpreted_string_literal"
+            | "regex"
+            | "regex_pattern"
+            | "char_literal"
+            | "number"
+            | "integer"
+            | "float"
+    )
+}
+
+fn extract_qualified_chain_segments<D: Doc>(node: &Node<'_, D>, out: &mut Vec<String>) -> bool {
+    match node.kind().as_ref() {
+        "identifier" | "property_identifier" | "field_identifier" | "type_identifier" => {
+            let t = node.text().trim().to_string();
+            if !t.is_empty() {
+                out.push(t);
+                return true;
+            }
+            false
+        }
+        "member_expression" => {
+            if let (Some(obj), Some(prop)) = (node.field("object"), node.field("property"))
+                && extract_qualified_chain_segments(&obj, out)
+                && extract_qualified_chain_segments(&prop, out)
+            {
+                return true;
+            }
+            false
+        }
+        "attribute" => {
+            if let (Some(obj), Some(attr)) = (node.field("object"), node.field("attribute"))
+                && extract_qualified_chain_segments(&obj, out)
+                && extract_qualified_chain_segments(&attr, out)
+            {
+                return true;
+            }
+            false
+        }
+        "selector_expression" => {
+            if let (Some(op), Some(field)) = (node.field("operand"), node.field("field"))
+                && extract_qualified_chain_segments(&op, out)
+                && extract_qualified_chain_segments(&field, out)
+            {
+                return true;
+            }
+            false
+        }
+        "field_expression" => {
+            if let (Some(val), Some(field)) = (node.field("value"), node.field("field"))
+                && extract_qualified_chain_segments(&val, out)
+                && extract_qualified_chain_segments(&field, out)
+            {
+                return true;
+            }
+            false
+        }
+        "scoped_identifier" | "scoped_type_identifier" => {
+            if let (Some(path), Some(name)) = (node.field("path"), node.field("name"))
+                && extract_qualified_chain_segments(&path, out)
+                && extract_qualified_chain_segments(&name, out)
+            {
+                return true;
+            }
+            false
+        }
+        _ => false,
+    }
+}
+
+fn collect_ast_identifiers_and_chains<D: Doc>(
+    node: &Node<'_, D>,
+    idents: &mut BTreeSet<String>,
+    chains: &mut BTreeSet<String>,
+) {
+    let kind = node.kind();
+    if is_non_ident_ast_kind(&kind) {
+        return;
+    }
+    if matches!(
+        kind.as_ref(),
+        "identifier" | "property_identifier" | "field_identifier" | "type_identifier"
+    ) {
+        let t = node.text().trim().to_string();
+        if !t.is_empty() {
+            idents.insert(t);
+        }
+        return;
+    }
+    if matches!(
+        kind.as_ref(),
+        "member_expression"
+            | "attribute"
+            | "selector_expression"
+            | "field_expression"
+            | "scoped_identifier"
+            | "scoped_type_identifier"
+    ) {
+        let mut segs = Vec::new();
+        if extract_qualified_chain_segments(node, &mut segs) && segs.len() >= 2 {
+            chains.insert(segs.join("::"));
+        }
+    }
+    for child in node.children() {
+        collect_ast_identifiers_and_chains(&child, idents, chains);
+    }
+}
+
+fn normalize_symbol_descriptor_for_suffix_match(symbol: &str) -> String {
+    let descriptor = symbol.split_whitespace().last().unwrap_or(symbol);
+    let trimmed = descriptor.trim_end_matches(['.', '(', ')', '#', '!']);
+    let mut normalized = trimmed.replace(['/', '#'], "::");
+    while normalized.contains("::::") {
+        normalized = normalized.replace("::::", "::");
+    }
+    normalized.trim_matches(':').to_string()
+}
+
+fn scip_node_matches_ast_refs(
+    n_sym: &str,
+    node: &ScipGraphNode,
+    idents: &BTreeSet<String>,
+    chains: &BTreeSet<String>,
+) -> bool {
+    if node.kind == "Reference" || n_sym.starts_with("local ") {
+        return false;
+    }
+    let norm_sym = normalize_symbol_descriptor_for_suffix_match(n_sym);
+    for q in chains {
+        if norm_sym == *q || norm_sym.ends_with(&format!("::{q}")) {
+            return true;
+        }
+    }
+    let disp = node.display_name.trim();
+    if disp.len() >= 2 {
+        let tail = short_display_from_symbol(n_sym);
+        if disp == tail && idents.contains(disp) {
+            return true;
+        }
+    }
+    false
+}
+
 #[derive(Debug, Clone)]
 struct DiscoveredEntrypoint {
     file_path: String,
@@ -746,58 +978,78 @@ fn discover_entrypoints_for_rule(
                 sources_opt.and_then(|m| m.get(file_path)),
             ) && let Some(lang) = detect_ast_language_from_path(file_path)
             {
-                    let grep = lang.ast_grep(src);
-                    let occs = graph.occurrences_by_file.get(file_path);
-                    for m in grep.root().find_all(pattern_str) {
-                        let start_line = m.start_pos().line() + 1;
-                        let end_line = (m.end_pos().line() + 1).max(start_line);
-                        let matched_text = m.text().into_owned();
-                        let mut seeds = Vec::new();
+                let grep = lang.ast_grep(src);
+                let occs = graph.occurrences_by_file.get(file_path);
+                let mut mode_a_seeded_any = false;
+                for m in grep.root().find_all(pattern_str) {
+                    let start_pos = m.start_pos();
+                    let end_pos = m.end_pos();
+                    let start_line = start_pos.line() + 1;
+                    let start_col = start_pos.column(&m);
+                    let end_line = (end_pos.line() + 1).max(start_line);
+                    let end_col = end_pos.column(&m);
+                    let m_start = (start_line, start_col);
+                    let m_end = (end_line, end_col);
+                    let matched_text = m.text().into_owned();
+                    let mut seeds = Vec::new();
 
-                        if let Some(file_occs) = occs {
-                            for occ in file_occs {
-                                if occ.start_line <= end_line && occ.end_line >= start_line {
-                                    let resolved_fp =
-                                        graph.resolve_dst_file(file_path, &occ.symbol, None);
-                                    if graph.nodes.contains_key(&(file_path.clone(), occ.symbol.clone())) {
-                                        seeds.push((file_path.clone(), occ.symbol.clone()));
-                                    }
-                                    if resolved_fp != *file_path {
-                                        seeds.push((resolved_fp, occ.symbol.clone()));
-                                    }
+                    if let Some(file_occs) = occs {
+                        for occ in file_occs {
+                            let occ_start = (occ.start_line, occ.start_col);
+                            let occ_end = (occ.end_line, occ.end_col);
+                            if occ_start <= m_end && occ_end >= m_start {
+                                let resolved_fp =
+                                    graph.resolve_dst_file(file_path, &occ.symbol, None);
+                                if graph
+                                    .nodes
+                                    .contains_key(&(file_path.clone(), occ.symbol.clone()))
+                                {
+                                    seeds.push((file_path.clone(), occ.symbol.clone()));
+                                }
+                                if resolved_fp != *file_path {
+                                    seeds.push((resolved_fp, occ.symbol.clone()));
                                 }
                             }
                         }
+                    }
 
-                        // Fallback identifier binding when SCIP index only populated `symbols` + `relationships`
-                        if seeds.is_empty() {
+                    // Exact AST identifier / qualified-chain suffix binding (never raw substring `.contains()`)
+                    // when SCIP index only populated `symbols` + `relationships` (`H17`).
+                    if seeds.is_empty() {
+                        let mut idents = BTreeSet::new();
+                        let mut chains = BTreeSet::new();
+                        collect_ast_identifiers_and_chains(&m, &mut idents, &mut chains);
+                        if !idents.is_empty() || !chains.is_empty() {
                             for ((n_fp, n_sym), node) in &graph.nodes {
-                                if !node.display_name.is_empty()
-                                    && matched_text.contains(&node.display_name)
-                                {
+                                if scip_node_matches_ast_refs(n_sym, node, &idents, &chains) {
                                     seeds.push((n_fp.clone(), n_sym.clone()));
                                 }
                             }
                         }
-
-                        seeds.sort();
-                        seeds.dedup();
-                        if !seeds.is_empty() {
-                            entrypoints.push(DiscoveredEntrypoint {
-                                file_path: file_path.clone(),
-                                label: matched_text
-                                    .lines()
-                                    .next()
-                                    .unwrap_or("route_entrypoint")
-                                    .trim()
-                                    .to_string(),
-                                line: start_line,
-                                seed_nodes: seeds,
-                            });
-                        }
                     }
+
+                    seeds.sort();
+                    seeds.dedup();
+                    if !seeds.is_empty() {
+                        mode_a_seeded_any = true;
+                        entrypoints.push(DiscoveredEntrypoint {
+                            file_path: file_path.clone(),
+                            label: matched_text
+                                .lines()
+                                .next()
+                                .unwrap_or("route_entrypoint")
+                                .trim()
+                                .to_string(),
+                            line: start_line,
+                            seed_nodes: seeds,
+                        });
+                    }
+                }
+                // Fall through to Mode B when Mode A yields zero SCIP-seeded entrypoints (`H17`).
+                if mode_a_seeded_any {
                     continue;
                 }
+            }
 
             // Mode B: Pure SCIP graph mode (`--head-scip` without source blobs or `pattern` omitted)
             for ((n_fp, n_sym), node) in &graph.nodes {
@@ -891,9 +1143,12 @@ fn evaluate_single_entrypoint(
             continue;
         }
 
-        // 1. Direct outgoing SCIP relationships
+        // 1. Direct outgoing SCIP relationships (restricted to `CALLS` by default; opt-in via `rule.edge_kinds`)
         if let Some(edges) = graph.outgoing.get(&cur_key) {
             for edge in edges {
+                if !rule_allows_edge_kind(rule, &edge.rel_kind) {
+                    continue;
+                }
                 let mut next_targets = vec![(edge.dst_file_path.clone(), edge.dst_symbol.clone())];
                 // Also resolve `<external>` against `symbol_defs` if defined in another indexed file
                 if edge.dst_file_path == SCIP_EXTERNAL_FILE_SENTINEL
@@ -1021,6 +1276,7 @@ fn evaluate_single_entrypoint(
 
 fn compute_graph_reverse_diff_cone(
     graph: &ScipCallGraph,
+    rules: &[ScipPathAssertionRule],
     changed_files: &BTreeSet<String>,
     max_hops: usize,
 ) -> BTreeSet<(String, String)> {
@@ -1031,6 +1287,9 @@ fn compute_graph_reverse_diff_cone(
     let mut reverse_edges: BTreeMap<(String, String), Vec<(String, String)>> = BTreeMap::new();
     for (src_key, edges) in &graph.outgoing {
         for edge in edges {
+            if !rules.is_empty() && !rules.iter().any(|r| rule_allows_edge_kind(r, &edge.rel_kind)) {
+                continue;
+            }
             let dst_key = (edge.dst_file_path.clone(), edge.dst_symbol.clone());
             reverse_edges
                 .entry(dst_key)
@@ -1158,9 +1417,15 @@ pub fn evaluate_scip_assertions_diff_with_changed_files(
         .unwrap_or(MAX_SCIP_ASSERTION_HOPS);
 
     let (cone_opt, head_files_opt, base_files_opt) = if let Some(cf) = active_changed {
-        let mut combined_cone = compute_graph_reverse_diff_cone(head_graph, cf, max_rule_hops);
+        let mut combined_cone =
+            compute_graph_reverse_diff_cone(head_graph, rules, cf, max_rule_hops);
         if let Some(bg) = base_graph_opt {
-            combined_cone.extend(compute_graph_reverse_diff_cone(bg, cf, max_rule_hops));
+            combined_cone.extend(compute_graph_reverse_diff_cone(
+                bg,
+                rules,
+                cf,
+                max_rule_hops,
+            ));
         }
         let head_files = collect_affected_files_for_cone(head_graph, cf, &combined_cone);
         let base_files = base_graph_opt
@@ -1355,5 +1620,412 @@ mod tests {
         assert!(deep_err.contains("depth"), "got: {deep_err}");
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn scip_bfs_restricts_to_calls_by_default_and_allows_explicit_edge_kinds_opt_in() {
+        use crate::scip_ingest::{
+            ScipExplicitRelationship, ScipParsedDocument, ScipParsedSymbol,
+        };
+
+        let sym_entry = "ts . app 1.0 `routes.ts`/handleOrder().";
+        let sym_guard = "ts . auth 1.0 `auth.ts`/requireAuth().";
+        let sym_sink = "ts . db 1.0 `sql.ts`/rawSqlQuery().";
+
+        // `handleOrder` ONLY has `REFERENCES` to `requireAuth` and `TYPE_REF` to `rawSqlQuery` (NO `CALLS`!)
+        let idx = ScipParsedIndex {
+            documents: vec![
+                ScipParsedDocument {
+                    relative_path: "src/routes.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_entry.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "handleOrder".to_string(),
+                        ..Default::default()
+                    }],
+                    occurrences: Vec::new(),
+                    relationships: vec![
+                        ScipExplicitRelationship {
+                            src_symbol: sym_entry.to_string(),
+                            dst_file_path: Some("src/auth.ts".to_string()),
+                            dst_symbol: sym_guard.to_string(),
+                            rel_kind: "REFERENCES".to_string(),
+                        },
+                        ScipExplicitRelationship {
+                            src_symbol: sym_entry.to_string(),
+                            dst_file_path: Some("src/sql.ts".to_string()),
+                            dst_symbol: sym_sink.to_string(),
+                            rel_kind: "TYPE_REF".to_string(),
+                        },
+                    ],
+                },
+                ScipParsedDocument {
+                    relative_path: "src/auth.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_guard.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "requireAuth".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/sql.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_sink.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "rawSqlQuery".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let graph = ScipCallGraph::from_parsed_index(&idx);
+
+        // Default (`edge_kinds` empty -> CALLS only):
+        // - `REFERENCES` to `requireAuth` must NOT satisfy `must_reach_any` -> MissingMustReachAny!
+        // - `TYPE_REF` to `rawSqlQuery` must NOT trigger `must_not_reach` -> NO ReachedForbiddenSink!
+        let default_rule = ScipPathAssertionRule {
+            id: "SCIP-CALLS-ONLY".to_string(),
+            rule_type: "scip_path_assertion".to_string(),
+            severity: "block".to_string(),
+            message: None,
+            entrypoints: vec![ScipEntrypointSelector {
+                file_glob: "src/routes.ts".to_string(),
+                pattern: None,
+                symbol_glob: None,
+            }],
+            must_reach_any: vec![ScipSymbolSelector {
+                symbol_glob: "*::requireAuth(*)".to_string(),
+            }],
+            must_not_reach: vec![ScipSymbolSelector {
+                symbol_glob: "*::rawSqlQuery(*)".to_string(),
+            }],
+            follow_implementations: true,
+            max_hops: 5,
+            edge_kinds: Vec::new(),
+        };
+        let v_default = evaluate_scip_assertions_single_graph(
+            std::slice::from_ref(&default_rule),
+            &graph,
+            &BTreeMap::new(),
+        );
+        assert_eq!(v_default.len(), 1, "expected only MissingMustReachAny: {v_default:?}");
+        assert_eq!(v_default[0].kind, ScipAssertionViolationKind::MissingMustReachAny);
+
+        // Opt-in via `edge_kinds: ["CALLS", "REFERENCES", "TYPE_REF"]`:
+        // - `REFERENCES` now satisfies `requireAuth`
+        // - `TYPE_REF` now triggers `ReachedForbiddenSink`
+        let mut opt_in_rule = default_rule;
+        opt_in_rule.edge_kinds = vec![
+            "CALLS".to_string(),
+            "REFERENCES".to_string(),
+            "TYPE_REF".to_string(),
+        ];
+        let v_opt_in =
+            evaluate_scip_assertions_single_graph(&[opt_in_rule], &graph, &BTreeMap::new());
+        assert_eq!(v_opt_in.len(), 1, "expected only ReachedForbiddenSink: {v_opt_in:?}");
+        assert_eq!(v_opt_in[0].kind, ScipAssertionViolationKind::ReachedForbiddenSink);
+    }
+
+    #[test]
+    fn scip_mode_a_rejects_one_char_contains_falls_back_to_mode_b_and_uses_col_spans() {
+        use crate::scip_ingest::{
+            SCIP_ROLE_READ_ACCESS, ScipExplicitRelationship, ScipParsedDocument,
+            ScipParsedOccurrence, ScipParsedSymbol,
+        };
+
+        // 1. Dangerous 1-char symbol `a` (which reaches `requireAuth`) must NOT match
+        //    `router.post("/api", handler)` via raw `.contains("a")`; when Mode A has empty
+        //    seeds, Mode B must run and catch the unguarded `registerRoutes` symbol!
+        let sym_one_char = "ts . app 1.0 `tiny.ts`/a().";
+        let sym_guard = "ts . auth 1.0 `auth.ts`/requireAuth().";
+        let sym_reg = "ts . app 1.0 `routes.ts`/registerRoutes().";
+        let sym_sink = "ts . db 1.0 `sql.ts`/rawSqlQuery().";
+
+        let idx = ScipParsedIndex {
+            documents: vec![
+                ScipParsedDocument {
+                    relative_path: "src/tiny.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_one_char.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "a".to_string(),
+                        ..Default::default()
+                    }],
+                    relationships: vec![ScipExplicitRelationship {
+                        src_symbol: sym_one_char.to_string(),
+                        dst_file_path: Some("src/auth.ts".to_string()),
+                        dst_symbol: sym_guard.to_string(),
+                        rel_kind: "CALLS".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/routes.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_reg.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "registerRoutes".to_string(),
+                        ..Default::default()
+                    }],
+                    relationships: vec![ScipExplicitRelationship {
+                        src_symbol: sym_reg.to_string(),
+                        dst_file_path: Some("src/sql.ts".to_string()),
+                        dst_symbol: sym_sink.to_string(),
+                        rel_kind: "CALLS".to_string(),
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/auth.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_guard.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "requireAuth".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/sql.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_sink.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "rawSqlQuery".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+        let graph = ScipCallGraph::from_parsed_index(&idx);
+        let rule = ScipPathAssertionRule {
+            id: "SCIP-NO-SUBSTR-FALLBACK".to_string(),
+            rule_type: "scip_path_assertion".to_string(),
+            severity: "block".to_string(),
+            message: None,
+            entrypoints: vec![ScipEntrypointSelector {
+                file_glob: "src/routes.ts".to_string(),
+                pattern: Some("router.$METHOD($PATH, $$$HANDLERS)".to_string()),
+                symbol_glob: None,
+            }],
+            must_reach_any: vec![ScipSymbolSelector {
+                symbol_glob: "*::requireAuth(*)".to_string(),
+            }],
+            must_not_reach: vec![ScipSymbolSelector {
+                symbol_glob: "*::rawSqlQuery(*)".to_string(),
+            }],
+            follow_implementations: true,
+            max_hops: 5,
+            edge_kinds: Vec::new(),
+        };
+        let mut sources = BTreeMap::new();
+        sources.insert(
+            "src/routes.ts".to_string(),
+            "router.post(\"/api/authenticate\", inlineUnindexedHandler);\n".to_string(),
+        );
+        let violations = evaluate_scip_assertions_single_graph(&[rule], &graph, &sources);
+        assert_eq!(
+            violations.len(),
+            2,
+            "1-char `a` must not seed Mode A; Mode B fallback must catch registerRoutes missing guard + sink: {violations:?}"
+        );
+        assert!(violations.iter().all(|v| v.entrypoint_symbol == "registerRoutes"));
+
+        // 2. Full `(line, col)` spans prevent same-line functions from cross-contaminating CALLS edges!
+        let sym_fn_a = "ts . app 1.0 `compact.ts`/fnA().";
+        let sym_fn_b = "ts . app 1.0 `compact.ts`/fnB().";
+        let compact_idx = ScipParsedIndex {
+            documents: vec![ScipParsedDocument {
+                relative_path: "src/compact.ts".to_string(),
+                language: "TypeScript".to_string(),
+                symbols: vec![
+                    ScipParsedSymbol {
+                        symbol: sym_fn_a.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "fnA".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_fn_b.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "fnB".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_guard.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "requireAuth".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_sink.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "rawSqlQuery".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                occurrences: vec![
+                    // `function fnA(){requireAuth();} function fnB(){rawSqlQuery();}` all on line 0
+                    ScipParsedOccurrence {
+                        range: vec![0, 9, 12],
+                        enclosing_range: vec![0, 0, 0, 30],
+                        symbol: sym_fn_a.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    ScipParsedOccurrence {
+                        range: vec![0, 15, 26],
+                        enclosing_range: Vec::new(),
+                        symbol: sym_guard.to_string(),
+                        symbol_roles: SCIP_ROLE_READ_ACCESS,
+                    },
+                    ScipParsedOccurrence {
+                        range: vec![0, 40, 43],
+                        enclosing_range: vec![0, 31, 0, 61],
+                        symbol: sym_fn_b.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    ScipParsedOccurrence {
+                        range: vec![0, 46, 57],
+                        enclosing_range: Vec::new(),
+                        symbol: sym_sink.to_string(),
+                        symbol_roles: SCIP_ROLE_READ_ACCESS,
+                    },
+                ],
+                relationships: Vec::new(),
+            }],
+            ..Default::default()
+        };
+        let compact_graph = ScipCallGraph::from_parsed_index(&compact_idx);
+        let fn_a_edges = compact_graph
+            .outgoing
+            .get(&("src/compact.ts".to_string(), sym_fn_a.to_string()))
+            .expect("fnA edges");
+        assert_eq!(fn_a_edges.len(), 1);
+        assert_eq!(fn_a_edges[0].dst_symbol, sym_guard);
+        let fn_b_edges = compact_graph
+            .outgoing
+            .get(&("src/compact.ts".to_string(), sym_fn_b.to_string()))
+            .expect("fnB edges");
+        assert_eq!(fn_b_edges.len(), 1);
+        assert_eq!(fn_b_edges[0].dst_symbol, sym_sink);
+    }
+
+    #[test]
+    fn scip_proto_is_reference_classifies_callable_calls_vs_non_callable_refs_consistently() {
+        use crate::scip_ingest::{
+            ScipParsedDocument, ScipParsedSymbol, ScipProtoRelationship,
+            encode_scip_index_protobuf,
+        };
+
+        let sym_entry = "ts . app 1.0 `routes.ts`/handleUsers().";
+        let sym_sink = "ts . db 1.0 `db.ts`/rawSqlQuery().";
+        let sym_const = "ts . cfg 1.0 `cfg.ts`/AUTH_ENABLED.";
+        let sym_type = "ts . types 1.0 `types.ts`/AuthGuard#";
+
+        let index = ScipParsedIndex {
+            documents: vec![
+                ScipParsedDocument {
+                    relative_path: "src/routes.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_entry.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "handleUsers".to_string(),
+                        relationships: vec![
+                            ScipProtoRelationship {
+                                dst_symbol: sym_sink.to_string(),
+                                is_reference: true,
+                                ..Default::default()
+                            },
+                            ScipProtoRelationship {
+                                dst_symbol: sym_const.to_string(),
+                                is_reference: true,
+                                ..Default::default()
+                            },
+                            ScipProtoRelationship {
+                                dst_symbol: sym_type.to_string(),
+                                is_reference: true,
+                                ..Default::default()
+                            },
+                        ],
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/db.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_sink.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "rawSqlQuery".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/cfg.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_const.to_string(),
+                        kind: "Constant".to_string(),
+                        display_name: "AUTH_ENABLED".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+                ScipParsedDocument {
+                    relative_path: "src/types.ts".to_string(),
+                    language: "TypeScript".to_string(),
+                    symbols: vec![ScipParsedSymbol {
+                        symbol: sym_type.to_string(),
+                        kind: "Interface".to_string(),
+                        display_name: "AuthGuard".to_string(),
+                        ..Default::default()
+                    }],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Round-trip through binary `.scip` protobuf to verify real wire-format semantics.
+        let bytes = encode_scip_index_protobuf(&index);
+        let decoded = decode_scip_index_protobuf(&bytes).expect("decode proto");
+        let graph = ScipCallGraph::from_parsed_index(&decoded);
+        let edges = graph
+            .outgoing
+            .get(&("src/routes.ts".to_string(), sym_entry.to_string()))
+            .expect("entry edges");
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.dst_symbol == sym_sink && e.rel_kind == "CALLS"),
+            "callable-to-callable proto is_reference must classify as CALLS: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.dst_symbol == sym_const && e.rel_kind == "REFERENCES"),
+            "constant target proto is_reference must remain REFERENCES: {edges:?}"
+        );
+        assert!(
+            edges
+                .iter()
+                .any(|e| e.dst_symbol == sym_type && e.rel_kind == "TYPE_REF"),
+            "type target proto is_reference must classify as TYPE_REF: {edges:?}"
+        );
     }
 }

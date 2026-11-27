@@ -8,8 +8,8 @@ mod approve_tx;
 pub mod decide;
 pub mod sig_verify;
 
-pub use approve::{run_approve_cli, run_approve_cli_with_quorum};
-pub use decide::{run_decide_cli, run_decide_cli_with_options, DecideSigningOptions};
+pub use approve::run_approve_cli_with_quorum;
+pub use decide::{run_decide_cli_with_options, DecideSigningOptions};
 
 use super::common::{open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd};
 use crate::calibrate::{
@@ -22,8 +22,10 @@ use crate::ipc::is_namespace_within_boundary;
 use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::db::list_hitl_approvals_for_mutation;
-use cortex_core::db::nodes::{get_hitl_mutation_row, get_node_by_uid, reject_hitl_mutation};
-use cortex_core::{MaintainersRegistry, PolicyLockfile};
+use cortex_core::db::nodes::{
+    get_hitl_mutation_row, get_node_by_namespace_and_uid, reject_hitl_mutation,
+};
+use cortex_core::{AuditLedgerInput, AuditLedgerStore, MaintainersRegistry, PolicyLockfile};
 use rusqlite::{params, Connection, TransactionBehavior};
 use serde_json::json;
 use sig_verify::{
@@ -34,6 +36,76 @@ use sig_verify::{
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+
+/// Derive sibling `events.sqlite` path for a file-backed `cortex.sqlite` connection (`M7`).
+/// Returns `None` for pure in-memory SQLite databases so unit tests never pollute ambient `~/.cortex/events.sqlite`.
+pub(crate) fn resolve_events_db_path_for_conn(conn: &Connection) -> Option<PathBuf> {
+    let mut stmt = conn.prepare("PRAGMA database_list;").ok()?;
+    let mut rows = stmt.query([]).ok()?;
+    while let Ok(Some(row)) = rows.next() {
+        if row.get::<_, String>(1).unwrap_or_default() == "main" {
+            let file_path: String = row.get(2).unwrap_or_default();
+            let trimmed = file_path.trim();
+            if !trimmed.is_empty() {
+                return Path::new(trimmed).parent().map(|p| p.join("events.sqlite"));
+            }
+        }
+    }
+    None
+}
+
+/// Append a hash-chained governance audit entry to `AuditLedgerStore` (`events.sqlite`, `M7`).
+/// Fails closed (`Err("POLICY_TAMPER_DETECTED: ...")`) on open, tamper, or append errors.
+pub(crate) fn append_governance_audit_entry(
+    events_db_opt: Option<&Path>,
+    actor: &str,
+    action: &str,
+    target_uid: Option<&str>,
+    namespace: &str,
+    detail: serde_json::Value,
+    created_at: &str,
+) -> Result<(), String> {
+    let Some(events_db) = events_db_opt else {
+        return Ok(());
+    };
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
+    let action_slug: String = action
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '-' })
+        .collect();
+    let entry_id = format!("AUD-{action_slug}-{}", &nonce[..12.min(nonce.len())]);
+    let input = AuditLedgerInput {
+        entry_id,
+        actor: if actor.trim().is_empty() {
+            "unknown".to_string()
+        } else {
+            actor.trim().to_string()
+        },
+        action: action.trim().to_string(),
+        target_uid: target_uid
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
+        namespace: if namespace.trim().is_empty() {
+            "ws:local".to_string()
+        } else {
+            namespace.trim().to_string()
+        },
+        detail_json: detail.to_string(),
+        created_at: created_at.to_string(),
+    };
+    let store = AuditLedgerStore::open(events_db).map_err(|e| {
+        format!(
+            "POLICY_TAMPER_DETECTED: audit_ledger open `{}` failed for `{action}`: {e}",
+            events_db.display()
+        )
+    })?;
+    store
+        .append_entry(&input)
+        .map_err(|e| format!("POLICY_TAMPER_DETECTED: audit_ledger append failed for `{action}`: {e}"))?;
+    Ok(())
+}
 
 /// Optional cryptographic veto parameters for `cortex reject` (`ADR-0004`, `cortex-hitl-reject-v1`).
 #[derive(Debug, Clone, Default)]
@@ -71,10 +143,6 @@ pub fn ensure_registry_has_active_maintainers(
         ),
         _ => Ok(()),
     }
-}
-
-pub fn run_calibrate_cli(args: CalibrateArgs) -> ExitCode {
-    run_calibrate_cli_with_options(args, CalibrateOptions::default())
 }
 
 pub fn run_calibrate_cli_with_options(args: CalibrateArgs, opts: CalibrateOptions) -> ExitCode {
@@ -202,7 +270,10 @@ pub(crate) fn execute_reject_with_governance(
                 "cortex reject: mutation_id '{mutation_id}' or its target node not found"
             )));
         };
-        let Some(node) = get_node_by_uid(conn, &row.target_uid).ok().flatten() else {
+        let Some(node) = get_node_by_namespace_and_uid(conn, &row.target_namespace, &row.target_uid)
+            .ok()
+            .flatten()
+        else {
             return Err(usage(format!(
                 "cortex reject: mutation_id '{mutation_id}' or its target node not found"
             )));
@@ -323,14 +394,15 @@ pub(crate) fn execute_reject_with_governance(
         let row = get_hitl_mutation_row(&tx, mutation_id)
             .map_err(|e| usage(e.to_string()))?
             .ok_or_else(|| usage(format!("cortex reject: mutation_id '{mutation_id}' not found")))?;
-        let current_node = get_node_by_uid(&tx, &row.target_uid)
-            .map_err(|e| usage(e.to_string()))?
-            .ok_or_else(|| {
-                usage(format!(
-                    "cortex reject: target node '{}' not found",
-                    row.target_uid
-                ))
-            })?;
+        let current_node =
+            get_node_by_namespace_and_uid(&tx, &row.target_namespace, &row.target_uid)
+                .map_err(|e| usage(e.to_string()))?
+                .ok_or_else(|| {
+                    usage(format!(
+                        "cortex reject: target node '{}' not found",
+                        row.target_uid
+                    ))
+                })?;
         if hitl_node_content_blake3(&current_node) != content_blake3 {
             return Err(usage(format!(
                 "cortex reject: target node '{}' changed concurrently while verifying veto signature",
@@ -446,25 +518,6 @@ pub(crate) fn execute_reject_with_governance(
     })
 }
 
-pub fn run_reject_cli_impl(
-    mutation_id: String,
-    reviewer: String,
-    reason: String,
-    workspace: Option<PathBuf>,
-    db: Option<PathBuf>,
-    emit_json: bool,
-) -> ExitCode {
-    run_reject_cli_with_options(
-        mutation_id,
-        reviewer,
-        reason,
-        workspace,
-        db,
-        emit_json,
-        RejectSigningOptions::default(),
-    )
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn run_reject_cli_with_options(
     mutation_id: String,
@@ -551,6 +604,30 @@ pub fn run_reject_cli_with_options(
         &trust_utc,
     ) {
         Ok(res) => {
+            if !res.idempotent_replay {
+                let events_db = resolve_events_db_path_for_conn(&conn);
+                let target_uid = get_hitl_mutation_row(&conn, mut_trimmed)
+                    .ok()
+                    .flatten()
+                    .map(|r| r.target_uid);
+                let ns = resolve_workspace_namespace(&ws, None);
+                if let Err(msg) = append_governance_audit_entry(
+                    events_db.as_deref(),
+                    &res.effective_reviewer,
+                    "HITL_REJECT",
+                    target_uid.as_deref(),
+                    &ns,
+                    json!({
+                        "mutation_id": mut_trimmed,
+                        "reason": reason_trimmed,
+                        "verification_channel": res.verification_channel,
+                    }),
+                    &res.resolved_at,
+                ) {
+                    eprintln!("{msg}");
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            }
             if emit_json {
                 println!(
                     "{}",
@@ -582,11 +659,14 @@ pub fn run_reject_cli_with_options(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use cortex_core::db::nodes::{insert_node, request_hitl_mutation};
+    use cortex_core::db::nodes::{insert_node_attested, request_hitl_mutation};
     use cortex_core::db::{record_hitl_approval, SqlitePool};
     use cortex_core::maintainers::create_private_sshsig_tmp_dir;
     use cortex_core::policy_ratchet::{compute_policy_lock, PolicyControls, PolicyTemplateKind};
-    use cortex_core::{EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility, Sensitivity, StageStatus};
+    use cortex_core::{
+        ApprovalAttestation, EpistemicStatus, HitlAction, NewNode, NodeType, Reversibility,
+        Sensitivity, StageStatus,
+    };
     use sig_verify::{canonical_hitl_approve_payload, sign_hitl_approval_ssh_keygen, MAINTAINER_SSHSIG_CHANNEL};
     use std::fs;
     use std::process::Command;
@@ -627,7 +707,7 @@ mod tests {
 
         let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
         let mut conn = pool.acquire().expect("conn");
-        let node = insert_node(
+        let node = insert_node_attested(
             &conn,
             &NewNode {
                 uid: "RULE-REJ-1".into(),
@@ -645,6 +725,7 @@ mod tests {
                 review_horizon_days: Some(90),
                 created_at: "2026-11-20T00:00:00Z".into(),
             },
+            &ApprovalAttestation::Provisional,
         )
         .expect("insert");
         request_hitl_mutation(
@@ -787,7 +868,7 @@ mod tests {
         let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
         controls.quorum_one_way_door = 2;
         let lock = compute_policy_lock(&ws, &controls, &["org:test".into()]).expect("lock");
-        let node2 = insert_node(
+        let node2 = insert_node_attested(
             &conn,
             &NewNode {
                 uid: "RULE-REJ-SOLO".into(),
@@ -805,6 +886,7 @@ mod tests {
                 review_horizon_days: Some(90),
                 created_at: "2026-11-20T00:00:00Z".into(),
             },
+            &ApprovalAttestation::Provisional,
         )
         .expect("insert2");
         request_hitl_mutation(

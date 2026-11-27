@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Embedded canonical Linux bwrap SCIP sandbox wrapper (`#34`, `#70`)
+# Embedded canonical Linux bwrap SCIP sandbox wrapper (`#34`, `#70`, `H4`)
 set -euo pipefail
 
 CI_EPHEMERAL=0
 OFFLINE=0
 WORKTREE=""
+ORIG_WORKSPACE="${ORIG_WORKSPACE_DIR:-}"
 CARGO_HOME_RO="${CARGO_HOME:-${HOME:-/root}/.cargo}"
+RUSTUP_HOME_RO="${RUSTUP_HOME:-${HOME:-/root}/.rustup}"
 PNPM_STORE_RO="${PNPM_HOME:-${HOME:-/root}/.local/share/pnpm/store}"
 TARGET_CACHE_RW=""
 SCIP_OUT=""
@@ -14,12 +16,13 @@ INDEXER_CMD=""
 usage() {
   cat >&2 <<'EOF'
 Usage: cortex-scip-linux-sandbox.sh --worktree <dir> --scip-out <file> [options]
-  --ci-ephemeral         Allow ephemeral offline temp home ONLY when CI=true
-  --offline              Pass --offline / --frozen-lockfile to indexers
-  --cargo-home <dir>     Read-only host cargo registry/git directory
-  --pnpm-store <dir>     Read-only host pnpm store directory
-  --target-cache <dir>   Isolated persistent LRU target cache (~/.cortex/scip-cache/<ws>/target)
-  --cmd <string>         Custom SCIP command (auto-detected if omitted)
+  --ci-ephemeral          Allow ephemeral offline temp home ONLY when CI=true
+  --offline               Pass --offline / --frozen-lockfile to indexers
+  --orig-workspace <dir>  Original workspace path masked out of sandbox view
+  --cargo-home <dir>      Read-only host cargo registry/git directory
+  --pnpm-store <dir>      Read-only host pnpm store directory
+  --target-cache <dir>    Isolated persistent LRU target cache (~/.cortex/scip-cache/<ws>/target)
+  --cmd <string>          Custom SCIP command (auto-detected if omitted)
 EOF
 }
 
@@ -28,6 +31,7 @@ while [ $# -gt 0 ]; do
     --ci-ephemeral) CI_EPHEMERAL=1; shift ;;
     --offline) OFFLINE=1; shift ;;
     --worktree) WORKTREE="$2"; shift 2 ;;
+    --orig-workspace) ORIG_WORKSPACE="$2"; shift 2 ;;
     --cargo-home) CARGO_HOME_RO="$2"; shift 2 ;;
     --pnpm-store) PNPM_STORE_RO="$2"; shift 2 ;;
     --target-cache) TARGET_CACHE_RW="$2"; shift 2 ;;
@@ -42,6 +46,10 @@ done
 [ -n "$SCIP_OUT" ] || { echo "Missing --scip-out" >&2; exit 64; }
 
 WORKTREE_ABS="$(cd "$WORKTREE" && pwd -P)"
+ORIG_WORKSPACE_ABS=""
+if [ -n "${ORIG_WORKSPACE}" ] && [ -d "${ORIG_WORKSPACE}" ]; then
+  ORIG_WORKSPACE_ABS="$(cd "${ORIG_WORKSPACE}" && pwd -P)"
+fi
 mkdir -p "$(dirname "$SCIP_OUT")"
 SCIP_OUT_ABS="$(cd "$(dirname "$SCIP_OUT")" && pwd -P)/$(basename "$SCIP_OUT")"
 if [ -L "${SCIP_OUT_ABS}" ]; then
@@ -104,6 +112,53 @@ mkdir -p "${OUT_DIR}" "${CARGO_REG_UPPER}" "${CARGO_REG_WORK}" "${CARGO_GIT_UPPE
   "${PNPM_UPPER}" "${PNPM_WORK}" "${PROBE_SRC}" "${PROBE_UPPER}" "${PROBE_WORK}" \
   "${CARGO_REG_MNT}" "${CARGO_GIT_MNT}" "${PNPM_RO_MNT}"
 
+MINIMAL_RO_BINDS=()
+add_ro_bind_or_symlink() {
+  local p="$1"
+  if [ -L "${p}" ]; then
+    MINIMAL_RO_BINDS+=(--symlink "$(readlink "${p}")" "${p}")
+  elif [ -e "${p}" ]; then
+    MINIMAL_RO_BINDS+=(--ro-bind "${p}" "${p}")
+  fi
+}
+
+build_minimal_ro_binds() {
+  MINIMAL_RO_BINDS=()
+  for p in /usr /bin /sbin /lib /lib64 /lib32; do
+    add_ro_bind_or_symlink "${p}"
+  done
+  MINIMAL_RO_BINDS+=(--dir /etc)
+  for p in \
+    /etc/alternatives \
+    /etc/ssl \
+    /etc/ca-certificates \
+    /etc/pki \
+    /etc/ld.so.cache \
+    /etc/ld.so.conf \
+    /etc/ld.so.conf.d \
+    /etc/localtime \
+    /etc/timezone \
+    /etc/hosts \
+    /etc/resolv.conf \
+    /etc/nsswitch.conf \
+    /etc/passwd \
+    /etc/group
+  do
+    if [ -e "${p}" ]; then
+      MINIMAL_RO_BINDS+=(--ro-bind "${p}" "${p}")
+    fi
+  done
+  if [ -d /nix/store ]; then
+    MINIMAL_RO_BINDS+=(--ro-bind /nix/store /nix/store)
+  fi
+  for p in /usr/local/go /opt/rust /opt/node /opt/hostedtoolcache; do
+    if [ -d "${p}" ]; then
+      MINIMAL_RO_BINDS+=(--ro-bind "${p}" "${p}")
+    fi
+  done
+}
+build_minimal_ro_binds
+
 add_tmpfs_mask_if_external() {
   local p="$1"
   case "${p}" in
@@ -118,6 +173,7 @@ add_tmpfs_mask_if_external() {
 
 build_extra_mask_tmpfs() {
   EXTRA_MASK_TMPFS=()
+  add_tmpfs_mask_if_external "${ORIG_WORKSPACE_ABS:-}"
   add_tmpfs_mask_if_external "${HOME:-}"
   add_tmpfs_mask_if_external "${CORTEX_HOME:-}"
   add_tmpfs_mask_if_external "${CARGO_HOME_RO:-}"
@@ -149,18 +205,31 @@ run_bwrap_common() {
     target_in_sandbox="/scip-target"
   fi
   local toolchains_args=()
+  local rustup_env_args=()
   local sandbox_path="${SAFE_SANDBOX_PATH}"
+  if [ -d "${CARGO_HOME_RO}/bin" ]; then
+    toolchains_args+=(--ro-bind "${CARGO_HOME_RO}/bin" /opt/cortex-cargo-bin)
+    sandbox_path="/opt/cortex-cargo-bin:${sandbox_path}"
+  fi
+  if [ -d "${RUSTUP_HOME_RO}" ]; then
+    toolchains_args+=(--ro-bind "${RUSTUP_HOME_RO}" /opt/cortex-rustup)
+    rustup_env_args=(--setenv RUSTUP_HOME /opt/cortex-rustup)
+  fi
   if [ -n "${TOOLCHAINS_RO}" ]; then
-    toolchains_args=(--ro-bind "${TOOLCHAINS_RO}" /opt/cortex-toolchains)
-    sandbox_path="/opt/cortex-toolchains:${SAFE_SANDBOX_PATH}"
+    toolchains_args+=(--ro-bind "${TOOLCHAINS_RO}" /opt/cortex-toolchains)
+    sandbox_path="/opt/cortex-toolchains:${sandbox_path}"
   fi
 
+  rm -f "${OUT_DIR}/.sandbox_entered"
+  local bwrap_rc=0
+  set +e
   bwrap \
     --unshare-all \
     --unshare-net \
+    --new-session \
     --die-with-parent \
     --clearenv \
-    --ro-bind / / \
+    ${MINIMAL_RO_BINDS[@]+"${MINIMAL_RO_BINDS[@]}"} \
     --tmpfs /home \
     --tmpfs /root \
     --tmpfs /tmp \
@@ -181,15 +250,33 @@ run_bwrap_common() {
     --setenv CARGO_TARGET_DIR "${target_in_sandbox}" \
     --setenv CARGO_NET_OFFLINE "$([ "$OFFLINE" -eq 1 ] && echo true || echo false)" \
     --setenv NODE_OPTIONS "${NODE_OPTIONS:---max-old-space-size=8192}" \
+    ${rustup_env_args[@]+"${rustup_env_args[@]}"} \
     --chdir /workspace \
-    /bin/sh -c "${RUN_CMD}"
+    /bin/sh -c 'printf "entered\n" > /out/.sandbox_entered && eval "$1"' _ "${RUN_CMD}"
+  bwrap_rc=$?
+  set -e
+
+  if [ "${bwrap_rc}" -eq 0 ]; then
+    return 0
+  fi
+  if [ -f "${OUT_DIR}/.sandbox_entered" ]; then
+    local indexer_rc="${bwrap_rc}"
+    if [ "${indexer_rc}" -eq 77 ]; then
+      indexer_rc=1
+    fi
+    echo "CORTEX_SCIP_INDEXER_FAILED: sandbox active; indexer exited with code ${bwrap_rc}" >&2
+    exit "${indexer_rc}"
+  fi
+  return 125
 }
 
 run_bwrap_kernel_overlay() {
-  command -v bwrap >/dev/null 2>&1 || return 1
-  bwrap --unshare-all --unshare-net --clearenv --ro-bind / / --tmpfs /home \
-    --dir /home/probe --overlay-src "${PROBE_SRC}" --overlay "${PROBE_UPPER}" "${PROBE_WORK}" /home/probe/ov \
-    /bin/true >/dev/null 2>&1 || return 1
+  command -v bwrap >/dev/null 2>&1 || return 125
+  bwrap --unshare-all --unshare-net --new-session --die-with-parent --clearenv \
+    ${MINIMAL_RO_BINDS[@]+"${MINIMAL_RO_BINDS[@]}"} \
+    --tmpfs /home --dir /home/probe \
+    --overlay-src "${PROBE_SRC}" --overlay "${PROBE_UPPER}" "${PROBE_WORK}" /home/probe/ov \
+    /bin/true >/dev/null 2>&1 || return 125
 
   local cache_bind_args=(--dir /home/cortex/.cargo)
   if [ -d "${CARGO_HOME_RO}/registry" ]; then
@@ -208,22 +295,25 @@ run_bwrap_kernel_overlay() {
 }
 
 run_fuse_overlay_bwrap() {
-  command -v bwrap >/dev/null 2>&1 || return 1
-  command -v fuse-overlayfs >/dev/null 2>&1 || return 1
-  [ -c /dev/fuse ] || return 1
-  [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 1
+  command -v bwrap >/dev/null 2>&1 || return 125
+  command -v fuse-overlayfs >/dev/null 2>&1 || return 125
+  [ -c /dev/fuse ] || return 125
+  [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 125
+  bwrap --unshare-all --unshare-net --new-session --die-with-parent --clearenv \
+    ${MINIMAL_RO_BINDS[@]+"${MINIMAL_RO_BINDS[@]}"} \
+    --tmpfs /home /bin/true >/dev/null 2>&1 || return 125
 
   local cache_bind_args=(--dir /home/cortex/.cargo)
   if [ -d "${CARGO_HOME_RO}/registry" ]; then
-    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/registry,upperdir=${CARGO_REG_UPPER},workdir=${CARGO_REG_WORK}" "${CARGO_REG_MNT}" || return 1
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/registry,upperdir=${CARGO_REG_UPPER},workdir=${CARGO_REG_WORK}" "${CARGO_REG_MNT}" || return 125
     cache_bind_args+=(--bind "${CARGO_REG_MNT}" /home/cortex/.cargo/registry)
   fi
   if [ -d "${CARGO_HOME_RO}/git" ]; then
-    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/git,upperdir=${CARGO_GIT_UPPER},workdir=${CARGO_GIT_WORK}" "${CARGO_GIT_MNT}" || return 1
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/git,upperdir=${CARGO_GIT_UPPER},workdir=${CARGO_GIT_WORK}" "${CARGO_GIT_MNT}" || return 125
     cache_bind_args+=(--bind "${CARGO_GIT_MNT}" /home/cortex/.cargo/git)
   fi
   if [ -d "${PNPM_STORE_RO}" ]; then
-    fuse-overlayfs -o "lowerdir=${PNPM_STORE_RO},upperdir=${PNPM_UPPER},workdir=${PNPM_WORK}" "${PNPM_RO_MNT}" || return 1
+    fuse-overlayfs -o "lowerdir=${PNPM_STORE_RO},upperdir=${PNPM_UPPER},workdir=${PNPM_WORK}" "${PNPM_RO_MNT}" || return 125
     cache_bind_args+=(--bind "${PNPM_RO_MNT}" /home/cortex/.local/share/pnpm/store)
   fi
   if [ -n "${TARGET_CACHE_RW}" ]; then

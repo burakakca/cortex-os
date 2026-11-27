@@ -146,10 +146,6 @@ impl SecretEnvSanitizer {
         Self::capture_and_filter_env(std::env::vars(), allow_keys)
     }
 
-    pub fn captured_secret_count(&self) -> usize {
-        self.captured_secrets.len()
-    }
-
     pub fn allowed_env_pairs(&self) -> &[(String, String)] {
         &self.allowed_env
     }

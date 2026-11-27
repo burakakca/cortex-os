@@ -1,4 +1,5 @@
-# CORTEX-OS Layer 4 Release Engineering: cargo-release Workspace Configuration
+# CORTEX-OS Layer 4 Release Engineering: Optional Manual cargo-release Workspace Configuration
+# Note: Not wired into `.github/workflows/release.yml`; the active local release SSOT is `mise run release-prep` in `mise.toml`.
 # Docs: https://github.com/crate-ci/cargo-release/blob/master/docs/reference.md
 
 shared-version = true

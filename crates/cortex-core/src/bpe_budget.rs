@@ -37,6 +37,7 @@ pub fn estimate_bpe_tokens(text: &str) -> usize {
 }
 
 /// Estimate total hook XML envelope tokens including [`HEX_NONCE_PAIR_TOKENS`] (`40` tokens).
+#[cfg(any(test, feature = "test-support"))]
 #[inline]
 pub fn estimate_envelope_bpe_tokens(body_text: &str) -> usize {
     estimate_bpe_tokens(body_text).saturating_add(HEX_NONCE_PAIR_TOKENS)
@@ -100,6 +101,71 @@ pub fn truncate_utf8_to_token_budget(text: &str, token_budget: usize) -> &str {
     &text[..end]
 }
 
+fn snap_prefix_to_word_boundary(normalized: &str, cut_byte: usize) -> &str {
+    let safe_cut = floor_utf8_char_boundary(normalized, cut_byte);
+    if safe_cut >= normalized.len() {
+        return normalized.trim_end();
+    }
+    let next_is_ws = normalized[safe_cut..]
+        .chars()
+        .next()
+        .is_some_and(char::is_whitespace);
+    let prefix = &normalized[..safe_cut];
+    let snapped = if next_is_ws {
+        prefix.trim_end()
+    } else if let Some(ws_idx) = prefix.rfind(char::is_whitespace) {
+        let before_ws = prefix[..ws_idx].trim_end();
+        if before_ws.is_empty() {
+            prefix.trim_end()
+        } else {
+            before_ws
+        }
+    } else {
+        // Single unbroken token longer than the cap: fall back safely to char boundary.
+        prefix.trim_end()
+    };
+    let clean = snapped.trim_end_matches(|c: char| {
+        c.is_whitespace() || matches!(c, ',' | ';' | ':' | '-' | '/')
+    });
+    if clean.is_empty() {
+        snapped
+    } else {
+        clean
+    }
+}
+
+/// Normalize whitespace and truncate `raw` to at most `max_chars` Unicode scalar values on a
+/// UTF-8 word boundary with trailing `"..."`, avoiding mid-word cutoffs (`DF-02c`, `DF-03`).
+pub fn truncate_utf8_word_boundary_ellipsis(raw: &str, max_chars: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_chars == 0 || normalized.is_empty() {
+        return String::new();
+    }
+    if let Some((byte_idx, _)) = normalized.char_indices().nth(max_chars) {
+        let cut = snap_prefix_to_word_boundary(&normalized, byte_idx);
+        format!("{cut}...")
+    } else {
+        normalized
+    }
+}
+
+/// Truncate `raw` to at most `token_budget` estimated BPE tokens on a clean UTF-8 word boundary
+/// with trailing `"..."` when truncated (`DF-03`).
+pub fn truncate_utf8_word_boundary_to_token_budget(raw: &str, token_budget: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if token_budget == 0 || normalized.is_empty() {
+        return String::new();
+    }
+    if estimate_bpe_tokens(&normalized) <= token_budget {
+        return normalized;
+    }
+    // Reserve 1 token for the trailing "...".
+    let content_budget = token_budget.saturating_sub(1).max(1);
+    let raw_prefix = truncate_utf8_to_token_budget(&normalized, content_budget);
+    let cut = snap_prefix_to_word_boundary(&normalized, raw_prefix.len());
+    format!("{cut}...")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -141,5 +207,25 @@ mod tests {
         let truncated = truncate_utf8_to_token_budget(&tr_heavy, 50);
         assert!(estimate_bpe_tokens(truncated) <= 50);
         assert!(!truncated.is_empty());
+    }
+
+    #[test]
+    fn word_boundary_ellipsis_never_cuts_mid_word() {
+        // Reproduces DF-02c / DF-03 `ci-ch...` mid-word cutoff regression.
+        let s = "Refactor ci-check AST pipeline for multi-tenant isolation";
+        let cut = truncate_utf8_word_boundary_ellipsis(s, 14);
+        assert_eq!(cut, "Refactor...");
+        assert!(!cut.contains("ci-ch"));
+
+        // Exact boundary right before whitespace keeps the full word.
+        let exact = truncate_utf8_word_boundary_ellipsis(s, 17);
+        assert_eq!(exact, "Refactor ci-check...");
+
+        // Token-budget variant keeps UTF-8 Turkish words intact and respects budget.
+        let tr = "Ödeme sınırlarında doğrulama kuralları ve ci-check kontrolleri zorunludur.";
+        let tok_cut = truncate_utf8_word_boundary_to_token_budget(tr, 10);
+        assert!(tok_cut.ends_with("..."));
+        assert!(estimate_bpe_tokens(&tok_cut) <= 10);
+        assert!(!tok_cut.contains("ci-ch"));
     }
 }

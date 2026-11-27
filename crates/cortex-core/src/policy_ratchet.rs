@@ -12,17 +12,20 @@ use crate::exocortex::{
     ActiveGrowthEntry, Constitution, ConstitutionAxiom, GuardianWatchEntry, IdentityProfile,
     MasteryEntry,
 };
+use crate::fs_safe::{
+    open_read_nofollow, verify_no_symlink_chain_full as verify_no_symlink_chain,
+    write_atomic_nofollow_mode,
+};
 use crate::ipc_auth::{constant_time_eq, current_euid};
 use crate::maintainers::MAX_MAINTAINERS_TOML_BYTES;
-use crate::rule_packs::verify_no_symlink_chain;
 use crate::schema::Reversibility;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::fs;
+use std::io::{self, Read};
+use std::os::unix::fs::MetadataExt;
+use std::path::{Component, Path, PathBuf};
 use std::str::FromStr;
 
 pub const POLICY_LOCK_FILENAME: &str = "policy.lock.json";
@@ -144,6 +147,8 @@ impl PolicyControls {
     }
 
     pub fn load_from_path_nofollow(path: &Path) -> io::Result<Self> {
+        verify_no_symlink_chain(path)
+            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
         let text = read_regular_utf8_nofollow(path, MAX_POLICY_CONTROLS_BYTES)?;
         Self::from_yaml_or_json_str(&text)
             .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))
@@ -380,6 +385,75 @@ struct WorkspacePolicyDigests {
     packs_blake3: BTreeMap<String, String>,
 }
 
+/// Verified pre-upgrade `policy.lock.json` state returned by [`verify_policy_lock_for_upgrade`] (`H10`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpgradePolicyLockState {
+    LegacyV1(PolicyLockfile),
+    CurrentV1_1(PolicyLockfile),
+}
+
+impl UpgradePolicyLockState {
+    pub fn lockfile(&self) -> &PolicyLockfile {
+        match self {
+            Self::LegacyV1(lock) | Self::CurrentV1_1(lock) => lock,
+        }
+    }
+
+    pub fn into_lockfile(self) -> PolicyLockfile {
+        match self {
+            Self::LegacyV1(lock) | Self::CurrentV1_1(lock) => lock,
+        }
+    }
+
+    pub fn is_legacy_v1(&self) -> bool {
+        matches!(self, Self::LegacyV1(_))
+    }
+}
+
+/// Walk every component from root through `workspace_root` down to `target`, rejecting any symlink
+/// component or `..` traversal within the workspace-relative tail (`L5`).
+pub fn verify_workspace_target_no_symlink_chain(
+    workspace_root: &Path,
+    target: &Path,
+) -> Result<(), String> {
+    verify_no_symlink_chain(workspace_root)?;
+    if let Ok(rel) = target.strip_prefix(workspace_root) {
+        let mut cursor = workspace_root.to_path_buf();
+        for comp in rel.components() {
+            match comp {
+                Component::Normal(seg) => {
+                    cursor.push(seg);
+                    match fs::symlink_metadata(&cursor) {
+                        Ok(meta) if meta.file_type().is_symlink() => {
+                            return Err(format!(
+                                "POLICY_TAMPER_DETECTED: refusing symlinked workspace path `{}`",
+                                cursor.display()
+                            ));
+                        }
+                        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+                            return Err(format!(
+                                "POLICY_TAMPER_DETECTED: symlink loop at `{}`",
+                                cursor.display()
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+                Component::CurDir => {}
+                Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: refusing unsafe path component in `{}`",
+                        target.display()
+                    ));
+                }
+            }
+        }
+        Ok(())
+    } else {
+        verify_no_symlink_chain(target)
+    }
+}
+
 fn read_regular_bytes_nofollow_with_uid(
     path: &Path,
     max_bytes: usize,
@@ -391,10 +465,7 @@ fn read_regular_bytes_nofollow_with_uid(
             format!("symlink rejected (`O_NOFOLLOW`): {}", path.display()),
         ));
     }
-    let mut f = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
+    let mut f = open_read_nofollow(path)?;
     let meta = f.metadata()?;
     if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
         return Err(io::Error::new(
@@ -496,19 +567,25 @@ fn collect_rule_digests_recursive(
 fn snapshot_workspace_policy_digests(
     workspace_root: &Path,
 ) -> Result<WorkspacePolicyDigests, String> {
+    verify_no_symlink_chain(workspace_root)?;
     let mut constitution_blake3 = None;
     let mut maintainers_blake3 = None;
     let genesis_dir = workspace_root.join("_genesis");
+    verify_workspace_target_no_symlink_chain(workspace_root, &genesis_dir)?;
     if let Ok(gmeta) = fs::symlink_metadata(&genesis_dir) {
         if gmeta.file_type().is_symlink() {
             return Err("POLICY_TAMPER_DETECTED: `_genesis` is a symlink".to_string());
         }
-        match read_regular_bytes_nofollow(&genesis_dir.join("constitution.yaml"), crate::exocortex::MAX_CONSTITUTION_BYTES) {
+        let constitution_path = genesis_dir.join("constitution.yaml");
+        verify_workspace_target_no_symlink_chain(workspace_root, &constitution_path)?;
+        match read_regular_bytes_nofollow(&constitution_path, crate::exocortex::MAX_CONSTITUTION_BYTES) {
             Ok(bytes) => constitution_blake3 = Some(blake3::hash(&bytes).to_hex().to_string()),
             Err(e) if e.kind() == io::ErrorKind::NotFound => {}
             Err(e) => return Err(format!("POLICY_TAMPER_DETECTED: {e}")),
         }
-        match read_regular_bytes_nofollow(&genesis_dir.join("maintainers.toml"), MAX_MAINTAINERS_TOML_BYTES) {
+        let maintainers_path = genesis_dir.join("maintainers.toml");
+        verify_workspace_target_no_symlink_chain(workspace_root, &maintainers_path)?;
+        match read_regular_bytes_nofollow(&maintainers_path, MAX_MAINTAINERS_TOML_BYTES) {
             Ok(bytes) => {
                 let text = std::str::from_utf8(&bytes).map_err(|e| {
                     format!("POLICY_TAMPER_DETECTED: `_genesis/maintainers.toml` is not valid UTF-8: {e}")
@@ -525,11 +602,13 @@ fn snapshot_workspace_policy_digests(
 
     let mut rules_blake3 = BTreeMap::new();
     let cortex_dir = workspace_root.join(".cortex");
+    verify_workspace_target_no_symlink_chain(workspace_root, &cortex_dir)?;
     if let Ok(cmeta) = fs::symlink_metadata(&cortex_dir) {
         if cmeta.file_type().is_symlink() {
             return Err("POLICY_TAMPER_DETECTED: `.cortex` is a symlink".to_string());
         }
         let rules_dir = cortex_dir.join("rules");
+        verify_workspace_target_no_symlink_chain(workspace_root, &rules_dir)?;
         if let Ok(rmeta) = fs::symlink_metadata(&rules_dir) {
             if rmeta.file_type().is_symlink() {
                 return Err("POLICY_TAMPER_DETECTED: `.cortex/rules` is a symlink".to_string());
@@ -542,6 +621,7 @@ fn snapshot_workspace_policy_digests(
 
     let mut packs_blake3 = BTreeMap::new();
     let packs_dir = workspace_root.join(".cortex-pack");
+    verify_workspace_target_no_symlink_chain(workspace_root, &packs_dir)?;
     if let Ok(pmeta) = fs::symlink_metadata(&packs_dir) {
         if pmeta.file_type().is_symlink() {
             return Err("POLICY_TAMPER_DETECTED: `.cortex-pack` is a symlink".to_string());
@@ -639,11 +719,7 @@ pub fn compute_policy_lock(
     controls: &PolicyControls,
     hierarchy: &[String],
 ) -> Result<PolicyLockfile, String> {
-    if let Ok(meta) = fs::symlink_metadata(workspace_root)
-        && meta.file_type().is_symlink()
-    {
-        return Err("POLICY_TAMPER_DETECTED: workspace root is a symlink".to_string());
-    }
+    verify_no_symlink_chain(workspace_root)?;
     let digests = snapshot_workspace_policy_digests(workspace_root)?;
     let lock_blake3 = compute_canonical_lock_blake3(
         POLICY_LOCK_SCHEMA_VERSION,
@@ -671,34 +747,15 @@ pub fn write_policy_lock_nofollow(
     workspace_root: &Path,
     lock: &PolicyLockfile,
 ) -> io::Result<PathBuf> {
-    if let Ok(meta) = fs::symlink_metadata(workspace_root)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "workspace root is a symlink"));
-    }
-    fs::DirBuilder::new().recursive(true).mode(0o755).create(workspace_root)?;
+    verify_no_symlink_chain(workspace_root)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let final_path = workspace_root.join(POLICY_LOCK_FILENAME);
-    if let Ok(meta) = fs::symlink_metadata(&final_path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, "policy.lock.json is a symlink"));
-    }
+    verify_workspace_target_no_symlink_chain(workspace_root, &final_path)
+        .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let mut rendered = serde_json::to_string_pretty(lock)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     rendered.push('\n');
-    let tmp_path = workspace_root.join(format!(".policy.lock.json.tmp.{}", std::process::id()));
-    {
-        let mut f = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o644)
-            .custom_flags(libc::O_NOFOLLOW)
-            .open(&tmp_path)?;
-        f.write_all(rendered.as_bytes())?;
-        f.sync_all()?;
-    }
-    fs::rename(&tmp_path, &final_path)?;
+    write_atomic_nofollow_mode(&final_path, rendered.as_bytes(), 0o644, 0o755)?;
     Ok(final_path)
 }
 
@@ -746,12 +803,8 @@ pub fn verify_policy_lock_str_canonical(raw: &str) -> Result<PolicyLockfile, Str
 /// across `_genesis/constitution.yaml`, `.cortex/rules/**`, `_genesis/maintainers.toml`, and
 /// `.cortex-pack/*.pack` (`ADR-0003`).
 pub fn verify_policy_lock_nofollow(workspace_root: &Path) -> Result<Option<PolicyLockfile>, String> {
-    if let Ok(meta) = fs::symlink_metadata(workspace_root)
-        && meta.file_type().is_symlink()
-    {
-        return Err("POLICY_TAMPER_DETECTED: workspace root is a symlink".to_string());
-    }
     let lock_path = workspace_root.join(POLICY_LOCK_FILENAME);
+    verify_workspace_target_no_symlink_chain(workspace_root, &lock_path)?;
     let raw = match read_regular_utf8_nofollow(&lock_path, MAX_POLICY_LOCK_BYTES) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -774,20 +827,18 @@ pub fn verify_policy_lock_nofollow(workspace_root: &Path) -> Result<Option<Polic
     Ok(Some(parsed))
 }
 
-/// Inspect `<workspace_root>/policy.lock.json` exclusively for `cortex upgrade` (`ADR-0001`/`ADR-0003`):
-/// - Returns `Ok(Some(v1_lock))` ONLY if `policy.lock.json` is an intact, untampered legacy `1.0`
-///   lockfile whose `lock_blake3`, `constitution_blake3`, and `rules_blake3` all match disk.
-/// - Returns `Ok(None)` if `policy.lock.json` is absent or already at `schema_version = "1.1"`.
-/// - Returns `Err("POLICY_TAMPER_DETECTED: ...")` if `policy.lock.json` is tampered/drifted/malformed.
-pub fn verify_legacy_v1_policy_lock_for_upgrade(
+/// Inspect `<workspace_root>/policy.lock.json` for `cortex upgrade` (`ADR-0001`/`ADR-0003`, `H10`):
+/// - Returns `Ok(Some(UpgradePolicyLockState::LegacyV1(lock)))` if `policy.lock.json` is an intact,
+///   untampered legacy `1.0` lockfile matching disk.
+/// - Returns `Ok(Some(UpgradePolicyLockState::CurrentV1_1(lock)))` if `policy.lock.json` is an
+///   intact, untampered current `1.1` lockfile matching disk.
+/// - Returns `Ok(None)` if `policy.lock.json` is absent.
+/// - Returns `Err("POLICY_TAMPER_DETECTED: ...")` if tampered, drifted, symlinked, or malformed.
+pub fn verify_policy_lock_for_upgrade(
     workspace_root: &Path,
-) -> Result<Option<PolicyLockfile>, String> {
-    if let Ok(meta) = fs::symlink_metadata(workspace_root)
-        && meta.file_type().is_symlink()
-    {
-        return Err("POLICY_TAMPER_DETECTED: workspace root is a symlink".to_string());
-    }
+) -> Result<Option<UpgradePolicyLockState>, String> {
     let lock_path = workspace_root.join(POLICY_LOCK_FILENAME);
+    verify_workspace_target_no_symlink_chain(workspace_root, &lock_path)?;
     let raw = match read_regular_utf8_nofollow(&lock_path, MAX_POLICY_LOCK_BYTES) {
         Ok(s) => s,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -796,9 +847,10 @@ pub fn verify_legacy_v1_policy_lock_for_upgrade(
     let parsed: PolicyLockfile = serde_json::from_str(&raw)
         .map_err(|e| format!("POLICY_TAMPER_DETECTED: malformed policy.lock.json: {e}"))?;
     if parsed.schema_version.trim() == POLICY_LOCK_SCHEMA_VERSION {
-        // Already v1.1 — still validate it so `cortex upgrade` never masks a tampered v1.1 lock.
-        let _ = verify_policy_lock_nofollow(workspace_root)?;
-        return Ok(None);
+        let verified = verify_policy_lock_nofollow(workspace_root)?.ok_or_else(|| {
+            "POLICY_TAMPER_DETECTED: policy.lock.json disappeared during verification".to_string()
+        })?;
+        return Ok(Some(UpgradePolicyLockState::CurrentV1_1(verified)));
     }
     if parsed.schema_version.trim() != POLICY_LOCK_LEGACY_SCHEMA_VERSION {
         return Err(format!(
@@ -826,7 +878,21 @@ pub fn verify_legacy_v1_policy_lock_for_upgrade(
     if live.rules_blake3 != parsed.rules_blake3 {
         return Err("POLICY_TAMPER_DETECTED: `.cortex/rules` drifted from legacy policy.lock.json v1.0".to_string());
     }
-    Ok(Some(parsed))
+    Ok(Some(UpgradePolicyLockState::LegacyV1(parsed)))
+}
+
+/// Inspect `<workspace_root>/policy.lock.json` exclusively for legacy `1.0` upgrade checks:
+/// - Returns `Ok(Some(v1_lock))` ONLY if `policy.lock.json` is an intact, untampered legacy `1.0`
+///   lockfile whose `lock_blake3`, `constitution_blake3`, and `rules_blake3` all match disk.
+/// - Returns `Ok(None)` if `policy.lock.json` is absent or already at intact `schema_version = "1.1"`.
+/// - Returns `Err("POLICY_TAMPER_DETECTED: ...")` if `policy.lock.json` is tampered/drifted/malformed.
+pub fn verify_legacy_v1_policy_lock_for_upgrade(
+    workspace_root: &Path,
+) -> Result<Option<PolicyLockfile>, String> {
+    match verify_policy_lock_for_upgrade(workspace_root)? {
+        Some(UpgradePolicyLockState::LegacyV1(lock)) => Ok(Some(lock)),
+        Some(UpgradePolicyLockState::CurrentV1_1(_)) | None => Ok(None),
+    }
 }
 
 /// Locate and verify `policy.lock.json` at the nearest Git repository root containing `start_path`
@@ -1123,5 +1189,114 @@ veto_roles = [\"security\", \"architect\"]
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h10_verify_policy_lock_for_upgrade_distinguishes_v1_v1_1_and_tamper() {
+        let dir = std::env::temp_dir().join(format!("cx-h10-upgrade-lock-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join("_genesis")).unwrap();
+        fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+        fs::write(dir.join("_genesis/constitution.yaml"), "version: \"3.3\"\nproject_id: \"h10\"\n")
+            .unwrap();
+        fs::write(dir.join(".cortex/rules/r1.yaml"), "id: r1\n").unwrap();
+
+        // 1. Absent lockfile returns `Ok(None)`.
+        assert!(verify_policy_lock_for_upgrade(&dir).expect("absent lock").is_none());
+
+        // 2. Valid legacy v1.0 lockfile returns `Ok(Some(UpgradePolicyLockState::LegacyV1(_)))`.
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let digests = snapshot_workspace_policy_digests(&dir).expect("digests");
+        let v1_hash = compute_canonical_lock_blake3_v1(
+            "1.0",
+            &controls,
+            &[],
+            &digests.constitution_blake3,
+            &digests.rules_blake3,
+        );
+        let v1_lock = PolicyLockfile {
+            schema_version: "1.0".to_string(),
+            effective_controls: controls.clone(),
+            hierarchy: Vec::new(),
+            constitution_blake3: digests.constitution_blake3.clone(),
+            rules_blake3: digests.rules_blake3.clone(),
+            maintainers_blake3: None,
+            packs_blake3: BTreeMap::new(),
+            lock_blake3: v1_hash,
+        };
+        write_policy_lock_nofollow(&dir, &v1_lock).unwrap();
+
+        let state_v1 = verify_policy_lock_for_upgrade(&dir)
+            .expect("v1 lock verifies for upgrade")
+            .expect("some lock");
+        assert!(state_v1.is_legacy_v1());
+        assert!(matches!(state_v1, UpgradePolicyLockState::LegacyV1(_)));
+        assert!(verify_legacy_v1_policy_lock_for_upgrade(&dir).expect("compat v1").is_some());
+
+        // 3. Tampering constitution under legacy v1.0 lock MUST fail closed!
+        fs::write(
+            dir.join("_genesis/constitution.yaml"),
+            "version: \"3.3\"\nproject_id: \"tampered\"\n",
+        )
+        .unwrap();
+        let err_v1_tamper = verify_policy_lock_for_upgrade(&dir)
+            .expect_err("tampered v1 lock must fail closed");
+        assert!(err_v1_tamper.contains("POLICY_TAMPER_DETECTED"), "{err_v1_tamper}");
+
+        // 4. Valid current v1.1 lockfile returns `Ok(Some(UpgradePolicyLockState::CurrentV1_1(_)))`,
+        //    while `verify_legacy_v1_policy_lock_for_upgrade` returns `Ok(None)`.
+        let v1_1_lock = compute_policy_lock(&dir, &controls, &[]).expect("compute v1.1");
+        write_policy_lock_nofollow(&dir, &v1_1_lock).unwrap();
+        let state_v1_1 = verify_policy_lock_for_upgrade(&dir)
+            .expect("v1.1 lock verifies for upgrade")
+            .expect("some lock");
+        assert!(!state_v1_1.is_legacy_v1());
+        assert!(matches!(state_v1_1, UpgradePolicyLockState::CurrentV1_1(_)));
+        assert!(verify_legacy_v1_policy_lock_for_upgrade(&dir).expect("compat v1.1").is_none());
+
+        // 5. Tampering rules under current v1.1 lock MUST fail closed!
+        fs::write(dir.join(".cortex/rules/r1.yaml"), "id: tampered\n").unwrap();
+        let err_v1_1_tamper = verify_policy_lock_for_upgrade(&dir)
+            .expect_err("tampered v1.1 lock must fail closed");
+        assert!(err_v1_1_tamper.contains("POLICY_TAMPER_DETECTED"), "{err_v1_1_tamper}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn l5_verify_no_symlink_chain_walks_every_component_from_root_to_target() {
+        let base = std::env::temp_dir().join(format!("cx-l5-symchain-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let real_ws = base.join("real_ws");
+        fs::create_dir_all(real_ws.join("_genesis")).unwrap();
+        fs::create_dir_all(real_ws.join(".cortex/rules")).unwrap();
+        let outside = base.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("evil.yaml"), "id: evil\n").unwrap();
+
+        // 1. Symlinked grandparent ABOVE workspace root MUST be rejected!
+        let sym_gp = base.join("sym_gp");
+        std::os::unix::fs::symlink(&real_ws, &sym_gp).unwrap();
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let err_gp = compute_policy_lock(&sym_gp, &controls, &[])
+            .expect_err("symlinked workspace grandparent must fail closed");
+        assert!(err_gp.contains("POLICY_TAMPER_DETECTED"), "{err_gp}");
+
+        // 2. Symlinked nested subdir inside `.cortex/rules` MUST be rejected!
+        let sym_sub = real_ws.join(".cortex/rules/nested_link");
+        std::os::unix::fs::symlink(&outside, &sym_sub).unwrap();
+        let err_sub = compute_policy_lock(&real_ws, &controls, &[])
+            .expect_err("symlinked subdir inside .cortex/rules must fail closed");
+        assert!(err_sub.contains("POLICY_TAMPER_DETECTED"), "{err_sub}");
+
+        // 3. `..` parent traversal inside workspace target check MUST be rejected!
+        let err_dotdot = verify_workspace_target_no_symlink_chain(
+            &real_ws,
+            &real_ws.join("_genesis/../outside/evil.yaml"),
+        )
+        .expect_err("parent traversal must fail closed");
+        assert!(err_dotdot.contains("POLICY_TAMPER_DETECTED"), "{err_dotdot}");
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

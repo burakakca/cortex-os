@@ -7,6 +7,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[path = "common/pty_helper.rs"]
 mod pty_helper;
 
 use cortex_cli::runtime_init::build_tokio_runtime;
@@ -251,42 +252,51 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
 
     // Seed a `local_only` node that MUST NEVER leak under fail-closed `cloud_llm`,
     // plus an overdue horizon node (`valid_from` > 180 days before `2026-11-15`).
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "cli-ep02-test".to_string(),
+    };
     engine
-        .insert_node(&NewNode {
-            uid: "SEC-LOCAL-99".to_string(),
-            namespace: bound_ns.clone(),
-            node_type: NodeType::Decision,
-            title: "Internal Vault Master Path".to_string(),
-            body: "SQL payment vault secret path /internal/vault/key99".to_string(),
-            reversibility: Reversibility::OneWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::LocalOnly),
-            model_id: None,
-            valid_from: "2026-02-01T00:00:00Z".to_string(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-02-01T00:00:00Z".to_string(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "SEC-LOCAL-99".to_string(),
+                namespace: bound_ns.clone(),
+                node_type: NodeType::Decision,
+                title: "Internal Vault Master Path".to_string(),
+                body: "SQL payment vault secret path /internal/vault/key99".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-02-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-02-01T00:00:00Z".to_string(),
+            },
+            &test_att,
+        )
         .expect("insert local_only node");
 
     engine
-        .insert_node(&NewNode {
-            uid: "DEC-REVOKED-01".to_string(),
-            namespace: bound_ns.clone(),
-            node_type: NodeType::Decision,
-            title: "Dynamic SQL Builder in Billing".to_string(),
-            body: "Deprecated dynamic SQL string builder caused injection regression.".to_string(),
-            reversibility: Reversibility::OneWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Deprecated,
-            sensitivity: Some(Sensitivity::Shareable),
-            model_id: None,
-            valid_from: "2026-03-01T00:00:00Z".to_string(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-03-01T00:00:00Z".to_string(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "DEC-REVOKED-01".to_string(),
+                namespace: bound_ns.clone(),
+                node_type: NodeType::Decision,
+                title: "Dynamic SQL Builder in Billing".to_string(),
+                body: "Deprecated dynamic SQL string builder caused injection regression.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Deprecated,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-03-01T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-03-01T00:00:00Z".to_string(),
+            },
+            &test_att,
+        )
         .expect("insert deprecated node");
 
     if let Some(code_pool) = engine.code_pool() {
@@ -451,6 +461,20 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     assert_eq!(steel_sc["requires_checklist_coverage"], true);
 
     // 3. `cortex_teach_rule` stages `PROVISIONAL` + `local_only` + `PROMOTE_TEACH_RULE`
+    let list_cortex_entries = |root: &std::path::Path| -> Vec<String> {
+        let dir = root.join(".cortex");
+        if !dir.exists() {
+            return Vec::new();
+        }
+        let mut names: Vec<String> = fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    };
+    let cortex_entries_before = list_cortex_entries(&repo_dir);
+    let managed_lock_before = fs::read(repo_dir.join(".cortex/managed.lock.json")).ok();
     let teach_resp = call_rpc(json!({
         "jsonrpc": "2.0",
         "id": 4,
@@ -475,8 +499,18 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         "natural-language cortex_teach_rule must NOT materialize .cortex/rules/*.yml into the working tree"
     );
     assert!(
-        !repo_dir.join(".cortex").exists(),
-        "teach_rule must leave workspace .cortex/ untouched (0 file materialization)"
+        !repo_dir.join(".cortex/rules").exists(),
+        "teach_rule must not create .cortex/rules/"
+    );
+    assert_eq!(
+        list_cortex_entries(&repo_dir),
+        cortex_entries_before,
+        "teach_rule must leave workspace .cortex/ untouched (0 new files materialized)"
+    );
+    assert_eq!(
+        fs::read(repo_dir.join(".cortex/managed.lock.json")).ok(),
+        managed_lock_before,
+        "teach_rule must leave .cortex/managed.lock.json unchanged"
     );
     assert_eq!(
         cortex_cli::hook_agy::snapshot_working_tree_tier1_violations(&repo_dir, None),

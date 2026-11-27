@@ -5,6 +5,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[path = "common/pty_helper.rs"]
 mod pty_helper;
 
 use cortex_cli::commands::common::resolve_workspace_namespace;

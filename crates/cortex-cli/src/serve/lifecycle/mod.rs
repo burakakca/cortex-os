@@ -81,13 +81,19 @@ pub fn validate_hello_frame_with_peer(
         ));
     }
 
-    let expected_model = active_quant_profile_id();
-    if hello.model_id != expected_model {
+    let active_model: &str = match state.backend.as_cortex_backend() {
+        Some(backend) => backend.active_model_id(),
+        None => active_quant_profile_id(),
+    };
+    let model_compatible = hello.model_id == active_model
+        || (active_model != active_quant_profile_id()
+            && hello.model_id == active_quant_profile_id());
+    if !model_compatible {
         return Err((
             "MODEL_ID_MISMATCH".to_string(),
             format!(
                 "HELLO model_id mismatch: client={}, daemon={}",
-                hello.model_id, expected_model
+                hello.model_id, active_model
             ),
         ));
     }
@@ -127,9 +133,11 @@ pub fn validate_hello_frame_with_peer(
     let bound_namespace = resolve_logical_workspace_namespace(&resolved_repo_root, &token_path)
         .map_err(|e| ("NAMESPACE_DERIVATION_FAILED".to_string(), e.to_string()))?;
 
+    let local_endpoint_verified = state.config.local_endpoint_verified
+        || crate::ipc::verify_local_endpoint_from_config(&resolved_repo_root);
     let effective_egress_mode = resolve_client_egress_mode(
         hello.egress_mode.as_deref(),
-        state.config.local_endpoint_verified,
+        local_endpoint_verified,
     );
 
     // Enforce verified `policy.lock.json` integrity, `egress_mode` floor, and `required_axiom_ids`

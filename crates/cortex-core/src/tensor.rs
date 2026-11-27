@@ -2,21 +2,35 @@
 //! `pread` (`FileExt::read_at`) `F32`/`F16`/`Q8_0` row lookup, attention-masked mean pooling,
 //! L2 normalization, and cross-target quantization parity engine (`AC-01.1`).
 
+use crate::sha256_verify::{
+    open_regular_file_nofollow, read_bounded_file_nofollow, read_file_verified_sha256_nofollow,
+    verify_open_file_sha256_pread,
+};
+use crate::sp_proto::{
+    MAX_SENTENCEPIECE_MODEL_BYTES, ViterbiUnigramVocab, decode_sentencepiece_model_proto,
+};
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::{FileExt, OpenOptionsExt};
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 
 pub const E5_VOCAB_SIZE: usize = 250_037;
 pub const E5_HIDDEN_SIZE: usize = 384;
 pub const E5_MAX_LENGTH: usize = 512;
 
+/// Canonical backend-qualified `model_id` constants preventing silent vector-space collisions
+/// across neural, pread-table, and deterministic backends (`ADR-0006` §1, `H14`).
+pub const MODEL_ID_CANDLE_F16: &str = "multilingual-e5-small-v1-candle-f16";
+pub const MODEL_ID_ORT_QINT8: &str = "multilingual-e5-small-v1-ort-qint8";
+pub const MODEL_ID_TRACT_QINT8: &str = "multilingual-e5-small-v1-tract-qint8";
+pub const MODEL_ID_PREAD_TABLE: &str = "pread-table-v1";
+pub const MODEL_ID_DETERMINISTIC: &str = "deterministic-fnv1a-v1";
+
 pub const XLMR_BOS_TOKEN_ID: u32 = 0; // <s>
 pub const XLMR_PAD_TOKEN_ID: u32 = 1; // <pad>
 pub const XLMR_EOS_TOKEN_ID: u32 = 2; // </s>
 pub const XLMR_UNK_TOKEN_ID: u32 = 3; // <unk>
-pub const XLMR_MASK_TOKEN_ID: u32 = 250_001; // <mask>
 
 pub const Q8_0_BLOCK_ELEMS: usize = 32;
 pub const Q8_0_BLOCK_BYTES: usize = 34; // 2B f16 scale + 32B int8 quants
@@ -37,21 +51,20 @@ pub const fn sp_to_xlmr_token_id(sp_id: u32) -> u32 {
     }
 }
 
-/// Canonical quantization profile tag written into `cortex_meta.model_id`, `nodes.model_id`,
-/// and `snapshot.bin` header (§2.4).
+/// Canonical quantization profile tag aligned with `MODEL_ID_{CANDLE_F16,ORT_QINT8,TRACT_QINT8}` (`ADR-0006`).
 #[inline]
 pub const fn active_quant_profile_id() -> &'static str {
     #[cfg(target_os = "macos")]
     {
-        "multilingual-e5-small-v1-f16"
+        MODEL_ID_CANDLE_F16
     }
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     {
-        "multilingual-e5-small-v1-ort-qint8"
+        MODEL_ID_ORT_QINT8
     }
     #[cfg(all(target_os = "linux", target_env = "musl"))]
     {
-        "multilingual-e5-small-v1-tract-qint8-opset14"
+        MODEL_ID_TRACT_QINT8
     }
     #[cfg(not(any(
         target_os = "macos",
@@ -82,12 +95,6 @@ pub fn format_e5_passage(title: &str, body: &str) -> String {
     }
 }
 
-/// E5 anisotropy-calibrated cosine similarity (§3.3): `max(0, (cos - 0.72) / 0.28)`.
-#[inline]
-pub fn e5_calibrated_cosine(raw_cos: f32) -> f32 {
-    ((raw_cos - 0.72) / 0.28).max(0.0)
-}
-
 /// IEEE-754 binary32 -> binary16 (`f16`) round-to-nearest-even conversion.
 #[inline]
 pub fn f32_to_f16_bits(val: f32) -> u16 {
@@ -108,7 +115,7 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     if unbiased > 15 {
         return sign | 0x7c00;
     }
-    if unbiased < -24 {
+    if unbiased < -25 {
         return sign;
     }
     if unbiased < -14 {
@@ -131,7 +138,7 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
         h_mant += 1;
         if h_mant == 0x0400 {
             let next_exp = unbiased + 16;
-            if next_exp > 15 {
+            if next_exp > 30 {
                 return sign | 0x7c00;
             }
             return sign | ((next_exp as u16) << 10);
@@ -374,10 +381,23 @@ impl PreadEmbeddingTable {
     /// Open and validate a quantized `pread` embedding table from disk (`O_NOFOLLOW`, checked
     /// arithmetic, `Q8_0` 32-dim alignment, and header bounds `#18`).
     pub fn open(path: &Path) -> io::Result<Self> {
-        let file = OpenOptions::new()
-            .read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-            .open(path)?;
+        let file = open_regular_file_nofollow(path)?;
+        Self::open_from_file(file)
+    }
+
+    /// Open and validate a quantized `pread` embedding table from disk after streaming FIPS 180-4
+    /// `SHA-256` verification over the SAME open file descriptor (`O_NOFOLLOW`, zero TOCTOU, `H14`).
+    pub fn open_verified_sha256(path: &Path, expected_sha256: &str) -> anyhow::Result<Self> {
+        let file = open_regular_file_nofollow(path)
+            .map_err(|e| anyhow::anyhow!("failed opening `{}`: {e}", path.display()))?;
+        let label = path.display().to_string();
+        verify_open_file_sha256_pread(&file, expected_sha256, &label)
+            .map_err(anyhow::Error::msg)?;
+        Self::open_from_file(file)
+            .map_err(|e| anyhow::anyhow!("invalid PreadEmbeddingTable `{}`: {e}", path.display()))
+    }
+
+    fn open_from_file(file: File) -> io::Result<Self> {
         let meta = file.metadata()?;
         if !meta.file_type().is_file() {
             return Err(io::Error::new(
@@ -603,14 +623,49 @@ pub struct EncodedXlmrBatch {
     pub attention_mask: Vec<u8>,
 }
 
-/// Pure-Rust SentencePiece Unigram/BPE greedy piece encoder paired with Fairseq `+1` XLM-R framing
-/// (`BOS=0`, `EOS=2`, `PAD=1`, `UNK=3`, `max_length = 512`).
+/// Encoded XLM-RoBERTa sequence (`input_ids` + `u32` `attention_mask`, capped at `<= 512` tokens)
+/// consumed directly by `candle-core`, `ort`, and `tract-onnx` neural backends (`ADR-0006` §1).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EncodedSequence {
+    pub input_ids: Vec<u32>,
+    pub attention_mask: Vec<u32>,
+}
+
+#[derive(Clone)]
+enum SpTokenizerVocab {
+    Greedy {
+        sp_piece_to_id: HashMap<String, u32>,
+        max_piece_chars: usize,
+    },
+    Viterbi(Box<ViterbiUnigramVocab>),
+}
+
+impl std::fmt::Debug for SpTokenizerVocab {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Greedy {
+                sp_piece_to_id,
+                max_piece_chars,
+            } => f
+                .debug_struct("Greedy")
+                .field("pieces", &sp_piece_to_id.len())
+                .field("max_piece_chars", max_piece_chars)
+                .finish(),
+            Self::Viterbi(v) => f.debug_tuple("Viterbi").field(v).finish(),
+        }
+    }
+}
+
+/// Pure-Rust SentencePiece Unigram (`ModelProto` Viterbi) / greedy piece encoder paired with
+/// Fairseq `+1` XLM-R framing (`BOS=0`, `PAD=1`, `EOS=2`, `UNK=3`, `MASK=250001`, `max_length=512`).
+#[derive(Debug, Clone)]
 pub struct SpFairseqTokenizer {
-    sp_piece_to_id: HashMap<String, u32>,
-    max_piece_chars: usize,
+    vocab: SpTokenizerVocab,
+    total_sp_pieces: usize,
 }
 
 /// Reference HuggingFace `tokenizer.json` XLM-RoBERTa vocabulary (`0=<s>, 1=<pad>, 2=</s>, 3=<unk>, >=4=piece`).
+#[cfg(any(test, feature = "test-support"))]
 pub struct HfXlmrReferenceTokenizer {
     xlmr_piece_to_id: HashMap<String, u32>,
     max_piece_chars: usize,
@@ -678,13 +733,56 @@ impl SpFairseqTokenizer {
             sp_piece_to_id.insert(piece.to_string(), sp_id);
         }
         Self {
-            sp_piece_to_id,
-            max_piece_chars,
+            vocab: SpTokenizerVocab::Greedy {
+                sp_piece_to_id,
+                max_piece_chars,
+            },
+            total_sp_pieces: pieces_from_id_3.len() + 3,
         }
     }
 
+    /// Parse a binary SentencePiece `ModelProto` (`sentencepiece.bpe.model`) wire buffer into a
+    /// Viterbi Unigram Fairseq `+1` XLM-R tokenizer (`ADR-0006` §1).
+    pub fn from_sentencepiece_model_bytes(bytes: &[u8]) -> anyhow::Result<Self> {
+        let entries = decode_sentencepiece_model_proto(bytes)?;
+        let total_sp_pieces = entries.len();
+        let viterbi = ViterbiUnigramVocab::from_entries(entries);
+        Ok(Self {
+            vocab: SpTokenizerVocab::Viterbi(Box::new(viterbi)),
+            total_sp_pieces,
+        })
+    }
+
+    /// Load a SentencePiece `ModelProto` file strictly via `O_NOFOLLOW | O_NONBLOCK` (`<= 16 MiB`),
+    /// enforcing single-pass zero-TOCTOU FIPS 180-4 `SHA-256` verification when `expected_sha256`
+    /// is provided (`ADR-0006` §1, `H14`).
+    pub fn from_sentencepiece_model_file_nofollow(
+        path: &Path,
+        expected_sha256: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let bytes = match expected_sha256 {
+            Some(expected) => {
+                read_file_verified_sha256_nofollow(path, expected, MAX_SENTENCEPIECE_MODEL_BYTES)
+                    .map_err(anyhow::Error::msg)?
+            }
+            None => read_bounded_file_nofollow(path, MAX_SENTENCEPIECE_MODEL_BYTES)
+                .map_err(|e| anyhow::anyhow!("failed reading `{}`: {e}", path.display()))?,
+        };
+        Self::from_sentencepiece_model_bytes(&bytes)
+    }
+
     pub fn vocab_size_xlmr(&self) -> usize {
-        self.sp_piece_to_id.len() + 4
+        self.total_sp_pieces + 1
+    }
+
+    fn segment_normalized_sp_ids(&self, normalized: &str) -> Vec<u32> {
+        match &self.vocab {
+            SpTokenizerVocab::Greedy {
+                sp_piece_to_id,
+                max_piece_chars,
+            } => greedy_segment_pieces(normalized, sp_piece_to_id, 0, *max_piece_chars),
+            SpTokenizerVocab::Viterbi(viterbi) => viterbi.segment(normalized),
+        }
     }
 
     /// Encode text via SentencePiece piece IDs -> `sp_to_xlmr_token_id`, adding `<s>=0`, `</s>=2`,
@@ -692,8 +790,7 @@ impl SpFairseqTokenizer {
     pub fn encode(&self, text: &str, max_length: usize, pad_to: Option<usize>) -> EncodedXlmrBatch {
         let cap = max_length.clamp(2, E5_MAX_LENGTH);
         let normalized = preprocess_sentencepiece_text(text);
-        let raw_sp_ids =
-            greedy_segment_pieces(&normalized, &self.sp_piece_to_id, 0, self.max_piece_chars);
+        let raw_sp_ids = self.segment_normalized_sp_ids(&normalized);
 
         let max_body = cap - 2;
         let mut input_ids = Vec::with_capacity(cap);
@@ -721,8 +818,52 @@ impl SpFairseqTokenizer {
             attention_mask,
         }
     }
+
+    /// Encode raw text into `EncodedSequence` (`Vec<u32>` `input_ids` and `attention_mask`)
+    /// capped strictly at `<= E5_MAX_LENGTH` (`512`) tokens.
+    pub fn encode_sequence(
+        &self,
+        text: &str,
+        max_len: usize,
+        pad_to: Option<usize>,
+    ) -> EncodedSequence {
+        let batch = self.encode(text, max_len, pad_to);
+        EncodedSequence {
+            input_ids: batch.input_ids,
+            attention_mask: batch.attention_mask.into_iter().map(u32::from).collect(),
+        }
+    }
+
+    /// Encode an E5 query (`"query: "` prefix applied idempotently), capped at `<= 512` tokens.
+    pub fn encode_e5_query(&self, text: &str, max_len: usize) -> EncodedSequence {
+        let formatted = format_e5_query(text);
+        self.encode_sequence(&formatted, max_len, None)
+    }
+
+    /// Encode an E5 passage (`"passage: "` prefix applied idempotently), capped at `<= 512` tokens.
+    pub fn encode_e5_passage(&self, text: &str, max_len: usize) -> EncodedSequence {
+        let trimmed = text.trim();
+        let formatted = if trimmed.starts_with("passage: ") {
+            trimmed.to_string()
+        } else {
+            format!("passage: {trimmed}")
+        };
+        self.encode_sequence(&formatted, max_len, None)
+    }
+
+    /// Encode a titled E5 passage (`"passage: <title>\n<body>"`), capped at `<= 512` tokens.
+    pub fn encode_e5_passage_with_title(
+        &self,
+        title: &str,
+        body: &str,
+        max_len: usize,
+    ) -> EncodedSequence {
+        let formatted = format_e5_passage(title, body);
+        self.encode_sequence(&formatted, max_len, None)
+    }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl HfXlmrReferenceTokenizer {
     /// Construct the exact HuggingFace `tokenizer.json` XLM-RoBERTa table corresponding to `pieces_from_id_3`
     /// (`0 = <s>, 1 = <pad>, 2 = </s>, 3 = <unk>, 4.. = pieces`).
@@ -775,6 +916,7 @@ impl HfXlmrReferenceTokenizer {
 }
 
 /// Target execution backends verified by the `AC-01.1` cross-target cosine parity gate (`>= 0.992`).
+#[cfg(any(test, feature = "test-support"))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TargetQuantBackend {
     ReferenceF32,
@@ -785,6 +927,7 @@ pub enum TargetQuantBackend {
 
 /// Cross-target quantization parity engine executing `pread` embedding lookup + quantized
 /// transformer projection + attention-masked mean pooling + L2 normalization.
+#[cfg(any(test, feature = "test-support"))]
 pub struct QuantParityEngine {
     tokenizer: SpFairseqTokenizer,
     table_f32: PreadEmbeddingTable,
@@ -802,6 +945,7 @@ pub struct QuantParityEngine {
     ln_beta: Vec<f32>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn splitmix64_unit_f32(state: &mut u64) -> f32 {
     *state = state.wrapping_add(0x9E37_79B9_7F4A_7C15);
     let mut z = *state;
@@ -812,6 +956,7 @@ fn splitmix64_unit_f32(state: &mut u64) -> f32 {
     (unit * 2.0 - 1.0) * 0.12
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[inline(always)]
 fn dot_f32_slice(w: &[f32], x: &[f32]) -> f32 {
     debug_assert_eq!(w.len(), x.len());
@@ -836,6 +981,7 @@ fn dot_f32_slice(w: &[f32], x: &[f32]) -> f32 {
     (acc0 + acc1) + (acc2 + acc3) + rem
 }
 
+#[cfg(any(test, feature = "test-support"))]
 #[inline(always)]
 fn dot_i8_slice(w: &[i8], x: &[i8]) -> i32 {
     debug_assert_eq!(w.len(), x.len());
@@ -860,6 +1006,7 @@ fn dot_i8_slice(w: &[i8], x: &[i8]) -> i32 {
     (acc0 + acc1) + (acc2 + acc3) + rem
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn layer_norm_row(row: &mut [f32], gamma: &[f32], beta: &[f32]) {
     let n = row.len() as f32;
     let mean = row.iter().sum::<f32>() / n;
@@ -870,6 +1017,7 @@ fn layer_norm_row(row: &mut [f32], gamma: &[f32], beta: &[f32]) {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 impl QuantParityEngine {
     /// Build deterministic `F32`, `F16` (`Accelerate`), `ORT INT8`, and `tract-onnx INT8`
     /// `pread` tables inside `dir` for `E5_HIDDEN_SIZE = 384` parity testing.
@@ -1067,8 +1215,20 @@ pub trait Embedder: Send + Sync {
         0.72
     }
     fn model_id(&self) -> &str;
+    /// Embed an arbitrary text string (defaults to `self.embed_passage("", text)`).
+    fn embed(&self, text: &str) -> Vec<f32> {
+        self.embed_passage("", text)
+    }
     fn embed_query(&self, query: &str) -> Vec<f32>;
     fn embed_passage(&self, title: &str, body: &str) -> Vec<f32>;
+    /// Fallible query embedding propagating backend/weight I/O errors (`H14`).
+    fn try_embed_query(&self, query: &str) -> anyhow::Result<Vec<f32>> {
+        Ok(self.embed_query(query))
+    }
+    /// Fallible passage embedding propagating backend/weight I/O errors (`H14`).
+    fn try_embed_passage(&self, title: &str, body: &str) -> anyhow::Result<Vec<f32>> {
+        Ok(self.embed_passage(title, body))
+    }
 }
 
 /// Fast, deterministic, zero-external-weight `384`-dim multilingual subword + bilingual concept
@@ -1080,7 +1240,7 @@ pub struct DeterministicEmbedder {
 impl Default for DeterministicEmbedder {
     fn default() -> Self {
         Self {
-            model_id: active_quant_profile_id().to_string(),
+            model_id: MODEL_ID_DETERMINISTIC.to_string(),
         }
     }
 }
@@ -1370,6 +1530,227 @@ mod tests {
         // 4. Out-of-bounds `hidden_size` rejected before allocation.
         let p_big_h = write_header("big_h.bin", QuantFormat::F16 as u8, 1, (MAX_PREAD_HIDDEN_SIZE + 1) as u32, 0);
         assert!(PreadEmbeddingTable::open(&p_big_h).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h15_f32_to_f16_bits_mantissa_carry_boundaries_and_q8_0_roundtrip_zero_nan_inf() {
+        // Explicit H15 mantissa-carry boundary values (`1.9995117`..`65504.0`), subnormals, and `-0.0`.
+        let critical_cases: &[(f32, f32)] = &[
+            (0.0, 0.0),
+            (-0.0, -0.0),
+            (1.9995117, 2.0),
+            (-1.9995117, -2.0),
+            (2.0, 2.0),
+            (3.999, 4.0),
+            (-3.999, -4.0),
+            (7.999, 8.0),
+            (15.999, 16.0),
+            (31.999, 32.0),
+            (63.999, 64.0),
+            (1023.9, 1024.0),
+            (32767.0, 32768.0),
+            (65504.0, 65504.0),
+            (-65504.0, -65504.0),
+            (6.1035156e-5, 6.1035156e-5), // smallest positive normal f16 (2^-14)
+            (5.9604645e-8, 5.9604645e-8), // smallest positive subnormal f16 (2^-24)
+            (6.1005354e-5, 6.1035156e-5), // subnormal rounding up to smallest normal
+        ];
+        for &(input, expected) in critical_cases {
+            let bits = f32_to_f16_bits(input);
+            let out = f16_bits_to_f32(bits);
+            assert!(
+                out.is_finite(),
+                "H15 finite input {input} produced non-finite f16 bits=0x{bits:04x} ({out})"
+            );
+            if input == 0.0 {
+                assert_eq!(out.to_bits(), expected.to_bits(), "signed zero mismatch for {input:?}");
+            } else {
+                let rel_err = (out - expected).abs() / expected.abs().max(1e-12);
+                assert!(
+                    rel_err <= 1e-3,
+                    "f32_to_f16_bits({input}) -> 0x{bits:04x} ({out}), expected {expected}"
+                );
+            }
+        }
+
+        // Exact overflow boundary: 65519.9 rounds down to 65504.0; 65520.0 overflows to +Inf.
+        assert_eq!(f16_bits_to_f32(f32_to_f16_bits(65519.0)), 65504.0);
+        assert!(f16_bits_to_f32(f32_to_f16_bits(65520.0)).is_infinite());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(-65520.0)).is_infinite());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+
+        // Exhaustive round-trip of ALL 63,488 finite IEEE-754 binary16 bit patterns + boundary nudges.
+        for h in 0u16..=u16::MAX {
+            let exp = (h >> 10) & 0x1f;
+            if exp == 31 {
+                continue;
+            }
+            let f = f16_bits_to_f32(h);
+            assert!(f.is_finite());
+            let reencoded = f32_to_f16_bits(f);
+            assert_eq!(
+                reencoded, h,
+                "exact finite f16 bit pattern 0x{h:04x} ({f}) must round-trip losslessly"
+            );
+        }
+
+        // Sweep mantissa-carry trigger points `(2^e - eps)` across every finite normal exponent `e in -13..=15`.
+        for e in -13i32..=15i32 {
+            let pow2 = (2.0f32).powi(e);
+            let just_below = f32::from_bits(pow2.to_bits() - 1);
+            for signed in [just_below, -just_below] {
+                let bits = f32_to_f16_bits(signed);
+                let out = f16_bits_to_f32(bits);
+                assert!(
+                    out.is_finite(),
+                    "mantissa carry at 2^{e} ({signed}) overflowed to non-finite 0x{bits:04x}"
+                );
+                assert_eq!(out, if signed.is_sign_negative() { -pow2 } else { pow2 });
+            }
+        }
+
+        // `Q8_0` quantize -> dequantize round-trips across scales hitting `raw_scale = max_abs / 127.0`
+        // right on mantissa-carry boundaries (`1.9995117`, `3.999`, `15.999`, `511.9`, etc.).
+        let test_scales: &[f32] = &[
+            0.0,
+            1e-6,
+            1.9995117 * 127.0,
+            2.0 * 127.0,
+            3.999 * 127.0,
+            15.999 * 127.0,
+            255.9 * 127.0,
+            512.0 * 127.0,
+        ];
+        for &amp in test_scales {
+            let mut src = vec![0.0f32; E5_HIDDEN_SIZE];
+            for (i, slot) in src.iter_mut().enumerate() {
+                let phase = ((i as f32) * 0.37).sin();
+                *slot = if i % 32 == 0 { amp } else { amp * phase };
+            }
+            let mut qbuf = vec![0u8; QuantFormat::Q8_0.row_stride_bytes(E5_HIDDEN_SIZE)];
+            quantize_row_q8_0(&src, &mut qbuf);
+            let mut decoded = vec![0.0f32; E5_HIDDEN_SIZE];
+            dequantize_row_q8_0(&qbuf, &mut decoded);
+            for (i, (&orig, &dec)) in src.iter().zip(decoded.iter()).enumerate() {
+                assert!(
+                    dec.is_finite(),
+                    "Q8_0 round-trip produced NaN/Inf at amp={amp} idx={i} (orig={orig}, dec={dec})"
+                );
+                if amp > 1e-4 {
+                    let tol = amp * 0.02 + 1e-3;
+                    assert!(
+                        (orig - dec).abs() <= tol,
+                        "Q8_0 error too large at amp={amp} idx={i}: orig={orig}, dec={dec}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn model_id_constants_are_distinct_and_deterministic_embedder_uses_canonical_id() {
+        let ids = [
+            MODEL_ID_CANDLE_F16,
+            MODEL_ID_ORT_QINT8,
+            MODEL_ID_TRACT_QINT8,
+            MODEL_ID_PREAD_TABLE,
+            MODEL_ID_DETERMINISTIC,
+        ];
+        let unique: std::collections::HashSet<&str> = ids.into_iter().collect();
+        assert_eq!(unique.len(), 5, "all 5 backend model_id constants must be distinct");
+
+        let det = DeterministicEmbedder::default();
+        assert_eq!(det.model_id(), MODEL_ID_DETERMINISTIC);
+        assert_eq!(det.model_id(), "deterministic-fnv1a-v1");
+        assert_ne!(det.model_id(), MODEL_ID_PREAD_TABLE);
+        assert_ne!(det.model_id(), MODEL_ID_CANDLE_F16);
+        assert_eq!(det.embed("sql rules"), det.embed_passage("", "sql rules"));
+    }
+
+    #[test]
+    fn sentencepiece_protobuf_viterbi_e5_prefixes_fairseq_offsets_and_sha256_file_loader() {
+        use crate::sha256_verify::sha256_file_hex_nofollow;
+        use crate::sp_proto::{
+            SP_PIECE_TYPE_CONTROL, SP_PIECE_TYPE_NORMAL, SP_PIECE_TYPE_UNKNOWN,
+            encode_sentencepiece_model_proto,
+        };
+        use std::os::unix::fs::symlink;
+
+        let proto_bytes = encode_sentencepiece_model_proto(&[
+            ("<unk>", 0.0, SP_PIECE_TYPE_UNKNOWN),            // sp=0 -> xlmr=3
+            ("<s>", 0.0, SP_PIECE_TYPE_CONTROL),              // sp=1 -> xlmr=0
+            ("</s>", 0.0, SP_PIECE_TYPE_CONTROL),             // sp=2 -> xlmr=2
+            ("\u{2581}query:", -0.5, SP_PIECE_TYPE_NORMAL),   // sp=3 -> xlmr=4
+            ("\u{2581}passage:", -0.5, SP_PIECE_TYPE_NORMAL), // sp=4 -> xlmr=5
+            ("\u{2581}hello", -9.0, SP_PIECE_TYPE_NORMAL),    // sp=5 -> xlmr=6 (worse score)
+            ("\u{2581}he", -1.2, SP_PIECE_TYPE_NORMAL),       // sp=6 -> xlmr=7
+            ("llo", -1.3, SP_PIECE_TYPE_NORMAL),              // sp=7 -> xlmr=8
+            ("\u{2581}sql", -1.0, SP_PIECE_TYPE_NORMAL),      // sp=8 -> xlmr=9
+        ]);
+
+        let tok = SpFairseqTokenizer::from_sentencepiece_model_bytes(&proto_bytes)
+            .expect("load proto bytes");
+        assert_eq!(tok.vocab_size_xlmr(), 10); // 9 SP pieces + 1 Fairseq <pad>
+
+        let q = tok.encode_e5_query("hello sql", 512);
+        // BOS(0), ▁query:(4), ▁he(7), llo(8), ▁sql(9), EOS(2)
+        assert_eq!(q.input_ids, vec![XLMR_BOS_TOKEN_ID, 4, 7, 8, 9, XLMR_EOS_TOKEN_ID]);
+        assert_eq!(q.attention_mask, vec![1, 1, 1, 1, 1, 1]);
+
+        // Idempotent prefixing: already prefixed input is not double-prefixed
+        let q_idemp = tok.encode_e5_query("query: hello sql", 512);
+        assert_eq!(q_idemp, q);
+
+        let p = tok.encode_e5_passage("hello sql", 512);
+        assert_eq!(p.input_ids, vec![XLMR_BOS_TOKEN_ID, 5, 7, 8, 9, XLMR_EOS_TOKEN_ID]);
+        assert_eq!(p.attention_mask, vec![1, 1, 1, 1, 1, 1]);
+        assert_ne!(q.input_ids, p.input_ids, "E5 query vs passage prefixes must differ");
+
+        // OOV characters collapse to Fairseq <unk>=3
+        let unk_seq = tok.encode_e5_query("🚀🔥 sql", 512);
+        assert_eq!(
+            unk_seq.input_ids,
+            vec![XLMR_BOS_TOKEN_ID, 4, XLMR_UNK_TOKEN_ID, 9, XLMR_EOS_TOKEN_ID]
+        );
+
+        // Hard 512-token cap even when caller passes max_len > 512
+        let long_text = "sql ".repeat(700);
+        let capped = tok.encode_e5_query(&long_text, 2048);
+        assert_eq!(capped.input_ids.len(), E5_MAX_LENGTH);
+        assert_eq!(capped.attention_mask.len(), E5_MAX_LENGTH);
+        assert_eq!(capped.input_ids[0], XLMR_BOS_TOKEN_ID);
+        assert_eq!(*capped.input_ids.last().unwrap(), XLMR_EOS_TOKEN_ID);
+
+        // File loader with O_NOFOLLOW + SHA-256 verification
+        let dir = std::env::temp_dir().join(format!("cx_sp_proto_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let model_path = dir.join("sentencepiece.bpe.model");
+        fs::write(&model_path, &proto_bytes).expect("write model");
+        let digest = sha256_file_hex_nofollow(&model_path).expect("sha256");
+
+        let from_file =
+            SpFairseqTokenizer::from_sentencepiece_model_file_nofollow(&model_path, Some(&digest))
+                .expect("verified load");
+        assert_eq!(from_file.encode_e5_query("hello sql", 512), q);
+
+        // Tampered SHA-256 fails closed
+        let mut wrong_digest = digest.clone();
+        wrong_digest.replace_range(0..2, if digest.starts_with("00") { "ff" } else { "00" });
+        assert!(
+            SpFairseqTokenizer::from_sentencepiece_model_file_nofollow(
+                &model_path,
+                Some(&wrong_digest),
+            )
+            .is_err()
+        );
+
+        // Symlink fails closed
+        let sym_path = dir.join("sym.model");
+        symlink(&model_path, &sym_path).expect("symlink");
+        assert!(SpFairseqTokenizer::from_sentencepiece_model_file_nofollow(&sym_path, None).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

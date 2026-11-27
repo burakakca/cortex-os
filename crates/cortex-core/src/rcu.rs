@@ -5,16 +5,19 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+pub mod counter;
 pub mod ivf;
 pub mod snapshot_codec;
 pub mod topk;
 
+pub use counter::PagedAtomicCounter;
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
     MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, load_or_create_snapshot_key,
-    read_verified_snapshot, write_legacy_cxsnap33_snapshot, write_snapshot_atomic,
-    write_verified_snapshot,
+    read_verified_snapshot, write_snapshot_atomic, write_verified_snapshot,
 };
+#[cfg(any(test, feature = "test-support"))]
+pub use snapshot_codec::write_legacy_cxsnap33_snapshot;
 pub use topk::search_snapshot_cosine_top_k_with_floor;
 
 use crate::db::{
@@ -28,11 +31,11 @@ use crate::schema::{
 };
 use crate::tensor::{E5_HIDDEN_SIZE, Embedder};
 use arc_swap::ArcSwap;
-use rusqlite::{Connection, params};
+use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const DELTA_OVERLAY_CAPACITY: usize = 1024;
@@ -113,8 +116,12 @@ pub struct DeltaEntry {
 }
 
 /// Error returned by [`DeltaOverlay::insert`] when all `1024` overlay slots are exhausted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DeltaOverlayFull;
+/// Returns ownership of `(node, vector)` so the coordinator never drops a live write (`C3`).
+#[derive(Debug, Clone)]
+pub struct DeltaOverlayFull {
+    pub node: IndexedNode,
+    pub vector: Vec<f32>,
+}
 
 /// Lock-free `1024`-slot delta ring/buffer between compactions (`[AtomicU64; 16]`).
 /// Strictly quarantines `PROVISIONAL` and non-`ACTIVE` nodes from entering vector recall.
@@ -142,17 +149,20 @@ impl DeltaOverlay {
         }
     }
 
-    /// Error returned by [`DeltaOverlay::insert`] when all `1024` overlay slots are full.
-    pub fn insert(&self, node: IndexedNode, vector: Vec<f32>) -> Result<bool, DeltaOverlayFull> {
+    /// Insert a live recallable `(node, vector)` into the overlay, returning
+    /// `Err(Box<DeltaOverlayFull>)` with full ownership intact if all `1024` slots
+    /// are exhausted (`C3`).
+    pub fn insert(&self, node: IndexedNode, vector: Vec<f32>) -> Result<bool, Box<DeltaOverlayFull>> {
         if !node.is_live_recallable() {
             return Ok(false);
         }
-        self.deactivate_uid(&node.uid);
 
         let slot = self.write_cursor.fetch_add(1, Ordering::AcqRel);
         if slot >= DELTA_OVERLAY_CAPACITY {
-            return Err(DeltaOverlayFull);
+            return Err(Box::new(DeltaOverlayFull { node, vector }));
         }
+
+        self.deactivate_ns_uid(&node.namespace, &node.uid);
 
         let _ = self.slots[slot].set(DeltaEntry {
             node,
@@ -164,7 +174,28 @@ impl DeltaOverlay {
         Ok(true)
     }
 
-    /// Clear any active bit matching `uid` in `O(active_words)`.
+    /// Clear any active bit matching `(namespace, uid)` in `O(active_words)`.
+    pub fn deactivate_ns_uid(&self, namespace: &str, uid: &str) -> bool {
+        let mut cleared = false;
+        for (word_idx, atom_word) in self.active_bitset.iter().enumerate() {
+            let mut word = atom_word.load(Ordering::Acquire);
+            while word != 0 {
+                let bit = word.trailing_zeros() as usize;
+                let slot = word_idx * 64 + bit;
+                if let Some(entry) = self.slots[slot].get()
+                    && entry.node.namespace == namespace
+                    && entry.node.uid == uid
+                {
+                    atom_word.fetch_and(!(1u64 << bit), Ordering::AcqRel);
+                    cleared = true;
+                }
+                word &= word - 1;
+            }
+        }
+        cleared
+    }
+
+    /// Clear any active bit matching `uid` across namespaces in `O(active_words)`.
     pub fn deactivate_uid(&self, uid: &str) -> bool {
         let mut cleared = false;
         for (word_idx, atom_word) in self.active_bitset.iter().enumerate() {
@@ -219,6 +250,7 @@ pub struct ActiveSnapshot {
     pub nodes: Arc<[IndexedNode]>,
     pub vectors: Arc<[f32]>,
     pub uid_to_slot: Arc<HashMap<String, usize>>,
+    pub ns_uid_to_slot: Arc<HashMap<(String, String), usize>>,
     pub rowid_to_slot: Arc<HashMap<i64, usize>>,
     pub ivf: Option<Arc<IvfIndex>>,
     pub edges_by_id: HashMap<String, IndexedEdge>,
@@ -238,6 +270,7 @@ impl ActiveSnapshot {
             nodes: Arc::from(Vec::new()),
             vectors: Arc::from(Vec::new()),
             uid_to_slot: Arc::new(HashMap::new()),
+            ns_uid_to_slot: Arc::new(HashMap::new()),
             rowid_to_slot: Arc::new(HashMap::new()),
             ivf: None,
             edges_by_id: HashMap::new(),
@@ -268,11 +301,13 @@ impl ActiveSnapshot {
         let mut nodes = Vec::with_capacity(n);
         let mut vectors = Vec::with_capacity(n * dim);
         let mut uid_to_slot = HashMap::with_capacity(n);
+        let mut ns_uid_to_slot = HashMap::with_capacity(n);
         let mut rowid_to_slot = HashMap::with_capacity(n);
 
         for (slot, (node, vec)) in live_entries.into_iter().enumerate() {
             raw_words[slot / 64] |= 1u64 << (slot % 64);
             uid_to_slot.insert(node.uid.clone(), slot);
+            ns_uid_to_slot.insert((node.namespace.clone(), node.uid.clone()), slot);
             rowid_to_slot.insert(node.rowid_id, slot);
             nodes.push(node);
             vectors.extend_from_slice(&vec);
@@ -308,6 +343,7 @@ impl ActiveSnapshot {
             nodes: Arc::from(nodes),
             vectors: Arc::from(vectors),
             uid_to_slot: Arc::new(uid_to_slot),
+            ns_uid_to_slot: Arc::new(ns_uid_to_slot),
             rowid_to_slot: Arc::new(rowid_to_slot),
             ivf,
             edges_by_id,
@@ -326,6 +362,25 @@ impl ActiveSnapshot {
         (word & (1u64 << (slot % 64))) != 0
     }
 
+    fn deactivate_base_ns_uid(&self, namespace: &str, uid: &str) -> bool {
+        if let Some(&slot) = self
+            .ns_uid_to_slot
+            .get(&(namespace.to_string(), uid.to_string()))
+        {
+            let mask = !(1u64 << (slot % 64));
+            let prev = self.active_word_bitset[slot / 64].fetch_and(mask, Ordering::AcqRel);
+            return (prev & (1u64 << (slot % 64))) != 0;
+        }
+        false
+    }
+
+    /// Tombstone only the entry matching `(namespace, uid)` in both base snapshot and delta.
+    pub fn deactivate_ns_uid(&self, namespace: &str, uid: &str) -> bool {
+        let base_changed = self.deactivate_base_ns_uid(namespace, uid);
+        let delta_changed = self.delta.deactivate_ns_uid(namespace, uid);
+        base_changed || delta_changed
+    }
+
     pub fn deactivate_uid(&self, uid: &str) -> bool {
         let mut changed = false;
         if let Some(&slot) = self.uid_to_slot.get(uid) {
@@ -333,6 +388,15 @@ impl ActiveSnapshot {
             let prev = self.active_word_bitset[slot / 64].fetch_and(mask, Ordering::AcqRel);
             if (prev & (1u64 << (slot % 64))) != 0 {
                 changed = true;
+            }
+        }
+        for ((_, u), &slot) in self.ns_uid_to_slot.iter() {
+            if u == uid {
+                let mask = !(1u64 << (slot % 64));
+                let prev = self.active_word_bitset[slot / 64].fetch_and(mask, Ordering::AcqRel);
+                if (prev & (1u64 << (slot % 64))) != 0 {
+                    changed = true;
+                }
             }
         }
         if self.delta.deactivate_uid(uid) {
@@ -372,6 +436,29 @@ impl ActiveSnapshot {
             }
         }
         live_uids.len()
+    }
+
+    /// Resolve a live recallable node strictly within `namespace` (`C4`).
+    pub fn find_live_node_in_namespace(&self, namespace: &str, uid: &str) -> Option<&IndexedNode> {
+        for entry in self.delta.iter_active() {
+            if entry.node.namespace == namespace
+                && entry.node.uid == uid
+                && entry.node.is_live_recallable()
+            {
+                return Some(&entry.node);
+            }
+        }
+        if let Some(&slot) = self
+            .ns_uid_to_slot
+            .get(&(namespace.to_string(), uid.to_string()))
+            && self.is_slot_active(slot)
+        {
+            let node = &self.nodes[slot];
+            if node.is_live_recallable() {
+                return Some(node);
+            }
+        }
+        None
     }
 
     pub fn find_live_node(&self, uid: &str) -> Option<&IndexedNode> {
@@ -425,102 +512,6 @@ impl ActiveSnapshot {
     }
 }
 
-/// `rowid_id`-indexed paged atomic access counter (§4.1).
-pub struct PagedAtomicCounter {
-    pages: ArcSwap<Vec<Arc<[AtomicU32; COUNTER_PAGE_SIZE]>>>,
-    grow_lock: Mutex<()>,
-}
-
-impl Default for PagedAtomicCounter {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl PagedAtomicCounter {
-    pub fn new() -> Self {
-        Self {
-            pages: ArcSwap::from_pointee(Vec::new()),
-            grow_lock: Mutex::new(()),
-        }
-    }
-
-    fn ensure_page(&self, page_idx: usize) {
-        if self.pages.load().len() > page_idx {
-            return;
-        }
-        let _guard = self.grow_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let current = self.pages.load_full();
-        if current.len() > page_idx {
-            return;
-        }
-        let mut next = (*current).clone();
-        while next.len() <= page_idx {
-            let page: Box<[AtomicU32; COUNTER_PAGE_SIZE]> = (0..COUNTER_PAGE_SIZE)
-                .map(|_| AtomicU32::new(0))
-                .collect::<Vec<_>>()
-                .into_boxed_slice()
-                .try_into()
-                .expect("exact COUNTER_PAGE_SIZE");
-            next.push(Arc::from(page));
-        }
-        self.pages.store(Arc::new(next));
-    }
-
-    pub fn increment(&self, rowid_id: i64) -> u32 {
-        if rowid_id < 0 {
-            return 0;
-        }
-        let idx = rowid_id as usize;
-        let page_idx = idx / COUNTER_PAGE_SIZE;
-        let slot_idx = idx % COUNTER_PAGE_SIZE;
-        self.ensure_page(page_idx);
-        let pages = self.pages.load();
-        pages[page_idx][slot_idx].fetch_add(1, Ordering::Relaxed) + 1
-    }
-
-    pub fn get(&self, rowid_id: i64) -> u32 {
-        if rowid_id < 0 {
-            return 0;
-        }
-        let idx = rowid_id as usize;
-        let page_idx = idx / COUNTER_PAGE_SIZE;
-        let slot_idx = idx % COUNTER_PAGE_SIZE;
-        let pages = self.pages.load();
-        pages
-            .get(page_idx)
-            .map(|p| p[slot_idx].load(Ordering::Relaxed))
-            .unwrap_or(0)
-    }
-
-    pub fn flush_to_sqlite(&self, conn: &Connection, now: &str) -> rusqlite::Result<usize> {
-        let pages = self.pages.load_full();
-        let mut flushed = 0usize;
-        let tx = conn.unchecked_transaction()?;
-        {
-            let mut stmt = tx.prepare(
-                "INSERT INTO node_access_counts (rowid_id, access_count, updated_at)
-                 VALUES (?1, ?2, ?3)
-                 ON CONFLICT(rowid_id) DO UPDATE SET
-                     access_count = excluded.access_count,
-                     updated_at = excluded.updated_at",
-            )?;
-            for (p_idx, page) in pages.iter().enumerate() {
-                for (s_idx, cell) in page.iter().enumerate() {
-                    let count = cell.load(Ordering::Relaxed);
-                    if count > 0 {
-                        let rowid = (p_idx * COUNTER_PAGE_SIZE + s_idx) as i64;
-                        stmt.execute(params![rowid, count as i64, now])?;
-                        flushed += 1;
-                    }
-                }
-            }
-        }
-        tx.commit()?;
-        Ok(flushed)
-    }
-}
-
 #[derive(Debug, Clone)]
 enum PendingCompactionOp {
     UpsertActive {
@@ -529,6 +520,7 @@ enum PendingCompactionOp {
         sql_op_seq: Option<i64>,
     },
     TombstoneDeprecated {
+        namespace: Option<String>,
         uid: String,
         wal_seq: u64,
         sql_op_seq: Option<i64>,
@@ -538,8 +530,46 @@ enum PendingCompactionOp {
 struct CompactionCoordinator {
     compaction_in_progress: bool,
     pending_ops: Vec<PendingCompactionOp>,
-    last_wal_seq: u64,
+    /// Highest `wal_seq` whose mutations are ALREADY visible in the published `ActiveSnapshot`.
+    published_wal_seq: u64,
+    /// Highest `wal_seq` accepted into `coord` (including mutations staged in `pending_ops` or
+    /// currently being folded by an in-flight compaction).
+    pending_wal_seq: u64,
+    /// Minimum `wal_seq` of any accepted mutation not yet visible in the live `ActiveSnapshot`
+    /// (`DeltaOverlayFull`). While `Some(barrier)`, live `snap.last_wal_seq` MUST NEVER advance
+    /// to or past `barrier` until compaction publishes `next_snap` (`C3`).
+    unpublished_wal_barrier: Option<u64>,
     next_epoch: u64,
+}
+
+impl CompactionCoordinator {
+    fn record_visible_wal(&mut self, wal_seq: u64) -> Option<u64> {
+        self.pending_wal_seq = self.pending_wal_seq.max(wal_seq);
+        match self.unpublished_wal_barrier {
+            None => {
+                self.published_wal_seq = self.published_wal_seq.max(wal_seq);
+                Some(self.published_wal_seq)
+            }
+            Some(barrier) => {
+                let safe_cap = barrier.saturating_sub(1);
+                let clamped = wal_seq.min(safe_cap);
+                if clamped > self.published_wal_seq {
+                    self.published_wal_seq = clamped;
+                    Some(self.published_wal_seq)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn record_unpublished_wal(&mut self, wal_seq: u64) {
+        self.pending_wal_seq = self.pending_wal_seq.max(wal_seq);
+        self.unpublished_wal_barrier = Some(match self.unpublished_wal_barrier {
+            Some(prev) => prev.min(wal_seq),
+            None => wal_seq,
+        });
+    }
 }
 
 /// Crash-consistent lock-free RCU vector + graph index (`ArcSwap<ActiveSnapshot>`).
@@ -556,7 +586,9 @@ impl RcuIndex {
             coord: Mutex::new(CompactionCoordinator {
                 compaction_in_progress: false,
                 pending_ops: Vec::new(),
-                last_wal_seq: 0,
+                published_wal_seq: 0,
+                pending_wal_seq: 0,
+                unpublished_wal_barrier: None,
                 next_epoch: 1,
             }),
             counters: PagedAtomicCounter::new(),
@@ -578,6 +610,56 @@ impl RcuIndex {
         &self.counters
     }
 
+    fn shallow_clone_snapshot(
+        snap: &ActiveSnapshot,
+        snapshot_epoch: u64,
+        last_wal_seq: u64,
+        edges_by_id: HashMap<String, IndexedEdge>,
+        adj_out: HashMap<String, Vec<IndexedEdge>>,
+        adj_in: HashMap<String, Vec<IndexedEdge>>,
+        delta: Arc<DeltaOverlay>,
+    ) -> ActiveSnapshot {
+        ActiveSnapshot {
+            snapshot_epoch,
+            last_wal_seq,
+            model_id: snap.model_id.clone(),
+            dim: snap.dim,
+            active_word_bitset: snap
+                .active_word_bitset
+                .iter()
+                .map(|a| AtomicU64::new(a.load(Ordering::Acquire)))
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+            nodes: Arc::clone(&snap.nodes),
+            vectors: Arc::clone(&snap.vectors),
+            uid_to_slot: Arc::clone(&snap.uid_to_slot),
+            ns_uid_to_slot: Arc::clone(&snap.ns_uid_to_slot),
+            rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
+            ivf: snap.ivf.as_ref().map(Arc::clone),
+            edges_by_id,
+            adj_out,
+            adj_in,
+            delta,
+        }
+    }
+
+    fn publish_wal_seq_locked(&self, target_wal: u64) {
+        let snap = self.snapshot.load_full();
+        if target_wal <= snap.last_wal_seq {
+            return;
+        }
+        let updated = Self::shallow_clone_snapshot(
+            &snap,
+            snap.snapshot_epoch,
+            target_wal,
+            snap.edges_by_id.clone(),
+            snap.adj_out.clone(),
+            snap.adj_in.clone(),
+            Arc::clone(&snap.delta),
+        );
+        self.snapshot.store(Arc::new(updated));
+    }
+
     pub fn upsert_node(
         &self,
         conn_opt: Option<&Connection>,
@@ -585,15 +667,20 @@ impl RcuIndex {
         vector: Vec<f32>,
         now: &str,
     ) -> rusqlite::Result<()> {
-        let mut need_compact = false;
-        let new_wal_seq = {
+        let mut claimed_compaction: Option<(
+            Arc<ActiveSnapshot>,
+            u64,
+            u64,
+            Vec<PendingCompactionOp>,
+        )> = None;
+
+        {
             let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-            coord.last_wal_seq = coord.last_wal_seq.max(node.wal_seq);
             let snap = self.snapshot.load_full();
-            snap.deactivate_uid(&node.uid);
+            let node_wal = node.wal_seq;
 
             if !node.is_live_recallable() {
-                if coord.compaction_in_progress {
+                if coord.compaction_in_progress || !coord.pending_ops.is_empty() {
                     let sql_seq = match conn_opt {
                         Some(c) => Some(log_pending_compaction_op(
                             c,
@@ -601,90 +688,169 @@ impl RcuIndex {
                             "TOMBSTONE_DEPRECATED",
                             node.rowid_id,
                             &node.uid,
-                            node.wal_seq,
+                            node_wal,
                             now,
                         )?),
                         None => None,
                     };
                     coord.pending_ops.push(PendingCompactionOp::TombstoneDeprecated {
-                        uid: node.uid,
-                        wal_seq: node.wal_seq,
+                        namespace: Some(node.namespace.clone()),
+                        uid: node.uid.clone(),
+                        wal_seq: node_wal,
                         sql_op_seq: sql_seq,
                     });
                 }
-                coord.last_wal_seq
+                snap.deactivate_ns_uid(&node.namespace, &node.uid);
+                if let Some(pub_wal) = coord.record_visible_wal(node_wal) {
+                    self.publish_wal_seq_locked(pub_wal);
+                }
             } else {
-                let sql_seq = if coord.compaction_in_progress {
-                    match conn_opt {
+                let ns = node.namespace.clone();
+                let uid = node.uid.clone();
+                let rowid_id = node.rowid_id;
+
+                if coord.compaction_in_progress || !coord.pending_ops.is_empty() {
+                    let sql_seq = match conn_opt {
                         Some(c) => Some(log_pending_compaction_op(
                             c,
                             snap.snapshot_epoch,
                             "UPSERT_ACTIVE",
-                            node.rowid_id,
-                            &node.uid,
-                            node.wal_seq,
+                            rowid_id,
+                            &uid,
+                            node_wal,
                             now,
                         )?),
                         None => None,
-                    }
-                } else {
-                    None
-                };
-
-                if coord.compaction_in_progress {
+                    };
+                    // Durably stage in `coord.pending_ops` BEFORE tracking WAL (`C3`).
                     coord.pending_ops.push(PendingCompactionOp::UpsertActive {
                         node: node.clone(),
                         vector: vector.clone(),
                         sql_op_seq: sql_seq,
                     });
-                }
-
-                if snap.delta.insert(node.clone(), vector.clone()).is_err() {
-                    if coord.compaction_in_progress {
-                        let fresh_delta = DeltaOverlay::new();
-                        for entry in snap.delta.iter_active() {
-                            let _ = fresh_delta.insert(entry.node.clone(), entry.vector.to_vec());
+                    match snap.delta.insert(node, vector) {
+                        Ok(_) => {
+                            snap.deactivate_base_ns_uid(&ns, &uid);
+                            if let Some(pub_wal) = coord.record_visible_wal(node_wal) {
+                                self.publish_wal_seq_locked(pub_wal);
+                            }
                         }
-                        let _ = fresh_delta.insert(node, vector);
-                        let updated = ActiveSnapshot {
-                            snapshot_epoch: snap.snapshot_epoch,
-                            last_wal_seq: coord.last_wal_seq.max(snap.last_wal_seq),
-                            model_id: snap.model_id.clone(),
-                            dim: snap.dim,
-                            active_word_bitset: snap
-                                .active_word_bitset
-                                .iter()
-                                .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
-                                .collect::<Vec<_>>()
-                                .into_boxed_slice(),
-                            nodes: Arc::clone(&snap.nodes),
-                            vectors: Arc::clone(&snap.vectors),
-                            uid_to_slot: Arc::clone(&snap.uid_to_slot),
-                            rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
-                            ivf: snap.ivf.as_ref().map(Arc::clone),
-                            edges_by_id: snap.edges_by_id.clone(),
-                            adj_out: snap.adj_out.clone(),
-                            adj_in: snap.adj_in.clone(),
-                            delta: Arc::new(fresh_delta),
-                        };
-                        self.snapshot.store(Arc::new(updated));
-                    } else {
-                        need_compact = true;
+                        Err(_) => {
+                            // Node is staged in `coord.pending_ops` but NOT visible in live `snap`.
+                            // Pin `unpublished_wal_barrier` so concurrent writers/edge updates
+                            // NEVER advance live `snap.last_wal_seq` ahead of `node_wal` (`C3`).
+                            coord.record_unpublished_wal(node_wal);
+                        }
+                    }
+                } else {
+                    match snap.delta.insert(node, vector) {
+                        Ok(_) => {
+                            snap.deactivate_base_ns_uid(&ns, &uid);
+                            if let Some(pub_wal) = coord.record_visible_wal(node_wal) {
+                                self.publish_wal_seq_locked(pub_wal);
+                            }
+                        }
+                        Err(full) => {
+                            let DeltaOverlayFull { node, vector } = *full;
+                            // `DeltaOverlay` is full (`>= 1024` writes since last compaction):
+                            // stage `(node, vector)` in `coord.pending_ops`, pin the unpublished
+                            // WAL barrier, AND atomically claim `compaction_in_progress = true`
+                            // BEFORE releasing `coord` so no concurrent deprecation can skip
+                            // `TombstoneDeprecated` (`C3`).
+                            let sql_seq = match conn_opt {
+                                Some(c) => Some(log_pending_compaction_op(
+                                    c,
+                                    snap.snapshot_epoch,
+                                    "UPSERT_ACTIVE",
+                                    rowid_id,
+                                    &uid,
+                                    node_wal,
+                                    now,
+                                )?),
+                                None => None,
+                            };
+                            coord.pending_ops.push(PendingCompactionOp::UpsertActive {
+                                node,
+                                vector,
+                                sql_op_seq: sql_seq,
+                            });
+                            coord.record_unpublished_wal(node_wal);
+                            coord.compaction_in_progress = true;
+                            let epoch = coord.next_epoch;
+                            coord.next_epoch += 1;
+                            let initial_ops = std::mem::take(&mut coord.pending_ops);
+                            claimed_compaction =
+                                Some((snap, coord.pending_wal_seq, epoch, initial_ops));
+                        }
                     }
                 }
-                coord.last_wal_seq
             }
-        };
+        }
 
-        if need_compact {
-            let compacted = self.compact(conn_opt)?;
-            if !compacted {
-                self.advance_wal_seq(new_wal_seq);
-            }
-        } else {
-            self.advance_wal_seq(new_wal_seq);
+        if let Some((base_snap, base_cut_wal, next_epoch, initial_ops)) = claimed_compaction {
+            let _ = self.finish_claimed_compaction(
+                conn_opt,
+                base_snap,
+                base_cut_wal,
+                next_epoch,
+                initial_ops,
+                || {},
+            )?;
         }
         Ok(())
+    }
+
+    fn mark_deprecated_inner(
+        &self,
+        conn_opt: Option<&Connection>,
+        namespace: Option<&str>,
+        uid: &str,
+        rowid_id: i64,
+        wal_seq: u64,
+        now: &str,
+    ) -> rusqlite::Result<()> {
+        let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+        let snap = self.snapshot.load_full();
+        if coord.compaction_in_progress || !coord.pending_ops.is_empty() {
+            let sql_seq = match conn_opt {
+                Some(c) => Some(log_pending_compaction_op(
+                    c,
+                    snap.snapshot_epoch,
+                    "TOMBSTONE_DEPRECATED",
+                    rowid_id,
+                    uid,
+                    wal_seq,
+                    now,
+                )?),
+                None => None,
+            };
+            coord.pending_ops.push(PendingCompactionOp::TombstoneDeprecated {
+                namespace: namespace.map(str::to_string),
+                uid: uid.to_string(),
+                wal_seq,
+                sql_op_seq: sql_seq,
+            });
+        }
+        let _ = match namespace {
+            Some(ns) => snap.deactivate_ns_uid(ns, uid),
+            None => snap.deactivate_uid(uid),
+        };
+        if let Some(pub_wal) = coord.record_visible_wal(wal_seq) {
+            self.publish_wal_seq_locked(pub_wal);
+        }
+        Ok(())
+    }
+
+    pub fn mark_deprecated_in_namespace(
+        &self,
+        conn_opt: Option<&Connection>,
+        namespace: &str,
+        uid: &str,
+        rowid_id: i64,
+        wal_seq: u64,
+        now: &str,
+    ) -> rusqlite::Result<()> {
+        self.mark_deprecated_inner(conn_opt, Some(namespace), uid, rowid_id, wal_seq, now)
     }
 
     pub fn mark_deprecated(
@@ -695,41 +861,12 @@ impl RcuIndex {
         wal_seq: u64,
         now: &str,
     ) -> rusqlite::Result<()> {
-        let new_wal_seq = {
-            let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-            coord.last_wal_seq = coord.last_wal_seq.max(wal_seq);
-            let snap = self.snapshot.load_full();
-            snap.deactivate_uid(uid);
-
-            if coord.compaction_in_progress {
-                let sql_seq = match conn_opt {
-                    Some(c) => Some(log_pending_compaction_op(
-                        c,
-                        snap.snapshot_epoch,
-                        "TOMBSTONE_DEPRECATED",
-                        rowid_id,
-                        uid,
-                        wal_seq,
-                        now,
-                    )?),
-                    None => None,
-                };
-                coord.pending_ops.push(PendingCompactionOp::TombstoneDeprecated {
-                    uid: uid.to_string(),
-                    wal_seq,
-                    sql_op_seq: sql_seq,
-                });
-            }
-            coord.last_wal_seq
-        };
-        self.advance_wal_seq(new_wal_seq);
-        Ok(())
+        self.mark_deprecated_inner(conn_opt, None, uid, rowid_id, wal_seq, now)
     }
 
     pub fn apply_edge_mutation(&self, edge: &EdgeRecord) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        let w = edge.wal_seq.max(0) as u64;
-        coord.last_wal_seq = coord.last_wal_seq.max(w);
+        let _ = coord.record_visible_wal(edge.wal_seq.max(0) as u64);
         let snap = self.snapshot.load_full();
 
         let mut edges_map = snap.edges_by_id.clone();
@@ -746,62 +883,27 @@ impl RcuIndex {
             adj_in.entry(e.dst_uid.clone()).or_default().push(e.clone());
         }
 
-        let updated = ActiveSnapshot {
-            snapshot_epoch: snap.snapshot_epoch,
-            last_wal_seq: coord.last_wal_seq.max(snap.last_wal_seq),
-            model_id: snap.model_id.clone(),
-            dim: snap.dim,
-            active_word_bitset: snap
-                .active_word_bitset
-                .iter()
-                .map(|a| AtomicU64::new(a.load(Ordering::Acquire)))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            nodes: Arc::clone(&snap.nodes),
-            vectors: Arc::clone(&snap.vectors),
-            uid_to_slot: Arc::clone(&snap.uid_to_slot),
-            rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
-            ivf: snap.ivf.as_ref().map(Arc::clone),
-            edges_by_id: edges_map,
+        let updated = Self::shallow_clone_snapshot(
+            &snap,
+            snap.snapshot_epoch,
+            coord.published_wal_seq.max(snap.last_wal_seq),
+            edges_map,
             adj_out,
             adj_in,
-            delta: Arc::clone(&snap.delta),
-        };
+            Arc::clone(&snap.delta),
+        );
         self.snapshot.store(Arc::new(updated));
     }
 
     /// Advance the tracked `last_wal_seq` without triggering a full snapshot compaction or
-    /// deep-cloning immutable node/vector buffers (`Arc::clone` shallow publish).
+    /// deep-cloning immutable node/vector buffers (`Arc::clone` shallow publish), while strictly
+    /// respecting `unpublished_wal_barrier` so live `snap.last_wal_seq` never overtakes an
+    /// unpublished overflow node (`C3`).
     pub fn advance_wal_seq(&self, wal_seq: u64) {
         let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-        coord.last_wal_seq = coord.last_wal_seq.max(wal_seq);
-        let snap = self.snapshot.load_full();
-        let target_wal = coord.last_wal_seq.max(snap.last_wal_seq);
-        if target_wal <= snap.last_wal_seq {
-            return;
+        if let Some(pub_wal) = coord.record_visible_wal(wal_seq) {
+            self.publish_wal_seq_locked(pub_wal);
         }
-        let updated = ActiveSnapshot {
-            snapshot_epoch: snap.snapshot_epoch,
-            last_wal_seq: target_wal,
-            model_id: snap.model_id.clone(),
-            dim: snap.dim,
-            active_word_bitset: snap
-                .active_word_bitset
-                .iter()
-                .map(|a| AtomicU64::new(a.load(Ordering::Acquire)))
-                .collect::<Vec<_>>()
-                .into_boxed_slice(),
-            nodes: Arc::clone(&snap.nodes),
-            vectors: Arc::clone(&snap.vectors),
-            uid_to_slot: Arc::clone(&snap.uid_to_slot),
-            rowid_to_slot: Arc::clone(&snap.rowid_to_slot),
-            ivf: snap.ivf.as_ref().map(Arc::clone),
-            edges_by_id: snap.edges_by_id.clone(),
-            adj_out: snap.adj_out.clone(),
-            adj_in: snap.adj_in.clone(),
-            delta: Arc::clone(&snap.delta),
-        };
-        self.snapshot.store(Arc::new(updated));
     }
 
     pub fn compact(&self, conn_opt: Option<&Connection>) -> rusqlite::Result<bool> {
@@ -816,103 +918,95 @@ impl RcuIndex {
     where
         F: FnOnce(),
     {
-        let (base_snap, base_cut_wal, next_epoch) = {
+        let (base_snap, base_cut_wal, next_epoch, initial_ops) = {
             let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
             if coord.compaction_in_progress {
                 return Ok(false);
             }
             coord.compaction_in_progress = true;
-            coord.pending_ops.clear();
             let epoch = coord.next_epoch;
             coord.next_epoch += 1;
-            (self.snapshot.load_full(), coord.last_wal_seq, epoch)
+            let initial_ops = std::mem::take(&mut coord.pending_ops);
+            (
+                self.snapshot.load_full(),
+                coord.pending_wal_seq,
+                epoch,
+                initial_ops,
+            )
         };
 
-        let candidate_delta = Arc::new(DeltaOverlay::new());
+        self.finish_claimed_compaction(
+            conn_opt,
+            base_snap,
+            base_cut_wal,
+            next_epoch,
+            initial_ops,
+            mid_build_hook,
+        )
+    }
+
+    fn finish_claimed_compaction<F>(
+        &self,
+        conn_opt: Option<&Connection>,
+        base_snap: Arc<ActiveSnapshot>,
+        mut base_cut_wal: u64,
+        next_epoch: u64,
+        initial_ops: Vec<PendingCompactionOp>,
+        mid_build_hook: F,
+    ) -> rusqlite::Result<bool>
+    where
+        F: FnOnce(),
+    {
+        struct CompactionResetGuard<'a> {
+            coord: &'a Mutex<CompactionCoordinator>,
+            armed: bool,
+        }
+        impl Drop for CompactionResetGuard<'_> {
+            fn drop(&mut self) {
+                if self.armed {
+                    let mut g = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+                    g.compaction_in_progress = false;
+                }
+            }
+        }
+
+        let mut reset_guard = CompactionResetGuard {
+            coord: &self.coord,
+            armed: true,
+        };
+
         let base_active_count: usize = base_snap
             .active_word_bitset
             .iter()
             .map(|w| w.load(Ordering::Acquire).count_ones() as usize)
             .sum();
 
-        let mut next_snap = if base_snap.delta.active_count() == 0
+        let can_shallow_reuse = base_snap.delta.active_count() == 0
             && base_active_count == base_snap.nodes.len()
-        {
-            ActiveSnapshot {
-                snapshot_epoch: next_epoch,
-                last_wal_seq: base_cut_wal,
-                model_id: base_snap.model_id.clone(),
-                dim: base_snap.dim,
-                active_word_bitset: base_snap
-                    .active_word_bitset
-                    .iter()
-                    .map(|w| AtomicU64::new(w.load(Ordering::Acquire)))
-                    .collect::<Vec<_>>()
-                    .into_boxed_slice(),
-                nodes: Arc::clone(&base_snap.nodes),
-                vectors: Arc::clone(&base_snap.vectors),
-                uid_to_slot: Arc::clone(&base_snap.uid_to_slot),
-                rowid_to_slot: Arc::clone(&base_snap.rowid_to_slot),
-                ivf: base_snap.ivf.as_ref().map(Arc::clone),
-                edges_by_id: base_snap.edges_by_id.clone(),
-                adj_out: base_snap.adj_out.clone(),
-                adj_in: base_snap.adj_in.clone(),
-                delta: Arc::clone(&candidate_delta),
-            }
-        } else {
-            let mut merged_by_uid: HashMap<String, (IndexedNode, Vec<f32>)> = HashMap::new();
-            for (slot, node) in base_snap.nodes.iter().enumerate() {
-                if base_snap.is_slot_active(slot) && node.is_live_recallable() {
-                    let v =
-                        base_snap.vectors[slot * base_snap.dim..(slot + 1) * base_snap.dim].to_vec();
-                    merged_by_uid.insert(node.uid.clone(), (node.clone(), v));
-                }
-            }
-            for entry in base_snap.delta.iter_active() {
-                if entry.node.is_live_recallable() {
-                    merged_by_uid.insert(
-                        entry.node.uid.clone(),
-                        (entry.node.clone(), entry.vector.to_vec()),
-                    );
-                }
-            }
+            && initial_ops.is_empty();
 
-            let packed_entries: Vec<(IndexedNode, Vec<f32>)> = merged_by_uid.into_values().collect();
-            let edges: Vec<IndexedEdge> = base_snap.edges_by_id.values().cloned().collect();
-            ActiveSnapshot::build(
-                next_epoch,
-                base_cut_wal,
-                base_snap.model_id.clone(),
-                base_snap.dim,
-                packed_entries,
-                edges,
-                Arc::clone(&candidate_delta),
-            )
-        };
+        let mut max_sql_op_seq: Option<i64> = None;
 
-        mid_build_hook();
-
-        let max_sql_op_seq = {
-            let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
-            let latest_live = self.snapshot.load_full();
-            next_snap.edges_by_id = latest_live.edges_by_id.clone();
-            next_snap.adj_out = latest_live.adj_out.clone();
-            next_snap.adj_in = latest_live.adj_in.clone();
-
-            let ops: Vec<PendingCompactionOp> = std::mem::take(&mut coord.pending_ops);
-            let mut max_seq: Option<i64> = None;
-
+        let apply_ops = |ops: Vec<PendingCompactionOp>,
+                         merged: &mut HashMap<(String, String), (IndexedNode, Vec<f32>)>,
+                         cut_wal: &mut u64,
+                         max_seq: &mut Option<i64>| {
             for op in ops {
                 match op {
                     PendingCompactionOp::TombstoneDeprecated {
+                        namespace,
                         uid,
                         wal_seq,
                         sql_op_seq,
                     } => {
-                        coord.last_wal_seq = coord.last_wal_seq.max(wal_seq);
-                        next_snap.deactivate_uid(&uid);
+                        *cut_wal = (*cut_wal).max(wal_seq);
+                        if let Some(ns) = namespace {
+                            merged.remove(&(ns, uid));
+                        } else {
+                            merged.retain(|(_, u), _| u != &uid);
+                        }
                         if let Some(s) = sql_op_seq {
-                            max_seq = Some(max_seq.map_or(s, |m| m.max(s)));
+                            *max_seq = Some((*max_seq).map_or(s, |m| m.max(s)));
                         }
                     }
                     PendingCompactionOp::UpsertActive {
@@ -920,21 +1014,125 @@ impl RcuIndex {
                         vector,
                         sql_op_seq,
                     } => {
-                        coord.last_wal_seq = coord.last_wal_seq.max(node.wal_seq);
-                        next_snap.deactivate_uid(&node.uid);
-                        let _ = next_snap.delta.insert(node, vector);
+                        *cut_wal = (*cut_wal).max(node.wal_seq);
+                        if node.is_live_recallable() {
+                            merged.insert((node.namespace.clone(), node.uid.clone()), (node, vector));
+                        } else {
+                            merged.remove(&(node.namespace, node.uid));
+                        }
                         if let Some(s) = sql_op_seq {
-                            max_seq = Some(max_seq.map_or(s, |m| m.max(s)));
+                            *max_seq = Some((*max_seq).map_or(s, |m| m.max(s)));
                         }
                     }
                 }
             }
-
-            next_snap.last_wal_seq = coord.last_wal_seq.max(base_cut_wal);
-            self.snapshot.store(Arc::new(next_snap));
-            coord.compaction_in_progress = false;
-            max_seq
         };
+
+        let build_base_merged = |base: &ActiveSnapshot| {
+            let mut merged: HashMap<(String, String), (IndexedNode, Vec<f32>)> =
+                HashMap::with_capacity(base.nodes.len() + base.delta.active_count());
+            for (slot, node) in base.nodes.iter().enumerate() {
+                if base.is_slot_active(slot) && node.is_live_recallable() {
+                    let v = base.vectors[slot * base.dim..(slot + 1) * base.dim].to_vec();
+                    merged.insert((node.namespace.clone(), node.uid.clone()), (node.clone(), v));
+                }
+            }
+            for entry in base.delta.iter_active() {
+                if entry.node.is_live_recallable() {
+                    merged.insert(
+                        (entry.node.namespace.clone(), entry.node.uid.clone()),
+                        (entry.node.clone(), entry.vector.to_vec()),
+                    );
+                }
+            }
+            merged
+        };
+
+        let mut merged = if can_shallow_reuse {
+            mid_build_hook();
+            let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+            if coord.pending_ops.is_empty() {
+                let latest_live = self.snapshot.load_full();
+                let final_wal = coord
+                    .pending_wal_seq
+                    .max(base_cut_wal)
+                    .max(latest_live.last_wal_seq);
+                let next_snap = Self::shallow_clone_snapshot(
+                    &base_snap,
+                    next_epoch,
+                    final_wal,
+                    latest_live.edges_by_id.clone(),
+                    latest_live.adj_out.clone(),
+                    latest_live.adj_in.clone(),
+                    Arc::new(DeltaOverlay::new()),
+                );
+                self.snapshot.store(Arc::new(next_snap));
+                coord.published_wal_seq = final_wal;
+                coord.pending_wal_seq = final_wal;
+                coord.unpublished_wal_barrier = None;
+                coord.compaction_in_progress = false;
+                reset_guard.armed = false;
+                drop(coord);
+                if let Some(conn) = conn_opt {
+                    set_snapshot_epoch(conn, next_epoch)?;
+                }
+                return Ok(true);
+            }
+            let arrived_ops = std::mem::take(&mut coord.pending_ops);
+            base_cut_wal = base_cut_wal.max(coord.pending_wal_seq);
+            drop(coord);
+            let mut m = build_base_merged(&base_snap);
+            apply_ops(arrived_ops, &mut m, &mut base_cut_wal, &mut max_sql_op_seq);
+            m
+        } else {
+            let mut m = build_base_merged(&base_snap);
+            apply_ops(initial_ops, &mut m, &mut base_cut_wal, &mut max_sql_op_seq);
+            mid_build_hook();
+            m
+        };
+
+        // Drain loop: merge ALL concurrent `pending_ops` directly into the unbounded compacted
+        // `next_snap.nodes` slice (leaving `next_snap.delta` completely empty on publication, `C3`).
+        loop {
+            let packed_entries: Vec<(IndexedNode, Vec<f32>)> = merged.values().cloned().collect();
+            let live_edges: Vec<IndexedEdge> =
+                self.snapshot.load_full().edges_by_id.values().cloned().collect();
+            let mut next_snap = ActiveSnapshot::build(
+                next_epoch,
+                base_cut_wal,
+                base_snap.model_id.clone(),
+                base_snap.dim,
+                packed_entries,
+                live_edges,
+                Arc::new(DeltaOverlay::new()),
+            );
+
+            let mut coord = self.coord.lock().unwrap_or_else(|e| e.into_inner());
+            if !coord.pending_ops.is_empty() {
+                let more_ops = std::mem::take(&mut coord.pending_ops);
+                base_cut_wal = base_cut_wal.max(coord.pending_wal_seq);
+                drop(coord);
+                apply_ops(more_ops, &mut merged, &mut base_cut_wal, &mut max_sql_op_seq);
+                continue;
+            }
+
+            let latest_live = self.snapshot.load_full();
+            next_snap.edges_by_id = latest_live.edges_by_id.clone();
+            next_snap.adj_out = latest_live.adj_out.clone();
+            next_snap.adj_in = latest_live.adj_in.clone();
+            let final_wal = coord
+                .pending_wal_seq
+                .max(base_cut_wal)
+                .max(latest_live.last_wal_seq);
+            next_snap.last_wal_seq = final_wal;
+            self.snapshot.store(Arc::new(next_snap));
+            coord.published_wal_seq = final_wal;
+            coord.pending_wal_seq = final_wal;
+            coord.unpublished_wal_barrier = None;
+            coord.compaction_in_progress = false;
+            reset_guard.armed = false;
+            break;
+        }
 
         if let Some(conn) = conn_opt {
             if let Some(seq) = max_sql_op_seq {
@@ -947,7 +1145,8 @@ impl RcuIndex {
     }
 }
 
-/// Crash-consistent `SIGKILL` recovery (§4.1) replaying both `nodes` and `edges` past `last_wal_seq`.
+/// Crash-consistent `SIGKILL` recovery (§4.1) replaying both `nodes` and `edges` past `last_wal_seq`
+/// and restoring persisted `node_access_counts` (`M14`).
 pub fn recover_rcu_index_from_wal(
     conn: &Connection,
     embedder: &dyn Embedder,
@@ -972,7 +1171,9 @@ pub fn recover_rcu_index_from_wal(
             rcu.snapshot.store(Arc::new(base_snap));
             {
                 let mut coord = rcu.coord.lock().unwrap_or_else(|e| e.into_inner());
-                coord.last_wal_seq = base_wal;
+                coord.published_wal_seq = base_wal;
+                coord.pending_wal_seq = base_wal;
+                coord.unpublished_wal_barrier = None;
                 coord.next_epoch = base_epoch + 1;
             }
 
@@ -982,8 +1183,9 @@ pub fn recover_rcu_index_from_wal(
                     let vec = embedder.embed_passage(&indexed.title, &indexed.body);
                     rcu.upsert_node(None, indexed, vec, &rec.updated_at)?;
                 } else {
-                    rcu.mark_deprecated(
+                    rcu.mark_deprecated_in_namespace(
                         None,
+                        &rec.namespace,
                         &rec.uid,
                         rec.rowid_id,
                         rec.wal_seq.max(0) as u64,
@@ -1023,19 +1225,26 @@ pub fn recover_rcu_index_from_wal(
             rcu.snapshot.store(Arc::new(built));
             {
                 let mut coord = rcu.coord.lock().unwrap_or_else(|e| e.into_inner());
-                coord.last_wal_seq = max_wal;
+                coord.published_wal_seq = max_wal;
+                coord.pending_wal_seq = max_wal;
+                coord.unpublished_wal_barrier = None;
                 coord.next_epoch = 2;
             }
         }
     }
 
+    let _ = rcu.counters().load_from_sqlite(conn)?;
     Ok(rcu)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::{SqlitePool, approve_hitl_mutation, deprecate_node, insert_node, request_hitl_mutation};
+    use rusqlite::params;
+    use crate::db::{
+        ApprovalAttestation, SqlitePool, approve_hitl_mutation, deprecate_node,
+        insert_node_attested, request_hitl_mutation,
+    };
     use crate::retrieval::{QueryLruCache, RecallRequest, execute_hybrid_recall};
     use crate::schema::{HitlAction, NewNode};
     use crate::tensor::DeterministicEmbedder;
@@ -1066,7 +1275,7 @@ mod tests {
         // Insert live node via `upsert_node` (WITHOUT calling `compact()`) -> `last_wal_seq` advances!
         let inserted = {
             let conn = pool.acquire().expect("conn");
-            let rec = insert_node(
+            let rec = insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: "DEC-RCU-15".to_string(),
@@ -1083,6 +1292,9 @@ mod tests {
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: "2026-11-18T10:00:00Z".to_string(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "rcu-test".to_string(),
                 },
             )
             .expect("insert");
@@ -1138,5 +1350,603 @@ mod tests {
             r3.active_hits.iter().all(|h| h.uid != "DEC-RCU-15"),
             "tombstoned node must never leak from cache"
         );
+    }
+
+    #[test]
+    fn c3_overflow_safe_rcu_compaction_2500_sequential_1500_repeated_and_concurrent_burst_zero_loss() {
+        let dir = std::env::temp_dir().join(format!("cx_rcu_c3_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex.sqlite");
+        let snap_path = dir.join("snapshot.bin");
+        let key_path = dir.join("snapshot.key");
+
+        let pool = SqlitePool::open_cortex(&db_path, 4).expect("open pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = Arc::new(RcuIndex::new(embedder.model_id()));
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "c3-stress".to_string(),
+        };
+
+        // 1. Write 2,500 sequential distinct UIDs (crossing 1024-slot DeltaOverlay capacity twice!).
+        //    Seed in SQLite in a single transaction, then upsert all 2,500 sequentially into RCU.
+        let mut new_nodes = Vec::with_capacity(2_500);
+        for i in 0..2_500usize {
+            new_nodes.push(NewNode {
+                uid: format!("C3-SEQ-{i:04}"),
+                namespace: "ns-c3".to_string(),
+                node_type: NodeType::Rule,
+                title: format!("Sequential Rule {i:04}"),
+                body: format!("Overflow-safe RCU rule body number {i} for durable recall."),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: Some(embedder.model_id().to_string()),
+                valid_from: "2026-11-26T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-26T00:00:00Z".to_string(),
+            });
+        }
+        let inserted_seq = {
+            let mut conn = pool.acquire().expect("conn");
+            crate::db::batch_insert_nodes_immediate_attested(&mut conn, &new_nodes, &att)
+                .expect("batch insert 2500")
+        };
+        assert_eq!(inserted_seq.len(), 2_500);
+
+        let base_vec = embedder.embed_passage("Sequential Rule", "Overflow-safe RCU rule body");
+        for rec in &inserted_seq {
+            rcu.upsert_node(None, IndexedNode::from_record(rec), base_vec.clone(), &rec.updated_at)
+                .expect("upsert seq");
+        }
+
+        // Verify ALL 2,500 sequential UIDs survived multiple automatic DeltaOverlay compactions!
+        {
+            let snap = rcu.load_snapshot();
+            assert_eq!(snap.active_node_count(), 2_500, "zero dropped sequential UIDs");
+            for i in 0..2_500usize {
+                let uid = format!("C3-SEQ-{i:04}");
+                assert!(
+                    snap.find_live_node_in_namespace("ns-c3", &uid).is_some(),
+                    "missing sequential UID {uid} after DeltaOverlay overflow compaction"
+                );
+            }
+        }
+
+        // 2. Write 1,500 repeated updates to a single hot UID (`C3-HOT-UID`), exceeding 1024 slots
+        //    on repeated single-UID mutations alone.
+        let hot_rec = {
+            let conn = pool.acquire().expect("conn");
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "C3-HOT-UID".to_string(),
+                    namespace: "ns-c3".to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Hot UID v1499".to_string(),
+                    body: "Final version 1499 of hot UID.".to_string(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: Some(embedder.model_id().to_string()),
+                    valid_from: "2026-11-26T01:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-26T01:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert hot")
+        };
+        let base_hot_wal = hot_rec.wal_seq.max(0) as u64;
+        for rev in 0..1_500u64 {
+            let mut idx_node = IndexedNode::from_record(&hot_rec);
+            idx_node.title = format!("Hot UID v{rev}");
+            idx_node.body = format!("Final version {rev} of hot UID.");
+            idx_node.wal_seq = base_hot_wal;
+            rcu.upsert_node(None, idx_node, base_vec.clone(), "2026-11-26T01:00:00Z")
+                .expect("upsert hot rev");
+        }
+        {
+            let snap = rcu.load_snapshot();
+            let hot = snap
+                .find_live_node_in_namespace("ns-c3", "C3-HOT-UID")
+                .expect("hot UID must exist");
+            assert_eq!(hot.title, "Hot UID v1499", "latest repeated update must win");
+            assert_eq!(snap.active_node_count(), 2_501);
+        }
+
+        // 3. Concurrent compaction burst: inject 1,200 brand-new live writes (> 1024 DeltaOverlay
+        //    capacity!) DURING `compact_with_hook` mid-build hook so `pending_ops` exceeds 1024!
+        let mut burst_nodes = Vec::with_capacity(1_200);
+        for i in 0..1_200usize {
+            burst_nodes.push(NewNode {
+                uid: format!("C3-BURST-{i:04}"),
+                namespace: "ns-c3".to_string(),
+                node_type: NodeType::Rule,
+                title: format!("Burst Rule {i:04}"),
+                body: format!("Concurrent compaction burst body {i}."),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: Some(embedder.model_id().to_string()),
+                valid_from: "2026-11-26T02:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-26T02:00:00Z".to_string(),
+            });
+        }
+        let inserted_burst = {
+            let mut conn = pool.acquire().expect("conn");
+            crate::db::batch_insert_nodes_immediate_attested(&mut conn, &burst_nodes, &att)
+                .expect("batch insert burst")
+        };
+
+        let rcu_for_hook = Arc::clone(&rcu);
+        let burst_vec = base_vec.clone();
+        let compacted = rcu
+            .compact_with_hook(None, || {
+                for rec in &inserted_burst {
+                    rcu_for_hook
+                        .upsert_node(
+                            None,
+                            IndexedNode::from_record(rec),
+                            burst_vec.clone(),
+                            &rec.updated_at,
+                        )
+                        .expect("burst upsert during compaction");
+                }
+            })
+            .expect("compact with burst hook");
+        assert!(compacted);
+
+        let snap_after_burst = rcu.load_snapshot();
+        assert_eq!(
+            snap_after_burst.delta.active_count(),
+            0,
+            "published snapshot after compaction must have empty DeltaOverlay"
+        );
+        assert_eq!(
+            snap_after_burst.active_node_count(),
+            3_701,
+            "all 2500 seq + 1 hot + 1200 concurrent burst UIDs must be present (0 dropped)"
+        );
+        for i in 0..1_200usize {
+            let uid = format!("C3-BURST-{i:04}");
+            assert!(
+                snap_after_burst
+                    .find_live_node_in_namespace("ns-c3", &uid)
+                    .is_some(),
+                "missing concurrent burst UID {uid}"
+            );
+        }
+
+        // 4. Persist snapshot.bin (with MAC) + add 25 post-snapshot WAL rows + restart recovery!
+        let mac_key = load_or_create_snapshot_key(&key_path).expect("snapshot key");
+        write_verified_snapshot(&snap_path, &mac_key, &snap_after_burst).expect("write snapshot");
+
+        let mut tail_nodes = Vec::with_capacity(25);
+        for i in 0..25usize {
+            tail_nodes.push(NewNode {
+                uid: format!("C3-TAIL-{i:02}"),
+                namespace: "ns-c3".to_string(),
+                node_type: NodeType::Rule,
+                title: format!("Tail WAL Rule {i:02}"),
+                body: format!("Post-snapshot WAL replay entry {i}."),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: Some(embedder.model_id().to_string()),
+                valid_from: "2026-11-26T03:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-26T03:00:00Z".to_string(),
+            });
+        }
+        {
+            let mut conn = pool.acquire().expect("conn");
+            crate::db::batch_insert_nodes_immediate_attested(&mut conn, &tail_nodes, &att)
+                .expect("batch insert tail");
+        }
+
+        // Verify `node_access_counts` persists & reloads across restart without clobbering (`M14`).
+        let hot_rowid = hot_rec.rowid_id;
+        for _ in 0..7 {
+            rcu.counters().increment(hot_rowid);
+        }
+        {
+            let conn = pool.acquire().expect("conn");
+            rcu.counters()
+                .flush_to_sqlite(&conn, "2026-11-26T03:00:00Z")
+                .expect("flush access counts");
+        }
+
+        let recovered = {
+            let conn = pool.acquire().expect("conn");
+            recover_rcu_index_from_wal(&conn, &embedder, Some(&snap_path), Some(&mac_key))
+                .expect("recover from snapshot + WAL")
+        };
+
+        assert_eq!(
+            recovered.counters().get(hot_rowid),
+            7,
+            "node_access_counts must reload on restart instead of resetting to 0"
+        );
+        recovered.counters().increment(hot_rowid);
+        assert_eq!(recovered.counters().get(hot_rowid), 8);
+        {
+            let conn = pool.acquire().expect("conn");
+            recovered
+                .counters()
+                .flush_to_sqlite(&conn, "2026-11-26T03:05:00Z")
+                .expect("second flush");
+            let persisted: i64 = conn
+                .query_row(
+                    "SELECT access_count FROM node_access_counts WHERE rowid_id = ?1",
+                    params![hot_rowid],
+                    |r| r.get(0),
+                )
+                .expect("query access_count");
+            assert_eq!(persisted, 8, "flushed access_count must advance monotonically");
+        }
+
+        let rec_snap = recovered.load_snapshot();
+        assert_eq!(
+            rec_snap.active_node_count(),
+            3_726,
+            "post-restart recovered snapshot + WAL replay must contain all 3,726 UIDs"
+        );
+        for i in 0..2_500usize {
+            assert!(
+                rec_snap
+                    .find_live_node_in_namespace("ns-c3", &format!("C3-SEQ-{i:04}"))
+                    .is_some()
+            );
+        }
+        assert!(rec_snap.find_live_node_in_namespace("ns-c3", "C3-HOT-UID").is_some());
+        for i in 0..1_200usize {
+            assert!(
+                rec_snap
+                    .find_live_node_in_namespace("ns-c3", &format!("C3-BURST-{i:04}"))
+                    .is_some()
+            );
+        }
+        for i in 0..25usize {
+            assert!(
+                rec_snap
+                    .find_live_node_in_namespace("ns-c3", &format!("C3-TAIL-{i:02}"))
+                    .is_some()
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn make_synthetic_indexed_node(ns: &str, uid: &str, rowid_id: i64, wal_seq: u64) -> IndexedNode {
+        IndexedNode {
+            rowid_id,
+            uid: uid.to_string(),
+            namespace: ns.to_string(),
+            node_type: NodeType::Rule,
+            title: format!("Rule {uid}"),
+            body: format!("Synthetic RCU rule body for {uid} in {ns}."),
+            reversibility: Reversibility::TwoWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::Shareable,
+            model_id: crate::tensor::MODEL_ID_DETERMINISTIC.to_string(),
+            valid_from: "2026-11-27T00:00:00Z".to_string(),
+            review_horizon_days: 180,
+            wal_seq,
+        }
+    }
+
+    #[test]
+    fn c3_overflow_upsert_with_concurrent_deprecation_never_resurrects_and_scopes_by_namespace() {
+        let embedder = DeterministicEmbedder::default();
+        let vec = embedder.embed_passage("Rule", "Synthetic body");
+        let rcu = Arc::new(RcuIndex::new(embedder.model_id()));
+
+        // Seed shared UID `ADR-0001` in both `ns-a` and `ns-b`, plus fill DeltaOverlay to capacity (`1024`).
+        rcu.upsert_node(
+            None,
+            make_synthetic_indexed_node("ns-a", "ADR-0001", 1, 1),
+            vec.clone(),
+            "2026-11-27T00:00:00Z",
+        )
+        .expect("seed ns-a");
+        rcu.upsert_node(
+            None,
+            make_synthetic_indexed_node("ns-b", "ADR-0001", 2, 2),
+            vec.clone(),
+            "2026-11-27T00:00:00Z",
+        )
+        .expect("seed ns-b");
+        for i in 3..=DELTA_OVERLAY_CAPACITY {
+            rcu.upsert_node(
+                None,
+                make_synthetic_indexed_node("ns-a", &format!("FILL-{i:04}"), i as i64, i as u64),
+                vec.clone(),
+                "2026-11-27T00:00:00Z",
+            )
+            .expect("fill delta");
+        }
+        assert_eq!(rcu.load_snapshot().delta.active_count(), DELTA_OVERLAY_CAPACITY);
+
+        // During compaction, inject an overflow upsert for `UID-X` (`DeltaOverlayFull`) followed
+        // immediately by a deprecation of `UID-X` (and `ns-a/ADR-0001`). `UID-X` and `ns-a/ADR-0001`
+        // MUST NOT resurrect after compaction, while `ns-b/ADR-0001` MUST remain live!
+        let rcu_hook = Arc::clone(&rcu);
+        let v_hook = vec.clone();
+        let compacted = rcu
+            .compact_with_hook(None, move || {
+                rcu_hook
+                    .upsert_node(
+                        None,
+                        make_synthetic_indexed_node("ns-a", "UID-OVERFLOW-X", 2000, 2000),
+                        v_hook,
+                        "2026-11-27T00:01:00Z",
+                    )
+                    .expect("overflow upsert during compaction");
+                rcu_hook
+                    .mark_deprecated_in_namespace(
+                        None,
+                        "ns-a",
+                        "UID-OVERFLOW-X",
+                        2000,
+                        2001,
+                        "2026-11-27T00:01:01Z",
+                    )
+                    .expect("deprecate overflow node");
+                rcu_hook
+                    .mark_deprecated_in_namespace(
+                        None,
+                        "ns-a",
+                        "ADR-0001",
+                        1,
+                        2002,
+                        "2026-11-27T00:01:02Z",
+                    )
+                    .expect("deprecate ns-a ADR-0001");
+            })
+            .expect("compact");
+        assert!(compacted);
+
+        let snap = rcu.load_snapshot();
+        assert!(
+            snap.find_live_node_in_namespace("ns-a", "UID-OVERFLOW-X").is_none(),
+            "deprecated overflow node MUST NOT resurrect after compaction"
+        );
+        assert!(
+            snap.find_live_node_in_namespace("ns-a", "ADR-0001").is_none(),
+            "deprecated ns-a ADR-0001 must stay absent"
+        );
+        assert!(
+            snap.find_live_node_in_namespace("ns-b", "ADR-0001").is_some(),
+            "ns-b ADR-0001 MUST NOT be evicted by ns-a deprecation"
+        );
+
+        // Multi-threaded overflow stress: trigger atomic compaction claim on `DeltaOverlayFull`
+        // while a concurrent thread deprecates `UID-RACE` after the overflow upsert is staged.
+        for round in 0..8u64 {
+            let rcu_mt = Arc::new(RcuIndex::new(embedder.model_id()));
+            for i in 1..=DELTA_OVERLAY_CAPACITY {
+                rcu_mt
+                    .upsert_node(
+                        None,
+                        make_synthetic_indexed_node("ns-mt", &format!("MT-{i:04}"), i as i64, i as u64),
+                        vec.clone(),
+                        "2026-11-27T00:02:00Z",
+                    )
+                    .expect("fill mt delta");
+            }
+            let target_uid = format!("UID-RACE-{round}");
+            let barrier = Arc::new(std::sync::Barrier::new(2));
+            let r1 = Arc::clone(&rcu_mt);
+            let b1 = Arc::clone(&barrier);
+            let v1 = vec.clone();
+            let u1 = target_uid.clone();
+            let t_upsert = std::thread::spawn(move || {
+                b1.wait();
+                r1.upsert_node(
+                    None,
+                    make_synthetic_indexed_node("ns-mt", &u1, 9000, 9000),
+                    v1,
+                    "2026-11-27T00:02:01Z",
+                )
+                .expect("overflow upsert");
+            });
+            let r2 = Arc::clone(&rcu_mt);
+            let b2 = Arc::clone(&barrier);
+            let u2 = target_uid.clone();
+            let t_dep = std::thread::spawn(move || {
+                b2.wait();
+                // Wait briefly or run immediately; either deprecation happens before upsert
+                // or during atomic claimed compaction (never dropped between unlock and compact).
+                r2.mark_deprecated_in_namespace(
+                    None,
+                    "ns-mt",
+                    &u2,
+                    9000,
+                    9001,
+                    "2026-11-27T00:02:02Z",
+                )
+                .expect("concurrent dep");
+            });
+            t_upsert.join().expect("join upsert");
+            t_dep.join().expect("join dep");
+            // Regardless of thread scheduling, a final deprecation after join must leave node dead,
+            // and `compaction_in_progress` must cleanly reset to false.
+            rcu_mt
+                .mark_deprecated_in_namespace(
+                    None,
+                    "ns-mt",
+                    &target_uid,
+                    9000,
+                    9002,
+                    "2026-11-27T00:02:03Z",
+                )
+                .expect("final dep");
+            let _ = rcu_mt.compact(None).expect("final compact");
+            assert!(
+                rcu_mt
+                    .load_snapshot()
+                    .find_live_node_in_namespace("ns-mt", &target_uid)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
+    fn c3_unpublished_overflow_blocks_concurrent_advance_wal_seq_and_preserves_crash_recovery() {
+        let dir = std::env::temp_dir().join(format!("cx_rcu_c3_wal_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("cortex.sqlite");
+        let snap_path = dir.join("snapshot.bin");
+        let key_path = dir.join("snapshot.key");
+
+        let pool = SqlitePool::open_cortex(&db_path, 2).expect("open pool");
+        let embedder = DeterministicEmbedder::default();
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "c3-wal-race".to_string(),
+        };
+
+        // Seed 1024 nodes (`wal_seq` 1..=1024) + 1 overflow node `X` (`wal_seq` 1025) in SQLite.
+        let mut seed_nodes = Vec::with_capacity(DELTA_OVERLAY_CAPACITY + 1);
+        for i in 1..=(DELTA_OVERLAY_CAPACITY + 1) {
+            seed_nodes.push(NewNode {
+                uid: if i <= DELTA_OVERLAY_CAPACITY {
+                    format!("WAL-FILL-{i:04}")
+                } else {
+                    "WAL-OVERFLOW-X".to_string()
+                },
+                namespace: "ns-wal".to_string(),
+                node_type: NodeType::Rule,
+                title: format!("Rule {i}"),
+                body: format!("Durable rule body {i}."),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: Some(embedder.model_id().to_string()),
+                valid_from: "2026-11-27T00:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-27T00:00:00Z".to_string(),
+            });
+        }
+        let inserted = {
+            let mut conn = pool.acquire().expect("conn");
+            crate::db::batch_insert_nodes_immediate_attested(&mut conn, &seed_nodes, &att)
+                .expect("batch insert")
+        };
+        let overflow_rec = inserted.last().expect("overflow rec").clone();
+        let overflow_wal = overflow_rec.wal_seq as u64;
+
+        let rcu = Arc::new(RcuIndex::new(embedder.model_id()));
+        let base_vec = embedder.embed_passage("Rule", "Durable rule body");
+        for rec in &inserted[..DELTA_OVERLAY_CAPACITY] {
+            rcu.upsert_node(None, IndexedNode::from_record(rec), base_vec.clone(), &rec.updated_at)
+                .expect("fill delta");
+        }
+        let pre_overflow_wal = rcu.load_snapshot().last_wal_seq;
+        assert_eq!(pre_overflow_wal, overflow_wal - 1);
+
+        let mac_key = load_or_create_snapshot_key(&key_path).expect("snapshot key");
+        let rcu_hook = Arc::clone(&rcu);
+        let snap_path_hook = snap_path.clone();
+        let v_hook = base_vec.clone();
+        let overflow_rec_hook = overflow_rec.clone();
+
+        let compacted = rcu
+            .compact_with_hook(None, move || {
+                // 1. Overflow upsert for `X` (`wal = overflow_wal`): DeltaOverlay is FULL,
+                //    so `X` is queued in `pending_ops` and NOT in live `snap`.
+                rcu_hook
+                    .upsert_node(
+                        None,
+                        IndexedNode::from_record(&overflow_rec_hook),
+                        v_hook,
+                        &overflow_rec_hook.updated_at,
+                    )
+                    .expect("overflow upsert");
+                assert_eq!(
+                    rcu_hook.load_snapshot().last_wal_seq,
+                    pre_overflow_wal,
+                    "overflow node MUST NOT advance live snap.last_wal_seq before publication"
+                );
+
+                // 2. Concurrent higher-WAL deprecation, edge mutation, and explicit `advance_wal_seq`
+                //    MUST ALL keep `snap.last_wal_seq <= pre_overflow_wal`!
+                rcu_hook
+                    .mark_deprecated_in_namespace(
+                        None,
+                        "ns-wal",
+                        "WAL-FILL-0001",
+                        1,
+                        overflow_wal + 1,
+                        "2026-11-27T00:01:00Z",
+                    )
+                    .expect("concurrent dep");
+                assert_eq!(rcu_hook.load_snapshot().last_wal_seq, pre_overflow_wal);
+
+                rcu_hook.apply_edge_mutation(&crate::schema::EdgeRecord {
+                    edge_id: "EDGE-RACE-1".to_string(),
+                    src_uid: "WAL-FILL-0002".to_string(),
+                    dst_uid: "WAL-FILL-0003".to_string(),
+                    relation: EdgeRelation::DependsOn,
+                    weight: 1.0,
+                    stage_status: StageStatus::Active,
+                    rev_seq: 1,
+                    wal_seq: (overflow_wal + 2) as i64,
+                    valid_from: "2026-11-27T00:01:01Z".to_string(),
+                    valid_until: None,
+                    change_reason: None,
+                    updated_at: "2026-11-27T00:01:01Z".to_string(),
+                });
+                assert_eq!(rcu_hook.load_snapshot().last_wal_seq, pre_overflow_wal);
+
+                rcu_hook.advance_wal_seq(overflow_wal + 3);
+                assert_eq!(
+                    rcu_hook.load_snapshot().last_wal_seq,
+                    pre_overflow_wal,
+                    "advance_wal_seq MUST NOT overtake unpublished overflow node barrier"
+                );
+
+                // 3. Simulate crash persisting live snapshot right in the middle of compaction!
+                let mid_snap = rcu_hook.load_snapshot();
+                write_verified_snapshot(&snap_path_hook, &mac_key, &mid_snap)
+                    .expect("persist mid-compaction snapshot");
+            })
+            .expect("compact");
+        assert!(compacted);
+
+        // After compaction finishes, BOTH `WAL-OVERFLOW-X` and `last_wal_seq == overflow_wal + 3` are live!
+        let final_snap = rcu.load_snapshot();
+        assert_eq!(final_snap.last_wal_seq, overflow_wal + 3);
+        assert!(final_snap.find_live_node_in_namespace("ns-wal", "WAL-OVERFLOW-X").is_some());
+        assert!(final_snap.find_live_node_in_namespace("ns-wal", "WAL-FILL-0001").is_none());
+
+        // Verify crash recovery from the mid-compaction persisted snapshot replays `WAL-OVERFLOW-X`!
+        let recovered = {
+            let conn = pool.acquire().expect("conn");
+            recover_rcu_index_from_wal(&conn, &embedder, Some(&snap_path), Some(&mac_key))
+                .expect("crash recover")
+        };
+        assert!(
+            recovered
+                .load_snapshot()
+                .find_live_node_in_namespace("ns-wal", "WAL-OVERFLOW-X")
+                .is_some(),
+            "crash recovery from mid-compaction snapshot MUST NOT lose unpublished overflow node X"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

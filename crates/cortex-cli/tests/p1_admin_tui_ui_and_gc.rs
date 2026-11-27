@@ -155,18 +155,23 @@ fn setup_workspace_and_engine(root: &Path) -> (PathBuf, PathBuf, Arc<CortexEngin
     );
 
     engine
-        .human_decide(&HumanDecideRequest {
-            uid_opt: Some("ADR-001"),
-            node_type: NodeType::Decision,
-            title: "Use WAL SQLite",
-            body: "All reads use bounded WAL connections.",
-            reversibility: Reversibility::OneWayDoor,
-            sensitivity: Some(Sensitivity::Shareable),
-            namespace: "proj:test",
-            now_iso: "2026-11-19T10:00:00Z",
-            review_horizon_days: 180,
-        })
-        .expect("human_decide");
+        .human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some("ADR-001"),
+                node_type: NodeType::Decision,
+                title: "Use WAL SQLite",
+                body: "All reads use bounded WAL connections.",
+                reversibility: Reversibility::OneWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                namespace: "proj:test",
+                now_iso: "2026-11-19T10:00:00Z",
+                review_horizon_days: 180,
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "cli-p1-test".to_string(),
+            },
+        )
+        .expect("human_decide_attested");
 
     (ws, cortex_db, engine)
 }
@@ -764,42 +769,51 @@ fn ui_http_security_guards_auth_scoping_redaction_and_real_p256_webauthn() {
     assert_eq!(ui_sub_out.status.code(), Some(78));
     assert!(String::from_utf8_lossy(&ui_sub_out.stderr).contains("SelfCorroborationForbidden"));
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "cli-p1-test".to_string(),
+    };
     // Seed same-namespace `local_only` node AND foreign-namespace `local_only` node (`#9`).
     engine
-        .insert_node(&NewNode {
-            uid: "LOCAL-SAME-NS".into(),
-            namespace: "proj:test".into(),
-            node_type: NodeType::Decision,
-            title: "Same NS Local Secret".into(),
-            body: "SECRET_SAME_NS_LOCAL_BODY_99".into(),
-            reversibility: Reversibility::OneWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::LocalOnly),
-            model_id: None,
-            valid_from: "2026-11-19T10:02:00Z".into(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-11-19T10:02:00Z".into(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "LOCAL-SAME-NS".into(),
+                namespace: "proj:test".into(),
+                node_type: NodeType::Decision,
+                title: "Same NS Local Secret".into(),
+                body: "SECRET_SAME_NS_LOCAL_BODY_99".into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-11-19T10:02:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-19T10:02:00Z".into(),
+            },
+            &test_att,
+        )
         .unwrap();
     engine
-        .insert_node(&NewNode {
-            uid: "LOCAL-FOREIGN-NS".into(),
-            namespace: "proj:other-secret".into(),
-            node_type: NodeType::Decision,
-            title: "Foreign NS Secret".into(),
-            body: "SECRET_FOREIGN_NS_BODY_99".into(),
-            reversibility: Reversibility::OneWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::LocalOnly),
-            model_id: None,
-            valid_from: "2026-11-19T10:03:00Z".into(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-11-19T10:03:00Z".into(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "LOCAL-FOREIGN-NS".into(),
+                namespace: "proj:other-secret".into(),
+                node_type: NodeType::Decision,
+                title: "Foreign NS Secret".into(),
+                body: "SECRET_FOREIGN_NS_BODY_99".into(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: "2026-11-19T10:03:00Z".into(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-19T10:03:00Z".into(),
+            },
+            &test_att,
+        )
         .unwrap();
 
     let taught = engine

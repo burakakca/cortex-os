@@ -6,15 +6,15 @@
 
 use super::common::validate_safe_cli_output_path;
 use cortex_core::ears_spec::{parse_ears_spec_markdown, render_provisional_adr_from_ears};
+use cortex_core::fs_safe::{read_to_string_nofollow, write_atomic_nofollow_mode};
 use cortex_core::path_globs::extract_path_globs_from_text;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
 use serde_json::json;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -22,55 +22,11 @@ use std::process::ExitCode;
 pub const MAX_SPEC_MARKDOWN_BYTES: usize = 1024 * 1024;
 
 fn read_regular_nofollow_capped(path: &Path, max_bytes: usize) -> io::Result<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("refusing non-regular file: {}", path.display()),
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file exceeds {max_bytes} bytes limit: {}", path.display()),
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file)
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file read exceeded {max_bytes} bytes limit: {}", path.display()),
-        ));
-    }
-    String::from_utf8(buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("non-UTF8 file: {e}")))
+    read_to_string_nofollow(path, max_bytes)
 }
 
 fn write_regular_nofollow(path: &Path, content: &str) -> io::Result<()> {
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && meta.file_type().is_symlink()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to write through symlink `{}`", path.display()),
-        ));
-    }
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW);
-    let mut file = opts.open(path)?;
-    file.write_all(content.as_bytes())?;
-    file.sync_all()
+    write_atomic_nofollow_mode(path, content.as_bytes(), 0o644, 0o755)
 }
 
 fn is_protected_target_path(target: &Path) -> bool {

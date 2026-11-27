@@ -34,6 +34,15 @@ fn reject_if_subagent(cmd_label: &str) -> Option<ExitCode> {
     None
 }
 
+fn is_policy_yaml_body(body: &str, uid: &str) -> bool {
+    load_ast_rules_from_yaml_str(body, uid)
+        .ok()
+        .is_some_and(|v| !v.is_empty())
+        || load_scip_assertions_from_yaml_str(body, uid)
+            .ok()
+            .is_some_and(|v| !v.is_empty())
+}
+
 fn sanitize_slug(raw: &str) -> String {
     let s: String = raw
         .trim()
@@ -65,11 +74,41 @@ pub fn run_export_rule_cli(args: ExportRuleArgs) -> ExitCode {
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    if let Some(ref lock) = policy_lock_opt {
+        match cortex_core::Constitution::load_from_workspace(&ws) {
+            Ok((constitution, _)) => {
+                let ax_errs =
+                    cortex_core::check_required_axioms(&lock.effective_controls, &constitution);
+                if !ax_errs.is_empty() {
+                    eprintln!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; "));
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            }
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: constitution load failed: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
+    }
     let ns = resolve_workspace_namespace(&ws, None);
+    let local_verified = crate::ipc::verify_local_endpoint_from_config(&ws);
     let egress = resolve_client_egress_mode(
         std::env::var("CORTEX_EGRESS_MODE").ok().as_deref(),
-        false,
+        local_verified,
     );
+    if let Some(ref lock) = policy_lock_opt
+        && let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, egress)
+    {
+        eprintln!("POLICY_EGRESS_DENIED: {msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
 
     if let Some(ref explicit_out) = args.out
         && let Err((code, msg)) = validate_safe_cli_output_path(explicit_out, Some(&ws))
@@ -99,8 +138,18 @@ pub fn run_export_rule_cli(args: ExportRuleArgs) -> ExitCode {
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
         }
     };
-    let Some(node) = cortex_core::db::get_node_by_uid(&conn, &args.uid).ok().flatten() else {
-        eprintln!("cortex export-rule: node '{}' not found", args.uid);
+    let Some(node) = cortex_core::db::get_node_by_namespace_and_uid(&conn, &ns, &args.uid)
+        .ok()
+        .flatten()
+    else {
+        if let Ok(Some(foreign)) = cortex_core::db::get_node_by_uid(&conn, &args.uid) {
+            eprintln!(
+                "NAMESPACE_BOLA_DENIED: refusing to export node '{}' (namespace '{}') outside workspace namespace '{}'",
+                foreign.uid, foreign.namespace, ns
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        eprintln!("cortex export-rule: node '{}' not found in namespace '{ns}'", args.uid);
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     };
     if node.namespace != ns {
@@ -131,10 +180,7 @@ pub fn run_export_rule_cli(args: ExportRuleArgs) -> ExitCode {
     }
 
     let slug = sanitize_slug(&node.uid);
-    let body_is_policy_yaml = load_ast_rules_from_yaml_str(&node.body, &node.uid).is_ok()
-        || load_scip_assertions_from_yaml_str(&node.body, &node.uid)
-            .ok()
-            .is_some_and(|v| !v.is_empty());
+    let body_is_policy_yaml = is_policy_yaml_body(&node.body, &node.uid);
 
     let dest = match args.out {
         Some(p) => p,
@@ -219,6 +265,29 @@ pub fn run_synthesize_rule_cli(
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    if let Some(ref lock) = policy_lock_opt {
+        match cortex_core::Constitution::load_from_workspace(&ws) {
+            Ok((constitution, _)) => {
+                let ax_errs =
+                    cortex_core::check_required_axioms(&lock.effective_controls, &constitution);
+                if !ax_errs.is_empty() {
+                    eprintln!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; "));
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            }
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: constitution load failed: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
+    }
     if let Some(ref custom_out) = args.out_dir
         && !args.no_stage
         && let Err((code, msg)) = validate_safe_cli_output_path(custom_out, Some(&ws))
@@ -279,6 +348,56 @@ pub fn run_synthesize_rule_cli(
             },
         )
     };
+
+    if let Some(ref lock) = policy_lock_opt
+        && !lock.effective_controls.rule_severities.is_empty()
+    {
+        let mut draft_sevs = std::collections::BTreeMap::new();
+        let mut subset_controls = lock.effective_controls.clone();
+        subset_controls.rule_severities.clear();
+        for doc in serde_yaml::Deserializer::from_str(&draft.rule_yaml) {
+            let Ok(val) = <serde_yaml::Value as serde::Deserialize>::deserialize(doc) else {
+                continue;
+            };
+            let mut collect = |m: &serde_yaml::Mapping| {
+                if let Some(id) = m
+                    .get(serde_yaml::Value::String("id".to_string()))
+                    .and_then(serde_yaml::Value::as_str)
+                    && let Some(locked_sev) = lock.effective_controls.rule_severities.get(id)
+                {
+                    let actual = m
+                        .get(serde_yaml::Value::String("severity".to_string()))
+                        .and_then(serde_yaml::Value::as_str)
+                        .unwrap_or("warning");
+                    draft_sevs.insert(id.to_string(), actual.to_string());
+                    subset_controls
+                        .rule_severities
+                        .insert(id.to_string(), locked_sev.clone());
+                }
+            };
+            if let Some(map) = val.as_mapping() {
+                if let Some(seq) = map
+                    .get(serde_yaml::Value::String("rules".to_string()))
+                    .and_then(serde_yaml::Value::as_sequence)
+                {
+                    for item in seq {
+                        if let Some(sub) = item.as_mapping() {
+                            collect(sub);
+                        }
+                    }
+                } else {
+                    collect(map);
+                }
+            }
+        }
+        if !subset_controls.rule_severities.is_empty() {
+            let sev_errs = cortex_core::check_rule_severities(&subset_controls, &draft_sevs);
+            if !sev_errs.is_empty() {
+                eprintln!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; "));
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
+    }
 
     let clean_files = if let Some(ref clean_dir) = args.clean_dir {
         match collect_clean_corpus_files_nofollow(clean_dir) {
@@ -346,5 +465,37 @@ pub fn run_synthesize_rule_cli(
                 ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_policy_yaml_body;
+
+    #[test]
+    fn empty_or_comment_only_body_is_not_classified_as_policy_yaml() {
+        assert!(!is_policy_yaml_body("", "NODE-1"));
+        assert!(!is_policy_yaml_body("   \n\t\n", "NODE-2"));
+        assert!(!is_policy_yaml_body("# just a comment\n# another comment\n", "NODE-3"));
+        assert!(!is_policy_yaml_body("---\n# empty doc\n", "NODE-4"));
+
+        let valid_ast_rule = "\
+id: ban-todo
+language: Rust
+severity: error
+rule:
+  pattern: todo!()
+";
+        assert!(is_policy_yaml_body(valid_ast_rule, "RULE-1"));
+
+        let valid_scip_rule = "\
+id: scip-auth
+type: scip_path_assertion
+entrypoints:
+  - file_glob: \"src/routes/**\"
+must_reach_any:
+  - symbol_glob: \"*::requireAuth(*)\"
+";
+        assert!(is_policy_yaml_body(valid_scip_rule, "SCIP-1"));
     }
 }

@@ -8,6 +8,8 @@
 
 pub mod backup;
 pub mod catalog;
+mod ci_workflow_template;
+mod historical_hashes;
 pub mod engine;
 pub mod journal;
 pub mod manifest;
@@ -20,10 +22,11 @@ pub use backup::{
     verify_backups_dir_security,
 };
 pub use catalog::{
-    CanonicalTemplate, ExtraHistoricalBases, HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES,
-    HISTORICAL_V370_HASHES, HistoricalTemplateRecord, build_workspace_template_catalog,
-    discover_user_data_paths, historical_template_records, historical_v350_hash_for,
-    is_explicit_user_data_path, match_historical_template, workspace_has_any_cortex_templates,
+    CANONICAL_CORTEX_CI_YML, CanonicalTemplate, ExtraHistoricalBases, HISTORICAL_V350_HASHES,
+    HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HistoricalTemplateRecord,
+    build_workspace_template_catalog, discover_user_data_paths, historical_template_records,
+    historical_v350_hash_for, is_explicit_user_data_path, match_historical_template,
+    workspace_has_any_cortex_templates,
 };
 pub use engine::{
     AdoptEntryReport, AdoptReport, HumanApproval, MergeFileWritten, PendingProvisionalAdr,
@@ -40,7 +43,8 @@ pub use journal::{
 pub use manifest::{
     MANIFEST_REL_PATH, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES, ManagedEntry,
     ManagedLockManifest, ManagedMode, ManifestError, SemverDelta, classify_semver_delta,
-    load_manifest_nofollow, parse_semver, validate_manifest_rel_path, write_manifest_nofollow,
+    load_manifest_nofollow, parse_semver, record_generated_managed_files_nofollow,
+    validate_manifest_rel_path, write_manifest_nofollow,
 };
 pub use merge::{
     ConstitutionMergeResult, ThreeWayMergeResult, constitution_managed_keys_hash,
@@ -48,13 +52,13 @@ pub use merge::{
 };
 
 use crate::grants::workspace_ns_file_stem;
-use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK, ensure_real_dir};
+use crate::harnesses::io_safe::ensure_real_dir;
 use crate::ipc::{current_euid, workspace_namespace_from_token_path};
-use crate::xml_envelope::generate_csprng_nonce_128;
+use cortex_core::fs_safe::{read_bytes_nofollow, write_atomic_nofollow_mode};
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::fs;
+use std::io;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 /// Subdirectory under `$CORTEX_HOME` holding per-workspace out-of-tree upgrade backups and staging.
@@ -274,78 +278,11 @@ pub(crate) fn read_regular_bytes_nofollow(path: &Path, max_bytes: u64) -> io::Re
             format!("refusing symlink or non-regular file: {}", path.display()),
         ));
     }
-    if meta.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file `{}` exceeds {max_bytes}-byte cap", path.display()),
-        ));
-    }
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-    let f = opts.open(path)?;
-    let mut buf = Vec::with_capacity(meta.len().min(max_bytes) as usize);
-    f.take(max_bytes + 1).read_to_end(&mut buf)?;
-    if buf.len() as u64 > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("file `{}` exceeds {max_bytes}-byte cap", path.display()),
-        ));
-    }
-    Ok(buf)
+    read_bytes_nofollow(path, max_bytes as usize)
 }
 
 /// Atomically write `content` to a regular file with explicit `mode` via CSPRNG `create_new`
 /// `O_NOFOLLOW | O_NONBLOCK`, `sync_all`, and `fs::rename`, verifying every ancestor directory.
 pub(crate) fn write_file_nofollow_mode(path: &Path, content: &[u8], mode: u32) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if parent != Path::new(".") {
-        ensure_real_dir(parent)?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("POLICY_TAMPER_DETECTED: refusing non-regular target `{}`", path.display()),
-        ));
-    }
-    let nonce = generate_csprng_nonce_128()
-        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-    let tmp_path = parent.join(format!(
-        ".cortex-upg-{}-{}.tmp",
-        std::process::id(),
-        &nonce[..16]
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create_new(true)
-        .mode(mode)
-        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-    let write_res = opts.open(&tmp_path).and_then(|mut f| {
-        f.write_all(content)?;
-        f.set_permissions(fs::Permissions::from_mode(mode))?;
-        f.sync_all()
-    });
-    if let Err(e) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("POLICY_TAMPER_DETECTED: refusing non-regular target `{}`", path.display()),
-        ));
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    write_atomic_nofollow_mode(path, content, mode, 0o755)
 }

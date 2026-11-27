@@ -1,4 +1,4 @@
-;; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`, `#43`)
+;; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`, `#43`, `M13-APFS`)
 (version 1)
 (deny default)
 
@@ -58,7 +58,7 @@
   (subpath (string-append (param "HOME") "/.pyenv"))
   (subpath (string-append (param "HOME") "/go/pkg")))
 
-;; 4. Explicit secret, history, credentials, harness, and original-workspace read ban
+;; 4. Explicit secret, history, credentials, harness, and original-workspace read ban (APFS case-insensitive)
 (deny file-read*
   (subpath (string-append (param "HOME") "/.ssh"))
   (subpath (string-append (param "HOME") "/.aws"))
@@ -90,8 +90,10 @@
   (subpath (string-append (param "HOME") "/.cortex"))
   (subpath (param "CORTEX_HOME"))
   (subpath (param "ORIG_WORKSPACE_DIR"))
-  (regex #"/\.env($|\.[^/]+$)")
-  (regex #"/\.git/cortex(/|$)"))
+  (regex #"/\.[eE][nN][vV]($|\.[^/]+$)")
+  (regex #"/\.[gG][iI][tT]/[cC][oO][rR][tT][eE][xX](/|$)")
+  (regex #"/\.[cC][oO][rR][tT][eE][xX](/|$)")
+  (regex #"/\.[aA][gG][eE][nN][tT][sS](/|$)"))
 
 ;; 4b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
 (allow file-read*
@@ -104,10 +106,12 @@
   (subpath (param "SCIP_TARGET_DIR"))
   (subpath (param "SCIP_TMP_DIR")))
 
-;; 6. Re-enforce .env* / ws_cap.token read denial and block /dev/tty write
+;; 6. Re-enforce case-insensitive .env* / .git / .agents read denial and block /dev/tty write
 (deny file-read*
-  (regex #"/\.env($|\.[^/]+$)")
-  (regex #"/\.git/cortex(/|$)"))
+  (regex #"/\.[eE][nN][vV]($|\.[^/]+$)")
+  (regex #"/\.[gG][iI][tT](/|$)")
+  (regex #"/\.[gG][iI][tT]/[cC][oO][rR][tT][eE][xX](/|$)")
+  (regex #"/\.[aA][gG][eE][nN][tT][sS](/|$)"))
 (deny file-write*
   (literal "/dev/tty"))
 

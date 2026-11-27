@@ -7,7 +7,7 @@ pub use super::scip_critic_cmd::{run_critic_cli, run_scip_cli};
 use super::common::{resolve_home_dir_opt, resolve_workspace_or_cwd};
 use crate::ci_check::{execute_ci_check, CiCheckOptions};
 use crate::cli::{CiCheckArgs, EvalArgs, OrchestrateArgs};
-use crate::eval_cmd::run_full_evaluation;
+use crate::eval_cmd::run_full_evaluation_with_embedder_mode;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::orchestrate::{execute_orchestrate, OrchestrateOptions};
 use crate::runtime_init::{verify_in_process_ast_engine, SubcommandLazyResource};
@@ -178,7 +178,12 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
 pub fn run_eval_cli(args: EvalArgs) -> ExitCode {
     let pr_opt = (args.pr_corpus.exists() || fs::symlink_metadata(&args.pr_corpus).is_ok())
         .then_some(args.pr_corpus.as_path());
-    match run_full_evaluation(&args.ugate_corpus, &args.recall_corpus, pr_opt) {
+    match run_full_evaluation_with_embedder_mode(
+        &args.ugate_corpus,
+        &args.recall_corpus,
+        pr_opt,
+        args.embedder,
+    ) {
         Ok(report) => {
             if args.json {
                 if let Ok(s) = serde_json::to_string_pretty(&report) {
@@ -186,12 +191,17 @@ pub fn run_eval_cli(args: EvalArgs) -> ExitCode {
                 }
             } else {
                 println!(
-                    "cortex eval: U-Gate(n={}, FP={:.2}%, FN={:.2}%) | Recall(n={}, MRR@5={:.4}) -> {}",
+                    "cortex eval: embedder={} (model_id={}, p50={:.3}ms, p95={:.3}ms) | U-Gate(n={}, FP={:.2}%, FN={:.2}%) | Recall(n={}, MRR@5={:.4}, Recall@5={:.4}) -> {}",
+                    report.embedder_kind,
+                    report.model_id,
+                    report.embed_latency_ms_p50,
+                    report.embed_latency_ms_p95,
                     report.ugate.total_cases,
                     report.ugate.fp_rate * 100.0,
                     report.ugate.fn_rate * 100.0,
                     report.recall.total_queries,
                     report.recall.mrr_at_5,
+                    report.recall.recall_at_5,
                     if report.all_gates_passed { "PASS" } else { "FAIL" }
                 );
             }

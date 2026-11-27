@@ -1,23 +1,25 @@
 //! `O_NOFOLLOW`-guarded `PreadTableEmbedder` wiring `multilingual-e5-small` `word_embeddings.bin`
-//! + `tokenizer.model` into [`CortexEngine::open`] with automatic [`DeterministicEmbedder`] fallback (`D3`).
+//! + `tokenizer.model` into [`CortexEngine::open`] with automatic [`DeterministicEmbedder`] fallback (`D3`, `H14`).
 
 #![forbid(unsafe_code)]
 
+use crate::sha256_verify::{
+    open_regular_file_nofollow, read_bounded_file_nofollow, read_file_verified_sha256_nofollow,
+};
+use crate::sp_proto::MAX_SENTENCEPIECE_MODEL_BYTES;
 use crate::tensor::{
-    DeterministicEmbedder, E5_HIDDEN_SIZE, E5_MAX_LENGTH, Embedder, PreadEmbeddingTable,
-    SpFairseqTokenizer, XLMR_UNK_TOKEN_ID, active_quant_profile_id, attention_masked_mean_pool,
+    DeterministicEmbedder, E5_HIDDEN_SIZE, E5_MAX_LENGTH, Embedder, MODEL_ID_PREAD_TABLE,
+    PreadEmbeddingTable, SpFairseqTokenizer, XLMR_UNK_TOKEN_ID, attention_masked_mean_pool,
     format_e5_passage, format_e5_query, l2_normalize_in_place,
 };
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use anyhow::bail;
+use std::fs;
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 /// Environment variable overriding the `multilingual-e5-small` weights directory or `word_embeddings.bin` path.
 pub const CORTEX_EMBED_WEIGHTS_ENV: &str = "CORTEX_EMBED_WEIGHTS_PATH";
-
-const MAX_TOKENIZER_MODEL_BYTES: usize = 16 * 1024 * 1024; // 16 MiB cap
 
 /// `Embedder` backed by a disk-resident `pread` (`FileExt::read_at`) quantized embedding table
 /// (`F32` / `F16` / `Q8_0`) and pure-Rust SentencePiece Fairseq `+1` tokenizer.
@@ -28,100 +30,11 @@ pub struct PreadTableEmbedder {
 }
 
 fn verify_regular_file_nofollow(path: &Path) -> io::Result<()> {
-    let sym = fs::symlink_metadata(path)?;
-    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing symlink or non-regular model file",
-        ));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    if !file.metadata()?.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "model artifact must be a regular file",
-        ));
-    }
+    let _ = open_regular_file_nofollow(path)?;
     Ok(())
 }
 
-fn read_bounded_nofollow(path: &Path, max_bytes: usize) -> io::Result<Vec<u8>> {
-    let sym = fs::symlink_metadata(path)?;
-    if sym.file_type().is_symlink() || !sym.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "refusing symlink or non-regular tokenizer.model",
-        ));
-    }
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() || meta.len() > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "tokenizer.model invalid or exceeds 16 MiB limit",
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file)
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "tokenizer.model read exceeded 16 MiB limit",
-        ));
-    }
-    Ok(buf)
-}
-
-fn pb_read_varint(buf: &[u8], cursor: &mut usize) -> Option<u64> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    while *cursor < buf.len() && shift < 64 {
-        let b = buf[*cursor];
-        *cursor += 1;
-        result |= u64::from(b & 0x7F) << shift;
-        if (b & 0x80) == 0 {
-            return Some(result);
-        }
-        shift += 7;
-    }
-    None
-}
-
-fn pb_skip_field(wire_type: u32, buf: &[u8], cursor: &mut usize) -> Option<()> {
-    match wire_type {
-        0 => {
-            let _ = pb_read_varint(buf, cursor)?;
-            Some(())
-        }
-        1 => {
-            *cursor = cursor.checked_add(8)?;
-            (*cursor <= buf.len()).then_some(())
-        }
-        2 => {
-            let len = usize::try_from(pb_read_varint(buf, cursor)?).ok()?;
-            *cursor = cursor.checked_add(len)?;
-            (*cursor <= buf.len()).then_some(())
-        }
-        5 => {
-            *cursor = cursor.checked_add(4)?;
-            (*cursor <= buf.len()).then_some(())
-        }
-        _ => None,
-    }
-}
-
-/// Parse SentencePiece `ModelProto` binary (`sentencepiece.bpe.model` / `tokenizer.model`)
-/// OR newline-delimited UTF-8 piece vocabulary into `SpFairseqTokenizer`.
-pub fn load_sp_tokenizer_model_nofollow(model_path: &Path) -> io::Result<SpFairseqTokenizer> {
-    let raw = read_bounded_nofollow(model_path, MAX_TOKENIZER_MODEL_BYTES)?;
+fn parse_sp_tokenizer_bytes(raw: &[u8]) -> io::Result<SpFairseqTokenizer> {
     if raw.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
@@ -129,7 +42,7 @@ pub fn load_sp_tokenizer_model_nofollow(model_path: &Path) -> io::Result<SpFairs
         ));
     }
 
-    let is_plain_text = std::str::from_utf8(&raw).ok().filter(|s| {
+    let is_plain_text = std::str::from_utf8(raw).ok().filter(|s| {
         !s.bytes()
             .any(|b| b < 0x20 && b != b'\n' && b != b'\r' && b != b'\t')
     });
@@ -146,75 +59,15 @@ pub fn load_sp_tokenizer_model_nofollow(model_path: &Path) -> io::Result<SpFairs
         return Ok(SpFairseqTokenizer::from_sp_pieces(&pieces));
     }
 
-    // SentencePiece `ModelProto`: field 1 (wire 2) = `repeated SentencePiece pieces`,
-    // inside `SentencePiece`: field 1 (wire 2) = `string piece`.
-    let mut cursor = 0usize;
-    let mut all_pieces: Vec<String> = Vec::new();
-    while cursor < raw.len() {
-        let tag = pb_read_varint(&raw, &mut cursor).ok_or_else(|| {
-            io::Error::new(io::ErrorKind::InvalidData, "malformed SentencePiece protobuf tag")
-        })?;
-        let field_num = (tag >> 3) as u32;
-        let wire_type = (tag & 0x07) as u32;
-        if field_num == 1 && wire_type == 2 {
-            let len_raw = pb_read_varint(&raw, &mut cursor).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "malformed SentencePiece piece len")
-            })?;
-            let len = usize::try_from(len_raw).map_err(|_| {
-                io::Error::new(io::ErrorKind::InvalidData, "SentencePiece piece len overflow")
-            })?;
-            let end = cursor.checked_add(len).filter(|&e| e <= raw.len()).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "truncated SentencePiece entry")
-            })?;
-            let sub = &raw[cursor..end];
-            cursor = end;
+    SpFairseqTokenizer::from_sentencepiece_model_bytes(raw)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
+}
 
-            let mut sc = 0usize;
-            let mut piece_opt = None;
-            while sc < sub.len() {
-                let stag = pb_read_varint(sub, &mut sc).ok_or_else(|| {
-                    io::Error::new(io::ErrorKind::InvalidData, "malformed inner SentencePiece tag")
-                })?;
-                let sf = (stag >> 3) as u32;
-                let sw = (stag & 0x07) as u32;
-                if sf == 1 && sw == 2 {
-                    let slen_raw = pb_read_varint(sub, &mut sc).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "malformed piece string len")
-                    })?;
-                    let slen = usize::try_from(slen_raw).map_err(|_| {
-                        io::Error::new(io::ErrorKind::InvalidData, "piece string len overflow")
-                    })?;
-                    let send = sc.checked_add(slen).filter(|&e| e <= sub.len()).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "truncated piece string")
-                    })?;
-                    let s = std::str::from_utf8(&sub[sc..send])
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-                    piece_opt = Some(s.to_string());
-                    sc = send;
-                } else {
-                    pb_skip_field(sw, sub, &mut sc).ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::InvalidData, "invalid SentencePiece wire type")
-                    })?;
-                }
-            }
-            if let Some(p) = piece_opt {
-                all_pieces.push(p);
-            }
-        } else {
-            pb_skip_field(wire_type, &raw, &mut cursor).ok_or_else(|| {
-                io::Error::new(io::ErrorKind::InvalidData, "unsupported ModelProto wire type")
-            })?;
-        }
-    }
-
-    if all_pieces.len() < 4 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "SentencePiece ModelProto contains fewer than 4 pieces",
-        ));
-    }
-    let slice_from_3: Vec<&str> = all_pieces[3..].iter().map(String::as_str).collect();
-    Ok(SpFairseqTokenizer::from_sp_pieces(&slice_from_3))
+/// Parse SentencePiece `ModelProto` binary (`sentencepiece.bpe.model` / `tokenizer.model`)
+/// OR newline-delimited UTF-8 piece vocabulary into `SpFairseqTokenizer`.
+pub fn load_sp_tokenizer_model_nofollow(model_path: &Path) -> io::Result<SpFairseqTokenizer> {
+    let raw = read_bounded_file_nofollow(model_path, MAX_SENTENCEPIECE_MODEL_BYTES)?;
+    parse_sp_tokenizer_bytes(&raw)
 }
 
 impl PreadTableEmbedder {
@@ -232,11 +85,42 @@ impl PreadTableEmbedder {
         Ok(Self {
             table,
             tokenizer,
-            model_id: active_quant_profile_id().to_string(),
+            model_id: MODEL_ID_PREAD_TABLE.to_string(),
         })
     }
 
-    fn embed_formatted(&self, formatted_text: &str) -> Vec<f32> {
+    /// Open `word_embeddings.bin` + `tokenizer.model` strictly via `O_NOFOLLOW`, enforcing
+    /// zero-TOCTOU FIPS 180-4 `SHA-256` verification fail-closed before accepting weights (`H14`).
+    pub fn open_verified_sha256(
+        weights_path: &Path,
+        expected_weights_sha256: &str,
+        tokenizer_path: &Path,
+        expected_tokenizer_sha256: Option<&str>,
+    ) -> anyhow::Result<Self> {
+        let table = PreadEmbeddingTable::open_verified_sha256(weights_path, expected_weights_sha256)?;
+        if table.hidden_size() != E5_HIDDEN_SIZE || table.vocab_size() < 4 {
+            bail!("word_embeddings.bin hidden_size must equal 384 with vocab_size >= 4");
+        }
+        let tokenizer = match expected_tokenizer_sha256 {
+            Some(tok_sha) => {
+                let raw = read_file_verified_sha256_nofollow(
+                    tokenizer_path,
+                    tok_sha,
+                    MAX_SENTENCEPIECE_MODEL_BYTES,
+                )
+                .map_err(anyhow::Error::msg)?;
+                parse_sp_tokenizer_bytes(&raw)?
+            }
+            None => load_sp_tokenizer_model_nofollow(tokenizer_path)?,
+        };
+        Ok(Self {
+            table,
+            tokenizer,
+            model_id: MODEL_ID_PREAD_TABLE.to_string(),
+        })
+    }
+
+    fn embed_formatted_checked(&self, formatted_text: &str) -> anyhow::Result<Vec<f32>> {
         let mut batch = self.tokenizer.encode(formatted_text, E5_MAX_LENGTH, None);
         let vmax = self.table.vocab_size() as u32;
         let fallback_unk = XLMR_UNK_TOKEN_ID.min(vmax.saturating_sub(1));
@@ -245,36 +129,75 @@ impl PreadTableEmbedder {
                 *id = fallback_unk;
             }
         }
-        match self.table.read_sequence(&batch.input_ids) {
-            Ok(seq) => {
-                let mut pooled =
-                    attention_masked_mean_pool(&seq, &batch.attention_mask, self.table.hidden_size());
-                if pooled.iter().all(|&v| v == 0.0) {
-                    pooled[0] = 1.0;
-                }
-                l2_normalize_in_place(&mut pooled);
-                pooled
-            }
-            Err(_) => {
-                let mut fallback = vec![0.0f32; E5_HIDDEN_SIZE];
-                fallback[0] = 1.0;
-                fallback
-            }
+        let seq = self
+            .table
+            .read_sequence(&batch.input_ids)
+            .map_err(|e| anyhow::anyhow!("CORTEX_ERR_WEIGHT_IO_FAILURE: pread failed: {e}"))?;
+        if seq.iter().any(|v| !v.is_finite()) {
+            bail!("CORTEX_ERR_WEIGHT_CORRUPT: non-finite tensor value read from embedding table");
         }
+        let mut pooled =
+            attention_masked_mean_pool(&seq, &batch.attention_mask, self.table.hidden_size());
+        if pooled.iter().all(|&v| v == 0.0) {
+            pooled[0] = 1.0;
+        }
+        l2_normalize_in_place(&mut pooled);
+        Ok(pooled)
+    }
+
+    /// Checked embedding propagating any `pread` I/O or weight corruption error (`H14`).
+    pub fn embed_checked(&self, text: &str) -> anyhow::Result<Vec<f32>> {
+        let trimmed = text.trim();
+        if trimmed.starts_with("query: ") || trimmed.starts_with("passage: ") {
+            self.embed_formatted_checked(trimmed)
+        } else {
+            self.embed_formatted_checked(&format_e5_passage("", trimmed))
+        }
+    }
+
+    /// Checked query embedding (`"query: "` prefix) propagating I/O errors (`H14`).
+    pub fn embed_query_checked(&self, query: &str) -> anyhow::Result<Vec<f32>> {
+        self.embed_formatted_checked(&format_e5_query(query))
+    }
+
+    /// Checked passage embedding (`"passage: "` prefix) propagating I/O errors (`H14`).
+    pub fn embed_passage_checked(&self, title: &str, body: &str) -> anyhow::Result<Vec<f32>> {
+        self.embed_formatted_checked(&format_e5_passage(title, body))
+    }
+
+    fn embed_formatted_fail_closed(&self, formatted_text: &str) -> Vec<f32> {
+        self.embed_formatted_checked(formatted_text)
+            .unwrap_or_else(|err| {
+                panic!(
+                    "PreadTableEmbedder fail-closed abort (refusing silent constant-vector fallback): {err}"
+                )
+            })
     }
 }
 
 impl Embedder for PreadTableEmbedder {
+    fn anisotropy_baseline(&self) -> f32 {
+        0.25
+    }
+
     fn model_id(&self) -> &str {
         &self.model_id
     }
 
     fn embed_query(&self, query: &str) -> Vec<f32> {
-        self.embed_formatted(&format_e5_query(query))
+        self.embed_formatted_fail_closed(&format_e5_query(query))
     }
 
     fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
-        self.embed_formatted(&format_e5_passage(title, body))
+        self.embed_formatted_fail_closed(&format_e5_passage(title, body))
+    }
+
+    fn try_embed_query(&self, query: &str) -> anyhow::Result<Vec<f32>> {
+        self.embed_query_checked(query)
+    }
+
+    fn try_embed_passage(&self, title: &str, body: &str) -> anyhow::Result<Vec<f32>> {
+        self.embed_passage_checked(title, body)
     }
 }
 
@@ -334,19 +257,31 @@ pub fn resolve_default_embedder_for_db_path(cortex_db_path: &Path) -> Arc<dyn Em
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::tensor::QuantFormat;
+    use crate::sha256_verify::sha256_file_hex_nofollow;
+    use crate::tensor::{MODEL_ID_DETERMINISTIC, QuantFormat};
+    use std::fs::OpenOptions;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    fn unique_tmp_dir(tag: &str) -> PathBuf {
+        static SEQ: AtomicU64 = AtomicU64::new(1);
+        let n = SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("cx_pread_{tag}_{}_{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        dir
+    }
 
     #[test]
     fn resolves_pread_table_embedder_when_toolchain_weights_exist_and_falls_back_otherwise() {
-        let dir = std::env::temp_dir().join(format!("cx_pread_emb_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&dir);
+        let dir = unique_tmp_dir("resolve");
         let e5_dir = dir.join("toolchains/multilingual-e5-small");
         fs::create_dir_all(&e5_dir).expect("mkdir e5");
 
         let db_path = dir.join("cortex.sqlite");
-        // Before weights exist -> clean DeterministicEmbedder fallback.
+        // Before weights exist -> clean DeterministicEmbedder fallback with distinct model_id.
         let fb = resolve_default_embedder_for_db_path(&db_path);
         assert_eq!(fb.anisotropy_baseline(), 0.0);
+        assert_eq!(fb.model_id(), MODEL_ID_DETERMINISTIC);
 
         // Write valid F16 `word_embeddings.bin` (8 tokens * 384 dims) + `tokenizer.model`.
         let mut weights = vec![0.1f32; 8 * E5_HIDDEN_SIZE];
@@ -366,7 +301,12 @@ mod tests {
         .expect("write tokenizer");
 
         let wired = resolve_default_embedder_for_db_path(&db_path);
-        assert_eq!(wired.anisotropy_baseline(), 0.72, "must wire PreadTableEmbedder");
+        assert_eq!(
+            wired.anisotropy_baseline(),
+            0.25,
+            "must wire PreadTableEmbedder with static-table anisotropy baseline"
+        );
+        assert_eq!(wired.model_id(), MODEL_ID_PREAD_TABLE);
         let qv = wired.embed_query("sql safe");
         assert_eq!(qv.len(), E5_HIDDEN_SIZE);
 
@@ -381,6 +321,72 @@ mod tests {
         assert!(
             PreadTableEmbedder::open_nofollow(&bad_weights, &e5_dir.join("tokenizer.model"))
                 .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h14_open_verified_sha256_and_embed_checked_fail_closed_on_tamper_or_truncation() {
+        let dir = unique_tmp_dir("h14");
+        let w_path = dir.join("word_embeddings.bin");
+        let t_path = dir.join("tokenizer.model");
+
+        let mut weights = vec![0.15f32; 8 * E5_HIDDEN_SIZE];
+        weights[6 * E5_HIDDEN_SIZE + 3] = 0.85;
+        PreadEmbeddingTable::write_atomic(&w_path, QuantFormat::F16, 8, E5_HIDDEN_SIZE, &weights)
+            .expect("write weights");
+        fs::write(
+            &t_path,
+            "<unk>\n<s>\n</s>\n▁query:\n▁passage:\n▁sql\n▁safe\n",
+        )
+        .expect("write tokenizer");
+
+        let w_sha = sha256_file_hex_nofollow(&w_path).expect("w_sha");
+        let t_sha = sha256_file_hex_nofollow(&t_path).expect("t_sha");
+
+        // Verified open succeeds when SHA-256 matches
+        let emb = PreadTableEmbedder::open_verified_sha256(&w_path, &w_sha, &t_path, Some(&t_sha))
+            .expect("verified open");
+        assert_eq!(emb.model_id(), MODEL_ID_PREAD_TABLE);
+        let v = emb.embed_checked("sql safe").expect("embed_checked");
+        assert_eq!(v.len(), E5_HIDDEN_SIZE);
+
+        // Tampered digest fails closed (never falls back silently)
+        let bad_sha = format!(
+            "{}{}",
+            if w_sha.starts_with('0') { "1" } else { "0" },
+            &w_sha[1..]
+        );
+        let err = PreadTableEmbedder::open_verified_sha256(&w_path, &bad_sha, &t_path, Some(&t_sha))
+            .err()
+            .expect("wrong weights sha must fail");
+        assert!(err.to_string().contains("CORTEX_ERR_CHECKSUM_MISMATCH"));
+
+        let err_tok =
+            PreadTableEmbedder::open_verified_sha256(&w_path, &w_sha, &t_path, Some(&bad_sha))
+                .err()
+                .expect("wrong tokenizer sha must fail");
+        assert!(err_tok.to_string().contains("CORTEX_ERR_CHECKSUM_MISMATCH"));
+
+        // Truncate backing file AFTER open -> `embed_checked` / `try_embed_query` propagates Err,
+        // and `embed_query` refuses to silently return `[1.0, 0.0, ...]`.
+        {
+            let f = OpenOptions::new().write(true).open(&w_path).expect("reopen w");
+            f.set_len(32).expect("truncate weights");
+        }
+        let io_err = emb
+            .embed_checked("sql safe")
+            .expect_err("truncated weights must return Err");
+        assert!(io_err.to_string().contains("CORTEX_ERR_WEIGHT_IO_FAILURE"));
+        assert!(emb.try_embed_query("sql safe").is_err());
+
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _ = emb.embed_query("sql safe");
+        }));
+        assert!(
+            panicked.is_err(),
+            "infallible embed_query must fail closed rather than silently returning [1.0, 0.0, ...]"
         );
 
         let _ = fs::remove_dir_all(&dir);

@@ -17,6 +17,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[path = "common/pty_helper.rs"]
 mod pty_helper;
 
 use cortex_cli::ci_check::{
@@ -29,7 +30,7 @@ use cortex_cli::commands::init_cmd::run_init_with_template;
 use cortex_cli::commands::rules_cmd::run_rules_cli;
 use cortex_cli::doctor::{DoctorOptions, execute_doctor_checks};
 use cortex_cli::exit_codes::{
-    CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK, POLICY_TAMPER_DETECTED,
+    CanonicalExitCode, EXIT_OK, POLICY_TAMPER_DETECTED,
     SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
 };
 use cortex_cli::ipc::{
@@ -1311,8 +1312,10 @@ fn stop_gate_evaluate_tier1_snapshot_ast_diff_enforces_lock_tamper_and_locked_as
     .expect("write base route");
 
     // Lock `max_fanout_files = 1` in policy.lock.json so touching 2 route files triggers fanout cap
+    // (clear default `rule_severities` so this test isolates fanout enforcement without needing `no-raw-sql-concat`).
     let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
     controls.max_fanout_files = 1;
+    controls.rule_severities.clear();
     let lock = compute_policy_lock(&repo, &controls, &["repo:fanout1".to_string()])
         .expect("compute lock");
     write_policy_lock_nofollow(&repo, &lock).expect("write lock");
@@ -1569,8 +1572,8 @@ fn rules_lint_enforces_locked_rule_severities_missing_downgraded_and_valid() {
     );
     assert_eq!(
         cli_missing.status.code(),
-        Some(i32::from(EXIT_CI_VIOLATION)),
-        "missing locked rule must fail rules lint; stdout={}",
+        Some(i32::from(POLICY_TAMPER_DETECTED)),
+        "missing locked rule must fail rules lint with EXIT 78; stdout={}",
         String::from_utf8_lossy(&cli_missing.stdout)
     );
     let json_missing: Value = serde_json::from_slice(&cli_missing.stdout).expect("lint json");
@@ -1590,9 +1593,9 @@ fn rules_lint_enforces_locked_rule_severities_missing_downgraded_and_valid() {
             json: true,
         },
     });
-    assert_eq!(lib_missing, ExitCode::from(EXIT_CI_VIOLATION));
+    assert_eq!(lib_missing, ExitCode::from(POLICY_TAMPER_DETECTED));
 
-    // 2. Downgraded locked rule (`warning` < `block`) -> fails
+    // 2. Downgraded locked rule (`warning` < `block`) -> fails with EXIT 78 (`M3`)
     fs::write(
         ws.join(".cortex/rules/raw-sql.yml"),
         minimal_ts_rule_yaml("no-raw-sql-concat", "warning"),
@@ -1612,7 +1615,7 @@ fn rules_lint_enforces_locked_rule_severities_missing_downgraded_and_valid() {
         ],
         &[],
     );
-    assert_eq!(cli_down.status.code(), Some(i32::from(EXIT_CI_VIOLATION)));
+    assert_eq!(cli_down.status.code(), Some(i32::from(POLICY_TAMPER_DETECTED)));
     let json_down: Value = serde_json::from_slice(&cli_down.stdout).expect("lint json downgraded");
     assert_eq!(json_down["ok"], json!(false));
     assert!(
@@ -2035,17 +2038,25 @@ fn decide_and_approve_enforce_policy_lock_quorum_floor_and_tamper_rejection() {
         ])
         .env_remove("CORTEX_ORIGIN_TRACE_ID");
     let approve_out = pty_helper::run_with_pty_pin(&mut approve_cmd);
-    assert!(
-        approve_out.status.success(),
-        "first approve under locked quorum=2 should succeed as quorum_pending; stderr={}",
+    // `M5`: When `_genesis/maintainers.toml` is absent and `policy.lock.json` requires quorum >= 2,
+    // `cortex approve` fails closed immediately with `EXIT 78` before inserting any `hitl_approvals` row!
+    assert_eq!(
+        approve_out.status.code(),
+        Some(i32::from(POLICY_TAMPER_DETECTED)),
+        "solo approve under locked quorum=2 must fail closed with EXIT 78 (M5); stdout={} stderr={}",
+        String::from_utf8_lossy(&approve_out.stdout),
         String::from_utf8_lossy(&approve_out.stderr)
     );
-    let approve_json: Value =
-        serde_json::from_slice(&approve_out.stdout).expect("approve json stdout");
-    assert_eq!(approve_json["status"], json!("quorum_pending"));
-    // Without `_genesis/maintainers.toml`, unsigned local approvals count as 0 toward quorum > 1.
-    assert_eq!(approve_json["approvals"], json!(0));
-    assert_eq!(approve_json["required_quorum"], json!(2));
+    {
+        let pool = cortex_core::db::SqlitePool::open_cortex(&db_path, 1).expect("open db");
+        let conn = pool.acquire().expect("conn");
+        assert_eq!(
+            cortex_core::db::count_hitl_approvals_for_mutation(&conn, &mutation_id)
+                .expect("count approvals"),
+            0,
+            "M5: locked-solo EXIT 78 must not insert any hitl_approvals row"
+        );
+    }
 
     // 3. Tamper with constitution so policy.lock.json drifts -> `cortex approve` fails closed (EXIT 78)
     fs::write(

@@ -5,7 +5,8 @@ use cortex_cli::cli::Cli;
 use cortex_cli::commands::dispatch_command;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
 use cortex_cli::runtime_init::{
-    active_quant_profile_id, verify_in_process_ast_engine, SubcommandLazyResource,
+    active_quant_profile_id, set_process_runtime_capability, verify_in_process_ast_engine,
+    RuntimeCapabilityTier, SubcommandLazyResource,
 };
 use std::process::ExitCode;
 
@@ -25,6 +26,7 @@ fn main() -> ExitCode {
     };
 
     if cli.version {
+        set_process_runtime_capability(RuntimeCapabilityTier::StatelessZeroDb);
         if cli.ast_grep {
             match verify_in_process_ast_engine() {
                 Ok(matches) => {
@@ -55,6 +57,7 @@ fn main() -> ExitCode {
     }
 
     let Some(command) = cli.command else {
+        set_process_runtime_capability(RuntimeCapabilityTier::StatelessZeroDb);
         println!(
             "cortex {} (build={}, schema={}, profile={}) — run `cortex --help` for usage",
             cortex_cli::CORTEX_CLI_VERSION,
@@ -65,8 +68,11 @@ fn main() -> ExitCode {
         return ExitCode::from(EXIT_OK);
     };
 
-    // Subcommand-gated lazy resource guard: stateless commands (`ci-check`, `doctor`,
-    // `mcp-stdio`, `calibrate`, `adr stamp`, `rules lint`, pre-hooks) touch `0` models & `0` SQLite pools.
+    // 3-tier runtime capability guard (`ADR-0006` §2, `M2`):
+    // - `StatelessZeroDb`: strictly 0 `SqlitePool` opens AND 0 ML model loads.
+    // - `SqliteOnlyZeroModel`: SQLite allowed, strictly 0 ML model loads.
+    // - `LazyStatefulAllowed`: full SQLite + lazy single-load neural embedding runtime.
     let heavy_gate: SubcommandLazyResource<()> = SubcommandLazyResource::new(command.init_policy());
+    heavy_gate.activate_process_policy();
     dispatch_command(command, &heavy_gate)
 }

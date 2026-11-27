@@ -6,7 +6,8 @@ use super::{
     compute_binary_build_hash, protocol::*, read_ws_cap_token_file, resolve_client_egress_mode,
     transport::FramedUdsConn, verify_stream_peer_uid, PROTOCOL_VERSION, SCHEMA_VERSION,
 };
-use crate::runtime_init::active_quant_profile_id;
+use crate::commands::common::resolve_cortex_home_dir;
+use crate::neural_embed::artifacts::detect_expected_local_model_id;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -91,11 +92,12 @@ impl IpcClient {
         let (canon_repo_root, token_path) = resolve_git_token(&opts.workspace_dir).map_err(HookConnectError::AuthOrProtocol)?;
         let ws_cap_token = read_ws_cap_token_file(&token_path).map_err(HookConnectError::AuthOrProtocol)?;
         let effective_egress = resolve_client_egress_mode(opts.requested_egress_mode.as_deref(), opts.local_endpoint_verified);
+        let local_model_id = detect_expected_local_model_id(&resolve_cortex_home_dir());
         let hello = HelloFrame {
             version: PROTOCOL_VERSION.to_string(),
             build_hash: compute_binary_build_hash().to_string(),
             schema_version: SCHEMA_VERSION.to_string(),
-            model_id: active_quant_profile_id().to_string(),
+            model_id: local_model_id.to_string(),
             canonical_workspace_root: canon_repo_root.to_string_lossy().into_owned(),
             ws_cap_token,
             egress_mode: Some(effective_egress.to_string()),

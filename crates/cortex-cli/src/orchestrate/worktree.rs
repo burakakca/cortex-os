@@ -242,18 +242,6 @@ impl IsolatedWorktreeGuard {
         &self.worktree_path
     }
 
-    /// Path to the main repository root that owns the linked worktree.
-    #[inline]
-    pub fn main_repo_root(&self) -> &Path {
-        &self.main_repo_root
-    }
-
-    /// Return `true` if the isolated worktree has not yet been cleaned up.
-    #[inline]
-    pub const fn is_active(&self) -> bool {
-        self.active
-    }
-
     /// Explicitly remove the detached worktree (`git worktree remove --force`) and prune
     /// stale worktree administrative entries (`git worktree prune`). Idempotent.
     pub fn cleanup(&mut self) {

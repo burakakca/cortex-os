@@ -13,8 +13,26 @@ mod payload_and_patch;
 pub(crate) mod protected_targets;
 mod shell_lexer;
 mod shell_quotes;
+mod wrappers;
 
 pub(crate) const MAX_SHELL_SCAN_DEPTH: usize = 4;
+
+pub(super) fn merge_shadowed(dst: &mut Vec<String>, src: &[String]) {
+    for s in src {
+        if !dst.iter().any(|existing| existing == s) {
+            dst.push(s.clone());
+        }
+    }
+}
+
+pub(super) fn record_var_assign(tok: &str, vars: &mut std::collections::HashMap<String, String>) {
+    if let Some((key, val)) = tok.split_once('=')
+        && !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        vars.insert(key.to_string(), val.to_string());
+    }
+}
 
 pub use git_local::{
     GitLocalBlock, GitLocalEvalOutcome, evaluate_git_local_write_shell_str,

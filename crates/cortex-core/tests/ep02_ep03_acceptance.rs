@@ -20,14 +20,15 @@
 
 use cortex_core::db::{upsert_scip_relationship_for_namespace, upsert_scip_symbol_for_namespace};
 use cortex_core::{
-    AdrStampError, CALIBRATION_DILEMMAS, ClausePolarity, Constitution, CortexEngine,
-    EpistemicStatus, HumanDecideRequest, IngestOrigin, MAX_CONSTITUTION_BYTES, NewEdge, NewNode,
-    NodeType, PragmaticVerdict, RecallRequest, Reversibility, ScipRelationship, ScipSymbol,
-    Sensitivity, SocraticExplainRequest, StageStatus, SteelmanRequest, TeachRuleError,
+    AdrStampError, CALIBRATION_DILEMMAS, CanonicalUnitParam, ClausePolarity, Constitution,
+    CortexEngine, EpistemicStatus, HumanDecideRequest, IngestOrigin, MAX_CONSTITUTION_BYTES,
+    NewEdge, NewNode, NodeType, PragmaticVerdict, RecallRequest, Reversibility, ScipRelationship,
+    ScipSymbol, Sensitivity, SocraticExplainRequest, StageStatus, SteelmanRequest, TeachRuleError,
     TeachRuleRequest, UGateCandidateMatch, UGateRoute, calibrate_constitution_from_answers,
     calibrate_embedder_similarity, extract_canonical_unit_params, extract_stem_set,
-    jaccard_similarity, normalize_e5_anisotropic_cosine, route_ugate_against_candidates,
-    select_language_profile, split_contrastive_propositions, stamp_staged_adr_files,
+    infer_tr_or_en_iso, jaccard_similarity, normalize_e5_anisotropic_cosine,
+    route_ugate_against_candidates, select_language_profile, split_contrastive_propositions,
+    split_sentences_for_ingest, stamp_staged_adr_files,
 };
 use serde::Deserialize;
 use std::collections::{HashMap, HashSet};
@@ -569,17 +570,22 @@ fn ac_02_2_e5_normalization_units_jstem_and_outbox_inherited_sensitivity() {
     //      sensitivity in `outbox_queue` even when caller passes `Public`!
     let engine = CortexEngine::open_in_memory().expect("open in-memory engine");
     let seeded = engine
-        .human_decide(&HumanDecideRequest {
-            uid_opt: Some("DEC-REDIS-CACHE"),
-            node_type: NodeType::Decision,
-            title: "Session Cache Backend",
-            body: "Oturum belirteçleri Redis önbelleğinde 5 sn zaman aşımıyla saklanır.",
-            reversibility: Reversibility::TwoWayDoor,
-            sensitivity: Some(Sensitivity::LocalOnly),
-            namespace: "ws-ugate",
-            now_iso: "2026-11-15T12:00:00Z",
-            review_horizon_days: 180,
-        })
+        .human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some("DEC-REDIS-CACHE"),
+                node_type: NodeType::Decision,
+                title: "Session Cache Backend",
+                body: "Oturum belirteçleri Redis önbelleğinde 5 sn zaman aşımıyla saklanır.",
+                reversibility: Reversibility::TwoWayDoor,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                namespace: "ws-ugate",
+                now_iso: "2026-11-15T12:00:00Z",
+                review_horizon_days: 180,
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "ep02-test".to_string(),
+            },
+        )
         .expect("seed decision");
 
     let before_count = engine.rcu().counters().get(seeded.rowid_id);
@@ -910,22 +916,27 @@ fn ac_03_1_to_03_3_constitution_calibration_steelman_teach_rule_and_socratic() {
         ),
     ] {
         engine
-            .insert_node(&NewNode {
-                uid: uid.to_string(),
-                namespace: "exo-ns".to_string(),
-                node_type: NodeType::Decision,
-                title: title.to_string(),
-                body: "Previously attempted custom binary protocol before revoking.".to_string(),
-                reversibility: Reversibility::OneWayDoor,
-                epistemic_status: EpistemicStatus::HumanVerified,
-                stage_status: StageStatus::Deprecated,
-                sensitivity: Some(sens),
-                model_id: None,
-                valid_from: "2026-05-01T00:00:00Z".to_string(),
-                origin_trace_id: None,
-                review_horizon_days: Some(180),
-                created_at: "2026-05-01T00:00:00Z".to_string(),
-            })
+            .insert_node_attested(
+                &NewNode {
+                    uid: uid.to_string(),
+                    namespace: "exo-ns".to_string(),
+                    node_type: NodeType::Decision,
+                    title: title.to_string(),
+                    body: "Previously attempted custom binary protocol before revoking.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Deprecated,
+                    sensitivity: Some(sens),
+                    model_id: None,
+                    valid_from: "2026-05-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-05-01T00:00:00Z".to_string(),
+                },
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "ep03-test".to_string(),
+                },
+            )
             .expect("insert deprecated decision");
     }
 
@@ -1061,20 +1072,25 @@ fn ac_03_1_to_03_3_constitution_calibration_steelman_teach_rule_and_socratic() {
             .all(|h| h.uid != "RULE-NO-RAW-SQL-WEBHOOK")
     );
 
-    // 5. `human_decide` (`cortex decide`) writes `HUMAN_VERIFIED` directly without Step 0 quarantine.
+    // 5. `human_decide_attested` (`cortex decide`) writes `HUMAN_VERIFIED` directly without Step 0 quarantine.
     let direct_dec = engine
-        .human_decide(&HumanDecideRequest {
-            uid_opt: Some("DEC-OIDC-SESSION"),
-            node_type: NodeType::Decision,
-            title: "Enforce OIDC Session Tenant Binding",
-            body: "Tenant IDs are extracted strictly from verified OIDC claims.",
-            reversibility: Reversibility::OneWayDoor,
-            sensitivity: Some(Sensitivity::Shareable),
-            namespace: "exo-ns",
-            now_iso: "2026-11-15T12:30:00Z",
-            review_horizon_days: 180,
-        })
-        .expect("human_decide");
+        .human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some("DEC-OIDC-SESSION"),
+                node_type: NodeType::Decision,
+                title: "Enforce OIDC Session Tenant Binding",
+                body: "Tenant IDs are extracted strictly from verified OIDC claims.",
+                reversibility: Reversibility::OneWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                namespace: "exo-ns",
+                now_iso: "2026-11-15T12:30:00Z",
+                review_horizon_days: 180,
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "ep03-test".to_string(),
+            },
+        )
+        .expect("human_decide_attested");
     assert_eq!(direct_dec.epistemic_status, EpistemicStatus::HumanVerified);
 
     // 6. `socratic_explain` (`AC-03.3`): seed `code_db` SCIP symbol + call relationship and verify ZPD bridge!
@@ -1192,7 +1208,14 @@ fn sprint2_locked_recall_corpus_220_queries_mrr_at_5_and_zero_leakage() {
         if node.namespace != corpus.default_namespace {
             foreign_ns_uids.insert(node.uid.clone());
         }
-        engine.insert_node(node).expect("insert seed node");
+        engine
+            .insert_node_attested(
+                node,
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "eval-corpus-test".to_string(),
+                },
+            )
+            .expect("insert seed node");
     }
 
     for edge in &corpus.seed_edges {
@@ -1295,5 +1318,261 @@ fn sprint2_locked_recall_corpus_220_queries_mrr_at_5_and_zero_leakage() {
     assert!(
         mrr_at_5 >= corpus.thresholds.min_mrr_at_5,
         "MRR@5 {mrr_at_5:.4} fell below 0.80 threshold"
+    );
+}
+
+#[derive(Debug, Deserialize)]
+struct AdversarialHoldoutCorpus {
+    thresholds: AdversarialThresholds,
+    cases: Vec<AdversarialCase>,
+    unit_probes: Vec<AdversarialUnitProbe>,
+    prefilter_probes: Vec<AdversarialPrefilterProbe>,
+    e5_neural_routing_pairs: Vec<AdversarialE5RoutingPair>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdversarialThresholds {
+    min_cases: usize,
+    min_e5_routing_pairs: usize,
+    max_fp_rate: f64,
+    max_fn_rate: f64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdversarialCase {
+    id: String,
+    category: String,
+    iso_code: String,
+    expected_inferred_iso: String,
+    origin: IngestOrigin,
+    sentence: String,
+    expected_step0: PragmaticVerdict,
+    expected_polarity: ClausePolarity,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdversarialUnitProbe {
+    id: String,
+    sentence: String,
+    expected_units: Vec<ExpectedUnit>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpectedUnit {
+    base_unit: String,
+    base_value: u64,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdversarialPrefilterProbe {
+    id: String,
+    raw_block: String,
+    forbidden_substrings: Vec<String>,
+    required_sentences: Vec<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct AdversarialE5RoutingPair {
+    id: String,
+    description: String,
+    existing_lang: String,
+    existing_title: String,
+    existing_body: String,
+    incoming_lang: String,
+    incoming_text: String,
+    raw_cos: f32,
+    expected_route: String,
+}
+
+#[test]
+fn wave4_blind_adversarial_ugate_holdout_suite_and_e5_neural_routing() {
+    let corpus_path = workspace_root().join("eval/sprint4_ugate_adversarial.json");
+    let raw = fs::read_to_string(&corpus_path).expect("read eval/sprint4_ugate_adversarial.json");
+    let corpus: AdversarialHoldoutCorpus =
+        serde_json::from_str(&raw).expect("parse sprint4 adversarial holdout corpus");
+
+    assert!(
+        corpus.cases.len() >= corpus.thresholds.min_cases && corpus.cases.len() >= 60,
+        "expected >= 60 adversarial cases, got {}",
+        corpus.cases.len()
+    );
+    assert!(
+        corpus.e5_neural_routing_pairs.len() >= corpus.thresholds.min_e5_routing_pairs
+            && corpus.e5_neural_routing_pairs.len() >= 30,
+        "expected >= 30 realistic E5-small neural routing pairs, got {}",
+        corpus.e5_neural_routing_pairs.len()
+    );
+
+    let mut pos_expected = 0usize;
+    let mut neg_expected = 0usize;
+    let mut fp = 0usize;
+    let mut fn_cnt = 0usize;
+    let mut failures = Vec::new();
+
+    for c in &corpus.cases {
+        let resolved_iso = if c.iso_code == "auto" {
+            let inferred = infer_tr_or_en_iso(&c.sentence);
+            if inferred != c.expected_inferred_iso {
+                failures.push(format!(
+                    "{} ({}) ISO inference mismatch on {:?}: got {inferred}, expected {}",
+                    c.id, c.category, c.sentence, c.expected_inferred_iso
+                ));
+            }
+            inferred
+        } else {
+            c.iso_code.as_str()
+        };
+
+        let profile = select_language_profile(resolved_iso);
+        let actual_step0 = profile.step0_pragmatic(&c.sentence, c.origin);
+
+        if c.expected_step0 == PragmaticVerdict::PassToUGate {
+            pos_expected += 1;
+            if actual_step0 != PragmaticVerdict::PassToUGate {
+                fn_cnt += 1;
+                failures.push(format!(
+                    "{} ({}) Step 0 FN on {:?}: got {actual_step0:?}, expected PassToUGate",
+                    c.id, c.category, c.sentence
+                ));
+            }
+        } else {
+            neg_expected += 1;
+            if actual_step0 != c.expected_step0 {
+                fp += 1;
+                failures.push(format!(
+                    "{} ({}) Step 0 FP on {:?}: got {actual_step0:?}, expected {:?}",
+                    c.id, c.category, c.sentence, c.expected_step0
+                ));
+            }
+        }
+
+        let actual_pol = profile.extract_main_clause_polarity(&c.sentence);
+        if actual_pol != c.expected_polarity {
+            failures.push(format!(
+                "{} ({}) polarity mismatch on {:?}: got {actual_pol:?}, expected {:?}",
+                c.id, c.category, c.sentence, c.expected_polarity
+            ));
+        }
+
+        // Verify domain-signal acceptance for unseen EN/TR rules from #94.
+        if c.id == "ADV-048" || c.id == "ADV-058" {
+            let route = route_ugate_against_candidates(&c.sentence, resolved_iso, c.origin, &[]);
+            if matches!(route, UGateRoute::DropNoise) {
+                failures.push(format!(
+                    "{} unexpectedly dropped as DropNoise: {:?}",
+                    c.id, c.sentence
+                ));
+            }
+        }
+    }
+
+    for up in &corpus.unit_probes {
+        let actual: Vec<CanonicalUnitParam> = extract_canonical_unit_params(&up.sentence);
+        let expected: Vec<(String, u64)> = up
+            .expected_units
+            .iter()
+            .map(|u| (u.base_unit.clone(), u.base_value))
+            .collect();
+        let actual_pairs: Vec<(String, u64)> = actual
+            .iter()
+            .map(|u| (u.base_unit.to_string(), u.base_value))
+            .collect();
+        if actual_pairs != expected {
+            failures.push(format!(
+                "{} unit mismatch on {:?}: got {actual_pairs:?}, expected {expected:?}",
+                up.id, up.sentence
+            ));
+        }
+    }
+
+    for pf in &corpus.prefilter_probes {
+        let sentences = split_sentences_for_ingest(&pf.raw_block);
+        for forbid in &pf.forbidden_substrings {
+            if sentences.iter().any(|s| s.contains(forbid)) {
+                failures.push(format!(
+                    "{} leaked forbidden span {:?} in {:?}",
+                    pf.id, forbid, sentences
+                ));
+            }
+        }
+        for req in &pf.required_sentences {
+            if !sentences.iter().any(|s| s == req) {
+                failures.push(format!(
+                    "{} missing required sentence {:?} in {:?}",
+                    pf.id, req, sentences
+                ));
+            }
+        }
+    }
+
+    for pair in &corpus.e5_neural_routing_pairs {
+        assert!(
+            (0.78..=0.93).contains(&pair.raw_cos),
+            "{} raw_cos {} outside realistic E5-small [0.78, 0.93]",
+            pair.id,
+            pair.raw_cos
+        );
+        let s_hat = normalize_e5_anisotropic_cosine(pair.raw_cos);
+        let cand = UGateCandidateMatch {
+            uid: format!("E5-CAND-{}", pair.id),
+            rowid_id: 1,
+            title: pair.existing_title.clone(),
+            body: pair.existing_body.clone(),
+            iso_code: pair.existing_lang.clone(),
+            sensitivity: Sensitivity::Shareable,
+            s_hat_cos: s_hat,
+        };
+        let route = route_ugate_against_candidates(
+            &pair.incoming_text,
+            &pair.incoming_lang,
+            IngestOrigin::AutoIngestHook,
+            &[cand],
+        );
+        let actual_tag = match route {
+            UGateRoute::ReinforceOnly { .. } => "REINFORCE_ONLY",
+            UGateRoute::MutationQueue { .. } => "MUTATION_QUEUE",
+            UGateRoute::NoveltyQueue { .. } => "NOVELTY_QUEUE",
+            UGateRoute::QuarantineProvisional { .. } => "QUARANTINE_PROVISIONAL",
+            UGateRoute::DropTentative => "DROP_TENTATIVE",
+            UGateRoute::DropNoise => "DROP_NOISE",
+        };
+        if actual_tag != pair.expected_route {
+            failures.push(format!(
+                "{} ({}) E5 routing mismatch (raw_cos={:.3}, s_hat={:.3}): got {actual_tag} ({route:?}), expected {}",
+                pair.id, pair.description, pair.raw_cos, s_hat, pair.expected_route
+            ));
+        }
+    }
+
+    let fp_rate = fp as f64 / neg_expected.max(1) as f64;
+    let fn_rate = fn_cnt as f64 / pos_expected.max(1) as f64;
+    println!(
+        "[Wave 4 Adversarial U-Gate Holdout] cases={}, unit_probes={}, prefilter_probes={}, e5_pairs={}, FP={:.2}%, FN={:.2}%, failures={}",
+        corpus.cases.len(),
+        corpus.unit_probes.len(),
+        corpus.prefilter_probes.len(),
+        corpus.e5_neural_routing_pairs.len(),
+        fp_rate * 100.0,
+        fn_rate * 100.0,
+        failures.len()
+    );
+
+    assert!(
+        fp_rate <= corpus.thresholds.max_fp_rate,
+        "Adversarial FP rate {:.2}% > {:.2}%: {failures:#?}",
+        fp_rate * 100.0,
+        corpus.thresholds.max_fp_rate * 100.0
+    );
+    assert!(
+        fn_rate <= corpus.thresholds.max_fn_rate,
+        "Adversarial FN rate {:.2}% > {:.2}%: {failures:#?}",
+        fn_rate * 100.0,
+        corpus.thresholds.max_fn_rate * 100.0
+    );
+    assert!(
+        failures.is_empty(),
+        "Wave 4 blind adversarial holdout had {} failure(s):\n{}",
+        failures.len(),
+        failures.join("\n")
     );
 }

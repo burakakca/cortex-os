@@ -260,9 +260,9 @@ fn ac_01_1_fairseq_token_id_parity_520_tr_en_sentences() {
     assert!(
         matches!(
             prof,
-            "multilingual-e5-small-v1-f16"
-                | "multilingual-e5-small-v1-ort-qint8"
-                | "multilingual-e5-small-v1-tract-qint8-opset14"
+            cortex_core::MODEL_ID_CANDLE_F16
+                | cortex_core::MODEL_ID_ORT_QINT8
+                | cortex_core::MODEL_ID_TRACT_QINT8
         ),
         "unexpected active_quant_profile_id: {prof}"
     );
@@ -404,28 +404,37 @@ fn make_test_node(
 fn ac_01_2_fts5_hazard_queries_and_bola_namespace_isolation() {
     let engine = CortexEngine::open_in_memory().expect("open in-memory engine");
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "ep01-test".to_string(),
+    };
     engine
-        .insert_node(&make_test_node(
-            "DEC-ALPHA-1",
-            "ns_alpha",
-            "In-process ast-grep-core & std::io::Error handling",
-            "Structured logging rules for C++ and Rust services.",
-            EpistemicStatus::HumanVerified,
-            Some(Sensitivity::Public),
-            "2026-11-15T10:00:00Z",
-        ))
+        .insert_node_attested(
+            &make_test_node(
+                "DEC-ALPHA-1",
+                "ns_alpha",
+                "In-process ast-grep-core & std::io::Error handling",
+                "Structured logging rules for C++ and Rust services.",
+                EpistemicStatus::HumanVerified,
+                Some(Sensitivity::Public),
+                "2026-11-15T10:00:00Z",
+            ),
+            &test_att,
+        )
         .unwrap();
 
     engine
-        .insert_node(&make_test_node(
-            "DEC-STRIPE-SECRET",
-            "ns_stripe",
-            "Stripe webhook signature verification",
-            "stripe live webhook secrets and logging redaction rules.",
-            EpistemicStatus::HumanVerified,
-            Some(Sensitivity::Public),
-            "2026-11-15T10:00:01Z",
-        ))
+        .insert_node_attested(
+            &make_test_node(
+                "DEC-STRIPE-SECRET",
+                "ns_stripe",
+                "Stripe webhook signature verification",
+                "stripe live webhook secrets and logging redaction rules.",
+                EpistemicStatus::HumanVerified,
+                Some(Sensitivity::Public),
+                "2026-11-15T10:00:01Z",
+            ),
+            &test_att,
+        )
         .unwrap();
 
     let conn = engine.cortex_pool().acquire().unwrap();
@@ -522,15 +531,20 @@ fn ac_01_3_default_local_only_and_provisional_quarantine_and_promote_teach_rule(
 
     // Omit sensitivity (`None`) -> SQLite DEFAULT 'local_only'
     let default_node = engine
-        .insert_node(&make_test_node(
-            "RULE-DEFAULT-SENS",
-            "ns_core",
-            "Parameterized SQL queries",
-            "All payment queries must bind parameters strictly.",
-            EpistemicStatus::HumanVerified,
-            None,
-            "2026-11-15T10:00:00Z",
-        ))
+        .insert_node_attested(
+            &make_test_node(
+                "RULE-DEFAULT-SENS",
+                "ns_core",
+                "Parameterized SQL queries",
+                "All payment queries must bind parameters strictly.",
+                EpistemicStatus::HumanVerified,
+                None,
+                "2026-11-15T10:00:00Z",
+            ),
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "ep01-test".to_string(),
+            },
+        )
         .unwrap();
     assert_eq!(default_node.sensitivity, Sensitivity::LocalOnly);
 
@@ -645,28 +659,37 @@ fn ac_01_3_default_local_only_and_provisional_quarantine_and_promote_teach_rule(
 fn ac_01_3_orthogonal_4_block_hitl_guard_monotonic_time_and_no_physical_delete() {
     let engine = CortexEngine::open_in_memory().unwrap();
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "ep01-test".to_string(),
+    };
     let hv = engine
-        .insert_node(&make_test_node(
-            "NODE-HV-1",
-            "ns_sec",
-            "Verified Auth Rule",
-            "Tenant ID must come from verified session token.",
-            EpistemicStatus::HumanVerified,
-            Some(Sensitivity::LocalOnly),
-            "2026-11-15T10:00:00Z",
-        ))
+        .insert_node_attested(
+            &make_test_node(
+                "NODE-HV-1",
+                "ns_sec",
+                "Verified Auth Rule",
+                "Tenant ID must come from verified session token.",
+                EpistemicStatus::HumanVerified,
+                Some(Sensitivity::LocalOnly),
+                "2026-11-15T10:00:00Z",
+            ),
+            &test_att,
+        )
         .unwrap();
 
     let ax = engine
-        .insert_node(&make_test_node(
-            "AXIOM-CONST-1",
-            "ns_sec",
-            "AX-001 Zero Raw SQL",
-            "Raw SQL concatenation at auth boundary is strictly forbidden.",
-            EpistemicStatus::Constitutional,
-            Some(Sensitivity::Shareable),
-            "2026-11-15T10:00:00Z",
-        ))
+        .insert_node_attested(
+            &make_test_node(
+                "AXIOM-CONST-1",
+                "ns_sec",
+                "AX-001 Zero Raw SQL",
+                "Raw SQL concatenation at auth boundary is strictly forbidden.",
+                EpistemicStatus::Constitutional,
+                Some(Sensitivity::Shareable),
+                "2026-11-15T10:00:00Z",
+            ),
+            &test_att,
+        )
         .unwrap();
 
     let edge = engine
@@ -878,17 +901,23 @@ fn ac_01_3_concurrent_compaction_and_deprecate_zero_leakage_stress() {
         CortexEngine::open(&cortex_db, None, None, None, 8).expect("open file-backed engine"),
     );
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "ep01-stress".to_string(),
+    };
     for i in 0..80 {
         engine
-            .insert_node(&make_test_node(
-                &format!("STRESS-NODE-{i:03}"),
-                "ns_stress",
-                &format!("Distributed idempotency rule {i}"),
-                "Payment and auth mutations require idempotency key and strict timeout.",
-                EpistemicStatus::HumanVerified,
-                Some(Sensitivity::Public),
-                "2026-11-15T10:00:00Z",
-            ))
+            .insert_node_attested(
+                &make_test_node(
+                    &format!("STRESS-NODE-{i:03}"),
+                    "ns_stress",
+                    &format!("Distributed idempotency rule {i}"),
+                    "Payment and auth mutations require idempotency key and strict timeout.",
+                    EpistemicStatus::HumanVerified,
+                    Some(Sensitivity::Public),
+                    "2026-11-15T10:00:00Z",
+                ),
+                &test_att,
+            )
             .unwrap();
     }
     engine.compact().unwrap();
@@ -899,6 +928,7 @@ fn ac_01_3_concurrent_compaction_and_deprecate_zero_leakage_stress() {
     {
         let eng_mid = Arc::clone(&engine);
         let conn = engine.cortex_pool().acquire().unwrap();
+        let mid_att = test_att.clone();
         engine
             .rcu()
             .compact_with_hook(Some(&conn), move || {
@@ -914,15 +944,18 @@ fn ac_01_3_concurrent_compaction_and_deprecate_zero_leakage_stress() {
                         .unwrap();
                 }
                 eng_mid
-                    .insert_node(&make_test_node(
-                        "POST-CUT-NEW-1",
-                        "ns_stress",
-                        "Post-cut fresh idempotency axiom",
-                        "Payment and auth mutations require post-cut idempotency token.",
-                        EpistemicStatus::HumanVerified,
-                        Some(Sensitivity::Public),
-                        "2026-11-15T10:05:59Z",
-                    ))
+                    .insert_node_attested(
+                        &make_test_node(
+                            "POST-CUT-NEW-1",
+                            "ns_stress",
+                            "Post-cut fresh idempotency axiom",
+                            "Payment and auth mutations require post-cut idempotency token.",
+                            EpistemicStatus::HumanVerified,
+                            Some(Sensitivity::Public),
+                            "2026-11-15T10:05:59Z",
+                        ),
+                        &mid_att,
+                    )
                     .unwrap();
             })
             .unwrap();
@@ -1008,15 +1041,18 @@ fn ac_01_3_concurrent_compaction_and_deprecate_zero_leakage_stress() {
         deprecated_completed.write().unwrap().insert(uid);
         if i % 5 == 0 {
             engine
-                .insert_node(&make_test_node(
-                    &format!("CONC-LIVE-{i}"),
-                    "ns_stress",
-                    "Live concurrent rule",
-                    "Idempotency payment auth rule added concurrently.",
-                    EpistemicStatus::HumanVerified,
-                    Some(Sensitivity::Public),
-                    "2026-11-15T10:11:00Z",
-                ))
+                .insert_node_attested(
+                    &make_test_node(
+                        &format!("CONC-LIVE-{i}"),
+                        "ns_stress",
+                        "Live concurrent rule",
+                        "Idempotency payment auth rule added concurrently.",
+                        EpistemicStatus::HumanVerified,
+                        Some(Sensitivity::Public),
+                        "2026-11-15T10:11:00Z",
+                    ),
+                    &test_att,
+                )
                 .unwrap();
         }
     }
@@ -1066,27 +1102,36 @@ fn ac_01_3_paged_atomic_counter_and_sigkill_same_ms_wal_seq_recovery() {
         assert_eq!(flushed, 2);
         drop(conn);
 
+        let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+            reviewer_id: "ep01-wal".to_string(),
+        };
         engine
-            .insert_node(&make_test_node(
-                "SNAP-BASE-1",
-                "ns_wal",
-                "Base snapshot rule",
-                "Persisted before SIGKILL.",
-                EpistemicStatus::HumanVerified,
-                Some(Sensitivity::Public),
-                "2026-11-15T11:00:00.000Z",
-            ))
+            .insert_node_attested(
+                &make_test_node(
+                    "SNAP-BASE-1",
+                    "ns_wal",
+                    "Base snapshot rule",
+                    "Persisted before SIGKILL.",
+                    EpistemicStatus::HumanVerified,
+                    Some(Sensitivity::Public),
+                    "2026-11-15T11:00:00.000Z",
+                ),
+                &test_att,
+            )
             .unwrap();
         engine
-            .insert_node(&make_test_node(
-                "SNAP-TO-DEPRECATE",
-                "ns_wal",
-                "Old rule to deprecate after snapshot",
-                "Will be deprecated in WAL after snapshot.bin cut.",
-                EpistemicStatus::HumanVerified,
-                Some(Sensitivity::Public),
-                "2026-11-15T11:00:00.000Z",
-            ))
+            .insert_node_attested(
+                &make_test_node(
+                    "SNAP-TO-DEPRECATE",
+                    "ns_wal",
+                    "Old rule to deprecate after snapshot",
+                    "Will be deprecated in WAL after snapshot.bin cut.",
+                    EpistemicStatus::HumanVerified,
+                    Some(Sensitivity::Public),
+                    "2026-11-15T11:00:00.000Z",
+                ),
+                &test_att,
+            )
             .unwrap();
         engine.compact().unwrap();
         engine.persist_snapshot().unwrap();
@@ -1096,15 +1141,18 @@ fn ac_01_3_paged_atomic_counter_and_sigkill_same_ms_wal_seq_recovery() {
         let same_ms = "2026-11-15T11:05:00.777Z";
         for k in 0..8 {
             engine
-                .insert_node(&make_test_node(
-                    &format!("SAME-MS-NODE-{k}"),
-                    "ns_wal",
-                    &format!("Same-millisecond decision #{k}"),
-                    "Zero-data-loss global wal_seq forward replay verification.",
-                    EpistemicStatus::HumanVerified,
-                    Some(Sensitivity::Public),
-                    same_ms,
-                ))
+                .insert_node_attested(
+                    &make_test_node(
+                        &format!("SAME-MS-NODE-{k}"),
+                        "ns_wal",
+                        &format!("Same-millisecond decision #{k}"),
+                        "Zero-data-loss global wal_seq forward replay verification.",
+                        EpistemicStatus::HumanVerified,
+                        Some(Sensitivity::Public),
+                        same_ms,
+                    ),
+                    &test_att,
+                )
                 .unwrap();
         }
         for k in 0..4 {
@@ -1170,7 +1218,11 @@ fn ac_01_3_paged_atomic_counter_and_sigkill_same_ms_wal_seq_recovery() {
     tampered[last_idx] ^= 0x55;
     let tampered_path = tmp.path().join("snapshot.tampered.bin");
     fs::write(&tampered_path, &tampered).unwrap();
-    let mac_res = read_verified_snapshot(&tampered_path, &key_bytes, active_quant_profile_id());
+    let mac_res = read_verified_snapshot(
+        &tampered_path,
+        &key_bytes,
+        cortex_core::MODEL_ID_DETERMINISTIC,
+    );
     assert!(mac_res.is_err(), "tampered snapshot.bin must fail keyed BLAKE3 MAC");
 }
 
@@ -1430,29 +1482,38 @@ fn ac_01_4_fail_closed_egress_hello_worktree_token_xml_and_p95_latency() {
     )
     .unwrap();
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "ep01-recall".to_string(),
+    };
     engine
-        .insert_node(&make_test_node(
-            "DEC-LOCAL-SECRET",
-            "ns_prod",
-            "Internal KMS key rotation schedule",
-            "Strictly local secret schedule <tag> & \"quotes\" 'apos'.",
-            EpistemicStatus::HumanVerified,
-            Some(Sensitivity::LocalOnly),
-            "2026-01-01T00:00:00Z",
-        ))
+        .insert_node_attested(
+            &make_test_node(
+                "DEC-LOCAL-SECRET",
+                "ns_prod",
+                "Internal KMS key rotation schedule",
+                "Strictly local secret schedule <tag> & \"quotes\" 'apos'.",
+                EpistemicStatus::HumanVerified,
+                Some(Sensitivity::LocalOnly),
+                "2026-01-01T00:00:00Z",
+            ),
+            &test_att,
+        )
         .unwrap();
 
     for idx in 0..40 {
         engine
-            .insert_node(&make_test_node(
-                &format!("DEC-SHARE-{idx:02}"),
-                "ns_prod",
-                &format!("SQL & Auth Guard Rule #{idx} <xml> \"attr\" 'single'"),
-                "All route handlers must call verifySession before executing bound SQL statements.",
-                EpistemicStatus::HumanVerified,
-                Some(Sensitivity::Shareable),
-                "2026-01-01T00:00:00Z",
-            ))
+            .insert_node_attested(
+                &make_test_node(
+                    &format!("DEC-SHARE-{idx:02}"),
+                    "ns_prod",
+                    &format!("SQL & Auth Guard Rule #{idx} <xml> \"attr\" 'single'"),
+                    "All route handlers must call verifySession before executing bound SQL statements.",
+                    EpistemicStatus::HumanVerified,
+                    Some(Sensitivity::Shareable),
+                    "2026-01-01T00:00:00Z",
+                ),
+                &test_att,
+            )
             .unwrap();
     }
     engine

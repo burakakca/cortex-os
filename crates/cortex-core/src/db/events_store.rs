@@ -7,14 +7,12 @@
 
 #![forbid(unsafe_code)]
 
-use crate::audit_ledger::{
-    AuditLedgerEntry, GENESIS_AUDIT_HASH, compute_audit_entry_hash,
-};
+use crate::audit_ledger::{AuditLedgerEntry, AuditLedgerInput, AuditLedgerStore};
 use crate::db::apply_connection_init_hook;
-use crate::grants::{
-    ActiveGrant, GrantCapability, GrantDuration, GrantStatus, GrantTarget, GrantTier,
-};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
+use crate::grants::{ActiveGrant, GrantTier};
+#[cfg(any(test, feature = "test-support"))]
+use crate::grants::{GrantCapability, GrantDuration, GrantStatus, GrantTarget};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead, BufReader, Write};
@@ -22,6 +20,7 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Default retention window (`90` days) for `gc_older_than_days`.
 pub const DEFAULT_EVENTS_RETENTION_DAYS: u32 = 90;
@@ -186,6 +185,12 @@ impl EventsStore {
 
     /// Open a persistent `events.sqlite` database in WAL + `INCREMENTAL` auto-vacuum mode.
     pub fn open(path: &Path) -> rusqlite::Result<Self> {
+        crate::rule_packs::verify_no_symlink_chain(path).map_err(|msg| {
+            rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                msg,
+            )))
+        })?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -268,6 +273,7 @@ impl EventsStore {
         Ok(n > 0)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_governance_event(&self, ev: &GovernanceEventRecord) -> rusqlite::Result<bool> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -276,6 +282,7 @@ impl EventsStore {
         Ok(inserted)
     }
 
+    #[cfg(any(test, feature = "test-support"))]
     pub fn record_token_usage_event(&self, ev: &TokenUsageEventRecord) -> rusqlite::Result<bool> {
         let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -298,8 +305,24 @@ impl EventsStore {
         }
 
         let seq = DRAIN_SEQ.fetch_add(1, Ordering::Relaxed);
-        let drain_path =
-            queue_path.with_extension(format!("draining.{}.{seq}", std::process::id()));
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let drain_name = format!(
+            "{}.draining.{}.{}.{}",
+            queue_path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("events.queue.jsonl"),
+            std::process::id(),
+            now_ns,
+            seq,
+        );
+        let drain_path = queue_path
+            .parent()
+            .map(|p| p.join(&drain_name))
+            .unwrap_or_else(|| PathBuf::from(&drain_name));
         match fs::rename(queue_path, &drain_path) {
             Ok(()) => {}
             Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
@@ -310,6 +333,10 @@ impl EventsStore {
             .read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
             .open(&drain_path)?;
+        if !file.metadata()?.file_type().is_file() {
+            let _ = fs::remove_file(&drain_path);
+            anyhow::bail!("events JSONL drain target is not a regular file");
+        }
         let reader = BufReader::new(file);
         let mut parsed_items = Vec::new();
         for line_res in reader.lines() {
@@ -344,6 +371,7 @@ impl EventsStore {
     }
 
     /// Aggregate token usage & governance denial telemetry over the last `days` (`>= 1`).
+    #[cfg(any(test, feature = "test-support"))]
     pub fn query_token_stats(&self, days: u32) -> rusqlite::Result<TokenStatsSummary> {
         let effective_days = days.max(1);
         let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
@@ -358,6 +386,7 @@ impl EventsStore {
     }
 
     /// Deterministic cutoff variant of [`Self::query_token_stats`] for exact-timestamp queries.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn query_token_stats_since(
         &self,
         cutoff_iso: &str,
@@ -493,7 +522,12 @@ impl EventsStore {
                 ?15, ?16, ?17, ?18
             )
             ON CONFLICT(grant_id) DO UPDATE SET
+                duration_json = excluded.duration_json,
                 status = excluded.status,
+                reason = excluded.reason,
+                approved_by = excluded.approved_by,
+                expires_at = excluded.expires_at,
+                expires_at_unix = excluded.expires_at_unix,
                 consumed_at = excluded.consumed_at,
                 revoked_at = excluded.revoked_at,
                 use_count = excluded.use_count,
@@ -525,6 +559,7 @@ impl EventsStore {
 
     /// List grants stored in `events.sqlite::access_grants`, optionally filtered by `workspace_ns`
     /// and active-only vs all statuses.
+    #[cfg(any(test, feature = "test-support"))]
     pub fn list_access_grants(
         &self,
         workspace_ns: Option<&str>,
@@ -691,7 +726,8 @@ impl EventsStore {
     }
 
     /// Append a `GRANT_*` or `BREAK_GLASS_GRANT_*` hash-chained record into `audit_ledger`
-    /// inside the same `events.sqlite` database (`TransactionBehavior::Immediate`).
+    /// routed through [`AuditLedgerStore::append_entry`] (enforcing NUL-byte validation,
+    /// full ancestor symlink verification, and unbroken `BLAKE3` hash-chain linkage, `M7`).
     #[allow(clippy::too_many_arguments)]
     pub fn record_grant_audit_entry(
         &self,
@@ -703,62 +739,22 @@ impl EventsStore {
         detail_json: &str,
         created_at: &str,
     ) -> rusqlite::Result<AuditLedgerEntry> {
-        let clean_detail = if detail_json.trim().is_empty() {
-            "{}"
-        } else {
-            detail_json
-        };
-        let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = guard.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let prev_hash: String = tx
-            .query_row(
-                "SELECT entry_hash FROM audit_ledger ORDER BY seq DESC LIMIT 1",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?
-            .unwrap_or_else(|| GENESIS_AUDIT_HASH.to_string());
-        let entry_hash = compute_audit_entry_hash(
-            &prev_hash,
-            entry_id,
-            actor,
-            action,
-            grant_id,
-            workspace_ns,
-            clean_detail,
-            created_at,
-        );
-        tx.execute(
-            "INSERT INTO audit_ledger (
-                entry_id, actor, action, target_uid, namespace,
-                detail_json, prev_hash, entry_hash, created_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-            params![
-                entry_id,
-                actor,
-                action,
-                grant_id,
-                workspace_ns,
-                clean_detail,
-                prev_hash,
-                entry_hash,
-                created_at,
-            ],
-        )?;
-        let seq = tx.last_insert_rowid();
-        tx.commit()?;
-        Ok(AuditLedgerEntry {
-            seq,
+        let input = AuditLedgerInput {
             entry_id: entry_id.to_string(),
             actor: actor.to_string(),
             action: action.to_string(),
             target_uid: grant_id.map(ToOwned::to_owned),
             namespace: workspace_ns.to_string(),
-            detail_json: clean_detail.to_string(),
-            prev_hash,
-            entry_hash,
+            detail_json: detail_json.to_string(),
             created_at: created_at.to_string(),
-        })
+        };
+        if let Some(ref db_path) = self.path_opt {
+            let ledger = AuditLedgerStore::open(db_path)?;
+            ledger.append_entry(&input)
+        } else {
+            let mut guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            crate::audit_ledger::append_entry_on_conn(&mut guard, &input)
+        }
     }
 }
 
@@ -942,6 +938,188 @@ mod tests {
         let report = ledger.verify_chain().expect("verify chain");
         assert!(report.ok, "audit chain must verify: {report:?}");
         assert_eq!(report.total_entries, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m7_upsert_access_grant_updates_duration_approved_by_mac_and_routes_audit_through_ledger() {
+        use crate::grants::{compute_grant_mac, verify_grant_mac};
+
+        let dir = std::env::temp_dir().join(format!("cx_ev_m7_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("events.sqlite");
+
+        let store = EventsStore::open(&db_path).expect("open events.sqlite");
+        let mac_key = [0x5Au8; 32];
+        let mut grant = ActiveGrant {
+            grant_id: "GRT-M7-STAND-1".to_string(),
+            request_id: Some("GRQ-M7-1".to_string()),
+            workspace_ns: "ws:m7test".to_string(),
+            tier: GrantTier::Tier2Grantable,
+            capability: GrantCapability::FsWrite,
+            target: GrantTarget::Path {
+                canonical_path: "/tmp/m7-target".to_string(),
+                recursive: false,
+                anchor_ancestor: None,
+                rel_tail: None,
+            },
+            duration: GrantDuration::Standing {
+                review_horizon_days: 30,
+                next_review_at: "2026-12-26T00:00:00Z".to_string(),
+                last_confirmed_at: "2026-11-26T00:00:00Z".to_string(),
+            },
+            status: GrantStatus::Active,
+            reason: "Initial standing grant".to_string(),
+            approved_by: "alice_tty".to_string(),
+            created_at: "2026-11-26T00:00:00Z".to_string(),
+            created_at_unix: 1_795_564_800,
+            expires_at: Some("2026-12-26T00:00:00Z".to_string()),
+            expires_at_unix: Some(1_798_156_800),
+            consumed_at: None,
+            revoked_at: None,
+            use_count: 0,
+            mac_hex: String::new(),
+        };
+        grant.mac_hex = compute_grant_mac(&mac_key, &grant);
+        store.upsert_access_grant(&grant).expect("initial upsert");
+
+        // Simulate `grant review`: update `duration`, `approved_by`, `expires_at`, `reason`, and `mac_hex`!
+        grant.duration = GrantDuration::Standing {
+            review_horizon_days: 60,
+            next_review_at: "2027-01-25T00:00:00Z".to_string(),
+            last_confirmed_at: "2026-11-26T12:00:00Z".to_string(),
+        };
+        grant.approved_by = "bob_reviewer_tty".to_string();
+        grant.reason = "Reviewed and renewed standing grant".to_string();
+        grant.expires_at = Some("2027-01-25T00:00:00Z".to_string());
+        grant.expires_at_unix = Some(1_800_748_800);
+        grant.mac_hex = compute_grant_mac(&mac_key, &grant);
+        store.upsert_access_grant(&grant).expect("conflict update on grant review");
+
+        let fetched = store
+            .list_access_grants(Some("ws:m7test"), true)
+            .expect("list grants");
+        assert_eq!(fetched.len(), 1);
+        assert_eq!(fetched[0].duration, grant.duration, "ON CONFLICT must update duration_json");
+        assert_eq!(fetched[0].approved_by, "bob_reviewer_tty", "ON CONFLICT must update approved_by");
+        assert_eq!(fetched[0].expires_at.as_deref(), Some("2027-01-25T00:00:00Z"));
+        assert_eq!(fetched[0].expires_at_unix, Some(1_800_748_800));
+        assert_eq!(fetched[0].reason, "Reviewed and renewed standing grant");
+        assert!(
+            verify_grant_mac(&mac_key, &fetched[0]),
+            "MAC must remain consistent with persisted grant columns after ON CONFLICT review update"
+        );
+
+        // `record_grant_audit_entry` routed through `AuditLedgerStore::append_entry` MUST reject
+        // NUL bytes and empty required fields (both file-backed and in-memory)!
+        let nul_err = store
+            .record_grant_audit_entry(
+                "AUD-NUL-1",
+                "alice\0evil",
+                "GRANT_REVIEWED",
+                Some(&grant.grant_id),
+                &grant.workspace_ns,
+                "{}",
+                "2026-11-26T12:00:00Z",
+            )
+            .expect_err("NUL byte in audit actor must be rejected")
+            .to_string();
+        assert!(nul_err.contains("NUL"), "{nul_err}");
+
+        let mem_store = EventsStore::open_in_memory().expect("mem store");
+        let mem_nul_err = mem_store
+            .record_grant_audit_entry(
+                "AUD-MEM-NUL",
+                "alice",
+                "GRANT_REVIEWED",
+                Some("GRT\0BAD"),
+                "ws:mem",
+                "{}",
+                "2026-11-26T12:00:00Z",
+            )
+            .expect_err("in-memory store must also enforce AuditLedgerStore NUL validation")
+            .to_string();
+        assert!(mem_nul_err.contains("NUL"), "{mem_nul_err}");
+
+        // Interleaved writes via `EventsStore::record_grant_audit_entry` and `AuditLedgerStore::append_entry`
+        // preserve unbroken `BLAKE3` hash-chain continuity.
+        let e1 = store
+            .record_grant_audit_entry(
+                "AUD-CHAIN-1",
+                "bob_reviewer_tty",
+                "GRANT_REVIEWED",
+                Some(&grant.grant_id),
+                &grant.workspace_ns,
+                r#"{"review_horizon_days":60}"#,
+                "2026-11-26T12:00:00Z",
+            )
+            .expect("record grant audit 1");
+        let ledger = AuditLedgerStore::open(&db_path).expect("open ledger");
+        let e2 = ledger
+            .append_entry(&AuditLedgerInput {
+                entry_id: "AUD-CHAIN-2".into(),
+                actor: "system".into(),
+                action: "ADR_VETO_REVOKED".into(),
+                target_uid: Some("ADR-001".into()),
+                namespace: grant.workspace_ns.clone(),
+                detail_json: "{}".into(),
+                created_at: "2026-11-26T12:01:00Z".into(),
+            })
+            .expect("append direct 2");
+        assert_eq!(e2.prev_hash, e1.entry_hash);
+        let verify = ledger.verify_chain().expect("verify chain");
+        assert!(verify.ok, "interleaved audit ledger chain must verify: {verify:?}");
+        assert_eq!(verify.total_entries, 2);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m14_atomic_rename_jsonl_drain_is_race_free_under_concurrent_drainers() {
+        let dir = std::env::temp_dir().join(format!("cx_ev_drain_race_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let db_path = dir.join("events.sqlite");
+        let q_path = dir.join("events.queue.jsonl");
+
+        let store = std::sync::Arc::new(EventsStore::open(&db_path).expect("open store"));
+        for i in 0..80usize {
+            append_event_jsonl_line(
+                &q_path,
+                &QueuedEventEnvelope::Governance(GovernanceEventRecord {
+                    event_id: format!("EV-RACE-{i:03}"),
+                    namespace: "ws:race".to_string(),
+                    harness: "agy".to_string(),
+                    event_kind: "pre_tool_use".to_string(),
+                    decision: "allow".to_string(),
+                    exit_code: 0,
+                    rule_or_uid: None,
+                    detail_json: "{}".to_string(),
+                    created_at: "2099-01-02T00:00:00Z".to_string(),
+                }),
+            )
+            .expect("append");
+        }
+
+        // Spawn 4 concurrent drainers racing on the same spool file; atomic rename guarantees
+        // exactly one winner drains the batch cleanly with zero errors and zero leftover .draining files.
+        let mut handles = Vec::new();
+        for _ in 0..4 {
+            let st = std::sync::Arc::clone(&store);
+            let qp = q_path.clone();
+            handles.push(std::thread::spawn(move || st.ingest_jsonl_queue(&qp).expect("drain")));
+        }
+        let total_ingested: usize = handles.into_iter().map(|h| h.join().unwrap()).sum();
+        assert_eq!(total_ingested, 80, "all 80 queued events must be ingested exactly once");
+
+        let leftovers: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .filter(|e| e.file_name().to_string_lossy().contains(".draining."))
+            .collect();
+        assert!(leftovers.is_empty(), "zero stale .draining files may remain");
 
         let _ = fs::remove_dir_all(&dir);
     }

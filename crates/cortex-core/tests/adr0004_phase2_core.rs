@@ -1116,7 +1116,7 @@ fn p2_verifier_regressions_degenerate_globs_supersedes_digest_and_vetoed_md_sync
             ("ADR-OLD-V1", "Old Verified Architecture"),
             ("ADR-EXIST-V2", "Existing Verified Architecture"),
         ] {
-            let rec = db::insert_node(
+            let rec = db::insert_node_attested(
                 &conn,
                 &cortex_core::NewNode {
                     uid: uid.to_string(),
@@ -1133,6 +1133,9 @@ fn p2_verifier_regressions_degenerate_globs_supersedes_digest_and_vetoed_md_sync
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: "2026-11-26T10:00:00Z".to_string(),
+                },
+                &cortex_core::ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "adr0004-test".to_string(),
                 },
             )
             .expect("insert existing");
@@ -1278,7 +1281,7 @@ fn p2_md_sync_blocks_cross_domain_supersedes_by_ui_only_and_allows_cosigned_secu
     // Seed verified `ADR-AUTH-OLD` scoped to `crates/auth/**` with `risk_tags: ["security"]`.
     {
         let conn = pool.acquire().expect("conn");
-        let rec = db::insert_node(
+        let rec = db::insert_node_attested(
             &conn,
             &cortex_core::NewNode {
                 uid: "ADR-AUTH-OLD".to_string(),
@@ -1295,6 +1298,9 @@ fn p2_md_sync_blocks_cross_domain_supersedes_by_ui_only_and_allows_cosigned_secu
                 origin_trace_id: None,
                 review_horizon_days: Some(180),
                 created_at: "2026-11-26T10:00:00Z".to_string(),
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "adr0004-test".to_string(),
             },
         )
         .expect("insert auth old");
@@ -1392,4 +1398,185 @@ fn p2_md_sync_blocks_cross_domain_supersedes_by_ui_only_and_allows_cosigned_secu
         assert_eq!(edges[0].dst_uid, "ADR-AUTH-OLD");
         assert_eq!(edges[0].relation, EdgeRelation::Supersedes);
     }
+}
+
+#[test]
+fn p2_h8_md_sync_atomic_downgrade_on_veto_revocation_and_tamper_with_real_sshsig() {
+    let tmp = TempDirGuard::new("h8_atomic_downgrade");
+    let (priv_sec, pub_sec) = gen_ephemeral_ed25519(tmp.path(), "alice_sec");
+    let (priv_arch, pub_arch) = gen_ephemeral_ed25519(tmp.path(), "bob_arch");
+
+    let repo = tmp.path().join("repo");
+    fs::create_dir_all(repo.join(".git")).expect("mkdir .git");
+    fs::create_dir_all(repo.join("_genesis")).expect("mkdir _genesis");
+    fs::create_dir_all(repo.join("docs/adr")).expect("mkdir docs/adr");
+
+    let write_maintainers = |alice_revoked: Option<&str>| {
+        let rev_line = alice_revoked
+            .map(|ts| format!("revoked_after = \"{ts}\"\n"))
+            .unwrap_or_default();
+        fs::write(
+            repo.join("_genesis/maintainers.toml"),
+            format!(
+                "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = 2\n\
+                 [[maintainers]]\nid = \"alice-sec\"\nrole = \"security\"\npubkey = \"{pub_sec}\"\n{rev_line}\
+                 [[maintainers]]\nid = \"bob-arch\"\nrole = \"architect\"\npubkey = \"{pub_arch}\"\n\
+                 [[approval_policies]]\nname = \"auth-gate\"\nmin_quorum = 2\nrequired_roles = [\"security\"]\nveto_roles = [\"security\", \"architect\"]\n"
+            ),
+        )
+        .expect("write maintainers.toml");
+    };
+    write_maintainers(None);
+
+    let db_path = tmp.path().join("cortex.sqlite");
+    let audit_path = tmp.path().join("events.sqlite");
+    let pool = SqlitePool::open_cortex(&db_path, 2).expect("pool");
+    let rcu = RcuIndex::new("test-model");
+    let emb = DeterministicEmbedder::default();
+    let constitution = Constitution::default();
+    let now = "2026-11-26T12:00:00Z";
+
+    // Helper to sign and sync a fresh HUMAN_VERIFIED ADR with real Ed25519 ssh-keygen signatures.
+    let sign_and_sync = |uid: &str, filename: &str, body: &str| {
+        let stamp = blake3::hash(body.as_bytes()).to_hex().to_string();
+        let fm = MarkdownFrontmatter {
+            uid: Some(uid.into()),
+            title: Some(format!("Decision {uid}")),
+            node_type: Some(NodeType::Decision),
+            reversibility: Some(Reversibility::OneWayDoor),
+            sensitivity: Some(Sensitivity::Shareable),
+            ..Default::default()
+        };
+        let bound = adr_frontmatter_signing_digest(&fm, &stamp);
+        let sig_a = sign_adr_ssh_keygen(&priv_sec, uid, &bound).expect("sign alice");
+        let sig_b = sign_adr_ssh_keygen(&priv_arch, uid, &bound).expect("sign bob");
+        let md_path = repo.join("docs/adr").join(filename);
+        fs::write(
+            &md_path,
+            format!(
+                "---\nuid: {uid}\ntitle: Decision {uid}\nnode_type: DECISION\n\
+                 epistemic_status: HUMAN_VERIFIED\nreversibility: one_way_door\nsensitivity: shareable\n\
+                 stamped_blake3: {stamp}\ncortex_sigs:\n  - signer: alice-sec\n    decision: approve\n    sig: |-\n{}\n  - signer: bob-arch\n    decision: approve\n    sig: |-\n{}\n---\n\n{body}\n",
+                indent_yaml_block(&sig_a, 6),
+                indent_yaml_block(&sig_b, 6),
+            ),
+        )
+        .expect("write signed adr");
+        let res = cortex_core::sync_markdown_file_readonly_with_audit(
+            &md_path,
+            "ns-h8",
+            &constitution,
+            &pool,
+            &rcu,
+            &emb,
+            now,
+            Some(&audit_path),
+        )
+        .expect("sync signed");
+        assert_eq!(res.node.epistemic_status, EpistemicStatus::HumanVerified);
+        assert!(rcu.load_snapshot().find_live_node(uid).is_some());
+        (md_path, stamp, bound, sig_a, sig_b)
+    };
+
+    // Case 1: Unsigned body tamper downgrades already-synced HUMAN_VERIFIED ADR in SQLite + RCU!
+    let (tamper_path, tamper_stamp, _, sig_a1, sig_b1) =
+        sign_and_sync("ADR-H8-TAMPER", "001-tamper.md", "Original verified body.");
+    fs::write(
+        &tamper_path,
+        format!(
+            "---\nuid: ADR-H8-TAMPER\ntitle: Decision ADR-H8-TAMPER\nnode_type: DECISION\n\
+             epistemic_status: HUMAN_VERIFIED\nreversibility: one_way_door\nsensitivity: shareable\n\
+             stamped_blake3: {tamper_stamp}\ncortex_sigs:\n  - signer: alice-sec\n    decision: approve\n    sig: |-\n{}\n  - signer: bob-arch\n    decision: approve\n    sig: |-\n{}\n---\n\nUNSIGNED TAMPERED BODY.\n",
+            indent_yaml_block(&sig_a1, 6),
+            indent_yaml_block(&sig_b1, 6),
+        ),
+    )
+    .expect("tamper body");
+    let res_tamper = cortex_core::sync_markdown_file_readonly_with_audit(
+        &tamper_path,
+        "ns-h8",
+        &constitution,
+        &pool,
+        &rcu,
+        &emb,
+        now,
+        Some(&audit_path),
+    )
+    .expect("resync tampered");
+    assert!(res_tamper.downgraded_to_provisional);
+    assert_eq!(res_tamper.node.epistemic_status, EpistemicStatus::Provisional);
+    assert!(rcu.load_snapshot().find_live_node("ADR-H8-TAMPER").is_none());
+    {
+        let conn = pool.acquire().expect("conn");
+        let rec = db::get_node_by_uid(&conn, "ADR-H8-TAMPER").unwrap().unwrap();
+        assert_eq!(rec.epistemic_status, EpistemicStatus::Provisional);
+    }
+
+    // Case 2: Verified `cortex-adr-veto-v1` signature atomically downgrades AND deprecates in SQLite + RCU!
+    let (veto_path, veto_stamp, veto_bound, sig_a2, sig_b2) =
+        sign_and_sync("ADR-H8-VETO", "002-veto.md", "Verified before veto.");
+    let veto_sig = sign_adr_veto_sshsig(&priv_sec, "ADR-H8-VETO", &veto_bound).expect("veto sig");
+    fs::write(
+        &veto_path,
+        format!(
+            "---\nuid: ADR-H8-VETO\ntitle: Decision ADR-H8-VETO\nnode_type: DECISION\n\
+             epistemic_status: HUMAN_VERIFIED\nreversibility: one_way_door\nsensitivity: shareable\n\
+             stamped_blake3: {veto_stamp}\ncortex_sigs:\n  - signer: alice-sec\n    decision: approve\n    sig: |-\n{}\n  - signer: bob-arch\n    decision: approve\n    sig: |-\n{}\n  - signer: alice-sec\n    decision: veto\n    sig: |-\n{}\n---\n\nVerified before veto.\n",
+            indent_yaml_block(&sig_a2, 6),
+            indent_yaml_block(&sig_b2, 6),
+            indent_yaml_block(&veto_sig, 6),
+        ),
+    )
+    .expect("write veto");
+    let res_veto = cortex_core::sync_markdown_file_readonly_with_audit(
+        &veto_path,
+        "ns-h8",
+        &constitution,
+        &pool,
+        &rcu,
+        &emb,
+        now,
+        Some(&audit_path),
+    )
+    .expect("resync vetoed");
+    assert!(res_veto.downgraded_to_provisional);
+    assert_eq!(res_veto.node.epistemic_status, EpistemicStatus::Provisional);
+    assert_eq!(res_veto.node.stage_status, cortex_core::StageStatus::Deprecated);
+    assert!(rcu.load_snapshot().find_live_node("ADR-H8-VETO").is_none());
+
+    // Case 3: Signer revocation (`revoked_after`) downgrades untouched signed ADR in SQLite + RCU!
+    let (rev_path, _, _, _, _) =
+        sign_and_sync("ADR-H8-REVOKE", "003-revoke.md", "Signed before key compromise.");
+    write_maintainers(Some("2026-11-26T11:00:00Z"));
+    let res_rev = cortex_core::sync_markdown_file_readonly_with_audit(
+        &rev_path,
+        "ns-h8",
+        &constitution,
+        &pool,
+        &rcu,
+        &emb,
+        now,
+        Some(&audit_path),
+    )
+    .expect("resync after revocation");
+    assert!(res_rev.downgraded_to_provisional);
+    assert_eq!(res_rev.node.epistemic_status, EpistemicStatus::Provisional);
+    assert!(rcu.load_snapshot().find_live_node("ADR-H8-REVOKE").is_none());
+
+    // Audit ledger chain must verify with all 3 downgrade/veto entries, and PHYSICAL_DELETE_FORBIDDEN holds!
+    let ledger = cortex_core::AuditLedgerStore::open(&audit_path).expect("open ledger");
+    let verify = ledger.verify_chain().expect("verify chain");
+    assert!(verify.ok, "audit ledger must verify: {verify:?}");
+    assert_eq!(verify.total_entries, 3);
+    let entries = ledger.list_entries(10).expect("list");
+    assert_eq!(entries[0].action, "ADR_DOWNGRADED_PROVISIONAL");
+    assert_eq!(entries[1].action, "ADR_VETO_REVOKED");
+    assert_eq!(entries[2].action, "ADR_DOWNGRADED_PROVISIONAL");
+
+    let conn = pool.acquire().expect("conn");
+    let del_err = conn
+        .execute("DELETE FROM nodes WHERE uid = 'ADR-H8-VETO'", [])
+        .expect_err("physical delete must remain forbidden")
+        .to_string();
+    assert!(del_err.contains("PHYSICAL_DELETE_FORBIDDEN"), "{del_err}");
 }

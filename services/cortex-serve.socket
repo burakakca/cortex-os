@@ -1,0 +1,11 @@
+[Unit]
+Description=CORTEX-OS 0600 UDS Exocortex Daemon Socket
+
+[Socket]
+ListenStream=%h/.cortex/run/daemon.sock
+SocketMode=0600
+DirectoryMode=0700
+RemoveOnStop=yes
+
+[Install]
+WantedBy=sockets.target

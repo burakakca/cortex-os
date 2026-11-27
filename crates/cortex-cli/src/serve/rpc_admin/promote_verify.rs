@@ -17,9 +17,11 @@ use crate::ipc::peer_process::{
 use crate::ipc::{constant_time_eq, current_euid, is_namespace_within_boundary};
 use crate::serve::CortexCoreBackend;
 use crate::ui::webauthn::{verify_webauthn_against_store, VerifiedWebAuthnAssertion};
+use cortex_core::db::nodes::{
+    deprecate_node_in_namespace, get_node_by_namespace_and_uid,
+};
 use cortex_core::db::{
-    count_hitl_approvals_for_mutation, deprecate_node, get_node_by_uid,
-    list_hitl_approvals_for_mutation,
+    count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation,
 };
 use cortex_core::{
     EffectiveApprovalPolicy, GovernanceVerdict, MaintainersRegistry, NodeRecord, PolicyLockfile,
@@ -120,11 +122,12 @@ pub(crate) fn load_pending_mutation_and_node(
     mutation_id: &str,
     authorized_namespace: &str,
 ) -> Result<(String, i64, String, NodeRecord), (String, String)> {
-    let (t_uid, t_rev, act, st): (String, i64, String, String) = conn
+    let (t_ns, t_uid, t_rev, act, st): (String, String, i64, String, String) = conn
         .query_row(
-            "SELECT target_uid, target_rev_seq, requested_action, status FROM pending_hitl_mutations WHERE mutation_id = ?1",
+            "SELECT target_namespace, target_uid, target_rev_seq, requested_action, status
+             FROM pending_hitl_mutations WHERE mutation_id = ?1",
             params![mutation_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
         )
         .optional()
         .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
@@ -140,7 +143,7 @@ pub(crate) fn load_pending_mutation_and_node(
             format!("mutation '{mutation_id}' status is '{st}'"),
         ));
     }
-    let node = get_node_by_uid(conn, &t_uid)
+    let node = get_node_by_namespace_and_uid(conn, &t_ns, &t_uid)
         .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?
         .ok_or_else(|| ("NODE_NOT_FOUND".to_string(), format!("target node '{t_uid}' missing")))?;
     if !is_namespace_within_boundary(authorized_namespace, &node.namespace) {
@@ -606,8 +609,10 @@ pub(crate) fn upsert_hitl_veto_in_tx(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn apply_hitl_action_in_tx(
     tx: &Connection,
+    target_namespace: &str,
     target_uid: &str,
     expected_rev_seq: i64,
     action_raw: &str,
@@ -618,28 +623,37 @@ pub(crate) fn apply_hitl_action_in_tx(
     match action_raw {
         "PROMOTE_TEACH_RULE" => {
             let rows = tx.execute(
-                "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?2,
-                 valid_from = ?3, change_reason = ?4, updated_at = ?3
-                 WHERE uid = ?1 AND epistemic_status = 'PROVISIONAL' AND rev_seq = ?5",
-                params![target_uid, target_sens.as_str(), now_iso, reason, expected_rev_seq],
+                "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?3,
+                 valid_from = ?4, change_reason = ?5, updated_at = ?4
+                 WHERE namespace = ?1 AND uid = ?2 AND epistemic_status = 'PROVISIONAL' AND rev_seq = ?6",
+                params![
+                    target_namespace,
+                    target_uid,
+                    target_sens.as_str(),
+                    now_iso,
+                    reason,
+                    expected_rev_seq
+                ],
             )?;
             if rows != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
-            get_node_by_uid(tx, target_uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+            get_node_by_namespace_and_uid(tx, target_namespace, target_uid)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)
         }
-        "DEPRECATE" => deprecate_node(tx, target_uid, now_iso, reason),
+        "DEPRECATE" => deprecate_node_in_namespace(tx, target_namespace, target_uid, now_iso, reason),
         "ARCHIVE" => {
             let rows = tx.execute(
-                "UPDATE nodes SET stage_status = 'ARCHIVED', valid_from = ?2,
-                 change_reason = ?3, updated_at = ?2
-                 WHERE uid = ?1 AND rev_seq = ?4",
-                params![target_uid, now_iso, reason, expected_rev_seq],
+                "UPDATE nodes SET stage_status = 'ARCHIVED', valid_from = ?3,
+                 change_reason = ?4, updated_at = ?3
+                 WHERE namespace = ?1 AND uid = ?2 AND rev_seq = ?5",
+                params![target_namespace, target_uid, now_iso, reason, expected_rev_seq],
             )?;
             if rows != 1 {
                 return Err(rusqlite::Error::QueryReturnedNoRows);
             }
-            get_node_by_uid(tx, target_uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+            get_node_by_namespace_and_uid(tx, target_namespace, target_uid)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)
         }
         other => Err(rusqlite::Error::InvalidParameterName(format!(
             "unsupported HITL action '{other}'"

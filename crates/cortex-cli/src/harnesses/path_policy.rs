@@ -315,6 +315,62 @@ pub fn is_protected_governance_path(
     is_protected_governance_path_ctx(raw_target, &PathContext::new(workspace_root, home_dir_opt))
 }
 
+/// Return `true` iff `raw_target` resolves to the workspace root (`.`, `./`, `<ws_root>`),
+/// an ancestor directory of the workspace, `.git`, or a workspace directory directly containing
+/// `.git`/`.cortex`/`_genesis`/`.env*` secrets (for blocking unrestricted recursive dumps — `H2`).
+pub(crate) fn is_workspace_root_or_sweep_root_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let stripped = cortex_core::grants::strip_file_uri_prefix(trimmed);
+    let norm = stripped.replace('\\', "/");
+    let trim_sl = norm.trim_end_matches('/');
+    if matches!(trim_sl, "." | "./" | ".." | "/" | "~") || norm == "/" || norm == "./" {
+        return true;
+    }
+    let segs_raw: Vec<&str> = norm.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if segs_raw.is_empty() || segs_raw.last().is_some_and(|s| s.eq_ignore_ascii_case(".git")) {
+        return true;
+    }
+    let ws_res = ctx.ws_resolved();
+    let abs_cand = if norm.starts_with('/') {
+        resolve_kernel_abs_preserving_tail(&norm)
+    } else {
+        let joined = format!("{}/{}", ws_res.trim_end_matches('/'), norm.trim_start_matches('/'));
+        resolve_kernel_abs_preserving_tail(&joined)
+    };
+    let Some(abs_canon) = abs_cand else {
+        return true;
+    };
+    if abs_canon == ws_res || abs_canon == ctx.ws_lex {
+        return true;
+    }
+    // Ancestor of workspace root (e.g. `..` or parent dir containing workspace)
+    if strip_path_prefix(&ws_res, &abs_canon).is_some()
+        || strip_path_prefix(&ctx.ws_lex, &abs_canon).is_some()
+    {
+        return true;
+    }
+    // Check if an existing target directory directly holds `.git`, `.cortex`, `_genesis`, or non-template `.env*`.
+    let target_dir = Path::new(&abs_canon);
+    if target_dir.is_dir()
+        && let Ok(entries) = fs::read_dir(target_dir)
+    {
+        for entry in entries.flatten().take(256) {
+            if let Some(name) = entry.file_name().to_str() {
+                let low = name.to_ascii_lowercase();
+                if matches!(low.as_str(), ".git" | ".cortex" | "_genesis" | ".env")
+                    || (low.starts_with(".env.") && !is_env_template_filename(&low))
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
 /// Return `true` iff `raw_target` is a secret/credential path or resolves outside `workspace_root`.
 pub(crate) fn is_secret_or_external_path_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
     evaluate_path_policy(raw_target, ctx, &is_secret_segments)

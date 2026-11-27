@@ -22,6 +22,10 @@ use crate::harnesses::skills_templates::{
 use crate::harnesses::{BootstrapOptions, HarnessId};
 use crate::orchestrate::{CANONICAL_CONTAINER_USE_ENV_JSON, CANONICAL_SRT_SETTINGS_JSON};
 use crate::scip_runner::{EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_PROFILE};
+pub use crate::upgrade::ci_workflow_template::CANONICAL_CORTEX_CI_YML;
+pub use crate::upgrade::historical_hashes::{
+    HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
+};
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
 use cortex_core::sha256_hex;
@@ -29,6 +33,7 @@ use serde_json::json;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::Path;
+use std::sync::OnceLock;
 
 /// A single Cortex-managed template entry produced from canonical SSOT renderers/constants.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,207 +53,6 @@ pub struct HistoricalTemplateRecord {
     pub sha256: &'static str,
     pub base_content: Option<String>,
 }
-
-/// Static SHA-256 table of verbatim `v3.5.0` shipped workspace templates (verified against tag `v3.5.0`).
-pub const HISTORICAL_V350_HASHES: &[(&str, &str)] = &[
-    (
-        "profiles/.srt-settings.json",
-        "8551c9571afae7d24a2576374b6d8d00aa5a03456be328c3b6512fc52b16d19e",
-    ),
-    (
-        ".container-use/environment.json",
-        "16b0db39e3104ba73b95a7b42f4e976dc6e0a4e31093a12c7e85830288806244",
-    ),
-    (
-        "scripts/cortex-scip-linux-sandbox.sh",
-        "6f983412e7cc9698d4926f751835f0583a9f79c7a32f8afe9969fb422ddf3627",
-    ),
-    (
-        "profiles/scip-macos-seatbelt.sb",
-        "6eaf3b4f3707513d490f28dfaf854b867381363878028725cd13b60ac11e6d57",
-    ),
-    (
-        ".github/workflows/cortex-ci.yml",
-        "3c11ca89632eefbe05885e4d654ef66e927e45f952005f02a71a97a2d35ee77e",
-    ),
-    (
-        ".agents/plugins/cortex-os/plugin.json",
-        "8d2d49e2fbce176e1e56af422407389cf232b220c69cf31a7849f40adb997ff6",
-    ),
-    (
-        ".agents/plugins/cortex-os/mcp_config.json",
-        "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0",
-    ),
-    (
-        ".agents/plugins/cortex-os/hooks.json",
-        "8400d6e180c4424b367c7fed3ee6045819fa67924793b8f875c318a1d615cf5dd",
-    ),
-    (
-        ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "e0ab92b858a860e7084749cd50f41d0c920d9885ccc8676b13d97fcc025787dd",
-    ),
-    (
-        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
-        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
-    ),
-    (
-        ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
-        "e2c92f1dd3f01f16b94df5b626fb96295eac36e683fe7cf769edf16ab67cbfa2",
-    ),
-    (
-        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
-        "2a63c63674cd78da960bf9c70c58c44ece55451838d83c4ecae80e558a202f62",
-    ),
-];
-
-/// Static SHA-256 table of verbatim `v3.6.0` shipped workspace templates (verified against tag
-/// `v3.6.0` and exact `v3.6.0` harness renderers) so `v3.6.0 -> v3.7.0` `cortex upgrade` cleanly
-/// classifies unmodified `v3.6.0` templates as `SAFE_TEMPLATE_UPDATE`.
-pub const HISTORICAL_V360_HASHES: &[(&str, &str)] = &[
-    // Antigravity plugin templates changed between v3.6.0 and v3.7.0
-    (
-        ".agents/plugins/cortex-os/plugin.json",
-        "a658a979f6ebfe01f9ce1facc308e560dfb376566b79ce36ca777f3bddf316f0",
-    ),
-    (
-        ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "3036c181929d50401d57b3880f6c38cc6e0b0740f4bd16e0d6e9d08bab54880b",
-    ),
-    (
-        ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "6fbbb834a31e69b7a70871aee1697203a74feb22ee21ea2ab3267fd161584e2a",
-    ),
-    (
-        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
-        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
-    ),
-    (
-        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
-        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
-    ),
-    // Root AGENTS.md & other harness rule templates changed in v3.7.0 (socratic + lean)
-    (
-        "AGENTS.md",
-        "a599f6faaea8ccea6df7144d9b9ee2ca50525b20bd6fdfe3867c12d18a23ec6d",
-    ),
-    (
-        "AGENTS.md",
-        "d62de3ae0a736461f629d96a053e40acdd866d74f37af2308877ee962c843b52",
-    ),
-    (
-        ".claude/CLAUDE.md",
-        "556cbdb700efc69c5b849f0a506760ccb6d10510bb17012fef9ad0fc1598ce96",
-    ),
-    (
-        ".claude/CLAUDE.md",
-        "40426e4bb359f44832d8023f872df60af6609b0c8f862e65a76371ebc0c98d63",
-    ),
-    (
-        ".claude/skills/cortex-workflow/SKILL.md",
-        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
-    ),
-    (
-        ".claude/skills/cortex-diagnostics/SKILL.md",
-        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
-    ),
-    (
-        ".cursor/rules/cortex-os.mdc",
-        "34dcad8bf11937f06e217a1329b678bc68afb13e46685496d4770e4c4c112d9a",
-    ),
-    (
-        ".cursor/rules/cortex-os.mdc",
-        "93eea273aa7d171ae101f975b6a4d8373f5062a1ea4ea854117cd2c853684f11",
-    ),
-    // OpenCode plugin & skills changed between v3.6.0 and v3.7.0 (default + oss-contributor)
-    (
-        ".opencode/plugins/cortex-os.ts",
-        "7dfa90309a725b07d34b62c3655c22bd991437aefea350e2cb2ac74a2df8edfa",
-    ),
-    (
-        ".opencode/plugins/cortex-os.ts",
-        "f208caf9d09df69e65859d9faba03e00e334e0413100689b40990e446c6babb2",
-    ),
-    (
-        ".opencode/skills/cortex-workflow/SKILL.md",
-        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
-    ),
-    (
-        ".opencode/skills/cortex-diagnostics/SKILL.md",
-        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
-    ),
-    // Pi extension & skills changed between v3.6.0 and v3.7.0 (default + oss-contributor)
-    (
-        ".pi/extensions/cortex-os.ts",
-        "582f684e88adcf72908a65b0a52fbcb62324fd30823d39db38c93c5201b215e1",
-    ),
-    (
-        ".pi/extensions/cortex-os.ts",
-        "57061b5764f88753c87c111a7069e6b61077e1eaa85e6cc1fa2a1d3f75c58ab2",
-    ),
-    (
-        ".pi/skills/cortex-workflow/SKILL.md",
-        "92c9c916649e0f26f9b0e860cbbc003d7a8d45a29a828cbcee91fb039db73c06",
-    ),
-    (
-        ".pi/skills/cortex-diagnostics/SKILL.md",
-        "ec7f9823650a276418144c9a269ad9d70e676335b2cb44924df6d09faa80a3c0",
-    ),
-    // Gemini Legacy rules changed in v3.7.0 (socratic + lean)
-    (
-        ".gemini/GEMINI.md",
-        "bdc3f3c8ea3301c6e4ac52d38bec3b8efbc6a479b15d347e37aa47134189a011",
-    ),
-    (
-        ".gemini/GEMINI.md",
-        "d5c54e7eb4ebd99e4e85fa35773cc9908e9863b8cba28510032a0e0963966cb8",
-    ),
-];
-
-/// Static SHA-256 table of verbatim `v3.7.0` shipped workspace templates (verified against tag
-/// `v3.7.0`) so `v3.7.0 -> v3.7.1` `cortex upgrade` cleanly classifies unmodified `v3.7.0`
-/// templates (such as `plugin.json` version `"3.7.0"` -> `"3.7.1"`) as `SAFE_TEMPLATE_UPDATE`.
-pub const HISTORICAL_V370_HASHES: &[(&str, &str)] = &[(
-    ".agents/plugins/cortex-os/plugin.json",
-    "e983ec0ae8d2d49dcd2e6a62d057927b7e7da60ab1af511110f88b354ed3f1c2",
-)];
-
-/// Static SHA-256 table of verbatim `v3.7.1` shipped skill templates that changed under `ADR-0004`
-/// (`DF-05`/`DF-06`/`DF-07` + `DOC-13`) so existing `v3.7.1` workspaces classify unmodified skills
-/// cleanly as `SAFE_TEMPLATE_UPDATE` under `cortex upgrade`.
-pub const HISTORICAL_V371_HASHES: &[(&str, &str)] = &[
-    (
-        ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
-        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
-    ),
-    (
-        ".claude/skills/cortex-adr-and-decisions/SKILL.md",
-        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
-    ),
-    (
-        ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
-        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
-    ),
-    (
-        ".pi/skills/cortex-adr-and-decisions/SKILL.md",
-        "23092b128478eba2163ba56ac18238220a77d50abc996efa692d4d82dd86519d",
-    ),
-    (
-        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
-        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
-    ),
-    (
-        ".claude/skills/cortex-diagnostics/SKILL.md",
-        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
-    ),
-    (
-        ".opencode/skills/cortex-diagnostics/SKILL.md",
-        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
-    ),
-    (
-        ".pi/skills/cortex-diagnostics/SKILL.md",
-        "87d1f56e30238f770d7e5cd2be7239c59237bd46f07d62afd3c0908ec03733be",
-    ),
-];
 
 /// Render the exact `v3.5.0` Antigravity `hooks.json` (pre-read-matcher) for `--adopt` and 3-way base matching.
 fn render_v350_antigravity_hooks_json() -> String {
@@ -359,8 +163,11 @@ pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
         }
     }
 
+    static CLAUDE_V350_SHA: OnceLock<String> = OnceLock::new();
     let claude_v350 = render_v350_claude_settings_json();
-    let claude_v350_sha: &'static str = Box::leak(sha256_hex(claude_v350.as_bytes()).into_boxed_str());
+    let claude_v350_sha: &'static str = CLAUDE_V350_SHA
+        .get_or_init(|| sha256_hex(claude_v350.as_bytes()))
+        .as_str();
     out.push(HistoricalTemplateRecord {
         rel_path: ".claude/settings.json",
         version: "3.5.0",
@@ -368,8 +175,11 @@ pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
         base_content: Some(claude_v350),
     });
 
+    static GEMINI_V350_SHA: OnceLock<String> = OnceLock::new();
     let gemini_v350 = render_v350_gemini_settings_json();
-    let gemini_v350_sha: &'static str = Box::leak(sha256_hex(gemini_v350.as_bytes()).into_boxed_str());
+    let gemini_v350_sha: &'static str = GEMINI_V350_SHA
+        .get_or_init(|| sha256_hex(gemini_v350.as_bytes()))
+        .as_str();
     out.push(HistoricalTemplateRecord {
         rel_path: ".gemini/settings.json",
         version: "3.5.0",
@@ -655,6 +465,16 @@ pub fn build_workspace_template_catalog(
                 0o644,
             );
         }
+        for name in CORE_SKILL_NAMES {
+            if let Some(md) = render_skill_markdown(name) {
+                push_full(
+                    &mut catalog,
+                    format!(".cursor/skills/{name}/SKILL.md"),
+                    md.as_bytes().to_vec(),
+                    0o644,
+                );
+            }
+        }
     }
 
     // 6. OpenCode layout (if `.opencode` or `opencode.json` present or tracked).
@@ -738,12 +558,16 @@ pub fn build_workspace_template_catalog(
         }
     }
 
-    // 10. `.github/workflows/cortex-ci.yml` (if present or tracked; preserves existing when no embedded drift).
-    if (has_non_symlink_path(workspace_root, ".github/workflows/cortex-ci.yml")
-        || manifest_tracks_prefix(existing_manifest, ".github/workflows/cortex-ci.yml"))
-        && let Ok(bytes) = fs::read(workspace_root.join(".github/workflows/cortex-ci.yml"))
+    // 10. `.github/workflows/cortex-ci.yml` (embedded canonical static template; never self-reads disk).
+    if has_non_symlink_path(workspace_root, ".github/workflows/cortex-ci.yml")
+        || manifest_tracks_prefix(existing_manifest, ".github/workflows/cortex-ci.yml")
     {
-        push_full(&mut catalog, ".github/workflows/cortex-ci.yml", bytes, 0o644);
+        push_full(
+            &mut catalog,
+            ".github/workflows/cortex-ci.yml",
+            CANONICAL_CORTEX_CI_YML.as_bytes().to_vec(),
+            0o644,
+        );
     }
 
     // 11. `_genesis/constitution.yaml` (`KeyManagedConstitution` — user axioms NEVER overwritten).
@@ -928,5 +752,100 @@ mod tests {
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr veto"));
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr supersede"));
         assert!(SKILL_CORTEX_DIAGNOSTICS_MD.contains("DOC-13"));
+    }
+
+    #[test]
+    fn l6_cortex_ci_template_is_embedded_static_const_without_disk_self_read_or_box_leak() {
+        // 1. Embedded canonical template is valid YAML and has zero stale v3.6.0 / placeholder strings.
+        let parsed: serde_yaml::Value =
+            serde_yaml::from_str(CANONICAL_CORTEX_CI_YML).expect("valid YAML");
+        assert!(parsed.is_mapping());
+        assert!(!CANONICAL_CORTEX_CI_YML.contains("v3.6.0"));
+        assert!(!CANONICAL_CORTEX_CI_YML.contains("REPLACE_WITH_SHA256"));
+        assert!(CANONICAL_CORTEX_CI_YML.contains("vars.CORTEX_CI_IMAGE"));
+        assert!(CANONICAL_CORTEX_CI_YML.contains("vars.CORTEX_SCIP_IMAGE"));
+        assert!(CANONICAL_CORTEX_CI_YML.contains("policy.lock.json"));
+
+        // 2. Catalog NEVER self-reads drifted/tampered on-disk `.github/workflows/cortex-ci.yml`.
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let ws = std::env::temp_dir().join(format!("cx-l6-catalog-{}", &nonce[..12]));
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        let drifted_disk = b"name: drifted-local-workflow\n";
+        fs::write(ws.join(".github/workflows/cortex-ci.yml"), drifted_disk).unwrap();
+
+        let catalog = build_workspace_template_catalog(&ws, None, &BootstrapOptions::default());
+        let ci_entry = catalog
+            .get(".github/workflows/cortex-ci.yml")
+            .expect("catalog includes cortex-ci.yml when present on disk");
+        assert_eq!(ci_entry.content, CANONICAL_CORTEX_CI_YML.as_bytes());
+        assert_eq!(ci_entry.template_hash, sha256_hex(CANONICAL_CORTEX_CI_YML.as_bytes()));
+        assert_ne!(ci_entry.content, drifted_disk);
+
+        // 3. Still included when tracked in manifest even if missing on disk.
+        fs::remove_file(ws.join(".github/workflows/cortex-ci.yml")).unwrap();
+        let mut manifest = ManagedLockManifest::new("3.7.1");
+        manifest.entries.insert(
+            ".github/workflows/cortex-ci.yml".to_string(),
+            crate::upgrade::manifest::ManagedEntry {
+                managed_version: "3.7.1".to_string(),
+                template_hash: "df4a061eb7ac0ad5fe4c9521455710dbf5e3e0de2cc5e5d6d930c5242d69ce7a"
+                    .to_string(),
+                mode: ManagedMode::FullTemplate,
+            },
+        );
+        let catalog_missing =
+            build_workspace_template_catalog(&ws, Some(&manifest), &BootstrapOptions::default());
+        assert_eq!(
+            catalog_missing
+                .get(".github/workflows/cortex-ci.yml")
+                .expect("tracked cortex-ci.yml materialized")
+                .content,
+            CANONICAL_CORTEX_CI_YML.as_bytes()
+        );
+
+        // 4. Historical v3.7.1 cortex-ci.yml hash matches cleanly as SAFE_TEMPLATE_UPDATE base.
+        let extra = BTreeMap::new();
+        let matched = match_historical_template(
+            ".github/workflows/cortex-ci.yml",
+            "df4a061eb7ac0ad5fe4c9521455710dbf5e3e0de2cc5e5d6d930c5242d69ce7a",
+            &extra,
+        )
+        .expect("v3.7.1 cortex-ci.yml recognized");
+        assert_eq!(matched.0, "3.7.1");
+
+        // 5. `historical_template_records()` returns deterministic OnceLock hashes (no Box::leak).
+        let recs_a = historical_template_records();
+        let recs_b = historical_template_records();
+        let claude_a = recs_a
+            .iter()
+            .find(|r| r.rel_path == ".claude/settings.json")
+            .expect("claude v3.5.0 record");
+        let claude_b = recs_b
+            .iter()
+            .find(|r| r.rel_path == ".claude/settings.json")
+            .expect("claude v3.5.0 record");
+        assert_eq!(claude_a.sha256, claude_b.sha256);
+        assert!(std::ptr::eq(claude_a.sha256, claude_b.sha256));
+        assert_eq!(
+            claude_a.sha256,
+            sha256_hex(render_v350_claude_settings_json().as_bytes())
+        );
+
+        let gemini_a = recs_a
+            .iter()
+            .find(|r| r.rel_path == ".gemini/settings.json")
+            .expect("gemini v3.5.0 record");
+        let gemini_b = recs_b
+            .iter()
+            .find(|r| r.rel_path == ".gemini/settings.json")
+            .expect("gemini v3.5.0 record");
+        assert_eq!(gemini_a.sha256, gemini_b.sha256);
+        assert!(std::ptr::eq(gemini_a.sha256, gemini_b.sha256));
+        assert_eq!(
+            gemini_a.sha256,
+            sha256_hex(render_v350_gemini_settings_json().as_bytes())
+        );
+
+        let _ = fs::remove_dir_all(&ws);
     }
 }

@@ -110,12 +110,14 @@ fn d12_d13_bootstrap_five_harnesses_pin_bin_lean_profile_and_gemini_dedup() {
     });
     assert_eq!(evaluate_pi_pre_tool_use(&pi_tamper, None, None).decision, "deny");
 
-    // GeminiLegacy isolated bootstrap writes only 2 files without duplicate extension hooks.
+    // GeminiLegacy isolated bootstrap writes 3 files including `.gemini/extensions/cortex-os/gemini-extension.json`
+    // while keeping extension `hooks/hooks.json` absent (`M13`, zero duplicate hook firing).
     let gem_ws = tmp.join("gem-ws");
     fs::create_dir_all(&gem_ws).unwrap();
     let gem_files = bootstrap_gemini_legacy(&gem_ws, &BootstrapOptions::default()).unwrap();
-    assert_eq!(gem_files.len(), 2);
-    assert!(!gem_ws.join(".gemini/extensions").exists());
+    assert_eq!(gem_files.len(), 3);
+    assert!(gem_ws.join(".gemini/extensions/cortex-os/gemini-extension.json").is_file());
+    assert!(!gem_ws.join(".gemini/extensions/cortex-os/hooks/hooks.json").exists());
     assert!(verify_gemini_cli_layout(&gem_ws).unwrap());
 
     // Verify transcript reader accepts `antigravity/brain/<uuid>/.system_generated/logs/transcript.jsonl`.

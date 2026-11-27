@@ -15,7 +15,8 @@
 
 use crate::ast_synthesis::{
     AstRuleViolation, CompiledAstPolicyRule, detect_ast_language_from_path,
-    extract_function_name_from_node, scan_source_with_ast_rules,
+    extract_enclosing_type_or_impl, extract_function_name_from_node, format_scoped_function_name,
+    scan_source_with_ast_rules, split_scoped_function_name,
 };
 use crate::critic::glob_matches_path;
 use ast_grep_core::{Doc, Node};
@@ -387,11 +388,70 @@ fn string_literal_looks_like_raw_sql(lit_inner: &str) -> bool {
         || upper.contains("DROP TABLE ")
 }
 
-/// Normalize a function body's lexical stream while preserving **taint source** (`req.*`,
-/// `ctx.request.*`, `env.*`) and **dangerous sink** (`sql.*`, `exec.*`, `eval`, `query_raw`)
-/// class tokens (`Rule 3`).
-pub fn normalize_ast_tokens_preserving_taint_sinks(
+/// Return `true` iff `file_path` has an extension for a language that uses unquoted `#...\n`
+/// line comments (Python, Ruby, Shell, YAML, TOML). Never true for Rust, JS/TS, C/C++, Go, Java.
+pub fn is_hash_comment_language_path(file_path: &str) -> bool {
+    let Some(ext) = std::path::Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+    else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "py" | "pyi"
+            | "pyw"
+            | "rb"
+            | "rake"
+            | "gemspec"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "ksh"
+            | "fish"
+            | "yml"
+            | "yaml"
+            | "toml"
+    )
+}
+
+/// Scan a Rust raw string literal (`r#"..."#`, `r##"..."##`, `br#"..."#`, `cr#"..."#`) starting
+/// at `start`, returning `(inner_content, next_byte_index)`.
+fn try_scan_rust_raw_string(raw_code: &str, start: usize) -> Option<(&str, usize)> {
+    let bytes = raw_code.as_bytes();
+    let mut p = start;
+    if bytes.get(p) == Some(&b'r') {
+        p += 1;
+    } else if matches!(bytes.get(p), Some(b'b' | b'c')) && bytes.get(p + 1) == Some(&b'r') {
+        p += 2;
+    } else {
+        return None;
+    }
+    let mut hashes = 0usize;
+    while bytes.get(p + hashes) == Some(&b'#') {
+        hashes += 1;
+    }
+    if hashes == 0 || bytes.get(p + hashes) != Some(&b'"') {
+        return None;
+    }
+    let content_start = p + hashes + 1;
+    let mut j = content_start;
+    while j < bytes.len() {
+        if bytes[j] == b'"'
+            && j + 1 + hashes <= bytes.len()
+            && bytes[j + 1..j + 1 + hashes].iter().all(|&c| c == b'#')
+        {
+            return Some((&raw_code[content_start..j], j + 1 + hashes));
+        }
+        let step = raw_code[j..].chars().next().map_or(1, char::len_utf8);
+        j += step;
+    }
+    Some((&raw_code[content_start..], bytes.len()))
+}
+
+fn normalize_ast_tokens_impl(
     raw_code: &str,
+    hash_comment_lang: bool,
 ) -> (Vec<String>, BTreeSet<String>) {
     let bytes = raw_code.as_bytes();
     let mut i = 0usize;
@@ -405,26 +465,43 @@ pub fn normalize_ast_tokens_preserving_taint_sinks(
             continue;
         }
         let b = bytes[i];
-        // Skip line comments (`// ...` or `# ...`) and block comments (`/* ... */`)
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+        // Language-aware comment stripping (`H16`):
+        // - Hash-comment languages (Python, Ruby, Shell, YAML, TOML): strip unquoted `#...\n`.
+        // - C-style languages (Rust, JS/TS, C/C++, Go, Java): strip `//...\n` and `/*...*/`,
+        //   NEVER `#...\n` (preserving Rust `r#"..."#` / `#[attr]` and JS/TS `this.#field`).
+        if hash_comment_lang {
+            if b == b'#' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
             }
-            continue;
-        }
-        if b == b'#' {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                i += 1;
+        } else {
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
             }
-            continue;
-        }
-        if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                i += 1;
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
             }
-            i = (i + 2).min(bytes.len());
-            continue;
+            if let Some((raw_inner, next_idx)) = try_scan_rust_raw_string(raw_code, i) {
+                i = next_idx;
+                if string_literal_looks_like_raw_sql(raw_inner) {
+                    let cls = "DANGEROUS_SINK:sql.*".to_string();
+                    classes.insert(cls.clone());
+                    tokens.push(cls);
+                } else {
+                    tokens.push("$STR".to_string());
+                }
+                continue;
+            }
         }
 
         // String / template literals
@@ -549,6 +626,24 @@ pub fn normalize_ast_tokens_preserving_taint_sinks(
     (tokens, classes)
 }
 
+/// Normalize a function body's lexical stream while preserving **taint source** (`req.*`,
+/// `ctx.request.*`, `env.*`) and **dangerous sink** (`sql.*`, `exec.*`, `eval`, `query_raw`)
+/// class tokens (`Rule 3`), without stripping `#` comments.
+pub fn normalize_ast_tokens_preserving_taint_sinks(
+    raw_code: &str,
+) -> (Vec<String>, BTreeSet<String>) {
+    normalize_ast_tokens_impl(raw_code, false)
+}
+
+/// Language-aware variant of [`normalize_ast_tokens_preserving_taint_sinks`] that strips
+/// unquoted `#...\n` comments ONLY for hash-comment languages (Python, Ruby, Shell, YAML, TOML).
+pub fn normalize_ast_tokens_preserving_taint_sinks_for_path(
+    file_path: &str,
+    raw_code: &str,
+) -> (Vec<String>, BTreeSet<String>) {
+    normalize_ast_tokens_impl(raw_code, is_hash_comment_language_path(file_path))
+}
+
 fn count_named_ast_nodes<D: Doc>(node: &Node<'_, D>) -> usize {
     let mut count = usize::from(node.is_named());
     for child in node.children() {
@@ -579,12 +674,14 @@ fn collect_functions_recursive<D: Doc>(
     if is_function_node_kind(&node.kind()) {
         let start_line = node.start_pos().line() + 1;
         let end_line = (node.end_pos().line() + 1).max(start_line);
-        let symbol_name = extract_function_name_from_node(node)
+        let bare_name = extract_function_name_from_node(node)
             .unwrap_or_else(|| format!("<anon@{start_line}>"));
+        let scope = extract_enclosing_type_or_impl(node);
+        let symbol_name = format_scoped_function_name(scope.as_deref(), &bare_name);
         let ast_nodes = count_named_ast_nodes(node);
         let raw_text = node.text();
         let (normalized_tokens, taint_and_sink_classes) =
-            normalize_ast_tokens_preserving_taint_sinks(&raw_text);
+            normalize_ast_tokens_preserving_taint_sinks_for_path(file_path, &raw_text);
         out.push(ExtractedAstFunction {
             file_path: file_path.to_string(),
             symbol_name,
@@ -1446,25 +1543,33 @@ fn evaluate_route_guard_removal_on_file(
         return Vec::new();
     }
 
-    let base_guarded_count = match base_source_opt {
+    let (is_brand_new_file, base_guarded_count, base_unguarded_count) = match base_source_opt {
         Some(bs) => {
             let base_grep = lang.ast_grep(bs);
             let mut base_routes = Vec::new();
             collect_route_calls_ast(&base_grep.root(), &mut base_routes);
-            base_routes.iter().filter(|r| r.has_auth_guard).count()
+            let guarded = base_routes.iter().filter(|r| r.has_auth_guard).count();
+            let unguarded = base_routes.len().saturating_sub(guarded);
+            (false, guarded, unguarded)
         }
-        None => 0,
+        None => (true, 0, 0),
     };
 
     let head_guarded_count = head_routes.iter().filter(|r| r.has_auth_guard).count();
     let head_unguarded: Vec<&RouteCallSite> =
         head_routes.iter().filter(|r| !r.has_auth_guard).collect();
 
-    // Flag route-guard removal when `HEAD` drops existing auth guards (`head_guarded < base_guarded`)
-    // OR introduces unguarded route registrations in a guarded route module!
+    // Flag unauthenticated routes when:
+    // - A brand-new route file (`base_source_opt == None`) registers unguarded routes (`H16`), OR
+    // - `HEAD` drops existing auth guards (`head_guarded < base_guarded`), OR
+    // - `HEAD` introduces unguarded route registrations in a guarded route module (`base_guarded > 0`), OR
+    // - `HEAD` adds net-new unguarded routes to an existing route module (`head_unguarded > base_unguarded`).
     let mut violations = Vec::new();
-    if head_guarded_count < base_guarded_count
-        || (base_guarded_count > 0 && !head_unguarded.is_empty())
+    if !head_unguarded.is_empty()
+        && (is_brand_new_file
+            || head_guarded_count < base_guarded_count
+            || base_guarded_count > 0
+            || head_unguarded.len() > base_unguarded_count)
     {
         for ug in head_unguarded {
             violations.push(AstRuleViolation {
@@ -1496,8 +1601,9 @@ pub fn reconcile_tier1_ast_diff(
 ) -> Tier1AstDiffReport {
     let mut all_base_fns: Vec<ExtractedAstFunction> = Vec::new();
     let mut all_head_fns: Vec<ExtractedAstFunction> = Vec::new();
-    // Key `(file_path, symbol_name, rule_id)` -> violation count in BASE
-    let mut base_fn_violation_counts: BTreeMap<(String, String, String), usize> = BTreeMap::new();
+    // Key `(file_path, enclosing_type_or_impl, method_name, rule_id)` -> violation count in BASE (`H16`)
+    let mut base_fn_violation_counts: BTreeMap<(String, String, String, String), usize> =
+        BTreeMap::new();
     let mut raw_head_violations: Vec<AstRuleViolation> = Vec::new();
 
     let mut route_files_evaluated = Vec::new();
@@ -1511,8 +1617,14 @@ pub fn reconcile_tier1_ast_diff(
                 all_base_fns.extend(extract_ast_functions_from_source(bp, bs));
                 for v in scan_source_with_ast_rules(bp, bs, policy_rules) {
                     if let Some(fn_name) = v.enclosing_function {
+                        let (scope, method) = split_scoped_function_name(&fn_name);
                         *base_fn_violation_counts
-                            .entry((bp.to_string(), fn_name, v.rule_id))
+                            .entry((
+                                bp.to_string(),
+                                scope.to_string(),
+                                method.to_string(),
+                                v.rule_id,
+                            ))
                             .or_insert(0) += 1;
                     }
                 }
@@ -1534,8 +1646,14 @@ pub fn reconcile_tier1_ast_diff(
             all_base_fns.extend(extract_ast_functions_from_source(base_path, bs));
             for v in scan_source_with_ast_rules(base_path, bs, policy_rules) {
                 if let Some(fn_name) = v.enclosing_function {
+                    let (scope, method) = split_scoped_function_name(&fn_name);
                     *base_fn_violation_counts
-                        .entry((base_path.to_string(), fn_name, v.rule_id))
+                        .entry((
+                            base_path.to_string(),
+                            scope.to_string(),
+                            method.to_string(),
+                            v.rule_id,
+                        ))
                         .or_insert(0) += 1;
                 }
             }
@@ -1568,13 +1686,22 @@ pub fn reconcile_tier1_ast_diff(
     let (bipartite_pairs, moved_symbol_candidates) =
         match_renamed_functions_bipartite(&all_base_fns, &all_head_fns, cfg);
 
-    // Map `(head_file, head_symbol)` -> matched `(base_fn_idx, head_fn_idx, jaccard)`
-    let mut head_to_base_match: BTreeMap<(String, String), (usize, usize, f64)> = BTreeMap::new();
+    // Map `(head_file, enclosing_type_or_impl, method_name)` -> matched `(base_fn_idx, head_fn_idx, jaccard)` (`H16`)
+    let mut head_to_base_match: BTreeMap<(String, String, String), (usize, usize, f64)> =
+        BTreeMap::new();
     let mut matched_renames = Vec::new();
     for (bi, hi, jaccard) in bipartite_pairs {
         let bf = &all_base_fns[bi];
         let hf = &all_head_fns[hi];
-        head_to_base_match.insert((hf.file_path.clone(), hf.symbol_name.clone()), (bi, hi, jaccard));
+        let (h_scope, h_method) = split_scoped_function_name(&hf.symbol_name);
+        head_to_base_match.insert(
+            (
+                hf.file_path.clone(),
+                h_scope.to_string(),
+                h_method.to_string(),
+            ),
+            (bi, hi, jaccard),
+        );
         matched_renames.push(MatchedFunctionRename {
             base_file: bf.file_path.clone(),
             base_symbol: bf.symbol_name.clone(),
@@ -1587,10 +1714,13 @@ pub fn reconcile_tier1_ast_diff(
         });
     }
 
-    // Lookup `(head_file, head_symbol)` -> `&ExtractedAstFunction` to count short-wrapper blocks.
-    let head_fn_lookup: BTreeMap<(&str, &str), &ExtractedAstFunction> = all_head_fns
+    // Lookup `(head_file, enclosing_type_or_impl, method_name)` -> `&ExtractedAstFunction` (`H16`).
+    let head_fn_lookup: BTreeMap<(&str, &str, &str), &ExtractedAstFunction> = all_head_fns
         .iter()
-        .map(|f| ((f.file_path.as_str(), f.symbol_name.as_str()), f))
+        .map(|f| {
+            let (scope, method) = split_scoped_function_name(&f.symbol_name);
+            ((f.file_path.as_str(), scope, method), f)
+        })
         .collect();
 
     let mut remaining_exempt_budget = base_fn_violation_counts;
@@ -1603,8 +1733,9 @@ pub fn reconcile_tier1_ast_diff(
             blocking_violations.push(v);
             continue;
         };
+        let (head_scope, head_method) = split_scoped_function_name(head_sym);
 
-        if let Some(hf) = head_fn_lookup.get(&(v.file_path.as_str(), head_sym.as_str()))
+        if let Some(hf) = head_fn_lookup.get(&(v.file_path.as_str(), head_scope, head_method))
             && !hf.meets_short_wrapper_floor(cfg.min_ast_nodes, cfg.min_normalized_tokens)
         {
             short_wrapper_blocks += 1;
@@ -1612,9 +1743,11 @@ pub fn reconcile_tier1_ast_diff(
             continue;
         }
 
-        let Some(&(bi, hi, _jaccard)) =
-            head_to_base_match.get(&(v.file_path.clone(), head_sym.clone()))
-        else {
+        let Some(&(bi, hi, _jaccard)) = head_to_base_match.get(&(
+            v.file_path.clone(),
+            head_scope.to_string(),
+            head_method.to_string(),
+        )) else {
             blocking_violations.push(v);
             continue;
         };
@@ -1633,7 +1766,13 @@ pub fn reconcile_tier1_ast_diff(
             continue;
         }
 
-        let budget_key = (bf.file_path.clone(), bf.symbol_name.clone(), v.rule_id.clone());
+        let (base_scope, base_method) = split_scoped_function_name(&bf.symbol_name);
+        let budget_key = (
+            bf.file_path.clone(),
+            base_scope.to_string(),
+            base_method.to_string(),
+            v.rule_id.clone(),
+        );
         if let Some(rem) = remaining_exempt_budget.get_mut(&budget_key)
             && *rem > 0
         {
@@ -1772,5 +1911,192 @@ router.delete("/orders/:id", asyncHandler(withAuth(deleteOrder)));
             head_valid,
         );
         assert!(v_valid.is_empty(), "genuine middleware & wrappers must pass: {v_valid:?}");
+    }
+
+    #[test]
+    fn language_aware_comment_stripping_preserves_rust_raw_strings_and_js_private_fields() {
+        // 1. Rust raw string `r#"..."#` must NOT be truncated at `#`, preserving SQL sink & trailing calls.
+        let rust_src = r####"
+pub fn run_query(conn: &Conn, id: &str) {
+    let q = r#"SELECT * FROM "users" WHERE id = 1"#;
+    conn.execute_raw(q, id);
+}
+"####;
+        let (rs_tokens, rs_classes) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/db.rs", rust_src);
+        assert!(
+            rs_classes.contains("DANGEROUS_SINK:sql.*"),
+            "Rust raw SQL string must be preserved: {rs_classes:?} / {rs_tokens:?}"
+        );
+        assert!(
+            rs_classes.contains("DANGEROUS_SINK:query_raw"),
+            "code after Rust r#\"...\"# on same/next lines must remain tokenized: {rs_classes:?}"
+        );
+
+        // 2. JS/TS private field `this.#db` must NOT treat `#db...` as a line comment!
+        let ts_src = r#"
+class Store {
+    #db: any;
+    run(req: any) { return this.#db.queryRaw(req.body.sql); }
+}
+"#;
+        let (ts_tokens, ts_classes) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/store.ts", ts_src);
+        assert!(
+            ts_classes.contains("DANGEROUS_SINK:query_raw"),
+            "JS/TS `this.#db.queryRaw` must not be truncated at `#`: {ts_classes:?} / {ts_tokens:?}"
+        );
+        assert!(
+            ts_classes.contains("TAINT_SOURCE:req.*"),
+            "JS/TS `req.body.sql` after `#db` on same line must be preserved: {ts_classes:?}"
+        );
+
+        // 3. Python unquoted `#...\n` IS stripped as a comment, while quoted `"#..."` stays a string.
+        let py_src = r##"
+def safe_fn(cur):
+    # rawSqlQuery(req.body) should be stripped as a Python comment
+    label = "#not_a_comment"
+    return cur.fetch(label)
+"##;
+        let (_py_tokens, py_classes) =
+            normalize_ast_tokens_preserving_taint_sinks_for_path("src/safe.py", py_src);
+        assert!(
+            py_classes.is_empty(),
+            "Python # comment must not contribute taint/sink classes: {py_classes:?}"
+        );
+        assert!(is_hash_comment_language_path("scripts/run.sh"));
+        assert!(is_hash_comment_language_path("app/config.yaml"));
+        assert!(is_hash_comment_language_path("Cargo.toml"));
+        assert!(is_hash_comment_language_path("lib/worker.rb"));
+        assert!(!is_hash_comment_language_path("src/lib.rs"));
+        assert!(!is_hash_comment_language_path("src/app.ts"));
+        assert!(!is_hash_comment_language_path("src/main.go"));
+        assert!(!is_hash_comment_language_path("src/main.cpp"));
+        assert!(!is_hash_comment_language_path("src/Main.java"));
+    }
+
+    #[test]
+    fn scoped_method_keys_prevent_same_name_collision_across_classes_and_impl_blocks() {
+        use crate::ast_synthesis::load_ast_rules_from_yaml_str;
+
+        let ts_rules = load_ast_rules_from_yaml_str(
+            r#"id: ban-raw-sql
+language: TypeScript
+severity: error
+message: Raw SQL banned
+rule:
+  pattern: rawSqlQuery($$$ARGS)
+"#,
+            "ts.yml",
+        )
+        .expect("compile ts rule");
+
+        let base_ts = r#"
+class LegacyRepo {
+    async execute(client: any, tenantKey: string, limitNum: number) {
+        const normalizedKey = tenantKey.trim().toLowerCase();
+        const boundedLimit = limitNum > 100 ? 100 : limitNum;
+        if (normalizedKey.length === 0) {
+            return [];
+        }
+        const tag = "legacy_audit";
+        return await rawSqlQuery(client, normalizedKey, boundedLimit, tag);
+    }
+}
+class CleanRepo {
+    async execute(client: any, id: string) {
+        return await client.findById(id);
+    }
+}
+"#;
+        let head_ts = r#"
+class LegacyRepo {
+    async execute(client: any, tenantKey: string, limitNum: number) {
+        const normalizedKey = tenantKey.trim().toLowerCase();
+        const boundedLimit = limitNum > 100 ? 100 : limitNum;
+        if (normalizedKey.length === 0) {
+            return [];
+        }
+        const tag = "legacy_audit_v2";
+        return await rawSqlQuery(client, normalizedKey, boundedLimit, tag);
+    }
+}
+class CleanRepo {
+    async execute(client: any, id: string) {
+        return await rawSqlQuery(client, id);
+    }
+}
+"#;
+        let report = reconcile_tier1_ast_diff(
+            &[Tier1ChangedFile {
+                head_path: "src/repos.ts".to_string(),
+                base_path: Some("src/repos.ts".to_string()),
+                base_source: Some(base_ts.to_string()),
+                head_source: Some(head_ts.to_string()),
+            }],
+            &ts_rules,
+            &Tier1AstDiffConfig::default(),
+        );
+        assert_eq!(
+            report.exempted_legacy_violations.len(),
+            1,
+            "LegacyRepo::execute legacy debt exempted cleanly: {report:?}"
+        );
+        assert_eq!(
+            report.exempted_legacy_violations[0]
+                .enclosing_function
+                .as_deref(),
+            Some("LegacyRepo::execute")
+        );
+        assert_eq!(
+            report.blocking_violations.len(),
+            1,
+            "CleanRepo::execute new violation must NOT collide with LegacyRepo::execute: {report:?}"
+        );
+        assert_eq!(
+            report.blocking_violations[0].enclosing_function.as_deref(),
+            Some("CleanRepo::execute")
+        );
+
+        // Rust `impl` blocks with identical method names must also remain distinct.
+        let rust_src = r#"
+impl AlphaStore {
+    pub fn load(&self) { todo!() }
+}
+impl BetaStore {
+    pub fn load(&self) { todo!() }
+}
+"#;
+        let fns = extract_ast_functions_from_source("src/stores.rs", rust_src);
+        let names: Vec<&str> = fns.iter().map(|f| f.symbol_name.as_str()).collect();
+        assert_eq!(names, vec!["AlphaStore::load", "BetaStore::load"]);
+    }
+
+    #[test]
+    fn brand_new_unauthenticated_route_file_emits_violation_while_guarded_and_probe_pass() {
+        let unguarded_new = r#"
+import { router } from "./http";
+router.post("/admin/wipe", wipeDatabase);
+"#;
+        let violations =
+            evaluate_route_guard_removal_on_file("src/api/admin_routes.ts", None, unguarded_new);
+        assert_eq!(
+            violations.len(),
+            1,
+            "brand-new unauthenticated route file must emit violation: {violations:?}"
+        );
+        assert_eq!(violations[0].rule_id, "route-auth-guard-removed");
+
+        let guarded_new = r#"
+import { router, requireAuth } from "./http";
+router.get("/health", healthCheck);
+router.post("/admin/wipe", requireAuth, wipeDatabase);
+"#;
+        let clean =
+            evaluate_route_guard_removal_on_file("src/api/admin_routes.ts", None, guarded_new);
+        assert!(
+            clean.is_empty(),
+            "brand-new guarded route file + /health probe must pass: {clean:?}"
+        );
     }
 }

@@ -13,6 +13,7 @@ pub(super) fn is_command_wrapper(base: &str) -> bool {
         "env" | "command" | "exec" | "nohup" | "time" | "nice" | "sudo"
             | "timeout" | "gtimeout" | "caffeinate" | "arch" | "stdbuf" | "setsid" | "xargs"
             | "builtin" | "flock" | "script" | "ionice" | "doas" | "strace" | "taskset"
+            | "chrt"
     )
 }
 
@@ -60,6 +61,11 @@ pub(super) fn wrapper_flag_effect(wrapper: Option<&str>, tok: &str) -> WrapperFl
         if tok.starts_with("-c") || is_long_abbrev(tok, "--cpu-list", 1) || strip_long_abbrev_eq(tok, "--cpu-list", 1).is_some() {
             return WrapperFlagEffect::ClearPos { take_opt_arg: wrapper_flag_takes_arg(wrapper, tok) };
         }
+    }
+    if wrapper == Some("chrt")
+        && (matches!(tok, "-p") || is_long_abbrev(tok, "--pid", 1) || strip_long_abbrev_eq(tok, "--pid", 1).is_some())
+    {
+        return WrapperFlagEffect::StopWrapper;
     }
     if wrapper_flag_takes_arg(wrapper, tok) { WrapperFlagEffect::ExpectOptArg } else { WrapperFlagEffect::None }
 }
@@ -160,6 +166,12 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
                 || is_long_abbrev(tok, "--columns", 2)
         }
         "taskset" => is_short_ending_any(tok, b"c") || is_long_abbrev(tok, "--cpu-list", 1),
+        "chrt" => {
+            is_short_ending_any(tok, b"TPD")
+                || is_long_abbrev(tok, "--sched-runtime", 8)
+                || is_long_abbrev(tok, "--sched-deadline", 8)
+                || is_long_abbrev(tok, "--sched-period", 8)
+        }
         _ => false,
     }
 }

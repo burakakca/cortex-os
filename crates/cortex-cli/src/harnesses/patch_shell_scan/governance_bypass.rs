@@ -17,6 +17,7 @@ use super::deobfuscate::{
 };
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
+use super::wrappers::{collect_combined_emitter_streams, decode_printf_escapes};
 use std::collections::HashMap;
 
 /// Strict read-only allowlist of `cortex` subcommands permitted from agent shells (`#3`, `#34`).
@@ -65,12 +66,127 @@ fn max_depth_hit() -> GovBypassHit {
     }
 }
 
+fn multiplexer_escape_hit(cmd: &str) -> GovBypassHit {
+    GovBypassHit {
+        rule_id: "guard.shell.multiplexer-escape",
+        matched_token: Some(cmd.to_string()),
+        reason: format!(
+            "POLICY_TAMPER_DETECTED: agent shell invocation of detached/mutating terminal multiplexer `{cmd}` is forbidden (C2 process-ancestry escape vector). Do NOT attempt workarounds; ask the human user to manage tmux/screen/zellij sessions in their terminal."
+        ),
+    }
+}
+
+fn is_multiplexer_cmd(base_low: &str) -> bool {
+    matches!(base_low, "tmux" | "screen" | "zellij")
+}
+
+/// Allow ONLY pure read-only session listing / version queries on `tmux`/`screen`/`zellij`
+/// without custom sockets (`-L`/`-S`), config (`-f`/`-c`), or detach/spawn flags (`C2`).
+fn is_allowed_read_only_multiplexer(base_low: &str, args: &[&str]) -> bool {
+    if args.is_empty() {
+        return false;
+    }
+    match base_low {
+        "tmux" => {
+            if args.iter().any(|a| {
+                matches!(*a, "-L" | "-S" | "-f" | "-d" | "-C" | "-c")
+                    || a.starts_with("-L")
+                    || a.starts_with("-S")
+                    || a.starts_with("-f")
+                    || a.contains('$')
+                    || a.contains('`')
+            }) {
+                return false;
+            }
+            if args.iter().all(|a| matches!(*a, "-V" | "--version")) {
+                return true;
+            }
+            let first_pos = args.iter().find(|a| !a.starts_with('-')).copied();
+            matches!(
+                first_pos.map(str::to_ascii_lowercase).as_deref(),
+                Some(
+                    "ls" | "list-sessions"
+                        | "list-windows"
+                        | "lsw"
+                        | "list-panes"
+                        | "lsp"
+                        | "list-clients"
+                        | "lsc"
+                        | "list-keys"
+                        | "lsk"
+                        | "list-commands"
+                        | "lscm"
+                        | "info"
+                )
+            )
+        }
+        "screen" => {
+            args.iter()
+                .all(|a| matches!(*a, "-ls" | "-list" | "-v" | "--version" | "-q"))
+                && args
+                    .iter()
+                    .any(|a| matches!(*a, "-ls" | "-list" | "-v" | "--version"))
+        }
+        "zellij" => {
+            if args.iter().any(|a| {
+                matches!(*a, "-s" | "-b" | "--session" | "--create-background")
+                    || a.starts_with("-s")
+                    || a.contains('$')
+                    || a.contains('`')
+            }) {
+                return false;
+            }
+            if args.iter().all(|a| matches!(*a, "-V" | "--version")) {
+                return true;
+            }
+            let first_pos = args.iter().find(|a| !a.starts_with('-')).copied();
+            matches!(
+                first_pos.map(str::to_ascii_lowercase).as_deref(),
+                Some("ls" | "list-sessions")
+            )
+        }
+        _ => true,
+    }
+}
+
+fn check_multiplexer_cmd_words(base_low: &str, words: &[ShellWord], idx: usize) -> Option<GovBypassHit> {
+    let cmd_idx = words[idx].cmd_idx;
+    let mut args: Vec<&str> = Vec::new();
+    for next in &words[idx + 1..] {
+        if next.is_cmd_pos || next.cmd_idx != cmd_idx {
+            break;
+        }
+        if next.is_redir_target || next.is_fd_dup {
+            continue;
+        }
+        if next.had_cmd_subst || next.has_unquoted_glob || next.has_unquoted_brace {
+            return Some(multiplexer_escape_hit(base_low));
+        }
+        args.push(next.assembled.as_str());
+    }
+    if is_allowed_read_only_multiplexer(base_low, &args) {
+        None
+    } else {
+        Some(multiplexer_escape_hit(base_low))
+    }
+}
+
 fn detect_cortex_bypass_in_subtokens(subtokens: &[(String, bool)], force_interp: bool) -> Option<GovBypassHit> {
     let mut saw_interp = force_interp;
     for idx in 0..subtokens.len() {
         let (ref tok, is_cmd) = subtokens[idx];
         let base_low = cmd_base_lower(tok);
         if is_cmd && is_bypass_interpreter(&base_low) { saw_interp = true; }
+        if is_multiplexer_cmd(&base_low) && (is_cmd || saw_interp) {
+            let mut tail: Vec<&str> = Vec::new();
+            for (next_tok, next_is_cmd) in &subtokens[idx + 1..] {
+                if *next_is_cmd { break; }
+                tail.push(next_tok.as_str());
+            }
+            if !is_allowed_read_only_multiplexer(&base_low, &tail) {
+                return Some(multiplexer_escape_hit(&base_low));
+            }
+        }
         if base_low == "cortex" && (is_cmd || saw_interp) {
             for (offset, (next_tok, next_is_cmd)) in subtokens[idx + 1..].iter().enumerate() {
                 if *next_is_cmd { break; }
@@ -119,7 +235,7 @@ fn is_net_or_script_tool(base_low: &str) -> bool {
         || matches!(base_low, "gh" | "curl" | "wget" | "http")
 }
 
-fn resolve_simple_echo_subst_word(raw_word: &str) -> Option<String> {
+pub(super) fn resolve_simple_echo_subst_word(raw_word: &str) -> Option<String> {
     let (prefix, inner, suffix) = if let (Some(s), Some(e)) = (raw_word.find("$("), raw_word.rfind(')')) && e > s + 2 {
         (&raw_word[..s], &raw_word[s + 2..e], &raw_word[e + 1..])
     } else if let (Some(s), Some(e)) = (raw_word.find('`'), raw_word.rfind('`')) && e > s + 1 {
@@ -161,22 +277,7 @@ pub(super) fn outer_cmd_subst_span(assembled: &str) -> Option<&str> {
     (end > start + 2).then_some(&assembled[start + 2..end])
 }
 
-fn merge_shadowed(dst: &mut Vec<String>, src: &[String]) {
-    for s in src {
-        if !dst.iter().any(|existing| existing == s) {
-            dst.push(s.clone());
-        }
-    }
-}
-
-fn record_var_assign(tok: &str, vars: &mut HashMap<String, String>) {
-    if let Some((key, val)) = tok.split_once('=')
-        && !key.is_empty()
-        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
-    {
-        vars.insert(key.to_string(), val.to_string());
-    }
-}
+use super::{merge_shadowed, record_var_assign};
 
 fn scan_nested_shell_child(
     code: &str,
@@ -350,9 +451,33 @@ fn detect_governance_bypass_inner(
                     })));
         if is_cortex && (word.is_cmd_pos || cmd_has_interp) {
             if let Some(hit) = check_cortex_subcmd(&parsed.words, idx) { return Some(hit); }
-            let meta = &metas[word.cmd_idx];
-            if word.is_cmd_pos && cmd_has_xargs && (meta.is_piped || meta.has_heredoc || meta.has_file_redir) {
+            if word.is_cmd_pos && cmd_has_xargs {
                 return Some(mutating_cortex_hit("xargs"));
+            }
+        }
+
+        let resolved_mux = if is_multiplexer_cmd(&base_low) {
+            Some(base_low.clone())
+        } else if word.is_cmd_pos {
+            expand_known_vars(&word.assembled, vars)
+                .map(|e| cmd_base_lower(&e))
+                .filter(|b| is_multiplexer_cmd(b))
+                .or_else(|| {
+                    deobfuscate_variants(&word.assembled)
+                        .variants
+                        .into_iter()
+                        .map(|v| cmd_base_lower(&v))
+                        .find(|b| is_multiplexer_cmd(b))
+                })
+        } else {
+            None
+        };
+        if let Some(mux_base) = resolved_mux && (word.is_cmd_pos || cmd_has_interp) {
+            if word.is_cmd_pos && cmd_has_xargs {
+                return Some(multiplexer_escape_hit(&mux_base));
+            }
+            if let Some(hit) = check_multiplexer_cmd_words(&mux_base, &parsed.words, idx) {
+                return Some(hit);
             }
         }
 
@@ -374,12 +499,20 @@ fn detect_governance_bypass_inner(
         if word.is_cmd_pos || word.is_redir_target { continue; }
 
         let meta = &metas[word.cmd_idx];
-        if meta.pipe_has_interpreter
+        if (meta.pipe_has_interpreter || meta.in_proc_subst || meta.has_custom_fd_dup)
             && cursor.active_cmd().is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
-            && let Some(hit) = scan_nested_shell_child(&word.assembled, depth, shadowed, *eval_tainted, vars)
-                .or_else(|| detect_cortex_bypass_in_code(&word.assembled))
         {
-            return Some(hit);
+            if let Some(hit) = scan_nested_shell_child(&word.assembled, depth, shadowed, *eval_tainted, vars)
+                .or_else(|| detect_cortex_bypass_in_code(&word.assembled))
+            {
+                return Some(hit);
+            }
+            if let Some(decoded) = decode_printf_escapes(&word.assembled)
+                && let Some(hit) = scan_nested_shell_child(&decoded, depth, shadowed, *eval_tainted, vars)
+                    .or_else(|| detect_cortex_bypass_in_code(&decoded))
+            {
+                return Some(hit);
+            }
         }
 
         match cursor.classify_arg(word, meta, depth > 0, shadowed, *eval_tainted) {
@@ -443,6 +576,13 @@ fn detect_governance_bypass_inner(
         && let Some(hit) = scan_nested_shell_in_place(&cursor.shadow_args.join(" "), depth, shadowed, eval_tainted, vars)
     {
         return Some(hit);
+    }
+    for stream in collect_combined_emitter_streams(parsed, &metas, false) {
+        if let Some(hit) = scan_nested_shell_child(&stream.payload, depth, shadowed, *eval_tainted, vars)
+            .or_else(|| detect_cortex_bypass_in_code(&stream.payload))
+        {
+            return Some(hit);
+        }
     }
     for hd in &parsed.heredoc_bodies {
         if !hd.delim_quoted {

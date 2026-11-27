@@ -28,19 +28,24 @@ use crate::schema::{
     StageStatus,
 };
 use serde::{Deserialize, Serialize};
+#[cfg(any(test, feature = "test-support"))]
 use std::collections::{BTreeMap, BTreeSet};
+#[cfg(any(test, feature = "test-support"))]
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Path, PathBuf};
+use std::io;
+#[cfg(any(test, feature = "test-support"))]
+use std::io::{Read, Write};
+#[cfg(any(test, feature = "test-support"))]
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
+use std::path::Path;
+#[cfg(any(test, feature = "test-support"))]
+use std::path::PathBuf;
+#[cfg(any(test, feature = "test-support"))]
 use std::process::Command;
+#[cfg(any(test, feature = "test-support"))]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 pub const ORCHESTRATE_EXIT_OK: u8 = 0;
-pub const ORCHESTRATE_EXIT_CI_VIOLATION: u8 = 1;
-pub const ORCHESTRATE_EXIT_USAGE: u8 = 64;
-pub const ORCHESTRATE_EXIT_CHECKSUM_MISMATCH: u8 = 74;
-pub const ORCHESTRATE_EXIT_SANDBOX_UNAVAILABLE: u8 = 77;
 pub const ORCHESTRATE_EXIT_TAMPER: u8 = 78;
 pub const ORCHESTRATE_EXIT_SUPPRESSION_CI: u8 = 79;
 pub const ORCHESTRATE_EXIT_HITL_BYPASS_REVIEW: u8 = 80;
@@ -48,6 +53,7 @@ pub const ORCHESTRATE_EXIT_NEEDS_HUMAN: u8 = 81;
 
 pub const DEFAULT_ORCHESTRATE_MAX_RETRIES: usize = 2;
 
+#[cfg(any(test, feature = "test-support"))]
 static TEMP_IDX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 // ============================================================================
@@ -343,15 +349,10 @@ pub fn stage_subagent_provisional_candidate(
         let mid = raw_mid.trim();
         if !mid.is_empty() {
             let conn = engine.cortex_pool().acquire()?;
-            db::request_hitl_mutation(
-                &conn,
-                mid,
-                &inserted.uid,
-                inserted.rev_seq,
-                HitlAction::PromoteTeachRule,
-                &format!("subagent:{trace}"),
-                "Subagent candidate staged for human PROMOTE_TEACH_RULE review",
-                req.valid_from,
+            db::nodes::request_hitl_mutation_for_namespace(
+                &conn, mid, &inserted.namespace, &inserted.uid, inserted.rev_seq,
+                HitlAction::PromoteTeachRule, &format!("subagent:{trace}"),
+                "Subagent candidate staged for human PROMOTE_TEACH_RULE review", req.valid_from,
             )?;
             pending_hitl_mutation_id = Some(mid.to_string());
         }
@@ -490,6 +491,10 @@ pub fn is_markdown_prose_path(file_path: &str) -> bool {
         Some(ext) if ext.eq_ignore_ascii_case("md") || ext.eq_ignore_ascii_case("markdown")
     )
 }
+
+#[cfg(any(test, feature = "test-support"))]
+mod snapshot_guard {
+    use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct IgnoredFileFingerprint {
@@ -828,6 +833,51 @@ pub fn diff_ignored_protected_against_baseline(
     Ok(tampered.into_iter().collect())
 }
 
+pub(super) struct ScopedPrivateTempIndexDir(pub(super) PathBuf);
+
+impl Drop for ScopedPrivateTempIndexDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Create an exclusive `0700` scratch directory under a unique CSPRNG path (`M9`) using
+/// non-recursive `DirBuilder::mode(0o700).create` (atomic `EEXIST`), verifying non-symlink
+/// directory metadata and `0700` permissions.
+pub(crate) fn create_private_temp_git_index_dir() -> Result<PathBuf, OrchestrateCoreError> {
+    let base = std::env::temp_dir();
+    for _ in 0..8 {
+        let nonce = crate::retrieval::generate_csprng_nonce_hex()?;
+        let seq = TEMP_IDX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("cortex-orch-idx-{}-{nonce}-{seq}", std::process::id()));
+        match fs::DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&dir)?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(OrchestrateCoreError::Io(
+                        "temporary git index directory is not a real directory".to_string(),
+                    ));
+                }
+                fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+                let verified = fs::symlink_metadata(&dir)?;
+                if (verified.mode() & 0o077) != 0 {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err(OrchestrateCoreError::Io(
+                        "temporary git index directory failed 0700 mode verification".to_string(),
+                    ));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(OrchestrateCoreError::Io(e.to_string())),
+        }
+    }
+    Err(OrchestrateCoreError::Io(
+        "failed creating unique private 0700 temporary git index directory".to_string(),
+    ))
+}
+
 /// Snapshot both tracked dirty edits and untracked files into an immutable Git tree OID via an
 /// isolated temporary `GIT_INDEX_FILE` (`-c core.quotePath=false`), never mutating the live Git index.
 pub fn snapshot_worktree_via_temp_git_index(
@@ -835,19 +885,29 @@ pub fn snapshot_worktree_via_temp_git_index(
 ) -> Result<String, OrchestrateCoreError> {
     let live_index = resolve_git_rev_parse_path(workspace_root, &["--git-path", "index"])?;
 
-    let seq = TEMP_IDX_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp_dir = std::env::temp_dir().join(format!(
-        "cortex_orch_idx_{}_{seq}",
-        std::process::id()
-    ));
-    fs::create_dir_all(&tmp_dir)?;
-    let tmp_idx = tmp_dir.join("index");
+    let tmp_dir_guard = ScopedPrivateTempIndexDir(create_private_temp_git_index_dir()?);
+    let tmp_idx = tmp_dir_guard.0.join("index");
 
-    if live_index.is_file() {
-        let _ = fs::copy(&live_index, &tmp_idx);
+    if let Ok(meta) = fs::symlink_metadata(&live_index)
+        && !meta.file_type().is_symlink()
+        && meta.file_type().is_file()
+    {
+        let mut src = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(&live_index)?;
+        let mut bytes = Vec::new();
+        src.read_to_end(&mut bytes)?;
+        let mut dst = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(&tmp_idx)?;
+        dst.write_all(&bytes)?;
     }
 
-    let add_res = Command::new("git")
+    let add_out = Command::new("git")
         .arg("-c")
         .arg("core.quotePath=false")
         .arg("-C")
@@ -862,35 +922,28 @@ pub fn snapshot_worktree_via_temp_git_index(
             ":!.cortex-ci-out/**",
             ":!.cortex-tier2-out/**",
         ])
-        .output();
-
-    let add_out = match add_res {
-        Ok(o) => o,
-        Err(e) => {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(OrchestrateCoreError::GitError(format!(
+        .output()
+        .map_err(|e| {
+            OrchestrateCoreError::GitError(format!(
                 "git add -A on temp GIT_INDEX_FILE failed: {e}"
-            )));
-        }
-    };
+            ))
+        })?;
     if !add_out.status.success() {
-        let _ = fs::remove_dir_all(&tmp_dir);
         return Err(OrchestrateCoreError::GitError(format!(
             "git add -A failed: {}",
             String::from_utf8_lossy(&add_out.stderr).trim()
         )));
     }
 
-    let write_res = Command::new("git")
+    let write_out = Command::new("git")
         .arg("-C")
         .arg(workspace_root)
         .env("GIT_INDEX_FILE", &tmp_idx)
         .arg("write-tree")
-        .output();
-    let _ = fs::remove_dir_all(&tmp_dir);
-
-    let write_out = write_res
+        .output()
         .map_err(|e| OrchestrateCoreError::GitError(format!("git write-tree failed: {e}")))?;
+    drop(tmp_dir_guard);
+
     if !write_out.status.success() {
         return Err(OrchestrateCoreError::GitError(format!(
             "git write-tree failed: {}",
@@ -1175,5 +1228,44 @@ impl OrchestrateCircuitBreaker {
             mechanical_passed,
             mechanical_feedback,
         )
+    }
+}
+}
+
+#[cfg(any(test, feature = "test-support"))]
+pub use snapshot_guard::*;
+
+#[cfg(test)]
+mod tests {
+    use super::snapshot_guard::ScopedPrivateTempIndexDir;
+    use super::snapshot_guard::create_private_temp_git_index_dir;
+    use super::*;
+
+    #[test]
+    fn m9_private_temp_git_index_dir_is_0700_exclusive_and_cleaned_up() {
+        let d1 = ScopedPrivateTempIndexDir(
+            create_private_temp_git_index_dir().expect("create first private temp index dir"),
+        );
+        let d2 = ScopedPrivateTempIndexDir(
+            create_private_temp_git_index_dir().expect("create second private temp index dir"),
+        );
+        assert_ne!(d1.0, d2.0, "temp git index dirs must have unique CSPRNG names");
+        for path in [&d1.0, &d2.0] {
+            let meta = fs::symlink_metadata(path).expect("lstat temp dir");
+            assert!(!meta.file_type().is_symlink());
+            assert!(meta.file_type().is_dir());
+            assert_eq!(
+                meta.permissions().mode() & 0o777,
+                0o700,
+                "temp git index dir `{}` must be strictly 0700",
+                path.display()
+            );
+        }
+        let p1 = d1.0.clone();
+        let p2 = d2.0.clone();
+        drop(d1);
+        drop(d2);
+        assert!(!p1.exists(), "RAII drop must remove temp git index dir");
+        assert!(!p2.exists(), "RAII drop must remove temp git index dir");
     }
 }

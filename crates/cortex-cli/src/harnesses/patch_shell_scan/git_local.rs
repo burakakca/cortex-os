@@ -22,14 +22,24 @@
 
 use super::MAX_SHELL_SCAN_DEPTH;
 use super::cmd_classifier::{
-    ArgRole, CommandCursor, cmd_base_lower, is_shell_interpreter, summarize_commands,
+    ArgRole, CommandCursor, cmd_base_lower, extract_sed_exec_commands, is_awk_cmd,
+    is_bypass_interpreter, is_sed_cmd, summarize_commands,
 };
-use super::governance_bypass::outer_cmd_subst_span;
+use super::deobfuscate::{
+    collapse_script_string_concats, deobfuscate_variants, expand_ifs_splits, expand_known_vars,
+    glob_matches_git, is_exec_env_var,
+};
+use super::governance_bypass::{outer_cmd_subst_span, resolve_simple_echo_subst_word};
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
-use super::shell_quotes::{extract_unquoted_heredoc_substs, is_long_abbrev};
+use super::shell_quotes::{extract_unquoted_heredoc_substs, is_long_abbrev, scan_command_subtokens};
+use super::wrappers::{
+    collect_combined_emitter_streams, decode_printf_escapes, heredoc_is_executed_or_written,
+    unwrap_command_wrappers,
+};
 use crate::harnesses::path_namei::{normalize_lexical_abs, resolve_kernel_abs_preserving_tail};
 use crate::harnesses::path_policy::PathContext;
 use cortex_core::grants::{GitLocalAction, eq_path_ci, strip_path_prefix_ci};
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -234,6 +244,39 @@ fn is_explicitly_blocked_git_subcmd(sub: &str) -> bool {
     )
 }
 
+fn matches_git_long_flag(tok: &str, full: &str, min_prefix: usize) -> bool {
+    is_long_abbrev(tok, full, min_prefix)
+        || tok
+            .split_once('=')
+            .is_some_and(|(lhs, _)| is_long_abbrev(lhs, full, min_prefix))
+}
+
+fn is_safe_git_read_only_global_flag(tok: &str) -> bool {
+    matches!(
+        tok,
+        "-p" | "--paginate"
+            | "-P"
+            | "--no-pager"
+            | "--no-optional-locks"
+            | "--version"
+            | "-v"
+            | "--help"
+            | "-h"
+            | "--literal-pathspecs"
+            | "--glob-pathspecs"
+            | "--noglob-pathspecs"
+            | "--icase-pathspecs"
+    )
+}
+
+fn is_blocked_read_only_git_subflag(sub: &str, tok: &str) -> bool {
+    matches_git_long_flag(tok, "--output", 3)
+        || matches_git_long_flag(tok, "--ext-diff", 4)
+        || (sub == "grep"
+            && (matches_git_long_flag(tok, "--open-files-in-pager", 6)
+                || short_cluster_contains_before(tok, b'O', &[])))
+}
+
 fn short_cluster_contains_before(tok: &str, needle: u8, stop_chars: &[u8]) -> bool {
     if !tok.starts_with('-') || tok.starts_with("--") || tok.len() < 2 {
         return false;
@@ -349,21 +392,7 @@ fn evaluate_single_git_invocation(
             continue;
         }
         if tok.starts_with('-') {
-            if matches!(
-                tok,
-                "-p" | "--paginate"
-                    | "-P"
-                    | "--no-pager"
-                    | "--no-optional-locks"
-                    | "--version"
-                    | "-v"
-                    | "--help"
-                    | "-h"
-                    | "--literal-pathspecs"
-                    | "--glob-pathspecs"
-                    | "--noglob-pathspecs"
-                    | "--icase-pathspecs"
-            ) {
+            if is_safe_git_read_only_global_flag(tok) {
                 idx += 1;
                 continue;
             }
@@ -419,14 +448,7 @@ fn evaluate_single_git_invocation(
             if saw_dd {
                 continue;
             }
-            if tok == "--output"
-                || tok.starts_with("--output=")
-                || tok == "--ext-diff"
-                || (sub == "grep"
-                    && (is_long_abbrev(tok, "--open-files-in-pager", 6)
-                        || tok.starts_with("--open-files-in-pager=")
-                        || short_cluster_contains_before(tok, b'O', &[])))
-            {
+            if is_blocked_read_only_git_subflag(&sub, tok) {
                 out.set_block(
                     "guard.git.unsafe-flag",
                     tok,
@@ -448,7 +470,9 @@ fn evaluate_single_git_invocation(
                 continue;
             }
             if !saw_dd && tok.starts_with('-') {
-                if matches!(tok, "-d" | "--delete") {
+                if matches_git_long_flag(tok, "--delete", 3)
+                    || short_cluster_contains_before(tok, b'd', b"m")
+                {
                     out.set_block(
                         "guard.git.unsafe-flag",
                         tok,
@@ -482,15 +506,14 @@ fn evaluate_single_git_invocation(
                 if saw_dd {
                     continue;
                 }
-                if tok == "--force"
-                    || tok == "--no-verify"
-                    || tok == "--hard"
-                    || tok == "--amend"
-                    || tok == "--chmod"
-                    || tok.starts_with("--chmod=")
-                    || tok == "--edit"
-                    || tok == "--interactive"
-                    || tok == "--patch"
+                if matches_git_long_flag(tok, "--force", 2)
+                    || matches_git_long_flag(tok, "--no-verify", 4)
+                    || matches_git_long_flag(tok, "--hard", 3)
+                    || matches_git_long_flag(tok, "--amend", 3)
+                    || matches_git_long_flag(tok, "--chmod", 3)
+                    || matches_git_long_flag(tok, "--edit", 2)
+                    || matches_git_long_flag(tok, "--interactive", 5)
+                    || matches_git_long_flag(tok, "--patch", 4)
                     || short_cluster_contains_before(tok, b'f', &[])
                     || short_cluster_contains_before(tok, b'e', &[])
                     || short_cluster_contains_before(tok, b'i', &[])
@@ -522,12 +545,12 @@ fn evaluate_single_git_invocation(
                 if saw_dd {
                     continue;
                 }
-                if tok == "--no-verify"
-                    || tok == "--amend"
-                    || tok == "--force"
-                    || tok == "--hard"
-                    || tok.starts_with("--fixup=")
-                    || tok.starts_with("--squash=")
+                if matches_git_long_flag(tok, "--no-verify", 4)
+                    || matches_git_long_flag(tok, "--amend", 3)
+                    || matches_git_long_flag(tok, "--force", 2)
+                    || matches_git_long_flag(tok, "--hard", 3)
+                    || matches_git_long_flag(tok, "--fixup", 3)
+                    || matches_git_long_flag(tok, "--squash", 3)
                     || short_cluster_contains_before(tok, b'n', b"mFCctu")
                     || short_cluster_contains_before(tok, b'f', b"mFCctu")
                 {
@@ -540,15 +563,8 @@ fn evaluate_single_git_invocation(
                 }
                 if matches!(
                     tok,
-                    "--message"
-                        | "--file"
-                        | "--author"
-                        | "--date"
-                        | "--reuse-message"
-                        | "--reedit-message"
-                        | "--template"
-                        | "--cleanup"
-                        | "--untracked-files"
+                    "--message" | "--file" | "--author" | "--date" | "--reuse-message"
+                        | "--reedit-message" | "--template" | "--cleanup" | "--untracked-files"
                         | "--trailer"
                 ) || short_cluster_ends_with_opt(tok, b"mFCctu")
                 {
@@ -574,14 +590,14 @@ fn evaluate_single_git_invocation(
                     continue;
                 }
                 if !saw_dd && tok.starts_with('-') {
-                    if tok == "--force"
-                        || tok == "--no-verify"
-                        || tok == "--hard"
-                        || tok == "--amend"
-                        || tok == "--set-upstream-to"
-                        || tok.starts_with("--set-upstream-to=")
-                        || tok == "--unset-upstream"
-                        || tok == "--edit-description"
+                    let is_format_opt = matches_git_long_flag(tok, "--format", 4);
+                    if (!is_format_opt && matches_git_long_flag(tok, "--force", 3))
+                        || matches_git_long_flag(tok, "--no-verify", 4)
+                        || matches_git_long_flag(tok, "--hard", 3)
+                        || matches_git_long_flag(tok, "--amend", 3)
+                        || matches_git_long_flag(tok, "--set-upstream-to", 5)
+                        || matches_git_long_flag(tok, "--unset-upstream", 5)
+                        || matches_git_long_flag(tok, "--edit-description", 4)
                         || short_cluster_contains_before(tok, b'D', &[])
                         || short_cluster_contains_before(tok, b'f', &[])
                         || short_cluster_contains_before(tok, b'M', &[])
@@ -598,7 +614,9 @@ fn evaluate_single_git_invocation(
                     if matches!(tok, "--list" | "-l") {
                         explicit_list = true;
                     }
-                    if matches!(tok, "-d" | "--delete" | "-m" | "--move" | "-c" | "--copy")
+                    if matches_git_long_flag(tok, "--delete", 3)
+                        || matches_git_long_flag(tok, "--move", 3)
+                        || matches_git_long_flag(tok, "--copy", 3)
                         || short_cluster_contains_before(tok, b'd', &[])
                         || short_cluster_contains_before(tok, b'm', &[])
                         || short_cluster_contains_before(tok, b'c', &[])
@@ -607,14 +625,8 @@ fn evaluate_single_git_invocation(
                     }
                     if matches!(
                         tok,
-                        "--merged"
-                            | "--no-merged"
-                            | "--contains"
-                            | "--no-contains"
-                            | "--points-at"
-                            | "--sort"
-                            | "--format"
-                            | "--abbrev"
+                        "--merged" | "--no-merged" | "--contains" | "--no-contains"
+                            | "--points-at" | "--sort" | "--format" | "--abbrev"
                     ) {
                         expect_val = true;
                     }
@@ -642,10 +654,10 @@ fn evaluate_single_git_invocation(
                     continue;
                 }
                 if !saw_dd && tok.starts_with('-') {
-                    if tok == "--force"
-                        || tok == "--hard"
-                        || tok == "--no-verify"
-                        || tok == "--amend"
+                    if matches_git_long_flag(tok, "--force", 3)
+                        || matches_git_long_flag(tok, "--hard", 3)
+                        || matches_git_long_flag(tok, "--no-verify", 4)
+                        || matches_git_long_flag(tok, "--amend", 3)
                         || short_cluster_contains_before(tok, b'f', b"m")
                     {
                         out.set_block(
@@ -688,10 +700,10 @@ fn evaluate_single_git_invocation(
                     continue;
                 }
                 if !saw_dd
-                    && (tok == "--no-verify"
-                        || tok == "--force"
-                        || tok == "--hard"
-                        || tok == "--amend"
+                    && (matches_git_long_flag(tok, "--no-verify", 4)
+                        || matches_git_long_flag(tok, "--force", 3)
+                        || matches_git_long_flag(tok, "--hard", 3)
+                        || matches_git_long_flag(tok, "--amend", 3)
                         || (other == "merge" && short_cluster_contains_before(tok, b'n', b"m"))
                         || short_cluster_contains_before(tok, b'f', &[]))
                 {
@@ -719,13 +731,142 @@ fn evaluate_single_git_invocation(
     }
 }
 
+use super::{merge_shadowed, record_var_assign};
+
+fn scan_inline_script_for_git(code: &str, ctx: &PathContext<'_>, out: &mut GitLocalEvalOutcome) {
+    if out.blocked.is_some() {
+        return;
+    }
+    let collapsed = collapse_script_string_concats(code);
+    for text in std::iter::once(code).chain(collapsed.as_deref()) {
+        let subtokens = scan_command_subtokens(text);
+        for idx in 0..subtokens.len() {
+            let (ref tok, _) = subtokens[idx];
+            if let Some((k, _)) = tok.split_once('=')
+                && is_forbidden_git_env_var(k)
+            {
+                out.set_block("guard.git.unsafe-env", k, format!("inline script sets forbidden git env override `{k}` (TM-15)"));
+                return;
+            }
+            if is_forbidden_git_env_var(tok) {
+                out.set_block("guard.git.unsafe-env", tok.clone(), format!("inline script references forbidden git env override `{tok}` (TM-15)"));
+                return;
+            }
+            if cmd_base_lower(tok) != "git" {
+                continue;
+            }
+            let mut saw_unsafe_global = false;
+            let mut expect_c_dir = false;
+            let mut sub_opt: Option<String> = None;
+            let mut sub_tail: Vec<&str> = Vec::new();
+            for (next_tok, next_is_cmd) in subtokens[idx + 1..].iter().take(24) {
+                if *next_is_cmd && sub_opt.is_some() {
+                    break;
+                }
+                if expect_c_dir {
+                    expect_c_dir = false;
+                    if !is_safe_git_dash_c_dir(next_tok, ctx) {
+                        saw_unsafe_global = true;
+                        break;
+                    }
+                    continue;
+                }
+                if sub_opt.is_none() {
+                    if next_tok == "-C" {
+                        expect_c_dir = true;
+                        continue;
+                    }
+                    if let Some(inline_dir) = next_tok.strip_prefix("-C") && !inline_dir.is_empty() {
+                        if !is_safe_git_dash_c_dir(inline_dir, ctx) {
+                            saw_unsafe_global = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    if next_tok == "-c"
+                        || (next_tok.starts_with("-c") && next_tok.len() > 2)
+                        || matches_git_long_flag(next_tok, "--config-env", 3)
+                        || matches_git_long_flag(next_tok, "--exec-path", 3)
+                        || matches_git_long_flag(next_tok, "--git-dir", 3)
+                        || matches_git_long_flag(next_tok, "--work-tree", 3)
+                        || matches_git_long_flag(next_tok, "--bare", 3)
+                        || matches_git_long_flag(next_tok, "--namespace", 3)
+                        || matches_git_long_flag(next_tok, "--super-prefix", 3)
+                    {
+                        saw_unsafe_global = true;
+                        break;
+                    }
+                    if next_tok.starts_with('-') {
+                        if !is_safe_git_read_only_global_flag(next_tok) {
+                            saw_unsafe_global = true;
+                            break;
+                        }
+                        continue;
+                    }
+                    sub_opt = Some(next_tok.to_ascii_lowercase());
+                } else {
+                    sub_tail.push(next_tok.as_str());
+                }
+            }
+            if saw_unsafe_global || expect_c_dir {
+                out.set_block("guard.git.inline-script", "git <unsafe-global-flag>", "inline script invokes git with blocked global configuration/path flags (TM-15)");
+                return;
+            }
+            if let Some(sub) = sub_opt {
+                if !is_pure_read_only_git_subcmd(&sub) {
+                    out.set_block("guard.git.inline-script", format!("git {sub}"), format!("inline script invokes non-read-only git subcommand `git {sub}` (TM-15)"));
+                    return;
+                }
+                if let Some(&bad_flag) = sub_tail.iter().find(|t| is_blocked_read_only_git_subflag(&sub, t)) {
+                    out.set_block("guard.git.inline-script", format!("git {sub} {bad_flag}"), format!("inline script invokes blocked git flag `{bad_flag}` (TM-15)"));
+                    return;
+                }
+            }
+        }
+    }
+}
+
+fn is_git_cmd_word(word: &ShellWord, vars: &HashMap<String, String>) -> bool {
+    if cmd_base_lower(&word.assembled) == "git" {
+        return true;
+    }
+    if expand_known_vars(&word.assembled, vars).is_some_and(|e| cmd_base_lower(&e) == "git") {
+        return true;
+    }
+    if word.has_unquoted_glob && glob_matches_git(&word.assembled) {
+        return true;
+    }
+    if word.had_cmd_subst
+        && resolve_simple_echo_subst_word(&word.assembled)
+            .is_some_and(|s| cmd_base_lower(&s) == "git")
+    {
+        return true;
+    }
+    deobfuscate_variants(&word.assembled).variants.iter().any(|v| {
+        cmd_base_lower(v) == "git" || (word.has_unquoted_glob && glob_matches_git(v))
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 fn eval_parsed_inner(
     parsed: &ParsedShell,
     ctx: &PathContext<'_>,
     depth: usize,
+    shadowed: &mut Vec<String>,
+    eval_tainted: &mut bool,
+    vars: &mut HashMap<String, String>,
     out: &mut GitLocalEvalOutcome,
 ) {
     if out.blocked.is_some() {
+        return;
+    }
+    merge_shadowed(shadowed, &parsed.shadowed_cmds);
+    if shadowed.iter().any(|s| s == "git") {
+        out.set_block(
+            "guard.git.shadowed-command",
+            "git()",
+            "shadowing `git` via shell function or alias is unconditionally blocked (TM-15)",
+        );
         return;
     }
     let metas = summarize_commands(parsed);
@@ -733,14 +874,46 @@ fn eval_parsed_inner(
     let max_cmd = metas.len();
     let mut cmd_words: Vec<Vec<&ShellWord>> = vec![Vec::new(); max_cmd];
 
+    let recurse = |code: &str,
+                   d: usize,
+                   sh: &[String],
+                   et: bool,
+                   vs: &HashMap<String, String>,
+                   out: &mut GitLocalEvalOutcome| {
+        if d >= MAX_SHELL_SCAN_DEPTH {
+            out.set_block(
+                "guard.git.max-depth-exceeded",
+                "max-depth",
+                "shell command exceeds maximum nested git scan depth (TM-15)",
+            );
+            return;
+        }
+        let mut sh_c = sh.to_vec();
+        let mut et_c = et;
+        let mut vs_c = vs.clone();
+        eval_parsed_inner(&parse_shell_command(code), ctx, d + 1, &mut sh_c, &mut et_c, &mut vs_c, out);
+    };
+
     for word in &parsed.words {
         if word.cmd_idx != cursor.current_cmd_idx {
             if !cursor.eval_args.is_empty() {
                 let joined = cursor.eval_args.join(" ");
                 cursor.eval_args.clear();
-                if depth < MAX_SHELL_SCAN_DEPTH {
-                    eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, out);
+                *eval_tainted = true;
+                if depth >= MAX_SHELL_SCAN_DEPTH {
+                    out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
+                    return;
                 }
+                eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, shadowed, eval_tainted, vars, out);
+            }
+            if !cursor.shadow_args.is_empty() {
+                let joined = cursor.shadow_args.join(" ");
+                cursor.shadow_args.clear();
+                if depth >= MAX_SHELL_SCAN_DEPTH {
+                    out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
+                    return;
+                }
+                eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, shadowed, eval_tainted, vars, out);
             }
             cursor.current_cmd_idx = word.cmd_idx;
             cursor.reset_command_state();
@@ -749,26 +922,41 @@ fn eval_parsed_inner(
             return;
         }
         for nested in &word.nested_cmds {
-            if depth < MAX_SHELL_SCAN_DEPTH {
-                eval_parsed_inner(&parse_shell_command(nested), ctx, depth + 1, out);
-            }
+            recurse(nested, depth, shadowed, *eval_tainted, vars, out);
         }
         if word.had_cmd_subst
             && let Some(span) = outer_cmd_subst_span(&word.assembled)
             && !word.nested_cmds.iter().any(|n| n == span)
-            && depth < MAX_SHELL_SCAN_DEPTH
         {
-            eval_parsed_inner(&parse_shell_command(span), ctx, depth + 1, out);
+            recurse(span, depth, shadowed, *eval_tainted, vars, out);
         }
         if word.is_env_assign {
             check_env_assignment_token(&word.assembled, out);
+            record_var_assign(&word.assembled, vars);
+            if let Some((k, rhs)) = word.assembled.split_once('=')
+                && !rhs.is_empty()
+                && (is_exec_env_var(k) || is_forbidden_git_env_var(k))
+            {
+                recurse(rhs.strip_prefix('!').unwrap_or(rhs), depth, shadowed, *eval_tainted, vars, out);
+            }
             continue;
         }
-        if word.is_fd_dup || word.is_redir_target || word.is_herestring_operand {
+        if word.is_herestring_operand {
+            recurse(&word.assembled, depth, shadowed, *eval_tainted, vars, out);
+            scan_inline_script_for_git(&word.assembled, ctx, out);
+            continue;
+        }
+        if word.is_fd_dup || word.is_redir_target {
             continue;
         }
         if word.is_cmd_pos {
+            if let Some(ifs) = expand_ifs_splits(&word.assembled) {
+                recurse(&ifs, depth, shadowed, *eval_tainted, vars, out);
+            }
             let base = cmd_base_lower(&word.assembled);
+            if matches!(base.as_str(), "eval" | "source" | ".") {
+                *eval_tainted = true;
+            }
             cursor.enter_cmd_pos(base);
             if let Some(bucket) = cmd_words.get_mut(word.cmd_idx) {
                 bucket.push(word);
@@ -779,27 +967,74 @@ fn eval_parsed_inner(
             bucket.push(word);
         }
         let meta = &metas[word.cmd_idx];
-        match cursor.classify_arg(word, meta, depth > 0, &[], false) {
+        if (meta.pipe_has_interpreter || meta.in_proc_subst || meta.has_custom_fd_dup)
+            && cursor.active_cmd().is_some_and(|c| !is_bypass_interpreter(c) && !is_awk_cmd(c) && !is_sed_cmd(c))
+        {
+            recurse(&word.assembled, depth, shadowed, *eval_tainted, vars, out);
+            scan_inline_script_for_git(&word.assembled, ctx, out);
+            if let Some(decoded) = decode_printf_escapes(&word.assembled) {
+                recurse(&decoded, depth, shadowed, *eval_tainted, vars, out);
+                scan_inline_script_for_git(&decoded, ctx, out);
+            }
+        }
+        match cursor.classify_arg(word, meta, depth > 0 || meta.in_proc_subst, shadowed, *eval_tainted) {
             ArgRole::ShellCommand(inner) => {
-                if depth < MAX_SHELL_SCAN_DEPTH {
-                    eval_parsed_inner(&parse_shell_command(inner), ctx, depth + 1, out);
+                recurse(inner, depth, shadowed, *eval_tainted, vars, out);
+            }
+            ArgRole::InlineScript { code, raw, is_sed, .. } => {
+                scan_inline_script_for_git(code, ctx, out);
+                if let Some(r) = raw.filter(|r| *r != code) {
+                    scan_inline_script_for_git(r, ctx, out);
+                }
+                if is_sed {
+                    for sed_cmd in extract_sed_exec_commands(code) {
+                        recurse(&sed_cmd, depth, shadowed, *eval_tainted, vars, out);
+                    }
                 }
             }
             ArgRole::Operand => {
+                if let Some(ifs) = expand_ifs_splits(&word.assembled) {
+                    recurse(&ifs, depth, shadowed, *eval_tainted, vars, out);
+                }
                 if matches!(
                     cursor.active_cmd(),
                     Some("export" | "local" | "declare" | "typeset" | "readonly" | "env")
                 ) {
                     check_env_assignment_token(&word.assembled, out);
+                    record_var_assign(&word.assembled, vars);
+                }
+                if cursor.is_active_shadowed(shadowed, *eval_tainted) {
+                    cursor.shadow_args.push(word.assembled.clone());
+                    recurse(&word.assembled, depth, shadowed, *eval_tainted, vars, out);
                 }
             }
             _ => {}
         }
     }
 
-    if !cursor.eval_args.is_empty() && depth < MAX_SHELL_SCAN_DEPTH {
+    if !cursor.eval_args.is_empty() {
+        *eval_tainted = true;
         let joined = cursor.eval_args.join(" ");
-        eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, out);
+        if depth >= MAX_SHELL_SCAN_DEPTH {
+            out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
+            return;
+        }
+        eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, shadowed, eval_tainted, vars, out);
+    }
+    if !cursor.shadow_args.is_empty() {
+        let joined = cursor.shadow_args.join(" ");
+        if depth >= MAX_SHELL_SCAN_DEPTH {
+            out.set_block("guard.git.max-depth-exceeded", "max-depth", "shell command exceeds maximum nested git scan depth (TM-15)");
+            return;
+        }
+        eval_parsed_inner(&parse_shell_command(&joined), ctx, depth + 1, shadowed, eval_tainted, vars, out);
+    }
+    for stream in collect_combined_emitter_streams(parsed, &metas, false) {
+        if out.blocked.is_some() {
+            return;
+        }
+        recurse(&stream.payload, depth, shadowed, *eval_tainted, vars, out);
+        scan_inline_script_for_git(&stream.payload, ctx, out);
     }
 
     for hd in &parsed.heredoc_bodies {
@@ -809,22 +1044,16 @@ fn eval_parsed_inner(
         if !hd.delim_quoted {
             let (substs, _) = extract_unquoted_heredoc_substs(&hd.body);
             for s in &substs {
-                if depth < MAX_SHELL_SCAN_DEPTH {
-                    eval_parsed_inner(&parse_shell_command(s), ctx, depth + 1, out);
-                }
+                recurse(s, depth, shadowed, *eval_tainted, vars, out);
             }
         }
-        let hd_meta = metas.get(hd.cmd_idx);
-        let hd_cmd = hd_meta.and_then(|m| m.cmd_base.as_deref());
-        if (hd_cmd.is_some_and(is_shell_interpreter)
-            || hd_meta.is_some_and(|m| m.pipe_has_shell_interp))
-            && depth < MAX_SHELL_SCAN_DEPTH
-        {
-            eval_parsed_inner(&parse_shell_command(&hd.body), ctx, depth + 1, out);
+        if heredoc_is_executed_or_written(parsed, &metas, hd.cmd_idx) {
+            recurse(&hd.body, depth, shadowed, *eval_tainted, vars, out);
+            scan_inline_script_for_git(&hd.body, ctx, out);
         }
     }
 
-    // Evaluate each simple command segment for direct or wrapper-prefixed `git` invocations.
+    // Evaluate each simple command segment for direct, wrapper-prefixed, or var-expanded `git` invocations.
     for words in &cmd_words {
         if out.blocked.is_some() {
             return;
@@ -832,53 +1061,39 @@ fn eval_parsed_inner(
         if words.is_empty() {
             continue;
         }
-        let mut pos = 0usize;
-        // Unwrap transparent wrappers (`env`, `command`, `nohup`, `nice`, `time`, `builtin`).
-        while pos < words.len() {
-            let base = cmd_base_lower(&words[pos].assembled);
-            if matches!(base.as_str(), "command" | "nohup" | "time" | "builtin") {
-                pos += 1;
-                while pos < words.len() && words[pos].assembled.starts_with('-') {
-                    if words[pos].assembled == "--" {
-                        pos += 1;
-                        break;
-                    }
-                    pos += 1;
-                }
-                continue;
-            }
-            if base == "env" {
-                pos += 1;
-                while pos < words.len() {
-                    let t = words[pos].assembled.as_str();
-                    if t == "--" {
-                        pos += 1;
-                        break;
-                    }
-                    if t.starts_with('-') {
-                        if matches!(t, "-u" | "--unset" | "-C" | "--chdir") {
-                            pos += 2;
-                        } else {
-                            pos += 1;
-                        }
-                        continue;
-                    }
-                    if t.contains('=') {
-                        check_env_assignment_token(t, out);
-                        pos += 1;
-                        continue;
-                    }
-                    break;
-                }
-                continue;
-            }
-            break;
-        }
+        let unwrap = unwrap_command_wrappers(words, |env_tok| check_env_assignment_token(env_tok, out));
         if out.blocked.is_some() {
             return;
         }
-        if pos < words.len() && cmd_base_lower(&words[pos].assembled) == "git" {
-            evaluate_single_git_invocation(&words[pos + 1..], ctx, out);
+        if unwrap.cmd_pos < words.len() && is_git_cmd_word(words[unwrap.cmd_pos], vars) {
+            if unwrap.saw_xargs {
+                out.set_block(
+                    "guard.git.blocked-subcommand",
+                    "xargs git",
+                    "dynamic `xargs git` invocation is unconditionally blocked (TM-15)",
+                );
+                return;
+            }
+            let tail = &words[unwrap.cmd_pos + 1..];
+            let has_expandable_var = !vars.is_empty() && tail.iter().any(|w| w.assembled.contains('$'));
+            if has_expandable_var {
+                let expanded_words: Vec<ShellWord> = tail
+                    .iter()
+                    .map(|w| {
+                        let mut c = (*w).clone();
+                        if let Some(exp) = expand_known_vars(&c.assembled, vars) {
+                            c.assembled = exp;
+                        }
+                        c
+                    })
+                    .collect();
+                let refs: Vec<&ShellWord> = expanded_words.iter().collect();
+                evaluate_single_git_invocation(&refs, ctx, out);
+                // Also evaluate unexpanded form so `$CMD` dynamic subcommands still fail closed.
+                evaluate_single_git_invocation(tail, ctx, out);
+            } else {
+                evaluate_single_git_invocation(tail, ctx, out);
+            }
         }
     }
 }
@@ -889,7 +1104,8 @@ pub(crate) fn evaluate_git_local_write_command(
     ctx: &PathContext<'_>,
 ) -> GitLocalEvalOutcome {
     let mut out = GitLocalEvalOutcome::default();
-    eval_parsed_inner(parsed, ctx, 0, &mut out);
+    let (mut shadowed, mut eval_tainted, mut vars) = (Vec::new(), false, HashMap::new());
+    eval_parsed_inner(parsed, ctx, 0, &mut shadowed, &mut eval_tainted, &mut vars, &mut out);
     out
 }
 

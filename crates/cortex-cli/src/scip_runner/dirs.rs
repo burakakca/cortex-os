@@ -3,16 +3,18 @@
 
 #![forbid(unsafe_code)]
 
-use super::assets::{
-    is_regular_file_nofollow, read_nofollow_bytes_exact_cap, remove_tree_nofollow,
-};
+use super::assets::{is_regular_file_nofollow, remove_tree_nofollow};
 use cortex_core::ensure_workspace_scip_cache_dirs;
+use cortex_core::scip_cache::{
+    MAX_SCIP_LOCKFILE_BYTES, SCIP_LOCKFILE_DIGEST_DOMAIN,
+    compute_workspace_lockfile_digest as core_compute_workspace_lockfile_digest,
+};
 use std::fs;
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-pub(crate) const MAX_LOCKFILE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_LOCKFILE_BYTES: usize = MAX_SCIP_LOCKFILE_BYTES;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProjectMarkerKind {
@@ -78,29 +80,11 @@ pub fn compute_workspace_scip_hash(canon_workspace: &Path) -> String {
     cortex_core::compute_workspace_scip_hash(canon_workspace)
 }
 
-/// Compute combined `blake3` digest over workspace lockfiles strictly via `O_NOFOLLOW` (`#70`).
+/// Compute combined `blake3` digest over workspace lockfiles strictly via `O_NOFOLLOW` (`#70`),
+/// delegating to `cortex_core::scip_cache::compute_workspace_lockfile_digest` (`CORTEX_LOCKFILES_V33\0`).
 pub fn compute_workspace_lockfile_digest(canon_workspace: &Path) -> String {
-    const LOCKFILES: [&str; 7] = [
-        "Cargo.lock",
-        "pnpm-lock.yaml",
-        "package-lock.json",
-        "yarn.lock",
-        "poetry.lock",
-        "uv.lock",
-        "go.sum",
-    ];
-    let mut hasher = blake3::Hasher::new();
-    hasher.update(b"cortex-lockfile-key-v3.3:");
-    for rel in LOCKFILES {
-        let candidate = canon_workspace.join(rel);
-        if let Ok(bytes) = read_nofollow_bytes_exact_cap(&candidate, MAX_LOCKFILE_BYTES) {
-            hasher.update(rel.as_bytes());
-            hasher.update(&[0u8]);
-            hasher.update(&bytes);
-            hasher.update(&[0xFFu8]);
-        }
-    }
-    hasher.finalize().to_hex().to_string()
+    core_compute_workspace_lockfile_digest(canon_workspace)
+        .unwrap_or_else(|_| blake3::hash(SCIP_LOCKFILE_DIGEST_DOMAIN).to_hex().to_string())
 }
 
 /// Canonicalized directory quartet passed to OS sandboxes (`-D HOME`, `-D SCIP_WORKTREE_DIR`,

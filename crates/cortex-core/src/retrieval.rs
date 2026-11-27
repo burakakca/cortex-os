@@ -6,7 +6,6 @@ use crate::db::{
     CodeContextSymbolHit, CodeDbCacheStamp, SqlitePool, query_code_db_cache_stamp,
     search_code_symbols, search_revoked_decisions_relevant,
 };
-use crate::ipc_auth::fill_os_csprng_bytes;
 use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
 use crate::schema::{
     EpistemicStatus, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
@@ -191,7 +190,9 @@ pub fn rrf_fuse_ranked_lists(ranked_lists: &[&[String]], k: f64) -> Vec<(String,
 }
 
 /// Bounded `2-hop` graph expansion (`max_degree = 32`) over `ActiveSnapshot` adjacency lists,
-/// strictly re-applying `namespace`, `ACTIVE`, `epistemic_status != 'PROVISIONAL'`, and `egress_mode`.
+/// deterministically sorted by `(weight DESC, uid ASC)` with a balanced outgoing (`<= 16`) +
+/// incoming (`<= 16`) budget so incoming edges are never starved (`M14`), strictly re-applying
+/// `namespace`, `ACTIVE`, `epistemic_status != 'PROVISIONAL'`, and `egress_mode`.
 pub fn expand_2hop_neighbors(
     snap: &ActiveSnapshot,
     seed_uids: &[String],
@@ -203,29 +204,69 @@ pub fn expand_2hop_neighbors(
     let mut queue: VecDeque<(String, u8)> = seed_uids.iter().cloned().map(|u| (u, 0u8)).collect();
     let mut expanded = Vec::new();
 
+    let in_budget = (max_degree / 2).min(16);
+    let out_budget = max_degree.saturating_sub(in_budget).min(16);
+    let sanitize_weight = |w: f64| if w.is_nan() { f64::NEG_INFINITY } else { w };
+
     while let Some((curr_uid, hop)) = queue.pop_front() {
         if hop >= 2 {
             continue;
         }
-        let mut neighbors = Vec::new();
-        if let Some(out_edges) = snap.adj_out.get(&curr_uid) {
-            for e in out_edges.iter().take(max_degree) {
-                neighbors.push(e.dst_uid.as_str());
+        let mut out_ranked: Vec<(f64, &str)> = snap
+            .adj_out
+            .get(&curr_uid)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .map(|e| (sanitize_weight(e.weight), e.dst_uid.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        out_ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+
+        let mut in_ranked: Vec<(f64, &str)> = snap
+            .adj_in
+            .get(&curr_uid)
+            .map(|edges| {
+                edges
+                    .iter()
+                    .map(|e| (sanitize_weight(e.weight), e.src_uid.as_str()))
+                    .collect()
+            })
+            .unwrap_or_default();
+        in_ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
+
+        let mut selected: Vec<&str> = Vec::with_capacity(out_budget + in_budget);
+        let mut picked_local: HashSet<&str> = HashSet::with_capacity(out_budget + in_budget);
+
+        let mut out_taken = 0usize;
+        for (_, nb_uid) in out_ranked {
+            if out_taken >= out_budget {
+                break;
             }
-        }
-        if let Some(in_edges) = snap.adj_in.get(&curr_uid) {
-            for e in in_edges.iter().take(max_degree) {
-                neighbors.push(e.src_uid.as_str());
+            if !visited.contains(nb_uid) && picked_local.insert(nb_uid) {
+                selected.push(nb_uid);
+                out_taken += 1;
             }
         }
 
-        for nb_uid in neighbors.into_iter().take(max_degree) {
+        let mut in_taken = 0usize;
+        for (_, nb_uid) in in_ranked {
+            if in_taken >= in_budget {
+                break;
+            }
+            if !visited.contains(nb_uid) && picked_local.insert(nb_uid) {
+                selected.push(nb_uid);
+                in_taken += 1;
+            }
+        }
+
+        for nb_uid in selected {
             if visited.contains(nb_uid) {
                 continue;
             }
             visited.insert(nb_uid.to_string());
-            if let Some(node) = snap.find_live_node(nb_uid)
-                && node.namespace == namespace
+            if let Some(node) = snap.find_live_node_in_namespace(namespace, nb_uid)
                 && node.is_live_recallable()
                 && node.sensitivity.is_allowed_for_egress(effective_egress)
             {
@@ -238,34 +279,7 @@ pub fn expand_2hop_neighbors(
     expanded
 }
 
-/// Escape all 5 XML special characters (`&`, `<`, `>`, `"`, `'`) per §5.2 & §5.4.
-pub fn xml_escape(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len() + 16);
-    for ch in raw.chars() {
-        match ch {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            '"' => out.push_str("&quot;"),
-            '\'' => out.push_str("&apos;"),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-/// Generate a `128-bit` (`32` lowercase hex chars) CSPRNG boundary nonce from OS `/dev/urandom`.
-pub fn generate_csprng_nonce_hex() -> io::Result<String> {
-    let mut bytes = [0u8; 16];
-    fill_os_csprng_bytes(&mut bytes)?;
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut s = String::with_capacity(32);
-    for &b in &bytes {
-        s.push(HEX[(b >> 4) as usize] as char);
-        s.push(HEX[(b & 0x0f) as usize] as char);
-    }
-    Ok(s)
-}
+pub use crate::xml_safe::{generate_csprng_nonce_hex, xml_escape};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RecallNodeHit {
@@ -322,11 +336,13 @@ impl RecallResponse {
         if !self.revoked_decisions.is_empty() {
             buf.push_str("<revoked_decisions>\n");
             for rev in &self.revoked_decisions {
+                let title_snippet =
+                    crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&rev.title, 160);
                 buf.push_str(&format!(
                     "  <revoked uid=\"{}\" since=\"{}\">{}</revoked>\n",
                     xml_escape(&rev.uid),
                     xml_escape(&rev.valid_from),
-                    xml_escape(&rev.title),
+                    xml_escape(&title_snippet),
                 ));
             }
             buf.push_str("</revoked_decisions>\n");
@@ -375,6 +391,7 @@ struct CacheKey {
     last_wal_seq: u64,
     top_k: usize,
     token_budget: usize,
+    now_iso_opt: Option<String>,
     code_db_stamp: Option<CodeDbCacheStamp>,
     active_paths: Vec<String>,
 }
@@ -506,6 +523,7 @@ pub fn execute_hybrid_recall_for_paths(
         last_wal_seq: snap.last_wal_seq,
         top_k,
         token_budget: req.token_budget,
+        now_iso_opt: req.now_iso_opt.map(ToOwned::to_owned),
         code_db_stamp,
         active_paths: active_paths.to_vec(),
     };
@@ -611,19 +629,34 @@ pub fn execute_hybrid_recall_for_paths(
     }
 
     let filtered = crate::path_globs::apply_path_globs_filter_and_boost(candidates, active_paths);
-    let char_budget = req.token_budget.saturating_mul(4).max(512);
-    let mut used_chars = 0usize;
+    let token_budget = req.token_budget.max(1);
+    let mut used_tokens = 0usize;
     let mut active_hits = Vec::new();
-    for hit in filtered {
+    for mut hit in filtered {
         if active_hits.len() >= top_k {
             break;
         }
-        let est_chars = hit.title.len() + hit.body.len() + 32;
-        if !active_hits.is_empty() && used_chars + est_chars > char_budget {
+        let header_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.uid)
+            .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.title))
+            .saturating_add(8);
+        let body_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.body);
+        let est_tokens = header_tokens.saturating_add(body_tokens);
+        if !active_hits.is_empty() && used_tokens.saturating_add(est_tokens) > token_budget {
             break;
         }
-        used_chars += est_chars;
-        if let Some(live) = snap.find_live_node(&hit.uid) {
+        if active_hits.is_empty() && est_tokens > token_budget {
+            let body_budget = token_budget.saturating_sub(header_tokens).max(1);
+            hit.body = crate::bpe_budget::truncate_utf8_word_boundary_to_token_budget(
+                &hit.body,
+                body_budget,
+            );
+            used_tokens = used_tokens.saturating_add(
+                header_tokens.saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.body)),
+            );
+        } else {
+            used_tokens = used_tokens.saturating_add(est_tokens);
+        }
+        if let Some(live) = snap.find_live_node_in_namespace(req.namespace, &hit.uid) {
             rcu.counters().increment(live.rowid_id);
         }
         active_hits.push(hit);
@@ -670,7 +703,8 @@ pub fn execute_hybrid_recall_for_paths(
 mod tests {
     use super::*;
     use crate::db::{
-        insert_node, upsert_scip_relationship_for_namespace, upsert_scip_symbol_for_namespace,
+        ApprovalAttestation, insert_node_attested, upsert_scip_relationship_for_namespace,
+        upsert_scip_symbol_for_namespace,
     };
     use crate::schema::{NewNode, ScipRelationship, ScipSymbol};
     use crate::tensor::DeterministicEmbedder;
@@ -686,7 +720,7 @@ mod tests {
         {
             let conn = cortex_pool.acquire().expect("conn");
             for i in 1..=5 {
-                let rec = insert_node(
+                let rec = insert_node_attested(
                     &conn,
                     &NewNode {
                         uid: format!("DEC-CACHE-{i}"),
@@ -706,13 +740,16 @@ mod tests {
                         review_horizon_days: Some(180),
                         created_at: format!("2026-11-18T10:0{i}:00Z"),
                     },
+                    &ApprovalAttestation::TestSynthetic {
+                        reviewer_id: "retrieval-test".to_string(),
+                    },
                 )
                 .expect("insert node");
                 let vec = embedder.embed_passage(&rec.title, &rec.body);
                 rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &rec.updated_at)
                     .expect("upsert");
             }
-            let local_rec = insert_node(
+            let local_rec = insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: "DEC-LOCAL-ONLY".to_string(),
@@ -729,6 +766,9 @@ mod tests {
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: "2026-11-18T10:09:00Z".to_string(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "retrieval-test".to_string(),
                 },
             )
             .expect("insert local_only");
@@ -894,5 +934,151 @@ mod tests {
             after_downgrade.code_symbols.is_empty(),
             "downgraded code symbol must not be served from stale QueryLruCache"
         );
+    }
+
+    #[test]
+    fn m14_cache_key_isolates_now_iso_and_bpe_budget_and_balanced_deterministic_2hop() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "m14-ret-test".to_string(),
+        };
+
+        {
+            let conn = cortex_pool.acquire().expect("conn");
+            let rec = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "DEC-REVIEW-1".to_string(),
+                    namespace: "ns-m14".to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Payment ci-check verification boundary".to_string(),
+                    body: "Ödeme sınırlarında ci-check doğrulama kuralları ve gizlilik politikaları her zaman eksiksiz uygulanmalıdır. ".repeat(6),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(30),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert");
+            let vec = embedder.embed_passage(&rec.title, &rec.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &rec.updated_at)
+                .expect("upsert");
+        }
+
+        // 1. `now_iso_opt` MUST participate in `CacheKey` so `review_due` never serves stale bool!
+        let r_early = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "Payment ci-check verification boundary",
+                namespace: "ns-m14",
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 24,
+                now_iso_opt: Some("2026-01-10T00:00:00Z"),
+            },
+        )
+        .expect("early");
+        assert!(!r_early.cache_hit);
+        assert_eq!(r_early.active_hits.len(), 1);
+        assert!(!r_early.active_hits[0].review_due);
+        // DF-03: Tight token_budget=24 truncates body cleanly on word boundary (never `ci-ch...`).
+        assert!(r_early.active_hits[0].body.ends_with("..."));
+        assert!(!r_early.active_hits[0].body.contains("ci-ch..."));
+
+        let r_late = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "Payment ci-check verification boundary",
+                namespace: "ns-m14",
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 24,
+                now_iso_opt: Some("2026-06-01T00:00:00Z"),
+            },
+        )
+        .expect("late");
+        assert!(!r_late.cache_hit, "different now_iso_opt must NOT hit stale cache entry");
+        assert!(r_late.active_hits[0].review_due);
+
+        // 2. Deterministic sorted `(weight desc, uid asc)` balanced outgoing (<=16) + incoming (<=16) 2-hop!
+        let make_indexed = |rowid: i64, uid: &str| IndexedNode {
+            rowid_id: rowid,
+            uid: uid.to_string(),
+            namespace: "ns-g".to_string(),
+            node_type: NodeType::Rule,
+            title: uid.to_string(),
+            body: uid.to_string(),
+            reversibility: Reversibility::TwoWayDoor,
+            epistemic_status: EpistemicStatus::HumanVerified,
+            stage_status: StageStatus::Active,
+            sensitivity: Sensitivity::Shareable,
+            model_id: "m".to_string(),
+            wal_seq: rowid as u64,
+            valid_from: "2026-01-01T00:00:00Z".to_string(),
+            review_horizon_days: 180,
+        };
+        let unit = vec![0.0f32; crate::tensor::E5_HIDDEN_SIZE];
+        let mut entries = vec![(make_indexed(1, "SEED"), unit.clone())];
+        let mut edges = Vec::new();
+        // Add 24 outgoing edges and 20 incoming edges to SEED with varied weights.
+        for i in 0..24usize {
+            let uid = format!("OUT-{i:02}");
+            entries.push((make_indexed(10 + i as i64, &uid), unit.clone()));
+            edges.push(crate::rcu::IndexedEdge {
+                edge_id: format!("EO-{i:02}"),
+                src_uid: "SEED".to_string(),
+                dst_uid: uid,
+                relation: crate::schema::EdgeRelation::DependsOn,
+                weight: (i as f64) * 0.1,
+                wal_seq: 100 + i as u64,
+            });
+        }
+        for i in 0..20usize {
+            let uid = format!("IN-{i:02}");
+            entries.push((make_indexed(100 + i as i64, &uid), unit.clone()));
+            edges.push(crate::rcu::IndexedEdge {
+                edge_id: format!("EI-{i:02}"),
+                src_uid: uid,
+                dst_uid: "SEED".to_string(),
+                relation: crate::schema::EdgeRelation::GovernedBy,
+                weight: (i as f64) * 0.2,
+                wal_seq: 200 + i as u64,
+            });
+        }
+        let snap = ActiveSnapshot::build(
+            1,
+            300,
+            "m".to_string(),
+            crate::tensor::E5_HIDDEN_SIZE,
+            entries,
+            edges,
+            std::sync::Arc::new(crate::rcu::DeltaOverlay::new()),
+        );
+        let exp1 = expand_2hop_neighbors(&snap, &["SEED".to_string()], "ns-g", "cloud_llm", MAX_GRAPH_DEGREE);
+        let exp2 = expand_2hop_neighbors(&snap, &["SEED".to_string()], "ns-g", "cloud_llm", MAX_GRAPH_DEGREE);
+        assert_eq!(exp1, exp2, "expand_2hop_neighbors must be 100% deterministic");
+        let out_hits: Vec<&str> = exp1.iter().filter(|n| n.uid.starts_with("OUT-")).map(|n| n.uid.as_str()).collect();
+        let in_hits: Vec<&str> = exp1.iter().filter(|n| n.uid.starts_with("IN-")).map(|n| n.uid.as_str()).collect();
+        assert_eq!(out_hits.len(), 16, "outgoing budget capped at 16");
+        assert_eq!(in_hits.len(), 16, "incoming edges must NOT be starved by 24 outgoing edges");
+        assert_eq!(out_hits[0], "OUT-23", "highest-weight outgoing edge comes first");
+        assert_eq!(in_hits[0], "IN-19", "highest-weight incoming edge comes first");
     }
 }

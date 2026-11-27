@@ -3,13 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use crate::harnesses::HarnessId;
+use crate::harnesses::guard_core::is_read_only_tool_name;
+use crate::harnesses::harness_runtime_paths::is_authorized_harness_runtime_target;
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::ipc::current_euid;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 /// Maximum bytes read from an Antigravity `.jsonl` transcript in a single `Stop` turn (`64 KiB`).
 pub const MAX_STOP_SYNC_BYTES: usize = 64 * 1024;
@@ -22,146 +25,30 @@ pub const ALLOWED_ANTIGRAVITY_SURFACES: &[&str] = &[
     "antigravity-acp",
 ];
 
-fn is_valid_conversation_slug(conv_id: &str) -> bool {
-    let bytes = conv_id.as_bytes();
-    (8..=64).contains(&bytes.len())
-        && bytes[0].is_ascii_alphanumeric()
-        && bytes
-            .iter()
-            .all(|&b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
-}
-
-/// DX Fix `GAP-09`: Allow `write_file` / `edit_file` strictly inside
-/// `$HOME/.gemini/antigravity/brain/<conversationId>/` when `payload.artifactDirectoryPath`
-/// canonicalizes (`O_NOFOLLOW`) to that exact directory, EXCLUDING `.system_generated/**`.
+/// DX Fix `GAP-09` & `H5`/`DF-01a..d`: Verify that `raw_target` is an authorized Antigravity
+/// conversation artifact/runtime target (`O_NOFOLLOW`, EUID-owned, strictly inside
+/// `$HOME/.gemini/antigravity/brain/<conversationId>/**` or read-only `mcp/**`), keeping
+/// `.system_generated/logs/**` protected and never allowing symlink escapes.
 pub fn is_verified_antigravity_artifact_target(
     raw_target: &str,
     tool_name: &str,
     payload: &Value,
     home_dir_opt: Option<&Path>,
 ) -> bool {
-    if !matches!(
-        tool_name.to_ascii_lowercase().as_str(),
-        "write_file" | "edit_file" | "replace_file_content" | "multi_replace_file_content"
-    ) {
-        return false;
-    }
-    let Some(home) = home_dir_opt else {
-        return false;
-    };
-    let Some(conv_id) = payload
-        .get("conversationId")
-        .or_else(|| payload.get("conversation_id"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| is_valid_conversation_slug(s))
-    else {
-        return false;
-    };
-    let Some(raw_art_dir) = payload
-        .get("artifactDirectoryPath")
-        .or_else(|| payload.get("artifact_directory_path"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return false;
-    };
-
-    let art_path = Path::new(raw_art_dir);
-    if !art_path.is_absolute()
-        || art_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return false;
-    }
-
-    let euid = current_euid();
-    let Ok(hmeta) = fs::symlink_metadata(home) else {
-        return false;
-    };
-    if hmeta.file_type().is_symlink() || !hmeta.is_dir() || hmeta.uid() != euid {
-        return false;
-    }
-    let Ok(canon_home) = fs::canonicalize(home) else {
-        return false;
-    };
-
-    let mut cur = home.to_path_buf();
-    for seg in [".gemini", "antigravity", "brain", conv_id] {
-        cur.push(seg);
-        let Ok(dm) = fs::symlink_metadata(&cur) else {
-            return false;
-        };
-        if dm.file_type().is_symlink() || !dm.is_dir() || dm.uid() != euid {
-            return false;
-        }
-    }
-    let mut dir_opts = OpenOptions::new();
-    dir_opts
-        .read(true)
-        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-    let Ok(art_fd) = dir_opts.open(art_path) else {
-        return false;
-    };
-    let Ok(art_meta) = art_fd.metadata() else {
-        return false;
-    };
-    if !art_meta.is_dir() || art_meta.uid() != euid {
-        return false;
-    }
-    let expected_canon = canon_home
-        .join(".gemini/antigravity/brain")
-        .join(conv_id);
-    let Ok(actual_canon) = fs::canonicalize(art_path) else {
-        return false;
-    };
-    if actual_canon != expected_canon {
-        return false;
-    }
-
-    let expanded_target = if let Some(after_tilde) = raw_target.trim().strip_prefix("~/") {
-        home.join(after_tilde)
-    } else {
-        PathBuf::from(raw_target.trim())
-    };
-    if !expanded_target.is_absolute()
-        || expanded_target
-            .components()
-            .any(|c| matches!(c, Component::ParentDir | Component::CurDir))
-    {
-        return false;
-    }
-
-    let home_art = home.join(".gemini/antigravity/brain").join(conv_id);
-    let Ok(rel) = expanded_target
-        .strip_prefix(&home_art)
-        .or_else(|_| expanded_target.strip_prefix(&expected_canon))
-    else {
-        return false;
-    };
-
-    let comps: Vec<_> = rel.components().collect();
-    if comps.is_empty() {
-        return false;
-    }
-    let mut check_cur = expected_canon;
-    for c in comps {
-        let Component::Normal(seg) = c else {
-            return false;
-        };
-        if seg.to_string_lossy().eq_ignore_ascii_case(".system_generated") {
-            return false;
-        }
-        check_cur.push(seg);
-        if let Ok(m) = fs::symlink_metadata(&check_cur)
-            && (m.file_type().is_symlink() || m.uid() != euid)
-        {
-            return false;
-        }
-    }
-    true
+    let ro = is_read_only_tool_name(tool_name);
+    let is_dir = matches!(
+        tool_name.trim().to_ascii_lowercase().as_str(),
+        "list_dir" | "list_directory" | "ls" | "list" | "find_by_name" | "grep_search"
+    );
+    is_authorized_harness_runtime_target(
+        Some(HarnessId::Antigravity),
+        raw_target,
+        tool_name,
+        payload,
+        ro,
+        is_dir,
+        home_dir_opt,
+    )
 }
 
 /// Open an Antigravity `.jsonl` transcript under `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-acp}/`

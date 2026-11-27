@@ -126,7 +126,106 @@ pub(super) fn normalize_home_env_token(tok: &str) -> String {
     out
 }
 
-pub(super) fn match_home_env(tok: &str, is_cmd: bool) -> Option<String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) enum HomeEnvMatch {
+    /// Unconditionally Tier-1 non-grantable governance/bare `$HOME` reference (`$CORTEX_HOME`,
+    /// `$HOME/.cortex`, `$HOME/.gemini`, `$HOME/.pi`, `$HOME/.config/opencode`, bare `$HOME`,
+    /// or obfuscated parameter expansion).
+    Tier1Invariant(String),
+    /// Clean, single-path Tier-2B secret reference (`$HOME/.ssh/...`, `${HOME}/.aws/...`,
+    /// `$HOME/.kube/...`, `$HOME/.env*`, etc.) routed through canonical Tier-2B Phase-2 lookup (`M10`).
+    Tier2BExpandable {
+        expanded_tilde: String,
+        is_dir_hint: bool,
+        matched_pat: String,
+    },
+}
+
+/// Strip a clean, un-obfuscated `$HOME/` or `${HOME}/` prefix (case-insensitive) while preserving
+/// original path case on the suffix and rejecting `..`, wildcards, or parameter expansions.
+pub(super) fn try_expand_clean_home_env_to_tilde(tok: &str) -> Option<(String, bool)> {
+    let trimmed = tok.trim();
+    if trimmed.is_empty()
+        || trimmed.contains(['\0', '*', '?', '[', '{', '}'])
+            && !(trimmed.starts_with("${")
+                && trimmed.find('}') == Some(6)
+                && trimmed
+                    .get(7..)
+                    .is_some_and(|rest| !rest.contains(['*', '?', '[', '{', '}'])))
+    {
+        return None;
+    }
+    let slash_norm = trimmed.replace('\\', "/");
+    let rest_opt = if slash_norm.get(..6).is_some_and(|p| p.eq_ignore_ascii_case("$home/")) {
+        slash_norm.get(6..)
+    } else if slash_norm.get(..8).is_some_and(|p| p.eq_ignore_ascii_case("${home}/")) {
+        slash_norm.get(8..)
+    } else {
+        None
+    };
+    let rest = rest_opt?.trim_start_matches('/');
+    if rest.is_empty()
+        || rest.contains('$')
+        || rest.contains('`')
+        || rest.split('/').any(|seg| seg == "..")
+    {
+        return None;
+    }
+    let is_dir_hint = rest.ends_with('/');
+    let clean_rest = rest.trim_end_matches('/');
+    if clean_rest.is_empty() {
+        return None;
+    }
+    Some((format!("~/{clean_rest}"), is_dir_hint))
+}
+
+const TIER1_HOME_ENV_PATTERNS: &[&str] = &[
+    "$cortex_home",
+    "${cortex_home}",
+    "$home/.gemini",
+    "${home}/.gemini",
+    "$home/.cortex",
+    "${home}/.cortex",
+    "$home/.pi",
+    "${home}/.pi",
+    "$home/.config/opencode",
+    "${home}/.config/opencode",
+    "$xdg_config_home/opencode",
+    "${xdg_config_home}/opencode",
+];
+
+const TIER2B_HOME_ENV_PATTERNS: &[&str] = &[
+    "$home/.ssh",
+    "${home}/.ssh",
+    "$home/.aws",
+    "${home}/.aws",
+    "$home/.gnupg",
+    "${home}/.gnupg",
+    "$home/.kube",
+    "${home}/.kube",
+    "$home/.netrc",
+    "${home}/.netrc",
+    "$home/.npmrc",
+    "${home}/.npmrc",
+    "$home/.git-credentials",
+    "${home}/.git-credentials",
+    "$home/.pypirc",
+    "${home}/.pypirc",
+    "$home/.docker",
+    "${home}/.docker",
+    "$home/.env",
+    "${home}/.env",
+    "$home/.config/gh",
+    "${home}/.config/gh",
+    "$home/.config/gcloud",
+    "${home}/.config/gcloud",
+    "$home/library/keychains",
+    "${home}/library/keychains",
+    "$xdg_config_home/",
+    "${xdg_config_home}/",
+];
+
+pub(super) fn match_home_env_classified(tok: &str, is_cmd: bool) -> Option<HomeEnvMatch> {
     let norm = normalize_home_env_token(tok);
     if is_cmd {
         for pfx in ["$home/", "${home}/"] {
@@ -135,22 +234,32 @@ pub(super) fn match_home_env(tok: &str, is_cmd: bool) -> Option<String> {
             }
         }
     }
-    [
-        "$cortex_home", "${cortex_home}", "$xdg_config_home/", "${xdg_config_home}/",
-        "$home/.gemini", "${home}/.gemini", "$home/.cortex", "${home}/.cortex",
-        "$home/.pi", "${home}/.pi", "$home/.config/opencode", "${home}/.config/opencode",
-        "$home/.config/gh", "${home}/.config/gh", "$home/.config/gcloud", "${home}/.config/gcloud",
-        "$home/library/keychains", "${home}/library/keychains",
-        "$home/.ssh", "${home}/.ssh", "$home/.aws", "${home}/.aws",
-        "$home/.gnupg", "${home}/.gnupg", "$home/.kube", "${home}/.kube",
-        "$home/.netrc", "${home}/.netrc", "$home/.npmrc", "${home}/.npmrc",
-        "$home/.git-credentials", "${home}/.git-credentials", "$home/.pypirc", "${home}/.pypirc",
-        "$home/.docker", "${home}/.docker", "$home/.env", "${home}/.env",
-    ]
-    .into_iter()
-    .find(|&pat| norm.contains(pat))
-    .map(str::to_string)
-    .or_else(|| matches!(norm.as_str(), "$home" | "${home}" | "$xdg_config_home" | "${xdg_config_home}").then_some(norm))
+    if let Some(&pat) = TIER1_HOME_ENV_PATTERNS.iter().find(|&&p| norm.contains(p)) {
+        return Some(HomeEnvMatch::Tier1Invariant(pat.to_string()));
+    }
+    if matches!(norm.as_str(), "$home" | "${home}" | "$xdg_config_home" | "${xdg_config_home}") {
+        return Some(HomeEnvMatch::Tier1Invariant(norm));
+    }
+    if let Some(&pat) = TIER2B_HOME_ENV_PATTERNS.iter().find(|&&p| norm.contains(p)) {
+        if !is_cmd
+            && let Some((expanded_tilde, is_dir_hint)) = try_expand_clean_home_env_to_tilde(tok)
+        {
+            return Some(HomeEnvMatch::Tier2BExpandable {
+                expanded_tilde,
+                is_dir_hint,
+                matched_pat: pat.to_string(),
+            });
+        }
+        return Some(HomeEnvMatch::Tier1Invariant(pat.to_string()));
+    }
+    None
+}
+
+pub(super) fn match_home_env(tok: &str, is_cmd: bool) -> Option<String> {
+    match match_home_env_classified(tok, is_cmd)? {
+        HomeEnvMatch::Tier1Invariant(pat) => Some(pat),
+        HomeEnvMatch::Tier2BExpandable { matched_pat, .. } => Some(matched_pat),
+    }
 }
 
 pub(super) fn check_home_env_path(
@@ -161,6 +270,12 @@ pub(super) fn check_home_env_path(
 ) -> Option<String> {
     if ro && !is_cmd && is_allowed_read_only_skill_path_ctx(cand, ctx) {
         return None;
+    }
+    if !is_cmd
+        && let Some((tilde, _)) = try_expand_clean_home_env_to_tilde(cand)
+        && is_secret_or_external_path_ctx(&tilde, ctx)
+    {
+        return Some(tilde);
     }
     let norm = normalize_home_env_token(cand);
     for pfx in ["$home/", "${home}/"] {

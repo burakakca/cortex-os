@@ -39,19 +39,19 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
     match command {
         Commands::Doctor(args) => daemon::run_doctor_cli(args, heavy_gate),
         Commands::Upgrade(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
             upgrade_cmd::run_upgrade_cli(args)
         }
         Commands::Service(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             service_cmd::run_service_cli(args)
         }
         Commands::CiCheck(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             scip_eval::run_ci_check_cli(args, heavy_gate)
         }
         Commands::SynthesizeRule(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             rules_cmd::run_synthesize_rule_cli(args, heavy_gate)
         }
         Commands::Rules(args) => {
@@ -71,7 +71,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         Commands::HookOpenCode(args) => hooks::run_hook_opencode_cli(args, heavy_gate),
         Commands::HookPi(args) => hooks::run_hook_pi_cli(args, heavy_gate),
         Commands::McpStdio(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
             daemon::run_mcp_stdio_cli(args, heavy_gate)
         }
         Commands::Init(args) => {
@@ -89,7 +89,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             )
         }
         Commands::Calibrate(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             let opts = crate::calibrate::CalibrateOptions {
                 personal: args.personal,
                 project: args.project,
@@ -136,7 +136,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             )
         }
         Commands::Grant(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
             crate::grants::run_grant_cli(args)
         }
         Commands::Adr(args) => {
@@ -146,7 +146,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             adr_cmd::run_adr_cli(args)
         }
         Commands::Spec(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             match args.action {
                 SpecSubcommand::ToAdr {
                     spec,
@@ -158,7 +158,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             }
         }
         Commands::Devcontainer(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             match args.action {
                 DevcontainerSubcommand::Init {
                     out_dir,
@@ -192,7 +192,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             )
         }
         Commands::Stats(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
             match args.action {
                 StatsSubcommand::Tokens {
                     workspace,
@@ -312,7 +312,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             }
         }
         Commands::Audit(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
             match args.action {
                 AuditSubcommand::Verify { events_db, json } => {
                     audit_pack_cmd::run_audit_verify_cli_impl(events_db, json)
@@ -323,6 +323,15 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     limit,
                     json,
                 } => audit_pack_cmd::run_audit_export_cli_impl(out, events_db, limit, json),
+                AuditSubcommand::Revisions {
+                    workspace,
+                    db,
+                    entity_id,
+                    limit,
+                    json,
+                } => audit_pack_cmd::run_audit_revisions_cli_impl(
+                    workspace, db, entity_id, limit, json,
+                ),
             }
         }
         Commands::Consolidate(args) => {
@@ -379,7 +388,7 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             scip_eval::run_orchestrate_cli(args)
         }
         Commands::Toolchain(tc) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
             daemon::run_toolchain_cli(tc)
         }
     }

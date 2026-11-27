@@ -2,8 +2,7 @@ use cortex_core::ci_ast_diff::{
     ExtractedAstFunction, MAX_BIPARTITE_DIM, Tier1AstDiffConfig, match_renamed_functions_bipartite,
 };
 use cortex_core::db::{
-    EventsStore, GovernanceEventRecord, SqlitePool, batch_insert_nodes_immediate, get_node_by_uid,
-    run_cortex_gc,
+    EventsStore, GovernanceEventRecord, SqlitePool, get_node_by_uid, run_cortex_gc,
 };
 use cortex_core::rcu::{
     ActiveSnapshot, DeltaOverlay, IVF_ACTIVATION_THRESHOLD, IndexedNode, IvfIndex, RcuIndex,
@@ -319,6 +318,7 @@ fn p1_scip_multi_shard_merge_and_single_graph_eval() {
         }],
         follow_implementations: true,
         max_hops: 5,
+        edge_kinds: Vec::new(),
     }];
 
     let empty_sources = BTreeMap::new();
@@ -489,7 +489,14 @@ fn p1_readonly_pool_rejects_writes_and_gc_optimizes_fts() {
                 created_at: "2026-11-19T00:00:00Z".to_string(),
             },
         ];
-        let records = batch_insert_nodes_immediate(&mut conn, &batch).expect("batch insert");
+        let records = cortex_core::batch_insert_nodes_immediate_attested(
+            &mut conn,
+            &batch,
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "bench-test".to_string(),
+            },
+        )
+        .expect("batch insert");
         assert_eq!(records.len(), 2);
         assert!(records[1].wal_seq > records[0].wal_seq);
         assert_eq!(records[1].epistemic_status, EpistemicStatus::Provisional);
@@ -692,6 +699,7 @@ fn bench_03_scip_multi_shard_reverse_cone_scale() {
         must_not_reach: Vec::new(),
         follow_implementations: true,
         max_hops: 5,
+        edge_kinds: Vec::new(),
     }];
     let empty = BTreeMap::new();
     let mut changed = BTreeSet::new();
@@ -764,7 +772,14 @@ fn bench_05_sqlite_batch_insert_and_gc_maintenance() {
     let t0 = Instant::now();
     {
         let mut conn = pool.acquire().expect("acquire");
-        let inserted = batch_insert_nodes_immediate(&mut conn, &batch).expect("batch insert");
+        let inserted = cortex_core::batch_insert_nodes_immediate_attested(
+            &mut conn,
+            &batch,
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "bench-test".to_string(),
+            },
+        )
+        .expect("batch insert");
         assert_eq!(inserted.len(), 5_000);
     }
     drop(pool);

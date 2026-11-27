@@ -13,9 +13,7 @@ use crate::schema::Sensitivity;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::fs::OpenOptions;
 use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Upper bound (`256 MiB`) when reading an `index.scip` artifact from disk.
@@ -29,9 +27,11 @@ pub const SCIP_ROLE_DEFINITION: i32 = 0x1;
 /// SCIP `Occurrence.symbol_roles` bitmask indicating an import (`0x2`).
 pub const SCIP_ROLE_IMPORT: i32 = 0x2;
 /// SCIP `Occurrence.symbol_roles` bitmask indicating a write access (`0x4`).
-pub const SCIP_ROLE_WRITE_ACCESS: i32 = 0x4;
+const SCIP_ROLE_WRITE_ACCESS: i32 = 0x4;
 /// SCIP `Occurrence.symbol_roles` bitmask indicating a read access (`0x8`).
 pub const SCIP_ROLE_READ_ACCESS: i32 = 0x8;
+/// SCIP `Occurrence.symbol_roles` bitmask indicating a forward definition (`0x40`).
+pub const SCIP_ROLE_FORWARD_DEFINITION: i32 = 0x40;
 
 #[derive(Debug)]
 pub enum ScipIngestError {
@@ -322,6 +322,7 @@ fn scip_kind_id_to_name(kind_id: i32) -> &'static str {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn scip_kind_name_to_id(kind: &str) -> u64 {
     match kind {
         "UnspecifiedKind" => 0,
@@ -525,6 +526,7 @@ pub fn decode_scip_index_protobuf(bytes: &[u8]) -> Result<ScipParsedIndex, ScipI
     Ok(index)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn push_varint(mut v: u64, out: &mut Vec<u8>) {
     loop {
         if v < 0x80 {
@@ -536,16 +538,19 @@ fn push_varint(mut v: u64, out: &mut Vec<u8>) {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn push_tag(field_num: u32, wire_type: u32, out: &mut Vec<u8>) {
     push_varint(u64::from(field_num << 3) | u64::from(wire_type), out);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn push_bytes_field(field_num: u32, payload: &[u8], out: &mut Vec<u8>) {
     push_tag(field_num, 2, out);
     push_varint(payload.len() as u64, out);
     out.extend_from_slice(payload);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn push_string_field(field_num: u32, s: &str, out: &mut Vec<u8>) {
     if !s.is_empty() {
         push_bytes_field(field_num, s.as_bytes(), out);
@@ -554,6 +559,7 @@ fn push_string_field(field_num: u32, s: &str, out: &mut Vec<u8>) {
 
 /// Pure-Rust wire-format encoder for `scip.Index` (`index.scip`), enabling zero-`protoc`
 /// binary fixture generation in unit and CLI integration tests.
+#[cfg(any(test, feature = "test-support"))]
 pub fn encode_scip_index_protobuf(index: &ScipParsedIndex) -> Vec<u8> {
     let mut out = Vec::new();
 
@@ -674,14 +680,7 @@ pub fn parse_scip_json_index(raw_json: &str) -> Result<ScipParsedIndex, ScipInge
 // ============================================================================
 
 fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
-    if s.len() <= max_bytes {
-        return s.to_string();
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    s[..end].to_string()
+    crate::util::truncate_utf8_bytes(s, max_bytes).to_string()
 }
 
 fn derive_display_name(symbol: &str, explicit_display: &str) -> String {
@@ -732,6 +731,7 @@ fn validate_rel_kind_str(raw: &str) -> Result<&'static str, ScipIngestError> {
         "IMPLEMENTS" => Ok("IMPLEMENTS"),
         "REFERENCES" => Ok("REFERENCES"),
         "TYPE_DEF" => Ok("TYPE_DEF"),
+        "TYPE_REF" => Ok("TYPE_REF"),
         "EXPORTS" => Ok("EXPORTS"),
         other => Err(ScipIngestError::InvalidRelKind(other.to_string())),
     }
@@ -757,7 +757,54 @@ fn proto_rel_to_kinds(rel: &ScipProtoRelationship) -> Result<Vec<&'static str>, 
     Ok(kinds)
 }
 
-fn normalize_occ_range(range: &[i32]) -> (i64, i64, i64, i64) {
+/// Classify a `ScipProtoRelationship` into SQLite/call-graph `rel_kind` labels (`H17`).
+///
+/// Since `scip.proto` `Relationship` has no `is_call` boolean (only `is_reference`,
+/// `is_implementation`, `is_type_definition`, `is_definition`), an unqualified `is_reference`
+/// relationship (`rel_kind: None`) is classified via [`classify_scip_occurrence_rel_kind`] so
+/// callable-to-callable edges become `"CALLS"`, type targets become `"TYPE_REF"`, and
+/// variable/field/constant targets remain `"REFERENCES"`. Explicit `rel_kind` overrides are
+/// always preserved verbatim.
+pub(crate) fn proto_rel_to_classified_kinds(
+    src_sym: &str,
+    src_kind: Option<&str>,
+    rel: &ScipProtoRelationship,
+    dst_kind: Option<&str>,
+) -> Result<Vec<&'static str>, ScipIngestError> {
+    if let Some(explicit) = &rel.rel_kind {
+        return Ok(vec![validate_rel_kind_str(explicit)?]);
+    }
+    let mut kinds = Vec::new();
+    if rel.is_implementation {
+        kinds.push("IMPLEMENTS");
+    }
+    if rel.is_type_definition {
+        kinds.push("TYPE_DEF");
+    }
+    if rel.is_definition {
+        kinds.push("EXPORTS");
+    }
+    if rel.is_reference || kinds.is_empty() {
+        let inferred = if kinds.is_empty() {
+            classify_scip_occurrence_rel_kind(
+                src_sym,
+                src_kind,
+                &rel.dst_symbol,
+                dst_kind,
+                0,
+                false,
+            )
+        } else {
+            "REFERENCES"
+        };
+        if !kinds.contains(&inferred) {
+            kinds.push(inferred);
+        }
+    }
+    Ok(kinds)
+}
+
+pub(crate) fn normalize_occ_range(range: &[i32]) -> (i64, i64, i64, i64) {
     match range {
         [sl, sc, ec] => {
             let s_line = i64::from((*sl).max(0));
@@ -776,21 +823,122 @@ fn normalize_occ_range(range: &[i32]) -> (i64, i64, i64, i64) {
     }
 }
 
-fn range_contains(outer: &[i32], inner_start_line: i64, inner_start_col: i64) -> bool {
-    if outer.len() < 3 {
+/// Return `true` iff `inner` SCIP occurrence span lies completely within `outer` `(line, col)` span.
+pub(crate) fn range_contains_span(outer: &[i32], inner: &[i32]) -> bool {
+    if outer.len() < 3 || inner.len() < 3 {
         return false;
     }
     let (osl, osc, oel, oec) = normalize_occ_range(outer);
-    if inner_start_line < osl || inner_start_line > oel {
-        return false;
+    let (isl, isc, iel, iec) = normalize_occ_range(inner);
+    (isl, isc) >= (osl, osc) && (iel, iec) <= (oel, oec)
+}
+
+fn is_scip_type_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Class"
+            | "Struct"
+            | "Interface"
+            | "Trait"
+            | "Enum"
+            | "Type"
+            | "TypeAlias"
+            | "TypeParameter"
+    )
+}
+
+fn is_scip_callable_kind(kind: &str) -> bool {
+    matches!(kind, "Function" | "Method" | "Constructor" | "Macro")
+}
+
+fn is_scip_non_callable_value_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "Field"
+            | "Property"
+            | "Variable"
+            | "Constant"
+            | "Parameter"
+            | "Module"
+            | "Namespace"
+            | "Package"
+            | "File"
+            | "Local"
+    )
+}
+
+fn symbol_descriptor_is_type(symbol: &str) -> bool {
+    let s = symbol.trim();
+    s.ends_with('#') || s.ends_with(']')
+}
+
+fn symbol_descriptor_is_callable(symbol: &str) -> bool {
+    let s = symbol.trim();
+    if s.ends_with("().") || s.ends_with("()") || s.ends_with('!') {
+        return true;
     }
-    if inner_start_line == osl && inner_start_col < osc {
-        return false;
+    if let Some(without_dot) = s.strip_suffix(").") {
+        return without_dot
+            .rsplit(['/', '#', ' ', ':'])
+            .next()
+            .is_some_and(|seg| seg.contains('('));
     }
-    if inner_start_line == oel && inner_start_col > oec {
-        return false;
+    if let Some(without_paren) = s.strip_suffix(')') {
+        return without_paren
+            .rsplit(['/', '#', ' ', ':'])
+            .next()
+            .is_some_and(|seg| seg.contains('('));
     }
-    true
+    false
+}
+
+/// Classify a non-definition SCIP occurrence inside an enclosing definition into a precise
+/// `scip_relationships.rel_kind` (`CALLS`, `REFERENCES`, `TYPE_REF`, or `IMPLEMENTS`) (`H17`).
+///
+/// `IMPLEMENTS` requires an explicit SCIP `is_implementation` relationship (`is_impl_pair == true`)
+/// so struct/class fields referencing a trait/interface type (`auth: Box<dyn AuthProvider>`)
+/// classify accurately as `TYPE_REF` rather than bogus `IMPLEMENTS` edges.
+pub(crate) fn classify_scip_occurrence_rel_kind(
+    enc_sym: &str,
+    enc_kind: Option<&str>,
+    occ_sym: &str,
+    occ_kind: Option<&str>,
+    occ_roles: i32,
+    is_impl_pair: bool,
+) -> &'static str {
+    if is_impl_pair {
+        return "IMPLEMENTS";
+    }
+
+    let target_is_type = occ_kind.is_some_and(is_scip_type_kind)
+        || (occ_kind.is_none_or(|k| {
+            matches!(k, "UnspecifiedKind" | "Definition" | "Reference" | "Symbol")
+        }) && symbol_descriptor_is_type(occ_sym));
+    if target_is_type {
+        return "TYPE_REF";
+    }
+
+    if (occ_roles & (SCIP_ROLE_WRITE_ACCESS | SCIP_ROLE_FORWARD_DEFINITION)) != 0 {
+        return "REFERENCES";
+    }
+
+    if occ_kind.is_some_and(is_scip_non_callable_value_kind) {
+        return "REFERENCES";
+    }
+
+    let enc_is_callable = enc_kind.is_some_and(is_scip_callable_kind)
+        || (enc_kind.is_none_or(|k| matches!(k, "UnspecifiedKind" | "Definition" | "Symbol"))
+            && symbol_descriptor_is_callable(enc_sym));
+    let target_is_callable = occ_kind.is_some_and(is_scip_callable_kind)
+        || (occ_kind.is_none_or(|k| {
+            matches!(k, "UnspecifiedKind" | "Definition" | "Reference" | "Symbol")
+        }) && symbol_descriptor_is_callable(occ_sym));
+
+    if enc_is_callable && target_is_callable {
+        "CALLS"
+    } else {
+        "REFERENCES"
+    }
 }
 
 /// Atomically validate and ingest a parsed SCIP index into `cortex_code.sqlite` scoped to
@@ -812,6 +960,7 @@ pub fn ingest_parsed_scip_index_for_namespace(
     // Pass 1: Strict path & schema pre-validation BEFORE touching SQLite.
     let mut validated_doc_paths = Vec::with_capacity(index.documents.len());
     let mut global_symbol_defs: HashMap<String, String> = HashMap::new();
+    let mut global_symbol_kinds: HashMap<String, String> = HashMap::new();
 
     for doc in &index.documents {
         let rel_path = normalize_validated_rel_path(&doc.relative_path)?;
@@ -821,6 +970,11 @@ pub fn ingest_parsed_scip_index_for_namespace(
                 global_symbol_defs
                     .entry(sym.symbol.clone())
                     .or_insert_with(|| rel_path.clone());
+                if sym.kind != "UnspecifiedKind" && sym.kind != "Reference" {
+                    global_symbol_kinds
+                        .entry(sym.symbol.clone())
+                        .or_insert_with(|| sym.kind.clone());
+                }
             }
             for r in &sym.relationships {
                 validate_symbol_len(&r.dst_symbol)?;
@@ -852,19 +1006,26 @@ pub fn ingest_parsed_scip_index_for_namespace(
         validated_doc_paths.push(rel_path);
     }
 
-    // Supplement `global_symbol_defs` with already-indexed non-reference definitions strictly in `namespace`.
+    // Supplement `global_symbol_defs` and `global_symbol_kinds` with already-indexed definitions in `namespace`.
     {
         let mut existing_stmt = conn.prepare(
-            "SELECT symbol, file_path
+            "SELECT symbol, file_path, kind
              FROM scip_symbols
              WHERE namespace = ?1 AND kind != 'Reference' AND symbol NOT LIKE 'local %'",
         )?;
         let rows = existing_stmt.query_map(params![namespace], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
         })?;
         for row in rows {
-            let (sym, fp) = row?;
-            global_symbol_defs.entry(sym).or_insert(fp);
+            let (sym, fp, kind) = row?;
+            global_symbol_defs.entry(sym.clone()).or_insert(fp);
+            if kind != "UnspecifiedKind" && kind != "Definition" {
+                global_symbol_kinds.entry(sym).or_insert(kind);
+            }
         }
     }
 
@@ -885,13 +1046,13 @@ pub fn ingest_parsed_scip_index_for_namespace(
     let tx = conn.unchecked_transaction()?;
 
     tx.execute(
-        "INSERT INTO scip_meta (id, scip_version, commit_sha, indexed_at)
-         VALUES (1, ?1, ?2, ?3)
-         ON CONFLICT(id) DO UPDATE SET
+        "INSERT INTO scip_meta (namespace, scip_version, commit_sha, indexed_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(namespace) DO UPDATE SET
              scip_version = excluded.scip_version,
              commit_sha = excluded.commit_sha,
              indexed_at = excluded.indexed_at",
-        params![&scip_version, commit_sha, indexed_at],
+        params![namespace, &scip_version, commit_sha, indexed_at],
     )?;
 
     // Refresh each unique document path strictly within `namespace` (`ON DELETE CASCADE` clears stale occurrences/edges).
@@ -974,8 +1135,28 @@ pub fn ingest_parsed_scip_index_for_namespace(
                 symbols_upserted += 1;
             }
 
-            // Collect enclosing definitions so call/reference occurrences inside a function body
-            // also emit 1-hop `CALLS` edges when `enclosing_range` is present.
+            // Collect enclosing definitions and explicit implementation pairs so occurrences inside
+            // an enclosing range emit accurately classified edges (`CALLS`, `REFERENCES`, `TYPE_REF`,
+            // `IMPLEMENTS`) rather than labeling every non-definition occurrence `"CALLS"` (`H17`).
+            let mut doc_impl_pairs: HashSet<(&str, &str)> = HashSet::new();
+            for sym in &doc.symbols {
+                for rel in &sym.relationships {
+                    if rel.is_implementation
+                        || rel
+                            .rel_kind
+                            .as_deref()
+                            .is_some_and(|k| k.eq_ignore_ascii_case("IMPLEMENTS"))
+                    {
+                        doc_impl_pairs.insert((sym.symbol.as_str(), rel.dst_symbol.as_str()));
+                    }
+                }
+            }
+            for er in &doc.relationships {
+                if er.rel_kind.eq_ignore_ascii_case("IMPLEMENTS") {
+                    doc_impl_pairs.insert((er.src_symbol.as_str(), er.dst_symbol.as_str()));
+                }
+            }
+
             let enclosing_defs: Vec<(&str, &[i32])> = doc
                 .occurrences
                 .iter()
@@ -1023,8 +1204,19 @@ pub fn ingest_parsed_scip_index_for_namespace(
                 occurrences_upserted += 1;
 
                 if (occ.symbol_roles & SCIP_ROLE_DEFINITION) == 0 && !occ.symbol.starts_with("local ") {
+                    let occ_kind = global_symbol_kinds.get(&occ.symbol).map(String::as_str);
                     for &(enc_sym, enc_range) in &enclosing_defs {
-                        if enc_sym != occ.symbol && range_contains(enc_range, s_line, s_col) {
+                        if enc_sym != occ.symbol && range_contains_span(enc_range, &occ.range) {
+                            let enc_kind = global_symbol_kinds.get(enc_sym).map(String::as_str);
+                            let is_impl_pair = doc_impl_pairs.contains(&(enc_sym, occ.symbol.as_str()));
+                            let rel_kind = classify_scip_occurrence_rel_kind(
+                                enc_sym,
+                                enc_kind,
+                                &occ.symbol,
+                                occ_kind,
+                                occ.symbol_roles,
+                                is_impl_pair,
+                            );
                             let dst_fp = resolve_dst_file(rel_path, &occ.symbol, None);
                             relationships_upserted += upsert_rel.execute(params![
                                 namespace,
@@ -1032,7 +1224,7 @@ pub fn ingest_parsed_scip_index_for_namespace(
                                 enc_sym,
                                 &dst_fp,
                                 &occ.symbol,
-                                "CALLS"
+                                rel_kind
                             ])?;
                         }
                     }
@@ -1040,10 +1232,15 @@ pub fn ingest_parsed_scip_index_for_namespace(
             }
 
             for sym in &doc.symbols {
+                let src_kind = global_symbol_kinds
+                    .get(&sym.symbol)
+                    .map(String::as_str)
+                    .or(Some(sym.kind.as_str()));
                 for rel in &sym.relationships {
                     let dst_fp =
                         resolve_dst_file(rel_path, &rel.dst_symbol, rel.dst_file_path.as_ref());
-                    for rk in proto_rel_to_kinds(rel)? {
+                    let dst_kind = global_symbol_kinds.get(&rel.dst_symbol).map(String::as_str);
+                    for rk in proto_rel_to_classified_kinds(&sym.symbol, src_kind, rel, dst_kind)? {
                         relationships_upserted += upsert_rel.execute(params![
                             namespace,
                             rel_path,
@@ -1094,24 +1291,6 @@ pub fn ingest_parsed_scip_index_for_namespace(
     })
 }
 
-/// Legacy compatibility wrapper ingesting under default `namespace = ""` and fail-closed
-/// `Sensitivity::LocalOnly`. Prefer [`ingest_parsed_scip_index_for_namespace`].
-pub fn ingest_parsed_scip_index(
-    conn: &Connection,
-    index: &ScipParsedIndex,
-    commit_sha: &str,
-    indexed_at: &str,
-) -> Result<ScipIngestSummary, ScipIngestError> {
-    ingest_parsed_scip_index_for_namespace(
-        conn,
-        "",
-        Sensitivity::LocalOnly,
-        index,
-        commit_sha,
-        indexed_at,
-    )
-}
-
 /// Decode a binary `index.scip` protobuf payload and ingest it scoped to `namespace` + `sensitivity`.
 pub fn ingest_scip_protobuf_bytes_for_namespace(
     conn: &Connection,
@@ -1127,23 +1306,6 @@ pub fn ingest_scip_protobuf_bytes_for_namespace(
         namespace,
         sensitivity,
         &parsed,
-        commit_sha,
-        indexed_at,
-    )
-}
-
-/// Decode a binary `index.scip` protobuf payload and ingest it into `cortex_code.sqlite`.
-pub fn ingest_scip_protobuf_bytes(
-    conn: &Connection,
-    bytes: &[u8],
-    commit_sha: &str,
-    indexed_at: &str,
-) -> Result<ScipIngestSummary, ScipIngestError> {
-    ingest_scip_protobuf_bytes_for_namespace(
-        conn,
-        "",
-        Sensitivity::LocalOnly,
-        bytes,
         commit_sha,
         indexed_at,
     )
@@ -1169,23 +1331,6 @@ pub fn ingest_scip_json_str_for_namespace(
     )
 }
 
-/// Parse a JSON SCIP fixture string and ingest it into `cortex_code.sqlite`.
-pub fn ingest_scip_json_str(
-    conn: &Connection,
-    raw_json: &str,
-    commit_sha: &str,
-    indexed_at: &str,
-) -> Result<ScipIngestSummary, ScipIngestError> {
-    ingest_scip_json_str_for_namespace(
-        conn,
-        "",
-        Sensitivity::LocalOnly,
-        raw_json,
-        commit_sha,
-        indexed_at,
-    )
-}
-
 /// Read an `index.scip` (or `.json` SCIP fixture) file from disk with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
 /// auto-detect binary protobuf vs JSON fixture, validate all paths, and ingest scoped to `namespace` + `sensitivity`.
 pub fn ingest_scip_file_nofollow_for_namespace(
@@ -1196,17 +1341,8 @@ pub fn ingest_scip_file_nofollow_for_namespace(
     commit_sha: &str,
     indexed_at: &str,
 ) -> Result<ScipIngestSummary, ScipIngestError> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(scip_path)?;
+    let mut file = crate::fs_safe::open_read_nofollow(scip_path)?;
     let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(ScipIngestError::Io(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "refusing non-regular SCIP index artifact",
-        )));
-    }
     if meta.len() > MAX_SCIP_INDEX_BYTES as u64 {
         return Err(ScipIngestError::WireFormat(format!(
             "SCIP file exceeds {} bytes limit",
@@ -1255,24 +1391,6 @@ pub fn ingest_scip_file_nofollow_for_namespace(
             indexed_at,
         )
     }
-}
-
-/// Read an `index.scip` (or `.json` SCIP fixture) file from disk with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`,
-/// auto-detect binary protobuf vs JSON fixture, validate all paths, and ingest into `cortex_code.sqlite`.
-pub fn ingest_scip_file_nofollow(
-    conn: &Connection,
-    scip_path: &Path,
-    commit_sha: &str,
-    indexed_at: &str,
-) -> Result<ScipIngestSummary, ScipIngestError> {
-    ingest_scip_file_nofollow_for_namespace(
-        conn,
-        "",
-        Sensitivity::LocalOnly,
-        scip_path,
-        commit_sha,
-        indexed_at,
-    )
 }
 
 /// Fast (`<= 15 ms` sub-budget) namespace- & egress-scoped 1-hop incoming & outgoing neighbor lookup
@@ -1551,6 +1669,19 @@ mod tests {
                 .expect("cross ns");
         assert!(b_cannot_see_a.is_empty());
 
+        // Per-namespace `scip_meta` isolation (`C4`): Repo B must NOT overwrite Repo A's metadata!
+        let meta_a = crate::db::code_search::get_scip_meta_for_namespace(&conn, "ns-repo-a")
+            .expect("meta A")
+            .expect("repo A meta row");
+        assert_eq!(meta_a.commit_sha, "aaa111");
+        assert_eq!(meta_a.indexed_at, "2026-11-18T00:00:00Z");
+
+        let meta_b = crate::db::code_search::get_scip_meta_for_namespace(&conn, "ns-repo-b")
+            .expect("meta B")
+            .expect("repo B meta row");
+        assert_eq!(meta_b.commit_sha, "bbb222");
+        assert_eq!(meta_b.indexed_at, "2026-11-18T00:01:00Z");
+
         // One-hop neighbor lookup also enforces namespace & egress_mode.
         let files = vec!["src/lib.rs".to_string()];
         assert!(
@@ -1568,6 +1699,195 @@ mod tests {
             )
             .expect("a local neigh")
             .is_empty()
+        );
+    }
+
+    #[test]
+    fn scip_ingest_classifies_calls_references_type_ref_and_implements_accurately() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let conn = pool.acquire().expect("conn");
+
+        let sym_handler = "ts . app 1.0 `api.ts`/handler().";
+        let sym_helper = "ts . app 1.0 `api.ts`/helper().";
+        let sym_const = "ts . app 1.0 `api.ts`/MAX_LIMIT.";
+        let sym_user_type = "ts . app 1.0 `api.ts`/User#";
+        let sym_iface = "ts . app 1.0 `api.ts`/Repo#";
+        let sym_impl = "ts . app 1.0 `api.ts`/PgRepo#";
+
+        let index = ScipParsedIndex {
+            documents: vec![ScipParsedDocument {
+                relative_path: "src/api.ts".to_string(),
+                language: "TypeScript".to_string(),
+                symbols: vec![
+                    ScipParsedSymbol {
+                        symbol: sym_handler.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "handler".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_helper.to_string(),
+                        kind: "Function".to_string(),
+                        display_name: "helper".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_const.to_string(),
+                        kind: "Constant".to_string(),
+                        display_name: "MAX_LIMIT".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_user_type.to_string(),
+                        kind: "Struct".to_string(),
+                        display_name: "User".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_iface.to_string(),
+                        kind: "Interface".to_string(),
+                        display_name: "Repo".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: sym_impl.to_string(),
+                        kind: "Class".to_string(),
+                        display_name: "PgRepo".to_string(),
+                        relationships: vec![ScipProtoRelationship {
+                            dst_symbol: sym_iface.to_string(),
+                            is_implementation: true,
+                            ..Default::default()
+                        }],
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: "scip-rust cargo app 0.1.0 AuthProvider#".to_string(),
+                        kind: "Trait".to_string(),
+                        display_name: "AuthProvider".to_string(),
+                        ..Default::default()
+                    },
+                    ScipParsedSymbol {
+                        symbol: "scip-rust cargo app 0.1.0 PaymentService#".to_string(),
+                        kind: "Struct".to_string(),
+                        display_name: "PaymentService".to_string(),
+                        ..Default::default()
+                    },
+                ],
+                occurrences: vec![
+                    ScipParsedOccurrence {
+                        range: vec![1, 9, 16],
+                        enclosing_range: vec![1, 0, 8, 1],
+                        symbol: sym_handler.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    // Callable inside function -> CALLS
+                    ScipParsedOccurrence {
+                        range: vec![2, 4, 10],
+                        enclosing_range: Vec::new(),
+                        symbol: sym_helper.to_string(),
+                        symbol_roles: SCIP_ROLE_READ_ACCESS,
+                    },
+                    // Write access to callable/var -> REFERENCES
+                    ScipParsedOccurrence {
+                        range: vec![3, 4, 13],
+                        enclosing_range: Vec::new(),
+                        symbol: sym_const.to_string(),
+                        symbol_roles: SCIP_ROLE_READ_ACCESS,
+                    },
+                    // Type annotation inside function -> TYPE_REF
+                    ScipParsedOccurrence {
+                        range: vec![4, 10, 14],
+                        enclosing_range: Vec::new(),
+                        symbol: sym_user_type.to_string(),
+                        symbol_roles: 0,
+                    },
+                    // Class with explicit `is_implementation: true` enclosing Interface -> IMPLEMENTS
+                    ScipParsedOccurrence {
+                        range: vec![10, 6, 12],
+                        enclosing_range: vec![10, 0, 14, 1],
+                        symbol: sym_impl.to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    ScipParsedOccurrence {
+                        range: vec![10, 24, 28],
+                        enclosing_range: Vec::new(),
+                        symbol: sym_iface.to_string(),
+                        symbol_roles: 0,
+                    },
+                    // Struct field `auth: Box<dyn AuthProvider>` WITHOUT `is_implementation` -> TYPE_REF (NEVER IMPLEMENTS, `H17`)
+                    ScipParsedOccurrence {
+                        range: vec![20, 7, 21],
+                        enclosing_range: vec![20, 0, 24, 1],
+                        symbol: "scip-rust cargo app 0.1.0 PaymentService#".to_string(),
+                        symbol_roles: SCIP_ROLE_DEFINITION,
+                    },
+                    ScipParsedOccurrence {
+                        range: vec![21, 18, 30],
+                        enclosing_range: Vec::new(),
+                        symbol: "scip-rust cargo app 0.1.0 AuthProvider#".to_string(),
+                        symbol_roles: 0,
+                    },
+                ],
+                relationships: Vec::new(),
+            }],
+            ..Default::default()
+        };
+
+        ingest_parsed_scip_index_for_namespace(
+            &conn,
+            "ns-roles",
+            Sensitivity::Shareable,
+            &index,
+            "ccc333",
+            "2026-11-20T00:00:00Z",
+        )
+        .expect("ingest classified roles");
+
+        let mut stmt = conn
+            .prepare(
+                "SELECT src_symbol, dst_symbol, rel_kind
+                 FROM scip_relationships
+                 WHERE namespace = 'ns-roles'
+                 ORDER BY src_symbol, dst_symbol, rel_kind",
+            )
+            .expect("prepare rels");
+        let rels: Vec<(String, String, String)> = stmt
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
+            .expect("query")
+            .collect::<Result<Vec<_>, _>>()
+            .expect("collect");
+
+        assert!(
+            rels.contains(&(sym_handler.to_string(), sym_helper.to_string(), "CALLS".to_string())),
+            "expected CALLS edge, got: {rels:?}"
+        );
+        assert!(
+            rels.contains(&(sym_handler.to_string(), sym_const.to_string(), "REFERENCES".to_string())),
+            "expected REFERENCES edge for constant, got: {rels:?}"
+        );
+        assert!(
+            rels.contains(&(sym_handler.to_string(), sym_user_type.to_string(), "TYPE_REF".to_string())),
+            "expected TYPE_REF edge for struct type, got: {rels:?}"
+        );
+        assert!(
+            rels.contains(&(sym_impl.to_string(), sym_iface.to_string(), "IMPLEMENTS".to_string())),
+            "expected IMPLEMENTS edge for class->interface with is_implementation=true, got: {rels:?}"
+        );
+        assert!(
+            rels.contains(&(
+                "scip-rust cargo app 0.1.0 PaymentService#".to_string(),
+                "scip-rust cargo app 0.1.0 AuthProvider#".to_string(),
+                "TYPE_REF".to_string()
+            )),
+            "struct field referencing trait must classify as TYPE_REF, got: {rels:?}"
+        );
+        assert!(
+            !rels.contains(&(
+                "scip-rust cargo app 0.1.0 PaymentService#".to_string(),
+                "scip-rust cargo app 0.1.0 AuthProvider#".to_string(),
+                "IMPLEMENTS".to_string()
+            )),
+            "struct field referencing trait MUST NEVER classify as IMPLEMENTS, got: {rels:?}"
         );
     }
 }

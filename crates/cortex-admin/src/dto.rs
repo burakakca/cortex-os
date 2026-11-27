@@ -2,11 +2,10 @@
 
 #![forbid(unsafe_code)]
 
+use cortex_core::fs_safe::{read_to_string_nofollow, verify_dir_chain_nofollow};
 use cortex_core::{TokenStatsSummary, TokenSurfaceBreakdown};
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_RULE_FILE_BYTES: usize = 256 * 1024;
@@ -95,45 +94,39 @@ pub struct AdminFinOpsReport {
     pub token_stats: TokenStatsSummary,
     pub estimated_usd_saved_at_3_per_m: f64,
     pub top_surfaces: Vec<TokenSurfaceBreakdown>,
+    /// Total allocated `budget_tokens` summed across `token_usage_events` (`DC-6`).
+    #[serde(default)]
+    pub total_budget_tokens: u64,
+    /// `100.0 * total_estimated_tokens / total_budget_tokens` when `total_budget_tokens > 0`, else `0.0` (`DC-6`).
+    #[serde(default)]
+    pub budget_utilization_pct: f64,
+}
+
+/// Read-only archived revision record queried from `node_revisions` or `edge_revisions` (`DC-6`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdminEntityRevisionItem {
+    /// `"node"` (`node_revisions`) or `"edge"` (`edge_revisions`).
+    pub entity_kind: String,
+    /// `node_uid` or `edge_id`.
+    pub entity_id: String,
+    pub namespace: String,
+    pub rev_seq: i64,
+    /// Archived node `title` or edge `relation`.
+    pub title_or_relation: String,
+    /// Archived node `body` (redacted when `local_only` and redaction is enabled) or edge `weight`.
+    pub body_or_weight: String,
+    pub epistemic_status: Option<String>,
+    pub stage_status: String,
+    pub sensitivity: Option<String>,
+    pub valid_from: String,
+    pub valid_until: String,
+    pub wal_seq: i64,
+    pub change_reason: String,
+    pub archived_at: String,
 }
 
 pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> anyhow::Result<String> {
-    let mut file = OpenOptions::new()
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        anyhow::bail!("non-regular file rejected: {}", path.display());
-    }
-    if meta.len() > max_bytes as u64 {
-        anyhow::bail!("file exceeds {max_bytes} bytes: {}", path.display());
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file).take((max_bytes + 1) as u64).read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        anyhow::bail!("file read exceeded {max_bytes} bytes: {}", path.display());
-    }
-    Ok(String::from_utf8(buf)?)
-}
-
-fn verify_dir_chain_nofollow(root: &Path, segments: &[&str]) -> anyhow::Result<Option<PathBuf>> {
-    let mut cur = root.to_path_buf();
-    for seg in segments {
-        cur.push(seg);
-        match fs::symlink_metadata(&cur) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e.into()),
-            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
-                anyhow::bail!(
-                    "POLICY_TAMPER_DETECTED: refusing symlinked or non-dir path: {}",
-                    cur.display()
-                );
-            }
-            Ok(_) => {}
-        }
-    }
-    Ok(Some(cur))
+    read_to_string_nofollow(path, max_bytes).map_err(Into::into)
 }
 
 fn yaml_str_field<'a>(map: &'a serde_yaml::Mapping, key: &str) -> Result<Option<&'a str>, ()> {

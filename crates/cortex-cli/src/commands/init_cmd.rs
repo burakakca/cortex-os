@@ -31,10 +31,6 @@ fn write_constitution_override_nofollow(out_path: &Path, doc: &Constitution) -> 
     crate::harnesses::io_safe::write_regular_nofollow(out_path, doc.to_yaml_string().as_bytes())
 }
 
-pub fn run_init_cli(args: InitArgs) -> ExitCode {
-    run_init_with_template(args, None, None, false, None, None)
-}
-
 pub fn run_init_with_template(
     args: InitArgs,
     template_name: Option<&str>,
@@ -107,6 +103,7 @@ pub fn run_init_with_template(
         hierarchy.push("repo:default".to_string());
     }
 
+    let mut generated_managed_paths: Vec<PathBuf> = Vec::new();
     if let Some(kind) = template_opt {
         let tpl_doc = build_constitution_from_template(kind, None);
         let write_res = if let Some(out_override) = output_constitution_override {
@@ -116,13 +113,23 @@ pub fn run_init_with_template(
         } else {
             Ok(PathBuf::new())
         };
-        if let Err(e) = write_res {
-            if e.kind() == io::ErrorKind::PermissionDenied {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        match write_res {
+            Ok(written) => {
+                if output_constitution_override.is_none()
+                    && !is_contributor
+                    && !written.as_os_str().is_empty()
+                {
+                    generated_managed_paths.push(written);
+                }
             }
-            eprintln!("cortex init failed writing template constitution: {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            Err(e) => {
+                if e.kind() == io::ErrorKind::PermissionDenied {
+                    eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+                eprintln!("cortex init failed writing template constitution: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
         }
     }
 
@@ -238,6 +245,20 @@ pub fn run_init_with_template(
         }
     };
 
+    if !generated_managed_paths.is_empty()
+        && let Err(e) = crate::upgrade::manifest::record_generated_managed_files_nofollow(
+            &ws,
+            &generated_managed_paths,
+        )
+    {
+        if e.kind() == io::ErrorKind::PermissionDenied {
+            eprintln!("POLICY_TAMPER_DETECTED: {e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        eprintln!("cortex init failed updating .cortex/managed.lock.json: {e}");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
     if ws.join(".git").exists() {
         let _ = ensure_ws_cap_token(&ws);
     }
@@ -308,6 +329,39 @@ pub fn resolve_pin_bin_arg(raw: Option<PathBuf>) -> Result<Option<PathBuf>, Stri
     }
 }
 
+/// Verify `policy.lock.json` (`O_NOFOLLOW`, `BLAKE3`, `required_axiom_ids`) before `bootstrap --db`
+/// mutates workspace files or ingests workspace axioms/ADRs into SQLite (`M3`).
+pub(crate) fn verify_policy_lock_for_bootstrap_db(
+    ws: &Path,
+) -> Result<Option<cortex_core::PolicyLockfile>, (CanonicalExitCode, String)> {
+    let lock_opt = verify_policy_lock_nofollow(ws)
+        .map_err(|msg| (CanonicalExitCode::PolicyTamperDetected, msg))?;
+    if let Some(ref lock) = lock_opt {
+        let (repo_constitution, _) = Constitution::load_from_workspace(ws).map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                (
+                    CanonicalExitCode::PolicyTamperDetected,
+                    format!("POLICY_TAMPER_DETECTED: {e}"),
+                )
+            } else {
+                (
+                    CanonicalExitCode::ShallowRepoOrUsage,
+                    format!("cortex bootstrap failed reading constitution: {e}"),
+                )
+            }
+        })?;
+        let axiom_violations =
+            check_required_axioms(&lock.effective_controls, &repo_constitution);
+        if !axiom_violations.is_empty() {
+            return Err((
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; ")),
+            ));
+        }
+    }
+    Ok(lock_opt)
+}
+
 pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
     if let Err(msg) = ensure_human_non_subagent_process("cortex bootstrap") {
         eprintln!("{msg}");
@@ -330,6 +384,13 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
         }
     };
 
+    if args.db.is_some()
+        && let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws)
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(code);
+    }
+
     let boot_opts = BootstrapOptions {
         pin_bin,
         oss_contributor: args.oss_contributor,
@@ -340,6 +401,10 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
 
     let report = match generate_bootstrap_packages_with_options(&ws, args.target, &boot_opts) {
         Ok(r) => r,
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            eprintln!("POLICY_TAMPER_DETECTED: cortex bootstrap failed: {e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
         Err(e) => {
             eprintln!("cortex bootstrap failed: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
@@ -348,6 +413,10 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
 
     let mut synced_nodes = 0usize;
     if args.db.is_some() {
+        if let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws) {
+            eprintln!("{msg}");
+            return ExitCode::from(code);
+        }
         let engine = match open_local_cli_engine(args.db) {
             Ok(eng) => eng,
             Err(e) => {
@@ -355,7 +424,14 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
             }
         };
-        let _ = engine.reload_constitution_from_workspace(&ws);
+        if let Err(e) = engine.reload_constitution_from_workspace(&ws) {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            eprintln!("cortex bootstrap failed reloading constitution: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
         let ns = resolve_workspace_namespace(&ws, None);
         let now_iso = monotonic_iso8601_utc();
         if let Ok(n) = engine.sync_constitution_axioms(&ns, &now_iso) {
@@ -383,12 +459,21 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
 
 #[cfg(test)]
 mod tests {
-    use super::{resolve_pin_bin_arg, write_constitution_override_nofollow};
-    use cortex_core::policy_ratchet::{PolicyTemplateKind, build_constitution_from_template};
+    use super::{
+        resolve_pin_bin_arg, run_init_with_template, verify_policy_lock_for_bootstrap_db,
+        write_constitution_override_nofollow,
+    };
+    use crate::cli::InitArgs;
+    use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+    use cortex_core::policy_ratchet::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+        verify_policy_lock_nofollow, write_policy_lock_nofollow,
+    };
     use std::fs;
     use std::io;
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::path::PathBuf;
+    use std::process::ExitCode;
 
     fn scratch_dir(label: &str) -> PathBuf {
         let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
@@ -459,5 +544,115 @@ mod tests {
             resolve_pin_bin_arg(Some(explicit.clone())).unwrap(),
             Some(explicit)
         );
+    }
+
+    #[test]
+    fn m3_bootstrap_db_verifies_policy_lock_and_fails_closed_on_tamper() {
+        let ws = scratch_dir("m3-lock");
+        let constitution =
+            build_constitution_from_template(PolicyTemplateKind::Balanced, Some("m3/test"));
+        constitution
+            .write_to_workspace_nofollow(&ws)
+            .expect("write constitution");
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = compute_policy_lock(&ws, &controls, &["template:balanced".to_string()])
+            .expect("compute lock");
+        write_policy_lock_nofollow(&ws, &lock).expect("write lock");
+
+        // 1. Intact lockfile passes.
+        assert!(verify_policy_lock_for_bootstrap_db(&ws).expect("intact").is_some());
+
+        // 2. Tampered `_genesis/constitution.yaml` fails closed with EXIT 78.
+        let const_path = ws.join("_genesis/constitution.yaml");
+        let orig = fs::read_to_string(&const_path).unwrap();
+        fs::write(&const_path, format!("{orig}\n# tampered\n")).unwrap();
+        let err = verify_policy_lock_for_bootstrap_db(&ws).expect_err("drifted constitution fails");
+        assert_eq!(err.0, CanonicalExitCode::PolicyTamperDetected);
+        fs::write(&const_path, &orig).unwrap();
+
+        // 3. Tampered `policy.lock.json` fails closed with EXIT 78.
+        let lock_path = ws.join(cortex_core::POLICY_LOCK_FILENAME);
+        let lock_orig = fs::read_to_string(&lock_path).unwrap();
+        fs::write(&lock_path, lock_orig.replace("balanced", "startup")).unwrap();
+        let err2 = verify_policy_lock_for_bootstrap_db(&ws).expect_err("tampered lock fails");
+        assert_eq!(err2.0, CanonicalExitCode::PolicyTamperDetected);
+
+        // 4. Sealed lockfile whose constitution omits a required axiom fails closed with EXIT 78.
+        let mut missing_ax =
+            build_constitution_from_template(PolicyTemplateKind::Balanced, Some("m3/test"));
+        missing_ax.axioms.retain(|a| a.id != "AX-003");
+        missing_ax.write_to_workspace_nofollow(&ws).unwrap();
+        let sealed_missing =
+            compute_policy_lock(&ws, &controls, &["template:balanced".to_string()]).unwrap();
+        write_policy_lock_nofollow(&ws, &sealed_missing).unwrap();
+        let err3 = verify_policy_lock_for_bootstrap_db(&ws).expect_err("missing required axiom fails");
+        assert_eq!(err3.0, CanonicalExitCode::PolicyTamperDetected);
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn m8_init_with_template_writes_managed_lock_manifest_and_passes_doc10() {
+        let base = scratch_dir("m8-init");
+        let ws = base.join("ws");
+        let contrib_ws = base.join("contrib_ws");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&contrib_ws).unwrap();
+        let db = base.join("cortex.sqlite");
+        let profile = base.join("profile.yaml");
+        fs::write(&profile, "version: \"3.3\"\n").unwrap();
+
+        let code = run_init_with_template(
+            InitArgs {
+                workspace: Some(ws.clone()),
+                db: Some(db.clone()),
+                json: true,
+                ..InitArgs::default()
+            },
+            Some("strict"),
+            None,
+            true,
+            None,
+            Some(&profile),
+        );
+        assert_eq!(code, ExitCode::from(EXIT_OK));
+        assert!(verify_policy_lock_nofollow(&ws).expect("lock ok").is_some());
+
+        let manifest = crate::upgrade::manifest::load_manifest_nofollow(&ws)
+            .expect("load manifest")
+            .expect("managed.lock.json written by init --template");
+        let entry = manifest
+            .entries
+            .get("_genesis/constitution.yaml")
+            .expect("constitution entry present");
+        assert_eq!(entry.mode, crate::upgrade::manifest::ManagedMode::KeyManagedConstitution);
+        let mut fail = None;
+        let doc10 = crate::doctor::run_doc10_template_drift_check(&ws, None, &mut fail);
+        assert!(fail.is_none());
+        assert_eq!(doc10.check.status, "ok", "DOC-10 detail: {}", doc10.check.detail);
+
+        // Contributor mode writes ZERO workspace files (no `.cortex/managed.lock.json`).
+        let contrib_code = run_init_with_template(
+            InitArgs {
+                contributor: true,
+                workspace: Some(contrib_ws.clone()),
+                db: Some(db),
+                json: true,
+                ..InitArgs::default()
+            },
+            Some("strict"),
+            None,
+            false,
+            None,
+            Some(&profile),
+        );
+        assert_eq!(contrib_code, ExitCode::from(EXIT_OK));
+        assert!(
+            !contrib_ws
+                .join(crate::upgrade::manifest::MANIFEST_REL_PATH)
+                .exists()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

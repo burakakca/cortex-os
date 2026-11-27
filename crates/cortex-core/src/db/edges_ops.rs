@@ -36,13 +36,18 @@ fn map_edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRecord> {
     })
 }
 
-pub fn insert_edge(conn: &Connection, edge: &NewEdge) -> rusqlite::Result<EdgeRecord> {
+pub fn insert_edge_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+    edge: &NewEdge,
+) -> rusqlite::Result<EdgeRecord> {
     conn.execute(
         "INSERT INTO edges (
-            edge_id, src_uid, dst_uid, relation, weight, stage_status, valid_from, updated_at
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            edge_id, namespace, src_uid, dst_uid, relation, weight, stage_status, valid_from, updated_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
         params![
             edge.edge_id,
+            namespace,
             edge.src_uid,
             edge.dst_uid,
             edge.relation.as_str(),
@@ -55,27 +60,13 @@ pub fn insert_edge(conn: &Connection, edge: &NewEdge) -> rusqlite::Result<EdgeRe
     get_edge_by_id(conn, &edge.edge_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
+pub fn insert_edge(conn: &Connection, edge: &NewEdge) -> rusqlite::Result<EdgeRecord> {
+    insert_edge_for_namespace(conn, "", edge)
+}
+
 pub fn get_edge_by_id(conn: &Connection, edge_id: &str) -> rusqlite::Result<Option<EdgeRecord>> {
     let sql = format!("SELECT {EDGE_SELECT_COLS} FROM edges WHERE edge_id = ?1");
     conn.query_row(&sql, params![edge_id], map_edge_row).optional()
-}
-
-pub fn deprecate_edge(
-    conn: &Connection,
-    edge_id: &str,
-    new_valid_from: &str,
-    reason: &str,
-) -> rusqlite::Result<EdgeRecord> {
-    conn.execute(
-        "UPDATE edges
-         SET stage_status = 'DEPRECATED',
-             valid_from = ?2,
-             change_reason = ?3,
-             updated_at = ?2
-         WHERE edge_id = ?1",
-        params![edge_id, new_valid_from, reason],
-    )?;
-    get_edge_by_id(conn, edge_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
 pub fn list_edges_since_wal_seq(

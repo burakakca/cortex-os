@@ -7,36 +7,108 @@ use crate::ci_check::is_ci_protected_tamper_path;
 use crate::exit_codes::{
     CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED,
 };
-use crate::ipc::constant_time_eq;
+use crate::ipc::{constant_time_eq, current_euid};
 use crate::toolchain::sha256_file;
 use crate::xml_envelope::generate_csprng_nonce_128;
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
+use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static ORCH_IDX_SEQ: AtomicU64 = AtomicU64::new(1);
 
 struct ScopedTempIndexFile {
+    dir: PathBuf,
     path: PathBuf,
+}
+
+fn create_private_orch_index_dir() -> Result<PathBuf, (u8, String)> {
+    let base = std::env::temp_dir();
+    let euid = current_euid();
+    for _ in 0..8 {
+        let nonce = generate_csprng_nonce_128().map_err(|e| {
+            (
+                CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                format!("failed generating CSPRNG nonce for temporary GIT_INDEX_FILE dir: {e}"),
+            )
+        })?;
+        let seq = ORCH_IDX_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = base.join(format!("cx-orch-idx-{}-{nonce}-{seq}", std::process::id()));
+        match DirBuilder::new().mode(0o700).create(&dir) {
+            Ok(()) => {
+                let meta = fs::symlink_metadata(&dir).map_err(|e| {
+                    let _ = fs::remove_dir_all(&dir);
+                    (
+                        CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                        format!("failed inspecting temporary GIT_INDEX_FILE dir: {e}"),
+                    )
+                })?;
+                if meta.file_type().is_symlink() || !meta.file_type().is_dir() || meta.uid() != euid
+                {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err((
+                        CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                        "temporary GIT_INDEX_FILE directory failed ownership/type check"
+                            .to_string(),
+                    ));
+                }
+                if let Err(e) = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)) {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err((
+                        CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                        format!("failed setting 0700 on temporary GIT_INDEX_FILE dir: {e}"),
+                    ));
+                }
+                let verified = fs::symlink_metadata(&dir).map_err(|e| {
+                    let _ = fs::remove_dir_all(&dir);
+                    (
+                        CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                        format!("failed verifying temporary GIT_INDEX_FILE dir: {e}"),
+                    )
+                })?;
+                if verified.file_type().is_symlink()
+                    || !verified.file_type().is_dir()
+                    || verified.uid() != euid
+                    || (verified.mode() & 0o077) != 0
+                {
+                    let _ = fs::remove_dir_all(&dir);
+                    return Err((
+                        CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                        "temporary GIT_INDEX_FILE directory failed strict 0700 verification"
+                            .to_string(),
+                    ));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err((
+                    CORTEX_ERR_SANDBOX_UNAVAILABLE,
+                    format!("failed creating private 0700 GIT_INDEX_FILE dir: {e}"),
+                ));
+            }
+        }
+    }
+    Err((
+        CORTEX_ERR_SANDBOX_UNAVAILABLE,
+        "failed allocating unique private 0700 GIT_INDEX_FILE directory".to_string(),
+    ))
 }
 
 impl ScopedTempIndexFile {
     fn prepare_from_workspace(workspace: &Path) -> Result<Self, (u8, String)> {
-        let nonce = generate_csprng_nonce_128()
-            .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-        let idx_path = std::env::temp_dir().join(format!(
-            "cx-orch-idx-{}-{}.idx",
-            std::process::id(),
-            &nonce[..12]
-        ));
-        let _ = fs::remove_file(&idx_path);
+        let dir = create_private_orch_index_dir()?;
+        let idx_path = dir.join("index");
 
         if let Some(git_index) = resolve_git_index_file(workspace)
             && let Ok(meta) = fs::symlink_metadata(&git_index)
             && meta.file_type().is_file()
         {
             let bytes = fs::read(&git_index).map_err(|e| {
+                let _ = fs::remove_dir_all(&dir);
                 (
                     CORTEX_ERR_SHALLOW_REPO,
                     format!("failed reading git index `{}`: {e}", git_index.display()),
@@ -48,13 +120,14 @@ impl ScopedTempIndexFile {
                 .mode(0o600)
                 .custom_flags(libc::O_NOFOLLOW);
             let mut f = opts.open(&idx_path).map_err(|e| {
+                let _ = fs::remove_dir_all(&dir);
                 (
                     CORTEX_ERR_SANDBOX_UNAVAILABLE,
                     format!("failed creating temporary GIT_INDEX_FILE: {e}"),
                 )
             })?;
             f.write_all(&bytes).map_err(|e| {
-                let _ = fs::remove_file(&idx_path);
+                let _ = fs::remove_dir_all(&dir);
                 (
                     CORTEX_ERR_SANDBOX_UNAVAILABLE,
                     format!("failed seeding temporary GIT_INDEX_FILE: {e}"),
@@ -62,13 +135,13 @@ impl ScopedTempIndexFile {
             })?;
         }
 
-        Ok(Self { path: idx_path })
+        Ok(Self { dir, path: idx_path })
     }
 }
 
 impl Drop for ScopedTempIndexFile {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
@@ -474,7 +547,14 @@ pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths(
             )
         })?;
     if !out.status.success() {
-        return Ok(());
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: git status -z exited non-zero ({}): {}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
     }
     for token in out.stdout.split(|&b| b == 0) {
         if token.len() < 4 {
@@ -568,4 +648,42 @@ pub fn snapshot_working_tree_to_oid(workspace: &Path) -> Result<String, (u8, Str
         ));
     }
     Ok(tree_oid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m9_scoped_temp_index_uses_private_0700_dir_and_cleans_up_on_drop() {
+        let ws = std::env::temp_dir().join(format!("cx-orch-snap-ws-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&ws);
+        fs::create_dir_all(ws.join(".git")).expect("mkdir .git");
+        fs::write(ws.join(".git/index"), b"fake-idx").expect("write fake index");
+
+        let dir_path;
+        {
+            let scoped =
+                ScopedTempIndexFile::prepare_from_workspace(&ws).expect("prepare scoped index");
+            dir_path = scoped.dir.clone();
+            assert_ne!(
+                scoped.path.parent(),
+                Some(std::env::temp_dir().as_path()),
+                "temp GIT_INDEX_FILE must live inside a private subdir, not flat /tmp"
+            );
+            assert_eq!(scoped.path.parent(), Some(dir_path.as_path()));
+            let dmeta = fs::symlink_metadata(&dir_path).expect("dir meta");
+            assert!(dmeta.file_type().is_dir() && !dmeta.file_type().is_symlink());
+            assert_eq!(dmeta.uid(), current_euid());
+            assert_eq!(dmeta.mode() & 0o777, 0o700);
+            let fmeta = fs::symlink_metadata(&scoped.path).expect("index meta");
+            assert!(fmeta.file_type().is_file() && !fmeta.file_type().is_symlink());
+            assert_eq!(fmeta.mode() & 0o777, 0o600);
+        }
+        assert!(
+            fs::symlink_metadata(&dir_path).is_err(),
+            "private 0700 index directory must be removed on Drop"
+        );
+        let _ = fs::remove_dir_all(&ws);
+    }
 }

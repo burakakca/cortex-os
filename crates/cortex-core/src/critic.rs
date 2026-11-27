@@ -12,18 +12,20 @@
 
 use crate::db::SqlitePool;
 use crate::exocortex::{Constitution, SteelmanChallengeResponse};
-use crate::ipc_auth::constant_time_eq;
+use crate::ipc_auth::{constant_time_eq, validate_scip_relative_path};
 use crate::scip_ingest::{
-    ScipNeighborHit, query_one_hop_neighbors_for_files, query_one_hop_neighbors_for_files_scoped,
+    SCIP_EXTERNAL_FILE_SENTINEL, ScipNeighborHit, query_one_hop_neighbors_for_files_scoped,
 };
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
+use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 /// Hard ceiling (`<= 2`) on active `.cortex-pack` cartridges per critic / steelman invocation (`AC-04.1`).
 pub const MAX_ACTIVE_PACKS: usize = 2;
@@ -40,6 +42,15 @@ pub const MIN_CRITIC_CONFIDENCE: f64 = 0.75;
 
 /// Upper bound (`512 KiB`) when reading a `.pack` cartridge file from `.cortex-pack/`.
 pub const MAX_PACK_FILE_BYTES: usize = 512 * 1024;
+
+/// Maximum total SCIP neighbor nodes explored across bounded 3-hop BFS (`M14`).
+pub const MAX_CRITIC_SCIP_BFS_NODES: usize = 64;
+
+/// Maximum hop depth for bounded Chess Critic SCIP BFS (`1..=3`, `M14`).
+pub const MAX_CRITIC_SCIP_BFS_HOPS: u8 = 3;
+
+/// Default SCIP enrichment deadline (`150 ms`) for live steelman responses (`DF-02a`).
+pub const DEFAULT_STEELMAN_SCIP_DEADLINE: Duration = Duration::from_millis(150);
 
 #[derive(Debug)]
 pub enum CriticPackError {
@@ -231,12 +242,36 @@ pub struct PackRoutingOutcome {
     pub dropped: Vec<RoutedPackSelection>,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipThreeHopSummary {
+    pub hop_1: Vec<ScipNeighborHit>,
+    pub hop_2: Vec<ScipNeighborHit>,
+    pub hop_3: Vec<ScipNeighborHit>,
+}
+
+impl ScipThreeHopSummary {
+    pub fn all_hits(&self) -> Vec<ScipNeighborHit> {
+        let mut all =
+            Vec::with_capacity(self.hop_1.len() + self.hop_2.len() + self.hop_3.len());
+        all.extend(self.hop_1.iter().cloned());
+        all.extend(self.hop_2.iter().cloned());
+        all.extend(self.hop_3.iter().cloned());
+        all
+    }
+
+    pub fn total_len(&self) -> usize {
+        self.hop_1.len() + self.hop_2.len() + self.hop_3.len()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CriticEvaluationReport {
     pub selected_packs: Vec<RoutedPackSelection>,
     #[serde(default)]
     pub dropped_packs: Vec<RoutedPackSelection>,
     pub one_hop_neighbors: Vec<ScipNeighborHit>,
+    #[serde(default)]
+    pub three_hop_neighbors: ScipThreeHopSummary,
     pub accepted_findings: Vec<CriticFinding>,
     pub dropped_candidates: Vec<DroppedCriticCandidate>,
     pub dropped_count: usize,
@@ -247,42 +282,7 @@ pub struct CriticEvaluationReport {
 // Canonical BLAKE3 Digest Verification & `.cortex-pack/*.pack` Loader
 // ============================================================================
 
-fn write_canonical_json_bytes(val: &Value, out: &mut Vec<u8>) {
-    match val {
-        Value::Null => out.extend_from_slice(b"null"),
-        Value::Bool(true) => out.extend_from_slice(b"true"),
-        Value::Bool(false) => out.extend_from_slice(b"false"),
-        Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
-        Value::String(s) => {
-            let encoded = serde_json::to_vec(s).expect("valid JSON string");
-            out.extend_from_slice(&encoded);
-        }
-        Value::Array(arr) => {
-            out.push(b'[');
-            for (idx, item) in arr.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                write_canonical_json_bytes(item, out);
-            }
-            out.push(b']');
-        }
-        Value::Object(map) => {
-            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
-            out.push(b'{');
-            for (idx, (k, v)) in sorted.iter().enumerate() {
-                if idx > 0 {
-                    out.push(b',');
-                }
-                let key_encoded = serde_json::to_vec(k).expect("valid JSON key");
-                out.extend_from_slice(&key_encoded);
-                out.push(b':');
-                write_canonical_json_bytes(v, out);
-            }
-            out.push(b'}');
-        }
-    }
-}
+use crate::util::write_canonical_json_bytes;
 
 /// Compute canonical `blake3` hex digest over a `.pack` JSON/YAML [`Value`], stripping top-level
 /// `"blake3"` / `"content_digest"` and serializing keys in deterministic `BTreeMap` ASCII order.
@@ -363,6 +363,8 @@ pub fn parse_pack_str(
 
 /// Read and verify a single `.pack` file using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`.
 pub fn load_pack_from_file_nofollow(path: &Path) -> Result<CortexPack, CriticPackError> {
+    crate::rule_packs::verify_no_symlink_chain(path)
+        .map_err(|msg| CriticPackError::Io(io::Error::new(io::ErrorKind::PermissionDenied, msg)))?;
     let mut opts = OpenOptions::new();
     opts.read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -400,8 +402,11 @@ pub fn load_pack_from_file_nofollow(path: &Path) -> Result<CortexPack, CriticPac
 }
 
 /// Load all `.pack` cartridges inside `packs_dir` (e.g. `<workspace>/.cortex-pack`) in deterministic
-/// filename order, skipping symlinked entries and returning an empty vector if `packs_dir` is absent.
+/// filename order, failing closed on any symlinked directory or entry (`L5`) and returning an empty
+/// vector if `packs_dir` is absent.
 pub fn load_packs_from_dir_nofollow(packs_dir: &Path) -> Result<Vec<CortexPack>, CriticPackError> {
+    crate::rule_packs::verify_no_symlink_chain(packs_dir)
+        .map_err(|msg| CriticPackError::Io(io::Error::new(io::ErrorKind::PermissionDenied, msg)))?;
     match fs::symlink_metadata(packs_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(CriticPackError::Io(e)),
@@ -409,7 +414,7 @@ pub fn load_packs_from_dir_nofollow(packs_dir: &Path) -> Result<Vec<CortexPack>,
             if meta.file_type().is_symlink() {
                 return Err(CriticPackError::Io(io::Error::new(
                     io::ErrorKind::PermissionDenied,
-                    "refusing symlinked .cortex-pack directory",
+                    "POLICY_TAMPER_DETECTED: refusing symlinked .cortex-pack directory",
                 )));
             }
             if !meta.is_dir() {
@@ -421,11 +426,20 @@ pub fn load_packs_from_dir_nofollow(packs_dir: &Path) -> Result<Vec<CortexPack>,
     let mut paths: Vec<PathBuf> = Vec::new();
     for entry_res in fs::read_dir(packs_dir)? {
         let entry = entry_res?;
-        let ft = entry.file_type()?;
-        if ft.is_symlink() || !ft.is_file() {
+        let p = entry.path();
+        let meta = fs::symlink_metadata(&p)?;
+        if meta.file_type().is_symlink() {
+            return Err(CriticPackError::Io(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked entry inside `.cortex-pack`: {}",
+                    p.display()
+                ),
+            )));
+        }
+        if !meta.file_type().is_file() {
             continue;
         }
-        let p = entry.path();
         let is_pack = p
             .extension()
             .and_then(|e| e.to_str())
@@ -447,7 +461,38 @@ pub fn load_packs_from_dir_nofollow(packs_dir: &Path) -> Result<Vec<CortexPack>,
 // Deterministic Glob Matcher & `<= 2` Pack Tag Router (`AC-04.1`)
 // ============================================================================
 
+fn segment_wildcard_match_ascii(pattern: &[u8], text: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let (mut star_pi, mut star_ti) = (None::<usize>, 0usize);
+
+    while ti < text.len() {
+        if pi < pattern.len()
+            && (pattern[pi] == b'?' || pattern[pi].eq_ignore_ascii_case(&text[ti]))
+        {
+            pi += 1;
+            ti += 1;
+        } else if pi < pattern.len() && pattern[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pattern.len() && pattern[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pattern.len()
+}
+
 fn segment_wildcard_match(pattern_str: &str, text_str: &str) -> bool {
+    if pattern_str.is_ascii() && text_str.is_ascii() {
+        return segment_wildcard_match_ascii(pattern_str.as_bytes(), text_str.as_bytes());
+    }
     let pattern: Vec<char> = pattern_str.chars().collect();
     let text: Vec<char> = text_str.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -479,27 +524,38 @@ fn segment_wildcard_match(pattern_str: &str, text_str: &str) -> bool {
     pi == pattern.len()
 }
 
-fn match_segments(pat_segs: &[&str], path_segs: &[&str]) -> bool {
-    if pat_segs.is_empty() {
-        return path_segs.is_empty();
-    }
-    if pat_segs[0] == "**" {
-        // `**` matches 0 segments OR 1+ segments.
-        if match_segments(&pat_segs[1..], path_segs) {
-            return true;
+fn match_segments(raw_pat_segs: &[&str], path_segs: &[&str]) -> bool {
+    // Collapse consecutive `**` wildcards and evaluate with O(|P| * |S|) iterative DP
+    // so adversarial patterns like `"a/**/**/**/**/**/b"` never trigger exponential backtracking.
+    let mut pat_segs: Vec<&str> = Vec::with_capacity(raw_pat_segs.len());
+    for &seg in raw_pat_segs {
+        if seg == "**" && pat_segs.last() == Some(&"**") {
+            continue;
         }
-        if !path_segs.is_empty() {
-            return match_segments(pat_segs, &path_segs[1..]);
+        pat_segs.push(seg);
+    }
+
+    let m = path_segs.len();
+    let mut dp = vec![false; m + 1];
+    let mut next = vec![false; m + 1];
+    dp[0] = true;
+
+    for pat in pat_segs {
+        if pat == "**" {
+            next[0] = dp[0];
+            for j in 1..=m {
+                next[j] = dp[j] || next[j - 1];
+            }
+        } else {
+            next[0] = false;
+            for j in 1..=m {
+                next[j] = dp[j - 1] && segment_wildcard_match(pat, path_segs[j - 1]);
+            }
         }
-        return false;
+        std::mem::swap(&mut dp, &mut next);
     }
-    if path_segs.is_empty() {
-        return false;
-    }
-    if segment_wildcard_match(pat_segs[0], path_segs[0]) {
-        return match_segments(&pat_segs[1..], &path_segs[1..]);
-    }
-    false
+
+    dp[m]
 }
 
 /// Deterministic slash-normalized path glob matcher supporting `**`, `*`, and `?`.
@@ -516,6 +572,121 @@ pub fn glob_matches_path(glob_pattern: &str, raw_path: &str) -> bool {
 
 fn normalize_tag_token(s: &str) -> String {
     s.trim().to_ascii_lowercase()
+}
+
+fn is_finops_saas_billing_pack(pack: &CortexPack, pack_tags_lower: &[String]) -> bool {
+    pack.pack_id.to_ascii_lowercase().contains("finops")
+        || pack_tags_lower
+            .iter()
+            .any(|t| matches!(t.as_str(), "finops" | "saas-cost" | "billing" | "token-economics"))
+}
+
+fn is_local_offline_rust_ml_path(path: &str) -> bool {
+    let norm = path.trim().trim_start_matches("./").to_ascii_lowercase();
+    let file_name = norm.rsplit('/').next().unwrap_or(norm.as_str());
+    matches!(
+        file_name,
+        "cargo.toml"
+            | "cargo.lock"
+            | "tensor.rs"
+            | "rcu.rs"
+            | "pread_embedder.rs"
+            | "embedder.rs"
+            | "tokenizer.rs"
+            | "quant.rs"
+            | "ivf.rs"
+            | "runtime_init.rs"
+    ) || norm.contains("/rcu/")
+        || norm.contains("/tensor/")
+}
+
+fn is_ambiguous_local_ml_keyword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "embed"
+            | "embeddings"
+            | "embedding"
+            | "model"
+            | "models"
+            | "token"
+            | "tokens"
+            | "inference"
+    )
+}
+
+fn has_explicit_saas_finops_signal(
+    hint_lower: &str,
+    one_hop_neighbors: &[ScipNeighborHit],
+) -> bool {
+    const EXPLICIT_TOKENS: &[&str] = &[
+        "billing",
+        "invoice",
+        "charge",
+        "charges",
+        "stripe",
+        "metering",
+        "meter",
+        "saas",
+        "saas-cost",
+        "cloud_llm",
+        "egress_mode",
+        "cloud-egress",
+        "max_tokens",
+        "token_budget",
+        "chat_completion",
+        "openai",
+        "anthropic",
+        "finops",
+        "quota",
+        "rate_limit",
+        "rate-limit",
+        "payment",
+        "payments",
+        "webhook",
+        "spend",
+        "cost",
+        "api_key",
+    ];
+    const EXPLICIT_PHRASES: &[&str] = &[
+        "cloud egress",
+        "llm api",
+        "paid api",
+        "token economics",
+        "gemini api",
+        "double charge",
+        "runaway cost",
+    ];
+    if EXPLICIT_PHRASES.iter().any(|p| hint_lower.contains(p)) {
+        return true;
+    }
+    if hint_lower
+        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '-')
+        .any(|tok| EXPLICIT_TOKENS.contains(&tok))
+    {
+        return true;
+    }
+    one_hop_neighbors.iter().any(|nb| {
+        let hay = format!(
+            "{} {} {}",
+            nb.neighbor_file.to_ascii_lowercase(),
+            nb.neighbor_symbol.to_ascii_lowercase(),
+            nb.neighbor_display_name.to_ascii_lowercase()
+        );
+        [
+            "billing",
+            "payment",
+            "charge",
+            "invoice",
+            "egress_mode",
+            "cloud_llm",
+            "token_budget",
+            "max_tokens",
+            "quota",
+            "metering",
+        ]
+        .iter()
+        .any(|k| hay.contains(k))
+    })
 }
 
 /// Deterministic Tag Router selecting **at most [`MAX_ACTIVE_PACKS`] (`2`)** `.cortex-pack`
@@ -593,7 +764,26 @@ pub fn route_packs_for_context_with_dropped(
             .saturating_add(file_glob_score)
             .saturating_add(file_tag_score);
 
-        // 2. `cortex_code.sqlite` 1-hop SCIP symbol & neighbor file matches
+        let finops_pack = is_finops_saas_billing_pack(pack, &pack_tags_lower);
+        let local_ml_files_only = !changed_files.is_empty()
+            && changed_files
+                .iter()
+                .all(|cf| is_local_offline_rust_ml_path(cf));
+        let local_ml_hint_only = changed_files.is_empty()
+            && (hint_lower.contains("tensor")
+                || hint_lower.contains("pread")
+                || hint_lower.contains("candle")
+                || hint_lower.contains("tract")
+                || hint_lower.contains("onnx")
+                || hint_lower.contains("rcu")
+                || hint_lower.contains("offline")
+                || hint_lower.contains("cargo.toml"));
+        let suppress_ambiguous_ml_finops = finops_pack
+            && file_glob_score == 0
+            && (local_ml_files_only || local_ml_hint_only)
+            && !has_explicit_saas_finops_signal(&hint_lower, one_hop_neighbors);
+
+        // 2. `cortex_code.sqlite` 1..=3-hop SCIP symbol & neighbor file matches
         for nb in one_hop_neighbors {
             if nb.neighbor_file != "<external>"
                 && pack
@@ -612,6 +802,9 @@ pub fn route_packs_for_context_with_dropped(
                 nb.changed_symbol.to_ascii_lowercase()
             );
             for kw in &pack_sym_kw_lower {
+                if suppress_ambiguous_ml_finops && is_ambiguous_local_ml_keyword(kw) {
+                    continue;
+                }
                 if sym_haystack.contains(kw.as_str()) {
                     concrete_score = concrete_score.saturating_add(20);
                     reasons.push(format!("scip_1hop_symbol:{kw}"));
@@ -623,12 +816,18 @@ pub fn route_packs_for_context_with_dropped(
         // 3. Diff or summary hint keywords
         if !hint_lower.is_empty() {
             for tag in &pack_tags_lower {
+                if suppress_ambiguous_ml_finops && is_ambiguous_local_ml_keyword(tag) {
+                    continue;
+                }
                 if tag.len() >= 3 && hint_lower.contains(tag.as_str()) {
                     concrete_score = concrete_score.saturating_add(14);
                     reasons.push(format!("context_tag:{tag}"));
                 }
             }
             for kw in &pack_sym_kw_lower {
+                if suppress_ambiguous_ml_finops && is_ambiguous_local_ml_keyword(kw) {
+                    continue;
+                }
                 if kw.len() >= 3 && hint_lower.contains(kw.as_str()) {
                     concrete_score = concrete_score.saturating_add(16);
                     reasons.push(format!("context_symbol_kw:{kw}"));
@@ -638,14 +837,19 @@ pub fn route_packs_for_context_with_dropped(
 
         // 4. `_genesis/constitution.yaml` `guardian_watch` & `:Axiom` alignment
         for gw in &constitution.expertise_map.guardian_watch {
-            let gw_lower = gw.domain.to_ascii_lowercase();
-            let domain_matches = pack
-                .guardian_domains
+            let gw_trimmed = gw.domain.trim();
+            let gw_lower = gw_trimmed.to_ascii_lowercase();
+            if gw_lower.is_empty() {
+                continue;
+            }
+            let domain_matches = pack.guardian_domains.iter().any(|gd| {
+                let gd_trimmed = gd.trim();
+                !gd_trimmed.is_empty()
+                    && (gd_trimmed.eq_ignore_ascii_case(gw_trimmed)
+                        || gw_lower.contains(&gd_trimmed.to_ascii_lowercase()))
+            }) || pack_tags_lower
                 .iter()
-                .any(|gd| gd.eq_ignore_ascii_case(&gw.domain) || gw_lower.contains(&gd.to_ascii_lowercase()))
-                || pack_tags_lower
-                    .iter()
-                    .any(|t| t.len() >= 4 && gw_lower.contains(t.as_str()));
+                .any(|t| t.len() >= 4 && gw_lower.contains(t.as_str()));
             if domain_matches {
                 let boost = if gw.sensitivity.eq_ignore_ascii_case("STRICT") {
                     is_strict_guardian = true;
@@ -968,15 +1172,269 @@ fn rule_matches_changes(
     }
 }
 
-/// Run the full `3-Hop` Chess Critic pipeline (`AC-04.1`):
-/// 1. Queries 1-hop SCIP symbol/file neighbors from `code_pool` (if available),
-/// 2. Routes `packs` via [`route_packs_for_context`] (`<= 2` active packs),
-/// 3. Generates grounded `3-Hop` candidate findings from active packs' rules/templates + merges
-///    any `external_candidates`,
-/// 4. Applies [`filter_critic_candidates`] (`confidence >= 0.75` and non-empty `hop_1..3` + `falsifiable_if`),
-/// 5. Produces `PROVISIONAL` rule drafts strictly from accepted findings (`0` rejected leakage).
-///
-/// Namespace-scoped `3-Hop` Chess Critic (`#11`, `AC-04.1`).
+/// Bounded `1..=3`-hop SCIP BFS traversal over `cortex_code.sqlite` (`MAX_NODES = 64`),
+/// strictly enforcing `namespace`, normalized `egress_mode`, and an optional wall-clock deadline (`M14`, `DF-02a`).
+pub fn query_three_hop_scip_neighbors_scoped(
+    conn: &Connection,
+    namespace: &str,
+    egress_mode: &str,
+    changed_files: &[String],
+    max_nodes: usize,
+    deadline: Option<Instant>,
+) -> rusqlite::Result<ScipThreeHopSummary> {
+    let cap = max_nodes.min(MAX_CRITIC_SCIP_BFS_NODES);
+    if changed_files.is_empty() || cap == 0 {
+        return Ok(ScipThreeHopSummary::default());
+    }
+    if deadline.is_some_and(|dl| Instant::now() >= dl) {
+        return Ok(ScipThreeHopSummary::default());
+    }
+
+    let effective_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
+
+    // Deduplicate valid changed files before querying SQLite.
+    let mut unique_files: Vec<String> = Vec::with_capacity(changed_files.len());
+    let mut seen_files: HashSet<&str> = HashSet::with_capacity(changed_files.len());
+    for raw in changed_files {
+        let clean = raw.trim().trim_start_matches("./");
+        if !clean.is_empty() && validate_scip_relative_path(clean).is_ok() && seen_files.insert(clean) {
+            unique_files.push(clean.to_string());
+        }
+    }
+    if unique_files.is_empty() {
+        return Ok(ScipThreeHopSummary::default());
+    }
+
+    let mut summary = ScipThreeHopSummary::default();
+    let mut visited_nodes: HashSet<(String, String)> = HashSet::with_capacity(cap);
+    let mut frontier: Vec<(String, String)> = Vec::new();
+    let mut frontier_queued: HashSet<(String, String)> = HashSet::new();
+    let mut total_discovered = 0usize;
+
+    // Hop 1 (`depth = 1`): query file-level 1-hop neighbors respecting deadline per file.
+    for cf in &unique_files {
+        if total_discovered >= cap || deadline.is_some_and(|dl| Instant::now() >= dl) {
+            break;
+        }
+        let rem = cap - total_discovered;
+        let file_hits = query_one_hop_neighbors_for_files_scoped(
+            conn,
+            namespace,
+            effective_egress,
+            std::slice::from_ref(cf),
+            rem,
+        )?;
+        for hit in file_hits {
+            visited_nodes.insert((hit.changed_file.clone(), hit.changed_symbol.clone()));
+            let target_key = (hit.neighbor_file.clone(), hit.neighbor_symbol.clone());
+            if hit.direction == "defined" {
+                if total_discovered < cap {
+                    summary.hop_1.push(hit);
+                    total_discovered += 1;
+                }
+                continue;
+            }
+            if visited_nodes.insert(target_key.clone()) {
+                if hit.neighbor_file != SCIP_EXTERNAL_FILE_SENTINEL
+                    && frontier_queued.insert(target_key.clone())
+                {
+                    frontier.push(target_key);
+                }
+                summary.hop_1.push(hit);
+                total_discovered += 1;
+                if total_discovered >= cap {
+                    break;
+                }
+            }
+        }
+    }
+
+    if total_discovered >= cap || frontier.is_empty() || deadline.is_some_and(|dl| Instant::now() >= dl)
+    {
+        return Ok(summary);
+    }
+
+    let mut out_stmt = conn.prepare(
+        "SELECT r.src_file_path, r.src_symbol, r.dst_file_path, r.dst_symbol,
+                COALESCE(dst.display_name, r.dst_symbol) AS dst_display, r.rel_kind
+         FROM scip_relationships r
+         JOIN scip_symbols src
+           ON src.namespace = r.namespace
+          AND src.file_path = r.src_file_path
+          AND src.symbol = r.src_symbol
+         LEFT JOIN scip_symbols dst
+           ON dst.namespace = r.namespace
+          AND dst.file_path = r.dst_file_path
+          AND dst.symbol = r.dst_symbol
+         WHERE r.namespace = ?1
+           AND r.src_file_path = ?2
+           AND r.src_symbol = ?3
+           AND (?4 = 'strictly_local' OR (
+               src.sensitivity != 'local_only'
+               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+           ))
+         LIMIT ?5",
+    )?;
+
+    let mut in_stmt = conn.prepare(
+        "SELECT r.dst_file_path, r.dst_symbol, r.src_file_path, r.src_symbol,
+                COALESCE(src.display_name, r.src_symbol) AS src_display, r.rel_kind
+         FROM scip_relationships r
+         JOIN scip_symbols src
+           ON src.namespace = r.namespace
+          AND src.file_path = r.src_file_path
+          AND src.symbol = r.src_symbol
+         LEFT JOIN scip_symbols dst
+           ON dst.namespace = r.namespace
+          AND dst.file_path = r.dst_file_path
+          AND dst.symbol = r.dst_symbol
+         WHERE r.namespace = ?1
+           AND r.dst_file_path = ?2
+           AND r.dst_symbol = ?3
+           AND (?4 = 'strictly_local' OR (
+               src.sensitivity != 'local_only'
+               AND (dst.sensitivity IS NULL OR dst.sensitivity != 'local_only')
+           ))
+         LIMIT ?5",
+    )?;
+
+    // Hops 2 and 3 (`depth = 2..=3`): bounded BFS expansion without cycles.
+    for depth in 2..=MAX_CRITIC_SCIP_BFS_HOPS {
+        if total_discovered >= cap
+            || frontier.is_empty()
+            || deadline.is_some_and(|dl| Instant::now() >= dl)
+        {
+            break;
+        }
+        let mut next_frontier: Vec<(String, String)> = Vec::new();
+        let hop_bucket = if depth == 2 {
+            &mut summary.hop_2
+        } else {
+            &mut summary.hop_3
+        };
+
+        for (src_file, src_sym) in &frontier {
+            if total_discovered >= cap || deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
+            let rem = (cap - total_discovered) as i64;
+            let out_rows = out_stmt.query_map(
+                params![namespace, src_file, src_sym, effective_egress, rem],
+                |r| {
+                    Ok(ScipNeighborHit {
+                        changed_file: r.get(0)?,
+                        changed_symbol: r.get(1)?,
+                        neighbor_file: r.get(2)?,
+                        neighbor_symbol: r.get(3)?,
+                        neighbor_display_name: r.get(4)?,
+                        rel_kind: r.get(5)?,
+                        direction: "outgoing".to_string(),
+                    })
+                },
+            )?;
+            for row in out_rows {
+                let hit = row?;
+                let target_key = (hit.neighbor_file.clone(), hit.neighbor_symbol.clone());
+                if visited_nodes.insert(target_key.clone()) {
+                    if hit.neighbor_file != SCIP_EXTERNAL_FILE_SENTINEL
+                        && frontier_queued.insert(target_key.clone())
+                    {
+                        next_frontier.push(target_key);
+                    }
+                    hop_bucket.push(hit);
+                    total_discovered += 1;
+                    if total_discovered >= cap {
+                        break;
+                    }
+                }
+            }
+
+            if total_discovered >= cap || deadline.is_some_and(|dl| Instant::now() >= dl) {
+                break;
+            }
+            let rem_in = (cap - total_discovered) as i64;
+            let in_rows = in_stmt.query_map(
+                params![namespace, src_file, src_sym, effective_egress, rem_in],
+                |r| {
+                    Ok(ScipNeighborHit {
+                        changed_file: r.get(0)?,
+                        changed_symbol: r.get(1)?,
+                        neighbor_file: r.get(2)?,
+                        neighbor_symbol: r.get(3)?,
+                        neighbor_display_name: r.get(4)?,
+                        rel_kind: r.get(5)?,
+                        direction: "incoming".to_string(),
+                    })
+                },
+            )?;
+            for row in in_rows {
+                let hit = row?;
+                let target_key = (hit.neighbor_file.clone(), hit.neighbor_symbol.clone());
+                if visited_nodes.insert(target_key.clone()) {
+                    if hit.neighbor_file != SCIP_EXTERNAL_FILE_SENTINEL
+                        && frontier_queued.insert(target_key.clone())
+                    {
+                        next_frontier.push(target_key);
+                    }
+                    hop_bucket.push(hit);
+                    total_discovered += 1;
+                    if total_discovered >= cap {
+                        break;
+                    }
+                }
+            }
+        }
+
+        frontier = next_frontier;
+    }
+
+    Ok(summary)
+}
+
+/// Typed context for namespace- and egress-scoped `3-Hop` Chess Critic execution (`M14`).
+pub struct ChessCriticContext<'a> {
+    pub namespace: &'a str,
+    pub egress_mode: &'a str,
+    pub packs: &'a [CortexPack],
+    pub code_pool: Option<&'a SqlitePool>,
+    pub constitution: &'a Constitution,
+    pub changed_files: &'a [String],
+    pub diff_text: Option<&'a str>,
+    pub external_candidates: Vec<CriticFinding>,
+}
+
+/// Execute the namespace- and egress-scoped `3-Hop` Chess Critic with real bounded
+/// `1..=3`-hop SCIP BFS (`MAX_NODES = 64`) respecting the caller's actual `egress_mode` (`M14`).
+pub fn evaluate_chess_critic_scoped(
+    ctx: ChessCriticContext<'_>,
+) -> rusqlite::Result<CriticEvaluationReport> {
+    let three_hop = match ctx.code_pool {
+        Some(pool) if !ctx.changed_files.is_empty() => {
+            let conn = pool.acquire()?;
+            query_three_hop_scip_neighbors_scoped(
+                &conn,
+                ctx.namespace,
+                ctx.egress_mode,
+                ctx.changed_files,
+                MAX_CRITIC_SCIP_BFS_NODES,
+                None,
+            )?
+        }
+        _ => ScipThreeHopSummary::default(),
+    };
+    evaluate_chess_critic_with_three_hop(
+        ctx.packs,
+        ctx.constitution,
+        ctx.changed_files,
+        ctx.diff_text,
+        ctx.external_candidates,
+        three_hop,
+    )
+}
+
+/// Namespace-scoped `3-Hop` Chess Critic (`#11`, `AC-04.1`, `M14`) defaulting fail-closed to
+/// `"cloud_llm"` egress when the caller does not pass an explicit `egress_mode`.
+/// Use [`evaluate_chess_critic_scoped`] to supply an explicit caller `egress_mode`.
 pub fn evaluate_chess_critic_for_namespace(
     namespace: &str,
     packs: &[CortexPack],
@@ -986,27 +1444,16 @@ pub fn evaluate_chess_critic_for_namespace(
     diff_text: Option<&str>,
     external_candidates: Vec<CriticFinding>,
 ) -> rusqlite::Result<CriticEvaluationReport> {
-    let one_hop_neighbors = match code_pool {
-        Some(pool) if !changed_files.is_empty() => {
-            let conn = pool.acquire()?;
-            query_one_hop_neighbors_for_files_scoped(
-                &conn,
-                namespace,
-                "strictly_local",
-                changed_files,
-                32,
-            )?
-        }
-        _ => Vec::new(),
-    };
-    evaluate_chess_critic_with_neighbors(
+    evaluate_chess_critic_scoped(ChessCriticContext {
+        namespace,
+        egress_mode: "cloud_llm",
         packs,
+        code_pool,
         constitution,
         changed_files,
         diff_text,
         external_candidates,
-        one_hop_neighbors,
-    )
+    })
 }
 
 pub fn evaluate_chess_critic(
@@ -1017,36 +1464,31 @@ pub fn evaluate_chess_critic(
     diff_text: Option<&str>,
     external_candidates: Vec<CriticFinding>,
 ) -> rusqlite::Result<CriticEvaluationReport> {
-    let one_hop_neighbors = match code_pool {
-        Some(pool) if !changed_files.is_empty() => {
-            let conn = pool.acquire()?;
-            query_one_hop_neighbors_for_files(&conn, changed_files, 32)?
-        }
-        _ => Vec::new(),
-    };
-    evaluate_chess_critic_with_neighbors(
+    evaluate_chess_critic_scoped(ChessCriticContext {
+        namespace: "",
+        egress_mode: "strictly_local",
         packs,
+        code_pool,
         constitution,
         changed_files,
         diff_text,
         external_candidates,
-        one_hop_neighbors,
-    )
+    })
 }
 
-fn evaluate_chess_critic_with_neighbors(
+fn evaluate_chess_critic_with_three_hop(
     packs: &[CortexPack],
     constitution: &Constitution,
     changed_files: &[String],
     diff_text: Option<&str>,
     external_candidates: Vec<CriticFinding>,
-    one_hop_neighbors: Vec<ScipNeighborHit>,
+    three_hop_neighbors: ScipThreeHopSummary,
 ) -> rusqlite::Result<CriticEvaluationReport> {
-
+    let all_neighbors = three_hop_neighbors.all_hits();
     let routing = route_packs_for_context_with_dropped(
         packs,
         changed_files,
-        &one_hop_neighbors,
+        &all_neighbors,
         constitution,
         diff_text,
     );
@@ -1070,7 +1512,7 @@ fn evaluate_chess_critic_with_neighbors(
                 continue;
             }
             let (matched, targets) =
-                rule_matches_changes(rule, changed_files, &one_hop_neighbors, &diff_lower);
+                rule_matches_changes(rule, changed_files, &all_neighbors, &diff_lower);
             if matched {
                 emitted_for_pack += 1;
                 raw_candidates.push(CriticFinding {
@@ -1097,7 +1539,7 @@ fn evaluate_chess_critic_with_neighbors(
             }
         }
 
-        // If the pack itself was strongly routed (e.g., via 1-hop SCIP symbol or domain tag)
+        // If the pack itself was strongly routed (e.g., via 1..=3-hop SCIP symbol or domain tag)
         // and no narrower sub-glob matched yet, emit the pack's top rule anchored to changed_files.
         if emitted_for_pack == 0
             && let Some(primary_rule) = pack.critic_rules.first().or_else(|| pack.hop_templates.first())
@@ -1131,11 +1573,13 @@ fn evaluate_chess_critic_with_neighbors(
 
     let filtered = filter_critic_candidates(raw_candidates);
     let synthesized_rule_drafts = synthesize_rule_drafts_from_findings(&filtered.accepted);
+    let one_hop_neighbors = three_hop_neighbors.hop_1.clone();
 
     Ok(CriticEvaluationReport {
         selected_packs,
         dropped_packs,
         one_hop_neighbors,
+        three_hop_neighbors,
         accepted_findings: filtered.accepted,
         dropped_candidates: filtered.dropped,
         dropped_count: filtered.dropped_count,
@@ -1143,10 +1587,10 @@ fn evaluate_chess_critic_with_neighbors(
     })
 }
 
-/// Namespace- and egress-scoped `.cortex-pack` enrichment for [`SteelmanChallengeResponse`] (`ADR-0003`):
-/// queries `cortex_code.sqlite` 1-hop SCIP neighbors strictly within `(namespace, egress_mode)`
-/// and surfaces both `active_pack_ids` (`<= 2`) and `dropped_pack_ids`.
-pub fn enrich_steelman_with_packs_scoped(
+/// Namespace- and egress-scoped `.cortex-pack` enrichment for [`SteelmanChallengeResponse`]
+/// with an optional bounded SCIP query deadline (`DF-02a`, `ADR-0003`).
+#[allow(clippy::too_many_arguments)]
+pub fn enrich_steelman_with_packs_scoped_bounded(
     resp: &mut SteelmanChallengeResponse,
     packs: &[CortexPack],
     code_pool: Option<&SqlitePool>,
@@ -1154,6 +1598,7 @@ pub fn enrich_steelman_with_packs_scoped(
     changed_files: &[String],
     namespace: &str,
     egress_mode: &str,
+    scip_deadline: Option<Instant>,
 ) -> rusqlite::Result<()> {
     if packs.is_empty() {
         return Ok(());
@@ -1161,14 +1606,20 @@ pub fn enrich_steelman_with_packs_scoped(
     let eff_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
     let neighbors = match code_pool {
         Some(pool) if !changed_files.is_empty() => {
-            let conn = pool.acquire()?;
-            query_one_hop_neighbors_for_files_scoped(
-                &conn,
-                namespace,
-                eff_egress,
-                changed_files,
-                32,
-            )?
+            if scip_deadline.is_some_and(|dl| Instant::now() >= dl) {
+                Vec::new()
+            } else {
+                let conn = pool.acquire()?;
+                query_three_hop_scip_neighbors_scoped(
+                    &conn,
+                    namespace,
+                    eff_egress,
+                    changed_files,
+                    32,
+                    scip_deadline,
+                )?
+                .all_hits()
+            }
         }
         _ => Vec::new(),
     };
@@ -1193,6 +1644,30 @@ pub fn enrich_steelman_with_packs_scoped(
     Ok(())
 }
 
+/// Namespace- and egress-scoped `.cortex-pack` enrichment for [`SteelmanChallengeResponse`] (`ADR-0003`):
+/// queries `cortex_code.sqlite` bounded SCIP neighbors strictly within `(namespace, egress_mode)`
+/// and surfaces both `active_pack_ids` (`<= 2`) and `dropped_pack_ids`.
+pub fn enrich_steelman_with_packs_scoped(
+    resp: &mut SteelmanChallengeResponse,
+    packs: &[CortexPack],
+    code_pool: Option<&SqlitePool>,
+    constitution: &Constitution,
+    changed_files: &[String],
+    namespace: &str,
+    egress_mode: &str,
+) -> rusqlite::Result<()> {
+    enrich_steelman_with_packs_scoped_bounded(
+        resp,
+        packs,
+        code_pool,
+        constitution,
+        changed_files,
+        namespace,
+        egress_mode,
+        Some(Instant::now() + DEFAULT_STEELMAN_SCIP_DEADLINE),
+    )
+}
+
 /// Backward-compatible wrapper around [`enrich_steelman_with_packs_scoped`] using fail-closed
 /// `cloud_llm` egress when the caller does not pass an explicit workspace namespace/egress.
 pub fn enrich_steelman_with_packs(
@@ -1211,4 +1686,396 @@ pub fn enrich_steelman_with_packs(
         "",
         "cloud_llm",
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn l5_load_packs_from_dir_nofollow_fails_closed_on_symlink_entries_and_ancestors() {
+        let base = std::env::temp_dir().join(format!("cx-l5-critic-packs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let packs_dir = base.join("ws/.cortex-pack");
+        let outside = base.join("outside");
+        fs::create_dir_all(&packs_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+
+        let mut base_val = serde_json::json!({
+            "pack_id": "sec-guard",
+            "title": "Security Guardian",
+            "domain_tags": ["security"]
+        });
+        let digest = compute_pack_blake3_digest(&base_val).expect("digest");
+        base_val
+            .as_object_mut()
+            .unwrap()
+            .insert("blake3".to_string(), Value::String(digest));
+        let valid_json = serde_json::to_string_pretty(&base_val).unwrap();
+        let valid_pack = packs_dir.join("valid.pack");
+        fs::write(&valid_pack, &valid_json).unwrap();
+        let outside_pack = outside.join("outside.pack");
+        fs::write(&outside_pack, &valid_json).unwrap();
+
+        // 1. Clean regular `.pack` directory loads cleanly.
+        let loaded = load_packs_from_dir_nofollow(&packs_dir).expect("clean packs load");
+        assert_eq!(loaded.len(), 1);
+        assert_eq!(loaded[0].pack_id, "sec-guard");
+
+        // 2. Symlinked `.pack` entry inside `.cortex-pack/` MUST fail closed (never silently skipped!).
+        let sym_pack = packs_dir.join("evil.pack");
+        std::os::unix::fs::symlink(&outside_pack, &sym_pack).unwrap();
+        let err_pack = load_packs_from_dir_nofollow(&packs_dir)
+            .expect_err("symlinked .pack inside .cortex-pack must fail closed");
+        assert!(
+            matches!(&err_pack, CriticPackError::Io(e) if e.kind() == io::ErrorKind::PermissionDenied),
+            "expected PermissionDenied, got {err_pack}"
+        );
+        assert!(err_pack.to_string().contains("POLICY_TAMPER_DETECTED"), "{err_pack}");
+        fs::remove_file(&sym_pack).unwrap();
+
+        // 3. Even a non-`.pack` symlink inside `.cortex-pack/` MUST fail closed!
+        let sym_other = packs_dir.join("decoy.txt");
+        std::os::unix::fs::symlink(&outside_pack, &sym_other).unwrap();
+        let err_other = load_packs_from_dir_nofollow(&packs_dir)
+            .expect_err("any symlink entry inside .cortex-pack must fail closed");
+        assert!(err_other.to_string().contains("POLICY_TAMPER_DETECTED"), "{err_other}");
+        fs::remove_file(&sym_other).unwrap();
+
+        // 4. Symlinked grandparent above `.cortex-pack/` MUST fail closed!
+        let sym_ws = base.join("sym_ws");
+        std::os::unix::fs::symlink(base.join("ws"), &sym_ws).unwrap();
+        let err_gp = load_packs_from_dir_nofollow(&sym_ws.join(".cortex-pack"))
+            .expect_err("symlinked grandparent above .cortex-pack must fail closed");
+        assert!(err_gp.to_string().contains("POLICY_TAMPER_DETECTED"), "{err_gp}");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m14_empty_guardian_domains_cannot_hijack_slot_1() {
+        let mut constitution = Constitution::default_profile();
+        constitution.expertise_map.guardian_watch = vec![crate::exocortex::GuardianWatchEntry {
+            domain: "Security & Compliance".to_string(),
+            sensitivity: "STRICT".to_string(),
+        }];
+
+        let pack_a = CortexPack {
+            schema_version: "3.3.0".to_string(),
+            pack_id: "pack-alpha".to_string(),
+            version: "3.3.0".to_string(),
+            title: "Alpha".to_string(),
+            description: String::new(),
+            priority: 50,
+            domain_tags: vec!["alpha".to_string()],
+            guardian_domains: Vec::new(),
+            path_globs: vec!["alpha/**".to_string()],
+            symbol_keywords: Vec::new(),
+            axiom_refs: Vec::new(),
+            blind_spots: Vec::new(),
+            hop_templates: Vec::new(),
+            critic_rules: Vec::new(),
+            blake3: None,
+        };
+        let pack_b = CortexPack {
+            pack_id: "pack-beta".to_string(),
+            domain_tags: vec!["beta".to_string()],
+            path_globs: vec!["beta/**".to_string()],
+            ..pack_a.clone()
+        };
+        let hijacker = CortexPack {
+            pack_id: "pack-empty-guardian".to_string(),
+            priority: 10,
+            domain_tags: vec!["gamma".to_string()],
+            guardian_domains: vec!["".to_string(), "   ".to_string()],
+            path_globs: vec!["gamma/**".to_string()],
+            ..pack_a.clone()
+        };
+
+        let files = vec![
+            "alpha/a1.rs".to_string(),
+            "alpha/a2.rs".to_string(),
+            "beta/b1.rs".to_string(),
+            "beta/b2.rs".to_string(),
+            "gamma/g1.rs".to_string(),
+        ];
+        let out = route_packs_for_context_with_dropped(
+            &[pack_a, pack_b, hijacker],
+            &files,
+            &[],
+            &constitution,
+            None,
+        );
+        let selected_ids: Vec<&str> = out.selected.iter().map(|s| s.pack_id.as_str()).collect();
+        assert_eq!(selected_ids, vec!["pack-alpha", "pack-beta"]);
+        assert!(
+            !selected_ids.contains(&"pack-empty-guardian"),
+            "empty guardian_domains entry must NOT hijack Slot 1"
+        );
+    }
+
+    #[test]
+    fn m14_glob_matcher_adversarial_double_star_runs_under_1ms() {
+        let adversarial_pat = "a/**/**/**/**/**/**/**/**/**/**/b";
+        let non_matching_path = "a/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/c";
+        let matching_path = "a/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/x/b";
+
+        // Warm thread allocator once so cold thread-start page faults are excluded.
+        assert!(!glob_matches_path("a/**/b", "a/c"));
+
+        let start = Instant::now();
+        assert!(!glob_matches_path(adversarial_pat, non_matching_path));
+        assert!(glob_matches_path(adversarial_pat, matching_path));
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_millis(1),
+            "adversarial double-star glob must finish in < 1ms, took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn m14_three_hop_scip_bfs_groups_hops_bounds_64_and_respects_egress_mode() {
+        use crate::schema::Sensitivity;
+        use crate::scip_ingest::{
+            ScipExplicitRelationship, ScipParsedDocument, ScipParsedIndex, ScipParsedSymbol,
+            ingest_parsed_scip_index_for_namespace,
+        };
+
+        let pool = SqlitePool::open_code_in_memory(2).expect("code pool");
+        let conn = pool.acquire().expect("conn");
+
+        // Build a 4-hop chain: f0 -> f1 (hop 1) -> f2 (hop 2) -> f3 (hop 3) -> f4 (beyond hop 3),
+        // plus a back-edge f2 -> f1 to verify cycle/visited dedup without creating a shortcut to f3.
+        let mk_doc = |file: &str, sym: &str, name: &str, dsts: &[(&str, &str)]| ScipParsedDocument {
+            relative_path: file.to_string(),
+            language: "rust".to_string(),
+            symbols: vec![ScipParsedSymbol {
+                symbol: sym.to_string(),
+                kind: "Function".to_string(),
+                display_name: name.to_string(),
+                ..Default::default()
+            }],
+            relationships: dsts
+                .iter()
+                .map(|(df, ds)| ScipExplicitRelationship {
+                    src_symbol: sym.to_string(),
+                    dst_file_path: Some((*df).to_string()),
+                    dst_symbol: (*ds).to_string(),
+                    rel_kind: "CALLS".to_string(),
+                })
+                .collect(),
+            ..Default::default()
+        };
+
+        let shareable_chain = ScipParsedIndex {
+            documents: vec![
+                mk_doc("src/f0.rs", "sym::f0", "f0", &[("src/f1.rs", "sym::f1")]),
+                mk_doc("src/f1.rs", "sym::f1", "f1", &[("src/f2.rs", "sym::f2")]),
+                mk_doc(
+                    "src/f2.rs",
+                    "sym::f2",
+                    "f2",
+                    &[("src/f3.rs", "sym::f3"), ("src/f1.rs", "sym::f1")],
+                ),
+                mk_doc("src/f3.rs", "sym::f3", "f3", &[("src/f4.rs", "sym::f4")]),
+                mk_doc("src/f4.rs", "sym::f4", "f4", &[]),
+            ],
+            ..Default::default()
+        };
+        ingest_parsed_scip_index_for_namespace(
+            &conn,
+            "ws:bfs",
+            Sensitivity::Shareable,
+            &shareable_chain,
+            "sha-share",
+            "2026-11-26T10:00:00Z",
+        )
+        .expect("ingest shareable chain");
+
+        // LocalOnly chain in same namespace: secret0 -> secret1 (must be invisible to cloud_llm!).
+        let local_chain = ScipParsedIndex {
+            documents: vec![
+                mk_doc(
+                    "src/secret0.rs",
+                    "sym::s0",
+                    "s0",
+                    &[("src/vault/secret1.rs", "sym::s1")],
+                ),
+                mk_doc("src/vault/secret1.rs", "sym::s1", "s1", &[]),
+            ],
+            ..Default::default()
+        };
+        ingest_parsed_scip_index_for_namespace(
+            &conn,
+            "ws:bfs",
+            Sensitivity::LocalOnly,
+            &local_chain,
+            "sha-local",
+            "2026-11-26T10:01:00Z",
+        )
+        .expect("ingest local chain");
+        drop(conn);
+
+        let constitution = Constitution::default_profile();
+        let report_share = evaluate_chess_critic_scoped(ChessCriticContext {
+            namespace: "ws:bfs",
+            egress_mode: "cloud_llm",
+            packs: &[],
+            code_pool: Some(&pool),
+            constitution: &constitution,
+            changed_files: &["src/f0.rs".to_string()],
+            diff_text: None,
+            external_candidates: Vec::new(),
+        })
+        .expect("eval shareable 3-hop");
+
+        assert!(
+            report_share
+                .three_hop_neighbors
+                .hop_1
+                .iter()
+                .any(|h| h.neighbor_file == "src/f1.rs"),
+            "hop_1 must contain src/f1.rs: {:?}",
+            report_share.three_hop_neighbors.hop_1
+        );
+        assert!(
+            report_share
+                .three_hop_neighbors
+                .hop_2
+                .iter()
+                .any(|h| h.neighbor_file == "src/f2.rs"),
+            "hop_2 must contain src/f2.rs: {:?}",
+            report_share.three_hop_neighbors.hop_2
+        );
+        assert!(
+            report_share
+                .three_hop_neighbors
+                .hop_3
+                .iter()
+                .any(|h| h.neighbor_file == "src/f3.rs"),
+            "hop_3 must contain src/f3.rs: {:?}",
+            report_share.three_hop_neighbors.hop_3
+        );
+        assert!(
+            !report_share
+                .three_hop_neighbors
+                .all_hits()
+                .iter()
+                .any(|h| h.neighbor_file == "src/f4.rs"),
+            "hop 4 (src/f4.rs) must NOT be traversed beyond depth 3"
+        );
+        assert!(report_share.three_hop_neighbors.total_len() <= MAX_CRITIC_SCIP_BFS_NODES);
+
+        // Egress isolation: cloud_llm sees 0 local_only neighbors, strictly_local sees secret1.
+        let report_cloud_local = evaluate_chess_critic_scoped(ChessCriticContext {
+            namespace: "ws:bfs",
+            egress_mode: "cloud_llm",
+            packs: &[],
+            code_pool: Some(&pool),
+            constitution: &constitution,
+            changed_files: &["src/secret0.rs".to_string()],
+            diff_text: None,
+            external_candidates: Vec::new(),
+        })
+        .expect("eval cloud_llm on local_only");
+        assert!(
+            report_cloud_local.three_hop_neighbors.all_hits().is_empty(),
+            "cloud_llm must NOT expose local_only SCIP neighbors"
+        );
+
+        let report_local_ok = evaluate_chess_critic_scoped(ChessCriticContext {
+            namespace: "ws:bfs",
+            egress_mode: "strictly_local",
+            packs: &[],
+            code_pool: Some(&pool),
+            constitution: &constitution,
+            changed_files: &["src/secret0.rs".to_string()],
+            diff_text: None,
+            external_candidates: Vec::new(),
+        })
+        .expect("eval strictly_local on local_only");
+        assert!(
+            report_local_ok
+                .three_hop_neighbors
+                .hop_1
+                .iter()
+                .any(|h| h.neighbor_file == "src/vault/secret1.rs")
+        );
+    }
+
+    #[test]
+    fn df02c_local_offline_rust_ml_paths_do_not_false_fire_finops_pack() {
+        let finops_pack = CortexPack {
+            schema_version: "3.3.0".to_string(),
+            pack_id: "finops-llm".to_string(),
+            version: "3.3.0".to_string(),
+            title: "LLM Token Economics & Billing".to_string(),
+            description: String::new(),
+            priority: 80,
+            domain_tags: vec![
+                "finops".to_string(),
+                "billing".to_string(),
+                "embeddings".to_string(),
+                "saas-cost".to_string(),
+            ],
+            guardian_domains: vec!["Inference Token Economics".to_string()],
+            path_globs: vec!["billing/**".to_string(), "llm/**".to_string()],
+            symbol_keywords: vec![
+                "embed".to_string(),
+                "billing".to_string(),
+                "cloud_llm".to_string(),
+                "token_budget".to_string(),
+            ],
+            axiom_refs: vec!["AX-003".to_string()],
+            blind_spots: vec![
+                "Verify billing/metering idempotency under network timeouts.".to_string(),
+            ],
+            hop_templates: Vec::new(),
+            critic_rules: Vec::new(),
+            blake3: None,
+        };
+        let constitution = Constitution::default_profile();
+
+        // 1. Offline local Rust ML/tensor files + embedding summary MUST NOT false-fire finops-llm!
+        let offline_files = vec![
+            "crates/cortex-cli/Cargo.toml".to_string(),
+            "crates/cortex-core/src/tensor.rs".to_string(),
+            "crates/cortex-core/src/rcu.rs".to_string(),
+            "crates/cortex-core/src/pread_embedder.rs".to_string(),
+        ];
+        let offline_out = route_packs_for_context_with_dropped(
+            std::slice::from_ref(&finops_pack),
+            &offline_files,
+            &[],
+            &constitution,
+            Some("Implement offline local multilingual-e5-small embeddings using pread tensor table and candle"),
+        );
+        assert!(
+            offline_out.selected.is_empty(),
+            "local offline Rust ML paths must NOT trigger finops-llm SaaS billing pack: {:?}",
+            offline_out.selected
+        );
+
+        // 2. Genuine FinOps billing path glob MUST still activate finops-llm!
+        let billing_out = route_packs_for_context_with_dropped(
+            std::slice::from_ref(&finops_pack),
+            &["billing/llm_token_meter.rs".to_string()],
+            &[],
+            &constitution,
+            Some("Record usage meter charges"),
+        );
+        assert_eq!(billing_out.selected.len(), 1);
+        assert_eq!(billing_out.selected[0].pack_id, "finops-llm");
+
+        // 3. Explicit cloud_llm / billing / token_budget signal MUST still activate finops-llm!
+        let cloud_out = route_packs_for_context_with_dropped(
+            std::slice::from_ref(&finops_pack),
+            &["crates/cortex-core/src/tensor.rs".to_string()],
+            &[],
+            &constitution,
+            Some("Forward cloud_llm token_budget and billing invoice metering over paid LLM API"),
+        );
+        assert_eq!(cloud_out.selected.len(), 1);
+        assert_eq!(cloud_out.selected[0].pack_id, "finops-llm");
+    }
 }

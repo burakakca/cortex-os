@@ -1,6 +1,6 @@
 //! Zero-dependency 4-tab terminal TUI (`cortex tui`) and deterministic `--snapshot` entrypoint.
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 pub mod sanitize;
 pub mod term;
@@ -17,9 +17,12 @@ use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::{monotonic_iso8601_after, monotonic_iso8601_utc};
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_admin::AdminReadStore;
+use cortex_core::db::nodes::{
+    deprecate_node_in_namespace, get_hitl_mutation_row, get_node_by_namespace_and_uid,
+};
 use cortex_core::db::{
-    approve_hitl_mutation, count_hitl_approvals_for_mutation, get_hitl_mutation_target_uid,
-    get_node_by_uid, list_hitl_approvals_for_mutation, record_hitl_approval, reject_hitl_mutation,
+    approve_hitl_mutation, count_hitl_approvals_for_mutation, list_hitl_approvals_for_mutation,
+    record_hitl_approval, reject_hitl_mutation,
 };
 use cortex_core::{
     GovernanceVerdict, IndexedNode, MaintainersRegistry, NodeRecord, PolicyLockfile, Sensitivity,
@@ -115,15 +118,19 @@ fn handle_interactive_hitl_approve(
             .cortex_pool()
             .acquire()
             .map_err(|e| format!("sqlite acquire failed: {e}"))?;
-        let Some((target_uid, action_raw)) =
-            get_hitl_mutation_target_uid(&conn, mutation_id).ok().flatten()
-        else {
+        let Some(row) = get_hitl_mutation_row(&conn, mutation_id).ok().flatten() else {
             return Err(format!("unknown mutation_id '{mutation_id}'"));
         };
+        let target_uid = row.target_uid;
+        let action_raw = row.requested_action;
         if action_raw == "MODIFY_CONSTITUTIONAL" {
             return Err("payloadless MODIFY_CONSTITUTIONAL approval is forbidden".to_string());
         }
-        let Some(existing) = get_node_by_uid(&conn, &target_uid).ok().flatten() else {
+        let Some(existing) =
+            get_node_by_namespace_and_uid(&conn, &row.target_namespace, &target_uid)
+                .ok()
+                .flatten()
+        else {
             return Err(format!("target node '{target_uid}' missing"));
         };
         if let Some(ws) = workspace_root {
@@ -203,15 +210,19 @@ fn handle_interactive_hitl_approve(
         .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
         .map_err(|e| format!("sqlite BEGIN IMMEDIATE failed: {e}"))?;
 
-    let Some((target_uid, action_raw)) =
-        get_hitl_mutation_target_uid(&tx, mutation_id).ok().flatten()
-    else {
+    let Some(row) = get_hitl_mutation_row(&tx, mutation_id).ok().flatten() else {
         return Err(format!("unknown mutation_id '{mutation_id}'"));
     };
+    let target_ns = row.target_namespace;
+    let target_uid = row.target_uid;
+    let action_raw = row.requested_action;
     if action_raw == "MODIFY_CONSTITUTIONAL" {
         return Err("payloadless MODIFY_CONSTITUTIONAL approval is forbidden".to_string());
     }
-    let Some(existing) = get_node_by_uid(&tx, &target_uid).ok().flatten() else {
+    let Some(existing) = get_node_by_namespace_and_uid(&tx, &target_ns, &target_uid)
+        .ok()
+        .flatten()
+    else {
         return Err(format!("target node '{target_uid}' missing"));
     };
     if let Some(ws) = workspace_root {
@@ -269,10 +280,11 @@ fn handle_interactive_hitl_approve(
         "PROMOTE_TEACH_RULE" => {
             let rows = tx
                 .execute(
-                    "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?2,
-                     valid_from = ?3, change_reason = ?4, updated_at = ?3
-                     WHERE uid = ?1 AND epistemic_status = 'PROVISIONAL' AND rev_seq = ?5",
+                    "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', sensitivity = ?3,
+                     valid_from = ?4, change_reason = ?5, updated_at = ?4
+                     WHERE namespace = ?1 AND uid = ?2 AND epistemic_status = 'PROVISIONAL' AND rev_seq = ?6",
                     rusqlite::params![
+                        target_ns,
                         target_uid,
                         Sensitivity::LocalOnly.as_str(),
                         now_iso,
@@ -284,11 +296,11 @@ fn handle_interactive_hitl_approve(
             if rows != 1 {
                 return Err("target node changed before promotion commit".to_string());
             }
-            get_node_by_uid(&tx, &target_uid)
+            get_node_by_namespace_and_uid(&tx, &target_ns, &target_uid)
                 .map_err(|e| e.to_string())?
                 .ok_or_else(|| "promoted node missing".to_string())?
         }
-        "DEPRECATE" => cortex_core::db::deprecate_node(&tx, &target_uid, &now_iso, &reason)
+        "DEPRECATE" => deprecate_node_in_namespace(&tx, &target_ns, &target_uid, &now_iso, &reason)
             .map_err(|e| e.to_string())?,
         other => return Err(format!("unsupported HITL action '{other}'")),
     };
@@ -300,15 +312,32 @@ fn handle_interactive_hitl_approve(
             .rcu()
             .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &now_iso);
     } else if action_raw == "DEPRECATE" {
-        let _ = engine.rcu().mark_deprecated(
+        let _ = engine.rcu().mark_deprecated_in_namespace(
             Some(&conn),
+            &updated.namespace,
             &updated.uid,
             updated.rowid_id,
             updated.wal_seq.max(0) as u64,
             &now_iso,
         );
     }
+    let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
     let _ = engine.persist_snapshot();
+    crate::commands::governance::append_governance_audit_entry(
+        events_db.as_deref(),
+        "local_human_tty",
+        "TUI_HITL_APPROVE",
+        Some(&updated.uid),
+        &updated.namespace,
+        serde_json::json!({
+            "mutation_id": mutation_id,
+            "action": action_raw,
+            "epistemic_status": updated.epistemic_status.as_str(),
+            "stage_status": updated.stage_status.as_str(),
+            "verification_channel": channel,
+        }),
+        &now_iso,
+    )?;
     Ok(format!("approved {mutation_id} -> {target_uid}"))
 }
 
@@ -322,18 +351,20 @@ fn handle_interactive_hitl_reject(
     let engine = open_local_cli_engine(Some(cortex_db.to_path_buf()))?;
     let trust_utc = monotonic_iso8601_utc();
 
-    {
+    let (target_uid, target_ns) = {
         let conn = engine
             .cortex_pool()
             .acquire()
             .map_err(|e| format!("sqlite acquire failed: {e}"))?;
-        let Some((target_uid, _action)) =
-            get_hitl_mutation_target_uid(&conn, mutation_id).ok().flatten()
-        else {
+        let Some(row) = get_hitl_mutation_row(&conn, mutation_id).ok().flatten() else {
             return Err(format!("unknown mutation_id '{mutation_id}'"));
         };
-        let Some(existing) = get_node_by_uid(&conn, &target_uid).ok().flatten() else {
-            return Err(format!("target node '{target_uid}' missing"));
+        let Some(existing) =
+            get_node_by_namespace_and_uid(&conn, &row.target_namespace, &row.target_uid)
+                .ok()
+                .flatten()
+        else {
+            return Err(format!("target node '{}' missing", row.target_uid));
         };
         if let Some(ws) = workspace_root {
             let ws_ns = resolve_workspace_namespace(ws, None);
@@ -372,9 +403,10 @@ fn handle_interactive_hitl_reject(
                 "QUORUM_REQUIRED: `policy.lock.json` requires quorum {lock_quorum} > 1; unsigned `/dev/tty` TUI rejection is forbidden (`ADR-0004`)."
             ));
         }
-    }
+        (existing.uid, existing.namespace)
+    };
 
-    let _channel = verify_human_tty_presence_for_db(
+    let channel = verify_human_tty_presence_for_db(
         "cortex tui reject",
         mutation_id,
         Some(cortex_db),
@@ -388,9 +420,105 @@ fn handle_interactive_hitl_reject(
     let changed = reject_hitl_mutation(&conn, mutation_id, &now_iso, "rejected in cortex tui")
         .map_err(|e| e.to_string())?;
     if changed {
+        let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
+        crate::commands::governance::append_governance_audit_entry(
+            events_db.as_deref(),
+            "local_human_tty",
+            "TUI_HITL_REJECT",
+            Some(&target_uid),
+            &target_ns,
+            serde_json::json!({
+                "mutation_id": mutation_id,
+                "reason": "rejected in cortex tui",
+                "verification_channel": channel,
+            }),
+            &now_iso,
+        )?;
         Ok(format!("rejected {mutation_id}"))
     } else {
         Err(format!("mutation '{mutation_id}' was not PENDING"))
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TuiKeyAction {
+    None,
+    Quit,
+    Refresh,
+    ApproveHitl(String),
+    RejectHitl(String),
+}
+
+pub(crate) fn handle_tui_key_input(state: &mut TuiAppState, buf: &[u8]) -> TuiKeyAction {
+    let Some(&first) = buf.first() else {
+        return TuiKeyAction::None;
+    };
+    match first {
+        b'q' | b'Q' | 3 => TuiKeyAction::Quit,
+        b'1' => {
+            state.active_tab = TuiTab::Overview;
+            TuiKeyAction::None
+        }
+        b'2' => {
+            state.active_tab = TuiTab::HitlQueue;
+            TuiKeyAction::None
+        }
+        b'3' => {
+            state.active_tab = TuiTab::RulesAdrs;
+            TuiKeyAction::None
+        }
+        b'4' => {
+            state.active_tab = TuiTab::ViolationsFinOps;
+            TuiKeyAction::None
+        }
+        b'\t' => {
+            state.active_tab = state.active_tab.next();
+            TuiKeyAction::None
+        }
+        b'j' => {
+            if state.selected_hitl_idx + 1 < state.payload.pending_hitl.len() {
+                state.selected_hitl_idx += 1;
+            }
+            TuiKeyAction::None
+        }
+        b'k' => {
+            state.selected_hitl_idx = state.selected_hitl_idx.saturating_sub(1);
+            TuiKeyAction::None
+        }
+        b'R' => TuiKeyAction::Refresh,
+        // `M14`: Scope `'a'` / `'r'` approve/reject hotkeys strictly to `TuiTab::HitlQueue`
+        // so accidental keystrokes on Overview / RulesAdrs / ViolationsFinOps never mutate HITL.
+        b'a' => {
+            if state.active_tab == TuiTab::HitlQueue
+                && let Some(item) = state.payload.pending_hitl.get(state.selected_hitl_idx)
+            {
+                TuiKeyAction::ApproveHitl(item.mutation_id.clone())
+            } else {
+                TuiKeyAction::None
+            }
+        }
+        b'r' => {
+            if state.active_tab == TuiTab::HitlQueue
+                && let Some(item) = state.payload.pending_hitl.get(state.selected_hitl_idx)
+            {
+                TuiKeyAction::RejectHitl(item.mutation_id.clone())
+            } else {
+                TuiKeyAction::None
+            }
+        }
+        0x1b if buf.len() >= 3 && buf[1] == b'[' => {
+            match buf[2] {
+                b'B' if state.selected_hitl_idx + 1 < state.payload.pending_hitl.len() => {
+                    state.selected_hitl_idx += 1;
+                }
+                b'A' => {
+                    state.selected_hitl_idx = state.selected_hitl_idx.saturating_sub(1);
+                }
+                _ => {}
+            }
+            TuiKeyAction::None
+        }
+        _ => TuiKeyAction::None,
     }
 }
 
@@ -429,62 +557,39 @@ pub fn run_tui_interactive(
         if n == 0 {
             continue;
         }
-        match buf[0] {
-            b'q' | b'Q' | 3 => break,
-            b'1' => state.active_tab = TuiTab::Overview,
-            b'2' => state.active_tab = TuiTab::HitlQueue,
-            b'3' => state.active_tab = TuiTab::RulesAdrs,
-            b'4' => state.active_tab = TuiTab::ViolationsFinOps,
-            b'\t' => state.active_tab = state.active_tab.next(),
-            b'j' => {
-                if state.selected_hitl_idx + 1 < state.payload.pending_hitl.len() {
-                    state.selected_hitl_idx += 1;
-                }
-            }
-            b'k' => {
-                state.selected_hitl_idx = state.selected_hitl_idx.saturating_sub(1);
-            }
-            b'R' => {
-                state.payload = build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
+        match handle_tui_key_input(&mut state, &buf[..n]) {
+            TuiKeyAction::None => {}
+            TuiKeyAction::Quit => break,
+            TuiKeyAction::Refresh => {
+                state.payload =
+                    build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
                 clamp_selection(&mut state);
                 state.status_banner = "refreshed".to_string();
             }
-            b'a' => {
-                if let Some(item) = state.payload.pending_hitl.get(state.selected_hitl_idx).cloned() {
-                    guard.restore_now();
-                    state.status_banner =
-                        match handle_interactive_hitl_approve(cortex_db, workspace_root, &item.mutation_id) {
-                            Ok(m) => m,
-                            Err(e) => format!("error: {e}"),
-                        };
-                    guard = RawTerminalGuard::enter(stdin_fd)?;
-                    state.payload = build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
-                    clamp_selection(&mut state);
-                }
+            TuiKeyAction::ApproveHitl(mutation_id) => {
+                guard.restore_now();
+                state.status_banner =
+                    match handle_interactive_hitl_approve(cortex_db, workspace_root, &mutation_id) {
+                        Ok(m) => m,
+                        Err(e) => format!("error: {e}"),
+                    };
+                guard = RawTerminalGuard::enter(stdin_fd)?;
+                state.payload =
+                    build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
+                clamp_selection(&mut state);
             }
-            b'r' => {
-                if let Some(item) = state.payload.pending_hitl.get(state.selected_hitl_idx).cloned() {
-                    guard.restore_now();
-                    state.status_banner =
-                        match handle_interactive_hitl_reject(cortex_db, workspace_root, &item.mutation_id) {
-                            Ok(m) => m,
-                            Err(e) => format!("error: {e}"),
-                        };
-                    guard = RawTerminalGuard::enter(stdin_fd)?;
-                    state.payload = build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
-                    clamp_selection(&mut state);
-                }
+            TuiKeyAction::RejectHitl(mutation_id) => {
+                guard.restore_now();
+                state.status_banner =
+                    match handle_interactive_hitl_reject(cortex_db, workspace_root, &mutation_id) {
+                        Ok(m) => m,
+                        Err(e) => format!("error: {e}"),
+                    };
+                guard = RawTerminalGuard::enter(stdin_fd)?;
+                state.payload =
+                    build_snapshot_payload_for_namespace(&store, ns_opt.as_deref(), days)?;
+                clamp_selection(&mut state);
             }
-            0x1b if n >= 3 && buf[1] == b'[' => match buf[2] {
-                b'B' if state.selected_hitl_idx + 1 < state.payload.pending_hitl.len() => {
-                    state.selected_hitl_idx += 1;
-                }
-                b'A' => {
-                    state.selected_hitl_idx = state.selected_hitl_idx.saturating_sub(1);
-                }
-                _ => {}
-            },
-            _ => {}
         }
     }
 
@@ -625,6 +730,73 @@ mod tests {
         let drift_err = handle_interactive_hitl_approve(&db_path, Some(&ws), &taught.mutation_id)
             .expect_err("drifted policy.lock.json must fail closed");
         assert!(drift_err.contains("POLICY_TAMPER_DETECTED"), "{drift_err}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m14_tui_approve_and_reject_hotkeys_only_fire_on_hitl_queue_tab() {
+        let dir = create_private_sshsig_tmp_dir("cx_tui_m14_hotkeys").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(&ws).expect("mkdir");
+        let ws_ns = resolve_workspace_namespace(&ws, None);
+
+        let db_path = dir.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let taught = engine
+            .teach_rule(&TeachRuleRequest {
+                uid_opt: Some("RULE-TUI-HOTKEY"),
+                title: "Hotkey scoping test rule",
+                body: "Approve/reject keys must be ignored outside HitlQueue.",
+                reversibility: Reversibility::TwoWayDoor,
+                namespace: &ws_ns,
+                actor: "agent",
+                origin_trace_id: None,
+                now_iso: "2026-11-26T10:00:00Z",
+            })
+            .expect("teach");
+
+        let store = AdminReadStore::open(&db_path, None, Some(&ws)).expect("open admin store");
+        let payload =
+            build_snapshot_payload_for_namespace(&store, Some(&ws_ns), 7).expect("build payload");
+        assert_eq!(payload.pending_hitl.len(), 1);
+
+        let mut state = TuiAppState {
+            active_tab: TuiTab::Overview,
+            selected_hitl_idx: 0,
+            status_banner: String::new(),
+            payload,
+        };
+
+        // Outside `TuiTab::HitlQueue`, `'a'` and `'r'` MUST be no-ops!
+        for non_hitl_tab in [
+            TuiTab::Overview,
+            TuiTab::RulesAdrs,
+            TuiTab::ViolationsFinOps,
+        ] {
+            state.active_tab = non_hitl_tab;
+            assert_eq!(
+                handle_tui_key_input(&mut state, b"a"),
+                TuiKeyAction::None,
+                "'a' must do nothing on {non_hitl_tab:?}"
+            );
+            assert_eq!(
+                handle_tui_key_input(&mut state, b"r"),
+                TuiKeyAction::None,
+                "'r' must do nothing on {non_hitl_tab:?}"
+            );
+        }
+
+        // Strictly on `TuiTab::HitlQueue`, `'a'` and `'r'` dispatch approve/reject for selected item.
+        state.active_tab = TuiTab::HitlQueue;
+        assert_eq!(
+            handle_tui_key_input(&mut state, b"a"),
+            TuiKeyAction::ApproveHitl(taught.mutation_id.clone())
+        );
+        assert_eq!(
+            handle_tui_key_input(&mut state, b"r"),
+            TuiKeyAction::RejectHitl(taught.mutation_id)
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

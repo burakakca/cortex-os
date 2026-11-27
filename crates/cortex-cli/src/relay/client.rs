@@ -92,11 +92,6 @@ impl RelayClient {
         })
     }
 
-    pub fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
-        self
-    }
-
     pub fn health(&self) -> Result<Value, String> {
         let (status, body) = self.request("GET", "/health", None)?;
         if !(200..300).contains(&status) {

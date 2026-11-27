@@ -6,22 +6,25 @@
 
 #![forbid(unsafe_code)]
 
+pub use cortex_core::db::{
+    effective_runtime_capability, enforce_ml_model_load_allowed, enforce_sqlite_open_allowed,
+    enter_scoped_runtime_capability, process_runtime_capability, set_process_runtime_capability,
+    RuntimeCapabilityTier, ScopedRuntimeCapabilityGuard,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::thread;
 
-#[cfg(all(target_os = "macos", feature = "embed-runtime"))]
-use {candle_core as _, candle_nn as _};
-
-#[cfg(all(target_os = "linux", target_env = "gnu", feature = "embed-runtime"))]
-use ort as _;
-
-#[cfg(all(target_os = "linux", target_env = "musl", feature = "embed-runtime"))]
-use tract_onnx as _;
-
 #[cfg(all(target_os = "linux", target_env = "musl"))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+/// Returns `true` when the triple-target neural embedding runtime (`embed-runtime` feature)
+/// is compiled into this binary (`false` for `--no-default-features` slim CI builds).
+#[inline]
+pub const fn is_neural_embed_runtime_compiled() -> bool {
+    cfg!(feature = "embed-runtime")
+}
 
 /// Explicit `2 MiB` worker thread stack size complementing musl ELF `PT_GNU_STACK`.
 pub const THREAD_STACK_BYTES: usize = 2 * 1024 * 1024;
@@ -77,65 +80,59 @@ where
         .spawn(f)
 }
 
-/// Map SentencePiece raw vocab ID (`0=<unk>, 1=<s>, 2=</s>, 3=","`)
-/// to Fairseq / XLM-RoBERTa embedding indices (`0=<s>, 1=<pad>, 2=</s>, 3=<unk>, >=3 -> +1`).
-#[inline]
-pub const fn sp_to_xlmr_token_id(sp_id: u32) -> u32 {
-    match sp_id {
-        0 => 3,
-        1 => 0,
-        2 => 2,
-        n => n + 1,
-    }
-}
+/// Canonical SentencePiece-to-XLM-RoBERTa Fairseq `+1` token ID mapping and active target
+/// quantization profile tag (re-exported from `cortex_core::tensor` SSOT).
+pub use cortex_core::tensor::{active_quant_profile_id, sp_to_xlmr_token_id};
 
-/// Canonical quantization profile tag written into `snapshot.bin`, `cortex_meta.model_id`,
-/// and `nodes.model_id` across the triple-build target matrix.
-#[inline]
-pub const fn active_quant_profile_id() -> &'static str {
-    #[cfg(target_os = "macos")]
-    {
-        "multilingual-e5-small-v1-f16"
-    }
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    {
-        "multilingual-e5-small-v1-ort-qint8"
-    }
-    #[cfg(all(target_os = "linux", target_env = "musl"))]
-    {
-        "multilingual-e5-small-v1-tract-qint8-opset14"
-    }
-    #[cfg(not(any(
-        target_os = "macos",
-        all(target_os = "linux", target_env = "gnu"),
-        all(target_os = "linux", target_env = "musl")
-    )))]
-    {
-        "multilingual-e5-small-v1-unsupported"
-    }
-}
-
-/// Initialization policy governing whether a CLI subcommand is allowed to touch
-/// heavy model weights or SQLite databases.
+/// Three-tier initialization policy governing whether a CLI subcommand is allowed to open
+/// `cortex.sqlite` / `cortex_code.sqlite` (`SqlitePool`) or load ML embedding model weights
+/// (`ADR-0006` §2, `M2`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandInitPolicy {
-    /// Stateless fast-path commands (`ci-check`, `doctor`, `hook-agy pre-tool-use`)
-    /// that must open `0` model files and `0` SQLite connections.
-    StatelessZeroModel,
-    /// Stateful daemon/query commands (`serve`, `recall`, `status`, `mcp-stdio`,
-    /// `hook-agy pre-invocation`, `hook-agy stop`, `calibrate`, `bootstrap`, `decide`, `approve`).
+    /// Strictly zero `SqlitePool` opens AND zero ML model weight loads (`< 15 ms` hooks,
+    /// `< 120 MB` CI RSS): `ci-check`, `synthesize-rule`, `doctor`, `calibrate`, `rules lint`,
+    /// `rules pack verify`, `adr lint`/`audit`/`add`/`veto`/`stamp` (without `--db`),
+    /// `toolchain`, `spec`, `devcontainer`, `service`, `version`, and tool/prompt hooks.
+    StatelessZeroDb,
+    /// SQLite read/write allowed, strictly zero ML model weight loads: `upgrade`, `grant`,
+    /// `audit`, `stats`, `tui --snapshot|--json`, `adr site`, and `mcp-stdio`.
+    SqliteOnlyZeroModel,
+    /// Full SQLite + lazy single-load (`OnceLock`) neural embedding worker on explicit `2 MiB`
+    /// worker stacks (`serve`, `eval`, `consolidate`, `recall`, `status`, `init`, `bootstrap`,
+    /// `decide`, `approve`, `reject`, `export-rule`, `sync`, `outbox`, `critic`, `scip`, `orchestrate`).
     LazyStatefulAllowed,
 }
 
 impl CommandInitPolicy {
     #[inline]
-    pub const fn allows_heavy_resources(self) -> bool {
+    pub const fn capability_tier(self) -> RuntimeCapabilityTier {
+        match self {
+            Self::StatelessZeroDb => RuntimeCapabilityTier::StatelessZeroDb,
+            Self::SqliteOnlyZeroModel => RuntimeCapabilityTier::SqliteOnlyZeroModel,
+            Self::LazyStatefulAllowed => RuntimeCapabilityTier::LazyStatefulAllowed,
+        }
+    }
+
+    #[inline]
+    pub const fn allows_sqlite(self) -> bool {
+        !matches!(self, Self::StatelessZeroDb)
+    }
+
+    #[inline]
+    pub const fn allows_ml_models(self) -> bool {
         matches!(self, Self::LazyStatefulAllowed)
+    }
+
+    #[inline]
+    pub const fn allows_heavy_resources(self) -> bool {
+        self.allows_ml_models()
     }
 }
 
-/// Subcommand-gated `OnceLock` resource container ensuring stateless subcommands
-/// never initialize model weights or SQLite pools.
+/// Subcommand-gated `OnceLock` resource container paired with the active `AtomicU8` runtime
+/// capability guard (`cortex_core::db::RuntimeCapabilityTier`) ensuring `StatelessZeroDb`
+/// commands open `0` `SqlitePool` connections and load `0` ML weights, while
+/// `SqliteOnlyZeroModel` commands load `0` ML weights.
 pub struct SubcommandLazyResource<T> {
     policy: CommandInitPolicy,
     cell: OnceLock<T>,
@@ -153,9 +150,23 @@ impl<T> SubcommandLazyResource<T> {
         }
     }
 
+    /// Return the configured 3-tier [`CommandInitPolicy`] for this subcommand.
     #[inline]
     pub const fn policy(&self) -> CommandInitPolicy {
         self.policy
+    }
+
+    /// Activate this policy as the process-wide `AtomicU8` runtime capability guard
+    /// checked inside `SqlitePool::open*` and `neural_embed::resolve_workspace_embedder*`.
+    #[inline]
+    pub fn activate_process_policy(&self) {
+        set_process_runtime_capability(self.policy.capability_tier());
+    }
+
+    /// Activate this policy for the current thread only (RAII guard for parallel unit tests).
+    #[inline]
+    pub fn enter_scoped_policy(&self) -> ScopedRuntimeCapabilityGuard {
+        enter_scoped_runtime_capability(self.policy.capability_tier())
     }
 
     #[inline]
@@ -172,12 +183,13 @@ impl<T> SubcommandLazyResource<T> {
     where
         F: FnOnce() -> Result<T, String>,
     {
-        if !self.policy.allows_heavy_resources() {
-            return Err(
-                "stateless subcommand policy forbids initializing model weights or SQLite pools"
-                    .to_string(),
-            );
+        if !self.policy.allows_ml_models() {
+            return Err(format!(
+                "RUNTIME_POLICY_VIOLATION: {} policy forbids initializing heavy ML/stateful resources",
+                self.policy.capability_tier().as_str()
+            ));
         }
+        enforce_ml_model_load_allowed("SubcommandLazyResource::get_or_try_init")?;
         if let Some(val) = self.cell.get() {
             return Ok(val);
         }
@@ -233,16 +245,82 @@ mod tests {
     #[test]
     fn stateless_gate_touches_zero_heavy_resources() {
         let stateless: SubcommandLazyResource<u64> =
-            SubcommandLazyResource::new(CommandInitPolicy::StatelessZeroModel);
+            SubcommandLazyResource::new(CommandInitPolicy::StatelessZeroDb);
         assert!(!stateless.is_initialized());
         assert_eq!(stateless.init_call_count(), 0);
+        assert!(!stateless.policy().allows_sqlite());
+        assert!(!stateless.policy().allows_ml_models());
 
         let err = stateless
             .get_or_try_init(|| Ok(99))
-            .expect_err("stateless gate must reject heavy init");
+            .expect_err("StatelessZeroDb gate must reject heavy init");
         assert!(err.contains("forbids"));
         assert!(!stateless.is_initialized());
         assert_eq!(stateless.init_call_count(), 0);
+
+        let sqlite_only: SubcommandLazyResource<u64> =
+            SubcommandLazyResource::new(CommandInitPolicy::SqliteOnlyZeroModel);
+        assert!(sqlite_only.policy().allows_sqlite());
+        assert!(!sqlite_only.policy().allows_ml_models());
+        let err_sql = sqlite_only
+            .get_or_try_init(|| Ok(77))
+            .expect_err("SqliteOnlyZeroModel gate must reject ML init");
+        assert!(err_sql.contains("forbids"));
+        assert_eq!(sqlite_only.init_call_count(), 0);
+    }
+
+    #[test]
+    fn m2_runtime_guard_rejects_sqlite_and_ml_under_stateless_and_ml_under_sqlite_only() {
+        use crate::neural_embed::{
+            resolve_workspace_embedder, resolve_workspace_embedder_detailed,
+            EmbedderResolveOptions, EmbedderSelectionMode,
+        };
+        use std::path::PathBuf;
+
+        let emb_opts = EmbedderResolveOptions::for_cortex_home(
+            PathBuf::from("/tmp/cx-m2-nonexistent"),
+            EmbedderSelectionMode::Deterministic,
+        );
+
+        // 1. StatelessZeroDb blocks BOTH SqlitePool opens AND embedder resolution.
+        {
+            let gate = SubcommandLazyResource::<()>::new(CommandInitPolicy::StatelessZeroDb);
+            let _scoped = gate.enter_scoped_policy();
+            let db_err = cortex_core::SqlitePool::open_cortex_in_memory(1)
+                .err()
+                .expect("StatelessZeroDb must block SqlitePool::open_cortex_in_memory");
+            assert!(db_err.to_string().contains("RUNTIME_POLICY_VIOLATION"));
+
+            let ml_err = resolve_workspace_embedder(&emb_opts)
+                .err()
+                .expect("StatelessZeroDb must block resolve_workspace_embedder");
+            assert!(ml_err.contains("RUNTIME_POLICY_VIOLATION"));
+
+            let detailed_err = resolve_workspace_embedder_detailed(&emb_opts)
+                .err()
+                .expect("StatelessZeroDb must block resolve_workspace_embedder_detailed");
+            assert!(detailed_err.contains("RUNTIME_POLICY_VIOLATION"));
+        }
+
+        // 2. SqliteOnlyZeroModel allows SqlitePool opens, blocks embedder resolution.
+        {
+            let gate = SubcommandLazyResource::<()>::new(CommandInitPolicy::SqliteOnlyZeroModel);
+            let _scoped = gate.enter_scoped_policy();
+            assert!(cortex_core::SqlitePool::open_cortex_in_memory(1).is_ok());
+
+            let ml_err = resolve_workspace_embedder(&emb_opts)
+                .err()
+                .expect("SqliteOnlyZeroModel must block resolve_workspace_embedder");
+            assert!(ml_err.contains("RUNTIME_POLICY_VIOLATION"));
+        }
+
+        // 3. LazyStatefulAllowed permits both SqlitePool and embedder resolution.
+        {
+            let gate = SubcommandLazyResource::<()>::new(CommandInitPolicy::LazyStatefulAllowed);
+            let _scoped = gate.enter_scoped_policy();
+            assert!(cortex_core::SqlitePool::open_cortex_in_memory(1).is_ok());
+            assert!(resolve_workspace_embedder_detailed(&emb_opts).is_ok());
+        }
     }
 
     #[test]

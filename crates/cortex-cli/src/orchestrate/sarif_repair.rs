@@ -11,12 +11,10 @@
 
 #![forbid(unsafe_code)]
 
+use cortex_core::fs_safe::read_to_string_nofollow;
 use cortex_core::sarif::normalize_sarif_artifact_uri;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::fs::OpenOptions;
-use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 
 /// Maximum SARIF file size (`16 MiB`) accepted by `parse_sarif_findings_for_repair`.
@@ -33,42 +31,8 @@ pub struct SarifRepairFinding {
 }
 
 fn read_sarif_regular_nofollow(path: &Path) -> Result<String, String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts
-        .open(path)
-        .map_err(|e| format!("failed opening SARIF file `{}`: {e}", path.display()))?;
-    let meta = file
-        .metadata()
-        .map_err(|e| format!("failed reading metadata for SARIF file `{}`: {e}", path.display()))?;
-    if !meta.file_type().is_file() {
-        return Err(format!(
-            "refusing non-regular SARIF file: `{}`",
-            path.display()
-        ));
-    }
-    if meta.len() > MAX_SARIF_REPAIR_BYTES as u64 {
-        return Err(format!(
-            "SARIF file `{}` exceeds {} bytes limit",
-            path.display(),
-            MAX_SARIF_REPAIR_BYTES
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file)
-        .take((MAX_SARIF_REPAIR_BYTES + 1) as u64)
-        .read_to_end(&mut buf)
-        .map_err(|e| format!("failed reading SARIF file `{}`: {e}", path.display()))?;
-    if buf.len() > MAX_SARIF_REPAIR_BYTES {
-        return Err(format!(
-            "SARIF file `{}` read exceeded {} bytes limit",
-            path.display(),
-            MAX_SARIF_REPAIR_BYTES
-        ));
-    }
-    String::from_utf8(buf)
-        .map_err(|e| format!("SARIF file `{}` is not valid UTF-8: {e}", path.display()))
+    read_to_string_nofollow(path, MAX_SARIF_REPAIR_BYTES)
+        .map_err(|e| format!("failed reading SARIF file `{}`: {e}", path.display()))
 }
 
 /// Open a SARIF `2.1.0` report via `O_NOFOLLOW | O_NONBLOCK` (`<= 16 MiB`) and extract all

@@ -9,8 +9,8 @@ pub use crate::harnesses::agy_transcript::{
     ALLOWED_ANTIGRAVITY_SURFACES, MAX_STOP_SYNC_BYTES,
 };
 use crate::harnesses::guard_core::{
-    effective_hook_workspace, evaluate_pre_tool_use_payload, is_protected_governance_path,
-    matcher_covers_required, PreToolUseDecision,
+    effective_hook_workspace, evaluate_pre_tool_use_for_harness, evaluate_pre_tool_use_payload,
+    is_protected_governance_path, matcher_covers_required, PreToolUseDecision,
 };
 use crate::harnesses::io_safe::{
     ensure_real_dir, read_regular_utf8_nofollow, serialize_pretty_json, verify_dir_chain_nofollow,
@@ -273,7 +273,7 @@ pub fn evaluate_antigravity_pre_tool_strict(
             "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd` and `workspacePaths` in Antigravity PreToolUse payload. Do NOT attempt workarounds; ask the human user to verify workspace configuration.",
         );
     }
-    evaluate_pre_tool_use_payload(payload, fallback_workspace, home_dir_opt)
+    evaluate_pre_tool_use_for_harness(HarnessId::Antigravity, payload, fallback_workspace, home_dir_opt)
 }
 
 /// Format Antigravity `PreInvocation` nested `systemMessage` response (`"{}"` when `None`).
@@ -400,4 +400,22 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn df04_antigravity_agents_md_reflects_read_vs_write_and_h5_brain_mcp_allowances() {
+        let rendered = render_harness_rules_md(HarnessId::Antigravity, &BootstrapOptions::default());
+        assert!(rendered.len() <= 2400, "len={}", rendered.len());
+        assert!(rendered.contains("Never read or write"));
+        assert!(rendered.contains("~/.gemini/antigravity/brain/<conversationId>/**"));
+        assert!(rendered.contains("output.txt"));
+        assert!(rendered.contains("~/.gemini/antigravity/mcp/*.json"));
+        assert!(rendered.contains("~/.gemini/config/**"));
+        assert!(rendered.contains("settings.json"));
+        assert!(rendered.contains("oauth*"));
+    }
 }

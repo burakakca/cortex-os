@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod gemini_legacy;
 pub mod git_hooks;
 pub mod guard_core;
+pub(crate) mod harness_runtime_paths;
 pub mod io_safe;
 pub mod opencode;
 pub mod patch_shell_scan;
@@ -72,18 +73,6 @@ impl HarnessId {
             Self::OpenCode => "opencode",
             Self::Pi => "pi",
             Self::GeminiLegacy => "gemini-legacy",
-        }
-    }
-
-    pub fn from_name(raw: &str) -> Option<Self> {
-        match raw.trim().to_ascii_lowercase().as_str() {
-            "antigravity" | "agy" => Some(Self::Antigravity),
-            "claude" | "claude-code" => Some(Self::Claude),
-            "cursor" => Some(Self::Cursor),
-            "opencode" => Some(Self::OpenCode),
-            "pi" => Some(Self::Pi),
-            "gemini" | "gemini-legacy" => Some(Self::GeminiLegacy),
-            _ => None,
         }
     }
 }

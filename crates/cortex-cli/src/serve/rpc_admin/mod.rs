@@ -118,14 +118,50 @@ pub fn handle_admin_overview(
         .map_err(|e| ("ADMIN_QUERY_ERROR".to_string(), e.to_string()))
 }
 
+/// Redact `local_only` (or unreadable, fail-closed) pending HITL titles and reasons when serving
+/// non-`strictly_local` UI/RPC endpoints (`L8`).
+pub(crate) fn redact_local_only_pending_hitl_items(
+    store: &AdminReadStore,
+    items: &mut [AdminPendingHitlItem],
+) {
+    let conn = store.cortex_conn();
+    for item in items {
+        let sens = conn
+            .query_row(
+                "SELECT n.sensitivity
+                 FROM pending_hitl_mutations m
+                 JOIN nodes n
+                   ON n.namespace = m.target_namespace
+                  AND n.uid = m.target_uid
+                 WHERE m.mutation_id = ?1
+                 LIMIT 1",
+                [item.mutation_id.as_str()],
+                |r| r.get::<_, String>(0),
+            )
+            .ok();
+        let is_local_only = sens
+            .as_deref()
+            .is_none_or(|s| s.trim().eq_ignore_ascii_case("local_only"));
+        if is_local_only {
+            item.target_title = "[REDACTED: local_only]".to_string();
+            item.reason = "[REDACTED: local_only]".to_string();
+        }
+    }
+}
+
 pub fn handle_admin_pending_hitl(
     state: &DaemonState,
     session: &AuthenticatedSession,
     limit: usize,
 ) -> Result<Vec<AdminPendingHitlItem>, (String, String)> {
-    open_store(state, session)?
+    let store = open_store(state, session)?;
+    let mut items = store
         .list_pending_hitl_for_namespace(Some(&session.bound_namespace), limit)
-        .map_err(|e| ("ADMIN_QUERY_ERROR".to_string(), e.to_string()))
+        .map_err(|e| ("ADMIN_QUERY_ERROR".to_string(), e.to_string()))?;
+    if session.effective_egress_mode != "strictly_local" {
+        redact_local_only_pending_hitl_items(&store, &mut items);
+    }
+    Ok(items)
 }
 
 pub fn handle_admin_nodes(
@@ -359,6 +395,22 @@ pub fn handle_promote_reject_with_backend(
     }
     tx.commit()
         .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+
+    let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
+    crate::commands::governance::append_governance_audit_entry(
+        events_db.as_deref(),
+        &reviewer,
+        "PROMOTE_REJECT",
+        Some(&target_uid),
+        authorized_namespace,
+        serde_json::json!({
+            "mutation_id": req.mutation_id,
+            "reason": reject_reason,
+            "verification_channel": veto_channel,
+        }),
+        &trust_utc,
+    )
+    .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?;
 
     Ok(PromoteCommitResponse {
         status: "rejected".to_string(),
@@ -655,6 +707,104 @@ mod tests {
         assert_eq!(approvals.len(), 1);
         assert_eq!(approvals[0].reviewer_id, "alice-sec");
         assert_eq!(approvals[0].channel, MAINTAINER_VETO_SSHSIG_CHANNEL);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn m5_promote_rpc_fails_closed_before_inserting_approval_and_l8_redacts_local_only_hitl() {
+        use cortex_core::policy_ratchet::{
+            compute_policy_lock, write_policy_lock_nofollow, PolicyControls, PolicyTemplateKind,
+        };
+        use std::sync::Arc;
+
+        let dir = create_private_sshsig_tmp_dir("cx_rpc_m5_l8").expect("tmp");
+        let ws = dir.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+
+        // No `_genesis/maintainers.toml`, but `policy.lock.json` requires `quorum_one_way_door = 2`!
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        controls.quorum_one_way_door = 2;
+        let lock = compute_policy_lock(&ws, &controls, &[]).expect("lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        let db_path = dir.join("cortex.sqlite");
+        let engine = Arc::new(CortexEngine::open(&db_path, None, None, None, 2).expect("open eng"));
+        let ns = "ws:0123456789abcdef0123456789abcdef";
+        let taught = engine
+            .teach_rule(&TeachRuleRequest {
+                uid_opt: Some("RULE-M5-SECRET"),
+                title: "TOP_SECRET_LOCAL_ONLY_HITL_TITLE",
+                body: "Sensitive body",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: ns,
+                actor: "agent",
+                origin_trace_id: None,
+                now_iso: "2026-11-26T10:00:00Z",
+            })
+            .expect("teach");
+
+        let backend = CortexCoreBackend::new(engine);
+        let challenges = PromoteChallengeStore::default();
+        let caller = PromoteCallerContext::UdsPeer {
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+            origin_trace_id: None,
+        };
+        let ch = challenges
+            .issue_bound(
+                &taught.mutation_id,
+                &taught.node.uid,
+                taught.node.rev_seq,
+                "PROMOTE_TEACH_RULE",
+                Sensitivity::LocalOnly,
+                ns,
+                ChallengeCallerBinding::UdsPeer(std::process::id()),
+                true,
+            )
+            .expect("issue challenge");
+
+        // 1. `M5`: Solo promote commit when `maintainers.toml` absent and `quorum=2` MUST fail closed
+        //    with `POLICY_TAMPER_DETECTED` AND insert ZERO rows into `hitl_approvals`!
+        let (code, msg) = handle_promote_commit_with_backend(
+            &backend,
+            &ws,
+            ns,
+            caller,
+            &challenges,
+            None,
+            &[],
+            &PromoteCommitRequest {
+                mutation_id: taught.mutation_id.clone(),
+                challenge_hex: ch.challenge_hex,
+                reviewer_id: "local_human_tty".into(),
+                auth_kind: "tty_pin".into(),
+                proof_payload: ch.tty_pin.expect("pin"),
+                target_sensitivity: Some("local_only".into()),
+                note: None,
+            },
+        )
+        .expect_err("M5: must fail closed before recording approval");
+        assert_eq!(code, "POLICY_TAMPER_DETECTED", "{msg}");
+        {
+            let conn = backend.engine().cortex_pool().acquire().unwrap();
+            let rows = list_hitl_approvals_for_mutation(&conn, &taught.mutation_id).unwrap();
+            assert!(
+                rows.is_empty(),
+                "M5: zero hitl_approvals rows may be written on fail-closed quorum>=2 refusal, got {rows:?}"
+            );
+        }
+
+        // 2. `L8`: Pending HITL items targeting `local_only` nodes must be redacted on non-local views!
+        let store = AdminReadStore::open(&db_path, None, Some(&ws)).expect("open admin store");
+        let mut items = store
+            .list_pending_hitl_for_namespace(Some(ns), 20)
+            .expect("list pending");
+        assert_eq!(items.len(), 1);
+        assert!(items[0].target_title.contains("TOP_SECRET_LOCAL_ONLY_HITL_TITLE"));
+        redact_local_only_pending_hitl_items(&store, &mut items);
+        assert_eq!(items[0].target_title, "[REDACTED: local_only]");
+        assert_eq!(items[0].reason, "[REDACTED: local_only]");
 
         let _ = fs::remove_dir_all(&dir);
     }

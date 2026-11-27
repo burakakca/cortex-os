@@ -1,4 +1,4 @@
-//! Canonical exit codes (`64..81`) shared across `cortex` CLI subcommands,
+//! Canonical exit codes (`0`, `1`, `64..81`) shared across `cortex` CLI subcommands,
 //! CI workflows, and external isolation wrappers (DevOps §5.5 & Mimari §7.2).
 
 pub const EXIT_OK: u8 = 0;
@@ -42,6 +42,7 @@ pub const NEEDS_HUMAN_INTERVENTION: u8 = 81;
 #[repr(u8)]
 pub enum CanonicalExitCode {
     Ok = EXIT_OK,
+    CiViolation = EXIT_CI_VIOLATION,
     ShallowRepoOrUsage = CORTEX_ERR_SHALLOW_REPO,
     NoProjectMarker = CORTEX_ERR_NO_PROJECT_MARKER,
     XnuNestedSeatbelt = XNU_NESTED_SEATBELT,
@@ -60,14 +61,10 @@ impl CanonicalExitCode {
         self as u8
     }
 
-    #[inline]
-    pub const fn as_i32(self) -> i32 {
-        self as u8 as i32
-    }
-
     pub const fn symbol(self) -> &'static str {
         match self {
             Self::Ok => "OK",
+            Self::CiViolation => "EXIT_CI_VIOLATION",
             Self::ShallowRepoOrUsage => "CORTEX_ERR_SHALLOW_REPO",
             Self::NoProjectMarker => "CORTEX_ERR_NO_PROJECT_MARKER",
             Self::XnuNestedSeatbelt => "XNU_NESTED_SEATBELT",
@@ -84,6 +81,7 @@ impl CanonicalExitCode {
     pub const fn from_u8(code: u8) -> Option<Self> {
         match code {
             EXIT_OK => Some(Self::Ok),
+            EXIT_CI_VIOLATION => Some(Self::CiViolation),
             CORTEX_ERR_SHALLOW_REPO => Some(Self::ShallowRepoOrUsage),
             CORTEX_ERR_NO_PROJECT_MARKER => Some(Self::NoProjectMarker),
             XNU_NESTED_SEATBELT => Some(Self::XnuNestedSeatbelt),
@@ -112,6 +110,7 @@ mod tests {
     #[test]
     fn canonical_exit_codes_match_frozen_table() {
         assert_eq!(EXIT_OK, 0);
+        assert_eq!(EXIT_CI_VIOLATION, 1);
         assert_eq!(CORTEX_ERR_SHALLOW_REPO, 64);
         assert_eq!(CORTEX_ERR_NO_PROJECT_MARKER, 65);
         assert_eq!(XNU_NESTED_SEATBELT, 71);
@@ -122,8 +121,13 @@ mod tests {
         assert_eq!(SUPPRESSION_BYPASS_REQUIRES_APPROVAL, 79);
         assert_eq!(HITL_BYPASS_REVIEW, 80);
         assert_eq!(NEEDS_HUMAN_INTERVENTION, 81);
+        assert_eq!(
+            CanonicalExitCode::from_u8(1),
+            Some(CanonicalExitCode::CiViolation)
+        );
+        assert_eq!(CanonicalExitCode::CiViolation.symbol(), "EXIT_CI_VIOLATION");
 
-        for code in [0u8, 64, 65, 71, 74, 76, 77, 78, 79, 80, 81] {
+        for code in [0u8, 1, 64, 65, 71, 74, 76, 77, 78, 79, 80, 81] {
             let parsed = CanonicalExitCode::from_u8(code).expect("canonical code must parse");
             assert_eq!(parsed.code(), code);
             assert!(!parsed.symbol().is_empty());

@@ -624,7 +624,11 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
 
     let signed_body = "Signed payment escrow rule.\n";
     let signed_stamp = blake3::hash(signed_body.as_bytes()).to_hex().to_string();
-    let signed_meta = cortex_core::AdrSignedMetadata { title: "Signed Escrow", ..Default::default() };
+    let signed_meta = cortex_core::AdrSignedMetadata {
+        title: "Signed Escrow",
+        sensitivity: "shareable",
+        ..Default::default()
+    };
     let bound_digest = cortex_core::adr_frontmatter_bound_digest(&signed_stamp, &signed_meta);
     let valid_sig = sign_adr_ssh_keygen(&alice_key, "ADR-SIGNED", &bound_digest)
         .expect("ssh-keygen sign")
@@ -632,7 +636,7 @@ fn stateless_rejects_constitutional_md_requires_maintainer_sig_authenticates_see
     fs::write(
         ws.join("docs/adr/003-signed.md"),
         format!(
-            "---\nuid: \"ADR-SIGNED\"\ntitle: \"Signed Escrow\"\nepistemic_status: \"HUMAN_VERIFIED\"\ncortex_stamp: \"{signed_stamp}\"\ncortex_sig: \"{valid_sig}\"\ncortex_signer: \"alice\"\nstamped_at: \"2026-11-18T12:00:00Z\"\n---\n\n{signed_body}"
+            "---\nuid: \"ADR-SIGNED\"\ntitle: \"Signed Escrow\"\nepistemic_status: \"HUMAN_VERIFIED\"\nsensitivity: \"shareable\"\ncortex_stamp: \"{signed_stamp}\"\ncortex_sig: \"{valid_sig}\"\ncortex_signer: \"alice\"\nstamped_at: \"2026-11-18T12:00:00Z\"\n---\n\n{signed_body}"
         ),
     )
     .unwrap();

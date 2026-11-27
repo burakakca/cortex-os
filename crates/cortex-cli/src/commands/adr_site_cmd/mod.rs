@@ -163,9 +163,11 @@ pub fn run_adr_site_cli_impl(
         }
     };
     let mut by_uid: BTreeMap<String, PortalAdrItem> = BTreeMap::new();
+    let mut excluded_uids: BTreeSet<String> = BTreeSet::new();
     match collect_markdown_adrs_nofollow(&ws, &constitution) {
-        Ok(items) => {
-            for item in items {
+        Ok(collected) => {
+            excluded_uids.extend(collected.blocked_uids);
+            for item in collected.items {
                 by_uid.insert(item.uid.clone(), item);
             }
         }
@@ -205,12 +207,14 @@ pub fn run_adr_site_cli_impl(
 
     let ns = resolve_workspace_namespace(&ws, None);
     let mut edges = Vec::new();
-    let mut excluded_uids: BTreeSet<String> = BTreeSet::new();
 
     if let Some(ref store) = store_opt {
         if let Ok(nodes) = store.list_nodes(Some(&ns), None, None, 1000) {
             for node in nodes {
                 if node.namespace != ns {
+                    continue;
+                }
+                if excluded_uids.contains(&node.uid) {
                     continue;
                 }
                 if let Some(c) = convert_admin_node(node.clone()) {
@@ -225,9 +229,9 @@ pub fn run_adr_site_cli_impl(
         if let Ok(mut stmt) = conn.prepare(
             "SELECT edge_id, src_uid, dst_uid, relation, stage_status
              FROM edges
-             WHERE stage_status = 'ACTIVE'
+             WHERE namespace = ?1 AND stage_status = 'ACTIVE'
              ORDER BY wal_seq ASC",
-        ) && let Ok(rows) = stmt.query_map([], |r| {
+        ) && let Ok(rows) = stmt.query_map(rusqlite::params![&ns], |r| {
             Ok(PortalEdgeItem {
                 edge_id: r.get(0)?,
                 src_uid: r.get(1)?,
@@ -315,4 +319,187 @@ pub fn run_adr_site_cli_impl(
         );
     }
     ExitCode::from(EXIT_OK)
+}
+
+#[cfg(test)]
+mod h11_tests {
+    use super::*;
+    use cortex_core::db::nodes::insert_node_attested;
+    use cortex_core::{
+        ApprovalAttestation, CortexEngine, EpistemicStatus, NewNode, NodeType, PolicyControls,
+        PolicyTemplateKind, Reversibility, Sensitivity, StageStatus,
+        build_constitution_from_template, compute_policy_lock, write_policy_lock_nofollow,
+    };
+
+    #[test]
+    fn h11_adr_site_verifies_lock_without_docs_adr_and_blocks_denied_sqlite_fallback() {
+        let base = std::env::temp_dir().join(format!("cx-site-h11-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let out_dir = base.join("site-out");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Tampered `policy.lock.json` when `docs/adr` is absent MUST still fail closed (`EXIT 78`)!
+        let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("h11"));
+        c.write_to_workspace_nofollow(&ws).unwrap();
+        let lock = compute_policy_lock(
+            &ws,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &[],
+        )
+        .expect("lock");
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+        fs::write(ws.join("policy.lock.json"), "{ \"tampered\": true }\n").unwrap();
+
+        let tamper_code = run_adr_site_cli_impl(out_dir.clone(), Some(ws.clone()), None, true);
+        assert_eq!(
+            tamper_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "tampered policy.lock.json must fail EXIT 78 even when docs/adr is absent"
+        );
+
+        // 2. Valid lockfile + Denied/unsigned Markdown ADR whose UID exists as stale `HUMAN_VERIFIED`
+        //    in SQLite: MUST NEVER fall back to rendering stale SQLite row as ACTIVE!
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+        fs::write(
+            ws.join("docs/adr/ADR-STALE.md"),
+            "---\nuid: ADR-STALE\ntitle: Unsigned Forged Markdown\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\n---\n\nForged unsigned body.\n",
+        )
+        .unwrap();
+
+        let db_path = base.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let ws_ns = resolve_workspace_namespace(&ws, None);
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-STALE".to_string(),
+                    namespace: ws_ns,
+                    node_type: NodeType::Decision,
+                    title: "Stale Verified SQLite Row".to_string(),
+                    body: "Should never resurrect when markdown is Denied".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-11-20T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-11-20T00:00:00Z".to_string(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "test".to_string(),
+                },
+            )
+            .expect("seed stale sqlite row");
+        }
+        drop(engine);
+
+        let ok_code = run_adr_site_cli_impl(out_dir.clone(), Some(ws), Some(db_path), true);
+        assert_eq!(ok_code, ExitCode::from(EXIT_OK));
+        let portal_raw = fs::read_to_string(out_dir.join("portal-data.json")).unwrap();
+        let portal: PortalData = serde_json::from_str(&portal_raw).unwrap();
+        assert!(
+            !portal.adrs.iter().any(|a| a.uid == "ADR-STALE"),
+            "Denied markdown ADR must NEVER fall back to stale SQLite HUMAN_VERIFIED row: {:?}",
+            portal.adrs
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp_and_unsigned_md_only() {
+        let base = std::env::temp_dir().join(format!("cx-site-h11-solo-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let out_dir = base.join("site-out");
+        fs::create_dir_all(ws.join("docs/adr")).unwrap();
+
+        // Solo workspace: constitution only, NO `_genesis/maintainers.toml`, NO `policy.lock.json`.
+        let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("h11-solo"));
+        c.write_to_workspace_nofollow(&ws).unwrap();
+
+        // 1. Unstamped/unsigned Markdown matching a verified SQLite row (`ADR-SOLO-OK`) -> allowed via SQLite.
+        fs::write(
+            ws.join("docs/adr/ADR-SOLO-OK.md"),
+            "---\nuid: ADR-SOLO-OK\ntitle: Solo Verified\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\n---\n\nSolo verified body.\n",
+        )
+        .unwrap();
+        // 2. Unstamped/unsigned Markdown NOT in SQLite (`ADR-SOLO-SPOOF`) -> stays excluded.
+        fs::write(
+            ws.join("docs/adr/ADR-SOLO-SPOOF.md"),
+            "---\nuid: ADR-SOLO-SPOOF\ntitle: Unsigned Spoof\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\n---\n\nUnsigned spoof body.\n",
+        )
+        .unwrap();
+        // 3. Tampered stamp in solo mode (`ADR-SOLO-TAMPER`) -> MUST return Denied and block SQLite fallback!
+        fs::write(
+            ws.join("docs/adr/ADR-SOLO-TAMPER.md"),
+            "---\nuid: ADR-SOLO-TAMPER\ntitle: Tampered Solo\nepistemic_status: HUMAN_VERIFIED\nsensitivity: shareable\nstamped_blake3: 0000000000000000000000000000000000000000000000000000000000000000\n---\n\nTampered body.\n",
+        )
+        .unwrap();
+
+        let db_path = base.join("cortex.sqlite");
+        let engine = CortexEngine::open(&db_path, None, None, None, 2).expect("open engine");
+        let ws_ns = resolve_workspace_namespace(&ws, None);
+        {
+            let conn = engine.cortex_pool().acquire().unwrap();
+            let att = ApprovalAttestation::TestSynthetic {
+                reviewer_id: "solo-test".to_string(),
+            };
+            for (uid, title) in [
+                ("ADR-SOLO-OK", "Solo Verified SQLite Row"),
+                ("ADR-SOLO-TAMPER", "Stale Tampered SQLite Row"),
+            ] {
+                insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ws_ns.clone(),
+                        node_type: NodeType::Decision,
+                        title: title.to_string(),
+                        body: "Verified body".to_string(),
+                        reversibility: Reversibility::TwoWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Shareable),
+                        model_id: None,
+                        valid_from: "2026-11-20T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-11-20T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .expect("seed sqlite row");
+            }
+        }
+        drop(engine);
+
+        let code = run_adr_site_cli_impl(out_dir.clone(), Some(ws), Some(db_path), true);
+        assert_eq!(code, ExitCode::from(EXIT_OK));
+        let portal_raw = fs::read_to_string(out_dir.join("portal-data.json")).unwrap();
+        let portal: PortalData = serde_json::from_str(&portal_raw).unwrap();
+        assert!(
+            portal.adrs.iter().any(|a| a.uid == "ADR-SOLO-OK"),
+            "solo-mode verified SQLite ADR must render: {:?}",
+            portal.adrs
+        );
+        assert!(
+            !portal.adrs.iter().any(|a| a.uid == "ADR-SOLO-SPOOF"),
+            "unsigned markdown-only ADR must stay excluded: {:?}",
+            portal.adrs
+        );
+        assert!(
+            !portal.adrs.iter().any(|a| a.uid == "ADR-SOLO-TAMPER"),
+            "tampered stamp in solo mode must block SQLite fallback: {:?}",
+            portal.adrs
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

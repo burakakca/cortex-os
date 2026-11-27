@@ -1,0 +1,16 @@
+[Unit]
+Description=CORTEX-OS Neuro-Symbolic Exocortex Daemon
+Requires=cortex-serve.socket
+After=cortex-serve.socket
+
+[Service]
+Type=notify
+Environment="CORTEX_HOME=%h/.cortex"
+Environment="CORTEX_SOCKET_PATH=%h/.cortex/run/daemon.sock"
+ExecStart="%h/.local/bin/cortex" serve --systemd-notify
+Restart=on-failure
+RestartSec=2
+UMask=0077
+
+[Install]
+WantedBy=default.target

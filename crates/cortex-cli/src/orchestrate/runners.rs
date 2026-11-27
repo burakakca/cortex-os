@@ -29,16 +29,7 @@ const MAX_COMBINED_OUTPUT_BYTES: usize = 8192;
 const DEFAULT_ORCHESTRATE_CMD_TIMEOUT_SECS: u64 = 180;
 
 /// Truncate UTF-8 text to at most `max_bytes` strictly on a valid Unicode scalar boundary (`#65`).
-pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
-    if s.len() <= max_bytes {
-        return s;
-    }
-    let mut end = max_bytes;
-    while end > 0 && !s.is_char_boundary(end) {
-        end -= 1;
-    }
-    &s[..end]
-}
+pub(crate) use cortex_core::util::truncate_utf8_bytes;
 
 fn resolve_orchestrate_cmd_timeout() -> Duration {
     let secs = std::env::var("CORTEX_ORCHESTRATE_CMD_TIMEOUT_SECS")

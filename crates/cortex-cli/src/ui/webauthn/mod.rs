@@ -207,8 +207,9 @@ pub fn verify_webauthn_assertion(
     Ok(sign_count)
 }
 
-/// Load `0600` credential store, verify the assertion against matching `credential_id` with
-/// immutable `maintainer_id`, and persist the updated monotonic `signCount`.
+/// Load `0600` credential store under an exclusive sibling `flock` (`<store>.lock`, `0600`),
+/// verify the assertion against matching `credential_id` with immutable `maintainer_id`, and
+/// atomically persist the updated monotonic `signCount` (`M13`).
 pub fn verify_webauthn_against_store(
     store_path: &Path,
     assertion_json: &str,
@@ -218,6 +219,8 @@ pub fn verify_webauthn_against_store(
 ) -> Result<VerifiedWebAuthnAssertion, String> {
     let assertion: WebAuthnAssertionPayload = serde_json::from_str(assertion_json)
         .map_err(|e| format!("invalid WebAuthn assertion JSON: {e}"))?;
+    let _store_lock = store::acquire_webauthn_store_lock(store_path)
+        .map_err(|e| format!("failed locking WebAuthn credential store: {e}"))?;
     let mut creds = load_webauthn_credentials_nofollow(store_path)
         .map_err(|e| format!("failed loading WebAuthn credential store: {e}"))?;
     let Some(cred) = creds
@@ -297,5 +300,133 @@ mod tests {
         )
         .expect_err("crossOrigin=true must fail");
         assert!(err.contains("crossOrigin"));
+    }
+
+    fn build_signed_test_assertion_json(
+        cred_id: &str,
+        key_hex: &str,
+        challenge: &str,
+        sign_count: u32,
+    ) -> String {
+        let cd = serde_json::json!({
+            "type": "webauthn.get",
+            "challenge": base64url_encode(challenge.as_bytes()),
+            "origin": "http://localhost:8080",
+            "crossOrigin": false
+        })
+        .to_string();
+        let mut auth = Vec::from(sha256_bytes(b"localhost"));
+        auth.push(WEBAUTHN_FLAG_UP | WEBAUTHN_FLAG_UV);
+        auth.extend_from_slice(&sign_count.to_be_bytes());
+        let sig = sign_test_webauthn_assertion(key_hex, &auth, cd.as_bytes()).unwrap();
+        serde_json::to_string(&WebAuthnAssertionPayload {
+            credential_id: cred_id.into(),
+            client_data_json: base64url_encode(cd.as_bytes()),
+            authenticator_data: base64url_encode(&auth),
+            signature: sig,
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn m13_concurrent_webauthn_assertions_serialize_via_flock_without_signcount_regression() {
+        use std::os::unix::fs::PermissionsExt;
+        use std::sync::{Arc, Barrier};
+
+        let nonce = store::generate_csprng_128_hex().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-wa-race-{}", &nonce[..12]));
+        std::fs::create_dir_all(&tmp).unwrap();
+        let store_path = tmp.join("webauthn_creds.json");
+        let key_hex = "22".repeat(32);
+
+        let initial = vec![WebAuthnCredentialRecord {
+            credential_id_b64u: "cred-race-1".into(),
+            maintainer_id: "alice".into(),
+            rp_id: "localhost".into(),
+            label: "Race Key".into(),
+            public_key: format!("{TEST_WEBAUTHN_PUBKEY_PREFIX}{key_hex}"),
+            sign_count: 1,
+            created_at: "2026-11-26T00:00:00Z".into(),
+        }];
+        save_webauthn_credentials_0600_nofollow(&store_path, &initial).expect("seed store");
+
+        // 1. Concurrent replay race: 8 threads simultaneously submit sign_count=2.
+        //    Under exclusive flock, EXACTLY 1 MUST succeed and 7 MUST fail with non-monotonic signCount!
+        let replay_json =
+            build_signed_test_assertion_json("cred-race-1", &key_hex, "ch-replay", 2);
+        let barrier = Arc::new(Barrier::new(8));
+        let mut handles = Vec::new();
+        for _ in 0..8 {
+            let b = Arc::clone(&barrier);
+            let sp = store_path.clone();
+            let aj = replay_json.clone();
+            handles.push(std::thread::spawn(move || {
+                b.wait();
+                verify_webauthn_against_store(
+                    &sp,
+                    &aj,
+                    "ch-replay",
+                    "localhost",
+                    &["http://localhost:8080"],
+                )
+            }));
+        }
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for h in handles {
+            match h.join().unwrap() {
+                Ok(v) => {
+                    assert_eq!(v.sign_count, 2);
+                    ok_count += 1;
+                }
+                Err(e) => {
+                    assert!(
+                        e.contains("non-monotonic signCount"),
+                        "expected non-monotonic error, got: {e}"
+                    );
+                    err_count += 1;
+                }
+            }
+        }
+        assert_eq!(ok_count, 1, "exactly 1 concurrent replay assertion may succeed");
+        assert_eq!(err_count, 7, "all 7 concurrent duplicates must be rejected");
+
+        let lock_meta = std::fs::symlink_metadata(store::webauthn_lock_path(&store_path))
+            .expect("sibling lockfile must exist");
+        assert_eq!(lock_meta.permissions().mode() & 0o777, 0o600);
+
+        // 2. Concurrent ascending counts (3..=10): persisted sign_count MUST equal 10 (never regressed)!
+        let barrier2 = Arc::new(Barrier::new(8));
+        let mut handles2 = Vec::new();
+        for sc in 3u32..=10u32 {
+            let b = Arc::clone(&barrier2);
+            let sp = store_path.clone();
+            let kh = key_hex.clone();
+            handles2.push(std::thread::spawn(move || {
+                let aj = build_signed_test_assertion_json("cred-race-1", &kh, "ch-asc", sc);
+                b.wait();
+                verify_webauthn_against_store(
+                    &sp,
+                    &aj,
+                    "ch-asc",
+                    "localhost",
+                    &["http://localhost:8080"],
+                )
+            }));
+        }
+        let mut max_accepted = 2u32;
+        for h in handles2 {
+            if let Ok(v) = h.join().unwrap() {
+                max_accepted = max_accepted.max(v.sign_count);
+            }
+        }
+        assert_eq!(max_accepted, 10, "highest signCount=10 must always be accepted");
+        let final_creds = load_webauthn_credentials_nofollow(&store_path).expect("reload store");
+        assert_eq!(
+            final_creds[0].sign_count, 10,
+            "persisted signCount must never regress under concurrent verification"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

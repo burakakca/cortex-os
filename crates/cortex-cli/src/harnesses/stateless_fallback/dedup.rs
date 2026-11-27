@@ -3,9 +3,10 @@
 #![forbid(unsafe_code)]
 
 use super::{
-    collect_stateless_fallback_candidates, is_offline_subagent_process,
-    load_stateless_recall_grants, render_stateless_fallback_xml_with_report,
-    workspace_has_cortex_markers,
+    build_policy_tamper_warning_xml, collect_stateless_fallback_candidates,
+    is_offline_subagent_process, load_stateless_recall_grants,
+    render_stateless_fallback_xml_with_report, workspace_has_cortex_markers,
+    StatelessCandidatesOutcome,
 };
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::ipc::{constant_time_eq, current_euid};
@@ -421,8 +422,13 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     origin_trace_override: Option<&str>,
     now_secs_override: Option<u64>,
 ) -> StatelessFallbackOutcome {
-    let node_candidates =
-        collect_stateless_fallback_candidates(workspace_root, query).unwrap_or_default();
+    let node_candidates = match collect_stateless_fallback_candidates(workspace_root, query) {
+        StatelessCandidatesOutcome::PolicyTamper(reason) => {
+            return StatelessFallbackOutcome::Emit(build_policy_tamper_warning_xml(&reason));
+        }
+        StatelessCandidatesOutcome::Ready(items) => items,
+        StatelessCandidatesOutcome::Empty => Vec::new(),
+    };
     let (wall_secs, now_nanos) = current_unix_time();
     let now_secs = now_secs_override.unwrap_or(wall_secs);
     let is_subagent = is_offline_subagent_process(origin_trace_override);

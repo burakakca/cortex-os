@@ -228,31 +228,69 @@ fn parse_scalar(raw: &str, depth: usize) -> Result<Value, String> {
     Ok(Value::String(t.to_string()))
 }
 
+fn is_block_scalar_indicator(raw_v: &str) -> bool {
+    matches!(raw_v, "|" | "|-" | "|+" | ">" | ">-" | ">+")
+}
+
 fn preprocess_lines(input: &str) -> Vec<YamlLine> {
     let mut out = Vec::new();
+    let mut in_block_parent_indent: Option<usize> = None;
+
     for raw_line in input.lines() {
-        let trimmed_ws = raw_line.trim();
-        if trimmed_ws == "---" {
+        let line_no_cr = raw_line.trim_end_matches('\r');
+        let indent = line_no_cr.chars().take_while(|&c| c == ' ').count();
+        let raw_after_indent = &line_no_cr[indent..];
+
+        if let Some(parent_indent) = in_block_parent_indent {
+            if line_no_cr.trim().is_empty() {
+                continue;
+            }
+            if indent > parent_indent {
+                // Inside a `|` / `>` block scalar: preserve lines verbatim (including indented
+                // `---`, `...`, and `# ...` text) without triggering document markers or comments.
+                out.push(YamlLine {
+                    indent,
+                    text: raw_after_indent.to_string(),
+                    raw_content: raw_after_indent.to_string(),
+                });
+                continue;
+            }
+            in_block_parent_indent = None;
+        }
+
+        let trimmed_ws = line_no_cr.trim();
+        if indent == 0 && trimmed_ws == "---" {
             if out.is_empty() {
                 continue;
             } else {
                 break;
             }
         }
-        if trimmed_ws == "..." {
+        if indent == 0 && trimmed_ws == "..." {
             break;
         }
-        let indent = raw_line.chars().take_while(|&c| c == ' ').count();
-        let raw_after_indent = &raw_line[indent..];
-        let without_comment = strip_yaml_comment(raw_line).trim_end();
+        let without_comment = strip_yaml_comment(line_no_cr).trim_end();
         let trimmed = without_comment.trim();
         if trimmed.is_empty() {
             continue;
         }
+
+        if let Some(rest) = trimmed.strip_prefix("- ") {
+            if let Some((_, raw_v)) = split_key_value(rest.trim())
+                && is_block_scalar_indicator(raw_v)
+            {
+                in_block_parent_indent = Some(indent + 2);
+            }
+        } else if let Some((_, raw_v)) = split_key_value(trimmed)
+            && is_block_scalar_indicator(raw_v)
+        {
+            in_block_parent_indent = Some(indent);
+        }
+
         out.push(YamlLine {
             indent,
             text: trimmed.to_string(),
-            raw_content: raw_after_indent.trim_end_matches('\r').to_string(),
+            raw_content: raw_after_indent.to_string(),
         });
     }
     out
@@ -342,9 +380,9 @@ fn parse_sequence(
                 } else {
                     Value::Null
                 }
-            } else if raw_v == "|" || raw_v == "|-" {
+            } else if raw_v == "|" || raw_v == "|-" || raw_v == "|+" {
                 Value::String(collect_block_scalar(lines, cursor, item_prop_indent, false))
-            } else if raw_v == ">" || raw_v == ">-" {
+            } else if raw_v == ">" || raw_v == ">-" || raw_v == ">+" {
                 Value::String(collect_block_scalar(lines, cursor, item_prop_indent, true))
             } else {
                 parse_scalar(raw_v, depth + 1)?
@@ -406,9 +444,9 @@ fn parse_mapping(
             } else {
                 Value::Null
             }
-        } else if raw_v == "|" || raw_v == "|-" {
+        } else if raw_v == "|" || raw_v == "|-" || raw_v == "|+" {
             Value::String(collect_block_scalar(lines, cursor, map_indent, false))
-        } else if raw_v == ">" || raw_v == ">-" {
+        } else if raw_v == ">" || raw_v == ">-" || raw_v == ">+" {
             Value::String(collect_block_scalar(lines, cursor, map_indent, true))
         } else {
             parse_scalar(raw_v, depth + 1)?
@@ -432,6 +470,12 @@ pub fn parse_yaml_to_json_value(yaml: &str) -> Result<Value, String> {
     }
     let mut cursor = 0usize;
     let val = parse_node(&lines, &mut cursor, 0, 0)?;
+    if cursor < lines.len() {
+        return Err(format!(
+            "unexpected trailing YAML content at indent {}: `{}`",
+            lines[cursor].indent, lines[cursor].text
+        ));
+    }
     Ok(val)
 }
 
@@ -497,5 +541,73 @@ mod tests {
         let huge = format!("key: \"{}\"\n", "a".repeat(MAX_YAML_BYTES + 16));
         let err_size = parse_yaml_to_json_value(&huge).expect_err("oversized YAML must fail");
         assert!(err_size.contains("size"), "unexpected error: {err_size}");
+    }
+
+    #[test]
+    fn yaml_lite_preserves_document_markers_inside_block_scalars_and_honors_top_level_markers() {
+        let doc = "\
+---
+title: Block Marker Preservation
+body: |
+  first line
+  ---
+  middle line
+  ...
+  # literal hash inside block scalar
+folded: >-
+  alpha
+  ---
+  beta
+items:
+  - name: item1
+    notes: |-
+      note1
+      ---
+      note2
+      ...
+    ok: true
+after: intact
+---
+second_doc_key: must_not_leak
+";
+        let val = parse_yaml_to_json_value(doc).expect("block scalar markers must parse");
+        assert_eq!(val["title"], "Block Marker Preservation");
+        assert_eq!(
+            val["body"],
+            "first line\n---\nmiddle line\n...\n# literal hash inside block scalar"
+        );
+        assert_eq!(val["folded"], "alpha --- beta");
+        assert_eq!(val["items"][0]["name"], "item1");
+        assert_eq!(val["items"][0]["notes"], "note1\n---\nnote2\n...");
+        assert_eq!(val["items"][0]["ok"], true);
+        assert_eq!(val["after"], "intact");
+        assert!(val.get("second_doc_key").is_none());
+
+        // Top-level `...` immediately after a block scalar still ends the document cleanly.
+        let ended_with_dots = "body: |\n  inside\n  ...\n...\ntrailing: ignored\n";
+        let v2 = parse_yaml_to_json_value(ended_with_dots).expect("top-level ... terminates");
+        assert_eq!(v2["body"], "inside\n...");
+        assert!(v2.get("trailing").is_none());
+    }
+
+    #[test]
+    fn yaml_lite_rejects_trailing_unparsed_non_blank_lines() {
+        // Dedented trailing mapping entry after indented root mapping.
+        let dedented = "  first: 1\nsecond: 2\n";
+        let err1 = parse_yaml_to_json_value(dedented)
+            .expect_err("dedented trailing content must return parse error");
+        assert!(err1.contains("trailing"), "unexpected error: {err1}");
+
+        // Sequence item following top-level mapping at same indent.
+        let mixed_seq = "key: value\n- stray_item\n";
+        let err2 = parse_yaml_to_json_value(mixed_seq)
+            .expect_err("trailing sequence after mapping must fail");
+        assert!(err2.contains("trailing"), "unexpected error: {err2}");
+
+        // Mapping entry following top-level sequence at same indent.
+        let mixed_map = "- a\n- b\nstray_key: val\n";
+        let err3 = parse_yaml_to_json_value(mixed_map)
+            .expect_err("trailing mapping after sequence must fail");
+        assert!(err3.contains("trailing"), "unexpected error: {err3}");
     }
 }

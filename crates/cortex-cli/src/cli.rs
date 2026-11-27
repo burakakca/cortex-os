@@ -62,7 +62,7 @@ pub enum Commands {
     /// Claude Code (`claude`) lifecycle hook bridge (`user-prompt-submit`, `pre-tool-use`, `stop`).
     #[command(name = "hook-claude")]
     HookClaude(HookClaudeArgs),
-    /// Cursor (`cursor`) lifecycle hook bridge (`before-shell`, `stop`).
+    /// Cursor (`cursor`) lifecycle hook bridge (`before-prompt`, `before-shell`, `pre-tool-use`, `stop`).
     #[command(name = "hook-cursor")]
     HookCursor(HookCursorArgs),
     /// OpenCode (`opencode`) lifecycle hook bridge (`pre-invocation`, `pre-tool-use`, `stop`).
@@ -136,45 +136,49 @@ pub enum Commands {
 }
 
 impl Commands {
-    /// Enforce subcommand-gated lazy init policy (§2.3 & §5.2):
-    /// `ci-check`, `synthesize-rule`, `doctor`, `mcp-stdio` (`+0 MB` RAM), `calibrate`,
-    /// `adr stamp --staged` (without `--db`), `rules lint`, `export-rule`, `toolchain`,
-    /// and all pre-invocation / pre-tool-use / `--self-test` hooks touch `0` model files.
+    /// Enforce the 3-tier runtime capability policy (`ADR-0006` §2, `M2`):
+    /// - `StatelessZeroDb`: strictly 0 `SqlitePool` opens AND 0 ML model loads (`ci-check`,
+    ///   `synthesize-rule`, `doctor`, `calibrate`, `rules lint`, `rules pack verify`, `toolchain`,
+    ///   `spec`, `devcontainer`, `service`, `adr lint`/`audit`/`add`/`stamp` without `--db`,
+    ///   and all tool/prompt/`--self-test` hooks).
+    /// - `SqliteOnlyZeroModel`: SQLite read/write allowed, strictly 0 ML model loads (`upgrade`,
+    ///   `grant`, `audit`, `stats`, `tui --snapshot|--json`, `adr site`, `mcp-stdio`).
+    /// - `LazyStatefulAllowed`: full SQLite + lazy single-load neural embedding runtime (`serve`,
+    ///   `eval`, `consolidate`, `recall`, `status`, `export-rule`, `adr veto`, governance mutations, etc.).
     pub fn init_policy(&self) -> CommandInitPolicy {
         match self {
             Self::CiCheck(_)
             | Self::SynthesizeRule(_)
             | Self::Doctor(_)
-            | Self::McpStdio(_)
             | Self::Calibrate(_)
-            | Self::Audit(_)
             | Self::Toolchain(_)
-            | Self::Stats(_)
             | Self::Spec(_)
-            | Self::Devcontainer(_)
-            | Self::Upgrade(_)
-            | Self::Grant(_) => CommandInitPolicy::StatelessZeroModel,
+            | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroDb,
+            Self::Upgrade(_)
+            | Self::Grant(_)
+            | Self::Audit(_)
+            | Self::Stats(_)
+            | Self::McpStdio(_) => CommandInitPolicy::SqliteOnlyZeroModel,
             Self::Service(svc) => match &svc.action {
                 ServiceSubcommand::Install { .. }
                 | ServiceSubcommand::Uninstall { .. }
                 | ServiceSubcommand::Status { .. }
                 | ServiceSubcommand::Start { .. }
                 | ServiceSubcommand::Stop { .. }
-                | ServiceSubcommand::Restart { .. } => CommandInitPolicy::StatelessZeroModel,
+                | ServiceSubcommand::Restart { .. } => CommandInitPolicy::StatelessZeroDb,
             },
             Self::Rules(rules) => match &rules.action {
                 RulesSubcommand::Lint { .. }
                 | RulesSubcommand::Pack {
                     action: RulesPackSubcommand::Verify { .. },
-                } => CommandInitPolicy::StatelessZeroModel,
+                } => CommandInitPolicy::StatelessZeroDb,
                 RulesSubcommand::Pack {
                     action: RulesPackSubcommand::Install { .. },
                 } => CommandInitPolicy::LazyStatefulAllowed,
             },
-            Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::StatelessZeroModel,
+            Self::Tui(args) if args.snapshot || args.json => CommandInitPolicy::SqliteOnlyZeroModel,
             Self::Adr(adr) => match &adr.action {
                 AdrSubcommand::Stamp { db: None, .. }
-                | AdrSubcommand::Veto { .. }
                 | AdrSubcommand::Supersede {
                     file: Some(_),
                     db: None,
@@ -182,9 +186,10 @@ impl Commands {
                 }
                 | AdrSubcommand::Add { .. }
                 | AdrSubcommand::Lint { .. }
-                | AdrSubcommand::Audit { .. }
-                | AdrSubcommand::Site { .. } => CommandInitPolicy::StatelessZeroModel,
+                | AdrSubcommand::Audit { .. } => CommandInitPolicy::StatelessZeroDb,
+                AdrSubcommand::Site { .. } => CommandInitPolicy::SqliteOnlyZeroModel,
                 AdrSubcommand::Stamp { db: Some(_), .. }
+                | AdrSubcommand::Veto { .. }
                 | AdrSubcommand::Supersede { file: None, .. }
                 | AdrSubcommand::Supersede {
                     file: Some(_),
@@ -202,7 +207,7 @@ impl Commands {
                         Some(HookAgyEvent::PreToolUse | HookAgyEvent::PreInvocation)
                     )
                 {
-                    CommandInitPolicy::StatelessZeroModel
+                    CommandInitPolicy::StatelessZeroDb
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
                 }
@@ -214,7 +219,7 @@ impl Commands {
                         Some(HookGeminiEvent::BeforeTool | HookGeminiEvent::BeforeAgent)
                     )
                 {
-                    CommandInitPolicy::StatelessZeroModel
+                    CommandInitPolicy::StatelessZeroDb
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
                 }
@@ -226,7 +231,7 @@ impl Commands {
                         Some(HookClaudeEvent::PreToolUse | HookClaudeEvent::UserPromptSubmit)
                     )
                 {
-                    CommandInitPolicy::StatelessZeroModel
+                    CommandInitPolicy::StatelessZeroDb
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
                 }
@@ -242,7 +247,7 @@ impl Commands {
                         )
                     )
                 {
-                    CommandInitPolicy::StatelessZeroModel
+                    CommandInitPolicy::StatelessZeroDb
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
                 }
@@ -254,7 +259,7 @@ impl Commands {
                         Some(HookOpenCodeEvent::PreToolUse | HookOpenCodeEvent::PreInvocation)
                     )
                 {
-                    CommandInitPolicy::StatelessZeroModel
+                    CommandInitPolicy::StatelessZeroDb
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
                 }
@@ -266,7 +271,7 @@ impl Commands {
                         Some(HookPiEvent::PreToolUse | HookPiEvent::BeforeAgent)
                     )
                 {
-                    CommandInitPolicy::StatelessZeroModel
+                    CommandInitPolicy::StatelessZeroDb
                 } else {
                     CommandInitPolicy::LazyStatefulAllowed
                 }
@@ -308,16 +313,8 @@ mod tests {
             &["cortex", "ci-check", "--tier", "1", "--no-ignore"][..],
             &["cortex", "synthesize-rule", "--bundle", "bundle.json"][..],
             &["cortex", "doctor"][..],
-            &["cortex", "mcp-stdio"][..],
             &["cortex", "hook-agy", "pre-tool-use"][..],
             &["cortex", "hook-cursor", "pre-tool-use"][..],
-            &["cortex", "grant", "list"][..],
-            &["cortex", "grant", "approve", "GRQ-12345678", "--once"][..],
-            &["cortex", "grant", "add", "--path", "scripts/deploy.sh", "--mode", "write", "--ttl", "15m"][..],
-            &["cortex", "grant", "add", "--path", "scripts/deploy.sh", "--mode", "write", "--permanent", "--review-days", "30", "--signer", "alice", "--sign-key", "/tmp/id_ed25519"][..],
-            &["cortex", "grant", "review", "GRT-12345678", "--review-days", "45", "--signer", "alice"][..],
-            &["cortex", "grant", "revoke", "--all"][..],
-            &["cortex", "grant", "prune"][..],
             &["cortex", "hook-opencode", "pre-invocation"][..],
             &["cortex", "hook-opencode", "pre-tool-use"][..],
             &["cortex", "hook-opencode", "--self-test"][..],
@@ -330,8 +327,26 @@ mod tests {
             let parsed = Cli::try_parse_from(stateless_cmd).expect("parse stateless cmd");
             assert_eq!(
                 parsed.command.unwrap().init_policy(),
-                CommandInitPolicy::StatelessZeroModel,
-                "expected StatelessZeroModel for {stateless_cmd:?}"
+                CommandInitPolicy::StatelessZeroDb,
+                "expected StatelessZeroDb for {stateless_cmd:?}"
+            );
+        }
+
+        for sqlite_only_cmd in [
+            &["cortex", "mcp-stdio"][..],
+            &["cortex", "grant", "list"][..],
+            &["cortex", "grant", "approve", "GRQ-12345678", "--once"][..],
+            &["cortex", "grant", "add", "--path", "scripts/deploy.sh", "--mode", "write", "--ttl", "15m"][..],
+            &["cortex", "grant", "add", "--path", "scripts/deploy.sh", "--mode", "write", "--permanent", "--review-days", "30", "--signer", "alice", "--sign-key", "/tmp/id_ed25519"][..],
+            &["cortex", "grant", "review", "GRT-12345678", "--review-days", "45", "--signer", "alice"][..],
+            &["cortex", "grant", "revoke", "--all"][..],
+            &["cortex", "grant", "prune"][..],
+        ] {
+            let parsed = Cli::try_parse_from(sqlite_only_cmd).expect("parse sqlite-only cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::SqliteOnlyZeroModel,
+                "expected SqliteOnlyZeroModel for {sqlite_only_cmd:?}"
             );
         }
 
@@ -407,14 +422,24 @@ mod tests {
             &["cortex", "adr", "audit"][..],
             &["cortex", "spec", "to-adr", "spec.md", "--uid", "ADR-101"][..],
             &["cortex", "devcontainer", "init"][..],
-            &["cortex", "tui", "--snapshot"][..],
-            &["cortex", "stats", "tokens"][..],
         ] {
             let parsed = Cli::try_parse_from(stateless_cmd).expect("parse P1 stateless cmd");
             assert_eq!(
                 parsed.command.unwrap().init_policy(),
-                CommandInitPolicy::StatelessZeroModel,
-                "expected StatelessZeroModel for {stateless_cmd:?}"
+                CommandInitPolicy::StatelessZeroDb,
+                "expected StatelessZeroDb for {stateless_cmd:?}"
+            );
+        }
+
+        for sqlite_only_cmd in [
+            &["cortex", "tui", "--snapshot"][..],
+            &["cortex", "stats", "tokens"][..],
+        ] {
+            let parsed = Cli::try_parse_from(sqlite_only_cmd).expect("parse P1 sqlite-only cmd");
+            assert_eq!(
+                parsed.command.unwrap().init_policy(),
+                CommandInitPolicy::SqliteOnlyZeroModel,
+                "expected SqliteOnlyZeroModel for {sqlite_only_cmd:?}"
             );
         }
 
@@ -467,17 +492,23 @@ mod tests {
 
     #[test]
     fn p2_subcommand_policies_and_flags_parse() {
-        for stateless_cmd in [
+        let pack_verify = Cli::try_parse_from(["cortex", "rules", "pack", "verify", "pack.yml"])
+            .expect("parse rules pack verify");
+        assert_eq!(
+            pack_verify.command.unwrap().init_policy(),
+            CommandInitPolicy::StatelessZeroDb
+        );
+
+        for sqlite_only_cmd in [
             &["cortex", "adr", "site", "--out", "portal"][..],
             &["cortex", "audit", "verify"][..],
             &["cortex", "audit", "export", "--out", "audit.jsonl"][..],
-            &["cortex", "rules", "pack", "verify", "pack.yml"][..],
         ] {
-            let parsed = Cli::try_parse_from(stateless_cmd).expect("parse P2 stateless cmd");
+            let parsed = Cli::try_parse_from(sqlite_only_cmd).expect("parse P2 sqlite-only cmd");
             assert_eq!(
                 parsed.command.unwrap().init_policy(),
-                CommandInitPolicy::StatelessZeroModel,
-                "expected StatelessZeroModel for {stateless_cmd:?}"
+                CommandInitPolicy::SqliteOnlyZeroModel,
+                "expected SqliteOnlyZeroModel for {sqlite_only_cmd:?}"
             );
         }
 
@@ -557,18 +588,6 @@ mod tests {
             &[
                 "cortex",
                 "adr",
-                "veto",
-                "--staged",
-                "--signer",
-                "sec",
-                "--sign-key",
-                "/tmp/sec_ed25519",
-                "--reason",
-                "missing threat model",
-            ][..],
-            &[
-                "cortex",
-                "adr",
                 "supersede",
                 "ADR-0001",
                 "--by",
@@ -580,12 +599,24 @@ mod tests {
             let parsed = Cli::try_parse_from(stateless_cmd).expect("parse Phase 2 stateless cmd");
             assert_eq!(
                 parsed.command.unwrap().init_policy(),
-                CommandInitPolicy::StatelessZeroModel,
-                "expected StatelessZeroModel for {stateless_cmd:?}"
+                CommandInitPolicy::StatelessZeroDb,
+                "expected StatelessZeroDb for {stateless_cmd:?}"
             );
         }
 
         for lazy_cmd in [
+            &[
+                "cortex",
+                "adr",
+                "veto",
+                "--staged",
+                "--signer",
+                "sec",
+                "--sign-key",
+                "/tmp/sec_ed25519",
+                "--reason",
+                "missing threat model",
+            ][..],
             &[
                 "cortex",
                 "decide",
@@ -680,7 +711,7 @@ mod tests {
             ])
             .unwrap_or_else(|e| panic!("parse cortex service {action}: {e}"));
             let cmd = parsed.command.expect("command present");
-            assert_eq!(cmd.init_policy(), CommandInitPolicy::StatelessZeroModel);
+            assert_eq!(cmd.init_policy(), CommandInitPolicy::StatelessZeroDb);
             match (action, cmd) {
                 (
                     "start",

@@ -18,9 +18,9 @@ use ast_grep_language::{Language, SupportLang};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::fs;
+use std::io;
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 
 /// Minimum number of structurally distinct AST variants required in `must_catch` (`§6.1`).
@@ -55,6 +55,9 @@ pub struct CompiledAstPolicyRule {
     pub files: Vec<String>,
     pub ignores: Vec<String>,
     pub config: RuleConfig<SupportLang>,
+    /// Pre-compiled `SupportLang::Tsx` matcher for `TypeScript` rules so `.tsx` files
+    /// are parsed with the TSX grammar and matched with TSX node kind IDs (`H16`).
+    tsx_config: Option<RuleConfig<SupportLang>>,
 }
 
 impl std::fmt::Debug for CompiledAstPolicyRule {
@@ -76,8 +79,8 @@ pub fn detect_ast_language_from_path(file_path: &str) -> Option<SupportLang> {
         .to_ascii_lowercase();
     match ext.as_str() {
         "ts" | "mts" | "cts" => Some(SupportLang::TypeScript),
-        "tsx" | "jsx" => Some(SupportLang::Tsx),
-        "js" | "mjs" | "cjs" => Some(SupportLang::JavaScript),
+        "tsx" => Some(SupportLang::Tsx),
+        "js" | "mjs" | "cjs" | "jsx" => Some(SupportLang::JavaScript),
         "rs" => Some(SupportLang::Rust),
         "py" | "pyi" => Some(SupportLang::Python),
         "go" => Some(SupportLang::Go),
@@ -169,6 +172,12 @@ fn compile_single_rule_value(
         cfg.message.clone()
     };
 
+    let tsx_config = if cfg.language == SupportLang::TypeScript {
+        compile_tsx_variant_from_doc_val(doc_val, &globals)
+    } else {
+        None
+    };
+
     Ok(Some(CompiledAstPolicyRule {
         id: cfg.id.clone(),
         language: cfg.language,
@@ -177,7 +186,23 @@ fn compile_single_rule_value(
         files,
         ignores,
         config: cfg,
+        tsx_config,
     }))
+}
+
+fn compile_tsx_variant_from_doc_val(
+    doc_val: &serde_yaml::Value,
+    globals: &GlobalRules<SupportLang>,
+) -> Option<RuleConfig<SupportLang>> {
+    let mut tsx_doc = doc_val.clone();
+    let tsx_map = tsx_doc.as_mapping_mut()?;
+    tsx_map.insert(
+        serde_yaml::Value::String("language".to_string()),
+        serde_yaml::Value::String("Tsx".to_string()),
+    );
+    let tsx_yaml = serde_yaml::to_string(&tsx_doc).ok()?;
+    let mut cfgs = from_yaml_string::<SupportLang>(&tsx_yaml, globals).ok()?;
+    (!cfgs.is_empty()).then(|| cfgs.remove(0))
 }
 
 /// Compile one or more `ast-grep` YAML rules from text (supporting multi-doc `---` and `rules: [...]`
@@ -217,38 +242,14 @@ pub fn load_ast_rules_from_yaml_str(
 }
 
 pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> io::Result<String> {
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let mut file = opts.open(path)?;
-    let meta = file.metadata()?;
-    if !meta.file_type().is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("refusing non-regular policy file: {}", path.display()),
-        ));
-    }
-    if meta.len() > max_bytes as u64 {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("policy file exceeds {max_bytes} bytes: {}", path.display()),
-        ));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file)
-        .take((max_bytes + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > max_bytes {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("policy file read exceeded {max_bytes} bytes: {}", path.display()),
-        ));
-    }
-    String::from_utf8(buf)
-        .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "non-UTF8 policy YAML file"))
+    crate::fs_safe::read_to_string_nofollow(path, max_bytes)
 }
 
 const MAX_POLICY_DIR_DEPTH: usize = 8;
+
+/// Hard upper bound on YAML policy files walked recursively from `.cortex/rules` (`L9`),
+/// matching `cortex rules lint`'s `MAX_RULES_FILES_CAP`.
+pub const MAX_RULES_FILES_CAP: usize = 512;
 
 fn collect_policy_yaml_paths_recursive(
     cur_dir: &Path,
@@ -292,6 +293,12 @@ fn collect_policy_yaml_paths_recursive(
             .and_then(|e| e.to_str())
             .is_some_and(|e| e.eq_ignore_ascii_case("yml") || e.eq_ignore_ascii_case("yaml"));
         if is_yaml {
+            if yaml_paths.len() >= MAX_RULES_FILES_CAP {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: policy rule file count exceeds {MAX_RULES_FILES_CAP} cap at `{}`",
+                    p.display()
+                ));
+            }
             yaml_paths.push(p);
         }
     }
@@ -448,26 +455,189 @@ pub(crate) fn extract_function_name_from_node<D: Doc>(node: &Node<'_, D>) -> Opt
     None
 }
 
-fn find_enclosing_function_name<D: Doc>(matched_node: &Node<'_, D>) -> Option<String> {
-    if is_function_like_kind(&matched_node.kind())
-        && let Some(n) = extract_function_name_from_node(matched_node)
-    {
-        return Some(n);
+fn compact_scope_type_text(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn find_first_go_receiver_type<D: Doc>(node: &Node<'_, D>) -> Option<String> {
+    if matches!(node.kind().as_ref(), "type_identifier" | "qualified_type") {
+        let t = node.text().trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
     }
-    for anc in matched_node.ancestors() {
-        if is_function_like_kind(&anc.kind()) {
-            if let Some(n) = extract_function_name_from_node(&anc) {
-                return Some(n);
-            }
-            let pos = anc.start_pos();
-            return Some(format!("<anon@{}>", pos.line() + 1));
+    for child in node.children() {
+        if let Some(found) = find_first_go_receiver_type(&child) {
+            return Some(found);
         }
     }
     None
 }
 
+fn extract_binding_name_from_parent<D: Doc>(node: &Node<'_, D>) -> Option<String> {
+    let parent = node.parent()?;
+    let pk = parent.kind();
+    if matches!(
+        pk.as_ref(),
+        "variable_declarator" | "pair" | "assignment_expression"
+    ) && let Some(lhs) = parent
+        .field("name")
+        .or_else(|| parent.field("key"))
+        .or_else(|| parent.field("left"))
+    {
+        let t = lhs.text().trim().to_string();
+        if !t.is_empty() {
+            return Some(t);
+        }
+    }
+    None
+}
+
+/// Extract the enclosing class, `impl` block, `trait`, inline `mod`, or Go receiver type for a
+/// function/method AST node (`H16`), returning `None` for top-level free functions.
+pub(crate) fn extract_enclosing_type_or_impl<D: Doc>(func_node: &Node<'_, D>) -> Option<String> {
+    let mut scopes = Vec::new();
+    let mut go_receiver: Option<String> = None;
+
+    if func_node.kind() == "method_declaration"
+        && let Some(recv) = func_node.field("receiver")
+    {
+        go_receiver = find_first_go_receiver_type(&recv);
+    }
+
+    let is_object_member_fn = func_node.kind() == "method_definition"
+        || func_node
+            .parent()
+            .is_some_and(|p| p.kind() == "pair");
+
+    for anc in func_node.ancestors() {
+        match anc.kind().as_ref() {
+            "class_declaration" | "abstract_class_declaration" | "class_definition" => {
+                let name = anc
+                    .field("name")
+                    .map(|n| n.text().trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| format!("<anon_class@{}>", anc.start_pos().line() + 1));
+                scopes.push(name);
+            }
+            "class" => {
+                let name = anc
+                    .field("name")
+                    .map(|n| n.text().trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| extract_binding_name_from_parent(&anc))
+                    .unwrap_or_else(|| format!("<anon_class@{}>", anc.start_pos().line() + 1));
+                scopes.push(name);
+            }
+            "impl_item" => {
+                let ty = anc
+                    .field("type")
+                    .map(|n| compact_scope_type_text(&n.text()))
+                    .filter(|s| !s.is_empty());
+                let tr = anc
+                    .field("trait")
+                    .map(|n| compact_scope_type_text(&n.text()))
+                    .filter(|s| !s.is_empty());
+                let scope = match (tr, ty) {
+                    (Some(tr_name), Some(ty_name)) => format!("{ty_name}<{tr_name}>"),
+                    (None, Some(ty_name)) => ty_name,
+                    (Some(tr_name), None) => tr_name,
+                    (None, None) => format!("<anon_impl@{}>", anc.start_pos().line() + 1),
+                };
+                scopes.push(scope);
+            }
+            "trait_item" | "mod_item" => {
+                if let Some(name) = anc
+                    .field("name")
+                    .map(|n| n.text().trim().to_string())
+                    .filter(|s| !s.is_empty())
+                {
+                    scopes.push(name);
+                }
+            }
+            "object" if is_object_member_fn => {
+                if let Some(name) = extract_binding_name_from_parent(&anc) {
+                    scopes.push(name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    scopes.reverse();
+    if let Some(recv) = go_receiver {
+        scopes.push(recv);
+    }
+    if scopes.is_empty() {
+        None
+    } else {
+        Some(scopes.join("::"))
+    }
+}
+
+/// Format a function/method identifier with optional enclosing type/impl scope (`Type::method`).
+pub(crate) fn format_scoped_function_name(scope: Option<&str>, fn_name: &str) -> String {
+    match scope.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(sc) => format!("{sc}::{fn_name}"),
+        None => fn_name.to_string(),
+    }
+}
+
+/// Split a scoped function name (`Type::method` or `mod::Type::method`) into
+/// `(enclosing_type_or_impl, method_name)` (`("", fn_name)` for top-level functions).
+pub(crate) fn split_scoped_function_name(scoped: &str) -> (&str, &str) {
+    match scoped.rsplit_once("::") {
+        Some((scope, method)) if !scope.is_empty() && !method.is_empty() => (scope, method),
+        _ => ("", scoped),
+    }
+}
+
+fn find_enclosing_function_name<D: Doc>(matched_node: &Node<'_, D>) -> Option<String> {
+    if is_function_like_kind(&matched_node.kind())
+        && let Some(n) = extract_function_name_from_node(matched_node)
+    {
+        let scope = extract_enclosing_type_or_impl(matched_node);
+        return Some(format_scoped_function_name(scope.as_deref(), &n));
+    }
+    for anc in matched_node.ancestors() {
+        if is_function_like_kind(&anc.kind()) {
+            let fn_name = extract_function_name_from_node(&anc)
+                .unwrap_or_else(|| format!("<anon@{}>", anc.start_pos().line() + 1));
+            let scope = extract_enclosing_type_or_impl(&anc);
+            return Some(format_scoped_function_name(scope.as_deref(), &fn_name));
+        }
+    }
+    None
+}
+
+fn file_has_extension(file_path: &str, target_ext: &str) -> bool {
+    Path::new(file_path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(target_ext))
+}
+
+fn rule_language_matches_file(
+    rule_lang: SupportLang,
+    file_lang: SupportLang,
+    file_path: &str,
+) -> bool {
+    if rule_lang == file_lang {
+        return true;
+    }
+    // `TypeScript` rules apply to both `.ts` and `.tsx` (`.tsx` is parsed with `SupportLang::Tsx`).
+    if rule_lang == SupportLang::TypeScript && file_lang == SupportLang::Tsx {
+        return true;
+    }
+    // Preserve explicit `Tsx` rules targeting `.jsx` files as well.
+    if rule_lang == SupportLang::Tsx && file_has_extension(file_path, "jsx") {
+        return true;
+    }
+    false
+}
+
 fn rule_applies_to_path(rule: &CompiledAstPolicyRule, file_path: &str, file_lang: SupportLang) -> bool {
-    if rule.language != file_lang {
+    if !rule_language_matches_file(rule.language, file_lang, file_path) {
         return false;
     }
     if rule.ignores.iter().any(|g| glob_matches_path(g, file_path)) {
@@ -499,22 +669,31 @@ pub fn scan_source_with_ast_rules(
 
     let grep = file_lang.ast_grep(source);
     let root = grep.root();
+    let tsx_fallback_grep = (file_lang == SupportLang::JavaScript
+        && applicable.iter().any(|r| r.language == SupportLang::Tsx))
+    .then(|| SupportLang::Tsx.ast_grep(source));
     let mut violations = Vec::new();
 
     for rule in applicable {
-        for m in root.find_all(&rule.config.matcher) {
+        let (target_root, matcher) =
+            if rule.language == SupportLang::TypeScript && file_lang == SupportLang::Tsx {
+                let Some(tsx_cfg) = rule.tsx_config.as_ref() else {
+                    continue;
+                };
+                (root.clone(), &tsx_cfg.matcher)
+            } else if rule.language == SupportLang::Tsx && file_lang == SupportLang::JavaScript {
+                let Some(tsx_grep) = tsx_fallback_grep.as_ref() else {
+                    continue;
+                };
+                (tsx_grep.root(), &rule.config.matcher)
+            } else {
+                (root.clone(), &rule.config.matcher)
+            };
+
+        for m in target_root.find_all(matcher) {
             let start = m.start_pos();
             let end = m.end_pos();
-            let snippet_raw = m.text();
-            let snippet = if snippet_raw.len() > 240 {
-                let mut cut = 240;
-                while cut > 0 && !snippet_raw.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                format!("{}...", &snippet_raw[..cut])
-            } else {
-                snippet_raw.into_owned()
-            };
+            let snippet = crate::util::truncate_utf8_bytes_ellipsis(&m.text(), 240);
 
             violations.push(AstRuleViolation {
                 rule_id: rule.id.clone(),
@@ -821,18 +1000,34 @@ pub fn verify_blind_dual_agent_synthesis(
         }
     }
 
+    let tsx_draft_cfg = if cfg.language == SupportLang::TypeScript {
+        serde_yaml::from_str::<serde_yaml::Value>(&draft.rule_yaml)
+            .ok()
+            .and_then(|v| compile_tsx_variant_from_doc_val(&v, &globals))
+    } else {
+        None
+    };
+
     let mut repo_files_checked = 0usize;
     let mut repo_false_positives = 0usize;
     for (path, content) in clean_repo_files {
         let Some(file_lang) = detect_ast_language_from_path(path) else {
             continue;
         };
-        if file_lang != cfg.language {
+        if !rule_language_matches_file(cfg.language, file_lang, path) {
             continue;
         }
         repo_files_checked += 1;
-        let grep = cfg.language.ast_grep(content);
-        let hits = grep.root().find_all(&cfg.matcher).count();
+        let hits = if cfg.language == SupportLang::TypeScript && file_lang == SupportLang::Tsx {
+            let Some(tsx_cfg) = tsx_draft_cfg.as_ref() else {
+                continue;
+            };
+            let grep = SupportLang::Tsx.ast_grep(content);
+            grep.root().find_all(&tsx_cfg.matcher).count()
+        } else {
+            let grep = cfg.language.ast_grep(content);
+            grep.root().find_all(&cfg.matcher).count()
+        };
         if hits > 0 {
             repo_false_positives += 1;
             reasons.push(format!(
@@ -902,19 +1097,8 @@ pub fn verify_and_stage_blind_synthesized_rule(
 
     let rel_path = format!(".cortex/rules/{slug}.yml");
     let full_path = workspace_root.join(&rel_path);
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o644)
-        .custom_flags(libc::O_NOFOLLOW);
-    let mut f = opts
-        .open(&full_path)
-        .map_err(|e| format!("failed opening `{}` with O_NOFOLLOW: {e}", full_path.display()))?;
-    f.write_all(draft.rule_yaml.as_bytes())
-        .map_err(|e| format!("failed writing `{}`: {e}", full_path.display()))?;
-    f.sync_all()
-        .map_err(|e| format!("failed syncing `{}`: {e}", full_path.display()))?;
+    crate::fs_safe::write_atomic_nofollow_mode(&full_path, draft.rule_yaml.as_bytes(), 0o644, 0o755)
+        .map_err(|e| format!("failed writing `{}` with O_NOFOLLOW: {e}", full_path.display()))?;
 
     report.staged_rule_path = Some(rel_path);
     Ok(report)
@@ -965,6 +1149,77 @@ mod tests {
         fs::create_dir_all(&deep).unwrap();
         let deep_err = load_ast_rules_from_dir_nofollow(&tmp.join("nested")).unwrap_err();
         assert!(deep_err.contains("depth"), "got: {deep_err}");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn typescript_and_javascript_rules_match_tsx_and_jsx_components() {
+        let ts_rule_yaml = r#"id: ban-raw-sql-ts
+language: TypeScript
+severity: error
+message: Avoid rawSqlQuery in TS/TSX
+rule:
+  pattern: rawSqlQuery($$$ARGS)
+"#;
+        let js_rule_yaml = r#"id: ban-raw-sql-js
+language: JavaScript
+severity: error
+message: Avoid rawSqlQuery in JS/JSX
+rule:
+  pattern: rawSqlQuery($$$ARGS)
+"#;
+        let mut rules = load_ast_rules_from_yaml_str(ts_rule_yaml, "ts.yml").expect("ts rule");
+        rules.extend(load_ast_rules_from_yaml_str(js_rule_yaml, "js.yml").expect("js rule"));
+
+        let tsx_src = r#"
+import React from "react";
+export function OrdersWidget({ db, id }: { db: any; id: string }) {
+    const run = () => rawSqlQuery(db, id);
+    return <button onClick={run}>Load</button>;
+}
+"#;
+        assert_eq!(detect_ast_language_from_path("src/OrdersWidget.tsx"), Some(SupportLang::Tsx));
+        let tsx_hits = scan_source_with_ast_rules("src/OrdersWidget.tsx", tsx_src, &rules);
+        assert_eq!(tsx_hits.len(), 1, "TypeScript rule must hit .tsx: {tsx_hits:?}");
+        assert_eq!(tsx_hits[0].rule_id, "ban-raw-sql-ts");
+
+        let jsx_src = r#"
+export function LegacyCard({ db, id }) {
+    return <div onClick={() => rawSqlQuery(db, id)}>Card</div>;
+}
+"#;
+        assert_eq!(detect_ast_language_from_path("src/LegacyCard.jsx"), Some(SupportLang::JavaScript));
+        let jsx_hits = scan_source_with_ast_rules("src/LegacyCard.jsx", jsx_src, &rules);
+        assert_eq!(jsx_hits.len(), 1, "JavaScript rule must hit .jsx: {jsx_hits:?}");
+        assert_eq!(jsx_hits[0].rule_id, "ban-raw-sql-js");
+
+        // `.mjs` and `.cjs` also match JavaScript rules.
+        let mjs_hits = scan_source_with_ast_rules("src/helper.mjs", "rawSqlQuery(db, x);\n", &rules);
+        assert_eq!(mjs_hits.len(), 1);
+        assert_eq!(mjs_hits[0].rule_id, "ban-raw-sql-js");
+        let cjs_hits = scan_source_with_ast_rules("src/helper.cjs", "rawSqlQuery(db, x);\n", &rules);
+        assert_eq!(cjs_hits.len(), 1);
+        assert_eq!(cjs_hits[0].rule_id, "ban-raw-sql-js");
+    }
+
+    #[test]
+    fn policy_dir_enforces_max_512_rule_files_cap() {
+        let tmp = std::env::temp_dir().join(format!("cx-ast-cap-512-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir cap dir");
+
+        let rule_body = "id: cap-rule\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n";
+        for i in 0..=MAX_RULES_FILES_CAP {
+            fs::write(tmp.join(format!("rule_{i:04}.yml")), rule_body).expect("write rule");
+        }
+
+        let err = load_ast_rules_from_dir_nofollow(&tmp)
+            .expect_err("directory with 513 YAML files must exceed MAX_RULES_FILES_CAP");
+        assert!(
+            err.contains("POLICY_TAMPER_DETECTED") && err.contains("512"),
+            "unexpected cap error: {err}"
+        );
 
         let _ = fs::remove_dir_all(&tmp);
     }

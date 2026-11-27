@@ -13,10 +13,9 @@ use crate::ipc::peer_process::inspect_current_process_origin_trace;
 use crate::ipc::{constant_time_eq, workspace_namespace_from_token_path};
 use crate::serve::rpc_admin::{has_controlling_tty, PromoteChallengeStore};
 use crate::serve::CortexCoreBackend;
-use cortex_core::CortexEngine;
 use parser::{
     extract_api_token, is_allowed_host, is_allowed_origin, read_bounded_http_request,
-    write_json_err,
+    write_json_err, write_json_err_async,
 };
 use routes::{handle_get_route, handle_post_route};
 use std::fs::{self, OpenOptions};
@@ -27,9 +26,42 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+use tokio::io::AsyncWrite;
 use tokio::net::{TcpListener, TcpStream};
 
 pub const MAX_ACTIVE_UI_CONNECTIONS: usize = 64;
+pub const UI_OVERLOAD_503_TIMEOUT: Duration = Duration::from_millis(250);
+const MAX_UI_OVERLOAD_RESPONDERS: usize = 64;
+
+fn spawn_overload_503_responder<W>(
+    mut stream: W,
+    overload_responders: &Arc<AtomicUsize>,
+    timeout: Duration,
+) -> bool
+where
+    W: AsyncWrite + Unpin + Send + 'static,
+{
+    let Some(ov_guard) =
+        ActiveConnGuard::try_acquire(overload_responders, MAX_UI_OVERLOAD_RESPONDERS)
+    else {
+        return false;
+    };
+    tokio::spawn(async move {
+        let _ov_guard = ov_guard;
+        let _ = tokio::time::timeout(
+            timeout,
+            write_json_err_async(
+                &mut stream,
+                503,
+                "Service Unavailable",
+                "CONNECTION_LIMIT",
+                "active UI connection cap reached",
+            ),
+        )
+        .await;
+    });
+    true
+}
 
 struct ActiveConnGuard(Arc<AtomicUsize>);
 
@@ -189,6 +221,7 @@ pub async fn start_ui_server(
         backend_slot: Mutex::new(backend_opt),
     });
     let active_conns = Arc::new(AtomicUsize::new(0));
+    let overload_responders = Arc::new(AtomicUsize::new(0));
 
     let sd_flag = Arc::clone(&shutdown);
     let join_handle = tokio::spawn(async move {
@@ -198,7 +231,7 @@ pub async fn start_ui_server(
             }
             tokio::select! {
                 res = listener.accept() => {
-                    if let Ok((mut stream, _peer)) = res {
+                    if let Ok((stream, _peer)) = res {
                         match ActiveConnGuard::try_acquire(&active_conns, MAX_ACTIVE_UI_CONNECTIONS) {
                             Some(guard) => {
                                 let st = Arc::clone(&shared);
@@ -208,14 +241,13 @@ pub async fn start_ui_server(
                                 });
                             }
                             None => {
-                                write_json_err(
-                                    &mut stream,
-                                    503,
-                                    "Service Unavailable",
-                                    "CONNECTION_LIMIT",
-                                    "active UI connection cap reached",
-                                )
-                                .await;
+                                // Never await a 503 write inline in accept() (`M13`): spawn a bounded
+                                // short-timeout responder task so a stalled 65th peer cannot stall accept().
+                                let _ = spawn_overload_503_responder(
+                                    stream,
+                                    &overload_responders,
+                                    UI_OVERLOAD_503_TIMEOUT,
+                                );
                             }
                         }
                     }
@@ -243,15 +275,16 @@ pub(crate) fn get_or_open_backend(shared: &UiSharedState) -> Result<Arc<CortexCo
         .cortex_db_path
         .parent()
         .ok_or("cortex.sqlite missing parent")?;
-    let engine = CortexEngine::open(
+    let cortex_home = crate::commands::common::resolve_cortex_home_dir();
+    let engine = CortexCoreBackend::open_daemon_engine(
+        &cortex_home,
         &shared.config.cortex_db_path,
         Some(&parent.join("cortex_code.sqlite")),
         Some(&parent.join("snapshot.bin")),
         Some(&parent.join("snapshot.key")),
         2,
-    )
-    .map_err(|e| format!("failed opening CortexEngine: {e}"))?;
-    let backend = Arc::new(CortexCoreBackend::new(Arc::new(engine)));
+    )?;
+    let backend = Arc::new(CortexCoreBackend::new(Arc::new(engine)).with_cortex_home(&cortex_home));
     *guard = Some(Arc::clone(&backend));
     Ok(backend)
 }
@@ -307,5 +340,197 @@ async fn handle_http_connection(mut stream: TcpStream, shared: Arc<UiSharedState
     } else {
         write_json_err(&mut stream, 405, "Method Not Allowed", "METHOD_NOT_ALLOWED", "GET/POST only")
             .await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parser::tcp_write_all;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+
+    struct StalledAsyncWriter;
+
+    impl AsyncWrite for StalledAsyncWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            _buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Pending
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Pending
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct CaptureAsyncWriter {
+        buf: Arc<Mutex<Vec<u8>>>,
+    }
+
+    impl AsyncWrite for CaptureAsyncWriter {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            src: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            self.buf.lock().unwrap().extend_from_slice(src);
+            Poll::Ready(Ok(src.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    async fn tcp_read_all(stream: &TcpStream) -> io::Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut buf = [0u8; 4096];
+        loop {
+            stream.readable().await?;
+            match stream.try_read(&mut buf) {
+                Ok(0) => return Ok(out),
+                Ok(n) => out.extend_from_slice(&buf[..n]),
+                Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => continue,
+                Err(e) => return Err(e),
+            }
+        }
+    }
+
+    #[test]
+    fn m13_ui_65th_stalled_connection_does_not_block_accept_loop() {
+        let rt = crate::runtime_init::build_tokio_runtime(2).expect("build test runtime");
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-ui-overload-{}", &nonce[..12]));
+        fs::create_dir_all(&tmp).unwrap();
+
+        rt.block_on(async {
+            // 1. Deterministic stalled-writer proof (works identically in sandboxed & unsandboxed CI):
+            //    Saturate all 64 active slots, verify 65th slot returns None, dispatch an indefinitely
+            //    stalled 65th peer, verify dispatch returns immediately (< 25ms) without blocking,
+            //    verify a 66th peer still receives full 503 JSON, and verify the stalled task aborts
+            //    at the short timeout and releases its overload guard.
+            let active = Arc::new(AtomicUsize::new(0));
+            let overload = Arc::new(AtomicUsize::new(0));
+            let mut guards = Vec::with_capacity(MAX_ACTIVE_UI_CONNECTIONS);
+            for _ in 0..MAX_ACTIVE_UI_CONNECTIONS {
+                guards.push(
+                    ActiveConnGuard::try_acquire(&active, MAX_ACTIVE_UI_CONNECTIONS)
+                        .expect("acquire active slot"),
+                );
+            }
+            assert!(
+                ActiveConnGuard::try_acquire(&active, MAX_ACTIVE_UI_CONNECTIONS).is_none(),
+                "65th connection must hit MAX_ACTIVE_UI_CONNECTIONS cap"
+            );
+
+            let t0 = tokio::time::Instant::now();
+            assert!(spawn_overload_503_responder(
+                StalledAsyncWriter,
+                &overload,
+                Duration::from_millis(80),
+            ));
+            assert!(
+                t0.elapsed() < Duration::from_millis(40),
+                "detached 503 spawn for stalled 65th peer must return immediately"
+            );
+
+            let captured = Arc::new(Mutex::new(Vec::new()));
+            assert!(spawn_overload_503_responder(
+                CaptureAsyncWriter {
+                    buf: Arc::clone(&captured),
+                },
+                &overload,
+                UI_OVERLOAD_503_TIMEOUT,
+            ));
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            let resp_str = String::from_utf8_lossy(&captured.lock().unwrap()).to_string();
+            assert!(
+                resp_str.starts_with("HTTP/1.1 503 Service Unavailable"),
+                "66th peer must receive 503 while 65th is stalled, got: {resp_str}"
+            );
+            assert!(resp_str.contains("CONNECTION_LIMIT"));
+
+            // Wait past the 80ms timeout and confirm the stalled 65th responder exited cleanly.
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            assert_eq!(
+                overload.load(Ordering::Acquire),
+                0,
+                "timed-out stalled 503 responder must release its overload slot"
+            );
+
+            // Free one of the 64 active slots and confirm accept can immediately acquire again.
+            guards.pop();
+            assert!(
+                ActiveConnGuard::try_acquire(&active, MAX_ACTIVE_UI_CONNECTIONS).is_some(),
+                "slot must reopen immediately once one of the 64 connections closes"
+            );
+            drop(guards);
+
+            // 2. Live loopback TCP verification whenever loopback connect is permitted by host sandbox.
+            let handle = start_ui_server(
+                UiServerConfig {
+                    host: "127.0.0.1".to_string(),
+                    port: 0,
+                    cortex_db_path: tmp.join("cortex.sqlite"),
+                    events_db_path: None,
+                    workspace_root: tmp.clone(),
+                    webauthn_store_path: None,
+                    authorized_namespace: Some("ws:test".to_string()),
+                    local_endpoint_verified: false,
+                },
+                None,
+            )
+            .await
+            .expect("start ui server");
+
+            let addr = handle.bound_addr;
+            if let Ok(first) = TcpStream::connect(addr).await {
+                let mut held = Vec::with_capacity(MAX_ACTIVE_UI_CONNECTIONS);
+                held.push(first);
+                for _ in 1..MAX_ACTIVE_UI_CONNECTIONS {
+                    held.push(TcpStream::connect(addr).await.expect("connect idle slot"));
+                }
+                tokio::time::sleep(Duration::from_millis(80)).await;
+
+                let _stalled_65th = TcpStream::connect(addr).await.expect("connect 65th peer");
+                let peer_66th = TcpStream::connect(addr).await.expect("connect 66th peer");
+                let resp_66 = tokio::time::timeout(Duration::from_secs(1), tcp_read_all(&peer_66th))
+                    .await
+                    .expect("66th peer must receive 503 promptly")
+                    .expect("read 503");
+                let resp_66_str = String::from_utf8_lossy(&resp_66);
+                assert!(resp_66_str.starts_with("HTTP/1.1 503 Service Unavailable"));
+                assert!(resp_66_str.contains("CONNECTION_LIMIT"));
+
+                held.pop();
+                tokio::time::sleep(Duration::from_millis(40)).await;
+                let healthy = TcpStream::connect(addr).await.expect("connect healthy peer");
+                let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{}\r\n\r\n", addr.port());
+                tcp_write_all(&healthy, req.as_bytes()).await.expect("write GET /");
+                let ok_resp = tokio::time::timeout(Duration::from_secs(1), tcp_read_all(&healthy))
+                    .await
+                    .expect("healthy GET / must complete promptly")
+                    .expect("read GET /");
+                assert!(String::from_utf8_lossy(&ok_resp).starts_with("HTTP/1.1 200 OK"));
+                drop(held);
+                drop(_stalled_65th);
+            }
+
+            handle.signal_shutdown();
+            handle.wait().await;
+        });
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

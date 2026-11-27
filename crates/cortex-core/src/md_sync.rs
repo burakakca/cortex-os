@@ -3,13 +3,14 @@
 //! unless anchored in local `APPROVED` `pending_hitl_mutations` or locked `_genesis/constitution.yaml`),
 //! and `O_NOFOLLOW` + partial-staging (`git add -p`) guarded `cortex adr stamp --staged` (`AC-02.3`, §4.5).
 
-use crate::db::{self, SqlitePool};
+use crate::audit_ledger::{AuditLedgerInput, AuditLedgerStore};
+use crate::db::{self, ApprovalAttestation, SqlitePool};
 use crate::exocortex::Constitution;
 use crate::ipc_auth::{constant_time_eq, validate_scip_relative_path};
 use crate::maintainers::{
-    AdrSignatureEntry, AdrSignedMetadata, DecisionScopeTarget, MaintainersRegistry,
-    SignatureDecision, adr_frontmatter_bound_digest, find_ancestor_maintainers_nofollow,
-    verify_adr_signatures_against_policy,
+    AdrSignatureEntry, AdrSignedMetadata, CORTEX_SSHSIG_NAMESPACE, DecisionScopeTarget,
+    MaintainersRegistry, SignatureDecision, adr_frontmatter_bound_digest,
+    find_ancestor_maintainers_nofollow, verify_adr_signatures_against_policy,
 };
 use crate::path_globs::extract_path_globs_from_text;
 use crate::policy_ratchet::{
@@ -282,14 +283,16 @@ fn query_crypto_hitl_approvals_for_node(
                 "SELECT a.reviewer_id, a.channel
                  FROM pending_hitl_mutations m
                  JOIN hitl_approvals a ON a.mutation_id = m.mutation_id
-                 WHERE m.target_uid = ?1
-                   AND m.target_rev_seq = ?2
+                 WHERE m.target_namespace = ?1
+                   AND m.target_uid = ?2
+                   AND m.target_rev_seq = ?3
                    AND m.status = 'APPROVED'
                    AND m.requested_action = 'PROMOTE_TEACH_RULE'",
             )?;
-            let rows = stmt.query_map(rusqlite::params![existing.uid, existing.rev_seq], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-            })?;
+            let rows = stmt.query_map(
+                rusqlite::params![existing.namespace, existing.uid, existing.rev_seq],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?;
             for row in rows {
                 let (rev, ch) = row?;
                 if matches!(ch.as_str(), "maintainer_sshsig" | "webauthn_verified") {
@@ -304,17 +307,22 @@ fn query_crypto_hitl_approvals_for_node(
                 "SELECT a.reviewer_id, a.channel
                  FROM hitl_approvals a
                  WHERE (
-                     a.mutation_id = 'INSERT:' || ?1
+                     a.mutation_id = 'INSERT:' || ?1 || ':' || ?2
+                     OR (
+                         a.mutation_id = 'INSERT:' || ?2
+                         AND (SELECT COUNT(*) FROM nodes x WHERE x.uid = ?2) = 1
+                     )
                      OR a.mutation_id IN (
                          SELECT m.mutation_id
                          FROM pending_hitl_mutations m
-                         WHERE m.target_uid = ?1
+                         WHERE m.target_namespace = ?1
+                           AND m.target_uid = ?2
                            AND m.status = 'APPROVED'
                            AND m.requested_action = 'PROMOTE_TEACH_RULE'
                      )
                  )",
             )?;
-            let rows = stmt.query_map(rusqlite::params![existing.uid], |r| {
+            let rows = stmt.query_map(rusqlite::params![existing.namespace, existing.uid], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
             for row in rows {
@@ -348,6 +356,22 @@ fn find_signature_for_signer<'a>(
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
+
+fn find_veto_signature_for_signer<'a>(
+    fm: &'a MarkdownFrontmatter,
+    signer_id: &str,
+) -> Option<&'a str> {
+    fm.cortex_sigs
+        .iter()
+        .find(|e| {
+            e.decision == SignatureDecision::Veto
+                && e.signer.trim() == signer_id
+                && !e.sig.trim().is_empty()
+        })
+        .map(|e| e.sig.trim())
+}
+
+use crate::util::next_monotonic_iso;
 
 /// Governance authorization context for [`sync_supersedes_edges_authorized`].
 #[derive(Debug, Clone, Copy)]
@@ -502,6 +526,63 @@ fn is_supersedes_edge_authorized_for_pair(
 /// against `src_node ∪ dst_node` (`path_globs`, `risk_tags`, `NodeType::Axiom`, `OneWayDoor`,
 /// `Constitutional`, and `policy.lock.json` floor) and fails closed (skips the edge) whenever
 /// the union policy is not satisfied.
+fn insert_supersedes_edge_scoped(
+    conn: &rusqlite::Connection,
+    rcu: &RcuIndex,
+    src_node: &NodeRecord,
+    dst_uid: &str,
+    edge_ts: &str,
+) -> rusqlite::Result<bool> {
+    let already_active: bool = conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1 FROM edges
+            WHERE namespace = ?1 AND src_uid = ?2 AND dst_uid = ?3
+              AND relation = 'SUPERSEDES' AND stage_status = 'ACTIVE'
+        )",
+        rusqlite::params![src_node.namespace, src_node.uid, dst_uid],
+        |r| r.get(0),
+    )?;
+    if already_active {
+        return Ok(false);
+    }
+    let base_id = format!("EDGE-SUPERSEDES-{}-{dst_uid}", src_node.uid);
+    let existing_owner: Option<String> = conn
+        .query_row(
+            "SELECT namespace FROM edges WHERE edge_id = ?1",
+            rusqlite::params![base_id],
+            |r| r.get(0),
+        )
+        .ok();
+    let edge_id = match existing_owner {
+        None => base_id,
+        Some(owner) if owner == src_node.namespace => return Ok(false),
+        Some(_) => {
+            let ns_hash = blake3::hash(src_node.namespace.as_bytes()).to_hex();
+            let scoped_id = format!("EDGE-SUPERSEDES-{}-{}-{dst_uid}", &ns_hash.as_str()[..8], src_node.uid);
+            if db::get_edge_by_id(conn, &scoped_id)?.is_some() {
+                return Ok(false);
+            }
+            scoped_id
+        }
+    };
+    let edge_rec = crate::db::edges_ops::insert_edge_for_namespace(
+        conn,
+        &src_node.namespace,
+        &NewEdge {
+            edge_id,
+            src_uid: src_node.uid.clone(),
+            dst_uid: dst_uid.to_string(),
+            relation: EdgeRelation::Supersedes,
+            weight: 1.0,
+            stage_status: StageStatus::Active,
+            valid_from: edge_ts.to_string(),
+            updated_at: edge_ts.to_string(),
+        },
+    )?;
+    rcu.apply_edge_mutation(&edge_rec);
+    Ok(true)
+}
+
 pub fn sync_supersedes_edges_authorized(
     conn: &rusqlite::Connection,
     rcu: &RcuIndex,
@@ -509,14 +590,11 @@ pub fn sync_supersedes_edges_authorized(
     supersedes: &[String],
     auth: &SupersedesAuthorizationContext<'_>,
 ) -> rusqlite::Result<usize> {
-    if !matches!(
-        src_node.epistemic_status,
-        EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
-    ) || src_node.stage_status != StageStatus::Active
+    if !matches!(src_node.epistemic_status, EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)
+        || src_node.stage_status != StageStatus::Active
     {
         return Ok(0);
     }
-
     let targets: BTreeSet<String> = supersedes
         .iter()
         .map(|s| s.trim())
@@ -526,65 +604,22 @@ pub fn sync_supersedes_edges_authorized(
     if targets.is_empty() {
         return Ok(0);
     }
-
-    let edge_ts = if auth.now_iso.trim().is_empty() {
-        src_node.valid_from.as_str()
-    } else {
-        auth.now_iso.trim()
-    };
-
+    let edge_ts = if auth.now_iso.trim().is_empty() { src_node.valid_from.as_str() } else { auth.now_iso.trim() };
     let mut inserted_count = 0usize;
     for dst_uid in targets {
-        let Some(dst_node) = db::get_node_by_uid(conn, &dst_uid)? else {
+        let Some(dst_node) = db::get_node_by_namespace_and_uid(conn, &src_node.namespace, &dst_uid)? else {
             continue;
         };
-        if dst_node.namespace != src_node.namespace {
-            continue;
-        }
         if !is_supersedes_edge_authorized_for_pair(src_node, &dst_node, auth) {
             continue;
         }
-        let edge_id = format!("EDGE-SUPERSEDES-{}-{dst_uid}", src_node.uid);
-        if db::get_edge_by_id(conn, &edge_id)?.is_some() {
-            continue;
+        if insert_supersedes_edge_scoped(conn, rcu, src_node, &dst_uid, edge_ts)? {
+            inserted_count += 1;
         }
-        let already_active: bool = conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM edges
-                WHERE src_uid = ?1 AND dst_uid = ?2
-                  AND relation = 'SUPERSEDES'
-                  AND stage_status = 'ACTIVE'
-            )",
-            rusqlite::params![src_node.uid, dst_uid],
-            |r| r.get(0),
-        )?;
-        if already_active {
-            continue;
-        }
-        let edge_rec = db::insert_edge(
-            conn,
-            &NewEdge {
-                edge_id,
-                src_uid: src_node.uid.clone(),
-                dst_uid,
-                relation: EdgeRelation::Supersedes,
-                weight: 1.0,
-                stage_status: StageStatus::Active,
-                valid_from: edge_ts.to_string(),
-                updated_at: edge_ts.to_string(),
-            },
-        )?;
-        rcu.apply_edge_mutation(&edge_rec);
-        inserted_count += 1;
     }
-
     Ok(inserted_count)
 }
 
-/// Idempotently create `EdgeRelation::Supersedes` edges from a verified, active ADR node to each
-/// target UID in `supersedes` within the same namespace (`DF-08`), updating both SQLite and `RcuIndex`.
-/// Skips unverified/non-active sources, self-loops, missing target nodes, cross-namespace targets,
-/// and already-existing `SUPERSEDES` edges.
 pub fn sync_supersedes_edges_idempotent(
     conn: &rusqlite::Connection,
     rcu: &RcuIndex,
@@ -592,14 +627,11 @@ pub fn sync_supersedes_edges_idempotent(
     supersedes: &[String],
     now_iso: &str,
 ) -> rusqlite::Result<usize> {
-    if !matches!(
-        src_node.epistemic_status,
-        EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional
-    ) || src_node.stage_status != StageStatus::Active
+    if !matches!(src_node.epistemic_status, EpistemicStatus::HumanVerified | EpistemicStatus::Constitutional)
+        || src_node.stage_status != StageStatus::Active
     {
         return Ok(0);
     }
-
     let targets: BTreeSet<String> = supersedes
         .iter()
         .map(|s| s.trim())
@@ -609,55 +641,16 @@ pub fn sync_supersedes_edges_idempotent(
     if targets.is_empty() {
         return Ok(0);
     }
-
-    let edge_ts = if now_iso.trim().is_empty() {
-        src_node.valid_from.as_str()
-    } else {
-        now_iso.trim()
-    };
-
+    let edge_ts = if now_iso.trim().is_empty() { src_node.valid_from.as_str() } else { now_iso.trim() };
     let mut inserted_count = 0usize;
     for dst_uid in targets {
-        let Some(dst_node) = db::get_node_by_uid(conn, &dst_uid)? else {
-            continue;
-        };
-        if dst_node.namespace != src_node.namespace {
+        if db::get_node_by_namespace_and_uid(conn, &src_node.namespace, &dst_uid)?.is_none() {
             continue;
         }
-        let edge_id = format!("EDGE-SUPERSEDES-{}-{dst_uid}", src_node.uid);
-        if db::get_edge_by_id(conn, &edge_id)?.is_some() {
-            continue;
+        if insert_supersedes_edge_scoped(conn, rcu, src_node, &dst_uid, edge_ts)? {
+            inserted_count += 1;
         }
-        let already_active: bool = conn.query_row(
-            "SELECT EXISTS(
-                SELECT 1 FROM edges
-                WHERE src_uid = ?1 AND dst_uid = ?2
-                  AND relation = 'SUPERSEDES'
-                  AND stage_status = 'ACTIVE'
-            )",
-            rusqlite::params![src_node.uid, dst_uid],
-            |r| r.get(0),
-        )?;
-        if already_active {
-            continue;
-        }
-        let edge_rec = db::insert_edge(
-            conn,
-            &NewEdge {
-                edge_id,
-                src_uid: src_node.uid.clone(),
-                dst_uid,
-                relation: EdgeRelation::Supersedes,
-                weight: 1.0,
-                stage_status: StageStatus::Active,
-                valid_from: edge_ts.to_string(),
-                updated_at: edge_ts.to_string(),
-            },
-        )?;
-        rcu.apply_edge_mutation(&edge_rec);
-        inserted_count += 1;
     }
-
     Ok(inserted_count)
 }
 
@@ -680,6 +673,8 @@ fn format_canonical_path_globs_header(globs: &[String]) -> Option<String> {
 /// - Strictly `0` writes / truncations / mtime mutations on `md_path`.
 /// - Downgrades unapproved `HUMAN_VERIFIED` or `CONSTITUTIONAL` frontmatter claims to `PROVISIONAL`
 ///   unless backed by an `APPROVED` row in local `pending_hitl_mutations` or locked `Constitution` axiom.
+/// - Atomically downgrades already-synced `HUMAN_VERIFIED` nodes on veto, edit/tamper, quorum loss,
+///   or signer revocation (`ADR-0005` §2.1, `H8`).
 pub fn sync_markdown_file_readonly(
     md_path: &Path,
     namespace: &str,
@@ -689,6 +684,31 @@ pub fn sync_markdown_file_readonly(
     embedder: &dyn Embedder,
     now_iso: &str,
 ) -> anyhow::Result<MdSyncResult> {
+    sync_markdown_file_readonly_with_audit(
+        md_path,
+        namespace,
+        constitution,
+        cortex_pool,
+        rcu,
+        embedder,
+        now_iso,
+        None,
+    )
+}
+
+/// Audit-enabled variant of [`sync_markdown_file_readonly`] appending hash-chained entries to
+/// `audit_ledger_path` (`events.sqlite`) whenever a verified ADR is atomically downgraded or vetoed.
+#[allow(clippy::too_many_arguments)]
+pub fn sync_markdown_file_readonly_with_audit(
+    md_path: &Path,
+    namespace: &str,
+    constitution: &Constitution,
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    now_iso: &str,
+    audit_ledger_path: Option<&Path>,
+) -> anyhow::Result<MdSyncResult> {
     let (res, _) = sync_markdown_file_readonly_inner(
         md_path,
         namespace,
@@ -697,6 +717,7 @@ pub fn sync_markdown_file_readonly(
         rcu,
         embedder,
         now_iso,
+        audit_ledger_path,
     )?;
     Ok(res)
 }
@@ -712,6 +733,7 @@ struct DeferredSupersedesSync {
     src_risk_tags: Vec<String>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn sync_markdown_file_readonly_inner(
     md_path: &Path,
     namespace: &str,
@@ -720,6 +742,7 @@ fn sync_markdown_file_readonly_inner(
     rcu: &RcuIndex,
     embedder: &dyn Embedder,
     now_iso: &str,
+    audit_ledger_path: Option<&Path>,
 ) -> anyhow::Result<(MdSyncResult, Option<DeferredSupersedesSync>)> {
     let raw_md = read_markdown_readonly_nofollow(md_path)?;
     let parsed = parse_markdown_adr(&raw_md).map_err(anyhow::Error::msg)?;
@@ -774,19 +797,7 @@ fn sync_markdown_file_readonly_inner(
         .unwrap_or_else(|| now_iso.to_string());
 
     let mut conn = cortex_pool.acquire()?;
-    let existing_opt = db::get_node_by_uid(&conn, &uid)?;
-    // `uid` lookups are global across the shared `cortex.sqlite`; a Markdown file synced into
-    // `namespace` must never overwrite or promote a node owned by another namespace.
-    if let Some(ex) = existing_opt.as_ref()
-        && ex.namespace != namespace
-    {
-        anyhow::bail!(
-            "NAMESPACE_BOLA_DENIED: uid '{}' belongs to namespace '{}', not '{}'",
-            uid,
-            ex.namespace,
-            namespace
-        );
-    }
+    let existing_opt = db::get_node_by_namespace_and_uid(&conn, namespace, &uid)?;
     let is_constitutional = claimed == EpistemicStatus::Constitutional
         || existing_opt
             .as_ref()
@@ -802,8 +813,12 @@ fn sync_markdown_file_readonly_inner(
     let has_approved_hitl_for_content = existing_opt.as_ref().is_some_and(|ex| {
         ex.stage_status == StageStatus::Active && ex.title == title && ex.body == body
     }) && match existing_opt.as_ref().map(|ex| ex.epistemic_status) {
-        Some(EpistemicStatus::Provisional) => db::has_approved_hitl_for_uid(&conn, &uid)?,
-        Some(EpistemicStatus::HumanVerified) => db::has_verified_hitl_lineage_for_uid(&conn, &uid)?,
+        Some(EpistemicStatus::Provisional) => {
+            db::nodes::has_approved_hitl_for_namespace_and_uid(&conn, namespace, &uid)?
+        }
+        Some(EpistemicStatus::HumanVerified) => {
+            db::nodes::has_verified_hitl_lineage_for_namespace_and_uid(&conn, namespace, &uid)?
+        }
         _ => false,
     };
     let has_locked_constitution_anchor = constitution
@@ -814,11 +829,26 @@ fn sync_markdown_file_readonly_inner(
     let mut verified_approvers: BTreeSet<String> = BTreeSet::new();
     let mut verified_vetoers: BTreeSet<String> = BTreeSet::new();
     let mut adr_vetoed = false;
+    let mut signature_invalid = false;
+    let mut quorum_insufficient = false;
+    let mut file_sig_failed = false;
     let mut hitl_allows_promotion = false;
     let mut policy_lock_for_file: Option<PolicyLockfile> = None;
     let mut maintainers_for_file: Option<MaintainersRegistry> = None;
 
-    if claimed == EpistemicStatus::HumanVerified || !fm.supersedes.is_empty() {
+    let existing_is_hv = existing_opt
+        .as_ref()
+        .is_some_and(|ex| ex.epistemic_status == EpistemicStatus::HumanVerified);
+    let has_veto_sig_entry = fm
+        .cortex_sigs
+        .iter()
+        .any(|e| e.decision == SignatureDecision::Veto && !e.sig.trim().is_empty());
+
+    if claimed == EpistemicStatus::HumanVerified
+        || !fm.supersedes.is_empty()
+        || existing_is_hv
+        || has_veto_sig_entry
+    {
         policy_lock_for_file = match find_ancestor_policy_lock_nofollow(md_path) {
             Ok(lock) => lock,
             Err(msg) => anyhow::bail!("{msg}"),
@@ -826,7 +856,7 @@ fn sync_markdown_file_readonly_inner(
         maintainers_for_file = find_ancestor_maintainers_nofollow(md_path)?;
     }
 
-    if claimed == EpistemicStatus::HumanVerified {
+    if claimed == EpistemicStatus::HumanVerified || has_veto_sig_entry {
         let lock_quorum_floor = policy_lock_for_file
             .as_ref()
             .map(|lock| effective_quorum_floor(&lock.effective_controls, is_high_risk))
@@ -890,23 +920,44 @@ fn sync_markdown_file_readonly_inner(
                 verified_vetoers = audit.verified_vetoers;
                 if audit.verdict.is_vetoed() {
                     adr_vetoed = true;
-                } else if audit.verdict.is_approved() {
+                    file_sig_failed = true;
+                } else if claimed == EpistemicStatus::HumanVerified && audit.verdict.is_approved() {
                     verified_approvers = audit.verified_approvers;
+                } else if claimed == EpistemicStatus::HumanVerified {
+                    quorum_insufficient = true;
+                    file_sig_failed = true;
                 }
+            } else if claimed == EpistemicStatus::HumanVerified {
+                signature_invalid = true;
+                file_sig_failed = true;
             }
+        } else if claimed == EpistemicStatus::HumanVerified
+            && maintainers_opt.is_some()
+            && (has_any_sig || stamp_opt.is_some())
+        {
+            signature_invalid = true;
+            file_sig_failed = true;
         }
 
         // Uniform quorum-1 / unsigned-TTY closure (`ADR-0004` Section 3):
         // - When `_genesis/maintainers.toml` is PRESENT: unsigned `/dev/tty` (`tty_pin_verified` /
         //   `local_human_tty`) NEVER authorizes promotion (even at quorum 1). Existing SQLite HITL
         //   lineage only satisfies promotion if backed by cryptographic maintainer approvals
-        //   passing the unified policy evaluator (and never if the ADR carries a verified veto).
+        //   passing the unified policy evaluator (and never if the ADR carries a verified veto or
+        //   failed/tampered file-level signatures).
         // - When `_genesis/maintainers.toml` is ABSENT (solo dev): local HITL approval is
         //   permitted iff `policy.lock.json` quorum floor <= 1.
-        if !adr_vetoed && has_approved_hitl_for_content {
+        if claimed == EpistemicStatus::HumanVerified
+            && !adr_vetoed
+            && !file_sig_failed
+            && has_approved_hitl_for_content
+        {
             match maintainers_opt {
                 None => {
                     hitl_allows_promotion = lock_quorum_floor <= 1;
+                    if !hitl_allows_promotion {
+                        quorum_insufficient = true;
+                    }
                 }
                 Some(reg) => {
                     if let Some(ex) = existing_opt.as_ref() {
@@ -920,13 +971,16 @@ fn sync_markdown_file_readonly_inner(
                             &hitl_vetoers,
                         );
                         hitl_allows_promotion = hitl_verdict.is_approved();
+                        if !hitl_allows_promotion && verified_approvers.is_empty() {
+                            quorum_insufficient = true;
+                        }
                     }
                 }
             }
         }
     }
 
-    let (effective, downgraded) = match claimed {
+    let (effective, mut downgraded) = match claimed {
         EpistemicStatus::Provisional => (EpistemicStatus::Provisional, false),
         EpistemicStatus::HumanVerified => {
             if !adr_vetoed && (!verified_approvers.is_empty() || hitl_allows_promotion) {
@@ -977,9 +1031,10 @@ fn sync_markdown_file_readonly_inner(
                 let nonce = generate_csprng_nonce_hex()?;
                 let mutation_id = format!("HITL-MDSYNC-{}", &nonce[..12]);
                 let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-                db::request_hitl_mutation(
+                db::request_hitl_mutation_for_namespace(
                     &tx,
                     &mutation_id,
+                    namespace,
                     &uid,
                     existing.rev_seq,
                     HitlAction::PromoteTeachRule,
@@ -1001,11 +1056,11 @@ fn sync_markdown_file_readonly_inner(
                 }
                 tx.execute(
                     "UPDATE nodes
-                     SET title = ?2, body = ?3, epistemic_status = 'HUMAN_VERIFIED',
-                         valid_from = ?4, updated_at = ?4,
+                     SET title = ?3, body = ?4, epistemic_status = 'HUMAN_VERIFIED',
+                         valid_from = ?5, updated_at = ?5,
                          change_reason = 'md_sync_maintainer_verified'
-                     WHERE uid = ?1",
-                    rusqlite::params![uid, title, body, ts],
+                     WHERE namespace = ?1 AND uid = ?2",
+                    rusqlite::params![namespace, uid, title, body, ts],
                 )?;
                 tx.commit()?;
             } else {
@@ -1014,14 +1069,14 @@ fn sync_markdown_file_readonly_inner(
                 conn.execute(
                     "UPDATE nodes
                      SET epistemic_status = 'HUMAN_VERIFIED',
-                         valid_from = ?2, updated_at = ?2,
+                         valid_from = ?3, updated_at = ?3,
                          change_reason = 'md_sync_hitl_approved'
-                     WHERE uid = ?1",
-                    rusqlite::params![uid, ts],
+                     WHERE namespace = ?1 AND uid = ?2",
+                    rusqlite::params![namespace, uid, ts],
                 )?;
             }
-            let promoted =
-                db::get_node_by_uid(&conn, &uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            let promoted = db::get_node_by_namespace_and_uid(&conn, namespace, &uid)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let vec = embedder.embed_passage(&promoted.title, &promoted.body);
             rcu.upsert_node(
                 Some(&conn),
@@ -1030,6 +1085,178 @@ fn sync_markdown_file_readonly_inner(
                 &promoted.updated_at,
             )?;
             promoted
+        } else if existing.epistemic_status == EpistemicStatus::HumanVerified
+            && (adr_vetoed || effective == EpistemicStatus::Provisional)
+        {
+            // `H8` (`ADR-0005` §2.1): Atomically downgrade an already-synced `HUMAN_VERIFIED` ADR
+            // in SQLite AND evict it from live `RcuIndex` immediately upon verified veto, unsigned
+            // body/frontmatter tamper, signer key revocation, quorum loss, or provisional demotion.
+            let downgrade_ts = next_monotonic_iso(&existing.valid_from, now_iso);
+            let nonce = generate_csprng_nonce_hex()?;
+            let short_nonce = &nonce[..12];
+            let demote_mut_id = format!("HITL-MDSYNC-DEMOTE-{short_nonce}");
+            let (change_reason, actor, reason_desc) = if adr_vetoed {
+                let primary_vetoer = verified_vetoers
+                    .iter()
+                    .next()
+                    .map(String::as_str)
+                    .unwrap_or("maintainer_veto");
+                (
+                    "md_sync_veto_revoked",
+                    primary_vetoer.to_string(),
+                    format!(
+                        "md_sync atomic veto revocation by [{}]",
+                        verified_vetoers
+                            .iter()
+                            .cloned()
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                )
+            } else if signature_invalid {
+                (
+                    "md_sync_downgrade_signature_invalid",
+                    "md_sync_integrity_guard".to_string(),
+                    "md_sync atomic downgrade: body/frontmatter digest or signature invalid"
+                        .to_string(),
+                )
+            } else if quorum_insufficient {
+                (
+                    "md_sync_downgrade_quorum_or_revoked",
+                    "md_sync_integrity_guard".to_string(),
+                    "md_sync atomic downgrade: quorum insufficient or signer revoked".to_string(),
+                )
+            } else {
+                (
+                    "md_sync_downgrade_provisional",
+                    "md_sync_integrity_guard".to_string(),
+                    "md_sync atomic downgrade: ADR no longer satisfies HUMAN_VERIFIED verification"
+                        .to_string(),
+                )
+            };
+
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            db::request_hitl_mutation_for_namespace(
+                &tx,
+                &demote_mut_id,
+                namespace,
+                &uid,
+                existing.rev_seq,
+                HitlAction::Demote,
+                &actor,
+                &reason_desc,
+                &downgrade_ts,
+            )?;
+            db::approve_hitl_mutation(&tx, &demote_mut_id, &downgrade_ts)?;
+            if adr_vetoed {
+                for vetoer_id in &verified_vetoers {
+                    let veto_sig = find_veto_signature_for_signer(&fm, vetoer_id);
+                    db::record_hitl_approval(
+                        &tx,
+                        &demote_mut_id,
+                        vetoer_id,
+                        "maintainer_veto_sshsig",
+                        veto_sig,
+                        &downgrade_ts,
+                    )?;
+                }
+                if existing.stage_status != StageStatus::Deprecated {
+                    let dep_mut_id = format!("HITL-MDSYNC-VETO-DEP-{short_nonce}");
+                    db::request_hitl_mutation_for_namespace(
+                        &tx,
+                        &dep_mut_id,
+                        namespace,
+                        &uid,
+                        existing.rev_seq,
+                        HitlAction::Deprecate,
+                        &actor,
+                        &reason_desc,
+                        &downgrade_ts,
+                    )?;
+                    db::approve_hitl_mutation(&tx, &dep_mut_id, &downgrade_ts)?;
+                    for vetoer_id in &verified_vetoers {
+                        let veto_sig = find_veto_signature_for_signer(&fm, vetoer_id);
+                        db::record_hitl_approval(
+                            &tx,
+                            &dep_mut_id,
+                            vetoer_id,
+                            "maintainer_veto_sshsig",
+                            veto_sig,
+                            &downgrade_ts,
+                        )?;
+                    }
+                }
+                tx.execute(
+                    "UPDATE nodes
+                     SET epistemic_status = 'PROVISIONAL',
+                         stage_status = 'DEPRECATED',
+                         valid_from = ?3,
+                         updated_at = ?3,
+                         change_reason = ?4
+                     WHERE namespace = ?1 AND uid = ?2",
+                    rusqlite::params![namespace, uid, downgrade_ts, change_reason],
+                )?;
+            } else {
+                db::record_hitl_approval(
+                    &tx,
+                    &demote_mut_id,
+                    &actor,
+                    "md_sync_downgrade",
+                    Some(change_reason),
+                    &downgrade_ts,
+                )?;
+                tx.execute(
+                    "UPDATE nodes
+                     SET epistemic_status = 'PROVISIONAL',
+                         valid_from = ?3,
+                         updated_at = ?3,
+                         change_reason = ?4
+                     WHERE namespace = ?1 AND uid = ?2",
+                    rusqlite::params![namespace, uid, downgrade_ts, change_reason],
+                )?;
+            }
+            tx.commit()?;
+
+            let downgraded_rec = db::get_node_by_namespace_and_uid(&conn, namespace, &uid)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+            rcu.mark_deprecated_in_namespace(
+                Some(&conn),
+                &downgraded_rec.namespace,
+                &downgraded_rec.uid,
+                downgraded_rec.rowid_id,
+                downgraded_rec.wal_seq.max(0) as u64,
+                &downgraded_rec.updated_at,
+            )?;
+            if let Some(audit_path) = audit_ledger_path {
+                let ledger = AuditLedgerStore::open(audit_path)?;
+                let action = if adr_vetoed {
+                    "ADR_VETO_REVOKED"
+                } else {
+                    "ADR_DOWNGRADED_PROVISIONAL"
+                };
+                let detail_json = serde_json::json!({
+                    "mutation_id": demote_mut_id,
+                    "previous_epistemic_status": existing.epistemic_status.as_str(),
+                    "new_epistemic_status": downgraded_rec.epistemic_status.as_str(),
+                    "previous_stage_status": existing.stage_status.as_str(),
+                    "new_stage_status": downgraded_rec.stage_status.as_str(),
+                    "vetoed": adr_vetoed,
+                    "verified_vetoers": verified_vetoers.iter().collect::<Vec<_>>(),
+                    "reason": change_reason,
+                })
+                .to_string();
+                ledger.append_entry(&AuditLedgerInput {
+                    entry_id: format!("AUD-MDSYNC-{short_nonce}"),
+                    actor,
+                    action: action.to_string(),
+                    target_uid: Some(uid.clone()),
+                    namespace: namespace.to_string(),
+                    detail_json,
+                    created_at: downgrade_ts,
+                })?;
+            }
+            downgraded = true;
+            downgraded_rec
         } else if existing.epistemic_status == EpistemicStatus::Provisional
             && existing.stage_status == StageStatus::Active
             && effective == EpistemicStatus::Provisional
@@ -1038,16 +1265,40 @@ fn sync_markdown_file_readonly_inner(
         {
             conn.execute(
                 "UPDATE nodes
-                 SET title = ?2, body = ?3, valid_from = ?4, updated_at = ?4,
+                 SET title = ?3, body = ?4, valid_from = ?5, updated_at = ?5,
                      change_reason = 'md_sync_provisional_refresh'
-                 WHERE uid = ?1",
-                rusqlite::params![uid, title, body, valid_from],
+                 WHERE namespace = ?1 AND uid = ?2",
+                rusqlite::params![namespace, uid, title, body, valid_from],
             )?;
-            db::get_node_by_uid(&conn, &uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?
+            db::get_node_by_namespace_and_uid(&conn, namespace, &uid)?
+                .ok_or(rusqlite::Error::QueryReturnedNoRows)?
         } else {
             existing
         }
     } else {
+        let attestation = match effective {
+            EpistemicStatus::Provisional => ApprovalAttestation::Provisional,
+            EpistemicStatus::Constitutional => ApprovalAttestation::ConstitutionGenesis {
+                constitution_blake3: constitution.canonical_blake3(),
+            },
+            EpistemicStatus::HumanVerified => {
+                let Some(primary_signer) = verified_approvers.iter().next() else {
+                    anyhow::bail!(
+                        "APPROVAL_ATTESTATION_REQUIRED: cannot insert HUMAN_VERIFIED ADR `{uid}` without verified maintainer signature"
+                    );
+                };
+                let Some(sig_ref) = find_signature_for_signer(&fm, primary_signer) else {
+                    anyhow::bail!(
+                        "APPROVAL_ATTESTATION_REQUIRED: missing signature material for verified maintainer `{primary_signer}` on `{uid}`"
+                    );
+                };
+                ApprovalAttestation::SshSig {
+                    reviewer_id: primary_signer.clone(),
+                    signature: sig_ref.to_string(),
+                    namespace: CORTEX_SSHSIG_NAMESPACE.to_string(),
+                }
+            }
+        };
         let new_node = NewNode {
             uid,
             namespace: namespace.to_string(),
@@ -1064,7 +1315,21 @@ fn sync_markdown_file_readonly_inner(
             review_horizon_days: Some(review_horizon_days),
             created_at: valid_from,
         };
-        let inserted = db::insert_node(&conn, &new_node)?;
+        let inserted = db::insert_node_attested(&conn, &new_node, &attestation)?;
+        if effective == EpistemicStatus::HumanVerified && verified_approvers.len() > 1 {
+            let insert_mut_id = format!("INSERT:{}", inserted.uid);
+            for signer_id in &verified_approvers {
+                let sig_ref = find_signature_for_signer(&fm, signer_id);
+                let _ = db::record_hitl_approval(
+                    &conn,
+                    &insert_mut_id,
+                    signer_id,
+                    "maintainer_sshsig",
+                    sig_ref,
+                    &inserted.created_at,
+                )?;
+            }
+        }
         let indexed = IndexedNode::from_record(&inserted);
         let vec = if indexed.is_live_recallable() {
             embedder.embed_passage(&inserted.title, &inserted.body)
@@ -1153,6 +1418,30 @@ pub fn sync_markdown_dir_readonly(
     embedder: &dyn Embedder,
     now_iso: &str,
 ) -> anyhow::Result<Vec<MdSyncResult>> {
+    sync_markdown_dir_readonly_with_audit(
+        dir_path,
+        namespace,
+        constitution,
+        cortex_pool,
+        rcu,
+        embedder,
+        now_iso,
+        None,
+    )
+}
+
+/// Audit-enabled variant of [`sync_markdown_dir_readonly`].
+#[allow(clippy::too_many_arguments)]
+pub fn sync_markdown_dir_readonly_with_audit(
+    dir_path: &Path,
+    namespace: &str,
+    constitution: &Constitution,
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    now_iso: &str,
+    audit_ledger_path: Option<&Path>,
+) -> anyhow::Result<Vec<MdSyncResult>> {
     match fs::symlink_metadata(dir_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(e.into()),
@@ -1192,6 +1481,7 @@ pub fn sync_markdown_dir_readonly(
             rcu,
             embedder,
             now_iso,
+            audit_ledger_path,
         )?;
         if let Some(deferred) = deferred_opt
             && !res.downgraded_to_provisional
@@ -1535,17 +1825,18 @@ mod tests {
             p
         };
 
-        // Vector A: victim-owned PROVISIONAL node cannot be overwritten/promoted from another namespace.
+        // Vector A (v4 `C4`): syncing same UID in another namespace creates an isolated row in
+        // `ws:attacker` and NEVER overwrites or promotes `ws:victim`'s PROVISIONAL node.
         let victim_md = dir.join("docs/adr/victim.md");
         fs::write(&victim_md, "---\nuid: \"ADR-C5-V\"\ntitle: \"Victim\"\n---\n\nVictim body.\n")
             .expect("write victim");
         sync(&victim_md, "ws:victim", "2026-11-18T10:00:00Z").expect("seed victim");
         let fm_two = "title: \"Hijack\"\nreversibility: \"two_way_door\"\n";
         let hijack = write_signed("hijack.md", "ADR-C5-V", fm_two, fm_two, "Attacker body.\n");
-        let err = sync(&hijack, "ws:attacker", "2026-11-18T11:00:00Z").expect_err("cross-ns denied");
-        assert!(err.to_string().contains("NAMESPACE_BOLA_DENIED"), "{err}");
+        let attacker_res = sync(&hijack, "ws:attacker", "2026-11-18T11:00:00Z").expect("isolated attacker sync");
+        assert_eq!(attacker_res.node.namespace, "ws:attacker");
         let conn = pool.acquire().expect("conn");
-        let victim = db::get_node_by_uid(&conn, "ADR-C5-V").expect("q").expect("victim");
+        let victim = db::get_node_by_namespace_and_uid(&conn, "ws:victim", "ADR-C5-V").expect("q").expect("victim");
         drop(conn);
         assert_eq!(victim.namespace, "ws:victim");
         assert_eq!(victim.title, "Victim");
@@ -2014,6 +2305,174 @@ mod tests {
         .expect("sync tty");
         assert_eq!(r_tty.effective_epistemic_status, EpistemicStatus::Provisional);
         assert!(r_tty.downgraded_to_provisional);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h8_md_sync_atomically_downgrades_human_verified_on_veto_tamper_revocation_and_quorum_loss() {
+        use crate::maintainers::sign_adr_veto_test_ring;
+
+        let dir = std::env::temp_dir().join(format!("cx_md_h8_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".git")).expect("mkdir .git");
+        fs::create_dir_all(dir.join("_genesis")).expect("mkdir _genesis");
+        fs::create_dir_all(dir.join("docs/adr")).expect("mkdir docs/adr");
+
+        let (k_sec, k_arch) = ([0x71u8; 32], [0x72u8; 32]);
+        let write_maint = |quorum_owd: usize, alice_revoked: Option<&str>| {
+            let rev = alice_revoked
+                .map(|ts| format!("revoked_after = \"{ts}\"\n"))
+                .unwrap_or_default();
+            fs::write(
+                dir.join("_genesis/maintainers.toml"),
+                format!(
+                    "version = \"1\"\nquorum_two_way_door = 1\nquorum_one_way_door = {quorum_owd}\n\
+                     [[maintainers]]\nid = \"alice-sec\"\nrole = \"security\"\npubkey = \"{}\"\n{rev}\
+                     [[maintainers]]\nid = \"bob-arch\"\nrole = \"architect\"\npubkey = \"{}\"\n\
+                     [[approval_policies]]\nname = \"core-gate\"\nmin_quorum = {quorum_owd}\nveto_roles = [\"security\", \"architect\"]\n",
+                    format_test_ring_pubkey(&k_sec),
+                    format_test_ring_pubkey(&k_arch),
+                ),
+            )
+            .expect("write maintainers");
+        };
+        write_maint(1, None);
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let audit_path = dir.join("events.sqlite");
+        let emb = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(emb.model_id());
+        let constitution = Constitution::default_profile();
+        let now = "2026-11-26T12:00:00Z";
+
+        let seed_signed_adr = |uid: &str, file: &str, body: &str, fm_extra: &str| {
+            let stamp = blake3::hash(body.as_bytes()).to_hex().to_string();
+            let fm_yaml = format!("title: \"Rule {uid}\"\nreversibility: \"one_way_door\"\n{fm_extra}");
+            let fm_parsed: MarkdownFrontmatter = from_yaml_str(&fm_yaml).expect("fm");
+            let bound = adr_frontmatter_signing_digest(&fm_parsed, &stamp);
+            let sig = sign_adr_test_ring("alice-sec", &k_sec, uid, &bound);
+            let md_path = dir.join("docs/adr").join(file);
+            fs::write(
+                &md_path,
+                format!(
+                    "---\nuid: \"{uid}\"\n{fm_yaml}epistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp}\"\ncortex_sigs:\n  - signer: \"alice-sec\"\n    sig: \"{sig}\"\n    decision: \"approve\"\n---\n\n{body}"
+                ),
+            )
+            .expect("write adr");
+            let res = sync_markdown_file_readonly_with_audit(
+                &md_path, "ns-h8", &constitution, &pool, &rcu, &emb, now, Some(&audit_path),
+            )
+            .expect("sync signed");
+            assert_eq!(res.node.epistemic_status, EpistemicStatus::HumanVerified);
+            assert!(rcu.load_snapshot().find_live_node(uid).is_some());
+            (md_path, stamp, bound, sig)
+        };
+
+        // 1. Unsigned body tamper at SAME `now_iso` atomically downgrades SQLite + evicts RCU!
+        let (p_body, stamp_b, _, sig_b) =
+            seed_signed_adr("ADR-H8-U1", "01-body.md", "Original body.\n", "");
+        fs::write(
+            &p_body,
+            format!(
+                "---\nuid: \"ADR-H8-U1\"\ntitle: \"Rule ADR-H8-U1\"\nreversibility: \"one_way_door\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp_b}\"\ncortex_sigs:\n  - signer: \"alice-sec\"\n    sig: \"{sig_b}\"\n    decision: \"approve\"\n---\n\nTAMPERED BODY.\n"
+            ),
+        )
+        .expect("tamper body");
+        let r1 = sync_markdown_file_readonly_with_audit(
+            &p_body, "ns-h8", &constitution, &pool, &rcu, &emb, now, Some(&audit_path),
+        )
+        .expect("sync tampered body");
+        assert!(r1.downgraded_to_provisional);
+        assert_eq!(r1.node.epistemic_status, EpistemicStatus::Provisional);
+        assert!(rcu.load_snapshot().find_live_node("ADR-H8-U1").is_none());
+
+        // 2. Frontmatter-only tamper (`risk_tags` changed while title & body are identical!) MUST NOT be
+        //    rescued by stale SQLite HITL lineage — atomically downgrades SQLite + evicts RCU!
+        let (p_fm, stamp_f, _, sig_f) =
+            seed_signed_adr("ADR-H8-U2", "02-fm.md", "Untouched body.\n", "risk_tags:\n  - \"security\"\n");
+        fs::write(
+            &p_fm,
+            format!(
+                "---\nuid: \"ADR-H8-U2\"\ntitle: \"Rule ADR-H8-U2\"\nreversibility: \"one_way_door\"\nrisk_tags:\n  - \"cosmetic\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp_f}\"\ncortex_sigs:\n  - signer: \"alice-sec\"\n    sig: \"{sig_f}\"\n    decision: \"approve\"\n---\n\nUntouched body.\n"
+            ),
+        )
+        .expect("tamper frontmatter");
+        let r2 = sync_markdown_file_readonly_with_audit(
+            &p_fm, "ns-h8", &constitution, &pool, &rcu, &emb, now, Some(&audit_path),
+        )
+        .expect("sync tampered fm");
+        assert!(r2.downgraded_to_provisional);
+        assert_eq!(r2.node.epistemic_status, EpistemicStatus::Provisional);
+        assert!(rcu.load_snapshot().find_live_node("ADR-H8-U2").is_none());
+
+        // 3. Verified `cortex-adr-veto-v1` veto atomically downgrades AND deprecates in SQLite + RCU!
+        let (p_veto, stamp_v, bound_v, sig_v) =
+            seed_signed_adr("ADR-H8-U3", "03-veto.md", "Veto target body.\n", "");
+        let veto_bob = sign_adr_veto_test_ring("bob-arch", &k_arch, "ADR-H8-U3", &bound_v);
+        fs::write(
+            &p_veto,
+            format!(
+                "---\nuid: \"ADR-H8-U3\"\ntitle: \"Rule ADR-H8-U3\"\nreversibility: \"one_way_door\"\nepistemic_status: \"HUMAN_VERIFIED\"\nstamped_blake3: \"{stamp_v}\"\ncortex_sigs:\n  - signer: \"alice-sec\"\n    sig: \"{sig_v}\"\n    decision: \"approve\"\n  - signer: \"bob-arch\"\n    sig: \"{veto_bob}\"\n    decision: \"veto\"\n---\n\nVeto target body.\n"
+            ),
+        )
+        .expect("write veto");
+        let r3 = sync_markdown_file_readonly_with_audit(
+            &p_veto, "ns-h8", &constitution, &pool, &rcu, &emb, now, Some(&audit_path),
+        )
+        .expect("sync veto");
+        assert!(r3.downgraded_to_provisional);
+        assert_eq!(r3.node.epistemic_status, EpistemicStatus::Provisional);
+        assert_eq!(r3.node.stage_status, StageStatus::Deprecated);
+        assert!(rcu.load_snapshot().find_live_node("ADR-H8-U3").is_none());
+
+        // 4. Quorum raise (1 -> 2) downgrades existing 1-sig ADR!
+        let (p_q, _, _, _) =
+            seed_signed_adr("ADR-H8-U4", "04-quorum.md", "Single signer body.\n", "");
+        write_maint(2, None);
+        let r4 = sync_markdown_file_readonly_with_audit(
+            &p_q, "ns-h8", &constitution, &pool, &rcu, &emb, now, Some(&audit_path),
+        )
+        .expect("sync quorum loss");
+        assert!(r4.downgraded_to_provisional);
+        assert_eq!(r4.node.epistemic_status, EpistemicStatus::Provisional);
+        assert!(rcu.load_snapshot().find_live_node("ADR-H8-U4").is_none());
+
+        // 5. Signer revocation (`revoked_after`) downgrades untouched ADR!
+        write_maint(1, None);
+        let (p_rev, _, _, _) =
+            seed_signed_adr("ADR-H8-U5", "05-revoke.md", "Revoked signer body.\n", "");
+        write_maint(1, Some("2026-11-26T11:00:00Z"));
+        let r5 = sync_markdown_file_readonly_with_audit(
+            &p_rev, "ns-h8", &constitution, &pool, &rcu, &emb, now, Some(&audit_path),
+        )
+        .expect("sync revoked signer");
+        assert!(r5.downgraded_to_provisional);
+        assert_eq!(r5.node.epistemic_status, EpistemicStatus::Provisional);
+        assert!(rcu.load_snapshot().find_live_node("ADR-H8-U5").is_none());
+
+        // Verify `hitl_approvals` recorded `maintainer_veto_sshsig`, `audit_ledger` chain verifies,
+        // and `PHYSICAL_DELETE_FORBIDDEN` remains enforced!
+        {
+            let conn = pool.acquire().expect("conn");
+            let veto_rows: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM hitl_approvals WHERE reviewer_id = 'bob-arch' AND channel = 'maintainer_veto_sshsig'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert!(veto_rows >= 1, "expected maintainer_veto_sshsig approval row");
+            let del_err = conn
+                .execute("DELETE FROM nodes WHERE uid = 'ADR-H8-U3'", [])
+                .expect_err("physical delete must remain forbidden")
+                .to_string();
+            assert!(del_err.contains("PHYSICAL_DELETE_FORBIDDEN"), "{del_err}");
+        }
+        let ledger = AuditLedgerStore::open(&audit_path).expect("open ledger");
+        let verify = ledger.verify_chain().expect("verify");
+        assert!(verify.ok, "audit ledger chain must verify: {verify:?}");
+        assert_eq!(verify.total_entries, 5);
 
         let _ = fs::remove_dir_all(&dir);
     }

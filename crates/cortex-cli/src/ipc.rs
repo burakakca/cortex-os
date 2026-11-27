@@ -1,7 +1,7 @@
 //! Hardened `0600` UDS socket activation, kernel peer UID verification, `HELLO` JSON handshake
 //! framing, cryptographic workspace namespace derivation, and client RPC transport (§5.2 & §5.3, `AC-01.4`).
 
-#![deny(unsafe_op_in_unsafe_fn)]
+#![forbid(unsafe_code)]
 
 pub mod client;
 pub mod peer_process;
@@ -22,7 +22,7 @@ use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 pub const PROTOCOL_VERSION: &str = "3.3.0-FINAL";
-pub const SCHEMA_VERSION: &str = "3.3.0-FINAL";
+pub const SCHEMA_VERSION: &str = cortex_core::CORTEX_SCHEMA_VERSION;
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
 pub const SD_LISTEN_FDS_START: RawFd = 3;
 
@@ -30,8 +30,7 @@ static BINARY_BUILD_HASH: OnceLock<String> = OnceLock::new();
 
 #[inline]
 pub fn current_euid() -> u32 {
-    // SAFETY: POSIX `geteuid(2)` takes no arguments, is thread-safe, and never fails.
-    unsafe { libc::geteuid() }
+    cortex_sys::uid::current_euid()
 }
 
 /// Constant-time byte comparison preventing timing side-channels on `ws_cap_token` and `build_hash`.
@@ -86,6 +85,151 @@ pub fn resolve_client_egress_mode(
         }
         _ => "cloud_llm",
     }
+}
+
+/// Strict loopback HTTP(S) URL validator (`H7`, `H9`, `AX-002`): accepts ONLY `http://` or
+/// `https://` URLs with no userinfo (`@`), no control characters/whitespace, and a strict loopback
+/// host (`localhost`, IPv4 `127.0.0.0/8`, or bracketed IPv6 `[::1]`).
+pub fn is_strict_loopback_http_url(raw_url: &str) -> bool {
+    let trimmed = raw_url.trim();
+    if trimmed.is_empty()
+        || trimmed.bytes().any(|b| b.is_ascii_control() || b.is_ascii_whitespace())
+    {
+        return false;
+    }
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    if authority.is_empty() || authority.contains('@') {
+        return false;
+    }
+    let (host, port_opt) = if let Some(after_open) = authority.strip_prefix('[') {
+        let Some((v6_host, tail)) = after_open.split_once(']') else {
+            return false;
+        };
+        let port_opt = if tail.is_empty() {
+            None
+        } else if let Some(p) = tail.strip_prefix(':') {
+            Some(p)
+        } else {
+            return false;
+        };
+        (v6_host, port_opt)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return false;
+        }
+        (h, Some(p))
+    } else {
+        (authority, None)
+    };
+    if let Some(port_s) = port_opt {
+        let Ok(port) = port_s.parse::<u16>() else {
+            return false;
+        };
+        if port == 0 {
+            return false;
+        }
+    }
+    if host.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    if let Ok(v4) = host.parse::<std::net::Ipv4Addr>() {
+        return v4.is_loopback();
+    }
+    if let Ok(v6) = host.parse::<std::net::Ipv6Addr>() {
+        return v6.is_loopback();
+    }
+    false
+}
+
+/// Verify an owner-only `0600` local-LLM endpoint attestation config file inside an owner-only
+/// `0700` non-symlink parent directory with full ancestor symlink verification (`AX-002`, `H7`).
+/// NEVER trusts `CORTEX_HOME` or any egress override env vars.
+pub fn verify_local_endpoint_from_config_file(config_path: &Path) -> bool {
+    let euid = current_euid();
+    if cortex_core::fs_safe::verify_no_symlink_chain_full(config_path).is_err() {
+        return false;
+    }
+    let Some(parent) = config_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
+        return false;
+    };
+    let Ok(parent_meta) = fs::symlink_metadata(parent) else {
+        return false;
+    };
+    if parent_meta.file_type().is_symlink()
+        || !parent_meta.is_dir()
+        || parent_meta.uid() != euid
+        || (parent_meta.mode() & 0o077) != 0
+    {
+        return false;
+    }
+    let Ok(mut file) = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(config_path)
+    else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if !meta.file_type().is_file()
+        || meta.uid() != euid
+        || (meta.mode() & 0o077) != 0
+        || meta.len() > 16 * 1024
+    {
+        return false;
+    }
+    let mut buf = Vec::new();
+    if (&mut file).take(16 * 1024 + 1).read_to_end(&mut buf).is_err() || buf.len() > 16 * 1024 {
+        return false;
+    }
+    let Ok(val) = serde_json::from_slice::<serde_json::Value>(&buf) else {
+        return false;
+    };
+    if val.get("verified").and_then(serde_json::Value::as_bool) != Some(true) {
+        return false;
+    }
+    let Some(endpoint) = val
+        .get("endpoint")
+        .or_else(|| val.get("url"))
+        .or_else(|| val.get("base_url"))
+        .and_then(serde_json::Value::as_str)
+    else {
+        return false;
+    };
+    is_strict_loopback_http_url(endpoint)
+}
+
+/// Detect a verified loopback/local-LLM endpoint configuration for `workspace_root` without ever
+/// trusting `CORTEX_HOME` or any egress environment variables (`H7`, `AX-002`). Checks ONLY:
+/// 1. `<common_git_dir>/cortex/local_endpoint.json`
+/// 2. `$HOME/.cortex/local_endpoint.json`
+///
+/// Enforces `0700` parent directory + `0600` file + EUID + full `O_NOFOLLOW` ancestor walk.
+pub fn verify_local_endpoint_from_config(workspace_root: &Path) -> bool {
+    if let Ok((_canon_root, token_path)) =
+        cortex_core::ipc_auth::resolve_cortex_git_token_path(workspace_root)
+        && let Some(cortex_git_dir) = token_path.parent()
+    {
+        let ws_cfg = cortex_git_dir.join("local_endpoint.json");
+        if verify_local_endpoint_from_config_file(&ws_cfg) {
+            return true;
+        }
+    }
+    if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
+        let home_cfg = PathBuf::from(home).join(".cortex").join("local_endpoint.json");
+        if verify_local_endpoint_from_config_file(&home_cfg) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Resolve the default UDS socket path (`CORTEX_SOCKET_PATH` -> `$CORTEX_HOME/run/daemon.sock`
@@ -383,6 +527,84 @@ mod tests {
         fs::set_permissions(&token_path, fs::Permissions::from_mode(0o600)).unwrap();
         let err = read_ws_cap_token_file(&token_path).expect_err("must reject invalid UTF-8");
         assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn h7_strict_loopback_url_and_0600_local_endpoint_config_verification() {
+        assert!(is_strict_loopback_http_url("http://127.0.0.1:11434"));
+        assert!(is_strict_loopback_http_url("http://localhost:8080/v1"));
+        assert!(is_strict_loopback_http_url("https://[::1]:8443/api"));
+        assert!(!is_strict_loopback_http_url("https://api.openai.com/v1"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1@evil.com/v1"));
+        assert!(!is_strict_loopback_http_url("ftp://127.0.0.1:21"));
+        assert!(!is_strict_loopback_http_url("http://127.0.0.1:0"));
+
+        let dir = std::env::temp_dir().join(format!("cx-ipc-h7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&dir).unwrap();
+
+        let cfg = dir.join("local_endpoint.json");
+        fs::write(&cfg, r#"{"verified":true,"endpoint":"http://127.0.0.1:11434"}"#).unwrap();
+        // World/group-readable `0644` must fail closed!
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(!verify_local_endpoint_from_config_file(&cfg));
+
+        // Strict `0600` with verified loopback succeeds!
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_local_endpoint_from_config_file(&cfg));
+
+        // Non-loopback URL even with `0600` + `verified: true` MUST fail closed!
+        fs::write(&cfg, r#"{"verified":true,"endpoint":"https://api.anthropic.com"}"#).unwrap();
+        assert!(!verify_local_endpoint_from_config_file(&cfg));
+
+        // `verified: false` fails closed!
+        fs::write(&cfg, r#"{"verified":false,"endpoint":"http://127.0.0.1:11434"}"#).unwrap();
+        assert!(!verify_local_endpoint_from_config_file(&cfg));
+
+        // Symlink to valid `0600` config fails closed (`O_NOFOLLOW`)!
+        fs::write(&cfg, r#"{"verified":true,"endpoint":"http://127.0.0.1:11434"}"#).unwrap();
+        let sym = dir.join("sym_endpoint.json");
+        std::os::unix::fs::symlink(&cfg, &sym).unwrap();
+        assert!(!verify_local_endpoint_from_config_file(&sym));
+
+        // `H7`: Group/world-writable parent directory (`0777`) MUST fail closed!
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(
+            !verify_local_endpoint_from_config_file(&cfg),
+            "H7: world-writable parent dir must fail closed"
+        );
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(verify_local_endpoint_from_config_file(&cfg));
+
+        // `H7`: Symlinked ancestor directory MUST fail closed!
+        let sym_parent = std::env::temp_dir().join(format!("cx-ipc-h7-symp-{}", std::process::id()));
+        let _ = fs::remove_file(&sym_parent);
+        std::os::unix::fs::symlink(&dir, &sym_parent).unwrap();
+        assert!(
+            !verify_local_endpoint_from_config_file(&sym_parent.join("local_endpoint.json")),
+            "H7: symlinked parent directory must fail closed"
+        );
+        let _ = fs::remove_file(&sym_parent);
+
+        // `H7`: Workspace `<common_git_dir>/cortex/local_endpoint.json` (`0700` dir, `0600` file) works cleanly.
+        let ws = dir.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        let git_cortex = ws.join(".git/cortex");
+        fs::DirBuilder::new().recursive(true).mode(0o700).create(&git_cortex).unwrap();
+        let ws_cfg = git_cortex.join("local_endpoint.json");
+        fs::write(&ws_cfg, r#"{"verified":true,"endpoint":"http://127.0.0.1:11434"}"#).unwrap();
+        fs::set_permissions(&ws_cfg, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(verify_local_endpoint_from_config(&ws));
+
         let _ = fs::remove_dir_all(&dir);
     }
 }

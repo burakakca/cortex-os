@@ -6,6 +6,7 @@ mod bootstrap_and_parity;
 mod path_and_suppression;
 mod shell_guard;
 mod stateless_and_stop;
+mod wave1_security_and_isolation;
 
 use std::fs;
 use std::path::{Path, PathBuf};

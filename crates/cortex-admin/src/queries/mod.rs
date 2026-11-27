@@ -6,8 +6,8 @@ mod events;
 
 use events::sqlite_table_exists;
 pub use crate::dto::{
-    AdminFinOpsReport, AdminGovernanceEventItem, AdminNodeItem, AdminOverviewSnapshot,
-    AdminPendingHitlItem, AdminRuleItem, AdminViolationHeatmapRow,
+    AdminEntityRevisionItem, AdminFinOpsReport, AdminGovernanceEventItem, AdminNodeItem,
+    AdminOverviewSnapshot, AdminPendingHitlItem, AdminRuleItem, AdminViolationHeatmapRow,
 };
 use crate::dto::{count_workspace_adrs, list_rules_nofollow};
 use anyhow::Context;
@@ -70,16 +70,8 @@ impl AdminReadStore {
         self.cortex_conn.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    pub fn has_events_db(&self) -> bool {
-        self.events_conn.is_some()
-    }
-
     pub fn workspace_root(&self) -> Option<&Path> {
         self.workspace_root.as_deref()
-    }
-
-    pub fn overview(&self) -> anyhow::Result<AdminOverviewSnapshot> {
-        self.overview_for_namespace(None)
     }
 
     pub fn overview_for_namespace(
@@ -127,11 +119,13 @@ impl AdminReadStore {
             conn.query_row(
                 "SELECT COUNT(*)
                  FROM pending_hitl_mutations m
-                 INNER JOIN nodes n ON n.uid = m.target_uid
+                 INNER JOIN nodes n
+                   ON n.namespace = m.target_namespace
+                  AND n.uid = m.target_uid
                  WHERE m.status = 'PENDING'
-                   AND (n.namespace = ?1
-                        OR (LENGTH(n.namespace) > LENGTH(?1) + 2
-                            AND SUBSTR(n.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))",
+                   AND (m.target_namespace = ?1
+                        OR (LENGTH(m.target_namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(m.target_namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))",
                 params![ns_opt],
                 |r| r.get(0),
             )?
@@ -167,10 +161,6 @@ impl AdminReadStore {
         })
     }
 
-    pub fn list_pending_hitl(&self, limit: usize) -> anyhow::Result<Vec<AdminPendingHitlItem>> {
-        self.list_pending_hitl_for_namespace(None, limit)
-    }
-
     pub fn list_pending_hitl_for_namespace(
         &self,
         namespace: Option<&str>,
@@ -186,11 +176,13 @@ impl AdminReadStore {
                         COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
                         m.requested_action, m.status, m.actor, m.reason, m.created_at
                  FROM pending_hitl_mutations m
-                 INNER JOIN nodes n ON n.uid = m.target_uid
+                 INNER JOIN nodes n
+                   ON n.namespace = m.target_namespace
+                  AND n.uid = m.target_uid
                  WHERE m.status = 'PENDING'
-                   AND (n.namespace = ?1
-                        OR (LENGTH(n.namespace) > LENGTH(?1) + 2
-                            AND SUBSTR(n.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                   AND (m.target_namespace = ?1
+                        OR (LENGTH(m.target_namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(m.target_namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
                  ORDER BY m.created_at DESC, m.mutation_id ASC
                  LIMIT ?2",
             )?
@@ -200,7 +192,9 @@ impl AdminReadStore {
                         COALESCE(n.title, ''), COALESCE(n.reversibility, 'two_way_door'),
                         m.requested_action, m.status, m.actor, m.reason, m.created_at
                  FROM pending_hitl_mutations m
-                 LEFT JOIN nodes n ON n.uid = m.target_uid
+                 LEFT JOIN nodes n
+                   ON n.namespace = m.target_namespace
+                  AND n.uid = m.target_uid
                  WHERE m.status = 'PENDING' AND (?1 IS NULL OR 1 = 1)
                  ORDER BY m.created_at DESC, m.mutation_id ASC
                  LIMIT ?2",
@@ -313,6 +307,129 @@ impl AdminReadStore {
             Some(ws) => list_rules_nofollow(ws, include_local_and_provisional),
             None => Ok(Vec::new()),
         }
+    }
+
+    /// Read archived revision history across both `node_revisions` and `edge_revisions` (`DC-6`),
+    /// enforcing namespace scoping and optional `local_only` body redaction.
+    pub fn list_entity_revisions_for_namespace(
+        &self,
+        namespace: Option<&str>,
+        entity_id: Option<&str>,
+        redact_local_only_body: bool,
+        limit: usize,
+    ) -> anyhow::Result<Vec<AdminEntityRevisionItem>> {
+        let cap = limit.clamp(1, 500);
+        let cap_i64 = cap as i64;
+        let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
+        let id_opt = entity_id.map(str::trim).filter(|s| !s.is_empty());
+        let conn = self.cortex_conn();
+        let mut out = Vec::new();
+
+        if sqlite_table_exists(&conn, "node_revisions")? {
+            let mut stmt = conn.prepare(
+                "SELECT namespace, node_uid, rev_seq, title, body, epistemic_status,
+                        stage_status, sensitivity, valid_from, valid_until, wal_seq,
+                        change_reason, archived_at
+                 FROM node_revisions
+                 WHERE (?1 IS NULL OR namespace = ?1
+                        OR (LENGTH(namespace) > LENGTH(?1) + 2
+                            AND SUBSTR(namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                   AND (?2 IS NULL OR node_uid = ?2)
+                 ORDER BY archived_at DESC, wal_seq DESC, rev_seq DESC
+                 LIMIT ?3",
+            )?;
+            let node_rows = stmt
+                .query_map(params![ns_opt, id_opt, cap_i64], |r| {
+                    let sensitivity: String = r.get(7)?;
+                    let raw_body: String = r.get(4)?;
+                    let body = if redact_local_only_body && sensitivity == "local_only" {
+                        REDACTED_LOCAL_ONLY_BODY.to_string()
+                    } else {
+                        raw_body
+                    };
+                    Ok(AdminEntityRevisionItem {
+                        entity_kind: "node".to_string(),
+                        entity_id: r.get(1)?,
+                        namespace: r.get(0)?,
+                        rev_seq: r.get(2)?,
+                        title_or_relation: r.get(3)?,
+                        body_or_weight: body,
+                        epistemic_status: Some(r.get(5)?),
+                        stage_status: r.get(6)?,
+                        sensitivity: Some(sensitivity),
+                        valid_from: r.get(8)?,
+                        valid_until: r.get(9)?,
+                        wal_seq: r.get(10)?,
+                        change_reason: r.get(11)?,
+                        archived_at: r.get(12)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.extend(node_rows);
+        }
+
+        if sqlite_table_exists(&conn, "edge_revisions")? {
+            let mut stmt = if ns_opt.is_some() {
+                conn.prepare(
+                    "SELECT e.namespace, r.edge_id, r.rev_seq, r.relation, r.weight,
+                            r.stage_status, r.valid_from, r.valid_until, r.wal_seq,
+                            r.change_reason, r.archived_at
+                     FROM edge_revisions r
+                     INNER JOIN edges e ON e.edge_id = r.edge_id
+                     WHERE (e.namespace = ?1
+                            OR (LENGTH(e.namespace) > LENGTH(?1) + 2
+                                AND SUBSTR(e.namespace, 1, LENGTH(?1) + 2) = (?1 || '::')))
+                       AND (?2 IS NULL OR r.edge_id = ?2)
+                     ORDER BY r.archived_at DESC, r.wal_seq DESC, r.rev_seq DESC
+                     LIMIT ?3",
+                )?
+            } else {
+                conn.prepare(
+                    "SELECT COALESCE(e.namespace, ''), r.edge_id, r.rev_seq, r.relation, r.weight,
+                            r.stage_status, r.valid_from, r.valid_until, r.wal_seq,
+                            r.change_reason, r.archived_at
+                     FROM edge_revisions r
+                     LEFT JOIN edges e ON e.edge_id = r.edge_id
+                     WHERE (?1 IS NULL OR 1 = 1)
+                       AND (?2 IS NULL OR r.edge_id = ?2)
+                     ORDER BY r.archived_at DESC, r.wal_seq DESC, r.rev_seq DESC
+                     LIMIT ?3",
+                )?
+            };
+            let edge_rows = stmt
+                .query_map(params![ns_opt, id_opt, cap_i64], |r| {
+                    let weight: f64 = r.get(4)?;
+                    Ok(AdminEntityRevisionItem {
+                        entity_kind: "edge".to_string(),
+                        entity_id: r.get(1)?,
+                        namespace: r.get(0)?,
+                        rev_seq: r.get(2)?,
+                        title_or_relation: r.get(3)?,
+                        body_or_weight: format!("{weight:.3}"),
+                        epistemic_status: None,
+                        stage_status: r.get(5)?,
+                        sensitivity: None,
+                        valid_from: r.get(6)?,
+                        valid_until: r.get(7)?,
+                        wal_seq: r.get(8)?,
+                        change_reason: r.get(9)?,
+                        archived_at: r.get(10)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            out.extend(edge_rows);
+        }
+
+        out.sort_by(|a, b| {
+            b.archived_at
+                .cmp(&a.archived_at)
+                .then_with(|| b.wal_seq.cmp(&a.wal_seq))
+                .then_with(|| a.entity_kind.cmp(&b.entity_kind))
+                .then_with(|| a.entity_id.cmp(&b.entity_id))
+                .then_with(|| b.rev_seq.cmp(&a.rev_seq))
+        });
+        out.truncate(cap);
+        Ok(out)
     }
 }
 

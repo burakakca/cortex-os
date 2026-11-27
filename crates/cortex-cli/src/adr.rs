@@ -999,21 +999,6 @@ pub fn update_adr_supersedes_frontmatter(
     Ok((rendered, true))
 }
 
-/// Idempotently add `superseded_uid` to `supersedes:` in a workspace ADR file via `O_NOFOLLOW`
-/// atomic rename (`DF-08`).
-pub fn add_supersedes_to_adr_file_nofollow(
-    workspace_root: &Path,
-    rel_path: &Path,
-    superseded_uid: &str,
-) -> io::Result<bool> {
-    let raw = read_regular_file_nofollow(workspace_root, rel_path)?;
-    let (updated, changed) = update_adr_supersedes_frontmatter(&raw, superseded_uid)?;
-    if changed {
-        write_regular_file_atomic_nofollow(workspace_root, rel_path, &updated)?;
-    }
-    Ok(changed)
-}
-
 pub(crate) fn collect_staged_md_files(
     workspace_root: &Path,
     cmd_hint: &str,
@@ -1125,26 +1110,6 @@ pub fn veto_adr_file_nofollow(
         uid,
         body_blake3,
     })
-}
-
-/// Sign and attach a domain-separated `cortex-adr-veto-v1` veto to all staged `.md` ADR files
-/// inside `workspace_root` (enforcing the partial-staging guard and re-staging on disk).
-pub fn veto_staged_adr_files(
-    workspace_root: &Path,
-    now_iso: &str,
-    signer: &str,
-    sign_key: &Path,
-    reason: Option<&str>,
-) -> io::Result<AdrStampReport> {
-    let staged_md = collect_staged_md_files(workspace_root, "cortex adr veto --staged")?;
-    let mut items = Vec::with_capacity(staged_md.len());
-    for rel_str in &staged_md {
-        let rel_path = verify_safe_relative_md_path(rel_str)?;
-        let item = veto_adr_file_nofollow(workspace_root, rel_path, now_iso, signer, sign_key, reason)?;
-        git_add_relative_path(workspace_root, rel_str)?;
-        items.push(item);
-    }
-    Ok(AdrStampReport { stamped: items })
 }
 
 #[cfg(test)]

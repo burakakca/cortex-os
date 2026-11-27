@@ -9,6 +9,7 @@ use crate::ipc::{constant_time_eq, current_euid, resolve_default_socket_path};
 use crate::upgrade::backup::{
     BackupManifest, RollbackReport, create_verified_backup, resolve_backup_dir,
     restore_verified_backup, verify_backups_dir_security,
+    verify_policy_lock_for_upgrade_or_resume,
 };
 use crate::upgrade::catalog::{
     CanonicalTemplate, ExtraHistoricalBases, build_workspace_template_catalog,
@@ -34,7 +35,7 @@ use crate::upgrade::{
 use cortex_core::db::migrations::{
     PendingMigrationInfo, apply_pending_migrations, pending_migrations,
 };
-use cortex_core::{is_ci_protected_tamper_path, sha256_hex};
+use cortex_core::{UpgradePolicyLockState, is_ci_protected_tamper_path, sha256_hex};
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -44,6 +45,19 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
 const MAX_MANAGED_READ_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Return `true` iff `rel_path` is a workspace artifact whose digest is sealed by `policy.lock.json`
+/// (`_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex/rules/**/*.{yml,yaml}`,
+/// or `.cortex-pack/**/*.pack`).
+fn is_policy_lock_sealed_path(rel_path: &str) -> bool {
+    let norm = rel_path.trim().replace('\\', "/");
+    let trimmed = norm.trim_start_matches("./");
+    trimmed == "_genesis/constitution.yaml"
+        || trimmed == "_genesis/maintainers.toml"
+        || (trimmed.starts_with(".cortex/rules/")
+            && (trimmed.ends_with(".yml") || trimmed.ends_with(".yaml")))
+        || (trimmed.starts_with(".cortex-pack/") && trimmed.ends_with(".pack"))
+}
 
 /// Classification of every workspace item evaluated by `cortex upgrade --dry-run` (`ADR-0001`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -654,17 +668,36 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
         }
     }
 
-    // Inspect legacy `policy.lock.json` v1.0 -> v1.1 upgrade (`ADR-0003`, strictly read-only).
-    if cortex_core::verify_legacy_v1_policy_lock_for_upgrade(&opts.workspace)
-        .map_err(UpgradeError::PolicyTamper)?
-        .is_some()
-    {
-        entries.push(PlanEntry {
-            path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
-            classification: UpgradeClass::AdditiveSchemaMigration,
-            detail: "legacy policy.lock.json schema_version 1.0 -> 1.1 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)".to_string(),
-            mode: None,
-        });
+    // Inspect `policy.lock.json` (both legacy v1.0 -> v1.1 upgrade, v1.1 re-seal when Step 4
+    // updates any lock-sealed artifact, and crash-resume between Step 4 and Step 4b (`H10`)).
+    let (lock_state_opt, needs_resume_reseal) =
+        verify_policy_lock_for_upgrade_or_resume(&opts.workspace, &opts.cortex_home)
+            .map_err(UpgradeError::PolicyTamper)?;
+    match lock_state_opt {
+        Some(UpgradePolicyLockState::LegacyV1(_)) => {
+            entries.push(PlanEntry {
+                path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
+                classification: UpgradeClass::AdditiveSchemaMigration,
+                detail: "legacy policy.lock.json schema_version 1.0 -> 1.1 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)".to_string(),
+                mode: None,
+            });
+        }
+        Some(UpgradePolicyLockState::CurrentV1_1(_)) => {
+            let will_modify_sealed = needs_resume_reseal
+                || entries.iter().any(|e| {
+                    e.classification == UpgradeClass::SafeTemplateUpdate
+                        && is_policy_lock_sealed_path(&e.path)
+                });
+            if will_modify_sealed {
+                entries.push(PlanEntry {
+                    path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
+                    classification: UpgradeClass::AdditiveSchemaMigration,
+                    detail: "policy.lock.json v1.1 re-seal after managed policy artifact update (effective_controls and hierarchy preserved monotonically)".to_string(),
+                    mode: None,
+                });
+            }
+        }
+        None => {}
     }
 
     // Inspect pending additive SQLite migrations (strictly read-only).
@@ -840,7 +873,8 @@ pub fn apply_upgrade_verified(
             // Step (1): Verified atomic backup out-of-tree under
             // `<cortex_home>/upgrades/<ws_stem>/backups/<from>-to-<to>-<ts>/` (`0700`).
             let mut managed_paths: Vec<String> = catalog.keys().cloned().collect();
-            if opts.workspace.join(cortex_core::POLICY_LOCK_FILENAME).exists() {
+            if fs::symlink_metadata(opts.workspace.join(cortex_core::POLICY_LOCK_FILENAME)).is_ok()
+            {
                 managed_paths.push(cortex_core::POLICY_LOCK_FILENAME.to_string());
             }
             let mut db_sources: Vec<(&str, PathBuf)> = Vec::new();
@@ -1119,10 +1153,8 @@ pub fn apply_upgrade_verified(
     save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed saving staged journal: {e}")))?;
 
-    // Verify legacy `policy.lock.json` v1.0 BEFORE Step (4) modifies `_genesis/constitution.yaml`
-    // so key-managed constitution upgrades never falsely trigger a v1.0 drift error in Step (4b).
-    let legacy_policy_lock =
-        cortex_core::verify_legacy_v1_policy_lock_for_upgrade(&opts.workspace)
+    let (pre_upgrade_policy_lock, resumed_pre_4b_lock) =
+        verify_policy_lock_for_upgrade_or_resume(&opts.workspace, &opts.cortex_home)
             .map_err(UpgradeError::PolicyTamper)?;
 
     // Step (4): Atomic rename of staged files into workspace targets (`O_NOFOLLOW`).
@@ -1139,16 +1171,51 @@ pub fn apply_upgrade_verified(
             .insert(sw.rel_path.clone(), sw.target_sha256.clone());
         updated_files.push(sw.rel_path.clone());
     }
-    // Step (4b): Non-destructive `policy.lock.json` v1.0 -> v1.1 upgrade (`ADR-0003`), preserving
-    // verified `effective_controls` and `hierarchy` verbatim after backing up the original v1.0 file.
-    if let Some(legacy_lock) = legacy_policy_lock {
-        let upgraded_lock = cortex_core::compute_policy_lock(
+    // Step (4b): Non-destructive `policy.lock.json` upgrade/re-seal (`H10`, `ADR-0003`):
+    let modified_lock_sealed_artifact = resumed_pre_4b_lock
+        || updated_files
+            .iter()
+            .any(|rel| is_policy_lock_sealed_path(rel));
+    let lock_to_reseal = match pre_upgrade_policy_lock {
+        Some(UpgradePolicyLockState::LegacyV1(lock)) => Some(lock),
+        Some(UpgradePolicyLockState::CurrentV1_1(lock)) if modified_lock_sealed_artifact => {
+            Some(lock)
+        }
+        Some(UpgradePolicyLockState::CurrentV1_1(_)) | None => None,
+    };
+    if let Some(existing_lock) = lock_to_reseal {
+        if resumed_pre_4b_lock || updated_files.iter().any(|p| p == "_genesis/constitution.yaml") {
+            let (merged_const, _) = cortex_core::Constitution::load_from_workspace(&opts.workspace)
+                .map_err(|e| {
+                    UpgradeError::PolicyTamper(format!(
+                        "POLICY_TAMPER_DETECTED: failed reloading merged `_genesis/constitution.yaml`: {e}"
+                    ))
+                })?;
+            let axiom_violations = cortex_core::check_required_axioms(
+                &existing_lock.effective_controls,
+                &merged_const,
+            );
+            if !axiom_violations.is_empty() {
+                return Err(UpgradeError::PolicyTamper(format!(
+                    "POLICY_TAMPER_DETECTED: merged constitution violates locked required axioms: {}",
+                    axiom_violations.join("; ")
+                )));
+            }
+        }
+        let preserved_controls = cortex_core::merge_policy_ratchet(
+            &existing_lock.effective_controls,
+            &existing_lock.effective_controls,
+        )
+        .map_err(|v| {
+            UpgradeError::PolicyTamper(format!("POLICY_RATCHET_VIOLATION: {}", v.join("; ")))
+        })?;
+        let resealed_lock = cortex_core::compute_policy_lock(
             &opts.workspace,
-            &legacy_lock.effective_controls,
-            &legacy_lock.hierarchy,
+            &preserved_controls,
+            &existing_lock.hierarchy,
         )
         .map_err(UpgradeError::PolicyTamper)?;
-        cortex_core::write_policy_lock_nofollow(&opts.workspace, &upgraded_lock)
+        cortex_core::write_policy_lock_nofollow(&opts.workspace, &resealed_lock)
             .map_err(|e| UpgradeError::UsageOrIo(format!("failed upgrading policy.lock.json: {e}")))?;
         let lock_bytes = read_regular_bytes_nofollow(
             &opts.workspace.join(cortex_core::POLICY_LOCK_FILENAME),
@@ -1689,6 +1756,389 @@ mod tests {
         .unwrap();
         let err = plan_upgrade(&opts).expect_err("tampered v1.0 lock must fail closed");
         assert!(matches!(err, UpgradeError::PolicyTamper(_)));
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h10_v1_1_policy_lock_reseals_on_constitution_merge_passes_doc13_and_rolls_back_byte_identically() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-upgrade-h10-v11-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let ch = root.join("ch");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(ws.join(".cortex")).unwrap();
+        fs::create_dir_all(ws.join(".cortex-pack")).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let mut constitution =
+            build_constitution_from_template(PolicyTemplateKind::Strict, Some("team/payments"));
+        constitution.axioms.push(cortex_core::ConstitutionAxiom {
+            id: "AX-CUSTOM-99".to_string(),
+            statement: "Never relax cryptographic sealing during workspace upgrades.".to_string(),
+            reversibility: cortex_core::Reversibility::OneWayDoor,
+            weight: 0.99,
+            review_horizon_days: 90,
+        });
+        constitution.write_to_workspace_nofollow(&ws).unwrap();
+        let pre_constitution_bytes = fs::read(ws.join("_genesis/constitution.yaml")).unwrap();
+
+        // Seed valid maintainers.toml + .cortex-pack so DOC-13 validates everything end-to-end.
+        fs::write(
+            ws.join("_genesis/maintainers.toml"),
+            "version = \"1\"\nquorum_one_way_door = 2\nquorum_two_way_door = 1\n",
+        )
+        .unwrap();
+        fs::write(ws.join(".cortex-pack/custom.pack"), "{\"id\":\"custom\"}\n").unwrap();
+
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        let hierarchy = vec!["org:balanced".to_string(), "repo:strict".to_string()];
+        let initial_lock = cortex_core::compute_policy_lock(&ws, &controls, &hierarchy)
+            .expect("compute initial v1.1 lock");
+        cortex_core::write_policy_lock_nofollow(&ws, &initial_lock)
+            .expect("write initial v1.1 lock");
+        let pre_lock_bytes = fs::read(ws.join(cortex_core::POLICY_LOCK_FILENAME)).unwrap();
+        let pre_constitution_blake3 = initial_lock.constitution_blake3.clone();
+
+        // Seed `.cortex/managed.lock.json` at v3.7.0 tracking `_genesis/constitution.yaml` & `AGENTS.md`.
+        let tpl_old = b"agents-v1\n";
+        let tpl_new = b"agents-v2\n";
+        fs::write(ws.join("AGENTS.md"), tpl_old).unwrap();
+        let mut manifest = ManagedLockManifest::new("3.7.0");
+        manifest.entries.insert(
+            "AGENTS.md".to_string(),
+            ManagedEntry {
+                managed_version: "3.7.0".to_string(),
+                template_hash: sha256_hex(tpl_old),
+                mode: ManagedMode::FullTemplate,
+            },
+        );
+        manifest.entries.insert(
+            "_genesis/constitution.yaml".to_string(),
+            ManagedEntry {
+                managed_version: "3.7.0".to_string(),
+                template_hash: constitution_managed_keys_hash(
+                    &String::from_utf8_lossy(&pre_constitution_bytes),
+                )
+                .unwrap(),
+                mode: ManagedMode::KeyManagedConstitution,
+            },
+        );
+        write_manifest_nofollow(&ws, &manifest).unwrap();
+
+        // Target catalog bumps `_genesis/constitution.yaml` schema `version` to `"3.4"` and adds a new key.
+        let target_constitution = "\
+version: \"3.4\"
+identity:
+  profile: \"Default\"
+  primary_language: \"en\"
+  preserve_english_terms: true
+schema_feature_flag: \"enabled\"
+axioms: []
+";
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            "AGENTS.md".to_string(),
+            CanonicalTemplate {
+                rel_path: "AGENTS.md".to_string(),
+                mode: ManagedMode::FullTemplate,
+                file_mode: 0o644,
+                content: tpl_new.to_vec(),
+                template_hash: sha256_hex(tpl_new),
+            },
+        );
+        catalog.insert(
+            "_genesis/constitution.yaml".to_string(),
+            CanonicalTemplate {
+                rel_path: "_genesis/constitution.yaml".to_string(),
+                mode: ManagedMode::KeyManagedConstitution,
+                file_mode: 0o644,
+                content: target_constitution.as_bytes().to_vec(),
+                template_hash: constitution_managed_keys_hash(target_constitution).unwrap(),
+            },
+        );
+
+        let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+        opts.skip_db = true;
+        opts.target_version_override = Some("3.8.0".to_string());
+        opts.catalog_override = Some(catalog);
+        opts.socket_override = Some(root.join("missing.sock"));
+
+        // 1. `plan_upgrade` classifies `_genesis/constitution.yaml` as SafeTemplateUpdate AND
+        //    `policy.lock.json` as AdditiveSchemaMigration (v1.1 re-seal).
+        let plan = plan_upgrade(&opts).expect("plan v1.1 constitution upgrade");
+        assert!(plan.entries.iter().any(|e| {
+            e.path == "_genesis/constitution.yaml"
+                && e.classification == UpgradeClass::SafeTemplateUpdate
+        }));
+        assert!(plan.entries.iter().any(|e| {
+            e.path == cortex_core::POLICY_LOCK_FILENAME
+                && e.classification == UpgradeClass::AdditiveSchemaMigration
+        }));
+
+        // 2. `apply_upgrade_verified` merges constitution preserving user axioms, backs up pre-upgrade
+        //    `policy.lock.json` out-of-tree, and re-seals `policy.lock.json` as v1.1 monotonically.
+        let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("unit-test"))
+            .expect("apply v1.1 upgrade");
+        assert!(report.updated_files.iter().any(|p| p == "_genesis/constitution.yaml"));
+        assert!(
+            report
+                .updated_files
+                .iter()
+                .any(|p| p == cortex_core::POLICY_LOCK_FILENAME)
+        );
+        assert!(
+            report
+                .modified_protected_paths
+                .iter()
+                .any(|p| p == cortex_core::POLICY_LOCK_FILENAME)
+        );
+        assert!(report.git_commit_guidance.contains(cortex_core::POLICY_LOCK_FILENAME));
+        assert!(report.backup_dir.join("files").join(cortex_core::POLICY_LOCK_FILENAME).is_file());
+        assert!(report.backup_dir.join("files/_genesis/constitution.yaml").is_file());
+
+        let merged_const_raw = fs::read_to_string(ws.join("_genesis/constitution.yaml")).unwrap();
+        assert!(merged_const_raw.contains("3.4"));
+        assert!(merged_const_raw.contains("schema_feature_flag"));
+        assert!(merged_const_raw.contains("AX-CUSTOM-99"));
+        assert!(merged_const_raw.contains("team/payments"));
+
+        let journal = load_journal_nofollow(&ws, &ch)
+            .expect("load journal")
+            .expect("journal exists");
+        assert!(journal.applied_files.contains_key(cortex_core::POLICY_LOCK_FILENAME));
+
+        // 3. `verify_policy_lock_nofollow` and `DOC-13` BOTH PASS with preserved controls & new digest!
+        let resealed = verify_policy_lock_nofollow(&ws)
+            .expect("verify resealed v1.1 policy.lock.json")
+            .expect("lock present");
+        assert_eq!(resealed.schema_version, "1.1");
+        assert_eq!(resealed.effective_controls, controls);
+        assert_eq!(resealed.hierarchy, hierarchy);
+        assert_ne!(resealed.constitution_blake3, pre_constitution_blake3);
+        assert_eq!(resealed.maintainers_blake3, initial_lock.maintainers_blake3);
+        assert_eq!(resealed.packs_blake3, initial_lock.packs_blake3);
+
+        let doc_report = crate::doctor::execute_doctor_checks(&crate::doctor::DoctorOptions {
+            workspace: ws.clone(),
+            cortex_home: ch.clone(),
+            socket_override: Some(root.join("missing.sock")),
+            heavy_inits: 0,
+        });
+        let doc13 = doc_report
+            .checks
+            .iter()
+            .find(|c| c.id == "DOC-13")
+            .expect("DOC-13 check present");
+        assert_eq!(doc13.status, "ok", "DOC-13 failed after v1.1 reseal: {doc13:?}");
+
+        // 4. Re-planning after upgrade emits NO policy.lock.json migration entry.
+        let post_plan = plan_upgrade(&opts).expect("post-upgrade plan");
+        assert!(
+            !post_plan
+                .entries
+                .iter()
+                .any(|e| e.path == cortex_core::POLICY_LOCK_FILENAME)
+        );
+
+        // 5. `--rollback` restores BYTE-IDENTICAL pre-upgrade `_genesis/constitution.yaml` & `policy.lock.json`.
+        let rb = rollback_upgrade_verified(
+            &opts,
+            Some(&report.backup_id),
+            HumanApproval::verified_tty("unit-test"),
+        )
+        .expect("rollback v1.1 upgrade");
+        assert!(rb.restored_files.iter().any(|p| p == "_genesis/constitution.yaml"));
+        assert!(
+            rb.restored_files
+                .iter()
+                .any(|p| p == cortex_core::POLICY_LOCK_FILENAME)
+        );
+        assert_eq!(
+            fs::read(ws.join("_genesis/constitution.yaml")).unwrap(),
+            pre_constitution_bytes
+        );
+        assert_eq!(
+            fs::read(ws.join(cortex_core::POLICY_LOCK_FILENAME)).unwrap(),
+            pre_lock_bytes
+        );
+        let rolled_back_lock = verify_policy_lock_nofollow(&ws)
+            .expect("verify rolled-back v1.1 policy.lock.json")
+            .expect("lock present");
+        assert_eq!(rolled_back_lock, initial_lock);
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn h10_v1_1_policy_lock_untouched_when_only_non_sealed_template_updates() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-upgrade-h10-noop-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let ch = root.join("ch");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let constitution =
+            build_constitution_from_template(PolicyTemplateKind::Balanced, Some("team/core"));
+        constitution.write_to_workspace_nofollow(&ws).unwrap();
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = cortex_core::compute_policy_lock(&ws, &controls, &["repo:balanced".to_string()])
+            .unwrap();
+        cortex_core::write_policy_lock_nofollow(&ws, &lock).unwrap();
+        let pre_lock_bytes = fs::read(ws.join(cortex_core::POLICY_LOCK_FILENAME)).unwrap();
+
+        let tpl_old = b"agents-old\n";
+        let tpl_new = b"agents-new\n";
+        fs::write(ws.join("AGENTS.md"), tpl_old).unwrap();
+        let mut manifest = ManagedLockManifest::new("3.7.0");
+        manifest.entries.insert(
+            "AGENTS.md".to_string(),
+            ManagedEntry {
+                managed_version: "3.7.0".to_string(),
+                template_hash: sha256_hex(tpl_old),
+                mode: ManagedMode::FullTemplate,
+            },
+        );
+        write_manifest_nofollow(&ws, &manifest).unwrap();
+
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            "AGENTS.md".to_string(),
+            CanonicalTemplate {
+                rel_path: "AGENTS.md".to_string(),
+                mode: ManagedMode::FullTemplate,
+                file_mode: 0o644,
+                content: tpl_new.to_vec(),
+                template_hash: sha256_hex(tpl_new),
+            },
+        );
+
+        let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+        opts.skip_db = true;
+        opts.target_version_override = Some("3.7.1".to_string());
+        opts.catalog_override = Some(catalog);
+        opts.socket_override = Some(root.join("missing.sock"));
+
+        let plan = plan_upgrade(&opts).expect("plan non-sealed update");
+        assert!(
+            !plan
+                .entries
+                .iter()
+                .any(|e| e.path == cortex_core::POLICY_LOCK_FILENAME)
+        );
+        let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("unit-test"))
+            .expect("apply non-sealed update");
+        assert!(
+            !report
+                .updated_files
+                .iter()
+                .any(|p| p == cortex_core::POLICY_LOCK_FILENAME)
+        );
+        assert_eq!(
+            fs::read(ws.join(cortex_core::POLICY_LOCK_FILENAME)).unwrap(),
+            pre_lock_bytes
+        );
+        assert!(verify_policy_lock_nofollow(&ws).unwrap().is_some());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn wave6_h10_crash_resume_between_step4_and_step4b_reseals_policy_lock() {
+        use cortex_core::{
+            PolicyControls, PolicyTemplateKind, build_constitution_from_template,
+            compute_policy_lock, verify_policy_lock_nofollow, write_policy_lock_nofollow,
+        };
+
+        let root = std::env::temp_dir().join(format!("cx-upg-h10-resume-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        let ch = root.join("cortex_home");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+        fs::create_dir_all(ws.join(".cortex")).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let old_const = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("h10"));
+        old_const.write_to_workspace_nofollow(&ws).unwrap();
+        let old_const_yaml = fs::read_to_string(ws.join("_genesis/constitution.yaml")).unwrap();
+        let lock = compute_policy_lock(
+            &ws,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &[],
+        )
+        .unwrap();
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        let mut new_const = old_const.clone();
+        new_const.version = "3.8".to_string();
+        let new_const_yaml = new_const.to_yaml_string();
+
+        let mut manifest = ManagedLockManifest::new("3.7.0");
+        manifest.entries.insert(
+            "_genesis/constitution.yaml".to_string(),
+            ManagedEntry {
+                managed_version: "3.7.0".to_string(),
+                template_hash: constitution_managed_keys_hash(&old_const_yaml).unwrap(),
+                mode: ManagedMode::KeyManagedConstitution,
+            },
+        );
+        write_manifest_nofollow(&ws, &manifest).unwrap();
+
+        let mut catalog = BTreeMap::new();
+        catalog.insert(
+            "_genesis/constitution.yaml".to_string(),
+            CanonicalTemplate {
+                rel_path: "_genesis/constitution.yaml".to_string(),
+                mode: ManagedMode::KeyManagedConstitution,
+                file_mode: 0o644,
+                content: new_const_yaml.as_bytes().to_vec(),
+                template_hash: constitution_managed_keys_hash(&new_const_yaml).unwrap(),
+            },
+        );
+
+        let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+        opts.skip_db = true;
+        opts.target_version_override = Some("3.8.0".to_string());
+        opts.catalog_override = Some(catalog);
+        opts.socket_override = Some(root.join("missing.sock"));
+
+        // Simulate Step (1)-(2) backup + Staged journal, then Step (4) writing new constitution
+        // followed by a crash BEFORE Step (4b) re-seals `policy.lock.json`!
+        let plan_before = plan_upgrade(&opts).expect("plan pre-crash");
+        let managed = vec![
+            "_genesis/constitution.yaml".to_string(),
+            cortex_core::POLICY_LOCK_FILENAME.to_string(),
+        ];
+        let (_bdir, bman) =
+            create_verified_backup(&ws, &ch, &plan_before.from_version, &plan_before.to_version, &managed, &[])
+                .expect("backup");
+        let mut j = UpgradeJournal::new(
+            &plan_before.from_version,
+            &plan_before.to_version,
+            &plan_before.manifest_hash,
+            &bman.backup_id,
+        );
+        j.transition(JournalState::Staged);
+        save_journal_nofollow(&ws, &ch, &j).expect("save staged journal");
+
+        // Crash site: constitution updated on disk, policy.lock.json still has pre-Step-4 digest!
+        fs::write(ws.join("_genesis/constitution.yaml"), &new_const_yaml).unwrap();
+        assert!(
+            verify_policy_lock_nofollow(&ws).is_err(),
+            "sanity: pre-Step-4b lock is drifted against updated constitution"
+        );
+
+        // Resume MUST succeed cleanly and re-seal `policy.lock.json`!
+        let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("resume-test"))
+            .expect("H10 crash-resume between Step 4 and Step 4b must succeed");
+        assert!(report.resumed_from_journal);
+        assert!(
+            verify_policy_lock_nofollow(&ws).unwrap().is_some(),
+            "policy.lock.json must be cleanly re-sealed after crash-resume"
+        );
 
         let _ = fs::remove_dir_all(&root);
     }

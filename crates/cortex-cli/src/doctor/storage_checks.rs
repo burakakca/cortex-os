@@ -38,6 +38,17 @@ fn scan_readonly_dir_bytes(dir: &Path, depth: usize) -> u64 {
     sum
 }
 
+const MIN_SUPPORTED_NODE_MAJOR: u32 = 18;
+
+fn parse_node_major_version(version_str: &str) -> Option<u32> {
+    version_str
+        .trim()
+        .trim_start_matches('v')
+        .split('.')
+        .next()
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
 pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     opts: &DoctorOptions,
     euid: u32,
@@ -50,7 +61,7 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
         }
     };
 
-    // --- DOC-05: SCIP cache, Node >= 16, & toolchain SHA-256 ---
+    // --- DOC-05: SCIP cache, Node >= 18 LTS, & toolchain SHA-256 ---
     let mut doc05_ok = true;
     let mut doc05_parts = Vec::new();
     let mut doc05_rem = None;
@@ -95,15 +106,12 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     if let Ok(nout) = Command::new("node").arg("--version").output() {
         if nout.status.success() {
             let nv = String::from_utf8_lossy(&nout.stdout).trim().to_string();
-            if let Some(maj) = nv
-                .trim_start_matches('v')
-                .split('.')
-                .next()
-                .and_then(|s| s.parse::<u32>().ok())
-            {
-                if maj < 16 {
+            if let Some(maj) = parse_node_major_version(&nv) {
+                if maj < MIN_SUPPORTED_NODE_MAJOR {
                     doc05_ok = false;
-                    let msg = format!("DOC-05 failed: node {nv} < v16 minimum");
+                    let msg = format!(
+                        "DOC-05 failed: node {nv} < v{MIN_SUPPORTED_NODE_MAJOR} LTS minimum"
+                    );
                     doc05_parts.push(msg.clone());
                     doc05_rem = Some("Upgrade Node.js to >= 18 LTS".to_string());
                     record(CanonicalExitCode::ShallowRepoOrUsage, msg);
@@ -240,4 +248,29 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
         detail: doc06_parts.join("; "),
         remediation: doc06_rem,
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m15_doc05_enforces_nodejs_18_lts_minimum() {
+        assert_eq!(MIN_SUPPORTED_NODE_MAJOR, 18);
+        for old in ["v14.21.3", "v16.20.2", "v17.9.1"] {
+            let maj = parse_node_major_version(old).expect("parse old node version");
+            assert!(
+                maj < MIN_SUPPORTED_NODE_MAJOR,
+                "Node {old} must fail DOC-05 (< 18 LTS)"
+            );
+        }
+        for supported in ["v18.0.0", "v20.11.1", "v22.12.0", "v26.13.1"] {
+            let maj = parse_node_major_version(supported).expect("parse supported node version");
+            assert!(
+                maj >= MIN_SUPPORTED_NODE_MAJOR,
+                "Node {supported} must pass DOC-05 (>= 18 LTS)"
+            );
+        }
+        assert_eq!(parse_node_major_version("invalid"), None);
+    }
 }

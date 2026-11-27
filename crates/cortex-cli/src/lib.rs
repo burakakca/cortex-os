@@ -4,14 +4,7 @@
 //! JSON-RPC 2.0 Exocortex bridge, Antigravity `hook-agy` lifecycle hooks, 12-dilemma
 //! `calibrate`, `bootstrap` (`DOC-08`), `adr stamp --staged`, and Sprint 2 `eval`.
 
-#![deny(unsafe_op_in_unsafe_fn)]
-
-use anyhow as _;
-use arc_swap as _;
-use ast_grep_config as _;
-use ast_grep_core as _;
-use rusqlite as _;
-use serde_yaml as _;
+#![forbid(unsafe_code)]
 
 pub mod adr;
 pub mod bootstrap;
@@ -32,6 +25,7 @@ pub mod hook_gemini;
 pub mod ipc;
 pub mod mcp_prompts;
 pub mod mcp_stdio;
+pub mod neural_embed;
 pub mod orchestrate;
 pub mod relay;
 pub mod rule_synth_gate;
@@ -126,9 +120,9 @@ mod tests {
             Some(pkg_ver)
         );
 
-        // Axis 2: Decoupled storage & UDS wire schema contract (`3.3.0-FINAL`)
-        assert_eq!(CORTEX_SCHEMA_VERSION, "3.3.0-FINAL");
+        // Axis 2: Decoupled storage (`3.4.0-FINAL`, Migration v4) & UDS wire protocol (`3.3.0-FINAL`)
+        assert_eq!(CORTEX_SCHEMA_VERSION, "3.4.0-FINAL");
         assert_eq!(PROTOCOL_VERSION, "3.3.0-FINAL");
-        assert_eq!(SCHEMA_VERSION, "3.3.0-FINAL");
+        assert_eq!(SCHEMA_VERSION, "3.4.0-FINAL");
     }
 }

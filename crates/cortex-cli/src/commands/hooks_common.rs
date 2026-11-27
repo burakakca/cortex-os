@@ -17,9 +17,24 @@ use crate::hook_agy::{
     snapshot_working_tree_tier1_violation_details_with_session,
 };
 use crate::ipc::{
-    resolve_client_egress_mode, resolve_default_socket_path, ClientConnectOptions,
-    HookConnectError, IpcClient,
+    resolve_client_egress_mode, resolve_default_socket_path, verify_local_endpoint_from_config,
+    ClientConnectOptions, HookConnectError, IpcClient,
 };
+
+/// Clean fail-closed notice emitted (`EXIT 0`) when `policy.lock.json` mandates
+/// `egress_mode = "strictly_local"` on an unverified cloud LLM host harness (`H7`).
+pub const STRICTLY_LOCAL_CLOUD_SUPPRESSED_NOTICE: &str =
+    "strictly_local: cloud egress suppressed; local governance guards remain active";
+
+/// Build a fail-closed CSPRNG-delimited notice envelope with zero `local_only` or private context
+/// when `egress_mode = "strictly_local"` suppresses cloud recall (`H7`).
+pub fn build_strictly_local_suppressed_notice_xml() -> String {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| "00000000000000000000000000000000".to_string());
+    format!(
+        "<cortex_context_{nonce}>\n<policy_notice mode=\"strictly_local\" egress=\"suppressed\">{STRICTLY_LOCAL_CLOUD_SUPPRESSED_NOTICE}</policy_notice>\n</cortex_context_{nonce}>"
+    )
+}
 use crate::runtime_init::{build_tokio_runtime, CommandInitPolicy, SubcommandLazyResource};
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
 use cortex_core::DEFAULT_HOOK_TOKEN_BUDGET;
@@ -318,6 +333,29 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
     if query.is_empty() {
         return None;
     }
+
+    // `H7`: Enforce `egress_mode = "strictly_local"` cleanly across all 6 harnesses.
+    // Detect verified loopback local-LLM endpoint via `0600` config only (never unverified env
+    // vars per `AX-002`). On an unverified cloud host, fail closed with an `EXIT 0` notice
+    // envelope and ZERO `local_only` or private workspace context leaked!
+    let local_endpoint_verified = verify_local_endpoint_from_config(effective_ws);
+    let locked_strictly_local = match cortex_core::verify_policy_lock_nofollow(effective_ws) {
+        Ok(Some(lock)) => lock
+            .effective_controls
+            .egress_mode
+            .trim()
+            .eq_ignore_ascii_case("strictly_local"),
+        Ok(None) => false,
+        Err(tamper_msg) => {
+            return Some(
+                crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(&tamper_msg),
+            );
+        }
+    };
+    if locked_strictly_local && !local_endpoint_verified {
+        return Some(build_strictly_local_suppressed_notice_xml());
+    }
+
     let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
     if fs::symlink_metadata(&socket_path).is_err() {
         return resolve_stateless_offline_fallback(
@@ -331,11 +369,21 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
         return None;
     };
     let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+    let requested_egress = if local_endpoint_verified
+        && (locked_strictly_local
+            || env_egress
+                .as_deref()
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("strictly_local")))
+    {
+        "strictly_local"
+    } else {
+        resolve_client_egress_mode(env_egress.as_deref(), local_endpoint_verified)
+    };
     let opts = ClientConnectOptions {
         socket_path,
         workspace_dir: effective_ws.to_path_buf(),
-        requested_egress_mode: Some(resolve_client_egress_mode(env_egress.as_deref(), false).to_string()),
-        local_endpoint_verified: false,
+        requested_egress_mode: Some(requested_egress.to_string()),
+        local_endpoint_verified,
         origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
         timeout: Duration::from_millis(500),
     };
@@ -376,7 +424,17 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
             session_id.as_deref(),
             compaction_epoch.as_deref(),
         ),
-        Ok(Ok(Err(_))) | Ok(Err(HookConnectError::AuthOrProtocol(_))) | Err(_) => None,
+        Ok(Err(HookConnectError::AuthOrProtocol(ref err))) => {
+            let msg = err.to_string();
+            if msg.contains("POLICY_EGRESS_DENIED") {
+                Some(build_strictly_local_suppressed_notice_xml())
+            } else if msg.contains("POLICY_TAMPER_DETECTED") {
+                Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(&msg))
+            } else {
+                None
+            }
+        }
+        Ok(Ok(Err(_))) | Err(_) => None,
     }
 }
 
@@ -413,7 +471,7 @@ pub(super) fn emit_pre_tool_decision<T: Serialize>(
     fallback_json: &str,
     eval: impl FnOnce(&Value, Option<&Path>, Option<&Path>) -> T,
 ) -> ExitCode {
-    debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+    debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
     let payload = read_stdin_json_value();
     let decision = eval(&payload, None, resolve_home_dir_opt().as_deref());
     println!("{}", serde_json::to_string(&decision).unwrap_or_else(|_| fallback_json.to_string()));
@@ -429,7 +487,7 @@ pub(super) fn run_pre_invocation_flow(
     format_out: impl FnOnce(Option<&str>) -> String,
 ) -> ExitCode {
     if expect_stateless {
-        debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroModel);
+        debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
     }
     let payload = read_stdin_json_value();
     let compaction_epoch = extract_hook_compaction_epoch(&payload);
@@ -584,5 +642,78 @@ mod tests {
             code_db_latency_us: 0,
         };
         assert!(extract_non_empty_recall_xml(empty).is_none());
+    }
+
+    #[test]
+    fn h7_strictly_local_suppresses_cloud_egress_cleanly_without_leaking_context() {
+        use cortex_core::{
+            build_constitution_from_template, compute_policy_lock, write_policy_lock_nofollow,
+            PolicyControls, PolicyTemplateKind,
+        };
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = std::env::temp_dir().join(format!("cx-hooks-h7-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&dir)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        let mut c = build_constitution_from_template(PolicyTemplateKind::Strict, Some("h7"));
+        c.axioms[0].statement = "TOP_SECRET_LOCAL_ONLY_AXIOM_BODY".to_string();
+        c.write_to_workspace_nofollow(&dir).unwrap();
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        controls.egress_mode = "strictly_local".to_string();
+        let lock = compute_policy_lock(&dir, &controls, &[]).expect("compute lock");
+        write_policy_lock_nofollow(&dir, &lock).unwrap();
+
+        let missing_sock = dir.join("no-daemon.sock");
+        // 1. Unverified cloud host under `strictly_local`: returns clean notice envelope with ZERO secret leak!
+        let suppressed = fetch_hook_recall_xml_with_epoch_and_paths(
+            &dir,
+            "TOP_SECRET_LOCAL_ONLY_AXIOM_BODY",
+            None,
+            None,
+            Vec::new(),
+            Some(missing_sock.clone()),
+        )
+        .expect("must emit clean strictly_local notice envelope");
+        assert!(
+            suppressed.contains(STRICTLY_LOCAL_CLOUD_SUPPRESSED_NOTICE),
+            "expected suppressed notice, got: {suppressed}"
+        );
+        assert!(
+            !suppressed.contains("TOP_SECRET_LOCAL_ONLY_AXIOM_BODY"),
+            "must NOT leak workspace axioms/private context when cloud egress is suppressed"
+        );
+
+        // 2. Verified `0600` loopback local_endpoint.json inside `.git/cortex/` allows local recall!
+        let git_cortex = dir.join(".git/cortex");
+        fs::create_dir_all(&git_cortex).unwrap();
+        fs::set_permissions(&git_cortex, fs::Permissions::from_mode(0o700)).unwrap();
+        let cfg = git_cortex.join("local_endpoint.json");
+        fs::write(&cfg, r#"{"verified":true,"endpoint":"http://127.0.0.1:11434"}"#).unwrap();
+        fs::set_permissions(&cfg, fs::Permissions::from_mode(0o600)).unwrap();
+
+        let allowed = fetch_hook_recall_xml_with_epoch_and_paths(
+            &dir,
+            "TOP_SECRET_LOCAL_ONLY_AXIOM_BODY",
+            None,
+            None,
+            Vec::new(),
+            Some(missing_sock),
+        )
+        .expect("verified local endpoint should receive offline recall");
+        assert!(
+            allowed.contains("TOP_SECRET_LOCAL_ONLY_AXIOM_BODY"),
+            "verified local endpoint should recall workspace axioms: {allowed}"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

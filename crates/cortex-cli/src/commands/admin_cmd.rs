@@ -212,6 +212,7 @@ pub fn run_stats_tokens_cli_impl(
              Invocations:        {}\n  \
              Estimated tokens:   {}\n  \
              Saved (dedup):      {}\n  \
+             Budget utilization: {:.1}%\n  \
              Est. USD saved:     ${:.4} (@$3/1M)\n  \
              Truncated calls:    {}\n  \
              Governance denials: {}",
@@ -219,6 +220,7 @@ pub fn run_stats_tokens_cli_impl(
             st.total_invocations,
             st.total_estimated_tokens,
             st.total_saved_tokens_dedup,
+            report.budget_utilization_pct,
             report.estimated_usd_saved_at_3_per_m,
             st.truncated_invocations,
             st.governance_denials,

@@ -41,7 +41,7 @@ pub fn mcp_tools_manifest() -> Value {
                     "type": "object",
                     "properties": {
                         "decision_summary": { "type": "string", "description": "Summary of the proposed architectural, schema, or protocol decision." },
-                        "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "default": "one_way_door" },
+                        "reversibility": { "type": "string", "enum": ["one_way_door", "two_way_door"], "description": "Explicit reversibility classification (`one_way_door` or `two_way_door`)." },
                         "namespace": { "type": "string", "description": "Optional workspace sub-namespace." },
                         "changed_files": { "type": "array", "items": { "type": "string" }, "maxItems": 64, "description": "Optional workspace-relative changed file paths for .cortex-pack routing and workspace-scoped SCIP 1-hop neighbor analysis." }
                     },
@@ -219,15 +219,144 @@ fn parse_bounded_rel_paths_arg(
     Ok(out)
 }
 
+const MCP_SESSION_ENV_VARS: &[&str] = &[
+    "CORTEX_SESSION_ID",
+    "CLAUDE_SESSION_ID",
+    "GEMINI_SESSION_ID",
+    "ANTIGRAVITY_CONVERSATION_ID",
+    "CURSOR_SESSION_ID",
+    "OPENCODE_SESSION_ID",
+    "PI_SESSION_ID",
+];
+
+fn resolve_request_session_id_with_env<F>(params: &Value, env_lookup: F) -> Option<String>
+where
+    F: Fn(&str) -> Option<String>,
+{
+    // ADR-0002: NEVER read `arguments.session_id` (`tool_input.session_id`) so an LLM cannot spoof
+    // a session ID into a staged grant request. Only host-supplied `_meta` or harness env vars apply.
+    for ptr in [
+        "/_meta/session_id",
+        "/_meta/sessionId",
+        "/_meta/conversation_id",
+        "/_meta/conversationId",
+    ] {
+        if let Some(raw) = params.pointer(ptr).and_then(Value::as_str)
+            && cortex_core::grants::is_valid_harness_session_id(raw)
+        {
+            return Some(raw.trim().to_string());
+        }
+    }
+    for var in MCP_SESSION_ENV_VARS {
+        if let Some(raw) = env_lookup(var)
+            && cortex_core::grants::is_valid_harness_session_id(&raw)
+        {
+            return Some(raw.trim().to_string());
+        }
+    }
+    None
+}
+
+/// Resolve an active, validated harness session ID strictly from top-level MCP `params._meta`
+/// or well-known harness session environment variables (`M13`, `ADR-0002`: never `tool_input`).
+pub fn resolve_request_session_id(params: &Value) -> Option<String> {
+    resolve_request_session_id_with_env(params, |k| std::env::var(k).ok())
+}
+
+fn stage_request_access_offline(
+    id: Value,
+    req: RequestAccessRequest,
+    workspace_dir: &std::path::Path,
+    grants_dir: &std::path::Path,
+    events_db: Option<&std::path::Path>,
+    home_opt: Option<&std::path::Path>,
+) -> Value {
+    let ws_ns = crate::commands::common::resolve_workspace_namespace(workspace_dir, None);
+    let stage_in = crate::grants::StageAccessRequestInput {
+        target: req.target,
+        capability: req.capability,
+        recursive: req.recursive,
+        reason: req.reason,
+        suggested_duration: req.suggested_duration,
+        session_id: req.session_id,
+    };
+    match crate::grants::stage_access_request_for_workspace(
+        grants_dir,
+        events_db,
+        workspace_dir,
+        &ws_ns,
+        home_opt,
+        grants_dir.parent(),
+        &stage_in,
+        crate::grants::current_unix_secs(),
+    ) {
+        Ok(out) => {
+            let rendered =
+                serde_json::to_string(&out).unwrap_or_else(|_| out.human_command.clone());
+            tool_ok(id, rendered, serde_json::to_value(&out).unwrap_or(Value::Null))
+        }
+        Err(crate::grants::StageAccessRequestError::PermissionDenied(m)) => jsonrpc_err(
+            id,
+            JSONRPC_PERMISSION_DENIED,
+            m,
+            Some(json!({ "code": "PermissionDenied" })),
+        ),
+        Err(crate::grants::StageAccessRequestError::InvalidParams(m)) => {
+            jsonrpc_err(id, JSONRPC_INVALID_PARAMS, m, None)
+        }
+        Err(crate::grants::StageAccessRequestError::ResourceLimit(m)) => jsonrpc_err(
+            id,
+            JSONRPC_PERMISSION_DENIED,
+            m,
+            Some(json!({ "code": "RESOURCE_LIMIT" })),
+        ),
+        Err(crate::grants::StageAccessRequestError::Internal(m)) => {
+            jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, m, None)
+        }
+    }
+}
+
+/// Enforce `"additionalProperties": false` at runtime for MCP tool `arguments` (`H21`).
+fn validate_allowed_argument_keys(
+    args: &Value,
+    allowed: &[&str],
+    tool_name: &str,
+) -> Result<(), String> {
+    let Some(obj) = args.as_object() else {
+        return Err(format!("{tool_name} requires `arguments` to be a JSON object"));
+    };
+    let mut unexpected: Vec<&str> = obj
+        .keys()
+        .map(String::as_str)
+        .filter(|k| !allowed.contains(k))
+        .collect();
+    if !unexpected.is_empty() {
+        unexpected.sort_unstable();
+        return Err(format!(
+            "{tool_name} rejects unknown argument key(s) (`additionalProperties: false`): {}",
+            unexpected.join(", ")
+        ));
+    }
+    Ok(())
+}
+
 async fn dispatch_tool_call(
     id: Value,
     tool_name: &str,
     args: &Value,
     effective_trace: Option<&str>,
+    session_id: Option<&str>,
     cfg: &McpBridgeConfig,
 ) -> Value {
     match tool_name {
         "recall_context" => {
+            if let Err(msg) = validate_allowed_argument_keys(
+                args,
+                &["query", "namespace", "token_budget", "active_paths"],
+                "recall_context",
+            ) {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None);
+            }
             let Some(query) = args.get("query").and_then(Value::as_str) else {
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "recall_context requires string `query`", None);
             };
@@ -255,6 +384,7 @@ async fn dispatch_tool_call(
                         "matched_nodes": resp.matched_nodes,
                         "revoked_count": resp.revoked_count,
                         "code_symbols_count": resp.code_symbols_count,
+                        "active_grants_count": resp.active_grants_count,
                         "total_latency_us": resp.total_latency_us,
                         "code_db_latency_us": resp.code_db_latency_us
                     }),
@@ -263,10 +393,35 @@ async fn dispatch_tool_call(
             }
         }
         "cortex_steelman_challenge" => {
+            if let Err(msg) = validate_allowed_argument_keys(
+                args,
+                &["decision_summary", "reversibility", "namespace", "changed_files"],
+                "cortex_steelman_challenge",
+            ) {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None);
+            }
             let Some(decision_summary) = args.get("decision_summary").and_then(Value::as_str) else {
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_steelman_challenge requires `decision_summary`", None);
             };
-            let reversibility = args.get("reversibility").and_then(Value::as_str).unwrap_or("one_way_door").to_string();
+            let Some(reversibility_str) = args.get("reversibility").and_then(Value::as_str) else {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    "cortex_steelman_challenge requires string `reversibility` (`one_way_door` or `two_way_door`)",
+                    None,
+                );
+            };
+            if !matches!(reversibility_str, "one_way_door" | "two_way_door") {
+                return jsonrpc_err(
+                    id,
+                    JSONRPC_INVALID_PARAMS,
+                    format!(
+                        "cortex_steelman_challenge invalid `reversibility` `{reversibility_str}` (expected `one_way_door` or `two_way_door`)"
+                    ),
+                    None,
+                );
+            }
+            let reversibility = reversibility_str.to_string();
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
             let changed_files = match parse_bounded_rel_paths_arg(args, "changed_files", 64) {
                 Ok(p) => p,
@@ -301,13 +456,33 @@ async fn dispatch_tool_call(
                     Some(json!({ "code": "PermissionDenied", "origin_trace_id": trace_id })),
                 );
             }
+            if let Err(msg) = validate_allowed_argument_keys(
+                args,
+                &["title", "body", "reversibility", "namespace"],
+                "cortex_teach_rule",
+            ) {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None);
+            }
             let Some(title) = args.get("title").and_then(Value::as_str) else {
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule requires `title`", None);
             };
             let Some(body) = args.get("body").and_then(Value::as_str) else {
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_teach_rule requires `body`", None);
             };
-            let reversibility = args.get("reversibility").and_then(Value::as_str).unwrap_or("two_way_door").to_string();
+            let reversibility = match args.get("reversibility") {
+                None | Some(Value::Null) => "two_way_door".to_string(),
+                Some(Value::String(s)) if matches!(s.as_str(), "one_way_door" | "two_way_door") => {
+                    s.clone()
+                }
+                Some(_) => {
+                    return jsonrpc_err(
+                        id,
+                        JSONRPC_INVALID_PARAMS,
+                        "cortex_teach_rule `reversibility` must be `one_way_door` or `two_way_door`",
+                        None,
+                    );
+                }
+            };
             let namespace = args.get("namespace").and_then(Value::as_str).map(ToOwned::to_owned);
             let mut client = match connect_uds_for_call(cfg, None).await {
                 Ok(c) => c,
@@ -323,6 +498,13 @@ async fn dispatch_tool_call(
             }
         }
         "cortex_socratic_explain" => {
+            if let Err(msg) = validate_allowed_argument_keys(
+                args,
+                &["concept", "scip_symbol_opt", "namespace"],
+                "cortex_socratic_explain",
+            ) {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None);
+            }
             let Some(concept) = args.get("concept").and_then(Value::as_str) else {
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_socratic_explain requires `concept`", None);
             };
@@ -359,6 +541,19 @@ async fn dispatch_tool_call(
                     Some(json!({ "code": "PermissionDenied" })),
                 );
             }
+            if let Err(msg) = validate_allowed_argument_keys(
+                args,
+                &[
+                    "target",
+                    "capability",
+                    "recursive",
+                    "reason",
+                    "suggested_duration",
+                ],
+                "cortex_request_access",
+            ) {
+                return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, msg, None);
+            }
             let Some(target) = args.get("target").and_then(Value::as_str) else {
                 return jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "cortex_request_access requires string `target`", None);
             };
@@ -379,7 +574,7 @@ async fn dispatch_tool_call(
                 recursive,
                 reason: reason.to_string(),
                 suggested_duration,
-                session_id: None,
+                session_id: session_id.map(ToOwned::to_owned),
             };
 
             let opts = ClientConnectOptions {
@@ -426,56 +621,14 @@ async fn dispatch_tool_call(
                     };
                     let events_db = crate::grants::resolve_strict_events_db_path().ok();
                     let home_opt = crate::commands::common::resolve_home_dir_opt();
-                    let ws_ns = crate::commands::common::resolve_workspace_namespace(
+                    stage_request_access_offline(
+                        id,
+                        req,
                         &cfg.workspace_dir,
-                        None,
-                    );
-                    let stage_in = crate::grants::StageAccessRequestInput {
-                        target: req.target,
-                        capability: req.capability,
-                        recursive: req.recursive,
-                        reason: req.reason,
-                        suggested_duration: req.suggested_duration,
-                        session_id: req.session_id,
-                    };
-                    match crate::grants::stage_access_request_for_workspace(
                         &grants_dir,
                         events_db.as_deref(),
-                        &cfg.workspace_dir,
-                        &ws_ns,
                         home_opt.as_deref(),
-                        grants_dir.parent(),
-                        &stage_in,
-                        crate::grants::current_unix_secs(),
-                    ) {
-                        Ok(out) => {
-                            let rendered = serde_json::to_string(&out)
-                                .unwrap_or_else(|_| out.human_command.clone());
-                            tool_ok(id, rendered, serde_json::to_value(&out).unwrap_or(Value::Null))
-                        }
-                        Err(crate::grants::StageAccessRequestError::PermissionDenied(m)) => {
-                            jsonrpc_err(
-                                id,
-                                JSONRPC_PERMISSION_DENIED,
-                                m,
-                                Some(json!({ "code": "PermissionDenied" })),
-                            )
-                        }
-                        Err(crate::grants::StageAccessRequestError::InvalidParams(m)) => {
-                            jsonrpc_err(id, JSONRPC_INVALID_PARAMS, m, None)
-                        }
-                        Err(crate::grants::StageAccessRequestError::ResourceLimit(m)) => {
-                            jsonrpc_err(
-                                id,
-                                JSONRPC_PERMISSION_DENIED,
-                                m,
-                                Some(json!({ "code": "RESOURCE_LIMIT" })),
-                            )
-                        }
-                        Err(crate::grants::StageAccessRequestError::Internal(m)) => {
-                            jsonrpc_err(id, JSONRPC_INTERNAL_ERROR, m, None)
-                        }
-                    }
+                    )
                 }
             }
         }
@@ -527,7 +680,10 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
             let Some(prompt_name) = params.get("name").and_then(Value::as_str) else {
                 return Some(jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "missing params.name in prompts/get", None));
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) => v.clone(),
+            };
             match crate::mcp_prompts::render_mcp_prompt(prompt_name, &args) {
                 Ok(val) => Some(jsonrpc_ok(id, val)),
                 Err((code, msg)) => Some(jsonrpc_err(id, code, msg, None)),
@@ -538,7 +694,10 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
             let Some(tool_name) = params.get("name").and_then(Value::as_str) else {
                 return Some(jsonrpc_err(id, JSONRPC_INVALID_PARAMS, "missing params.name in tools/call", None));
             };
-            let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+            let args = match params.get("arguments") {
+                None | Some(Value::Null) => json!({}),
+                Some(v) => v.clone(),
+            };
             let effective_trace = match resolve_request_origin_trace_id(cfg, params, &args) {
                 Ok(t) => t,
                 Err(msg) => {
@@ -550,8 +709,284 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                     ));
                 }
             };
-            Some(dispatch_tool_call(id, tool_name, &args, effective_trace.as_deref(), cfg).await)
+            let session_id = resolve_request_session_id(params);
+            Some(
+                dispatch_tool_call(
+                    id,
+                    tool_name,
+                    &args,
+                    effective_trace.as_deref(),
+                    session_id.as_deref(),
+                    cfg,
+                )
+                .await,
+            )
         }
         other => Some(jsonrpc_err(id, JSONRPC_METHOD_NOT_FOUND, format!("unsupported JSON-RPC method: {other}"), None)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m13_resolve_request_session_id_ignores_tool_input_and_rejects_sentinels() {
+        // 1. `_meta.session_id` takes precedence over env.
+        let sid = resolve_request_session_id_with_env(
+            &json!({
+                "_meta": { "session_id": "sess-meta-42" },
+                "arguments": { "session_id": "spoofed-arg-99" }
+            }),
+            |_| Some("sess-env-1".to_string()),
+        );
+        assert_eq!(sid.as_deref(), Some("sess-meta-42"));
+
+        // 2. CamelCase `_meta.conversationId` supported.
+        let cid = resolve_request_session_id_with_env(
+            &json!({ "_meta": { "conversationId": "conv-agy-77" } }),
+            |_| None,
+        );
+        assert_eq!(cid.as_deref(), Some("conv-agy-77"));
+
+        // 3. Env fallback when `_meta` omits session ID.
+        let env_sid = resolve_request_session_id_with_env(
+            &json!({}),
+            |k| (k == "CLAUDE_SESSION_ID").then(|| "claude-sess-88".to_string()),
+        );
+        assert_eq!(env_sid.as_deref(), Some("claude-sess-88"));
+
+        // 4. ADR-0002 invariant: `arguments.session_id` (`tool_input`) MUST ALWAYS be ignored
+        //    when `_meta` and env are absent so an LLM can never spoof session binding.
+        let spoofed = resolve_request_session_id_with_env(
+            &json!({
+                "name": "cortex_request_access",
+                "arguments": { "session_id": "spoofed-by-llm-42" }
+            }),
+            |_| None,
+        );
+        assert_eq!(spoofed, None);
+
+        // 5. Sentinel / invalid session IDs (`default`, empty, control chars) are rejected -> None.
+        let bad = resolve_request_session_id_with_env(
+            &json!({ "_meta": { "session_id": "default" } }),
+            |_| Some("   ".to_string()),
+        );
+        assert_eq!(bad, None);
+    }
+
+    #[test]
+    fn m13_mcp_request_access_threads_meta_session_id_and_blocks_arg_spoof() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-mcp-sess-{}", &nonce[..12]));
+        let home = tmp.join("home");
+        let cortex_home = tmp.join("cortex_home");
+        let grants_dir = cortex_home.join("grants");
+        let ws = tmp.join("ws");
+        std::fs::create_dir_all(ws.join("scripts")).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        std::fs::write(ws.join("scripts/deploy.sh"), "echo ok\n").unwrap();
+        std::fs::write(ws.join("scripts/build.sh"), "echo ok\n").unwrap();
+
+        // 1. Valid `_meta.session_id` threads through offline MCP staging into runnable `--session <SID>`.
+        let params_with_meta = json!({
+            "_meta": { "session_id": "sess-mcp-threaded-9" },
+            "name": "cortex_request_access",
+            "arguments": {
+                "target": "scripts/deploy.sh",
+                "capability": "fs_write",
+                "reason": "Update deploy script",
+                "suggested_duration": "session"
+            }
+        });
+        let sid = resolve_request_session_id_with_env(&params_with_meta, |_| None);
+        assert_eq!(sid.as_deref(), Some("sess-mcp-threaded-9"));
+        let reply = stage_request_access_offline(
+            json!(42),
+            RequestAccessRequest {
+                target: "scripts/deploy.sh".to_string(),
+                capability: "fs_write".to_string(),
+                recursive: false,
+                reason: "Update deploy script".to_string(),
+                suggested_duration: Some("session".to_string()),
+                session_id: sid,
+            },
+            &ws,
+            &grants_dir,
+            None,
+            Some(&home),
+        );
+        let sc = reply
+            .pointer("/result/structuredContent")
+            .expect("structuredContent must be present on valid staging");
+        assert_eq!(sc["status"], "PROVISIONAL_PENDING_HUMAN_APPROVAL");
+        let cmd = sc["human_command"].as_str().expect("human_command string");
+        assert!(
+            cmd.ends_with("--session sess-mcp-threaded-9"),
+            "expected threaded session ID in human_command, got: {cmd}"
+        );
+        let alts = sc["alternatives"].as_array().expect("alternatives array");
+        assert!(
+            alts.iter()
+                .all(|v| !v.as_str().unwrap_or("").ends_with(" --session")),
+            "bare invalid `--session` must never appear in alternatives: {alts:?}"
+        );
+
+        // 2. Spoofed `arguments.session_id` without `_meta`/env MUST resolve to `None` and emit
+        //    runnable `--ttl 1h` + `--session <SESSION_ID>` (never the spoofed ID or bare `--session`).
+        let params_spoof = json!({
+            "name": "cortex_request_access",
+            "arguments": {
+                "target": "scripts/build.sh",
+                "capability": "fs_write",
+                "reason": "Update build script",
+                "suggested_duration": "session",
+                "session_id": "spoofed-llm-sess"
+            }
+        });
+        let sid_spoof = resolve_request_session_id_with_env(&params_spoof, |_| None);
+        assert_eq!(sid_spoof, None);
+        let reply_no_sid = stage_request_access_offline(
+            json!(43),
+            RequestAccessRequest {
+                target: "scripts/build.sh".to_string(),
+                capability: "fs_write".to_string(),
+                recursive: false,
+                reason: "Update build script".to_string(),
+                suggested_duration: Some("session".to_string()),
+                session_id: sid_spoof,
+            },
+            &ws,
+            &grants_dir,
+            None,
+            Some(&home),
+        );
+        let sc2 = reply_no_sid
+            .pointer("/result/structuredContent")
+            .expect("structuredContent must be present");
+        let cmd2 = sc2["human_command"].as_str().expect("human_command string");
+        assert!(cmd2.ends_with("--ttl 1h"), "expected runnable --ttl 1h fallback, got: {cmd2}");
+        assert!(!cmd2.contains("spoofed-llm-sess"));
+        let alts2 = sc2["alternatives"].as_array().expect("alternatives array");
+        assert!(alts2
+            .iter()
+            .any(|v| v.as_str().unwrap_or("").ends_with("--session <SESSION_ID>")));
+        assert!(alts2
+            .iter()
+            .all(|v| !v.as_str().unwrap_or("").ends_with(" --session")));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn h21_mcp_dispatch_enforces_additional_properties_false_and_required_reversibility() {
+        use std::path::PathBuf;
+        use std::time::Duration;
+
+        let rt = crate::runtime_init::build_tokio_runtime(1).expect("build test runtime");
+        let cfg = McpBridgeConfig {
+            socket_path: PathBuf::from("/tmp/nonexistent-h21-unit.sock"),
+            workspace_dir: PathBuf::from("/tmp"),
+            env_egress_mode: None,
+            local_endpoint_verified: false,
+            env_origin_trace_id: None,
+            rpc_timeout: Duration::from_secs(1),
+        };
+
+        // 1. Unknown argument keys rejected with JSONRPC_INVALID_PARAMS across all 5 tools.
+        for (tool, bad_args) in [
+            (
+                "recall_context",
+                json!({ "query": "auth", "unknown_extra": 1 }),
+            ),
+            (
+                "recall_context",
+                json!({ "query": "auth", "origin_trace_id": "trace-1" }),
+            ),
+            (
+                "cortex_steelman_challenge",
+                json!({ "decision_summary": "x", "reversibility": "one_way_door", "bogus": true }),
+            ),
+            (
+                "cortex_teach_rule",
+                json!({ "title": "t", "body": "b", "extra": "nope" }),
+            ),
+            (
+                "cortex_socratic_explain",
+                json!({ "concept": "rcu", "extra": 42 }),
+            ),
+            (
+                "cortex_request_access",
+                json!({
+                    "target": "scripts/deploy.sh",
+                    "capability": "fs_write",
+                    "reason": "test",
+                    "session_id": "spoofed"
+                }),
+            ),
+        ] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 100,
+                        "method": "tools/call",
+                        "params": { "name": tool, "arguments": bad_args }
+                    }),
+                    &cfg,
+                ))
+                .expect("reply");
+            assert_eq!(
+                reply["error"]["code"], JSONRPC_INVALID_PARAMS,
+                "expected INVALID_PARAMS for `{tool}` with {bad_args}, got {reply}"
+            );
+            assert!(
+                reply["error"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("additionalProperties: false"),
+                "expected additionalProperties error message for `{tool}`, got {reply}"
+            );
+        }
+
+        // 2. Non-object `arguments` rejected with JSONRPC_INVALID_PARAMS.
+        let non_obj = rt
+            .block_on(handle_mcp_request(
+                &json!({
+                    "jsonrpc": "2.0",
+                    "id": 101,
+                    "method": "tools/call",
+                    "params": { "name": "recall_context", "arguments": ["not-an-object"] }
+                }),
+                &cfg,
+            ))
+            .expect("non-object reply");
+        assert_eq!(non_obj["error"]["code"], JSONRPC_INVALID_PARAMS);
+
+        // 3. `cortex_steelman_challenge` requires explicit valid `reversibility`.
+        for args in [
+            json!({ "decision_summary": "Switch DB engine" }),
+            json!({ "decision_summary": "Switch DB engine", "reversibility": "invalid_door" }),
+        ] {
+            let reply = rt
+                .block_on(handle_mcp_request(
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": 102,
+                        "method": "tools/call",
+                        "params": {
+                            "_meta": { "origin_trace_id": "meta-ok" },
+                            "name": "cortex_steelman_challenge",
+                            "arguments": args
+                        }
+                    }),
+                    &cfg,
+                ))
+                .expect("steelman reply");
+            assert_eq!(
+                reply["error"]["code"], JSONRPC_INVALID_PARAMS,
+                "missing/invalid reversibility must fail with INVALID_PARAMS: {reply}"
+            );
+        }
     }
 }

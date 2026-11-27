@@ -15,8 +15,9 @@ use crate::exit_codes::{
 use crate::ipc::{constant_time_eq, current_euid};
 use crate::toolchain::{sha256_file, sha256_hex};
 use crate::xml_envelope::generate_csprng_nonce_128;
+use cortex_core::fs_safe::read_to_string_nofollow;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -233,31 +234,18 @@ pub(crate) fn read_regular_nofollow_utf8(
             ),
         ));
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    let file = opts.open(path).map_err(|e| {
-        (
-            POLICY_TAMPER_DETECTED,
-            format!("failed opening `{}`: {e}", path.display()),
-        )
-    })?;
-    let mut s = String::new();
-    file.take(max_bytes + 1)
-        .read_to_string(&mut s)
-        .map_err(|e| {
-            (
-                CORTEX_ERR_SHALLOW_REPO,
-                format!("failed reading `{}`: {e}", path.display()),
-            )
-        })?;
-    if s.len() as u64 > max_bytes {
-        return Err((
-            CORTEX_ERR_SHALLOW_REPO,
-            format!("`{}` exceeds {max_bytes}-byte limit", path.display()),
-        ));
-    }
-    Ok(s)
+    read_to_string_nofollow(path, max_bytes as usize).map_err(|e| {
+        let msg = e.to_string();
+        let code = if e.raw_os_error() == Some(libc::ELOOP)
+            || e.kind() == io::ErrorKind::PermissionDenied
+            || msg.contains("non-regular")
+        {
+            POLICY_TAMPER_DETECTED
+        } else {
+            CORTEX_ERR_SHALLOW_REPO
+        };
+        (code, format!("failed reading `{}`: {e}", path.display()))
+    })
 }
 
 pub(crate) fn load_trusted_srt_settings_bytes(

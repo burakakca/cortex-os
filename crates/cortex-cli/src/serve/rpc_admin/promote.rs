@@ -219,6 +219,14 @@ pub fn handle_promote_commit_with_backend(
         .as_ref()
         .map(|ep| ep.effective_min_quorum)
         .unwrap_or(lock_quorum);
+    if maintainers_opt.is_none() && pre_required_quorum > 1 {
+        return Err((
+            "POLICY_TAMPER_DETECTED".to_string(),
+            format!(
+                "policy.lock.json requires quorum {pre_required_quorum} >= 2, but `_genesis/maintainers.toml` is absent; refusing unanchored HITL approval"
+            ),
+        ));
+    }
 
     let challenge = challenges
         .consume_bound(
@@ -304,6 +312,17 @@ pub fn handle_promote_commit_with_backend(
         }
     }
 
+    // `M5`: When `_genesis/maintainers.toml` is absent and `policy.lock.json` requires
+    // `quorum >= 2`, fail closed immediately BEFORE inserting any `hitl_approvals` row!
+    if maintainers_opt.is_none() && tx_lock_quorum > 1 {
+        return Err((
+            "POLICY_TAMPER_DETECTED".to_string(),
+            format!(
+                "policy.lock.json requires quorum {tx_lock_quorum} >= 2, but `_genesis/maintainers.toml` is absent; refusing to record unanchored HITL approval"
+            ),
+        ));
+    }
+
     if !record_hitl_approval(
         &tx,
         &req.mutation_id,
@@ -349,6 +368,23 @@ pub fn handle_promote_commit_with_backend(
                 }
                 tx.commit()
                     .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+                let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
+                crate::commands::governance::append_governance_audit_entry(
+                    events_db.as_deref(),
+                    &reviewer,
+                    "PROMOTE_QUORUM_PENDING",
+                    Some(&target_uid),
+                    authorized_namespace,
+                    serde_json::json!({
+                        "mutation_id": req.mutation_id,
+                        "action": action_raw,
+                        "approvals_count": verified_approvers.len(),
+                        "required_quorum": effective_policy.effective_min_quorum,
+                        "verification_channel": verified_channel,
+                    }),
+                    &now_iso,
+                )
+                .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?;
                 return Ok(PromoteCommitResponse {
                     status: "quorum_pending".to_string(),
                     mutation_id: req.mutation_id.clone(),
@@ -361,12 +397,36 @@ pub fn handle_promote_commit_with_backend(
                 });
             }
         }
+    } else if tx_lock_quorum > 1 {
+        return Err((
+            "POLICY_TAMPER_DETECTED".to_string(),
+            format!(
+                "policy.lock.json requires quorum {tx_lock_quorum} >= 2, but `_genesis/maintainers.toml` is absent"
+            ),
+        ));
     } else {
         let cnt = count_solo_approvals(&tx, &req.mutation_id, tx_lock_quorum)
             .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
         if cnt < tx_lock_quorum {
             tx.commit()
                 .map_err(|e| ("ADMIN_DB_ERROR".to_string(), e.to_string()))?;
+            let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
+            crate::commands::governance::append_governance_audit_entry(
+                events_db.as_deref(),
+                &reviewer,
+                "PROMOTE_QUORUM_PENDING",
+                Some(&target_uid),
+                authorized_namespace,
+                serde_json::json!({
+                    "mutation_id": req.mutation_id,
+                    "action": action_raw,
+                    "approvals_count": cnt,
+                    "required_quorum": tx_lock_quorum,
+                    "verification_channel": verified_channel,
+                }),
+                &now_iso,
+            )
+            .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?;
             return Ok(PromoteCommitResponse {
                 status: "quorum_pending".to_string(),
                 mutation_id: req.mutation_id.clone(),
@@ -392,6 +452,7 @@ pub fn handle_promote_commit_with_backend(
 
     let updated = apply_hitl_action_in_tx(
         &tx,
+        &current_node.namespace,
         &target_uid,
         target_rev_seq,
         &action_raw,
@@ -402,14 +463,16 @@ pub fn handle_promote_commit_with_backend(
     .map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
     tx.commit().map_err(|e| ("PROMOTE_APPLY_ERROR".to_string(), e.to_string()))?;
 
+    let events_db = crate::commands::governance::resolve_events_db_path_for_conn(&conn);
     if action_raw == "PROMOTE_TEACH_RULE" {
         let vec = engine.embedder().embed_passage(&updated.title, &updated.body);
         let _ = engine
             .rcu()
             .upsert_node(Some(&conn), IndexedNode::from_record(&updated), vec, &now_iso);
     } else if action_raw == "DEPRECATE" || action_raw == "ARCHIVE" {
-        let _ = engine.rcu().mark_deprecated(
+        let _ = engine.rcu().mark_deprecated_in_namespace(
             Some(&conn),
+            &updated.namespace,
             &updated.uid,
             updated.rowid_id,
             updated.wal_seq.max(0) as u64,
@@ -417,6 +480,25 @@ pub fn handle_promote_commit_with_backend(
         );
     }
     let _ = engine.persist_snapshot();
+    crate::commands::governance::append_governance_audit_entry(
+        events_db.as_deref(),
+        &reviewer,
+        "PROMOTE_APPLIED",
+        Some(&updated.uid),
+        authorized_namespace,
+        serde_json::json!({
+            "mutation_id": req.mutation_id,
+            "action": action_raw,
+            "approvals_count": approvals_count,
+            "required_quorum": required_quorum,
+            "epistemic_status": updated.epistemic_status.as_str(),
+            "sensitivity": updated.sensitivity.as_str(),
+            "stage_status": updated.stage_status.as_str(),
+            "verification_channel": verified_channel,
+        }),
+        &now_iso,
+    )
+    .map_err(|msg| ("POLICY_TAMPER_DETECTED".to_string(), msg))?;
 
     Ok(PromoteCommitResponse {
         status: "applied".to_string(),

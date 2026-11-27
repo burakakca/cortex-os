@@ -10,6 +10,7 @@
 
 #![deny(unsafe_op_in_unsafe_fn)]
 
+#[path = "common/pty_helper.rs"]
 mod pty_helper;
 
 use cortex_cli::cli::{Cli, Commands};
@@ -162,7 +163,7 @@ fn cli_parses_upgrade_and_service_flags_with_stateless_policy() {
     .expect("parse upgrade");
     assert_eq!(
         upg.command.as_ref().unwrap().init_policy(),
-        CommandInitPolicy::StatelessZeroModel
+        CommandInitPolicy::SqliteOnlyZeroModel
     );
     if let Some(Commands::Upgrade(a)) = upg.command {
         assert!(a.dry_run);
@@ -196,7 +197,7 @@ fn cli_parses_upgrade_and_service_flags_with_stateless_policy() {
         let parsed = Cli::try_parse_from(svc_cmd).expect("parse service cmd");
         assert_eq!(
             parsed.command.unwrap().init_policy(),
-            CommandInitPolicy::StatelessZeroModel
+            CommandInitPolicy::StatelessZeroDb
         );
     }
 }
@@ -369,7 +370,7 @@ axioms: []
         .entries
         .iter()
         .any(|e| e.classification == UpgradeClass::AdditiveSchemaMigration));
-    assert_eq!(plan.pending_migrations.len(), 2);
+    assert_eq!(plan.pending_migrations.len(), 3);
 
     // 4. Apply upgrade via verified human approval token.
     let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty_pin_verified"))
@@ -378,7 +379,7 @@ axioms: []
     assert_eq!(report.to_version, "3.6.0");
     assert_eq!(report.semver_delta, SemverDelta::Minor);
     assert!(!report.resumed_from_journal);
-    assert_eq!(report.applied_migrations.len(), 2);
+    assert_eq!(report.applied_migrations.len(), 3);
 
     // Verify pristine template updated atomically + kept 0755 mode.
     assert_eq!(
@@ -430,10 +431,10 @@ axioms: []
         "quorum_one_way_door = 1\n"
     );
 
-    // Verify SQLite migrations 2 & 3 applied AND user node row preserved.
+    // Verify SQLite migrations 2, 3, & 4 applied AND user node row preserved.
     {
         let conn = Connection::open(&db_path).unwrap();
-        assert_eq!(list_applied_migrations(&conn).unwrap().len(), 3);
+        assert_eq!(list_applied_migrations(&conn).unwrap().len(), 4);
         assert!(pending_migrations(&conn).unwrap().is_empty());
         let title: String = conn
             .query_row("SELECT title FROM nodes WHERE uid = 'USER-MEM-1'", [], |r| r.get(0))

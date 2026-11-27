@@ -180,13 +180,19 @@ fn local_only_egress_and_ingress_strictly_forbidden() {
     let eng_a = CortexEngine::open_in_memory().expect("engine A");
     let eng_b = CortexEngine::open_in_memory().expect("engine B");
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "cli-relay-test".to_string(),
+    };
     let local_node = eng_a
-        .insert_node(&sample_new_node(
-            "ADR-SECRET-01",
-            "ns-local",
-            Sensitivity::LocalOnly,
-            "Internal prod credentials must never leave workstation.",
-        ))
+        .insert_node_attested(
+            &sample_new_node(
+                "ADR-SECRET-01",
+                "ns-local",
+                Sensitivity::LocalOnly,
+                "Internal prod credentials must never leave workstation.",
+            ),
+            &test_att,
+        )
         .expect("insert local_only");
 
     let err = export_shareable_event_from_node(
@@ -201,12 +207,15 @@ fn local_only_egress_and_ingress_strictly_forbidden() {
 
     // Also craft a shareable event and forge its sensitivity to LocalOnly to test inbound guard
     let share_node = eng_a
-        .insert_node(&sample_new_node(
-            "ADR-SHARE-01",
-            "ns-local",
-            Sensitivity::Shareable,
-            "Shareable architecture convention.",
-        ))
+        .insert_node_attested(
+            &sample_new_node(
+                "ADR-SHARE-01",
+                "ns-local",
+                Sensitivity::Shareable,
+                "Shareable architecture convention.",
+            ),
+            &test_att,
+        )
         .expect("insert shareable");
     let mut forged = export_shareable_event_from_node(
         "proj-alpha",
@@ -239,14 +248,20 @@ fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
     let mut keyring = LocalDekKeyring::new();
     let dek = keyring.generate_csprng_dek("dek-inproc-1").expect("dek");
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "cli-relay-inproc".to_string(),
+    };
     // 1. Under-quorum (1 valid + 1 revoked) -> QuarantinedProvisional, NOT live recallable
     let n1 = eng_a
-        .insert_node(&sample_new_node(
-            "ADR-INPROC-1",
-            "ns-a",
-            Sensitivity::Shareable,
-            "All schema migrations require backward compatibility.",
-        ))
+        .insert_node_attested(
+            &sample_new_node(
+                "ADR-INPROC-1",
+                "ns-a",
+                Sensitivity::Shareable,
+                "All schema migrations require backward compatibility.",
+            ),
+            &test_att,
+        )
         .expect("insert n1");
     let mut ev1 = export_shareable_event_from_node(
         "proj-inproc",
@@ -277,12 +292,15 @@ fn signed_quorum_conflict_forward_update_and_tombstone_apply_in_process() {
 
     // 2. Full 2-of-2 quorum -> AppliedHumanVerified + fresh local embedding recallable
     let n2 = eng_a
-        .insert_node(&sample_new_node(
-            "ADR-INPROC-2",
-            "ns-a",
-            Sensitivity::Shareable,
-            "Enforce mutual TLS across all inter-service gRPC channels.",
-        ))
+        .insert_node_attested(
+            &sample_new_node(
+                "ADR-INPROC-2",
+                "ns-a",
+                Sensitivity::Shareable,
+                "Enforce mutual TLS across all inter-service gRPC channels.",
+            ),
+            &test_att,
+        )
         .expect("insert n2");
     let mut ev2 = export_shareable_event_from_node(
         "proj-inproc",
@@ -505,14 +523,20 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
         .generate_csprng_dek("dek-alpha-2026")
         .expect("generate DEK");
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "cli-relay-e2e".to_string(),
+    };
     // 5. Export shareable OneWayDoor decision from Engine A with E2EE
     let node_1 = eng_a
-        .insert_node(&sample_new_node(
-            "ADR-SYNC-001",
-            "ns-a",
-            Sensitivity::Shareable,
-            "All database migrations require zero-downtime expand-contract steps.",
-        ))
+        .insert_node_attested(
+            &sample_new_node(
+                "ADR-SYNC-001",
+                "ns-a",
+                Sensitivity::Shareable,
+                "All database migrations require zero-downtime expand-contract steps.",
+            ),
+            &test_att,
+        )
         .expect("insert node_1");
     let mut ev_under_quorum = export_shareable_event_from_node(
         "proj-alpha",
@@ -590,12 +614,15 @@ fn relay_bind_guard_auth_idempotency_and_full_signed_e2ee_sync_lifecycle() {
 
     // 6. Export a 2-of-2 signed OneWayDoor node -> AppliedHumanVerified + freshly locally embedded & recallable!
     let node_2 = eng_a
-        .insert_node(&sample_new_node(
-            "ADR-SYNC-002",
-            "ns-a",
-            Sensitivity::Shareable,
-            "Enforce mutual TLS across all inter-service gRPC channels.",
-        ))
+        .insert_node_attested(
+            &sample_new_node(
+                "ADR-SYNC-002",
+                "ns-a",
+                Sensitivity::Shareable,
+                "Enforce mutual TLS across all inter-service gRPC channels.",
+            ),
+            &test_att,
+        )
         .expect("insert node_2");
     let mut ev_verified = export_shareable_event_from_node(
         "proj-alpha",
@@ -831,29 +858,41 @@ fn cli_sync_push_pull_and_shred_commands_end_to_end() {
     let ns = cortex_cli::commands::common::resolve_workspace_namespace(&ws, None);
     {
         let eng_a = CortexEngine::open(&db_a, None, None, None, 2).expect("open db_a");
+        let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+            reviewer_id: "cli-relay-cmd".to_string(),
+        };
         eng_a
-            .insert_node(&sample_new_node(
-                "ADR-CLI-SHARE",
-                &ns,
-                Sensitivity::Shareable,
-                "CLI pushed shareable rule.",
-            ))
+            .insert_node_attested(
+                &sample_new_node(
+                    "ADR-CLI-SHARE",
+                    &ns,
+                    Sensitivity::Shareable,
+                    "CLI pushed shareable rule.",
+                ),
+                &test_att,
+            )
             .expect("insert shareable");
         eng_a
-            .insert_node(&sample_new_node(
-                "ADR-CLI-SECRET",
-                &ns,
-                Sensitivity::LocalOnly,
-                "CLI local secret must never be pushed.",
-            ))
+            .insert_node_attested(
+                &sample_new_node(
+                    "ADR-CLI-SECRET",
+                    &ns,
+                    Sensitivity::LocalOnly,
+                    "CLI local secret must never be pushed.",
+                ),
+                &test_att,
+            )
             .expect("insert local_only");
         eng_a
-            .insert_node(&sample_new_node(
-                "ADR-CLI-OTHER-NS",
-                "ns-foreign-workspace",
-                Sensitivity::Shareable,
-                "Foreign workspace node must never be pushed via --uid.",
-            ))
+            .insert_node_attested(
+                &sample_new_node(
+                    "ADR-CLI-OTHER-NS",
+                    "ns-foreign-workspace",
+                    Sensitivity::Shareable,
+                    "Foreign workspace node must never be pushed via --uid.",
+                ),
+                &test_att,
+            )
             .expect("insert other ns");
     }
 

@@ -5,7 +5,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, PreToolUseDecision};
+use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
     serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
@@ -76,7 +76,11 @@ function invokePiHook(event: string, payload: unknown, timeoutMs: number): Recor
   if (res.status !== 0 && !raw) {{
     return {{ decision: "deny", reason: `CORTEX-OS hook-pi ${{event}} exited with status ${{res.status}}` }};
   }}
-  return raw ? JSON.parse(raw) : {{}};
+  try {{
+    return raw ? JSON.parse(raw) : {{}};
+  }} catch {{
+    return {{ decision: "deny", reason: `POLICY_TAMPER_DETECTED: malformed hook-pi ${{event}} JSON output` }};
+  }}
 }}
 
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
@@ -108,12 +112,48 @@ function isSafeReadOnlyTool(toolName: string, args: unknown, ws: string): boolea
 
 export default function cortexOsExtension(pi: any) {{
   let stopHookActive = false;
+  const recentPaths: string[] = [];
+  const recordPath = (raw: unknown) => {{
+    if (typeof raw !== "string") return;
+    const p = raw.trim();
+    if (!p || p.length > 512) return;
+    if (!recentPaths.includes(p)) {{
+      recentPaths.push(p);
+      if (recentPaths.length > 16) recentPaths.shift();
+    }}
+  }};
+  const collectActivePaths = (event: any, ctx: any): string[] => {{
+    const out = [...recentPaths];
+    const pushVal = (raw: unknown) => {{
+      if (typeof raw === "string") {{
+        const p = raw.trim();
+        if (p && p.length <= 512 && !out.includes(p) && out.length < 16) out.push(p);
+      }}
+    }};
+    for (const src of [event, ctx]) {{
+      if (!src || typeof src !== "object") continue;
+      for (const k of ["active_paths", "activePaths", "open_files", "openFiles", "activeFiles", "files"]) {{
+        if (Array.isArray(src[k])) {{
+          for (const item of src[k]) {{
+            if (typeof item === "string") pushVal(item);
+            else if (item && typeof item === "object") pushVal(item.path ?? item.filePath ?? item.file_path);
+          }}
+        }}
+      }}
+      for (const k of ["activeFile", "active_file", "currentFile", "current_file", "path", "filePath", "file_path"]) {{
+        pushVal(src[k]);
+      }}
+    }}
+    return out;
+  }};
 
   pi.on("before_agent_start", async (event: any, ctx: any) => {{
+    const active_paths = collectActivePaths(event, ctx);
     const reply = invokePiHook("before-agent", {{
       cwd: ctx?.cwd ?? "",
       session_id: ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionId ?? event?.sessionId ?? "",
       prompt: event?.prompt ?? "",
+      active_paths,
     }}, 5000);
     if (typeof reply.additionalContext === "string" && reply.additionalContext.length > 0) {{
       return {{
@@ -130,6 +170,11 @@ export default function cortexOsExtension(pi: any) {{
   pi.on("tool_call", async (event: any, ctx: any) => {{
     const toolName = event?.toolName ?? "";
     const toolInput = event?.input ?? {{}};
+    if (toolInput && typeof toolInput === "object") {{
+      for (const k of ["path", "filePath", "file_path", "target_file"]) {{
+        recordPath((toolInput as Record<string, unknown>)[k]);
+      }}
+    }}
     if (isSafeReadOnlyTool(toolName, toolInput, ctx?.cwd ?? "")) return undefined;
     const reply = invokePiHook("pre-tool-use", {{
       cwd: ctx?.cwd ?? "",
@@ -137,10 +182,10 @@ export default function cortexOsExtension(pi: any) {{
       tool_name: toolName,
       tool_input: toolInput,
     }}, 5000);
-    if (reply.decision === "deny") {{
+    if (reply?.decision !== "allow") {{
       return {{
         block: true,
-        reason: reply.reason || "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS hook-pi",
+        reason: reply?.reason || "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS hook-pi",
       }};
     }}
     return undefined;
@@ -252,7 +297,7 @@ pub fn evaluate_pi_pre_tool_use(
             "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd` in Pi PreToolUse payload. Do NOT attempt workarounds.",
         );
     };
-    evaluate_pre_tool_use_payload(payload, Some(ws), home_dir_opt)
+    evaluate_pre_tool_use_for_harness(HarnessId::Pi, payload, Some(ws), home_dir_opt)
 }
 
 pub fn format_pi_stop_output(stop_hook_active: bool, tier1_violation_count: usize) -> String {

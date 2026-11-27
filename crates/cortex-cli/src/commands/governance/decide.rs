@@ -5,9 +5,12 @@
 
 use super::sig_verify::{
     canonical_hitl_decide_payload, resolve_decide_sig_material, verify_hitl_decide_sshsig,
-    OwnedDecisionScopeTarget, MAINTAINER_SSHSIG_CHANNEL,
+    OwnedDecisionScopeTarget, CORTEX_HITL_DECIDE_NAMESPACE, MAINTAINER_SSHSIG_CHANNEL,
 };
-use super::{ensure_registry_has_active_maintainers, ensure_target_within_workspace};
+use super::{
+    append_governance_audit_entry, ensure_registry_has_active_maintainers,
+    ensure_target_within_workspace, resolve_events_db_path_for_conn,
+};
 use crate::cli::DecideArgs;
 use crate::commands::common::{
     open_local_cli_engine, resolve_workspace_namespace, resolve_workspace_or_cwd,
@@ -17,8 +20,8 @@ use crate::serve::monotonic_iso8601_utc;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use cortex_core::db::record_hitl_approval;
 use cortex_core::{
-    EpistemicStatus, GovernanceVerdict, HumanDecideRequest, MaintainersRegistry, NodeType,
-    Reversibility, Sensitivity,
+    ApprovalAttestation, EpistemicStatus, GovernanceVerdict, HumanDecideRequest,
+    MaintainersRegistry, NodeType, Reversibility, Sensitivity,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -193,10 +196,6 @@ pub(crate) fn authorize_decide_request(
     }
 }
 
-pub fn run_decide_cli(args: DecideArgs) -> ExitCode {
-    run_decide_cli_with_options(args, DecideSigningOptions::default())
-}
-
 pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptions) -> ExitCode {
     let verified_channel = match verify_human_tty_presence_for_db(
         "cortex decide",
@@ -310,29 +309,60 @@ pub fn run_decide_cli_with_options(args: DecideArgs, signing: DecideSigningOptio
         review_horizon_days: 180,
     };
 
-    match engine.human_decide(&req) {
+    let attestation = if auth.channel == MAINTAINER_SSHSIG_CHANNEL {
+        ApprovalAttestation::SshSig {
+            reviewer_id: auth.reviewer_id.clone(),
+            signature: auth.signature.clone().unwrap_or_default(),
+            namespace: CORTEX_HITL_DECIDE_NAMESPACE.to_string(),
+        }
+    } else {
+        ApprovalAttestation::TtyPin {
+            reviewer_id: auth.reviewer_id.clone(),
+            pin_nonce_hash: blake3::hash(
+                format!("tty-decide:{}:{now_iso}:{}", auth.reviewer_id, auth.channel).as_bytes(),
+            )
+            .to_hex()
+            .to_string(),
+        }
+    };
+
+    match engine.human_decide_attested(&req, &attestation) {
         Ok(rec) => {
-            if let Ok(conn) = engine.cortex_pool().acquire() {
-                let _ = record_hitl_approval(
-                    &conn,
-                    &format!("DECIDE-{}", rec.uid),
-                    &auth.reviewer_id,
-                    &auth.channel,
-                    auth.signature.as_deref(),
-                    &now_iso,
-                );
-                if auth.channel == MAINTAINER_SSHSIG_CHANNEL {
+            let events_db = engine
+                .cortex_pool()
+                .acquire()
+                .ok()
+                .and_then(|conn| {
+                    let ev = resolve_events_db_path_for_conn(&conn);
                     let _ = record_hitl_approval(
                         &conn,
-                        &format!("INSERT:{}", rec.uid),
+                        &format!("DECIDE-{}", rec.uid),
                         &auth.reviewer_id,
                         &auth.channel,
                         auth.signature.as_deref(),
                         &now_iso,
                     );
-                }
-            }
+                    ev
+                });
             let _ = engine.persist_snapshot();
+            if let Err(msg) = append_governance_audit_entry(
+                events_db.as_deref(),
+                &auth.reviewer_id,
+                "HITL_DECIDE",
+                Some(&rec.uid),
+                &rec.namespace,
+                json!({
+                    "title": rec.title,
+                    "epistemic_status": rec.epistemic_status.as_str(),
+                    "reversibility": rec.reversibility.as_str(),
+                    "sensitivity": rec.sensitivity.as_str(),
+                    "verification_channel": auth.channel,
+                }),
+                &now_iso,
+            ) {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
             if let Some(hint) = format_missing_adr_uid_hint(explicit_uid, &args.title, &rec.uid) {
                 eprintln!("{hint}");
             }

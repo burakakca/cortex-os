@@ -4,7 +4,7 @@
 
 use crate::ipc::current_euid;
 use serde::{Deserialize, Serialize};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -12,6 +12,64 @@ use std::process::{Command, Stdio};
 
 const MAX_WEBAUTHN_STORE_BYTES: usize = 256 * 1024;
 const MAX_PEM_KEY_BYTES: usize = 16 * 1024;
+
+/// Pinned absolute system locations for `openssl` (`L13`); ambient `$PATH` is never searched.
+pub const TRUSTED_OPENSSL_PATHS: &[&str] = &[
+    "/usr/bin/openssl",
+    "/opt/homebrew/opt/openssl@3/bin/openssl",
+    "/usr/local/opt/openssl@3/bin/openssl",
+];
+
+/// RAII exclusive OS `flock(LOCK_EX)` guard on the sibling `<store_path>.lock` (`0600`) file (`M13`).
+pub struct WebAuthnStoreLock {
+    file: File,
+}
+
+impl Drop for WebAuthnStoreLock {
+    fn drop(&mut self) {
+        let _ = self.file.unlock();
+    }
+}
+
+/// Derive the sibling lockfile path (`<store_path>.lock`, e.g. `webauthn_creds.json.lock`).
+pub fn webauthn_lock_path(store_path: &Path) -> PathBuf {
+    let mut os = store_path.as_os_str().to_os_string();
+    os.push(".lock");
+    PathBuf::from(os)
+}
+
+/// Acquire an exclusive OS `flock(LOCK_EX)` on the `0600` non-symlink sibling lockfile (`M13`).
+pub fn acquire_webauthn_store_lock(store_path: &Path) -> io::Result<WebAuthnStoreLock> {
+    let euid = current_euid();
+    let parent = store_path.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::InvalidInput, "credential store missing parent")
+    })?;
+    let pmeta = fs::symlink_metadata(parent)?;
+    if pmeta.file_type().is_symlink() || !pmeta.is_dir() || pmeta.uid() != euid {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WebAuthn store parent must be a real non-symlink directory owned by current UID",
+        ));
+    }
+
+    let lock_path = webauthn_lock_path(store_path);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW)
+        .open(&lock_path)?;
+    let meta = file.metadata()?;
+    if !meta.file_type().is_file() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "WebAuthn store lockfile must be a regular 0600 file owned by current UID",
+        ));
+    }
+    file.lock()?;
+    Ok(WebAuthnStoreLock { file })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WebAuthnCredentialRecord {
@@ -243,6 +301,70 @@ impl Drop for TempFileGuard {
     }
 }
 
+pub(crate) fn validate_trusted_openssl_binary(candidate: &Path) -> io::Result<()> {
+    if !candidate.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "openssl binary path must be absolute",
+        ));
+    }
+    let meta = fs::symlink_metadata(candidate)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} is not a regular non-symlink file", candidate.display()),
+        ));
+    }
+    let euid = current_euid();
+    let owner_ok = meta.uid() == 0 || meta.uid() == euid;
+    if !owner_ok || (meta.mode() & 0o022) != 0 || (meta.mode() & 0o111) == 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be executable, owned by root or current UID, and not group/world writable",
+                candidate.display()
+            ),
+        ));
+    }
+    let parent = candidate.parent().ok_or_else(|| {
+        io::Error::new(io::ErrorKind::PermissionDenied, "openssl binary has no parent")
+    })?;
+    let pmeta = fs::metadata(parent)?;
+    let parent_owner_ok = pmeta.uid() == 0 || pmeta.uid() == euid;
+    if !pmeta.is_dir() || !parent_owner_ok || (pmeta.mode() & 0o022) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "{} must be a non-group/world-writable directory owned by root or current UID",
+                parent.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Resolve the first verified pinned absolute `openssl` binary (`L13`), never searching `$PATH`.
+pub(crate) fn resolve_trusted_openssl_in(candidates: &[&str]) -> io::Result<PathBuf> {
+    let mut last_err = None;
+    for raw in candidates {
+        let p = Path::new(raw);
+        match validate_trusted_openssl_binary(p) {
+            Ok(()) => return Ok(p.to_path_buf()),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::NotFound,
+            "no trusted absolute openssl binary found",
+        )
+    }))
+}
+
+pub(crate) fn resolve_trusted_openssl_path() -> io::Result<PathBuf> {
+    resolve_trusted_openssl_in(TRUSTED_OPENSSL_PATHS)
+}
+
 pub(crate) fn verify_openssl_pem_signature(
     pem_pubkey: &str,
     signed_data: &[u8],
@@ -251,6 +373,8 @@ pub(crate) fn verify_openssl_pem_signature(
     if pem_pubkey.len() > MAX_PEM_KEY_BYTES || !pem_pubkey.contains("-----BEGIN PUBLIC KEY-----") {
         return Err("malformed PEM public key".to_string());
     }
+    let openssl_bin = resolve_trusted_openssl_path()
+        .map_err(|e| format!("failed resolving trusted system openssl binary: {e}"))?;
     let nonce_a = generate_csprng_128_hex()
         .map_err(|e| format!("failed generating CSPRNG temp filename: {e}"))?;
     let nonce_b = generate_csprng_128_hex()
@@ -276,7 +400,8 @@ pub(crate) fn verify_openssl_pem_signature(
     write_0600(&sig_path, sig_bytes)
         .map_err(|e| format!("failed writing temp signature: {e}"))?;
 
-    let mut child = Command::new("openssl")
+    let mut child = Command::new(&openssl_bin)
+        .env("PATH", "/usr/bin:/bin")
         .args(["dgst", "-sha256", "-verify"])
         .arg(&pem_path)
         .arg("-signature")
@@ -303,4 +428,79 @@ pub(crate) fn verify_openssl_pem_signature(
         ));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::symlink;
+
+    #[test]
+    fn l13_resolve_trusted_openssl_uses_pinned_absolute_paths_and_rejects_unsafe() {
+        let resolved = resolve_trusted_openssl_path().expect("host must have a trusted openssl");
+        assert!(resolved.is_absolute());
+        assert!(
+            TRUSTED_OPENSSL_PATHS.contains(&resolved.to_string_lossy().as_ref()),
+            "resolved openssl `{}` must be in TRUSTED_OPENSSL_PATHS",
+            resolved.display()
+        );
+
+        // Relative PATH binary name MUST be rejected.
+        let rel_err = resolve_trusted_openssl_in(&["openssl"]).expect_err("relative path must fail");
+        assert_eq!(rel_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Empty list fails closed.
+        let empty_err = resolve_trusted_openssl_in(&[]).expect_err("empty list must fail");
+        assert_eq!(empty_err.kind(), io::ErrorKind::NotFound);
+
+        let nonce = generate_csprng_128_hex().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-wa-openssl-{}", &nonce[..12]));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // World-writable fake binary MUST be rejected.
+        let ww_bin = tmp.join("openssl_ww");
+        fs::write(&ww_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        fs::set_permissions(&ww_bin, fs::Permissions::from_mode(0o777)).unwrap();
+        assert!(validate_trusted_openssl_binary(&ww_bin).is_err());
+
+        // Symlinked binary MUST be rejected.
+        let sym_bin = tmp.join("openssl_sym");
+        symlink(&resolved, &sym_bin).unwrap();
+        assert!(validate_trusted_openssl_binary(&sym_bin).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn m13_webauthn_lockfile_enforces_0600_and_rejects_symlinks_and_loose_mode() {
+        let nonce = generate_csprng_128_hex().expect("nonce");
+        let tmp = std::env::temp_dir().join(format!("cx-wa-lock-{}", &nonce[..12]));
+        fs::create_dir_all(&tmp).unwrap();
+        let store_path = tmp.join("webauthn_creds.json");
+        let lock_path = webauthn_lock_path(&store_path);
+        assert_eq!(lock_path, tmp.join("webauthn_creds.json.lock"));
+
+        {
+            let _guard = acquire_webauthn_store_lock(&store_path).expect("acquire 0600 flock");
+            let meta = fs::symlink_metadata(&lock_path).expect("lstat lockfile");
+            assert!(!meta.file_type().is_symlink());
+            assert_eq!(meta.permissions().mode() & 0o777, 0o600);
+        }
+
+        // Loose 0644 lockfile MUST fail closed.
+        fs::set_permissions(&lock_path, fs::Permissions::from_mode(0o644)).unwrap();
+        let loose_err = acquire_webauthn_store_lock(&store_path)
+            .err()
+            .expect("0644 lockfile must fail closed");
+        assert_eq!(loose_err.kind(), io::ErrorKind::PermissionDenied);
+
+        // Symlinked lockfile MUST fail closed (O_NOFOLLOW).
+        fs::remove_file(&lock_path).unwrap();
+        let decoy = tmp.join("decoy");
+        fs::write(&decoy, "").unwrap();
+        symlink(&decoy, &lock_path).unwrap();
+        assert!(acquire_webauthn_store_lock(&store_path).is_err());
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
 }

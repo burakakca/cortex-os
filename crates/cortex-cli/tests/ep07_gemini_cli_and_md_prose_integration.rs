@@ -473,44 +473,53 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
     );
     let now_iso = "2026-11-15T22:00:00Z";
 
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "cli-ep07-test".to_string(),
+    };
     // Seed one `Shareable` HUMAN_VERIFIED decision (with XML special chars) + one `LocalOnly` node.
     engine
-        .insert_node(&NewNode {
-            uid: "ADR-P6-XML".to_string(),
-            node_type: NodeType::Decision,
-            namespace: bound_ns.clone(),
-            title: "Gemini UDS <Broker> & \"Nonce\" 'Policy'".to_string(),
-            body: "Always wrap recall context in 128-bit <cortex_context> tags & enforce '0600' \"UDS\"."
-                .to_string(),
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            reversibility: Reversibility::OneWayDoor,
-            sensitivity: Some(Sensitivity::Shareable),
-            model_id: None,
-            valid_from: now_iso.to_string(),
-            origin_trace_id: None,
-            review_horizon_days: None,
-            created_at: now_iso.to_string(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "ADR-P6-XML".to_string(),
+                node_type: NodeType::Decision,
+                namespace: bound_ns.clone(),
+                title: "Gemini UDS <Broker> & \"Nonce\" 'Policy'".to_string(),
+                body: "Always wrap recall context in 128-bit <cortex_context> tags & enforce '0600' \"UDS\"."
+                    .to_string(),
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                reversibility: Reversibility::OneWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: now_iso.to_string(),
+                origin_trace_id: None,
+                review_horizon_days: None,
+                created_at: now_iso.to_string(),
+            },
+            &test_att,
+        )
         .expect("seed shareable");
 
     engine
-        .insert_node(&NewNode {
-            uid: "ADR-P6-SECRET".to_string(),
-            node_type: NodeType::Decision,
-            namespace: bound_ns.clone(),
-            title: "Gemini UDS Broker Secret Internal Key".to_string(),
-            body: "LOCAL_ONLY_TOP_SECRET_VALUE_999 must never leak to cloud_llm.".to_string(),
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            reversibility: Reversibility::TwoWayDoor,
-            sensitivity: Some(Sensitivity::LocalOnly),
-            model_id: None,
-            valid_from: now_iso.to_string(),
-            origin_trace_id: None,
-            review_horizon_days: None,
-            created_at: now_iso.to_string(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "ADR-P6-SECRET".to_string(),
+                node_type: NodeType::Decision,
+                namespace: bound_ns.clone(),
+                title: "Gemini UDS Broker Secret Internal Key".to_string(),
+                body: "LOCAL_ONLY_TOP_SECRET_VALUE_999 must never leak to cloud_llm.".to_string(),
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                reversibility: Reversibility::TwoWayDoor,
+                sensitivity: Some(Sensitivity::LocalOnly),
+                model_id: None,
+                valid_from: now_iso.to_string(),
+                origin_trace_id: None,
+                review_horizon_days: None,
+                created_at: now_iso.to_string(),
+            },
+            &test_att,
+        )
         .expect("seed local_only");
 
     let bin_bytes = fs::read(cortex_bin()).expect("read cortex bin");

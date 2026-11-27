@@ -286,8 +286,10 @@ fn embedded_macos_seatbelt_uses_deny_default_blocks_dev_tty_and_secrets() {
         "CARGO_HOME_DIR",
         "/.zsh_history",
         "ORIG_WORKSPACE_DIR",
-        "\\.env",
-        "\\.git/cortex",
+        "\\.[eE][nN][vV]",
+        "\\.[gG][iI][tT]/[cC][oO][rR][tT][eE][xX]",
+        "\\.[cC][oO][rR][tT][eE][xX]",
+        "\\.[aA][gG][eE][nN][tT][sS]",
         "(subpath (param \"SCIP_WORKTREE_DIR\"))",
         "(subpath (param \"SCIP_TARGET_DIR\"))",
         "(subpath (param \"SCIP_TMP_DIR\"))",
@@ -301,6 +303,138 @@ fn embedded_macos_seatbelt_uses_deny_default_blocks_dev_tty_and_secrets() {
 }
 
 #[test]
+fn shadow_worktree_excludes_case_insensitive_apfs_secrets_and_governance_dirs_m13() {
+    let root = temp_test_dir("apfs-case-filter");
+    let ws = root.join("ws");
+    let wt = root.join("wt");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws.join(".CORTEX")).unwrap();
+    fs::create_dir_all(ws.join(".AGENTS")).unwrap();
+    fs::create_dir_all(ws.join(".GIT/cortex")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(ws.join(".ENV"), "SECRET=1\n").unwrap();
+    fs::write(ws.join(".Env.Production"), "SECRET=2\n").unwrap();
+    fs::write(ws.join("src/.ENV.local"), "SECRET=3\n").unwrap();
+    fs::write(ws.join(".CORTEX/secret.yml"), "rule: x\n").unwrap();
+    fs::write(ws.join(".AGENTS/hook.sh"), "echo hi\n").unwrap();
+    fs::write(ws.join(".GIT/cortex/ws_cap.token"), "a".repeat(64)).unwrap();
+
+    stage_shadow_worktree(&ws, &wt).expect("stage shadow worktree");
+    assert!(wt.join("src/lib.rs").is_file());
+    assert!(!wt.join(".ENV").exists(), "uppercase .ENV must be excluded");
+    assert!(
+        !wt.join(".Env.Production").exists(),
+        "mixed-case .Env.Production must be excluded"
+    );
+    assert!(
+        !wt.join("src/.ENV.local").exists(),
+        "nested .ENV.local must be excluded"
+    );
+    assert!(!wt.join(".CORTEX").exists(), "uppercase .CORTEX must be excluded");
+    assert!(!wt.join(".AGENTS").exists(), "uppercase .AGENTS must be excluded");
+    assert!(!wt.join(".GIT").exists(), "uppercase .GIT must be excluded");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn embedded_linux_bwrap_h4_drops_root_ro_bind_enables_new_session_and_disambiguates_indexer_exit() {
+    // 1. Static H4 assertions: no `--ro-bind / /`, requires `--new-session` & `--die-with-parent`,
+    //    masks `ORIG_WORKSPACE_ABS`, and uses `.sandbox_entered` sentinel.
+    assert!(
+        !EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--ro-bind / /"),
+        "H4: Linux bwrap script must NEVER mount `--ro-bind / /`"
+    );
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--new-session"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--die-with-parent"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--ro-bind \"${WORKTREE_ABS}\" /workspace"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("-v \"${WORKTREE_ABS}:/workspace:ro\""));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("add_tmpfs_mask_if_external \"${ORIG_WORKSPACE_ABS:-}\""));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("/out/.sandbox_entered"));
+
+    // 2. Dynamic stub-bwrap test: when sandbox enters and indexer exits 42, script MUST exit 42
+    //    (NOT 77 SandboxUnavailable and NOT fall through to fuse-overlayfs/docker).
+    let root = temp_test_dir("linux-h4-sentinel");
+    let fake_bin = root.join("bin");
+    let ws = root.join("ws");
+    let scip_out = root.join("out/index.scip");
+    let log_file = root.join("bwrap-argv.log");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+
+    let script_path = root.join("cortex-scip-linux-sandbox.sh");
+    fs::write(&script_path, EMBEDDED_LINUX_SANDBOX_SCRIPT).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    // Stub bwrap: succeeds on probe (`/bin/true`), enters sandbox and fails with exit 42 on real run.
+    let stub_bwrap = fake_bin.join("bwrap");
+    let stub_body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nout_dir=''\nis_probe=0\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = '--bind' ] && [ \"$3\" = '/out' ]; then\n    out_dir=\"$2\"\n  fi\n  if [ \"$1\" = '/bin/true' ]; then\n    is_probe=1\n  fi\n  shift\ndone\nif [ \"$is_probe\" -eq 1 ]; then\n  exit 0\nfi\nif [ -n \"$out_dir\" ]; then\n  printf 'entered\\n' > \"$out_dir/.sandbox_entered\"\nfi\nexit 42\n",
+        log_file.display()
+    );
+    fs::write(&stub_bwrap, stub_body).unwrap();
+    fs::set_permissions(&stub_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let output = std::process::Command::new("/bin/bash")
+        .arg(&script_path)
+        .arg("--worktree")
+        .arg(&ws)
+        .arg("--orig-workspace")
+        .arg(&ws)
+        .arg("--scip-out")
+        .arg(&scip_out)
+        .arg("--cmd")
+        .arg("false")
+        .env("PATH", &path_env)
+        .env("CI", "true")
+        .output()
+        .expect("run stub bwrap indexer failure test");
+    assert_eq!(
+        output.status.code(),
+        Some(42),
+        "indexer failure inside active sandbox must exit 42, not 77; stderr={}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("CORTEX_SCIP_INDEXER_FAILED"), "stderr={stderr}");
+    assert!(!stderr.contains("CORTEX_ERR_SANDBOX_UNAVAILABLE"), "stderr={stderr}");
+
+    let argv_lines: Vec<String> = fs::read_to_string(&log_file)
+        .expect("read bwrap argv log")
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(argv_lines.iter().any(|l| l == "--new-session"), "missing --new-session: {argv_lines:?}");
+    assert!(argv_lines.iter().any(|l| l == "--die-with-parent"), "missing --die-with-parent: {argv_lines:?}");
+    assert!(
+        !argv_lines.windows(3).any(|w| w[0] == "--ro-bind" && w[1] == "/" && w[2] == "/"),
+        "must never emit --ro-bind / /: {argv_lines:?}"
+    );
+
+    // 3. When bwrap itself fails BEFORE entering sandbox (no `.sandbox_entered`), must exit 77.
+    let fail_bwrap = "#!/bin/sh\nexit 1\n";
+    fs::write(&stub_bwrap, fail_bwrap).unwrap();
+    let fail_out = std::process::Command::new("/bin/bash")
+        .arg(&script_path)
+        .arg("--worktree")
+        .arg(&ws)
+        .arg("--scip-out")
+        .arg(&scip_out)
+        .arg("--cmd")
+        .arg("true")
+        .env("PATH", &path_env)
+        .output()
+        .expect("run stub bwrap setup failure test");
+    assert_eq!(fail_out.status.code(), Some(77));
+    assert!(String::from_utf8_lossy(&fail_out.stderr).contains("CORTEX_ERR_SANDBOX_UNAVAILABLE"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn repo_on_disk_linux_sandbox_script_matches_embedded_constant() {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -310,7 +444,7 @@ fn repo_on_disk_linux_sandbox_script_matches_embedded_constant() {
         .expect("read scripts/cortex-scip-linux-sandbox.sh");
     assert_eq!(
         on_disk, EMBEDDED_LINUX_SANDBOX_SCRIPT,
-        "scripts/cortex-scip-linux-sandbox.sh drifted from EMBEDDED_LINUX_SANDBOX_SCRIPT (apply target/v36/protected/cortex-scip-linux-sandbox.sh.patch)"
+        "scripts/cortex-scip-linux-sandbox.sh drifted from EMBEDDED_LINUX_SANDBOX_SCRIPT (apply Patch 3 in target/plan/tier1-operator-patches.md)"
     );
 }
 
@@ -324,6 +458,6 @@ fn repo_on_disk_macos_seatbelt_profile_matches_embedded_constant() {
         .expect("read profiles/scip-macos-seatbelt.sb");
     assert_eq!(
         on_disk, EMBEDDED_MACOS_SEATBELT_PROFILE,
-        "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE (apply target/v36/protected/scip-macos-seatbelt.sb.patch)"
+        "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE (apply Patch 2 in target/plan/tier1-operator-patches.md)"
     );
 }

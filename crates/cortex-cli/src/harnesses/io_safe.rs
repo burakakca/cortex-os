@@ -3,13 +3,16 @@
 
 #![forbid(unsafe_code)]
 
-use crate::xml_envelope::generate_csprng_nonce_128;
+use cortex_core::fs_safe::{
+    create_dir_mode_nofollow, read_to_string_nofollow,
+    verify_dir_chain_nofollow as core_verify_dir_chain_nofollow, write_atomic_nofollow_mode,
+};
 use serde_json::Value;
 use std::ffi::OsStr;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::fs;
+use std::io;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Component, Path};
 
 #[cfg(target_os = "macos")]
 pub const HARNESS_O_NOFOLLOW: i32 = 0x0100;
@@ -33,129 +36,16 @@ pub const HARNESS_O_NOFOLLOW: i32 = libc::O_NOFOLLOW;
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]
 pub const HARNESS_O_NONBLOCK: i32 = libc::O_NONBLOCK;
 
-#[cfg(target_os = "macos")]
-fn is_macos_os_root_symlink(path: &Path) -> bool {
-    let expected = match path.to_str() {
-        Some("/tmp") => "private/tmp",
-        Some("/var") => "private/var",
-        Some("/etc") => "private/etc",
-        _ => return false,
-    };
-    fs::read_link(path).is_ok_and(|target| target == Path::new(expected))
-}
-
-#[cfg(not(target_os = "macos"))]
-fn is_macos_os_root_symlink(_path: &Path) -> bool {
-    false
-}
-
 /// Ensure `dir` and EVERY ancestor component exist as real (`!is_symlink`) directories (`0755`),
 /// rejecting symlinked ancestors BEFORE creating or modifying any nested directory (`#59`).
 pub fn ensure_real_dir(dir: &Path) -> io::Result<()> {
-    if dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    let mut cur = PathBuf::new();
-    for comp in dir.components() {
-        match comp {
-            Component::Prefix(p) => cur.push(p.as_os_str()),
-            Component::RootDir => cur.push(comp.as_os_str()),
-            Component::CurDir => continue,
-            Component::ParentDir => {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing parent traversal in directory path: {}", dir.display()),
-                ));
-            }
-            Component::Normal(seg) => {
-                cur.push(seg);
-                match fs::symlink_metadata(&cur) {
-                    Ok(meta) => {
-                        if meta.file_type().is_symlink() {
-                            if is_macos_os_root_symlink(&cur) {
-                                continue;
-                            }
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                format!("refusing symlinked directory component: {}", cur.display()),
-                            ));
-                        }
-                        if !meta.is_dir() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                format!("refusing non-directory component: {}", cur.display()),
-                            ));
-                        }
-                    }
-                    Err(e) if e.kind() == io::ErrorKind::NotFound => {
-                        fs::DirBuilder::new().mode(0o755).create(&cur)?;
-                        let created = fs::symlink_metadata(&cur)?;
-                        if created.file_type().is_symlink() || !created.is_dir() {
-                            return Err(io::Error::new(
-                                io::ErrorKind::PermissionDenied,
-                                format!("created directory failed verification: {}", cur.display()),
-                            ));
-                        }
-                    }
-                    Err(e) => return Err(e),
-                }
-            }
-        }
-    }
-    Ok(())
+    create_dir_mode_nofollow(dir, 0o755)
 }
 
 /// Atomically write `content` to a regular file (`0644`) via a CSPRNG temp file (`create_new`,
 /// `O_NOFOLLOW | O_NONBLOCK`) + `fs::rename`, verifying every parent ancestor first (`#59`).
 pub fn write_regular_nofollow(path: &Path, content: &[u8]) -> io::Result<()> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    if parent != Path::new(".") {
-        ensure_real_dir(parent)?;
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to write non-regular file: {}", path.display()),
-        ));
-    }
-    let nonce = generate_csprng_nonce_128()
-        .unwrap_or_else(|_| format!("{:032x}", std::process::id() as u128));
-    let tmp_path = parent.join(format!(
-        ".cortex-io-{}-{}.tmp",
-        std::process::id(),
-        &nonce[..16]
-    ));
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create_new(true)
-        .mode(0o644)
-        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-    {
-        let mut f = opts.open(&tmp_path)?;
-        if let Err(e) = f.write_all(content).and_then(|()| f.sync_all()) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(e);
-        }
-    }
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && (meta.file_type().is_symlink() || !meta.file_type().is_file())
-    {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            format!("refusing to replace non-regular file: {}", path.display()),
-        ));
-    }
-    if let Err(e) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(e);
-    }
-    Ok(())
+    write_atomic_nofollow_mode(path, content, 0o644, 0o755)
 }
 
 /// Serialize `val` as pretty UTF-8 JSON terminated with `\n`.
@@ -189,20 +79,8 @@ pub fn read_regular_utf8_nofollow(
     if meta.len() > max_bytes {
         return Err(format!("DOC-08 {label} exceeds {max_bytes}-byte limit"));
     }
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-    let file = opts
-        .open(path)
-        .map_err(|e| format!("DOC-08 failed opening {label}: {e}"))?;
-    let mut raw = String::new();
-    file.take(max_bytes + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| format!("DOC-08 failed reading UTF-8 from {label}: {e}"))?;
-    if raw.len() as u64 > max_bytes {
-        return Err(format!("DOC-08 {label} exceeds {max_bytes}-byte limit"));
-    }
-    Ok(raw)
+    read_to_string_nofollow(path, max_bytes as usize)
+        .map_err(|e| format!("DOC-08 failed reading {label}: {e}"))
 }
 
 /// Verify a chain of relative directory segments under `workspace_root` with `lstat`.
@@ -211,29 +89,17 @@ pub fn verify_dir_chain_nofollow(
     workspace_root: &Path,
     rel_segments: &[&str],
 ) -> Result<bool, String> {
-    let mut cur = workspace_root.to_path_buf();
-    for seg in rel_segments {
-        cur.push(seg);
-        let rel_disp = rel_segments.join("/");
-        match fs::symlink_metadata(&cur) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(false),
-            Err(e) => return Err(format!("DOC-08 lstat `{rel_disp}` failed: {e}")),
-            Ok(m) if m.file_type().is_symlink() => {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: DOC-08 `{}` is a symlink",
-                    cur.display()
-                ));
-            }
-            Ok(m) if !m.file_type().is_dir() => {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: DOC-08 `{}` must be a directory",
-                    cur.display()
-                ));
-            }
-            Ok(_) => {}
+    match core_verify_dir_chain_nofollow(workspace_root, rel_segments) {
+        Ok(Some(_)) => Ok(true),
+        Ok(None) => Ok(false),
+        Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+            Err(format!("POLICY_TAMPER_DETECTED: DOC-08 {e}"))
         }
+        Err(e) => Err(format!(
+            "DOC-08 lstat `{}` failed: {e}",
+            rel_segments.join("/")
+        )),
     }
-    Ok(true)
 }
 
 /// Verify a `cortex` command binary specification (`"cortex"` or a pinned `/.../cortex` executable).

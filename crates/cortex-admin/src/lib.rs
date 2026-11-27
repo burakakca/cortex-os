@@ -7,7 +7,7 @@ pub mod dto;
 pub mod queries;
 
 pub use dto::{
-    AdminFinOpsReport, AdminGovernanceEventItem, AdminNodeItem, AdminOverviewSnapshot,
-    AdminPendingHitlItem, AdminRuleItem, AdminViolationHeatmapRow,
+    AdminEntityRevisionItem, AdminFinOpsReport, AdminGovernanceEventItem, AdminNodeItem,
+    AdminOverviewSnapshot, AdminPendingHitlItem, AdminRuleItem, AdminViolationHeatmapRow,
 };
 pub use queries::AdminReadStore;

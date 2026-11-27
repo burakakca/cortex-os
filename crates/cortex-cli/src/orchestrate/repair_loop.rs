@@ -19,13 +19,33 @@ use crate::exit_codes::{
 };
 
 pub(crate) fn run_orchestrate_repair_loop(opts: &OrchestrateOptions) -> OrchestrateReport {
+    // Fail-closed ON (`#17`, `L14`): explicitly reject `--redact-secrets=false` with `EXIT 64`
+    // rather than silently ignoring an attempt to disable secret redaction.
+    if !opts.redact_secrets {
+        let max_attempts = 1u8.saturating_add(opts.max_retries);
+        let trace = opts
+            .resume_trace_id
+            .clone()
+            .or_else(|| opts.origin_trace_id.clone())
+            .unwrap_or_else(|| "redact-secrets-disabled".to_string());
+        return OrchestrateReport::fail(
+            &opts.runner,
+            trace,
+            opts.base.clone().unwrap_or_default(),
+            max_attempts,
+            String::new(),
+            0,
+            CORTEX_ERR_SHALLOW_REPO,
+            "CLI_USAGE_ERROR",
+            "CLI_USAGE_ERROR: `--redact-secrets=false` is forbidden; secret env stripping and output redaction are mandatory and fail-closed".to_string(),
+        );
+    }
+
     let session = match PreparedSandboxSession::prepare(opts) {
         Ok(s) => s,
         Err(report) => return report,
     };
 
-    // Fail-closed ON by default (`#17`): always enforce strict child-env allowlist + output/log redaction.
-    let _ = opts.redact_secrets;
     let secret_sanitizer = SecretEnvSanitizer::from_process_env(&opts.allow_secret_env);
 
     let ctx = LoopAttemptCtx {

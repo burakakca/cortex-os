@@ -188,17 +188,22 @@ fn ac_06_1_subagent_origin_trace_id_quarantine_and_non_self_corroboration() {
     //    subagent U-Gate `ReinforceOnly` (`origin_trace_id: Some(...)`) CANNOT increment its counter,
     //    and subagent `corroborate_reinforce_node_counter` returns `SelfCorroborationForbidden`!
     let verified = engine
-        .human_decide(&HumanDecideRequest {
-            uid_opt: Some("DEC-REDIS-LOCK"),
-            node_type: NodeType::Decision,
-            title: "Settlement Idempotency Cache",
-            body: "Oturum belirteçleri Redis önbelleğinde 5 sn zaman aşımıyla saklanır.",
-            reversibility: Reversibility::TwoWayDoor,
-            sensitivity: Some(Sensitivity::Shareable),
-            namespace: ns,
-            now_iso: "2026-11-15T18:01:00Z",
-            review_horizon_days: 180,
-        })
+        .human_decide_attested(
+            &HumanDecideRequest {
+                uid_opt: Some("DEC-REDIS-LOCK"),
+                node_type: NodeType::Decision,
+                title: "Settlement Idempotency Cache",
+                body: "Oturum belirteçleri Redis önbelleğinde 5 sn zaman aşımıyla saklanır.",
+                reversibility: Reversibility::TwoWayDoor,
+                sensitivity: Some(Sensitivity::Shareable),
+                namespace: ns,
+                now_iso: "2026-11-15T18:01:00Z",
+                review_horizon_days: 180,
+            },
+            &cortex_core::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "ep06-test".to_string(),
+            },
+        )
         .expect("seed human decision");
     let baseline_counter = engine.rcu().counters().get(verified.rowid_id);
 

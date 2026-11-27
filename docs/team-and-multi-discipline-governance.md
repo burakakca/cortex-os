@@ -1,15 +1,15 @@
 # CORTEX-OS Team & Multi-Discipline Governance Guide
 
 - **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` v1.1, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex-pack/*.pack` vs. `RulePackManifest`, `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, and Multi-Discipline Context-Driven Activation Playbook
-- **Product / Schema Version:** `v3.7.1` (`CORTEX_SCHEMA_VERSION = "3.3.0-FINAL"`, `policy.lock.json` `schema_version = "1.1"`)
-- **Governing ADRs:** [ADR-0001 (`cortex upgrade`)](./adr/ADR-0001-cortex-upgrade.md) · [ADR-0002 (`cortex grant`)](./adr/ADR-0002-scoped-access-grants.md) · [ADR-0003 (Enforcement vs. Personal ZPD & `policy.lock.json` v1.1)](./adr/ADR-0003-multi-developer-governance-enforcement.md) · [ADR-0004 (Domain-Scoped RBAC, Vetoes & Multi-Sig ADRs)](./adr/ADR-0004-domain-scoped-maintainer-rbac-and-multisig-adrs.md)
+- **Product / Schema Version:** `v3.8.0` (`CORTEX_SCHEMA_VERSION = "3.4.0-FINAL"`, `policy.lock.json` `schema_version = "1.1"`)
+- **Governing ADRs:** [ADR-0001 (`cortex upgrade`)](./adr/ADR-0001-cortex-upgrade.md) · [ADR-0002 (`cortex grant`)](./adr/ADR-0002-scoped-access-grants.md) · [ADR-0003 (Enforcement vs. Personal ZPD & `policy.lock.json` v1.1)](./adr/ADR-0003-multi-developer-governance-enforcement.md) · [ADR-0004 (Domain-Scoped RBAC, Vetoes & Multi-Sig ADRs)](./adr/ADR-0004-domain-scoped-maintainer-rbac-and-multisig-adrs.md) · [ADR-0005 (Migration v4, Strict Governance, Layered Ancestry & 6-Harness Isolation)](./adr/ADR-0005-schema-v4-strict-governance-and-layered-ancestry.md) · [ADR-0006 (Triple-Target Neural Runtime, `StatelessZeroDb` Guard & `crates/cortex-sys`)](./adr/ADR-0006-triple-target-neural-runtime-and-cortex-sys.md)
 - **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Architecture](./architecture-and-internals.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
 ---
 
 ## 1. Layered Governance Model (4+1 Planes + Orthogonal RBAC Axis)
 
-CORTEX-OS `v3.7.1` enforces a strict architectural separation between **normative governance** (monotonic ratchet, Git-committed, `BLAKE3`-sealed, shared identically across all contributors and CI) and **personal cognitive scaffolding** (workstation-local, strictly pedagogical, structurally incapable of weakening compliance boundaries). Orthogonal to those four layers sits the **`ADR-0004` Authority Axis**, which governs *who* may approve, co-sign, supersede, or veto changes within specific path scopes and risk domains.
+CORTEX-OS `v3.8.0` enforces a strict architectural separation between **normative governance** (monotonic ratchet, Git-committed, `BLAKE3`-sealed, shared identically across all contributors and CI) and **personal cognitive scaffolding** (workstation-local, strictly pedagogical, structurally incapable of weakening compliance boundaries). Orthogonal to those four layers sits the **`ADR-0004` Authority Axis**, which governs *who* may approve, co-sign, supersede, or veto changes within specific path scopes and risk domains.
 
 ```mermaid
 flowchart TD
@@ -54,7 +54,7 @@ flowchart TD
 | **Enforcement Plane** *(Normative)* | **L2 — Project Governance Root** | `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `policy.lock.json` (`schema_version: "1.1"`) | `constitution.yaml <= 50 KiB` (EUID check); `maintainers.toml <= 64 KiB` (`.git` root only); `policy.lock.json <= 256 KiB` (`O_NOFOLLOW`, constant-time `BLAKE3`) | Git-committed shared project red lines (`axioms`, `guardian_watch`), maintainer allowlist, and cryptographic lockfile sealing `constitution`, `.cortex/rules/**`, `maintainers.toml`, and `.cortex-pack/*.pack`. Verified fail-closed (`EXIT 78`) across `serve`, `ci-check`, `approve`, `decide`, `reject`, `adr`, `critic`, `rules lint`, `init`, and `doctor` (`DOC-13`). |
 | **Enforcement & Context Plane** *(Normative)* | **L3 — Discipline & Boundary Context** | Recursive `.cortex/rules/**` (`.yml`/`.yaml`), `.cortex-pack/*.pack`, `path_globs`-scoped `docs/adr/*.md` (including interface seams `proto/**`, `openapi/**`, `migrations/**`, `infra/**`) | Rules recursion depth `<= 8`, `<= 256 KiB`/rule, `<= 512` files in `rules lint`; `.pack <= 512 KiB`/file, `MAX_ACTIVE_PACKS = 2` with non-evictable Slot 1 `STRICT` guardian slot + `dropped_packs`; SCIP 1-hop `limit = 32` | Context-driven activation via live `active_paths` (MCP `recall_context` max `32`, harness `PreInvocation` hooks max `16`, `1.25x` RRF boost + out-of-scope exclusion) and `changed_files` (MCP `cortex_steelman_challenge` max `64`, `cortex critic`). |
 | **Cognitive Plane** *(Pedagogical)* | **L4 — Personal Cognitive ZPD** | `$CORTEX_HOME/profile.yaml` (fallback `$HOME/.cortex/profile.yaml`) | `0700` dir / `0600` file, `<= 32 KiB` (`MAX_PERSONAL_PROFILE_BYTES`), full ancestor `verify_no_symlink_chain` + `O_NOFOLLOW \| O_NONBLOCK`, owner EUID check (`meta.uid() == current_euid()`) | Strictly non-authoritative and never committed to Git. `#[serde(deny_unknown_fields)]` structurally **forbids** `guardian_watch`, `axioms`, `project_id`, and `PolicyControls`. Overlaid **read-only per request** onto a cloned `Constitution` inside `cortex serve` (`exec_socratic`, `exec_steelman`) without mutating shared `ArcSwap<Constitution>`. |
-| **Orthogonal Authority Axis** *(RBAC & Multi-Sig)* | **`ADR-0004` Authority Plane** | `[[maintainers]].scopes`, `[[approval_policies]]`, multi-sig `cortex_sigs` in `docs/adr/*.md`, signed `hitl_approvals` rows in SQLite `3.3.0-FINAL` | `<= 64` policies, `<= 64` items per list, `<= 64` signatures per ADR (`MAX_ADR_SIGNATURES`), `10s` `ssh-keygen` timeout, trusted `/usr/bin/ssh-keygen` or `/bin/ssh-keygen` only | Single source-of-truth evaluator (`MaintainersRegistry::evaluate_effective_policy` / `evaluate_decision_signatures`): symmetric glob overlap, asymmetric maintainer scope containment, most-restrictive union + `policy.lock.json` floor, domain-separated vetoes (`cortex-adr-veto-v1`, `cortex-hitl-reject-v1`) with deny-overrides-allow precedence, and uniform quorum-1 / unsigned-`/dev/tty` closure across all 10 surfaces. |
+| **Orthogonal Authority Axis** *(RBAC & Multi-Sig)* | **`ADR-0004` Authority Plane** | `[[maintainers]].scopes`, `[[approval_policies]]`, multi-sig `cortex_sigs` in `docs/adr/*.md`, signed `hitl_approvals` rows in SQLite `3.4.0-FINAL` (Migration v4) | `<= 64` policies, `<= 64` items per list, `<= 64` signatures per ADR (`MAX_ADR_SIGNATURES`), `10s` `ssh-keygen` timeout, trusted `/usr/bin/ssh-keygen` or `/bin/ssh-keygen` only | Single source-of-truth evaluator (`MaintainersRegistry::evaluate_effective_policy` / `evaluate_decision_signatures`): symmetric glob overlap, asymmetric maintainer scope containment, most-restrictive union + `policy.lock.json` floor, domain-separated vetoes (`cortex-adr-veto-v1`, `cortex-hitl-reject-v1`) with deny-overrides-allow precedence, atomic `md_sync` downgrade (`H8`), mandatory typed `ApprovalAttestation` (`H13`), and uniform quorum-1 / unsigned-`/dev/tty` closure across all 10 surfaces. |
 
 ### 1.2 Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Governance Surfaces
 
@@ -70,17 +70,17 @@ flowchart TD
 | **3** | `cortex reject` | `crates/cortex-cli/src/commands/governance/mod.rs` | Refuses unsigned `/dev/tty` when `maintainers.toml` exists; verifies domain-separated `cortex-hitl-reject-v1` SSHSIG bound to `(mutation_id, target_uid, content_blake3, reviewer_id)`, enforces `is_authorized_vetoer` (`veto_roles` or scope-eligible maintainer), and atomically writes `maintainer_veto_sshsig` + `REJECTED`. |
 | **4** | `cortex adr stamp --staged --db` (`adr_sync`) | `crates/cortex-cli/src/commands/adr_sync.rs` | Verifies `policy.lock.json` + multi-sig `cortex_sigs` over `adr_frontmatter_signing_digest` (body + bound metadata, never raw `body.trim()`); refuses unsigned `/dev/tty` fallback when `maintainers.toml` exists; gates `SUPERSEDES` edges on `sync_supersedes_edges_authorized`. |
 | **5** | `cortex adr adopt` / `revoke` / `supersede` | `crates/cortex-cli/src/commands/adr_cmd.rs` | Enforces `policy.lock.json` floor + `NodeType::Axiom`/`risk_tags` scope; with `maintainers.toml`, `adopt`/`revoke` stage `PENDING` HITL mutations (never auto-applying unsigned) and `supersede` requires verified maintainer signatures over `src_node ∪ dst_node`. |
-| **6** | `md_sync` (Read-Only Markdown Sync) | `crates/cortex-core/src/md_sync.rs` | Verifies multi-sig `cortex_sigs` + legacy `cortex_sig` against `maintainers.toml` + `policy.lock.json` at trusted `now_iso`; downgrades unsigned/vetoed/insufficient-quorum ADRs to `PROVISIONAL`; enforces cross-domain `src_node` AND `dst_node` RBAC conjunction on `SUPERSEDES` edges. |
+| **6** | `md_sync` (Read-Only Markdown Sync) | `crates/cortex-core/src/md_sync.rs` | Verifies multi-sig `cortex_sigs` + legacy `cortex_sig` against `maintainers.toml` + `policy.lock.json` at trusted `now_iso`; atomically downgrades vetoed, modified, revoked, or under-quorum `HUMAN_VERIFIED` ADRs back to `PROVISIONAL`/`DEPRECATED` in SQLite and `RcuIndex` (`H8`); enforces cross-domain `src_node` AND `dst_node` RBAC conjunction on `SUPERSEDES` edges. |
 | **7** | `cortex tui` (Interactive Approval / Rejection) | `crates/cortex-cli/src/tui/mod.rs` | Enforces `policy.lock.json` floor and refuses unsigned `/dev/tty` approve/reject when `maintainers.toml` exists; counts only verified cryptographic `hitl_approvals` rows. |
 | **8** | `cortex serve` & `cortex ui` RPC Promotion / Rejection | `crates/cortex-cli/src/serve/rpc_admin/{promote_verify.rs, mod.rs}` | Rejects unsigned `tty_pin` when `maintainers.toml` exists (even at quorum 1); verifies `webauthn` or `sshsig` reviewer identity strictly against `maintainers.toml` scopes, `required_roles`, and `veto_roles` (records `webauthn_veto` / `maintainer_veto_sshsig`). |
-| **9** | Stateless Offline Hook Fallback | `crates/cortex-cli/src/harnesses/stateless_fallback/mod.rs` | Verifies `policy.lock.json` + multi-sig `cortex_sigs` + veto precedence at trusted `now_iso` over `adr_frontmatter_signing_digest`; never surfaces vetoed, unsigned, or insufficient-quorum ADRs into `<cortex_context_<nonce>>` when `cortex serve` is offline. |
-| **10** | `cortex adr site` & `Cortex Relay` Sync | `crates/cortex-cli/src/commands/adr_site_cmd/render.rs`, `crates/cortex-core/src/relay_sync.rs` | `adr site` enforces `policy.lock.json` floor and multi-sig/veto verification before rendering verified status; `relay_sync` enforces `policy.lock.json` quorum floor, RBAC scope/roles, and domain-separated `cortex-adr-veto-v1` vetoes (`cortex sync push\|shred --signer --sign-key [--veto]`). |
+| **9** | Stateless Offline Hook Fallback | `crates/cortex-cli/src/harnesses/stateless_fallback/mod.rs` | Verifies `policy.lock.json` + multi-sig `cortex_sigs` + veto precedence at trusted `now_iso` over `adr_frontmatter_signing_digest`; never surfaces vetoed, unsigned, or insufficient-quorum ADRs into `<cortex_context_<nonce>>` (and emits a loud tamper banner with zero workspace injection on policy-lock tamper, `H12`). |
+| **10** | `cortex adr site` & `Cortex Relay` Sync | `crates/cortex-cli/src/commands/adr_site_cmd/render.rs`, `crates/cortex-core/src/relay_sync.rs` | `adr site` enforces `policy.lock.json` floor and multi-sig/veto verification before rendering verified status; `relay_sync` enforces `policy.lock.json` quorum floor + `strictly_local` egress, unconditionally rejects remote mutations on local `CONSTITUTIONAL`/`Axiom` nodes (`ConstitutionalMutationForbidden`, `H9`), and verifies RBAC scope/roles and domain-separated `cortex-adr-veto-v1` vetoes (`cortex sync push\|shred --signer --sign-key [--veto]`). |
 
 ---
 
 ## 2. Solo Developer vs. Team / Multi-Discipline Mode Matrix
 
-CORTEX-OS scales seamlessly from zero-friction solo workstations to multi-discipline enterprise repositories without changing SQLite schemas (`3.3.0-FINAL`) or requiring external policy servers.
+CORTEX-OS scales seamlessly from zero-friction solo workstations to multi-discipline enterprise repositories on `CORTEX_SCHEMA_VERSION = "3.4.0-FINAL"` (`Migration v4` `UNIQUE(namespace, uid)` isolation) without requiring external policy servers.
 
 | Capability / Behavior | Solo Developer Mode (`_genesis/maintainers.toml` absent, no quorum `>= 2` lock) | Locked Solo / Regulated Floor (`_genesis/maintainers.toml` absent, `policy.lock.json` quorum `>= 2`) | Team / Multi-Discipline Mode (`_genesis/maintainers.toml` present + `policy.lock.json` v1.1) | Lockout State (`maintainers.toml` present, `0` active keys at `now_iso`) |
 | :--- | :--- | :--- | :--- | :--- |
@@ -100,7 +100,7 @@ CORTEX-OS scales seamlessly from zero-friction solo workstations to multi-discip
 
 ## 3. All 6 Canonical Annotated Schemas & Copy-Paste Examples
 
-Every field name, enum value, size cap, and CLI flag below is verified directly against the live `v3.7.1` Rust parsers (`crates/cortex-core` and `crates/cortex-cli`).
+Every field name, enum value, size cap, and CLI flag below is verified directly against the live `v3.8.0` Rust parsers (`crates/cortex-core` and `crates/cortex-cli`).
 
 ### 3.1 Schema 1 — Org Policy Floor (`org-policy.yaml` / `--parent-policy`, `PolicyControls`)
 
@@ -297,6 +297,7 @@ axioms:
     weight: 0.98                       # default: 0.90
     review_horizon_days: 180           # default: 180
   - id: "AX-002"
+    # Guides user applications built with CORTEX-OS (CORTEX-OS core/relay itself remains strictly local-first & zero-OIDC/IdP)
     statement: "Prefer open protocols (MCP, OIDC, OpenTelemetry) over black-box dependencies; read tenant_id strictly from verified session context."
     reversibility: "one_way_door"
     weight: 0.92
@@ -318,7 +319,7 @@ axioms:
 
 ### 3.4 Schema 4 — `_genesis/maintainers.toml` (`MaintainersRegistry`, `ADR-0004`)
 
-Parsed by the zero-dependency strict-allowlist parser `MaintainersRegistry::from_toml_str` (`crates/cortex-core/src/maintainers.rs:988-1306`), loaded strictly from the enclosing `.git` root (`find_ancestor_maintainers_nofollow`, never from untrusted nested subdirectories).
+Parsed by the zero-dependency strict-allowlist parser `MaintainersRegistry::from_toml_str` (`crates/cortex-core/src/maintainers/`), loaded strictly from the enclosing `.git` root (`find_ancestor_maintainers_nofollow`, never from untrusted nested subdirectories).
 
 ```toml
 # _genesis/maintainers.toml (L2 Governance Root + Orthogonal ADR-0004 RBAC Authority)
@@ -396,7 +397,7 @@ veto_roles = ["architect"]
 
 #### Strict Parser Allowlist, Key Types & Resource Caps
 
-| Constraint | Exact Enforced Limit / Rule (`maintainers.rs`) |
+| Constraint | Exact Enforced Limit / Rule (`crates/cortex-core/src/maintainers/`) |
 | :--- | :--- |
 | **File & Table Bounds** | `MAX_MAINTAINERS_TOML_BYTES = 64 KiB`; `MAX_APPROVAL_POLICIES = 64`; `MAX_POLICY_LIST_ITEMS = 64` (per `scopes`, `path_globs`, `risk_tags`, `required_roles`, `veto_roles`); `MAX_ADR_SIGNATURES = 64` per ADR. |
 | **Strict Key Allowlists** | Only `[[maintainers]]` and `[[approval_policies]]` tables allowed. Top-level keys allowlisted strictly to `version`, `quorum_two_way_door` (`>= 1`), `quorum_one_way_door` (`>= 1`). Deprecated `quorum = 2`, typos, duplicate keys, duplicate `id`s, duplicate policy `name`s, `min_quorum = 0`, and explicit empty `scopes = []` fail closed immediately. |
@@ -900,7 +901,7 @@ cortex ci-check --tier 1 --base origin/main --json
 ```
 
 > [!TIP]
-> **`cortex service` Lifecycle Flags (`DF-11`):** `cortex service start`, `cortex service stop`, and `cortex service restart` (alongside `install`, `uninstall`, and `status`) all support `--dry-run`, `--cortex-home <PATH>`, `--socket <PATH>`, and `--json`. All mutating subcommands execute as `StatelessZeroModel`, enforce physical `/dev/tty` human approval, and reject agent/subagent shells with `EXIT 78`.
+> **`cortex service` Lifecycle Flags (`DF-11`):** `cortex service start`, `stop`, and `restart` support `--dry-run`, `--cortex-home <PATH>`, `--socket <PATH>`, and `--json` (`install` also accepts `--bin <PATH>`; `uninstall` accepts `--dry-run`, `--cortex-home`, `--json` without `--socket`; `status` accepts `--cortex-home`, `--socket`, `--json` without `--dry-run`). `stop` sends graceful `IpcRequest::Shutdown` over UDS before OS stop fallback. All `service` subcommands execute as `StatelessZeroDb`, enforce physical `/dev/tty` human approval on mutations, and reject agent/subagent shells with `EXIT 78`.
 
 ---
 

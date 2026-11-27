@@ -141,7 +141,29 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
     };
 
     if !opts.direct {
-        let _ = ensure_ws_cap_token(&canon_ws);
+        if let Ok((_, token_path)) = resolve_cortex_git_token_path(&canon_ws)
+            && fs::symlink_metadata(&token_path)
+                .is_ok_and(|meta| meta.file_type().is_symlink())
+        {
+            eprintln!(
+                "{}: refusing symlinked workspace capability token at {}",
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                token_path.display()
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        if let Err(e) = ensure_ws_cap_token(&canon_ws) {
+            eprintln!(
+                "{}: failed initializing workspace capability token for {}: {e}",
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                canon_ws.display()
+            );
+            return ExitCode::from(if e.kind() == io::ErrorKind::PermissionDenied {
+                CanonicalExitCode::PolicyTamperDetected
+            } else {
+                CanonicalExitCode::SandboxUnavailable
+            });
+        }
         let Ok(rt) = build_tokio_runtime(2) else {
             eprintln!("failed building tokio runtime");
             return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
@@ -269,6 +291,33 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
     if let Err(code) = check_not_shallow_repo(&ws) {
         return ExitCode::from(code);
     }
+
+    // `H18` / `M3`: Always verify `policy.lock.json` and locked `required_axiom_ids` BEFORE
+    // entering `--synthesize-rule` or loading `.cortex-pack` / running critic analysis.
+    let policy_lock_opt = match cortex_core::verify_policy_lock_nofollow(&ws) {
+        Ok(lock) => lock,
+        Err(msg) => {
+            eprintln!("{msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    if let Some(ref lock) = policy_lock_opt {
+        match cortex_core::Constitution::load_from_workspace(&ws) {
+            Ok((constitution, _)) => {
+                let ax_errs =
+                    cortex_core::check_required_axioms(&lock.effective_controls, &constitution);
+                if !ax_errs.is_empty() {
+                    eprintln!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; "));
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            }
+            Err(e) => {
+                eprintln!("POLICY_TAMPER_DETECTED: constitution load failed: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
+    }
+
     if let Some(bundle_path) = args.synthesize_rule.as_deref() {
         if let Err(msg) = crate::ipc::peer_process::ensure_human_non_subagent_process(
             "cortex critic --synthesize-rule",
@@ -284,6 +333,29 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
             eprintln!("invalid DualAgentRuleBundle JSON");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
+        if let Some(ref lock) = policy_lock_opt
+            && !lock.effective_controls.rule_severities.is_empty()
+            && let Ok(val) = serde_yaml::from_str::<serde_yaml::Value>(&bundle.rule_yaml)
+            && let Some(id) = val.get("id").and_then(serde_yaml::Value::as_str)
+            && let Some(locked_sev) = lock.effective_controls.rule_severities.get(id)
+        {
+            let actual_sev = val
+                .get("severity")
+                .and_then(serde_yaml::Value::as_str)
+                .unwrap_or("warning");
+            let mut single = std::collections::BTreeMap::new();
+            single.insert(id.to_string(), actual_sev.to_string());
+            let mut subset_controls = lock.effective_controls.clone();
+            subset_controls.rule_severities.clear();
+            subset_controls
+                .rule_severities
+                .insert(id.to_string(), locked_sev.clone());
+            let sev_errs = cortex_core::check_rule_severities(&subset_controls, &single);
+            if !sev_errs.is_empty() {
+                eprintln!("POLICY_TAMPER_DETECTED: {}", sev_errs.join("; "));
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
         return match validate_and_stage_rule_bundle(&ws, &bundle) {
             Ok(report) => {
                 if args.json && let Ok(s) = serde_json::to_string_pretty(&report) {
@@ -341,7 +413,24 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
     changed_files.sort();
     changed_files.dedup();
 
-    let packs_dir = args.packs_dir.unwrap_or_else(|| ws.join(".cortex-pack"));
+    let default_packs_dir = ws.join(".cortex-pack");
+    if let Some(ref custom_packs_dir) = args.packs_dir
+        && let Some(ref lock) = policy_lock_opt
+        && !lock.packs_blake3.is_empty()
+    {
+        let same_dir = std::fs::canonicalize(custom_packs_dir)
+            .ok()
+            .zip(std::fs::canonicalize(&default_packs_dir).ok())
+            .is_some_and(|(a, b)| a == b);
+        if !same_dir {
+            eprintln!(
+                "POLICY_TAMPER_DETECTED: refusing untrusted `--packs-dir` `{}` while `policy.lock.json` locks `.cortex-pack` digests",
+                custom_packs_dir.display()
+            );
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    }
+    let packs_dir = args.packs_dir.unwrap_or(default_packs_dir);
     let packs = match load_packs_from_dir_nofollow(&packs_dir) {
         Ok(p) => p,
         Err(CriticPackError::DigestMismatch { pack_id, expected, actual }) => {
@@ -381,17 +470,37 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
         Vec::new()
     };
 
-    if let Err(msg) = cortex_core::verify_policy_lock_nofollow(&ws) {
-        eprintln!("{msg}");
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
     let Ok(engine) = open_local_cli_engine_with_code_db(args.db, args.code_db) else {
         return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
     };
-    let _ = engine.reload_constitution_from_workspace(&ws);
+    if let Err(e) = engine.reload_constitution_from_workspace(&ws) {
+        eprintln!(
+            "{}: failed loading workspace constitution in {}: {e}",
+            CanonicalExitCode::PolicyTamperDetected.symbol(),
+            ws.display()
+        );
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
     let ns = resolve_workspace_namespace(&ws, None);
-    match engine.run_chess_critic_for_namespace(
+    let raw_env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
+    let mut egress_mode = match raw_env_egress.as_deref().map(str::trim) {
+        Some(raw) if !raw.is_empty() => cortex_core::retrieval::normalize_retrieval_egress(raw),
+        _ => "strictly_local",
+    };
+    if let Some(ref lock) = policy_lock_opt {
+        if let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, egress_mode) {
+            eprintln!("POLICY_EGRESS_DENIED: {msg}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+        if cortex_core::retrieval::normalize_retrieval_egress(&lock.effective_controls.egress_mode)
+            == "strictly_local"
+        {
+            egress_mode = "strictly_local";
+        }
+    }
+    match engine.run_chess_critic_for_namespace_with_egress(
         &ns,
+        egress_mode,
         &packs,
         &changed_files,
         diff_text.as_deref(),
@@ -417,5 +526,206 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
             eprintln!("cortex critic failed: {e}");
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
+    }
+}
+
+#[cfg(test)]
+mod h18_tests {
+    use super::*;
+    use cortex_core::{
+        build_constitution_from_template, compute_policy_lock, write_policy_lock_nofollow,
+        PolicyControls, PolicyTemplateKind,
+    };
+
+    #[test]
+    fn h18_critic_verifies_policy_lock_before_synthesize_rule_and_blocks_untrusted_packs_dir() {
+        let base = std::env::temp_dir().join(format!("cx_critic_h18_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join(".cortex-pack")).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 1. Tampered `policy.lock.json` MUST fail closed (`EXIT 78`) BEFORE `--synthesize-rule` runs!
+        std::fs::write(ws.join("policy.lock.json"), "{ \"tampered\": true }\n").unwrap();
+        let fake_bundle = base.join("bundle.json");
+        std::fs::write(&fake_bundle, "{}").unwrap();
+        let synth_code = run_critic_cli(CriticArgs {
+            workspace: Some(ws.clone()),
+            diff: None,
+            files: Vec::new(),
+            packs_dir: None,
+            candidates_json: None,
+            synthesize_rule: Some(fake_bundle),
+            db: None,
+            code_db: None,
+            json: true,
+        });
+        assert_eq!(
+            synth_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "tampered policy.lock.json must fail EXIT 78 before --synthesize-rule"
+        );
+
+        // 2. Valid lock with locked `.cortex-pack/*.pack`: untrusted `--packs-dir` MUST fail closed (`EXIT 78`)!
+        let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("h18-critic"));
+        c.write_to_workspace_nofollow(&ws).unwrap();
+        std::fs::write(ws.join(".cortex-pack/locked.pack"), "{}\n").unwrap();
+        let lock = compute_policy_lock(
+            &ws,
+            &PolicyControls::from_template(PolicyTemplateKind::Balanced),
+            &[],
+        )
+        .expect("compute lock");
+        assert!(!lock.packs_blake3.is_empty());
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+        let alt_packs = base.join("untrusted-packs");
+        std::fs::create_dir_all(&alt_packs).unwrap();
+        let packs_code = run_critic_cli(CriticArgs {
+            workspace: Some(ws),
+            diff: None,
+            files: Vec::new(),
+            packs_dir: Some(alt_packs),
+            candidates_json: None,
+            synthesize_rule: None,
+            db: None,
+            code_db: None,
+            json: true,
+        });
+        assert_eq!(
+            packs_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "untrusted --packs-dir must fail EXIT 78 when packs_blake3 is locked"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn m14_critic_and_scip_fail_closed_on_corrupt_constitution_and_symlink_cap_token() {
+        let base = std::env::temp_dir().join(format!("cx_critic_m14_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("_genesis")).unwrap();
+        assert!(
+            std::process::Command::new("git")
+                .current_dir(&ws)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // 1. Corrupt `_genesis/constitution.yaml` (without policy.lock.json) MUST fail closed (`EXIT 78`).
+        std::fs::write(
+            ws.join("_genesis/constitution.yaml"),
+            "version: \"3.3\"\naxioms: \"not-a-list\"\n",
+        )
+        .unwrap();
+        let db_path = base.join("cortex.sqlite");
+        let code_db = base.join("cortex_code.sqlite");
+        let corrupt_code = run_critic_cli(CriticArgs {
+            workspace: Some(ws.clone()),
+            diff: None,
+            files: Vec::new(),
+            packs_dir: None,
+            candidates_json: None,
+            synthesize_rule: None,
+            db: Some(db_path.clone()),
+            code_db: Some(code_db.clone()),
+            json: true,
+        });
+        assert_eq!(
+            corrupt_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "corrupt constitution.yaml must fail closed EXIT 78 instead of silent downgrade"
+        );
+
+        // 2. Symlinked `_genesis/constitution.yaml` MUST fail closed (`EXIT 78`).
+        let outside = base.join("outside.yaml");
+        std::fs::write(&outside, "version: \"3.3\"\n").unwrap();
+        std::fs::remove_file(ws.join("_genesis/constitution.yaml")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("_genesis/constitution.yaml")).unwrap();
+        let sym_const_code = run_critic_cli(CriticArgs {
+            workspace: Some(ws.clone()),
+            diff: None,
+            files: Vec::new(),
+            packs_dir: None,
+            candidates_json: None,
+            synthesize_rule: None,
+            db: Some(db_path),
+            code_db: Some(code_db),
+            json: true,
+        });
+        assert_eq!(
+            sym_const_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "symlinked constitution.yaml must fail closed EXIT 78"
+        );
+
+        // 3. Symlinked `.git/cortex/ws_cap.token` AND symlinked `.git/cortex` MUST fail closed (`EXIT 78`).
+        let cortex_git_dir = ws.join(".git/cortex");
+        std::fs::create_dir_all(&cortex_git_dir).unwrap();
+        std::os::unix::fs::symlink(&outside, cortex_git_dir.join("ws_cap.token")).unwrap();
+        let scip_code = run_scip_cli(ScipArgs {
+            action: None,
+            opts: crate::cli::ScipCommonOpts {
+                workspace: Some(ws.clone()),
+                force: false,
+                offline: true,
+                ci_ephemeral: false,
+                scip_file: None,
+                cmd: None,
+                direct: false,
+                socket: Some(base.join("nonexistent.sock")),
+                code_db: None,
+                cortex_home: None,
+                profile: None,
+                linux_sandbox_script: None,
+                json: true,
+            },
+        });
+        assert_eq!(
+            scip_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "symlinked ws_cap.token must fail closed EXIT 78 in cortex scip"
+        );
+
+        let outside_dir = base.join("outside_cortex_dir");
+        std::fs::create_dir_all(&outside_dir).unwrap();
+        std::fs::remove_dir_all(&cortex_git_dir).unwrap();
+        std::os::unix::fs::symlink(&outside_dir, &cortex_git_dir).unwrap();
+        let scip_dir_sym_code = run_scip_cli(ScipArgs {
+            action: None,
+            opts: crate::cli::ScipCommonOpts {
+                workspace: Some(ws),
+                force: false,
+                offline: true,
+                ci_ephemeral: false,
+                scip_file: None,
+                cmd: None,
+                direct: false,
+                socket: Some(base.join("nonexistent.sock")),
+                code_db: None,
+                cortex_home: None,
+                profile: None,
+                linux_sandbox_script: None,
+                json: true,
+            },
+        });
+        assert_eq!(
+            scip_dir_sym_code,
+            ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+            "symlinked .git/cortex dir must fail closed EXIT 78 in cortex scip"
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

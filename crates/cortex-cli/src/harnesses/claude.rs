@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::guard_core::{evaluate_pre_tool_use_payload, matcher_covers_required};
+use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, matcher_covers_required};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
     serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
@@ -179,7 +179,7 @@ pub fn evaluate_claude_pre_tool_use_json(
             }
         });
     }
-    let decision = evaluate_pre_tool_use_payload(payload, fallback_workspace, home_dir_opt);
+    let decision = evaluate_pre_tool_use_for_harness(HarnessId::Claude, payload, fallback_workspace, home_dir_opt);
     if decision.decision == "deny" {
         let reason = decision.reason.unwrap_or_else(|| {
             "POLICY_TAMPER_DETECTED: blocked by CORTEX-OS governance hook".to_string()

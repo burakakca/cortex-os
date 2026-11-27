@@ -150,9 +150,43 @@ pub(super) struct CmdMeta {
     pub(super) is_piped: bool,
     pub(super) pipe_has_interpreter: bool,
     pub(super) pipe_has_shell_interp: bool,
+    pub(super) pipe_has_inline_interp: bool,
+    pub(super) pipe_has_reader_or_xargs: bool,
     pub(super) has_file_redir: bool,
+    pub(super) has_custom_fd_dup: bool,
     pub(super) has_heredoc: bool,
+    pub(super) has_find_exec: bool,
+    pub(super) in_proc_subst: bool,
+    pub(super) has_proc_subst_arg: bool,
     pub(super) is_link_op: bool,
+}
+
+/// Return `true` iff `tok` is a numeric FD-dup target other than standard stdout (`1`) or
+/// stderr (`2`) (e.g., `>&3`, `>&4`, `>&3-`), which may feed a persistent `exec 3> >(bash)` fd.
+pub(super) fn is_non_stdio_fd_dup(tok: &str) -> bool {
+    if tok == "-" {
+        return false;
+    }
+    let core = tok.strip_suffix('-').unwrap_or(tok);
+    !core.is_empty()
+        && core.bytes().all(|b| b.is_ascii_digit())
+        && !matches!(core, "1" | "2")
+}
+
+fn is_shell_or_source_cmd(b: &str) -> bool {
+    is_shell_interpreter(b) || matches!(b, "source" | "." | "eval")
+}
+
+fn is_file_reader_or_exec_pipe_cmd(b: &str) -> bool {
+    is_bypass_interpreter(b)
+        || is_awk_cmd(b)
+        || is_sed_cmd(b)
+        || matches!(
+            b,
+            "cat" | "head" | "tail" | "less" | "more" | "grep" | "egrep" | "fgrep" | "rg"
+                | "tar" | "zip" | "cp" | "mv" | "rm" | "curl" | "base64" | "xxd" | "od"
+                | "hexdump" | "strings" | "tee" | "dd" | "cpio" | "pax" | "rsync"
+        )
 }
 
 fn is_cp_link_flag(tok: &str) -> bool {
@@ -172,6 +206,7 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
         .map(|w| w.cmd_idx)
         .chain(parsed.heredoc_bodies.iter().map(|h| h.cmd_idx))
         .chain(parsed.group_edges.iter().map(|e| e.post_group_cmd_idx.max(e.end_cmd_idx)))
+        .chain(parsed.proc_subst_edges.iter().map(|e| e.outer_cmd_idx.max(e.end_cmd_idx)))
         .max()
         .map_or(0, |m| m + 1);
     let max_pg = parsed
@@ -185,32 +220,56 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
     let mut meta = vec![CmdMeta::default(); max_cmd];
     let mut cp_saw_dd = vec![false; max_cmd];
     let (mut pg_min, mut pg_max) = (vec![usize::MAX; max_pg], vec![0; max_pg]);
-    let (mut pg_interp, mut pg_shell, mut pg_piped) = (vec![false; max_pg], vec![false; max_pg], vec![false; max_pg]);
+    let (mut pg_interp, mut pg_shell, mut pg_inline, mut pg_piped, mut pg_reader) = (
+        vec![false; max_pg],
+        vec![false; max_pg],
+        vec![false; max_pg],
+        vec![false; max_pg],
+        vec![false; max_pg],
+    );
 
     for w in &parsed.words {
         let pg = w.pipe_group;
         pg_min[pg] = pg_min[pg].min(w.cmd_idx);
         pg_max[pg] = pg_max[pg].max(w.cmd_idx);
+        if w.in_proc_subst {
+            meta[w.cmd_idx].in_proc_subst = true;
+        }
+        if w.has_proc_subst_arg {
+            meta[w.cmd_idx].has_proc_subst_arg = true;
+        }
         if w.is_cmd_pos {
             let base = cmd_base_lower(&w.assembled);
-            if is_shell_interpreter(&base) { pg_shell[pg] = true; }
-            if is_bypass_interpreter(&base) || is_awk_cmd(&base) || is_sed_cmd(&base) { pg_interp[pg] = true; }
+            if is_shell_or_source_cmd(&base) { pg_shell[pg] = true; }
+            if is_inline_code_interpreter(&base) || is_awk_cmd(&base) || is_sed_cmd(&base) { pg_inline[pg] = true; }
+            if is_bypass_interpreter(&base) || is_awk_cmd(&base) || is_sed_cmd(&base) || matches!(base.as_str(), "source" | ".") {
+                pg_interp[pg] = true;
+            }
+            if is_file_reader_or_exec_pipe_cmd(&base) { pg_reader[pg] = true; }
             if matches!(base.as_str(), "ln" | "link") {
                 meta[w.cmd_idx].is_link_op = true;
             }
             meta[w.cmd_idx].cmd_base = Some(base);
-        } else if !w.is_redir_target && !w.is_fd_dup && !w.is_env_assign && !w.is_herestring_operand
-            && meta[w.cmd_idx].cmd_base.as_deref() == Some("cp")
-            && !cp_saw_dd[w.cmd_idx]
-        {
-            if w.assembled == "--" {
-                cp_saw_dd[w.cmd_idx] = true;
-            } else if is_cp_link_flag(&w.assembled) {
-                meta[w.cmd_idx].is_link_op = true;
+        } else if !w.is_redir_target && !w.is_fd_dup && !w.is_env_assign && !w.is_herestring_operand {
+            if meta[w.cmd_idx].cmd_base.as_deref() == Some("cp") && !cp_saw_dd[w.cmd_idx] {
+                if w.assembled == "--" {
+                    cp_saw_dd[w.cmd_idx] = true;
+                } else if is_cp_link_flag(&w.assembled) {
+                    meta[w.cmd_idx].is_link_op = true;
+                }
+            } else if meta[w.cmd_idx].cmd_base.as_deref() == Some("find")
+                && matches!(w.assembled.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")
+            {
+                meta[w.cmd_idx].has_find_exec = true;
             }
         }
-        if w.is_redir_target && !w.is_fd_dup && !is_null_device(&w.assembled) {
-            meta[w.cmd_idx].has_file_redir = true;
+        if w.is_redir_target && !is_null_device(&w.assembled) {
+            if !w.is_fd_dup {
+                meta[w.cmd_idx].has_file_redir = true;
+            } else if is_non_stdio_fd_dup(&w.assembled) {
+                meta[w.cmd_idx].has_file_redir = true;
+                meta[w.cmd_idx].has_custom_fd_dup = true;
+            }
         }
     }
     for hd in &parsed.heredoc_bodies {
@@ -221,8 +280,10 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
             pg_piped[src_pg] = true;
             for ci in edge.start_cmd_idx..=edge.end_cmd_idx {
                 if let Some(base) = meta.get(ci).and_then(|m| m.cmd_base.as_deref()) {
-                    if is_shell_interpreter(base) { pg_shell[src_pg] = true; }
+                    if is_shell_or_source_cmd(base) { pg_shell[src_pg] = true; }
+                    if is_inline_code_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) { pg_inline[src_pg] = true; }
                     if is_bypass_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) { pg_interp[src_pg] = true; }
+                    if is_file_reader_or_exec_pipe_cmd(base) { pg_reader[src_pg] = true; }
                 }
             }
         }
@@ -232,22 +293,28 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
     }
     for w in &parsed.words {
         let pg = w.pipe_group;
-        meta[w.cmd_idx].is_piped |= pg_piped[pg] || pg_min[pg] < pg_max[pg];
+        let piped = pg_piped[pg] || pg_min[pg] < pg_max[pg];
+        meta[w.cmd_idx].is_piped |= piped;
         meta[w.cmd_idx].pipe_has_interpreter |= pg_interp[pg];
         meta[w.cmd_idx].pipe_has_shell_interp |= pg_shell[pg];
+        meta[w.cmd_idx].pipe_has_inline_interp |= pg_inline[pg];
+        if piped && pg_reader[pg] {
+            meta[w.cmd_idx].pipe_has_reader_or_xargs = true;
+        }
     }
     for edge in &parsed.group_edges {
         let post_redir = meta.get(edge.post_group_cmd_idx).is_some_and(|m| m.has_file_redir);
         let post_hd = meta.get(edge.post_group_cmd_idx).is_some_and(|m| m.has_heredoc);
-        let (has_pipe, p_interp, p_shell) = match edge.piped_to_pipe_group {
-            Some(pg) => (true, pg_interp[pg], pg_shell[pg]),
-            None => (false, false, false),
+        let (has_pipe, p_interp, p_shell, p_inline, p_reader) = match edge.piped_to_pipe_group {
+            Some(pg) => (true, pg_interp[pg], pg_shell[pg], pg_inline[pg], pg_reader[pg]),
+            None => (false, false, false, false, false),
         };
-        let (mut grp_shell, mut grp_interp) = (false, false);
+        let (mut grp_shell, mut grp_interp, mut grp_inline) = (false, false, false);
         for ci in edge.start_cmd_idx..=edge.end_cmd_idx {
             if let Some(m) = meta.get_mut(ci) {
                 if let Some(base) = m.cmd_base.as_deref() {
-                    if is_shell_interpreter(base) { grp_shell = true; }
+                    if is_shell_or_source_cmd(base) { grp_shell = true; }
+                    if is_inline_code_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) { grp_inline = true; }
                     if is_bypass_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) { grp_interp = true; }
                 }
                 m.has_file_redir |= post_redir;
@@ -255,11 +322,71 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
                 m.is_piped |= has_pipe;
                 m.pipe_has_interpreter |= p_interp;
                 m.pipe_has_shell_interp |= p_shell;
+                m.pipe_has_inline_interp |= p_inline;
+                m.pipe_has_reader_or_xargs |= p_reader;
             }
         }
         if post_hd && let Some(pm) = meta.get_mut(edge.post_group_cmd_idx) {
             pm.pipe_has_shell_interp |= grp_shell;
             pm.pipe_has_interpreter |= grp_interp;
+            pm.pipe_has_inline_interp |= grp_inline;
+        }
+    }
+    let ps_passes = parsed.proc_subst_edges.len().clamp(1, 8);
+    for _ in 0..ps_passes {
+        for edge in &parsed.proc_subst_edges {
+            if edge.is_output {
+                let (mut inner_shell, mut inner_inline, mut inner_interp) = (false, false, false);
+                for ci in edge.start_cmd_idx..=edge.end_cmd_idx {
+                    if let Some(m) = meta.get_mut(ci) {
+                        m.in_proc_subst = true;
+                        let base = m.cmd_base.as_deref().unwrap_or("");
+                        inner_shell |= is_shell_or_source_cmd(base) || m.pipe_has_shell_interp;
+                        inner_inline |= is_inline_code_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) || m.pipe_has_inline_interp;
+                        inner_interp |= is_bypass_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) || m.pipe_has_interpreter;
+                    }
+                }
+                if let Some(outer) = meta.get_mut(edge.outer_cmd_idx) {
+                    outer.has_proc_subst_arg = true;
+                    outer.is_piped = true;
+                    outer.pipe_has_shell_interp |= inner_shell;
+                    outer.pipe_has_inline_interp |= inner_inline;
+                    outer.pipe_has_interpreter |= inner_interp || inner_shell || inner_inline;
+                }
+            } else {
+                let (outer_shell, outer_inline, outer_interp) = meta.get(edge.outer_cmd_idx).map_or((false, false, false), |om| {
+                    let base = om.cmd_base.as_deref().unwrap_or("");
+                    let sh = is_shell_or_source_cmd(base) || om.pipe_has_shell_interp;
+                    let inl = is_inline_code_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) || om.pipe_has_inline_interp;
+                    let intp = sh || inl || is_bypass_interpreter(base) || om.pipe_has_interpreter;
+                    (sh, inl, intp)
+                });
+                if let Some(outer) = meta.get_mut(edge.outer_cmd_idx) {
+                    outer.has_proc_subst_arg = true;
+                }
+                for ci in edge.start_cmd_idx..=edge.end_cmd_idx {
+                    if let Some(m) = meta.get_mut(ci) {
+                        m.in_proc_subst = true;
+                        m.pipe_has_shell_interp |= outer_shell;
+                        m.pipe_has_inline_interp |= outer_inline;
+                        m.pipe_has_interpreter |= outer_interp;
+                    }
+                }
+            }
+        }
+    }
+    // Propagate `exec 3> >(bash)` / `exec > >(sh)` persistent FD interpreter taint to subsequent commands.
+    let (mut exec_shell, mut exec_inline, mut exec_interp) = (false, false, false);
+    for m in &mut meta {
+        if m.cmd_base.as_deref() == Some("exec") && m.has_proc_subst_arg && m.pipe_has_interpreter {
+            exec_shell |= m.pipe_has_shell_interp;
+            exec_inline |= m.pipe_has_inline_interp;
+            exec_interp |= m.pipe_has_interpreter;
+        } else if exec_interp {
+            m.pipe_has_interpreter |= exec_interp;
+            m.pipe_has_shell_interp |= exec_shell;
+            m.pipe_has_inline_interp |= exec_inline;
+            m.has_file_redir = true;
         }
     }
     meta
@@ -303,6 +430,10 @@ impl CommandCursor {
     pub(super) fn is_recursive_grep(&self) -> bool {
         self.st.active_cmd.as_deref() == Some("rg")
             || (self.st.active_cmd.as_deref().is_some_and(is_grep_cmd) && self.st.grep_recursive)
+    }
+
+    pub(super) fn is_unrestricted_rg(&self) -> bool {
+        self.st.active_cmd.as_deref() == Some("rg") && self.st.grep_unrestricted_or_hidden
     }
 
     pub(super) fn cd_targets_home(&self) -> bool {
@@ -360,9 +491,18 @@ impl CommandCursor {
         } else if cmd == "git" {
             classify_git(&mut self.st, tok)
         } else if matches!(cmd.as_str(), "echo" | "printf") {
-            if !meta.is_piped && !meta.has_file_redir && !in_subst && !word.had_cmd_subst {
+            if !meta.is_piped
+                && !meta.has_file_redir
+                && !meta.in_proc_subst
+                && !in_subst
+                && !word.had_cmd_subst
+                && !word.in_proc_subst
+                && !word.has_proc_subst_arg
+            {
                 ArgRole::MessageOrDelimOperand
-            } else { ArgRole::Operand }
+            } else {
+                ArgRole::Operand
+            }
         } else if cmd == "tr" {
             ArgRole::MessageOrDelimOperand
         } else if cmd == "cut" {

@@ -6,7 +6,7 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::guard_core::{
-    evaluate_pre_tool_use_payload, matcher_covers_required, PreToolUseDecision,
+    evaluate_pre_tool_use_for_harness, matcher_covers_required, PreToolUseDecision,
 };
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
@@ -102,14 +102,19 @@ pub fn gemini_settings_json() -> Value {
     gemini_settings_json_with_options(&BootstrapOptions::default()).expect("default gemini settings")
 }
 
-pub fn gemini_extension_json() -> Value {
-    json!({
+pub fn gemini_extension_json_with_options(opts: &BootstrapOptions) -> io::Result<Value> {
+    let bin = opts.resolve_cortex_bin_string()?;
+    Ok(json!({
         "name": "cortex-os",
         "version": env!("CARGO_PKG_VERSION"),
         "description": "CORTEX-OS Legacy Enterprise/Vertex Gemini CLI Extension",
         "contextFileName": "GEMINI.md",
-        "mcpServers": { "cortex-os": { "command": "cortex", "args": ["mcp-stdio"], "env": { "CORTEX_EGRESS_MODE": "cloud_llm" } } }
-    })
+        "mcpServers": { "cortex-os": { "command": bin, "args": ["mcp-stdio"], "env": { "CORTEX_EGRESS_MODE": "cloud_llm" } } }
+    }))
+}
+
+pub fn gemini_extension_json() -> Value {
+    gemini_extension_json_with_options(&BootstrapOptions::default()).expect("default gemini extension")
 }
 
 pub fn gemini_extension_hooks_json() -> Value {
@@ -117,7 +122,7 @@ pub fn gemini_extension_hooks_json() -> Value {
 }
 
 pub fn bootstrap_gemini_legacy(ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
-    verify_dir_chain_nofollow(ws, &[".gemini"])
+    verify_dir_chain_nofollow(ws, &[".gemini", "extensions", "cortex-os"])
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let gemini_dir = ws.join(".gemini");
     ensure_real_dir(&gemini_dir)?;
@@ -125,8 +130,17 @@ pub fn bootstrap_gemini_legacy(ws: &Path, opts: &BootstrapOptions) -> io::Result
     write_regular_nofollow(&settings_path, &serialize_pretty_json(&gemini_settings_json_with_options(opts)?)?)?;
     let gemini_md_path = gemini_dir.join("GEMINI.md");
     write_regular_nofollow(&gemini_md_path, render_harness_rules_md(HarnessId::GeminiLegacy, opts).as_bytes())?;
+    // Materialize `.gemini/extensions/cortex-os/gemini-extension.json` manifest cleanly WITHOUT
+    // duplicate `hooks/hooks.json` so `BeforeAgent` never double-fires (`D12`, `M13`).
+    let ext_dir = gemini_dir.join("extensions/cortex-os");
+    ensure_real_dir(&ext_dir)?;
+    let ext_manifest_path = ext_dir.join("gemini-extension.json");
+    write_regular_nofollow(
+        &ext_manifest_path,
+        &serialize_pretty_json(&gemini_extension_json_with_options(opts)?)?,
+    )?;
     verify_gemini_cli_layout(ws).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-    Ok(vec![settings_path, gemini_md_path])
+    Ok(vec![settings_path, gemini_md_path, ext_manifest_path])
 }
 
 /// `DOC-08` Gemini Legacy layout verifier (`O_NOFOLLOW`), rejecting duplicate `BeforeAgent` hooks.
@@ -149,6 +163,26 @@ pub fn verify_gemini_cli_layout(workspace_root: &Path) -> Result<bool, String> {
             "DOC-08 violation: duplicate `BeforeAgent` hooks in both `.gemini/settings.json` and `.gemini/extensions/cortex-os/hooks/hooks.json`"
                 .to_string(),
         );
+    }
+    let ext_manifest = gemini_dir.join("extensions/cortex-os/gemini-extension.json");
+    if check_optional_regular_file_nofollow(
+        &ext_manifest,
+        ".gemini/extensions/cortex-os/gemini-extension.json",
+    )? {
+        let ext_raw = read_regular_utf8_nofollow(
+            &ext_manifest,
+            64 * 1024,
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+        )?;
+        let ext_val: Value = serde_json::from_str(&ext_raw)
+            .map_err(|e| format!("DOC-08 invalid .gemini/extensions/cortex-os/gemini-extension.json syntax: {e}"))?;
+        if ext_val.get("name").and_then(Value::as_str) != Some("cortex-os") {
+            return Err("DOC-08 gemini-extension.json `name` must equal \"cortex-os\"".to_string());
+        }
+        verify_standard_mcp_servers_json(
+            &ext_val,
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+        )?;
     }
 
     let settings_raw = read_regular_utf8_nofollow(&settings_path, 64 * 1024, ".gemini/settings.json")?;
@@ -207,7 +241,7 @@ pub fn evaluate_before_tool_payload(
             "POLICY_TAMPER_DETECTED: [rule=guard.workspace.missing-cwd] missing workspace `cwd` in Gemini CLI BeforeTool payload",
         );
     }
-    evaluate_pre_tool_use_payload(payload, fallback_workspace, home_dir_opt)
+    evaluate_pre_tool_use_for_harness(HarnessId::GeminiLegacy, payload, fallback_workspace, home_dir_opt)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

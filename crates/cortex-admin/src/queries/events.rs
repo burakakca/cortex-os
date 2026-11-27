@@ -8,13 +8,6 @@ use cortex_core::{TokenStatsSummary, TokenSurfaceBreakdown};
 use rusqlite::{params, Connection};
 
 impl AdminReadStore {
-    pub fn list_governance_events(
-        &self,
-        limit: usize,
-    ) -> anyhow::Result<Vec<AdminGovernanceEventItem>> {
-        self.list_governance_events_for_namespace(None, limit)
-    }
-
     pub fn list_governance_events_for_namespace(
         &self,
         namespace: Option<&str>,
@@ -55,14 +48,6 @@ impl AdminReadStore {
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
-    }
-
-    pub fn violation_heatmap(
-        &self,
-        days: u32,
-        limit: usize,
-    ) -> anyhow::Result<Vec<AdminViolationHeatmapRow>> {
-        self.violation_heatmap_for_namespace(None, days, limit)
     }
 
     pub fn violation_heatmap_for_namespace(
@@ -108,10 +93,6 @@ impl AdminReadStore {
         Ok(rows)
     }
 
-    pub fn finops_report(&self, days: u32) -> anyhow::Result<AdminFinOpsReport> {
-        self.finops_report_for_namespace(None, days)
-    }
-
     pub fn finops_report_for_namespace(
         &self,
         namespace: Option<&str>,
@@ -132,18 +113,24 @@ impl AdminReadStore {
             |r| r.get(0),
         )?;
         let ns_opt = namespace.map(str::trim).filter(|s| !s.is_empty());
-        let (total_inv, total_est, total_saved, total_trunc): (i64, i64, i64, i64) = conn
-            .query_row(
-                "SELECT COUNT(*), COALESCE(SUM(estimated_tokens), 0),
-                        COALESCE(SUM(saved_tokens_dedup), 0), COALESCE(SUM(truncated), 0)
-                 FROM token_usage_events
-                 WHERE created_at >= ?1
-                   AND (?2 IS NULL OR namespace = ?2
-                        OR (LENGTH(namespace) > LENGTH(?2) + 2
-                            AND SUBSTR(namespace, 1, LENGTH(?2) + 2) = (?2 || '::')))",
-                params![cutoff_iso, ns_opt],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
-            )?;
+        let (total_inv, total_est, total_saved, total_trunc, total_budget): (
+            i64,
+            i64,
+            i64,
+            i64,
+            i64,
+        ) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(estimated_tokens), 0),
+                    COALESCE(SUM(saved_tokens_dedup), 0), COALESCE(SUM(truncated), 0),
+                    COALESCE(SUM(budget_tokens), 0)
+             FROM token_usage_events
+             WHERE created_at >= ?1
+               AND (?2 IS NULL OR namespace = ?2
+                    OR (LENGTH(namespace) > LENGTH(?2) + 2
+                        AND SUBSTR(namespace, 1, LENGTH(?2) + 2) = (?2 || '::')))",
+            params![cutoff_iso, ns_opt],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+        )?;
         let gov_denials: i64 = if sqlite_table_exists(&conn, "governance_events")? {
             conn.query_row(
                 "SELECT COUNT(*) FROM governance_events
@@ -182,10 +169,17 @@ impl AdminReadStore {
             .collect::<rusqlite::Result<Vec<_>>>()?;
 
         let saved_u64 = total_saved.max(0) as u64;
+        let est_u64 = total_est.max(0) as u64;
+        let budget_u64 = total_budget.max(0) as u64;
+        let budget_utilization_pct = if budget_u64 > 0 {
+            (est_u64 as f64) * 100.0 / (budget_u64 as f64)
+        } else {
+            0.0
+        };
         let token_stats = TokenStatsSummary {
             days: effective_days,
             total_invocations: total_inv.max(0) as u64,
-            total_estimated_tokens: total_est.max(0) as u64,
+            total_estimated_tokens: est_u64,
             total_saved_tokens_dedup: saved_u64,
             truncated_invocations: total_trunc.max(0) as u64,
             governance_denials: gov_denials.max(0) as u64,
@@ -195,6 +189,8 @@ impl AdminReadStore {
             token_stats,
             estimated_usd_saved_at_3_per_m: (saved_u64 as f64) * 3.0 / 1_000_000.0,
             top_surfaces: by_surface,
+            total_budget_tokens: budget_u64,
+            budget_utilization_pct,
         })
     }
 }
@@ -212,6 +208,8 @@ fn empty_finops_report(days: u32) -> AdminFinOpsReport {
         },
         estimated_usd_saved_at_3_per_m: 0.0,
         top_surfaces: Vec::new(),
+        total_budget_tokens: 0,
+        budget_utilization_pct: 0.0,
     }
 }
 

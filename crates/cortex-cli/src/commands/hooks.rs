@@ -48,6 +48,19 @@ fn agy_workspace_from_payload(payload: &Value) -> Option<PathBuf> {
     effective_hook_workspace(stdin_cwd, &ws_paths).map(Path::to_path_buf)
 }
 
+fn with_stop_baseline(payload: &Value, ws_opt: Option<PathBuf>) -> Option<PathBuf> {
+    if let Some(ref ws) = ws_opt {
+        let home_opt = resolve_home_dir_opt();
+        let session_id = extract_verified_hook_session_id(payload);
+        crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
+            ws,
+            home_opt.as_deref(),
+            session_id.as_deref(),
+        );
+    }
+    ws_opt
+}
+
 /// Minimal Antigravity `PreToolUse` JSON wire envelope (`DF-01`): Antigravity's strict
 /// `protojson` unmarshaler rejects extra top-level fields (`rule_id`, `matched_token`), while
 /// `reason` already embeds `[rule=<rule_id>]` for full diagnostics.
@@ -80,7 +93,7 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
             true,
             true,
             args.socket,
-            agy_workspace_from_payload,
+            |p| with_stop_baseline(p, agy_workspace_from_payload(p)),
             format_pre_invocation_output,
         ),
         Some(HookAgyEvent::Stop) => {
@@ -132,7 +145,13 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
             true,
             false,
             args.socket,
-            |p| effective_gemini_workspace(p.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf),
+            |p| {
+                with_stop_baseline(
+                    p,
+                    effective_gemini_workspace(p.get("cwd").and_then(Value::as_str))
+                        .map(Path::to_path_buf),
+                )
+            },
             format_before_agent_output,
         ),
         Some(HookGeminiEvent::AfterAgent) => {
@@ -184,7 +203,13 @@ pub fn run_hook_claude_cli(args: HookClaudeArgs, heavy_gate: &SubcommandLazyReso
             true,
             false,
             args.socket,
-            |p| effective_claude_workspace(p.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf),
+            |p| {
+                with_stop_baseline(
+                    p,
+                    effective_claude_workspace(p.get("cwd").and_then(Value::as_str))
+                        .map(Path::to_path_buf),
+                )
+            },
             format_user_prompt_submit_output,
         ),
         Some(HookClaudeEvent::Stop) => run_simple_stop_flow(

@@ -63,11 +63,14 @@ except Exception as exc:
     sys.exit(64)
 
 tools = data.get("tools")
-if not isinstance(tools, dict) or tool not in tools:
-    sys.stderr.write(f"CORTEX_ERR_SHALLOW_REPO: unknown tool '{tool}' in {lock_path}\n")
+models = data.get("models")
+if isinstance(tools, dict) and tool in tools:
+    entry = tools[tool]
+elif isinstance(models, dict) and tool in models:
+    entry = models[tool]
+else:
+    sys.stderr.write(f"CORTEX_ERR_SHALLOW_REPO: unknown tool/model '{tool}' in {lock_path}\n")
     sys.exit(64)
-
-entry = tools[tool]
 version = str(entry.get("version", "")).strip()
 if (
     not version

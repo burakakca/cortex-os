@@ -1,0 +1,251 @@
+//! Shared pure micro-utilities deduplicated across `cortex-core`, `cortex-admin`, and
+//! `cortex-cli` (`DC-5`).
+
+#![forbid(unsafe_code)]
+
+use serde_json::Value;
+use std::collections::BTreeMap;
+
+/// Return the longest valid UTF-8 prefix of `s` whose byte length is `<= max_bytes`.
+#[inline]
+pub fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Return `s` unchanged when `s.len() <= max_bytes`, or a valid UTF-8 prefix truncated to at most
+/// `max_bytes` bytes followed by `"..."`.
+pub fn truncate_utf8_bytes_ellipsis(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        s.to_string()
+    } else {
+        format!("{}...", truncate_utf8_bytes(s, max_bytes))
+    }
+}
+
+/// Normalize whitespace and truncate `raw` to at most `max_chars` Unicode scalar values on a
+/// clean UTF-8 word boundary with trailing `"..."` when truncated (`DF-02c`, `DF-03`).
+#[inline]
+pub fn truncate_utf8_word_boundary(raw: &str, max_chars: usize) -> String {
+    crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(raw, max_chars)
+}
+
+/// Strip a case-insensitive `file://` or `file://localhost/` URI prefix from a trimmed path string.
+pub fn strip_file_uri_prefix(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed
+        .as_bytes()
+        .get(..7)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"file://"))
+    {
+        let rest = &trimmed[7..];
+        if rest
+            .as_bytes()
+            .get(..10)
+            .is_some_and(|b| b.eq_ignore_ascii_case(b"localhost/"))
+        {
+            &rest[9..]
+        } else {
+            rest
+        }
+    } else {
+        trimmed
+    }
+}
+
+/// Format Unix epoch seconds into canonical UTC ISO-8601 (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_utc_iso8601_from_unix_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86_400);
+    let secs_of_day = secs.rem_euclid(86_400) as u32;
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + if m <= 2 { 1 } else { 0 };
+    let hour = secs_of_day / 3600;
+    let minute = (secs_of_day % 3600) / 60;
+    let second = secs_of_day % 60;
+    format!("{year:04}-{m:02}-{d:02}T{hour:02}:{minute:02}:{second:02}Z")
+}
+
+/// Parse an ISO-8601 UTC timestamp (`YYYY-MM-DDTHH:MM:SS[.fff...]Z`) into `(unix_secs, nanos)`.
+pub fn parse_iso8601_unix_secs_and_nanos(iso: &str) -> Option<(i64, u32)> {
+    let b = iso.as_bytes();
+    if b.len() < 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || (b[10] != b'T' && b[10] != b' ')
+        || b[13] != b':'
+        || b[16] != b':'
+    {
+        return None;
+    }
+    let year: i64 = iso.get(0..4)?.parse().ok()?;
+    let month: u32 = iso.get(5..7)?.parse().ok()?;
+    let day: u32 = iso.get(8..10)?.parse().ok()?;
+    let hour: u32 = iso.get(11..13)?.parse().ok()?;
+    let minute: u32 = iso.get(14..16)?.parse().ok()?;
+    let second: u32 = iso.get(17..19)?.parse().ok()?;
+    if !(1..=12).contains(&month)
+        || !(1..=31).contains(&day)
+        || hour > 23
+        || minute > 59
+        || second > 59
+    {
+        return None;
+    }
+    let y = year - if month <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = (y - era * 400) as u64;
+    let mp = if month > 2 { month - 3 } else { month + 9 } as u64;
+    let doy = (153 * mp + 2) / 5 + (day as u64) - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe as i64 - 719_468;
+    let secs = days
+        .checked_mul(86_400)?
+        .checked_add(i64::from(hour) * 3600 + i64::from(minute) * 60 + i64::from(second))?;
+    let mut nanos = 0u32;
+    if let Some(rest) = iso.get(19..)
+        && let Some(frac_rest) = rest.strip_prefix('.')
+    {
+        let mut scale = 100_000_000u32;
+        for ch in frac_rest.bytes().take_while(u8::is_ascii_digit) {
+            if scale == 0 {
+                break;
+            }
+            nanos += u32::from(ch - b'0') * scale;
+            scale /= 10;
+        }
+    }
+    Some((secs, nanos))
+}
+
+/// Return a UTC ISO-8601 timestamp guaranteed to sort strictly greater than `floor_iso` both
+/// chronologically and lexicographically (required by SQLite `trg_nodes_monotonic_valid_from`).
+pub fn next_monotonic_iso(floor_iso: &str, candidate_iso: &str) -> String {
+    let floor_parsed = parse_iso8601_unix_secs_and_nanos(floor_iso);
+    let cand_parsed = parse_iso8601_unix_secs_and_nanos(candidate_iso);
+    let chronologically_gt = match (floor_parsed, cand_parsed) {
+        (Some(f), Some(c)) => c > f,
+        _ => true,
+    };
+    if chronologically_gt && candidate_iso > floor_iso {
+        return candidate_iso.to_string();
+    }
+    if let Some((secs, _)) = floor_parsed
+        && let Some(next_secs) = secs.checked_add(1)
+    {
+        let bumped = format_utc_iso8601_from_unix_secs(next_secs);
+        if bumped.as_str() > floor_iso {
+            return bumped;
+        }
+    }
+    format!("{floor_iso}Z")
+}
+
+/// Deterministically serialize a `serde_json::Value` into `out` with object keys sorted in
+/// ascending lexicographical (`BTreeMap`) order for reproducible hashing.
+pub fn write_canonical_json_bytes(val: &Value, out: &mut Vec<u8>) {
+    match val {
+        Value::Null => out.extend_from_slice(b"null"),
+        Value::Bool(true) => out.extend_from_slice(b"true"),
+        Value::Bool(false) => out.extend_from_slice(b"false"),
+        Value::Number(n) => out.extend_from_slice(n.to_string().as_bytes()),
+        Value::String(s) => {
+            if let Ok(encoded) = serde_json::to_vec(s) {
+                out.extend_from_slice(&encoded);
+            }
+        }
+        Value::Array(arr) => {
+            out.push(b'[');
+            for (idx, item) in arr.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                write_canonical_json_bytes(item, out);
+            }
+            out.push(b']');
+        }
+        Value::Object(map) => {
+            let sorted: BTreeMap<&String, &Value> = map.iter().collect();
+            out.push(b'{');
+            for (idx, (k, v)) in sorted.iter().enumerate() {
+                if idx > 0 {
+                    out.push(b',');
+                }
+                if let Ok(key_encoded) = serde_json::to_vec(k) {
+                    out.extend_from_slice(&key_encoded);
+                }
+                out.push(b':');
+                write_canonical_json_bytes(v, out);
+            }
+            out.push(b'}');
+        }
+    }
+}
+
+/// Return `true` iff `b` is a valid HTTP/1.1 token character (`tchar`, RFC 9110 §5.6.2).
+#[inline]
+pub fn is_http_tchar(b: u8) -> bool {
+    b.is_ascii_alphanumeric()
+        || matches!(
+            b,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn util_helpers_preserve_utf8_uri_iso_and_canonical_json_invariants() {
+        assert_eq!(truncate_utf8_bytes("ğüşı", 3), "ğ");
+        assert_eq!(truncate_utf8_bytes_ellipsis("ğüşı", 3), "ğ...");
+        assert_eq!(
+            truncate_utf8_word_boundary("Refactor ci-check AST pipeline", 14),
+            "Refactor..."
+        );
+        assert_eq!(strip_file_uri_prefix("FILE://localhost/tmp/a"), "/tmp/a");
+        assert_eq!(strip_file_uri_prefix("file:///tmp/b"), "/tmp/b");
+        assert_eq!(
+            next_monotonic_iso("2026-02-28T23:59:59Z", "2026-02-28T23:59:59Z"),
+            "2026-03-01T00:00:00Z"
+        );
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        write_canonical_json_bytes(&json!({"z": 1, "a": [true, null]}), &mut a);
+        write_canonical_json_bytes(&json!({"a": [true, null], "z": 1}), &mut b);
+        assert_eq!(a, b);
+        assert_eq!(String::from_utf8(a).unwrap(), r#"{"a":[true,null],"z":1}"#);
+        assert!(is_http_tchar(b'X'));
+        assert!(is_http_tchar(b'-'));
+        assert!(!is_http_tchar(b' '));
+        assert!(!is_http_tchar(b':'));
+    }
+}

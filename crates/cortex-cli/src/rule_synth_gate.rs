@@ -12,12 +12,10 @@
 
 #![forbid(unsafe_code)]
 
-use ast_grep_config::{GlobalRules, from_yaml_string};
-use ast_grep_language::{Language, SupportLang};
 use cortex_core::{
     BlindAdversarialTestSuite, BlindSynthesisGateReport, ProducerRuleDraft,
-    compute_ast_structural_shape_fingerprint, detect_ast_language_from_path,
-    verify_and_stage_blind_synthesized_rule, verify_blind_dual_agent_synthesis,
+    detect_ast_language_from_path, verify_and_stage_blind_synthesized_rule,
+    verify_blind_dual_agent_synthesis,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
@@ -154,143 +152,56 @@ pub fn validate_dual_agent_rule_bundle(bundle: &DualAgentRuleBundle) -> RuleSynt
         ));
     }
 
-    if let Some(ref desc) = bundle.blind_rule_description {
-        let draft = ProducerRuleDraft {
-            producer_agent_id: bundle.generator_agent_id.clone(),
-            rule_yaml: bundle.rule_yaml.clone(),
-            blind_rule_description: desc.clone(),
-        };
-        let suite = BlindAdversarialTestSuite {
-            blind_tester_agent_id: bundle.blind_tester_agent_id.clone(),
-            observed_description: bundle.observed_description.clone(),
-            must_catch: bundle.must_catch.clone(),
-            must_pass: bundle.must_pass.clone(),
-        };
-        let mut core_rep = verify_blind_dual_agent_synthesis(&draft, &suite, &[]);
-        for r in pre_reasons {
-            if !core_rep.rejection_reasons.contains(&r) {
-                core_rep.rejection_reasons.push(r);
-            }
-            core_rep.accepted = false;
-        }
+    // `H18`: Blind dual-agent verification (`verify_blind_dual_agent_synthesis`) is mandatory.
+    // Fail closed whenever `blind_rule_description` is omitted or blank!
+    let Some(desc) = bundle
+        .blind_rule_description
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        pre_reasons.push(
+            "POLICY_TAMPER_DETECTED: `blind_rule_description` is required; cannot bypass mandatory `verify_blind_dual_agent_synthesis` gate".to_string(),
+        );
         return RuleSynthesisReport {
-            accepted: core_rep.accepted,
-            rule_id: core_rep.rule_id,
-            distinct_must_catch_count: core_rep.distinct_ast_shapes,
-            must_catch_matched: core_rep.must_catch_matched,
-            must_pass_total: core_rep.must_pass_total,
-            must_pass_false_positives: core_rep.must_pass_false_positives,
-            rejection_reasons: core_rep.rejection_reasons,
-            staged_rule_path: core_rep.staged_rule_path,
+            accepted: false,
+            rule_id: String::new(),
+            distinct_must_catch_count: 0,
+            must_catch_matched: 0,
+            must_pass_total: bundle.must_pass.len(),
+            must_pass_false_positives: 0,
+            rejection_reasons: pre_reasons,
+            staged_rule_path: None,
         };
-    }
-
-    let mut reasons = pre_reasons;
-
-    let globals = GlobalRules::<SupportLang>::default();
-    let configs = match from_yaml_string::<SupportLang>(&bundle.rule_yaml, &globals) {
-        Ok(cfgs) if cfgs.len() == 1 => cfgs,
-        Ok(cfgs) => {
-            reasons.push(format!(
-                "candidate rule_yaml must define exactly 1 rule (found {})",
-                cfgs.len()
-            ));
-            return RuleSynthesisReport {
-                accepted: false,
-                rule_id: String::new(),
-                distinct_must_catch_count: 0,
-                must_catch_matched: 0,
-                must_pass_total: bundle.must_pass.len(),
-                must_pass_false_positives: 0,
-                rejection_reasons: reasons,
-                staged_rule_path: None,
-            };
-        }
-        Err(e) => {
-            reasons.push(format!("invalid ast-grep rule_yaml: {e}"));
-            return RuleSynthesisReport {
-                accepted: false,
-                rule_id: String::new(),
-                distinct_must_catch_count: 0,
-                must_catch_matched: 0,
-                must_pass_total: bundle.must_pass.len(),
-                must_pass_false_positives: 0,
-                rejection_reasons: reasons,
-                staged_rule_path: None,
-            };
-        }
     };
 
-    let cfg = &configs[0];
-    let rule_id = cfg.id.clone();
-    if let Err(slug_err) = sanitize_rule_slug(&rule_id) {
-        reasons.push(slug_err);
-    }
-
-    let mut distinct_catch_shapes = BTreeSet::new();
-    let mut must_catch_matched = 0usize;
-    for (idx, snippet) in bundle.must_catch.iter().enumerate() {
-        let clean = snippet.trim();
-        if clean.is_empty() {
-            reasons.push(format!("must_catch[{idx}] is empty"));
-            continue;
+    let draft = ProducerRuleDraft {
+        producer_agent_id: bundle.generator_agent_id.clone(),
+        rule_yaml: bundle.rule_yaml.clone(),
+        blind_rule_description: desc.to_string(),
+    };
+    let suite = BlindAdversarialTestSuite {
+        blind_tester_agent_id: bundle.blind_tester_agent_id.clone(),
+        observed_description: bundle.observed_description.clone(),
+        must_catch: bundle.must_catch.clone(),
+        must_pass: bundle.must_pass.clone(),
+    };
+    let mut core_rep = verify_blind_dual_agent_synthesis(&draft, &suite, &[]);
+    for r in pre_reasons {
+        if !core_rep.rejection_reasons.contains(&r) {
+            core_rep.rejection_reasons.push(r);
         }
-        distinct_catch_shapes.insert(compute_ast_structural_shape_fingerprint(
-            cfg.language,
-            clean,
-        ));
-        let grep = cfg.language.ast_grep(clean);
-        let hit_count = grep.root().find_all(&cfg.matcher).count();
-        if hit_count > 0 {
-            must_catch_matched += 1;
-        } else {
-            reasons.push(format!("must_catch[{idx}] was NOT matched by candidate rule"));
-        }
+        core_rep.accepted = false;
     }
-
-    let distinct_must_catch_count = distinct_catch_shapes.len();
-    if distinct_must_catch_count < MIN_MUST_CATCH_VARIANTS {
-        reasons.push(format!(
-            "blind tester must supply >= {MIN_MUST_CATCH_VARIANTS} distinct must_catch AST variants (got {distinct_must_catch_count})"
-        ));
-    }
-
-    if bundle.must_pass.is_empty() {
-        reasons.push("blind tester must supply >= 1 must_pass snippet".to_string());
-    }
-
-    let mut must_pass_false_positives = 0usize;
-    for (idx, snippet) in bundle.must_pass.iter().enumerate() {
-        let clean = snippet.trim();
-        if clean.is_empty() {
-            reasons.push(format!("must_pass[{idx}] is empty"));
-            continue;
-        }
-        let grep = cfg.language.ast_grep(clean);
-        let hit_count = grep.root().find_all(&cfg.matcher).count();
-        if hit_count > 0 {
-            must_pass_false_positives += 1;
-            reasons.push(format!(
-                "must_pass[{idx}] triggered {hit_count} false-positive match(es)"
-            ));
-        }
-    }
-
-    let accepted = reasons.is_empty()
-        && distinct_must_catch_count >= MIN_MUST_CATCH_VARIANTS
-        && must_catch_matched == bundle.must_catch.len()
-        && must_pass_false_positives == 0
-        && !bundle.must_pass.is_empty();
-
     RuleSynthesisReport {
-        accepted,
-        rule_id,
-        distinct_must_catch_count,
-        must_catch_matched,
-        must_pass_total: bundle.must_pass.len(),
-        must_pass_false_positives,
-        rejection_reasons: reasons,
-        staged_rule_path: None,
+        accepted: core_rep.accepted,
+        rule_id: core_rep.rule_id,
+        distinct_must_catch_count: core_rep.distinct_ast_shapes,
+        must_catch_matched: core_rep.must_catch_matched,
+        must_pass_total: core_rep.must_pass_total,
+        must_pass_false_positives: core_rep.must_pass_false_positives,
+        rejection_reasons: core_rep.rejection_reasons,
+        staged_rule_path: core_rep.staged_rule_path,
     }
 }
 
@@ -625,12 +536,30 @@ message: Raw SQL execution is forbidden; use bound parameters.
         ci_same.blind_tester_agent_id = "rule-gen-alpha".to_string();
         assert!(!validate_dual_agent_rule_bundle(&ci_same).accepted);
 
-        let mut ws_dups = valid;
+        let mut ws_dups = valid.clone();
         ws_dups.must_catch = vec![
             "fn a() { raw_sql_exec(q); }".to_string(),
             "fn  a()  {   raw_sql_exec(q);  }".to_string(),
             "fn\ta()\n{\traw_sql_exec(q);\n}".to_string(),
         ];
         assert!(!validate_dual_agent_rule_bundle(&ws_dups).accepted);
+
+        // 5. `H18`: Omitting or blanking `blind_rule_description` MUST fail closed!
+        let mut no_desc = valid.clone();
+        no_desc.blind_rule_description = None;
+        let rep_none = validate_dual_agent_rule_bundle(&no_desc);
+        assert!(!rep_none.accepted, "None blind_rule_description must fail closed");
+        assert!(
+            rep_none
+                .rejection_reasons
+                .iter()
+                .any(|r| r.contains("POLICY_TAMPER_DETECTED")),
+            "{:?}",
+            rep_none.rejection_reasons
+        );
+
+        let mut blank_desc = valid;
+        blank_desc.blind_rule_description = Some("   \n\t  ".to_string());
+        assert!(!validate_dual_agent_rule_bundle(&blank_desc).accepted);
     }
 }

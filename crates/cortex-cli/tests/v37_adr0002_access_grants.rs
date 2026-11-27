@@ -1724,14 +1724,14 @@ fn tm22_session_grant_parity_across_all_six_harness_adapters() {
     fs::write(ws.join("scripts/deploy.sh"), "echo ok\n").unwrap();
     let _ = git_init_and_commit(&ws);
 
-    // Precondition check: `HookCursorEvent::PreToolUse` maps to `StatelessZeroModel`.
+    // Precondition check: `HookCursorEvent::PreToolUse` maps to `StatelessZeroDb`.
     let cursor_cmd = Commands::HookCursor(HookCursorArgs {
         self_test: false,
         event: Some(HookCursorEvent::PreToolUse),
         db: None,
         socket: None,
     });
-    assert_eq!(cursor_cmd.init_policy(), CommandInitPolicy::StatelessZeroModel);
+    assert_eq!(cursor_cmd.init_policy(), CommandInitPolicy::StatelessZeroDb);
 
     let now = current_unix_secs();
     let sid = "sess-tm22-all-6";
@@ -2484,8 +2484,8 @@ fn tm32_local_only_non_sync_wall_grants_never_enter_cortex_nodes_or_relay() {
     let g_2a = mint_path_grant(&grants_dir, Some(&events_db), &ws, &home, &cortex_home, "scripts/deploy.sh", GrantCapability::FsWrite, false, GrantDuration::Ttl { ttl_secs: 900 }, Some(now + 900), now);
     let g_2b = mint_path_grant(&grants_dir, Some(&events_db), &ws, &home, &cortex_home, ".env.local", GrantCapability::FsRead, false, GrantDuration::Once { max_idle_secs: 600 }, Some(now + 600), now);
 
-    // `cortex.sqlite` schema stays strictly `3.3.0-FINAL` and contains 0 grant rows / 0 grant IDs in `cortex_nodes`.
-    assert_eq!(CORTEX_SCHEMA_VERSION, "3.3.0-FINAL");
+    // `cortex.sqlite` schema stays strictly `3.4.0-FINAL` (Migration v4) and contains 0 grant rows / 0 grant IDs in `cortex_nodes`.
+    assert_eq!(CORTEX_SCHEMA_VERSION, "3.4.0-FINAL");
     let cortex_db = cortex_home.join("cortex.sqlite");
     let engine = CortexEngine::open(&cortex_db, None, None, None, 2).expect("open cortex.sqlite");
     let recall = engine

@@ -4,17 +4,25 @@
 
 #![forbid(unsafe_code)]
 
+use crate::commands::common::resolve_cortex_home_dir;
+use crate::neural_embed::{
+    resolve_workspace_embedder_detailed, EmbedderKind, EmbedderResolveOptions,
+    EmbedderSelectionMode,
+};
 use cortex_core::{
     calibrate_embedder_similarity, evaluate_pr_benchmark_file_nofollow,
     route_ugate_against_candidates, select_language_profile, split_contrastive_propositions,
-    ClausePolarity, CortexEngine, EpistemicStatus, IngestOrigin, NewEdge, NewNode,
-    PragmaticVerdict, RecallRequest, Sensitivity, StageStatus, UGateCandidateMatch, UGateRoute,
+    ApprovalAttestation, ClausePolarity, CortexEngine, Embedder, EpistemicStatus, IngestOrigin,
+    NewEdge, NewNode, PragmaticVerdict, RecallRequest, Sensitivity, StageStatus,
+    UGateCandidateMatch, UGateRoute,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+use std::time::Instant;
 
 static EVAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -137,8 +145,13 @@ pub struct UGateBenchmarkSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RecallBenchmarkSummary {
+    pub model_id: String,
+    pub embedder_kind: String,
     pub total_queries: usize,
     pub mrr_at_5: f64,
+    pub recall_at_5: f64,
+    pub embed_latency_ms_p50: f64,
+    pub embed_latency_ms_p95: f64,
     pub deprecated_leakage: f64,
     pub provisional_leakage: f64,
     pub egress_leakage: f64,
@@ -174,6 +187,10 @@ pub struct PrBenchmarkSummary {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Sprint2EvalReport {
+    pub model_id: String,
+    pub embedder_kind: String,
+    pub embed_latency_ms_p50: f64,
+    pub embed_latency_ms_p95: f64,
     pub ugate: UGateBenchmarkSummary,
     pub recall: RecallBenchmarkSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -182,8 +199,29 @@ pub struct Sprint2EvalReport {
     pub failures: Vec<String>,
 }
 
+fn percentile_ms(sorted: &[f64], pct: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() as f64) * pct).ceil() as usize)
+        .saturating_sub(1)
+        .min(sorted.len() - 1);
+    sorted[idx]
+}
+
 pub fn run_ugate_corpus_eval(
     corpus_path: &Path,
+) -> Result<(UGateBenchmarkSummary, Vec<String>), String> {
+    let resolved = resolve_workspace_embedder_detailed(&EmbedderResolveOptions::for_cortex_home(
+        resolve_cortex_home_dir(),
+        EmbedderSelectionMode::Auto,
+    ))?;
+    run_ugate_corpus_eval_with_embedder(corpus_path, resolved.embedder.as_ref())
+}
+
+pub fn run_ugate_corpus_eval_with_embedder(
+    corpus_path: &Path,
+    embedder: &dyn Embedder,
 ) -> Result<(UGateBenchmarkSummary, Vec<String>), String> {
     let raw = fs::read_to_string(corpus_path)
         .map_err(|e| format!("failed reading {}: {e}", corpus_path.display()))?;
@@ -295,9 +333,6 @@ pub fn run_ugate_corpus_eval(
         }
     }
 
-    let engine = CortexEngine::open_in_memory()
-        .map_err(|e| format!("open_in_memory failed during U-Gate eval: {e}"))?;
-    let embedder = engine.embedder();
     let floor = embedder.anisotropy_baseline();
     let mut routing_passed = 0usize;
 
@@ -370,6 +405,17 @@ pub fn run_ugate_corpus_eval(
 pub fn run_recall_corpus_eval(
     corpus_path: &Path,
 ) -> Result<(RecallBenchmarkSummary, Vec<String>), String> {
+    let resolved = resolve_workspace_embedder_detailed(&EmbedderResolveOptions::for_cortex_home(
+        resolve_cortex_home_dir(),
+        EmbedderSelectionMode::Auto,
+    ))?;
+    run_recall_corpus_eval_with_embedder(corpus_path, resolved.embedder)
+}
+
+pub fn run_recall_corpus_eval_with_embedder(
+    corpus_path: &Path,
+    embedder: Arc<dyn Embedder>,
+) -> Result<(RecallBenchmarkSummary, Vec<String>), String> {
     let raw = fs::read_to_string(corpus_path)
         .map_err(|e| format!("failed reading {}: {e}", corpus_path.display()))?;
     let corpus: RecallEvalCorpus = serde_json::from_str(&raw)
@@ -384,18 +430,22 @@ pub fn run_recall_corpus_eval(
         ));
     }
 
+    let model_id = embedder.model_id().to_string();
+    let embedder_kind = EmbedderKind::from_model_id(&model_id).as_str().to_string();
+
     let scratch = ScopedEvalDir::new()?;
     let db_path = scratch.path.join("cortex_eval.sqlite");
     let code_db_path = scratch.path.join("cortex_code_eval.sqlite");
     let snap_path = scratch.path.join("snapshot.bin");
     let snap_key_path = scratch.path.join("snapshot.key");
 
-    let engine = CortexEngine::open(
+    let engine = CortexEngine::open_with_embedder(
         &db_path,
         Some(&code_db_path),
         Some(&snap_path),
         Some(&snap_key_path),
         4,
+        Arc::clone(&embedder),
     )
     .map_err(|e| format!("failed opening eval CortexEngine: {e}"))?;
 
@@ -404,6 +454,7 @@ pub fn run_recall_corpus_eval(
     let mut local_only_uids = HashSet::new();
     let mut foreign_ns_uids = HashSet::new();
 
+    let corpus_blake3 = blake3::hash(raw.as_bytes()).to_hex().to_string();
     for node in &corpus.seed_nodes {
         if node.stage_status == StageStatus::Deprecated {
             deprecated_uids.insert(node.uid.clone());
@@ -417,8 +468,18 @@ pub fn run_recall_corpus_eval(
         if node.namespace != corpus.default_namespace {
             foreign_ns_uids.insert(node.uid.clone());
         }
+        let attestation = match node.epistemic_status {
+            EpistemicStatus::Provisional => ApprovalAttestation::Provisional,
+            EpistemicStatus::HumanVerified => ApprovalAttestation::TtyPin {
+                reviewer_id: "cortex_eval_corpus".to_string(),
+                pin_nonce_hash: corpus_blake3.clone(),
+            },
+            EpistemicStatus::Constitutional => ApprovalAttestation::ConstitutionGenesis {
+                constitution_blake3: corpus_blake3.clone(),
+            },
+        };
         engine
-            .insert_node(node)
+            .insert_node_attested(node, &attestation)
             .map_err(|e| format!("seed node {} insert failed: {e}", node.uid))?;
     }
 
@@ -432,12 +493,18 @@ pub fn run_recall_corpus_eval(
         .map_err(|e| format!("RCU compact failed in eval: {e}"))?;
 
     let mut rr_sum = 0.0f64;
+    let mut recall_at_5_hits = 0usize;
+    let mut embed_latencies_ms = Vec::with_capacity(corpus.queries.len());
     let mut deprecated_leaks = 0usize;
     let mut provisional_leaks = 0usize;
     let mut egress_leaks = 0usize;
     let mut bola_leaks = 0usize;
 
     for q in &corpus.queries {
+        let t_embed = Instant::now();
+        let _ = embedder.embed_query(&q.query);
+        embed_latencies_ms.push(t_embed.elapsed().as_secs_f64() * 1000.0);
+
         let resp = engine
             .recall_context(&RecallRequest {
                 query: &q.query,
@@ -490,13 +557,20 @@ pub fn run_recall_corpus_eval(
         for (idx, hit) in resp.active_hits.iter().take(5).enumerate() {
             if expected_set.contains(hit.uid.as_str()) {
                 rr = 1.0 / ((idx + 1) as f64);
+                recall_at_5_hits += 1;
                 break;
             }
         }
         rr_sum += rr;
     }
 
-    let mrr_at_5 = rr_sum / (corpus.queries.len().max(1) as f64);
+    embed_latencies_ms.sort_by(|a, b| a.total_cmp(b));
+    let embed_latency_ms_p50 = percentile_ms(&embed_latencies_ms, 0.50);
+    let embed_latency_ms_p95 = percentile_ms(&embed_latencies_ms, 0.95);
+
+    let denom = corpus.queries.len().max(1) as f64;
+    let mrr_at_5 = rr_sum / denom;
+    let recall_at_5 = (recall_at_5_hits as f64) / denom;
     let dep_leak_f = deprecated_leaks as f64;
     let prov_leak_f = provisional_leaks as f64;
     let egress_leak_f = egress_leaks as f64;
@@ -524,8 +598,13 @@ pub fn run_recall_corpus_eval(
     let passed = failures.is_empty();
     Ok((
         RecallBenchmarkSummary {
+            model_id,
+            embedder_kind,
             total_queries: corpus.queries.len(),
             mrr_at_5,
+            recall_at_5,
+            embed_latency_ms_p50,
+            embed_latency_ms_p95,
             deprecated_leakage: dep_leak_f,
             provisional_leakage: prov_leak_f,
             egress_leakage: egress_leak_f,
@@ -590,20 +669,33 @@ pub fn run_pr_benchmark_eval(
     Ok((summary, failures))
 }
 
-pub fn run_sprint2_evaluation(
-    ugate_corpus_path: &Path,
-    recall_corpus_path: &Path,
-) -> Result<Sprint2EvalReport, String> {
-    run_full_evaluation(ugate_corpus_path, recall_corpus_path, None)
-}
-
 pub fn run_full_evaluation(
     ugate_corpus_path: &Path,
     recall_corpus_path: &Path,
     pr_corpus_path_opt: Option<&Path>,
 ) -> Result<Sprint2EvalReport, String> {
-    let (ugate, mut failures) = run_ugate_corpus_eval(ugate_corpus_path)?;
-    let (recall, recall_failures) = run_recall_corpus_eval(recall_corpus_path)?;
+    run_full_evaluation_with_embedder_mode(
+        ugate_corpus_path,
+        recall_corpus_path,
+        pr_corpus_path_opt,
+        EmbedderSelectionMode::Auto,
+    )
+}
+
+pub fn run_full_evaluation_with_embedder_mode(
+    ugate_corpus_path: &Path,
+    recall_corpus_path: &Path,
+    pr_corpus_path_opt: Option<&Path>,
+    mode: EmbedderSelectionMode,
+) -> Result<Sprint2EvalReport, String> {
+    let resolved = resolve_workspace_embedder_detailed(&EmbedderResolveOptions::for_cortex_home(
+        resolve_cortex_home_dir(),
+        mode,
+    ))?;
+    let (ugate, mut failures) =
+        run_ugate_corpus_eval_with_embedder(ugate_corpus_path, resolved.embedder.as_ref())?;
+    let (recall, recall_failures) =
+        run_recall_corpus_eval_with_embedder(recall_corpus_path, Arc::clone(&resolved.embedder))?;
     failures.extend(recall_failures);
 
     let mut pr_summary_opt = None;
@@ -617,10 +709,82 @@ pub fn run_full_evaluation(
 
     let all_gates_passed = ugate.passed && recall.passed && pr_ok && failures.is_empty();
     Ok(Sprint2EvalReport {
+        model_id: resolved.model_id,
+        embedder_kind: resolved.kind.as_str().to_string(),
+        embed_latency_ms_p50: recall.embed_latency_ms_p50,
+        embed_latency_ms_p95: recall.embed_latency_ms_p95,
         ugate,
         recall,
         pr_benchmark: pr_summary_opt,
         all_gates_passed,
         failures,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::MODEL_ID_DETERMINISTIC;
+
+    fn repo_eval_dir() -> PathBuf {
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(Path::parent)
+            .expect("workspace root")
+            .join("eval")
+    }
+
+    #[test]
+    fn eval_deterministic_mode_reports_honest_model_id_kind_and_latency_percentiles() {
+        let eval_dir = repo_eval_dir();
+        let report = run_full_evaluation_with_embedder_mode(
+            &eval_dir.join("sprint2_ugate_corpus.json"),
+            &eval_dir.join("sprint2_recall_corpus.json"),
+            None,
+            EmbedderSelectionMode::Deterministic,
+        )
+        .expect("deterministic eval must succeed");
+
+        assert!(report.all_gates_passed, "failures: {:?}", report.failures);
+        assert_eq!(report.model_id, MODEL_ID_DETERMINISTIC);
+        assert_eq!(report.embedder_kind, "deterministic");
+        assert_eq!(report.recall.model_id, MODEL_ID_DETERMINISTIC);
+        assert_eq!(report.recall.embedder_kind, "deterministic");
+        assert!(report.embed_latency_ms_p50.is_finite() && report.embed_latency_ms_p50 >= 0.0);
+        assert!(
+            report.embed_latency_ms_p95.is_finite()
+                && report.embed_latency_ms_p95 >= report.embed_latency_ms_p50
+        );
+        assert!(report.recall.recall_at_5 >= 0.80);
+
+        let json_val = serde_json::to_value(&report).expect("serialize report");
+        assert_eq!(json_val["model_id"], MODEL_ID_DETERMINISTIC);
+        assert_eq!(json_val["embedder_kind"], "deterministic");
+        assert!(json_val["embed_latency_ms_p50"].is_f64());
+        assert!(json_val["embed_latency_ms_p95"].is_f64());
+    }
+
+    #[test]
+    fn eval_neural_mode_fails_actionably_when_weights_absent() {
+        let empty_home = std::env::temp_dir().join(format!(
+            "cx-eval-neural-absent-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&empty_home);
+        fs::create_dir_all(&empty_home).expect("mkdir");
+
+        let opts = EmbedderResolveOptions::for_cortex_home(
+            empty_home.clone(),
+            EmbedderSelectionMode::Neural,
+        );
+        let err = resolve_workspace_embedder_detailed(&opts)
+            .err()
+            .expect("neural mode without weights must fail closed");
+        assert!(
+            err.contains("multilingual-e5-small") && err.contains("toolchains.lock.json"),
+            "unexpected error: {err}"
+        );
+
+        let _ = fs::remove_dir_all(&empty_home);
+    }
 }

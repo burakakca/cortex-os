@@ -1675,42 +1675,51 @@ fn p0_relay_sync_enforces_policy_controls_quorum_floor_above_maintainers_toml() 
 
     // Seed a source engine to export valid shareable `RelaySyncEvent`s.
     let src_engine = CortexEngine::open_in_memory().expect("src engine");
+    let test_att = cortex_core::ApprovalAttestation::TestSynthetic {
+        reviewer_id: "adr0003-test".to_string(),
+    };
     let owd_node = src_engine
-        .insert_node(&NewNode {
-            uid: "ADR-RELAY-OWD".to_string(),
-            namespace: ns.to_string(),
-            node_type: NodeType::Decision,
-            title: "One-Way-Door Storage Engine Contract".to_string(),
-            body: "All WAL checkpoints must remain crash-consistent.".to_string(),
-            reversibility: Reversibility::OneWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::Shareable),
-            model_id: None,
-            valid_from: "2026-11-25T10:00:00Z".to_string(),
-            origin_trace_id: None,
-            review_horizon_days: Some(180),
-            created_at: "2026-11-25T10:00:00Z".to_string(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "ADR-RELAY-OWD".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Decision,
+                title: "One-Way-Door Storage Engine Contract".to_string(),
+                body: "All WAL checkpoints must remain crash-consistent.".to_string(),
+                reversibility: Reversibility::OneWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-25T10:00:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(180),
+                created_at: "2026-11-25T10:00:00Z".to_string(),
+            },
+            &test_att,
+        )
         .expect("insert src owd");
 
     let twd_node = src_engine
-        .insert_node(&NewNode {
-            uid: "ADR-RELAY-TWD".to_string(),
-            namespace: ns.to_string(),
-            node_type: NodeType::Decision,
-            title: "Two-Way-Door Cache Sizing".to_string(),
-            body: "Set query cache capacity to 4096 entries.".to_string(),
-            reversibility: Reversibility::TwoWayDoor,
-            epistemic_status: EpistemicStatus::HumanVerified,
-            stage_status: StageStatus::Active,
-            sensitivity: Some(Sensitivity::Shareable),
-            model_id: None,
-            valid_from: "2026-11-25T10:05:00Z".to_string(),
-            origin_trace_id: None,
-            review_horizon_days: Some(90),
-            created_at: "2026-11-25T10:05:00Z".to_string(),
-        })
+        .insert_node_attested(
+            &NewNode {
+                uid: "ADR-RELAY-TWD".to_string(),
+                namespace: ns.to_string(),
+                node_type: NodeType::Decision,
+                title: "Two-Way-Door Cache Sizing".to_string(),
+                body: "Set query cache capacity to 4096 entries.".to_string(),
+                reversibility: Reversibility::TwoWayDoor,
+                epistemic_status: EpistemicStatus::HumanVerified,
+                stage_status: StageStatus::Active,
+                sensitivity: Some(Sensitivity::Shareable),
+                model_id: None,
+                valid_from: "2026-11-25T10:05:00Z".to_string(),
+                origin_trace_id: None,
+                review_horizon_days: Some(90),
+                created_at: "2026-11-25T10:05:00Z".to_string(),
+            },
+            &test_att,
+        )
         .expect("insert src twd");
 
     // 1. Without `PolicyControls`, 1-sig OWD applies as `HumanVerified` because maintainers.toml has quorum=1.

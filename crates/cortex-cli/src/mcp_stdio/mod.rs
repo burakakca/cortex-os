@@ -1,7 +1,7 @@
-//! `cortex mcp-stdio`: Zero-extra-RAM (`+0 MB` model/SQLite memory) JSON-RPC 2.0 stdio bridge
-//! forwarding the 4 Exocortex MCP tools (`recall_context`, `cortex_steelman_challenge`,
-//! `cortex_teach_rule`, `cortex_socratic_explain`) over `0600` UDS to `cortex serve`
-//! (`AC-03.2`, `AC-03.3`, `MP-V33-08`, `#62`).
+//! `cortex mcp-stdio`: Zero-ML-RAM (`+0 MB` model memory, `SqliteOnlyZeroModel`) JSON-RPC 2.0
+//! stdio bridge forwarding the 5 Exocortex MCP tools (`recall_context`, `cortex_steelman_challenge`,
+//! `cortex_teach_rule`, `cortex_socratic_explain`, `cortex_request_access`) over `0600` UDS to
+//! `cortex serve` (`AC-03.2`, `AC-03.3`, `ADR-0002`, `MP-V33-08`, `#62`).
 
 #![forbid(unsafe_code)]
 
@@ -29,13 +29,13 @@ pub const JSONRPC_PERMISSION_DENIED: i64 = -32001;
 /// Maximum number of constitution axioms included in MCP `cortex_steelman_challenge` responses (`D4`).
 pub const MAX_STEELMAN_MCP_AXIOMS: usize = 5;
 
-/// Standard 6-line English MCP `"instructions"` governance protocol returned in `initialize` (`D4`, `D8`).
+/// Standard 6-line English MCP `"instructions"` governance protocol returned in `initialize` (`D4`, `D8`, `H21`).
 pub const MCP_SERVER_INSTRUCTIONS: &str = concat!(
     "1. Call `recall_context` before modifying architecture, security boundaries, or persistence schemas.\n",
     "2. Call `cortex_steelman_challenge` before any irreversible (`one_way_door`) architectural, schema, or auth choice.\n",
     "3. Call `cortex_teach_rule` for persistent user rules or conventions (stages as PROVISIONAL for human approval).\n",
-    "4. Call `cortex_socratic_explain` when exploring unfamiliar or `active_growth` engineering domains.\n",
-    "5. Never self-approve `HUMAN_VERIFIED` decisions or invoke `cortex approve` / `cortex decide` / `cortex adr` from agent shells.\n",
+    "4. Call `cortex_socratic_explain` for unfamiliar or `active_growth` domains; use `cortex_request_access` to request scoped Tier-2 access grants.\n",
+    "5. Never self-approve `HUMAN_VERIFIED` decisions or invoke `cortex approve|decide|reject|adr|grant|init|bootstrap|upgrade|service|calibrate` from agent shells.\n",
     "6. Never attempt shell, symlink, or inline-suppression (`",
     "cortex",
     "-ignore` / `",
@@ -356,6 +356,24 @@ mod tests {
         let instructions = init["result"]["instructions"].as_str().unwrap();
         assert_eq!(instructions.lines().count(), 6);
         assert!(instructions.contains("cortex_steelman_challenge"));
+        assert!(instructions.contains("cortex_request_access"));
+        for forbidden_cli in [
+            "approve",
+            "decide",
+            "reject",
+            "adr",
+            "grant",
+            "init",
+            "bootstrap",
+            "upgrade",
+            "service",
+            "calibrate",
+        ] {
+            assert!(
+                instructions.contains(forbidden_cli),
+                "MCP_SERVER_INSTRUCTIONS must mention prohibited CLI `{forbidden_cli}`"
+            );
+        }
 
         let plist = rt.block_on(handle_mcp_request(&json!({"jsonrpc":"2.0","id":2,"method":"prompts/list"}), &cfg)).unwrap();
         assert!(plist["result"]["prompts"].as_array().unwrap().len() >= 5);
@@ -372,6 +390,8 @@ mod tests {
             counter_thesis: "Counter-thesis".to_string(),
             blind_spots: vec!["B1".into(), "B2".into(), "B3".into()],
             guardian_domains: vec!["Security".into()],
+            active_pack_ids: vec!["security-stride".into()],
+            pack_blind_spots: vec!["[security-stride] Check auth".into()],
             relevant_axioms: (1..=9).map(|i| format!("AX-{i:03}")).collect(),
             prior_failures: vec![],
             reversibility: "one_way_door".to_string(),
@@ -380,6 +400,11 @@ mod tests {
         };
         let capped = cap_steelman_response_axioms(raw);
         assert_eq!(capped.relevant_axioms.len(), MAX_STEELMAN_MCP_AXIOMS);
-        assert!(!serde_json::to_string(&capped).unwrap().contains('\n'));
+        assert_eq!(capped.active_pack_ids, vec!["security-stride".to_string()]);
+        assert_eq!(capped.pack_blind_spots.len(), 1);
+        let serialized = serde_json::to_string(&capped).unwrap();
+        assert!(!serialized.contains('\n'));
+        assert!(serialized.contains("\"active_pack_ids\""));
+        assert!(serialized.contains("\"pack_blind_spots\""));
     }
 }
