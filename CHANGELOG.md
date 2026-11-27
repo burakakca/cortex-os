@@ -48,6 +48,30 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ---
 
+## [3.8.0] - 2026-11-27
+
+### Security
+- security(governance): enforce attested writes, fail-closed sync/veto, audit ledger, and upgrade v1.1 (`2a0facf`)
+- security(isolation): harden shell lexer, peer ancestry, sandboxes, and 6-harness guards (`c05546c`)
+
+### Added
+- feat(neural): implement triple-target multilingual-e5-small runtime and neural eval (`9465597`)
+- feat(core): add schema v4 namespace isolation, race-free RCU, 3-hop SCIP critic, and modular ugate (`8e81fda`)
+- feat(governance): implement ADR-0003, ADR-0004, personal ZPD, and DF-01..DF-13 (`5c2a0be`)
+
+### Changed
+- refactor(sys): isolate OS FFI in cortex-sys and enforce forbid(unsafe_code) (`c350267`)
+
+### Documentation
+- docs: synchronize architecture, security, CLI, and release guides for v3.8 (`9630d43`)
+- docs(adr): add and stamp ADR-0005 and ADR-0006 for v3.8 architecture (`ae41e91`)
+- docs(governance): add team/multi-discipline guide and fix 10 live doc drifts (`ebaa641`)
+- docs(adr): amend and re-stamp ADR-0001 post-v3.7.1 paths (`d3c088e`)
+- docs(adr): seal ADR-0004 (`b93b7b2`)
+- docs(adr): seal atomic ADR-0003 governance enforcement and live context wiring (`9f7bcb8`)
+- docs(adr): seal ADR-0003 multi-developer governance enforcement (`1d98f3a`)
+- docs(demo): update Antigravity reproduction guide for v3.7.1 (`10740d7`)
+
 ## [3.7.1] - 2026-11-24
 
 ### Fixed
