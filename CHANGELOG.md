@@ -48,6 +48,16 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ---
 
+## [3.9.0] - 2026-11-27
+
+### Added
+- feat(cli): wire 4-path SUPERSEDES, fail-closed redaction, MCP cortex_teach_rule, shadow consolidate, and 6-language eval (`03b8740`)
+- feat(core): implement language-agnostic U-Gate v2, calibrated E5 DecisionHead, Schema v5, and atomic SUPERSEDES (ADR-0008, ADR-0009) (`a34a69e`)
+
+### Documentation
+- docs(v3.9.0): align README, CONTRIBUTING, architecture, CLI, and epistemic gates with ADR-0008 and ADR-0009 (`3f642f0`)
+- docs(adr): seal ADR-0008 (U-Gate v2 ML plane) and ADR-0009 (Schema v5 & atomic SUPERSEDES) (`39543d0`)
+
 ## [3.8.1] - 2026-11-27
 
 ### Security
