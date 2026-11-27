@@ -1,6 +1,6 @@
 # CORTEX-OS x Google Antigravity (`agy` CLI / IDE / 2.0) — Hands-On Demo & Reproduction Guide
 
-This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.7.1`, `schema=3.3.0-FINAL`)** end-to-end.
+This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.8.0`, `schema=3.4.0-FINAL`)** end-to-end.
 
 > [!IMPORTANT]
 > **Platform Alignment (`D12` — Google Antigravity & June 18, 2026 Consumer Gemini CLI Retirement):**
@@ -81,12 +81,13 @@ Use two terminal tabs:
 Install a single canonical `cortex` binary into `~/.cargo/bin` so `cortex doctor` (`DOC-11` PATH Binary Shadowing) reports `status: "ok"` with zero shadowing warnings (the repo's `rust-toolchain.toml` automatically pins Rust `1.100.0`):
 
 ```bash
-cd /Users/burakakca/Documents/work/cortex-os
+export CORTEX_REPO="/path/to/cortex-os"
+cd "$CORTEX_REPO"
 cargo install --path crates/cortex-cli --force
 ```
 
 > [!NOTE]
-> **Alternative (no `~/.cargo/bin` install):** You can build in-place with `mise exec -- cargo build --release` and prepend `/Users/burakakca/Documents/work/cortex-os/target/release` to `PATH`, as long as no second `cortex` binary exists elsewhere on `PATH` (multiple distinct binaries trigger a `DOC-11` `warn_shadowing` diagnostic).
+> **Alternative (no `~/.cargo/bin` install):** You can build in-place with `mise exec -- cargo build --release` and prepend `"$CORTEX_REPO/target/release"` to `PATH`, as long as no second `cortex` binary exists elsewhere on `PATH` (multiple distinct binaries trigger a `DOC-11` `warn_shadowing` diagnostic).
 
 ### 0.2 Prepare an Isolated Demo Directory & Runtime (**Terminal 2**)
 
@@ -110,7 +111,7 @@ agy --version
 Expected `cortex --version --ast-grep` output:
 
 ```text
-cortex 3.7.1 (build=3.7.1, schema=3.3.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+cortex 3.8.0 (build=3.8.0, schema=3.4.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 ---
@@ -270,7 +271,7 @@ rule:
   pattern: router.post($PATH, async ($$$ARGS) => $BODY)
 EOF
 
-cp /Users/burakakca/Documents/work/cortex-os/.cortex-pack/security-stride.pack .cortex-pack/security-stride.pack
+cp "$CORTEX_REPO/.cortex-pack/security-stride.pack" .cortex-pack/security-stride.pack
 ```
 
 ### 1.3 Calibrate `_genesis/constitution.yaml`
@@ -451,7 +452,7 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
    ```
    The staged rule does **not** appear because it is `PROVISIONAL` + `local_only`.
 3. **Approve at `/dev/tty` & Observe Zero-Restart Live Sync:**
-   `cortex approve` defaults to fail-closed `--sensitivity local_only` in `v3.7.1`, so pass `--sensitivity shareable` explicitly here to make the promoted rule visible to `cloud_llm` recall:
+   `cortex approve` defaults to fail-closed `--sensitivity local_only` in `v3.8.0`, so pass `--sensitivity shareable` explicitly here to make the promoted rule visible to `cloud_llm` recall:
    ```bash
    # Prompts for 4-digit /dev/tty human presence PIN
    cortex approve '<MUTATION_ID>' \
@@ -513,7 +514,7 @@ import json, pathlib
 p = pathlib.Path(".cortex/managed.lock.json")
 m = json.loads(p.read_text())
 m["entries"]["scripts/managed-template.sh"] = {
-    "managed_version": "3.7.1",
+    "managed_version": "3.8.0",
     "template_hash": "0" * 64,
     "mode": "FullTemplate",
 }
@@ -701,9 +702,9 @@ rm -rf ~/.gemini/antigravity-cli/cortex-demo-lab
 > **Subagent Sandbox Runner (`--runner srt` vs. `unsafe-direct-test`):**
 > Release builds of `cortex` enforce sandboxed subagent execution via **`--runner srt`** (default production runner when `srt` is installed; validated against `profiles/.srt-settings.json` by `cortex doctor` `DOC-07`) or `--runner container-use`. Host-only `--runner direct-test` is intentionally disabled in release binaries; if you want to run Experiment 8F or Experiment 9 #5 locally without `srt` or `container-use` installed, build a dedicated lab binary with:
 > ```bash
-> cargo build --manifest-path /Users/burakakca/Documents/work/cortex-os/Cargo.toml -p cortex-cli --features unsafe-direct-test
+> cargo build --manifest-path "$CORTEX_REPO/Cargo.toml" -p cortex-cli --features unsafe-direct-test
 > ```
-> and invoke `/Users/burakakca/Documents/work/cortex-os/target/debug/cortex orchestrate --runner direct-test ...`.
+> and invoke `"$CORTEX_REPO/target/debug/cortex" orchestrate --runner direct-test ...`.
 
 ```bash
 # (A) Legitimate legacy function rename -> EXIT 0 (tier1_exempted_legacy_count: 1)
@@ -789,7 +790,7 @@ cortex consolidate --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 cortex audit verify --events-db "$CORTEX_HOME/events.sqlite" --json
 cortex adr site --out "$HOME/.cortex-demo-portal" --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 
-# 5. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`; enabled by default in v3.7.1)
+# 5. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`; enabled by default in v3.8.0)
 #    (Requires `srt` installed; see Experiment 8 Note for `--features unsafe-direct-test` local lab builds.)
 OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
   --runner srt \
