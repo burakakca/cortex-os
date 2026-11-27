@@ -45,6 +45,15 @@ fn cortex_bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cortex"))
 }
 
+fn cortex_cmd_isolated() -> Command {
+    let mut cmd = Command::new(cortex_bin_path());
+    cmd.env(
+        "CORTEX_NEURAL_MODEL_DIR",
+        std::env::temp_dir().join("cortex-test-absent-neural-model"),
+    );
+    cmd
+}
+
 fn repo_root_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -198,7 +207,7 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
     fs::write(&scip_bin_path, &proto_bytes).unwrap();
 
     // Ingest binary `.scip` via `cortex scip ingest --scip-file` CLI.
-    let ingest_out = Command::new(cortex_bin_path())
+    let ingest_out = cortex_cmd_isolated()
         .args([
             "scip",
             "ingest",
@@ -305,7 +314,7 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
     // Run `cortex critic` touching files that match all 3 domains (`app/handlers/order.rs` -> 1-hop to `auth/session.rs`,
     // `migrations/0042_lock.sql` -> `distributed-sre`, `billing/llm_router.rs` -> `finops-llm`):
     // Tag Router MUST cap active cartridges at `<= 2` (`MAX_ACTIVE_PACKS = 2`)!
-    let critic_out = Command::new(cortex_bin_path())
+    let critic_out = cortex_cmd_isolated()
         .args([
             "critic",
             "--workspace",
@@ -410,7 +419,7 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
     );
     assert!(!ws.join(".cortex/rules/forbid-unverified-tenant.yml").exists());
 
-    let synth_out = Command::new(cortex_bin_path())
+    let synth_out = cortex_cmd_isolated()
         .env_remove("CORTEX_ORIGIN_TRACE_ID")
         .args([
             "critic",
@@ -432,7 +441,7 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
     let tampered_pack = raw_pack.replace("\"priority\": 100", "\"priority\": 999");
     fs::write(tampered_packs_dir.join("security-stride.pack"), tampered_pack).unwrap();
 
-    let tamper_out = Command::new(cortex_bin_path())
+    let tamper_out = cortex_cmd_isolated()
         .args([
             "critic",
             "--workspace",
@@ -1282,7 +1291,7 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
         .expect_err("intermediate directory symlink in scip_relative_path must be rejected");
     assert_eq!(inter_uds_err.kind(), std::io::ErrorKind::PermissionDenied);
 
-    let inter_cli_out = Command::new(cortex_bin_path())
+    let inter_cli_out = cortex_cmd_isolated()
         .args([
             "scip",
             "ingest",
@@ -1327,7 +1336,7 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
         .unwrap(),
     )
     .unwrap();
-    let unsigned_cli = Command::new(cortex_bin_path())
+    let unsigned_cli = cortex_cmd_isolated()
         .args([
             "critic",
             "--workspace",
@@ -1348,7 +1357,7 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
     // 2. Symlinked `<ws>/.cortex-pack -> repo/.cortex-pack` MUST fail closed across BOTH `cortex critic` (`exit 78`)
     //    AND UDS `cortex_steelman_challenge` (`PermissionDenied` + `POLICY_TAMPER_DETECTED`)!
     symlink(repo_root_dir().join(".cortex-pack"), ws.join(".cortex-pack")).unwrap();
-    let sym_critic_cli = Command::new(cortex_bin_path())
+    let sym_critic_cli = cortex_cmd_isolated()
         .args([
             "critic",
             "--workspace",

@@ -61,6 +61,15 @@ fn cortex_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cortex"))
 }
 
+fn cortex_cmd_isolated() -> Command {
+    let mut cmd = Command::new(cortex_bin());
+    cmd.env(
+        "CORTEX_NEURAL_MODEL_DIR",
+        std::env::temp_dir().join("cortex-test-absent-neural-model"),
+    );
+    cmd
+}
+
 fn init_git_repo(dir: &Path) {
     fs::create_dir_all(dir).expect("mkdir repo");
     for args in [
@@ -489,7 +498,7 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
     assert!(Command::new("git").current_dir(&repo).args(["add", "-A"]).status().unwrap().success());
     assert!(Command::new("git").current_dir(&repo).args(["commit", "-q", "-m", "seed"]).status().unwrap().success());
 
-    let init_out = Command::new(cortex_bin())
+    let init_out = cortex_cmd_isolated()
         .args([
             "init",
             "--contributor",
@@ -599,7 +608,7 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
         .unwrap(),
     )
     .unwrap();
-    assert!(Command::new(cortex_bin())
+    assert!(cortex_cmd_isolated()
         .args([
             "feedback",
             "--from-sarif",
@@ -613,7 +622,7 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
         .unwrap()
         .success());
 
-    let outbox_out = Command::new(cortex_bin())
+    let outbox_out = cortex_cmd_isolated()
         .args([
             "outbox",
             "list",
@@ -632,7 +641,7 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
     assert_eq!(outbox_items[0]["payload_redacted"], true);
     assert!(!outbox_items[0]["payload_json"].as_str().unwrap().contains("dismissed legacy migration helper"));
     let oid = outbox_items[0]["outbox_id"].as_str().unwrap();
-    assert!(Command::new(cortex_bin())
+    assert!(cortex_cmd_isolated()
         .args([
             "outbox",
             "resolve",
@@ -665,7 +674,7 @@ fn p0_d_rules_lint_init_contributor_adr_adopt_revoke_export_rule_and_sarif_feedb
 
     // `.git/shallow` triggers exit `64` on `cortex init`.
     fs::write(repo.join(".git/shallow"), "deadbeef\n").unwrap();
-    let shallow = Command::new(cortex_bin())
+    let shallow = cortex_cmd_isolated()
         .args(["init", "--contributor", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap()])
         .output()
         .unwrap();
@@ -895,14 +904,14 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
         .unwrap();
     }
 
-    let sub_export = Command::new(cortex_bin())
+    let sub_export = cortex_cmd_isolated()
         .env("CORTEX_ORIGIN_TRACE_ID", "subagent-36")
         .args(["export-rule", "DEC-LOCAL-36", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap()])
         .output()
         .unwrap();
     assert_eq!(sub_export.status.code(), Some(78));
 
-    let local_export = Command::new(cortex_bin())
+    let local_export = cortex_cmd_isolated()
         .env_remove("CORTEX_EGRESS_MODE")
         .args([
             "export-rule",
@@ -918,7 +927,7 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
         .unwrap();
     assert_eq!(local_export.status.code(), Some(78));
 
-    let foreign_export = Command::new(cortex_bin())
+    let foreign_export = cortex_cmd_isolated()
         .args([
             "export-rule",
             "DEC-FOREIGN-36",
@@ -933,7 +942,7 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
         .unwrap();
     assert_eq!(foreign_export.status.code(), Some(78));
 
-    let sub_synth = Command::new(cortex_bin())
+    let sub_synth = cortex_cmd_isolated()
         .env("CORTEX_ORIGIN_TRACE_ID", "subagent-36")
         .args(["synthesize-rule", "--workspace", repo.to_str().unwrap(), "--no-stage"])
         .output()
@@ -947,7 +956,7 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
         &["outbox", "resolve", "OB-FOREIGN-37", "--db", db_path.to_str().unwrap()][..],
         &["feedback", "DEC-LOCAL-36", "--useful", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap()][..],
     ] {
-        let out = Command::new(cortex_bin())
+        let out = cortex_cmd_isolated()
             .env("CORTEX_ORIGIN_TRACE_ID", "subagent-37")
             .args(sub_args)
             .output()
@@ -955,7 +964,7 @@ fn p0_f_security_hardening_headless_tty_calibrate_outbox_feedback_and_export_rul
         assert_eq!(out.status.code(), Some(78), "subagent must be blocked on {sub_args:?}");
     }
 
-    let scoped_outbox = Command::new(cortex_bin())
+    let scoped_outbox = cortex_cmd_isolated()
         .args(["outbox", "list", "--workspace", repo.to_str().unwrap(), "--db", db_path.to_str().unwrap(), "--json"])
         .output()
         .unwrap();
@@ -974,7 +983,7 @@ fn outbox_resolve_enforces_workspace_namespace_isolation() {
     init_git_repo(&ws_a);
     init_git_repo(&ws_b);
 
-    let fb = Command::new(cortex_bin())
+    let fb = cortex_cmd_isolated()
         .args([
             "feedback",
             "RULE-TENANT-A",
@@ -998,7 +1007,7 @@ fn outbox_resolve_enforces_workspace_namespace_isolation() {
     let outbox_id = fb_val["outbox_id"].as_str().unwrap().to_string();
 
     // Negative: workspace B cannot mutate workspace A's outbox item.
-    let cross_resolve = Command::new(cortex_bin())
+    let cross_resolve = cortex_cmd_isolated()
         .args([
             "outbox",
             "resolve",
@@ -1021,7 +1030,7 @@ fn outbox_resolve_enforces_workspace_namespace_isolation() {
     );
 
     // Negative: unknown outbox_id in workspace A fails closed.
-    let unknown_resolve = Command::new(cortex_bin())
+    let unknown_resolve = cortex_cmd_isolated()
         .args([
             "outbox",
             "resolve",
@@ -1058,7 +1067,7 @@ fn outbox_resolve_enforces_workspace_namespace_isolation() {
     }
 
     // Positive: owning workspace A can resolve its own outbox item.
-    let own_resolve = Command::new(cortex_bin())
+    let own_resolve = cortex_cmd_isolated()
         .args([
             "outbox",
             "resolve",
@@ -1133,7 +1142,7 @@ fn cli_namespace_ignores_unsigned_constitution_project_id_and_matches_daemon() {
     assert_eq!(loaded_const.project_id.as_deref(), Some("payments-core"));
 
     // Negative: secondary repo with matching unsigned project_id cannot read or mutate primary's outbox items.
-    let fb = Command::new(cortex_bin())
+    let fb = cortex_cmd_isolated()
         .args([
             "feedback",
             "RULE-PAY-1",
@@ -1152,7 +1161,7 @@ fn cli_namespace_ignores_unsigned_constitution_project_id_and_matches_daemon() {
     let fb_val: Value = serde_json::from_slice(&fb.stdout).unwrap();
     let primary_oid = fb_val["outbox_id"].as_str().unwrap();
 
-    let sec_list = Command::new(cortex_bin())
+    let sec_list = cortex_cmd_isolated()
         .args([
             "outbox",
             "list",
@@ -1173,7 +1182,7 @@ fn cli_namespace_ignores_unsigned_constitution_project_id_and_matches_daemon() {
         "secondary workspace with matching project_id must see zero primary outbox items, got: {sec_items:?}"
     );
 
-    let sec_resolve = Command::new(cortex_bin())
+    let sec_resolve = cortex_cmd_isolated()
         .args([
             "outbox",
             "resolve",

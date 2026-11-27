@@ -60,7 +60,7 @@ use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode, Output, Stdio};
 use std::sync::Arc;
@@ -1947,7 +1947,11 @@ fn decide_and_approve_enforce_policy_lock_quorum_floor_and_tamper_rejection() {
     let tmp = ScopedTempDir::new("decide-approve-lock");
     let ws = tmp.path().join("repo");
     let db_dir = tmp.path().join("db");
+    let cortex_home = tmp.path().join("cortex-home");
     fs::create_dir_all(&db_dir).expect("mkdir db");
+    fs::create_dir_all(&cortex_home).expect("mkdir cortex_home");
+    fs::set_permissions(&cortex_home, fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 cortex_home");
     init_git_repo(&ws);
 
     let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("quorum-lock"));
@@ -1983,6 +1987,7 @@ fn decide_and_approve_enforce_policy_lock_quorum_floor_and_tamper_rejection() {
             "--db",
             db_path.to_str().unwrap(),
         ])
+        .env("CORTEX_HOME", &cortex_home)
         .env_remove("CORTEX_ORIGIN_TRACE_ID");
     let decide_out = pty_helper::run_with_pty_pin(&mut decide_cmd);
     assert_eq!(
@@ -2036,6 +2041,7 @@ fn decide_and_approve_enforce_policy_lock_quorum_floor_and_tamper_rejection() {
             db_path.to_str().unwrap(),
             "--json",
         ])
+        .env("CORTEX_HOME", &cortex_home)
         .env_remove("CORTEX_ORIGIN_TRACE_ID");
     let approve_out = pty_helper::run_with_pty_pin(&mut approve_cmd);
     // `M5`: When `_genesis/maintainers.toml` is absent and `policy.lock.json` requires quorum >= 2,
@@ -2074,6 +2080,7 @@ fn decide_and_approve_enforce_policy_lock_quorum_floor_and_tamper_rejection() {
             "--db",
             db_path.to_str().unwrap(),
         ])
+        .env("CORTEX_HOME", &cortex_home)
         .env_remove("CORTEX_ORIGIN_TRACE_ID");
     let approve_tamper_out = pty_helper::run_with_pty_pin(&mut approve_tamper_cmd);
     assert_eq!(

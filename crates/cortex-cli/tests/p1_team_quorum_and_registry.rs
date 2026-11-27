@@ -852,25 +852,42 @@ fn init_with_template_ratchet_and_personal_profile_overlay_preserves_repo_axioms
     );
     assert_eq!(bad_code, ExitCode::from(CanonicalExitCode::PolicyTamperDetected));
 
-    // Tightening (`strict` child under `balanced` parent) + `write_policy_lock = true` succeeds!
-    let ok_code = run_init_with_template(
-        InitArgs {
-            contributor: false,
-            oss_contributor: false,
-            template: None,
-            parent_policy: None,
-            write_policy_lock: false,
-            workspace: Some(ws.clone()),
-            db: Some(db_path),
-            json: true,
-        },
-        Some("strict"),
-        Some(&parent_policy_file),
-        true,
-        None,
-        Some(&profile_path),
+    // Tightening (`strict` child under `balanced` parent) + `--write-policy-lock` succeeds
+    // hermetically via isolated `$CORTEX_HOME` (never hashing live host `~/.cortex/models/`).
+    use std::os::unix::fs::PermissionsExt;
+    let cortex_home = tmp.path().join("cortex-home");
+    fs::create_dir_all(&cortex_home).expect("mkdir cortex-home");
+    fs::set_permissions(&cortex_home, fs::Permissions::from_mode(0o700))
+        .expect("chmod 0700 cortex-home");
+    let home_profile = cortex_home.join("profile.yaml");
+    fs::copy(&profile_path, &home_profile).expect("copy personal profile");
+    fs::set_permissions(&home_profile, fs::Permissions::from_mode(0o600))
+        .expect("chmod 0600 profile.yaml");
+    let mut init_ok_cmd = Command::new(env!("CARGO_BIN_EXE_cortex"));
+    init_ok_cmd
+        .args([
+            "init",
+            "--template",
+            "strict",
+            "--parent-policy",
+            parent_policy_file.to_str().unwrap(),
+            "--write-policy-lock",
+            "--workspace",
+            ws.to_str().unwrap(),
+            "--db",
+            db_path.to_str().unwrap(),
+            "--json",
+        ])
+        .env("CORTEX_HOME", &cortex_home)
+        .env_remove("CORTEX_ORIGIN_TRACE_ID");
+    let ok_out = pty_helper::run_with_pty_pin(&mut init_ok_cmd);
+    assert_eq!(
+        ok_out.status.code(),
+        Some(i32::from(EXIT_OK)),
+        "strict cortex init under balanced parent must succeed; stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_out.stdout),
+        String::from_utf8_lossy(&ok_out.stderr)
     );
-    assert_eq!(ok_code, ExitCode::from(EXIT_OK));
     assert!(ws.join("_genesis/constitution.yaml").is_file());
     assert!(ws.join("policy.lock.json").is_file());
     let (on_disk_const, true) = Constitution::load_from_workspace(&ws).expect("load repo const") else {

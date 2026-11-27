@@ -1019,6 +1019,10 @@ fn sprint5_pilot_exit_gate_cortex_eval_120_prs_4_teams_passes() {
     let ws = workspace_root_dir();
     let out = Command::new(cortex_bin())
         .current_dir(&ws)
+        .env(
+            "CORTEX_NEURAL_MODEL_DIR",
+            std::env::temp_dir().join("cortex-test-absent-neural-model"),
+        )
         .args(["eval", "--json"])
         .output()
         .expect("run cortex eval --json");

@@ -914,16 +914,24 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     assert!(repo_dir.join(".pi/extensions/cortex-os.ts").is_file());
 
     // `cortex doctor --json` passes `DOC-08` & `DOC-09` with `0` heavy model/SQLite initializations.
+    let cortex_home = tmp.path().join("cortex-home");
     let doc_ok = Command::new(cortex_bin())
         .args([
             "doctor",
             "--workspace",
             repo_dir.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
             "--json",
         ])
         .output()
         .expect("run cortex doctor");
-    assert!(doc_ok.status.success());
+    assert!(
+        doc_ok.status.success(),
+        "cortex doctor failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&doc_ok.stdout),
+        String::from_utf8_lossy(&doc_ok.stderr)
+    );
     let doc_val: Value = serde_json::from_slice(&doc_ok.stdout).expect("doctor json");
     assert_eq!(doc_val["doc08_antigravity_plugin"], "verified");
     assert_eq!(doc_val["doc08_gemini_cli"], "absent");
@@ -938,7 +946,13 @@ fn ac_03_4_bootstrap_antigravity_and_doctor_doc08_in_temp_repo() {
     fs::create_dir_all(agy_root.join("hooks")).expect("mkdir nested hooks");
     fs::write(agy_root.join("hooks/hooks.json"), "{}").expect("write nested hooks.json");
     let doc_bad = Command::new(cortex_bin())
-        .args(["doctor", "--workspace", repo_dir.to_str().unwrap()])
+        .args([
+            "doctor",
+            "--workspace",
+            repo_dir.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
+        ])
         .output()
         .expect("run cortex doctor on broken layout");
     assert_eq!(doc_bad.status.code(), Some(64));
@@ -1276,7 +1290,9 @@ fn ac_02_3_adr_stamp_staged_partial_staging_guard_and_readonly_md_quarantine() {
 
     // Verify the locally stamped ADR (`ADR-002-MTLS`) is `HUMAN_VERIFIED` in `cortex.sqlite` AND stays
     // `HUMAN_VERIFIED` (`downgraded_from_unapproved_claim == false`) on subsequent `ingest-hook --md`!
+    let absent_model_dir = std::env::temp_dir().join("cortex-test-absent-neural-model");
     let local_sync_out = Command::new(cortex_bin())
+        .env("CORTEX_NEURAL_MODEL_DIR", &absent_model_dir)
         .args([
             "ingest-hook",
             "--workspace",
@@ -1303,6 +1319,7 @@ fn ac_02_3_adr_stamp_staged_partial_staging_guard_and_readonly_md_quarantine() {
     let meta_before = fs::metadata(&pr_md).expect("meta before");
 
     let sync_out = Command::new(cortex_bin())
+        .env("CORTEX_NEURAL_MODEL_DIR", &absent_model_dir)
         .args([
             "ingest-hook",
             "--workspace",
@@ -1331,6 +1348,10 @@ fn sprint2_eval_cli_passes_locked_ugate_240_and_recall_220_corpora() {
     let ws = repo_workspace_root();
     let out = Command::new(cortex_bin())
         .current_dir(&ws)
+        .env(
+            "CORTEX_NEURAL_MODEL_DIR",
+            std::env::temp_dir().join("cortex-test-absent-neural-model"),
+        )
         .args(["eval", "--json"])
         .output()
         .expect("run cortex eval --json");
