@@ -871,20 +871,26 @@ fn stateless_zero_db_policy_and_cli_flags_preserved() {
         .is_err()
     );
 
-    // Running `cortex toolchain install multilingual-e5-small` creates 0 SQLite DBs and 0 global lockfiles.
+    // Running offline `cortex toolchain install multilingual-e5-small --from-dir <empty>` resolves
+    // the compile-time embedded lockfile with 0 network I/O, 0 SQLite DBs, and 0 global lockfiles.
     let root = fresh_temp_dir("zero-db");
     let ch = root.join("ch");
+    let empty_from = root.join("empty-from-dir");
     fs::create_dir_all(&ch).unwrap();
+    fs::create_dir_all(&empty_from).unwrap();
     let out = Command::new(cortex_bin())
         .env("CORTEX_HOME", &ch)
         .env_remove("CORTEX_ORIGIN_TRACE_ID")
-        .args(["toolchain", "install", "multilingual-e5-small"])
+        .args(["toolchain", "install", "multilingual-e5-small", "--from-dir"])
+        .arg(&empty_from)
         .output()
         .expect("run cortex toolchain install");
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(
-        stderr.contains("embedded toolchains.lock.json") || out.status.success(),
-        "expected embedded lockfile resolution, got status={:?} stderr={stderr}",
+        stderr.contains("embedded toolchains.lock.json")
+            || stderr.contains("--from-dir")
+            || stderr.contains("CORTEX_ERR_CHECKSUM_MISMATCH"),
+        "expected offline embedded lockfile resolution, got status={:?} stderr={stderr}",
         out.status.code()
     );
     assert!(!ch.join("cortex.sqlite").exists());

@@ -567,11 +567,38 @@ pub(crate) fn discover_curl_binary() -> Result<PathBuf, ToolchainInstallError> {
     ))
 }
 
+const CURLE_NOT_BUILT_IN_EXIT_CODE: i32 = 4;
+
+/// Return `false` for Apple stock `curl` (`(SecureTransport)` / `LibreSSL/3.3.x` without a modern
+/// OpenSSL/BoringSSL/wolfSSL/rustls backend), which exits with `4` (`CURLE_NOT_BUILT_IN`) on `--tlsv1.3`.
+pub(crate) fn curl_version_supports_tlsv13_flag(version_stdout: &str) -> bool {
+    let first_line = version_stdout.lines().next().unwrap_or(version_stdout);
+    let has_modern_tls = first_line.contains("OpenSSL/")
+        || first_line.contains("BoringSSL")
+        || first_line.contains("wolfSSL")
+        || first_line.contains("rustls");
+    let has_apple_legacy_tls =
+        first_line.contains("(SecureTransport)") || first_line.contains("LibreSSL/3.3.");
+    !(has_apple_legacy_tls && !has_modern_tls)
+}
+
+pub(crate) fn curl_supports_tlsv13_flag(curl_bin: &Path) -> bool {
+    Command::new(curl_bin)
+        .arg("--version")
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| curl_version_supports_tlsv13_flag(&String::from_utf8_lossy(&o.stdout)))
+        .unwrap_or(true)
+}
+
 pub(crate) fn build_https_curl_args(
     url: &str,
     tmp_dest: &Path,
     max_bytes: u64,
+    use_tlsv13: bool,
 ) -> Vec<std::ffi::OsString> {
+    let tls_flag = if use_tlsv13 { "--tlsv1.3" } else { "--tlsv1.2" };
     vec![
         "--fail".into(),
         "--silent".into(),
@@ -581,7 +608,7 @@ pub(crate) fn build_https_curl_args(
         "=https".into(),
         "--proto-redir".into(),
         "=https".into(),
-        "--tlsv1.3".into(),
+        tls_flag.into(),
         "--connect-timeout".into(),
         "30".into(),
         "--max-time".into(),
@@ -593,6 +620,34 @@ pub(crate) fn build_https_curl_args(
         "--".into(),
         url.into(),
     ]
+}
+
+fn run_https_curl_fetch(
+    curl_bin: &Path,
+    url: &str,
+    tmp_dest: &Path,
+    max_bytes: u64,
+) -> Result<(), ToolchainInstallError> {
+    let use_tlsv13 = curl_supports_tlsv13_flag(curl_bin);
+    let mut status = Command::new(curl_bin)
+        .args(build_https_curl_args(url, tmp_dest, max_bytes, use_tlsv13))
+        .status()
+        .map_err(|e| ToolchainInstallError::Io(format!("failed spawning curl: {e}")))?;
+
+    if use_tlsv13 && status.code() == Some(CURLE_NOT_BUILT_IN_EXIT_CODE) {
+        let _ = fs::remove_file(tmp_dest);
+        status = Command::new(curl_bin)
+            .args(build_https_curl_args(url, tmp_dest, max_bytes, false))
+            .status()
+            .map_err(|e| ToolchainInstallError::Io(format!("failed spawning curl fallback: {e}")))?;
+    }
+
+    if !status.success() {
+        return Err(ToolchainInstallError::Io(format!(
+            "curl download failed for {url} with status {status}"
+        )));
+    }
+    Ok(())
 }
 
 pub(crate) fn fetch_artifact_to_temp(
@@ -618,16 +673,7 @@ pub(crate) fn fetch_artifact_to_temp(
     }
 
     let curl_bin = discover_curl_binary()?;
-    let status = Command::new(&curl_bin)
-        .args(build_https_curl_args(url, tmp_dest, max_bytes))
-        .status()
-        .map_err(|e| ToolchainInstallError::Io(format!("failed spawning curl: {e}")))?;
-
-    if !status.success() {
-        return Err(ToolchainInstallError::Io(format!(
-            "curl download failed for {url} with status {status}"
-        )));
-    }
+    run_https_curl_fetch(&curl_bin, url, tmp_dest, max_bytes)?;
     let meta = fs::symlink_metadata(tmp_dest).map_err(|e| {
         ToolchainInstallError::Io(format!("stat downloaded `{}` failed: {e}", tmp_dest.display()))
     })?;
@@ -1486,10 +1532,11 @@ mod tests {
     #[test]
     fn https_curl_args_enforce_tls13_proto_redir_and_ax001_bounds() {
         let dst = Path::new("/tmp/artifact.part");
-        let args: Vec<String> = build_https_curl_args("https://example.com/model.onnx", dst, 134_217_728)
-            .into_iter()
-            .map(|s| s.to_string_lossy().into_owned())
-            .collect();
+        let args: Vec<String> =
+            build_https_curl_args("https://example.com/model.onnx", dst, 134_217_728, true)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
         assert_eq!(
             args,
             vec![
@@ -1514,9 +1561,120 @@ mod tests {
                 "https://example.com/model.onnx",
             ]
         );
+        // TLS 1.2 floor fallback (DF-13 stock macOS SecureTransport/LibreSSL 3.3.x) preserves all
+        // HTTPS-only redirect and AX-001 timeout/size bounds.
+        let args_tls12: Vec<String> =
+            build_https_curl_args("https://example.com/model.onnx", dst, 134_217_728, false)
+                .into_iter()
+                .map(|s| s.to_string_lossy().into_owned())
+                .collect();
+        assert_eq!(
+            args_tls12,
+            vec![
+                "--fail",
+                "--silent",
+                "--show-error",
+                "--location",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--tlsv1.2",
+                "--connect-timeout",
+                "30",
+                "--max-time",
+                "600",
+                "--max-filesize",
+                "134217728",
+                "-o",
+                "/tmp/artifact.part",
+                "--",
+                "https://example.com/model.onnx",
+            ]
+        );
         // Non-HTTPS URL rejected fail-closed before spawning curl.
         let err = fetch_artifact_to_temp("http://example.com/bad", None, dst, 1024)
             .expect_err("HTTP must be rejected");
         assert_eq!(err.exit_code(), CanonicalExitCode::ShallowRepoOrUsage);
+    }
+
+    #[test]
+    fn df13_curl_version_detection_and_exit4_only_fallback() {
+        assert!(!curl_version_supports_tlsv13_flag(
+            "curl 8.7.1 (x86_64-apple-darwin26.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6 zlib/1.2.12\nRelease-Date: 2024-03-27\n"
+        ));
+        assert!(!curl_version_supports_tlsv13_flag(
+            "curl 8.4.0 (arm64-apple-darwin23.0) libcurl/8.4.0 LibreSSL/3.3.6 zlib/1.2.12"
+        ));
+        assert!(curl_version_supports_tlsv13_flag(
+            "curl 8.5.0 (x86_64-pc-linux-gnu) libcurl/8.5.0 OpenSSL/3.0.13 zlib/1.3"
+        ));
+        assert!(curl_version_supports_tlsv13_flag(
+            "curl 8.11.0 (arm64-apple-darwin24.0) libcurl/8.11.0 OpenSSL/3.3.2 nghttp2/1.64.0"
+        ));
+        assert!(curl_version_supports_tlsv13_flag(
+            "curl 8.9.1 (x86_64-alpine-linux-musl) libcurl/8.9.1 LibreSSL/3.8.2 zlib/1.3.1"
+        ));
+        assert!(curl_version_supports_tlsv13_flag(
+            "curl 8.10.0 (x86_64-pc-linux-gnu) libcurl/8.10.0 (SecureTransport) OpenSSL/3.3.1"
+        ));
+
+        let root = std::env::temp_dir().join(format!("cx-df13-curl-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+
+        // 1. Apple SecureTransport curl -> directly invoked with `--tlsv1.2` (1 call, zero exit-4 noise)
+        let log_apple = root.join("apple.log");
+        let stub_apple = root.join("curl-apple.sh");
+        write_executable_0700(
+            &stub_apple,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'curl 8.7.1 (x86_64-apple-darwin26.0) libcurl/8.7.1 (SecureTransport) LibreSSL/3.3.6'\n  exit 0\nfi\necho \"$*\" >> '{}'\nexit 0\n",
+                log_apple.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        run_https_curl_fetch(&stub_apple, "https://example.com/a", &root.join("out1"), 1024).unwrap();
+        let apple_calls = fs::read_to_string(&log_apple).unwrap();
+        assert_eq!(apple_calls.lines().count(), 1);
+        assert!(apple_calls.contains("--tlsv1.2") && apple_calls.contains("--proto =https") && apple_calls.contains("--proto-redir =https"));
+
+        // 2. Exit-4 (`CURLE_NOT_BUILT_IN`) on `--tlsv1.3` retries once with `--tlsv1.2`.
+        let log_retry = root.join("retry.log");
+        let stub_retry = root.join("curl-retry.sh");
+        write_executable_0700(
+            &stub_retry,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'curl 8.5.0 libcurl/8.5.0 OpenSSL/3.0.13'\n  exit 0\nfi\necho \"$*\" >> '{}'\nfor a in \"$@\"; do [ \"$a\" = \"--tlsv1.3\" ] && exit 4; done\nexit 0\n",
+                log_retry.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        run_https_curl_fetch(&stub_retry, "https://example.com/b", &root.join("out2"), 1024).unwrap();
+        let retry_lines: Vec<String> = fs::read_to_string(&log_retry).unwrap().lines().map(str::to_string).collect();
+        assert_eq!(retry_lines.len(), 2);
+        assert!(retry_lines[0].contains("--tlsv1.3"));
+        assert!(retry_lines[1].contains("--tlsv1.2") && retry_lines[1].contains("--proto-redir =https"));
+
+        // 3. Cert/handshake error (exit 60) NEVER retries with `--tlsv1.2`!
+        let log_cert = root.join("cert.log");
+        let stub_cert = root.join("curl-cert.sh");
+        write_executable_0700(
+            &stub_cert,
+            format!(
+                "#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then\n  echo 'curl 8.5.0 libcurl/8.5.0 OpenSSL/3.0.13'\n  exit 0\nfi\necho \"$*\" >> '{}'\nexit 60\n",
+                log_cert.display()
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let cert_err = run_https_curl_fetch(&stub_cert, "https://example.com/c", &root.join("out3"), 1024)
+            .expect_err("cert error must fail closed without retry");
+        assert_eq!(cert_err.exit_code(), CanonicalExitCode::SandboxUnavailable);
+        assert_eq!(fs::read_to_string(&log_cert).unwrap().lines().count(), 1);
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
