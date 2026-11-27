@@ -48,6 +48,24 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ---
 
+## [3.8.1] - 2026-11-27
+
+### Security
+- security(runtime): harden artifact lockfile trust root, DOC-05 model audit, and exit codes (`11a1994`)
+
+### Fixed
+- fix(ci): pin v4 action SHAs and scope tag neural parity to pinned macOS target (`faa8cba`)
+- fix(ci): add opt-in cached neural parity workflow while keeping PR CI offline (`692c7a9`)
+- fix(toolchain): pin multilingual-e5-small macOS HF commit and SHA-256 digests in lockfile v3.8.0 (`8a04363`)
+- fix(scripts): align ORT 1.31.0 and delegate model installs to cortex CLI (`c6802ff`)
+- fix(toolchain): handle stock macOS LibreSSL curl exit-4 on --tlsv1.3 (DF-13) (`97e2350`)
+- fix(toolchain): add pinned neural model installer, SHA-256 dedup, and ORT api-31 lockstep (`c3d2b5d`)
+- fix(hooks): exempt first-party CORTEX-OS MCP prose and toolSummary from path guard (DF-10) (`0e6088f`)
+
+### Documentation
+- docs(v3.8.1): document ADR-0007 model installer, DOC-05, and lockstep ORT 1.31.0 (`66f75c2`)
+- docs(adr): seal ADR-0007 pinned model installer and lockfile trust root (`89fcb51`)
+
 ## [3.8.0] - 2026-11-27
 
 ### Security
