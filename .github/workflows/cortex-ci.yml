@@ -318,12 +318,22 @@ jobs:
           cargo check --workspace --all-targets --locked --target "${{ matrix.target }}"
           cargo check -p cortex-cli --no-default-features --locked --target "${{ matrix.target }}"
 
-      - name: Run neural runtime tests & eval smoke (${{ matrix.label }})
+      - name: Run neural runtime tests & offline_smoke eval (${{ matrix.label }})
         shell: bash
+        env:
+          CORTEX_HOME: ${{ runner.temp }}/cortex-home-offline
         run: |
           set -euo pipefail
+          mkdir -p -m 0700 "${CORTEX_HOME}"
           cargo test -p cortex-cli --lib --locked --target "${{ matrix.target }}" neural_embed
           cargo run --locked --target "${{ matrix.target }}" -p cortex-cli --bin cortex -- eval --embedder "${{ matrix.embedder_mode }}" --json > "${TMPDIR}/eval-${{ matrix.label }}.json"
+          python3 - "${TMPDIR}/eval-${{ matrix.label }}.json" <<'PY'
+          import json, sys
+          ev = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert ev.get("all_gates_passed") is True, f"offline_smoke eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
+          print(f"OK offline_smoke eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')} gate_profile={ev.get('gate_profile')}")
+          PY
 
       - name: Cache verified multilingual-e5-small weights (opt-in / release neural parity only)
         if: >-
@@ -353,8 +363,8 @@ jobs:
             find "${MODEL_DIR}" -maxdepth 1 -type f -exec chmod 0600 {} +
           fi
 
-          cargo build --locked --target "${{ matrix.target }}" -p cortex-cli --bin cortex
-          CORTEX_BIN="target/${{ matrix.target }}/debug/cortex"
+          cargo build --release --locked --target "${{ matrix.target }}" -p cortex-cli --bin cortex
+          CORTEX_BIN="target/${{ matrix.target }}/release/cortex"
 
           if [ ! -f "${MODEL_DIR}/sha256.manifest" ]; then
             "${CORTEX_BIN}" toolchain install multilingual-e5-small
@@ -371,7 +381,9 @@ jobs:
           assert "verified_models=" in doc05.get("detail", ""), f"DOC-05 missing verified_models: {doc05}"
           kind = str(ev.get("embedder_kind", ""))
           assert kind.startswith("neural_"), f"expected real neural backend, got embedder_kind={kind!r}"
-          print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={kind}")
+          assert ev.get("all_gates_passed") is True, f"neural_semantic eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "neural_semantic", f"expected neural_semantic gate_profile, got {ev.get('gate_profile')!r}"
+          print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={kind} gate_profile={ev.get('gate_profile')}")
           PY
 
       - name: Upload real neural eval artifact (${{ matrix.label }})
