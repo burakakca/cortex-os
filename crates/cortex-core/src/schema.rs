@@ -1,11 +1,12 @@
 //! Frozen SQLite schemas (`cortex.sqlite` & `cortex_code.sqlite`), PRAGMA hooks, and domain models.
-//! Strictly matches CORTEX-OS `v3.3-FINAL` Mimari Plan §4.2, §4.3, and §4.4.
+//! Matches CORTEX-OS `v3.4.0-FINAL` (Migration v4, `ADR-0005` §1) with `(namespace, uid)` isolation.
 
 use serde::{Deserialize, Serialize};
 use std::fmt;
 use std::str::FromStr;
 
-pub const CORTEX_SCHEMA_VERSION: &str = "3.3.0-FINAL";
+pub const CORTEX_SCHEMA_VERSION: &str = "3.4.0-FINAL";
+pub const CORTEX_SCHEMA_USER_VERSION: i32 = 4;
 
 /// Mandatory per-connection SQLite PRAGMA hook (§4.2).
 /// Must run on EVERY connection acquired from the pool.
@@ -16,7 +17,8 @@ PRAGMA synchronous = NORMAL;
 PRAGMA busy_timeout = 5000;
 ";
 
-/// Frozen `cortex.sqlite` DDL (§4.3 + `pending_compaction_ops` journal from §4.1).
+/// Frozen `cortex.sqlite` v4 DDL (`ADR-0005` §1: `UNIQUE(namespace, uid)`, namespace-scoped
+/// `node_revisions` and `pending_hitl_mutations`, dynamic `cortex_meta.model_id` seeding).
 pub const CORTEX_SQLITE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS cortex_meta (
     id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -26,12 +28,9 @@ CREATE TABLE IF NOT EXISTS cortex_meta (
     snapshot_epoch INTEGER NOT NULL DEFAULT 0
 );
 
-INSERT OR IGNORE INTO cortex_meta (id, schema_version, model_id, next_wal_seq, snapshot_epoch)
-VALUES (1, '3.3.0-FINAL', 'multilingual-e5-small-v1-ort-qint8', 1, 0);
-
 CREATE TABLE IF NOT EXISTS nodes (
     rowid_id INTEGER PRIMARY KEY AUTOINCREMENT,
-    uid TEXT NOT NULL UNIQUE,
+    uid TEXT NOT NULL,
     namespace TEXT NOT NULL,
     node_type TEXT NOT NULL CHECK (node_type IN ('DECISION','RULE','AXIOM','CONVENTION','GOTCHA','ANTI_PATTERN')),
     title TEXT NOT NULL,
@@ -49,17 +48,21 @@ CREATE TABLE IF NOT EXISTS nodes (
     review_horizon_days INTEGER NOT NULL DEFAULT 180,
     change_reason TEXT,
     created_at TEXT NOT NULL,
-    updated_at TEXT NOT NULL
+    updated_at TEXT NOT NULL,
+    UNIQUE(namespace, uid)
 );
 
 CREATE INDEX IF NOT EXISTS idx_nodes_ns_stage_sens
     ON nodes(namespace, stage_status, epistemic_status, sensitivity);
+CREATE INDEX IF NOT EXISTS idx_nodes_uid
+    ON nodes(uid);
 CREATE INDEX IF NOT EXISTS idx_nodes_wal_seq
     ON nodes(wal_seq);
 
 CREATE TABLE IF NOT EXISTS pending_hitl_mutations (
     mutation_id TEXT PRIMARY KEY,
-    target_uid TEXT NOT NULL REFERENCES nodes(uid),
+    target_namespace TEXT NOT NULL DEFAULT '',
+    target_uid TEXT NOT NULL,
     target_rev_seq INTEGER NOT NULL,
     requested_action TEXT NOT NULL CHECK (
         requested_action IN ('DEPRECATE','ARCHIVE','DEMOTE','MODIFY_CONSTITUTIONAL','PROMOTE_TEACH_RULE')
@@ -73,6 +76,42 @@ CREATE TABLE IF NOT EXISTS pending_hitl_mutations (
 
 CREATE INDEX IF NOT EXISTS idx_hitl_lookup
     ON pending_hitl_mutations(target_uid, target_rev_seq, status);
+CREATE INDEX IF NOT EXISTS idx_hitl_ns_lookup
+    ON pending_hitl_mutations(target_namespace, target_uid, target_rev_seq, status);
+CREATE INDEX IF NOT EXISTS idx_hitl_ns_status
+    ON pending_hitl_mutations(target_namespace, status, target_uid);
+
+CREATE TRIGGER IF NOT EXISTS trg_pending_hitl_mutations_check_target
+BEFORE INSERT ON pending_hitl_mutations
+BEGIN
+    SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed')
+    WHERE (NEW.target_namespace != ''
+           AND NOT EXISTS (
+               SELECT 1 FROM nodes n
+               WHERE n.namespace = NEW.target_namespace
+                 AND n.uid = NEW.target_uid
+           ))
+       OR (NEW.target_namespace = ''
+           AND NOT EXISTS (
+               SELECT 1 FROM nodes n
+               WHERE n.uid = NEW.target_uid
+           ));
+
+    SELECT RAISE(ABORT, 'AMBIGUOUS_TARGET_UID_NAMESPACE_REQUIRED')
+    WHERE NEW.target_namespace = ''
+      AND (SELECT COUNT(*) FROM nodes n WHERE n.uid = NEW.target_uid) > 1;
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_pending_hitl_mutations_backfill_ns
+AFTER INSERT ON pending_hitl_mutations
+WHEN NEW.target_namespace = ''
+BEGIN
+    UPDATE pending_hitl_mutations
+    SET target_namespace = (SELECT n.namespace FROM nodes n WHERE n.uid = NEW.target_uid LIMIT 1)
+    WHERE mutation_id = NEW.mutation_id
+      AND target_namespace = ''
+      AND (SELECT COUNT(*) FROM nodes n WHERE n.uid = NEW.target_uid) = 1;
+END;
 
 CREATE TABLE IF NOT EXISTS hitl_approvals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -120,7 +159,15 @@ BEGIN
     WHERE NOT EXISTS (
         SELECT 1
         FROM hitl_approvals a
-        WHERE a.mutation_id = 'INSERT:' || NEW.uid
+        WHERE (
+              a.mutation_id = 'INSERT:' || NEW.namespace || ':' || NEW.uid
+           OR (
+                  a.mutation_id = 'INSERT:' || NEW.uid
+              AND NOT EXISTS (
+                  SELECT 1 FROM nodes existing WHERE existing.uid = NEW.uid
+              )
+           )
+        )
           AND a.channel IN (
               'tty_pin_verified',
               'webauthn_verified',
@@ -140,7 +187,8 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1
           FROM pending_hitl_mutations m
-          WHERE m.target_uid = OLD.uid
+          WHERE m.target_namespace = OLD.namespace
+            AND m.target_uid = OLD.uid
             AND m.target_rev_seq = OLD.rev_seq
             AND m.status = 'APPROVED'
             AND m.requested_action = 'PROMOTE_TEACH_RULE'
@@ -152,7 +200,8 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1
           FROM pending_hitl_mutations m
-          WHERE m.target_uid = OLD.uid
+          WHERE m.target_namespace = OLD.namespace
+            AND m.target_uid = OLD.uid
             AND m.target_rev_seq = OLD.rev_seq
             AND m.status = 'APPROVED'
             AND m.requested_action = 'MODIFY_CONSTITUTIONAL'
@@ -165,7 +214,8 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1
           FROM pending_hitl_mutations m
-          WHERE m.target_uid = OLD.uid
+          WHERE m.target_namespace = OLD.namespace
+            AND m.target_uid = OLD.uid
             AND m.target_rev_seq = OLD.rev_seq
             AND m.status = 'APPROVED'
             AND m.requested_action = 'DEPRECATE'
@@ -178,7 +228,8 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1
           FROM pending_hitl_mutations m
-          WHERE m.target_uid = OLD.uid
+          WHERE m.target_namespace = OLD.namespace
+            AND m.target_uid = OLD.uid
             AND m.target_rev_seq = OLD.rev_seq
             AND m.status = 'APPROVED'
             AND m.requested_action = 'ARCHIVE'
@@ -193,7 +244,8 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1
           FROM pending_hitl_mutations m
-          WHERE m.target_uid = OLD.uid
+          WHERE m.target_namespace = OLD.namespace
+            AND m.target_uid = OLD.uid
             AND m.target_rev_seq = OLD.rev_seq
             AND m.status = 'APPROVED'
             AND m.requested_action = 'DEMOTE'
@@ -220,7 +272,8 @@ BEGIN
             AND EXISTS (
                 SELECT 1
                 FROM node_revisions r
-                WHERE r.node_uid = OLD.uid
+                WHERE r.namespace = OLD.namespace
+                  AND r.node_uid = OLD.uid
                   AND r.rev_seq = OLD.rev_seq
             )
          ))
@@ -231,7 +284,8 @@ BEGIN
                 AND EXISTS (
                     SELECT 1
                     FROM node_revisions r
-                    WHERE r.node_uid = OLD.uid
+                    WHERE r.namespace = OLD.namespace
+                      AND r.node_uid = OLD.uid
                       AND r.rev_seq = OLD.rev_seq
                 )
                 )
@@ -242,7 +296,8 @@ BEGIN
                 AND NOT EXISTS (
                     SELECT 1
                     FROM node_revisions r
-                    WHERE r.node_uid = OLD.uid
+                    WHERE r.namespace = OLD.namespace
+                      AND r.node_uid = OLD.uid
                 )
                 )
          ))
@@ -261,7 +316,8 @@ BEGIN
       AND NOT EXISTS (
           SELECT 1
           FROM pending_hitl_mutations m
-          WHERE m.target_uid = OLD.uid
+          WHERE m.target_namespace = OLD.namespace
+            AND m.target_uid = OLD.uid
             AND m.target_rev_seq = OLD.rev_seq
             AND m.status = 'APPROVED'
             AND m.requested_action = 'MODIFY_CONSTITUTIONAL'
@@ -299,7 +355,8 @@ BEGIN
 END;
 
 CREATE TABLE IF NOT EXISTS node_revisions (
-    node_uid TEXT NOT NULL REFERENCES nodes(uid),
+    namespace TEXT NOT NULL DEFAULT '',
+    node_uid TEXT NOT NULL,
     rev_seq INTEGER NOT NULL,
     title TEXT NOT NULL,
     body TEXT NOT NULL,
@@ -313,7 +370,8 @@ CREATE TABLE IF NOT EXISTS node_revisions (
     wal_seq INTEGER NOT NULL,
     change_reason TEXT NOT NULL,
     archived_at TEXT NOT NULL,
-    PRIMARY KEY (node_uid, rev_seq),
+    PRIMARY KEY (namespace, node_uid, rev_seq),
+    FOREIGN KEY (namespace, node_uid) REFERENCES nodes(namespace, uid),
     CHECK (valid_until > valid_from)
 );
 
@@ -332,10 +390,10 @@ WHEN (
 )
 BEGIN
     INSERT INTO node_revisions (
-        node_uid, rev_seq, title, body, reversibility, epistemic_status, stage_status,
+        namespace, node_uid, rev_seq, title, body, reversibility, epistemic_status, stage_status,
         sensitivity, model_id, valid_from, valid_until, wal_seq, change_reason, archived_at
     ) VALUES (
-        OLD.uid, OLD.rev_seq, OLD.title, OLD.body, OLD.reversibility, OLD.epistemic_status, OLD.stage_status,
+        OLD.namespace, OLD.uid, OLD.rev_seq, OLD.title, OLD.body, OLD.reversibility, OLD.epistemic_status, OLD.stage_status,
         OLD.sensitivity, OLD.model_id, OLD.valid_from, NEW.valid_from, OLD.wal_seq,
         COALESCE(NEW.change_reason, 'unspecified_mutation'), NEW.updated_at
     );
@@ -385,8 +443,9 @@ END;
 
 CREATE TABLE IF NOT EXISTS edges (
     edge_id TEXT PRIMARY KEY,
-    src_uid TEXT NOT NULL REFERENCES nodes(uid),
-    dst_uid TEXT NOT NULL REFERENCES nodes(uid),
+    namespace TEXT NOT NULL DEFAULT '',
+    src_uid TEXT NOT NULL,
+    dst_uid TEXT NOT NULL,
     relation TEXT NOT NULL CHECK (relation IN ('SUPERSEDES','DEPENDS_ON','CONFLICTS_WITH','DERIVES_FROM','GOVERNED_BY')),
     weight REAL NOT NULL DEFAULT 1.0,
     stage_status TEXT NOT NULL CHECK (stage_status IN ('ACTIVE','DEPRECATED')),
@@ -397,41 +456,47 @@ CREATE TABLE IF NOT EXISTS edges (
     change_reason TEXT,
     updated_at TEXT NOT NULL
 );
-
+CREATE INDEX IF NOT EXISTS idx_edges_ns_src ON edges(namespace, src_uid, stage_status);
+CREATE INDEX IF NOT EXISTS idx_edges_ns_dst ON edges(namespace, dst_uid, stage_status);
 CREATE INDEX IF NOT EXISTS idx_edges_src ON edges(src_uid, stage_status);
 CREATE INDEX IF NOT EXISTS idx_edges_dst ON edges(dst_uid, stage_status);
 CREATE INDEX IF NOT EXISTS idx_edges_wal_seq ON edges(wal_seq);
-
+CREATE TRIGGER IF NOT EXISTS trg_edges_check_endpoints
+BEFORE INSERT ON edges
+BEGIN
+    SELECT RAISE(ABORT, 'FOREIGN KEY constraint failed')
+    WHERE (NEW.namespace != '' AND (
+           NOT EXISTS (SELECT 1 FROM nodes n WHERE n.namespace = NEW.namespace AND n.uid = NEW.src_uid)
+        OR NOT EXISTS (SELECT 1 FROM nodes n WHERE n.namespace = NEW.namespace AND n.uid = NEW.dst_uid)))
+       OR (NEW.namespace = '' AND (
+           NOT EXISTS (SELECT 1 FROM nodes n WHERE n.uid = NEW.src_uid)
+        OR NOT EXISTS (SELECT 1 FROM nodes n WHERE n.uid = NEW.dst_uid)
+        OR NOT EXISTS (SELECT 1 FROM nodes s JOIN nodes d ON s.namespace = d.namespace WHERE s.uid = NEW.src_uid AND d.uid = NEW.dst_uid)));
+    SELECT RAISE(ABORT, 'AMBIGUOUS_EDGE_UID_NAMESPACE_REQUIRED')
+    WHERE NEW.namespace = ''
+      AND ((SELECT COUNT(*) FROM nodes n WHERE n.uid = NEW.src_uid) > 1
+        OR (SELECT COUNT(*) FROM nodes n WHERE n.uid = NEW.dst_uid) > 1);
+END;
+CREATE TRIGGER IF NOT EXISTS trg_edges_backfill_ns
+AFTER INSERT ON edges
+WHEN NEW.namespace = ''
+BEGIN
+    UPDATE edges SET namespace = (SELECT n.namespace FROM nodes n WHERE n.uid = NEW.src_uid LIMIT 1)
+    WHERE edge_id = NEW.edge_id AND namespace = '' AND (SELECT COUNT(*) FROM nodes n WHERE n.uid = NEW.src_uid) = 1;
+END;
 CREATE TRIGGER IF NOT EXISTS trg_edges_prevent_physical_delete
 BEFORE DELETE ON edges
-BEGIN
-    SELECT RAISE(ABORT, 'PHYSICAL_DELETE_FORBIDDEN');
-END;
-
+BEGIN SELECT RAISE(ABORT, 'PHYSICAL_DELETE_FORBIDDEN'); END;
 CREATE TRIGGER IF NOT EXISTS trg_edges_monotonic_valid_from
 BEFORE UPDATE OF relation, weight, stage_status ON edges
-WHEN (
-    OLD.relation IS NOT NEW.relation
-    OR OLD.weight IS NOT NEW.weight
-    OR OLD.stage_status IS NOT NEW.stage_status
-)
-AND NEW.valid_from <= OLD.valid_from
-BEGIN
-    SELECT RAISE(ABORT, 'NON_MONOTONIC_VALID_FROM');
-END;
-
+WHEN (OLD.relation IS NOT NEW.relation OR OLD.weight IS NOT NEW.weight OR OLD.stage_status IS NOT NEW.stage_status) AND NEW.valid_from <= OLD.valid_from
+BEGIN SELECT RAISE(ABORT, 'NON_MONOTONIC_VALID_FROM'); END;
 CREATE TRIGGER IF NOT EXISTS trg_edges_assign_wal_seq_insert
 AFTER INSERT ON edges
 BEGIN
-    UPDATE edges
-    SET wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1)
-    WHERE edge_id = NEW.edge_id;
-
-    UPDATE cortex_meta
-    SET next_wal_seq = next_wal_seq + 1
-    WHERE id = 1;
+    UPDATE edges SET wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1) WHERE edge_id = NEW.edge_id;
+    UPDATE cortex_meta SET next_wal_seq = next_wal_seq + 1 WHERE id = 1;
 END;
-
 CREATE TABLE IF NOT EXISTS edge_revisions (
     edge_id TEXT NOT NULL REFERENCES edges(edge_id),
     rev_seq INTEGER NOT NULL,
@@ -446,33 +511,14 @@ CREATE TABLE IF NOT EXISTS edge_revisions (
     PRIMARY KEY (edge_id, rev_seq),
     CHECK (valid_until > valid_from)
 );
-
 CREATE TRIGGER IF NOT EXISTS trg_edges_archive_revision
 AFTER UPDATE OF relation, weight, stage_status ON edges
-WHEN (
-    OLD.relation IS NOT NEW.relation
-    OR OLD.weight IS NOT NEW.weight
-    OR OLD.stage_status IS NOT NEW.stage_status
-)
+WHEN (OLD.relation IS NOT NEW.relation OR OLD.weight IS NOT NEW.weight OR OLD.stage_status IS NOT NEW.stage_status)
 BEGIN
-    INSERT INTO edge_revisions (
-        edge_id, rev_seq, relation, weight, stage_status,
-        valid_from, valid_until, wal_seq, change_reason, archived_at
-    ) VALUES (
-        OLD.edge_id, OLD.rev_seq, OLD.relation, OLD.weight, OLD.stage_status,
-        OLD.valid_from, NEW.valid_from, OLD.wal_seq,
-        COALESCE(NEW.change_reason, 'unspecified_edge_mutation'), NEW.updated_at
-    );
-
-    UPDATE edges
-    SET rev_seq = OLD.rev_seq + 1,
-        wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1),
-        change_reason = NULL
-    WHERE edge_id = NEW.edge_id;
-
-    UPDATE cortex_meta
-    SET next_wal_seq = next_wal_seq + 1
-    WHERE id = 1;
+    INSERT INTO edge_revisions (edge_id, rev_seq, relation, weight, stage_status, valid_from, valid_until, wal_seq, change_reason, archived_at)
+    VALUES (OLD.edge_id, OLD.rev_seq, OLD.relation, OLD.weight, OLD.stage_status, OLD.valid_from, NEW.valid_from, OLD.wal_seq, COALESCE(NEW.change_reason, 'unspecified_edge_mutation'), NEW.updated_at);
+    UPDATE edges SET rev_seq = OLD.rev_seq + 1, wal_seq = (SELECT next_wal_seq FROM cortex_meta WHERE id = 1), change_reason = NULL WHERE edge_id = NEW.edge_id;
+    UPDATE cortex_meta SET next_wal_seq = next_wal_seq + 1 WHERE id = 1;
 END;
 
 CREATE TABLE IF NOT EXISTS outbox_queue (
@@ -500,10 +546,10 @@ CREATE TABLE IF NOT EXISTS transcript_watermarks (
 );
 "#;
 
-/// Frozen `cortex_code.sqlite` DDL (§4.4) with namespace & egress sensitivity isolation (`#11`).
+/// Frozen `cortex_code.sqlite` DDL (§4.4) with namespace & egress sensitivity isolation (`#11`, `C4`, `H17`).
 pub const CORTEX_CODE_SQLITE_DDL: &str = r#"
 CREATE TABLE IF NOT EXISTS scip_meta (
-    id INTEGER PRIMARY KEY CHECK (id = 1),
+    namespace TEXT PRIMARY KEY NOT NULL,
     scip_version TEXT NOT NULL,
     commit_sha TEXT NOT NULL,
     indexed_at TEXT NOT NULL
@@ -562,7 +608,7 @@ CREATE TABLE IF NOT EXISTS scip_relationships (
         )
     ),
     dst_symbol TEXT NOT NULL CHECK (length(dst_symbol) > 0 AND length(dst_symbol) <= 2048),
-    rel_kind TEXT NOT NULL CHECK (rel_kind IN ('CALLS','IMPLEMENTS','REFERENCES','TYPE_DEF','EXPORTS')),
+    rel_kind TEXT NOT NULL CHECK (rel_kind IN ('CALLS','IMPLEMENTS','REFERENCES','TYPE_DEF','TYPE_REF','EXPORTS')),
     PRIMARY KEY (namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind),
     FOREIGN KEY (namespace, src_file_path, src_symbol)
         REFERENCES scip_symbols(namespace, file_path, symbol)

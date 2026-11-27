@@ -10,41 +10,52 @@ pub mod events_store;
 pub mod maintenance;
 pub mod migrations;
 pub mod nodes;
+pub mod runtime_guard;
 
 pub use code_migrations::migrate_code_db_namespace_isolation;
 pub use code_search::{
     CodeContextSymbolHit, CodeDbCacheStamp, SCIP_SYMBOLS_FTS_DDL, bump_code_db_write_epoch,
     ensure_scip_symbols_fts, lookup_scip_symbol_exact_or_query, query_code_db_cache_stamp,
-    search_code_symbols, upsert_scip_occurrence, upsert_scip_occurrence_for_namespace,
-    upsert_scip_relationship, upsert_scip_relationship_for_namespace, upsert_scip_symbol,
-    upsert_scip_symbol_for_namespace,
+    search_code_symbols, upsert_scip_relationship, upsert_scip_relationship_for_namespace,
+    upsert_scip_symbol, upsert_scip_symbol_for_namespace,
 };
 pub use edges_ops::{
-    clear_pending_compaction_ops, deprecate_edge, enqueue_outbox_with_inherited_sensitivity,
-    get_edge_by_id, get_transcript_watermark, insert_edge, list_active_edges,
-    list_edges_since_wal_seq, log_pending_compaction_op, upsert_transcript_watermark,
+    clear_pending_compaction_ops, enqueue_outbox_with_inherited_sensitivity, get_edge_by_id,
+    get_transcript_watermark, insert_edge, list_active_edges, list_edges_since_wal_seq,
+    log_pending_compaction_op, upsert_transcript_watermark,
 };
 pub use events_store::{
     DEFAULT_EVENTS_RETENTION_DAYS, EventsStore, GovernanceEventRecord, QueuedEventEnvelope,
     TokenStatsSummary, TokenSurfaceBreakdown, TokenUsageEventRecord, append_event_jsonl_line,
     grant_audit_action,
 };
-pub use maintenance::{GcMaintenanceReport, batch_insert_nodes_immediate, run_cortex_gc};
+pub use maintenance::{
+    GcMaintenanceReport, batch_insert_nodes_immediate, batch_insert_nodes_immediate_attested,
+    run_cortex_gc,
+};
 pub use migrations::{
     HitlApprovalRecord, MIGRATION_001_HITL_APPROVALS_DDL,
-    MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL, PendingMigrationInfo, SCHEMA_MIGRATIONS_DDL,
-    SchemaMigrationRecord, apply_pending_migrations, count_hitl_approvals_for_mutation,
-    list_applied_migrations, list_hitl_approvals_for_mutation, pending_migrations,
-    record_hitl_approval, run_cortex_migrations,
+    MIGRATION_002_HARDEN_NODES_HITL_TRIGGERS_DDL, MIGRATION_004_V4_TRIGGERS_AND_INDEXES_DDL,
+    PendingMigrationInfo, SCHEMA_MIGRATIONS_DDL, SchemaMigrationRecord, apply_pending_migrations,
+    backup_sqlite_pre_v4, count_hitl_approvals_for_mutation, list_applied_migrations,
+    list_hitl_approvals_for_mutation, pending_migrations, record_hitl_approval,
+    restore_pre_v4_backup, run_cortex_migrations,
 };
 pub use nodes::{
-    DEFAULT_REVOKED_DECISIONS_LIMIT, PendingHitlMutationRow, approve_hitl_mutation, deprecate_node,
-    get_hitl_mutation_row, get_hitl_mutation_target_uid, get_node_by_uid,
-    has_approved_hitl_for_uid, has_verified_hitl_lineage_for_uid, insert_node,
-    list_active_recall_nodes, list_nodes_since_wal_seq, list_pending_hitl_mutations,
-    list_revoked_decisions, promote_provisional_teach_rule, read_cortex_meta,
-    reject_hitl_mutation, request_hitl_mutation, search_revoked_decisions_relevant,
+    ApprovalAttestation, DEFAULT_REVOKED_DECISIONS_LIMIT, PendingHitlMutationRow,
+    approve_hitl_mutation, deprecate_node, get_hitl_mutation_row, get_hitl_mutation_target_uid,
+    get_node_by_namespace_and_uid, get_node_by_uid, has_approved_hitl_for_uid,
+    has_pending_hitl_mutation_for_namespace, has_verified_hitl_lineage_for_uid, insert_node,
+    insert_node_attested, list_active_recall_nodes, list_nodes_since_wal_seq,
+    list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,
+    promote_provisional_teach_rule_in_namespace, read_cortex_meta, reject_hitl_mutation,
+    request_hitl_mutation, request_hitl_mutation_for_namespace, search_revoked_decisions_relevant,
     set_snapshot_epoch,
+};
+pub use runtime_guard::{
+    RuntimeCapabilityTier, ScopedRuntimeCapabilityGuard, effective_runtime_capability,
+    enforce_ml_model_load_allowed, enforce_sqlite_open_allowed, enter_scoped_runtime_capability,
+    process_runtime_capability, set_process_runtime_capability,
 };
 
 use crate::schema::{
@@ -119,6 +130,32 @@ pub struct SqlitePool {
     _anchor: Option<Arc<Mutex<Connection>>>,
 }
 
+struct PoolSlotGuard {
+    state: Arc<(Mutex<PoolInner>, Condvar)>,
+    armed: bool,
+}
+
+impl PoolSlotGuard {
+    fn new(state: Arc<(Mutex<PoolInner>, Condvar)>) -> Self {
+        Self { state, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for PoolSlotGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let (lock, cvar) = &*self.state;
+            let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
+            g.total_created = g.total_created.saturating_sub(1);
+            cvar.notify_one();
+        }
+    }
+}
+
 pub struct PooledConnection {
     conn: Option<Connection>,
     state: Arc<(Mutex<PoolInner>, Condvar)>,
@@ -152,6 +189,12 @@ impl Drop for PooledConnection {
 
 impl SqlitePool {
     fn open_raw_connection(target: &DbTarget) -> rusqlite::Result<Connection> {
+        let label = match target {
+            DbTarget::File(path) => path.display().to_string(),
+            DbTarget::ReadOnlyFile(path) => format!("readonly:{}", path.display()),
+            DbTarget::SharedMemoryUri(uri) => uri.clone(),
+        };
+        enforce_sqlite_open_allowed(&label)?;
         match target {
             DbTarget::File(path) => {
                 let conn = Connection::open_with_flags(
@@ -186,26 +229,71 @@ impl SqlitePool {
     }
 
     fn init_cortex_schema(conn: &Connection, is_file: bool) -> rusqlite::Result<()> {
+        let existing_tables: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'",
+            [],
+            |r| r.get(0),
+        )?;
+        let is_fresh_db = existing_tables == 0;
+        if is_fresh_db {
+            // Enable `INCREMENTAL` auto-vacuum before creating the first table (`C4`, `M14`).
+            conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL;")?;
+        }
         if is_file {
             let _: String = conn.query_row("PRAGMA journal_mode = WAL;", [], |r| r.get(0))?;
         }
         apply_connection_init_hook(conn)?;
-        conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS cortex_meta (
-                id INTEGER PRIMARY KEY CHECK (id = 1),
-                schema_version TEXT NOT NULL,
-                model_id TEXT NOT NULL,
-                next_wal_seq INTEGER NOT NULL DEFAULT 1,
-                snapshot_epoch INTEGER NOT NULL DEFAULT 0
-            );",
-        )?;
-        conn.execute(
-            "INSERT OR IGNORE INTO cortex_meta (id, schema_version, model_id, next_wal_seq, snapshot_epoch)
-             VALUES (1, ?1, ?2, 1, 0);",
-            params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
-        )?;
-        conn.execute_batch(CORTEX_SQLITE_DDL)?;
-        run_cortex_migrations(conn)?;
+
+        if is_fresh_db {
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cortex_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    schema_version TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    next_wal_seq INTEGER NOT NULL DEFAULT 1,
+                    snapshot_epoch INTEGER NOT NULL DEFAULT 0
+                );",
+            )?;
+            // Seed initial `cortex_meta.model_id` with canonical target neural `active_quant_profile_id()`
+            // (`MODEL_ID_CANDLE_F16` / `MODEL_ID_ORT_QINT8` / `MODEL_ID_TRACT_QINT8`);
+            // `CortexEngine::open_with_embedder` reconciles this to the live active `embedder.model_id()`.
+            conn.execute(
+                "INSERT OR IGNORE INTO cortex_meta (id, schema_version, model_id, next_wal_seq, snapshot_epoch)
+                 VALUES (1, ?1, ?2, 1, 0);",
+                params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
+            )?;
+            conn.execute_batch(CORTEX_SQLITE_DDL)?;
+            migrations::run_cortex_migrations_fresh(conn)?;
+        } else {
+            let has_nodes: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'nodes')",
+                [],
+                |r| r.get(0),
+            )?;
+            if !has_nodes {
+                conn.execute_batch(CORTEX_SQLITE_DDL)?;
+            }
+            conn.execute_batch(
+                "CREATE TABLE IF NOT EXISTS cortex_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    schema_version TEXT NOT NULL,
+                    model_id TEXT NOT NULL,
+                    next_wal_seq INTEGER NOT NULL DEFAULT 1,
+                    snapshot_epoch INTEGER NOT NULL DEFAULT 0
+                );",
+            )?;
+            // Seed initial `cortex_meta.model_id` with canonical target neural `active_quant_profile_id()`
+            // (`MODEL_ID_CANDLE_F16` / `MODEL_ID_ORT_QINT8` / `MODEL_ID_TRACT_QINT8`);
+            // `CortexEngine::open_with_embedder` reconciles this to the live active `embedder.model_id()`.
+            conn.execute(
+                "INSERT OR IGNORE INTO cortex_meta (id, schema_version, model_id, next_wal_seq, snapshot_epoch)
+                 VALUES (1, ?1, ?2, 1, 0);",
+                params![CORTEX_SCHEMA_VERSION, active_quant_profile_id()],
+            )?;
+            run_cortex_migrations(conn)?;
+            // Ensure any additive tables (e.g. `outbox_queue`, `transcript_watermarks`) exist.
+            conn.execute_batch(CORTEX_SQLITE_DDL)?;
+        }
         Ok(())
     }
 
@@ -222,6 +310,7 @@ impl SqlitePool {
 
     /// Open a file-backed `cortex.sqlite` pool in WAL mode with frozen §4.3 DDL + additive migrations.
     pub fn open_cortex(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
+        enforce_sqlite_open_allowed(&path.display().to_string())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -293,6 +382,7 @@ impl SqlitePool {
 
     /// Open a file-backed `cortex_code.sqlite` pool in WAL mode with frozen §4.4 DDL + `scip_symbols_fts`.
     pub fn open_code(path: &Path, max_connections: usize) -> rusqlite::Result<Self> {
+        enforce_sqlite_open_allowed(&path.display().to_string())?;
         if let Some(parent) = path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -341,11 +431,14 @@ impl SqlitePool {
     }
 
     /// Acquire a connection from the pool, strictly enforcing `CONNECTION_INIT_PRAGMAS` on checkout.
+    /// Wraps slot reservation in an RAII [`PoolSlotGuard`] so init-hook or open errors never leak
+    /// pool permits (`M14`).
     pub fn acquire(&self) -> rusqlite::Result<PooledConnection> {
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
             if let Some(conn) = guard.idle.pop() {
+                let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
                 match &self.target {
                     DbTarget::ReadOnlyFile(_) => {
@@ -355,6 +448,7 @@ impl SqlitePool {
                         apply_connection_init_hook(&conn)?;
                     }
                 }
+                slot_guard.disarm();
                 return Ok(PooledConnection {
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
@@ -362,21 +456,14 @@ impl SqlitePool {
             }
             if guard.total_created < guard.max_size {
                 guard.total_created += 1;
+                let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
-                match Self::open_raw_connection(&self.target) {
-                    Ok(conn) => {
-                        return Ok(PooledConnection {
-                            conn: Some(conn),
-                            state: Arc::clone(&self.state),
-                        });
-                    }
-                    Err(e) => {
-                        let mut g = lock.lock().unwrap_or_else(|p| p.into_inner());
-                        g.total_created = g.total_created.saturating_sub(1);
-                        cvar.notify_one();
-                        return Err(e);
-                    }
-                }
+                let conn = Self::open_raw_connection(&self.target)?;
+                slot_guard.disarm();
+                return Ok(PooledConnection {
+                    conn: Some(conn),
+                    state: Arc::clone(&self.state),
+                });
             }
             guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
@@ -394,17 +481,40 @@ impl SqlitePool {
         let conn = self.acquire()?;
         nodes::search_revoked_decisions_relevant(&conn, namespace, query, "strictly_local", limit)
     }
+}
 
-    /// Egress-aware variant of [`Self::search_revoked_decisions_relevant`] enforcing `local_only`
-    /// isolation under `"cloud_llm"`.
-    pub fn search_revoked_decisions_relevant_for_egress(
-        &self,
-        namespace: &str,
-        query: &str,
-        egress_mode: &str,
-        limit: usize,
-    ) -> rusqlite::Result<Vec<NodeRecord>> {
-        let conn = self.acquire()?;
-        nodes::search_revoked_decisions_relevant(&conn, namespace, query, egress_mode, limit)
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m14_pool_slot_guard_releases_permit_on_open_or_init_error() {
+        let dir = std::env::temp_dir().join(format!("cx_pool_raii_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let missing_readonly = dir.join("does_not_exist.sqlite");
+
+        // Build a max_size=1 pool pointing at a non-existent ReadOnlyFile so `open_raw_connection` fails.
+        let pool = SqlitePool {
+            target: DbTarget::ReadOnlyFile(missing_readonly),
+            state: Arc::new((
+                Mutex::new(PoolInner {
+                    idle: Vec::new(),
+                    total_created: 0,
+                    max_size: 1,
+                }),
+                Condvar::new(),
+            )),
+            _anchor: None,
+        };
+
+        // Call acquire() multiple times: if `PoolSlotGuard` leaked on Err, the 2nd call would deadlock!
+        for _ in 0..5 {
+            assert!(pool.acquire().is_err());
+            let guard = pool.state.0.lock().unwrap();
+            assert_eq!(guard.total_created, 0, "failed acquire must never leak a pool slot");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

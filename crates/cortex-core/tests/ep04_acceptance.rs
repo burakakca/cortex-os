@@ -12,17 +12,17 @@ use cortex_core::{
     MIN_CRITIC_CONFIDENCE, Reversibility, SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES,
     SCIP_DEBOUNCE_WINDOW, SCIP_INDEX_TIMEOUT_SECS, SCIP_ROLE_DEFINITION, SCIP_ROLE_READ_ACCESS,
     ScipIngestError, ScipParsedDocument, ScipParsedIndex, ScipParsedOccurrence, ScipParsedSymbol,
-    ScipProtoRelationship, ScipSingleflightCoordinator, SingleflightRole, SteelmanRequest,
-    check_lockfiles_changed, compute_pack_blake3_digest, encode_scip_index_protobuf,
+    ScipProtoRelationship, SteelmanRequest, check_lockfiles_changed, compute_pack_blake3_digest,
+    compute_workspace_lockfile_digest, encode_scip_index_protobuf,
     ensure_workspace_scip_cache_dirs, filter_critic_candidates, load_pack_from_file_nofollow,
     load_packs_from_dir_nofollow, parse_and_filter_candidates_json, parse_pack_str,
     prune_scip_cache_with_limits, record_cached_lockfiles_digest, scan_directory_bytes,
     select_scip_node_options, synthesize_rule_drafts_from_findings,
 };
 use std::fs;
+use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
 use std::thread;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -354,53 +354,20 @@ fn ac_04_2_lockfile_digest_debounce_10s_singleflight_and_node_options() {
     let (changed_3, digest_3) = check_lockfiles_changed(&ws, &cache).unwrap();
     assert!(changed_3, "modified Cargo.lock must trigger shadow dep refresh");
     assert_ne!(digest_2, digest_3);
+    assert_eq!(digest_3, compute_workspace_lockfile_digest(&ws).unwrap());
 
-    // Multi-threaded Singleflight + 10s Debounce coalescing
-    let coord = ScipSingleflightCoordinator::default();
-    let leader_runs = Arc::new(AtomicUsize::new(0));
-    let barrier = Arc::new(Barrier::new(8));
-    let mut handles = Vec::new();
-
-    for _ in 0..8 {
-        let c = coord.clone();
-        let runs = Arc::clone(&leader_runs);
-        let b = Arc::clone(&barrier);
-        handles.push(thread::spawn(move || {
-            b.wait();
-            c.execute_singleflight("ws_deadbeef01", false, || {
-                runs.fetch_add(1, Ordering::SeqCst);
-                thread::sleep(Duration::from_millis(60));
-                Ok(42usize)
-            })
-            .expect("singleflight execution")
-        }));
-    }
-
-    let mut leader_role_count = 0usize;
-    let mut follower_role_count = 0usize;
-    for h in handles {
-        let out = h.join().expect("thread join");
-        assert_eq!(out.value, 42);
-        match out.role {
-            SingleflightRole::Leader => leader_role_count += 1,
-            SingleflightRole::CoalescedFollower => follower_role_count += 1,
-            SingleflightRole::DebouncedCached => {}
-        }
-    }
-    assert_eq!(leader_runs.load(Ordering::SeqCst), 1, "8 concurrent callers must coalesce onto 1 compiler run");
-    assert_eq!(leader_role_count, 1);
-    assert_eq!(follower_role_count, 7);
-
-    // Immediate back-to-back trigger inside 10s debounce window must NOT spawn another leader.
-    let debounced = coord
-        .execute_singleflight("ws_deadbeef01", false, || {
-            leader_runs.fetch_add(1, Ordering::SeqCst);
-            Ok(99usize)
-        })
-        .unwrap();
-    assert_eq!(debounced.role, SingleflightRole::DebouncedCached);
-    assert_eq!(debounced.value, 42);
-    assert_eq!(leader_runs.load(Ordering::SeqCst), 1);
+    // Symlinked lockfiles are skipped safely via O_NOFOLLOW.
+    let ws_empty = tmp.path().join("ws_empty");
+    let ws_sym = tmp.path().join("ws_sym");
+    let secret = tmp.path().join("outside_secret.txt");
+    fs::create_dir_all(&ws_empty).unwrap();
+    fs::create_dir_all(&ws_sym).unwrap();
+    fs::write(&secret, "DO_NOT_HASH").unwrap();
+    symlink(&secret, ws_sym.join("Cargo.lock")).unwrap();
+    assert_eq!(
+        compute_workspace_lockfile_digest(&ws_sym).unwrap(),
+        compute_workspace_lockfile_digest(&ws_empty).unwrap()
+    );
 }
 
 #[test]

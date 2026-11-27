@@ -1,4 +1,4 @@
-//! Deterministic BLAKE3-seeded Spherical K-Means++ IVF-Flat index for `ActiveSnapshot` (`>= 50k` nodes).
+//! Deterministic BLAKE3-seeded Spherical K-Means++ IVF-Flat index for `ActiveSnapshot` (`>= 10k` nodes).
 //!
 //! Guarantees `Deprecated-Leakage == 0.00` by enforcing `snap.is_slot_active(slot)`, `namespace`,
 //! `is_live_recallable()`, and `sensitivity.is_allowed_for_egress(effective_egress)` on every
@@ -14,7 +14,7 @@ use rayon::prelude::*;
 use std::collections::{BinaryHeap, HashMap};
 
 /// Node count threshold at which `ActiveSnapshot::build` automatically constructs an [`IvfIndex`].
-pub const IVF_ACTIVATION_THRESHOLD: usize = 50_000;
+pub const IVF_ACTIVATION_THRESHOLD: usize = 10_000;
 
 const DEFAULT_LLOYD_ITERATIONS: usize = 8;
 const PARALLEL_BUILD_THRESHOLD: usize = 4_096;

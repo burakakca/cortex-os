@@ -110,8 +110,7 @@ pub struct GeminiTranscriptDelta {
 #[cfg(unix)]
 #[inline]
 fn current_euid() -> u32 {
-    // SAFETY: `libc::geteuid` is thread-safe, takes no arguments, and cannot fail.
-    unsafe { libc::geteuid() }
+    cortex_sys::uid::current_euid()
 }
 
 #[cfg(unix)]
@@ -516,6 +515,55 @@ pub fn extract_gemini_jsonl_turns(jsonl_chunk: &str) -> Vec<GeminiTranscriptTurn
     out
 }
 
+fn parse_bounded_jsonl_bytes(
+    buf: &[u8],
+    reached_eof: bool,
+) -> (Vec<GeminiTranscriptTurn>, usize) {
+    let mut turns = Vec::new();
+    let mut consumed = 0usize;
+    let mut pos = 0usize;
+
+    while pos < buf.len() {
+        let Some(rel_nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
+            // Trailing bytes without '\n':
+            // - If we have not reached EOF and consumed 0 bytes so far, this is a single
+            //   oversized line (> 64 KiB) with no newline; advance past `buf.len()` so the
+            //   watermark cursor never stalls in an infinite loop on subsequent hook runs.
+            // - Otherwise (either split across the 64 KiB chunk boundary OR a partial in-flight
+            //   trailing EOF line), leave it unconsumed so the next sync reads the complete line.
+            if !reached_eof && consumed == 0 {
+                consumed = buf.len();
+            }
+            break;
+        };
+
+        let line_end_excl = pos + rel_nl;
+        let line_end_incl = line_end_excl + 1;
+        let line_str = String::from_utf8_lossy(&buf[pos..line_end_excl]);
+        let trimmed = line_str.trim();
+
+        if !trimmed.is_empty()
+            && let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(trimmed)
+        {
+            let turn = parse_single_message_object(&obj, true);
+            if turn.is_conversational() {
+                turns.push(turn);
+            }
+        }
+
+        consumed = line_end_incl;
+        pos = line_end_incl;
+
+        if turns.len() >= MAX_GEMINI_UTTERANCES_PER_SYNC {
+            // Stop immediately after consuming the 128th complete line so turns 129+ remain
+            // strictly at/after `next_watermark` for the subsequent sync pass.
+            break;
+        }
+    }
+
+    (turns, consumed)
+}
+
 fn read_bounded_jsonl_delta_from_file(
     file: &mut File,
     fallback_session_id: &str,
@@ -556,21 +604,8 @@ fn read_bounded_jsonl_delta_from_file(
     }
 
     let reached_eof = start + (buf.len() as u64) >= file_len;
-    let slice = if !reached_eof {
-        if let Some(last_nl) = buf.iter().rposition(|&b| b == b'\n') {
-            &buf[..=last_nl]
-        } else {
-            // Single oversized JSONL line (> 64 KiB) with no newline: advance past it so the
-            // watermark cursor never stalls in an infinite loop on subsequent hook runs.
-            &buf[..]
-        }
-    } else {
-        &buf[..]
-    };
-
-    let next_offset = start + (slice.len() as u64);
-    let chunk_text = String::from_utf8_lossy(slice);
-    let turns = extract_gemini_jsonl_turns(&chunk_text);
+    let (turns, consumed) = parse_bounded_jsonl_bytes(&buf, reached_eof);
+    let next_offset = start + (consumed as u64);
     let utterances = turns.iter().map(|t| t.content.clone()).collect();
 
     Ok(GeminiTranscriptDelta {
@@ -837,4 +872,61 @@ pub fn sync_gemini_transcript_with_watermark(
     )?;
     commit_gemini_transcript_watermark(conn, transcript_path, &delta, namespace, now_iso)?;
     Ok(delta)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Write;
+
+    #[test]
+    fn m14_jsonl_watermark_advances_strictly_to_last_processed_complete_line() {
+        let dir = std::env::temp_dir().join(format!("cx_gem_wm_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("mkdir");
+        let path = dir.join("stream.jsonl");
+
+        // Write 140 complete JSONL lines (< 64 KiB total) + 1 partial in-flight EOF line without '\n'.
+        let mut raw = String::new();
+        for i in 1..=140 {
+            raw.push_str(&format!(
+                "{{\"type\":\"user\",\"content\":\"Turn number {i}\"}}\n"
+            ));
+        }
+        let complete_len = raw.len() as u64;
+        raw.push_str("{\"type\":\"user\",\"content\":\"Partial trailing");
+        fs::write(&path, &raw).expect("write jsonl");
+
+        // Pass 1: processes turns 1..=128 and stops watermark strictly after line 128!
+        let mut f = open_verified_transcript_file_nofollow(&path).expect("open");
+        let d1 = read_gemini_transcript_delta(&mut f, Some(&path), "sess-m14", 0).expect("d1");
+        assert_eq!(d1.turns.len(), MAX_GEMINI_UTTERANCES_PER_SYNC);
+        assert_eq!(d1.utterances.first().map(String::as_str), Some("Turn number 1"));
+        assert_eq!(d1.utterances.last().map(String::as_str), Some("Turn number 128"));
+        assert!(d1.next_watermark < complete_len);
+
+        // Pass 2: processes turns 129..=140 and stops strictly BEFORE the partial EOF line!
+        let d2 = read_gemini_transcript_delta(&mut f, Some(&path), "sess-m14", d1.next_watermark)
+            .expect("d2");
+        assert_eq!(d2.turns.len(), 12);
+        assert_eq!(d2.utterances.first().map(String::as_str), Some("Turn number 129"));
+        assert_eq!(d2.utterances.last().map(String::as_str), Some("Turn number 140"));
+        assert_eq!(
+            d2.next_watermark, complete_len,
+            "watermark must NOT advance past partial trailing EOF line"
+        );
+
+        // Pass 3: once writer finishes the partial line with '\n', turn 141 is extracted cleanly!
+        {
+            let mut app = OpenOptions::new().append(true).open(&path).expect("append");
+            app.write_all(b" completed\"}\n").expect("finish line");
+        }
+        let mut f2 = open_verified_transcript_file_nofollow(&path).expect("reopen");
+        let d3 = read_gemini_transcript_delta(&mut f2, Some(&path), "sess-m14", d2.next_watermark)
+            .expect("d3");
+        assert_eq!(d3.utterances, vec!["Partial trailing completed"]);
+        assert_eq!(d3.next_watermark, fs::metadata(&path).expect("meta").len());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

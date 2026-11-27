@@ -4,10 +4,10 @@
 //! implementing `AC-03.1`, `AC-03.2`, and `AC-03.3` (§5.1–§5.2).
 
 use crate::db::{
-    self, CodeContextSymbolHit, SqlitePool, approve_hitl_mutation,
-    enqueue_outbox_with_inherited_sensitivity, get_hitl_mutation_target_uid, get_node_by_uid,
-    insert_node, list_revoked_decisions, lookup_scip_symbol_exact_or_query,
-    promote_provisional_teach_rule, request_hitl_mutation,
+    self, ApprovalAttestation, CodeContextSymbolHit, SqlitePool, approve_hitl_mutation,
+    enqueue_outbox_with_inherited_sensitivity, get_hitl_mutation_row,
+    get_node_by_namespace_and_uid, insert_node, insert_node_attested, list_revoked_decisions,
+    lookup_scip_symbol_exact_or_query, promote_provisional_teach_rule_in_namespace,
 };
 use crate::rcu::{IndexedNode, RcuIndex};
 use crate::retrieval::{
@@ -18,7 +18,7 @@ use crate::schema::{
     EpistemicStatus, HitlAction, NewNode, NodeRecord, NodeType, Reversibility, Sensitivity,
     StageStatus,
 };
-use crate::tensor::{Embedder, active_quant_profile_id};
+use crate::tensor::Embedder;
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
 use serde::{Deserialize, Serialize};
 use std::fs::{self, OpenOptions};
@@ -107,6 +107,15 @@ impl Default for Constitution {
 }
 
 impl Constitution {
+    /// Deterministic `BLAKE3` hex digest over the serialized constitution payload for
+    /// [`ApprovalAttestation::ConstitutionGenesis`] provenance (`ADR-0005` §2.3).
+    pub fn canonical_blake3(&self) -> String {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(b"cortex-constitution-genesis-v1\0");
+        hasher.update(&serde_json::to_vec(self).unwrap_or_default());
+        hasher.finalize().to_hex().to_string()
+    }
+
     /// Canonical `AX-001..AX-003` statements for `lang` (`"tr"` keeps the bilingual Turkish
     /// rendering; every other value yields the English default, `D8`).
     pub fn default_axiom_statements(lang: &str) -> [&'static str; 3] {
@@ -327,7 +336,7 @@ impl Constitution {
             Ok(_) => {}
         }
 
-        let euid = unsafe { libc::geteuid() };
+        let euid = cortex_sys::uid::current_euid();
         let mut opts = OpenOptions::new();
         opts.read(true)
             .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -423,11 +432,6 @@ impl Constitution {
             let _ = dir_fd.sync_all();
         }
         Ok(final_path)
-    }
-
-    /// Check whether `uid` corresponds to a locked axiom in this `Constitution` (used by `md_sync`).
-    pub fn has_axiom_anchor(&self, uid: &str) -> bool {
-        self.axioms.iter().any(|ax| ax.id == uid)
     }
 }
 
@@ -748,17 +752,17 @@ pub struct SteelmanChallengeResponse {
 }
 
 fn rank_axioms_for_text(constitution: &Constitution, text: &str) -> Vec<ConstitutionAxiom> {
-    let lower = text.to_lowercase();
+    let lower = crate::ugate::normalize_tr_lower(text);
     let query_words: Vec<&str> = lower
         .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| w.len() >= 3)
+        .filter(|w| w.chars().count() >= 3)
         .collect();
 
     let mut scored: Vec<(f64, ConstitutionAxiom)> = constitution
         .axioms
         .iter()
         .map(|ax| {
-            let ax_lower = ax.statement.to_lowercase();
+            let ax_lower = crate::ugate::normalize_tr_lower(&ax.statement);
             let hits = query_words
                 .iter()
                 .filter(|&&w| ax_lower.contains(w))
@@ -1050,7 +1054,7 @@ pub fn execute_teach_rule(
         epistemic_status: EpistemicStatus::Provisional,
         stage_status: StageStatus::Active,
         sensitivity: Some(Sensitivity::LocalOnly),
-        model_id: Some(active_quant_profile_id().to_string()),
+        model_id: Some(rcu.load_snapshot().model_id.clone()),
         valid_from: req.now_iso.to_string(),
         origin_trace_id: None,
         review_horizon_days: Some(180),
@@ -1066,9 +1070,10 @@ pub fn execute_teach_rule(
         req.now_iso,
     )?;
 
-    request_hitl_mutation(
+    db::request_hitl_mutation_for_namespace(
         &conn,
         &mutation_id,
+        req.namespace,
         &inserted.uid,
         inserted.rev_seq,
         HitlAction::PromoteTeachRule,
@@ -1120,25 +1125,22 @@ pub fn execute_approve_teach_rule(
     reason: &str,
 ) -> rusqlite::Result<NodeRecord> {
     let conn = cortex_pool.acquire()?;
-    let (target_uid, action_raw) = get_hitl_mutation_target_uid(&conn, mutation_id)?
-        .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
-    if action_raw != HitlAction::PromoteTeachRule.as_str() {
+    let row = get_hitl_mutation_row(&conn, mutation_id)?.ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+    if row.requested_action != HitlAction::PromoteTeachRule.as_str() {
         return Err(rusqlite::Error::InvalidParameterName(format!(
-            "mutation {mutation_id} has action {action_raw}, expected PROMOTE_TEACH_RULE"
+            "mutation {mutation_id} has action {}, expected PROMOTE_TEACH_RULE", row.requested_action
         )));
     }
-
-    let updated_rows = approve_hitl_mutation(&conn, mutation_id, now_iso)?;
-    if updated_rows == 0 {
-        // Check if already approved; otherwise fail closed.
-        let existing = get_node_by_uid(&conn, &target_uid)?
+    if approve_hitl_mutation(&conn, mutation_id, now_iso)? == 0 {
+        let existing = get_node_by_namespace_and_uid(&conn, &row.target_namespace, &row.target_uid)?
             .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
         if existing.epistemic_status == EpistemicStatus::HumanVerified {
             return Ok(existing);
         }
     }
-
-    let promoted = promote_provisional_teach_rule(&conn, &target_uid, now_iso, reason)?;
+    let promoted = promote_provisional_teach_rule_in_namespace(
+        &conn, &row.target_namespace, &row.target_uid, now_iso, reason,
+    )?;
     let vec = embedder.embed_passage(&promoted.title, &promoted.body);
     rcu.upsert_node(Some(&conn), IndexedNode::from_record(&promoted), vec, now_iso)?;
     Ok(promoted)
@@ -1158,12 +1160,14 @@ pub struct HumanDecideRequest<'a> {
 }
 
 /// Direct human CLI decision (`cortex decide`): skips Step 0 and writes `HUMAN_VERIFIED` directly
-/// into `cortex.sqlite` and `RcuIndex` without `PROVISIONAL` quarantine (`AC-03.2`).
-pub fn execute_human_decide(
+/// into `cortex.sqlite` and `RcuIndex` without `PROVISIONAL` quarantine (`AC-03.2`), requiring an
+/// explicit verified [`ApprovalAttestation`] (`ADR-0005` §2.3, `H13`).
+pub fn execute_human_decide_attested(
     cortex_pool: &SqlitePool,
     rcu: &RcuIndex,
     embedder: &dyn Embedder,
     req: &HumanDecideRequest<'_>,
+    attestation: &ApprovalAttestation,
 ) -> rusqlite::Result<NodeRecord> {
     let uid = match req.uid_opt.map(str::trim).filter(|s| !s.is_empty()) {
         Some(u) => u.to_string(),
@@ -1186,16 +1190,33 @@ pub fn execute_human_decide(
         epistemic_status: EpistemicStatus::HumanVerified,
         stage_status: StageStatus::Active,
         sensitivity: req.sensitivity,
-        model_id: Some(active_quant_profile_id().to_string()),
+        model_id: Some(embedder.model_id().to_string()),
         valid_from: req.now_iso.to_string(),
         origin_trace_id: None,
         review_horizon_days: Some(req.review_horizon_days.max(1)),
         created_at: req.now_iso.to_string(),
     };
-    let rec = insert_node(&conn, &new_node)?;
+    let rec = insert_node_attested(&conn, &new_node, attestation)?;
     let vec = embedder.embed_passage(&rec.title, &rec.body);
     rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, req.now_iso)?;
     Ok(rec)
+}
+
+/// Unattested `execute_human_decide` wrapper: fails closed (`APPROVAL_ATTESTATION_REQUIRED`)
+/// because `HUMAN_VERIFIED` inserts require explicit provenance via [`execute_human_decide_attested`].
+pub fn execute_human_decide(
+    cortex_pool: &SqlitePool,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    req: &HumanDecideRequest<'_>,
+) -> rusqlite::Result<NodeRecord> {
+    execute_human_decide_attested(
+        cortex_pool,
+        rcu,
+        embedder,
+        req,
+        &ApprovalAttestation::Provisional,
+    )
 }
 
 // ============================================================================
@@ -1225,17 +1246,7 @@ pub struct SocraticExplainResponse {
 const MAX_STEELMAN_SUMMARY_SNIPPET_CHARS: usize = 160;
 
 fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> String {
-    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    if let Some((byte_idx, _)) = normalized.char_indices().nth(max_chars) {
-        let prefix = normalized[..byte_idx].trim_end();
-        let cut = match prefix.rfind(' ') {
-            Some(space_idx) if space_idx >= byte_idx.saturating_mul(3) / 4 => &prefix[..space_idx],
-            _ => prefix,
-        };
-        format!("{}...", cut.trim_end())
-    } else {
-        normalized
-    }
+    crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(raw, max_chars)
 }
 
 fn is_domain_stopword(token: &str) -> bool {
@@ -1280,8 +1291,7 @@ fn is_domain_stopword(token: &str) -> bool {
 
 fn tokenize_domain_terms(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for tok in text
-        .to_lowercase()
+    for tok in crate::ugate::normalize_tr_lower(text)
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.chars().count() >= 2 && !is_domain_stopword(w))
     {
@@ -1293,8 +1303,8 @@ fn tokenize_domain_terms(text: &str) -> Vec<String> {
 }
 
 fn score_domain_match(concept: &str, domain: &str) -> usize {
-    let concept_norm = concept.trim().to_lowercase();
-    let domain_norm = domain.trim().to_lowercase();
+    let concept_norm = crate::ugate::normalize_tr_lower(concept.trim());
+    let domain_norm = crate::ugate::normalize_tr_lower(domain.trim());
     if concept_norm.is_empty() || domain_norm.is_empty() {
         return 0;
     }
@@ -1328,18 +1338,7 @@ fn score_domain_match(concept: &str, domain: &str) -> usize {
     score
 }
 
-fn next_monotonic_iso(prev: &str, candidate: &str) -> String {
-    if candidate > prev {
-        return candidate.to_string();
-    }
-    if let Some(prev_secs) = crate::grants::parse_rfc3339_utc_to_unix(prev) {
-        let bumped = crate::grants::format_unix_to_rfc3339_utc(prev_secs.saturating_add(1));
-        if bumped.as_str() > prev {
-            return bumped;
-        }
-    }
-    format!("{prev}~")
-}
+use crate::util::next_monotonic_iso;
 
 pub fn execute_socratic_explain(
     code_pool_opt: Option<&SqlitePool>,
@@ -1555,7 +1554,7 @@ pub fn sync_constitution_axioms_into_store(
         let expected_title = format!("Constitutional Axiom {} (weight={:.2})", ax.id, ax.weight);
         let expected_horizon = ax.review_horizon_days.max(1);
 
-        if let Some(existing) = db::get_node_by_uid(&conn, &ax.id)? {
+        if let Some(existing) = db::get_node_by_namespace_and_uid(&conn, namespace, &ax.id)? {
             let core_changed = existing.title != expected_title
                 || existing.body != ax.statement
                 || existing.reversibility != ax.reversibility
@@ -1572,17 +1571,24 @@ pub fn sync_constitution_axioms_into_store(
                 existing.valid_from.clone()
             };
             let next_updated_at = next_monotonic_iso(&existing.updated_at, valid_from_iso);
-            let auth_mut_id = format!("CONST-SYNC:{}:rev{}", existing.uid, existing.rev_seq);
+            let auth_mut_id =
+                format!("CONST-SYNC:{namespace}:{}:rev{}", existing.uid, existing.rev_seq);
 
-            conn.execute_batch("SAVEPOINT cortex_sync_axiom;")?;
+            let (begin_sql, commit_sql, rollback_sql) = if conn.is_autocommit() {
+                ("BEGIN IMMEDIATE;", "COMMIT;", "ROLLBACK;")
+            } else {
+                ("SAVEPOINT cortex_sync_axiom;", "RELEASE SAVEPOINT cortex_sync_axiom;", "ROLLBACK TO SAVEPOINT cortex_sync_axiom; RELEASE SAVEPOINT cortex_sync_axiom;")
+            };
+            conn.execute_batch(begin_sql)?;
             let step_res = (|| -> rusqlite::Result<()> {
                 conn.execute(
                     "INSERT OR REPLACE INTO pending_hitl_mutations (
-                        mutation_id, target_uid, target_rev_seq, requested_action,
+                        mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
                         status, actor, reason, created_at, resolved_at
-                    ) VALUES (?1, ?2, ?3, 'MODIFY_CONSTITUTIONAL', 'APPROVED', 'constitution_sync', ?4, ?5, ?5)",
+                    ) VALUES (?1, ?2, ?3, ?4, 'MODIFY_CONSTITUTIONAL', 'APPROVED', 'constitution_sync', ?5, ?6, ?6)",
                     rusqlite::params![
                         auth_mut_id,
+                        namespace,
                         existing.uid,
                         existing.rev_seq,
                         "Synchronized constitutional axiom update from _genesis/constitution.yaml",
@@ -1591,16 +1597,17 @@ pub fn sync_constitution_axioms_into_store(
                 )?;
                 conn.execute(
                     "UPDATE nodes
-                     SET title = ?2,
-                         body = ?3,
-                         reversibility = ?4,
+                     SET title = ?3,
+                         body = ?4,
+                         reversibility = ?5,
                          epistemic_status = 'CONSTITUTIONAL',
-                         review_horizon_days = ?5,
-                         valid_from = ?6,
+                         review_horizon_days = ?6,
+                         valid_from = ?7,
                          change_reason = 'constitution_yaml_sync',
-                         updated_at = ?7
-                     WHERE uid = ?1",
+                         updated_at = ?8
+                     WHERE namespace = ?1 AND uid = ?2",
                     rusqlite::params![
+                        namespace,
                         existing.uid,
                         expected_title,
                         ax.statement,
@@ -1614,16 +1621,11 @@ pub fn sync_constitution_axioms_into_store(
             })();
 
             match step_res {
-                Ok(()) => conn.execute_batch("RELEASE SAVEPOINT cortex_sync_axiom;")?,
-                Err(err) => {
-                    let _ = conn.execute_batch(
-                        "ROLLBACK TO SAVEPOINT cortex_sync_axiom; RELEASE SAVEPOINT cortex_sync_axiom;",
-                    );
-                    return Err(err);
-                }
+                Ok(()) => conn.execute_batch(commit_sql)?,
+                Err(err) => { let _ = conn.execute_batch(rollback_sql); return Err(err); }
             }
 
-            let rec = db::get_node_by_uid(&conn, &ax.id)?
+            let rec = db::get_node_by_namespace_and_uid(&conn, namespace, &ax.id)?
                 .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
             let vec = embedder.embed_passage(&rec.title, &rec.body);
             rcu.upsert_node(
@@ -1646,13 +1648,16 @@ pub fn sync_constitution_axioms_into_store(
             epistemic_status: EpistemicStatus::Constitutional,
             stage_status: StageStatus::Active,
             sensitivity: Some(Sensitivity::Public),
-            model_id: Some(active_quant_profile_id().to_string()),
+            model_id: Some(embedder.model_id().to_string()),
             valid_from: valid_from_iso.to_string(),
             origin_trace_id: None,
             review_horizon_days: Some(expected_horizon),
             created_at: valid_from_iso.to_string(),
         };
-        let rec = db::insert_node(&conn, &new_node)?;
+        let attestation = ApprovalAttestation::ConstitutionGenesis {
+            constitution_blake3: constitution.canonical_blake3(),
+        };
+        let rec = db::insert_node_attested(&conn, &new_node, &attestation)?;
         let vec = embedder.embed_passage(&rec.title, &rec.body);
         rcu.upsert_node(
             Some(&conn),
@@ -1670,7 +1675,7 @@ pub fn sync_constitution_axioms_into_store(
 mod tests {
     use super::*;
     use crate::retrieval::QueryLruCache;
-    use crate::tensor::DeterministicEmbedder;
+    use crate::tensor::{DeterministicEmbedder, active_quant_profile_id};
 
     #[test]
     fn calibration_dilemmas_ssot_all_twelve_have_independent_effects() {
@@ -1971,5 +1976,184 @@ mod tests {
             "snippet exceeded 160 chars before ellipsis: {}",
             body_without_ellipsis.chars().count()
         );
+    }
+
+    #[test]
+    fn m14_turkish_dotted_i_matching_and_df02c_clean_word_boundary_counter_thesis() {
+        let mut c = Constitution::default_profile();
+        c.axioms.push(ConstitutionAxiom {
+            id: "AX-TR-01".to_string(),
+            statement: "İstemci izolasyonu ve işlem bütünlüğü her sınırda zorunludur.".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            weight: 0.91,
+            review_horizon_days: 180,
+        });
+        c.expertise_map.mastery.push(MasteryEntry {
+            domain: "İstemci İzolasyonu".to_string(),
+            level: "SENIOR".to_string(),
+        });
+
+        let ranked = rank_axioms_for_text(&c, "istemci izolasyonu için İŞLEM sınırları");
+        assert_eq!(ranked[0].id, "AX-TR-01", "Turkish dotted İ must fold cleanly to i");
+
+        let domain_score = score_domain_match("istemci izolasyonu", "İstemci İzolasyonu");
+        assert!(domain_score >= 6, "expected strong Turkish İ domain match, got {domain_score}");
+
+        // DF-02c: `ci-check` right across the 160-char boundary must NOT truncate mid-word to `ci-ch...`.
+        let summary_near_boundary = format!(
+            "{} ci-check pipeline refactor across multi-tenant workspaces",
+            "word ".repeat(31).trim_end()
+        );
+        let snippet =
+            format_steelman_summary_snippet(&summary_near_boundary, MAX_STEELMAN_SUMMARY_SNIPPET_CHARS);
+        assert!(snippet.ends_with("..."));
+        assert!(!snippet.contains("ci-ch..."), "must never cut mid-word: {snippet}");
+    }
+
+    #[test]
+    fn c4_multi_workspace_constitutional_axioms_stay_strictly_isolated() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let rcu = RcuIndex::new(active_quant_profile_id());
+        let embedder = DeterministicEmbedder::default();
+
+        let mut c_a = Constitution::default_profile();
+        c_a.axioms[0].statement = "Workspace A custom AX-001 invariant.".to_string();
+
+        let mut c_b = Constitution::default_profile();
+        c_b.axioms[0].statement = "Workspace B distinct AX-001 invariant.".to_string();
+
+        let n_a = sync_constitution_axioms_into_store(
+            &pool,
+            &rcu,
+            &embedder,
+            "ws:alpha",
+            &c_a,
+            "2026-01-01T00:00:00Z",
+        )
+        .expect("sync A");
+        let n_b = sync_constitution_axioms_into_store(
+            &pool,
+            &rcu,
+            &embedder,
+            "ws:beta",
+            &c_b,
+            "2026-01-02T00:00:00Z",
+        )
+        .expect("sync B");
+        assert_eq!(n_a, c_a.axioms.len());
+        assert_eq!(n_b, c_b.axioms.len());
+
+        // Mutating Workspace B's AX-001 must NOT touch Workspace A's AX-001!
+        c_b.axioms[0].statement = "Workspace B updated AX-001 invariant v2.".to_string();
+        let n_b2 = sync_constitution_axioms_into_store(
+            &pool,
+            &rcu,
+            &embedder,
+            "ws:beta",
+            &c_b,
+            "2026-01-03T00:00:00Z",
+        )
+        .expect("sync B v2");
+        assert_eq!(n_b2, 1);
+
+        let conn = pool.acquire().expect("conn");
+        let ax_a = db::get_node_by_namespace_and_uid(&conn, "ws:alpha", "AX-001")
+            .unwrap()
+            .expect("ws:alpha AX-001");
+        let ax_b = db::get_node_by_namespace_and_uid(&conn, "ws:beta", "AX-001")
+            .unwrap()
+            .expect("ws:beta AX-001");
+        assert_eq!(ax_a.body, "Workspace A custom AX-001 invariant.");
+        assert_eq!(ax_a.rev_seq, 1);
+        assert_eq!(ax_b.body, "Workspace B updated AX-001 invariant v2.");
+        assert_eq!(ax_b.rev_seq, 2);
+
+        // Both workspaces remain independently live in RcuIndex as well.
+        let snap = rcu.load_snapshot();
+        assert_eq!(
+            snap.find_live_node_in_namespace("ws:alpha", "AX-001").unwrap().body,
+            "Workspace A custom AX-001 invariant."
+        );
+        assert_eq!(
+            snap.find_live_node_in_namespace("ws:beta", "AX-001").unwrap().body,
+            "Workspace B updated AX-001 invariant v2."
+        );
+    }
+
+    #[test]
+    fn c4_execute_approve_teach_rule_promotes_shared_uid_only_in_target_namespace() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+
+        let staged_a = execute_teach_rule(
+            &pool,
+            &rcu,
+            &TeachRuleRequest {
+                uid_opt: Some("RULE-SHARED-C4"),
+                title: "Alpha rule",
+                body: "Alpha workspace forbids unindexed full table scans.",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: "ws:alpha",
+                actor: "agent-a",
+                origin_trace_id: None,
+                now_iso: "2026-11-27T00:00:01Z",
+            },
+        )
+        .expect("stage alpha");
+        let staged_b = execute_teach_rule(
+            &pool,
+            &rcu,
+            &TeachRuleRequest {
+                uid_opt: Some("RULE-SHARED-C4"),
+                title: "Beta rule",
+                body: "Beta workspace requires mTLS on internal RPC.",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: "ws:beta",
+                actor: "agent-b",
+                origin_trace_id: None,
+                now_iso: "2026-11-27T00:00:02Z",
+            },
+        )
+        .expect("stage beta");
+
+        // Approving ws:alpha's mutation must succeed despite identical UID in ws:beta.
+        let promoted_a = execute_approve_teach_rule(
+            &pool,
+            &rcu,
+            &embedder,
+            &staged_a.mutation_id,
+            "2026-11-27T01:00:00Z",
+            "approved alpha",
+        )
+        .expect("approve alpha");
+        assert_eq!(promoted_a.namespace, "ws:alpha");
+        assert_eq!(promoted_a.uid, "RULE-SHARED-C4");
+        assert_eq!(promoted_a.epistemic_status, EpistemicStatus::HumanVerified);
+
+        // Idempotent second approval must also resolve strictly in ws:alpha.
+        let promoted_a_again = execute_approve_teach_rule(
+            &pool,
+            &rcu,
+            &embedder,
+            &staged_a.mutation_id,
+            "2026-11-27T01:00:05Z",
+            "approved alpha idempotent",
+        )
+        .expect("idempotent approve alpha");
+        assert_eq!(promoted_a_again.namespace, "ws:alpha");
+        assert_eq!(promoted_a_again.epistemic_status, EpistemicStatus::HumanVerified);
+
+        // ws:beta's copy must remain Provisional in SQLite and absent from live RcuIndex.
+        let conn = pool.acquire().expect("conn");
+        let beta_node = db::get_node_by_namespace_and_uid(&conn, "ws:beta", "RULE-SHARED-C4")
+            .expect("query beta")
+            .expect("beta node exists");
+        assert_eq!(beta_node.epistemic_status, EpistemicStatus::Provisional);
+
+        let snap = rcu.load_snapshot();
+        assert!(snap.find_live_node_in_namespace("ws:alpha", "RULE-SHARED-C4").is_some());
+        assert!(snap.find_live_node_in_namespace("ws:beta", "RULE-SHARED-C4").is_none());
+        let _ = staged_b;
     }
 }

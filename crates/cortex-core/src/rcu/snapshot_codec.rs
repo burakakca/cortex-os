@@ -42,8 +42,7 @@ struct LegacySnapshotPayloadV33 {
 
 /// Load or generate a `0600` 256-bit (`32`-byte) BLAKE3 MAC key for `snapshot.bin`.
 pub fn load_or_create_snapshot_key(key_path: &Path) -> io::Result<[u8; 32]> {
-    // SAFETY: `geteuid(2)` is thread-safe, takes zero arguments, and always succeeds on POSIX.
-    let euid = unsafe { libc::geteuid() };
+    let euid = cortex_sys::uid::current_euid();
     if key_path.exists() {
         let mut opts = OpenOptions::new();
         opts.read(true)
@@ -92,17 +91,17 @@ pub fn load_or_create_snapshot_key(key_path: &Path) -> io::Result<[u8; 32]> {
 fn collect_sorted_live_entries_and_edges(
     snap: &ActiveSnapshot,
 ) -> (Vec<(IndexedNode, Vec<f32>)>, Vec<IndexedEdge>) {
-    let mut merged: HashMap<String, (IndexedNode, Vec<f32>)> = HashMap::new();
+    let mut merged: HashMap<(String, String), (IndexedNode, Vec<f32>)> = HashMap::new();
     for (slot, node) in snap.nodes.iter().enumerate() {
         if snap.is_slot_active(slot) && node.is_live_recallable() {
             let vec = snap.vectors[slot * snap.dim..(slot + 1) * snap.dim].to_vec();
-            merged.insert(node.uid.clone(), (node.clone(), vec));
+            merged.insert((node.namespace.clone(), node.uid.clone()), (node.clone(), vec));
         }
     }
     for entry in snap.delta.iter_active() {
         if entry.node.is_live_recallable() {
             merged.insert(
-                entry.node.uid.clone(),
+                (entry.node.namespace.clone(), entry.node.uid.clone()),
                 (entry.node.clone(), entry.vector.to_vec()),
             );
         }
@@ -529,6 +528,7 @@ pub fn write_snapshot_atomic(
 }
 
 /// Legacy `CXSNAP33` JSON snapshot writer used to verify backward-compatible upgrades in tests.
+#[cfg(any(test, feature = "test-support"))]
 pub fn write_legacy_cxsnap33_snapshot(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
@@ -550,14 +550,12 @@ pub fn write_legacy_cxsnap33_snapshot(
     write_framed_atomic(snapshot_path, SNAPSHOT_MAGIC_V33, mac.as_bytes(), &body_bytes)
 }
 
-/// Read and authenticate `snapshot.bin`, transparently accepting BOTH legacy `CXSNAP33` JSON
-/// and compact `CXSNAP34` binary formats while enforcing `MAX_SNAPSHOT_BYTES` bounded reads (`#14`),
-/// keyed BLAKE3 MAC, `schema_version`, and `model_id`.
-pub fn read_verified_snapshot(
+/// Read, bound-check, and MAC-authenticate a `snapshot.bin` frame (`CXSNAP34` or `CXSNAP33`),
+/// returning `(magic, verified_body_bytes)`.
+fn read_and_authenticate_snapshot_frame(
     snapshot_path: &Path,
     mac_key: &[u8; 32],
-    expected_model_id: &str,
-) -> io::Result<ActiveSnapshot> {
+) -> io::Result<([u8; 8], Vec<u8>)> {
     let mut opts = OpenOptions::new();
     opts.read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -584,8 +582,8 @@ pub fn read_verified_snapshot(
 
     let mut header = [0u8; SNAPSHOT_HEADER_BYTES];
     file.read_exact(&mut header)?;
-    let magic = &header[0..8];
-    if magic != SNAPSHOT_MAGIC_V34 && magic != SNAPSHOT_MAGIC_V33 {
+    let magic: [u8; 8] = header[0..8].try_into().unwrap();
+    if &magic != SNAPSHOT_MAGIC_V34 && &magic != SNAPSHOT_MAGIC_V33 {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "snapshot.bin magic mismatch",
@@ -629,23 +627,71 @@ pub fn read_verified_snapshot(
         ));
     }
 
-    if magic == SNAPSHOT_MAGIC_V34 {
+    let mac_ok = if &magic == SNAPSHOT_MAGIC_V34 {
         let computed = compute_cxsnap34_mac(mac_key, &body);
-        if !constant_time_eq(stored_mac, computed.as_bytes()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "snapshot.bin keyed BLAKE3 MAC verification failed",
-            ));
-        }
-        decode_cxsnap34_body(&body, expected_model_id)
+        constant_time_eq(stored_mac, computed.as_bytes())
     } else {
         let computed = blake3::keyed_hash(mac_key, &body);
-        if !constant_time_eq(stored_mac, computed.as_bytes()) {
+        constant_time_eq(stored_mac, computed.as_bytes())
+    };
+    if !mac_ok {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "snapshot.bin keyed BLAKE3 MAC verification failed",
+        ));
+    }
+
+    Ok((magic, body))
+}
+
+/// Authenticate `snapshot.bin` (`O_NOFOLLOW`, bounded read, keyed BLAKE3 MAC, `schema_version`)
+/// and return the authenticated `model_id` tag stored in its header (`ADR-0006` §1, `H14`).
+pub fn read_verified_snapshot_model_id(
+    snapshot_path: &Path,
+    mac_key: &[u8; 32],
+) -> io::Result<String> {
+    let (magic, body) = read_and_authenticate_snapshot_frame(snapshot_path, mac_key)?;
+    if &magic == SNAPSHOT_MAGIC_V34 {
+        let mut cursor = 0usize;
+        let schema_version = read_str(&body, &mut cursor)?;
+        if schema_version != CORTEX_SCHEMA_VERSION {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "snapshot.bin keyed BLAKE3 MAC verification failed",
+                "snapshot.bin schema_version mismatch",
             ));
         }
+        read_str(&body, &mut cursor)
+    } else {
+        #[derive(Deserialize)]
+        struct LegacyHeader {
+            schema_version: String,
+            model_id: String,
+        }
+        let header: LegacyHeader = serde_json::from_slice(&body)
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        if header.schema_version != CORTEX_SCHEMA_VERSION {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "snapshot.bin schema_version mismatch",
+            ));
+        }
+        Ok(header.model_id)
+    }
+}
+
+/// Read and authenticate `snapshot.bin`, transparently accepting BOTH legacy `CXSNAP33` JSON
+/// and compact `CXSNAP34` binary formats while enforcing `MAX_SNAPSHOT_BYTES` bounded reads (`#14`),
+/// keyed BLAKE3 MAC, `schema_version`, and `model_id`.
+pub fn read_verified_snapshot(
+    snapshot_path: &Path,
+    mac_key: &[u8; 32],
+    expected_model_id: &str,
+) -> io::Result<ActiveSnapshot> {
+    let (magic, body) = read_and_authenticate_snapshot_frame(snapshot_path, mac_key)?;
+
+    if &magic == SNAPSHOT_MAGIC_V34 {
+        decode_cxsnap34_body(&body, expected_model_id)
+    } else {
         let payload: LegacySnapshotPayloadV33 = serde_json::from_slice(&body)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
         if payload.schema_version != CORTEX_SCHEMA_VERSION {
@@ -721,6 +767,8 @@ mod tests {
 
         let r34 = read_verified_snapshot(&p34, &key, "m1").expect("read v34");
         let r33 = read_verified_snapshot(&p33, &key, "m1").expect("read v33");
+        assert_eq!(read_verified_snapshot_model_id(&p34, &key).expect("v34 mid"), "m1");
+        assert_eq!(read_verified_snapshot_model_id(&p33, &key).expect("v33 mid"), "m1");
         assert_eq!(r34.active_node_count(), 1);
         assert_eq!(r33.active_node_count(), 1);
         assert!(r34.ivf.is_none(), "IVF must remain disabled below 50k threshold");
@@ -732,6 +780,7 @@ mod tests {
         bytes[last] ^= 0x55;
         fs::write(&p34, bytes).unwrap();
         assert!(read_verified_snapshot(&p34, &key, "m1").is_err());
+        assert!(read_verified_snapshot_model_id(&p34, &key).is_err());
 
         let _ = fs::remove_dir_all(&dir);
     }

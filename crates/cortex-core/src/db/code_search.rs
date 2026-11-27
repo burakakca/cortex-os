@@ -5,7 +5,7 @@
 
 use crate::ipc_auth::validate_scip_relative_path;
 use crate::retrieval::normalize_retrieval_egress;
-use crate::schema::{ScipOccurrence, ScipRelationship, ScipSymbol, Sensitivity};
+use crate::schema::{ScipRelationship, ScipSymbol, Sensitivity};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -122,6 +122,59 @@ pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
     Ok(())
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScipMetaRecord {
+    pub namespace: String,
+    pub scip_version: String,
+    pub commit_sha: String,
+    pub indexed_at: String,
+}
+
+/// Upsert per-namespace SCIP index metadata in `cortex_code.sqlite::scip_meta` (`C4`).
+pub fn upsert_scip_meta_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+    scip_version: &str,
+    commit_sha: &str,
+    indexed_at: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO scip_meta (namespace, scip_version, commit_sha, indexed_at)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT(namespace) DO UPDATE SET
+             scip_version = excluded.scip_version,
+             commit_sha = excluded.commit_sha,
+             indexed_at = excluded.indexed_at",
+        params![namespace, scip_version, commit_sha, indexed_at],
+    )?;
+    bump_code_db_write_epoch();
+    Ok(())
+}
+
+/// Read per-namespace SCIP index metadata from `cortex_code.sqlite::scip_meta` (`C4`).
+pub fn get_scip_meta_for_namespace(
+    conn: &Connection,
+    namespace: &str,
+) -> rusqlite::Result<Option<ScipMetaRecord>> {
+    let mut stmt = conn.prepare(
+        "SELECT namespace, scip_version, commit_sha, indexed_at
+         FROM scip_meta
+         WHERE namespace = ?1",
+    )?;
+    let mut rows = stmt.query_map(params![namespace], |r| {
+        Ok(ScipMetaRecord {
+            namespace: r.get(0)?,
+            scip_version: r.get(1)?,
+            commit_sha: r.get(2)?,
+            indexed_at: r.get(3)?,
+        })
+    })?;
+    match rows.next() {
+        Some(row) => Ok(Some(row?)),
+        None => Ok(None),
+    }
+}
+
 /// Upsert a SCIP symbol scoped to `namespace` with explicit `sensitivity` (`#11`).
 pub fn upsert_scip_symbol_for_namespace(
     conn: &Connection,
@@ -201,40 +254,6 @@ pub fn upsert_scip_relationship_for_namespace(
 
 pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> rusqlite::Result<()> {
     upsert_scip_relationship_for_namespace(conn, "", rel)
-}
-
-/// Upsert a SCIP occurrence scoped to `namespace` (`#11`).
-pub fn upsert_scip_occurrence_for_namespace(
-    conn: &Connection,
-    namespace: &str,
-    occ: &ScipOccurrence,
-) -> rusqlite::Result<()> {
-    validate_scip_relative_path(&occ.file_path).map_err(|msg| {
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
-            Some(msg.to_string()),
-        )
-    })?;
-    conn.execute(
-        "INSERT OR REPLACE INTO scip_occurrences (
-            namespace, file_path, symbol, start_line, start_col, end_line, end_col, role_flags
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        params![
-            namespace,
-            occ.file_path,
-            occ.symbol,
-            occ.start_line,
-            occ.start_col,
-            occ.end_line,
-            occ.end_col,
-            occ.role_flags
-        ],
-    )?;
-    Ok(())
-}
-
-pub fn upsert_scip_occurrence(conn: &Connection, occ: &ScipOccurrence) -> rusqlite::Result<()> {
-    upsert_scip_occurrence_for_namespace(conn, "", occ)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -756,6 +775,49 @@ mod tests {
                 .iter()
                 .any(|r| r.contains("kms_master_key")),
             "strictly_local should retain local_only dst"
+        );
+    }
+
+    #[test]
+    fn scip_meta_isolates_commit_sha_and_indexed_at_per_namespace() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+
+        upsert_scip_meta_for_namespace(
+            &conn,
+            "ns-repo-a",
+            "scip-rust@0.4",
+            "aaaa1111",
+            "2026-11-20T01:00:00Z",
+        )
+        .expect("upsert meta A");
+        upsert_scip_meta_for_namespace(
+            &conn,
+            "ns-repo-b",
+            "scip-typescript@0.3",
+            "bbbb2222",
+            "2026-11-20T02:00:00Z",
+        )
+        .expect("upsert meta B");
+
+        let meta_a = get_scip_meta_for_namespace(&conn, "ns-repo-a")
+            .expect("query A")
+            .expect("meta A exists");
+        assert_eq!(meta_a.scip_version, "scip-rust@0.4");
+        assert_eq!(meta_a.commit_sha, "aaaa1111");
+        assert_eq!(meta_a.indexed_at, "2026-11-20T01:00:00Z");
+
+        let meta_b = get_scip_meta_for_namespace(&conn, "ns-repo-b")
+            .expect("query B")
+            .expect("meta B exists");
+        assert_eq!(meta_b.scip_version, "scip-typescript@0.3");
+        assert_eq!(meta_b.commit_sha, "bbbb2222");
+        assert_eq!(meta_b.indexed_at, "2026-11-20T02:00:00Z");
+
+        assert!(
+            get_scip_meta_for_namespace(&conn, "ns-missing")
+                .expect("query missing")
+                .is_none()
         );
     }
 }

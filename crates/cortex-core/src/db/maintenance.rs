@@ -6,7 +6,7 @@
 
 use crate::db::apply_connection_init_hook;
 use crate::db::events_store::{DEFAULT_EVENTS_RETENTION_DAYS, EventsStore};
-use crate::db::nodes::insert_node;
+use crate::db::nodes::{ApprovalAttestation, insert_node_attested};
 use crate::schema::{NewNode, NodeRecord};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -24,11 +24,21 @@ pub struct GcMaintenanceReport {
     pub cortex_vacuumed: bool,
 }
 
-/// Insert a batch of [`NewNode`] rows inside a single `TransactionBehavior::Immediate` transaction,
-/// preserving `origin_trace_id` quarantine, `DEFAULT 'local_only'`, and trigger-assigned `wal_seq`.
+/// Insert a batch of `PROVISIONAL` [`NewNode`] rows inside a single `TransactionBehavior::Immediate`
+/// transaction, preserving `origin_trace_id` quarantine, `DEFAULT 'local_only'`, and trigger-assigned `wal_seq`.
 pub fn batch_insert_nodes_immediate(
     conn: &mut Connection,
     raw_nodes: &[NewNode],
+) -> rusqlite::Result<Vec<NodeRecord>> {
+    batch_insert_nodes_immediate_attested(conn, raw_nodes, &ApprovalAttestation::Provisional)
+}
+
+/// Insert a batch of [`NewNode`] rows with an explicit [`ApprovalAttestation`] inside a single
+/// `TransactionBehavior::Immediate` transaction.
+pub fn batch_insert_nodes_immediate_attested(
+    conn: &mut Connection,
+    raw_nodes: &[NewNode],
+    attestation: &ApprovalAttestation,
 ) -> rusqlite::Result<Vec<NodeRecord>> {
     if raw_nodes.is_empty() {
         return Ok(Vec::new());
@@ -36,7 +46,7 @@ pub fn batch_insert_nodes_immediate(
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let mut inserted = Vec::with_capacity(raw_nodes.len());
     for node in raw_nodes {
-        inserted.push(insert_node(&tx, node)?);
+        inserted.push(insert_node_attested(&tx, node, attestation)?);
     }
     tx.commit()?;
     Ok(inserted)
@@ -95,7 +105,12 @@ pub fn run_cortex_gc(
     cortex_conn.execute("INSERT INTO nodes_fts(nodes_fts) VALUES ('optimize')", [])?;
     let cortex_fts_optimized = true;
     let cortex_wal_checkpointed = wal_checkpoint_truncate(&cortex_conn)?;
-    cortex_conn.execute_batch("PRAGMA incremental_vacuum;")?;
+    let av_mode: i64 = cortex_conn.query_row("PRAGMA auto_vacuum;", [], |r| r.get(0))?;
+    if av_mode != 2 {
+        cortex_conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;")?;
+    } else {
+        cortex_conn.execute_batch("PRAGMA incremental_vacuum;")?;
+    }
     let cortex_vacuumed = true;
 
     Ok(GcMaintenanceReport {

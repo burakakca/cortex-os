@@ -1,15 +1,17 @@
-//! Isolated `~/.cortex/scip-cache/<ws_hash>` `8–10 GiB` LRU Evictor, Lockfile Digest Tracker,
-//! `NODE_OPTIONS` Memory Budget Selector, and `10s` Debounce + `Singleflight` Coordinator (`AC-04.2`).
+//! Isolated `~/.cortex/scip-cache/<ws_hash>` `8–10 GiB` LRU Evictor, Canonical Lockfile Digest
+//! Tracker, and `NODE_OPTIONS` Memory Budget Selector (`AC-04.2`, `DC-5`).
 
+#![forbid(unsafe_code)]
+
+use crate::fs_safe::{
+    create_dir_0700_nofollow, open_read_nofollow, write_atomic_nofollow_0600,
+};
 use serde::{Deserialize, Serialize};
-use std::any::Any;
-use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Hard upper bound (`10 GiB`) across `~/.cortex/scip-cache/` triggering LRU eviction (§6.3).
 pub const SCIP_CACHE_HIGH_WATERMARK_BYTES: u64 = 10 * 1024 * 1024 * 1024;
@@ -25,6 +27,12 @@ pub const SCIP_INDEX_TIMEOUT_SECS: u64 = 180;
 
 /// Host RAM threshold (`16 GiB`) selecting `8192` MB vs `4096` MB V8 old-space budget (§7.2).
 pub const SCIP_RAM_16GIB_BYTES: u64 = 16 * 1024 * 1024 * 1024;
+
+/// Canonical domain separation tag for workspace lockfile BLAKE3 digests (`DC-5`).
+pub const SCIP_LOCKFILE_DIGEST_DOMAIN: &[u8] = b"CORTEX_LOCKFILES_V33\0";
+
+/// Maximum individual lockfile size hashed by [`compute_workspace_lockfile_digest`] (`32 MiB`).
+pub const MAX_SCIP_LOCKFILE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Dependency lockfiles hashed to avoid re-cloning shadow worktree dependencies when unchanged (§7.1).
 pub const TRACKED_LOCKFILES: &[&str] = &[
@@ -83,43 +91,16 @@ pub fn resolve_workspace_scip_cache_paths(
     }
 }
 
-fn ensure_dir_0700_nofollow(dir: &Path) -> io::Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() {
-                return Err(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!("refusing symlinked SCIP cache directory: {}", dir.display()),
-                ));
-            }
-            if !meta.is_dir() {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("SCIP cache path is not a directory: {}", dir.display()),
-                ));
-            }
-            fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
-            Ok(())
-        }
-        Err(e) if e.kind() == io::ErrorKind::NotFound => {
-            let mut builder = fs::DirBuilder::new();
-            builder.recursive(true).mode(0o700);
-            builder.create(dir)
-        }
-        Err(e) => Err(e),
-    }
-}
-
 /// Create and stamp `~/.cortex/scip-cache/<ws_hash>/target` (`0o700`, symlink-safe) so `CARGO_TARGET_DIR`
 /// never contends with the developer's active workspace `target/` directory.
 pub fn ensure_workspace_scip_cache_dirs(
     cache_root: &Path,
     workspace_root: &Path,
 ) -> io::Result<ScipWorkspaceCachePaths> {
-    ensure_dir_0700_nofollow(cache_root)?;
+    create_dir_0700_nofollow(cache_root)?;
     let paths = resolve_workspace_scip_cache_paths(cache_root, workspace_root);
-    ensure_dir_0700_nofollow(&paths.ws_cache_dir)?;
-    ensure_dir_0700_nofollow(&paths.target_dir)?;
+    create_dir_0700_nofollow(&paths.ws_cache_dir)?;
+    create_dir_0700_nofollow(&paths.target_dir)?;
 
     // Stamp `.last_used` inside `<ws_hash>` so LRU tracks genuine SCIP activity across filesystems
     // mounted with `noatime`.
@@ -303,54 +284,54 @@ pub fn prune_scip_cache_with_limits(
     })
 }
 
-/// Default production LRU cache pruner enforcing `> 10 GiB -> <= 8 GiB` on `~/.cortex/scip-cache/`.
-pub fn prune_scip_cache_lru(
-    cache_root: &Path,
-    protected_ws_hash: Option<&str>,
-) -> io::Result<ScipCachePruneReport> {
-    prune_scip_cache_with_limits(
-        cache_root,
-        SCIP_CACHE_HIGH_WATERMARK_BYTES,
-        SCIP_CACHE_TARGET_BYTES,
-        protected_ws_hash,
-    )
-}
-
 // ============================================================================
-// Lockfile Digest Tracker (§7.1)
+// Canonical Lockfile Digest Tracker (§7.1, DC-5)
 // ============================================================================
 
-/// Compute a deterministic `blake3` hex digest over all present [`TRACKED_LOCKFILES`] in
-/// `workspace_root` using `O_RDONLY | O_NOFOLLOW`.
-pub fn compute_lockfiles_digest(workspace_root: &Path) -> io::Result<String> {
+/// Compute the canonical `blake3` hex digest over all present [`TRACKED_LOCKFILES`] in
+/// `workspace_root` using `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` and the unified domain tag
+/// [`SCIP_LOCKFILE_DIGEST_DOMAIN`] (`b"CORTEX_LOCKFILES_V33\0"`).
+///
+/// Missing, symlinked (`ELOOP`), non-regular, or oversized (`> 32 MiB`) lockfiles are skipped
+/// fail-closed rather than followed outside the workspace.
+pub fn compute_workspace_lockfile_digest(workspace_root: &Path) -> io::Result<String> {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"CORTEX_LOCKFILES_V33\0");
+    hasher.update(SCIP_LOCKFILE_DIGEST_DOMAIN);
 
     for &rel_name in TRACKED_LOCKFILES {
         let candidate = workspace_root.join(rel_name);
-        let mut opts = OpenOptions::new();
-        opts.read(true)
-            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-        match opts.open(&candidate) {
+        match open_read_nofollow(&candidate) {
             Ok(mut file) => {
                 let meta = file.metadata()?;
-                if !meta.file_type().is_file() {
+                if meta.len() > MAX_SCIP_LOCKFILE_BYTES as u64 {
                     continue;
                 }
-                hasher.update(rel_name.as_bytes());
-                hasher.update(b"\0");
+                let mut file_hasher = blake3::Hasher::new();
+                let mut total_read = 0usize;
                 let mut buf = [0u8; 16 * 1024];
+                let mut oversized = false;
                 loop {
                     let n = file.read(&mut buf)?;
                     if n == 0 {
                         break;
                     }
-                    hasher.update(&buf[..n]);
+                    total_read = total_read.saturating_add(n);
+                    if total_read > MAX_SCIP_LOCKFILE_BYTES {
+                        oversized = true;
+                        break;
+                    }
+                    file_hasher.update(&buf[..n]);
                 }
+                if oversized {
+                    continue;
+                }
+                hasher.update(rel_name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(file_hasher.finalize().as_bytes());
                 hasher.update(b"\xff");
             }
             Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
-            // Symlinked lockfiles (`ELOOP`) are skipped rather than followed outside workspace.
+            Err(e) if e.kind() == io::ErrorKind::InvalidData => continue,
             Err(e) if e.raw_os_error() == Some(libc::ELOOP) => continue,
             Err(e) => return Err(e),
         }
@@ -365,12 +346,9 @@ pub fn check_lockfiles_changed(
     workspace_root: &Path,
     ws_cache_dir: &Path,
 ) -> io::Result<(bool, String)> {
-    let current = compute_lockfiles_digest(workspace_root)?;
+    let current = compute_workspace_lockfile_digest(workspace_root)?;
     let digest_path = ws_cache_dir.join("lockfiles.blake3");
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
-    match opts.open(&digest_path) {
+    match open_read_nofollow(&digest_path) {
         Ok(mut f) => {
             let mut prev = String::new();
             (&mut f).take(256).read_to_string(&mut prev)?;
@@ -383,26 +361,14 @@ pub fn check_lockfiles_changed(
 
 /// Persist the latest `lockfiles.blake3` digest inside `ws_cache_dir` via atomic temp-write + `rename`.
 pub fn record_cached_lockfiles_digest(ws_cache_dir: &Path, digest: &str) -> io::Result<()> {
-    ensure_dir_0700_nofollow(ws_cache_dir)?;
-    let tmp_path = ws_cache_dir.join("lockfiles.blake3.tmp");
+    create_dir_0700_nofollow(ws_cache_dir)?;
     let final_path = ws_cache_dir.join("lockfiles.blake3");
-
-    let mut opts = OpenOptions::new();
-    opts.write(true)
-        .create(true)
-        .truncate(true)
-        .mode(0o600)
-        .custom_flags(libc::O_NOFOLLOW);
-    let mut file: File = opts.open(&tmp_path)?;
-    writeln!(file, "{}", digest.trim())?;
-    file.sync_all()?;
-    drop(file);
-
-    fs::rename(&tmp_path, &final_path)
+    let line = format!("{}\n", digest.trim());
+    write_atomic_nofollow_0600(&final_path, line.as_bytes())
 }
 
 // ============================================================================
-// `NODE_OPTIONS` Memory Budget & Host RAM Helper (§7.2)
+// `NODE_OPTIONS` Memory Budget Selector (§7.2)
 // ============================================================================
 
 /// Select V8 heap limit flag passed to `scip-typescript` child process:
@@ -414,256 +380,5 @@ pub fn select_scip_node_options(total_ram_bytes: u64) -> &'static str {
         "--max-old-space-size=8192"
     } else {
         "--max-old-space-size=4096"
-    }
-}
-
-/// Detect physical host RAM in bytes using OS sysctl/sysconf, defaulting fail-safe to `8 GiB`
-/// (`--max-old-space-size=4096`) if unavailable.
-pub fn detect_host_total_ram_bytes() -> u64 {
-    #[cfg(target_os = "macos")]
-    {
-        let mut memsize: u64 = 0;
-        let mut len = std::mem::size_of::<u64>();
-        let name = b"hw.memsize\0";
-        // SAFETY: `name` is NUL-terminated static bytes and `memsize`/`len` point to valid stack locals.
-        let rc = unsafe {
-            libc::sysctlbyname(
-                name.as_ptr().cast::<libc::c_char>(),
-                (&mut memsize as *mut u64).cast::<libc::c_void>(),
-                &mut len,
-                std::ptr::null_mut(),
-                0,
-            )
-        };
-        if rc == 0 && memsize > 0 {
-            return memsize;
-        }
-    }
-
-    #[cfg(unix)]
-    {
-        // SAFETY: `sysconf` with standard POSIX constants is thread-safe and has no pointer args.
-        let pages = unsafe { libc::sysconf(libc::_SC_PHYS_PAGES) };
-        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
-        if pages > 0 && page_size > 0 {
-            return (pages as u64).saturating_mul(page_size as u64);
-        }
-    }
-
-    8 * 1024 * 1024 * 1024
-}
-
-// ============================================================================
-// `10s` Debounce + Per-Workspace `Singleflight` Coordinator (`AC-04.2`)
-// ============================================================================
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum SingleflightRole {
-    /// Caller ran the underlying SCIP indexer as leader.
-    Leader,
-    /// Caller arrived while leader was running and shared the leader's result.
-    CoalescedFollower,
-    /// Caller arrived within the `10s` debounce window after a recent successful run.
-    DebouncedCached,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SingleflightOutcome<T> {
-    pub value: T,
-    pub role: SingleflightRole,
-}
-
-struct InFlightCall {
-    done: Mutex<Option<Result<Arc<dyn Any + Send + Sync>, String>>>,
-    cvar: Condvar,
-}
-
-struct CompletedEntry {
-    finished_at: Instant,
-    value: Arc<dyn Any + Send + Sync>,
-}
-
-struct CoordinatorInner {
-    in_flight: HashMap<String, Arc<InFlightCall>>,
-    completed: HashMap<String, CompletedEntry>,
-}
-
-/// Thread-safe per-`<ws_hash>` SCIP `singleflight` + `10s` debounce coordinator ensuring
-/// rapid file-save storms or concurrent `cortex index` triggers never spawn duplicate
-/// `rust-analyzer` / `scip-typescript` processes on the same workspace.
-#[derive(Clone)]
-pub struct ScipSingleflightCoordinator {
-    debounce_window: Duration,
-    inner: Arc<Mutex<CoordinatorInner>>,
-}
-
-impl Default for ScipSingleflightCoordinator {
-    fn default() -> Self {
-        Self::new(SCIP_DEBOUNCE_WINDOW)
-    }
-}
-
-impl ScipSingleflightCoordinator {
-    pub fn new(debounce_window: Duration) -> Self {
-        Self {
-            debounce_window,
-            inner: Arc::new(Mutex::new(CoordinatorInner {
-                in_flight: HashMap::new(),
-                completed: HashMap::new(),
-            })),
-        }
-    }
-
-    pub fn debounce_window(&self) -> Duration {
-        self.debounce_window
-    }
-
-    /// Coalesce concurrent executions for `ws_hash` onto a single leader and suppress redundant
-    /// re-runs inside `self.debounce_window` unless `force_bypass_debounce == true`.
-    pub fn execute_singleflight<T, F>(
-        &self,
-        ws_hash: &str,
-        force_bypass_debounce: bool,
-        leader_fn: F,
-    ) -> Result<SingleflightOutcome<T>, String>
-    where
-        T: Clone + Send + Sync + 'static,
-        F: FnOnce() -> Result<T, String>,
-    {
-        enum Action<T> {
-            ReturnCached(T),
-            Follow(Arc<InFlightCall>),
-            Lead(Arc<InFlightCall>),
-        }
-
-        let action = {
-            let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(active) = guard.in_flight.get(ws_hash) {
-                Action::Follow(Arc::clone(active))
-            } else if !force_bypass_debounce && !self.debounce_window.is_zero() {
-                let now = Instant::now();
-                if let Some(prev) = guard.completed.get(ws_hash) {
-                    if now.duration_since(prev.finished_at) < self.debounce_window {
-                        if let Some(typed) = prev.value.downcast_ref::<T>() {
-                            Action::ReturnCached(typed.clone())
-                        } else {
-                            let call = Arc::new(InFlightCall {
-                                done: Mutex::new(None),
-                                cvar: Condvar::new(),
-                            });
-                            guard.in_flight.insert(ws_hash.to_string(), Arc::clone(&call));
-                            Action::Lead(call)
-                        }
-                    } else {
-                        let call = Arc::new(InFlightCall {
-                            done: Mutex::new(None),
-                            cvar: Condvar::new(),
-                        });
-                        guard.in_flight.insert(ws_hash.to_string(), Arc::clone(&call));
-                        Action::Lead(call)
-                    }
-                } else {
-                    let call = Arc::new(InFlightCall {
-                        done: Mutex::new(None),
-                        cvar: Condvar::new(),
-                    });
-                    guard.in_flight.insert(ws_hash.to_string(), Arc::clone(&call));
-                    Action::Lead(call)
-                }
-            } else {
-                let call = Arc::new(InFlightCall {
-                    done: Mutex::new(None),
-                    cvar: Condvar::new(),
-                });
-                guard.in_flight.insert(ws_hash.to_string(), Arc::clone(&call));
-                Action::Lead(call)
-            }
-        };
-
-        match action {
-            Action::ReturnCached(value) => Ok(SingleflightOutcome {
-                value,
-                role: SingleflightRole::DebouncedCached,
-            }),
-            Action::Follow(call) => {
-                let mut done_guard = call.done.lock().unwrap_or_else(|e| e.into_inner());
-                while done_guard.is_none() {
-                    done_guard = call.cvar.wait(done_guard).unwrap_or_else(|e| e.into_inner());
-                }
-                match done_guard.as_ref().expect("leader populated result") {
-                    Ok(any_arc) => {
-                        let typed = any_arc
-                            .downcast_ref::<T>()
-                            .ok_or_else(|| "singleflight result type mismatch".to_string())?;
-                        Ok(SingleflightOutcome {
-                            value: typed.clone(),
-                            role: SingleflightRole::CoalescedFollower,
-                        })
-                    }
-                    Err(err_msg) => Err(err_msg.clone()),
-                }
-            }
-            Action::Lead(call) => {
-                struct PanicCleanup<'a> {
-                    inner: &'a Mutex<CoordinatorInner>,
-                    ws_hash: String,
-                    call: Arc<InFlightCall>,
-                    disarmed: bool,
-                }
-                impl Drop for PanicCleanup<'_> {
-                    fn drop(&mut self) {
-                        if !self.disarmed {
-                            if let Ok(mut g) = self.inner.lock() {
-                                g.in_flight.remove(&self.ws_hash);
-                            }
-                            if let Ok(mut dg) = self.call.done.lock() {
-                                *dg = Some(Err("singleflight leader panicked".to_string()));
-                                self.call.cvar.notify_all();
-                            }
-                        }
-                    }
-                }
-
-                let mut guard_cleanup = PanicCleanup {
-                    inner: &self.inner,
-                    ws_hash: ws_hash.to_string(),
-                    call: Arc::clone(&call),
-                    disarmed: false,
-                };
-
-                let res = leader_fn();
-
-                let stored_res: Result<Arc<dyn Any + Send + Sync>, String> = match &res {
-                    Ok(val) => Ok(Arc::new(val.clone())),
-                    Err(e) => Err(e.clone()),
-                };
-
-                {
-                    let mut coord = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                    coord.in_flight.remove(ws_hash);
-                    if let Ok(any_val) = &stored_res {
-                        coord.completed.insert(
-                            ws_hash.to_string(),
-                            CompletedEntry {
-                                finished_at: Instant::now(),
-                                value: Arc::clone(any_val),
-                            },
-                        );
-                    }
-                }
-
-                {
-                    let mut dg = call.done.lock().unwrap_or_else(|e| e.into_inner());
-                    *dg = Some(stored_res);
-                    call.cvar.notify_all();
-                }
-                guard_cleanup.disarmed = true;
-
-                res.map(|value| SingleflightOutcome {
-                    value,
-                    role: SingleflightRole::Leader,
-                })
-            }
-        }
     }
 }

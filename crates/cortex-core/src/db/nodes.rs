@@ -15,6 +15,181 @@ use std::collections::HashSet;
 /// Default quota of revoked decisions recalled when backfilling (`D4` `<= 4` items).
 pub const DEFAULT_REVOKED_DECISIONS_LIMIT: usize = 4;
 
+/// Mandatory typed approval provenance required when inserting non-`PROVISIONAL` nodes into
+/// `cortex.sqlite` (`ADR-0005` §2.3, `H13`). Eliminates auto-forged `hitl_approvals` rows.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ApprovalAttestation {
+    Provisional,
+    TtyPin {
+        reviewer_id: String,
+        pin_nonce_hash: String,
+    },
+    SshSig {
+        reviewer_id: String,
+        signature: String,
+        namespace: String,
+    },
+    WebAuthn {
+        reviewer_id: String,
+        assertion_digest: String,
+    },
+    RelayQuorum {
+        event_id: String,
+        verified_signers: Vec<String>,
+    },
+    ConstitutionGenesis {
+        constitution_blake3: String,
+    },
+    #[cfg(any(test, feature = "test-support"))]
+    TestSynthetic {
+        reviewer_id: String,
+    },
+}
+
+fn attestation_err(msg: impl Into<String>) -> rusqlite::Error {
+    rusqlite::Error::SqliteFailure(
+        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
+        Some(msg.into()),
+    )
+}
+
+fn validate_non_empty_attestation_field<'a>(
+    field_name: &str,
+    value: &'a str,
+) -> rusqlite::Result<&'a str> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return Err(attestation_err(format!(
+            "APPROVAL_ATTESTATION_REQUIRED: `{field_name}` must be non-empty and contain zero NUL bytes"
+        )));
+    }
+    Ok(trimmed)
+}
+
+fn resolve_attestation_approval_rows(
+    epistemic: EpistemicStatus,
+    attestation: &ApprovalAttestation,
+) -> rusqlite::Result<Vec<(String, &'static str, String)>> {
+    match (epistemic, attestation) {
+        (EpistemicStatus::Provisional, _) => Ok(Vec::new()),
+        (_, ApprovalAttestation::Provisional) => Err(attestation_err(format!(
+            "APPROVAL_ATTESTATION_REQUIRED: inserting {} node requires non-Provisional ApprovalAttestation",
+            epistemic.as_str()
+        ))),
+        (
+            EpistemicStatus::HumanVerified,
+            ApprovalAttestation::TtyPin {
+                reviewer_id,
+                pin_nonce_hash,
+            },
+        ) => {
+            let reviewer = validate_non_empty_attestation_field("reviewer_id", reviewer_id)?;
+            let digest = validate_non_empty_attestation_field("pin_nonce_hash", pin_nonce_hash)?;
+            Ok(vec![(
+                reviewer.to_string(),
+                "tty_pin_verified",
+                digest.to_string(),
+            )])
+        }
+        (
+            EpistemicStatus::HumanVerified,
+            ApprovalAttestation::SshSig {
+                reviewer_id,
+                signature,
+                namespace,
+            },
+        ) => {
+            let reviewer = validate_non_empty_attestation_field("reviewer_id", reviewer_id)?;
+            let sig = validate_non_empty_attestation_field("signature", signature)?;
+            let _ns = validate_non_empty_attestation_field("namespace", namespace)?;
+            Ok(vec![(
+                reviewer.to_string(),
+                "maintainer_sshsig",
+                sig.to_string(),
+            )])
+        }
+        (
+            EpistemicStatus::HumanVerified,
+            ApprovalAttestation::WebAuthn {
+                reviewer_id,
+                assertion_digest,
+            },
+        ) => {
+            let reviewer = validate_non_empty_attestation_field("reviewer_id", reviewer_id)?;
+            let digest =
+                validate_non_empty_attestation_field("assertion_digest", assertion_digest)?;
+            Ok(vec![(
+                reviewer.to_string(),
+                "webauthn_verified",
+                digest.to_string(),
+            )])
+        }
+        (
+            EpistemicStatus::HumanVerified,
+            ApprovalAttestation::RelayQuorum {
+                event_id,
+                verified_signers,
+            },
+        ) => {
+            let ev_id = validate_non_empty_attestation_field("event_id", event_id)?;
+            if verified_signers.is_empty() {
+                return Err(attestation_err(
+                    "APPROVAL_ATTESTATION_REQUIRED: RelayQuorum requires at least one verified signer",
+                ));
+            }
+            let sig_ref = format!("relay_event:{ev_id}");
+            let mut seen = HashSet::with_capacity(verified_signers.len());
+            let mut rows = Vec::with_capacity(verified_signers.len());
+            for raw_signer in verified_signers {
+                let signer =
+                    validate_non_empty_attestation_field("verified_signers[]", raw_signer)?;
+                if seen.insert(signer.to_string()) {
+                    rows.push((
+                        signer.to_string(),
+                        "relay_quorum_verified",
+                        sig_ref.clone(),
+                    ));
+                }
+            }
+            Ok(rows)
+        }
+        (
+            EpistemicStatus::Constitutional,
+            ApprovalAttestation::ConstitutionGenesis {
+                constitution_blake3,
+            },
+        ) => {
+            let digest = validate_non_empty_attestation_field(
+                "constitution_blake3",
+                constitution_blake3,
+            )?;
+            Ok(vec![(
+                "constitution_genesis".to_string(),
+                "constitution_seed",
+                digest.to_string(),
+            )])
+        }
+        #[cfg(any(test, feature = "test-support"))]
+        (ep, ApprovalAttestation::TestSynthetic { reviewer_id }) => {
+            let reviewer = validate_non_empty_attestation_field("reviewer_id", reviewer_id)?;
+            let channel = match ep {
+                EpistemicStatus::Constitutional => "constitution_seed",
+                EpistemicStatus::HumanVerified => "tty_pin_verified",
+                EpistemicStatus::Provisional => unreachable!(),
+            };
+            Ok(vec![(
+                reviewer.to_string(),
+                channel,
+                "test_synthetic".to_string(),
+            )])
+        }
+        (ep, other) => Err(attestation_err(format!(
+            "APPROVAL_ATTESTATION_REQUIRED: attestation variant {other:?} is not valid for epistemic_status={}",
+            ep.as_str()
+        ))),
+    }
+}
+
 pub(crate) const NODE_SELECT_COLS: &str = "\
     rowid_id, uid, namespace, node_type, title, body, reversibility,
     epistemic_status, stage_status, sensitivity, model_id, rev_seq,
@@ -85,12 +260,25 @@ pub fn set_snapshot_epoch(conn: &Connection, epoch: u64) -> rusqlite::Result<()>
     Ok(())
 }
 
-/// Insert a node into `nodes` and return the stored `NodeRecord` (with trigger-assigned `wal_seq` and `rowid_id`).
+/// Insert a `PROVISIONAL` node (or an `origin_trace_id`-quarantined node clamped to `PROVISIONAL`)
+/// into `nodes` and return the stored `NodeRecord`.
+///
+/// Fails closed (`APPROVAL_ATTESTATION_REQUIRED`) for `HUMAN_VERIFIED` or `CONSTITUTIONAL` nodes
+/// without explicit provenance; use [`insert_node_attested`] with a verified [`ApprovalAttestation`].
+pub fn insert_node(conn: &Connection, raw_new_node: &NewNode) -> rusqlite::Result<NodeRecord> {
+    insert_node_attested(conn, raw_new_node, &ApprovalAttestation::Provisional)
+}
+
+/// Insert a node into `nodes` with an explicit typed [`ApprovalAttestation`] (`ADR-0005` §2.3, `H13`).
 /// When `new_node.sensitivity` is `None`, omits `sensitivity` from the `INSERT` so SQLite's
 /// `DEFAULT 'local_only'` is exercised directly.
 /// When `new_node.origin_trace_id` is non-empty (`AC-06.1`), clamps `epistemic_status = PROVISIONAL`
-/// and `sensitivity = local_only` unconditionally.
-pub fn insert_node(conn: &Connection, raw_new_node: &NewNode) -> rusqlite::Result<NodeRecord> {
+/// and `sensitivity = local_only` unconditionally (writing zero `hitl_approvals` rows).
+pub fn insert_node_attested(
+    conn: &Connection,
+    raw_new_node: &NewNode,
+    attestation: &ApprovalAttestation,
+) -> rusqlite::Result<NodeRecord> {
     let clamped =
         crate::orchestrate_core::enforce_origin_trace_quarantine_on_node(raw_new_node.clone());
     let new_node = &clamped;
@@ -101,24 +289,56 @@ pub fn insert_node(conn: &Connection, raw_new_node: &NewNode) -> rusqlite::Resul
         .unwrap_or(default_mid.as_ref());
     let horizon = new_node.review_horizon_days.unwrap_or(180);
 
-    let needs_verified_insert_auth =
-        new_node.epistemic_status != EpistemicStatus::Provisional && new_node.origin_trace_id.is_none();
+    let approval_rows = if new_node.epistemic_status != EpistemicStatus::Provisional
+        && new_node.origin_trace_id.is_none()
+    {
+        resolve_attestation_approval_rows(new_node.epistemic_status, attestation)?
+    } else {
+        Vec::new()
+    };
 
-    conn.execute_batch("SAVEPOINT cortex_insert_node;")?;
+    // Outermost callers MUST acquire a write lock upfront via `BEGIN IMMEDIATE` so `PRAGMA busy_timeout`
+    // waits cleanly under WAL concurrency; an outermost `SAVEPOINT` starts a `DEFERRED` transaction
+    // whose read-to-write upgrade (`SELECT` -> `INSERT`) fails immediately with `SQLITE_BUSY`.
+    let use_savepoint = !conn.is_autocommit();
+    conn.execute_batch(if use_savepoint { "SAVEPOINT cortex_insert_node;" } else { "BEGIN IMMEDIATE;" })?;
     let step_res = (|| -> rusqlite::Result<()> {
-        if needs_verified_insert_auth {
-            let (reviewer_id, channel) = match new_node.epistemic_status {
-                EpistemicStatus::Constitutional => ("cortex_engine_seed", "constitution_seed"),
-                EpistemicStatus::HumanVerified => ("cortex_engine_verified", "tty_pin_verified"),
-                EpistemicStatus::Provisional => unreachable!(),
-            };
-            let auth_mut_id = format!("INSERT:{}", new_node.uid);
-            conn.execute(
-                "INSERT OR IGNORE INTO hitl_approvals (
-                    mutation_id, reviewer_id, channel, signature, approved_at
-                ) VALUES (?1, ?2, ?3, NULL, ?4)",
-                params![auth_mut_id, reviewer_id, channel, new_node.created_at],
+        if !approval_rows.is_empty() {
+            let scoped_mut_id = format!("INSERT:{}:{}", new_node.namespace, new_node.uid);
+            let other_ns_owns_uid: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM nodes WHERE uid = ?1 AND namespace != ?2)",
+                params![new_node.uid, new_node.namespace],
+                |r| r.get(0),
             )?;
+            let legacy_mut_id = format!("INSERT:{}", new_node.uid);
+            for (reviewer_id, channel, sig_digest) in &approval_rows {
+                conn.execute(
+                    "INSERT OR IGNORE INTO hitl_approvals (
+                        mutation_id, reviewer_id, channel, signature, approved_at
+                    ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        scoped_mut_id,
+                        reviewer_id,
+                        channel,
+                        sig_digest,
+                        new_node.created_at
+                    ],
+                )?;
+                if !other_ns_owns_uid {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO hitl_approvals (
+                            mutation_id, reviewer_id, channel, signature, approved_at
+                        ) VALUES (?1, ?2, ?3, ?4, ?5)",
+                        params![
+                            legacy_mut_id,
+                            reviewer_id,
+                            channel,
+                            sig_digest,
+                            new_node.created_at
+                        ],
+                    )?;
+                }
+            }
         }
 
         match new_node.sensitivity {
@@ -177,21 +397,39 @@ pub fn insert_node(conn: &Connection, raw_new_node: &NewNode) -> rusqlite::Resul
 
     match step_res {
         Ok(()) => {
-            conn.execute_batch("RELEASE SAVEPOINT cortex_insert_node;")?;
+            conn.execute_batch(if use_savepoint {
+                "RELEASE SAVEPOINT cortex_insert_node;"
+            } else {
+                "COMMIT;"
+            })?;
         }
         Err(err) => {
-            let _ = conn.execute_batch(
-                "ROLLBACK TO SAVEPOINT cortex_insert_node; RELEASE SAVEPOINT cortex_insert_node;",
-            );
+            let _ = conn.execute_batch(if use_savepoint {
+                "ROLLBACK TO SAVEPOINT cortex_insert_node; RELEASE SAVEPOINT cortex_insert_node;"
+            } else {
+                "ROLLBACK;"
+            });
             return Err(err);
         }
     }
 
-    get_node_by_uid(conn, &new_node.uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    get_node_by_namespace_and_uid(conn, &new_node.namespace, &new_node.uid)?
+        .ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+/// Look up a node strictly scoped by `(namespace, uid)` (`ADR-0005` §1, `C4`).
+pub fn get_node_by_namespace_and_uid(
+    conn: &Connection,
+    namespace: &str,
+    uid: &str,
+) -> rusqlite::Result<Option<NodeRecord>> {
+    let sql = format!("SELECT {NODE_SELECT_COLS} FROM nodes WHERE namespace = ?1 AND uid = ?2");
+    conn.query_row(&sql, params![namespace, uid], map_node_row)
+        .optional()
 }
 
 pub fn get_node_by_uid(conn: &Connection, uid: &str) -> rusqlite::Result<Option<NodeRecord>> {
-    let sql = format!("SELECT {NODE_SELECT_COLS} FROM nodes WHERE uid = ?1");
+    let sql = format!("SELECT {NODE_SELECT_COLS} FROM nodes WHERE uid = ?1 ORDER BY rowid_id ASC LIMIT 1");
     conn.query_row(&sql, params![uid], map_node_row).optional()
 }
 
@@ -309,6 +547,60 @@ pub fn search_revoked_decisions_relevant(
     Ok(hits)
 }
 
+/// Record a namespace-scoped `PENDING` HITL mutation request in `pending_hitl_mutations` (`C4`).
+#[allow(clippy::too_many_arguments)]
+pub fn request_hitl_mutation_for_namespace(
+    conn: &Connection,
+    mutation_id: &str,
+    target_namespace: &str,
+    target_uid: &str,
+    target_rev_seq: i64,
+    action: HitlAction,
+    actor: &str,
+    reason: &str,
+    created_at: &str,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO pending_hitl_mutations (
+            mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
+            status, actor, reason, created_at
+        ) VALUES (?1, ?2, ?3, ?4, ?5, 'PENDING', ?6, ?7, ?8)",
+        params![
+            mutation_id,
+            target_namespace,
+            target_uid,
+            target_rev_seq,
+            action.as_str(),
+            actor,
+            reason,
+            created_at,
+        ],
+    )?;
+    Ok(())
+}
+
+/// Check via indexed `(target_namespace, target_uid, status)` lookup whether a `PENDING` HITL
+/// mutation already exists for `(target_namespace, target_uid, action)` with no row cap (`C4`).
+pub fn has_pending_hitl_mutation_for_namespace(
+    conn: &Connection,
+    target_namespace: &str,
+    target_uid: &str,
+    action: HitlAction,
+) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(
+            SELECT 1
+            FROM pending_hitl_mutations
+            WHERE target_namespace = ?1
+              AND target_uid = ?2
+              AND status = 'PENDING'
+              AND requested_action = ?3
+        )",
+        params![target_namespace, target_uid, action.as_str()],
+        |r| r.get(0),
+    )
+}
+
 /// Record a `PENDING` HITL mutation request in `pending_hitl_mutations`.
 #[allow(clippy::too_many_arguments)]
 pub fn request_hitl_mutation(
@@ -353,74 +645,39 @@ pub fn approve_hitl_mutation(
     )
 }
 
-/// Check whether `target_uid` currently has an `ACTIVE` node whose exact `rev_seq` is backed by
-/// an `APPROVED` `'PROMOTE_TEACH_RULE'` row in local `pending_hitl_mutations` (`#12`).
+pub fn has_approved_hitl_for_namespace_and_uid(conn: &Connection, namespace: &str, target_uid: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM pending_hitl_mutations m JOIN nodes n ON n.namespace = m.target_namespace AND n.uid = m.target_uid AND n.rev_seq = m.target_rev_seq WHERE m.target_namespace = ?1 AND m.target_uid = ?2 AND m.status = 'APPROVED' AND m.requested_action = 'PROMOTE_TEACH_RULE' AND n.stage_status = 'ACTIVE')",
+        params![namespace, target_uid],
+        |r| r.get(0),
+    )
+}
+
 pub fn has_approved_hitl_for_uid(conn: &Connection, target_uid: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1
-            FROM pending_hitl_mutations m
-            JOIN nodes n
-              ON n.uid = m.target_uid
-             AND n.rev_seq = m.target_rev_seq
-            WHERE m.target_uid = ?1
-              AND m.status = 'APPROVED'
-              AND m.requested_action = 'PROMOTE_TEACH_RULE'
-              AND n.stage_status = 'ACTIVE'
-        )",
+        "SELECT EXISTS(SELECT 1 FROM pending_hitl_mutations m JOIN nodes n ON n.namespace = m.target_namespace AND n.uid = m.target_uid AND n.rev_seq = m.target_rev_seq WHERE m.target_uid = ?1 AND m.status = 'APPROVED' AND m.requested_action = 'PROMOTE_TEACH_RULE' AND n.stage_status = 'ACTIVE')",
         params![target_uid],
         |r| r.get(0),
     )
 }
 
-/// Check whether an already-`HUMAN_VERIFIED` `ACTIVE` node has valid local HITL lineage
-/// (either an `APPROVED` `PROMOTE_TEACH_RULE`/`MODIFY_CONSTITUTIONAL` mutation at the pre-promotion
-/// or current `rev_seq`, or a verified `'INSERT:<uid>'` approval record) so re-ingesting identical
-/// stamped Markdown preserves `HUMAN_VERIFIED` without false downgrades.
-pub fn has_verified_hitl_lineage_for_uid(
-    conn: &Connection,
-    target_uid: &str,
-) -> rusqlite::Result<bool> {
+pub fn has_verified_hitl_lineage_for_namespace_and_uid(conn: &Connection, namespace: &str, target_uid: &str) -> rusqlite::Result<bool> {
     conn.query_row(
-        "SELECT EXISTS(
-            SELECT 1
-            FROM nodes n
-            WHERE n.uid = ?1
-              AND n.epistemic_status = 'HUMAN_VERIFIED'
-              AND n.stage_status = 'ACTIVE'
-              AND (
-                  EXISTS (
-                      SELECT 1
-                      FROM pending_hitl_mutations m
-                      WHERE m.target_uid = n.uid
-                        AND m.status = 'APPROVED'
-                        AND m.requested_action IN ('PROMOTE_TEACH_RULE', 'MODIFY_CONSTITUTIONAL')
-                        AND m.target_rev_seq IN (n.rev_seq, n.rev_seq - 1)
-                  )
-                  OR EXISTS (
-                      SELECT 1
-                      FROM hitl_approvals a
-                      WHERE a.mutation_id = 'INSERT:' || n.uid
-                        AND a.channel IN (
-                            'tty_pin_verified',
-                            'webauthn_verified',
-                            'maintainer_sshsig',
-                            'constitution_seed',
-                            'relay_quorum_verified'
-                        )
-                  )
-              )
-        )",
+        "SELECT EXISTS(SELECT 1 FROM nodes n WHERE n.namespace = ?1 AND n.uid = ?2 AND n.epistemic_status = 'HUMAN_VERIFIED' AND n.stage_status = 'ACTIVE' AND (EXISTS (SELECT 1 FROM pending_hitl_mutations m WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid AND m.status = 'APPROVED' AND m.requested_action IN ('PROMOTE_TEACH_RULE', 'MODIFY_CONSTITUTIONAL') AND m.target_rev_seq IN (n.rev_seq, n.rev_seq - 1)) OR EXISTS (SELECT 1 FROM hitl_approvals a WHERE (a.mutation_id = 'INSERT:' || n.namespace || ':' || n.uid OR (a.mutation_id = 'INSERT:' || n.uid AND (SELECT COUNT(*) FROM nodes x WHERE x.uid = n.uid) = 1)) AND a.channel IN ('tty_pin_verified','webauthn_verified','maintainer_sshsig','constitution_seed','relay_quorum_verified'))))",
+        params![namespace, target_uid],
+        |r| r.get(0),
+    )
+}
+
+pub fn has_verified_hitl_lineage_for_uid(conn: &Connection, target_uid: &str) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM nodes n WHERE n.uid = ?1 AND n.epistemic_status = 'HUMAN_VERIFIED' AND n.stage_status = 'ACTIVE' AND (EXISTS (SELECT 1 FROM pending_hitl_mutations m WHERE m.target_namespace = n.namespace AND m.target_uid = n.uid AND m.status = 'APPROVED' AND m.requested_action IN ('PROMOTE_TEACH_RULE', 'MODIFY_CONSTITUTIONAL') AND m.target_rev_seq IN (n.rev_seq, n.rev_seq - 1)) OR EXISTS (SELECT 1 FROM hitl_approvals a WHERE (a.mutation_id = 'INSERT:' || n.namespace || ':' || n.uid OR (a.mutation_id = 'INSERT:' || n.uid AND (SELECT COUNT(*) FROM nodes x WHERE x.uid = n.uid) = 1)) AND a.channel IN ('tty_pin_verified','webauthn_verified','maintainer_sshsig','constitution_seed','relay_quorum_verified'))))",
         params![target_uid],
         |r| r.get(0),
     )
 }
 
-/// Look up the target UID and action for a given `mutation_id` in `pending_hitl_mutations`.
-pub fn get_hitl_mutation_target_uid(
-    conn: &Connection,
-    mutation_id: &str,
-) -> rusqlite::Result<Option<(String, String)>> {
+pub fn get_hitl_mutation_target_uid(conn: &Connection, mutation_id: &str) -> rusqlite::Result<Option<(String, String)>> {
     conn.query_row(
         "SELECT target_uid, requested_action FROM pending_hitl_mutations WHERE mutation_id = ?1",
         params![mutation_id],
@@ -432,6 +689,7 @@ pub fn get_hitl_mutation_target_uid(
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PendingHitlMutationRow {
     pub mutation_id: String,
+    pub target_namespace: String,
     pub target_uid: String,
     pub target_rev_seq: i64,
     pub requested_action: String,
@@ -445,134 +703,127 @@ pub struct PendingHitlMutationRow {
 fn map_pending_hitl_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<PendingHitlMutationRow> {
     Ok(PendingHitlMutationRow {
         mutation_id: row.get(0)?,
-        target_uid: row.get(1)?,
-        target_rev_seq: row.get(2)?,
-        requested_action: row.get(3)?,
-        status: row.get(4)?,
-        actor: row.get(5)?,
-        reason: row.get(6)?,
-        created_at: row.get(7)?,
-        resolved_at: row.get(8)?,
+        target_namespace: row.get(1)?,
+        target_uid: row.get(2)?,
+        target_rev_seq: row.get(3)?,
+        requested_action: row.get(4)?,
+        status: row.get(5)?,
+        actor: row.get(6)?,
+        reason: row.get(7)?,
+        created_at: row.get(8)?,
+        resolved_at: row.get(9)?,
     })
 }
 
-/// Inspect a full `pending_hitl_mutations` row by `mutation_id`.
-pub fn get_hitl_mutation_row(
-    conn: &Connection,
-    mutation_id: &str,
-) -> rusqlite::Result<Option<PendingHitlMutationRow>> {
+pub fn get_hitl_mutation_row(conn: &Connection, mutation_id: &str) -> rusqlite::Result<Option<PendingHitlMutationRow>> {
     conn.query_row(
-        "SELECT mutation_id, target_uid, target_rev_seq, requested_action,
+        "SELECT mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
                 status, actor, reason, created_at, resolved_at
-         FROM pending_hitl_mutations
-         WHERE mutation_id = ?1",
+         FROM pending_hitl_mutations WHERE mutation_id = ?1",
         params![mutation_id],
         map_pending_hitl_row,
     )
     .optional()
 }
 
-/// List `PENDING` rows in `pending_hitl_mutations` ordered by `(created_at ASC, mutation_id ASC)`.
-pub fn list_pending_hitl_mutations(
-    conn: &Connection,
-    limit: usize,
-) -> rusqlite::Result<Vec<PendingHitlMutationRow>> {
+pub fn list_pending_hitl_mutations(conn: &Connection, limit: usize) -> rusqlite::Result<Vec<PendingHitlMutationRow>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
     let mut stmt = conn.prepare(
-        "SELECT mutation_id, target_uid, target_rev_seq, requested_action,
+        "SELECT mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
                 status, actor, reason, created_at, resolved_at
-         FROM pending_hitl_mutations
-         WHERE status = 'PENDING'
-         ORDER BY created_at ASC, mutation_id ASC
-         LIMIT ?1",
+         FROM pending_hitl_mutations WHERE status = 'PENDING'
+         ORDER BY created_at ASC, mutation_id ASC LIMIT ?1",
     )?;
     let rows = stmt.query_map(params![limit as i64], map_pending_hitl_row)?;
     rows.collect()
 }
 
-/// Reject an existing `PENDING` HITL mutation request (`status = 'REJECTED'`), returning `Ok(true)`
-/// iff a `PENDING` row matched and transitioned to `REJECTED`.
-pub fn reject_hitl_mutation(
-    conn: &Connection,
-    mutation_id: &str,
-    resolved_at: &str,
-    reason: &str,
-) -> rusqlite::Result<bool> {
+pub fn reject_hitl_mutation(conn: &Connection, mutation_id: &str, resolved_at: &str, reason: &str) -> rusqlite::Result<bool> {
     let updated = conn.execute(
-        "UPDATE pending_hitl_mutations
-         SET status = 'REJECTED', resolved_at = ?2, reason = ?3
+        "UPDATE pending_hitl_mutations SET status = 'REJECTED', resolved_at = ?2, reason = ?3
          WHERE mutation_id = ?1 AND status = 'PENDING'",
         params![mutation_id, resolved_at, reason],
     )?;
     Ok(updated > 0)
 }
 
-/// Transition a node to `DEPRECATED` (`valid_from` must be strictly monotonic `> OLD.valid_from`).
-pub fn deprecate_node(
+fn resolve_unique_namespace_for_uid(conn: &Connection, uid: &str) -> rusqlite::Result<String> {
+    let mut stmt = conn.prepare("SELECT namespace FROM nodes WHERE uid = ?1 ORDER BY rowid_id ASC LIMIT 2")?;
+    let namespaces: Vec<String> = stmt.query_map(params![uid], |r| r.get(0))?.collect::<rusqlite::Result<_>>()?;
+    match namespaces.len() {
+        0 => Err(rusqlite::Error::QueryReturnedNoRows),
+        1 => Ok(namespaces.into_iter().next().unwrap()),
+        _ => Err(attestation_err(format!("AMBIGUOUS_UID_NAMESPACE_REQUIRED: uid '{uid}' exists in multiple namespaces"))),
+    }
+}
+
+/// Transition `(namespace, uid)` to `DEPRECATED` strictly scoped by `(namespace, uid)` (`C4`).
+pub fn deprecate_node_in_namespace(
     conn: &Connection,
+    namespace: &str,
     uid: &str,
     new_valid_from: &str,
     reason: &str,
 ) -> rusqlite::Result<NodeRecord> {
-    conn.execute(
-        "UPDATE nodes
-         SET stage_status = 'DEPRECATED',
-             valid_from = ?2,
-             change_reason = ?3,
-             updated_at = ?2
-         WHERE uid = ?1",
-        params![uid, new_valid_from, reason],
+    let updated = conn.execute(
+        "UPDATE nodes SET stage_status = 'DEPRECATED', valid_from = ?3, change_reason = ?4, updated_at = ?3
+         WHERE namespace = ?1 AND uid = ?2",
+        params![namespace, uid, new_valid_from, reason],
     )?;
-    get_node_by_uid(conn, uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    if updated == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    get_node_by_namespace_and_uid(conn, namespace, uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
 }
 
-/// Promote a `PROVISIONAL` node taught via `cortex_teach_rule` to `HUMAN_VERIFIED`,
-/// requiring an `APPROVED` `'PROMOTE_TEACH_RULE'` entry in `pending_hitl_mutations`.
-pub fn promote_provisional_teach_rule(
+pub fn deprecate_node(conn: &Connection, uid: &str, new_valid_from: &str, reason: &str) -> rusqlite::Result<NodeRecord> {
+    let ns = resolve_unique_namespace_for_uid(conn, uid)?;
+    deprecate_node_in_namespace(conn, &ns, uid, new_valid_from, reason)
+}
+
+/// Promote a `PROVISIONAL` node strictly scoped by `(namespace, uid)` to `HUMAN_VERIFIED` (`C4`).
+pub fn promote_provisional_teach_rule_in_namespace(
     conn: &Connection,
+    namespace: &str,
     uid: &str,
     new_valid_from: &str,
     reason: &str,
 ) -> rusqlite::Result<NodeRecord> {
     let approved_exists: bool = conn.query_row(
         "SELECT EXISTS(
-            SELECT 1
-            FROM nodes n
-            JOIN pending_hitl_mutations m
-              ON m.target_uid = n.uid
-             AND m.target_rev_seq = n.rev_seq
-            WHERE n.uid = ?1
-              AND n.epistemic_status = 'PROVISIONAL'
-              AND m.status = 'APPROVED'
-              AND m.requested_action = 'PROMOTE_TEACH_RULE'
+            SELECT 1 FROM nodes n
+            JOIN pending_hitl_mutations m ON m.target_namespace = n.namespace AND m.target_uid = n.uid AND m.target_rev_seq = n.rev_seq
+            WHERE n.namespace = ?1 AND n.uid = ?2 AND n.epistemic_status = 'PROVISIONAL'
+              AND m.status = 'APPROVED' AND m.requested_action = 'PROMOTE_TEACH_RULE'
         )",
-        params![uid],
+        params![namespace, uid],
         |r| r.get(0),
     )?;
     if !approved_exists {
-        return Err(rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_TRIGGER),
-            Some("HITL_APPROVAL_REQUIRED: missing APPROVED PROMOTE_TEACH_RULE".to_string()),
-        ));
+        return Err(attestation_err("HITL_APPROVAL_REQUIRED: missing APPROVED PROMOTE_TEACH_RULE"));
     }
-    conn.execute(
-        "UPDATE nodes
-         SET epistemic_status = 'HUMAN_VERIFIED',
-             valid_from = ?2,
-             change_reason = ?3,
-             updated_at = ?2
-         WHERE uid = ?1",
-        params![uid, new_valid_from, reason],
+    let updated = conn.execute(
+        "UPDATE nodes SET epistemic_status = 'HUMAN_VERIFIED', valid_from = ?3, change_reason = ?4, updated_at = ?3
+         WHERE namespace = ?1 AND uid = ?2",
+        params![namespace, uid, new_valid_from, reason],
     )?;
-    get_node_by_uid(conn, uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+    if updated == 0 {
+        return Err(rusqlite::Error::QueryReturnedNoRows);
+    }
+    get_node_by_namespace_and_uid(conn, namespace, uid)?.ok_or(rusqlite::Error::QueryReturnedNoRows)
+}
+
+pub fn promote_provisional_teach_rule(conn: &Connection, uid: &str, new_valid_from: &str, reason: &str) -> rusqlite::Result<NodeRecord> {
+    let ns = resolve_unique_namespace_for_uid(conn, uid)?;
+    promote_provisional_teach_rule_in_namespace(conn, &ns, uid, new_valid_from, reason)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::db::SqlitePool;
+    use crate::db::{SqlitePool, list_hitl_approvals_for_mutation};
 
     #[test]
     fn recalls_old_revoked_decision_beyond_top_eight_via_fts_and_backfills() {
@@ -589,7 +840,7 @@ mod tests {
             } else {
                 ("Generic Deprecated Rule", "Superseded miscellaneous config note.")
             };
-            insert_node(
+            insert_node_attested(
                 &conn,
                 &NewNode {
                     uid: format!("REV-{idx:02}"),
@@ -606,6 +857,9 @@ mod tests {
                     origin_trace_id: None,
                     review_horizon_days: Some(180),
                     created_at: format!("2026-01-{idx:02}T00:00:00Z"),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "nodes-test".to_string(),
                 },
             )
             .expect("insert deprecated");
@@ -773,5 +1027,195 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(unarch_err.contains("HITL_APPROVAL_REQUIRED"), "{unarch_err}");
+    }
+
+    #[test]
+    fn h13_insert_node_rejects_unattested_verified_and_records_real_typed_attestations() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let conn = pool.acquire().expect("conn");
+
+        let make_node = |uid: &str, ep: EpistemicStatus, origin: Option<&str>| NewNode {
+            uid: uid.to_string(),
+            namespace: "ns-h13".to_string(),
+            node_type: if ep == EpistemicStatus::Constitutional {
+                NodeType::Axiom
+            } else {
+                NodeType::Decision
+            },
+            title: format!("Title {uid}"),
+            body: format!("Body for {uid}"),
+            reversibility: Reversibility::OneWayDoor,
+            epistemic_status: ep,
+            stage_status: StageStatus::Active,
+            sensitivity: Some(Sensitivity::Shareable),
+            model_id: Some("test-model".to_string()),
+            valid_from: "2026-11-26T10:00:00Z".to_string(),
+            origin_trace_id: origin.map(ToOwned::to_owned),
+            review_horizon_days: Some(180),
+            created_at: "2026-11-26T10:00:00Z".to_string(),
+        };
+
+        // 1. Plain `insert_node` MUST reject `HumanVerified` and `Constitutional` fail-closed
+        //    with `APPROVAL_ATTESTATION_REQUIRED` and write ZERO rows to `nodes` or `hitl_approvals`.
+        for (uid, ep) in [
+            ("H13-UNATT-HV", EpistemicStatus::HumanVerified),
+            ("H13-UNATT-CON", EpistemicStatus::Constitutional),
+        ] {
+            let err = insert_node(&conn, &make_node(uid, ep, None))
+                .expect_err("unattested verified/constitutional insert_node must fail closed")
+                .to_string();
+            assert!(err.contains("APPROVAL_ATTESTATION_REQUIRED"), "{uid}: {err}");
+            assert!(get_node_by_uid(&conn, uid).unwrap().is_none());
+            assert!(
+                list_hitl_approvals_for_mutation(&conn, &format!("INSERT:{uid}"))
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+
+        // 2. Plain `insert_node` accepts `Provisional` AND `origin_trace_id`-clamped nodes with 0 `hitl_approvals`.
+        let prov = insert_node(&conn, &make_node("H13-PROV", EpistemicStatus::Provisional, None))
+            .expect("provisional insert succeeds");
+        assert_eq!(prov.epistemic_status, EpistemicStatus::Provisional);
+        assert!(list_hitl_approvals_for_mutation(&conn, "INSERT:H13-PROV").unwrap().is_empty());
+
+        let quarantined = insert_node(
+            &conn,
+            &make_node("H13-SUBAGENT", EpistemicStatus::HumanVerified, Some("trace-sub-1")),
+        )
+        .expect("origin_trace_id clamps to provisional before attestation check");
+        assert_eq!(quarantined.epistemic_status, EpistemicStatus::Provisional);
+        assert_eq!(quarantined.sensitivity, Sensitivity::LocalOnly);
+        assert!(list_hitl_approvals_for_mutation(&conn, "INSERT:H13-SUBAGENT").unwrap().is_empty());
+
+        // 3. Mismatched / malformed attestations MUST fail closed.
+        let bad_cases = [
+            (
+                "H13-BAD-1",
+                EpistemicStatus::Constitutional,
+                ApprovalAttestation::TtyPin {
+                    reviewer_id: "alice".into(),
+                    pin_nonce_hash: "a".repeat(64),
+                },
+            ),
+            (
+                "H13-BAD-2",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::ConstitutionGenesis {
+                    constitution_blake3: "b".repeat(64),
+                },
+            ),
+            (
+                "H13-BAD-3",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::RelayQuorum {
+                    event_id: "evt-1".into(),
+                    verified_signers: vec![],
+                },
+            ),
+            (
+                "H13-BAD-4",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::SshSig {
+                    reviewer_id: "alice\0evil".into(),
+                    signature: "sig".into(),
+                    namespace: "cortex-adr-v1".into(),
+                },
+            ),
+            (
+                "H13-BAD-5",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::WebAuthn {
+                    reviewer_id: "alice".into(),
+                    assertion_digest: "   ".into(),
+                },
+            ),
+        ];
+        for (uid, ep, att) in bad_cases {
+            let err = insert_node_attested(&conn, &make_node(uid, ep, None), &att)
+                .expect_err("malformed or mismatched attestation must fail")
+                .to_string();
+            assert!(err.contains("APPROVAL_ATTESTATION_REQUIRED"), "{uid}: {err}");
+            assert!(get_node_by_uid(&conn, uid).unwrap().is_none());
+        }
+
+        // 4. Every real typed attestation persists exact `channel`, `reviewer_id`, and `signature`
+        //    with ZERO forged `'cortex_engine_verified'` / `'cortex_engine_seed'` rows!
+        let valid_cases = [
+            (
+                "H13-TTY",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::TtyPin {
+                    reviewer_id: "human_tty".into(),
+                    pin_nonce_hash: "11".repeat(32),
+                },
+                vec![("human_tty", "tty_pin_verified", "11".repeat(32))],
+            ),
+            (
+                "H13-SSH",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::SshSig {
+                    reviewer_id: "alice-sec".into(),
+                    signature: "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----".into(),
+                    namespace: "cortex-adr-v1".into(),
+                },
+                vec![(
+                    "alice-sec",
+                    "maintainer_sshsig",
+                    "-----BEGIN SSH SIGNATURE-----\nabc\n-----END SSH SIGNATURE-----".to_string(),
+                )],
+            ),
+            (
+                "H13-WA",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::WebAuthn {
+                    reviewer_id: "bob-key".into(),
+                    assertion_digest: "22".repeat(32),
+                },
+                vec![("bob-key", "webauthn_verified", "22".repeat(32))],
+            ),
+            (
+                "H13-RLY",
+                EpistemicStatus::HumanVerified,
+                ApprovalAttestation::RelayQuorum {
+                    event_id: "evt-quorum-77".into(),
+                    verified_signers: vec!["alice-sec".into(), "bob-arch".into()],
+                },
+                vec![
+                    ("alice-sec", "relay_quorum_verified", "relay_event:evt-quorum-77".to_string()),
+                    ("bob-arch", "relay_quorum_verified", "relay_event:evt-quorum-77".to_string()),
+                ],
+            ),
+            (
+                "H13-GEN",
+                EpistemicStatus::Constitutional,
+                ApprovalAttestation::ConstitutionGenesis {
+                    constitution_blake3: "33".repeat(32),
+                },
+                vec![("constitution_genesis", "constitution_seed", "33".repeat(32))],
+            ),
+        ];
+
+        for (uid, ep, att, expected) in valid_cases {
+            let rec = insert_node_attested(&conn, &make_node(uid, ep, None), &att)
+                .unwrap_or_else(|e| panic!("attested insert `{uid}` failed: {e}"));
+            assert_eq!(rec.epistemic_status, ep);
+            let rows = list_hitl_approvals_for_mutation(&conn, &format!("INSERT:{uid}")).unwrap();
+            assert_eq!(rows.len(), expected.len(), "row count for {uid}");
+            for (row, (exp_rev, exp_ch, exp_sig)) in rows.iter().zip(expected.iter()) {
+                assert_eq!(row.reviewer_id, *exp_rev);
+                assert_eq!(row.channel, *exp_ch);
+                assert_eq!(row.signature.as_deref(), Some(exp_sig.as_str()));
+            }
+        }
+
+        let forged_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM hitl_approvals WHERE reviewer_id IN ('cortex_engine_verified', 'cortex_engine_seed')",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(forged_count, 0, "no auto-forged hitl_approvals rows may exist");
     }
 }
