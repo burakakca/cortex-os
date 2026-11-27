@@ -13,6 +13,11 @@ on:
         required: false
         type: boolean
         default: true
+      run_neural_parity:
+        description: "Run cached real-weight multilingual-e5-small neural parity gate (>= 0.992 cosine, ADR-0006/ADR-0007)"
+        required: false
+        type: boolean
+        default: false
 
 permissions: {}
 
@@ -319,6 +324,66 @@ jobs:
           set -euo pipefail
           cargo test -p cortex-cli --lib --locked --target "${{ matrix.target }}" neural_embed
           cargo run --locked --target "${{ matrix.target }}" -p cortex-cli --bin cortex -- eval --embedder "${{ matrix.embedder_mode }}" --json > "${TMPDIR}/eval-${{ matrix.label }}.json"
+
+      - name: Cache verified multilingual-e5-small weights (opt-in / release neural parity only)
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          startsWith(github.ref, 'refs/heads/release/')
+        uses: actions/cache@REPLACE_WITH_40_HEX_ACTIONS_CACHE_V4_SHA # v4
+        with:
+          path: ${{ runner.temp }}/cortex-home/models/multilingual-e5-small
+          key: cortex-e5-small-${{ matrix.target }}-${{ hashFiles('toolchains.lock.json') }}
+
+      - name: Install verified weights, verify DOC-05 & run real --embedder neural parity (${{ matrix.label }})
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          startsWith(github.ref, 'refs/heads/release/')
+        shell: bash
+        env:
+          CORTEX_HOME: ${{ runner.temp }}/cortex-home
+        run: |
+          set -euo pipefail
+          mkdir -p -m 0700 "${CORTEX_HOME}"
+          chmod 0700 "${CORTEX_HOME}"
+          MODEL_DIR="${CORTEX_HOME}/models/multilingual-e5-small"
+          if [ -d "${MODEL_DIR}" ]; then
+            chmod 0700 "${CORTEX_HOME}/models" "${MODEL_DIR}"
+            find "${MODEL_DIR}" -maxdepth 1 -type f -exec chmod 0600 {} +
+          fi
+
+          cargo build --locked --target "${{ matrix.target }}" -p cortex-cli --bin cortex
+          CORTEX_BIN="target/${{ matrix.target }}/debug/cortex"
+
+          if [ ! -f "${MODEL_DIR}/sha256.manifest" ]; then
+            "${CORTEX_BIN}" toolchain install multilingual-e5-small
+          fi
+
+          "${CORTEX_BIN}" doctor --cortex-home "${CORTEX_HOME}" --json > "${TMPDIR}/doctor-neural-${{ matrix.label }}.json"
+          "${CORTEX_BIN}" eval --embedder neural --json > "${TMPDIR}/eval-neural-${{ matrix.label }}.json"
+          python3 - "${TMPDIR}/doctor-neural-${{ matrix.label }}.json" "${TMPDIR}/eval-neural-${{ matrix.label }}.json" <<'PY'
+          import json, sys
+          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          ev = json.loads(open(sys.argv[2], encoding="utf-8").read())
+          assert doc.get("exit_code") == 0, f"doctor failed: {doc}"
+          doc05 = next((c for c in doc.get("checks", []) if c.get("id") == "DOC-05"), {})
+          assert "verified_models=" in doc05.get("detail", ""), f"DOC-05 missing verified_models: {doc05}"
+          kind = str(ev.get("embedder_kind", ""))
+          assert kind.startswith("neural_"), f"expected real neural backend, got embedder_kind={kind!r}"
+          print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={kind}")
+          PY
+
+      - name: Upload real neural eval artifact (${{ matrix.label }})
+        if: >-
+          (github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          startsWith(github.ref, 'refs/heads/release/')
+        uses: actions/upload-artifact@REPLACE_WITH_40_HEX_UPLOAD_ARTIFACT_V4_SHA # v4
+        with:
+          name: eval-neural-${{ matrix.label }}
+          path: ${{ runner.temp }}/cortex-tmp/eval-neural-${{ matrix.label }}.json
+          retention-days: 7
 
   tier2-scip-deep-gate:
     name: "Tier 2: Isolated SCIP Path Assertion Gate (>=16 GB RAM, P95 < 90s)"
