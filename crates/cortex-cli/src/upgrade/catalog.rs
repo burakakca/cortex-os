@@ -1,5 +1,5 @@
 //! Canonical managed template catalog sourced directly from existing Cortex SSOT constants and
-//! harness renderers, plus embedded historical (`3.5.0`..`3.10.1`) template hashes and
+//! harness renderers, plus embedded historical (`3.5.0`..`3.11.0`) template hashes and
 //! explicit user-data boundary classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
@@ -26,7 +26,7 @@ pub use crate::upgrade::ci_workflow_template::CANONICAL_CORTEX_CI_YML;
 pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
-    HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES,
+    HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -121,6 +121,7 @@ fn render_v350_gemini_settings_json() -> String {
 }
 
 const HISTORICAL_VERSION_TABLES: &[(&str, &[(&str, &str)])] = &[
+    ("3.11.0", HISTORICAL_V3110_HASHES),
     ("3.10.1", HISTORICAL_V3101_HASHES),
     ("3.10.0", HISTORICAL_V3100_HASHES),
     ("3.9.1", HISTORICAL_V391_HASHES),
@@ -133,7 +134,7 @@ const HISTORICAL_VERSION_TABLES: &[(&str, &[(&str, &str)])] = &[
     ("3.5.0", HISTORICAL_V350_HASHES),
 ];
 
-/// Build the full historical template lookup table (`3.5.0`..`3.10.1`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`..`3.11.0`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
     let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_VERSION_TABLES
         .iter()
@@ -1053,5 +1054,30 @@ mod tests {
             "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda"
         );
         assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"));
+    }
+
+    #[test]
+    fn historical_v3110_templates_register_expected_records_and_match() {
+        let extra = BTreeMap::new();
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V3110_HASHES.len(), 9);
+
+        for (rel, sha) in HISTORICAL_V3110_HASHES {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == *rel && r.version == "3.11.0" && r.sha256 == *sha),
+                "historical_template_records missing v3.11.0 {rel} ({sha})"
+            );
+            let matched = match_historical_template(rel, sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed v3.11.0 {rel}"));
+            assert_eq!(matched.0, "3.11.0");
+        }
+
+        // Current CANONICAL_CORTEX_CI_YML must differ from its pre-edit v3.11.0 digest.
+        assert_ne!(
+            sha256_hex(CANONICAL_CORTEX_CI_YML.as_bytes()),
+            "3ff7fd8c42a9753b12a578b6791e6385bc371ae018d9e8bf3b885dbb860ef9c6"
+        );
     }
 }

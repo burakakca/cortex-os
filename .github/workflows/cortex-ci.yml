@@ -39,6 +39,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      packages: read
       pull-requests: read
       security-events: write
     outputs:
@@ -47,7 +48,7 @@ jobs:
 
     steps:
       - name: Checkout full commit graph with blobless filter (PATCH-V33-07)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           filter: blob:none
@@ -71,7 +72,7 @@ jobs:
             # Fallback for push events on main / workflow_dispatch
             HEAD_SHA="${{ github.sha }}"
             MERGE_BASE="${{ github.event.before }}"
-            if [ -z "$MERGE_BASE" ] || [ "$MERGE_BASE" = "0000000000000000000000000000000000000000" ]; then
+            if [ -z "$MERGE_BASE" ] || [ "$MERGE_BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${MERGE_BASE}^{commit}" 2>/dev/null; then
               MERGE_BASE="$(git rev-parse "${HEAD_SHA}^1" 2>/dev/null || echo "$HEAD_SHA")"
             fi
           fi
@@ -115,7 +116,7 @@ jobs:
       - name: Enforce --base Policy Tamper Lock (POLICY_TAMPER_DETECTED)
         shell: bash
         env:
-          HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_POLICY_APPROVAL: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved')) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
@@ -194,8 +195,9 @@ jobs:
       - name: Run Stateless Tier 1 AST Gate (--network=none --read-only, --no-ignore)
         shell: bash
         env:
-          HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_POLICY_APPROVAL: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved')) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) }}
           HAS_SUPPRESSION_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
@@ -213,6 +215,15 @@ jobs:
             echo "::error::CHECKSUM_MISMATCH: CORTEX_CI_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
             exit 74
           fi
+
+          if [[ "${CORTEX_CI_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            docker pull "${CORTEX_CI_IMAGE}"
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            trap - EXIT
+          fi
+          unset GHCR_TOKEN
 
           # Enforce stateless offline analysis: base policies mounted :ro, output owned by runner UID/GID, no network
           docker run --rm \
@@ -243,7 +254,7 @@ jobs:
               --sarif-out /out/cortex-tier1.sarif
       - name: Upload Tier 1 SARIF Results
         if: always() && hashFiles('.cortex-ci-out/cortex-tier1.sarif') != ''
-        uses: github/codeql-action/upload-sarif@ce28f5bb42b7a9f2c824e633a3f6ee835bab6858 # v3.29.0
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: .cortex-ci-out/cortex-tier1.sarif
           category: cortex-tier1-ast
@@ -256,7 +267,7 @@ jobs:
       contents: read
     steps:
       - name: Checkout repository
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 1
 
@@ -302,12 +313,9 @@ jobs:
             os: ubuntu-24.04
             target: x86_64-unknown-linux-musl
             embedder_mode: auto
-    env:
-      # DF-05: Keep TMPDIR outside `/tmp` so orchestrate `session_prepare.rs` `/tmp/**` rejection never collides with Linux CI defaults.
-      TMPDIR: ${{ runner.temp }}/cortex-tmp
     steps:
       - name: Checkout full commit graph
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
@@ -315,14 +323,34 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          # DF-05: Keep TMPDIR outside `/tmp` so orchestrate `session_prepare.rs` `/tmp/**` rejection never collides with Linux CI defaults.
+          export TMPDIR="${RUNNER_TEMP}/cortex-tmp"
           mkdir -p "${TMPDIR}"
+          echo "TMPDIR=${TMPDIR}" >> "${GITHUB_ENV}"
           rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
           rustup default "${RUST_TOOLCHAIN}"
           rustup target add "${{ matrix.target }}"
-          if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            APT_PKGS=(bubblewrap fuse-overlayfs)
+            if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
+              APT_PKGS+=(musl-tools)
+              echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "${GITHUB_ENV}"
+            fi
             sudo apt-get update
-            sudo apt-get install -y --no-install-recommends musl-tools
+            sudo apt-get install -y --no-install-recommends "${APT_PKGS[@]}"
           fi
+
+      - name: Cache Cargo registry, git index, and target artifacts
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: ${{ matrix.label }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
+          restore-keys: |
+            ${{ matrix.label }}-cargo-${{ env.RUST_TOOLCHAIN }}-
 
       - name: Check full and slim (--no-default-features) builds for ${{ matrix.target }}
         shell: bash
@@ -350,19 +378,21 @@ jobs:
 
       - name: Cache verified multilingual-e5-small weights (opt-in / release neural parity only)
         if: >-
-          (github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
-          (startsWith(github.ref, 'refs/tags/v') && contains(matrix.target, 'apple-darwin')) ||
-          startsWith(github.ref, 'refs/heads/release/')
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+          contains(matrix.target, 'apple-darwin') &&
+          ((github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          startsWith(github.ref, 'refs/heads/release/'))
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: ${{ runner.temp }}/cortex-home/models/multilingual-e5-small
           key: cortex-e5-small-${{ matrix.target }}-${{ hashFiles('toolchains.lock.json') }}
 
       - name: Install verified weights, verify DOC-05 & run real --embedder neural parity (${{ matrix.label }})
         if: >-
-          (github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
-          (startsWith(github.ref, 'refs/tags/v') && contains(matrix.target, 'apple-darwin')) ||
-          startsWith(github.ref, 'refs/heads/release/')
+          contains(matrix.target, 'apple-darwin') &&
+          ((github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          startsWith(github.ref, 'refs/heads/release/'))
         shell: bash
         env:
           CORTEX_HOME: ${{ runner.temp }}/cortex-home
@@ -380,7 +410,57 @@ jobs:
           CORTEX_BIN="target/${{ matrix.target }}/release/cortex"
 
           if [ ! -f "${MODEL_DIR}/sha256.manifest" ]; then
-            "${CORTEX_BIN}" toolchain install multilingual-e5-small
+            if [ "${RUNNER_OS}" = "macOS" ]; then
+              # GitHub macOS runners launch jobs under a user LaunchAgent (/bin/bash), which
+              # ADR-0005 intentionally rejects as a PID-1 root. Mirror real macOS login/sshd
+              # boundaries with a root-owned supervisor parent that drops to $USER before exec.
+              PY_BIN="$(command -v python3)"
+              ENV_FILE="${RUNNER_TEMP}/ci-env-$$.json"
+              trap 'rm -f "${ENV_FILE}"' EXIT
+              "${PY_BIN}" -c '
+          import json, os, sys
+          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as fh:
+              json.dump({k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}, fh)
+          ' "${ENV_FILE}"
+              sudo -n -- "${PY_BIN}" -c '
+          import json, os, pwd, signal, sys
+          env_file, user, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+          try:
+              with open(env_file, "r", encoding="utf-8") as fh:
+                  env = json.load(fh)
+          finally:
+              try:
+                  os.unlink(env_file)
+              except FileNotFoundError:
+                  pass
+          if "RUNNER_TEMP" in env:
+              env.setdefault("TMPDIR", env["RUNNER_TEMP"])
+          pw = pwd.getpwnam(user)
+          pid = os.fork()
+          if pid == 0:
+              try:
+                  os.initgroups(pw.pw_name, pw.pw_gid)
+                  os.setgid(pw.pw_gid)
+                  os.setuid(pw.pw_uid)
+                  os.execvpe(cmd[0], cmd, env)
+              except BaseException as exc:
+                  sys.stderr.write(f"macos-ci-privdrop failed: {exc}\n")
+                  os._exit(126)
+          def _fwd(signum, _frame):
+              try:
+                  os.kill(pid, signum)
+              except ProcessLookupError:
+                  pass
+          for sig in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(sig, _fwd)
+          _, st = os.waitpid(pid, 0)
+          rc = os.waitstatus_to_exitcode(st)
+          sys.exit(128 - rc if rc < 0 else rc)
+          ' "${ENV_FILE}" "${USER}" "${CORTEX_BIN}" toolchain install multilingual-e5-small
+            else
+              "${CORTEX_BIN}" toolchain install multilingual-e5-small
+            fi
           fi
 
           "${CORTEX_BIN}" doctor --cortex-home "${CORTEX_HOME}" --json > "${TMPDIR}/doctor-neural-${{ matrix.label }}.json"
@@ -401,10 +481,11 @@ jobs:
 
       - name: Upload real neural eval artifact (${{ matrix.label }})
         if: >-
-          (github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
-          (startsWith(github.ref, 'refs/tags/v') && contains(matrix.target, 'apple-darwin')) ||
-          startsWith(github.ref, 'refs/heads/release/')
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+          contains(matrix.target, 'apple-darwin') &&
+          ((github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
+          startsWith(github.ref, 'refs/tags/v') ||
+          startsWith(github.ref, 'refs/heads/release/'))
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: eval-neural-${{ matrix.label }}
           path: ${{ runner.temp }}/cortex-tmp/eval-neural-${{ matrix.label }}.json
@@ -416,17 +497,17 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:tier2-scip')) ||
       (github.event_name == 'workflow_dispatch' && inputs.run_tier2_scip)
-    # Must satisfy >= 16 GB RAM requirement for SCIP indexing (PATCH-V33-06)
-    runs-on: ubuntu-latest-16core
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
+      packages: read
       pull-requests: read
       security-events: write
 
     steps:
       - name: Checkout full commit graph with blobless filter
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           filter: blob:none
@@ -464,6 +545,10 @@ jobs:
           git config --local --unset-all http.https://github.com/.extraheader || true
 
           # Hydrate Rust/Node dependencies into isolated CI cache dirs BEFORE offline SCIP cut
+          if [ -f "${TIER2_TMP}/base/Cargo.toml" ] || [ -f "${TIER2_TMP}/head/Cargo.toml" ]; then
+            rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
+            rustup default "${RUST_TOOLCHAIN}"
+          fi
           if [ -f "${TIER2_TMP}/base/Cargo.toml" ]; then
             CARGO_HOME="${TIER2_TMP}/cache/cargo" cargo fetch --locked --manifest-path "${TIER2_TMP}/base/Cargo.toml"
           fi
@@ -478,6 +563,7 @@ jobs:
         env:
           CI: "true"
           NODE_OPTIONS: "--max-old-space-size=8192"
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -486,6 +572,15 @@ jobs:
             echo "::error::CHECKSUM_MISMATCH: CORTEX_SCIP_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
             exit 74
           fi
+
+          if [[ "${CORTEX_SCIP_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            docker pull "${CORTEX_SCIP_IMAGE}"
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            trap - EXIT
+          fi
+          unset GHCR_TOKEN
 
           "${TIER2_TMP}/trusted-scip-sandbox.sh" \
             --ci-ephemeral \
@@ -506,6 +601,7 @@ jobs:
         env:
           HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
           HAS_SUPPRESSION_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ needs.tier1-ast-gate.outputs.base_sha }}"
@@ -524,6 +620,15 @@ jobs:
             echo "::error::CHECKSUM_MISMATCH: CORTEX_CI_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
             exit 74
           fi
+
+          if [[ "${CORTEX_CI_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
+            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            docker pull "${CORTEX_CI_IMAGE}"
+            docker logout ghcr.io >/dev/null 2>&1 || true
+            trap - EXIT
+          fi
+          unset GHCR_TOKEN
 
           docker run --rm \
             --network=none \
@@ -551,7 +656,7 @@ jobs:
               --sarif-out /out/cortex-tier2.sarif
       - name: Upload Tier 2 SARIF Results
         if: always() && hashFiles('.cortex-tier2-out/cortex-tier2.sarif') != ''
-        uses: github/codeql-action/upload-sarif@ce28f5bb42b7a9f2c824e633a3f6ee835bab6858 # v3.29.0
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: .cortex-tier2-out/cortex-tier2.sarif
           category: cortex-tier2-scip

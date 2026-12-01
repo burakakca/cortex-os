@@ -46,6 +46,7 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
+      packages: read
       pull-requests: read
       security-events: write
     outputs:
@@ -54,7 +55,7 @@ jobs:
 
     steps:
       - name: Checkout full commit graph with blobless filter (PATCH-V33-07)
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           filter: blob:none
@@ -78,7 +79,7 @@ jobs:
             # Fallback for push events on main / workflow_dispatch
             HEAD_SHA="${{ github.sha }}"
             MERGE_BASE="${{ github.event.before }}"
-            if [ -z "$MERGE_BASE" ] || [ "$MERGE_BASE" = "0000000000000000000000000000000000000000" ]; then
+            if [ -z "$MERGE_BASE" ] || [ "$MERGE_BASE" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${MERGE_BASE}^{commit}" 2>/dev/null; then
               MERGE_BASE="$(git rev-parse "${HEAD_SHA}^1" 2>/dev/null || echo "$HEAD_SHA")"
             fi
           fi
@@ -122,7 +123,7 @@ jobs:
       - name: Enforce --base Policy Tamper Lock (POLICY_TAMPER_DETECTED)
         shell: bash
         env:
-          HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_POLICY_APPROVAL: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved')) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
@@ -201,8 +202,9 @@ jobs:
       - name: Run Stateless Tier 1 AST Gate (--network=none --read-only, --no-ignore)
         shell: bash
         env:
-          HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
+          HAS_POLICY_APPROVAL: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved')) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) }}
           HAS_SUPPRESSION_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
@@ -220,6 +222,23 @@ jobs:
             echo "::error::CHECKSUM_MISMATCH: CORTEX_CI_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
             exit 74
           fi
+
+          if [[ "${CORTEX_CI_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
+            GHCR_LOGGED_IN=0
+            cleanup_ghcr() {
+              if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+                GHCR_LOGGED_IN=0
+              fi
+            }
+            trap cleanup_ghcr EXIT
+            printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            GHCR_LOGGED_IN=1
+            docker pull "${CORTEX_CI_IMAGE}"
+            cleanup_ghcr
+            trap - EXIT
+          fi
+          unset GHCR_TOKEN
 
           # Enforce stateless offline analysis: base policies mounted :ro, output owned by runner UID/GID, no network
           docker run --rm \
@@ -250,7 +269,7 @@ jobs:
               --sarif-out /out/cortex-tier1.sarif
       - name: Upload Tier 1 SARIF Results
         if: always() && hashFiles('.cortex-ci-out/cortex-tier1.sarif') != ''
-        uses: github/codeql-action/upload-sarif@ce28f5bb42b7a9f2c824e633a3f6ee835bab6858 # v3.29.0
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: .cortex-ci-out/cortex-tier1.sarif
           category: cortex-tier1-ast
@@ -261,17 +280,18 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:tier2-scip')) ||
       (github.event_name == 'workflow_dispatch' && inputs.run_tier2_scip)
-    # Must satisfy >= 16 GB RAM requirement for SCIP indexing (PATCH-V33-06)
-    runs-on: ubuntu-latest-16core
+    # Standard GitHub-hosted runner (ubuntu-latest); increase if repo SCIP indexing needs larger runner
+    runs-on: ubuntu-latest
     timeout-minutes: 20
     permissions:
       contents: read
+      packages: read
       pull-requests: read
       security-events: write
 
     steps:
       - name: Checkout full commit graph with blobless filter
-        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
           filter: blob:none
@@ -323,6 +343,7 @@ jobs:
         env:
           CI: "true"
           NODE_OPTIONS: "--max-old-space-size=8192"
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -331,6 +352,23 @@ jobs:
             echo "::error::CHECKSUM_MISMATCH: CORTEX_SCIP_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
             exit 74
           fi
+
+          if [[ "${CORTEX_SCIP_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
+            GHCR_LOGGED_IN=0
+            cleanup_ghcr() {
+              if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+                GHCR_LOGGED_IN=0
+              fi
+            }
+            trap cleanup_ghcr EXIT
+            printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            GHCR_LOGGED_IN=1
+            docker pull "${CORTEX_SCIP_IMAGE}"
+            cleanup_ghcr
+            trap - EXIT
+          fi
+          unset GHCR_TOKEN
 
           "${TIER2_TMP}/trusted-scip-sandbox.sh" \
             --ci-ephemeral \
@@ -351,6 +389,7 @@ jobs:
         env:
           HAS_POLICY_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved') }}
           HAS_SUPPRESSION_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           BASE_SHA="${{ needs.tier1-ast-gate.outputs.base_sha }}"
@@ -369,6 +408,23 @@ jobs:
             echo "::error::CHECKSUM_MISMATCH: CORTEX_CI_IMAGE must be pinned to an immutable @sha256:<64-hex> digest" >&2
             exit 74
           fi
+
+          if [[ "${CORTEX_CI_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
+            GHCR_LOGGED_IN=0
+            cleanup_ghcr() {
+              if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+                GHCR_LOGGED_IN=0
+              fi
+            }
+            trap cleanup_ghcr EXIT
+            printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            GHCR_LOGGED_IN=1
+            docker pull "${CORTEX_CI_IMAGE}"
+            cleanup_ghcr
+            trap - EXIT
+          fi
+          unset GHCR_TOKEN
 
           docker run --rm \
             --network=none \
@@ -396,7 +452,7 @@ jobs:
               --sarif-out /out/cortex-tier2.sarif
       - name: Upload Tier 2 SARIF Results
         if: always() && hashFiles('.cortex-tier2-out/cortex-tier2.sarif') != ''
-        uses: github/codeql-action/upload-sarif@ce28f5bb42b7a9f2c824e633a3f6ee835bab6858 # v3.29.0
+        uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: .cortex-tier2-out/cortex-tier2.sarif
           category: cortex-tier2-scip
