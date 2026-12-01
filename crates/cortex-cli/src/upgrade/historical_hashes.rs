@@ -703,3 +703,53 @@ pub const HISTORICAL_V3110_HASHES: &[(&str, &str)] = &[
         "64adef2706ed8e86931ff8092edb6127b7e310844c22f84a09e26e53b83d5000",
     ),
 ];
+
+/// Static SHA-256 table of verbatim `v3.11.2` shipped progressive-disclosure skill templates
+/// (`cortex-diagnostics/SKILL.md` and `cortex-workflow/SKILL.md` across all 5 skill-bundle
+/// harnesses, pre-Track 1/Track 2 SCIP troubleshooting and egress-sensitivity updates) so
+/// `v3.11.2 -> current` `cortex upgrade` / `DOC-10` classifies unmodified workspaces cleanly as
+/// `SAFE_TEMPLATE_UPDATE` (`0 CONFLICT_NEEDS_MERGE`).
+pub const HISTORICAL_V3112_HASHES: &[(&str, &str)] = &[
+    // v3.11.2 `cortex-diagnostics/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+        "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700",
+    ),
+    (
+        ".claude/skills/cortex-diagnostics/SKILL.md",
+        "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700",
+    ),
+    (
+        ".cursor/skills/cortex-diagnostics/SKILL.md",
+        "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700",
+    ),
+    (
+        ".opencode/skills/cortex-diagnostics/SKILL.md",
+        "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700",
+    ),
+    (
+        ".pi/skills/cortex-diagnostics/SKILL.md",
+        "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700",
+    ),
+    // v3.11.2 `cortex-workflow/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce",
+    ),
+    (
+        ".claude/skills/cortex-workflow/SKILL.md",
+        "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce",
+    ),
+    (
+        ".cursor/skills/cortex-workflow/SKILL.md",
+        "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce",
+    ),
+    (
+        ".opencode/skills/cortex-workflow/SKILL.md",
+        "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce",
+    ),
+    (
+        ".pi/skills/cortex-workflow/SKILL.md",
+        "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce",
+    ),
+];

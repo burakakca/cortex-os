@@ -134,32 +134,63 @@ pub enum ScipSubcommand {
 
 #[derive(Debug, Clone, Default, Args)]
 pub struct ScipCommonOpts {
+    /// Target workspace directory (defaults to current working directory).
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    /// Override `cortex serve` UDS socket path.
     #[arg(long)]
     pub socket: Option<PathBuf>,
+    /// Run the OS SCIP sandbox directly in-process instead of routing via `cortex serve`.
     #[arg(long)]
     pub direct: bool,
+    /// Override target `cortex_code.sqlite` path for local `--direct` or `ingest` runs.
     #[arg(long = "code-db")]
     pub code_db: Option<PathBuf>,
+    /// Override `$CORTEX_HOME` directory for local DB, cache, socket, and sandbox assets.
     #[arg(long = "cortex-home")]
     pub cortex_home: Option<PathBuf>,
+    /// Override macOS Seatbelt sandbox profile path (`--direct` mode only).
     #[arg(long)]
     pub profile: Option<PathBuf>,
+    /// Override Linux `bwrap` sandbox wrapper script path (`--direct` mode only).
     #[arg(long = "linux-sandbox-script")]
     pub linux_sandbox_script: Option<PathBuf>,
+    /// Run a custom indexer command inside the SCIP sandbox (human sessions only).
     #[arg(long)]
     pub cmd: Option<String>,
+    /// Relative or workspace-contained `.scip` / `.json` file to ingest directly.
     #[arg(long = "scip-file")]
     pub scip_file: Option<PathBuf>,
+    /// Bypass the 10-second singleflight debounce window and force re-indexing.
     #[arg(long)]
     pub force: bool,
+    /// Allow ephemeral CI-only container fallback when `CI=true` and `--offline` are set.
     #[arg(long = "ci-ephemeral")]
     pub ci_ephemeral: bool,
+    /// Enforce offline indexer mode (required with `--ci-ephemeral`).
     #[arg(long)]
     pub offline: bool,
+    /// Tighten ingested SCIP symbol sensitivity (`local-only|shareable|public`; never loosens repo ceiling).
+    #[arg(long = "sensitivity", value_name = "LEVEL")]
+    pub sensitivity: Option<String>,
+    /// Subprocess timeout in seconds for SCIP indexing (1..=1800, default 180).
+    #[arg(long = "timeout", value_name = "SECS")]
+    pub timeout_secs: Option<u64>,
+    /// Emit structured JSON output to stdout (including on errors).
     #[arg(long)]
     pub json: bool,
+}
+
+/// Parse a CLI or IPC SCIP sensitivity argument (`local-only|local_only|shareable|public`).
+pub fn parse_scip_sensitivity_arg(raw: &str) -> Result<cortex_core::Sensitivity, String> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "local-only" | "local_only" => Ok(cortex_core::Sensitivity::LocalOnly),
+        "shareable" => Ok(cortex_core::Sensitivity::Shareable),
+        "public" => Ok(cortex_core::Sensitivity::Public),
+        other => Err(format!(
+            "invalid --sensitivity '{other}': expected one of local-only, local_only, shareable, public"
+        )),
+    }
 }
 
 #[derive(Debug, Clone, Args)]

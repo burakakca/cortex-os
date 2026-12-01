@@ -1,5 +1,5 @@
 //! Canonical managed template catalog sourced directly from existing Cortex SSOT constants and
-//! harness renderers, plus embedded historical (`3.5.0`..`3.11.0`) template hashes and
+//! harness renderers, plus embedded historical (`3.5.0`..`3.11.2`) template hashes and
 //! explicit user-data boundary classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
@@ -27,6 +27,7 @@ pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
     HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
+    HISTORICAL_V3112_HASHES,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -121,6 +122,7 @@ fn render_v350_gemini_settings_json() -> String {
 }
 
 const HISTORICAL_VERSION_TABLES: &[(&str, &[(&str, &str)])] = &[
+    ("3.11.2", HISTORICAL_V3112_HASHES),
     ("3.11.0", HISTORICAL_V3110_HASHES),
     ("3.10.1", HISTORICAL_V3101_HASHES),
     ("3.10.0", HISTORICAL_V3100_HASHES),
@@ -1079,5 +1081,57 @@ mod tests {
             sha256_hex(CANONICAL_CORTEX_CI_YML.as_bytes()),
             "3ff7fd8c42a9753b12a578b6791e6385bc371ae018d9e8bf3b885dbb860ef9c6"
         );
+    }
+
+    #[test]
+    fn historical_v3112_skill_templates_classify_as_safe_template_update() {
+        use crate::harnesses::skills_templates::SKILL_CORTEX_WORKFLOW_MD;
+
+        let extra = BTreeMap::new();
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V3112_HASHES.len(), 10);
+
+        for (rel, sha) in HISTORICAL_V3112_HASHES {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == *rel && r.version == "3.11.2" && r.sha256 == *sha),
+                "historical_template_records missing v3.11.2 {rel} ({sha})"
+            );
+            let matched = match_historical_template(rel, sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed v3.11.2 {rel}"));
+            assert_eq!(matched.0, "3.11.2");
+        }
+
+        // Updated skills must differ from verbatim v3.11.2 digests so `cortex upgrade` triggers SAFE_TEMPLATE_UPDATE.
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_DIAGNOSTICS_MD.as_bytes()),
+            "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700"
+        );
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_WORKFLOW_MD.as_bytes()),
+            "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce"
+        );
+        for tok in [
+            "BUILD_HASH_MISMATCH",
+            "cortex mcp-stdio",
+            "--timeout",
+            "CARGO_NET_OFFLINE=true",
+            "mise/shims",
+            "rustup component add rust-analyzer",
+            "scip_sensitivity",
+            "DOC-13",
+        ] {
+            assert!(
+                SKILL_CORTEX_DIAGNOSTICS_MD.contains(tok),
+                "SKILL_CORTEX_DIAGNOSTICS_MD missing token `{tok}`"
+            );
+        }
+        for tok in ["scip_sensitivity", "local_only", "strictly_local", "180s"] {
+            assert!(
+                SKILL_CORTEX_WORKFLOW_MD.contains(tok),
+                "SKILL_CORTEX_WORKFLOW_MD missing token `{tok}`"
+            );
+        }
     }
 }

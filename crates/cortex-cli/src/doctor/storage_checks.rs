@@ -3,7 +3,7 @@
 
 #![forbid(unsafe_code)]
 
-use crate::doctor::env_checks::find_binary_in_absolute_path;
+use crate::doctor::env_checks::find_binary_in_sanitized_path;
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::model_install::load_model_lockfile_nofollow;
@@ -532,7 +532,7 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     match detect_project_marker(&opts.workspace) {
         Some(marker) => {
             let bin = marker.indexer_binary();
-            if find_binary_in_absolute_path(bin).is_some() {
+            if find_binary_in_sanitized_path(bin, &opts.workspace).is_some() {
                 doc05_parts.push(format!("scip_indexer={bin}:present"));
             } else {
                 doc05_parts.push(format!(

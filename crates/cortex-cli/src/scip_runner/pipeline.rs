@@ -5,7 +5,7 @@
 use super::assets::verify_scip_regular_file_within_root;
 use super::coordinator::{FlightResolution, WorkspaceScipCoordinator, resolve_git_head_sha};
 use super::dirs::{CanonicalScipDirs, compute_workspace_lockfile_digest};
-use super::exec::{SandboxExecParams, execute_platform_sandboxed_scip};
+use super::exec::{SandboxExecParams, execute_platform_sandboxed_scip_with_shutdown};
 use super::process::{enforce_ci_ephemeral_gate, recommended_node_options};
 use super::worktree::sync_dir_nofollow;
 use crate::exit_codes::EXIT_OK;
@@ -18,6 +18,8 @@ use cortex_core::{
 use std::fs;
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 pub struct ScipPipelineContext<'a> {
@@ -34,6 +36,7 @@ pub struct ScipPipelineContext<'a> {
     pub now_iso: &'a str,
     pub ci_env_is_true: bool,
     pub timeout: Duration,
+    pub shutdown_flag: Option<Arc<AtomicBool>>,
 }
 
 /// Execute the full `AC-04.2` SCIP broker pipeline.
@@ -48,9 +51,10 @@ pub fn run_full_scip_pipeline(
         )
     })?;
 
-    let (mut resp, resolution) = ctx.coordinator.execute_or_coalesce(
+    let (mut resp, resolution) = ctx.coordinator.execute_or_coalesce_with_shutdown(
         &canon_workspace,
         req.force,
+        ctx.shutdown_flag.as_deref(),
         |r| r.exit_code == EXIT_OK,
         || execute_scip_leader(ctx, &canon_workspace, req),
     )?;
@@ -80,6 +84,7 @@ fn execute_scip_leader(
         return Ok(RunScipResponse {
             status: "sandbox_unavailable".to_string(),
             exit_code: code.code(),
+            timed_out: false,
             deduplicated_singleflight: false,
             debounced_cached: false,
             ingested_symbols: 0,
@@ -132,6 +137,7 @@ fn execute_scip_leader(
         return Ok(RunScipResponse {
             status: "ok".to_string(),
             exit_code: EXIT_OK,
+            timed_out: false,
             deduplicated_singleflight: false,
             debounced_cached: false,
             ingested_symbols: summary.symbols_upserted,
@@ -170,16 +176,19 @@ fn execute_scip_leader(
     .map_err(|e| format!("shadow worktree staging failed: {e}"))?;
     let _ = record_cached_lockfiles_digest(&cache_paths.ws_cache_dir, &lock_digest);
 
-    let outcome = execute_platform_sandboxed_scip(&SandboxExecParams {
-        dirs: dirs.clone(),
-        seatbelt_profile_path: ctx.seatbelt_profile_path.to_path_buf(),
-        linux_sandbox_script_path: ctx.linux_sandbox_script_path.to_path_buf(),
-        custom_cmd: req.custom_cmd.clone(),
-        offline: req.offline,
-        ci_ephemeral: req.ci_ephemeral,
-        ci_env_is_true: ctx.ci_env_is_true,
-        timeout: ctx.timeout,
-    });
+    let outcome = execute_platform_sandboxed_scip_with_shutdown(
+        &SandboxExecParams {
+            dirs: dirs.clone(),
+            seatbelt_profile_path: ctx.seatbelt_profile_path.to_path_buf(),
+            linux_sandbox_script_path: ctx.linux_sandbox_script_path.to_path_buf(),
+            custom_cmd: req.custom_cmd.clone(),
+            offline: req.offline,
+            ci_ephemeral: req.ci_ephemeral,
+            ci_env_is_true: ctx.ci_env_is_true,
+            timeout: ctx.timeout,
+        },
+        ctx.shutdown_flag.as_deref(),
+    );
 
     if outcome.exit_code != EXIT_OK {
         dirs.cleanup_ephemeral_tmp();
@@ -191,8 +200,14 @@ fn execute_scip_leader(
             outcome.stderr.trim().to_string()
         };
         return Ok(RunScipResponse {
-            status: "sandbox_failed".to_string(),
+            status: if outcome.timed_out {
+                "timed_out"
+            } else {
+                "sandbox_failed"
+            }
+            .to_string(),
             exit_code: outcome.exit_code,
+            timed_out: outcome.timed_out,
             deduplicated_singleflight: false,
             debounced_cached: false,
             ingested_symbols: 0,
@@ -234,12 +249,14 @@ fn execute_scip_leader(
                     return Err(format!("PermissionDenied: {e}"));
                 }
             };
-            let ingest_res = ctx.engine.ingest_scip_file_for_namespace(
+            let prune_absent_files = req.custom_cmd.is_none();
+            let ingest_res = ctx.engine.ingest_scip_file_for_namespace_with_prune(
                 ctx.namespace,
                 ctx.sensitivity,
                 &verified_out,
                 &commit_sha,
                 ctx.now_iso,
+                prune_absent_files,
             );
             dirs.cleanup_ephemeral_tmp();
             let summary = ingest_res.map_err(|e| format!("SCIP output ingestion rejected: {e}"))?;
@@ -252,6 +269,7 @@ fn execute_scip_leader(
     Ok(RunScipResponse {
         status: "ok".to_string(),
         exit_code: EXIT_OK,
+        timed_out: false,
         deduplicated_singleflight: false,
         debounced_cached: false,
         ingested_symbols,

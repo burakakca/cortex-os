@@ -27,7 +27,7 @@ External OSS contributors can fork, build, test, and pass PR governance gates wi
 ### 2.1 Pinned Toolchains & OSS Contributor Workspace
 
 ```bash
-# 1. Activate pinned toolchains (Rust 1.100.0, Node 26.13.1, pnpm 10.26.0, Python 3.15.2, Go 1.27.4)
+# 1. Activate pinned toolchains (Rust 1.100.0 + rustfmt/clippy/rust-analyzer via rust-toolchain.toml, Node 26.13.1, pnpm 10.26.0, Python 3.15.2, Go 1.27.4)
 mise install
 
 # 2. Run the full workspace test suite and lint checks
@@ -40,6 +40,8 @@ cortex bootstrap --target <harness> --oss-contributor
 ```
 
 `--oss-contributor` applies to `cortex init` (alias for `--contributor`) and `cortex bootstrap` — never `cortex hook-*` subcommands — and activates the zero-download `DeterministicEmbedder` fallback (`offline_smoke` eval profile, passive U-Gate closed) plus `Stateless Read-Only` context fallback.
+
+**Contributor Dogfooding Hygiene:** When testing local builds of `cortex` while dogfooding CORTEX-OS in this repository, isolate dev state with `--cortex-home /tmp/cortex-dev` (e.g., `./target/debug/cortex scip index --direct --offline --cortex-home /tmp/cortex-dev`) so local runs never touch your live `~/.cortex` database or daemon socket. After reinstalling the canonical binary (`cargo install --path crates/cortex-cli --locked --force`), run `cortex service restart` in `/dev/tty` **and** reload long-lived IDE MCP servers (`cortex mcp-stdio`) to avoid `EXIT 76` `BUILD_HASH_MISMATCH`; after updating embedded skill/rule templates, sync on-disk Tier-1 managed files via `/dev/tty` `cortex upgrade --dry-run --restart-service` followed by `cortex upgrade --restart-service`.
 
 ### 2.2 Required Pre-PR Gates & Local CI Tasks (`mise.toml`)
 

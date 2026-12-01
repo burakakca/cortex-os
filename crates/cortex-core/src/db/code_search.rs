@@ -98,9 +98,11 @@ END;
 /// Threshold above which `search_code_symbols` strictly avoids `LIKE '%tok%'` fallback scans.
 const SMALL_REPO_LIKE_FALLBACK_MAX_ROWS: i64 = 5_000;
 
-/// Provision `scip_symbols_fts` + triggers and backfill existing `scip_symbols` rows if needed.
+/// Provision `scip_symbols_fts` + triggers, additive `(namespace, symbol)` lookup index,
+/// and backfill existing `scip_symbols` rows if needed.
 pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
+    conn.execute_batch(crate::db::code_migrations::SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
     let has_symbols: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM scip_symbols LIMIT 1)",
         [],
@@ -295,11 +297,93 @@ fn collect_outgoing_rels(
         .collect()
 }
 
+struct CodeSearchCtx<'a> {
+    namespace: &'a str,
+    effective_egress: &'a str,
+    limit: usize,
+}
+
+fn collect_code_symbol_rows(
+    stmt: &mut rusqlite::Statement<'_>,
+    rel_stmt: &mut rusqlite::Statement<'_>,
+    query_tokens: &[String],
+    use_fts_prefix: bool,
+    ctx: &CodeSearchCtx<'_>,
+    seen: &mut HashSet<(String, String)>,
+    hits: &mut Vec<CodeContextSymbolHit>,
+) -> rusqlite::Result<()> {
+    for tok in query_tokens {
+        if hits.len() >= ctx.limit {
+            break;
+        }
+        let fetch_cap = ((ctx.limit - hits.len()) + seen.len()) as i64;
+        let rows: Vec<(String, String, String, String, Option<String>)> = if use_fts_prefix {
+            let Some(fts_expr) = build_fts5_prefix_expr(tok) else {
+                continue;
+            };
+            stmt.query_map(
+                params![fts_expr, ctx.namespace, ctx.effective_egress, fetch_cap],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        } else {
+            let pattern = format!("%{tok}%");
+            stmt.query_map(
+                params![ctx.namespace, ctx.effective_egress, pattern, fetch_cap],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                    ))
+                },
+            )?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+
+        for (file_path, symbol, kind, display_name, doc_summary) in rows {
+            if !seen.insert((file_path.clone(), symbol.clone())) {
+                continue;
+            }
+            let rels = collect_outgoing_rels(
+                rel_stmt,
+                ctx.namespace,
+                &file_path,
+                &symbol,
+                ctx.effective_egress,
+            )?;
+            hits.push(CodeContextSymbolHit {
+                file_path,
+                symbol,
+                kind,
+                display_name,
+                doc_summary,
+                outgoing_relations: rels,
+            });
+            if hits.len() >= ctx.limit {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Fast (`<= 15 ms` sub-budget) namespace- & egress-isolated SCIP symbol + 1-hop relationship lookup
 /// on `cortex_code.sqlite` (`#11`).
 ///
-/// Uses `scip_symbols_fts` (`FTS5 unicode61`) joined with `scip_symbols` first so `1M`-symbol
-/// repositories avoid full-table `LIKE '%tok%'` scans while strictly enforcing
+/// Uses `scip_symbols_fts` (`FTS5 unicode61`) joined with `scip_symbols` first — preferring
+/// non-reference, non-local definitions ranked by `bm25(scip_symbols_fts)` with an unfiltered
+/// BM25 fallback only when zero definitions match — while strictly enforcing
 /// `s.namespace = ? AND (? = 'strictly_local' OR s.sensitivity != 'local_only')`.
 pub fn search_code_symbols(
     conn: &Connection,
@@ -319,6 +403,11 @@ pub fn search_code_symbols(
     }
 
     let effective_egress = normalize_retrieval_egress(egress_mode);
+    let ctx = CodeSearchCtx {
+        namespace,
+        effective_egress,
+        limit,
+    };
     let mut seen: HashSet<(String, String)> = HashSet::with_capacity(limit);
     let mut hits: Vec<CodeContextSymbolHit> = Vec::with_capacity(limit);
 
@@ -343,62 +432,48 @@ pub fn search_code_symbols(
     )?;
 
     if has_fts {
-        let mut fts_stmt = conn.prepare(
+        let mut fts_defs_stmt = conn.prepare(
             "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
              FROM scip_symbols_fts f
              JOIN scip_symbols s ON s.rowid = f.rowid
              WHERE f.scip_symbols_fts MATCH ?1
                AND s.namespace = ?2
                AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-             ORDER BY s.rowid ASC
+               AND s.kind != 'Reference'
+               AND s.symbol NOT LIKE 'local %'
+             ORDER BY bm25(scip_symbols_fts), s.rowid ASC
              LIMIT ?4",
         )?;
+        collect_code_symbol_rows(
+            &mut fts_defs_stmt,
+            &mut rel_stmt,
+            &tokens,
+            true,
+            &ctx,
+            &mut seen,
+            &mut hits,
+        )?;
 
-        for tok in &tokens {
-            if hits.len() >= limit {
-                break;
-            }
-            let Some(fts_expr) = build_fts5_prefix_expr(tok) else {
-                continue;
-            };
-            let fetch_cap = ((limit - hits.len()) + seen.len()) as i64;
-            let rows = fts_stmt.query_map(
-                params![fts_expr, namespace, effective_egress, fetch_cap],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                        r.get::<_, Option<String>>(4)?,
-                    ))
-                },
+        if hits.is_empty() {
+            let mut fts_all_stmt = conn.prepare(
+                "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
+                 FROM scip_symbols_fts f
+                 JOIN scip_symbols s ON s.rowid = f.rowid
+                 WHERE f.scip_symbols_fts MATCH ?1
+                   AND s.namespace = ?2
+                   AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
+                 ORDER BY bm25(scip_symbols_fts), s.rowid ASC
+                 LIMIT ?4",
             )?;
-
-            for row in rows {
-                let (file_path, symbol, kind, display_name, doc_summary) = row?;
-                if !seen.insert((file_path.clone(), symbol.clone())) {
-                    continue;
-                }
-                let rels = collect_outgoing_rels(
-                    &mut rel_stmt,
-                    namespace,
-                    &file_path,
-                    &symbol,
-                    effective_egress,
-                )?;
-                hits.push(CodeContextSymbolHit {
-                    file_path,
-                    symbol,
-                    kind,
-                    display_name,
-                    doc_summary,
-                    outgoing_relations: rels,
-                });
-                if hits.len() >= limit {
-                    break;
-                }
-            }
+            collect_code_symbol_rows(
+                &mut fts_all_stmt,
+                &mut rel_stmt,
+                &tokens,
+                true,
+                &ctx,
+                &mut seen,
+                &mut hits,
+            )?;
         }
     }
 
@@ -414,59 +489,46 @@ pub fn search_code_symbols(
         };
 
         if !exceeds_small_cap {
-            let mut sym_stmt = conn.prepare(
+            let mut sym_defs_stmt = conn.prepare(
                 "SELECT file_path, symbol, kind, display_name, doc_summary
                  FROM scip_symbols
                  WHERE namespace = ?1
                    AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+                   AND kind != 'Reference'
+                   AND symbol NOT LIKE 'local %'
                    AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                  ORDER BY rowid ASC
                  LIMIT ?4",
             )?;
+            collect_code_symbol_rows(
+                &mut sym_defs_stmt,
+                &mut rel_stmt,
+                &tokens,
+                false,
+                &ctx,
+                &mut seen,
+                &mut hits,
+            )?;
 
-            for tok in &tokens {
-                if hits.len() >= limit {
-                    break;
-                }
-                let pattern = format!("%{tok}%");
-                let fetch_cap = ((limit - hits.len()) + seen.len()) as i64;
-                let rows = sym_stmt.query_map(
-                    params![namespace, effective_egress, pattern, fetch_cap],
-                    |r| {
-                        Ok((
-                            r.get::<_, String>(0)?,
-                            r.get::<_, String>(1)?,
-                            r.get::<_, String>(2)?,
-                            r.get::<_, String>(3)?,
-                            r.get::<_, Option<String>>(4)?,
-                        ))
-                    },
+            if hits.is_empty() {
+                let mut sym_all_stmt = conn.prepare(
+                    "SELECT file_path, symbol, kind, display_name, doc_summary
+                     FROM scip_symbols
+                     WHERE namespace = ?1
+                       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+                       AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
+                     ORDER BY rowid ASC
+                     LIMIT ?4",
                 )?;
-
-                for row in rows {
-                    let (file_path, symbol, kind, display_name, doc_summary) = row?;
-                    if !seen.insert((file_path.clone(), symbol.clone())) {
-                        continue;
-                    }
-                    let rels = collect_outgoing_rels(
-                        &mut rel_stmt,
-                        namespace,
-                        &file_path,
-                        &symbol,
-                        effective_egress,
-                    )?;
-                    hits.push(CodeContextSymbolHit {
-                        file_path,
-                        symbol,
-                        kind,
-                        display_name,
-                        doc_summary,
-                        outgoing_relations: rels,
-                    });
-                    if hits.len() >= limit {
-                        break;
-                    }
-                }
+                collect_code_symbol_rows(
+                    &mut sym_all_stmt,
+                    &mut rel_stmt,
+                    &tokens,
+                    false,
+                    &ctx,
+                    &mut seen,
+                    &mut hits,
+                )?;
             }
         }
     }

@@ -65,9 +65,16 @@ pub fn validate_hello_frame_with_peer(
         hello.build_hash.as_bytes(),
         state.config.expected_build_hash.as_bytes(),
     ) {
+        let daemon_hash_prefix: String = state.config.expected_build_hash.chars().take(12).collect();
+        let client_hash_prefix: String = hello.build_hash.chars().take(12).collect();
         return Err((
             "BUILD_HASH_MISMATCH".to_string(),
-            "HELLO build_hash does not match daemon binary digest".to_string(),
+            format!(
+                "HELLO build_hash does not match daemon binary digest (daemon={}, daemon_hash={}.., client_hash={}..; run `cortex service restart`, reload IDE MCP servers, or pass an isolated `--socket`)",
+                crate::CORTEX_BUILD_VERSION,
+                daemon_hash_prefix,
+                client_hash_prefix,
+            ),
         ));
     }
 

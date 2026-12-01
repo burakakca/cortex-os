@@ -176,6 +176,12 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
         "--defaults",
     ]);
     assert!(pty_helper::run_with_pty_pin(&mut cal_cmd).status.success());
+    let (mut cal_const, _) =
+        cortex_core::Constitution::load_from_workspace(&repo_dir).expect("load calibrated constitution");
+    cal_const.scip_sensitivity = Some(Sensitivity::Shareable);
+    cal_const
+        .write_to_workspace_nofollow(&repo_dir)
+        .expect("opt calibrated repo into shareable SCIP");
     assert!(
         Command::new("git")
             .current_dir(&repo_dir)

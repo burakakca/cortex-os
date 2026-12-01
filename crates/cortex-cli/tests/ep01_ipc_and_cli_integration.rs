@@ -228,6 +228,19 @@ fn ac01_4_hello_gate_worktree_submodule_bola_egress_and_xml_escaping() {
     init_committed_git_repo(&main_repo);
     init_committed_git_repo(&foreign_repo);
 
+    // Opt `main_repo` (and linked worktree branched from HEAD) into `shareable` SCIP visibility
+    // under `cloud_llm` (`ADR-0013` §1).
+    let mut main_const = cortex_core::build_constitution_from_template(
+        cortex_core::PolicyTemplateKind::Balanced,
+        Some("ep01-main"),
+    );
+    main_const.scip_sensitivity = Some(Sensitivity::Shareable);
+    main_const
+        .write_to_workspace_nofollow(&main_repo)
+        .expect("write ep01 shareable constitution");
+    run_git(&main_repo, &["add", "_genesis/constitution.yaml"]);
+    run_git(&main_repo, &["commit", "-q", "-m", "chore: opt into shareable SCIP"]);
+
     // Create subdirectory inside main_repo and a real linked `git worktree`.
     let subdir = main_repo.join("packages").join("api");
     fs::create_dir_all(&subdir).expect("create subdir");
@@ -705,6 +718,14 @@ fn ac01_4_recall_context_uds_slo_p95_under_50ms_and_code_db_under_15ms() {
     let tmp = ScopedTempDir::new("slo-p95");
     let repo = tmp.path().join("perf-repo");
     init_committed_git_repo(&repo);
+    let mut perf_const = cortex_core::build_constitution_from_template(
+        cortex_core::PolicyTemplateKind::Balanced,
+        Some("ep01-perf"),
+    );
+    perf_const.scip_sensitivity = Some(Sensitivity::Shareable);
+    perf_const
+        .write_to_workspace_nofollow(&repo)
+        .expect("write perf shareable constitution");
     let (_canon_repo, tok_path, _tok) = ensure_ws_cap_token(&repo).expect("provision token");
     let ns = workspace_namespace_from_token_path(&tok_path).expect("ns");
 

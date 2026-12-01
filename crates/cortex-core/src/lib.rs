@@ -70,6 +70,7 @@ pub mod schema_v5;
 pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_ingest;
+pub(crate) mod scip_prune;
 pub mod sha256_verify;
 pub mod sp_proto;
 pub mod suppression_scan;
@@ -374,6 +375,10 @@ pub use scip_ingest::{
     ScipNeighborHit, ScipParsedDocument, ScipParsedIndex, ScipParsedOccurrence, ScipParsedSymbol,
     ScipProtoRelationship, decode_scip_index_protobuf, parse_scip_json_index,
     query_one_hop_neighbors_for_files,
+};
+pub use scip_prune::{
+    effective_repo_scip_ceiling, is_sensitive_scip_document_path,
+    resolve_effective_scip_sensitivity, truncate_doc_summary_utf8,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use scip_ingest::encode_scip_index_protobuf;
@@ -1180,6 +1185,28 @@ impl CortexEngine {
         commit_sha: &str,
         indexed_at: &str,
     ) -> Result<ScipIngestSummary, ScipIngestError> {
+        self.ingest_scip_file_for_namespace_with_prune(
+            namespace,
+            sensitivity,
+            scip_path,
+            commit_sha,
+            indexed_at,
+            false,
+        )
+    }
+
+    /// Read and ingest an `index.scip` or `.json` SCIP artifact via `O_RDONLY | O_NOFOLLOW`
+    /// scoped to `namespace` + `sensitivity`, optionally pruning absent files for full-snapshot
+    /// workspace indexes (`prune_absent_files = true`).
+    pub fn ingest_scip_file_for_namespace_with_prune(
+        &self,
+        namespace: &str,
+        sensitivity: Sensitivity,
+        path: &Path,
+        commit_sha: &str,
+        now_iso: &str,
+        prune_absent_files: bool,
+    ) -> Result<ScipIngestSummary, ScipIngestError> {
         let pool = self.code_pool.as_ref().ok_or_else(|| {
             ScipIngestError::Io(io::Error::new(
                 io::ErrorKind::NotConnected,
@@ -1187,13 +1214,14 @@ impl CortexEngine {
             ))
         })?;
         let conn = pool.acquire()?;
-        scip_ingest::ingest_scip_file_nofollow_for_namespace(
+        scip_prune::ingest_scip_file_nofollow_for_namespace_with_prune(
             &conn,
             namespace,
             sensitivity,
-            scip_path,
+            path,
             commit_sha,
-            indexed_at,
+            now_iso,
+            prune_absent_files,
         )
     }
 
