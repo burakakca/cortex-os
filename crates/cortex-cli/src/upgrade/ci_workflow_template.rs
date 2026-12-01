@@ -128,7 +128,7 @@ jobs:
           BASE_SHA="${{ steps.git_endpoints.outputs.base_sha }}"
           HEAD_SHA="${{ steps.git_endpoints.outputs.head_sha }}"
 
-          TAMPER_FILES="$(git -c core.quotePath=false diff --name-only "$BASE_SHA" "$HEAD_SHA" -- \
+          TAMPER_FILES="$(git -c core.quotePath=false diff --no-renames --name-only "$BASE_SHA" "$HEAD_SHA" -- \
             ':(icase).cortex' ':(icase).cortex/**' ':(icase)**/.cortex' ':(icase)**/.cortex/**' \
             ':(icase)_cortex' ':(icase)_cortex/**' ':(icase)**/_cortex' ':(icase)**/_cortex/**' \
             ':(icase)_genesis' ':(icase)_genesis/**' ':(icase)**/_genesis' ':(icase)**/_genesis/**' \
@@ -152,14 +152,28 @@ jobs:
             ':(icase)opencode.jsonc' ':(icase)**/opencode.jsonc' \
             ':(icase).pi' ':(icase).pi/**' ':(icase)**/.pi' ':(icase)**/.pi/**' \
             ':(icase).github/workflows' ':(icase).github/workflows/**' \
-            ':(icase).srt-settings.json' ':(icase)**/.srt-settings.json' \
-            ':(icase)profiles' ':(icase)profiles/**' \
-            ':(icase)scripts' ':(icase)scripts/**' \
+            ':(icase).github/workflows/cortex-ci.yml' ':(icase)cortex-ci.yml' ':(icase)**/cortex-ci.yml' \
+            ':(icase)profiles/.srt-settings.json' ':(icase).srt-settings.json' ':(icase)**/.srt-settings.json' \
+            ':(icase)profiles/scip-macos-seatbelt.sb' ':(icase)scip-macos-seatbelt.sb' ':(icase)**/scip-macos-seatbelt.sb' \
+            ':(icase)scripts/cortex-scip-linux-sandbox.sh' ':(icase)cortex-scip-linux-sandbox.sh' ':(icase)**/cortex-scip-linux-sandbox.sh' \
+            ':(icase)scripts/cortex-orchestrate-guard.sh' ':(icase)cortex-orchestrate-guard.sh' ':(icase)**/cortex-orchestrate-guard.sh' \
+            ':(icase)scripts/cortex-toolchain-install.sh' ':(icase)cortex-toolchain-install.sh' ':(icase)**/cortex-toolchain-install.sh' \
             ':(icase).cortex-pack' ':(icase).cortex-pack/**' ':(icase)**/.cortex-pack' ':(icase)**/.cortex-pack/**' ':(icase)*.cortex-pack' ':(icase)**/*.cortex-pack' \
-            ':(icase)toolchains' ':(icase)toolchains/**' \
             ':(icase)toolchains.lock.json' ':(icase)**/toolchains.lock.json' \
             ':(icase)policy.lock.json' ':(icase)**/policy.lock.json' \
-            ':(icase).container-use' ':(icase).container-use/**' \
+            ':(icase).container-use' ':(icase).container-use/**' ':(icase)**/.container-use' ':(icase)**/.container-use/**' \
+            ':(icase)ws_cap.token' ':(icase)**/ws_cap.token' \
+            ':(icase)grants.key' ':(icase)**/grants.key' \
+            ':(icase)snapshot.key' ':(icase)**/snapshot.key' \
+            ':(icase)dek_keyring.json' ':(icase)**/dek_keyring.json' \
+            ':(icase)webauthn_creds.json' ':(icase)**/webauthn_creds.json' \
+            ':(icase)com.cortex.serve.plist' ':(icase)**/com.cortex.serve.plist' \
+            ':(icase)cortex-serve.socket' ':(icase)**/cortex-serve.socket' \
+            ':(icase)cortex-serve.service' ':(icase)**/cortex-serve.service' \
+            ':(icase).netrc' ':(icase)**/.netrc' \
+            ':(icase).npmrc' ':(icase)**/.npmrc' \
+            ':(icase).pypirc' ':(icase)**/.pypirc' \
+            ':(icase).git-credentials' ':(icase)**/.git-credentials' \
             ':(icase).cortex-ci-tmp' ':(icase).cortex-ci-tmp/**' \
             ':(icase).cortex-ci-out' ':(icase).cortex-ci-out/**' \
             ':(icase).cortex-tier2-out' ':(icase).cortex-tier2-out/**' \

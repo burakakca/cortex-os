@@ -18,6 +18,7 @@ pub(crate) struct HeredocBody { pub(crate) cmd_idx: usize, pub(crate) body: Stri
 pub(crate) struct GroupEdge {
     pub(crate) start_cmd_idx: usize, pub(crate) end_cmd_idx: usize, pub(crate) post_group_cmd_idx: usize,
     pub(crate) piped_to_pipe_group: Option<usize>, pub(crate) piped_from_pipe_group: Option<usize>,
+    pub(crate) is_subshell: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -232,7 +233,7 @@ impl ShellLexer {
                 .rposition(|(k, _, _)| *k == want)
                 .map(|idx| self.group_stack.remove(idx))
         };
-        if let Some((_, start_cmd_idx, piped_from_pipe_group)) = popped {
+        if let Some((kind, start_cmd_idx, piped_from_pipe_group)) = popped {
             self.last_closed_groups.push(self.group_edges.len());
             self.group_edges.push(GroupEdge {
                 start_cmd_idx,
@@ -240,6 +241,7 @@ impl ShellLexer {
                 post_group_cmd_idx: self.cmd_idx,
                 piped_to_pipe_group: None,
                 piped_from_pipe_group,
+                is_subshell: kind == GroupKind::Paren,
             });
         }
     }

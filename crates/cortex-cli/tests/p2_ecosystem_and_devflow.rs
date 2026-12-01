@@ -304,8 +304,8 @@ fn adr_site_excludes_local_only_escapes_xss_and_blocks_symlinks() {
     for bad_out in [
         ws.join("_genesis"),
         ws.join(".cortex"),
-        ws.join("profiles"),
-        ws.join("scripts"),
+        ws.join(".cortex-pack"),
+        ws.join(".container-use"),
         ws.join(".github/workflows"),
         ws.join("../escape"),
     ] {

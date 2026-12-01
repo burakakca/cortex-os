@@ -282,14 +282,12 @@ fn looks_like_leaf_path(s: &str) -> bool {
         }
         return !is_multi_word_prose_sentence(s);
     }
-    matches!(
-        low.as_str(),
-        "agents.md" | "claude.md" | "gemini.md" | "opencode.json" | "opencode.jsonc"
-            | "policy.lock.json" | "toolchains.lock.json" | "gemini-extension.json"
-            | "ws_cap.token" | "snapshot.key" | "grants.key" | "dek_keyring.json"
-            | "webauthn_creds.json" | "com.cortex.serve.plist" | "cortex-serve.service"
-            | "cortex-serve.socket"
-    )
+    cortex_core::grants::tiers::TIER1_FILENAMES
+        .iter()
+        .any(|f| low == *f)
+        || cortex_core::grants::tiers::PROTECTED_ANCESTOR_ROOT_DIRS
+            .iter()
+            .any(|d| low == *d)
 }
 
 fn is_skipped_leaf_key(ks: &str) -> bool {

@@ -387,7 +387,7 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         r#"$"cortex" approve MUT-1"#,
         r#"cat $".env""#,
         r#"cat $"/etc/passwd""#,
-        r#"rm -rf $"scripts/release.sh""#,
+        r#"rm -rf $".github/workflows/release.yml""#,
         r#"rm -rf .a$""gents/plugins/cortex-os/hooks.json"#,
         r#"$"sh" -c 'rm -rf .agents'"#,
         "sh <<EOF\nhello\nEOF\r\nrm -rf .agents\nEOF\n",
@@ -450,7 +450,7 @@ fn run2_delta_shell_bypasses_remediation_and_zero_friction_matrix() {
         // 8. Deobfuscation, multi-brace, POSIX glob, short-flag cluster
         "tar -cfAGENTS.md src/",
         "tar -cfopencode.json src/",
-        "cp -vtscripts src/lib.rs",
+        "cp -vt.cortex src/lib.rs",
         "cortex$x approve MUT-1",
         "cat .env$x",
         "rm -rf .agents$x/plugins/cortex-os/hooks.json",
@@ -814,10 +814,10 @@ fn v36_f38_deobfuscate_special_param_nested_brace_range_glob_flagcap_and_script_
         "rm -rf .{a..a}gents",
         "cor{t..t}ex approve MUT-1",
         "rm A*S.md",
-        "rm s*pts/release.sh",
+        "rm _g*sis/constitution.yaml",
         "rm o*code.json",
         "tar -vvvvvvvcfopencode.json src/ok.rs",
-        "cp -vvvvvvvvtscripts src/ok.rs",
+        "cp -vvvvvvvvt.cortex src/ok.rs",
         "grep -iiiiiiiif/etc/passwd src/ok.rs",
         r#"python3 -c 'print(open(".\x65nv").read().strip())'"#,
         r#"python3 -c 'print(open((".e")+("nv")).read().strip())'"#,
@@ -978,21 +978,20 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
     let home = tmp.join("home");
     let ws = tmp.join("ws");
     fs::create_dir_all(&home).unwrap();
-    fs::create_dir_all(ws.join("scripts")).unwrap();
     fs::create_dir_all(ws.join(".github/workflows")).unwrap();
     let ctx = PathContext::new(&ws, Some(&home));
 
     // 1. Multiple hits in one command are ALL collected (never masked behind hit #1).
-    let parsed_multi = parse_shell_command("bash scripts/deploy.sh && cat ~/.ssh/id_rsa");
+    let parsed_multi = parse_shell_command("bash .github/workflows/deploy.yml && cat ~/.ssh/id_rsa");
     let scan_multi = scan_shell_targets_and_checks(&parsed_multi, &ctx);
     assert!(!scan_multi.target_hits_overflow);
     assert!(
         scan_multi.target_hits.iter().any(|h| {
-            h.matched_token == "scripts/deploy.sh"
+            h.matched_token == ".github/workflows/deploy.yml"
                 && h.intent == ScanIntent::WriteOrExec
                 && h.non_grantable_reason.is_none()
         }),
-        "missing scripts/deploy.sh in {:?}",
+        "missing .github/workflows/deploy.yml in {:?}",
         scan_multi.target_hits
     );
     assert!(
@@ -1005,14 +1004,14 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
         scan_multi.target_hits
     );
 
-    let parsed_brace = parse_shell_command("rm {scripts/deploy.sh,~/.ssh/id_rsa}");
+    let parsed_brace = parse_shell_command("rm {.github/workflows/deploy.yml,~/.ssh/id_rsa}");
     let scan_brace = scan_shell_targets_and_checks(&parsed_brace, &ctx);
-    assert!(scan_brace.target_hits.iter().any(|h| h.matched_token == "scripts/deploy.sh"));
+    assert!(scan_brace.target_hits.iter().any(|h| h.matched_token == ".github/workflows/deploy.yml"));
     assert!(scan_brace.target_hits.iter().any(|h| h.matched_token == "~/.ssh/id_rsa"));
 
-    let parsed_py_multi = parse_shell_command("python3 -c \"open('scripts/deploy.sh'); open('.env')\"");
+    let parsed_py_multi = parse_shell_command("python3 -c \"open('.github/workflows/deploy.yml'); open('.env')\"");
     let scan_py_multi = scan_shell_targets_and_checks(&parsed_py_multi, &ctx);
-    assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == "scripts/deploy.sh" && h.non_grantable_reason == Some("inline_script")));
+    assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == ".github/workflows/deploy.yml" && h.non_grantable_reason == Some("inline_script")));
     assert!(scan_py_multi.target_hits.iter().any(|h| h.matched_token == ".env" && h.non_grantable_reason == Some("inline_script")));
 
     // 2. Bounded 64-hit capacity + fail-closed overflow flag.
@@ -1043,16 +1042,16 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
     for link_cmd in [
         "ln -s ~/.ssh/id_rsa .github/workflows/rust-ci.yml",
         "ln ~/.ssh/id_rsa ~/docs/key.txt",
-        "link scripts/deploy.sh copy.sh",
+        "link .github/workflows/deploy.yml copy.yml",
         "cp -s ~/.ssh/id_rsa local.txt",
         "cp ~/.ssh/id_rsa local.txt --symbolic-link",
-        "cp -l scripts/deploy.sh copy.sh",
-        "python3 -c \"import os; os.link('scripts/deploy.sh', 'copy.sh')\"",
+        "cp -l .github/workflows/deploy.yml copy.yml",
+        "python3 -c \"import os; os.link('.github/workflows/deploy.yml', 'copy.yml')\"",
         "python3 -c \"import os; os.symlink('/etc/passwd', '.github/workflows/rust-ci.yml')\"",
         "node -e \"fs.linkSync('.env', 'copy.env')\"",
-        "node -e \"fs.symlinkSync('scripts/deploy.sh', 'copy.sh')\"",
+        "node -e \"fs.symlinkSync('.github/workflows/deploy.yml', 'copy.yml')\"",
         "node -e \"fs.promises.link('.env', 'copy.env')\"",
-        "node -e \"fs.promises.symlink('scripts/deploy.sh', 'copy.sh')\"",
+        "node -e \"fs.promises.symlink('.github/workflows/deploy.yml', 'copy.yml')\"",
     ] {
         let scan = scan_shell_targets_and_checks(&parse_shell_command(link_cmd), &ctx);
         assert!(!scan.target_hits.is_empty(), "expected hits for link command: {link_cmd}");
@@ -1064,8 +1063,8 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
     }
 
     // 4. Non-grantable reasons for eval_tainted, malformed syntax, and max depth.
-    let scan_eval = scan_shell_targets_and_checks(&parse_shell_command("eval \"cat scripts/deploy.sh\""), &ctx);
-    assert!(scan_eval.target_hits.iter().any(|h| h.matched_token == "scripts/deploy.sh" && h.non_grantable_reason == Some("eval_tainted")));
+    let scan_eval = scan_shell_targets_and_checks(&parse_shell_command("eval \"cat .github/workflows/deploy.yml\""), &ctx);
+    assert!(scan_eval.target_hits.iter().any(|h| h.matched_token == ".github/workflows/deploy.yml" && h.non_grantable_reason == Some("eval_tainted")));
 
     let scan_malformed = scan_shell_targets_and_checks(&parse_shell_command("echo 'unclosed"), &ctx);
     assert!(scan_malformed.target_hits.iter().any(|h| h.rule_id == "guard.shell.malformed-syntax" && h.non_grantable_reason == Some("malformed_syntax")));

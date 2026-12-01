@@ -652,9 +652,8 @@ fn git_local_write_positive_negative_and_zero_consumption_matrix_tm15() {
 fn doc12_doctor_check_status_summary_and_tm23_repo_committed_grants_defense() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("doc12-status");
     fs::create_dir_all(ws.join(".github/workflows")).unwrap();
-    fs::create_dir_all(ws.join("scripts")).unwrap();
     fs::write(ws.join(".github/workflows/rust-ci.yml"), "name: CI\n").unwrap();
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho ok\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
     git_init_and_commit(&ws);
 
     let ws_ns = resolve_workspace_namespace(&ws, None);
@@ -683,7 +682,7 @@ fn doc12_doctor_check_status_summary_and_tm23_repo_committed_grants_defense() {
 
     // 2. Mint an ephemeral TTL grant + stage a pending request -> DOC-12 still `ok`, `cortex status` counts them!
     let c_script =
-        classify_target_for_workspace("scripts/deploy.sh", &ws, Some(&home), Some(&cortex_home))
+        classify_target_for_workspace(".github/workflows/deploy.yml", &ws, Some(&home), Some(&cortex_home))
             .unwrap();
     mint_grant_into_store(
         &grants_dir,
@@ -945,7 +944,7 @@ fn doc12_doctor_check_status_summary_and_tm23_repo_committed_grants_defense() {
     let hook_dec = evaluate_pre_tool_use_payload(
         &json!({
             "cwd": ws.to_string_lossy(),
-            "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "x\n" } }
+            "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "x\n" } }
         }),
         None,
         Some(&home),

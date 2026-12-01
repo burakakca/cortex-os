@@ -10,6 +10,7 @@ pub mod cursor;
 pub mod gemini_legacy;
 pub mod git_hooks;
 pub mod guard_core;
+pub(crate) mod guard_core_denials;
 pub(crate) mod harness_runtime_paths;
 pub mod io_safe;
 pub mod opencode;
@@ -20,6 +21,7 @@ pub mod pi;
 pub mod skills_templates;
 pub mod stateless_fallback;
 pub mod stop_gate;
+pub(crate) mod stop_gate_diag;
 
 #[cfg(test)]
 mod tests;

@@ -836,19 +836,19 @@ mod tests {
         let cortex_home = tmp.join("cortex_home");
         let grants_dir = cortex_home.join("grants");
         let ws = tmp.join("ws");
-        std::fs::create_dir_all(ws.join("scripts")).unwrap();
+        std::fs::create_dir_all(ws.join(".github/workflows")).unwrap();
         std::fs::create_dir_all(&home).unwrap();
-        std::fs::write(ws.join("scripts/deploy.sh"), "echo ok\n").unwrap();
-        std::fs::write(ws.join("scripts/build.sh"), "echo ok\n").unwrap();
+        std::fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
+        std::fs::write(ws.join(".github/workflows/build.yml"), "name: build\n").unwrap();
 
         // 1. Valid `_meta.session_id` threads through offline MCP staging into runnable `--session <SID>`.
         let params_with_meta = json!({
             "_meta": { "session_id": "sess-mcp-threaded-9" },
             "name": "cortex_request_access",
             "arguments": {
-                "target": "scripts/deploy.sh",
+                "target": ".github/workflows/deploy.yml",
                 "capability": "fs_write",
-                "reason": "Update deploy script",
+                "reason": "Update deploy workflow",
                 "suggested_duration": "session"
             }
         });
@@ -857,10 +857,10 @@ mod tests {
         let reply = stage_request_access_offline(
             json!(42),
             RequestAccessRequest {
-                target: "scripts/deploy.sh".to_string(),
+                target: ".github/workflows/deploy.yml".to_string(),
                 capability: "fs_write".to_string(),
                 recursive: false,
-                reason: "Update deploy script".to_string(),
+                reason: "Update deploy workflow".to_string(),
                 suggested_duration: Some("session".to_string()),
                 session_id: sid,
             },
@@ -890,9 +890,9 @@ mod tests {
         let params_spoof = json!({
             "name": "cortex_request_access",
             "arguments": {
-                "target": "scripts/build.sh",
+                "target": ".github/workflows/build.yml",
                 "capability": "fs_write",
-                "reason": "Update build script",
+                "reason": "Update build workflow",
                 "suggested_duration": "session",
                 "session_id": "spoofed-llm-sess"
             }
@@ -902,10 +902,10 @@ mod tests {
         let reply_no_sid = stage_request_access_offline(
             json!(43),
             RequestAccessRequest {
-                target: "scripts/build.sh".to_string(),
+                target: ".github/workflows/build.yml".to_string(),
                 capability: "fs_write".to_string(),
                 recursive: false,
-                reason: "Update build script".to_string(),
+                reason: "Update build workflow".to_string(),
                 suggested_duration: Some("session".to_string()),
                 session_id: sid_spoof,
             },
@@ -971,7 +971,7 @@ mod tests {
             (
                 "cortex_request_access",
                 json!({
-                    "target": "scripts/deploy.sh",
+                    "target": ".github/workflows/deploy.yml",
                     "capability": "fs_write",
                     "reason": "test",
                     "session_id": "spoofed"

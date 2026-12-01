@@ -610,16 +610,15 @@ mod tests {
         let cortex_home = home.join(".cortex");
         let grants_dir = cortex_home.join("grants");
         let ws = base.join("repo");
-        fs::create_dir_all(ws.join("scripts")).unwrap();
         fs::create_dir_all(ws.join(".github/workflows")).unwrap();
-        fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\n").unwrap();
+        fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
         fs::write(ws.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
 
         let ws_ns = super::super::resolve_workspace_namespace_readonly(&ws);
         let (now, _) = current_unix_time();
 
         let c_script = crate::grants::classify_target_for_workspace(
-            "scripts/deploy.sh",
+            ".github/workflows/deploy.yml",
             &ws,
             Some(&home),
             Some(&cortex_home),

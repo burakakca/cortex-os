@@ -13,9 +13,9 @@ fn m13_stage_access_request_session_hints_are_always_valid_and_runnable() {
     let cortex_home = base.join("cortex_home");
     let grants_dir = cortex_home.join("grants");
     let ws = base.join("ws");
-    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
     fs::create_dir_all(&home).unwrap();
-    fs::write(ws.join("scripts/deploy.sh"), "echo ok\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
 
     let ws_ns = "ws:11112222333344445555666677778888";
     let now = 1_795_000_000u64;
@@ -29,7 +29,7 @@ fn m13_stage_access_request_session_hints_are_always_valid_and_runnable() {
         Some(&home),
         Some(&cortex_home),
         &StageAccessRequestInput {
-            target: "scripts/deploy.sh".to_string(),
+            target: ".github/workflows/deploy.yml".to_string(),
             capability: "fs_write".to_string(),
             recursive: false,
             reason: "Deploy fix".to_string(),
@@ -75,7 +75,7 @@ fn m13_stage_access_request_session_hints_are_always_valid_and_runnable() {
         Some(&home),
         Some(&cortex_home),
         &StageAccessRequestInput {
-            target: "scripts/build.sh".to_string(),
+            target: ".github/workflows/build.yml".to_string(),
             capability: "fs_write".to_string(),
             recursive: false,
             reason: "Build fix".to_string(),

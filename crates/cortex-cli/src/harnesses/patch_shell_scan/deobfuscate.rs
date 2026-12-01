@@ -4,7 +4,9 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::path_policy::{PROTECTED_ANYWHERE_DIRS, PROTECTED_ROOT_DIRS};
+use crate::harnesses::path_policy::{PROTECTED_ANYWHERE_DIRS, PathContext};
+use cortex_core::grants::strip_path_prefix_ci;
+use cortex_core::grants::tiers::{TIER1_EXACT_WS_PATHS, TIER1_FILENAMES};
 use std::collections::HashMap;
 
 const MAX_BRACE_COMBOS: usize = 32;
@@ -12,12 +14,9 @@ const MAX_VAR_EXPAND_DEPTH: usize = 8;
 const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
 const SECRET_LEAVES: &[&str] = &[
     ".env", ".env.local", ".env.production", ".netrc", ".npmrc", "ws_cap.token", "snapshot.key",
-    "dek_keyring.json", "webauthn_creds.json", ".git-credentials", ".pypirc",
+    "grants.key", "dek_keyring.json", "webauthn_creds.json", ".git-credentials", ".pypirc",
 ];
-const GOV_LEAVES: &[&str] = &[
-    "gemini.md", "agents.md", "claude.md", ".mcp.json", "opencode.json", "opencode.jsonc",
-    "gemini-extension.json", ".srt-settings.json", "toolchains.lock.json", "policy.lock.json",
-];
+const GOV_LEAVES: &[&str] = TIER1_FILENAMES;
 const SECRET_PAIRS: &[(&str, &str)] = &[
     (".git", "cortex"), (".config", "opencode"), (".config", "gh"), (".config", "gcloud"), ("library", "keychains"),
 ];
@@ -330,24 +329,154 @@ fn is_specific_glob_segment(seg: &str) -> bool {
     stem.chars().filter(|c| !matches!(c, '*' | '?')).count() >= 2
 }
 
-pub(super) fn glob_matches_protected_target(tok: &str, ro: bool) -> bool {
+fn has_glob_meta(seg: &str) -> bool {
+    seg.contains(['*', '?', '['])
+}
+
+fn parent_segment_matches(pat: &str, literal: &str) -> bool {
+    if !has_glob_meta(pat) {
+        pat.eq_ignore_ascii_case(literal)
+    } else {
+        is_specific_glob_segment(pat) && posix_glob_match_segment(pat, literal)
+    }
+}
+
+fn glob_segment_matches_child(pat: &str, target: &str) -> bool {
+    pat == "**" || posix_glob_match_segment(pat, target)
+}
+
+fn glob_matches_exact_segments(ws_segs: &[&str], exact: &[&str]) -> bool {
+    if exact.is_empty() {
+        return false;
+    }
+    if exact.len() == 1 {
+        return ws_segs.len() == 1
+            && is_specific_glob_segment(ws_segs[0])
+            && posix_glob_match_segment(ws_segs[0], exact[0]);
+    }
+    if ws_segs.len() == exact.len() {
+        let parents_ok = exact[..exact.len() - 1]
+            .iter()
+            .zip(ws_segs[..ws_segs.len() - 1].iter())
+            .all(|(&e, &p)| parent_segment_matches(p, e));
+        if parents_ok
+            && ws_segs.iter().any(|s| has_glob_meta(s))
+            && glob_segment_matches_child(ws_segs[ws_segs.len() - 1], exact[exact.len() - 1])
+        {
+            return true;
+        }
+    } else if ws_segs.len() >= 2
+        && ws_segs[1] == "**"
+        && parent_segment_matches(ws_segs[0], exact[0])
+    {
+        return true;
+    } else if ws_segs.len() >= 2
+        && ws_segs.len() < exact.len()
+        && ws_segs.last() == Some(&"**")
+    {
+        let prefix_len = ws_segs.len() - 1;
+        if exact[..prefix_len]
+            .iter()
+            .zip(ws_segs[..prefix_len].iter())
+            .all(|(&e, &p)| parent_segment_matches(p, e))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn ws_glob_matches_protected_ancestor_or_exact(ws_segs: &[&str], ctx: &PathContext<'_>) -> bool {
+    if ctx.managed_lock_tampered {
+        return true;
+    }
+    if ws_segs.len() >= 2
+        && parent_segment_matches(ws_segs[0], ".github")
+        && (has_glob_meta(ws_segs[0]) || has_glob_meta(ws_segs[1]))
+        && glob_segment_matches_child(ws_segs[1], "workflows")
+    {
+        return true;
+    }
+    for &exact in TIER1_EXACT_WS_PATHS {
+        if glob_matches_exact_segments(ws_segs, exact) {
+            return true;
+        }
+    }
+    for entry in &ctx.managed_entries {
+        let norm = entry.replace('\\', "/");
+        let esegs: Vec<&str> = norm
+            .split('/')
+            .filter(|s| !s.is_empty() && *s != ".")
+            .collect();
+        if glob_matches_exact_segments(ws_segs, &esegs) {
+            return true;
+        }
+    }
+    false
+}
+
+fn fold_ws_glob_segments(rel: &str) -> Option<Vec<&str>> {
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in rel.split('/') {
+        if matches!(seg, "" | ".") {
+            continue;
+        }
+        if seg == ".." {
+            let popped = stack.pop()?;
+            if has_glob_meta(popped) {
+                return None;
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+    Some(stack)
+}
+
+pub(super) fn glob_matches_protected_target(tok: &str, ro: bool, ctx: &PathContext<'_>) -> bool {
     if !tok.contains(['*', '?', '[']) { return false; }
     let norm = tok.replace('\\', "/");
-    let is_abs = norm.starts_with(['/', '~']);
+    let had_dotdot = norm.split('/').any(|s| s == "..");
+    if !ro && had_dotdot {
+        return true;
+    }
     let segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     if segs.is_empty() { return false; }
-    let any_dir = segs.iter().any(|&s| is_specific_glob_segment(s)
-        && (SECRET_DIRS.iter().any(|t| posix_glob_match_segment(s, t))
-            || (!ro && PROTECTED_ANYWHERE_DIRS.iter().any(|t| posix_glob_match_segment(s, t)))));
-    let root_dir = !ro && !is_abs && is_specific_glob_segment(segs[0])
-        && PROTECTED_ROOT_DIRS.iter().any(|t| posix_glob_match_segment(segs[0], t));
-    let pair_hit = segs.windows(2).any(|w| (is_specific_glob_segment(w[0]) || is_specific_glob_segment(w[1]))
-        && (SECRET_PAIRS.iter().any(|(a, b)| posix_glob_match_segment(w[0], a) && posix_glob_match_segment(w[1], b))
-            || (!ro && posix_glob_match_segment(w[0], ".github") && posix_glob_match_segment(w[1], "workflows"))));
-    let leaf_hit = segs.last().is_some_and(|&last| is_specific_glob_segment(last)
-        && (SECRET_LEAVES.iter().any(|t| posix_glob_match_segment(last, t))
-            || (!ro && GOV_LEAVES.iter().any(|t| posix_glob_match_segment(last, t)))));
-    any_dir || root_dir || pair_hit || leaf_hit
+    let check_generic = |parts: &[&str]| -> bool {
+        let any_dir = parts.iter().any(|&s| is_specific_glob_segment(s)
+            && (SECRET_DIRS.iter().any(|t| posix_glob_match_segment(s, t))
+                || (!ro && PROTECTED_ANYWHERE_DIRS.iter().any(|t| posix_glob_match_segment(s, t)))));
+        let pair_hit = parts.windows(2).any(|w| (is_specific_glob_segment(w[0]) || is_specific_glob_segment(w[1]))
+            && (SECRET_PAIRS.iter().any(|(a, b)| posix_glob_match_segment(w[0], a) && posix_glob_match_segment(w[1], b))
+                || (!ro && posix_glob_match_segment(w[0], ".github") && posix_glob_match_segment(w[1], "workflows"))));
+        let leaf_hit = parts.last().is_some_and(|&last| is_specific_glob_segment(last)
+            && (SECRET_LEAVES.iter().any(|t| posix_glob_match_segment(last, t))
+                || (!ro && GOV_LEAVES.iter().any(|t| posix_glob_match_segment(last, t)))));
+        any_dir || pair_hit || leaf_hit
+    };
+    if check_generic(&segs) {
+        return true;
+    }
+    let ws_rel_owned: Option<String> = if norm.starts_with('/') {
+        strip_path_prefix_ci(&norm, &ctx.ws_lex)
+            .or_else(|| ctx.ws_canon.as_deref().and_then(|wc| strip_path_prefix_ci(&norm, wc)))
+    } else if !norm.starts_with('~') {
+        Some(norm.clone())
+    } else {
+        None
+    };
+    if let Some(ref ws_rel) = ws_rel_owned {
+        let Some(ws_segs) = fold_ws_glob_segments(ws_rel) else {
+            return true;
+        };
+        if check_generic(&ws_segs) {
+            return true;
+        }
+        if !ro && ws_glob_matches_protected_ancestor_or_exact(&ws_segs, ctx) {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) fn glob_matches_cortex(tok: &str) -> bool {

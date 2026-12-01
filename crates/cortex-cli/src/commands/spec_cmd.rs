@@ -266,7 +266,7 @@ pub fn render_devcontainer_templates() -> BTreeMap<&'static str, String> {
         "customizations": {
             "cortex": {
                 "uid": 1000,
-                "readonly_governance_dirs": [".cortex", "_genesis", "profiles"],
+                "readonly_governance_dirs": [".cortex", "_genesis"],
                 "auth_guidance": "Per-worktree capability token is isolated at .git/cortex/ws_cap.token (mode 0600); never commit tokens or mount host ~/.ssh keys writable."
             }
         }

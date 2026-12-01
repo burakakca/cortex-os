@@ -10,8 +10,11 @@
 /.cursor/               @burakakca
 /.opencode/             @burakakca
 /.pi/                   @burakakca
-/profiles/              @burakakca
-/scripts/               @burakakca
+/profiles/.srt-settings.json           @burakakca
+/profiles/scip-macos-seatbelt.sb       @burakakca
+/scripts/cortex-scip-linux-sandbox.sh  @burakakca
+/scripts/cortex-orchestrate-guard.sh   @burakakca
+/scripts/cortex-toolchain-install.sh   @burakakca
 /.github/workflows/     @burakakca
 /toolchains.lock.json   @burakakca
 /AGENTS.md              @burakakca

@@ -16,7 +16,7 @@ use crate::harnesses::io_safe::{
 use crate::harnesses::skills_templates::{
     render_harness_rules_md, verify_standard_mcp_servers_json,
 };
-use crate::harnesses::stop_gate::format_tier1_diagnostic_suffix;
+use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
 use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
 use crate::ipc::resolve_client_egress_mode;
 use crate::xml_envelope::{
@@ -280,9 +280,9 @@ pub fn decide_after_agent_action_with_details(
     if stop_hook_active || continuation_active || tier1_violation_count == 0 {
         GeminiAfterAgentOutput::allow()
     } else {
-        let suffix = format_tier1_diagnostic_suffix(tier1_violation_count, details);
-        GeminiAfterAgentOutput::deny(format!(
-            "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s). Remediate all AST, protected-path tamper, or inline suppression issues before completing this turn{suffix}"
+        GeminiAfterAgentOutput::deny(format_tier1_stop_reason_from_details(
+            tier1_violation_count,
+            details,
         ))
     }
 }

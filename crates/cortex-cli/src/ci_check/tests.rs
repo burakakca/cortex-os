@@ -53,10 +53,12 @@ fn protected_tamper_predicate_covers_all_5_harness_pathspecs_and_spares_docs_adr
         ".github/workflows/cortex-ci.yml",
         ".srt-settings.json",
         "packages/api/.srt-settings.json",
+        "profiles/.srt-settings.json",
         "profiles/scip-macos-seatbelt.sb",
         "scripts/cortex-scip-linux-sandbox.sh",
+        "scripts/cortex-orchestrate-guard.sh",
+        "scripts/cortex-toolchain-install.sh",
         ".cortex-pack/rust-safety.pack",
-        "toolchains/scip",
         "toolchains.lock.json",
         ".container-use/environment.json",
         ".env",
@@ -80,6 +82,10 @@ fn protected_tamper_predicate_covers_all_5_harness_pathspecs_and_spares_docs_adr
         "_cortex/decisions/0002-choice.md"
     ));
     assert!(!is_ci_protected_tamper_path("src/routes/users.ts"));
+    // Non-CORTEX files under root `profiles/`, `scripts/`, and `toolchains/` are NormalWorkspace (`ADR-0010`).
+    assert!(!is_ci_protected_tamper_path("profiles/models.py"));
+    assert!(!is_ci_protected_tamper_path("scripts/dev.sh"));
+    assert!(!is_ci_protected_tamper_path("toolchains/cc/BUILD"));
     assert!(is_ci_protected_tamper_path(".cortex-ci-tmp/rename-map.tsv"));
     assert!(is_ci_protected_tamper_path(
         ".cortex-ci-out/cortex-tier1.sarif"

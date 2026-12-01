@@ -274,11 +274,11 @@ fn p1_spec_and_devcontainer_block_subdir_cwd_and_symlink_alias_protected_targets
 
     // Running from subdirectory `cwd = ws/sub` MUST still reject root-anchored protected dirs (`EXIT 78`).
     for bad_dir in [
-        ws.join("profiles"),
-        ws.join("scripts"),
+        ws.join(".cortex-pack"),
+        ws.join(".container-use"),
         ws.join(".github/workflows"),
         ws.join("_genesis"),
-        alias_ws.join("scripts"),
+        alias_ws.join(".github/workflows"),
     ] {
         let out = Command::new(&bin)
             .current_dir(&sub)

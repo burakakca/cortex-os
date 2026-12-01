@@ -1,20 +1,23 @@
-//! 4-Tier Deny-Overrides-Allow path/action classifier (`ADR-0002` SSOT).
+//! 4-Tier Deny-Overrides-Allow path/action classifier (`ADR-0002`, `ADR-0010` SSOT).
 
 #![forbid(unsafe_code)]
 
 use super::types::GrantTier;
 use super::{
     contains_confusable_path_homoglyph, contains_forbidden_terminal_chars,
-    normalize_unicode_nfc_path,
+    normalize_unicode_nfc_path, normalize_unicode_nfc_segment,
 };
 use crate::orchestrate_core::is_env_template_filename;
+use std::borrow::Cow;
+use std::io;
+use std::path::Path;
 
 // ============================================================================
-// 4-Tier Deny-Overrides-Allow Classifier (`ADR-0002` SSOT)
+// 4-Tier Deny-Overrides-Allow Classifier (`ADR-0002`, `ADR-0010` SSOT)
 // ============================================================================
 
 /// Directories unconditionally Tier-1 Non-Grantable at ANY path depth (ASCII case-insensitive).
-const TIER1_ANY_DEPTH_DIRS: &[&str] = &[
+pub const TIER1_ANY_DEPTH_DIRS: &[&str] = &[
     ".cortex",
     "_cortex",
     "_genesis",
@@ -35,11 +38,8 @@ const TIER1_ANY_DEPTH_DIRS: &[&str] = &[
     ".git",
 ];
 
-/// Repository-root directories unconditionally Tier-1 Non-Grantable (ASCII case-insensitive).
-const TIER1_WS_ROOT_DIRS: &[&str] = &["profiles", ".container-use"];
-
-/// Exact filenames unconditionally Tier-1 Non-Grantable at ANY depth (ASCII case-insensitive).
-const TIER1_FILENAMES: &[&str] = &[
+/// Exact filenames unconditionally Tier-1 Non-Grantable at ANY depth (23 entries, ASCII lowercase).
+pub const TIER1_FILENAMES: &[&str] = &[
     "ws_cap.token",
     "snapshot.key",
     "dek_keyring.json",
@@ -48,6 +48,11 @@ const TIER1_FILENAMES: &[&str] = &[
     "policy.lock.json",
     "toolchains.lock.json",
     ".srt-settings.json",
+    "scip-macos-seatbelt.sb",
+    "cortex-scip-linux-sandbox.sh",
+    "cortex-orchestrate-guard.sh",
+    "cortex-toolchain-install.sh",
+    "cortex-ci.yml",
     "opencode.json",
     "opencode.jsonc",
     "gemini-extension.json",
@@ -60,15 +65,30 @@ const TIER1_FILENAMES: &[&str] = &[
     "cortex-serve.service",
 ];
 
+/// Exact workspace-relative CORTEX security/governance file paths unconditionally Tier-1
+/// Non-Grantable (`ADR-0010`, 6 entries, ASCII lowercase segments).
+pub const TIER1_EXACT_WS_PATHS: &[&[&str]] = &[
+    &["profiles", ".srt-settings.json"],
+    &["profiles", "scip-macos-seatbelt.sb"],
+    &["scripts", "cortex-scip-linux-sandbox.sh"],
+    &["scripts", "cortex-orchestrate-guard.sh"],
+    &["scripts", "cortex-toolchain-install.sh"],
+    &[".github", "workflows", "cortex-ci.yml"],
+];
+
+/// Repository-root parent directories guarded against destructive/rename operations when they
+/// host protected CORTEX or workflow paths (`ADR-0010` Protected-Ancestor Guard).
+pub const PROTECTED_ANCESTOR_ROOT_DIRS: &[&str] = &[".github", "profiles", "scripts"];
+
 /// OS trust-root top-level directories unconditionally Tier-1 Non-Grantable.
 const TIER1_OS_ROOT_DIRS: &[&str] = &["etc", "system", "library", "proc", "sys", "root"];
 
 /// Filenames unconditionally Tier-2B Sensitive Break-Glass at ANY depth (after Tier-1/Tier-0 checks).
-const TIER2B_ANY_DEPTH_FILENAMES: &[&str] =
+pub const TIER2B_ANY_DEPTH_FILENAMES: &[&str] =
     &[".netrc", ".npmrc", ".pypirc", ".git-credentials"];
 
 /// `$HOME` top-level secret directories classified as Tier-2B Sensitive Break-Glass.
-const TIER2B_HOME_SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
+pub const TIER2B_HOME_SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
 
 /// `$HOME` top-level shell/git persistence files classified as Tier-2B Sensitive Break-Glass.
 const TIER2B_HOME_PERSISTENCE_FILES: &[&str] = &[
@@ -111,6 +131,53 @@ pub fn strip_path_prefix_ci(abs: &str, base: &str) -> Option<String> {
     Some(abs_segs[base_segs.len()..].join("/"))
 }
 
+#[inline]
+fn seg_has_forbidden_or_homoglyph(seg: &str) -> bool {
+    if seg.is_ascii() {
+        seg.bytes().any(|b| b < 0x20 || b == 0x7F)
+    } else {
+        contains_forbidden_terminal_chars(seg) || contains_confusable_path_homoglyph(seg)
+    }
+}
+
+#[inline]
+fn nfc_seg_cow(seg: &str) -> Cow<'_, str> {
+    if seg.is_ascii() {
+        Cow::Borrowed(seg)
+    } else {
+        Cow::Owned(normalize_unicode_nfc_segment(seg))
+    }
+}
+
+/// Return `true` iff `segs` matches one of [`TIER1_EXACT_WS_PATHS`] (ASCII case-insensitive + NFC).
+pub fn is_tier1_exact_ws_path(segs: &[&str]) -> bool {
+    let clean: Vec<&str> = segs
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if clean.is_empty() || clean.contains(&"..") {
+        return false;
+    }
+    if clean.iter().all(|s| s.is_ascii()) {
+        return TIER1_EXACT_WS_PATHS.iter().any(|exact| {
+            exact.len() == clean.len()
+                && exact
+                    .iter()
+                    .zip(clean.iter())
+                    .all(|(e, c)| c.eq_ignore_ascii_case(e))
+        });
+    }
+    let norm: Vec<Cow<'_, str>> = clean.iter().map(|s| nfc_seg_cow(s)).collect();
+    TIER1_EXACT_WS_PATHS.iter().any(|exact| {
+        exact.len() == norm.len()
+            && exact
+                .iter()
+                .zip(norm.iter())
+                .all(|(e, c)| c.eq_ignore_ascii_case(e))
+    })
+}
+
 fn is_tier1_segments(segs: &[&str], is_ws_relative: bool) -> bool {
     if segs.is_empty() {
         return false;
@@ -133,30 +200,7 @@ fn is_tier1_segments(segs: &[&str], is_ws_relative: bool) -> bool {
     {
         return true;
     }
-    if is_ws_relative {
-        let first = segs[0];
-        if TIER1_WS_ROOT_DIRS
-            .iter()
-            .any(|d| first.eq_ignore_ascii_case(d))
-        {
-            return true;
-        }
-        // Exact Tier-1 Cortex security templates inside Tier-2A directories (`ADR-0002`, `TM-06`).
-        if segs.len() == 2
-            && segs[0].eq_ignore_ascii_case("scripts")
-            && segs[1].eq_ignore_ascii_case("cortex-scip-linux-sandbox.sh")
-        {
-            return true;
-        }
-        if segs.len() == 3
-            && segs[0].eq_ignore_ascii_case(".github")
-            && segs[1].eq_ignore_ascii_case("workflows")
-            && segs[2].eq_ignore_ascii_case("cortex-ci.yml")
-        {
-            return true;
-        }
-    }
-    false
+    is_ws_relative && is_tier1_exact_ws_path(segs)
 }
 
 fn is_tier1_home_rel_segments(segs: &[&str]) -> bool {
@@ -271,17 +315,105 @@ fn is_tier0_managed(ws_rel: &str, managed_entries: &[String]) -> bool {
 }
 
 fn is_tier2a_ws_segments(segs: &[&str]) -> bool {
-    let Some(first) = segs.first() else {
-        return false;
+    segs.len() >= 2
+        && segs[0].eq_ignore_ascii_case(".github")
+        && segs[1].eq_ignore_ascii_case("workflows")
+}
+
+/// Pure SSOT classifier for workspace-relative path segments (`ADR-0010`).
+///
+/// Enforces ASCII-fast-path Unicode NFC normalization plus terminal-control and homoglyph
+/// checks (`Tier 1 > Tier 2B > Tier 2A > NormalWorkspace`). Does not evaluate dynamic Tier-0
+/// `.cortex/managed.lock.json` entries (use [`classify_raw_rel_segments`] when managed entries
+/// are available).
+pub fn classify_ws_rel_segments(segs: &[&str]) -> GrantTier {
+    if segs.iter().any(|s| seg_has_forbidden_or_homoglyph(s)) || segs.contains(&"..") {
+        return GrantTier::Tier1CortexInvariant;
+    }
+    let clean: Vec<&str> = segs
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if clean.is_empty() {
+        return GrantTier::NormalWorkspace;
+    }
+    let classify_clean = |parts: &[&str]| -> GrantTier {
+        if is_tier1_segments(parts, true) {
+            GrantTier::Tier1CortexInvariant
+        } else if is_tier2b_any_depth(parts) {
+            GrantTier::Tier2SensitiveBreakGlass
+        } else if is_tier2a_ws_segments(parts) {
+            GrantTier::Tier2Grantable
+        } else {
+            GrantTier::NormalWorkspace
+        }
     };
-    if first.eq_ignore_ascii_case("scripts") || first.eq_ignore_ascii_case("toolchains") {
+    if clean.iter().all(|s| s.is_ascii()) {
+        return classify_clean(&clean);
+    }
+    let norm: Vec<Cow<'_, str>> = clean.iter().map(|s| nfc_seg_cow(s)).collect();
+    let refs: Vec<&str> = norm.iter().map(Cow::as_ref).collect();
+    classify_clean(&refs)
+}
+
+fn exact_child_exists_fail_closed(path: &Path) -> bool {
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => true,
+        Err(e) if matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::NotADirectory) => {
+            false
+        }
+        Err(_) => true,
+    }
+}
+
+/// Dedicated write/destructive-only Protected-Ancestor Guard (`ADR-0010` §2.1).
+///
+/// Matches strict proper ancestors `[".github"]` unconditionally, or `["profiles"]`/`["scripts"]`
+/// when ANY [`TIER1_EXACT_WS_PATHS`] child under that root exists on disk via `symlink_metadata`
+/// (failing closed when `ws_root.is_none()` or metadata inspection fails with a non-`NotFound`
+/// I/O error). MUST NOT be folded into read-only or benign path predicates.
+pub fn is_protected_ancestor_ws_segments(segs: &[&str], ws_root: Option<&Path>) -> bool {
+    let clean: Vec<&str> = segs
+        .iter()
+        .copied()
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect();
+    if clean.len() != 1 {
+        return false;
+    }
+    let root_seg = nfc_seg_cow(clean[0]);
+    if root_seg.eq_ignore_ascii_case(".github") {
         return true;
     }
-    if segs.len() >= 2
-        && first.eq_ignore_ascii_case(".github")
-        && segs[1].eq_ignore_ascii_case("workflows")
+    if !PROTECTED_ANCESTOR_ROOT_DIRS
+        .iter()
+        .any(|d| root_seg.eq_ignore_ascii_case(d))
     {
+        return false;
+    }
+    let Some(ws) = ws_root else {
         return true;
+    };
+    for exact in TIER1_EXACT_WS_PATHS {
+        if exact.len() >= 2 && exact[0].eq_ignore_ascii_case(root_seg.as_ref()) {
+            let mut canonical_child = ws.to_path_buf();
+            for part in *exact {
+                canonical_child.push(part);
+            }
+            if exact_child_exists_fail_closed(&canonical_child) {
+                return true;
+            }
+            if root_seg.as_ref() != exact[0] {
+                let mut alt_child = ws.join(root_seg.as_ref());
+                for part in &exact[1..] {
+                    alt_child.push(part);
+                }
+                if exact_child_exists_fail_closed(&alt_child) {
+                    return true;
+                }
+            }
+        }
     }
     false
 }

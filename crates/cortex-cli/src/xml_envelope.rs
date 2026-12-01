@@ -793,16 +793,15 @@ mod tests {
         let home = tmp.join("home");
         let grants_dir = home.join(".cortex/grants");
         let ws = tmp.join("repo");
-        std::fs::create_dir_all(ws.join("scripts")).unwrap();
         std::fs::create_dir_all(ws.join(".github/workflows")).unwrap();
-        std::fs::write(ws.join("scripts/a.sh"), "#!/bin/sh\n").unwrap();
-        std::fs::write(ws.join("scripts/b.sh"), "#!/bin/sh\n").unwrap();
+        std::fs::write(ws.join(".github/workflows/a.yml"), "name: a\n").unwrap();
+        std::fs::write(ws.join(".github/workflows/b.yml"), "name: b\n").unwrap();
         std::fs::write(ws.join(".github/workflows/ci.yml"), "name: ci\n").unwrap();
 
         let ws_ns = "ws:1234567890abcdef1234567890abcdef";
         let now = 1_795_000_000u64;
-        let ca = crate::grants::classify_target_for_workspace("scripts/a.sh", &ws, Some(&home), None).unwrap();
-        let cb = crate::grants::classify_target_for_workspace("scripts/b.sh", &ws, Some(&home), None).unwrap();
+        let ca = crate::grants::classify_target_for_workspace(".github/workflows/a.yml", &ws, Some(&home), None).unwrap();
+        let cb = crate::grants::classify_target_for_workspace(".github/workflows/b.yml", &ws, Some(&home), None).unwrap();
         let cc = crate::grants::classify_target_for_workspace(".github/workflows/ci.yml", &ws, Some(&home), None).unwrap();
 
         // Later expiry (`now + 1200`)
@@ -888,7 +887,7 @@ mod tests {
         assert_eq!(loaded.active.len(), 2);
         assert_eq!(loaded.active[0].grant_id, g_sooner.grant_id);
         assert_eq!(loaded.active[1].grant_id, g_later.grant_id);
-        assert_eq!(loaded.active[0].scope, "scripts/b.sh");
+        assert_eq!(loaded.active[0].scope, ".github/workflows/b.yml");
         assert_eq!(loaded.active[0].mode, "once");
 
         let rendered = render_cortex_context_xml_with_report(
@@ -903,8 +902,8 @@ mod tests {
         assert!(!rendered.xml.contains("TOP_SECRET_FREE_FORM_REASON_DO_NOT_LEAK"));
         assert!(!rendered.xml.contains("ANOTHER_SECRET_REASON"));
         assert!(!rendered.xml.contains("OTHER_SESS_REASON"));
-        assert!(rendered.xml.contains("scope=\"scripts/b.sh\""));
-        assert!(rendered.xml.contains("scope=\"scripts/a.sh\""));
+        assert!(rendered.xml.contains("scope=\".github/workflows/b.yml\""));
+        assert!(rendered.xml.contains("scope=\".github/workflows/a.yml\""));
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

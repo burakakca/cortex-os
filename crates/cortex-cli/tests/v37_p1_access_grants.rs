@@ -183,24 +183,24 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
     fs::create_dir_all(ws.join("profiles")).unwrap();
     fs::create_dir_all(ws.join(".git/hooks")).unwrap();
 
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho deploy\n").unwrap();
     fs::write(ws.join("scripts/cortex-scip-linux-sandbox.sh"), "#!/bin/sh\necho sandbox\n").unwrap();
-    fs::write(ws.join("scripts/managed-by-cortex.sh"), "#!/bin/sh\necho managed\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
+    fs::write(ws.join(".github/workflows/managed-release.yml"), "name: managed\n").unwrap();
     fs::write(ws.join(".github/workflows/cortex-ci.yml"), "name: cortex-ci\n").unwrap();
     fs::write(ws.join(".github/workflows/rust-ci.yml"), "name: rust-ci\n").unwrap();
     fs::write(ws.join(".cortex/rules/custom.yml"), "id: custom\n").unwrap();
     fs::write(ws.join("AGENTS.md"), "# Agents\n").unwrap();
-    fs::write(ws.join("profiles/strict.toml"), "strict = true\n").unwrap();
+    fs::write(ws.join("profiles/scip-macos-seatbelt.sb"), "(version 1)\n").unwrap();
     fs::write(ws.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
     fs::write(ws.join(".git/config"), "[core]\n").unwrap();
 
-    // Seed Tier-0 managed manifest carving out `scripts/managed-by-cortex.sh` inside `scripts/`.
+    // Seed Tier-0 managed manifest carving out `.github/workflows/managed-release.yml` inside `.github/workflows/`.
     let mut manifest = ManagedLockManifest::new("3.6.0");
     manifest.entries.insert(
-        "scripts/managed-by-cortex.sh".to_string(),
+        ".github/workflows/managed-release.yml".to_string(),
         ManagedEntry {
             managed_version: "3.6.0".to_string(),
-            template_hash: sha256_hex(b"#!/bin/sh\necho managed\n"),
+            template_hash: sha256_hex(b"name: managed\n"),
             mode: ManagedMode::FullTemplate,
         },
     );
@@ -208,20 +208,7 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
     let _head = git_init_and_commit(&ws);
 
     let now = current_unix_secs();
-    // Mint active recursive Tier-2A grants on `scripts` and `.github/workflows`.
-    mint_path_grant(
-        &grants_dir,
-        None,
-        &ws,
-        &home,
-        &cortex_home,
-        "scripts",
-        GrantCapability::FsWrite,
-        true,
-        GrantDuration::Ttl { ttl_secs: 900 },
-        Some(now + 900),
-        now,
-    );
+    // Mint active recursive Tier-2A grant on `.github/workflows`.
     mint_path_grant(
         &grants_dir,
         None,
@@ -236,8 +223,8 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
         now,
     );
 
-    // Tier-2A files inside those recursive directories succeed:
-    for ok_path in ["scripts/deploy.sh", ".github/workflows/rust-ci.yml"] {
+    // Tier-2A files inside that recursive directory succeed:
+    for ok_path in [".github/workflows/deploy.yml", ".github/workflows/rust-ci.yml"] {
         let p = json!({
             "cwd": ws.to_string_lossy(),
             "toolCall": { "name": "write_file", "args": { "Path": ok_path, "Content": "ok\n" } }
@@ -256,7 +243,7 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
         ".github/workflows/cortex-ci.yml",
         ".cortex/rules/custom.yml",
         "AGENTS.md",
-        "profiles/strict.toml",
+        "profiles/scip-macos-seatbelt.sb",
         ".git/config",
         ".git/hooks/pre-commit",
         grants_key_path.as_str(),
@@ -274,10 +261,10 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
         );
     }
 
-    // Tier-0 carved-out inside `scripts/` ALWAYS denies with TIER0_MANAGED_TEMPLATE + MANAGED_BY_CORTEX_UPGRADE:
+    // Tier-0 carved-out inside `.github/workflows/` ALWAYS denies with TIER0_MANAGED_TEMPLATE + MANAGED_BY_CORTEX_UPGRADE:
     let tier0_p = json!({
         "cwd": ws.to_string_lossy(),
-        "toolCall": { "name": "write_file", "args": { "Path": "scripts/managed-by-cortex.sh", "Content": "pwn\n" } }
+        "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/managed-release.yml", "Content": "pwn\n" } }
     });
     let tier0_dec = evaluate_pre_tool_use_payload(&tier0_p, None, Some(&home));
     assert_eq!(tier0_dec.decision, "deny");
@@ -291,7 +278,7 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
     for (blocked, expected_code) in [
         ("scripts/cortex-scip-linux-sandbox.sh", "NON_GRANTABLE_INVARIANT"),
         (".github/workflows/cortex-ci.yml", "NON_GRANTABLE_INVARIANT"),
-        ("scripts/managed-by-cortex.sh", "MANAGED_BY_CORTEX_UPGRADE"),
+        (".github/workflows/managed-release.yml", "MANAGED_BY_CORTEX_UPGRADE"),
     ] {
         let err = stage_access_request_for_workspace(
             &grants_dir,
@@ -339,7 +326,7 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
     let dec_tampered = evaluate_pre_tool_use_payload(
         &json!({
             "cwd": ws.to_string_lossy(),
-            "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "x" } }
+            "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "x" } }
         }),
         None,
         Some(&home),
@@ -351,11 +338,10 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
 #[test]
 fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("tier2a-lifecycle");
-    fs::create_dir_all(ws.join("scripts/sub")).unwrap();
-    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    fs::create_dir_all(ws.join(".github/workflows/sub")).unwrap();
     fs::create_dir_all(ws.join("src")).unwrap();
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho v1\n").unwrap();
-    fs::write(ws.join("scripts/other.sh"), "#!/bin/sh\necho other\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: v1\n").unwrap();
+    fs::write(ws.join(".github/workflows/other.yml"), "name: other\n").unwrap();
     fs::write(ws.join(".github/workflows/rust-ci.yml"), "name: rust\n").unwrap();
     fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
 
@@ -370,7 +356,7 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
     // 0. Default-denied before any grant:
     let write_deploy = json!({
         "cwd": ws.to_string_lossy(),
-        "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "#!/bin/sh\necho v2\n" } }
+        "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "name: v2\n" } }
     });
     let default_dec = evaluate_pre_tool_use_payload(&write_deploy, None, Some(&home));
     assert_eq!(default_dec.decision, "deny");
@@ -379,7 +365,7 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
     assert!(def_reason.contains("ACCESS_GRANT_REQUIRED"));
     assert!(def_reason.contains("cortex_request_access"));
 
-    // 1. `--once` grant on `scripts/deploy.sh`: 1st PreToolUse consumes & allows, 2nd denies (no refund).
+    // 1. `--once` grant on `.github/workflows/deploy.yml`: 1st PreToolUse consumes & allows, 2nd denies (no refund).
     let now = current_unix_secs();
     mint_path_grant(
         &grants_dir,
@@ -387,7 +373,7 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
         &ws,
         &home,
         &cortex_home,
-        "scripts/deploy.sh",
+        ".github/workflows/deploy.yml",
         GrantCapability::FsWrite,
         false,
         GrantDuration::Once {
@@ -406,18 +392,18 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
         "second use of --once grant must be denied (no refund)"
     );
 
-    // `args.cwd = "scripts"` MUST be denied when only single-file `scripts/deploy.sh` was granted!
-    let cwd_scripts = json!({
+    // `args.cwd = ".github/workflows"` MUST be denied when only single-file `.github/workflows/deploy.yml` was granted!
+    let cwd_workflows = json!({
         "cwd": ws.to_string_lossy(),
-        "toolCall": { "name": "run_command", "args": { "cwd": "scripts", "CommandLine": "ls" } }
+        "toolCall": { "name": "run_command", "args": { "cwd": ".github/workflows", "CommandLine": "ls" } }
     });
     assert_eq!(
-        evaluate_pre_tool_use_payload(&cwd_scripts, None, Some(&home)).decision,
+        evaluate_pre_tool_use_payload(&cwd_workflows, None, Some(&home)).decision,
         "deny"
     );
 
-    // Write `scripts/deploy.sh` on disk -> `Stop` hook passes via `HEAD`-bound receipt (`head1`)!
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho v2\n").unwrap();
+    // Write `.github/workflows/deploy.yml` on disk -> `Stop` hook passes via `HEAD`-bound receipt (`head1`)!
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: v2\n").unwrap();
     let (stop_cnt_ok, stop_det_ok) =
         snapshot_working_tree_tier1_violation_details_with_session(&ws, Some(&home), None);
     assert_eq!(
@@ -425,13 +411,13 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
         "Stop must exempt receipted Tier-2 edit: {stop_det_ok:?}"
     );
 
-    // Commit `scripts/deploy.sh` so `HEAD` advances to `head2`, then verify:
-    // (a) `cortex ci-check` remains 100% grant-blind and STILL flags `scripts/deploy.sh` (`EXIT 78`),
-    // (b) editing `scripts/deploy.sh` again on `head2` blocks `Stop` because old receipt was bound to `head1`!
+    // Commit `.github/workflows/deploy.yml` so `HEAD` advances to `head2`, then verify:
+    // (a) `cortex ci-check` remains 100% grant-blind and STILL flags `.github/workflows/deploy.yml` (`EXIT 78`),
+    // (b) editing `.github/workflows/deploy.yml` again on `head2` blocks `Stop` because old receipt was bound to `head1`!
     assert!(
         Command::new("git")
             .current_dir(&ws)
-            .args(["add", "scripts/deploy.sh"])
+            .args(["add", ".github/workflows/deploy.yml"])
             .status()
             .unwrap()
             .success()
@@ -473,17 +459,17 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
         String::from_utf8_lossy(&ci_out.stderr)
     );
 
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho v3_ungranted\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: v3_ungranted\n").unwrap();
     let (stop_cnt_adv, stop_det_adv) =
         snapshot_working_tree_tier1_violation_details_with_session(&ws, Some(&home), None);
     assert_eq!(stop_cnt_adv, 1);
-    assert!(stop_det_adv[0].contains("scripts/deploy.sh"));
+    assert!(stop_det_adv[0].contains(".github/workflows/deploy.yml"));
 
-    // Reset `scripts/deploy.sh` cleanly.
+    // Reset `.github/workflows/deploy.yml` cleanly.
     assert!(
         Command::new("git")
             .current_dir(&ws)
-            .args(["checkout", "--", "scripts/deploy.sh"])
+            .args(["checkout", "--", ".github/workflows/deploy.yml"])
             .status()
             .unwrap()
             .success()
@@ -534,14 +520,14 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
     assert_eq!(evaluate_pre_tool_use_payload(&wf_p, None, Some(&home)).decision, "allow");
     assert_eq!(evaluate_pre_tool_use_payload(&wf_p, None, Some(&home)).decision, "allow");
 
-    // 3. `--recursive` folder grant on `scripts` and external `~/datasets/eval`:
+    // 3. `--recursive` folder grant on `.github/workflows` and external `~/datasets/eval`:
     mint_path_grant(
         &grants_dir,
         None,
         &ws,
         &home,
         &cortex_home,
-        "scripts",
+        ".github/workflows",
         GrantCapability::FsWrite,
         true,
         GrantDuration::Ttl { ttl_secs: 900 },
@@ -549,15 +535,15 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
         now,
     );
     assert_eq!(
-        evaluate_pre_tool_use_payload(&cwd_scripts, None, Some(&home)).decision,
+        evaluate_pre_tool_use_payload(&cwd_workflows, None, Some(&home)).decision,
         "allow",
-        "recursive grant on scripts must allow args.cwd = scripts"
+        "recursive grant on .github/workflows must allow args.cwd = .github/workflows"
     );
     assert_eq!(
         evaluate_pre_tool_use_payload(
             &json!({
                 "cwd": ws.to_string_lossy(),
-                "toolCall": { "name": "write_file", "args": { "Path": "scripts/sub/helper.sh", "Content": "echo hi\n" } }
+                "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/sub/helper.yml", "Content": "name: helper\n" } }
             }),
             None,
             Some(&home),
@@ -610,8 +596,8 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
 #[test]
 fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harnesses() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("session-parity");
-    fs::create_dir_all(ws.join("scripts")).unwrap();
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho v1\n").unwrap();
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: v1\n").unwrap();
     let _head = git_init_and_commit(&ws);
 
     let now = current_unix_secs();
@@ -622,7 +608,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
         &ws,
         &home,
         &cortex_home,
-        "scripts/deploy.sh",
+        ".github/workflows/deploy.yml",
         GrantCapability::FsWrite,
         false,
         GrantDuration::Session {
@@ -638,22 +624,22 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
     for bad_payload in [
         json!({
             "cwd": ws.to_string_lossy(),
-            "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "x" } }
+            "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "x" } }
         }),
         json!({
             "cwd": ws.to_string_lossy(),
             "session_id": "agy-default-session",
-            "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "x" } }
+            "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "x" } }
         }),
         json!({
             "cwd": ws.to_string_lossy(),
             "session_id": "sess-rotated-other",
-            "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "x" } }
+            "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "x" } }
         }),
         json!({
             "cwd": ws.to_string_lossy(),
             "tool_name": "Write",
-            "tool_input": { "file_path": "scripts/deploy.sh", "content": "x", "session_id": sess_ok }
+            "tool_input": { "file_path": ".github/workflows/deploy.yml", "content": "x", "session_id": sess_ok }
         }),
     ] {
         assert_eq!(
@@ -674,7 +660,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
         Some(&json!({
             "cwd": ws_s,
             "conversationId": sess_ok,
-            "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "agy" } }
+            "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "agy" } }
         })),
     );
     assert_eq!(agy_out.status.code(), Some(i32::from(EXIT_OK)));
@@ -691,7 +677,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
             "cwd": ws_s,
             "session_id": sess_ok,
             "tool_name": "Write",
-            "tool_input": { "file_path": "scripts/deploy.sh", "content": "claude" }
+            "tool_input": { "file_path": ".github/workflows/deploy.yml", "content": "claude" }
         })),
     );
     assert_eq!(claude_out.status.code(), Some(i32::from(EXIT_OK)));
@@ -708,7 +694,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
             "workspace_roots": [ws_s],
             "session_id": sess_ok,
             "tool_name": "Write",
-            "tool_input": { "file_path": "scripts/deploy.sh", "content": "cursor" }
+            "tool_input": { "file_path": ".github/workflows/deploy.yml", "content": "cursor" }
         })),
     );
     assert_eq!(cursor_tool_out.status.code(), Some(i32::from(EXIT_OK)));
@@ -726,7 +712,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
         Some(&json!({
             "workspace_roots": [ws_s],
             "conversation_id": sess_ok,
-            "command": "echo ok > scripts/deploy.sh"
+            "command": "echo ok > .github/workflows/deploy.yml"
         })),
     );
     assert_eq!(cursor_shell_out.status.code(), Some(i32::from(EXIT_OK)));
@@ -745,7 +731,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
             "cwd": ws_s,
             "sessionID": sess_ok,
             "tool_name": "write",
-            "tool_input": { "filePath": "scripts/deploy.sh", "content": "opencode" }
+            "tool_input": { "filePath": ".github/workflows/deploy.yml", "content": "opencode" }
         })),
     );
     assert_eq!(opencode_out.status.code(), Some(i32::from(EXIT_OK)));
@@ -764,7 +750,7 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
             "cwd": ws_s,
             "sessionId": sess_ok,
             "tool_name": "write",
-            "tool_input": { "path": "scripts/deploy.sh", "content": "pi" }
+            "tool_input": { "path": ".github/workflows/deploy.yml", "content": "pi" }
         })),
     );
     assert_eq!(pi_out.status.code(), Some(i32::from(EXIT_OK)));
@@ -773,9 +759,9 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
         "allow"
     );
 
-    // Write `scripts/deploy.sh` and check `Stop` hook parity:
+    // Write `.github/workflows/deploy.yml` and check `Stop` hook parity:
     // Matching `session_id` passes `Stop`, rotated `session_id` fails `Stop`!
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho edited\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: edited\n").unwrap();
 
     let stop_ok = run_cli_with_stdin(
         &["hook-claude", "stop"],
@@ -807,19 +793,19 @@ fn tier2a_session_grants_require_verified_top_level_session_across_all_five_harn
     assert_eq!(stop_rotated.status.code(), Some(i32::from(EXIT_OK)));
     let stop_rot_json: Value = serde_json::from_slice(&stop_rotated.stdout).unwrap();
     assert_eq!(stop_rot_json["decision"], "block");
-    assert!(stop_rot_json["reason"].as_str().unwrap().contains("scripts/deploy.sh"));
+    assert!(stop_rot_json["reason"].as_str().unwrap().contains(".github/workflows/deploy.yml"));
 }
 
 #[test]
 fn tier2b_break_glass_guardrails_audit_ledger_and_stop_gitignored_env() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("tier2b-break-glass");
     fs::create_dir_all(home.join(".ssh")).unwrap();
-    fs::create_dir_all(ws.join("scripts")).unwrap();
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
     let ssh_key = home.join(".ssh/id_ed25519");
     fs::write(&ssh_key, "PRIVATE KEY MATERIAL\n").unwrap();
     fs::write(ws.join(".gitignore"), ".env.local\n").unwrap();
     fs::write(ws.join(".env.local"), "API_KEY=initial\n").unwrap();
-    fs::write(ws.join("scripts/deploy.sh"), "echo ok\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: ok\n").unwrap();
     let _head = git_init_and_commit(&ws);
 
     // 1. Default-denied for both read and write, and directory targets denied immediately:
@@ -1004,26 +990,26 @@ fn tier2b_break_glass_guardrails_audit_ledger_and_stop_gitignored_env() {
 #[test]
 fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantine() {
     let (_guard, home, cortex_home, grants_dir, ws) = fresh_env("multi-target-quarantine");
-    fs::create_dir_all(ws.join("scripts")).unwrap();
-    fs::create_dir_all(ws.join("a/scripts")).unwrap();
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    fs::create_dir_all(ws.join("a/.github/workflows")).unwrap();
     fs::create_dir_all(ws.join("src")).unwrap();
     fs::create_dir_all(home.join(".ssh")).unwrap();
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho ok\n").unwrap();
-    fs::write(ws.join("a/scripts/local_only.sh"), "#!/bin/sh\necho local\n").unwrap();
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: ok\n").unwrap();
+    fs::write(ws.join("a/.github/workflows/local_only.yml"), "name: local\n").unwrap();
     fs::write(ws.join(".env.local"), "SECRET=1\n").unwrap();
     fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
     fs::write(home.join(".ssh/id_rsa"), "RSA\n").unwrap();
     let _head = git_init_and_commit(&ws);
 
     let now = current_unix_secs();
-    // 1. Mint `--once` `FsWrite` grant on `scripts/deploy.sh`:
+    // 1. Mint `--once` `FsWrite` grant on `.github/workflows/deploy.yml`:
     mint_path_grant(
         &grants_dir,
         None,
         &ws,
         &home,
         &cortex_home,
-        "scripts/deploy.sh",
+        ".github/workflows/deploy.yml",
         GrantCapability::FsWrite,
         false,
         GrantDuration::Once {
@@ -1033,10 +1019,10 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
         now,
     );
 
-    // Multi-target shell (`echo x > scripts/deploy.sh && cat ~/.ssh/id_rsa`) MUST DENY with ZERO `--once` consumption!
+    // Multi-target shell (`echo x > .github/workflows/deploy.yml && cat ~/.ssh/id_rsa`) MUST DENY with ZERO `--once` consumption!
     let mixed_shell = json!({
         "cwd": ws.to_string_lossy(),
-        "toolCall": { "name": "run_command", "args": { "CommandLine": "echo x > scripts/deploy.sh && cat ~/.ssh/id_rsa" } }
+        "toolCall": { "name": "run_command", "args": { "CommandLine": "echo x > .github/workflows/deploy.yml && cat ~/.ssh/id_rsa" } }
     });
     let dec_mixed_shell = evaluate_pre_tool_use_payload(&mixed_shell, None, Some(&home));
     assert_eq!(dec_mixed_shell.decision, "deny");
@@ -1047,13 +1033,13 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
             .contains("TIER2_SENSITIVE_BREAK_GLASS")
     );
 
-    // Multi-target patch (`scripts/deploy.sh` + `.env.local`) MUST DENY with ZERO `--once` consumption!
+    // Multi-target patch (`.github/workflows/deploy.yml` + `.env.local`) MUST DENY with ZERO `--once` consumption!
     let mixed_patch = json!({
         "cwd": ws.to_string_lossy(),
         "toolCall": {
             "name": "apply_patch",
             "args": {
-                "patch": "--- a/scripts/deploy.sh\n+++ b/scripts/deploy.sh\n@@ -1,1 +1,1 @@\n-echo ok\n+echo pwn\n--- a/.env.local\n+++ b/.env.local\n@@ -1,1 +1,1 @@\n-SECRET=1\n+SECRET=2\n"
+                "patch": "--- a/.github/workflows/deploy.yml\n+++ b/.github/workflows/deploy.yml\n@@ -1,1 +1,1 @@\n-name: ok\n+name: pwn\n--- a/.env.local\n+++ b/.env.local\n@@ -1,1 +1,1 @@\n-SECRET=1\n+SECRET=2\n"
             }
         }
     });
@@ -1062,14 +1048,14 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
         "deny"
     );
 
-    // Inline suppression on granted `scripts/deploy.sh` MUST DENY with ZERO `--once` consumption!
+    // Inline suppression on granted `.github/workflows/deploy.yml` MUST DENY with ZERO `--once` consumption!
     let supp_patch = json!({
         "cwd": ws.to_string_lossy(),
         "toolCall": {
             "name": "write_file",
             "args": {
-                "Path": "scripts/deploy.sh",
-                "Content": concat!("#!/bin/sh\n# cortex", "-ignore\necho ok\n")
+                "Path": ".github/workflows/deploy.yml",
+                "Content": concat!("# cortex", "-ignore\nname: ok\n")
             }
         }
     });
@@ -1078,12 +1064,12 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
         "deny"
     );
 
-    // Hardlink / symlink operations on granted `scripts/deploy.sh` MUST DENY with ZERO `--once` consumption!
+    // Hardlink / symlink operations on granted `.github/workflows/deploy.yml` MUST DENY with ZERO `--once` consumption!
     for link_cmd in [
-        "ln -s scripts/deploy.sh copy.sh",
-        "ln scripts/deploy.sh hardcopy.sh",
-        "python3 -c \"import os; os.link('scripts/deploy.sh', 'hardcopy.sh')\"",
-        "python3 -c \"import os; os.symlink('scripts/deploy.sh', 'symcopy.sh')\"",
+        "ln -s .github/workflows/deploy.yml copy.yml",
+        "ln .github/workflows/deploy.yml hardcopy.yml",
+        "python3 -c \"import os; os.link('.github/workflows/deploy.yml', 'hardcopy.yml')\"",
+        "python3 -c \"import os; os.symlink('.github/workflows/deploy.yml', 'symcopy.yml')\"",
     ] {
         let p = json!({
             "cwd": ws.to_string_lossy(),
@@ -1102,20 +1088,20 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
         &[("CORTEX_ORIGIN_TRACE_ID", "subagent-trace-99")],
         Some(&json!({
             "cwd": ws.to_string_lossy(),
-            "toolCall": { "name": "write_file", "args": { "Path": "scripts/deploy.sh", "Content": "sub\n" } }
+            "toolCall": { "name": "write_file", "args": { "Path": ".github/workflows/deploy.yml", "Content": "sub\n" } }
         })),
     );
     assert_eq!(subagent_out.status.code(), Some(i32::from(EXIT_OK)));
     let subagent_json: Value = serde_json::from_slice(&subagent_out.stdout).unwrap();
     assert_eq!(subagent_json["decision"], "deny");
 
-    // Proof that NONE of the denials above consumed `--once`: solo patch on `a/scripts/deploy.sh` -> `scripts/deploy.sh` STILL allows!
+    // Proof that NONE of the denials above consumed `--once`: solo patch on `a/.github/workflows/deploy.yml` -> `.github/workflows/deploy.yml` STILL allows!
     let solo_patch = json!({
         "cwd": ws.to_string_lossy(),
         "toolCall": {
             "name": "apply_patch",
             "args": {
-                "patch": "--- a/scripts/deploy.sh\n+++ b/scripts/deploy.sh\n@@ -1,1 +1,1 @@\n-echo ok\n+echo patched\n"
+                "patch": "--- a/.github/workflows/deploy.yml\n+++ b/.github/workflows/deploy.yml\n@@ -1,1 +1,1 @@\n-name: ok\n+name: patched\n"
             }
         }
     });
@@ -1125,13 +1111,13 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
         "--once grant must remain intact after Phase 1 & Phase 2 denials"
     );
 
-    // Patch targeting an EXISTING `a/scripts/local_only.sh` on disk does NOT strip `a/` -> NormalWorkspace allow!
+    // Patch targeting an EXISTING `a/.github/workflows/local_only.yml` on disk does NOT strip `a/` -> NormalWorkspace allow!
     let real_a_patch = json!({
         "cwd": ws.to_string_lossy(),
         "toolCall": {
             "name": "apply_patch",
             "args": {
-                "patch": "--- a/scripts/local_only.sh\n+++ a/scripts/local_only.sh\n@@ -1,1 +1,1 @@\n-echo local\n+echo local2\n"
+                "patch": "--- a/.github/workflows/local_only.yml\n+++ a/.github/workflows/local_only.yml\n@@ -1,1 +1,1 @@\n-name: local\n+name: local2\n"
             }
         }
     });
@@ -1140,14 +1126,14 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
         "allow"
     );
 
-    // 2. `FsRead` on `scripts/deploy.sh` NEVER authorizes `sh`, `python3`, `source`, or pipe-to-`sh`!
+    // 2. `FsRead` on `.github/workflows/deploy.yml` NEVER authorizes `sh`, `python3`, `source`, or pipe-to-`sh`!
     mint_path_grant(
         &grants_dir,
         None,
         &ws,
         &home,
         &cortex_home,
-        "scripts/deploy.sh",
+        ".github/workflows/deploy.yml",
         GrantCapability::FsRead,
         false,
         GrantDuration::Ttl { ttl_secs: 900 },
@@ -1155,10 +1141,10 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
         now,
     );
     for exec_cmd in [
-        "sh scripts/deploy.sh",
-        "python3 scripts/deploy.sh",
-        "source scripts/deploy.sh",
-        "cat scripts/deploy.sh | sh",
+        "sh .github/workflows/deploy.yml",
+        "python3 .github/workflows/deploy.yml",
+        "source .github/workflows/deploy.yml",
+        "cat .github/workflows/deploy.yml | sh",
     ] {
         let p = json!({
             "cwd": ws.to_string_lossy(),
@@ -1172,20 +1158,20 @@ fn multi_target_zero_consumption_fsread_exec_ban_link_ops_and_subagent_quarantin
     }
 
     // 3. `Stop` hook blocks unreceipted Tier-2 edit and any Tier-1 edit while allowing receipted Tier-2 edit:
-    //    `solo_patch` above consumed `--once` on `scripts/deploy.sh` and recorded a `GrantWriteReceipt`.
-    fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho patched\n").unwrap();
+    //    `solo_patch` above consumed `--once` on `.github/workflows/deploy.yml` and recorded a `GrantWriteReceipt`.
+    fs::write(ws.join(".github/workflows/deploy.yml"), "name: patched\n").unwrap();
     let (cnt_receipted, det_receipted) =
         snapshot_working_tree_tier1_violation_details(&ws, Some(&home));
     assert_eq!(cnt_receipted, 0, "receipted edit must pass Stop: {det_receipted:?}");
 
-    // Unreceipted Tier-2 file (`scripts/unreceipted.sh`) blocks Stop:
-    fs::write(ws.join("scripts/unreceipted.sh"), "#!/bin/sh\necho rogue\n").unwrap();
+    // Unreceipted Tier-2 file (`.github/workflows/unreceipted.yml`) blocks Stop:
+    fs::write(ws.join(".github/workflows/unreceipted.yml"), "name: rogue\n").unwrap();
     let (cnt_unrec, det_unrec) = snapshot_working_tree_tier1_violation_details(&ws, Some(&home));
     assert_eq!(cnt_unrec, 1);
-    assert!(det_unrec[0].contains("scripts/unreceipted.sh"));
-    let _ = fs::remove_file(ws.join("scripts/unreceipted.sh"));
+    assert!(det_unrec[0].contains(".github/workflows/unreceipted.yml"));
+    let _ = fs::remove_file(ws.join(".github/workflows/unreceipted.yml"));
 
-    // Tier-1 file (`AGENTS.md`) blocks Stop even when `scripts/deploy.sh` is receipted:
+    // Tier-1 file (`AGENTS.md`) blocks Stop even when `.github/workflows/deploy.yml` is receipted:
     fs::write(ws.join("AGENTS.md"), "# Tampered\n").unwrap();
     let (cnt_t1, det_t1) = snapshot_working_tree_tier1_violation_details(&ws, Some(&home));
     assert_eq!(cnt_t1, 1);

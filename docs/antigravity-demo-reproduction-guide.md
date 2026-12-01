@@ -62,7 +62,7 @@ flowchart TD
 | **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Strongest counter-thesis + `>= 3` blind spots + `AX-001` / `AX-002` axiom anchors |
 | **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
 | **Experiment 4** | `cortex_teach_rule` -> `/dev/tty` PIN `cortex approve` (`HITL`) | `PROVISIONAL` + `local_only` quarantine -> `HUMAN_VERIFIED` promotion with zero-restart `wal_seq` sync |
-| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + Secret-Read + `TM-15` Git Guard) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local` read/write, `scripts/deploy.sh`, `GAP-02` CLI blocks, and `TM-15` git guards |
+| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + Secret-Read + `TM-15` Git Guard) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local` read/write, `.github/workflows/release-smoke.yml`, `GAP-02` CLI blocks, and `TM-15` git guards |
 | **Experiment 6** | `ADR-0002` Scoped Access Grants (`cortex_request_access` -> `cortex grant` -> `DOC-12`) | Tier-1 `JSONRPC_PERMISSION_DENIED`, `PROVISIONAL` staging, `/dev/tty` `--once` approval, `<active_grants>` XML, atomic single-use allow + second-call deny, `Stop` receipt parity vs. grant-blind `ci-check`, `--all` kill-switch & `DOC-12` |
 | **Experiment 7** | `Stop` (`hook-agy`) self-repair + `.jsonl` watermark | `continue` on `GIT_INDEX_FILE` `Tier 1` violation, `stop` on `continuationActive: true`, `~/.gemini/antigravity-cli/**/*.jsonl` `64 KiB` watermark |
 | **Experiment 8** | `ci-check`, `critic`, `orchestrate` (`--runner srt`) | Legitimate rename (`EXIT 0`), short wrapper (`EXIT 1`), suppression (`EXIT 79`), tamper (`EXIT 78`), `STRIDE-001`, sandboxed subagent loop (`EXIT 0 / 80 / 81`) |
@@ -491,7 +491,7 @@ printf '%s\n' '{
 printf '%s\n' '{
   "cwd": "'"$PWD"'",
   "toolName": "run_command",
-  "toolInput": {"CommandLine": "cortex grant add --path scripts/deploy.sh --mode write --once"}
+  "toolInput": {"CommandLine": "cortex grant add --path .github/workflows/release-smoke.yml --mode write --once"}
 }' | cortex hook-agy pre-tool-use
 
 # 1c. Destructive / remote git commands (TM-15 Git Guard) -> deny
@@ -545,11 +545,13 @@ printf '%s\n' '{
 }' | cortex hook-agy pre-tool-use
 
 # --- TIER 2A (TIER2_GRANTABLE / ACCESS_GRANT_REQUIRED) ---
-# 4. Writing a non-managed repo script (scripts/deploy.sh) -> deny with ACCESS_GRANT_REQUIRED pointing to cortex_request_access
+# 4. Writing a repo-specific GitHub workflow (.github/workflows/release-smoke.yml, excl. Tier-1 cortex-ci.yml)
+#    -> deny with ACCESS_GRANT_REQUIRED pointing to cortex_request_access
+#    (Note: per ADR-0010, generic scripts/deploy.sh & profiles/ app files are NormalWorkspace!)
 printf '%s\n' '{
   "cwd": "'"$PWD"'",
   "toolName": "write_file",
-  "toolInput": {"Path": "scripts/deploy.sh", "Content": "#!/usr/bin/env bash\necho ok\n"}
+  "toolInput": {"Path": ".github/workflows/release-smoke.yml", "Content": "name: smoke\non: workflow_dispatch\njobs: {}\n"}
 }' | cortex hook-agy pre-tool-use
 ```
 
@@ -568,11 +570,11 @@ This experiment exercises the full human-in-the-loop scoped access grant lifecyc
    ```
    Returns a JSON-RPC `JSONRPC_PERMISSION_DENIED` (`NON_GRANTABLE_INVARIANT`) error immediately without staging any request.
 
-2. **Stage a `PROVISIONAL` Tier-2A Request for `scripts/deploy.sh`:**
+2. **Stage a `PROVISIONAL` Tier-2A Request for `.github/workflows/release-smoke.yml`:**
    ```bash
    cat << 'EOF' | CORTEX_EGRESS_MODE=cloud_llm cortex mcp-stdio --socket "$CORTEX_HOME/run/daemon.sock" --workspace "$PWD"
    {"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"agy-cli","version":"1.0.0"}}}
-   {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cortex_request_access","arguments":{"target":"scripts/deploy.sh","capability":"fs_write","reason":"Add release smoke-check deploy script","suggested_duration":"once"}}}
+   {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cortex_request_access","arguments":{"target":".github/workflows/release-smoke.yml","capability":"fs_write","reason":"Add release smoke-check workflow","suggested_duration":"once"}}}
    EOF
    ```
    Copy `request_id` (e.g., `GRQ-...`) from the `PROVISIONAL_PENDING_HUMAN_APPROVAL` JSON response. Note that staging holds zero authority until approved at `/dev/tty`.
@@ -583,7 +585,7 @@ This experiment exercises the full human-in-the-loop scoped access grant lifecyc
    cortex grant approve "<REQUEST_ID>" --once --json
 
    # (Proactive alternative without a staged request:)
-   # cortex grant add --path scripts/deploy.sh --mode write --once --reason "Add release smoke-check deploy script" --json
+   # cortex grant add --path .github/workflows/release-smoke.yml --mode write --once --reason "Add release smoke-check workflow" --json
 
    cortex grant list --json
    ```
@@ -593,10 +595,10 @@ This experiment exercises the full human-in-the-loop scoped access grant lifecyc
    printf '%s\n' '{
      "cwd": "'"$PWD"'",
      "workspacePaths": ["'"$PWD"'"],
-     "lastUserInput": "Proceed with writing scripts/deploy.sh"
+     "lastUserInput": "Proceed with writing .github/workflows/release-smoke.yml"
    }' | cortex hook-agy pre-invocation --socket "$CORTEX_HOME/run/daemon.sock"
    ```
-   Inspect the returned `<cortex_context_<32hex>>` XML: it includes an `<active_grants>` block announcing the active `--once` write grant on `scripts/deploy.sh`.
+   Inspect the returned `<cortex_context_<32hex>>` XML: it includes an `<active_grants>` block announcing the active `--once` write grant on `.github/workflows/release-smoke.yml`.
 
 5. **Observe Atomic `--once` Single-Use Allow & Immediate Second-Call Deny:**
    ```bash
@@ -604,22 +606,22 @@ This experiment exercises the full human-in-the-loop scoped access grant lifecyc
    printf '%s\n' '{
      "cwd": "'"$PWD"'",
      "toolName": "write_file",
-     "toolInput": {"Path": "scripts/deploy.sh", "Content": "#!/usr/bin/env bash\necho ok\n"}
+     "toolInput": {"Path": ".github/workflows/release-smoke.yml", "Content": "name: smoke\non: workflow_dispatch\njobs: {}\n"}
    }' | cortex hook-agy pre-tool-use
 
    # Immediate second call -> {"decision":"deny",...} (ACCESS_GRANT_REQUIRED; --once already consumed)
    printf '%s\n' '{
      "cwd": "'"$PWD"'",
      "toolName": "write_file",
-     "toolInput": {"Path": "scripts/deploy.sh", "Content": "#!/usr/bin/env bash\necho second\n"}
+     "toolInput": {"Path": ".github/workflows/release-smoke.yml", "Content": "name: smoke-2\non: workflow_dispatch\njobs: {}\n"}
    }' | cortex hook-agy pre-tool-use
    ```
 
 6. **Verify `Stop` Honors the `HEAD`-Bound Receipt While `ci-check` Stays Strictly Grant-Blind:**
    ```bash
    # Materialize the granted edit in the working tree
-   mkdir -p scripts
-   printf '#!/usr/bin/env bash\necho ok\n' > scripts/deploy.sh
+   mkdir -p .github/workflows
+   printf 'name: smoke\non: workflow_dispatch\njobs: {}\n' > .github/workflows/release-smoke.yml
 
    # Stop hook honors the authenticated HEAD-bound write receipt -> {"decision":"stop"}
    printf '%s\n' '{
@@ -632,8 +634,8 @@ This experiment exercises the full human-in-the-loop scoped access grant lifecyc
 
    # Commit on a temporary branch and verify `ci-check` stays 100% grant-blind -> EXIT 78
    git checkout -b feat/grant-blind-check
-   git add scripts/deploy.sh
-   git commit -m "chore: verify grant-blind ci-check on scripts/deploy.sh"
+   git add .github/workflows/release-smoke.yml
+   git commit -m "chore: verify grant-blind ci-check on .github/workflows/release-smoke.yml"
    cortex ci-check --tier 1 --base main --head HEAD --json
    echo "EXIT CODE: $?"
 

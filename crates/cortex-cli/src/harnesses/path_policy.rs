@@ -1,9 +1,8 @@
 //! Protected governance path, secret/external path, and suppression-exemption policy predicates.
 //!
-//! Acyclic layer above [`crate::harnesses::path_namei`]: separates write-protected workspace
-//! governance paths (`.agents`, `.cortex`, `profiles`, `scripts`, `AGENTS.md`, etc.) from
-//! secret/credential/external paths (`.env*` excl. templates, `~/.ssh`, `~/.aws`, `~/.gnupg`,
-//! `~/.kube`, `~/.netrc`, `~/.npmrc`, `~/.docker`, `~<user>/`, and out-of-workspace paths).
+//! Acyclic layer above [`crate::harnesses::path_namei`]: delegates workspace-relative governance
+//! classification to [`cortex_core::grants::tiers`] (`ADR-0010` SSOT), separating write-protected
+//! governance paths from secret/credential/external paths and the write-only Protected-Ancestor Guard.
 
 #![forbid(unsafe_code)]
 
@@ -13,15 +12,15 @@ use crate::harnesses::path_namei::{
     rejects_raw_ancestor_symlinks_before_dotdot, resolve_kernel_abs_preserving_tail,
     strip_path_prefix,
 };
+use cortex_core::grants::tiers::{classify_ws_rel_segments, is_protected_ancestor_ws_segments};
+use cortex_core::grants::{
+    GrantTier, contains_confusable_path_homoglyph, contains_forbidden_terminal_chars, eq_path_ci,
+    strip_path_prefix_ci,
+};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-pub(crate) const PROTECTED_ANYWHERE_DIRS: &[&str] = &[
-    ".git", ".cortex", "_cortex", "_genesis", ".agents", ".agent", "_agents", "_agent",
-    ".antigravity-plugin", ".gemini-plugin", ".claude-plugin", ".claude", ".cursor",
-    ".opencode", ".pi", ".gemini", ".cortex-pack", ".container-use",
-];
-pub(crate) const PROTECTED_ROOT_DIRS: &[&str] = &["profiles", "scripts", "toolchains"];
+pub(crate) use cortex_core::grants::tiers::TIER1_ANY_DEPTH_DIRS as PROTECTED_ANYWHERE_DIRS;
 
 const ALLOWED_SKILL_ROOTS: &[&[&str]] = &[
     &[".gemini", "config", "skills"],
@@ -116,7 +115,8 @@ pub(crate) fn is_bare_backslash_escape(raw: &str) -> bool {
     true
 }
 
-/// Precomputed workspace & home canonical roots to avoid redundant `canonicalize` syscalls per token.
+/// Precomputed workspace & home canonical roots plus strict `.cortex/managed.lock.json` entries
+/// to avoid redundant `canonicalize` or manifest reads per token.
 #[derive(Debug, Clone)]
 pub(crate) struct PathContext<'a> {
     pub(crate) ws_root: &'a Path,
@@ -125,6 +125,8 @@ pub(crate) struct PathContext<'a> {
     pub(crate) ws_canon: Option<String>,
     pub(crate) home_dir: Option<&'a Path>,
     pub(crate) home_roots: Vec<String>,
+    pub(crate) managed_entries: Vec<String>,
+    pub(crate) managed_lock_tampered: bool,
 }
 
 impl<'a> PathContext<'a> {
@@ -135,7 +137,52 @@ impl<'a> PathContext<'a> {
             .as_ref()
             .map(|c| normalize_lexical_abs(&c.to_string_lossy().replace('\\', "/")));
         let home_roots = home_dir.map(normalized_home_roots).unwrap_or_default();
-        Self { ws_root, ws_lex, ws_canon_path, ws_canon, home_dir, home_roots }
+        let (managed_entries, managed_lock_tampered) =
+            match crate::grants::load_managed_entries_strict(ws_root) {
+                Ok(entries) => (entries, false),
+                Err(_) => (Vec::new(), true),
+            };
+        Self {
+            ws_root,
+            ws_lex,
+            ws_canon_path,
+            ws_canon,
+            home_dir,
+            home_roots,
+            managed_entries,
+            managed_lock_tampered,
+        }
+    }
+
+    pub(crate) fn matches_managed_segments(&self, segs: &[&str]) -> bool {
+        if self.managed_lock_tampered {
+            return true;
+        }
+        if self.managed_entries.is_empty() || segs.is_empty() {
+            return false;
+        }
+        let joined = cortex_core::grants::normalize_unicode_nfc_path(&segs.join("/"));
+        self.managed_entries.iter().any(|entry| {
+            let norm = cortex_core::grants::normalize_unicode_nfc_path(
+                entry.replace('\\', "/").trim_matches('/'),
+            );
+            joined.eq_ignore_ascii_case(&norm)
+        })
+    }
+
+    pub(crate) fn matches_managed_ancestor_segments(&self, segs: &[&str]) -> bool {
+        if self.managed_entries.is_empty() || segs.is_empty() {
+            return false;
+        }
+        self.managed_entries.iter().any(|entry| {
+            let norm = entry.replace('\\', "/");
+            let esegs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+            esegs.len() > segs.len()
+                && esegs[..segs.len()]
+                    .iter()
+                    .zip(segs.iter())
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
     }
 
     pub(crate) fn ws_resolved(&self) -> String {
@@ -174,19 +221,128 @@ pub(crate) fn is_secret_segments(segs: &[&str]) -> bool {
 }
 
 pub(crate) fn is_protected_segments(segs: &[&str]) -> bool {
-    is_secret_segments(segs)
-        || segs.iter().any(|seg| PROTECTED_ANYWHERE_DIRS.iter().any(|p| seg.eq_ignore_ascii_case(p)))
-        || segs.first().is_some_and(|first| PROTECTED_ROOT_DIRS.iter().any(|p| first.eq_ignore_ascii_case(p)))
-        || segs.windows(2).any(|w| w[0].eq_ignore_ascii_case(".github") && w[1].eq_ignore_ascii_case("workflows"))
-        || segs.last().is_some_and(|last| {
-            matches!(
-                last.to_ascii_lowercase().as_str(),
-                "gemini.md" | "agents.md" | "claude.md" | ".mcp.json" | "opencode.json"
-                    | "opencode.jsonc" | "gemini-extension.json" | ".srt-settings.json"
-                    | "toolchains.lock.json" | "policy.lock.json"
-                    | "com.cortex.serve.plist" | "cortex-serve.service" | "cortex-serve.socket"
-            )
-        })
+    classify_ws_rel_segments(segs) != GrantTier::NormalWorkspace
+}
+
+/// Extract normalized workspace-relative path segments from a raw relative or absolute path
+/// inside `ctx.ws_root` (ASCII case-insensitive against `ws_lex`/`ws_canon`, rejecting
+/// symlink-before-`..`, percent smuggling, controls, and homoglyphs).
+pub(crate) fn extract_ws_rel_segments_ctx(
+    raw_target: &str,
+    ctx: &PathContext<'_>,
+) -> Option<Vec<String>> {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty()
+        || is_bare_backslash_escape(trimmed)
+        || has_percent_encoded_path_smuggling(trimmed)
+        || contains_forbidden_terminal_chars(trimmed)
+        || contains_confusable_path_homoglyph(trimmed)
+    {
+        return None;
+    }
+    let stripped = cortex_core::grants::strip_file_uri_prefix(trimmed);
+    if is_windows_drive_path(stripped) {
+        return None;
+    }
+    let norm = stripped.replace('\\', "/");
+    if norm.is_empty() || norm == "~" || norm.starts_with("~/") || is_other_user_tilde_path(&norm) {
+        return None;
+    }
+    if norm.starts_with('/') {
+        let abs_lex = normalize_lexical_abs(&norm);
+        let abs_canon = resolve_kernel_abs_preserving_tail(&norm);
+        if eq_path_ci(&abs_lex, &ctx.ws_lex)
+            || ctx.ws_canon.as_deref().is_some_and(|wc| eq_path_ci(&abs_lex, wc))
+            || abs_canon.as_deref().is_some_and(|ac| {
+                eq_path_ci(ac, &ctx.ws_lex)
+                    || ctx.ws_canon.as_deref().is_some_and(|wc| eq_path_ci(ac, wc))
+            })
+        {
+            return Some(Vec::new());
+        }
+        let rel_str = strip_path_prefix_ci(&abs_lex, &ctx.ws_lex)
+            .or_else(|| ctx.ws_canon.as_deref().and_then(|wc| strip_path_prefix_ci(&abs_lex, wc)))
+            .or_else(|| {
+                abs_canon.as_deref().and_then(|ac| {
+                    ctx.ws_canon
+                        .as_deref()
+                        .and_then(|wc| strip_path_prefix_ci(ac, wc))
+                        .or_else(|| strip_path_prefix_ci(ac, &ctx.ws_lex))
+                })
+            })?;
+        return normalize_lexical_rel(&rel_str);
+    }
+    if rejects_raw_ancestor_symlinks_before_dotdot(ctx.ws_root, ctx.ws_canon_path.as_deref(), &norm)
+    {
+        return None;
+    }
+    normalize_lexical_rel(&norm)
+}
+
+/// Dedicated write/destructive-only Protected-Ancestor Guard (`ADR-0010` §2.1).
+///
+/// Matches strict proper ancestor directories (`.github` unconditionally; `profiles`/`scripts`
+/// when any exact CORTEX file exists on disk via `symlink_metadata`, or fail-closed when
+/// `ctx.ws_root` does not exist on disk). NEVER folded into `is_protected_segments`.
+pub(crate) fn is_protected_ancestor_dir_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
+    let trimmed = raw_target.trim();
+    if trimmed.is_empty() || is_bare_backslash_escape(trimmed) {
+        return false;
+    }
+    let stripped = cortex_core::grants::strip_file_uri_prefix(trimmed);
+    if is_windows_drive_path(stripped) {
+        return false;
+    }
+    let norm = stripped.replace('\\', "/");
+    if norm.is_empty() || norm == "~" || norm.starts_with("~/") || is_other_user_tilde_path(&norm) {
+        return false;
+    }
+    let ws_disk_opt = ctx
+        .ws_canon_path
+        .as_deref()
+        .or_else(|| fs::symlink_metadata(ctx.ws_root).ok().map(|_| ctx.ws_root));
+    let check_rel = |rel: &str| -> bool {
+        let Some(segs) = normalize_lexical_rel(rel) else {
+            return false;
+        };
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        is_protected_ancestor_ws_segments(&refs, ws_disk_opt)
+            || ctx.matches_managed_ancestor_segments(&refs)
+    };
+    if norm.starts_with('/') {
+        let abs_lex = normalize_lexical_abs(&norm);
+        if let Some(rel) = strip_path_prefix_ci(&abs_lex, &ctx.ws_lex)
+            .or_else(|| ctx.ws_canon.as_deref().and_then(|wc| strip_path_prefix_ci(&abs_lex, wc)))
+            && check_rel(&rel)
+        {
+            return true;
+        }
+        if let Some(abs_canon) = resolve_kernel_abs_preserving_tail(&norm)
+            && let Some(rel) = ctx
+                .ws_canon
+                .as_deref()
+                .and_then(|wc| strip_path_prefix_ci(&abs_canon, wc))
+                .or_else(|| strip_path_prefix_ci(&abs_canon, &ctx.ws_lex))
+            && check_rel(&rel)
+        {
+            return true;
+        }
+        return false;
+    }
+    if check_rel(&norm) {
+        return true;
+    }
+    let ws_res = ctx.ws_resolved();
+    let joined = format!("{}/{}", ws_res.trim_end_matches('/'), norm.trim_start_matches('/'));
+    if let Some(abs_canon) = resolve_kernel_abs_preserving_tail(&joined)
+        && let Some(rel) = strip_path_prefix_ci(&abs_canon, &ws_res)
+            .or_else(|| ctx.ws_canon.as_deref().and_then(|wc| strip_path_prefix_ci(&abs_canon, wc)))
+            .or_else(|| strip_path_prefix_ci(&abs_canon, &ctx.ws_lex))
+        && check_rel(&rel)
+    {
+        return true;
+    }
+    false
 }
 
 fn is_protected_home_rel_segments(segs: &[String]) -> bool {
@@ -300,7 +456,9 @@ fn evaluate_path_policy<F: Fn(&[&str]) -> bool>(raw_target: &str, ctx: &PathCont
 }
 
 pub(crate) fn is_protected_governance_path_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
-    evaluate_path_policy(raw_target, ctx, &is_protected_segments)
+    evaluate_path_policy(raw_target, ctx, &|segs| {
+        is_protected_segments(segs) || ctx.matches_managed_segments(segs)
+    })
 }
 
 /// Detect protected governance, 5-harness config/plugin, `.env*` (excl. templates),

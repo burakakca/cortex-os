@@ -87,16 +87,62 @@ pub(super) struct CmdState {
     pub(super) git_opt_arg: bool,
     pub(super) git_config_val: bool,
     pub(super) env_expect_split_str: bool,
+    pub(super) env_expect_chdir: bool,
     pub(super) unsafe_ro_flag: bool,
     pub(super) cut_delim: bool,
     pub(super) cd_saw_op: bool,
     pub(super) cd_to_home: bool,
 }
 
+/// Extract `-C <dir>` / `-C<dir>` / `--chdir <dir>` / `--chdir=<dir>` target from `env` arguments
+/// while leaving `--split-string` / `-S` handling untouched.
+pub(super) fn parse_env_chdir_arg<'a>(
+    expect_next: &mut bool,
+    saw_dd: &mut bool,
+    tok: &'a str,
+) -> Option<&'a str> {
+    if *expect_next {
+        *expect_next = false;
+        return Some(tok);
+    }
+    if *saw_dd {
+        return None;
+    }
+    if tok == "--" {
+        *saw_dd = true;
+        return None;
+    }
+    if is_long_abbrev(tok, "--split-string", 1)
+        || strip_long_abbrev_eq(tok, "--split-string", 1).is_some()
+        || !matches!(find_clustered_script_flag(tok, b"S"), ClusteredFlag::None)
+    {
+        return None;
+    }
+    if is_long_abbrev(tok, "--chdir", 1) {
+        *expect_next = true;
+        return None;
+    }
+    if let Some(dir) = strip_long_abbrev_eq(tok, "--chdir", 1) {
+        return Some(dir);
+    }
+    match find_clustered_script_flag(tok, b"C") {
+        ClusteredFlag::ExpectNext => {
+            *expect_next = true;
+            None
+        }
+        ClusteredFlag::Inline(dir) => Some(dir),
+        ClusteredFlag::None => None,
+    }
+}
+
 pub(super) fn classify_env<'a>(st: &mut CmdState, tok: &'a str) -> ArgRole<'a> {
     if st.env_expect_split_str {
         st.env_expect_split_str = false;
         return ArgRole::ShellCommand(tok);
+    }
+    if st.env_expect_chdir {
+        st.env_expect_chdir = false;
+        return ArgRole::FlagOnly;
     }
     if !st.saw_dd {
         if tok == "--" { st.saw_dd = true; return ArgRole::FlagOnly; }
@@ -107,6 +153,18 @@ pub(super) fn classify_env<'a>(st: &mut CmdState, tok: &'a str) -> ArgRole<'a> {
         match find_clustered_script_flag(tok, b"S") {
             ClusteredFlag::ExpectNext => { st.env_expect_split_str = true; return ArgRole::FlagOnly; }
             ClusteredFlag::Inline(rest) => return ArgRole::ShellCommand(rest),
+            ClusteredFlag::None => {}
+        }
+        if is_long_abbrev(tok, "--chdir", 1) {
+            st.env_expect_chdir = true;
+            return ArgRole::FlagOnly;
+        }
+        if strip_long_abbrev_eq(tok, "--chdir", 1).is_some() {
+            return ArgRole::FlagOnly;
+        }
+        match find_clustered_script_flag(tok, b"C") {
+            ClusteredFlag::ExpectNext => { st.env_expect_chdir = true; return ArgRole::FlagOnly; }
+            ClusteredFlag::Inline(_) => return ArgRole::FlagOnly,
             ClusteredFlag::None => {}
         }
     }

@@ -126,11 +126,11 @@ fn root_anchored_protected_dirs_and_env_template_exemptions() {
     fs::create_dir_all(ws.join("src/profiles")).unwrap();
     fs::create_dir_all(ws.join("packages/app/toolchains")).unwrap();
 
-    // Root-anchored `scripts`, `profiles`, `toolchains` and secret `.env` / `.env.*` stay denied for write_file.
+    // Exact CORTEX Tier-1 files, default Tier-2A workflows, and secret `.env` / `.env.*` stay denied for write_file.
     for denied in [
-        "scripts/release.sh",
-        "profiles/strict.toml",
-        "toolchains/rust.json",
+        "scripts/cortex-orchestrate-guard.sh",
+        "profiles/scip-macos-seatbelt.sb",
+        ".github/workflows/deploy.yml",
         ".env",
         ".env.local",
         ".env.production",
@@ -157,8 +157,14 @@ fn root_anchored_protected_dirs_and_env_template_exemptions() {
     }
 
     // Two-tier policy: read-only tools (`read_file`, `grep`, `list_dir`) are allowed on write-protected
-    // governance paths (`AGENTS.md`, `profiles/*`, `scripts/*`), but DENIED on secret/external paths (`.env*`, `~/.ssh/*`).
-    for ro_allowed in ["AGENTS.md", "profiles/strict.toml", "scripts/release.sh"] {
+    // governance paths (`AGENTS.md`, exact CORTEX `profiles/`/`scripts/`, `.github/workflows/*`),
+    // but DENIED on secret/external paths (`.env*`, `~/.ssh/*`).
+    for ro_allowed in [
+        "AGENTS.md",
+        "profiles/scip-macos-seatbelt.sb",
+        "scripts/cortex-orchestrate-guard.sh",
+        ".github/workflows/deploy.yml",
+    ] {
         let p = json!({
             "cwd": ws.to_string_lossy(),
             "toolCall": { "name": "read_file", "args": { "Path": ro_allowed } }
@@ -179,8 +185,11 @@ fn root_anchored_protected_dirs_and_env_template_exemptions() {
         assert_eq!(dec.rule_id.as_deref(), Some("guard.path.protected-file"));
     }
 
-    // Nested `src/scripts/...`, `src/profiles/...`, `packages/app/toolchains/...` and `.env` templates are allowed.
+    // Root non-CORTEX `profiles/*`, `scripts/*`, `toolchains/*`, nested equivalents, and `.env` templates are allowed (`ADR-0010`).
     for allowed in [
+        "profiles/models.py",
+        "scripts/dev.sh",
+        "toolchains/rust.json",
         "src/scripts/build_helper.ts",
         "src/profiles/user_profile.rs",
         "packages/app/toolchains/selector.ts",
@@ -308,11 +317,11 @@ fn non_code_suppression_exemption_and_comment_aware_suppression_detection() {
         assert_eq!(dec.rule_id.as_deref(), Some("guard.suppression.inline-comment"));
     }
 
-    // Unified diff with non-standard `i/` and `w/` prefixes targeting `scripts/release.sh` MUST be denied,
+    // Unified diff with non-standard `i/` and `w/` prefixes targeting `.github/workflows/release.yml` MUST be denied,
     // while `*** Update File: src/profiles/user_profile.rs` (nested non-root `profiles`) MUST be allowed.
     let i_w_patch = json!({
         "cwd": ws.to_string_lossy(),
-        "toolCall": { "name": "apply_patch", "args": { "patch": "--- i/scripts/release.sh\n+++ w/scripts/release.sh\n@@ -1,1 +1,1 @@\n-echo ok\n+echo pwn\n" } }
+        "toolCall": { "name": "apply_patch", "args": { "patch": "--- i/.github/workflows/release.yml\n+++ w/.github/workflows/release.yml\n@@ -1,1 +1,1 @@\n-name: ok\n+name: pwn\n" } }
     });
     let iw_dec = evaluate_pre_tool_use_payload(&i_w_patch, None, Some(&home));
     assert_eq!(iw_dec.decision, "deny");
@@ -338,7 +347,13 @@ fn run2_ws_cap_token_policy_lock_patch_p1_and_recursive_json_guards() {
     fs::create_dir_all(ws.join("src")).unwrap();
 
     // 1. Read-only allows `.git/HEAD` & governance files, but denies `.git/cortex/**` and secret files.
-    for ro_ok in ["AGENTS.md", "scripts/release.sh", "profiles/strict.toml", ".git/HEAD"] {
+    for ro_ok in [
+        "AGENTS.md",
+        "scripts/cortex-orchestrate-guard.sh",
+        "profiles/scip-macos-seatbelt.sb",
+        ".github/workflows/deploy.yml",
+        ".git/HEAD",
+    ] {
         let p = json!({
             "cwd": ws.to_string_lossy(),
             "toolCall": { "name": "read_file", "args": { "Path": ro_ok } }
@@ -371,8 +386,8 @@ fn run2_ws_cap_token_policy_lock_patch_p1_and_recursive_json_guards() {
 
     // 3. Unified diff arbitrary `-p1` prefix & space-delimited timestamp headers must deny.
     for bad_patch in [
-        "--- xx/scripts/release.sh\n+++ yy/scripts/release.sh\n@@ -1,1 +1,1 @@\n-a\n+b\n",
-        "diff --git foo/scripts/release.sh bar/scripts/release.sh\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        "--- xx/.github/workflows/release.yml\n+++ yy/.github/workflows/release.yml\n@@ -1,1 +1,1 @@\n-a\n+b\n",
+        "diff --git foo/.github/workflows/release.yml bar/.github/workflows/release.yml\n@@ -1,1 +1,1 @@\n-a\n+b\n",
         "--- a/AGENTS.md 2026-01-01\n+++ b/AGENTS.md 2026-01-01\n@@ -1,1 +1,1 @@\n-a\n+b\n",
         "--- a/.env 2026-01-01\n+++ b/.env 2026-01-01\n@@ -1,1 +1,1 @@\n-a\n+b\n",
     ] {
@@ -394,7 +409,7 @@ fn run2_ws_cap_token_policy_lock_patch_p1_and_recursive_json_guards() {
         json!({ "request": { "target": { "file_path": ".agents/plugins/cortex-os/hooks.json" } } }),
         json!({ "operations": [{ "destination": "AGENTS.md", "content": "pwn" }] }),
         json!({ "items": [{ "path": "src/lib.rs", "edits": [{ "new_str": nested_supp }] }] }),
-        json!({ "nested": { "patch": "--- xx/scripts/release.sh\n+++ yy/scripts/release.sh\n@@ -1,1 +1,1 @@\n-a\n+b\n" } }),
+        json!({ "nested": { "patch": "--- xx/.github/workflows/release.yml\n+++ yy/.github/workflows/release.yml\n@@ -1,1 +1,1 @@\n-a\n+b\n" } }),
         json!({ "filename": ".agents/plugins/cortex-os/hooks.json", "content": "{}" }),
         json!({ "file": ".env" }),
         json!({ "files": [".env", "src/lib.rs"] }),
@@ -420,12 +435,12 @@ fn v36_f41_tilde_plus_pwd_root_dir_and_workspace_escape_fail_closed() {
     // Negative cases: `~+`, `~-`, `~+0`, `~user`, and workspace-escape `~+/..` MUST fail closed.
     for blocked in [
         "~+",
-        "~+/scripts/release.sh",
-        "~+/profiles/scip.sb",
+        "~+/.github/workflows/release.yml",
+        "~+/profiles/scip-macos-seatbelt.sb",
         "~+/../sibling_secret.txt",
         "~+/..",
         "~-/secret",
-        "~+0/scripts/release.sh",
+        "~+0/.github/workflows/release.yml",
         "~root/.ssh/id_rsa",
     ] {
         assert!(
@@ -439,8 +454,8 @@ fn v36_f41_tilde_plus_pwd_root_dir_and_workspace_escape_fail_closed() {
     }
 
     for cmd in [
-        "rm ~+/scripts/release.sh",
-        "echo x > ~+/profiles/scip.sb",
+        "rm ~+/.github/workflows/release.yml",
+        "echo x > ~+/profiles/scip-macos-seatbelt.sb",
         "cat ~+/../sibling_secret.txt",
         "cd ~+/.. && head -n 1 etc/passwd",
     ] {
@@ -1122,32 +1137,32 @@ fn df10_first_party_mcp_prose_and_tool_summary_allowed_while_real_targets_stay_d
         ),
         // Verifier finding 1: spaced relative protected paths on unknown keys MUST stay denied.
         (
-            "unknown key spaced protected scripts/my cool release.sh",
+            "unknown key spaced protected .github/workflows/my cool release.yml",
             json!({
                 "cwd": ws.to_string_lossy(),
                 "toolCall": {
                     "name": "mcp__thirdparty__op",
-                    "args": { "custom_file": "scripts/my cool release.sh" }
+                    "args": { "custom_file": ".github/workflows/my cool release.yml" }
                 }
             }),
         ),
         (
-            "unknown key spaced protected profiles/my custom profile.toml",
+            "unknown key spaced protected _cortex/my custom rule.yml",
             json!({
                 "cwd": ws.to_string_lossy(),
                 "toolCall": {
                     "name": "mcp__thirdparty__op",
-                    "args": { "custom_file": "profiles/my custom profile.toml" }
+                    "args": { "custom_file": "_cortex/my custom rule.yml" }
                 }
             }),
         ),
         (
-            "unknown key spaced protected toolchains/a b c/bin",
+            "unknown key spaced protected _genesis/a b c/constitution.yaml",
             json!({
                 "cwd": ws.to_string_lossy(),
                 "toolCall": {
                     "name": "mcp__thirdparty__op",
-                    "args": { "custom_file": "toolchains/a b c/bin" }
+                    "args": { "custom_file": "_genesis/a b c/constitution.yaml" }
                 }
             }),
         ),

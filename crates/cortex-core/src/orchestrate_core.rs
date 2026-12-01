@@ -410,8 +410,8 @@ pub fn corroborate_and_promote_provisional_node(
 // ============================================================================
 
 /// Return `true` iff `rel_path` matches any CI protected tamper pathspec (5-harness governance
-/// directories, `.cortex`, `_cortex`, `_genesis`, `.github/workflows/**`, `profiles/**`,
-/// `scripts/**`, `.cortex-pack/**`, `toolchains/**`, `.container-use/**`, lockfiles, `.env*`).
+/// directories, `.cortex`, `_cortex`, `_genesis`, `.github/workflows/**`, `.cortex-pack/**`,
+/// `.container-use/**`, exact CORTEX sandbox/guard/workflow files per `ADR-0010`, lockfiles, `.env*`).
 ///
 /// Note: `docs/adr/*.md` intentionally returns `false` (`PROVISIONAL` downgrade warning instead of `EXIT 78`).
 pub fn is_protected_ci_tamper_path(rel_path: &str) -> bool {

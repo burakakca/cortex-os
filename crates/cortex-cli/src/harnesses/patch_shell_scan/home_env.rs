@@ -323,13 +323,12 @@ pub(super) fn detect_script_home_env_access(code: &str) -> Option<String> {
 pub(super) fn looks_like_shell_path(s: &str) -> bool {
     s.contains(['/', '\\'])
         || s.starts_with(['.', '~', '_'])
-        || matches!(
-            s.to_ascii_lowercase().as_str(),
-            "gemini.md" | "agents.md" | "claude.md" | "opencode.json" | "opencode.jsonc"
-                | "gemini-extension.json" | "toolchains.lock.json" | "policy.lock.json"
-                | "ws_cap.token" | "snapshot.key" | "grants.key" | "dek_keyring.json"
-                | "webauthn_creds.json" | "profiles" | "scripts" | "toolchains"
-        )
+        || cortex_core::grants::tiers::TIER1_FILENAMES
+            .iter()
+            .any(|f| s.eq_ignore_ascii_case(f))
+        || cortex_core::grants::tiers::PROTECTED_ANCESTOR_ROOT_DIRS
+            .iter()
+            .any(|d| s.eq_ignore_ascii_case(d))
 }
 
 pub(super) fn strip_file_uri(cand: &str) -> &str {

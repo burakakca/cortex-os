@@ -336,6 +336,12 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
         "gemini-extension.json",
         "GEMINI.md",
         "AGENTS.md",
+        "profiles/.srt-settings.json",
+        "profiles/scip-macos-seatbelt.sb",
+        "scripts/cortex-scip-linux-sandbox.sh",
+        "scripts/cortex-orchestrate-guard.sh",
+        "scripts/cortex-toolchain-install.sh",
+        ".github/workflows/cortex-ci.yml",
         "packages/app/.env.local",
         "~/.gemini/config/hooks.json",
         "~/.cortex/cortex.sqlite",
@@ -349,8 +355,12 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
             ));
         }
     }
-    if is_protected_governance_path("src/lib.rs", ws, None) {
-        return Err("is_protected_governance_path false-positive on src/lib.rs".to_string());
+    for allowed in ["src/lib.rs", "profiles/models.py", "scripts/dev.sh", "toolchains/cc/BUILD"] {
+        if is_protected_governance_path(allowed, ws, None) {
+            return Err(format!(
+                "is_protected_governance_path false-positive on {allowed}"
+            ));
+        }
     }
 
     for tamper_cmd in [

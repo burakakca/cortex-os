@@ -385,11 +385,26 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
                     report.merge_files.len(),
                     report.applied_migrations.len()
                 );
-                for mf in &report.merge_files {
+                if !report.merge_files.is_empty() {
+                    for mf in &report.merge_files {
+                        println!(
+                            "  [MERGE_REVIEW] {} -> {} (conflict_markers={})",
+                            mf.original_path, mf.merge_path, mf.had_conflict_markers
+                        );
+                    }
+                    let quoted_sidecars: Vec<String> = report
+                        .merge_files
+                        .iter()
+                        .map(|mf| format!("'{}'", mf.merge_path.replace('\'', "'\\''")))
+                        .collect();
                     println!(
-                        "  [MERGE_REVIEW] {} -> {} (conflict_markers={})",
-                        mf.original_path, mf.merge_path, mf.had_conflict_markers
+                        "merge-sidecar cleanup (required before committing — uncommitted *.cortex-merge sidecars trigger Stop-hook POLICY_TAMPER_DETECTED):"
                     );
+                    println!(
+                        "  1. Review each [MERGE_REVIEW] sidecar and reconcile any local customizations into the target file."
+                    );
+                    println!("  2. Delete the sidecar file(s) once reconciled:");
+                    println!("     rm -- {}", quoted_sidecars.join(" "));
                 }
                 if !report.git_commit_guidance.is_empty() {
                     println!("next step (commit modified protected paths so agent Stop hook stays clean):");

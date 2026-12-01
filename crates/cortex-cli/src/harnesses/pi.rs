@@ -14,7 +14,7 @@ use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, verify_progressive_skills_bundle_if_present,
     verify_standard_mcp_servers_json, write_progressive_skills_bundle,
 };
-use crate::harnesses::stop_gate::format_tier1_diagnostic_suffix;
+use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
 use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
 use crate::ipc::resolve_client_egress_mode;
 use serde_json::{json, Value};
@@ -312,12 +312,9 @@ pub fn format_pi_stop_output_with_details(
     if stop_hook_active || tier1_violation_count == 0 {
         "{}".to_string()
     } else {
-        let suffix = format_tier1_diagnostic_suffix(tier1_violation_count, details);
         json!({
             "decision": "continue",
-            "reason": format!(
-                "CORTEX-OS Tier 1 Governance Gate detected {tier1_violation_count} working-tree violation(s); remediate all issues before finishing{suffix}"
-            )
+            "reason": format_tier1_stop_reason_from_details(tier1_violation_count, details)
         })
         .to_string()
     }

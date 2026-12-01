@@ -151,18 +151,28 @@ pub const CANONICAL_SRT_SETTINGS_JSON: &str = r#"{
       ".github/workflows/**",
       "**/.github/workflows",
       "**/.github/workflows/**",
+      ".github/workflows/cortex-ci.yml",
+      "cortex-ci.yml",
+      "**/cortex-ci.yml",
+      "profiles/.srt-settings.json",
       ".srt-settings.json",
       "**/.srt-settings.json",
-      "profiles",
-      "profiles/**",
-      "scripts",
-      "scripts/**",
+      "profiles/scip-macos-seatbelt.sb",
+      "scip-macos-seatbelt.sb",
+      "**/scip-macos-seatbelt.sb",
+      "scripts/cortex-scip-linux-sandbox.sh",
+      "cortex-scip-linux-sandbox.sh",
+      "**/cortex-scip-linux-sandbox.sh",
+      "scripts/cortex-orchestrate-guard.sh",
+      "cortex-orchestrate-guard.sh",
+      "**/cortex-orchestrate-guard.sh",
+      "scripts/cortex-toolchain-install.sh",
+      "cortex-toolchain-install.sh",
+      "**/cortex-toolchain-install.sh",
       ".cortex-pack",
       ".cortex-pack/**",
       "**/.cortex-pack",
       "**/.cortex-pack/**",
-      "toolchains",
-      "toolchains/**",
       "toolchains.lock.json",
       "**/toolchains.lock.json",
       "policy.lock.json",
@@ -242,6 +252,22 @@ const HARNESS_V34_ADDITIVE_DENY_WRITE: &[&str] = &[
     "**/.pi/**",
     "policy.lock.json",
     "**/policy.lock.json",
+    ".github/workflows/cortex-ci.yml",
+    "cortex-ci.yml",
+    "**/cortex-ci.yml",
+    "profiles/.srt-settings.json",
+    "profiles/scip-macos-seatbelt.sb",
+    "scip-macos-seatbelt.sb",
+    "**/scip-macos-seatbelt.sb",
+    "scripts/cortex-scip-linux-sandbox.sh",
+    "cortex-scip-linux-sandbox.sh",
+    "**/cortex-scip-linux-sandbox.sh",
+    "scripts/cortex-orchestrate-guard.sh",
+    "cortex-orchestrate-guard.sh",
+    "**/cortex-orchestrate-guard.sh",
+    "scripts/cortex-toolchain-install.sh",
+    "cortex-toolchain-install.sh",
+    "**/cortex-toolchain-install.sh",
 ];
 
 /// Upgrade a valid pre-5-harness `profiles/.srt-settings.json` from committed `<task_base>` with
@@ -334,4 +360,58 @@ pub(crate) fn inject_dynamic_cortex_home_deny_read(
             format!("POLICY_TAMPER_DETECTED: failed serializing staged `.srt-settings.json`: {e}"),
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::doctor::validate_srt_settings_json_str;
+
+    #[test]
+    fn v390_unupgraded_srt_profile_remains_compatible_after_augmentation() {
+        // Simulates an un-upgraded v3.9.0 `profiles/.srt-settings.json` (which had blanket
+        // `profiles/**`, `scripts/**`, `toolchains/**` instead of the 5 newly explicit CORTEX
+        // filenames) and verifies `augment_git_base_srt_settings_with_5_harness_paths` satisfies
+        // the strict v3.9.1 `validate_srt_settings_json_str` drift lock.
+        let mut v390_val: Value =
+            serde_json::from_str(CANONICAL_SRT_SETTINGS_JSON).expect("parse canonical srt");
+        let deny_write = v390_val
+            .pointer_mut("/filesystem/denyWrite")
+            .and_then(Value::as_array_mut)
+            .expect("denyWrite array");
+        deny_write.retain(|v| {
+            !matches!(
+                v.as_str(),
+                Some(
+                    ".github/workflows/cortex-ci.yml"
+                        | "cortex-ci.yml"
+                        | "**/cortex-ci.yml"
+                        | "profiles/.srt-settings.json"
+                        | "profiles/scip-macos-seatbelt.sb"
+                        | "scip-macos-seatbelt.sb"
+                        | "**/scip-macos-seatbelt.sb"
+                        | "scripts/cortex-scip-linux-sandbox.sh"
+                        | "cortex-scip-linux-sandbox.sh"
+                        | "**/cortex-scip-linux-sandbox.sh"
+                        | "scripts/cortex-orchestrate-guard.sh"
+                        | "cortex-orchestrate-guard.sh"
+                        | "**/cortex-orchestrate-guard.sh"
+                        | "scripts/cortex-toolchain-install.sh"
+                        | "cortex-toolchain-install.sh"
+                        | "**/cortex-toolchain-install.sh"
+                )
+            )
+        });
+        for legacy in ["profiles", "profiles/**", "scripts", "scripts/**", "toolchains", "toolchains/**"] {
+            deny_write.push(Value::String(legacy.to_string()));
+        }
+        let v390_raw = serde_json::to_string_pretty(&v390_val).expect("serialize v390 srt");
+        assert!(
+            validate_srt_settings_json_str(&v390_raw).is_err(),
+            "raw un-augmented v3.9.0 SRT must fail strict canonical validation before augmentation"
+        );
+        let augmented = augment_git_base_srt_settings_with_5_harness_paths(&v390_raw);
+        validate_srt_settings_json_str(&augmented)
+            .expect("augmented v3.9.0 SRT must pass DOC-07 validation for un-upgraded repos");
+    }
 }

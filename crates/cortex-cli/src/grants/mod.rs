@@ -83,12 +83,16 @@ mod tests {
         let ws_ns = "ws:11112222333344445555666677778888";
         let now = 1_795_000_000u64;
 
-        fs::create_dir_all(ws.join("scripts")).unwrap();
-        let script = ws.join("scripts/deploy.sh");
-        fs::write(&script, "#!/bin/sh\necho hi\n").unwrap();
-        let classified =
-            classify_target_for_workspace("scripts/deploy.sh", &ws, Some(&home), Some(&cortex_home))
-                .expect("classify scripts/deploy.sh");
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        let workflow = ws.join(".github/workflows/deploy.yml");
+        fs::write(&workflow, "name: deploy\n").unwrap();
+        let classified = classify_target_for_workspace(
+            ".github/workflows/deploy.yml",
+            &ws,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .expect("classify .github/workflows/deploy.yml");
         assert_eq!(classified.tier, GrantTier::Tier2Grantable);
 
         // Mint a `--once` grant (gen=1)
@@ -149,7 +153,7 @@ mod tests {
             &grants_dir,
             &ws,
             ws_ns,
-            "scripts/deploy.sh",
+            ".github/workflows/deploy.yml",
             "deadbeef01",
             None,
             Some(&home),
@@ -161,7 +165,7 @@ mod tests {
             &grants_dir,
             &ws,
             ws_ns,
-            "scripts/deploy.sh",
+            ".github/workflows/deploy.yml",
             "deadbeef02",
             None,
             Some(&home),
@@ -224,11 +228,15 @@ mod tests {
         let ws_ns = "ws:22223333444455556666777788889999";
         let now = 1_795_000_000u64;
 
-        fs::create_dir_all(ws.join("scripts")).unwrap();
-        fs::write(ws.join("scripts/race.sh"), "#!/bin/sh\n").unwrap();
-        let classified =
-            classify_target_for_workspace("scripts/race.sh", &ws, Some(&home), Some(&cortex_home))
-                .unwrap();
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        fs::write(ws.join(".github/workflows/race.yml"), "name: race\n").unwrap();
+        let classified = classify_target_for_workspace(
+            ".github/workflows/race.yml",
+            &ws,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
 
         mint_grant_into_store(
             &grants_dir,
@@ -308,10 +316,10 @@ mod tests {
         let ws_ns = "ws:3333444455556666777788889999aaaa";
         let now = 1_795_000_000u64;
 
-        // Seed Tier-0 managed file inside scripts/ (`TM-06`)
+        // Seed Tier-0 managed file inside `.github/workflows/` (`TM-06`)
         let mut manifest = ManagedLockManifest::new("3.6.0");
         manifest.entries.insert(
-            "scripts/managed-by-cortex.sh".to_string(),
+            ".github/workflows/managed-by-cortex.yml".to_string(),
             ManagedEntry {
                 managed_version: "3.6.0".to_string(),
                 template_hash: sha256_hex(b"managed"),
@@ -319,12 +327,12 @@ mod tests {
             },
         );
         write_manifest_nofollow(&ws, &manifest).unwrap();
-        fs::create_dir_all(ws.join("scripts")).unwrap();
-        fs::write(ws.join("scripts/managed-by-cortex.sh"), "managed").unwrap();
-        fs::write(ws.join("scripts/user.sh"), "user").unwrap();
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        fs::write(ws.join(".github/workflows/managed-by-cortex.yml"), "managed").unwrap();
+        fs::write(ws.join(".github/workflows/user.yml"), "user").unwrap();
 
         let c_managed = classify_target_for_workspace(
-            "scripts/managed-by-cortex.sh",
+            ".github/workflows/managed-by-cortex.yml",
             &ws,
             Some(&home),
             Some(&cortex_home),
@@ -332,12 +340,16 @@ mod tests {
         .unwrap();
         assert_eq!(c_managed.tier, GrantTier::Tier0ManagedTemplate);
 
-        let c_user =
-            classify_target_for_workspace("scripts/user.sh", &ws, Some(&home), Some(&cortex_home))
-                .unwrap();
+        let c_user = classify_target_for_workspace(
+            ".github/workflows/user.yml",
+            &ws,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
         assert_eq!(c_user.tier, GrantTier::Tier2Grantable);
 
-        // Mint `--once` grant for `scripts/user.sh`
+        // Mint `--once` grant for `.github/workflows/user.yml`
         mint_grant_into_store(
             &grants_dir,
             None,
@@ -354,7 +366,7 @@ mod tests {
             GrantDuration::Once {
                 max_idle_secs: ONCE_GRANT_MAX_IDLE_SECS,
             },
-            "Edit user script",
+            "Edit user workflow",
             "human_tty_pin",
             Some(now + 600),
             Some(format_unix_to_rfc3339_utc(now + 600)),
@@ -362,7 +374,7 @@ mod tests {
         )
         .unwrap();
 
-        // Batch containing granted `scripts/user.sh` + Tier-0 `scripts/managed-by-cortex.sh` MUST DENY
+        // Batch containing granted `.github/workflows/user.yml` + Tier-0 `.github/workflows/managed-by-cortex.yml` MUST DENY
         // and MUST NOT consume the `--once` grant (`TM-13`).
         let dec_mixed = check_and_consume_grants_for_batch(
             &grants_dir,
@@ -391,7 +403,7 @@ mod tests {
             BatchGrantDecision::Denied { ref code, .. } if code == "MANAGED_BY_CORTEX_UPGRADE"
         ));
 
-        // Now solo batch for `scripts/user.sh` still succeeds because `--once` wasn't burned!
+        // Now solo batch for `.github/workflows/user.yml` still succeeds because `--once` wasn't burned!
         let dec_solo = check_and_consume_grants_for_batch(
             &grants_dir,
             &ws,
@@ -410,7 +422,7 @@ mod tests {
 
         // Pre-creation grant symlink materialization check (`TM-07`):
         let c_pre = classify_target_for_workspace(
-            ".github/workflows/rust-ci.yml",
+            ".github/workflows/sub/rust-ci.yml",
             &ws,
             Some(&home),
             Some(&cortex_home),
@@ -440,11 +452,10 @@ mod tests {
         )
         .unwrap();
 
-        // Materialize symlink at `.github/workflows` -> `/tmp`
+        // Materialize symlink at `.github/workflows/sub` -> `outside`
         let outside = base.join("outside");
         fs::create_dir_all(&outside).unwrap();
-        fs::create_dir_all(ws.join(".github")).unwrap();
-        std::os::unix::fs::symlink(&outside, ws.join(".github/workflows")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join(".github/workflows/sub")).unwrap();
 
         let dec_sym = check_and_consume_grants_for_batch(
             &grants_dir,
@@ -475,10 +486,10 @@ mod tests {
         let ws_ns = "ws:444455556666777788889999aaaabbbb";
         let now = 1_795_000_000u64;
 
-        fs::create_dir_all(ws.join("scripts")).unwrap();
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
         // Stage 16 distinct requests
         for i in 0..16 {
-            let p = format!("scripts/job-{i}.sh");
+            let p = format!(".github/workflows/job-{i}.yml");
             let res = stage_access_request_for_workspace(
                 &grants_dir,
                 None,
@@ -508,7 +519,7 @@ mod tests {
             Some(&home),
             Some(&cortex_home),
             &StageAccessRequestInput {
-                target: "scripts/job-0.sh".to_string(),
+                target: ".github/workflows/job-0.yml".to_string(),
                 capability: "fs_write".to_string(),
                 recursive: false,
                 reason: "Updated reason".to_string(),
@@ -529,7 +540,7 @@ mod tests {
             Some(&home),
             Some(&cortex_home),
             &StageAccessRequestInput {
-                target: "scripts/job-17.sh".to_string(),
+                target: ".github/workflows/job-17.yml".to_string(),
                 capability: "fs_write".to_string(),
                 recursive: false,
                 reason: "Overflow".to_string(),
@@ -804,12 +815,12 @@ mod tests {
         let ws_ns = "ws:6666777788889999aaaabbbbccccdddd";
         let now = 1_795_000_000u64;
 
-        fs::create_dir_all(ws.join("scripts")).unwrap();
-        fs::write(ws.join("scripts/deploy.sh"), "#!/bin/sh\necho ok\n").unwrap();
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
         fs::write(ws.join(".env.local"), "SECRET=demo\n").unwrap();
 
         let c_t2a = classify_target_for_workspace(
-            "scripts/deploy.sh",
+            ".github/workflows/deploy.yml",
             &ws,
             Some(&home),
             Some(&cortex_home),
@@ -830,7 +841,7 @@ mod tests {
             Some(&home),
             Some(&cortex_home),
             &StageAccessRequestInput {
-                target: "scripts/deploy.sh".to_string(),
+                target: ".github/workflows/deploy.yml".to_string(),
                 capability: "fs_write".to_string(),
                 recursive: false,
                 reason: "Edit deploy script".to_string(),
@@ -1157,10 +1168,15 @@ mod tests {
         let now = 1_795_000_000u64;
 
         fs::create_dir_all(&cortex_home).unwrap();
-        fs::create_dir_all(ws.join("scripts")).unwrap();
-        fs::write(ws.join("scripts/deploy.sh"), "echo ok\n").unwrap();
-        let c = classify_target_for_workspace("scripts/deploy.sh", &ws, Some(&home), Some(&cortex_home))
-            .unwrap();
+        fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+        fs::write(ws.join(".github/workflows/deploy.yml"), "name: deploy\n").unwrap();
+        let c = classify_target_for_workspace(
+            ".github/workflows/deploy.yml",
+            &ws,
+            Some(&home),
+            Some(&cortex_home),
+        )
+        .unwrap();
 
         // Plant a symlinked `events.sqlite` -> every grant audit operation MUST fail closed!
         let outside_db = base.join("outside.sqlite");
@@ -1176,7 +1192,7 @@ mod tests {
             Some(&home),
             Some(&cortex_home),
             &StageAccessRequestInput {
-                target: "scripts/deploy.sh".to_string(),
+                target: ".github/workflows/deploy.yml".to_string(),
                 capability: "fs_write".to_string(),
                 recursive: false,
                 reason: "Test fail-closed".to_string(),

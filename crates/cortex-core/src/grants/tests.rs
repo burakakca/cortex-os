@@ -31,9 +31,13 @@ fn four_tier_precedence_and_exact_scope_classification() {
         "/Users/alice/work/repo/.gemini/settings.json",
         "/Users/alice/work/repo/opencode.json",
         "/Users/alice/work/repo/profiles/.srt-settings.json",
+        "/Users/alice/work/repo/profiles/scip-macos-seatbelt.sb",
+        "/Users/alice/work/repo/PROFILES/SCIP-MACOS-SEATBELT.SB",
         "/Users/alice/work/repo/.container-use/environment.json",
         "/Users/alice/work/repo/scripts/cortex-scip-linux-sandbox.sh",
         "/Users/alice/work/repo/SCRIPTS/CORTEX-SCIP-LINUX-SANDBOX.SH",
+        "/Users/alice/work/repo/scripts/cortex-orchestrate-guard.sh",
+        "/Users/alice/work/repo/scripts/cortex-toolchain-install.sh",
         "/Users/alice/work/repo/.github/workflows/cortex-ci.yml",
         "/Users/alice/work/repo/.GitHub/Workflows/Cortex-CI.YML",
         "/Users/alice/work/repo/.git/hooks/pre-commit",
@@ -105,11 +109,10 @@ fn four_tier_precedence_and_exact_scope_classification() {
         );
     }
 
-    // Tier 2A: Grantable repo workflows/scripts/toolchains & non-secret external paths
+    // Tier 2A: Grantable root-anchored repo workflows & non-secret external paths (`ADR-0010`)
     for p in [
         "/Users/alice/work/repo/.github/workflows/rust-ci.yml",
-        "/Users/alice/work/repo/scripts/deploy.sh",
-        "/Users/alice/work/repo/toolchains/custom.json",
+        "/Users/alice/work/repo/.github/workflows/release.yml",
         "/Users/alice/datasets/eval/sample.json",
         "/opt/datasets/bench.csv",
     ] {
@@ -120,9 +123,16 @@ fn four_tier_precedence_and_exact_scope_classification() {
         );
     }
 
-    // Normal Workspace: normal files & env templates
+    // Normal Workspace: normal files, generic `profiles/`/`scripts/`/`toolchains/`, & env templates
     for p in [
         "/Users/alice/work/repo/src/lib.rs",
+        "/Users/alice/work/repo/profiles/models.py",
+        "/Users/alice/work/repo/profiles/dev.toml",
+        "/Users/alice/work/repo/scripts/dev.sh",
+        "/Users/alice/work/repo/scripts/deploy.sh",
+        "/Users/alice/work/repo/scripts/build-linux-gnu-manylinux228.sh",
+        "/Users/alice/work/repo/toolchains/cc/BUILD",
+        "/Users/alice/work/repo/toolchains/custom.json",
         "/Users/alice/work/repo/.env.example",
         "/Users/alice/work/repo/.env.sample",
         "/Users/alice/work/repo/.env.template",
@@ -412,4 +422,165 @@ fn standing_grant_broad_os_dirs_and_hard_soft_expiry_enforced() {
         rel_tail: None,
     };
     assert!(validate_grant_invariants(&standing).is_err());
+}
+
+#[test]
+fn adr0010_ssot_exact_paths_23_filenames_and_ws_rel_segments() {
+    use super::tiers::{
+        PROTECTED_ANCESTOR_ROOT_DIRS, TIER1_EXACT_WS_PATHS, TIER1_FILENAMES,
+        classify_ws_rel_segments, is_tier1_exact_ws_path,
+    };
+
+    assert_eq!(TIER1_FILENAMES.len(), 23);
+    assert_eq!(TIER1_EXACT_WS_PATHS.len(), 6);
+    assert_eq!(PROTECTED_ANCESTOR_ROOT_DIRS, &[".github", "profiles", "scripts"]);
+    assert_eq!(
+        crate::governance_paths::PROTECTED_ROOT_DIRS,
+        &[".cortex-pack", ".container-use"]
+    );
+
+    // Every TIER1_FILENAMES entry must classify as Tier-1 at root, nested depth, and uppercase.
+    for &fname in TIER1_FILENAMES {
+        assert_eq!(
+            classify_ws_rel_segments(&[fname]),
+            GrantTier::Tier1CortexInvariant,
+            "root filename {fname}"
+        );
+        let upper = fname.to_ascii_uppercase();
+        assert_eq!(
+            classify_ws_rel_segments(&["packages", "svc", &upper]),
+            GrantTier::Tier1CortexInvariant,
+            "nested uppercase filename {fname}"
+        );
+    }
+
+    // All 6 exact workspace paths must match `is_tier1_exact_ws_path` & `classify_ws_rel_segments`.
+    for &exact in TIER1_EXACT_WS_PATHS {
+        assert!(is_tier1_exact_ws_path(exact), "exact match failed: {exact:?}");
+        let upper_owned: Vec<String> = exact.iter().map(|s| s.to_ascii_uppercase()).collect();
+        let upper_refs: Vec<&str> = upper_owned.iter().map(String::as_str).collect();
+        assert!(
+            is_tier1_exact_ws_path(&upper_refs),
+            "uppercase exact match failed: {exact:?}"
+        );
+        assert_eq!(
+            classify_ws_rel_segments(&upper_refs),
+            GrantTier::Tier1CortexInvariant,
+            "classify_ws_rel_segments failed for exact path: {exact:?}"
+        );
+    }
+
+    // Wrong parent / extra depth / traversal are NOT exact ws paths.
+    assert!(!is_tier1_exact_ws_path(&["profiles", "models.py"]));
+    assert!(!is_tier1_exact_ws_path(&["scripts", "dev.sh"]));
+    assert!(!is_tier1_exact_ws_path(&["sub", "profiles", ".srt-settings.json"]));
+    assert!(!is_tier1_exact_ws_path(&["profiles", "..", ".srt-settings.json"]));
+
+    // Root-anchored `.github/workflows/**` -> Tier-2A; nested `sub/.github/workflows/ci.yml` -> NormalWorkspace;
+    // nested `cortex-ci.yml` -> Tier-1 via TIER1_FILENAMES.
+    assert_eq!(
+        classify_ws_rel_segments(&[".github", "workflows", "ci.yml"]),
+        GrantTier::Tier2Grantable
+    );
+    assert_eq!(
+        classify_ws_rel_segments(&[".GitHub", "Workflows", "release.yml"]),
+        GrantTier::Tier2Grantable
+    );
+    assert_eq!(
+        classify_ws_rel_segments(&["sub", ".github", "workflows", "ci.yml"]),
+        GrantTier::NormalWorkspace
+    );
+    assert_eq!(
+        classify_ws_rel_segments(&["sub", ".github", "workflows", "cortex-ci.yml"]),
+        GrantTier::Tier1CortexInvariant
+    );
+
+    // Zero-collision NormalWorkspace defaults.
+    for normal in [
+        &["profiles", "models.py"][..],
+        &["scripts", "dev.sh"][..],
+        &["scripts", "build-linux-gnu-manylinux228.sh"][..],
+        &["toolchains", "cc", "BUILD"][..],
+        &[".env.example"][..],
+        &["caf\u{00e9}", "models.py"][..],
+        &["cafe\u{0301}", "models.py"][..],
+    ] {
+        assert_eq!(
+            classify_ws_rel_segments(normal),
+            GrantTier::NormalWorkspace,
+            "expected NormalWorkspace for {normal:?}"
+        );
+        assert!(!crate::governance_paths::is_protected_rel_segments(normal));
+    }
+
+    // Traversal, terminal controls, and Unicode confusable homoglyphs fail closed to Tier-1.
+    for hostile in [
+        &["src", "..", "AGENTS.md"][..],
+        &["src", "evil\u{202e}rs"][..],
+        &["src", "bad\x1b[31m.rs"][..],
+        &["\u{ff0e}env"][..],
+        &["scripts", "a\u{0430}.sh"][..], // Cyrillic small letter a mixed with ASCII
+    ] {
+        assert_eq!(
+            classify_ws_rel_segments(hostile),
+            GrantTier::Tier1CortexInvariant,
+            "expected Tier-1 fail-closed for {hostile:?}"
+        );
+        assert!(crate::governance_paths::is_protected_rel_segments(hostile));
+    }
+}
+
+#[test]
+fn adr0010_protected_ancestor_guard_disk_presence_symlink_and_fail_closed() {
+    use super::tiers::is_protected_ancestor_ws_segments;
+
+    // 1. ws_root == None -> fail-closed for all PROTECTED_ANCESTOR_ROOT_DIRS, false for normal dirs.
+    assert!(is_protected_ancestor_ws_segments(&[".github"], None));
+    assert!(is_protected_ancestor_ws_segments(&[".GitHub"], None));
+    assert!(is_protected_ancestor_ws_segments(&["profiles"], None));
+    assert!(is_protected_ancestor_ws_segments(&["PROFILES"], None));
+    assert!(is_protected_ancestor_ws_segments(&["scripts"], None));
+    assert!(is_protected_ancestor_ws_segments(&["Scripts"], None));
+    assert!(!is_protected_ancestor_ws_segments(&["toolchains"], None));
+    assert!(!is_protected_ancestor_ws_segments(&["src"], None));
+    assert!(!is_protected_ancestor_ws_segments(&["profiles", "models.py"], None));
+    assert!(!is_protected_ancestor_ws_segments(&["scripts", "dev.sh"], None));
+    assert!(!is_protected_ancestor_ws_segments(&[], None));
+
+    // 2. Empty/user-only workspace (no exact CORTEX files): `.github` stays true; `profiles`/`scripts` are false.
+    let tmp = std::env::temp_dir().join(format!(
+        "cx-adr0010-anc-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(tmp.join("profiles")).unwrap();
+    std::fs::create_dir_all(tmp.join("scripts")).unwrap();
+    std::fs::write(tmp.join("profiles/models.py"), "class Profile: pass\n").unwrap();
+    std::fs::write(tmp.join("scripts/dev.sh"), "#!/bin/sh\necho dev\n").unwrap();
+
+    assert!(is_protected_ancestor_ws_segments(&[".github"], Some(&tmp)));
+    assert!(!is_protected_ancestor_ws_segments(&["profiles"], Some(&tmp)));
+    assert!(!is_protected_ancestor_ws_segments(&["scripts"], Some(&tmp)));
+
+    // 3. Presence of ANY exact CORTEX file under `profiles/` or `scripts/` activates the guard.
+    std::fs::write(tmp.join("profiles/scip-macos-seatbelt.sb"), "(version 1)\n").unwrap();
+    assert!(is_protected_ancestor_ws_segments(&["profiles"], Some(&tmp)));
+    assert!(is_protected_ancestor_ws_segments(&["PROFILES"], Some(&tmp)));
+    assert!(!is_protected_ancestor_ws_segments(&["profiles", "models.py"], Some(&tmp)));
+    assert!(!is_protected_ancestor_ws_segments(&["scripts"], Some(&tmp)));
+
+    // 4. Dangling symlink at an exact CORTEX script path still activates the guard via `symlink_metadata`.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(
+            "/nonexistent/target",
+            tmp.join("scripts/cortex-orchestrate-guard.sh"),
+        )
+        .unwrap();
+        assert!(is_protected_ancestor_ws_segments(&["scripts"], Some(&tmp)));
+        assert!(is_protected_ancestor_ws_segments(&["Scripts"], Some(&tmp)));
+        assert!(!is_protected_ancestor_ws_segments(&["scripts", "dev.sh"], Some(&tmp)));
+    }
+
+    let _ = std::fs::remove_dir_all(&tmp);
 }

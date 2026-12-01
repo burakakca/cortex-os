@@ -352,3 +352,117 @@ pub const HISTORICAL_V381_HASHES: &[(&str, &str)] = &[
         "ecd2007e9eb5534bf4a4e0a34db150a415ca9dbbbd3aa3279b53731d10aa1348",
     ),
 ];
+
+/// Static SHA-256 table of verbatim `v3.9.0` shipped templates that changed in `v3.9.1`
+/// (`ADR-0010`: exact CORTEX path SSOT replacing blanket `profiles/**`/`scripts/**`/`toolchains/**`,
+/// Tier-1 vs. Tier-2A rule split, sealed-ADR immutability & amendment hygiene, `--no-renames` CI
+/// tamper pre-gate, and narrow sandbox lockdowns) so `v3.9.0 -> v3.9.1` `cortex upgrade` / `DOC-10`
+/// classifies unmodified `v3.9.0` workspaces cleanly as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V390_HASHES: &[(&str, &str)] = &[
+    // v3.9.0 always-loaded harness rule templates (socratic + lean across all 6 harnesses)
+    (
+        "AGENTS.md",
+        "6b60360238ed5e38092ad7877d025c3c89e765acc518f2f5641f1861c7100df8",
+    ),
+    (
+        "AGENTS.md",
+        "2039bd70b710b33b73c6f40290ade825a3f7ce280ec507071dce67e57929a005",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "5f4c7ff7f7b12ec5dced1823e4f04facc9f39e6493a5a14838243cf63ce2288b",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "e9598f2246805cde22ad4f4d390b6cd10d6f404c5d2289cab363a8f34231ebf9",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "4970c1b72ec51a08f8adb719c261afddf636c1f60558b3a45af05de74d345d3e",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "e0288ab2601baaea02d4a416ac352f5fd44ace0e06bc7205ba4264bba52d097c",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "8564449d54b67dbbb667dc6accb1443e98ef2dbeb8641d18a4f6e5faf3754313",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "ee61f225680f9cdfc13bf14ad7cf81c5b4367ce3c9eb7b3aeaef1da07bf9c363",
+    ),
+    (
+        ".gemini/GEMINI.md",
+        "6cf3634387194a8b511cd9fe4eb8de066d9a71efc33700be203041616f7b885f",
+    ),
+    (
+        ".gemini/GEMINI.md",
+        "9cd92df396108d037513684df8b0fe5c64116e14dc43c2ff5356be3c10f9f86f",
+    ),
+    // v3.9.0 Cursor path-scoped ADR & route-guard rule
+    (
+        ".cursor/rules/cortex-adr.mdc",
+        "84605679a4f34c58ce13c91a1fdd3a7f9cabd96657af0e302c6f7c829c76222f",
+    ),
+    // v3.9.0 `cortex-workflow/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "237190b3b8cdc8207268e48b4988f69b72093e3a579e28ae02542efcf83fbe19",
+    ),
+    (
+        ".claude/skills/cortex-workflow/SKILL.md",
+        "237190b3b8cdc8207268e48b4988f69b72093e3a579e28ae02542efcf83fbe19",
+    ),
+    (
+        ".cursor/skills/cortex-workflow/SKILL.md",
+        "237190b3b8cdc8207268e48b4988f69b72093e3a579e28ae02542efcf83fbe19",
+    ),
+    (
+        ".opencode/skills/cortex-workflow/SKILL.md",
+        "237190b3b8cdc8207268e48b4988f69b72093e3a579e28ae02542efcf83fbe19",
+    ),
+    (
+        ".pi/skills/cortex-workflow/SKILL.md",
+        "237190b3b8cdc8207268e48b4988f69b72093e3a579e28ae02542efcf83fbe19",
+    ),
+    // v3.9.0 `cortex-adr-and-decisions/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+        "142db451fb010a7714118767622f6e6f0690c9aa694ade30bf93a750ac166f26",
+    ),
+    (
+        ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+        "142db451fb010a7714118767622f6e6f0690c9aa694ade30bf93a750ac166f26",
+    ),
+    (
+        ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
+        "142db451fb010a7714118767622f6e6f0690c9aa694ade30bf93a750ac166f26",
+    ),
+    (
+        ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+        "142db451fb010a7714118767622f6e6f0690c9aa694ade30bf93a750ac166f26",
+    ),
+    (
+        ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+        "142db451fb010a7714118767622f6e6f0690c9aa694ade30bf93a750ac166f26",
+    ),
+    // v3.9.0 Antigravity plugin manifest (`"version": "3.9.0"`)
+    (
+        ".agents/plugins/cortex-os/plugin.json",
+        "0e24b782a7a4e518417c19b6d0098edf522e7611dc04df652911496566ea1b08",
+    ),
+    // v3.9.0 embedded CI workflow & sandbox profiles
+    (
+        ".github/workflows/cortex-ci.yml",
+        "1579e5690b371342340a598b4f8507eefe45ac10deb7a78c1f0071a363c69e24",
+    ),
+    (
+        "profiles/.srt-settings.json",
+        "2398271008ba2ffeeb45871894a6aa5ead774e45e9d8269dc08cbb3b0190e089",
+    ),
+    (
+        ".container-use/environment.json",
+        "c0695ee1e461e75a0cb4e9bfbc82a2f06ee6d75ced6cc8bbf38c0093837a64bc",
+    ),
+];

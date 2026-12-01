@@ -11,6 +11,7 @@ mod governance_bypass;
 mod home_env;
 mod payload_and_patch;
 pub(crate) mod protected_targets;
+mod shell_cwd;
 mod shell_lexer;
 mod shell_quotes;
 mod wrappers;
@@ -53,5 +54,7 @@ pub(crate) use governance_bypass::detect_governance_bypass_parsed;
 pub(crate) use payload_and_patch::{
     collect_file_targets_and_contents_with_cmds, extract_unified_patch_target_paths_for_ws,
 };
-pub(crate) use protected_targets::{ScanIntent, scan_shell_targets_and_checks};
+pub(crate) use protected_targets::ScanIntent;
+#[cfg(test)]
+pub(crate) use protected_targets::scan_shell_targets_and_checks;
 pub(crate) use shell_lexer::parse_shell_command;

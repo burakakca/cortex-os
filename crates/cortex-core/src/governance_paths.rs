@@ -1,36 +1,18 @@
-//! Single Source of Truth (SSOT) for protected governance directories, harness configs,
+//! Single Source of Truth (SSOT) facade for protected governance directories, harness configs,
 //! lockfiles, and secret `.env*` paths across lifecycle hooks, `ci-check`, and `orchestrate`.
+//!
+//! All segment-level classification delegates directly to [`crate::grants::tiers`] (`ADR-0010`).
 
 #![forbid(unsafe_code)]
 
-/// Protected governance, VCS, and agent harness directories enforced at ANY directory depth (`**/<dir>/**`).
-pub const PROTECTED_ANY_DEPTH_DIRS: &[&str] = &[
-    ".git",
-    ".cortex",
-    "_cortex",
-    "_genesis",
-    ".agents",
-    ".agent",
-    "_agents",
-    "_agent",
-    ".antigravity-plugin",
-    ".gemini-plugin",
-    ".claude-plugin",
-    ".claude",
-    ".cursor",
-    ".opencode",
-    ".pi",
-    ".gemini",
-];
+use crate::grants::tiers::{TIER1_ANY_DEPTH_DIRS, classify_ws_rel_segments};
+use crate::grants::types::GrantTier;
 
-/// Protected repository-root directories (`<dir>/**` at root segment `0`).
-pub const PROTECTED_ROOT_DIRS: &[&str] = &[
-    "profiles",
-    "scripts",
-    ".cortex-pack",
-    "toolchains",
-    ".container-use",
-];
+/// Protected governance, VCS, and agent harness directories enforced at ANY directory depth (`**/<dir>/**`).
+pub const PROTECTED_ANY_DEPTH_DIRS: &[&str] = TIER1_ANY_DEPTH_DIRS;
+
+/// Protected repository-root directories (`<dir>/**` at root segment `0`, narrowed per `ADR-0010`).
+pub const PROTECTED_ROOT_DIRS: &[&str] = &[".cortex-pack", ".container-use"];
 
 /// Protected governance/harness filenames (lowercase exact match) at any depth,
 /// supplemented by `.env.*` prefix matching.
@@ -43,8 +25,21 @@ pub const PROTECTED_FILENAMES_LOWER: &[&str] = &[
     "opencode.json",
     "opencode.jsonc",
     ".srt-settings.json",
+    "scip-macos-seatbelt.sb",
+    "cortex-scip-linux-sandbox.sh",
+    "cortex-orchestrate-guard.sh",
+    "cortex-toolchain-install.sh",
+    "cortex-ci.yml",
     "toolchains.lock.json",
     "policy.lock.json",
+    "ws_cap.token",
+    "snapshot.key",
+    "dek_keyring.json",
+    "grants.key",
+    "webauthn_creds.json",
+    "com.cortex.serve.plist",
+    "cortex-serve.socket",
+    "cortex-serve.service",
     ".env",
 ];
 
@@ -58,54 +53,7 @@ pub const EPHEMERAL_CI_SCRATCH_DIRS: &[&str] = &[
 /// Pure segment-level predicate checking whether normalized relative path segments touch
 /// any protected governance directory, `.github/workflows/**`, traversal `..`, or protected file.
 pub fn is_protected_rel_segments(segs: &[&str]) -> bool {
-    if segs.contains(&"..") {
-        return true;
-    }
-
-    let clean: Vec<&str> = segs
-        .iter()
-        .copied()
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    if clean.is_empty() {
-        return false;
-    }
-
-    for seg in &clean {
-        if PROTECTED_ANY_DEPTH_DIRS
-            .iter()
-            .any(|d| seg.eq_ignore_ascii_case(d))
-        {
-            return true;
-        }
-    }
-
-    let first = clean[0];
-    if PROTECTED_ROOT_DIRS
-        .iter()
-        .any(|d| first.eq_ignore_ascii_case(d))
-    {
-        return true;
-    }
-
-    if clean.len() >= 2
-        && first.eq_ignore_ascii_case(".github")
-        && clean[1].eq_ignore_ascii_case("workflows")
-    {
-        return true;
-    }
-
-    if let Some(leaf) = clean.last() {
-        let leaf_low = leaf.to_ascii_lowercase();
-        if PROTECTED_FILENAMES_LOWER.contains(&leaf_low.as_str())
-            || (leaf_low.starts_with(".env.")
-                && !crate::orchestrate_core::is_env_template_filename(&leaf_low))
-        {
-            return true;
-        }
-    }
-
-    false
+    classify_ws_rel_segments(segs) != GrantTier::NormalWorkspace
 }
 
 fn split_normalized_rel_segments(rel_path: &str) -> (Vec<String>, bool) {
@@ -220,8 +168,12 @@ mod tests {
             ".env.production",
             "apps/billing/.env.production",
             ".github/workflows/ci.yml",
-            "profiles/scip.sb",
-            "scripts/guard.sh",
+            ".github/workflows/cortex-ci.yml",
+            "profiles/.srt-settings.json",
+            "profiles/scip-macos-seatbelt.sb",
+            "scripts/cortex-scip-linux-sandbox.sh",
+            "scripts/cortex-orchestrate-guard.sh",
+            "scripts/cortex-toolchain-install.sh",
             ".cortex-ci-tmp/../.agents/hooks.json",
             ".cortex-ci-tmp/bad.ts",
             ".cortex-ci-tmp/.agents/plugins/demo/hooks.json",
@@ -255,6 +207,10 @@ mod tests {
             "src/lib.rs",
             "crates/cortex-core/src/governance_paths.rs",
             "docs/adr/001-architecture.md",
+            "profiles/models.py",
+            "scripts/dev.sh",
+            "scripts/build-linux-gnu-manylinux228.sh",
+            "toolchains/cc/BUILD",
             "packages/scripts/build.ts",
             "packages/profiles/user_profile.rs",
         ] {

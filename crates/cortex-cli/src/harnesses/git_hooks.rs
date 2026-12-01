@@ -41,8 +41,9 @@ alwaysApply: false
 
 # ADR & Route-Boundary Governance
 
-- **New / Edited ADRs (`docs/adr/**/*.md`):** Keep `epistemic_status: "PROVISIONAL"` until sealed by human `/dev/tty` verification (`cortex decide` + `cortex adr stamp --staged`). Never fabricate `HUMAN_VERIFIED` or `CONSTITUTIONAL` stamps.
-- **Irreversible Decisions (`one_way_door`):** Run `cortex_steelman_challenge` via MCP before finalizing schema, auth, cryptography, or multi-tenancy ADRs.
+- **New / Draft `PROVISIONAL` ADRs (`docs/adr/**/*.md`) — Never Edit Sealed `HUMAN_VERIFIED` ADRs:** Never modify an already-sealed `HUMAN_VERIFIED` ADR's body or bound frontmatter (`path_globs`, `risk_tags`). Draft a new `docs/adr/ADR-XXXX-<slug>.md` with `epistemic_status: "PROVISIONAL"` until sealed via human `/dev/tty` (`cortex decide` + `cortex adr stamp --staged`). Never fabricate `HUMAN_VERIFIED` or `CONSTITUTIONAL` stamps.
+- **Full Supersession vs. Narrow Amendment:** Set `supersedes: [ADR-YYYY]` (and run `cortex adr supersede`) ONLY when replacing an entire prior ADR. For narrow clause amendments, omit `supersedes:`, include a `Relationship to Prior ADRs / Amended Clauses` table, and declare targeted `path_globs` (enabling `1.25x` recall boost) plus `risk_tags`.
+- **Single-Axis Atomic Scope & Durable-Contract Hygiene (`one_way_door`):** Call MCP `cortex_steelman_challenge` first, scope each ADR to one `one_way_door` decision axis (never bundle unrelated axes), and keep prose timeless and repo-agnostic (no volatile line numbers, scratch/plan refs, task checklists, or one-off sealing commands).
 - **Route & Auth Handlers (`*routes*`, `**/route.*`):** Preserve session/tenant auth guards and parameterized queries; never trust client-supplied `tenant_id`. Run `cortex ci-check --tier 1 --no-ignore` to verify AST invariants cleanly.
 "#;
 
@@ -287,5 +288,19 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
         assert_eq!(fs::read_to_string(&target).expect("outside body"), "keep");
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn cursor_adr_mdc_stays_under_2kb_and_codifies_sealed_adr_immutability() {
+        let mdc = render_cursor_adr_mdc();
+        assert!(mdc.len() <= 2048, "CURSOR_ADR_MDC exceeded 2048 bytes: {}", mdc.len());
+        assert!(mdc.contains("Never Edit Sealed `HUMAN_VERIFIED` ADRs"));
+        assert!(mdc.contains("Narrow Amendment"));
+        assert!(mdc.contains("supersedes: [ADR-YYYY]"));
+        assert!(mdc.contains("Relationship to Prior ADRs / Amended Clauses"));
+        assert!(mdc.contains("path_globs"));
+        assert!(mdc.contains("risk_tags"));
+        assert!(mdc.contains("Durable-Contract Hygiene"));
+        assert!(!mdc.contains("New / Edited ADRs"));
     }
 }

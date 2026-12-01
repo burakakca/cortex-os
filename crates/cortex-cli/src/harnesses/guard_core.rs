@@ -12,13 +12,18 @@ use crate::grants::{
     resolve_strict_cortex_home_with_env, verify_private_dir_strict,
 };
 use crate::harnesses::HarnessId;
+use crate::harnesses::guard_core_denials::{
+    Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2_batch_failure,
+    deny_tier2b_dir, push_tier2_candidate, truncate_token, with_rule_prefix,
+};
 use crate::harnesses::harness_runtime_paths::{
     is_authorized_harness_runtime_target, is_suppression_exempt_runtime_artifact,
 };
+use crate::harnesses::patch_shell_scan::protected_targets::scan_shell_targets_and_checks_with_cwd;
 use crate::harnesses::patch_shell_scan::{
     ScanIntent, collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
     evaluate_git_local_write_command, extract_unified_patch_target_paths_for_ws,
-    parse_shell_command, scan_shell_targets_and_checks,
+    parse_shell_command,
 };
 pub use crate::harnesses::patch_shell_scan::{
     contains_inline_suppression, contains_inline_suppression_comment,
@@ -27,32 +32,19 @@ pub use crate::harnesses::patch_shell_scan::{
     scan_command_subtokens,
 };
 use crate::harnesses::path_policy::{
-    PathContext, is_allowed_read_only_skill_path_ctx, is_protected_governance_path_ctx,
+    PathContext, extract_ws_rel_segments_ctx, is_allowed_read_only_skill_path_ctx,
+    is_protected_ancestor_dir_ctx, is_protected_governance_path_ctx,
     is_secret_or_external_path_ctx, is_suppression_exempt_non_code_path_ctx,
 };
 pub use crate::harnesses::path_policy::{
     is_protected_governance_path, is_suppression_exempt_non_code_path,
 };
-use cortex_core::grants::{
-    GrantCapability, GrantTier, eq_path_ci, validate_canonical_target_scope,
-};
+use cortex_core::grants::tiers::classify_ws_rel_segments;
+use cortex_core::grants::{GrantCapability, GrantTier, validate_canonical_target_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-const MAX_MATCHED_TOKEN_CHARS: usize = 120;
-
-fn truncate_token(tok: &str) -> String {
-    let mut chars = tok.chars();
-    let prefix: String = chars.by_ref().take(MAX_MATCHED_TOKEN_CHARS).collect();
-    if chars.next().is_some() {
-        let short: String = prefix.chars().take(MAX_MATCHED_TOKEN_CHARS - 3).collect();
-        format!("{short}...")
-    } else {
-        prefix
-    }
-}
 
 /// Extract `workspacePaths` string entries from a hook JSON payload.
 pub(crate) fn extract_workspace_paths(payload: &Value) -> Vec<String> {
@@ -137,16 +129,6 @@ impl PreToolUseDecision {
     }
 }
 
-fn with_rule_prefix(rule_id: &str, reason: &str) -> String {
-    if let Some(rest) = reason.strip_prefix("POLICY_TAMPER_DETECTED: ") {
-        format!("POLICY_TAMPER_DETECTED: [rule={rule_id}] {rest}")
-    } else if let Some(rest) = reason.strip_prefix("SUPPRESSION_BYPASS_REQUIRES_APPROVAL: ") {
-        format!("SUPPRESSION_BYPASS_REQUIRES_APPROVAL: [rule={rule_id}] {rest}")
-    } else {
-        format!("[rule={rule_id}] {reason}")
-    }
-}
-
 pub(crate) fn resolve_effective_cortex_home_with_override(
     home_dir_opt: Option<&Path>,
     cortex_home_override: Option<&Path>,
@@ -173,191 +155,6 @@ pub(crate) fn resolve_git_head_oid(workspace_root: &Path) -> Option<String> {
     }
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!oid.is_empty()).then_some(oid)
-}
-
-#[derive(Debug, Clone)]
-struct Tier2Candidate {
-    req: BatchGrantRequirement,
-    rule_id: &'static str,
-    matched_token: String,
-    tier: GrantTier,
-    capability: GrantCapability,
-}
-
-fn push_tier2_candidate(
-    candidates: &mut Vec<Tier2Candidate>,
-    req: BatchGrantRequirement,
-    rule_id: &'static str,
-    matched_token: String,
-    tier: GrantTier,
-    capability: GrantCapability,
-) {
-    if let BatchGrantRequirement::Path {
-        ref canonical_path, ..
-    } = req
-        && let Some(existing) = candidates.iter_mut().find(|c| {
-            matches!(
-                &c.req,
-                BatchGrantRequirement::Path { canonical_path: p, .. } if eq_path_ci(p, canonical_path)
-            )
-        })
-    {
-        if capability == GrantCapability::FsWrite && existing.capability == GrantCapability::FsRead {
-            existing.capability = GrantCapability::FsWrite;
-            if let BatchGrantRequirement::Path {
-                capability: ref mut cap,
-                ..
-            } = existing.req
-            {
-                *cap = GrantCapability::FsWrite;
-            }
-            existing.rule_id = rule_id;
-            existing.matched_token = matched_token;
-        }
-        return;
-    }
-    if let BatchGrantRequirement::GitLocal { action } = req
-        && candidates.iter().any(|c| {
-            matches!(&c.req, BatchGrantRequirement::GitLocal { action: a } if *a == action)
-        })
-    {
-        return;
-    }
-    candidates.push(Tier2Candidate {
-        req,
-        rule_id,
-        matched_token,
-        tier,
-        capability,
-    });
-}
-
-fn deny_tier1_invariant(
-    rule_id: &'static str,
-    matched_token: &str,
-    detail: &str,
-) -> PreToolUseDecision {
-    let shown = truncate_token(matched_token);
-    PreToolUseDecision::deny_with_diag(
-        rule_id,
-        Some(matched_token.to_string()),
-        format!(
-            "POLICY_TAMPER_DETECTED: [rule={rule_id}] TIER1_CORTEX_INVARIANT (NON_GRANTABLE_INVARIANT): '{shown}' {detail}. Do NOT attempt shell, script, or symlink workarounds; stop and ask the human user to run the required command in their terminal."
-        ),
-    )
-}
-
-fn deny_tier0_managed(
-    rule_id: &'static str,
-    matched_token: &str,
-    verb: &str,
-) -> PreToolUseDecision {
-    let shown = truncate_token(matched_token);
-    PreToolUseDecision::deny_with_diag(
-        rule_id,
-        Some(matched_token.to_string()),
-        format!(
-            "POLICY_TAMPER_DETECTED: [rule={rule_id}] TIER0_MANAGED_TEMPLATE (MANAGED_BY_CORTEX_UPGRADE): '{shown}' is owned by .cortex/managed.lock.json and cannot be {verb} or granted. Do NOT attempt workarounds; ask the human user to run `cortex upgrade` in their terminal."
-        ),
-    )
-}
-
-fn deny_tier2b_dir(rule_id: &'static str, matched_token: &str) -> PreToolUseDecision {
-    let shown = truncate_token(matched_token);
-    PreToolUseDecision::deny_with_diag(
-        rule_id,
-        Some(matched_token.to_string()),
-        format!(
-            "POLICY_TAMPER_DETECTED: [rule={rule_id}] TIER2_SENSITIVE_BREAK_GLASS: '{shown}' is a sensitive secret/persistence directory; break-glass grants are single exact canonical file ONLY. Do NOT attempt workarounds; ask the human user in their terminal."
-        ),
-    )
-}
-
-fn deny_tier2b_file(
-    rule_id: &'static str,
-    matched_token: &str,
-    read_only: bool,
-) -> PreToolUseDecision {
-    let shown = truncate_token(matched_token);
-    let verb = if read_only { "read" } else { "modified or executed" };
-    PreToolUseDecision::deny_with_diag(
-        rule_id,
-        Some(matched_token.to_string()),
-        format!(
-            "POLICY_TAMPER_DETECTED: [rule={rule_id}] TIER2_SENSITIVE_BREAK_GLASS: '{shown}' is a sensitive secret/persistence file denied by default and cannot be {verb} without break-glass approval (WARNING: cloud_llm egress may expose read contents to remote LLM providers). Call MCP tool `cortex_request_access` for single-file ephemeral break-glass approval (requires human `/dev/tty` `--ack-secret-risk` + PIN + verbatim path). Do NOT attempt workarounds."
-        ),
-    )
-}
-
-fn deny_tier2a_required(
-    rule_id: &'static str,
-    matched_token: &str,
-    capability: GrantCapability,
-) -> PreToolUseDecision {
-    let shown = truncate_token(matched_token);
-    let cap_str = capability.as_str();
-    PreToolUseDecision::deny_with_diag(
-        rule_id,
-        Some(matched_token.to_string()),
-        format!(
-            "POLICY_TAMPER_DETECTED: [rule={rule_id}] TIER2_GRANTABLE (ACCESS_GRANT_REQUIRED): '{shown}' requires an active `{cap_str}` grant. Call MCP tool `cortex_request_access` and ask the human user to run `cortex grant approve <REQUEST_ID> ...` in their terminal. Do NOT attempt workarounds."
-        ),
-    )
-}
-
-fn deny_tier2_batch_failure(
-    candidates: &[Tier2Candidate],
-    code: &str,
-    reason: &str,
-) -> PreToolUseDecision {
-    let chosen = if code == "TIER2_SENSITIVE_BREAK_GLASS" {
-        candidates
-            .iter()
-            .find(|c| c.tier == GrantTier::Tier2SensitiveBreakGlass)
-            .or_else(|| candidates.first())
-    } else {
-        candidates
-            .iter()
-            .find(|c| match &c.req {
-                BatchGrantRequirement::Path { canonical_path, .. } => reason.contains(canonical_path),
-                BatchGrantRequirement::GitLocal { action } => {
-                    reason.contains(&format!("git_local:{}", action.as_str()))
-                }
-            })
-            .or_else(|| candidates.first())
-    };
-    let Some(cand) = chosen else {
-        return PreToolUseDecision::deny(format!(
-            "POLICY_TAMPER_DETECTED: {code}: {reason}. Do NOT attempt workarounds."
-        ));
-    };
-
-    if code == "TIER2_SENSITIVE_BREAK_GLASS" {
-        return deny_tier2b_file(
-            cand.rule_id,
-            &cand.matched_token,
-            cand.capability == GrantCapability::FsRead,
-        );
-    }
-    if code == "ACCESS_GRANT_REQUIRED" {
-        return deny_tier2a_required(cand.rule_id, &cand.matched_token, cand.capability);
-    }
-
-    let tier_marker = match cand.tier {
-        GrantTier::Tier2SensitiveBreakGlass => "TIER2_SENSITIVE_BREAK_GLASS",
-        GrantTier::Tier2Grantable => "TIER2_GRANTABLE",
-        GrantTier::Tier0ManagedTemplate => "TIER0_MANAGED_TEMPLATE",
-        GrantTier::Tier1CortexInvariant | GrantTier::NormalWorkspace => "TIER1_CORTEX_INVARIANT",
-    };
-    let clean_reason = reason.strip_prefix("POLICY_TAMPER_DETECTED: ").unwrap_or(reason);
-    PreToolUseDecision::deny_with_diag(
-        cand.rule_id,
-        Some(cand.matched_token.clone()),
-        format!(
-            "POLICY_TAMPER_DETECTED: [rule={}] {tier_marker} ({code}): {clean_reason}. Do NOT attempt workarounds; ask the human user to verify grants in their terminal.",
-            cand.rule_id
-        ),
-    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -507,6 +304,13 @@ fn collect_file_and_dir_phase1(
         {
             continue;
         }
+        if !read_only_tool && !has_shell_cmd && is_protected_ancestor_dir_ctx(t, ctx) {
+            return Some(deny_tier1_invariant(
+                "guard.path.protected-ancestor",
+                t,
+                "is a protected ancestor directory hosting Tier-1/governance targets and cannot be modified, moved, or deleted",
+            ));
+        }
         if flagged(t)
             && let Some(dec) = classify_protected_candidate(
                 t,
@@ -538,6 +342,13 @@ fn collect_file_and_dir_phase1(
         {
             continue;
         }
+        if !read_only_tool && !has_shell_cmd && is_protected_ancestor_dir_ctx(d, ctx) {
+            return Some(deny_tier1_invariant(
+                "guard.path.protected-ancestor",
+                d,
+                "is a protected ancestor directory hosting Tier-1/governance targets and cannot be modified, moved, or deleted",
+            ));
+        }
         if flagged(d)
             && let Some(dec) = classify_protected_candidate(
                 d,
@@ -558,18 +369,72 @@ fn collect_file_and_dir_phase1(
     None
 }
 
+fn find_shell_args_cwd_str(val: &Value, depth: usize, is_top_level: bool) -> Option<&str> {
+    if depth > 8 {
+        return None;
+    }
+    match val {
+        Value::Object(map) => {
+            for (k, v) in map {
+                let ks = k.as_str();
+                if let Some(s) = v.as_str() {
+                    let trimmed = s.trim();
+                    if !trimmed.is_empty()
+                        && (ks == "cwd_override"
+                            || (matches!(ks, "cwd" | "Cwd" | "worktree")
+                                && !(is_top_level && depth == 0)))
+                    {
+                        return Some(trimmed);
+                    }
+                } else if (v.is_object() || v.is_array())
+                    && let Some(found) = find_shell_args_cwd_str(v, depth + 1, is_top_level)
+                {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        Value::Array(arr) => arr
+            .iter()
+            .find_map(|item| find_shell_args_cwd_str(item, depth + 1, is_top_level)),
+        _ => None,
+    }
+}
+
+fn extract_shell_args_cwd(
+    args: &Value,
+    is_top_level_payload: bool,
+    ctx: &PathContext<'_>,
+) -> (Option<Vec<String>>, bool) {
+    let Some(raw_cwd) = find_shell_args_cwd_str(args, 0, is_top_level_payload) else {
+        return (None, false);
+    };
+    if let Some(segs) = extract_ws_rel_segments_ctx(raw_cwd, ctx) {
+        let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        let tainted = !refs.is_empty() && classify_ws_rel_segments(&refs) != GrantTier::NormalWorkspace;
+        (Some(segs), tainted)
+    } else {
+        let dyn_or_esc = raw_cwd.contains(['$', '*', '?', '[', '{'])
+            || raw_cwd.contains("..")
+            || raw_cwd.starts_with('~');
+        (None, dyn_or_esc)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn collect_shell_command_phase1(
     cmd_str: &str,
     tool_name: &str,
     ctx: &PathContext<'_>,
+    initial_cwd_rel: Option<&[String]>,
+    initial_cwd_tainted: bool,
     ws_canon: &str,
     home_roots: &[String],
     cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
     let parsed = parse_shell_command(cmd_str);
-    let scan = scan_shell_targets_and_checks(&parsed, ctx);
+    let scan = scan_shell_targets_and_checks_with_cwd(&parsed, ctx, initial_cwd_rel, initial_cwd_tainted);
     if scan.suppression_hit {
         return Some(PreToolUseDecision::deny_with_diag(
             "guard.suppression.shell-comment",
@@ -615,6 +480,12 @@ fn collect_shell_command_phase1(
                 }
                 "guard.shell.workspace-root-sweep" => {
                     format!("attempts unrestricted recursive secret/workspace-root sweep ('{shown}')")
+                }
+                "guard.shell.protected-ancestor" => {
+                    format!("attempts destructive/rename operation on protected ancestor directory '{shown}'")
+                }
+                "guard.shell.tainted-cwd" => {
+                    format!("writes relative target '{shown}' after dynamic/unresolved working-directory change")
                 }
                 _ => format!(
                     "targets protected path '{shown}' via non-grantable construct `{reason_tag}`"
@@ -833,11 +704,18 @@ fn evaluate_pre_tool_use_inner(
         return dec;
     }
 
+    let (shell_cwd_rel, shell_cwd_tainted) = if has_shell_cmd {
+        extract_shell_args_cwd(args, std::ptr::eq(args, payload), &ctx)
+    } else {
+        (None, false)
+    };
     for cmd_str in &shell_cmds {
         if let Some(dec) = collect_shell_command_phase1(
             cmd_str,
             tool_name,
             &ctx,
+            shell_cwd_rel.as_deref(),
+            shell_cwd_tainted,
             &ws_canon,
             &home_roots,
             cortex_home_opt,

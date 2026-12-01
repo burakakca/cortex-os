@@ -584,7 +584,8 @@ fn historical_v380_workflow_skill_upgrade_classifies_as_safe_template_update() {
         );
     }
 
-    // Confirm updated v3.8.1 template aligns `toolchains.lock.json` and `profiles/**` with Tier-1.
+    // Confirm updated v3.9.1 template aligns `toolchains.lock.json` and exact CORTEX files with Tier-1
+    // (removing blanket `profiles/**` and `scripts/**` locks per ADR-0010).
     let tier1_line = SKILL_CORTEX_WORKFLOW_MD
         .lines()
         .find(|l| l.contains("TIER1_CORTEX_INVARIANT"))
@@ -593,6 +594,15 @@ fn historical_v380_workflow_skill_upgrade_classifies_as_safe_template_update() {
         .lines()
         .find(|l| l.contains("TIER2_GRANTABLE"))
         .expect("TIER2_GRANTABLE line");
-    assert!(tier1_line.contains("toolchains.lock.json") && tier1_line.contains("profiles/**"));
-    assert!(!tier2_line.contains("toolchains.lock.json") && !tier2_line.contains("profiles/**"));
+    assert!(
+        tier1_line.contains("toolchains.lock.json")
+            && tier1_line.contains("profiles/scip-macos-seatbelt.sb")
+            && tier1_line.contains("profiles/.srt-settings.json")
+            && !tier1_line.contains("profiles/**")
+    );
+    assert!(
+        !tier2_line.contains("toolchains.lock.json")
+            && !tier2_line.contains("profiles/**")
+            && !tier2_line.contains("scripts/**")
+    );
 }
