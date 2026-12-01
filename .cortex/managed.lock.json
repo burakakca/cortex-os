@@ -1,44 +1,44 @@
 {
   "manifest_schema": 1,
-  "cortex_version": "3.10.1",
+  "cortex_version": "3.11.0",
   "entries": {
     ".agents/plugins/cortex-os/hooks.json": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/mcp_config.json": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/plugin.json": {
-      "managed_version": "3.10.1",
-      "template_hash": "1be35fcdb2458d45e466a01edca15e7615098da82d672fc67e5429796d64bd4c",
+      "managed_version": "3.11.0",
+      "template_hash": "64adef2706ed8e86931ff8092edb6127b7e310844c22f84a09e26e53b83d5000",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/rules/AGENTS.md": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
-      "managed_version": "3.10.1",
-      "template_hash": "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+      "managed_version": "3.11.0",
+      "template_hash": "775112bdf428b0fdec60671bc96afecc730215e59286408baa0e5941cc630527",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "befa792973e5a08840fb11688baf50a5fd3a3a8d59c85baa4cae97be59b92759",
       "mode": "FullTemplate"
     },
@@ -48,23 +48,23 @@
       "mode": "FullTemplate"
     },
     "_genesis/constitution.yaml": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "6351c7c61946cd6bec8d4b5bf632b7239a4d809128fd41d4f1a963805fe33bf1",
       "mode": "KeyManagedConstitution"
     },
     "profiles/.srt-settings.json": {
-      "managed_version": "3.10.1",
+      "managed_version": "3.11.0",
       "template_hash": "06ec0eb86a13e7de4156a6fd8247211cae1edf205f4185c9b9a768360025f461",
       "mode": "FullTemplate"
     },
     "profiles/scip-macos-seatbelt.sb": {
-      "managed_version": "3.10.1",
-      "template_hash": "d6f46102390ea3c41f7ea6b8c2fb8ccd46d79723b22d71671c0152a804fc79f8",
+      "managed_version": "3.11.0",
+      "template_hash": "e05eea24858f12778cb74579b74ecda33a867d2b2c7df4ce95200a91a00542aa",
       "mode": "FullTemplate"
     },
     "scripts/cortex-scip-linux-sandbox.sh": {
-      "managed_version": "3.10.1",
-      "template_hash": "4c6ccae6ba3e1fb2c0b801dd4027a4e391693a30a56626ec33c406166c207534",
+      "managed_version": "3.11.0",
+      "template_hash": "41dd0728c4f8b71277d7fa5df1324f4b06557ed29cef6b6dd33f3bc77a47fa95",
       "mode": "FullTemplate"
     }
   }

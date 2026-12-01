@@ -25,13 +25,12 @@ description: Workflow for irreversible (one_way_door) architectural decisions, r
   ```
 
 ## 4. Git Lifecycle, Multi-Sig Co-Signing (`cortex_sigs`) & Veto
-- **Immediate Seal (default):** Provide exact single-quoted shell commands with explicit `--uid ADR-XXXX` so SQLite UIDs match Markdown frontmatter and shell backticks/variables never expand (pass `--db <PATH>` for a custom SQLite path, and `--signer <HANDLE> --sign-key <SSH_KEY>` whenever `_genesis/maintainers.toml` is present — unsigned `/dev/tty` never satisfies quorum when `maintainers.toml` exists, even at quorum 1):
+- **Immediate Seal (default):** Recommend single-step stamping with `--db ~/.cortex/cortex.sqlite` (stamps Markdown frontmatter AND syncs the SQLite decision record in one command; pass a custom `--db <PATH>` if needed, and `--signer <HANDLE> --sign-key <SSH_KEY>` whenever `_genesis/maintainers.toml` is present — unsigned `/dev/tty` never satisfies quorum when `maintainers.toml` exists, even at quorum 1):
   ```sh
-  cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>' --reversibility one_way_door --sensitivity shareable
-  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged
+  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged --db ~/.cortex/cortex.sqlite
   git add docs/adr/ADR-XXXX-<slug>.md && git commit -m 'docs(adr): seal ADR-XXXX'
   ```
-  Note: `cortex adr stamp --staged` only inspects staged ADR files and skips untracked or unstaged files.
+  Note: `cortex adr stamp --staged` only inspects staged ADR files and skips untracked or unstaged files. Only run `cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>' --reversibility one_way_door --sensitivity shareable` (single-quoted so shell backticks/variables never expand) if stamping without `--db` or recording a non-Markdown decision.
 - **Multi-Sig Co-Signing (`cortex_sigs`):** Additional maintainers co-sign an unchanged ADR by running `cortex adr stamp --staged --signer <HANDLE> --sign-key <SSH_KEY>`, which preserves existing valid signatures and idempotently upserts their entry in `cortex_sigs`. Modifying the body or bound frontmatter (`path_globs`, `risk_tags`) atomically clears stale signatures.
 - **Domain Veto (`cortex adr veto`):** Active, scope-eligible maintainers in an applicable policy's `veto_roles` can record a domain-separated `cortex-adr-veto-v1` veto (deny-overrides-allow):
   ```sh
