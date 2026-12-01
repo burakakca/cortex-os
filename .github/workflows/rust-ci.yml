@@ -5,7 +5,7 @@ on:
   push:
     branches: [main]
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
+    types: [opened, synchronize, reopened]
   workflow_dispatch:
     inputs:
       run_macos:
@@ -22,7 +22,7 @@ on:
 permissions: {}
 
 concurrency:
-  group: rust-ci-${{ github.event.pull_request.number || github.ref }}-${{ github.event.action == 'labeled' && github.event.label.name != 'ci:macos' && github.event.label.name != 'ci:neural-parity' && 'noop-label' || 'active' }}
+  group: rust-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
@@ -35,11 +35,6 @@ env:
 jobs:
   changes:
     name: "Detect Changed Paths"
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'ci:macos' ||
-      github.event.label.name == 'ci:neural-parity'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
@@ -183,11 +178,6 @@ jobs:
 
   docs-ssot-check:
     name: "Docs & Manifest SSOT Anti-Drift Gate"
-    if: >-
-      github.event_name != 'pull_request' ||
-      github.event.action != 'labeled' ||
-      github.event.label.name == 'ci:macos' ||
-      github.event.label.name == 'ci:neural-parity'
     runs-on: ubuntu-slim
     timeout-minutes: 5
     permissions:
