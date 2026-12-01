@@ -225,6 +225,7 @@ pub struct CortexCoreBackend {
     pub(crate) cortex_home_override: Option<PathBuf>,
     pub(crate) scip_cache_watermarks: (u64, u64),
     pub(crate) scip_coordinator: Arc<WorkspaceScipCoordinator<RunScipResponse>>,
+    pub(crate) embedder_mode: crate::neural_embed::EmbedderSelectionMode,
 }
 
 impl CortexCoreBackend {
@@ -240,6 +241,7 @@ impl CortexCoreBackend {
             cortex_home_override: None,
             scip_cache_watermarks: (SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES),
             scip_coordinator: Arc::new(WorkspaceScipCoordinator::new(DEFAULT_DEBOUNCE_WINDOW)),
+            embedder_mode: crate::neural_embed::EmbedderSelectionMode::Auto,
         }
     }
 
@@ -269,6 +271,19 @@ impl CortexCoreBackend {
         self
     }
 
+    pub fn with_embedder_mode(
+        mut self,
+        mode: crate::neural_embed::EmbedderSelectionMode,
+    ) -> Self {
+        self.embedder_mode = mode;
+        self
+    }
+
+    #[inline]
+    pub const fn embedder_mode(&self) -> crate::neural_embed::EmbedderSelectionMode {
+        self.embedder_mode
+    }
+
     #[inline]
     pub fn engine(&self) -> &Arc<CortexEngine> {
         &self.engine
@@ -281,8 +296,8 @@ impl CortexCoreBackend {
     }
 
     /// Open a persistent daemon `CortexEngine` wired through the triple-target `neural_embed`
-    /// resolver (`Auto` mode: verified neural weights -> pread table -> deterministic fallback,
-    /// failing closed on any SHA-256 tamper).
+    /// resolver honoring `CORTEX_EMBEDDER=auto|neural|deterministic` (failing closed on invalid
+    /// env values or any SHA-256 tamper).
     pub fn open_daemon_engine(
         cortex_home: &Path,
         db_path: &Path,
@@ -291,9 +306,10 @@ impl CortexCoreBackend {
         snapshot_key_path: Option<&Path>,
         pool_size: usize,
     ) -> Result<CortexEngine, String> {
+        let mode = crate::neural_embed::resolve_embedder_selection_mode(None)?;
         let mut emb_opts = crate::neural_embed::EmbedderResolveOptions::for_cortex_home(
             cortex_home.to_path_buf(),
-            crate::neural_embed::EmbedderSelectionMode::Auto,
+            mode,
         );
         emb_opts.db_parent_dir = db_path.parent().map(Path::to_path_buf);
         let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;

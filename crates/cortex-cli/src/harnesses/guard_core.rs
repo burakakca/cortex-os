@@ -8,7 +8,7 @@ use crate::commands::hooks_common::extract_verified_hook_session_id;
 use crate::grants::{
     BatchGrantDecision, BatchGrantRequirement, GrantStoreError, canonical_workspace_root_str,
     check_and_consume_grants_for_batch, check_non_subagent_for_grant_use,
-    classify_target_for_workspace, collect_home_roots, current_unix_secs,
+    classify_target_for_workspace_with_policy, collect_home_roots, current_unix_secs,
     resolve_strict_cortex_home_with_env, verify_private_dir_strict,
 };
 use crate::harnesses::HarnessId;
@@ -16,6 +16,8 @@ use crate::harnesses::guard_core_denials::{
     Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2_batch_failure,
     deny_tier2b_dir, push_tier2_candidate, truncate_token, with_rule_prefix,
 };
+use crate::harnesses::guard_policy::{deny_tampered_policy_lock, load_guard_repo_path_policy};
+pub use crate::harnesses::guard_policy::is_protected_governance_path_with_policy;
 use crate::harnesses::harness_runtime_paths::{
     is_authorized_harness_runtime_target, is_suppression_exempt_runtime_artifact,
 };
@@ -39,7 +41,7 @@ use crate::harnesses::path_policy::{
 pub use crate::harnesses::path_policy::{
     is_protected_governance_path, is_suppression_exempt_non_code_path,
 };
-use cortex_core::grants::tiers::classify_ws_rel_segments;
+use cortex_core::grants::tiers::classify_ws_rel_segments_with_policy;
 use cortex_core::grants::{GrantCapability, GrantTier, validate_canonical_target_scope};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -163,18 +165,18 @@ fn classify_protected_candidate(
     rule_id: &'static str,
     capability: GrantCapability,
     is_dir_target: bool,
-    ws_root: &Path,
+    ctx: &PathContext<'_>,
     ws_canon: &str,
-    home_dir_opt: Option<&Path>,
     home_roots: &[String],
     cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
-    let classified = match classify_target_for_workspace(
+    let classified = match classify_target_for_workspace_with_policy(
         raw_target,
-        ws_root,
-        home_dir_opt,
+        ctx.ws_root,
+        ctx.home_dir,
         cortex_home_opt,
+        &ctx.policy,
     ) {
         Ok(c) => c,
         Err(msg) => {
@@ -317,9 +319,8 @@ fn collect_file_and_dir_phase1(
                 "guard.path.protected-file",
                 cap,
                 false,
-                ctx.ws_root,
+                ctx,
                 ws_canon,
-                ctx.home_dir,
                 home_roots,
                 cortex_home_opt,
                 candidates,
@@ -355,9 +356,8 @@ fn collect_file_and_dir_phase1(
                 "guard.path.protected-dir",
                 cap,
                 true,
-                ctx.ws_root,
+                ctx,
                 ws_canon,
-                ctx.home_dir,
                 home_roots,
                 cortex_home_opt,
                 candidates,
@@ -411,7 +411,9 @@ fn extract_shell_args_cwd(
     };
     if let Some(segs) = extract_ws_rel_segments_ctx(raw_cwd, ctx) {
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        let tainted = !refs.is_empty() && classify_ws_rel_segments(&refs) != GrantTier::NormalWorkspace;
+        let tainted = !refs.is_empty()
+            && classify_ws_rel_segments_with_policy(&refs, &ctx.policy)
+                != GrantTier::NormalWorkspace;
         (Some(segs), tainted)
     } else {
         let dyn_or_esc = raw_cwd.contains(['$', '*', '?', '[', '{'])
@@ -510,9 +512,8 @@ fn collect_shell_command_phase1(
             hit.rule_id,
             cap,
             hit.is_dir_target,
-            ctx.ws_root,
+            ctx,
             ws_canon,
-            ctx.home_dir,
             home_roots,
             cortex_home_opt,
             candidates,
@@ -601,7 +602,7 @@ fn evaluate_pre_tool_use_inner(
     let Some(ws_root) = effective_hook_workspace(payload.get("cwd").and_then(Value::as_str), &ws_paths).or(fallback_workspace) else {
         return PreToolUseDecision::allow();
     };
-    let ctx = PathContext::new(ws_root, home_dir_opt);
+    let loaded_policy = load_guard_repo_path_policy(ws_root);
     let tool_obj = payload.get("toolCall").unwrap_or(payload);
     let tool_name = tool_obj.get("name").or_else(|| payload.get("toolName")).or_else(|| payload.get("tool_name")).and_then(Value::as_str).unwrap_or("");
     let args = tool_obj.get("args").or_else(|| tool_obj.get("arguments")).or_else(|| payload.get("toolInput")).or_else(|| payload.get("tool_input")).unwrap_or(tool_obj);
@@ -611,6 +612,7 @@ fn evaluate_pre_tool_use_inner(
     let first_party_ro_mcp = collect_file_targets_and_contents_with_cmds(
         tool_name, args, std::ptr::eq(args, payload),
         &mut targets, &mut dir_targets, &mut contents, &mut patch_texts, &mut shell_cmds,
+        &loaded_policy.policy,
     );
 
     let mut extracted_patch_paths = Vec::new();
@@ -639,6 +641,12 @@ fn evaluate_pre_tool_use_inner(
 
     let has_shell_cmd = !shell_cmds.is_empty();
     let read_only = (is_read_only_tool_name(tool_name) || first_party_ro_mcp) && !has_shell_cmd && patch_texts.is_empty() && contents.is_empty();
+    if !read_only
+        && let Some(ref policy_err) = loaded_policy.tamper_error
+    {
+        return deny_tampered_policy_lock(policy_err);
+    }
+    let ctx = PathContext::new_with_policy(ws_root, home_dir_opt, loaded_policy.policy);
 
     // Phase 1A: Language-aware inline suppression check (zero `--once` consumption on denial; `H3`).
     let exempt = !all_files.is_empty()

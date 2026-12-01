@@ -12,7 +12,11 @@ use crate::harnesses::path_namei::{
     rejects_raw_ancestor_symlinks_before_dotdot, resolve_kernel_abs_preserving_tail,
     strip_path_prefix,
 };
-use cortex_core::grants::tiers::{classify_ws_rel_segments, is_protected_ancestor_ws_segments};
+use cortex_core::RepoPathPolicy;
+use cortex_core::grants::tiers::{
+    classify_ws_rel_segments, classify_ws_rel_segments_with_policy,
+    is_protected_ancestor_ws_segments_with_policy,
+};
 use cortex_core::grants::{
     GrantTier, contains_confusable_path_homoglyph, contains_forbidden_terminal_chars, eq_path_ci,
     strip_path_prefix_ci,
@@ -127,10 +131,15 @@ pub(crate) struct PathContext<'a> {
     pub(crate) home_roots: Vec<String>,
     pub(crate) managed_entries: Vec<String>,
     pub(crate) managed_lock_tampered: bool,
+    pub(crate) policy: RepoPathPolicy,
 }
 
 impl<'a> PathContext<'a> {
     pub(crate) fn new(ws_root: &'a Path, home_dir: Option<&'a Path>) -> Self {
+        Self::new_with_policy(ws_root, home_dir, RepoPathPolicy::empty())
+    }
+
+    pub(crate) fn new_with_policy(ws_root: &'a Path, home_dir: Option<&'a Path>, policy: RepoPathPolicy) -> Self {
         let ws_lex = normalize_lexical_abs(&ws_root.to_string_lossy().replace('\\', "/"));
         let ws_canon_path = fs::canonicalize(ws_root).ok();
         let ws_canon = ws_canon_path
@@ -143,14 +152,8 @@ impl<'a> PathContext<'a> {
                 Err(_) => (Vec::new(), true),
             };
         Self {
-            ws_root,
-            ws_lex,
-            ws_canon_path,
-            ws_canon,
-            home_dir,
-            home_roots,
-            managed_entries,
-            managed_lock_tampered,
+            ws_root, ws_lex, ws_canon_path, ws_canon, home_dir, home_roots,
+            managed_entries, managed_lock_tampered, policy,
         }
     }
 
@@ -306,7 +309,7 @@ pub(crate) fn is_protected_ancestor_dir_ctx(raw_target: &str, ctx: &PathContext<
             return false;
         };
         let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-        is_protected_ancestor_ws_segments(&refs, ws_disk_opt)
+        is_protected_ancestor_ws_segments_with_policy(&refs, ws_disk_opt, &ctx.policy)
             || ctx.matches_managed_ancestor_segments(&refs)
     };
     if norm.starts_with('/') {
@@ -457,7 +460,8 @@ fn evaluate_path_policy<F: Fn(&[&str]) -> bool>(raw_target: &str, ctx: &PathCont
 
 pub(crate) fn is_protected_governance_path_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
     evaluate_path_policy(raw_target, ctx, &|segs| {
-        is_protected_segments(segs) || ctx.matches_managed_segments(segs)
+        classify_ws_rel_segments_with_policy(segs, &ctx.policy) != GrantTier::NormalWorkspace
+            || ctx.matches_managed_segments(segs)
     })
 }
 

@@ -563,45 +563,66 @@ pub(crate) fn has_local_neural_model_files(
 }
 
 /// Fast, zero-I/O metadata-only probe predicting the local workspace embedder `model_id`
-/// for stateless UDS `HELLO` clients (`StatelessZeroDb` safe: 0 SQLite opens, 0 weight reads).
-pub fn detect_expected_local_model_id(cortex_home: &Path) -> &'static str {
-    let opts = EmbedderResolveOptions::for_cortex_home(
-        cortex_home.to_path_buf(),
-        super::EmbedderSelectionMode::Auto,
-    );
-    if cfg!(feature = "embed-runtime") {
-        let model_dir = resolve_model_dir(&opts);
-        let require_ort = cfg!(all(target_os = "linux", target_env = "gnu"));
-        if has_local_neural_model_files(&model_dir, target_weights_filename(), require_ort) {
-            return cortex_core::active_quant_profile_id();
-        }
-    }
-
-    let mut pread_dirs: Vec<PathBuf> = Vec::new();
-    if let Some(env_raw) = std::env::var_os(CORTEX_EMBED_WEIGHTS_ENV).filter(|v| !v.is_empty()) {
-        let p = PathBuf::from(env_raw);
-        if let Ok(meta) = fs::symlink_metadata(&p)
-            && !meta.file_type().is_symlink()
-        {
-            if meta.file_type().is_dir() {
-                pread_dirs.push(p);
-            } else if let Some(parent) = p.parent() {
-                pread_dirs.push(parent.to_path_buf());
+/// for a specific [`super::EmbedderSelectionMode`] (`StatelessZeroDb` safe: 0 SQLite opens,
+/// 0 weight reads, 0 ML initializations).
+pub fn detect_expected_local_model_id_for_mode(
+    cortex_home: &Path,
+    mode: super::EmbedderSelectionMode,
+) -> &'static str {
+    match mode {
+        super::EmbedderSelectionMode::Deterministic => cortex_core::MODEL_ID_DETERMINISTIC,
+        super::EmbedderSelectionMode::Neural => cortex_core::active_quant_profile_id(),
+        super::EmbedderSelectionMode::Auto => {
+            let opts = EmbedderResolveOptions::for_cortex_home(
+                cortex_home.to_path_buf(),
+                super::EmbedderSelectionMode::Auto,
+            );
+            if cfg!(feature = "embed-runtime") {
+                let model_dir = resolve_model_dir(&opts);
+                let require_ort = cfg!(all(target_os = "linux", target_env = "gnu"));
+                if has_local_neural_model_files(&model_dir, target_weights_filename(), require_ort) {
+                    return cortex_core::active_quant_profile_id();
+                }
             }
+
+            let mut pread_dirs: Vec<PathBuf> = Vec::new();
+            if let Some(env_raw) =
+                std::env::var_os(CORTEX_EMBED_WEIGHTS_ENV).filter(|v| !v.is_empty())
+            {
+                let p = PathBuf::from(env_raw);
+                if let Ok(meta) = fs::symlink_metadata(&p)
+                    && !meta.file_type().is_symlink()
+                {
+                    if meta.file_type().is_dir() {
+                        pread_dirs.push(p);
+                    } else if let Some(parent) = p.parent() {
+                        pread_dirs.push(parent.to_path_buf());
+                    }
+                }
+            }
+            pread_dirs.push(cortex_home.join("toolchains").join(DEFAULT_MODEL_SUBDIR));
+            for dir in pread_dirs {
+                if check_regular_file_status_nofollow(&dir.join(PREAD_WEIGHTS_FILE))
+                    .unwrap_or(false)
+                    && (check_regular_file_status_nofollow(&dir.join(TOKENIZER_FILE_PRIMARY))
+                        .unwrap_or(false)
+                        || check_regular_file_status_nofollow(&dir.join(TOKENIZER_FILE_FALLBACK))
+                            .unwrap_or(false))
+                {
+                    return cortex_core::MODEL_ID_PREAD_TABLE;
+                }
+            }
+            cortex_core::MODEL_ID_DETERMINISTIC
         }
     }
-    pread_dirs.push(cortex_home.join("toolchains").join(DEFAULT_MODEL_SUBDIR));
-    for dir in pread_dirs {
-        if check_regular_file_status_nofollow(&dir.join(PREAD_WEIGHTS_FILE)).unwrap_or(false)
-            && (check_regular_file_status_nofollow(&dir.join(TOKENIZER_FILE_PRIMARY))
-                .unwrap_or(false)
-                || check_regular_file_status_nofollow(&dir.join(TOKENIZER_FILE_FALLBACK))
-                    .unwrap_or(false))
-        {
-            return cortex_core::MODEL_ID_PREAD_TABLE;
-        }
-    }
-    cortex_core::MODEL_ID_DETERMINISTIC
+}
+
+/// Fast, zero-I/O metadata-only probe predicting the local workspace embedder `model_id`
+/// respecting `CORTEX_EMBEDDER` (`StatelessZeroDb` safe: 0 SQLite opens, 0 weight reads).
+pub fn detect_expected_local_model_id(cortex_home: &Path) -> &'static str {
+    let mode = super::resolve_embedder_selection_mode(None)
+        .unwrap_or(super::EmbedderSelectionMode::Auto);
+    detect_expected_local_model_id_for_mode(cortex_home, mode)
 }
 
 /// Optional `Auto`-mode fallback to `PreadTableEmbedder` (`word_embeddings.bin` + `tokenizer.model`).

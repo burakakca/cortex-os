@@ -21,9 +21,10 @@ use super::wrappers::{collect_combined_emitter_streams, decode_printf_escapes};
 use std::collections::HashMap;
 
 /// Strict read-only allowlist of `cortex` subcommands permitted from agent shells (`#3`, `#34`).
-/// Any other subcommand (`approve`, `reject`, `decide`, `adr`, `init`, `bootstrap`, `calibrate`,
-/// `synthesize-rule`, `export-rule`, `outbox`, `feedback`, `ui`, `rules`, `sync`, `gc`,
-/// `toolchain`, `ingest-hook`, `consolidate`, or dynamic expansions) fails closed.
+/// Any other subcommand (`approve`, `reject`, `decide`, `adr`, `grant`, `policy`, `init`,
+/// `bootstrap`, `upgrade`, `service`, `calibrate`, `synthesize-rule`, `export-rule`, `outbox`,
+/// `feedback`, `ui`, `rules`, `sync`, `gc`, `toolchain`, `ingest-hook`, `consolidate`, or dynamic
+/// expansions) fails closed.
 const READ_ONLY_CORTEX_SUBCOMMANDS: &[&str] = &[
     "status", "doctor", "recall", "ci-check", "stats", "eval", "critic", "help",
 ];
@@ -633,4 +634,33 @@ pub(crate) fn detect_governance_bypass_parsed(parsed: &ParsedShell, raw_cmd: &st
 /// subcommands AND GitHub label bypasses.
 pub fn detect_forbidden_governance_shell_bypass(cmd_str: &str) -> Option<String> {
     detect_governance_bypass_parsed(&parse_shell_command(cmd_str), cmd_str).map(|h| h.reason)
+}
+
+#[cfg(test)]
+mod policy_isolation_tests {
+    use super::*;
+
+    #[test]
+    fn cortex_policy_subcommands_are_strictly_excluded_and_blocked_in_agent_shells() {
+        assert!(!READ_ONLY_CORTEX_SUBCOMMANDS.contains(&"policy"));
+        for cmd in [
+            "cortex policy show",
+            "cortex policy verify",
+            "cortex policy reseal",
+            "cortex policy sign --signer alice --sign-key ~/.ssh/id_ed25519",
+            "cortex policy protect add --tier1 billing/**",
+            "cortex policy protect remove --tier2a scripts/**",
+            "cortex policy relax-default add .github/workflows/ci.yml",
+            "cortex policy ci-block-tier2a off",
+        ] {
+            let hit = detect_forbidden_governance_shell_bypass(cmd);
+            assert!(
+                hit.as_deref()
+                    .is_some_and(|m| m.contains("POLICY_TAMPER_DETECTED") && m.contains("cortex policy")),
+                "expected Tier-1 governance bypass denial for `{cmd}`, got {hit:?}"
+            );
+        }
+        assert!(detect_forbidden_governance_shell_bypass("cortex status").is_none());
+        assert!(detect_forbidden_governance_shell_bypass("cortex doctor --json").is_none());
+    }
 }

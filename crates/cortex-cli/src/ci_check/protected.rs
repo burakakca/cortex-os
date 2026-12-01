@@ -8,7 +8,7 @@ use super::AddedSuppressionHit;
 use super::git_batch::split_nul_terminated_records;
 use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED};
 use cortex_core::fs_safe::read_to_string_nofollow;
-use cortex_core::{SarifLog, write_sarif_file_nofollow};
+use cortex_core::{CiPathClassification, RepoPathPolicy, SarifLog, write_sarif_file_nofollow};
 use std::fs;
 use std::io;
 use std::path::Path;
@@ -45,6 +45,15 @@ pub fn is_markdown_prose_path(raw_path: &str) -> bool {
 /// warning without triggering `EXIT 78`).
 pub fn is_ci_protected_tamper_path(rel_path: &str) -> bool {
     cortex_core::governance_paths::is_ci_protected_tamper_path(rel_path)
+}
+
+/// Policy-aware CI tamper classifier (`ADR-0011` §3): distinguishes `HardTamper` (`EXIT 78`),
+/// `CustomTier2aAudit` (SARIF `level = "note"` when `ci_block_custom_tier2a == false`), and `Allowed`.
+pub fn is_ci_protected_tamper_path_with_policy(
+    rel_path: &str,
+    policy: &RepoPathPolicy,
+) -> CiPathClassification {
+    cortex_core::governance_paths::is_ci_protected_tamper_path_with_policy(rel_path, policy)
 }
 
 /// Return `true` iff `rel_path` is a Markdown decision / ADR file subject to unapproved PR
@@ -217,7 +226,10 @@ pub(crate) fn write_sarif_checked(sarif_out: &Path, log: &SarifLog) -> Result<()
     })
 }
 
-pub(crate) fn collect_gitignored_protected_paths_in_worktree(workspace: &Path) -> Vec<String> {
+pub(crate) fn collect_gitignored_protected_paths_in_worktree_with_policy(
+    workspace: &Path,
+    policy: &RepoPathPolicy,
+) -> (Vec<String>, Vec<String>) {
     let Ok(out) = Command::new("git")
         .arg("-C")
         .arg(workspace)
@@ -232,25 +244,26 @@ pub(crate) fn collect_gitignored_protected_paths_in_worktree(workspace: &Path) -
         ])
         .output()
     else {
-        return vec!["<git-ls-files-exec-failed>".to_string()];
+        return (vec!["<git-ls-files-exec-failed>".to_string()], Vec::new());
     };
     if !out.status.success() {
-        return vec!["<git-ls-files-failed>".to_string()];
+        return (vec!["<git-ls-files-failed>".to_string()], Vec::new());
     }
-    let mut hits = Vec::new();
+    let mut hard_hits = Vec::new();
+    let mut audit_hits = Vec::new();
     for raw in split_nul_terminated_records(&out.stdout) {
         if raw.is_empty() {
             continue;
         }
         let Ok(s) = std::str::from_utf8(raw) else {
-            hits.push(format!(
+            hard_hits.push(format!(
                 "<non-utf8-ignored-path:{}>",
                 String::from_utf8_lossy(raw)
             ));
             continue;
         };
         if s.starts_with('"') || s.ends_with('"') {
-            hits.push(s.to_string());
+            hard_hits.push(s.to_string());
             continue;
         }
         let rel = s.trim_end_matches('/');
@@ -263,13 +276,22 @@ pub(crate) fn collect_gitignored_protected_paths_in_worktree(workspace: &Path) -
         if first_seg == "target" || first_seg == "node_modules" || fname == ".ds_store" {
             continue;
         }
-        if is_ci_protected_tamper_path(rel) {
-            hits.push(rel.to_string());
+        match is_ci_protected_tamper_path_with_policy(rel, policy) {
+            CiPathClassification::HardTamper => hard_hits.push(rel.to_string()),
+            CiPathClassification::CustomTier2aAudit => audit_hits.push(rel.to_string()),
+            CiPathClassification::Allowed => {}
         }
     }
-    hits.sort();
-    hits.dedup();
-    hits
+    hard_hits.sort();
+    hard_hits.dedup();
+    audit_hits.sort();
+    audit_hits.dedup();
+    (hard_hits, audit_hits)
+}
+
+#[allow(dead_code)]
+pub(crate) fn collect_gitignored_protected_paths_in_worktree(workspace: &Path) -> Vec<String> {
+    collect_gitignored_protected_paths_in_worktree_with_policy(workspace, &RepoPathPolicy::empty()).0
 }
 
 pub(crate) fn scan_added_suppression_lines(

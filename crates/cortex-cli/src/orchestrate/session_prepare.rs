@@ -4,12 +4,13 @@
 
 use super::checkpoint::{OrchestrateResumeCheckpoint, append_resume_hint_to_cmd};
 use super::git_snapshot::{
-    check_not_shallow_workspace, collect_ignored_protected_digests, resolve_task_base_oid,
+    check_not_shallow_workspace, collect_ignored_protected_digests_with_policy,
+    load_orchestrate_repo_path_policy, resolve_task_base_oid,
 };
 use super::runners::{OrchestrateRunnerKind, resolve_orchestrate_agent_cmd};
 use super::sandbox_container::stage_container_use_env_if_needed;
 use super::sandbox_srt::{
-    StagedReadOnlyFile, ensure_private_run_dir_0700, load_trusted_srt_settings_bytes,
+    StagedReadOnlyFile, ensure_private_run_dir_0700, load_trusted_srt_settings_bytes_with_policy,
 };
 use super::worktree::IsolatedWorktreeGuard;
 use super::{OrchestrateOptions, OrchestrateReport, generate_origin_trace_id};
@@ -326,14 +327,23 @@ impl PreparedSandboxSession {
             None
         };
 
-        // 4. Stage immutable `0400` sandbox profiles & record pre-run ignored protected baseline.
-        let srt_bytes = load_trusted_srt_settings_bytes(&canon_workspace, &task_base_oid, opts.srt_settings_override.as_deref(), &opts.cortex_home)
+        // 4. Load verified `task_base ∪ worktree` path policy, stage immutable `0400` sandbox
+        //    profiles (injecting custom Tier-1/2A into SRT `denyWrite`), and record pre-run ignored baseline.
+        let orch_policy = load_orchestrate_repo_path_policy(&canon_workspace, &task_base_oid)
             .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
+        let srt_bytes = load_trusted_srt_settings_bytes_with_policy(
+            &canon_workspace,
+            &task_base_oid,
+            opts.srt_settings_override.as_deref(),
+            &opts.cortex_home,
+            &orch_policy,
+        )
+        .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "POLICY_TAMPER_DETECTED", m))?;
         let staged_srt = StagedReadOnlyFile::stage_0400_in_run_dir(&canon_run_dir, "cortex-srt-settings", &srt_bytes)
             .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, "", c, "SANDBOX_SETUP_FAILED", m))?;
         let staged_cu_env = stage_container_use_env_if_needed(runner_kind, &canon_workspace, &task_base_oid, &canon_run_dir)
             .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, &staged_srt.expected_sha256, c, "SANDBOX_SETUP_FAILED", m))?;
-        let ignored_baseline = collect_ignored_protected_digests(&canon_workspace)
+        let ignored_baseline = collect_ignored_protected_digests_with_policy(&canon_workspace, &orch_policy)
             .map_err(|(c, m)| fail(rstr, &trace_id, &task_base_oid, &staged_srt.expected_sha256, c, "POLICY_TAMPER_DETECTED", m))?;
 
         let ci_tier = if opts.base_scip.is_some() && opts.head_scip.is_some() { 2 } else { 1 };

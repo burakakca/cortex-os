@@ -4,7 +4,7 @@
 
 use super::{generate_audit_entry_id, generate_prefixed_id, is_events_store_tamper_error};
 use crate::grants::consume::{
-    canonical_workspace_root_str, classify_target_for_workspace, collect_home_roots,
+    canonical_workspace_root_str, classify_target_for_workspace_with_policy, collect_home_roots,
 };
 use crate::grants::store::{GrantStoreError, stage_pending_request};
 use cortex_core::db::{EventsStore, grant_audit_action};
@@ -125,11 +125,15 @@ pub fn stage_access_request_for_workspace(
             (GrantTier::Tier2Grantable, target, disp)
         }
         GrantCapability::FsRead | GrantCapability::FsWrite => {
-            let classified = classify_target_for_workspace(
+            let policy =
+                cortex_core::policy_ratchet::load_verified_repo_path_policy_fast(workspace_root)
+                    .map_err(StageAccessRequestError::PermissionDenied)?;
+            let classified = classify_target_for_workspace_with_policy(
                 &input.target,
                 workspace_root,
                 home_dir,
                 cortex_home,
+                &policy,
             )
             .map_err(|msg| {
                 if msg.contains("POLICY_TAMPER_DETECTED") {

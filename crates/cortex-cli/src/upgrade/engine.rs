@@ -14,7 +14,11 @@ use crate::upgrade::backup::{
 use crate::upgrade::catalog::{
     CanonicalTemplate, ExtraHistoricalBases, build_workspace_template_catalog,
     discover_user_data_paths, historical_v350_hash_for, is_explicit_user_data_path,
-    match_historical_template, workspace_has_any_cortex_templates,
+    match_historical_template,
+};
+pub use crate::upgrade::drift::{
+    WorkspaceDriftStatus, quick_drift_notice_line, summarize_workspace_drift,
+    summarize_workspace_drift_with_cortex_home,
 };
 use crate::upgrade::journal::{
     JournalState, UpgradeJournal, cleanup_staged_payload, compute_upgrade_id,
@@ -360,31 +364,6 @@ pub fn scan_pending_provisional_adrs_nofollow(workspace_root: &Path) -> Vec<Pend
     found
 }
 
-/// Read-only workspace drift status shared across `DOC-10`, `cortex status`, and `PreInvocation`.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "state", rename_all = "snake_case")]
-pub enum WorkspaceDriftStatus {
-    UpToDate {
-        version: String,
-        managed_count: usize,
-    },
-    NotCortexWorkspace,
-    LegacyUnmanaged {
-        binary_version: String,
-        remediation: String,
-    },
-    Drifted {
-        from_version: String,
-        to_version: String,
-        semver_delta: SemverDelta,
-        drifted_files: Vec<String>,
-        remediation: String,
-    },
-    TamperedOrMalformed {
-        detail: String,
-    },
-}
-
 /// Return `Ok(())` iff no active `cortex serve` daemon is currently accepting connections on `socket_path`.
 pub fn ensure_daemon_socket_not_listening(socket_path: &Path) -> Result<(), UpgradeError> {
     match fs::symlink_metadata(socket_path) {
@@ -468,7 +447,7 @@ fn resolve_catalog(
     build_workspace_template_catalog(&opts.workspace, manifest, &opts.bootstrap_options)
 }
 
-fn read_on_disk_template_hash(
+pub(super) fn read_on_disk_template_hash(
     workspace_root: &Path,
     rel_path: &str,
     mode: ManagedMode,
@@ -668,8 +647,9 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
         }
     }
 
-    // Inspect `policy.lock.json` (both legacy v1.0 -> v1.1 upgrade, v1.1 re-seal when Step 4
+    // Inspect `policy.lock.json` (legacy v1.0 -> v1.2 upgrade, v1.1/v1.2 re-seal when Step 4
     // updates any lock-sealed artifact, and crash-resume between Step 4 and Step 4b (`H10`)).
+    // Intact `1.1` lockfiles stay untouched when no sealed artifact changes (`ADR-0011`).
     let (lock_state_opt, needs_resume_reseal) =
         verify_policy_lock_for_upgrade_or_resume(&opts.workspace, &opts.cortex_home)
             .map_err(UpgradeError::PolicyTamper)?;
@@ -678,11 +658,14 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
             entries.push(PlanEntry {
                 path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
                 classification: UpgradeClass::AdditiveSchemaMigration,
-                detail: "legacy policy.lock.json schema_version 1.0 -> 1.1 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)".to_string(),
+                detail: format!(
+                    "legacy policy.lock.json schema_version 1.0 -> {} upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)",
+                    cortex_core::POLICY_LOCK_SCHEMA_VERSION
+                ),
                 mode: None,
             });
         }
-        Some(UpgradePolicyLockState::CurrentV1_1(_)) => {
+        Some(UpgradePolicyLockState::CurrentV1_1(existing)) => {
             let will_modify_sealed = needs_resume_reseal
                 || entries.iter().any(|e| {
                     e.classification == UpgradeClass::SafeTemplateUpdate
@@ -692,7 +675,11 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
                 entries.push(PlanEntry {
                     path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
                     classification: UpgradeClass::AdditiveSchemaMigration,
-                    detail: "policy.lock.json v1.1 re-seal after managed policy artifact update (effective_controls and hierarchy preserved monotonically)".to_string(),
+                    detail: format!(
+                        "policy.lock.json v{} -> v{} re-seal after managed policy artifact update (effective_controls, hierarchy, and parent_controls_floor preserved monotonically)",
+                        existing.schema_version,
+                        cortex_core::POLICY_LOCK_SCHEMA_VERSION
+                    ),
                     mode: None,
                 });
             }
@@ -1209,10 +1196,11 @@ pub fn apply_upgrade_verified(
         .map_err(|v| {
             UpgradeError::PolicyTamper(format!("POLICY_RATCHET_VIOLATION: {}", v.join("; ")))
         })?;
-        let resealed_lock = cortex_core::compute_policy_lock(
+        let resealed_lock = cortex_core::compute_policy_lock_with_parent_floor(
             &opts.workspace,
             &preserved_controls,
             &existing_lock.hierarchy,
+            existing_lock.parent_controls_floor.as_ref(),
         )
         .map_err(UpgradeError::PolicyTamper)?;
         cortex_core::write_policy_lock_nofollow(&opts.workspace, &resealed_lock)
@@ -1438,141 +1426,6 @@ pub fn rollback_upgrade_verified(
     Ok(report)
 }
 
-/// Strictly read-only workspace template drift assessment (`0` writes, `0` heavy init)
-/// shared by `DOC-10`, `cortex status`, and the `PreInvocation` passive drift notice.
-pub fn summarize_workspace_drift(
-    workspace_root: &Path,
-    binary_version_override: Option<&str>,
-) -> WorkspaceDriftStatus {
-    summarize_workspace_drift_with_cortex_home(workspace_root, None, binary_version_override)
-}
-
-/// Strictly read-only workspace template drift assessment that also audits the out-of-tree
-/// `<cortex_home>/upgrades/<ws_stem>/backups` directory (and legacy `.cortex/backups` if present).
-pub fn summarize_workspace_drift_with_cortex_home(
-    workspace_root: &Path,
-    cortex_home: Option<&Path>,
-    binary_version_override: Option<&str>,
-) -> WorkspaceDriftStatus {
-    let binary_version = binary_version_override
-        .unwrap_or(crate::CORTEX_CLI_VERSION)
-        .to_string();
-
-    if let Err(msg) = verify_backups_dir_security(workspace_root, cortex_home, current_euid()) {
-        return WorkspaceDriftStatus::TamperedOrMalformed { detail: msg };
-    }
-
-    let manifest = match load_manifest_nofollow(workspace_root) {
-        Ok(Some(m)) => m,
-        Ok(None) => {
-            if workspace_has_any_cortex_templates(workspace_root) {
-                return WorkspaceDriftStatus::LegacyUnmanaged {
-                    binary_version,
-                    remediation: "Run `cortex upgrade --adopt --dry-run` to adopt managed workspace templates into `.cortex/managed.lock.json`".to_string(),
-                };
-            }
-            return WorkspaceDriftStatus::NotCortexWorkspace;
-        }
-        Err(ManifestError::TamperedOrMalformed(msg)) | Err(ManifestError::Io(msg)) => {
-            return WorkspaceDriftStatus::TamperedOrMalformed { detail: msg };
-        }
-    };
-
-    let min_ver = manifest.min_managed_version();
-    let max_ver = manifest.max_managed_version();
-    let delta = if classify_semver_delta(&max_ver, &binary_version) == Some(SemverDelta::Downgrade) {
-        SemverDelta::Downgrade
-    } else {
-        classify_semver_delta(&min_ver, &binary_version).unwrap_or(SemverDelta::UpToDate)
-    };
-
-    let mut drifted_files = Vec::new();
-    for (rel, entry) in &manifest.entries {
-        match read_on_disk_template_hash(workspace_root, rel, entry.mode) {
-            Ok(Some((_, on_disk_hash))) => {
-                if !constant_time_eq(
-                    on_disk_hash.as_bytes(),
-                    entry.template_hash.to_ascii_lowercase().as_bytes(),
-                ) {
-                    drifted_files.push(rel.clone());
-                }
-            }
-            Ok(None) => {
-                drifted_files.push(format!("{rel}(missing)"));
-            }
-            Err(UpgradeError::PolicyTamper(msg)) => {
-                return WorkspaceDriftStatus::TamperedOrMalformed { detail: msg };
-            }
-            Err(_) => {
-                drifted_files.push(format!("{rel}(unreadable)"));
-            }
-        }
-    }
-
-    if delta == SemverDelta::Downgrade {
-        return WorkspaceDriftStatus::Drifted {
-            from_version: max_ver.clone(),
-            to_version: binary_version.clone(),
-            semver_delta: SemverDelta::Downgrade,
-            drifted_files,
-            remediation: format!(
-                "Workspace requires Cortex >= {max_ver} (running {binary_version}); upgrade your binary"
-            ),
-        };
-    }
-
-    if delta != SemverDelta::UpToDate || !drifted_files.is_empty() {
-        return WorkspaceDriftStatus::Drifted {
-            from_version: min_ver,
-            to_version: binary_version,
-            semver_delta: delta,
-            drifted_files,
-            remediation: "Run `cortex upgrade --dry-run` to preview non-destructive template updates".to_string(),
-        };
-    }
-
-    WorkspaceDriftStatus::UpToDate {
-        version: binary_version,
-        managed_count: manifest.entries.len(),
-    }
-}
-
-/// Concise single-line passive drift notice for `PreInvocation` hooks (`None` when up-to-date
-/// or non-Cortex workspace; never blocks).
-pub fn quick_drift_notice_line(workspace_root: &Path) -> Option<String> {
-    match summarize_workspace_drift(workspace_root, None) {
-        WorkspaceDriftStatus::UpToDate { .. } | WorkspaceDriftStatus::NotCortexWorkspace => None,
-        WorkspaceDriftStatus::LegacyUnmanaged { binary_version, .. } => Some(format!(
-            "[CORTEX-OS NOTICE: workspace templates are unmanaged (binary v{binary_version}) — run `cortex upgrade --adopt --dry-run`]"
-        )),
-        WorkspaceDriftStatus::Drifted {
-            from_version,
-            to_version,
-            semver_delta: SemverDelta::Downgrade,
-            ..
-        } => Some(format!(
-            "[CORTEX-OS NOTICE: workspace templates target v{from_version} > running binary v{to_version} — upgrade your cortex binary]"
-        )),
-        WorkspaceDriftStatus::Drifted {
-            from_version,
-            to_version,
-            semver_delta,
-            drifted_files,
-            ..
-        } => Some(format!(
-            "[CORTEX-OS NOTICE: workspace template drift detected ({} {} -> {}, drifted_files={}) — run `cortex upgrade --dry-run`]",
-            semver_delta.as_str(),
-            from_version,
-            to_version,
-            drifted_files.len()
-        )),
-        WorkspaceDriftStatus::TamperedOrMalformed { .. } => Some(
-            "[CORTEX-OS NOTICE: `.cortex/managed.lock.json` failed integrity check — run `cortex doctor`]"
-                .to_string(),
-        ),
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1664,7 +1517,8 @@ mod tests {
         );
         write_manifest_nofollow(&ws, &manifest).unwrap();
 
-        let controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        controls.protected_paths_tier2a.clear();
         let hierarchy = vec!["org:balanced".to_string(), "repo:strict".to_string()];
         let v1_raw = write_legacy_v1_policy_lock(&ws, &controls, &hierarchy, &constitution_bytes);
 
@@ -1696,7 +1550,7 @@ mod tests {
         assert_eq!(lock_entry.classification, UpgradeClass::AdditiveSchemaMigration);
         assert_eq!(
             lock_entry.detail,
-            "legacy policy.lock.json schema_version 1.0 -> 1.1 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)"
+            "legacy policy.lock.json schema_version 1.0 -> 1.2 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)"
         );
         assert_eq!(lock_entry.mode, None);
 
@@ -1719,9 +1573,9 @@ mod tests {
         assert!(report.git_commit_guidance.contains(cortex_core::POLICY_LOCK_FILENAME));
 
         let verified = verify_policy_lock_nofollow(&ws)
-            .expect("verify upgraded v1.1 policy.lock.json")
+            .expect("verify upgraded v1.2 policy.lock.json")
             .expect("lock present");
-        assert_eq!(verified.schema_version, "1.1");
+        assert_eq!(verified.schema_version, "1.2");
         assert_eq!(verified.effective_controls, controls);
         assert_eq!(verified.hierarchy, hierarchy);
         assert!(verified.maintainers_blake3.is_some());
@@ -1793,11 +1647,17 @@ mod tests {
         fs::write(ws.join(".cortex-pack/custom.pack"), "{\"id\":\"custom\"}\n").unwrap();
 
         let controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+        let parent_floor = PolicyControls::from_template(PolicyTemplateKind::Balanced);
         let hierarchy = vec!["org:balanced".to_string(), "repo:strict".to_string()];
-        let initial_lock = cortex_core::compute_policy_lock(&ws, &controls, &hierarchy)
-            .expect("compute initial v1.1 lock");
+        let initial_lock = cortex_core::compute_policy_lock_with_parent_floor(
+            &ws,
+            &controls,
+            &hierarchy,
+            Some(&parent_floor),
+        )
+        .expect("compute initial v1.2 lock with parent_controls_floor");
         cortex_core::write_policy_lock_nofollow(&ws, &initial_lock)
-            .expect("write initial v1.1 lock");
+            .expect("write initial v1.2 lock");
         let pre_lock_bytes = fs::read(ws.join(cortex_core::POLICY_LOCK_FILENAME)).unwrap();
         let pre_constitution_blake3 = initial_lock.constitution_blake3.clone();
 
@@ -1909,13 +1769,14 @@ axioms: []
             .expect("journal exists");
         assert!(journal.applied_files.contains_key(cortex_core::POLICY_LOCK_FILENAME));
 
-        // 3. `verify_policy_lock_nofollow` and `DOC-13` BOTH PASS with preserved controls & new digest!
+        // 3. `verify_policy_lock_nofollow` and `DOC-13` BOTH PASS with preserved controls, parent floor & new digest!
         let resealed = verify_policy_lock_nofollow(&ws)
-            .expect("verify resealed v1.1 policy.lock.json")
+            .expect("verify resealed v1.2 policy.lock.json")
             .expect("lock present");
-        assert_eq!(resealed.schema_version, "1.1");
+        assert_eq!(resealed.schema_version, "1.2");
         assert_eq!(resealed.effective_controls, controls);
         assert_eq!(resealed.hierarchy, hierarchy);
+        assert_eq!(resealed.parent_controls_floor.as_ref(), Some(&parent_floor));
         assert_ne!(resealed.constitution_blake3, pre_constitution_blake3);
         assert_eq!(resealed.maintainers_blake3, initial_lock.maintainers_blake3);
         assert_eq!(resealed.packs_blake3, initial_lock.packs_blake3);

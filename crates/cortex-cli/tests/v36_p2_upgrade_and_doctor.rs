@@ -1167,6 +1167,7 @@ fn provisional_adr_scan_surfaces_unsealed_adrs_in_doctor_and_status_without_fail
         protocol_version: "3.3.0-FINAL".to_string(),
         schema_version: "3.3.0-FINAL".to_string(),
         model_id: "test-model".to_string(),
+        embedder_mode: None,
         effective_egress_mode: "cloud_llm".to_string(),
         bound_namespace: "ws:test".to_string(),
         active_nodes: 3,

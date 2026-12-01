@@ -147,6 +147,14 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         .map(|p| p.join("snapshot.key"))
         .unwrap_or_else(|| cortex_home.join("snapshot.key"));
 
+    let embedder_mode = match crate::neural_embed::resolve_embedder_selection_mode(None) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("cortex serve error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
     let engine = match CortexCoreBackend::open_daemon_engine(
         &cortex_home,
         &db_path,
@@ -183,7 +191,11 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         ..DaemonConfig::default()
     };
 
-    let backend = Arc::new(CortexCoreBackend::new(engine).with_cortex_home(&cortex_home));
+    let backend = Arc::new(
+        CortexCoreBackend::new(engine)
+            .with_cortex_home(&cortex_home)
+            .with_embedder_mode(embedder_mode),
+    );
     let state = Arc::new(DaemonState::new(
         cfg.clone(),
         backend,
@@ -388,6 +400,23 @@ pub fn build_status_json_value(
 ) -> serde_json::Value {
     let mut val = serde_json::to_value(st).unwrap_or_else(|_| serde_json::json!({}));
     if let Some(obj) = val.as_object_mut() {
+        let mode_str = st.embedder_mode.as_deref().unwrap_or("auto");
+        obj.entry("embedder_mode".to_string())
+            .or_insert_with(|| serde_json::Value::String(mode_str.to_string()));
+        obj.insert(
+            "effective_model_id".to_string(),
+            serde_json::Value::String(st.model_id.clone()),
+        );
+        obj.insert(
+            "passive_ugate_active".to_string(),
+            serde_json::Value::Bool(crate::neural_embed::is_neural_e5_model_id(&st.model_id)),
+        );
+        if let Some(notice) = crate::neural_embed::passive_ugate_notice_for_model_id(&st.model_id) {
+            obj.insert(
+                "passive_ugate_notice".to_string(),
+                serde_json::Value::String(notice.to_string()),
+            );
+        }
         if let Ok(drift_val) = serde_json::to_value(template_drift) {
             obj.insert("template_drift".to_string(), drift_val);
         }
@@ -494,7 +523,23 @@ pub fn format_status_workspace_lines(
     lines
 }
 
+/// Format the concise embedder & passive U-Gate status line for `cortex status` (`ADR-0008:63`).
+pub fn format_status_embedder_line(embedder_mode: &str, model_id: &str) -> String {
+    if let Some(notice) = crate::neural_embed::passive_ugate_notice_for_model_id(model_id) {
+        format!("embedder: mode={embedder_mode} model={model_id} ({notice})")
+    } else {
+        format!("embedder: mode={embedder_mode} model={model_id} (passive U-Gate active)")
+    }
+}
+
 pub fn run_status_cli(args: StatusArgs) -> ExitCode {
+    let env_embedder_mode = match crate::neural_embed::resolve_embedder_selection_mode(None) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("cortex status error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
         Err(e) => {
@@ -547,18 +592,24 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                     println!("{s}");
                 }
             } else {
+                let effective_mode = st
+                    .embedder_mode
+                    .as_deref()
+                    .unwrap_or_else(|| env_embedder_mode.as_str());
                 println!(
-                    "cortex serve: version={} build={} git_sha={} schema={} model={} egress={} namespace={} active_nodes={} uptime={}s",
+                    "cortex serve: version={} build={} git_sha={} schema={} model={} embedder_mode={} egress={} namespace={} active_nodes={} uptime={}s",
                     st.version,
                     st.build_version,
                     st.git_sha,
                     st.schema_version,
                     st.model_id,
+                    effective_mode,
                     st.effective_egress_mode,
                     st.bound_namespace,
                     st.active_nodes,
                     st.uptime_secs
                 );
+                println!("{}", format_status_embedder_line(effective_mode, &st.model_id));
                 for line in format_status_workspace_lines(&template_drift, &pending_provisional_adrs) {
                     println!("{line}");
                 }
@@ -567,8 +618,14 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Err(e) => {
+            let expected_model =
+                crate::neural_embed::artifacts::detect_expected_local_model_id_for_mode(
+                    &cortex_home,
+                    env_embedder_mode,
+                );
             eprintln!(
-                "cortex status error: {e}. Run 'cortex serve' or 'cortex service install' to start the local daemon."
+                "cortex status error: {e}. Run 'cortex serve' or 'cortex service install' to start the local daemon. ({})",
+                format_status_embedder_line(env_embedder_mode.as_str(), expected_model)
             );
             ExitCode::from(CanonicalExitCode::IpcProtocolError)
         }

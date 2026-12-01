@@ -410,6 +410,9 @@ pub struct UpgradeArgs {
     /// Skip SQLite backup and additive schema migrations.
     #[arg(long = "skip-db")]
     pub skip_db: bool,
+    /// Stop the installed OS daemon service before applying/rolling back and restart it only on success.
+    #[arg(long = "restart-service")]
+    pub restart_service: bool,
     /// Emit structured JSON output.
     #[arg(long)]
     pub json: bool,

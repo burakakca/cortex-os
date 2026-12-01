@@ -5,11 +5,11 @@
 
 use super::cmd_classifier::{CmdMeta, is_null_device};
 use super::deobfuscate::{
-    deobfuscate_variants, expand_known_vars, glob_matches_protected_target,
+    deobfuscate_variants, expand_known_vars, glob_matches_protected_target_with_policy,
 };
 use super::home_env::{
     check_home_env_path, has_inner_shell_delims, is_benign_system_token, is_http_url,
-    looks_like_shell_path, strip_file_uri,
+    looks_like_shell_path, looks_like_shell_path_with_policy, strip_file_uri,
 };
 use super::protected_targets::{ScanIntent, ShellTargetHit};
 use super::shell_lexer::ShellWord;
@@ -421,16 +421,19 @@ pub(super) fn check_single(
     let rebased = should_rebase.then(|| cwd.rebase_rel(norm)).flatten();
     let eff = rebased.as_deref().unwrap_or(norm);
 
-    if allow_glob && glob_matches_protected_target(eff, ro, ctx) {
+    if allow_glob && glob_matches_protected_target_with_policy(eff, ro, ctx) {
         return Some(SingleHit::Protected(eff.to_string()));
     }
     if ancestor_guard && !ro && is_protected_ancestor_dir_ctx(eff, ctx) {
         return Some(SingleHit::ProtectedAncestor(eff.to_string()));
     }
+    let custom_write_cand = !ro
+        && (!is_cmd || eff.contains(['/', '\\']))
+        && looks_like_shell_path_with_policy(eff, &ctx.policy);
     let managed_write_cand = !ro
         && (ctx.managed_lock_tampered
             || (!ctx.managed_entries.is_empty() && ctx.matches_managed_segments(&[eff])));
-    if !managed_write_cand && !looks_like_shell_path(eff) {
+    if !managed_write_cand && !custom_write_cand && !looks_like_shell_path(eff) {
         return None;
     }
     let denied = if ro {

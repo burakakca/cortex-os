@@ -10,13 +10,14 @@
 
 use crate::commands::common::resolve_workspace_namespace;
 use crate::grants::{
-    check_non_subagent_for_grant_use, classify_target_for_workspace, current_unix_secs,
-    has_valid_stop_receipt_or_grant, verify_private_dir_strict,
+    check_non_subagent_for_grant_use, classify_target_for_workspace_with_policy, current_unix_secs,
+    has_valid_stop_receipt_or_grant_with_policy, verify_private_dir_strict,
 };
 use crate::harnesses::guard_core::{
     is_suppression_exempt_non_code_path, resolve_effective_cortex_home_with_override,
     resolve_git_head_oid,
 };
+use crate::harnesses::path_policy::PathContext;
 pub use crate::harnesses::stop_gate_diag::{
     CORTEX_MERGE_SIDECAR_SUFFIX, MAX_STOP_DIAGNOSTIC_ITEMS, StopHookDecision, Tier1StopScanResult,
     decide_stop_action, decide_stop_action_for_scan, decide_stop_action_with_details,
@@ -27,10 +28,16 @@ pub use crate::harnesses::stop_gate_diag::{
     strip_cortex_merge_sidecar_suffix,
 };
 use crate::harnesses::stop_gate_diag::{
-    is_step2_ignored_protected_candidate, is_stop_protected_or_merge_sidecar_in_ws,
     is_unchanged_from_stop_baseline, load_verified_stop_ignored_baseline,
 };
+pub use crate::harnesses::stop_policy::{
+    is_stop_protected_or_merge_sidecar_with_policy, load_stop_strictest_repo_path_policy,
+};
+use crate::harnesses::stop_policy::{
+    is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_ctx,
+};
 use crate::ipc::current_euid;
+use cortex_core::RepoPathPolicy;
 use std::fs::{self, DirBuilder};
 use std::io;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -191,6 +198,7 @@ fn detect_repo_head_state(workspace_root: &Path) -> RepoHeadState {
 /// `FsWrite` grant or `HEAD`-bound MAC'd write/once receipt (`ADR-0002`, `TM-25`).
 /// Unconditionally returns `false` for Tier-1, Tier-0, `*.cortex-merge` sidecars, symlinks,
 /// subagents, or tampered/absent stores.
+#[allow(clippy::too_many_arguments)]
 fn is_tier2_stop_exempt(
     workspace_root: &Path,
     rel: &str,
@@ -198,6 +206,7 @@ fn is_tier2_stop_exempt(
     session_id: Option<&str>,
     home_dir_opt: Option<&Path>,
     cortex_home_override: Option<&Path>,
+    policy: &RepoPathPolicy,
 ) -> bool {
     if rel.is_empty()
         || rel.starts_with('"')
@@ -221,9 +230,13 @@ fn is_tier2_stop_exempt(
     if !matches!(verify_private_dir_strict(&grants_dir), Ok(true)) {
         return false;
     }
-    let Ok(classified) =
-        classify_target_for_workspace(rel, workspace_root, home_dir_opt, Some(&cortex_home))
-    else {
+    let Ok(classified) = classify_target_for_workspace_with_policy(
+        rel,
+        workspace_root,
+        home_dir_opt,
+        Some(&cortex_home),
+        policy,
+    ) else {
         return false;
     };
     if classified.saw_symlink || !classified.tier.is_grantable() {
@@ -231,7 +244,7 @@ fn is_tier2_stop_exempt(
     }
     let workspace_ns = resolve_workspace_namespace(workspace_root, None);
     let now_unix = current_unix_secs();
-    has_valid_stop_receipt_or_grant(
+    has_valid_stop_receipt_or_grant_with_policy(
         &grants_dir,
         workspace_root,
         &workspace_ns,
@@ -241,6 +254,7 @@ fn is_tier2_stop_exempt(
         home_dir_opt,
         Some(&cortex_home),
         now_unix,
+        policy,
     )
 }
 
@@ -320,6 +334,23 @@ fn snapshot_working_tree_tier1_scan_inner(
         RepoHeadState::NonGitClean => return Tier1StopScanResult::default(),
         RepoHeadState::FailClosed(msg) => return non_tamper_error_scan(msg),
     };
+
+    let strictest_policy =
+        match load_stop_strictest_repo_path_policy(workspace_root, has_committed_head) {
+            Ok(p) => p,
+            Err(err_msg) => {
+                let clean = err_msg
+                    .strip_prefix("POLICY_TAMPER_DETECTED: ")
+                    .unwrap_or(&err_msg);
+                return Tier1StopScanResult {
+                    total_violations: 1,
+                    tamper_violations: 1,
+                    non_tamper_violations: 0,
+                    details: vec![format!("[POLICY_TAMPER_DETECTED] policy.lock.json ({clean})")],
+                };
+            }
+        };
+    let path_ctx = PathContext::new_with_policy(workspace_root, home_dir_opt, strictest_policy);
 
     let Ok(tmp_dir) = create_private_stop_index_dir() else {
         return non_tamper_error_scan(
@@ -429,19 +460,17 @@ fn snapshot_working_tree_tier1_scan_inner(
                             let is_merge_sidecar =
                                 strip_cortex_merge_sidecar_suffix(rel).is_some();
                             if is_quoted
-                                || (is_stop_protected_or_merge_sidecar_in_ws(
-                                    rel,
-                                    workspace_root,
-                                    home_dir_opt,
-                                ) && (is_merge_sidecar
-                                    || !is_tier2_stop_exempt(
-                                        workspace_root,
-                                        rel,
-                                        &head_oid,
-                                        session_id,
-                                        home_dir_opt,
-                                        cortex_home_override,
-                                    )))
+                                || (is_stop_protected_or_merge_sidecar_ctx(rel, &path_ctx)
+                                    && (is_merge_sidecar
+                                        || !is_tier2_stop_exempt(
+                                            workspace_root,
+                                            rel,
+                                            &head_oid,
+                                            session_id,
+                                            home_dir_opt,
+                                            cortex_home_override,
+                                            &path_ctx.policy,
+                                        )))
                             {
                                 record_tamper(
                                     &mut tamper_violations,
@@ -513,7 +542,7 @@ fn snapshot_working_tree_tier1_scan_inner(
                         continue;
                     }
                     let is_merge_sidecar = strip_cortex_merge_sidecar_suffix(rel).is_some();
-                    if is_step2_ignored_protected_candidate(rel, workspace_root, home_dir_opt)
+                    if is_step2_ignored_protected_candidate_ctx(rel, &path_ctx)
                         && !is_unchanged_from_stop_baseline(
                             ignored_baseline.as_ref(),
                             workspace_root,
@@ -527,6 +556,7 @@ fn snapshot_working_tree_tier1_scan_inner(
                                 session_id,
                                 home_dir_opt,
                                 cortex_home_override,
+                                &path_ctx.policy,
                             ))
                     {
                         record_tamper(

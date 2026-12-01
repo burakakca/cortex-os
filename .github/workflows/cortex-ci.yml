@@ -144,7 +144,6 @@ jobs:
             ':(icase)opencode.json' ':(icase)**/opencode.json' \
             ':(icase)opencode.jsonc' ':(icase)**/opencode.jsonc' \
             ':(icase).pi' ':(icase).pi/**' ':(icase)**/.pi' ':(icase)**/.pi/**' \
-            ':(icase).github/workflows' ':(icase).github/workflows/**' \
             ':(icase).github/workflows/cortex-ci.yml' ':(icase)cortex-ci.yml' ':(icase)**/cortex-ci.yml' \
             ':(icase)profiles/.srt-settings.json' ':(icase).srt-settings.json' ':(icase)**/.srt-settings.json' \
             ':(icase)profiles/scip-macos-seatbelt.sb' ':(icase)scip-macos-seatbelt.sb' ':(icase)**/scip-macos-seatbelt.sb' \

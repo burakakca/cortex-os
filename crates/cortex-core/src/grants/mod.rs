@@ -20,7 +20,10 @@ pub use mac::{
     verify_snapshot_mac, verify_write_receipt_mac,
 };
 pub use tiers::{
-    classify_canonical_path, classify_raw_rel_segments, eq_path_ci, strip_path_prefix_ci,
+    classify_canonical_path, classify_canonical_path_with_policy, classify_raw_rel_segments,
+    classify_raw_rel_segments_with_policy, classify_ws_rel_segments,
+    classify_ws_rel_segments_with_policy, eq_path_ci, is_protected_ancestor_ws_segments,
+    is_protected_ancestor_ws_segments_with_policy, strip_path_prefix_ci,
 };
 pub use types::{
     ActiveGrant, CLOCK_ROLLBACK_TOLERANCE_SECS, ConsumedOnceReceipt, GRANT_MAC_DOMAIN,

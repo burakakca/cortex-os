@@ -1415,7 +1415,7 @@ fn doctor_doc13_verifies_absent_valid_v11_drifted_legacy_v10_and_missing_axiom()
         .expect("DOC-13 check present when lock absent");
     assert_eq!(doc13_absent.status, "ok");
 
-    // 2. Valid v1.1 policy.lock.json -> DOC-13 is ok
+    // 2. Valid v1.2 policy.lock.json -> DOC-13 is ok
     let strict_const =
         build_constitution_from_template(PolicyTemplateKind::Strict, Some("doc13-team"));
     strict_const
@@ -1429,17 +1429,17 @@ fn doctor_doc13_verifies_absent_valid_v11_drifted_legacy_v10_and_missing_axiom()
     copy_builtin_packs(&ws);
     let strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
     let lock = compute_policy_lock(&ws, &strict_controls, &["template:strict".to_string()])
-        .expect("compute v1.1 lock");
-    write_policy_lock_nofollow(&ws, &lock).expect("write v1.1 lock");
+        .expect("compute v1.2 lock");
+    write_policy_lock_nofollow(&ws, &lock).expect("write v1.2 lock");
 
     let rep_valid = execute_doctor_checks(&opts);
     let doc13_valid = rep_valid
         .checks
         .iter()
         .find(|c| c.id == "DOC-13")
-        .expect("DOC-13 check present for v1.1");
+        .expect("DOC-13 check present for v1.2");
     assert_eq!(doc13_valid.status, "ok", "detail={}", doc13_valid.detail);
-    assert!(doc13_valid.detail.contains("v1.1"));
+    assert!(doc13_valid.detail.contains("v1.2"));
 
     // 3. Drifted lockfile -> DOC-13 failed + EXIT 78
     fs::write(
@@ -1458,9 +1458,11 @@ fn doctor_doc13_verifies_absent_valid_v11_drifted_legacy_v10_and_missing_axiom()
 
     // 4. Legacy v1.0 lockfile -> DOC-13 failed + EXIT 78 + `cortex upgrade` remediation text
     let const_bytes = fs::read(ws.join("_genesis/constitution.yaml")).expect("read constitution");
+    let mut legacy_v1_controls = strict_controls.clone();
+    legacy_v1_controls.protected_paths_tier2a.clear();
     let _ = write_legacy_v1_policy_lock(
         &ws,
-        &strict_controls,
+        &legacy_v1_controls,
         &["template:strict".to_string()],
         &const_bytes,
         &BTreeMap::new(),
@@ -1847,6 +1849,7 @@ fn upgrade_migrates_legacy_v1_policy_lock_to_v11_with_verified_rollback_and_tamp
     write_manifest_nofollow(&ws, &manifest).expect("write managed.lock.json");
 
     let mut controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    controls.protected_paths_tier2a.clear();
     controls.required_axiom_ids = BTreeSet::from([
         "AX-001".to_string(),
         "AX-002".to_string(),
@@ -1890,7 +1893,7 @@ fn upgrade_migrates_legacy_v1_policy_lock_to_v11_with_verified_rollback_and_tamp
     assert_eq!(lock_entry.classification, UpgradeClass::AdditiveSchemaMigration);
     assert_eq!(lock_entry.mode, None);
 
-    // 2. `apply_upgrade_verified` upgrades to v1.1 preserving controls + hierarchy & sealing maintainers/packs
+    // 2. `apply_upgrade_verified` upgrades to v1.2 preserving controls + hierarchy & sealing maintainers/packs
     let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("integration-test"))
         .expect("apply_upgrade_verified");
     assert!(report.updated_files.iter().any(|p| p == POLICY_LOCK_FILENAME));
@@ -1903,9 +1906,9 @@ fn upgrade_migrates_legacy_v1_policy_lock_to_v11_with_verified_rollback_and_tamp
     assert!(report.git_commit_guidance.contains(POLICY_LOCK_FILENAME));
 
     let verified = verify_policy_lock_nofollow(&ws)
-        .expect("verify upgraded v1.1 lock")
+        .expect("verify upgraded v1.2 lock")
         .expect("lock present");
-    assert_eq!(verified.schema_version, "1.1");
+    assert_eq!(verified.schema_version, "1.2");
     assert_eq!(verified.effective_controls, controls);
     assert_eq!(verified.hierarchy, hierarchy);
     assert!(verified.maintainers_blake3.is_some());

@@ -188,6 +188,10 @@ pub(crate) fn dispatch_authenticated_request(
                 Some(backend) => backend.active_model_id(),
                 None => active_quant_profile_id(),
             };
+            let embedder_mode = state
+                .backend
+                .as_cortex_backend()
+                .map(|b| b.embedder_mode().as_str().to_string());
             let resp = IpcResponse::Status(DaemonStatusResponse {
                 version: crate::CORTEX_CLI_VERSION.to_string(),
                 build_version: crate::CORTEX_BUILD_VERSION.to_string(),
@@ -195,6 +199,7 @@ pub(crate) fn dispatch_authenticated_request(
                 protocol_version: state.config.expected_version.clone(),
                 schema_version: cortex_core::CORTEX_SCHEMA_VERSION.to_string(),
                 model_id: live_model_id.to_string(),
+                embedder_mode,
                 effective_egress_mode: sess.effective_egress_mode.to_string(),
                 bound_namespace: sess.bound_namespace.clone(),
                 uptime_secs: state.started_at.elapsed().as_secs(),

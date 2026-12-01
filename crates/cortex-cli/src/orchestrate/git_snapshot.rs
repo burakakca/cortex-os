@@ -3,13 +3,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::ci_check::is_ci_protected_tamper_path;
+use crate::ci_check::{GitBatchBlobReader, GitTreeBlobOutcome};
 use crate::exit_codes::{
     CORTEX_ERR_SANDBOX_UNAVAILABLE, CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED,
 };
 use crate::ipc::{constant_time_eq, current_euid};
 use crate::toolchain::sha256_file;
 use crate::xml_envelope::generate_csprng_nonce_128;
+use cortex_core::{
+    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, RepoPathPolicy,
+    is_orchestrate_protected_path_with_policy, load_verified_repo_path_policy_fast,
+    verify_policy_lock_str_canonical,
+};
 use std::collections::BTreeMap;
 use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{self, Write};
@@ -324,8 +329,81 @@ fn split_nul_paths(stdout: &[u8]) -> Result<Vec<String>, (u8, String)> {
     Ok(out)
 }
 
-pub(crate) fn collect_ignored_protected_digests(
+/// Load verified `task_base_oid:policy.lock.json ∪ worktree` [`RepoPathPolicy`] (`ADR-0011` §3),
+/// failing closed (`EXIT 78`) on any symlink, tamper, invalid glob, or unreadable lockfile blob.
+pub(crate) fn load_orchestrate_repo_path_policy(
     workspace: &Path,
+    task_base_oid: &str,
+) -> Result<RepoPathPolicy, (u8, String)> {
+    let mut batch = GitBatchBlobReader::new(workspace);
+    let base_pol = match batch.inspect_blob(task_base_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES)
+    {
+        GitTreeBlobOutcome::RegularUtf8(raw) => {
+            let lock = verify_policy_lock_str_canonical(&raw)
+                .map_err(|m| (POLICY_TAMPER_DETECTED, m))?;
+            RepoPathPolicy::from_controls(&lock.effective_controls)
+                .map_err(|m| (POLICY_TAMPER_DETECTED, m))?
+        }
+        GitTreeBlobOutcome::Missing => RepoPathPolicy::empty(),
+        other => {
+            return Err((
+                POLICY_TAMPER_DETECTED,
+                format!(
+                    "POLICY_TAMPER_DETECTED: `{task_base_oid}:{POLICY_LOCK_FILENAME}` invalid ({other:?})"
+                ),
+            ));
+        }
+    };
+    let wt_pol = load_verified_repo_path_policy_fast(workspace)
+        .map_err(|m| (POLICY_TAMPER_DETECTED, m))?;
+    Ok(base_pol.strictest_union(&wt_pol))
+}
+
+/// Inspect all paths touched between `task_base_oid` and `snap_tree_oid` (`--no-renames` so both
+/// old and new rename endpoints appear) and return any path protected for subagents under `policy`
+/// (always blocking `.github/**`, built-in Tier-1/2B, and custom Tier-1/Tier-2A).
+pub(crate) fn collect_diff_orchestrate_protected_paths(
+    workspace: &Path,
+    task_base_oid: &str,
+    snap_tree_oid: &str,
+    policy: &RepoPathPolicy,
+) -> Result<Vec<String>, (u8, String)> {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args([
+            "-c",
+            "core.quotePath=false",
+            "diff",
+            "--name-only",
+            "--no-renames",
+            "-z",
+            task_base_oid,
+            snap_tree_oid,
+        ])
+        .output()
+        .map_err(|e| (CORTEX_ERR_SHALLOW_REPO, format!("git diff --name-only failed: {e}")))?;
+    if !out.status.success() {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "git diff --name-only failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            ),
+        ));
+    }
+    let mut hits: Vec<String> = split_nul_paths(&out.stdout)?
+        .into_iter()
+        .filter(|rel| is_orchestrate_protected_path_with_policy(rel, policy))
+        .collect();
+    hits.sort();
+    hits.dedup();
+    Ok(hits)
+}
+
+pub(crate) fn collect_ignored_protected_digests_with_policy(
+    workspace: &Path,
+    policy: &RepoPathPolicy,
 ) -> Result<BTreeMap<String, String>, (u8, String)> {
     let out = Command::new("git")
         .arg("-C")
@@ -359,7 +437,7 @@ pub(crate) fn collect_ignored_protected_digests(
     let mut digests = BTreeMap::new();
     for rel in split_nul_paths(&out.stdout)? {
         let clean = rel.trim_end_matches('/').to_string();
-        if !is_ci_protected_tamper_path(&clean) {
+        if !is_orchestrate_protected_path_with_policy(&clean, policy) {
             continue;
         }
         let full = workspace.join(&clean);
@@ -427,6 +505,13 @@ pub(crate) fn collect_ignored_protected_digests(
     }
 
     Ok(digests)
+}
+
+#[allow(dead_code)]
+pub(crate) fn collect_ignored_protected_digests(
+    workspace: &Path,
+) -> Result<BTreeMap<String, String>, (u8, String)> {
+    collect_ignored_protected_digests_with_policy(workspace, &RepoPathPolicy::empty())
 }
 
 fn record_protected_entry_digests_with_prefix(
@@ -525,8 +610,9 @@ pub(crate) fn diff_ignored_baseline(
     tampered
 }
 
-pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths(
+pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths_with_policy(
     workspace: &Path,
+    policy: &RepoPathPolicy,
 ) -> Result<(), (u8, String)> {
     let out = Command::new("git")
         .arg("-C")
@@ -566,7 +652,7 @@ pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths(
             } else {
                 s
             };
-            if is_ci_protected_tamper_path(candidate) {
+            if is_orchestrate_protected_path_with_policy(candidate, policy) {
                 let full = workspace.join(candidate);
                 if let Ok(meta) = fs::symlink_metadata(&full)
                     && meta.file_type().is_symlink()
@@ -582,6 +668,16 @@ pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths(
         }
     }
     Ok(())
+}
+
+#[allow(dead_code)]
+pub(crate) fn verify_no_symlinks_on_untracked_or_modified_protected_paths(
+    workspace: &Path,
+) -> Result<(), (u8, String)> {
+    verify_no_symlinks_on_untracked_or_modified_protected_paths_with_policy(
+        workspace,
+        &RepoPathPolicy::empty(),
+    )
 }
 
 /// Snapshot tracked modifications + untracked files into a Git tree OID without touching `.git/index`.

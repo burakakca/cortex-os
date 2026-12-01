@@ -290,6 +290,36 @@ fn looks_like_leaf_path(s: &str) -> bool {
             .any(|d| low == *d)
 }
 
+fn looks_like_leaf_path_with_policy(s: &str, policy: &cortex_core::RepoPathPolicy) -> bool {
+    if looks_like_leaf_path(s) {
+        return true;
+    }
+    if !policy.has_custom_protected_paths() || s.is_empty() || s.len() > 512 || s.contains(['\n', '\r']) {
+        return false;
+    }
+    let low = s.to_ascii_lowercase();
+    if low.starts_with("http://") || low.starts_with("https://") {
+        return false;
+    }
+    if !s.contains(['/', '\\']) {
+        return policy.matches_single_segment_or_custom_root(s)
+            || policy.is_strict_proper_ancestor_of_custom(&[s]);
+    }
+    if !has_prose_space_around_separator(s) {
+        let segs: Vec<&str> = s
+            .split(['/', '\\'])
+            .filter(|seg| !seg.is_empty() && *seg != ".")
+            .collect();
+        if cortex_core::grants::tiers::classify_ws_rel_segments_with_policy(&segs, policy)
+            != cortex_core::grants::GrantTier::NormalWorkspace
+            || policy.is_strict_proper_ancestor_of_custom(&segs)
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn is_skipped_leaf_key(ks: &str) -> bool {
     matches!(
         ks,
@@ -415,6 +445,7 @@ fn collect_skipped_array_nested<'a>(
     patch_texts: &mut Vec<&'a str>,
     shell_cmds: &mut Vec<&'a str>,
     has_non_mcp_fs_target: &mut bool,
+    policy: &cortex_core::RepoPathPolicy,
 ) {
     if depth > MAX_JSON_COLLECT_DEPTH {
         return;
@@ -431,6 +462,7 @@ fn collect_skipped_array_nested<'a>(
                 patch_texts,
                 shell_cmds,
                 has_non_mcp_fs_target,
+                policy,
             ),
             Value::Array(inner) => collect_skipped_array_nested(
                 inner,
@@ -442,6 +474,7 @@ fn collect_skipped_array_nested<'a>(
                 patch_texts,
                 shell_cmds,
                 has_non_mcp_fs_target,
+                policy,
             ),
             _ => {}
         }
@@ -459,6 +492,7 @@ fn collect_inner<'a>(
     patch_texts: &mut Vec<&'a str>,
     shell_cmds: &mut Vec<&'a str>,
     has_non_mcp_fs_target: &mut bool,
+    policy: &cortex_core::RepoPathPolicy,
 ) {
     if depth > MAX_JSON_COLLECT_DEPTH {
         return;
@@ -468,7 +502,7 @@ fn collect_inner<'a>(
             for item in arr {
                 if let Some(s) = item.as_str() {
                     let trimmed = s.trim();
-                    if looks_like_leaf_path(trimmed) {
+                    if looks_like_leaf_path_with_policy(trimmed, policy) {
                         targets.push(strip_file_uri_prefix(trimmed));
                         *has_non_mcp_fs_target = true;
                     }
@@ -486,6 +520,7 @@ fn collect_inner<'a>(
                         patch_texts,
                         shell_cmds,
                         has_non_mcp_fs_target,
+                        policy,
                     );
                 }
             }
@@ -560,7 +595,7 @@ fn collect_inner<'a>(
                         && !is_edit_search_target_key(ks, map)
                     {
                         let trimmed = s.trim();
-                        if looks_like_leaf_path(trimmed) {
+                        if looks_like_leaf_path_with_policy(trimmed, policy) {
                             targets.push(strip_file_uri_prefix(trimmed));
                             *has_non_mcp_fs_target = true;
                         }
@@ -580,6 +615,7 @@ fn collect_inner<'a>(
                             patch_texts,
                             shell_cmds,
                             has_non_mcp_fs_target,
+                            policy,
                         );
                         continue;
                     }
@@ -614,6 +650,7 @@ fn collect_inner<'a>(
                                     patch_texts,
                                     shell_cmds,
                                     has_non_mcp_fs_target,
+                                    policy,
                                 );
                             }
                         }
@@ -628,6 +665,7 @@ fn collect_inner<'a>(
                             patch_texts,
                             shell_cmds,
                             has_non_mcp_fs_target,
+                            policy,
                         );
                     }
                 } else if v.is_object() {
@@ -641,6 +679,7 @@ fn collect_inner<'a>(
                         patch_texts,
                         shell_cmds,
                         has_non_mcp_fs_target,
+                        policy,
                     );
                 }
             }
@@ -663,6 +702,7 @@ pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
     contents: &mut Vec<&'a str>,
     patch_texts: &mut Vec<&'a str>,
     shell_cmds: &mut Vec<&'a str>,
+    policy: &cortex_core::RepoPathPolicy,
 ) -> bool {
     let mut has_non_mcp_fs_target = false;
     collect_inner(
@@ -675,6 +715,7 @@ pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
         patch_texts,
         shell_cmds,
         &mut has_non_mcp_fs_target,
+        policy,
     );
     is_first_party_ro_cortex_mcp_tool(tool_name, args)
         && !has_non_mcp_fs_target
@@ -693,6 +734,7 @@ pub fn collect_file_targets_and_contents<'a>(
 ) {
     let mut ignored_cmds = Vec::new();
     let mut ignored_non_mcp = false;
+    let empty_policy = cortex_core::RepoPathPolicy::empty();
     collect_inner(
         args,
         0,
@@ -703,5 +745,6 @@ pub fn collect_file_targets_and_contents<'a>(
         patch_texts,
         &mut ignored_cmds,
         &mut ignored_non_mcp,
+        &empty_policy,
     );
 }

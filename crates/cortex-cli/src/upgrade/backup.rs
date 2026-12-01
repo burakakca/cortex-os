@@ -717,12 +717,14 @@ pub(crate) fn verify_policy_lock_for_upgrade_or_resume(
             let raw_lock = String::from_utf8(ws_lock_bytes).map_err(|_| orig_err.clone())?;
             let parsed: cortex_core::PolicyLockfile =
                 serde_json::from_str(&raw_lock).map_err(|_| orig_err.clone())?;
-            let state = if parsed.schema_version.trim() == cortex_core::POLICY_LOCK_SCHEMA_VERSION {
+            let ver = parsed.schema_version.trim();
+            let state = if ver == cortex_core::POLICY_LOCK_SCHEMA_VERSION
+                || ver == cortex_core::POLICY_LOCK_V1_1_SCHEMA_VERSION
+            {
                 let verified = cortex_core::verify_policy_lock_str_canonical(&raw_lock)
                     .map_err(|_| orig_err.clone())?;
                 cortex_core::UpgradePolicyLockState::CurrentV1_1(verified)
-            } else if parsed.schema_version.trim() == cortex_core::POLICY_LOCK_LEGACY_SCHEMA_VERSION
-            {
+            } else if ver == cortex_core::POLICY_LOCK_LEGACY_SCHEMA_VERSION {
                 cortex_core::UpgradePolicyLockState::LegacyV1(parsed)
             } else {
                 return Err(orig_err);

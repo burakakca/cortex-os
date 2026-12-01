@@ -9,7 +9,9 @@ changelog_config = "cliff.toml"
 changelog_update = true
 publish = false
 allow_dirty = false
-semver_check = true
+# Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
+# SemVer stability guarantees apply to the distributed `cortex` CLI binary and on-disk/wire contracts.
+semver_check = false
 git_tag_enable = false
 git_release_enable = false
 pr_branch_prefix = "release-plz-"
@@ -18,21 +20,21 @@ release_commits = "^(feat|fix|perf|security|sec)(\\(.+\\))?!?:"
 
 [[package]]
 name = "cortex-sys"
-semver_check = true
+semver_check = false
 changelog_update = false
 git_tag_enable = false
 git_release_enable = false
 
 [[package]]
 name = "cortex-core"
-semver_check = true
+semver_check = false
 changelog_update = false
 git_tag_enable = false
 git_release_enable = false
 
 [[package]]
 name = "cortex-admin"
-semver_check = true
+semver_check = false
 changelog_update = false
 git_tag_enable = false
 git_release_enable = false

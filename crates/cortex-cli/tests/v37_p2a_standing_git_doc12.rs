@@ -811,6 +811,7 @@ fn doc12_doctor_check_status_summary_and_tm23_repo_committed_grants_defense() {
         protocol_version: "3.3.0-FINAL".to_string(),
         schema_version: "3.3.0-FINAL".to_string(),
         model_id: "test-model".to_string(),
+        embedder_mode: None,
         effective_egress_mode: "cloud_llm".to_string(),
         bound_namespace: ws_ns.clone(),
         active_nodes: 4,

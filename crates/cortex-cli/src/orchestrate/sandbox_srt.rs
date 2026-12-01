@@ -15,6 +15,7 @@ use crate::exit_codes::{
 use crate::ipc::{constant_time_eq, current_euid};
 use crate::toolchain::{sha256_file, sha256_hex};
 use crate::xml_envelope::generate_csprng_nonce_128;
+use cortex_core::RepoPathPolicy;
 use cortex_core::fs_safe::read_to_string_nofollow;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
@@ -294,4 +295,85 @@ pub(crate) fn load_trusted_srt_settings_bytes(
     })?;
 
     Ok(final_json.into_bytes())
+}
+
+/// Inject verified custom `protected_paths_tier1` and `protected_paths_tier2a` patterns from
+/// `policy.lock.json` into staged SRT `filesystem.denyWrite` as OS-level defense-in-depth (`ADR-0011` §3).
+pub fn inject_custom_policy_deny_write(
+    raw_json: &str,
+    policy: &RepoPathPolicy,
+) -> Result<String, (u8, String)> {
+    if !policy.has_custom_protected_paths() {
+        return Ok(raw_json.to_string());
+    }
+    let mut val: serde_json::Value = serde_json::from_str(raw_json).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: invalid `.srt-settings.json` JSON: {e}"),
+        )
+    })?;
+    let arr = val
+        .pointer_mut("/filesystem/denyWrite")
+        .and_then(serde_json::Value::as_array_mut)
+        .ok_or_else(|| {
+            (
+                POLICY_TAMPER_DETECTED,
+                "POLICY_TAMPER_DETECTED: `.srt-settings.json` missing `/filesystem/denyWrite` array"
+                    .to_string(),
+            )
+        })?;
+    for pat in policy
+        .protected_paths_tier1()
+        .iter()
+        .chain(policy.protected_paths_tier2a())
+    {
+        if !arr.iter().any(|v| v.as_str() == Some(pat.as_str())) {
+            arr.push(serde_json::Value::String(pat.clone()));
+        }
+        if let Some(root_dir) = pat.strip_suffix("/**")
+            && !root_dir.is_empty()
+            && !root_dir.contains('*')
+            && !arr.iter().any(|v| v.as_str() == Some(root_dir))
+        {
+            arr.push(serde_json::Value::String(root_dir.to_string()));
+        }
+    }
+    serde_json::to_string_pretty(&val).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: failed serializing staged `.srt-settings.json`: {e}"),
+        )
+    })
+}
+
+pub fn load_trusted_srt_settings_bytes_with_policy(
+    workspace: &Path,
+    task_base_oid: &str,
+    explicit_override: Option<&Path>,
+    cortex_home: &Path,
+    policy: &RepoPathPolicy,
+) -> Result<Vec<u8>, (u8, String)> {
+    let base_bytes = load_trusted_srt_settings_bytes(
+        workspace,
+        task_base_oid,
+        explicit_override,
+        cortex_home,
+    )?;
+    if !policy.has_custom_protected_paths() {
+        return Ok(base_bytes);
+    }
+    let base_str = String::from_utf8(base_bytes).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: invalid UTF-8 staged SRT profile: {e}"),
+        )
+    })?;
+    let augmented = inject_custom_policy_deny_write(&base_str, policy)?;
+    validate_srt_settings_json_str(&augmented).map_err(|e| {
+        (
+            POLICY_TAMPER_DETECTED,
+            format!("POLICY_TAMPER_DETECTED: invalid staged `.srt-settings.json` policy: {e}"),
+        )
+    })?;
+    Ok(augmented.into_bytes())
 }

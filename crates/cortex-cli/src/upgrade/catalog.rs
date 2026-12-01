@@ -25,7 +25,7 @@ use crate::scip_runner::{EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_
 pub use crate::upgrade::ci_workflow_template::CANONICAL_CORTEX_CI_YML;
 pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
-    HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES,
+    HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -119,16 +119,24 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-/// Build the full historical template lookup table (`3.5.0`..`3.9.0`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`..`3.9.1`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V390_HASHES
+    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V391_HASHES
         .iter()
         .map(|(rel_path, sha)| HistoricalTemplateRecord {
             rel_path,
-            version: "3.9.0",
+            version: "3.9.1",
             sha256: sha,
             base_content: None,
         })
+        .chain(HISTORICAL_V390_HASHES.iter().map(|(rel_path, sha)| {
+            HistoricalTemplateRecord {
+                rel_path,
+                version: "3.9.0",
+                sha256: sha,
+                base_content: None,
+            }
+        }))
         .chain(HISTORICAL_V381_HASHES.iter().map(|(rel_path, sha)| {
             HistoricalTemplateRecord {
                 rel_path,
@@ -230,6 +238,11 @@ pub fn match_historical_template(
             if h.eq_ignore_ascii_case(&lower) {
                 return Some((ver.clone(), base_opt.clone()));
             }
+        }
+    }
+    for (p, h) in HISTORICAL_V391_HASHES {
+        if *p == rel_path && *h == lower {
+            return Some(("3.9.1".to_string(), None));
         }
     }
     for (p, h) in HISTORICAL_V390_HASHES {

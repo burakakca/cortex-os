@@ -18,11 +18,14 @@ pub mod hooks_ext;
 pub mod init_cmd;
 pub mod memory;
 pub mod outbox_cmd;
+pub mod policy_cmd;
+pub mod policy_cmd_ops;
 pub mod relay_cmd;
 pub mod rules_cmd;
 pub mod scip_critic_cmd;
 pub mod scip_eval;
 pub mod service_cmd;
+pub mod service_lifecycle;
 pub mod spec_cmd;
 pub mod synth_export_cmd;
 pub mod upgrade_cmd;
@@ -138,6 +141,10 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
         Commands::Grant(args) => {
             debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::SqliteOnlyZeroModel);
             crate::grants::run_grant_cli(args)
+        }
+        Commands::Policy(args) => {
+            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            policy_cmd::run_policy_cli(args)
         }
         Commands::Adr(args) => {
             if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {

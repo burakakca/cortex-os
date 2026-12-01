@@ -86,8 +86,7 @@ pub fn validate_hello_frame_with_peer(
         None => active_quant_profile_id(),
     };
     let model_compatible = hello.model_id == active_model
-        || (active_model != active_quant_profile_id()
-            && hello.model_id == active_quant_profile_id());
+        || crate::neural_embed::is_known_cortex_model_id(&hello.model_id);
     if !model_compatible {
         return Err((
             "MODEL_ID_MISMATCH".to_string(),
@@ -212,12 +211,18 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
             (None, IpcRequest::Hello(hello)) => {
                 match validate_hello_frame_with_peer(&hello, &state, Some(peer_creds)) {
                     Ok(verified) => {
+                        let daemon_model_id = state
+                            .backend
+                            .as_cortex_backend()
+                            .map(|b| b.active_model_id().to_string())
+                            .unwrap_or_else(|| active_quant_profile_id().to_string());
                         let ack = HelloAck {
                             ok: true,
                             effective_egress_mode: verified.effective_egress_mode.to_string(),
                             bound_namespace: verified.bound_namespace.clone(),
                             error_code: None,
                             message: None,
+                            active_model_id: Some(daemon_model_id),
                         };
                         session = Some(verified);
                         if conn.send_frame(&IpcResponse::Hello(ack)).await.is_err() {
@@ -231,6 +236,7 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                             bound_namespace: String::new(),
                             error_code: Some(code),
                             message: Some(msg),
+                            active_model_id: None,
                         };
                         let _ = conn.send_frame(&IpcResponse::Hello(ack)).await;
                         return;

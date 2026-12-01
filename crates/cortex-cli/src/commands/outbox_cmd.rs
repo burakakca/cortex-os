@@ -262,7 +262,7 @@ fn ensure_staged_outbox_candidate_in_tx(
                 body: body_text.to_string(), reversibility: Reversibility::TwoWayDoor,
                 epistemic_status: EpistemicStatus::Provisional, stage_status: StageStatus::Active,
                     sensitivity: Some(Sensitivity::LocalOnly),
-                    model_id: Some(active_quant_profile_id().to_string()),
+                    model_id: Some(cortex_core::db::read_cortex_meta(tx).ok().map(|m| m.model_id).filter(|m| !m.is_empty()).unwrap_or_else(|| active_quant_profile_id().to_string())),
                     valid_from: now_iso.to_string(),
                     origin_trace_id: origin_trace_id.map(ToOwned::to_owned),
                     review_horizon_days: Some(180),
@@ -793,7 +793,7 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
             Ok(eng) => eng,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+                return ExitCode::from(if e.contains("invalid CORTEX_EMBEDDER") || e.contains("DB_THRASH_GUARD") { CanonicalExitCode::ShallowRepoOrUsage } else { CanonicalExitCode::SandboxUnavailable });
             }
         };
         let conn = match engine.cortex_pool().acquire() {
@@ -859,7 +859,7 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
                                 epistemic_status: EpistemicStatus::Provisional,
                                 stage_status: StageStatus::Active,
                                 sensitivity: Some(Sensitivity::LocalOnly),
-                                model_id: Some(active_quant_profile_id().to_string()),
+                                model_id: Some(engine.embedder().model_id().to_string()),
                                 valid_from: now_iso.clone(),
                                 origin_trace_id: None,
                                 review_horizon_days: Some(180),
@@ -886,7 +886,7 @@ pub fn run_feedback_cli(args: FeedbackArgs) -> ExitCode {
             Ok(eng) => eng,
             Err(e) => {
                 eprintln!("{e}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+                return ExitCode::from(if e.contains("invalid CORTEX_EMBEDDER") || e.contains("DB_THRASH_GUARD") { CanonicalExitCode::ShallowRepoOrUsage } else { CanonicalExitCode::SandboxUnavailable });
             }
         };
         let conn = match engine.cortex_pool().acquire() {

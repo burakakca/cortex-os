@@ -25,6 +25,7 @@
 #![forbid(unsafe_code)]
 
 pub mod git_batch;
+pub mod policy_lock;
 pub mod protected;
 pub mod tier1;
 pub mod tier2;
@@ -33,31 +34,38 @@ pub mod tier2;
 mod tests;
 
 pub use git_batch::{GitBatchBlobReader, GitTreeBlobOutcome, GitTreeEntryMeta};
+pub use policy_lock::POLICY_RATCHET_SSHSIG_NAMESPACE;
 pub use protected::{
-    is_ci_protected_tamper_path, is_markdown_prose_path, is_pr_frontmatter_quarantine_md_path,
-    markdown_asserts_human_verified,
+    is_ci_protected_tamper_path, is_ci_protected_tamper_path_with_policy, is_markdown_prose_path,
+    is_pr_frontmatter_quarantine_md_path, markdown_asserts_human_verified,
 };
 pub use tier1::evaluate_tier1_snapshot_ast_diff;
 pub use tier2::load_scip_graph_checked_with_limit;
+
+#[cfg(test)]
+pub(crate) use policy_lock::policy_ratchet_quorum_payload;
 
 use crate::exit_codes::{
     CORTEX_ERR_SHALLOW_REPO, CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK,
     POLICY_TAMPER_DETECTED, SUPPRESSION_BYPASS_REQUIRES_APPROVAL,
 };
 use cortex_core::{
-    AstRuleViolation, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
-    DEFAULT_MIN_NORMALIZED_TOKENS, MAX_POLICY_LOCK_BYTES, MIN_RENAME_JACCARD,
-    MovedSymbolCandidate, POLICY_LOCK_FILENAME, PolicyLockfile, ScipAssertionViolation,
-    Tier1AstDiffConfig, build_tier1_sarif_log, build_tier2_sarif_log,
+    AstRuleViolation, CiPathClassification, DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES,
+    DEFAULT_MIN_NORMALIZED_TOKENS, MIN_RENAME_JACCARD, MovedSymbolCandidate, POLICY_LOCK_FILENAME,
+    PolicyLockfile, RepoPathPolicy, ScipAssertionViolation, Tier1AstDiffConfig,
+    build_combined_sarif_log_with_audit, build_tier1_sarif_log_with_audit,
     evaluate_scip_assertions_diff_with_changed_files, parse_git_rename_map_tsv,
-    verify_policy_lock_nofollow,
 };
 use git_batch::{
     DiffFileKind, collect_diff_entries_and_renames, ensure_non_shallow_git_repo,
     resolve_git_endpoints,
 };
+use policy_lock::{
+    ResolveDiffPolicyLockInput, load_diff_policy_locks, load_unborn_policy_lock,
+    verify_and_resolve_effective_policy_lock, verify_required_axioms_on_workspace,
+};
 use protected::{
-    collect_gitignored_protected_paths_in_worktree, read_nofollow_utf8_file,
+    collect_gitignored_protected_paths_in_worktree_with_policy, read_nofollow_utf8_file,
     scan_added_suppression_lines, verify_policy_dir_no_intermediate_symlink, write_sarif_checked,
 };
 use serde::{Deserialize, Serialize};
@@ -71,9 +79,6 @@ use tier1::{
 use tier2::{
     collect_entrypoint_git_sources, load_scip_graphs_merged_checked, load_tier2_scip_policies,
 };
-
-/// Domain-separated SSHSIG namespace for maintainer-quorum-signed `policy.lock.json` ratchet changes (`H6`).
-pub const POLICY_RATCHET_SSHSIG_NAMESPACE: &str = "cortex-policy-ratchet-v1";
 
 pub(crate) fn severity_rank_fail_closed(raw: &str) -> u8 {
     match raw.trim().to_ascii_lowercase().as_str() {
@@ -145,136 +150,6 @@ fn apply_locked_scip_rule_severities(
             rule.severity = locked_sev.clone();
         }
     }
-}
-
-pub(crate) fn policy_ratchet_quorum_payload(
-    base_lock: &PolicyLockfile,
-    candidate_lock: &PolicyLockfile,
-) -> String {
-    format!(
-        "{POLICY_RATCHET_SSHSIG_NAMESPACE}|base={}|candidate={}",
-        base_lock.lock_blake3, candidate_lock.lock_blake3
-    )
-}
-
-fn extract_armored_sshsig_blocks(raw: &str) -> Vec<String> {
-    const BEGIN: &str = "-----BEGIN SSH SIGNATURE-----";
-    const END: &str = "-----END SSH SIGNATURE-----";
-    let mut out = Vec::new();
-    let mut cursor = raw;
-    while let Some(start) = cursor.find(BEGIN) {
-        let rest = &cursor[start..];
-        let Some(end_rel) = rest.find(END) else {
-            break;
-        };
-        let end = end_rel + END.len();
-        out.push(rest[..end].trim().to_string());
-        cursor = &rest[end..];
-    }
-    out
-}
-
-struct RatchetQuorumCtx<'a> {
-    workspace: &'a Path,
-    effective_base: &'a str,
-    head_oid: &'a str,
-    head_is_tree: bool,
-    candidate_is_worktree: bool,
-}
-
-fn verify_policy_ratchet_quorum_signature(
-    batch: &mut GitBatchBlobReader,
-    ctx: &RatchetQuorumCtx<'_>,
-    base_lock: &PolicyLockfile,
-    candidate_lock: &PolicyLockfile,
-) -> bool {
-    let GitTreeBlobOutcome::RegularUtf8(maint_toml) =
-        batch.inspect_blob(ctx.effective_base, "_genesis/maintainers.toml", 256 * 1024)
-    else {
-        return false;
-    };
-    let Ok(registry) = cortex_core::maintainers::MaintainersRegistry::from_toml_str(&maint_toml)
-    else {
-        return false;
-    };
-
-    let mut sig_blocks = Vec::new();
-    for sig_rel in ["policy.lock.json.sigs", "policy.lock.json.sig"] {
-        if ctx.candidate_is_worktree || ctx.head_is_tree {
-            if let Ok(raw) = read_nofollow_utf8_file(&ctx.workspace.join(sig_rel), 256 * 1024) {
-                sig_blocks.extend(extract_armored_sshsig_blocks(&raw));
-            }
-        } else if let GitTreeBlobOutcome::RegularUtf8(raw) =
-            batch.inspect_blob(ctx.head_oid, sig_rel, 256 * 1024)
-        {
-            sig_blocks.extend(extract_armored_sshsig_blocks(&raw));
-        }
-    }
-    if sig_blocks.is_empty() {
-        return false;
-    }
-
-    let payload = policy_ratchet_quorum_payload(base_lock, candidate_lock);
-    let now_iso = crate::serve::monotonic_iso8601_utc();
-    let mut verified_signers: Vec<String> = Vec::new();
-    for block in &sig_blocks {
-        if let Some((signer_id, _)) = crate::commands::governance::sig_verify::verify_sshsig_in_namespace(
-            &registry,
-            POLICY_RATCHET_SSHSIG_NAMESPACE,
-            &payload,
-            block,
-            None,
-            &now_iso,
-        ) && !verified_signers.iter().any(|s| s == &signer_id)
-        {
-            verified_signers.push(signer_id);
-        }
-    }
-    let path_globs = vec![POLICY_LOCK_FILENAME.to_string()];
-    let risk_tags = vec!["constitutional".to_string()];
-    let scope = cortex_core::maintainers::DecisionScopeTarget {
-        path_globs: &path_globs,
-        risk_tags: &risk_tags,
-        is_high_risk: true,
-        is_constitutional: true,
-    };
-    let lock_floor = base_lock.effective_controls.quorum_one_way_door.max(1);
-    let effective = registry.evaluate_effective_policy(&scope, lock_floor, &now_iso);
-    let required_quorum = effective.effective_min_quorum.max(lock_floor).max(1);
-    if verified_signers.len() < required_quorum {
-        return false;
-    }
-    let verdict = registry.evaluate_decision_signatures(
-        &scope,
-        lock_floor,
-        &now_iso,
-        &verified_signers,
-        &[],
-    );
-    verdict.is_approved()
-}
-
-fn verify_working_tree_constitution_matches_base_lock(
-    workspace: &Path,
-    base_lock: &PolicyLockfile,
-) -> Result<(), String> {
-    let Some(ref expected_hex) = base_lock.constitution_blake3 else {
-        return Ok(());
-    };
-    let const_path = workspace.join("_genesis").join("constitution.yaml");
-    cortex_core::policy_ratchet::verify_workspace_target_no_symlink_chain(workspace, &const_path)?;
-    let raw = read_nofollow_utf8_file(&const_path, MAX_POLICY_LOCK_BYTES).map_err(|(_, msg)| {
-        format!(
-            "working-tree `_genesis/constitution.yaml` unreadable under base policy.lock.json: {msg}"
-        )
-    })?;
-    let actual_hex = blake3::hash(raw.as_bytes()).to_hex().to_string();
-    if !crate::ipc::constant_time_eq(actual_hex.as_bytes(), expected_hex.as_bytes()) {
-        return Err(format!(
-            "working-tree `_genesis/constitution.yaml` digest `{actual_hex}` does not match base `policy.lock.json` `constitution_blake3` `{expected_hex}`"
-        ));
-    }
-    Ok(())
 }
 
 fn collect_unborn_worktree_files(workspace: &Path) -> Result<Vec<String>, (u8, String)> {
@@ -377,8 +252,22 @@ fn execute_unborn_head_ci_check(
     batch_reader: &mut GitBatchBlobReader,
     mut report: CiCheckReport,
 ) -> CiCheckReport {
-    // Enforce `policy.lock.json` integrity and required axioms even on unborn `HEAD` (`ADR-0003`).
-    let unborn_lock = match verify_policy_lock_nofollow(&opts.workspace) {
+    if let Some(pdir) = opts.policy_dir.as_deref()
+        && let Err(msg) = verify_policy_dir_no_intermediate_symlink(pdir)
+    {
+        let code = if msg.contains("POLICY_TAMPER_DETECTED") {
+            POLICY_TAMPER_DETECTED
+        } else {
+            CORTEX_ERR_SHALLOW_REPO
+        };
+        let sym = CanonicalExitCode::from_u8(code)
+            .map(CanonicalExitCode::symbol)
+            .unwrap_or("CI_ERROR");
+        return report.fail_with(code, sym, msg);
+    }
+
+    // Enforce `policy.lock.json` integrity and required axioms even on unborn `HEAD` (`ADR-0003`, `ADR-0011`).
+    let unborn_lock = match load_unborn_policy_lock(&opts.workspace, opts.policy_dir.as_deref()) {
         Ok(lock_opt) => lock_opt,
         Err(lock_err) if !opts.policy_approved => {
             report.tampered_paths.push(POLICY_LOCK_FILENAME.to_string());
@@ -390,28 +279,30 @@ fn execute_unborn_head_ci_check(
         }
         Err(_) => None,
     };
+    let unborn_policy = match unborn_lock
+        .as_ref()
+        .map(|l| RepoPathPolicy::from_controls(&l.effective_controls))
+        .transpose()
+    {
+        Ok(Some(p)) => p,
+        Ok(None) => RepoPathPolicy::empty(),
+        Err(msg) => {
+            return report.fail_with(
+                POLICY_TAMPER_DETECTED,
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                msg,
+            );
+        }
+    };
     if let Some(ref lock) = unborn_lock
         && !opts.policy_approved
+        && let Err(msg) = verify_required_axioms_on_workspace(&opts.workspace, lock)
     {
-        match cortex_core::Constitution::load_from_workspace(&opts.workspace) {
-            Ok((c, _)) => {
-                let ax_errs = cortex_core::check_required_axioms(&lock.effective_controls, &c);
-                if !ax_errs.is_empty() {
-                    return report.fail_with(
-                        POLICY_TAMPER_DETECTED,
-                        CanonicalExitCode::PolicyTamperDetected.symbol(),
-                        format!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; ")),
-                    );
-                }
-            }
-            Err(e) => {
-                return report.fail_with(
-                    POLICY_TAMPER_DETECTED,
-                    CanonicalExitCode::PolicyTamperDetected.symbol(),
-                    format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"),
-                );
-            }
-        }
+        return report.fail_with(
+            POLICY_TAMPER_DETECTED,
+            CanonicalExitCode::PolicyTamperDetected.symbol(),
+            msg,
+        );
     }
 
     let worktree_files = match collect_unborn_worktree_files(&opts.workspace) {
@@ -426,6 +317,7 @@ fn execute_unborn_head_ci_check(
     report.changed_files_count = worktree_files.len();
 
     let mut tampered: BTreeSet<String> = BTreeSet::new();
+    let mut custom_tier2a_audit: BTreeSet<String> = BTreeSet::new();
     for rel in &worktree_files {
         let fname = rel.rsplit('/').next().unwrap_or(rel).to_ascii_lowercase();
         if (fname == ".env" || fname.starts_with(".env."))
@@ -435,11 +327,15 @@ fn execute_unborn_head_ci_check(
         }
     }
     if !opts.skip_worktree_ignored_probe {
-        for hit in collect_gitignored_protected_paths_in_worktree(&opts.workspace) {
-            tampered.insert(hit);
-        }
+        let (hard_hits, audit_hits) = collect_gitignored_protected_paths_in_worktree_with_policy(
+            &opts.workspace,
+            &unborn_policy,
+        );
+        tampered.extend(hard_hits);
+        custom_tier2a_audit.extend(audit_hits);
     }
     report.tampered_paths = tampered.into_iter().collect();
+    report.custom_tier2a_audit_paths = custom_tier2a_audit.into_iter().collect();
 
     if !opts.policy_approved {
         for rel in &worktree_files {
@@ -704,10 +600,11 @@ fn execute_unborn_head_ci_check(
         report.tier1_blocking_violations = tier1_out.blocking_violations;
 
         if let Some(ref sarif_path) = opts.sarif_out {
-            let log = build_tier1_sarif_log(
+            let log = build_tier1_sarif_log_with_audit(
                 "cortex-ci-tier1",
                 &report.tier1_blocking_violations,
                 &report.moved_symbol_candidates,
+                &report.custom_tier2a_audit_paths,
             );
             if let Err((code, msg)) = write_sarif_checked(sarif_path, &log) {
                 let sym = CanonicalExitCode::from_u8(code)
@@ -819,7 +716,13 @@ fn execute_unborn_head_ci_check(
         .filter(|v| severity_rank_fail_closed(&v.severity) >= 3)
         .collect();
     if let Some(ref sarif_path) = opts.sarif_out {
-        let sarif_log = build_tier2_sarif_log("cortex-ci-tier2", &report.tier2_blocking_violations);
+        let sarif_log = build_combined_sarif_log_with_audit(
+            "cortex-ci-tier2",
+            &[],
+            &[],
+            &report.tier2_blocking_violations,
+            &report.custom_tier2a_audit_paths,
+        );
         if let Err((code, msg)) = write_sarif_checked(sarif_path, &sarif_log) {
             let sym = CanonicalExitCode::from_u8(code)
                 .map(CanonicalExitCode::symbol)
@@ -920,6 +823,10 @@ pub struct CiCheckReport {
     pub rules_loaded: usize,
     pub changed_files_count: usize,
     pub tampered_paths: Vec<String>,
+    #[serde(default)]
+    pub custom_tier2a_audit_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub policy_warnings: Vec<String>,
     pub provisional_quarantine_warnings: Vec<String>,
     pub added_suppressions: Vec<AddedSuppressionHit>,
     pub tier1_blocking_violations: Vec<AstRuleViolation>,
@@ -951,6 +858,8 @@ impl CiCheckReport {
             rules_loaded: 0,
             changed_files_count: 0,
             tampered_paths: Vec::new(),
+            custom_tier2a_audit_paths: Vec::new(),
+            policy_warnings: Vec::new(),
             provisional_quarantine_warnings: Vec::new(),
             added_suppressions: Vec::new(),
             tier1_blocking_violations: Vec::new(),
@@ -1073,8 +982,50 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
     };
     report.changed_files_count = diff_entries.len();
 
-    // 1. Collect touched paths across BOTH endpoints of renames/deletes/adds/modifies and check
-    //    protected governance/plugin/5-harness/workflow/sandbox/toolchain/`.env*` tamper patterns!
+    // 1a. Validate `--policy-dir` (if provided) and load `base_policy_lock` FIRST (`ADR-0011` §3)
+    //     so `RepoPathPolicy` governs tamper vs. custom Tier-2A audit classification and worktree probes!
+    if let Some(pdir) = opts.policy_dir.as_deref()
+        && let Err(msg) = verify_policy_dir_no_intermediate_symlink(pdir)
+    {
+        let code = if msg.contains("POLICY_TAMPER_DETECTED") {
+            POLICY_TAMPER_DETECTED
+        } else {
+            CORTEX_ERR_SHALLOW_REPO
+        };
+        let sym = CanonicalExitCode::from_u8(code)
+            .map(CanonicalExitCode::symbol)
+            .unwrap_or("CI_ERROR");
+        return report.fail_with(code, sym, msg);
+    }
+
+    let mut tampered: BTreeSet<String> = BTreeSet::new();
+    let loaded_locks = load_diff_policy_locks(
+        &mut batch_reader,
+        &opts.workspace,
+        &effective_base,
+        &head_oid,
+        opts.policy_dir.as_deref(),
+        &mut tampered,
+    );
+    let base_repo_policy = match loaded_locks
+        .base_policy_lock
+        .as_ref()
+        .map(|l| RepoPathPolicy::from_controls(&l.effective_controls))
+        .transpose()
+    {
+        Ok(Some(p)) => p,
+        Ok(None) => RepoPathPolicy::empty(),
+        Err(msg) => {
+            return report.fail_with(
+                POLICY_TAMPER_DETECTED,
+                CanonicalExitCode::PolicyTamperDetected.symbol(),
+                msg,
+            );
+        }
+    };
+
+    // 1b. Collect touched paths across BOTH endpoints of renames/deletes/adds/modifies and classify
+    //     under `base_repo_policy` (`HardTamper` vs `CustomTier2aAudit` vs `Allowed`).
     let mut touched_paths_for_tamper: BTreeSet<String> = BTreeSet::new();
     let mut changed_head_paths: BTreeSet<String> = BTreeSet::new();
     let mut changed_scip_paths: BTreeSet<String> = BTreeSet::new();
@@ -1090,74 +1041,30 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
-    let mut tampered: BTreeSet<String> = touched_paths_for_tamper
-        .iter()
-        .filter(|p| is_ci_protected_tamper_path(p))
-        .cloned()
-        .collect();
+    let mut custom_tier2a_audit: BTreeSet<String> = BTreeSet::new();
+    for p in &touched_paths_for_tamper {
+        match is_ci_protected_tamper_path_with_policy(p, &base_repo_policy) {
+            CiPathClassification::HardTamper => {
+                tampered.insert(p.clone());
+            }
+            CiPathClassification::CustomTier2aAudit => {
+                custom_tier2a_audit.insert(p.clone());
+            }
+            CiPathClassification::Allowed => {}
+        }
+    }
 
     if head_is_tree && !opts.skip_worktree_ignored_probe {
-        for ignored_hit in collect_gitignored_protected_paths_in_worktree(&opts.workspace) {
-            tampered.insert(ignored_hit);
-        }
-    }
-
-    // 1b. Verify `policy.lock.json` presence/immutability against `effective_base` (fail closed if
-    //     deleted, tampered, or ratchet-downgraded in HEAD or working tree) and load verified
-    //     `effective_controls` (`#24`, `#33`, `ADR-0003`, `H6`).
-    let mut base_had_policy_lock = false;
-    let mut base_policy_lock: Option<PolicyLockfile> = None;
-    let mut head_policy_lock: Option<PolicyLockfile> = None;
-    let mut base_lock_err: Option<String> = None;
-    match batch_reader.inspect_blob(&effective_base, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
-        GitTreeBlobOutcome::RegularUtf8(base_lock_raw) => {
-            base_had_policy_lock = true;
-            match cortex_core::verify_policy_lock_str_canonical(&base_lock_raw) {
-                Ok(verified) => base_policy_lock = Some(verified),
-                Err(msg) => {
-                    tampered.insert(POLICY_LOCK_FILENAME.to_string());
-                    base_lock_err = Some(msg);
-                }
-            }
-            match batch_reader.inspect_blob(&head_oid, POLICY_LOCK_FILENAME, MAX_POLICY_LOCK_BYTES) {
-                GitTreeBlobOutcome::RegularUtf8(head_lock_raw) if head_lock_raw == base_lock_raw => {}
-                GitTreeBlobOutcome::RegularUtf8(head_lock_raw) => {
-                    tampered.insert(POLICY_LOCK_FILENAME.to_string());
-                    if let Ok(verified_head) =
-                        cortex_core::verify_policy_lock_str_canonical(&head_lock_raw)
-                    {
-                        head_policy_lock = Some(verified_head);
-                    }
-                }
-                _ => {
-                    tampered.insert(POLICY_LOCK_FILENAME.to_string());
-                }
-            }
-        }
-        GitTreeBlobOutcome::Missing => {}
-        _ => {
-            tampered.insert(POLICY_LOCK_FILENAME.to_string());
-        }
-    }
-
-    let mut active_policy_lock: Option<PolicyLockfile> = None;
-    let mut workspace_lock_err: Option<String> = None;
-    match verify_policy_lock_nofollow(&opts.workspace) {
-        Ok(Some(lock)) => {
-            active_policy_lock = Some(lock);
-        }
-        Ok(None) => {
-            if base_had_policy_lock {
-                tampered.insert(POLICY_LOCK_FILENAME.to_string());
-            }
-        }
-        Err(lock_err) => {
-            tampered.insert(POLICY_LOCK_FILENAME.to_string());
-            workspace_lock_err = Some(lock_err);
-        }
+        let (hard_hits, audit_hits) = collect_gitignored_protected_paths_in_worktree_with_policy(
+            &opts.workspace,
+            &base_repo_policy,
+        );
+        tampered.extend(hard_hits);
+        custom_tier2a_audit.extend(audit_hits);
     }
 
     report.tampered_paths = tampered.into_iter().collect();
+    report.custom_tier2a_audit_paths = custom_tier2a_audit.into_iter().collect();
 
     // 2. Check unapproved PR `.md` (`_cortex/decisions/*.md`, `docs/adr/*.md`) asserting
     //    `epistemic_status: HUMAN_VERIFIED` -> emit `PROVISIONAL` downgrade quarantine warning!
@@ -1183,123 +1090,28 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         }
     }
 
-    // 2b. `H6`: When `base_policy_lock` exists in `<effective_base>`, compare HEAD and working-tree
-    //     `policy.lock.json` against `base_policy_lock` — reject ANY downgrade of `PolicyControls`
-    //     (`EXIT 78 POLICY_RATCHET_DOWNGRADE`) unless backed by verified maintainer quorum signature.
-    let mut ratchet_quorum_verified = false;
-    if let Some(ref base_lock) = base_policy_lock {
-        for (cand_opt, candidate_is_worktree) in [
-            (head_policy_lock.as_ref(), false),
-            (active_policy_lock.as_ref(), true),
-        ] {
-            if let Some(cand_lock) = cand_opt
-                && let Err(downgrades) = cortex_core::merge_policy_ratchet(
-                    &base_lock.effective_controls,
-                    &cand_lock.effective_controls,
-                )
-            {
-                let ctx = RatchetQuorumCtx {
-                    workspace: &opts.workspace,
-                    effective_base: &effective_base,
-                    head_oid: &head_oid,
-                    head_is_tree,
-                    candidate_is_worktree,
-                };
-                if verify_policy_ratchet_quorum_signature(
-                    &mut batch_reader,
-                    &ctx,
-                    base_lock,
-                    cand_lock,
-                ) {
-                    ratchet_quorum_verified = true;
-                } else {
-                    if !report.tampered_paths.iter().any(|p| p == POLICY_LOCK_FILENAME) {
-                        report.tampered_paths.push(POLICY_LOCK_FILENAME.to_string());
-                    }
-                    return report.fail_with(
-                        POLICY_TAMPER_DETECTED,
-                        "POLICY_RATCHET_DOWNGRADE",
-                        format!(
-                            "POLICY_RATCHET_DOWNGRADE: policy.lock.json relaxes effective_controls from `{effective_base}` without verified maintainer quorum signature: {}",
-                            downgrades.join("; ")
-                        ),
-                    );
-                }
-            }
-        }
-    }
-
-    if !opts.policy_approved
-        && !ratchet_quorum_verified
-        && let Some(lock_err) = workspace_lock_err.or(base_lock_err)
-    {
-        return report.fail_with(
-            POLICY_TAMPER_DETECTED,
-            CanonicalExitCode::PolicyTamperDetected.symbol(),
-            format!("POLICY_TAMPER_DETECTED: {lock_err}"),
-        );
-    }
-
-    // On unsigned / local dirty worktrees, prefer `base_policy_lock` and verify working-tree
-    // `_genesis/constitution.yaml` against `base_policy_lock.constitution_blake3` (`H6`).
-    let effective_policy_lock = if let Some(ref base_lock) = base_policy_lock {
-        if ratchet_quorum_verified {
-            active_policy_lock
-                .clone()
-                .or_else(|| head_policy_lock.clone())
-                .or_else(|| base_policy_lock.clone())
-        } else if opts.policy_approved && active_policy_lock.is_some() {
-            active_policy_lock.clone()
-        } else {
-            if let Err(const_err) =
-                verify_working_tree_constitution_matches_base_lock(&opts.workspace, base_lock)
-            {
-                if !report
-                    .tampered_paths
-                    .iter()
-                    .any(|p| p == "_genesis/constitution.yaml")
-                {
-                    report
-                        .tampered_paths
-                        .push("_genesis/constitution.yaml".to_string());
-                }
-                return report.fail_with(
-                    POLICY_TAMPER_DETECTED,
-                    CanonicalExitCode::PolicyTamperDetected.symbol(),
-                    format!("POLICY_TAMPER_DETECTED: {const_err}"),
-                );
-            }
-            base_policy_lock.clone()
-        }
-    } else {
-        active_policy_lock.or(head_policy_lock)
+    // 2b. `H6` / `ADR-0011`: Enforce monotonic `PolicyControls` ratchet + 2-step `parent_controls_floor`
+    //     defense, solo-vs-team quorum rules, working-tree constitution digest, and locked `required_axiom_ids`.
+    let lock_input = ResolveDiffPolicyLockInput {
+        workspace: &opts.workspace,
+        effective_base: &effective_base,
+        head_oid: &head_oid,
+        head_is_tree,
+        policy_approved: opts.policy_approved,
+        policy_dir: opts.policy_dir.as_deref(),
     };
-
-    // Enforce locked `required_axiom_ids` against `_genesis/constitution.yaml` (`ADR-0003`).
-    if let Some(ref lock) = effective_policy_lock
-        && !opts.policy_approved
-    {
-        match cortex_core::Constitution::load_from_workspace(&opts.workspace) {
-            Ok((constitution, _)) => {
-                let ax_errs =
-                    cortex_core::check_required_axioms(&lock.effective_controls, &constitution);
-                if !ax_errs.is_empty() {
-                    return report.fail_with(
-                        POLICY_TAMPER_DETECTED,
-                        CanonicalExitCode::PolicyTamperDetected.symbol(),
-                        format!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; ")),
-                    );
-                }
-            }
-            Err(e) => {
-                return report.fail_with(
-                    POLICY_TAMPER_DETECTED,
-                    CanonicalExitCode::PolicyTamperDetected.symbol(),
-                    format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"),
-                );
-            }
+    let effective_policy_lock = match verify_and_resolve_effective_policy_lock(
+        &mut batch_reader,
+        &lock_input,
+        loaded_locks,
+        &mut report.tampered_paths,
+    ) {
+        Ok((lock, warnings)) => {
+            report.policy_warnings = warnings;
+            lock
         }
-    }
+        Err((code, sym, msg)) => return report.fail_with(code, sym, msg),
+    };
 
     if !report.tampered_paths.is_empty() && !opts.policy_approved {
         let joined = report.tampered_paths.join(", ");
@@ -1468,10 +1280,11 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         report.tier1_blocking_violations = tier1_out.blocking_violations;
 
         if let Some(ref sarif_path) = opts.sarif_out {
-            let sarif_log = build_tier1_sarif_log(
+            let sarif_log = build_tier1_sarif_log_with_audit(
                 "cortex-ci-tier1",
                 &report.tier1_blocking_violations,
                 &report.moved_symbol_candidates,
+                &report.custom_tier2a_audit_paths,
             );
             if let Err((code, msg)) = write_sarif_checked(sarif_path, &sarif_log) {
                 let sym = CanonicalExitCode::from_u8(code)
@@ -1637,8 +1450,13 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         report.tier2_blocking_violations = blocking_scip;
 
         if let Some(ref sarif_path) = opts.sarif_out {
-            let sarif_log =
-                build_tier2_sarif_log("cortex-ci-tier2", &report.tier2_blocking_violations);
+            let sarif_log = build_combined_sarif_log_with_audit(
+                "cortex-ci-tier2",
+                &[],
+                &[],
+                &report.tier2_blocking_violations,
+                &report.custom_tier2a_audit_paths,
+            );
             if let Err((code, msg)) = write_sarif_checked(sarif_path, &sarif_log) {
                 let sym = CanonicalExitCode::from_u8(code)
                     .map(CanonicalExitCode::symbol)
