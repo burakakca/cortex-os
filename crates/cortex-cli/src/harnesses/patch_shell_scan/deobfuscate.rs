@@ -433,7 +433,11 @@ fn fold_ws_glob_segments(rel: &str) -> Option<Vec<&str>> {
     Some(stack)
 }
 
-pub(super) fn glob_matches_protected_target(tok: &str, ro: bool, ctx: &PathContext<'_>) -> bool {
+pub(super) fn glob_matches_protected_target_with_policy(
+    tok: &str,
+    ro: bool,
+    ctx: &PathContext<'_>,
+) -> bool {
     if !tok.contains(['*', '?', '[']) { return false; }
     let norm = tok.replace('\\', "/");
     let had_dotdot = norm.split('/').any(|s| s == "..");
@@ -472,7 +476,10 @@ pub(super) fn glob_matches_protected_target(tok: &str, ro: bool, ctx: &PathConte
         if check_generic(&ws_segs) {
             return true;
         }
-        if !ro && ws_glob_matches_protected_ancestor_or_exact(&ws_segs, ctx) {
+        if !ro
+            && (ws_glob_matches_protected_ancestor_or_exact(&ws_segs, ctx)
+                || ctx.policy.glob_matches_custom_target(&ws_segs, ws_rel))
+        {
             return true;
         }
     }

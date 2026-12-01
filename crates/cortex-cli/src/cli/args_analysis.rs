@@ -107,9 +107,9 @@ pub struct EvalArgs {
     /// Path to the Sprint 5 multi-team PR pilot benchmark corpus JSON (`n >= 100`, `>= 3` teams, `FP < 5%`).
     #[arg(long = "pr-corpus", default_value = "eval/sprint5_pr_benchmark.json")]
     pub pr_corpus: PathBuf,
-    /// Embedding backend selection (`auto`, `neural`, or `deterministic`).
-    #[arg(long, value_enum, default_value_t = crate::neural_embed::EmbedderSelectionMode::Auto)]
-    pub embedder: crate::neural_embed::EmbedderSelectionMode,
+    /// Embedding backend selection (`auto`, `neural`, or `deterministic`; overrides `CORTEX_EMBEDDER`).
+    #[arg(long, value_enum)]
+    pub embedder: Option<crate::neural_embed::EmbedderSelectionMode>,
     /// Emit structured JSON benchmark summary.
     #[arg(long)]
     pub json: bool,

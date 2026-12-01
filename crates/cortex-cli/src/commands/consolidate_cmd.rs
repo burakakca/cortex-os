@@ -404,6 +404,7 @@ pub fn execute_consolidate_for_workspace(
     stage_hitl: bool,
     now_iso: &str,
 ) -> Result<ConsolidateReport, String> {
+    let embedder_mode = crate::neural_embed::resolve_embedder_selection_mode(None)?;
     let namespace = resolve_workspace_namespace(workspace, None);
     let pool = SqlitePool::open_cortex(db_path, 1).map_err(|e| e.to_string())?;
     let conn = pool.acquire().map_err(|e| e.to_string())?;
@@ -424,7 +425,7 @@ pub fn execute_consolidate_for_workspace(
         .unwrap_or_else(resolve_cortex_home_dir);
     let mut emb_opts = crate::neural_embed::EmbedderResolveOptions::for_cortex_home(
         cortex_home,
-        crate::neural_embed::EmbedderSelectionMode::Auto,
+        embedder_mode,
     );
     emb_opts.db_parent_dir = db_path.parent().map(Path::to_path_buf);
     let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;
@@ -561,6 +562,14 @@ pub fn run_consolidate_cli_with_origin(
     let threshold = similarity_threshold.unwrap_or(DEFAULT_CONSOLIDATE_SIM_THRESHOLD);
     if !threshold.is_finite() || !(0.0..=1.0).contains(&threshold) {
         eprintln!("invalid similarity_threshold `{threshold}` (expected 0.0..=1.0)");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if let Err(e) = crate::neural_embed::resolve_embedder_selection_mode(None) {
+        if emit_json {
+            println!("{}", json!({ "ok": false, "message": e }));
+        } else {
+            eprintln!("cortex consolidate error: {e}");
+        }
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 

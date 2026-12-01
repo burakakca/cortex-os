@@ -331,6 +331,15 @@ pub(super) fn looks_like_shell_path(s: &str) -> bool {
             .any(|d| s.eq_ignore_ascii_case(d))
 }
 
+pub(super) fn looks_like_shell_path_with_policy(
+    s: &str,
+    policy: &cortex_core::RepoPathPolicy,
+) -> bool {
+    looks_like_shell_path(s)
+        || policy.matches_single_segment_or_custom_root(s)
+        || (!s.contains(['/', '\\']) && policy.is_strict_proper_ancestor_of_custom(&[s]))
+}
+
 pub(super) fn strip_file_uri(cand: &str) -> &str {
     cortex_core::grants::strip_file_uri_prefix(cand)
 }

@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 
 use super::git_snapshot::{
-    collect_ignored_protected_digests, diff_ignored_baseline, snapshot_working_tree_to_oid,
-    verify_no_symlinks_on_untracked_or_modified_protected_paths,
+    collect_diff_orchestrate_protected_paths, collect_ignored_protected_digests_with_policy,
+    diff_ignored_baseline, load_orchestrate_repo_path_policy, snapshot_working_tree_to_oid,
+    verify_no_symlinks_on_untracked_or_modified_protected_paths_with_policy,
 };
 use super::runners::OrchestrateRunnerKind;
 use super::sandbox_srt::StagedReadOnlyFile;
@@ -160,8 +161,28 @@ impl LoopAttemptCtx<'_> {
     ) -> Result<(String, CiCheckReport), OrchestrateReport> {
         self.verify_staged_profiles(attempt, last_tree_oid, attempt_history)?;
 
+        let orch_policy = match load_orchestrate_repo_path_policy(
+            self.canon_workspace,
+            self.task_base_oid,
+        ) {
+            Ok(p) => p,
+            Err((code, msg)) => {
+                return Err(self.abort_tamper(
+                    code,
+                    attempt,
+                    last_tree_oid.clone(),
+                    vec![cortex_core::POLICY_LOCK_FILENAME.to_string()],
+                    attempt_history.clone(),
+                    msg,
+                ));
+            }
+        };
+
         if let Err((code, msg)) =
-            verify_no_symlinks_on_untracked_or_modified_protected_paths(self.canon_workspace)
+            verify_no_symlinks_on_untracked_or_modified_protected_paths_with_policy(
+                self.canon_workspace,
+                &orch_policy,
+            )
         {
             return Err(self.abort_tamper(
                 code,
@@ -173,7 +194,10 @@ impl LoopAttemptCtx<'_> {
             ));
         }
 
-        let current_ignored = match collect_ignored_protected_digests(self.canon_workspace) {
+        let current_ignored = match collect_ignored_protected_digests_with_policy(
+            self.canon_workspace,
+            &orch_policy,
+        ) {
             Ok(c) => c,
             Err((code, msg)) => {
                 return Err(self.abort_tamper(
@@ -267,6 +291,60 @@ impl LoopAttemptCtx<'_> {
                 attempt,
                 Some(snap_tree_oid),
                 ci_report.tampered_paths,
+                attempt_history.clone(),
+                safe_msg,
+            ));
+        }
+
+        // Subagent quarantine (`ADR-0011` §3): subagents may NEVER modify custom `protected_paths_tier2a`
+        // (even when `ci_block_custom_tier2a == false`) or `.github/**` (even if relaxed for human CI).
+        let mut subagent_protected_hits = ci_report.custom_tier2a_audit_paths.clone();
+        match collect_diff_orchestrate_protected_paths(
+            self.canon_workspace,
+            self.task_base_oid,
+            &snap_tree_oid,
+            &orch_policy,
+        ) {
+            Ok(extra) => {
+                for p in extra {
+                    if !subagent_protected_hits.contains(&p) {
+                        subagent_protected_hits.push(p);
+                    }
+                }
+            }
+            Err((code, msg)) => {
+                return Err(self.abort_simple(
+                    "SNAPSHOT_ERROR",
+                    code,
+                    attempt,
+                    Some(snap_tree_oid),
+                    attempt_history.clone(),
+                    msg,
+                ));
+            }
+        }
+        if !subagent_protected_hits.is_empty() {
+            subagent_protected_hits.sort();
+            let msg = format!(
+                "POLICY_TAMPER_DETECTED (origin_trace_id={}): subagent modified protected orchestrate/custom-Tier-2A path(s): [{}]",
+                self.trace_id,
+                subagent_protected_hits.join(", ")
+            );
+            let safe_msg = self.secret_sanitizer.redact_secrets_in_text(&msg);
+            attempt_history.push(OrchestrateAttemptRecord {
+                attempt,
+                runner_exit_code: sub_exit_code,
+                snapshot_tree_oid: snap_tree_oid.clone(),
+                ci_exit_code: POLICY_TAMPER_DETECTED,
+                test_exit_code: test_exit_opt,
+                outcome: "POLICY_TAMPER_DETECTED".to_string(),
+                feedback_summary: safe_msg.clone(),
+            });
+            return Err(self.abort_tamper(
+                POLICY_TAMPER_DETECTED,
+                attempt,
+                Some(snap_tree_oid),
+                subagent_protected_hits,
                 attempt_history.clone(),
                 safe_msg,
             ));

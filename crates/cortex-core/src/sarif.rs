@@ -25,6 +25,7 @@ pub const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.jso
 pub const SARIF_VERSION: &str = "2.1.0";
 pub const CORTEX_INFORMATION_URI: &str = "https://cortex-os.dev/docs/v3.3/ci-check";
 pub const MOVED_SYMBOL_SARIF_RULE_ID: &str = "CORTEX-MOVED-SYMBOL-CANDIDATE";
+pub const CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID: &str = "CORTEX-CUSTOM-TIER2A-AUDIT";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SarifLog {
@@ -399,6 +400,40 @@ fn push_tier2_entries(
     }
 }
 
+fn push_custom_tier2a_audit_entries(
+    registry: &mut RuleRegistry,
+    results: &mut Vec<SarifResult>,
+    custom_tier2a_audit_paths: &[String],
+) {
+    for raw_path in custom_tier2a_audit_paths {
+        let rule_idx = registry.register(
+            CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID,
+            "Custom Tier-2A protected path modified (audit note; set ci_block_custom_tier2a=true to fail CI)",
+            "note",
+        );
+        let uri = normalize_sarif_artifact_uri(raw_path, "unknown_file");
+        let region = make_valid_region(1, 1, 1, 1);
+        let fp = compute_primary_fingerprint(CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID, &uri, 1, &uri);
+        results.push(SarifResult {
+            rule_id: CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID.to_string(),
+            rule_index: Some(rule_idx),
+            level: "note".to_string(),
+            message: SarifMessage {
+                text: format!("Custom Tier-2A protected path `{uri}` modified (policy.lock.json audit note)"),
+            },
+            locations: vec![SarifLocation {
+                physical_location: SarifPhysicalLocation {
+                    artifact_location: SarifArtifactLocation { uri },
+                    region,
+                },
+                message: None,
+            }],
+            code_flows: Vec::new(),
+            partial_fingerprints: fp,
+        });
+    }
+}
+
 /// Build a SARIF `2.1.0` report for `Tier 1` (`ast-grep` policy violations, route-guard removals,
 /// and optional `[MOVED_SYMBOL_CANDIDATE]` warnings).
 pub fn build_tier1_sarif_log(
@@ -406,7 +441,24 @@ pub fn build_tier1_sarif_log(
     violations: &[AstRuleViolation],
     moved_warnings: &[MovedSymbolCandidate],
 ) -> SarifLog {
-    build_combined_sarif_log(tool_name, violations, moved_warnings, &[])
+    build_combined_sarif_log_with_audit(tool_name, violations, moved_warnings, &[], &[])
+}
+
+/// Build a SARIF `2.1.0` report for `Tier 1` findings plus `CORTEX-CUSTOM-TIER2A-AUDIT` (`level = "note"`)
+/// entries for custom `protected_paths_tier2a` touches (`ADR-0011` §3).
+pub fn build_tier1_sarif_log_with_audit(
+    tool_name: &str,
+    violations: &[AstRuleViolation],
+    moved_warnings: &[MovedSymbolCandidate],
+    custom_tier2a_audit_paths: &[String],
+) -> SarifLog {
+    build_combined_sarif_log_with_audit(
+        tool_name,
+        violations,
+        moved_warnings,
+        &[],
+        custom_tier2a_audit_paths,
+    )
 }
 
 /// Build a SARIF `2.1.0` report for `Tier 2` (`scip_path_assertion` multi-hop SCIP violations
@@ -415,7 +467,7 @@ pub fn build_tier2_sarif_log(
     tool_name: &str,
     violations: &[ScipAssertionViolation],
 ) -> SarifLog {
-    build_combined_sarif_log(tool_name, &[], &[], violations)
+    build_combined_sarif_log_with_audit(tool_name, &[], &[], violations, &[])
 }
 
 /// Build a unified SARIF `2.1.0` report combining `Tier 1` and `Tier 2` findings into a single run.
@@ -425,13 +477,35 @@ pub fn build_combined_sarif_log(
     moved_warnings: &[MovedSymbolCandidate],
     tier2_violations: &[ScipAssertionViolation],
 ) -> SarifLog {
+    build_combined_sarif_log_with_audit(
+        tool_name,
+        tier1_violations,
+        moved_warnings,
+        tier2_violations,
+        &[],
+    )
+}
+
+/// Build a unified SARIF `2.1.0` report combining `Tier 1`, `Tier 2`, and `CORTEX-CUSTOM-TIER2A-AUDIT`
+/// (`level = "note"`) entries into a single run (`ADR-0011` §3).
+pub fn build_combined_sarif_log_with_audit(
+    tool_name: &str,
+    tier1_violations: &[AstRuleViolation],
+    moved_warnings: &[MovedSymbolCandidate],
+    tier2_violations: &[ScipAssertionViolation],
+    custom_tier2a_audit_paths: &[String],
+) -> SarifLog {
     let mut registry = RuleRegistry::default();
     let mut results = Vec::with_capacity(
-        tier1_violations.len() + moved_warnings.len() + tier2_violations.len(),
+        tier1_violations.len()
+            + moved_warnings.len()
+            + tier2_violations.len()
+            + custom_tier2a_audit_paths.len(),
     );
 
     push_tier1_entries(&mut registry, &mut results, tier1_violations, moved_warnings);
     push_tier2_entries(&mut registry, &mut results, tier2_violations);
+    push_custom_tier2a_audit_entries(&mut registry, &mut results, custom_tier2a_audit_paths);
 
     SarifLog {
         schema: SARIF_SCHEMA_URI.to_string(),

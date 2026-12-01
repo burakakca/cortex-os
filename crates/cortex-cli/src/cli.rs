@@ -87,6 +87,8 @@ pub enum Commands {
     Reject(RejectArgs),
     /// Manage scoped human-approved Tier-2 access grants (`approve`, `add`, `review`, `list`, `revoke`, `prune`).
     Grant(GrantArgs),
+    /// Manage repository path policy, lockfile verification, resealing, and ratchet co-signing (`policy.lock.json`).
+    Policy(PolicyArgs),
     /// Architectural Decision Record (ADR) utilities (`stamp`, `veto`, `supersede`, `adopt`, `revoke`, `add`, `lint`, `update`, `audit`, `site`).
     Adr(AdrArgs),
     /// Convert EARS Markdown specifications to `PROVISIONAL` ADRs (`cortex spec to-adr`).
@@ -151,6 +153,7 @@ impl Commands {
             | Self::SynthesizeRule(_)
             | Self::Doctor(_)
             | Self::Calibrate(_)
+            | Self::Policy(_)
             | Self::Toolchain(_)
             | Self::Spec(_)
             | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroDb,
@@ -323,6 +326,13 @@ mod tests {
             &["cortex", "hook-pi", "--self-test"][..],
             &["cortex", "adr", "stamp", "--staged"][..],
             &["cortex", "rules", "lint"][..],
+            &["cortex", "policy", "show"][..],
+            &["cortex", "policy", "verify"][..],
+            &["cortex", "policy", "reseal"][..],
+            &["cortex", "policy", "protect", "add", "migrations/**", "--tier", "2a"][..],
+            &["cortex", "policy", "relax-default", "add", ".github/workflows/dev-*.yml"][..],
+            &["cortex", "policy", "ci-block-tier2a", "on"][..],
+            &["cortex", "policy", "sign", "--base", "HEAD", "--sign-key", "/tmp/k"][..],
         ] {
             let parsed = Cli::try_parse_from(stateless_cmd).expect("parse stateless cmd");
             assert_eq!(

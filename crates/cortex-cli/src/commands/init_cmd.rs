@@ -15,8 +15,9 @@ use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ipc_auth::ensure_ws_cap_token;
 use cortex_core::policy_ratchet::{
     PersonalProfile, PolicyControls, PolicyTemplateKind, build_constitution_from_template,
-    check_required_axioms, compute_policy_lock, merge_personal_profile_into_constitution,
-    merge_policy_ratchet, verify_policy_lock_nofollow, write_policy_lock_nofollow,
+    check_required_axioms, compute_policy_lock_with_parent_floor,
+    merge_personal_profile_into_constitution, merge_policy_ratchet, verify_policy_lock_nofollow,
+    write_policy_lock_nofollow,
 };
 use cortex_core::{Constitution, MAX_CONSTITUTION_BYTES, MaintainersRegistry};
 use serde_json::json;
@@ -67,40 +68,95 @@ pub fn run_init_with_template(
         None => None,
     };
 
-    let mut hierarchy = Vec::new();
-    let child_controls = template_opt
-        .map(PolicyControls::from_template)
-        .unwrap_or_default();
-    let effective_controls = if let Some(parent_path) = parent_policy_path {
-        let parent_controls = match PolicyControls::load_from_path_nofollow(parent_path) {
-            Ok(c) => c,
-            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("POLICY_TAMPER_DETECTED: {e}");
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-            }
-            Err(e) => {
-                eprintln!("cortex init failed reading parent policy {}: {e}", parent_path.display());
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            }
-        };
-        hierarchy.push(format!("parent:{}", parent_path.display()));
-        match merge_policy_ratchet(&parent_controls, &child_controls) {
-            Ok(merged) => merged,
-            Err(violations) => {
-                eprintln!(
-                    "POLICY_RATCHET_VIOLATION: child policy relaxes parent bounds: {}",
-                    violations.join("; ")
-                );
+    let preserved_lock_opt = if write_policy_lock && template_opt.is_none() && !args.force_reset_policy
+    {
+        match verify_policy_lock_nofollow(&ws) {
+            Ok(opt) => opt,
+            Err(msg) => {
+                eprintln!("{msg}");
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
         }
     } else {
-        child_controls
+        None
     };
-    if let Some(kind) = template_opt {
-        hierarchy.push(format!("template:{}", kind.as_str()));
+
+    let (base_controls, mut base_hierarchy, existing_floor) = if let Some(existing) = preserved_lock_opt {
+        (
+            existing.effective_controls,
+            existing.hierarchy,
+            existing.parent_controls_floor,
+        )
     } else {
-        hierarchy.push("repo:default".to_string());
+        (
+            template_opt
+                .map(PolicyControls::from_template)
+                .unwrap_or_default(),
+            Vec::new(),
+            None,
+        )
+    };
+
+    let (effective_controls, mut hierarchy, parent_controls_floor) =
+        if let Some(parent_path) = parent_policy_path {
+            let parent_controls = match PolicyControls::load_from_path_nofollow(parent_path) {
+                Ok(c) => c,
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+                Err(e) => {
+                    eprintln!(
+                        "cortex init failed reading parent policy {}: {e}",
+                        parent_path.display()
+                    );
+                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                }
+            };
+            let mut next_hierarchy = Vec::new();
+            let parent_tag = format!("parent:{}", parent_path.display());
+            if !base_hierarchy.iter().any(|h| h == &parent_tag) {
+                next_hierarchy.push(parent_tag);
+            }
+            next_hierarchy.append(&mut base_hierarchy);
+            let next_floor = Some(match existing_floor {
+                Some(prev) => match merge_policy_ratchet(&prev, &parent_controls) {
+                    Ok(tighter) => tighter,
+                    Err(violations) => {
+                        eprintln!(
+                            "POLICY_RATCHET_VIOLATION: `--parent-policy` relaxes recorded `parent_controls_floor`: {}",
+                            violations.join("; ")
+                        );
+                        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                    }
+                },
+                None => parent_controls.clone(),
+            });
+            let merged = match merge_policy_ratchet(&parent_controls, &base_controls) {
+                Ok(m) => m,
+                Err(violations) => {
+                    eprintln!(
+                        "POLICY_RATCHET_VIOLATION: child policy relaxes parent bounds: {}",
+                        violations.join("; ")
+                    );
+                    return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                }
+            };
+            (merged, next_hierarchy, next_floor)
+        } else {
+            (base_controls, base_hierarchy, existing_floor)
+        };
+    if hierarchy.is_empty() {
+        if let Some(kind) = template_opt {
+            hierarchy.push(format!("template:{}", kind.as_str()));
+        } else {
+            hierarchy.push("repo:default".to_string());
+        }
+    } else if let Some(kind) = template_opt {
+        let tag = format!("template:{}", kind.as_str());
+        if !hierarchy.iter().any(|h| h == &tag) {
+            hierarchy.push(tag);
+        }
     }
 
     let mut generated_managed_paths: Vec<PathBuf> = Vec::new();
@@ -199,7 +255,12 @@ pub fn run_init_with_template(
             eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
             return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
-        let lock = match compute_policy_lock(&ws, &effective_controls, &hierarchy) {
+        let lock = match compute_policy_lock_with_parent_floor(
+            &ws,
+            &effective_controls,
+            &hierarchy,
+            parent_controls_floor.as_ref(),
+        ) {
             Ok(l) => l,
             Err(msg) => {
                 eprintln!("{msg}");

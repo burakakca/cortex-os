@@ -63,6 +63,12 @@ pub struct DoctorReport {
     pub git_sha: String,
     pub schema_version: String,
     pub profile: String,
+    #[serde(default)]
+    pub embedder_mode: String,
+    #[serde(default)]
+    pub effective_model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub passive_ugate_notice: Option<String>,
     pub ast_grep: String,
     pub fail_closed_egress: String,
     pub doc08_antigravity_plugin: String,
@@ -95,11 +101,19 @@ pub struct DoctorReport {
 impl DoctorReport {
     /// Format the canonical single-line `cortex doctor: OK (...)` summary line (`DOC-01..DOC-13`).
     pub fn format_ok_summary_line(&self) -> String {
+        let ugate_suffix = self
+            .passive_ugate_notice
+            .as_deref()
+            .map(|n| format!(", ugate={n}"))
+            .unwrap_or_default();
         format!(
-            "cortex doctor: OK (version={}, schema={}, profile={}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, doc12_access_grants={}, doc13_policy_lock={}, heavy_inits={})",
+            "cortex doctor: OK (version={}, schema={}, profile={}, embedder_mode={}, effective_model_id={}{}, ast-grep={}, default_egress={}, doc08_agy_plugin={}, doc08_opencode={}, doc08_pi={}, doc09_mcp_scan={}, doc10_template_drift={}, doc11_path_shadowing={}, doc12_access_grants={}, doc13_policy_lock={}, heavy_inits={})",
             self.version,
             self.schema_version,
             self.profile,
+            self.embedder_mode,
+            self.effective_model_id,
+            ugate_suffix,
             self.ast_grep,
             self.fail_closed_egress,
             self.doc08_antigravity_plugin,
@@ -158,7 +172,7 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     let doc12 = grants_checks::run_doc12_for_options(opts, &mut first_failure);
     checks.push(doc12.check);
 
-    // 6. DOC-13 (Policy Ratchet Lockfile `policy.lock.json` v1.1 & Required Axioms Integrity, `ADR-0003`).
+    // 6. DOC-13 (Policy Ratchet Lockfile `policy.lock.json` v1.1/v1.2 & Required Axioms Integrity, `ADR-0003`/`ADR-0011`).
     let doc13_policy_lock = match cortex_core::verify_policy_lock_nofollow(&opts.workspace) {
         Ok(None) => {
             checks.push(DoctorCheckResult {
@@ -181,11 +195,15 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
                     title: "Policy Ratchet Lockfile & Required Axioms".to_string(),
                     status: "ok".to_string(),
                     detail: format!(
-                        "policy.lock.json v{} verified (rules={}, packs={}, required_axioms={})",
+                        "policy.lock.json v{} verified (rules={}, packs={}, required_axioms={}, custom_t1={}, custom_t2a={}, relaxed_t2a={}, ci_block_t2a={})",
                         lock.schema_version,
                         lock.rules_blake3.len(),
                         lock.packs_blake3.len(),
-                        lock.effective_controls.required_axiom_ids.len()
+                        lock.effective_controls.required_axiom_ids.len(),
+                        lock.effective_controls.protected_paths_tier1.len(),
+                        lock.effective_controls.protected_paths_tier2a.len(),
+                        lock.effective_controls.relaxed_default_tier2a_paths.len(),
+                        lock.effective_controls.ci_block_custom_tier2a,
                     ),
                     remediation: None,
                 });
@@ -204,7 +222,7 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
                     status: "failed".to_string(),
                     detail: msg,
                     remediation: Some(
-                        "Restore required axioms in `_genesis/constitution.yaml` or re-seal `policy.lock.json` via `cortex init --write-policy-lock`."
+                        "Restore required axioms in `_genesis/constitution.yaml` or inspect/re-seal `policy.lock.json` (v1.1/v1.2) via `cortex policy verify` / `cortex policy reseal` (or `cortex init --write-policy-lock`)."
                             .to_string(),
                     ),
                 });
@@ -219,9 +237,9 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
                 first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
             }
             let remediation = if msg.contains("legacy schema_version") {
-                "Run `cortex upgrade` (preserves intact v1.0 effective_controls with verified backup) or `cortex init --write-policy-lock` to upgrade `policy.lock.json` to v1.1."
+                "Run `cortex upgrade` (preserves intact v1.0 effective_controls with verified backup) or `cortex policy reseal` / `cortex init --write-policy-lock` to upgrade `policy.lock.json` to v1.2."
             } else {
-                "Restore drifted governance files (`_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex/rules/**`, `.cortex-pack/*.pack`) or re-seal via `cortex init --write-policy-lock`."
+                "Restore drifted governance files (`_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex/rules/**`, `.cortex-pack/*.pack`) or inspect/re-seal `policy.lock.json` (v1.1/v1.2) via `cortex policy verify` / `cortex policy reseal` (or `cortex init --write-policy-lock`)."
             };
             checks.push(DoctorCheckResult {
                 id: "DOC-13".to_string(),
@@ -244,6 +262,26 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         None => ("ok".to_string(), EXIT_OK, None, None),
     };
 
+    let (embedder_mode, effective_model_id, passive_ugate_notice) =
+        match crate::neural_embed::resolve_embedder_selection_mode(None) {
+            Ok(mode) => {
+                let eff = crate::neural_embed::artifacts::detect_expected_local_model_id_for_mode(
+                    &opts.cortex_home,
+                    mode,
+                );
+                (
+                    mode.as_str().to_string(),
+                    eff.to_string(),
+                    crate::neural_embed::passive_ugate_notice_for_model_id(eff).map(str::to_string),
+                )
+            }
+            Err(_) => (
+                "invalid".to_string(),
+                "invalid".to_string(),
+                Some(crate::neural_embed::PASSIVE_UGATE_DISABLED_NOTICE.to_string()),
+            ),
+        };
+
     DoctorReport {
         status,
         exit_code,
@@ -252,6 +290,9 @@ pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
         git_sha: crate::CORTEX_GIT_SHA.to_string(),
         schema_version: cortex_core::CORTEX_SCHEMA_VERSION.to_string(),
         profile: active_quant_profile_id().to_string(),
+        embedder_mode,
+        effective_model_id,
+        passive_ugate_notice,
         ast_grep: ast_grep_label,
         fail_closed_egress: doc08.default_egress,
         doc08_antigravity_plugin: doc08.antigravity_plugin,

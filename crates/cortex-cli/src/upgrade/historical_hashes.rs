@@ -1,5 +1,6 @@
-//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`, `3.8.1`) template SHA-256
-//! tables for non-destructive `cortex upgrade` `SAFE_TEMPLATE_UPDATE` classification (`ADR-0001`).
+//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`, `3.8.1`, `3.9.0`, `3.9.1`)
+//! template SHA-256 tables for non-destructive `cortex upgrade` `SAFE_TEMPLATE_UPDATE`
+//! classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
 
@@ -464,5 +465,108 @@ pub const HISTORICAL_V390_HASHES: &[(&str, &str)] = &[
     (
         ".container-use/environment.json",
         "c0695ee1e461e75a0cb4e9bfbc82a2f06ee6d75ced6cc8bbf38c0093837a64bc",
+    ),
+];
+
+/// Static SHA-256 table of verbatim `v3.9.1` shipped templates that changed in `v3.10.0`
+/// (`ADR-0011`: user-configurable `policy.lock.json` v1.2 path tiers & `cortex policy` CLI,
+/// bounded `git switch -c <branch>` under Tier-2A local Git, narrowed `cortex-ci.yml` bash
+/// pre-gate delegating non-`cortex-ci.yml` workflows to policy-aware `cortex ci-check`,
+/// `cortex upgrade --restart-service`, `CORTEX_EMBEDDER`, plus `plugin.json` `"3.9.1"` ->
+/// `"3.10.0"`) so `v3.9.1 -> v3.10.0` `cortex upgrade` / `DOC-10` classifies unmodified `v3.9.1`
+/// workspaces cleanly as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V391_HASHES: &[(&str, &str)] = &[
+    // v3.9.1 always-loaded harness rule templates (socratic + lean across all 6 harnesses)
+    (
+        "AGENTS.md",
+        "393f5d71718caca8b8c820a04c203de272f4488d16e9118a41045fc44a7f9d30",
+    ),
+    (
+        "AGENTS.md",
+        "3526ba7d21cf82c101ee9cf9932fadfeaaad8cacd6c619951bd3ecd63ba2d5c9",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "bf683f0fd93b5d2def3c133dee0753d73538eedf3bd4d180b0d029c6fb93ce77",
+    ),
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "fc515d916bb6401341c80089707f8469449be3825221952b701ee7dd264fbbc8",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "9589f15808c944a2f4f77959602a8482ddc725091db06f9fb32da8dddc707284",
+    ),
+    (
+        ".claude/CLAUDE.md",
+        "179fd1b1e49a27357925999316ef20c70e6f89d9baf7489ef922174b8752a011",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "e3f53272cbf49dc35f92e75c18cd6b288ff0cffae1851e4ee3df80131812f7b0",
+    ),
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "82bd38c51d1fb3199bb64112683b849493d9c224570a19f8bf594fec047b96ae",
+    ),
+    (
+        ".gemini/GEMINI.md",
+        "9800cf195896048a7e0b920fa53ee96daa221af5e8e1af5857f9a6605d5a51c9",
+    ),
+    (
+        ".gemini/GEMINI.md",
+        "a460a43097c0fb91d0ed7c4f69ace192af84991f67bfb7f37af9ce48e490de52",
+    ),
+    // v3.9.1 `cortex-workflow/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "6493dfe322f8b78b5f8145781c2464dae7d78637e328db5157d4a440a4412bcf",
+    ),
+    (
+        ".claude/skills/cortex-workflow/SKILL.md",
+        "6493dfe322f8b78b5f8145781c2464dae7d78637e328db5157d4a440a4412bcf",
+    ),
+    (
+        ".cursor/skills/cortex-workflow/SKILL.md",
+        "6493dfe322f8b78b5f8145781c2464dae7d78637e328db5157d4a440a4412bcf",
+    ),
+    (
+        ".opencode/skills/cortex-workflow/SKILL.md",
+        "6493dfe322f8b78b5f8145781c2464dae7d78637e328db5157d4a440a4412bcf",
+    ),
+    (
+        ".pi/skills/cortex-workflow/SKILL.md",
+        "6493dfe322f8b78b5f8145781c2464dae7d78637e328db5157d4a440a4412bcf",
+    ),
+    // v3.9.1 `cortex-diagnostics/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+        "91820e65f1253e56849599c5f7b635936af96b543ba55f5fc9222e4e0544541e",
+    ),
+    (
+        ".claude/skills/cortex-diagnostics/SKILL.md",
+        "91820e65f1253e56849599c5f7b635936af96b543ba55f5fc9222e4e0544541e",
+    ),
+    (
+        ".cursor/skills/cortex-diagnostics/SKILL.md",
+        "91820e65f1253e56849599c5f7b635936af96b543ba55f5fc9222e4e0544541e",
+    ),
+    (
+        ".opencode/skills/cortex-diagnostics/SKILL.md",
+        "91820e65f1253e56849599c5f7b635936af96b543ba55f5fc9222e4e0544541e",
+    ),
+    (
+        ".pi/skills/cortex-diagnostics/SKILL.md",
+        "91820e65f1253e56849599c5f7b635936af96b543ba55f5fc9222e4e0544541e",
+    ),
+    // v3.9.1 Antigravity plugin manifest (`"version": "3.9.1"`)
+    (
+        ".agents/plugins/cortex-os/plugin.json",
+        "05e6b08f26630683f39ef8224f6600e4855c3ec6bdb476c5345bff6bb857bb40",
+    ),
+    // v3.9.1 embedded CI workflow
+    (
+        ".github/workflows/cortex-ci.yml",
+        "ef1f6d064ca5c3ceb811257d0d99ac308f50aa9110a16e3137c53c5ae95be148",
     ),
 ];

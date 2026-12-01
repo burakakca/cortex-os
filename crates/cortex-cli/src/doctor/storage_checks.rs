@@ -547,6 +547,29 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
             record(code, msg);
         }
     }
+    match crate::neural_embed::resolve_embedder_selection_mode(None) {
+        Ok(mode) => {
+            let eff_model = crate::neural_embed::artifacts::detect_expected_local_model_id_for_mode(
+                &opts.cortex_home,
+                mode,
+            );
+            doc05_parts.push(format!("embedder_mode={}", mode.as_str()));
+            doc05_parts.push(format!("effective_model_id={eff_model}"));
+            if let Some(notice) = crate::neural_embed::passive_ugate_notice_for_model_id(eff_model)
+            {
+                doc05_parts.push(notice.to_string());
+            }
+        }
+        Err(msg) => {
+            doc05_ok = false;
+            doc05_parts.push(msg.clone());
+            doc05_rem = Some(
+                "Set `CORTEX_EMBEDDER` to `auto`, `neural`, or `deterministic` (or unset it)."
+                    .to_string(),
+            );
+            record(CanonicalExitCode::ShallowRepoOrUsage, msg);
+        }
+    }
     checks.push(DoctorCheckResult {
         id: "DOC-05".to_string(),
         title: "SCIP 8-10 GiB Cache, Node Runtime & Toolchain SHA-256".to_string(),

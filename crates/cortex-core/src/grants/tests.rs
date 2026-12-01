@@ -584,3 +584,49 @@ fn adr0010_protected_ancestor_guard_disk_presence_symlink_and_fail_closed() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn adr0011_policy_aware_tiers_and_ancestor_reconciliation() {
+    use super::tiers::{
+        classify_canonical_path_with_policy, classify_raw_rel_segments_with_policy,
+        classify_ws_rel_segments_with_policy, is_protected_ancestor_ws_segments_with_policy,
+    };
+    use crate::path_policy_glob::RepoPathPolicy;
+    use crate::policy_ratchet::PolicyControls;
+
+    let mut controls = PolicyControls::default();
+    controls.protected_paths_tier1.insert("infra/prod/**".to_string());
+    controls.protected_paths_tier2a.insert("migrations/**".to_string());
+    controls
+        .relaxed_default_tier2a_paths
+        .insert(".github/workflows/dev-*.yml".to_string());
+    let policy = RepoPathPolicy::from_controls(&controls).expect("valid policy");
+
+    assert_eq!(
+        classify_ws_rel_segments_with_policy(&["infra", "prod", "main.tf"], &policy),
+        GrantTier::Tier1CortexInvariant
+    );
+    assert_eq!(
+        classify_ws_rel_segments_with_policy(&["migrations"], &policy),
+        GrantTier::Tier2Grantable
+    );
+    assert_eq!(
+        classify_ws_rel_segments_with_policy(&[".github", "workflows", "dev-ci.yml"], &policy),
+        GrantTier::NormalWorkspace
+    );
+    assert_eq!(
+        classify_ws_rel_segments_with_policy(&[".github", "workflows", "release.yml"], &policy),
+        GrantTier::Tier2Grantable
+    );
+    assert_eq!(
+        classify_raw_rel_segments_with_policy("infra/prod/.env.prod", &[], &policy),
+        GrantTier::Tier2SensitiveBreakGlass
+    );
+    assert_eq!(
+        classify_canonical_path_with_policy("/ws/migrations/001.sql", "/ws", &[], &[], &[], &policy),
+        GrantTier::Tier2Grantable
+    );
+    assert!(is_protected_ancestor_ws_segments_with_policy(&["infra"], None, &policy));
+    assert!(!is_protected_ancestor_ws_segments_with_policy(&["migrations"], None, &policy));
+    assert!(is_protected_ancestor_ws_segments_with_policy(&[".github"], None, &policy));
+}

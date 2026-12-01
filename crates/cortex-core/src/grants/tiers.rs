@@ -8,6 +8,7 @@ use super::{
     normalize_unicode_nfc_path, normalize_unicode_nfc_segment,
 };
 use crate::orchestrate_core::is_env_template_filename;
+use crate::path_policy_glob::RepoPathPolicy;
 use std::borrow::Cow;
 use std::io;
 use std::path::Path;
@@ -320,13 +321,11 @@ fn is_tier2a_ws_segments(segs: &[&str]) -> bool {
         && segs[1].eq_ignore_ascii_case("workflows")
 }
 
-/// Pure SSOT classifier for workspace-relative path segments (`ADR-0010`).
+/// Policy-aware SSOT classifier for workspace-relative path segments (`ADR-0010`, `ADR-0011`).
 ///
-/// Enforces ASCII-fast-path Unicode NFC normalization plus terminal-control and homoglyph
-/// checks (`Tier 1 > Tier 2B > Tier 2A > NormalWorkspace`). Does not evaluate dynamic Tier-0
-/// `.cortex/managed.lock.json` entries (use [`classify_raw_rel_segments`] when managed entries
-/// are available).
-pub fn classify_ws_rel_segments(segs: &[&str]) -> GrantTier {
+/// Enforces exact 6-layer precedence:
+/// `Tier 1 (built-in) > Tier 2B (built-in) > Custom Tier 1 > Custom Tier 2A > Default Tier 2A (excl. relaxed) > NormalWorkspace`.
+pub fn classify_ws_rel_segments_with_policy(segs: &[&str], policy: &RepoPathPolicy) -> GrantTier {
     if segs.iter().any(|s| seg_has_forbidden_or_homoglyph(s)) || segs.contains(&"..") {
         return GrantTier::Tier1CortexInvariant;
     }
@@ -343,7 +342,11 @@ pub fn classify_ws_rel_segments(segs: &[&str]) -> GrantTier {
             GrantTier::Tier1CortexInvariant
         } else if is_tier2b_any_depth(parts) {
             GrantTier::Tier2SensitiveBreakGlass
-        } else if is_tier2a_ws_segments(parts) {
+        } else if policy.matches_custom_tier1(parts) {
+            GrantTier::Tier1CortexInvariant
+        } else if policy.matches_custom_tier2a(parts)
+            || (is_tier2a_ws_segments(parts) && !policy.is_relaxed_default_workflow(parts))
+        {
             GrantTier::Tier2Grantable
         } else {
             GrantTier::NormalWorkspace
@@ -355,6 +358,16 @@ pub fn classify_ws_rel_segments(segs: &[&str]) -> GrantTier {
     let norm: Vec<Cow<'_, str>> = clean.iter().map(|s| nfc_seg_cow(s)).collect();
     let refs: Vec<&str> = norm.iter().map(Cow::as_ref).collect();
     classify_clean(&refs)
+}
+
+/// Pure SSOT classifier for workspace-relative path segments (`ADR-0010`).
+///
+/// Enforces ASCII-fast-path Unicode NFC normalization plus terminal-control and homoglyph
+/// checks (`Tier 1 > Tier 2B > Tier 2A > NormalWorkspace`). Does not evaluate dynamic Tier-0
+/// `.cortex/managed.lock.json` entries (use [`classify_raw_rel_segments`] when managed entries
+/// are available).
+pub fn classify_ws_rel_segments(segs: &[&str]) -> GrantTier {
+    classify_ws_rel_segments_with_policy(segs, &RepoPathPolicy::empty())
 }
 
 fn exact_child_exists_fail_closed(path: &Path) -> bool {
@@ -418,16 +431,28 @@ pub fn is_protected_ancestor_ws_segments(segs: &[&str], ws_root: Option<&Path>) 
     false
 }
 
-/// Pure 4-tier classifier over a canonicalized absolute path (`Tier 1 > Tier 0 > Tier 2B > Tier 2A > NormalWorkspace`).
+/// Policy-aware write/destructive Protected-Ancestor Guard (`ADR-0010` §2.1, `ADR-0011` §3).
 ///
-/// Callers with raw paths MUST ALSO pass raw segments/paths through this classifier or combine
-/// `raw_tier.max_precedence(canon_tier)` so neither lexical nor canonicalized forms can bypass a higher tier.
-pub fn classify_canonical_path(
+/// Matches built-in protected ancestors plus any strict proper ancestor of a custom Tier-1 or
+/// Tier-2A glob in `policy` (while keeping the root directory of `dir/**` itself grantable).
+pub fn is_protected_ancestor_ws_segments_with_policy(
+    segs: &[&str],
+    ws_root: Option<&Path>,
+    policy: &RepoPathPolicy,
+) -> bool {
+    is_protected_ancestor_ws_segments(segs, ws_root)
+        || policy.is_strict_proper_ancestor_of_custom(segs)
+}
+
+/// Policy-aware 4-tier classifier over a canonicalized absolute path
+/// (`Tier 1 > Tier 0 > Tier 2B > Custom Tier 1 > Custom Tier 2A > Default Tier 2A (excl. relaxed) > NormalWorkspace`).
+pub fn classify_canonical_path_with_policy(
     canonical_abs: &str,
     workspace_canon: &str,
     home_roots: &[String],
     cortex_home_roots: &[String],
     managed_entries: &[String],
+    policy: &RepoPathPolicy,
 ) -> GrantTier {
     if canonical_abs.is_empty()
         || !canonical_abs.starts_with('/')
@@ -508,9 +533,14 @@ pub fn classify_canonical_path(
         }
     }
 
-    // 7. Workspace vs External classification:
-    if let Some(_ws_rel) = ws_rel_opt.as_deref() {
-        if is_tier2a_ws_segments(&ws_rel_segs) {
+    // 7. Workspace vs External classification (Layers 4, 5, 6 inside workspace):
+    if ws_rel_opt.is_some() {
+        if policy.matches_custom_tier1(&ws_rel_segs) {
+            GrantTier::Tier1CortexInvariant
+        } else if policy.matches_custom_tier2a(&ws_rel_segs)
+            || (is_tier2a_ws_segments(&ws_rel_segs)
+                && !policy.is_relaxed_default_workflow(&ws_rel_segs))
+        {
             GrantTier::Tier2Grantable
         } else {
             GrantTier::NormalWorkspace
@@ -524,11 +554,32 @@ pub fn classify_canonical_path(
     }
 }
 
-/// Classify raw workspace-relative segments (before symlink resolution) so lexical Tier-1/Tier-0/Tier-2B
-/// hits can never be hidden by symlink tricks.
-pub fn classify_raw_rel_segments(
+/// Pure 4-tier classifier over a canonicalized absolute path (`Tier 1 > Tier 0 > Tier 2B > Tier 2A > NormalWorkspace`).
+///
+/// Callers with raw paths MUST ALSO pass raw segments/paths through this classifier or combine
+/// `raw_tier.max_precedence(canon_tier)` so neither lexical nor canonicalized forms can bypass a higher tier.
+pub fn classify_canonical_path(
+    canonical_abs: &str,
+    workspace_canon: &str,
+    home_roots: &[String],
+    cortex_home_roots: &[String],
+    managed_entries: &[String],
+) -> GrantTier {
+    classify_canonical_path_with_policy(
+        canonical_abs,
+        workspace_canon,
+        home_roots,
+        cortex_home_roots,
+        managed_entries,
+        &RepoPathPolicy::empty(),
+    )
+}
+
+/// Policy-aware lexical classifier over raw workspace-relative segments (before symlink resolution).
+pub fn classify_raw_rel_segments_with_policy(
     raw_rel: &str,
     managed_entries: &[String],
+    policy: &RepoPathPolicy,
 ) -> GrantTier {
     if contains_forbidden_terminal_chars(raw_rel)
         || contains_confusable_path_homoglyph(raw_rel)
@@ -553,8 +604,23 @@ pub fn classify_raw_rel_segments(
     if is_tier2b_any_depth(&segs) {
         return GrantTier::Tier2SensitiveBreakGlass;
     }
-    if is_tier2a_ws_segments(&segs) {
+    if policy.matches_custom_tier1(&segs) {
+        return GrantTier::Tier1CortexInvariant;
+    }
+    if policy.matches_custom_tier2a(&segs) {
+        return GrantTier::Tier2Grantable;
+    }
+    if is_tier2a_ws_segments(&segs) && !policy.is_relaxed_default_workflow(&segs) {
         return GrantTier::Tier2Grantable;
     }
     GrantTier::NormalWorkspace
+}
+
+/// Classify raw workspace-relative segments (before symlink resolution) so lexical Tier-1/Tier-0/Tier-2B
+/// hits can never be hidden by symlink tricks.
+pub fn classify_raw_rel_segments(
+    raw_rel: &str,
+    managed_entries: &[String],
+) -> GrantTier {
+    classify_raw_rel_segments_with_policy(raw_rel, managed_entries, &RepoPathPolicy::empty())
 }

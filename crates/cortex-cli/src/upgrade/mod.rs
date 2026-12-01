@@ -9,6 +9,7 @@
 pub mod backup;
 pub mod catalog;
 mod ci_workflow_template;
+pub mod drift;
 mod historical_hashes;
 pub mod engine;
 pub mod journal;
@@ -28,13 +29,16 @@ pub use catalog::{
     historical_v350_hash_for, is_explicit_user_data_path, match_historical_template,
     workspace_has_any_cortex_templates,
 };
+pub use drift::{
+    WorkspaceDriftStatus, quick_drift_notice_line, summarize_workspace_drift,
+    summarize_workspace_drift_with_cortex_home,
+};
 pub use engine::{
     AdoptEntryReport, AdoptReport, HumanApproval, MergeFileWritten, PendingProvisionalAdr,
     PlanEntry, UpgradeApplyReport, UpgradeClass, UpgradeError, UpgradeOptions, UpgradePlan,
-    WorkspaceDriftStatus, adopt_workspace_plan, adopt_workspace_verified, apply_upgrade_verified,
+    adopt_workspace_plan, adopt_workspace_verified, apply_upgrade_verified,
     ensure_daemon_socket_not_listening, format_git_commit_guidance, plan_upgrade,
-    quick_drift_notice_line, rollback_upgrade_verified, scan_pending_provisional_adrs_nofollow,
-    summarize_workspace_drift, summarize_workspace_drift_with_cortex_home,
+    rollback_upgrade_verified, scan_pending_provisional_adrs_nofollow,
 };
 pub use journal::{
     JOURNAL_REL_PATH, JournalState, STAGING_REL_DIR, UpgradeJournal, cleanup_staged_payload,

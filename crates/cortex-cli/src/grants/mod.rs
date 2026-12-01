@@ -4,11 +4,18 @@
 
 #![forbid(unsafe_code)]
 
+pub mod classify;
 pub mod cli;
 pub use cli as cli_cmd;
 pub mod consume;
 pub mod store;
 
+pub use classify::{
+    ClassifiedTarget, canonical_workspace_root_str, classify_target_for_workspace,
+    classify_target_for_workspace_with_policy, collect_cortex_home_roots, collect_home_roots,
+    has_valid_stop_receipt_or_grant, has_valid_stop_receipt_or_grant_with_policy,
+    load_managed_entries_strict, verify_no_materialized_symlink_components,
+};
 pub use cli::{
     CORTEX_STANDING_GRANT_SSHSIG_NAMESPACE, StageAccessRequestError, StageAccessRequestInput,
     StageAccessRequestOutcome, canonical_standing_grant_payload, confirm_grant_on_tty_streams,
@@ -18,11 +25,8 @@ pub use cli::{
     verify_standing_grant_sshsig_for_workspace,
 };
 pub use consume::{
-    BatchGrantDecision, BatchGrantRequirement, ClassifiedTarget, canonical_workspace_root_str,
-    check_and_consume_grants_for_batch, check_non_subagent_for_grant_use,
-    classify_target_for_workspace, collect_cortex_home_roots, collect_home_roots,
-    has_valid_stop_receipt_or_grant, load_managed_entries_strict,
-    verify_no_materialized_symlink_components,
+    BatchGrantDecision, BatchGrantRequirement, check_and_consume_grants_for_batch,
+    check_non_subagent_for_grant_use,
 };
 pub use store::{
     GRANTS_CONSUMED_DIRNAME, GRANTS_EPOCH_FILENAME, GRANTS_KEY_FILENAME, GRANTS_LOCK_FILENAME,

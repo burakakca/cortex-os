@@ -22,7 +22,7 @@ use crate::schema::{
     EdgeRelation, EpistemicStatus, HitlAction, NewEdge, NewNode, NodeRecord, NodeType,
     Reversibility, Sensitivity, StageStatus,
 };
-use crate::tensor::{Embedder, active_quant_profile_id};
+use crate::tensor::Embedder;
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
@@ -1309,7 +1309,7 @@ fn sync_markdown_file_readonly_inner(
             epistemic_status: effective,
             stage_status: StageStatus::Active,
             sensitivity: fm.sensitivity,
-            model_id: Some(active_quant_profile_id().to_string()),
+            model_id: Some(embedder.model_id().to_string()),
             valid_from: valid_from.clone(),
             origin_trace_id: None,
             review_horizon_days: Some(review_horizon_days),

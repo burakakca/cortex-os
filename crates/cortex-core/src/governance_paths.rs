@@ -5,8 +5,23 @@
 
 #![forbid(unsafe_code)]
 
-use crate::grants::tiers::{TIER1_ANY_DEPTH_DIRS, classify_ws_rel_segments};
+use crate::grants::tiers::{
+    TIER1_ANY_DEPTH_DIRS, classify_ws_rel_segments_with_policy,
+};
 use crate::grants::types::GrantTier;
+use crate::path_policy_glob::RepoPathPolicy;
+
+/// Policy-aware CI tamper classification (`ADR-0011` §3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CiPathClassification {
+    /// Unconditional `EXIT 78` (`POLICY_TAMPER_DETECTED`) block in `ci-check`.
+    HardTamper,
+    /// Custom `protected_paths_tier2a` match when `ci_block_custom_tier2a == false`:
+    /// surfaced as a SARIF `level = "note"` audit entry (`CORTEX-CUSTOM-TIER2A-AUDIT`) without failing CI.
+    CustomTier2aAudit,
+    /// Normal workspace path (or explicitly relaxed non-`cortex-ci.yml` workflow).
+    Allowed,
+}
 
 /// Protected governance, VCS, and agent harness directories enforced at ANY directory depth (`**/<dir>/**`).
 pub const PROTECTED_ANY_DEPTH_DIRS: &[&str] = TIER1_ANY_DEPTH_DIRS;
@@ -50,10 +65,16 @@ pub const EPHEMERAL_CI_SCRATCH_DIRS: &[&str] = &[
     ".cortex-tier2-out",
 ];
 
+/// Policy-aware segment-level predicate checking whether normalized relative path segments touch
+/// any built-in or custom protected path (excluding explicitly relaxed default workflows).
+pub fn is_protected_rel_segments_with_policy(segs: &[&str], policy: &RepoPathPolicy) -> bool {
+    classify_ws_rel_segments_with_policy(segs, policy) != GrantTier::NormalWorkspace
+}
+
 /// Pure segment-level predicate checking whether normalized relative path segments touch
 /// any protected governance directory, `.github/workflows/**`, traversal `..`, or protected file.
 pub fn is_protected_rel_segments(segs: &[&str]) -> bool {
-    classify_ws_rel_segments(segs) != GrantTier::NormalWorkspace
+    is_protected_rel_segments_with_policy(segs, &RepoPathPolicy::empty())
 }
 
 fn split_normalized_rel_segments(rel_path: &str) -> (Vec<String>, bool) {
@@ -83,6 +104,50 @@ pub fn is_ephemeral_ci_scratch_path(rel_path: &str) -> bool {
         .any(|d| segs[0].eq_ignore_ascii_case(d))
 }
 
+/// Policy-aware `ci-check` tamper classifier (`ADR-0011` §3).
+///
+/// Unrelaxed default `.github/workflows/**` paths ALWAYS evaluate to [`CiPathClassification::HardTamper`]
+/// even if also listed in `protected_paths_tier2a`. Custom `protected_paths_tier2a` paths evaluate to
+/// [`CiPathClassification::HardTamper`] when `policy.ci_block_custom_tier2a()` is `true`, otherwise
+/// [`CiPathClassification::CustomTier2aAudit`].
+pub fn is_ci_protected_tamper_path_with_policy(
+    rel_path: &str,
+    policy: &RepoPathPolicy,
+) -> CiPathClassification {
+    let (segs, has_traversal) = split_normalized_rel_segments(rel_path);
+    if has_traversal {
+        return CiPathClassification::HardTamper;
+    }
+    if segs.is_empty() {
+        return CiPathClassification::Allowed;
+    }
+    if EPHEMERAL_CI_SCRATCH_DIRS
+        .iter()
+        .any(|d| segs[0].eq_ignore_ascii_case(d))
+    {
+        return CiPathClassification::HardTamper;
+    }
+    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+    match classify_ws_rel_segments_with_policy(&refs, policy) {
+        GrantTier::Tier1CortexInvariant
+        | GrantTier::Tier0ManagedTemplate
+        | GrantTier::Tier2SensitiveBreakGlass => CiPathClassification::HardTamper,
+        GrantTier::Tier2Grantable => {
+            let is_default_workflow = refs.len() >= 2
+                && refs[0].eq_ignore_ascii_case(".github")
+                && refs[1].eq_ignore_ascii_case("workflows");
+            if (is_default_workflow && !policy.is_relaxed_default_workflow(&refs))
+                || policy.ci_block_custom_tier2a()
+            {
+                CiPathClassification::HardTamper
+            } else {
+                CiPathClassification::CustomTier2aAudit
+            }
+        }
+        GrantTier::NormalWorkspace => CiPathClassification::Allowed,
+    }
+}
+
 /// Return `true` iff `rel_path` triggers `EXIT 78` (`POLICY_TAMPER_DETECTED`) in `ci-check`.
 ///
 /// Committed entries under `.cortex-ci-tmp/`, `.cortex-ci-out/`, and `.cortex-tier2-out/` are
@@ -90,31 +155,28 @@ pub fn is_ephemeral_ci_scratch_path(rel_path: &str) -> bool {
 /// gitignored worktree probes via `is_ephemeral_ci_scratch_path`), and `docs/adr/*.md`
 /// intentionally returns `false` (handled via `PROVISIONAL` quarantine).
 pub fn is_ci_protected_tamper_path(rel_path: &str) -> bool {
-    let (segs, has_traversal) = split_normalized_rel_segments(rel_path);
-    if has_traversal {
+    is_ci_protected_tamper_path_with_policy(rel_path, &RepoPathPolicy::empty())
+        == CiPathClassification::HardTamper
+}
+
+/// Policy-aware `cortex orchestrate` subagent protection predicate (`ADR-0011` §3):
+/// unconditionally blocks `.github/**` (never relaxed for subagents) plus ALL built-in and
+/// custom Tier-1 / Tier-2A paths regardless of `ci_block_custom_tier2a`.
+pub fn is_orchestrate_protected_path_with_policy(
+    rel_path: &str,
+    policy: &RepoPathPolicy,
+) -> bool {
+    let (segs, _) = split_normalized_rel_segments(rel_path);
+    if !segs.is_empty() && segs[0].eq_ignore_ascii_case(".github") {
         return true;
     }
-    if segs.is_empty() {
-        return false;
-    }
-    if EPHEMERAL_CI_SCRATCH_DIRS
-        .iter()
-        .any(|d| segs[0].eq_ignore_ascii_case(d))
-    {
-        return true;
-    }
-    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    is_protected_rel_segments(&refs)
+    is_ci_protected_tamper_path_with_policy(rel_path, policy) != CiPathClassification::Allowed
 }
 
 /// Return `true` iff `rel_path` is protected during `cortex orchestrate` subagent runs
 /// (all `ci-check` tamper paths PLUS the entire `.github/**` tree).
 pub fn is_orchestrate_protected_path(rel_path: &str) -> bool {
-    if is_ci_protected_tamper_path(rel_path) {
-        return true;
-    }
-    let (segs, _) = split_normalized_rel_segments(rel_path);
-    !segs.is_empty() && segs[0].eq_ignore_ascii_case(".github")
+    is_orchestrate_protected_path_with_policy(rel_path, &RepoPathPolicy::empty())
 }
 
 /// Return `true` iff `rel_path` is an ADR Markdown path subject to unapproved PR frontmatter

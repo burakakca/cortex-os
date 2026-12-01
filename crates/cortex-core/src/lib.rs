@@ -56,6 +56,7 @@ pub mod maintainers;
 pub mod md_sync;
 pub mod orchestrate_core;
 pub mod path_globs;
+pub mod path_policy_glob;
 pub mod policy_ratchet;
 pub mod pr_benchmark;
 pub mod pread_embedder;
@@ -179,10 +180,12 @@ pub use gemini_transcript::{
     sync_gemini_transcript_with_watermark,
 };
 pub use governance_paths::{
-    EPHEMERAL_CI_SCRATCH_DIRS, PROTECTED_ANY_DEPTH_DIRS, PROTECTED_FILENAMES_LOWER,
-    PROTECTED_ROOT_DIRS, is_ci_protected_tamper_path, is_ephemeral_ci_scratch_path,
-    is_orchestrate_protected_path, is_pr_frontmatter_quarantine_md_path,
-    is_protected_rel_segments,
+    CiPathClassification, EPHEMERAL_CI_SCRATCH_DIRS, PROTECTED_ANY_DEPTH_DIRS,
+    PROTECTED_FILENAMES_LOWER, PROTECTED_ROOT_DIRS, is_ci_protected_tamper_path,
+    is_ci_protected_tamper_path_with_policy, is_ephemeral_ci_scratch_path,
+    is_orchestrate_protected_path, is_orchestrate_protected_path_with_policy,
+    is_pr_frontmatter_quarantine_md_path, is_protected_rel_segments,
+    is_protected_rel_segments_with_policy,
 };
 pub use grants::{
     ActiveGrant, CLOCK_ROLLBACK_TOLERANCE_SECS, ConsumedOnceReceipt, GRANT_MAC_DOMAIN,
@@ -193,16 +196,19 @@ pub use grants::{
     PENDING_REQUEST_TTL_SECS, PendingGrantRequest, SESSION_GRANT_HARD_CAP_SECS,
     STANDING_REVIEW_DEFAULT_DAYS, STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS,
     TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS,
-    classify_canonical_path, classify_raw_rel_segments, compute_consumed_once_receipt_mac,
+    classify_canonical_path, classify_canonical_path_with_policy, classify_raw_rel_segments,
+    classify_raw_rel_segments_with_policy, classify_ws_rel_segments,
+    classify_ws_rel_segments_with_policy, compute_consumed_once_receipt_mac,
     compute_grant_mac, compute_snapshot_mac, compute_write_receipt_mac,
     contains_forbidden_terminal_chars, eq_path_ci, format_unix_to_rfc3339_utc,
     grant_covers_git_action, grant_covers_path, is_forbidden_terminal_char,
-    is_grant_currently_valid, is_valid_harness_session_id, normalize_unicode_nfc_path,
-    normalize_unicode_nfc_segment, parse_git_local_actions, parse_grant_duration_secs,
-    parse_rfc3339_utc_to_unix, sanitize_grant_reason, strip_path_prefix_ci,
-    validate_canonical_target_scope, validate_grant_invariants, validate_raw_grant_target,
-    verify_consumed_once_receipt_mac, verify_grant_mac, verify_snapshot_mac,
-    verify_write_receipt_mac,
+    is_grant_currently_valid, is_protected_ancestor_ws_segments,
+    is_protected_ancestor_ws_segments_with_policy, is_valid_harness_session_id,
+    normalize_unicode_nfc_path, normalize_unicode_nfc_segment, parse_git_local_actions,
+    parse_grant_duration_secs, parse_rfc3339_utc_to_unix, sanitize_grant_reason,
+    strip_path_prefix_ci, validate_canonical_target_scope, validate_grant_invariants,
+    validate_raw_grant_target, verify_consumed_once_receipt_mac, verify_grant_mac,
+    verify_snapshot_mac, verify_write_receipt_mac,
 };
 pub use ipc_auth::{
     constant_time_eq, ensure_ws_cap_token, read_ws_cap_token, resolve_client_egress_mode,
@@ -262,16 +268,22 @@ pub use path_globs::{
     PATH_GLOB_MATCH_BOOST, PathGlobMatch, apply_path_globs_filter_and_boost,
     extract_path_globs_from_text, node_matches_active_paths,
 };
+pub use path_policy_glob::{
+    MAX_PATH_POLICY_PATTERN_BYTES, MAX_PATH_POLICY_PATTERNS, RepoPathPolicy,
+    path_policy_glob_matches, path_policy_glob_matches_segments, pattern_subsumes,
+    validate_path_policy_pattern, validate_relaxed_default_tier2a_pattern,
+};
 pub use policy_ratchet::{
     MAX_PERSONAL_PROFILE_BYTES, MAX_POLICY_CONTROLS_BYTES, MAX_POLICY_LOCK_BYTES,
     POLICY_LOCK_FILENAME, POLICY_LOCK_LEGACY_SCHEMA_VERSION, POLICY_LOCK_SCHEMA_VERSION,
-    PersonalExpertiseOverlay, PersonalProfile, PolicyControls, PolicyLockfile, PolicyTemplateKind,
-    UpgradePolicyLockState, build_constitution_from_template, check_egress_allowed,
-    check_required_axioms, check_rule_severities, compute_policy_lock, effective_quorum_floor,
-    egress_strictness_rank, find_ancestor_policy_lock_nofollow,
+    POLICY_LOCK_V1_1_SCHEMA_VERSION, PersonalExpertiseOverlay, PersonalProfile, PolicyControls,
+    PolicyLockfile, PolicyTemplateKind, UpgradePolicyLockState, build_constitution_from_template,
+    check_egress_allowed, check_required_axioms, check_rule_severities, compute_policy_lock,
+    compute_policy_lock_with_parent_floor, effective_quorum_floor, egress_strictness_rank,
+    find_ancestor_policy_lock_nofollow, load_verified_repo_path_policy_fast,
     merge_personal_profile_into_constitution, merge_policy_ratchet, rule_severity_rank,
-    verify_legacy_v1_policy_lock_for_upgrade, verify_policy_lock_for_upgrade,
-    verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
+    validate_policy_controls_paths, verify_legacy_v1_policy_lock_for_upgrade,
+    verify_policy_lock_for_upgrade, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
     verify_workspace_target_no_symlink_chain, write_policy_lock_nofollow,
 };
 pub use pr_benchmark::{
@@ -319,13 +331,14 @@ pub use rule_packs::{
 #[cfg(test)]
 pub use rule_packs::sign_rule_pack_test_ring;
 pub use sarif::{
-    CORTEX_INFORMATION_URI, MOVED_SYMBOL_SARIF_RULE_ID, SARIF_SCHEMA_URI, SARIF_VERSION,
-    SarifArtifactLocation, SarifCodeFlow, SarifDriver, SarifLocation, SarifLog, SarifMessage,
-    SarifPhysicalLocation, SarifRegion, SarifReportingConfiguration, SarifReportingDescriptor,
-    SarifResult, SarifRun, SarifThreadFlow, SarifThreadFlowLocation, SarifTool,
-    build_combined_sarif_log, build_tier1_sarif_log, build_tier2_sarif_log,
-    normalize_sarif_artifact_uri, normalize_sarif_level, render_sarif_json_pretty,
-    write_sarif_file_nofollow,
+    CORTEX_INFORMATION_URI, CUSTOM_TIER2A_AUDIT_SARIF_RULE_ID, MOVED_SYMBOL_SARIF_RULE_ID,
+    SARIF_SCHEMA_URI, SARIF_VERSION, SarifArtifactLocation, SarifCodeFlow, SarifDriver,
+    SarifLocation, SarifLog, SarifMessage, SarifPhysicalLocation, SarifRegion,
+    SarifReportingConfiguration, SarifReportingDescriptor, SarifResult, SarifRun,
+    SarifThreadFlow, SarifThreadFlowLocation, SarifTool, build_combined_sarif_log,
+    build_combined_sarif_log_with_audit, build_tier1_sarif_log, build_tier1_sarif_log_with_audit,
+    build_tier2_sarif_log, normalize_sarif_artifact_uri, normalize_sarif_level,
+    render_sarif_json_pretty, write_sarif_file_nofollow,
 };
 pub use schema::{
     CORTEX_CODE_SQLITE_DDL, CORTEX_SCHEMA_USER_VERSION, CORTEX_SCHEMA_VERSION, CORTEX_SQLITE_DDL,

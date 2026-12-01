@@ -207,6 +207,81 @@ impl FromStr for EmbedderSelectionMode {
     }
 }
 
+/// Environment variable selecting the embedder backend (`auto`, `neural`, or `deterministic`).
+pub const CORTEX_EMBEDDER_ENV: &str = "CORTEX_EMBEDDER";
+/// Canonical prefix shared by all neural `multilingual-e5-small` model IDs (`ADR-0006`).
+pub const NEURAL_E5_MODEL_ID_PREFIX: &str = "multilingual-e5-small-v1-";
+/// Explicit user-facing notice when running a non-neural embedder (`ADR-0008:63`).
+pub const PASSIVE_UGATE_DISABLED_NOTICE: &str = "passive U-Gate disabled (non-neural)";
+
+/// Resolve the active [`EmbedderSelectionMode`] from an explicit CLI override and raw env string.
+///
+/// Precedence: explicit CLI flag > `CORTEX_EMBEDDER` env var > `Auto`.
+/// Empty/whitespace env values default to `Auto`; unknown non-empty values return `Err`.
+pub fn resolve_embedder_selection_mode_from_raw(
+    explicit_cli: Option<EmbedderSelectionMode>,
+    env_raw: Option<&str>,
+) -> Result<EmbedderSelectionMode, String> {
+    if let Some(mode) = explicit_cli {
+        return Ok(mode);
+    }
+    match env_raw.map(str::trim) {
+        None | Some("") => Ok(EmbedderSelectionMode::Auto),
+        Some(raw) => raw.parse::<EmbedderSelectionMode>().map_err(|_| {
+            format!(
+                "invalid {CORTEX_EMBEDDER_ENV} value '{raw}' (expected one of: auto, neural, deterministic)"
+            )
+        }),
+    }
+}
+
+/// Single SSOT resolver for [`EmbedderSelectionMode`] combining explicit CLI `--embedder` with
+/// `CORTEX_EMBEDDER=auto|neural|deterministic` (CLI wins over env; invalid env returns `Err`).
+pub fn resolve_embedder_selection_mode(
+    explicit_cli: Option<EmbedderSelectionMode>,
+) -> Result<EmbedderSelectionMode, String> {
+    if let Some(mode) = explicit_cli {
+        return Ok(mode);
+    }
+    let env_val = std::env::var(CORTEX_EMBEDDER_ENV).ok();
+    resolve_embedder_selection_mode_from_raw(None, env_val.as_deref())
+}
+
+/// Returns `true` iff `model_id` is a recognized CORTEX-OS embedder profile (any canonical constant
+/// or valid `multilingual-e5-small-v1-*` neural profile). Used by `HELLO` handshake validation so
+/// clients/daemons under `CORTEX_EMBEDDER=deterministic|auto|neural` interoperate while rejecting
+/// forged or unknown model IDs.
+pub fn is_known_cortex_model_id(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        MODEL_ID_CANDLE_F16
+            | MODEL_ID_ORT_QINT8
+            | MODEL_ID_TRACT_QINT8
+            | MODEL_ID_PREAD_TABLE
+            | MODEL_ID_DETERMINISTIC
+    ) || (model_id.starts_with(NEURAL_E5_MODEL_ID_PREFIX)
+        && model_id.len() > NEURAL_E5_MODEL_ID_PREFIX.len()
+        && model_id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.')))
+}
+
+/// Returns `true` iff `model_id` represents a genuine 12-layer neural `multilingual-e5-small`
+/// runtime (`candle-f16`, `ort-qint8`, `tract-qint8`) capable of powering passive U-Gate (`ADR-0008`).
+#[inline]
+pub fn is_neural_e5_model_id(model_id: &str) -> bool {
+    matches!(
+        model_id,
+        MODEL_ID_CANDLE_F16 | MODEL_ID_ORT_QINT8 | MODEL_ID_TRACT_QINT8
+    )
+}
+
+/// Return [`PASSIVE_UGATE_DISABLED_NOTICE`] whenever `model_id` is non-neural (`ADR-0008:63`).
+#[inline]
+pub fn passive_ugate_notice_for_model_id(model_id: &str) -> Option<&'static str> {
+    (!is_neural_e5_model_id(model_id)).then_some(PASSIVE_UGATE_DISABLED_NOTICE)
+}
+
 /// Transparent runtime classification of the active `Embedder` implementation (`H14`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

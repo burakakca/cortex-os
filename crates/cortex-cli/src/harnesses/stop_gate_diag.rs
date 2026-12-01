@@ -3,10 +3,14 @@
 #![forbid(unsafe_code)]
 
 use crate::grants::verify_private_dir_strict;
-use crate::harnesses::guard_core::{
-    is_protected_governance_path, resolve_effective_cortex_home_with_override,
+use crate::harnesses::guard_core::resolve_effective_cortex_home_with_override;
+use crate::harnesses::path_policy::PathContext;
+use crate::harnesses::stop_policy::{
+    is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_with_policy,
+    load_stop_policy_for_baseline,
 };
 use crate::ipc::current_euid;
+use cortex_core::RepoPathPolicy;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::collections::BTreeMap;
@@ -55,54 +59,10 @@ pub fn strip_cortex_merge_sidecar_suffix(rel: &str) -> Option<&str> {
     }
 }
 
-fn is_protected_governance_rel_path(rel: &str) -> bool {
-    let norm = rel.replace('\\', "/");
-    let segs: Vec<&str> = norm
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .collect();
-    if segs.is_empty() {
-        return false;
-    }
-    cortex_core::governance_paths::is_protected_rel_segments(&segs)
-}
-
 /// Return `true` iff `rel` is a protected governance path OR an ASCII case-insensitive
 /// `*.cortex-merge` sidecar whose stripped base path is protected (`ADR-0010`).
 pub fn is_stop_protected_or_merge_sidecar(rel: &str) -> bool {
-    if is_protected_governance_rel_path(rel) {
-        return true;
-    }
-    let mut cur = rel;
-    while let Some(stripped) = strip_cortex_merge_sidecar_suffix(cur) {
-        if is_protected_governance_rel_path(stripped) {
-            return true;
-        }
-        cur = stripped;
-    }
-    false
-}
-
-/// Workspace-aware counterpart of [`is_stop_protected_or_merge_sidecar`] preserving symlink and
-/// canonical-path inspection via [`is_protected_governance_path`].
-pub(crate) fn is_stop_protected_or_merge_sidecar_in_ws(
-    rel: &str,
-    workspace_root: &Path,
-    home_dir_opt: Option<&Path>,
-) -> bool {
-    if is_protected_governance_path(rel, workspace_root, home_dir_opt)
-        || is_stop_protected_or_merge_sidecar(rel)
-    {
-        return true;
-    }
-    let mut cur = rel;
-    while let Some(stripped) = strip_cortex_merge_sidecar_suffix(cur) {
-        if is_protected_governance_path(stripped, workspace_root, home_dir_opt) {
-            return true;
-        }
-        cur = stripped;
-    }
-    false
+    is_stop_protected_or_merge_sidecar_with_policy(rel, &RepoPathPolicy::empty())
 }
 
 /// Return `true` iff a Stop-gate diagnostic entry represents a `[POLICY_TAMPER_DETECTED]` hit.
@@ -288,22 +248,6 @@ pub(crate) struct StopIgnoredBaseline {
     files: BTreeMap<String, StopIgnoredFileEntry>,
 }
 
-pub(crate) fn is_step2_ignored_protected_candidate(
-    rel: &str,
-    workspace_root: &Path,
-    home_dir_opt: Option<&Path>,
-) -> bool {
-    let low = rel.to_ascii_lowercase();
-    let first_seg = low.split('/').next().unwrap_or("");
-    let fname = low.rsplit('/').next().unwrap_or(&low);
-    if first_seg == "target" || fname == ".ds_store" {
-        return false;
-    }
-    fname == ".env"
-        || (fname.starts_with(".env.") && !cortex_core::is_env_template_filename(fname))
-        || is_stop_protected_or_merge_sidecar_in_ws(rel, workspace_root, home_dir_opt)
-}
-
 fn fingerprint_regular_file_nofollow(full_path: &Path) -> Option<StopIgnoredFileEntry> {
     let meta = fs::symlink_metadata(full_path).ok()?;
     if meta.file_type().is_symlink() || !meta.file_type().is_file() {
@@ -451,6 +395,10 @@ fn record_stop_ignored_baseline_if_absent_inner(
     if !ignored_out.status.success() {
         return;
     }
+    let Some(policy) = load_stop_policy_for_baseline(workspace_root) else {
+        return;
+    };
+    let path_ctx = PathContext::new_with_policy(workspace_root, home_dir_opt, policy);
 
     let mut files = BTreeMap::new();
     for raw in ignored_out.stdout.split(|&b| b == 0) {
@@ -464,8 +412,7 @@ fn record_stop_ignored_baseline_if_absent_inner(
             continue;
         }
         let rel = s.trim_end_matches('/');
-        if rel.is_empty() || !is_step2_ignored_protected_candidate(rel, workspace_root, home_dir_opt)
-        {
+        if rel.is_empty() || !is_step2_ignored_protected_candidate_ctx(rel, &path_ctx) {
             continue;
         }
         if let Some(fp) = fingerprint_regular_file_nofollow(&workspace_root.join(rel)) {

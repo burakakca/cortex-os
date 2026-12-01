@@ -15,8 +15,9 @@
 //!     `--force`, `-f`, `--hard`, `--amend`, `reset`, `clean`, `push`, `remote`, `config`,
 //!     `submodule`, `filter-branch`, `filter-repo`, `hook`, `branch -D`/`-M`/`-C`, `stash clear`,
 //!     and any unrecognized/custom git alias subcommands.
-//! - Bounded local write subcommands (`add`, `commit`, mutating `branch`, mutating `stash`) require
-//!   an active non-permanent `GitLocalWrite` grant covering EVERY required [`GitLocalAction`].
+//! - Bounded local write subcommands (`add`, `commit`, mutating `branch`, flag-free
+//!   `switch -c` / `--create`, mutating `stash`) require an active non-permanent `GitLocalWrite`
+//!   grant covering EVERY required [`GitLocalAction`] (`ADR-0002`, `ADR-0011 §4`).
 
 #![forbid(unsafe_code)]
 
@@ -26,22 +27,24 @@ use super::cmd_classifier::{
     is_bypass_interpreter, is_sed_cmd, summarize_commands,
 };
 use super::deobfuscate::{
-    collapse_script_string_concats, deobfuscate_variants, expand_ifs_splits, expand_known_vars,
-    glob_matches_git, is_exec_env_var,
+    deobfuscate_variants, expand_ifs_splits, expand_known_vars, glob_matches_git, is_exec_env_var,
+};
+use super::git_local_inline::{
+    evaluate_git_switch_subcommand, is_safe_git_dash_c_dir, scan_inline_script_for_git,
 };
 use super::governance_bypass::{outer_cmd_subst_span, resolve_simple_echo_subst_word};
 use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
-use super::shell_quotes::{extract_unquoted_heredoc_substs, is_long_abbrev, scan_command_subtokens};
+use super::shell_quotes::{extract_unquoted_heredoc_substs, is_long_abbrev};
 use super::wrappers::{
     collect_combined_emitter_streams, decode_printf_escapes, heredoc_is_executed_or_written,
     unwrap_command_wrappers,
 };
-use crate::harnesses::path_namei::{normalize_lexical_abs, resolve_kernel_abs_preserving_tail};
 use crate::harnesses::path_policy::PathContext;
-use cortex_core::grants::{GitLocalAction, eq_path_ci, strip_path_prefix_ci};
+use cortex_core::grants::GitLocalAction;
 use std::collections::HashMap;
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+pub use super::git_local_inline::is_safe_git_switch_branch_name;
 
 /// Phase 1 unconditional denial produced by [`evaluate_git_local_write_command`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -61,7 +64,12 @@ pub struct GitLocalEvalOutcome {
 }
 
 impl GitLocalEvalOutcome {
-    fn set_block(&mut self, rule_id: &'static str, token: impl Into<String>, reason: impl Into<String>) {
+    pub(super) fn set_block(
+        &mut self,
+        rule_id: &'static str,
+        token: impl Into<String>,
+        reason: impl Into<String>,
+    ) {
         if self.blocked.is_none() {
             self.blocked = Some(GitLocalBlock {
                 rule_id,
@@ -71,7 +79,7 @@ impl GitLocalEvalOutcome {
         }
     }
 
-    fn push_action(&mut self, action: GitLocalAction) {
+    pub(super) fn push_action(&mut self, action: GitLocalAction) {
         if !self.required_actions.contains(&action) {
             self.required_actions.push(action);
         }
@@ -115,56 +123,7 @@ fn check_env_assignment_token(tok: &str, out: &mut GitLocalEvalOutcome) {
     }
 }
 
-/// Verify that a `git -C <dir>` directory resolves strictly inside `ctx.ws_root` without
-/// symlinks, `~`, `$`, or `..` escape (`TM-15`).
-fn is_safe_git_dash_c_dir(raw_dir: &str, ctx: &PathContext<'_>) -> bool {
-    let trimmed = raw_dir.trim();
-    if trimmed.is_empty()
-        || trimmed.contains(['$', '`', '~', '\0', '\n', '\r'])
-        || trimmed.split(['/', '\\']).any(|s| s == "..")
-    {
-        return false;
-    }
-    if matches!(trimmed, "." | "./") {
-        return true;
-    }
-    let ws_canon = fs::canonicalize(ctx.ws_root)
-        .map(|p| normalize_lexical_abs(&p.to_string_lossy().replace('\\', "/")))
-        .unwrap_or_else(|_| {
-            normalize_lexical_abs(&ctx.ws_root.to_string_lossy().replace('\\', "/"))
-        });
-
-    let norm = trimmed.replace('\\', "/");
-    let candidate_abs = if norm.starts_with('/') {
-        normalize_lexical_abs(&norm)
-    } else {
-        normalize_lexical_abs(&format!("{ws_canon}/{}", norm.trim_start_matches("./")))
-    };
-
-    // Reject any symlink component on the path (except macOS /tmp /var /etc OS mounts).
-    let mut cur = PathBuf::from("/");
-    for part in candidate_abs.split('/').filter(|s| !s.is_empty() && *s != ".") {
-        cur.push(part);
-        if let Ok(meta) = fs::symlink_metadata(&cur)
-            && meta.file_type().is_symlink()
-        {
-            #[cfg(target_os = "macos")]
-            let is_macos_mount = matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"));
-            #[cfg(not(target_os = "macos"))]
-            let is_macos_mount = false;
-            if !is_macos_mount {
-                return false;
-            }
-        }
-    }
-
-    let Some(resolved) = resolve_kernel_abs_preserving_tail(&candidate_abs) else {
-        return false;
-    };
-    eq_path_ci(&resolved, &ws_canon) || strip_path_prefix_ci(&resolved, &ws_canon).is_some()
-}
-
-fn is_pure_read_only_git_subcmd(sub: &str) -> bool {
+pub(super) fn is_pure_read_only_git_subcmd(sub: &str) -> bool {
     matches!(
         sub,
         "status"
@@ -239,19 +198,18 @@ fn is_explicitly_blocked_git_subcmd(sub: &str) -> bool {
             | "mv"
             | "merge"
             | "checkout"
-            | "switch"
             | "restore"
     )
 }
 
-fn matches_git_long_flag(tok: &str, full: &str, min_prefix: usize) -> bool {
+pub(super) fn matches_git_long_flag(tok: &str, full: &str, min_prefix: usize) -> bool {
     is_long_abbrev(tok, full, min_prefix)
         || tok
             .split_once('=')
             .is_some_and(|(lhs, _)| is_long_abbrev(lhs, full, min_prefix))
 }
 
-fn is_safe_git_read_only_global_flag(tok: &str) -> bool {
+pub(super) fn is_safe_git_read_only_global_flag(tok: &str) -> bool {
     matches!(
         tok,
         "-p" | "--paginate"
@@ -269,7 +227,7 @@ fn is_safe_git_read_only_global_flag(tok: &str) -> bool {
     )
 }
 
-fn is_blocked_read_only_git_subflag(sub: &str, tok: &str) -> bool {
+pub(super) fn is_blocked_read_only_git_subflag(sub: &str, tok: &str) -> bool {
     matches_git_long_flag(tok, "--output", 3)
         || matches_git_long_flag(tok, "--ext-diff", 4)
         || (sub == "grep"
@@ -639,6 +597,9 @@ fn evaluate_single_git_invocation(
                 out.push_action(GitLocalAction::Branch);
             }
         }
+        "switch" => {
+            evaluate_git_switch_subcommand(sub_args, out);
+        }
         "stash" => {
             let mut saw_dd = false;
             let mut expect_msg = false;
@@ -732,99 +693,6 @@ fn evaluate_single_git_invocation(
 }
 
 use super::{merge_shadowed, record_var_assign};
-
-fn scan_inline_script_for_git(code: &str, ctx: &PathContext<'_>, out: &mut GitLocalEvalOutcome) {
-    if out.blocked.is_some() {
-        return;
-    }
-    let collapsed = collapse_script_string_concats(code);
-    for text in std::iter::once(code).chain(collapsed.as_deref()) {
-        let subtokens = scan_command_subtokens(text);
-        for idx in 0..subtokens.len() {
-            let (ref tok, _) = subtokens[idx];
-            if let Some((k, _)) = tok.split_once('=')
-                && is_forbidden_git_env_var(k)
-            {
-                out.set_block("guard.git.unsafe-env", k, format!("inline script sets forbidden git env override `{k}` (TM-15)"));
-                return;
-            }
-            if is_forbidden_git_env_var(tok) {
-                out.set_block("guard.git.unsafe-env", tok.clone(), format!("inline script references forbidden git env override `{tok}` (TM-15)"));
-                return;
-            }
-            if cmd_base_lower(tok) != "git" {
-                continue;
-            }
-            let mut saw_unsafe_global = false;
-            let mut expect_c_dir = false;
-            let mut sub_opt: Option<String> = None;
-            let mut sub_tail: Vec<&str> = Vec::new();
-            for (next_tok, next_is_cmd) in subtokens[idx + 1..].iter().take(24) {
-                if *next_is_cmd && sub_opt.is_some() {
-                    break;
-                }
-                if expect_c_dir {
-                    expect_c_dir = false;
-                    if !is_safe_git_dash_c_dir(next_tok, ctx) {
-                        saw_unsafe_global = true;
-                        break;
-                    }
-                    continue;
-                }
-                if sub_opt.is_none() {
-                    if next_tok == "-C" {
-                        expect_c_dir = true;
-                        continue;
-                    }
-                    if let Some(inline_dir) = next_tok.strip_prefix("-C") && !inline_dir.is_empty() {
-                        if !is_safe_git_dash_c_dir(inline_dir, ctx) {
-                            saw_unsafe_global = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    if next_tok == "-c"
-                        || (next_tok.starts_with("-c") && next_tok.len() > 2)
-                        || matches_git_long_flag(next_tok, "--config-env", 3)
-                        || matches_git_long_flag(next_tok, "--exec-path", 3)
-                        || matches_git_long_flag(next_tok, "--git-dir", 3)
-                        || matches_git_long_flag(next_tok, "--work-tree", 3)
-                        || matches_git_long_flag(next_tok, "--bare", 3)
-                        || matches_git_long_flag(next_tok, "--namespace", 3)
-                        || matches_git_long_flag(next_tok, "--super-prefix", 3)
-                    {
-                        saw_unsafe_global = true;
-                        break;
-                    }
-                    if next_tok.starts_with('-') {
-                        if !is_safe_git_read_only_global_flag(next_tok) {
-                            saw_unsafe_global = true;
-                            break;
-                        }
-                        continue;
-                    }
-                    sub_opt = Some(next_tok.to_ascii_lowercase());
-                } else {
-                    sub_tail.push(next_tok.as_str());
-                }
-            }
-            if saw_unsafe_global || expect_c_dir {
-                out.set_block("guard.git.inline-script", "git <unsafe-global-flag>", "inline script invokes git with blocked global configuration/path flags (TM-15)");
-                return;
-            }
-            if let Some(sub) = sub_opt {
-                if !is_pure_read_only_git_subcmd(&sub) {
-                    out.set_block("guard.git.inline-script", format!("git {sub}"), format!("inline script invokes non-read-only git subcommand `git {sub}` (TM-15)"));
-                    return;
-                }
-                if let Some(&bad_flag) = sub_tail.iter().find(|t| is_blocked_read_only_git_subflag(&sub, t)) {
-                    out.set_block("guard.git.inline-script", format!("git {sub} {bad_flag}"), format!("inline script invokes blocked git flag `{bad_flag}` (TM-15)"));
-                    return;
-                }
-            }
-        }
-    }
-}
 
 fn is_git_cmd_word(word: &ShellWord, vars: &HashMap<String, String>) -> bool {
     if cmd_base_lower(&word.assembled) == "git" {

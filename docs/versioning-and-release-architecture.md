@@ -42,7 +42,7 @@ flowchart TD
     end
 
     subgraph L4["Layer 4: Optional Manual Release Tooling (release-plz.toml & release.toml)"]
-        SEMCHK["cargo-semver-checks (cortex-sys / cortex-core / cortex-admin)"]
+        SEMCHK["Internal Crates publish=false / semver_check=false (ADR-0011: CLI & Wire SemVer)"]
         RELPR["Optional Manual release-plz / cargo-release (unwired from .github/workflows/release.yml)"]
     end
 
@@ -136,5 +136,5 @@ Root [`cliff.toml`](../cliff.toml) (100% English per `P12`; invoked manually via
 > [!NOTE]
 > Neither [`release-plz.toml`](../release-plz.toml) nor [`release.toml`](../release.toml) is wired into `.github/workflows/release.yml` (which builds and publishes artifacts from tagged releases created by `mise run release-prep`). Both files are kept aligned with the 4-crate workspace strictly for optional manual `release-plz` or `cargo-release` invocations.
 
-- **[`release-plz.toml`](../release-plz.toml):** Locks `cortex-sys`, `cortex-core`, `cortex-admin`, and `cortex-cli` in `version_group = "cortex-os"` with `semver_check = true` on library crates (`cortex-sys`, `cortex-core`, `cortex-admin`), `semver_check = false` on binary crate `cortex-cli`, `changelog_config = "cliff.toml"`, and `git_tag_name = "v{{ version }}"`.
+- **[`release-plz.toml`](../release-plz.toml):** Locks `cortex-sys`, `cortex-core`, `cortex-admin`, and `cortex-cli` in `version_group = "cortex-os"` with `publish = false` on the three internal workspace library crates (`crates/cortex-{sys,core,admin}/Cargo.toml`) and `semver_check = false` workspace-wide (`ADR-0011`), documenting that SemVer stability guarantees apply strictly to the distributed `cortex` CLI binary and on-disk/wire contracts (`policy.lock.json`, SQLite schema, SARIF, MCP/JSON-RPC, exit codes) rather than unpublished internal Rust crate structs. Uses `changelog_config = "cliff.toml"` and `git_tag_name = "v{{ version }}"`.
 - **[`release.toml`](../release.toml):** Mirrors `shared-version = true`, `tag-name = "v{{version}}"`, `publish = false`, `push = false`, and `allow-branch = ["main"]` for optional manual `cargo release` workflows.

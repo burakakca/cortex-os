@@ -141,6 +141,12 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
         json: args.json,
         heavy_inits: heavy_gate.init_call_count(),
     });
+    for warn in &report.policy_warnings {
+        eprintln!("WARNING: {warn}");
+    }
+    for audit_path in &report.custom_tier2a_audit_paths {
+        eprintln!("AUDIT [CORTEX-CUSTOM-TIER2A-AUDIT]: custom Tier-2A protected path modified: {audit_path}");
+    }
     for warn in &report.provisional_quarantine_warnings {
         eprintln!("WARNING: {warn}");
     }
@@ -189,13 +195,20 @@ pub(crate) fn classify_runtime_artifact_exit_code(
 }
 
 pub fn run_eval_cli(args: EvalArgs) -> ExitCode {
+    let mode = match crate::neural_embed::resolve_embedder_selection_mode(args.embedder) {
+        Ok(m) => m,
+        Err(e) => {
+            eprintln!("cortex eval error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
     let pr_opt = (args.pr_corpus.exists() || fs::symlink_metadata(&args.pr_corpus).is_ok())
         .then_some(args.pr_corpus.as_path());
     match run_full_evaluation_with_embedder_mode(
         &args.ugate_corpus,
         &args.recall_corpus,
         pr_opt,
-        args.embedder,
+        mode,
     ) {
         Ok(report) => {
             if args.json {

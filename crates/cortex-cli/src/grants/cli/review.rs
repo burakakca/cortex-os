@@ -10,7 +10,7 @@ use crate::commands::common::{read_nofollow_utf8_with_tamper_code, resolve_home_
 use crate::commands::governance::ensure_registry_has_active_maintainers;
 use crate::exit_codes::CanonicalExitCode;
 use crate::grants::consume::{
-    canonical_workspace_root_str, classify_target_for_workspace, collect_home_roots,
+    canonical_workspace_root_str, classify_target_for_workspace_with_policy, collect_home_roots,
 };
 use crate::grants::store::{
     acquire_grants_lock, load_or_create_grants_key, load_verified_workspace_grants,
@@ -508,11 +508,20 @@ pub(super) fn run_grant_review(opts: ReviewGrantOptions<'_>) -> ExitCode {
     {
         let home_opt = resolve_home_dir_opt();
         let cortex_home_opt = ctx.grants_dir.parent();
-        let classified = match classify_target_for_workspace(
+        let policy = match cortex_core::policy_ratchet::load_verified_repo_path_policy_fast(&ctx.ws)
+        {
+            Ok(p) => p,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        };
+        let classified = match classify_target_for_workspace_with_policy(
             canonical_path,
             &ctx.ws,
             home_opt.as_deref(),
             cortex_home_opt,
+            &policy,
         ) {
             Ok(c) => c,
             Err(msg) => {

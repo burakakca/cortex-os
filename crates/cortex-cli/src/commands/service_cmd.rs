@@ -7,6 +7,11 @@
 #![forbid(unsafe_code)]
 
 use super::common::{resolve_cortex_home_dir, resolve_home_dir_opt};
+use super::service_lifecycle::{
+    is_socket_listening, restart_installed_service_verified, start_installed_service_verified,
+    stop_installed_service_verified, verify_service_units_regular,
+};
+pub use super::service_lifecycle::try_graceful_uds_shutdown;
 use crate::cli::{ServiceArgs, ServiceSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::io_safe::{ensure_real_dir, write_regular_nofollow};
@@ -15,17 +20,12 @@ use crate::tty_challenge::verify_human_tty_presence_for_db;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::os::unix::fs::FileTypeExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
-use std::time::{Duration, Instant};
 
 pub const MACOS_LAUNCHD_LABEL: &str = "com.cortex.serve";
 pub const LINUX_SYSTEMD_SOCKET_NAME: &str = "cortex-serve.socket";
 pub const LINUX_SYSTEMD_SERVICE_NAME: &str = "cortex-serve.service";
-const SERVICE_SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(2);
-const SERVICE_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
-const GRACEFUL_UDS_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -276,72 +276,145 @@ pub fn inspect_service_status(
     }
 }
 
-fn is_socket_listening(socket_path: &Path) -> bool {
-    fs::symlink_metadata(socket_path).is_ok_and(|m| !m.file_type().is_symlink())
-        && UnixStream::connect(socket_path).is_ok()
+const MAX_SERVICE_UNIT_BYTES: usize = 64 * 1024;
+
+fn xml_unescape_basic(raw: &str) -> String {
+    raw.replace("&lt;", "<")
+        .replace("&gt;", ">")
+        .replace("&quot;", "\"")
+        .replace("&apos;", "'")
+        .replace("&amp;", "&")
 }
 
-fn poll_socket_listening_until(
-    socket_path: &Path,
-    expected_listening: bool,
-    timeout: Duration,
-    interval: Duration,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        let listening = is_socket_listening(socket_path);
-        if listening == expected_listening || Instant::now() >= deadline {
-            return listening;
+/// Extract the binary path (first `<string>`) from `<key>ProgramArguments</key><array>...</array>`.
+pub fn parse_macos_plist_program_bin(xml: &str) -> Option<PathBuf> {
+    let after_key = xml.split_once("<key>ProgramArguments</key>")?.1;
+    let after_array = after_key.split_once("<array>")?.1;
+    let array_body = after_array.split_once("</array>")?.0;
+    let after_str = array_body.split_once("<string>")?.1;
+    let raw = xml_unescape_basic(after_str.split_once("</string>")?.0.trim());
+    let trimmed = raw.trim();
+    (!trimmed.is_empty()).then(|| PathBuf::from(trimmed))
+}
+
+/// Extract the executable token from `ExecStart=` in a Linux `systemd --user` `.service` unit.
+pub fn parse_systemd_exec_start_bin(unit: &str) -> Option<PathBuf> {
+    let mut found: Option<PathBuf> = None;
+    for raw_line in unit.lines() {
+        let trimmed = raw_line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with(';') {
+            continue;
         }
-        std::thread::sleep(interval);
+        let Some(after_eq) = trimmed
+            .strip_prefix("ExecStart")
+            .and_then(|s| s.trim_start().strip_prefix('='))
+        else {
+            continue;
+        };
+        let value = after_eq.trim_start();
+        if value.is_empty() {
+            continue;
+        }
+        let mut cmd = value;
+        while let Some(next) = cmd
+            .strip_prefix('-')
+            .or_else(|| cmd.strip_prefix('@'))
+            .or_else(|| cmd.strip_prefix('+'))
+            .or_else(|| cmd.strip_prefix('!'))
+            .or_else(|| cmd.strip_prefix(':'))
+        {
+            cmd = next;
+        }
+        let bin = if let Some(quoted) = cmd.strip_prefix('"') {
+            let (mut out, mut chars, mut closed) = (String::new(), quoted.chars(), false);
+            while let Some(c) = chars.next() {
+                if c == '\\' {
+                    if let Some(esc) = chars.next() {
+                        out.push(esc);
+                    }
+                } else if c == '"' {
+                    closed = true;
+                    break;
+                } else {
+                    out.push(c);
+                }
+            }
+            if !closed {
+                return None;
+            }
+            out
+        } else if let Some(quoted) = cmd.strip_prefix('\'') {
+            quoted[..quoted.find('\'')?].to_string()
+        } else {
+            cmd.split_whitespace().next().unwrap_or("").to_string()
+        };
+        if !bin.is_empty() {
+            found = Some(PathBuf::from(bin));
+        }
     }
+    found
 }
 
-/// Attempt a graceful `0600` UDS `IpcRequest::Shutdown` before OS service stop (`DC-4`) so a
-/// running `cortex serve` daemon flushes its SQLite WAL checkpoint, `CXSNAP34` snapshot, and
-/// `events.jsonl` queue cleanly prior to `launchctl bootout` / `systemctl --user stop`.
-///
-/// Returns `Ok(true)` if the daemon accepted `Shutdown`, `Ok(false)` if the socket was not
-/// listening, or `Err(reason)` when UDS authentication/RPC could not complete (callers fall
-/// through to OS service teardown).
-pub fn try_graceful_uds_shutdown(
-    socket_path: &Path,
-    workspace_dir: Option<&Path>,
-) -> Result<bool, String> {
-    if !is_socket_listening(socket_path) {
-        return Ok(false);
+/// Inspect the installed service unit (`O_NOFOLLOW`, bounded `<= 64 KiB`) and parse its binary path.
+pub fn inspect_installed_service_bin(
+    platform: ServicePlatform,
+    unit_paths: &[PathBuf],
+) -> Result<Option<PathBuf>, String> {
+    verify_service_units_regular(unit_paths)?;
+    let target = match platform {
+        ServicePlatform::MacOsLaunchd => unit_paths.first(),
+        ServicePlatform::LinuxSystemd => unit_paths
+            .iter()
+            .find(|p| {
+                p.file_name().and_then(|n| n.to_str()) == Some(LINUX_SYSTEMD_SERVICE_NAME)
+                    || p.extension().and_then(|e| e.to_str()) == Some("service")
+            })
+            .or_else(|| unit_paths.last()),
+    };
+    let Some(unit_path) = target else {
+        return Ok(None);
+    };
+    let meta = match fs::symlink_metadata(unit_path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => {
+            return Err(format!(
+                "failed stating service unit `{}`: {e}",
+                unit_path.display()
+            ));
+        }
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: refusing non-regular service unit path `{}`",
+            unit_path.display()
+        ));
     }
-    let ws = match workspace_dir {
-        Some(w) => w.to_path_buf(),
-        None => std::env::current_dir()
-            .map_err(|e| format!("failed resolving current workspace for UDS shutdown: {e}"))?,
-    };
-    let rt = crate::runtime_init::build_tokio_runtime(1)
-        .map_err(|e| format!("failed creating tokio runtime for UDS shutdown: {e}"))?;
-    let opts = crate::ipc::ClientConnectOptions {
-        socket_path: socket_path.to_path_buf(),
-        workspace_dir: ws,
-        requested_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
-        local_endpoint_verified: false,
-        origin_trace_id: None,
-        timeout: SERVICE_SOCKET_POLL_TIMEOUT,
-    };
-    rt.block_on(async move {
-        let mut client = crate::ipc::IpcClient::connect(&opts)
-            .await
-            .map_err(|e| format!("UDS shutdown connect failed: {e}"))?;
-        client
-            .request_shutdown()
-            .await
-            .map_err(|e| format!("UDS shutdown RPC failed: {e}"))
-    })?;
-    let _ = poll_socket_listening_until(
-        socket_path,
-        false,
-        GRACEFUL_UDS_SHUTDOWN_WAIT,
-        SERVICE_SOCKET_POLL_INTERVAL,
-    );
-    Ok(true)
+    if meta.len() > MAX_SERVICE_UNIT_BYTES as u64 {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: service unit `{}` exceeds {MAX_SERVICE_UNIT_BYTES}-byte limit",
+            unit_path.display()
+        ));
+    }
+    let content = cortex_core::fs_safe::read_to_string_nofollow(unit_path, MAX_SERVICE_UNIT_BYTES)
+        .map_err(|e| {
+            format!(
+                "failed reading service unit `{}` via O_NOFOLLOW: {e}",
+                unit_path.display()
+            )
+        })?;
+    Ok(match platform {
+        ServicePlatform::MacOsLaunchd => parse_macos_plist_program_bin(&content),
+        ServicePlatform::LinuxSystemd => parse_systemd_exec_start_bin(&content),
+    })
+}
+
+/// Compare an installed unit binary path against the currently running `cortex` executable path.
+pub fn service_unit_bin_differs_from_current(installed_bin: &Path, current_bin: &Path) -> bool {
+    let canon_installed =
+        fs::canonicalize(installed_bin).unwrap_or_else(|_| installed_bin.to_path_buf());
+    let canon_current = fs::canonicalize(current_bin).unwrap_or_else(|_| current_bin.to_path_buf());
+    canon_installed != canon_current
 }
 
 /// Build the exact OS service manager command sequence for `start|stop|restart` without executing.
@@ -422,138 +495,6 @@ pub fn plan_service_lifecycle(
     }
 }
 
-fn is_launchd_service_loaded(domain_service: &str) -> bool {
-    Command::new("launchctl")
-        .args(["print", domain_service])
-        .output()
-        .is_ok_and(|o| o.status.success())
-}
-
-fn wait_launchd_service_unloaded(
-    domain_service: &str,
-    timeout: Duration,
-    interval: Duration,
-) -> bool {
-    let deadline = Instant::now() + timeout;
-    loop {
-        if !is_launchd_service_loaded(domain_service) {
-            return true;
-        }
-        if Instant::now() >= deadline {
-            return false;
-        }
-        std::thread::sleep(interval);
-    }
-}
-
-fn launchd_bootout_clean(
-    domain: &str,
-    domain_service: &str,
-    plist: &Path,
-) -> Result<String, String> {
-    let out = Command::new("launchctl")
-        .arg("bootout")
-        .arg(domain)
-        .arg(plist)
-        .output()
-        .map_err(|e| format!("failed invoking `launchctl bootout`: {e}"))?;
-    if out.status.success() {
-        let _ = wait_launchd_service_unloaded(
-            domain_service,
-            SERVICE_SOCKET_POLL_TIMEOUT,
-            SERVICE_SOCKET_POLL_INTERVAL,
-        );
-        return Ok("launchd service stopped (bootout)".to_string());
-    }
-    if !is_launchd_service_loaded(domain_service) {
-        return Ok("launchd service already unloaded".to_string());
-    }
-    let fallback = Command::new("launchctl")
-        .args(["bootout", domain_service])
-        .output()
-        .map_err(|e| format!("failed invoking fallback `launchctl bootout {domain_service}`: {e}"))?;
-    if fallback.status.success()
-        || wait_launchd_service_unloaded(
-            domain_service,
-            SERVICE_SOCKET_POLL_TIMEOUT,
-            SERVICE_SOCKET_POLL_INTERVAL,
-        )
-    {
-        return Ok("launchd service stopped (bootout)".to_string());
-    }
-    let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-    let fb_stderr = String::from_utf8_lossy(&fallback.stderr).trim().to_string();
-    Err(format!(
-        "`launchctl bootout {domain} {}` failed ({stderr}; fallback: {fb_stderr})",
-        plist.display()
-    ))
-}
-
-fn launchd_bootstrap_or_kickstart(
-    domain: &str,
-    domain_service: &str,
-    plist: &Path,
-    socket_path: &Path,
-) -> Result<String, String> {
-    if is_launchd_service_loaded(domain_service) {
-        let out = Command::new("launchctl")
-            .args(["kickstart", "-k", domain_service])
-            .output()
-            .map_err(|e| format!("failed invoking `launchctl kickstart -k`: {e}"))?;
-        if out.status.success() {
-            return Ok("launchd service started (kickstart -k)".to_string());
-        }
-        return Err(format!(
-            "`launchctl kickstart -k {domain_service}` failed ({})",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-
-    if !is_socket_listening(socket_path)
-        && fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_socket())
-    {
-        let _ = fs::remove_file(socket_path);
-    }
-
-    let mut boot = Command::new("launchctl")
-        .arg("bootstrap")
-        .arg(domain)
-        .arg(plist)
-        .output()
-        .map_err(|e| format!("failed invoking `launchctl bootstrap`: {e}"))?;
-    if !boot.status.success() {
-        if is_launchd_service_loaded(domain_service) {
-            let ks = Command::new("launchctl")
-                .args(["kickstart", "-k", domain_service])
-                .output()
-                .map_err(|e| format!("failed invoking `launchctl kickstart -k`: {e}"))?;
-            if ks.status.success() {
-                return Ok("launchd service started (kickstart -k)".to_string());
-            }
-            return Err(format!(
-                "`launchctl kickstart -k {domain_service}` failed ({})",
-                String::from_utf8_lossy(&ks.stderr).trim()
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(250));
-        boot = Command::new("launchctl")
-            .arg("bootstrap")
-            .arg(domain)
-            .arg(plist)
-            .output()
-            .map_err(|e| format!("failed invoking `launchctl bootstrap`: {e}"))?;
-    }
-    if boot.status.success() {
-        Ok("launchd service started (bootstrap)".to_string())
-    } else {
-        Err(format!(
-            "`launchctl bootstrap {domain} {}` failed ({})",
-            plist.display(),
-            String::from_utf8_lossy(&boot.stderr).trim()
-        ))
-    }
-}
-
 fn run_service_lifecycle_action(
     action: ServiceLifecycleAction,
     dry_run: bool,
@@ -607,16 +548,9 @@ fn run_service_lifecycle_action(
     }
 
     let status = inspect_service_status(platform, home_dir, &cortex_home, &socket_path);
-    for p in &status.unit_paths {
-        if let Ok(meta) = fs::symlink_metadata(p)
-            && (meta.file_type().is_symlink() || !meta.is_file())
-        {
-            eprintln!(
-                "POLICY_TAMPER_DETECTED: refusing non-regular service unit path `{}`",
-                p.display()
-            );
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
+    if let Err(msg) = verify_service_units_regular(&status.unit_paths) {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
     if !status.installed {
         let missing: Vec<String> = status
@@ -633,116 +567,25 @@ fn run_service_lifecycle_action(
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
-    if matches!(
-        action,
-        ServiceLifecycleAction::Start | ServiceLifecycleAction::Restart
-    ) && let Err(e) = ensure_real_dir(&cortex_home.join("run"))
-    {
-        eprintln!(
-            "cortex service {} failed creating run dir: {e}",
-            action.as_str()
-        );
-        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-    }
-
-    let graceful_uds_shutdown = matches!(
-        action,
-        ServiceLifecycleAction::Stop | ServiceLifecycleAction::Restart
-    ) && try_graceful_uds_shutdown(&socket_path, None).unwrap_or(false);
-
-    let exec_result: Result<(String, bool), String> = match platform {
-        ServicePlatform::MacOsLaunchd => {
-            let domain = format!("gui/{uid}");
-            let domain_service = format!("gui/{uid}/{MACOS_LAUNCHD_LABEL}");
-            let plist = &status.unit_paths[0];
-            match action {
-                ServiceLifecycleAction::Stop => {
-                    launchd_bootout_clean(&domain, &domain_service, plist).map(|detail| {
-                        let listening = poll_socket_listening_until(
-                            &socket_path,
-                            false,
-                            SERVICE_SOCKET_POLL_TIMEOUT,
-                            SERVICE_SOCKET_POLL_INTERVAL,
-                        );
-                        let summary = if graceful_uds_shutdown {
-                            format!("graceful UDS shutdown + {detail}")
-                        } else {
-                            detail
-                        };
-                        (summary, listening)
-                    })
-                }
-                ServiceLifecycleAction::Start => {
-                    launchd_bootstrap_or_kickstart(&domain, &domain_service, plist, &socket_path)
-                        .map(|detail| {
-                            let listening = poll_socket_listening_until(
-                                &socket_path,
-                                true,
-                                SERVICE_SOCKET_POLL_TIMEOUT,
-                                SERVICE_SOCKET_POLL_INTERVAL,
-                            );
-                            (detail, listening)
-                        })
-                }
-                ServiceLifecycleAction::Restart => {
-                    let _ = launchd_bootout_clean(&domain, &domain_service, plist);
-                    let _ = poll_socket_listening_until(
-                        &socket_path,
-                        false,
-                        SERVICE_SOCKET_POLL_TIMEOUT,
-                        SERVICE_SOCKET_POLL_INTERVAL,
-                    );
-                    launchd_bootstrap_or_kickstart(&domain, &domain_service, plist, &socket_path)
-                        .map(|start_detail| {
-                            let listening = poll_socket_listening_until(
-                                &socket_path,
-                                true,
-                                SERVICE_SOCKET_POLL_TIMEOUT,
-                                SERVICE_SOCKET_POLL_INTERVAL,
-                            );
-                            let prefix = if graceful_uds_shutdown {
-                                "graceful UDS shutdown + restarted"
-                            } else {
-                                "restarted"
-                            };
-                            (format!("{prefix} ({start_detail})"), listening)
-                        })
-                }
-            }
+    let exec_result: Result<(String, bool), String> = match action {
+        ServiceLifecycleAction::Stop => {
+            stop_installed_service_verified(platform, &status.unit_paths, &socket_path, None, uid)
         }
-        ServicePlatform::LinuxSystemd => {
-            let verb = action.as_str();
-            match Command::new("systemctl")
-                .args([
-                    "--user",
-                    verb,
-                    LINUX_SYSTEMD_SOCKET_NAME,
-                    LINUX_SYSTEMD_SERVICE_NAME,
-                ])
-                .output()
-            {
-                Ok(o) if o.status.success() => {
-                    let want_listening = action != ServiceLifecycleAction::Stop;
-                    let listening = poll_socket_listening_until(
-                        &socket_path,
-                        want_listening,
-                        SERVICE_SOCKET_POLL_TIMEOUT,
-                        SERVICE_SOCKET_POLL_INTERVAL,
-                    );
-                    let summary = if graceful_uds_shutdown {
-                        format!("graceful UDS shutdown + systemctl --user {verb} completed")
-                    } else {
-                        format!("systemctl --user {verb} completed")
-                    };
-                    Ok((summary, listening))
-                }
-                Ok(o) => Err(format!(
-                    "`systemctl --user {verb} {LINUX_SYSTEMD_SOCKET_NAME} {LINUX_SYSTEMD_SERVICE_NAME}` failed ({})",
-                    String::from_utf8_lossy(&o.stderr).trim()
-                )),
-                Err(e) => Err(format!("failed invoking `systemctl --user {verb}`: {e}")),
-            }
-        }
+        ServiceLifecycleAction::Start => start_installed_service_verified(
+            platform,
+            &status.unit_paths,
+            &cortex_home,
+            &socket_path,
+            uid,
+        ),
+        ServiceLifecycleAction::Restart => restart_installed_service_verified(
+            platform,
+            &status.unit_paths,
+            &cortex_home,
+            &socket_path,
+            None,
+            uid,
+        ),
     };
 
     match exec_result {
@@ -786,7 +629,11 @@ fn run_service_lifecycle_action(
         }
         Err(err) => {
             eprintln!("cortex service {} failed: {err}", action.as_str());
-            ExitCode::from(CanonicalExitCode::IpcProtocolError)
+            if err.contains("POLICY_TAMPER_DETECTED") {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(CanonicalExitCode::IpcProtocolError)
+            }
         }
     }
 }
@@ -1125,7 +972,9 @@ pub fn run_service_cli(args: ServiceArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::commands::service_lifecycle::poll_socket_listening_until;
     use crate::harnesses::patch_shell_scan::detect_forbidden_governance_shell_bypass;
+    use std::time::Duration;
 
     #[test]
     fn lifecycle_plan_renders_macos_and_linux_commands_without_side_effects() {

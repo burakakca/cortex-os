@@ -413,7 +413,7 @@ pub fn canonical_hitl_decide_payload(
     )
 }
 
-fn sign_hitl_sshsig_in_namespace(
+pub(crate) fn sign_sshsig_in_namespace(
     privkey_path: &Path,
     namespace: &str,
     payload: &str,
@@ -499,7 +499,7 @@ pub fn sign_hitl_approval_ssh_keygen(
     privkey_path: &Path,
     payload: &str,
 ) -> Result<String, (ExitCode, String)> {
-    sign_hitl_sshsig_in_namespace(privkey_path, CORTEX_HITL_APPROVE_NAMESPACE, payload)
+    sign_sshsig_in_namespace(privkey_path, CORTEX_HITL_APPROVE_NAMESPACE, payload)
 }
 
 /// Sign a direct `cortex decide` payload under `cortex-hitl-decide-v1` via `ssh-keygen -Y sign` (`O_NOFOLLOW`).
@@ -507,7 +507,7 @@ pub fn sign_hitl_decide_ssh_keygen(
     privkey_path: &Path,
     payload: &str,
 ) -> Result<String, (ExitCode, String)> {
-    sign_hitl_sshsig_in_namespace(privkey_path, CORTEX_HITL_DECIDE_NAMESPACE, payload)
+    sign_sshsig_in_namespace(privkey_path, CORTEX_HITL_DECIDE_NAMESPACE, payload)
 }
 
 fn resolve_inline_or_file_sig(
@@ -794,7 +794,7 @@ pub(crate) fn sign_sshsig_in_namespace_for_test(
     namespace: &str,
     payload: &str,
 ) -> Result<String, (ExitCode, String)> {
-    sign_hitl_sshsig_in_namespace(privkey_path, namespace, payload)
+    sign_sshsig_in_namespace(privkey_path, namespace, payload)
 }
 
 /// Verify an armored SSHSIG over `payload` against active (non-revoked at trusted UTC `now_iso`)

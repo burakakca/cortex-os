@@ -273,10 +273,12 @@ fn adr0010_sixty_plus_path_ssot_parity_across_all_five_surfaces() {
         (".npmrc", GrantTier::Tier2SensitiveBreakGlass, true, false),
         (".pypirc", GrantTier::Tier2SensitiveBreakGlass, true, false),
         (".git-credentials", GrantTier::Tier2SensitiveBreakGlass, true, false),
-        // Tier-2A grantable root-anchored workflows
-        (".github/workflows/ci.yml", GrantTier::Tier2Grantable, true, true),
-        (".github/workflows/release.yml", GrantTier::Tier2Grantable, true, true),
-        (".GitHub/Workflows/Deploy.YML", GrantTier::Tier2Grantable, true, true),
+        // Tier-2A grantable root-anchored workflows (`ADR-0011`: bash pre-gate in
+        // `CANONICAL_CORTEX_CI_YML` narrowed to exact `cortex-ci.yml`; `is_ci_protected_tamper_path`
+        // at L317 + `cortex ci-check` enforce non-`cortex-ci.yml` workflows policy-aware).
+        (".github/workflows/ci.yml", GrantTier::Tier2Grantable, false, true),
+        (".github/workflows/release.yml", GrantTier::Tier2Grantable, false, true),
+        (".GitHub/Workflows/Deploy.YML", GrantTier::Tier2Grantable, false, true),
         // Zero-collision NormalWorkspace defaults (generic profiles/scripts/toolchains/nested workflows/env templates)
         ("profiles/models.py", GrantTier::NormalWorkspace, true, true),
         ("profiles/dev.toml", GrantTier::NormalWorkspace, true, true),

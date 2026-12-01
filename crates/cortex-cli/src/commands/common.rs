@@ -8,7 +8,7 @@ use crate::ipc::{
     current_euid, ensure_ws_cap_token_at_path, resolve_logical_workspace_namespace,
 };
 use cortex_core::ipc_auth::resolve_cortex_git_token_path;
-use cortex_core::{CortexEngine, is_ci_protected_tamper_path};
+use cortex_core::CortexEngine;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{self, Read};
@@ -281,31 +281,9 @@ pub fn validate_safe_cli_output_path(
         ))
     })?;
 
-    let raw_str = target.to_string_lossy();
-    let canon_str = canon_target.to_string_lossy();
-    if is_ci_protected_tamper_path(&raw_str)
-        || is_ci_protected_tamper_path(&canon_str)
-        || is_protected_home_output_path(&canon_target)
-    {
+    if is_protected_home_output_path(&canon_target) {
         return Err(tamper(format!(
             "POLICY_TAMPER_DETECTED: refusing protected output path `{}`",
-            target.display()
-        )));
-    }
-
-    let canon_comps: Vec<String> = canon_target
-        .components()
-        .filter_map(|c| match c {
-            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
-            _ => None,
-        })
-        .collect();
-    if canon_comps
-        .windows(2)
-        .any(|w| w[0] == ".github" && w[1] == "workflows")
-    {
-        return Err(tamper(format!(
-            "POLICY_TAMPER_DETECTED: refusing `.github/workflows` output path `{}`",
             target.display()
         )));
     }
@@ -345,16 +323,67 @@ pub fn validate_safe_cli_output_path(
         push_root(r);
     }
 
+    let mut effective_pol: Option<cortex_core::RepoPathPolicy> = None;
+    let mut matched_rel_relaxed = false;
     for root in &roots {
         if let Ok(rel) = canon_target.strip_prefix(root) {
             let rel_s = rel.to_string_lossy();
-            if !rel_s.is_empty() && is_ci_protected_tamper_path(&rel_s) {
+            if rel_s.is_empty() {
+                continue;
+            }
+            let pol = cortex_core::load_verified_repo_path_policy_fast(root).map_err(tamper)?;
+            if cortex_core::is_ci_protected_tamper_path_with_policy(&rel_s, &pol)
+                != cortex_core::CiPathClassification::Allowed
+            {
                 return Err(tamper(format!(
                     "POLICY_TAMPER_DETECTED: refusing protected workspace output path `{}`",
                     target.display()
                 )));
             }
+            let rel_segs: Vec<&str> = rel_s
+                .split(['/', '\\'])
+                .filter(|s| !s.is_empty() && *s != ".")
+                .collect();
+            if pol.is_relaxed_default_workflow(&rel_segs) {
+                matched_rel_relaxed = true;
+            }
+            effective_pol = Some(match effective_pol {
+                Some(prev) => prev.strictest_union(&pol),
+                None => pol,
+            });
         }
+    }
+    let eff_pol = effective_pol.unwrap_or_else(cortex_core::RepoPathPolicy::empty);
+
+    let raw_str = target.to_string_lossy();
+    let canon_str = canon_target.to_string_lossy();
+    if cortex_core::is_ci_protected_tamper_path_with_policy(&raw_str, &eff_pol)
+        != cortex_core::CiPathClassification::Allowed
+        || cortex_core::is_ci_protected_tamper_path_with_policy(&canon_str, &eff_pol)
+            != cortex_core::CiPathClassification::Allowed
+    {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: refusing protected output path `{}`",
+            target.display()
+        )));
+    }
+
+    let canon_comps: Vec<String> = canon_target
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => Some(s.to_string_lossy().to_ascii_lowercase()),
+            _ => None,
+        })
+        .collect();
+    if !matched_rel_relaxed
+        && canon_comps
+            .windows(2)
+            .any(|w| w[0] == ".github" && w[1] == "workflows")
+    {
+        return Err(tamper(format!(
+            "POLICY_TAMPER_DETECTED: refusing `.github/workflows` output path `{}`",
+            target.display()
+        )));
     }
 
     Ok(canon_target)
@@ -430,10 +459,37 @@ pub fn open_local_cli_engine(explicit_db: Option<PathBuf>) -> Result<CortexEngin
     open_local_cli_engine_with_code_db(explicit_db, None)
 }
 
+/// Fail-closed DB-thrash guard (`ADR-0006:74`): refuse opening the default `$CORTEX_HOME/cortex.sqlite`
+/// with an explicitly overridden `CORTEX_EMBEDDER` whose `model_id` differs from the active DB's
+/// `cortex_meta.model_id` while `daemon.sock` is actively listening.
+pub fn check_local_cli_embedder_db_thrash(
+    is_default_db: bool,
+    env_override_present: bool,
+    daemon_listening: bool,
+    db_meta_model_id: Option<&str>,
+    resolved_model_id: &str,
+    socket_path: &Path,
+) -> Result<(), String> {
+    if is_default_db
+        && env_override_present
+        && daemon_listening
+        && let Some(active_db_model) = db_meta_model_id
+        && !active_db_model.is_empty()
+        && active_db_model != resolved_model_id
+    {
+        return Err(format!(
+            "DB_THRASH_GUARD: refusing to open default cortex.sqlite with `{resolved_model_id}` via CORTEX_EMBEDDER while live `cortex serve` daemon on `{}` uses `{active_db_model}` (would rebuild snapshot.bin while daemon is active). Stop the daemon first (`cortex service stop`), or pass `--db <isolated_path>`.",
+            socket_path.display()
+        ));
+    }
+    Ok(())
+}
+
 pub fn open_local_cli_engine_with_code_db(
     explicit_db: Option<PathBuf>,
     explicit_code_db: Option<PathBuf>,
 ) -> Result<CortexEngine, String> {
+    let is_default_db = explicit_db.is_none();
     let db_path = resolve_cortex_db_path(explicit_db)?;
     let parent_dir = db_path
         .parent()
@@ -455,12 +511,37 @@ pub fn open_local_cli_engine_with_code_db(
     let snap_path = parent_dir.join("snapshot.bin");
     let snap_key_path = parent_dir.join("snapshot.key");
 
+    let env_override_present = std::env::var(crate::neural_embed::CORTEX_EMBEDDER_ENV)
+        .ok()
+        .is_some_and(|v| !v.trim().is_empty());
+    let mode = crate::neural_embed::resolve_embedder_selection_mode(None)?;
     let mut emb_opts = crate::neural_embed::EmbedderResolveOptions::for_cortex_home(
         resolve_cortex_home_dir(),
-        crate::neural_embed::EmbedderSelectionMode::Auto,
+        mode,
     );
     emb_opts.db_parent_dir = Some(parent_dir);
     let embedder = crate::neural_embed::resolve_workspace_embedder(&emb_opts)?;
+
+    if is_default_db && env_override_present {
+        let socket_path = crate::ipc::resolve_default_socket_path();
+        if crate::commands::service_lifecycle::is_socket_listening(&socket_path) {
+            let db_meta_model_id = rusqlite::Connection::open_with_flags(
+                &db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )
+            .ok()
+            .and_then(|c| cortex_core::db::read_cortex_meta(&c).ok())
+            .map(|m| m.model_id);
+            check_local_cli_embedder_db_thrash(
+                true,
+                true,
+                true,
+                db_meta_model_id.as_deref(),
+                embedder.model_id(),
+                &socket_path,
+            )?;
+        }
+    }
 
     CortexEngine::open_with_embedder(
         &db_path,

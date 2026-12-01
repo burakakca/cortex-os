@@ -840,6 +840,7 @@ fn init_with_template_ratchet_and_personal_profile_overlay_preserves_repo_axioms
             template: None,
             parent_policy: None,
             write_policy_lock: false,
+            force_reset_policy: false,
             workspace: Some(ws.clone()),
             db: Some(db_path.clone()),
             json: true,

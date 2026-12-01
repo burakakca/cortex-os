@@ -37,6 +37,8 @@ pub struct HelloAck {
     pub bound_namespace: String,
     pub error_code: Option<String>,
     pub message: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -77,6 +79,8 @@ pub struct DaemonStatusResponse {
     pub protocol_version: String,
     pub schema_version: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedder_mode: Option<String>,
     pub effective_egress_mode: String,
     pub bound_namespace: String,
     pub uptime_secs: u64,

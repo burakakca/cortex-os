@@ -393,10 +393,10 @@ fn p0_policy_lock_v1_1_seals_all_four_artifacts_and_rejects_symlinks() {
 
     let controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
     let hierarchy = vec!["org-policy.yaml".to_string(), "workspace".to_string()];
-    let lock = compute_policy_lock(&ws, &controls, &hierarchy).expect("compute v1.1 lock");
+    let lock = compute_policy_lock(&ws, &controls, &hierarchy).expect("compute v1.2 lock");
 
     assert_eq!(lock.schema_version, POLICY_LOCK_SCHEMA_VERSION);
-    assert_eq!(lock.schema_version, "1.1");
+    assert_eq!(lock.schema_version, "1.2");
     assert_eq!(
         lock.constitution_blake3.as_deref(),
         Some(blake3::hash(const_bytes.as_bytes()).to_hex().as_str())
