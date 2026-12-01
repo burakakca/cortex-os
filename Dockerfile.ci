@@ -66,11 +66,19 @@ RUN set -eux; \
       *) echo "Unsupported TARGETARCH=${ARCH}" >&2; exit 1 ;; \
     esac; \
     rustup target add "${RUST_TARGET}"; \
-    cargo build --release --locked --target "${RUST_TARGET}" --package cortex-cli --bin cortex; \
+    CARGO_INCREMENTAL=0 cargo build --release --locked --target "${RUST_TARGET}" --package cortex-cli --bin cortex; \
     cp "target/${RUST_TARGET}/release/cortex" /usr/local/bin/cortex; \
     strip /usr/local/bin/cortex; \
-    readelf -lW /usr/local/bin/cortex | grep -E 'GNU_STACK.*0x0*200000'; \
-    ldd /usr/local/bin/cortex 2>&1 | grep -Eq 'not a dynamic executable|statically linked'
+    PHDRS="$(readelf -lW /usr/local/bin/cortex)"; \
+    printf '%s\n' "${PHDRS}" | grep -E 'GNU_STACK.*0x0*200000'; \
+    if printf '%s\n' "${PHDRS}" | grep -qE '^[[:space:]]*INTERP[[:space:]]'; then \
+      echo "ERROR: /usr/local/bin/cortex has PT_INTERP (dynamically linked)" >&2; exit 1; \
+    fi; \
+    DYN="$(readelf -dW /usr/local/bin/cortex)"; \
+    if printf '%s\n' "${DYN}" | grep -q '(NEEDED)'; then \
+      echo "ERROR: /usr/local/bin/cortex has DT_NEEDED shared libraries:" >&2; \
+      printf '%s\n' "${DYN}" | grep '(NEEDED)' >&2; exit 1; \
+    fi
 
 FROM rust:1.100.0-slim-bookworm AS scip-toolchains
 
