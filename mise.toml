@@ -2,6 +2,8 @@
 min_version = "2026.7.0"
 
 [tools]
+# Core workspace toolchain (`rust` matches `rust-toolchain.toml`); `node`/`pnpm`/`python`/`go`
+# support polyglot SCIP sandbox tests and release/SSOT verification scripts (`CONTRIBUTING.md`).
 rust = "1.100.0"
 node = "26.13.1"
 pnpm = "10.26.0"
@@ -9,12 +11,13 @@ python = "3.15.2"
 go = "1.27.4"
 
 [tasks.version-check]
-description = "Verify SSOT SemVer parity across Cargo.toml, Cargo.lock, CHANGELOG.md, plugin.json, binary, and decoupled CORTEX_SCHEMA_VERSION"
+description = "Verify SSOT SemVer parity across Cargo.toml, Cargo.lock, CHANGELOG.md, plugin.json, binary (CORTEX_BIN override or auto-built release), and decoupled CORTEX_SCHEMA_VERSION"
 run = '''
 python3 - <<'PY'
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import subprocess
@@ -95,9 +98,30 @@ if plugin_ver != ws_ver:
         f"ERROR: .agents/plugins/cortex-os/plugin.json version ({plugin_ver!r}) != Cargo.toml ({ws_ver!r})"
     )
 
-bin_path = root / "target" / "release" / "cortex"
-if not bin_path.exists():
-    sys.exit("ERROR: ./target/release/cortex not found (run `mise exec -- cargo build --release` first)")
+bin_override = os.environ.get("CORTEX_BIN", "").strip()
+no_build = os.environ.get("CORTEX_NO_BUILD", "").strip().lower() in {"1", "true", "yes"}
+if bin_override:
+    bin_path = pathlib.Path(bin_override)
+    if not bin_path.is_file():
+        sys.exit(f"ERROR: CORTEX_BIN={bin_path} not found")
+else:
+    bin_path = root / "target" / "release" / "cortex"
+    if not bin_path.is_file():
+        if no_build:
+            sys.exit(
+                "ERROR: ./target/release/cortex not found and CORTEX_NO_BUILD=1 "
+                "(build with `CARGO_INCREMENTAL=0 cargo build --release --locked --package cortex-cli --bin cortex` or set CORTEX_BIN)"
+            )
+        print("version-check: ./target/release/cortex missing; building release binary...")
+        build_env = os.environ.copy()
+        build_env["CARGO_INCREMENTAL"] = "0"
+        subprocess.run(
+            ["cargo", "build", "--release", "--locked", "--package", "cortex-cli", "--bin", "cortex"],
+            cwd=root,
+            env=build_env,
+            check=True,
+        )
+
 out = subprocess.run([str(bin_path), "--version"], capture_output=True, text=True, check=True).stdout.strip()
 parts = out.split()
 if len(parts) < 2 or parts[0] != "cortex" or parts[1] != ws_ver:
@@ -111,13 +135,268 @@ print(f"  Cargo.lock (sys/core/admin/cli): {lock_versions['cortex-sys']} / {lock
 print(f"  CHANGELOG.md latest header     : {cl_ver}")
 print(f"  plugin.json version            : {plugin_ver}")
 print(f"  CORTEX_SCHEMA_VERSION          : {schema_ver} (user_version={user_ver})")
-print(f"  target/release/cortex          : {out}")
+print(f"  verified binary ({bin_path})   : {out}")
 PY
 '''
 
 [tasks.docs-ssot-check]
 description = "Fast zero-build 6-gate anti-drift SSOT verifier across 2-file version banners, links/anchors, CHANGELOG.md, CLI commands, sole ADR registry, and manifests"
 run = "python3 scripts/docs-ssot-check.py"
+
+[tasks.ci-fast]
+description = "Fast local pre-PR gate: docs-ssot-check, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, and clippy -D warnings"
+depends = ["docs-ssot-check", "check-modularity"]
+run = '''
+set -euo pipefail
+if git grep -En '(^|[^[:alnum:]_"])unsafe(\s*\{|\s+(fn|impl|trait|extern|mod)\b)' -- crates/cortex-core/src crates/cortex-admin/src crates/cortex-cli/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+  echo "ERROR: UNSAFE_BOUNDARY_VIOLATION: unsafe code is strictly restricted to crates/cortex-sys" >&2
+  exit 1
+fi
+echo "zero-unsafe-boundary: OK"
+cargo check --workspace --all-targets --locked
+cargo check -p cortex-cli --no-default-features --locked
+cargo clippy --workspace --all-targets --locked -- -D warnings
+echo "ci-fast: OK"
+'''
+
+[tasks.test]
+description = "Run workspace test suite (auto-detects cargo-nextest if installed, else cargo test --workspace --locked)"
+run = '''
+set -euo pipefail
+if command -v cargo-nextest >/dev/null 2>&1; then
+  echo "test: using cargo-nextest"
+  cargo nextest run --workspace --locked "$@"
+else
+  cargo test --workspace --locked "$@"
+fi
+'''
+
+[tasks.ci-full]
+description = "Full local CI parity (rust-ci + cortex-ci offline gates): ci-fast, workspace tests, offline_smoke eval, isolated CORTEX_HOME doctor, stateless ci-check smoke, and version-check"
+depends = ["ci-fast"]
+run = '''
+set -euo pipefail
+mkdir -p "${PWD}/target/tmp"
+TMP_ROOT="$(mktemp -d "${PWD}/target/tmp/ci-full.XXXXXX")"
+TMP_HOME="${TMP_ROOT}/cortex-home"
+mkdir -p -m 0700 "${TMP_HOME}"
+chmod 0700 "${TMP_HOME}"
+trap 'rm -rf "${TMP_ROOT}"' EXIT
+
+# DF-05: Keep TMPDIR outside /tmp so orchestrate /tmp/** rejection never collides on Linux.
+export TMPDIR="${TMP_ROOT}/tmp"
+mkdir -p "${TMPDIR}"
+
+if command -v cargo-nextest >/dev/null 2>&1; then
+  echo "ci-full: running workspace tests via cargo-nextest"
+  cargo nextest run --workspace --locked
+else
+  cargo test --workspace --locked
+fi
+
+cargo test -p cortex-cli --lib --locked neural_embed
+
+if [ -n "${CORTEX_BIN:-}" ]; then
+  BIN="${CORTEX_BIN}"
+else
+  cargo build --locked --package cortex-cli --bin cortex
+  BIN="./target/debug/cortex"
+fi
+
+CORTEX_HOME="${TMP_HOME}" "${BIN}" eval --embedder auto --json > "${TMP_ROOT}/eval.json"
+python3 - "${TMP_ROOT}/eval.json" <<'PY'
+import json, sys
+ev = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert ev.get("all_gates_passed") is True, f"offline_smoke eval failed: {ev.get('failures')}"
+assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
+print(f"offline_smoke eval: OK (model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')})")
+PY
+
+"${BIN}" doctor --workspace "${PWD}" --cortex-home "${TMP_HOME}" --json > "${TMP_ROOT}/doctor.json"
+python3 - "${TMP_ROOT}/doctor.json" <<'PY'
+import json, sys
+doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+if doc.get("exit_code") != 0:
+    sys.exit(f"ERROR: cortex doctor reported exit_code={doc.get('exit_code')}")
+print("doctor (isolated CORTEX_HOME): OK")
+PY
+
+"${BIN}" ci-check --tier 1 --base HEAD --head HEAD --no-ignore --json > "${TMP_ROOT}/ci-check.json"
+echo "stateless ci-check smoke: OK"
+
+CORTEX_BIN="${BIN}" python3 - <<'PY'
+import pathlib, subprocess, tomllib
+manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
+subprocess.run(["bash", "-euo", "pipefail", "-c", manifest["tasks"]["version-check"]["run"]], check=True)
+PY
+echo "ci-full: OK"
+'''
+
+[tasks.ci-docker]
+description = "Build Dockerfile.ci (runtime target) locally for host arch and run hardened --network=none --read-only smoke test"
+run = '''
+set -euo pipefail
+if ! command -v docker >/dev/null 2>&1; then
+  echo "ERROR: docker CLI not found in PATH" >&2
+  exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+  echo "ERROR: Docker daemon is not reachable (start Docker Desktop / OrbStack / Colima first)" >&2
+  exit 1
+fi
+
+CORTEX_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+VCS_REF="$(git rev-parse HEAD 2>/dev/null || echo unknown)"
+BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+IMAGE_TAG="${CORTEX_CI_LOCAL_TAG:-cortex-ci:local}"
+
+DOCKER_BUILDKIT=1 docker build \
+  --target runtime \
+  --build-arg "CORTEX_VERSION=${CORTEX_VER}" \
+  --build-arg "VCS_REF=${VCS_REF}" \
+  --build-arg "BUILD_DATE=${BUILD_DATE}" \
+  -f Dockerfile.ci \
+  -t "${IMAGE_TAG}" \
+  .
+
+docker run --rm \
+  --network=none \
+  --read-only \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --memory=192m \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  -e MI_PURGE_DELAY=0 \
+  "${IMAGE_TAG}" \
+  --version
+
+docker run --rm \
+  --network=none \
+  --read-only \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --user "$(id -u):$(id -g)" \
+  --memory=192m \
+  --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+  -v "${PWD}:/workspace:ro" \
+  -e MI_PURGE_DELAY=0 \
+  "${IMAGE_TAG}" \
+  ci-check --tier 1 --base HEAD --head HEAD --no-ignore --json >/dev/null
+
+echo "ci-docker: OK (${IMAGE_TAG})"
+'''
+
+[tasks.release-dry-run]
+description = "Stage a local release tarball + SHA256SUMS.txt using --profile dist and verify doctor/version-check with zero git mutations"
+run = '''
+set -euo pipefail
+VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
+HOST_TRIPLE="$(rustc -vV | awk '/^host:/ {print $2}')"
+CARGO_PROFILE="${CARGO_PROFILE:-dist}"
+PROFILE_DIR="${CARGO_PROFILE}"
+if [ "${PROFILE_DIR}" = "dev" ]; then
+  PROFILE_DIR="debug"
+fi
+
+CARGO_INCREMENTAL=0 cargo build \
+  --profile "${CARGO_PROFILE}" \
+  --locked \
+  --package cortex-cli \
+  --bin cortex
+
+OUT_ROOT="${PWD}/target/release-dry-run"
+ARCHIVE_BASE="cortex-v${VER}-${HOST_TRIPLE}"
+STAGE_DIR="${OUT_ROOT}/${ARCHIVE_BASE}"
+rm -rf "${STAGE_DIR}"
+mkdir -p "${STAGE_DIR}"
+
+cp "target/${PROFILE_DIR}/cortex" "${STAGE_DIR}/cortex"
+chmod 0755 "${STAGE_DIR}/cortex"
+cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/"
+tar -C "${OUT_ROOT}" -czf "${OUT_ROOT}/${ARCHIVE_BASE}.tar.gz" "${ARCHIVE_BASE}"
+
+(
+  cd "${OUT_ROOT}"
+  if command -v sha256sum >/dev/null 2>&1; then
+    sha256sum "${ARCHIVE_BASE}.tar.gz" > SHA256SUMS.txt
+  else
+    shasum -a 256 "${ARCHIVE_BASE}.tar.gz" > SHA256SUMS.txt
+  fi
+)
+
+TMP_HOME="$(mktemp -d "${OUT_ROOT}/doctor-home.XXXXXX")"
+chmod 0700 "${TMP_HOME}"
+trap 'rm -rf "${TMP_HOME}"' EXIT
+
+"${STAGE_DIR}/cortex" doctor --workspace "${PWD}" --cortex-home "${TMP_HOME}" --json > "${TMP_HOME}/doctor.json"
+python3 - "${TMP_HOME}/doctor.json" <<'PY'
+import json, sys
+doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+if doc.get("exit_code") != 0:
+    sys.exit(f"ERROR: cortex doctor reported exit_code={doc.get('exit_code')}")
+print("release-dry-run doctor (isolated CORTEX_HOME): OK")
+PY
+
+CORTEX_BIN="${STAGE_DIR}/cortex" python3 - <<'PY'
+import pathlib, subprocess, tomllib
+manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
+subprocess.run(["bash", "-euo", "pipefail", "-c", manifest["tasks"]["version-check"]["run"]], check=True)
+PY
+
+ls -lh "${STAGE_DIR}/cortex" "${OUT_ROOT}/${ARCHIVE_BASE}.tar.gz"
+cat "${OUT_ROOT}/SHA256SUMS.txt"
+echo "release-dry-run: OK (artifacts staged under target/release-dry-run/ with zero git mutations)"
+'''
+
+[tasks.target-prune]
+description = "Inspect target/ disk usage and prune stale incremental/build artifacts (use --dry-run or DRY_RUN=1 to inspect only; PRUNE_ALL=1 for full dev clean)"
+usage = 'flag "--dry-run" help="Report target/ disk usage without deleting anything"'
+run = '''
+set -euo pipefail
+DRY="${DRY_RUN:-0}"
+if [ "${usage_dry_run:-false}" = "true" ]; then
+  DRY="1"
+fi
+for arg in "$@"; do
+  if [ "${arg}" = "--dry-run" ]; then
+    DRY="1"
+  fi
+done
+
+if [ ! -d target ]; then
+  echo "target-prune: target/ does not exist"
+  exit 0
+fi
+
+echo "=== target/ disk usage (before) ==="
+du -sh target target/* 2>/dev/null | sort -hr || true
+
+if [ "${DRY}" = "1" ] || [ "${DRY}" = "true" ]; then
+  echo "target-prune: dry-run complete (set DRY_RUN=0 or omit --dry-run to prune; PRUNE_ALL=1 cleans all dev artifacts)"
+  exit 0
+fi
+
+KEEP_DAYS="${KEEP_DAYS:-7}"
+if [ "${PRUNE_ALL:-0}" = "1" ]; then
+  cargo clean --profile dev
+  rm -rf target/release/incremental
+elif command -v cargo-sweep >/dev/null 2>&1; then
+  cargo sweep --time "${KEEP_DAYS}"
+  rm -rf target/release/incremental
+else
+  rm -rf target/release/incremental target/debug/incremental
+  if [ -d target/debug/build ]; then
+    find target/debug/build -mindepth 2 -maxdepth 2 -type d -mtime "+${KEEP_DAYS}" -exec rm -rf {} + 2>/dev/null || true
+  fi
+  if [ -d target/release/build ]; then
+    find target/release/build -mindepth 2 -maxdepth 2 -type d -mtime "+${KEEP_DAYS}" -exec rm -rf {} + 2>/dev/null || true
+  fi
+fi
+
+echo "=== target/ disk usage (after) ==="
+du -sh target target/* 2>/dev/null | sort -hr || true
+echo "target-prune: OK"
+'''
 
 [tasks.next-version]
 description = "Calculate the next SemVer from Conventional Commits since the latest v* tag (zero file mutations)"
@@ -210,8 +489,11 @@ PY
 '''
 
 [tasks.release-prep]
-description = "Deterministic local release runner: test, bump Cargo.toml/Cargo.lock/CHANGELOG.md/Dockerfile.ci + 2 version-SSOT docs, commit, tag vX.Y.Z, and rebuild clean binary"
-usage = 'arg "<bump>" help="Target SemVer bump (auto | patch | minor | major)" default="auto"'
+description = "Deterministic local release runner: pre-release gates, bump Cargo.toml/Cargo.lock/CHANGELOG.md/Dockerfile.ci + 2 SSOT docs, DCO-signed commit, tag vX.Y.Z, and single release binary build/doctor verification (supports --dry-run)"
+usage = '''
+arg "<bump>" help="Target SemVer bump (auto | patch | minor | major)" default="auto"
+flag "--dry-run" help="Run pre-release checks and print planned release actions without mutating files, commits, or tags"
+'''
 run = '''
 python3 - "$@" <<'PY'
 from __future__ import annotations
@@ -223,6 +505,8 @@ import pathlib
 import re
 import subprocess
 import sys
+import tempfile
+import tomllib
 
 root = pathlib.Path.cwd()
 
@@ -242,7 +526,44 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
         raise
 
 
-bump_arg = (os.environ.get("usage_bump") or (sys.argv[1] if len(sys.argv) > 1 else "auto")).strip().lower()
+def run_pre_release_gates() -> None:
+    """Run all deterministic local CI gates prior to mutating release files."""
+    print("release-prep: Running pre-release gates (docs-ssot, check-modularity, zero-unsafe, slim check, clippy, locked tests)...")
+    subprocess.run([sys.executable, "scripts/docs-ssot-check.py"], cwd=root, check=True)
+    manifest = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))
+    subprocess.run(
+        ["bash", "-euo", "pipefail", "-c", manifest["tasks"]["check-modularity"]["run"]],
+        cwd=root,
+        check=True,
+    )
+    unsafe_cmd = (
+        "if git grep -En '(^|[^[:alnum:]_\"])unsafe(\\s*\\{|\\s+(fn|impl|trait|extern|mod)\\b)' "
+        "-- crates/cortex-core/src crates/cortex-admin/src crates/cortex-cli/src "
+        "| grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then "
+        "echo 'ERROR: UNSAFE_BOUNDARY_VIOLATION: unsafe code is strictly restricted to crates/cortex-sys' >&2; exit 1; fi"
+    )
+    subprocess.run(["bash", "-euo", "pipefail", "-c", unsafe_cmd], cwd=root, check=True)
+    subprocess.run(
+        ["cargo", "check", "-p", "cortex-cli", "--no-default-features", "--locked"],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(
+        ["cargo", "clippy", "--workspace", "--all-targets", "--locked", "--", "-D", "warnings"],
+        cwd=root,
+        check=True,
+    )
+    subprocess.run(["cargo", "test", "--workspace", "--locked"], cwd=root, check=True)
+
+
+raw_args = sys.argv[1:]
+dry_run = (
+    os.environ.get("usage_dry_run", "").strip().lower() in {"1", "true", "yes"}
+    or os.environ.get("DRY_RUN", "").strip().lower() in {"1", "true", "yes"}
+    or "--dry-run" in raw_args
+)
+pos_args = [a for a in raw_args if a != "--dry-run"]
+bump_arg = (os.environ.get("usage_bump") or (pos_args[0] if pos_args else "auto")).strip().lower()
 if bump_arg not in {"auto", "patch", "minor", "major"}:
     sys.exit(f"ERROR: Invalid bump '{bump_arg}'. Expected one of: auto, patch, minor, major")
 
@@ -254,7 +575,10 @@ status_out = subprocess.run(
     check=True,
 ).stdout.strip()
 if status_out:
-    sys.exit("ERROR: Working tree is dirty. Commit or stash changes before running `mise run release-prep`.")
+    if dry_run:
+        print("release-prep (--dry-run): WARNING working tree is dirty; continuing read-only preview.")
+    else:
+        sys.exit("ERROR: Working tree is dirty. Commit or stash changes before running `mise run release-prep`.")
 
 cargo_path = root / "Cargo.toml"
 cargo_toml = cargo_path.read_text(encoding="utf-8")
@@ -331,8 +655,32 @@ elif effective == "minor":
 else:
     new_ver = f"{maj}.{min_v}.{pat + 1}"
 
-print(f"release-prep: Preparing release v{new_ver} (from {current_ver}, mode={bump_arg}->{effective})")
-subprocess.run(["cargo", "test", "--workspace"], cwd=root, check=True)
+today = datetime.date.today().isoformat()
+sec_lines = [f"## [{new_ver}] - {today}", ""]
+for title, items in groups.items():
+    if items:
+        sec_lines.append(f"### {title}")
+        sec_lines.extend(items)
+        sec_lines.append("")
+if len(sec_lines) == 2:
+    sec_lines.extend(["### Changed", f"- Maintenance and release preparation for v{new_ver}.", ""])
+new_section = "\n".join(sec_lines) + "\n"
+
+print(
+    f"release-prep: {'[DRY-RUN] Previewing' if dry_run else 'Preparing'} release v{new_ver} "
+    f"(from {current_ver}, mode={bump_arg}->{effective})"
+)
+run_pre_release_gates()
+
+if dry_run:
+    print("release-prep (--dry-run): Pre-release gates passed. Planned mutations (NOT applied):")
+    print("  Files : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, README.md, docs/versioning-and-release-architecture.md")
+    print(f"  Commit: git commit -s -m \"chore(release): v{new_ver}\"")
+    print(f"  Tag   : git tag -a v{new_ver} -m \"CORTEX-OS v{new_ver}\"")
+    print("  Changelog section preview:")
+    for line in new_section.rstrip().splitlines():
+        print(f"    {line}")
+    sys.exit(0)
 
 # Read live decoupled SSOT constants from Rust source before syncing docs & manifests
 schema_rs = (root / "crates" / "cortex-core" / "src" / "schema.rs").read_text(encoding="utf-8")
@@ -360,6 +708,7 @@ policy_ver = m_policy.group(1)
 
 updated_cargo = cargo_toml[: m_ws.start(2)] + new_ver + cargo_toml[m_ws.end(2) :]
 atomic_write_text(cargo_path, updated_cargo)
+# Refresh workspace crate versions in Cargo.lock strictly offline (no external crate changes)
 subprocess.run(["cargo", "check", "--workspace", "--offline"], cwd=root, check=True)
 
 staged_paths: list[str] = ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"]
@@ -440,17 +789,6 @@ for idx in range(intro_end):
     cl_lines[idx] = line
 cl_text = "\n".join(cl_lines) + ("\n" if cl_text.endswith("\n") else "")
 
-today = datetime.date.today().isoformat()
-sec_lines = [f"## [{new_ver}] - {today}", ""]
-for title, items in groups.items():
-    if items:
-        sec_lines.append(f"### {title}")
-        sec_lines.extend(items)
-        sec_lines.append("")
-if len(sec_lines) == 2:
-    sec_lines.extend(["### Changed", f"- Maintenance and release preparation for v{new_ver}.", ""])
-new_section = "\n".join(sec_lines) + "\n"
-
 m_first_rel = re.search(r"^## \[[0-9]", cl_text, re.M)
 if m_first_rel:
     cl_updated = cl_text[: m_first_rel.start()] + new_section + cl_text[m_first_rel.start() :]
@@ -458,28 +796,52 @@ else:
     cl_updated = cl_text.rstrip() + "\n\n" + new_section
 atomic_write_text(cl_path, cl_updated)
 
-subprocess.run(["cargo", "build", "--release"], cwd=root, check=True)
-doc_res = subprocess.run(
-    [str(root / "target" / "release" / "cortex"), "doctor", "--json"],
-    cwd=root,
-    capture_output=True,
-    text=True,
-    check=True,
-)
-if json.loads(doc_res.stdout).get("exit_code") != 0:
-    sys.exit("ERROR: cortex doctor --json reported non-zero exit_code")
-
 unique_staged = list(dict.fromkeys(staged_paths))
 subprocess.run(["git", "add", *unique_staged], cwd=root, check=True)
-subprocess.run(["git", "commit", "-m", f"chore(release): v{new_ver}"], cwd=root, check=True)
+subprocess.run(["git", "commit", "-s", "-m", f"chore(release): v{new_ver}"], cwd=root, check=True)
 subprocess.run(["git", "tag", "-a", f"v{new_ver}", "-m", f"CORTEX-OS v{new_ver}"], cwd=root, check=True)
-subprocess.run(["cargo", "build", "--release"], cwd=root, check=True)
-print(f"release-prep: Tagged v{new_ver}, synced {len(unique_staged)} SSOT files, and rebuilt clean release binary.")
+
+# Single clean release binary build on the tagged HEAD (avoids double workspace release builds)
+build_env = os.environ.copy()
+build_env["CARGO_INCREMENTAL"] = "0"
+subprocess.run(
+    ["cargo", "build", "--release", "--locked", "--package", "cortex-cli", "--bin", "cortex"],
+    cwd=root,
+    env=build_env,
+    check=True,
+)
+
+# Verify doctor against an isolated 0700 temp CORTEX_HOME (matches rust-ci.yml parity)
+tmp_base = root / "target" / "tmp"
+tmp_base.mkdir(parents=True, exist_ok=True)
+with tempfile.TemporaryDirectory(prefix="release-doctor-", dir=tmp_base) as tmp_dir:
+    cortex_home = pathlib.Path(tmp_dir) / "cortex-home"
+    cortex_home.mkdir(mode=0o700)
+    os.chmod(cortex_home, 0o700)
+    doc_res = subprocess.run(
+        [
+            str(root / "target" / "release" / "cortex"),
+            "doctor",
+            "--workspace",
+            str(root),
+            "--cortex-home",
+            str(cortex_home),
+            "--json",
+        ],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    if json.loads(doc_res.stdout).get("exit_code") != 0:
+        sys.exit("ERROR: cortex doctor --json reported non-zero exit_code")
+
+print(f"release-prep: Tagged v{new_ver} (DCO-signed), synced {len(unique_staged)} SSOT files, and built clean release binary.")
 print(
     "release-prep: NEXT STEPS (D4=A release order — do NOT hand-edit Tier-1 plugin.json):\n"
     "  1. Install rebuilt binary: cargo install --path crates/cortex-cli --locked --force\n"
     "  2. Run `cortex upgrade --restart-service` in a human /dev/tty (atomically updates .agents/plugins/cortex-os/plugin.json + .cortex/managed.lock.json)\n"
-    f"  3. Commit `chore(cortex): upgrade managed templates` and move tag `v{new_ver}` onto that commit (`git tag -f -a v{new_ver} -m \"CORTEX-OS v{new_ver}\"`)\n"
+    f"  3. Commit `chore(cortex): upgrade managed templates` (with `git commit -s`) and move tag `v{new_ver}` onto that commit (`git tag -f -a v{new_ver} -m \"CORTEX-OS v{new_ver}\"`)\n"
     "  4. Verify full SSOT parity: mise run docs-ssot-check && mise run version-check"
 )
 PY
@@ -515,12 +877,10 @@ LEGACY_BASELINES: dict[str, int] = {
     "crates/cortex-core/src/rcu.rs": 1320,
     "crates/cortex-core/src/orchestrate_core.rs": 1242,
     "crates/cortex-cli/src/grants/store.rs": 1196,
-    "crates/cortex-cli/src/grants/consume.rs": 1180,
     "crates/cortex-cli/src/harnesses/patch_shell_scan/git_local.rs": 1133,
     "crates/cortex-cli/src/commands/service_cmd.rs": 1124,
     "crates/cortex-cli/src/adr.rs": 1114,
     "crates/cortex-core/src/ast_synthesis.rs": 1106,
-    "crates/cortex-core/src/policy_ratchet.rs": 1082,
     "crates/cortex-core/src/schema.rs": 1060,
     "crates/cortex-core/src/relay_sync.rs": 1048,
     "crates/cortex-cli/src/harnesses/patch_shell_scan/protected_targets.rs": 1034,
@@ -528,9 +888,7 @@ LEGACY_BASELINES: dict[str, int] = {
     "crates/cortex-cli/src/commands/outbox_cmd.rs": 940,
     "crates/cortex-cli/src/harnesses/guard_core.rs": 938,
     "crates/cortex-core/src/adr_registry.rs": 903,
-    "crates/cortex-cli/src/upgrade/catalog.rs": 899,
     "crates/cortex-core/src/gemini_transcript.rs": 876,
-    "crates/cortex-cli/src/harnesses/stop_gate.rs": 858,
     "crates/cortex-core/src/db/nodes.rs": 853,
     "crates/cortex-cli/src/commands/governance/sig_verify.rs": 829,
 }

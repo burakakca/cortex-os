@@ -9,7 +9,7 @@ header = """
 All notable changes to this project are documented in this file following [Keep a Changelog 1.1.0](https://keepachangelog.com/en/1.1.0/) and [Semantic Versioning 2.0.0](https://semver.org/spec/v2.0.0.html).
 
 - **Axis 1 — Product & Binary Version (`SemVer`):** Read exclusively from root `Cargo.toml` (`[workspace.package].version`) via `env!("CARGO_PKG_VERSION")`.
-- **Axis 2 — Storage & Wire Schema (`CORTEX_SCHEMA_VERSION = "3.4.0-FINAL"`):** Decoupled from the product version so additive migrations preserve backward compatibility across `cortex.sqlite`, `cortex_code.sqlite`, and `snapshot.bin`.
+- **Axis 2 — Storage & Wire Schema (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, `Migration v5` / `user_version = 5`):** Decoupled from the product version so additive migrations preserve backward compatibility across `cortex.sqlite`, `cortex_code.sqlite`, and `snapshot.bin`.
 
 """
 body = """

@@ -5,28 +5,237 @@ on:
   push:
     branches: [main]
   pull_request:
+    types: [opened, synchronize, reopened]
+  workflow_dispatch:
+    inputs:
+      run_macos:
+        description: "Run macOS (macos-15) Rust & offline neural verification"
+        required: false
+        type: boolean
+        default: true
+      run_neural_parity:
+        description: "Run cached real-weight multilingual-e5-small neural parity gate on macOS (>= 0.992 cosine)"
+        required: false
+        type: boolean
+        default: false
 
-permissions:
-  contents: read
+permissions: {}
 
 concurrency:
-  group: rust-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: rust-ci-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: true
 
 env:
+  CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: "1"
   RUST_TOOLCHAIN: "1.100.0"
+  RUSTUP_TOOLCHAIN: "1.100.0"
 
 jobs:
-  rust-matrix:
-    name: "Rust 1.100.0 (${{ matrix.os }})"
-    runs-on: ${{ matrix.os }}
+  changes:
+    name: "Detect Changed Paths"
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      rust: ${{ steps.filter.outputs.rust }}
+      macos: ${{ steps.filter.outputs.macos }}
+      neural_parity: ${{ steps.filter.outputs.neural_parity }}
+
+    steps:
+      - name: Checkout commit graph (blobless)
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+          filter: blob:none
+
+      - name: Classify changed paths and macOS/neural gating
+        id: filter
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          PR_LABELS_JSON: ${{ toJson(github.event.pull_request.labels.*.name) }}
+          INPUT_RUN_MACOS: ${{ inputs.run_macos }}
+          INPUT_RUN_NEURAL_PARITY: ${{ inputs.run_neural_parity }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          import subprocess
+
+          event = os.environ.get("EVENT_NAME", "")
+          out_path = os.environ["GITHUB_OUTPUT"]
+
+          def write_outputs(rust: bool, macos: bool, neural: bool) -> None:
+              with open(out_path, "a", encoding="utf-8") as fh:
+                  fh.write(f"rust={'true' if rust else 'false'}\n")
+                  fh.write(f"macos={'true' if macos else 'false'}\n")
+                  fh.write(f"neural_parity={'true' if neural else 'false'}\n")
+              print(f"changes: rust={rust} macos={macos} neural_parity={neural}")
+
+          if event == "workflow_dispatch":
+              neural = os.environ.get("INPUT_RUN_NEURAL_PARITY", "").lower() == "true"
+              macos = neural or os.environ.get("INPUT_RUN_MACOS", "true").lower() == "true"
+              write_outputs(True, macos, neural)
+              raise SystemExit(0)
+
+          if event != "pull_request":
+              write_outputs(True, True, False)
+              raise SystemExit(0)
+
+          try:
+              labels = set(json.loads(os.environ.get("PR_LABELS_JSON") or "[]"))
+          except json.JSONDecodeError:
+              labels = set()
+
+          neural = "ci:neural-parity" in labels
+          force_macos = neural or ("ci:macos" in labels)
+
+          base_sha = os.environ.get("PR_BASE_SHA", "").strip()
+          head_sha = os.environ.get("PR_HEAD_SHA", "").strip()
+          changed: list[str] = []
+          diff_ok = False
+          if base_sha and head_sha:
+              for rev in (f"{base_sha}...{head_sha}", f"{base_sha}..{head_sha}"):
+                  proc = subprocess.run(
+                      ["git", "-c", "core.quotePath=false", "diff", "--no-renames", "--name-only", rev],
+                      capture_output=True,
+                      text=True,
+                  )
+                  if proc.returncode == 0:
+                      changed = [l.strip() for l in proc.stdout.splitlines() if l.strip()]
+                      diff_ok = True
+                      break
+
+          if not diff_ok or not changed:
+              write_outputs(True, True, neural)
+              raise SystemExit(0)
+
+          docs_only_exact = {
+              "README.md",
+              "CONTRIBUTING.md",
+              "CHANGELOG.md",
+              "SECURITY.md",
+              "LICENSE",
+              "cliff.toml",
+              "release-plz.toml",
+              "release.toml",
+              ".gitignore",
+              ".dockerignore",
+          }
+
+          def is_docs_only(path: str) -> bool:
+              if path in docs_only_exact:
+                  return True
+              return path.startswith("docs/") and not path.startswith("docs/adr/")
+
+          macos_prefixes = (
+              "crates/cortex-sys/",
+              "crates/cortex-cli/src/neural_embed/",
+              "crates/cortex-cli/src/ipc/",
+              "crates/cortex-cli/src/scip_runner/",
+              "crates/cortex-cli/src/doctor/",
+          )
+          macos_exact = {
+              "Cargo.toml",
+              "Cargo.lock",
+              ".cargo/config.toml",
+              "rust-toolchain.toml",
+              "toolchains.lock.json",
+              "profiles/scip-macos-seatbelt.sb",
+              "services/com.cortex.serve.plist",
+              "crates/cortex-core/src/fs_safe.rs",
+              "crates/cortex-core/src/tensor.rs",
+              "crates/cortex-cli/src/grants/classify.rs",
+              "crates/cortex-cli/src/harnesses/io_safe.rs",
+              "crates/cortex-cli/src/harnesses/patch_shell_scan/git_local_inline.rs",
+              "crates/cortex-cli/src/model_install.rs",
+              "crates/cortex-cli/src/commands/service_cmd.rs",
+              "crates/cortex-cli/src/commands/service_lifecycle.rs",
+              "crates/cortex-cli/tests/ep04_scip_and_critic_integration.rs",
+              "crates/cortex-cli/tests/v36_p2_upgrade_and_doctor.rs",
+              ".github/workflows/rust-ci.yml",
+              ".github/workflows/release.yml",
+          }
+
+          def is_macos_sensitive(path: str) -> bool:
+              return (
+                  path in macos_exact
+                  or path.endswith("/Cargo.toml")
+                  or path.startswith(macos_prefixes)
+              )
+
+          rust = force_macos or any(not is_docs_only(p) for p in changed)
+          macos = force_macos or any(is_macos_sensitive(p) for p in changed)
+          write_outputs(rust, macos, neural)
+          PY
+
+  docs-ssot-check:
+    name: "Docs & Manifest SSOT Anti-Drift Gate"
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+
+      - name: Run scripts/docs-ssot-check.py (6-gate anti-drift)
+        shell: bash
+        run: python3 scripts/docs-ssot-check.py
+
+  modularity-and-unsafe:
+    name: "Modularity Ratchet & Zero-Unsafe Boundary Gate"
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+
+      - name: Run mise.toml check-modularity non-test LOC ratchet
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import pathlib, subprocess, tomllib
+          manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
+          script = manifest["tasks"]["check-modularity"]["run"]
+          subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
+          PY
+
+      - name: Verify zero unsafe code outside crates/cortex-sys
+        shell: bash
+        run: |
+          set -euo pipefail
+          if git grep -En '(^|[^[:alnum:]_"])unsafe(\s*\{|\s+(fn|impl|trait|extern|mod)\b)' -- crates/cortex-core/src crates/cortex-admin/src crates/cortex-cli/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
+            echo "::error::UNSAFE_BOUNDARY_VIOLATION: unsafe code is strictly restricted to crates/cortex-sys" >&2
+            exit 1
+          fi
+
+  rust-linux-gnu:
+    name: "Rust 1.100.0 (ubuntu-24.04, GNU + ORT)"
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, macos-latest]
+    permissions:
+      contents: read
 
     steps:
       - name: Checkout repository (non-shallow for DOC-01)
@@ -34,47 +243,312 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Install Linux sandbox prerequisites (DOC-03)
-        if: runner.os == 'Linux'
+      - name: Prepare non-/tmp TMPDIR (DF-05), Linux sandbox prereqs (DOC-03), and Rust 1.100.0
         shell: bash
         run: |
           set -euo pipefail
+          TMP_DIR="${RUNNER_TEMP}/cortex-tmp"
+          mkdir -p "${TMP_DIR}"
+          echo "TMPDIR=${TMP_DIR}" >> "${GITHUB_ENV}"
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends bubblewrap fuse-overlayfs
-
-      - name: Install pinned Rust 1.100.0 toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy,rustfmt
-          rustup default "${RUST_TOOLCHAIN}"
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy --no-self-update
           rustc --version
           cargo --version
 
-      - name: Cache Cargo registry, git index, and target artifacts
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - name: Cache Cargo registry and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-${{ env.RUST_TOOLCHAIN }}-
+          shared-key: ci-linux-gnu
+          cache-on-failure: false
 
-      - name: Run Clippy (--workspace --all-targets -D warnings)
-        shell: bash
-        run: cargo clippy --workspace --all-targets --locked -- -D warnings
-
-      - name: Run workspace test suite
+      - name: Run Clippy (--workspace --all-targets -D warnings) and slim build check
         shell: bash
         run: |
           set -euo pipefail
-          if [ "${RUNNER_OS}" = "macOS" ]; then
-            # GitHub macOS runners launch jobs under a user LaunchAgent (/bin/bash), which
-            # ADR-0005 intentionally rejects as a PID-1 root. Mirror real macOS login/sshd
-            # boundaries with a root-owned supervisor parent that drops to $USER before exec.
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo check -p cortex-cli --no-default-features --locked
+
+      - name: Run workspace test suite
+        shell: bash
+        run: cargo test --workspace --locked
+
+      - name: Build cortex binary (debug on PR, release on main/dispatch)
+        id: build_bin
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ "${GITHUB_EVENT_NAME}" = "pull_request" ]; then
+            cargo build --locked --package cortex-cli --bin cortex
+            echo "cortex_bin=./target/debug/cortex" >> "${GITHUB_OUTPUT}"
+          else
+            cargo build --release --locked --package cortex-cli --bin cortex
+            echo "cortex_bin=./target/release/cortex" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Run offline_smoke eval, version-check parity, and cortex doctor
+        shell: bash
+        env:
+          CORTEX_BIN: ${{ steps.build_bin.outputs.cortex_bin }}
+          CORTEX_NO_BUILD: "1"
+        run: |
+          set -euo pipefail
+          CORTEX_EVAL_HOME="${RUNNER_TEMP}/cortex-home-offline"
+          mkdir -p -m 0700 "${CORTEX_EVAL_HOME}"
+          CORTEX_HOME="${CORTEX_EVAL_HOME}" "${CORTEX_BIN}" eval --embedder auto --json > "${TMPDIR}/eval-linux-gnu.json"
+          python3 - "${TMPDIR}/eval-linux-gnu.json" <<'PY'
+          import json, sys
+          ev = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert ev.get("all_gates_passed") is True, f"offline_smoke eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
+          print(f"OK offline_smoke eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')}")
+          PY
+
+          python3 - <<'PY'
+          import pathlib, subprocess, tomllib
+          manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
+          script = manifest["tasks"]["version-check"]["run"]
+          subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
+          PY
+
+          CORTEX_TEST_HOME="${RUNNER_TEMP}/cortex-home"
+          mkdir -p -m 0700 "${CORTEX_TEST_HOME}"
+          "${CORTEX_BIN}" doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}"
+          "${CORTEX_BIN}" doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}" --json > "${RUNNER_TEMP}/doctor.json"
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          report = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "doctor.json").read_text(encoding="utf-8"))
+          if report.get("exit_code") != 0:
+              sys.exit(f"ERROR: cortex doctor reported exit_code={report.get('exit_code')}")
+          PY
+
+  rust-linux-musl:
+    name: "Rust 1.100.0 (ubuntu-24.04, musl + tract)"
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 1
+
+      - name: Prepare non-/tmp TMPDIR (DF-05), musl-tools, and Rust 1.100.0 musl target
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="${RUNNER_TEMP}/cortex-tmp"
+          mkdir -p "${TMP_DIR}"
+          echo "TMPDIR=${TMP_DIR}" >> "${GITHUB_ENV}"
+          echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "${GITHUB_ENV}"
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends bubblewrap fuse-overlayfs musl-tools
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --no-self-update
+          if ! rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed | grep -qx "x86_64-unknown-linux-musl"; then
+            rustup target add --toolchain "${RUST_TOOLCHAIN}" x86_64-unknown-linux-musl
+          fi
+          rustc --version
+
+      - name: Cache Cargo registry and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-linux-musl
+          cache-on-failure: false
+
+      - name: Check full and slim (--no-default-features) musl builds
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo check --workspace --all-targets --locked --target x86_64-unknown-linux-musl
+          cargo check -p cortex-cli --no-default-features --locked --target x86_64-unknown-linux-musl
+
+      - name: Run musl neural runtime tests and offline_smoke eval
+        shell: bash
+        env:
+          CORTEX_HOME: ${{ runner.temp }}/cortex-home-offline
+        run: |
+          set -euo pipefail
+          mkdir -p -m 0700 "${CORTEX_HOME}"
+          cargo test -p cortex-cli --lib --locked --target x86_64-unknown-linux-musl neural_embed
+          cargo run --locked --target x86_64-unknown-linux-musl -p cortex-cli --bin cortex -- eval --embedder auto --json > "${TMPDIR}/eval-linux-musl.json"
+          python3 - "${TMPDIR}/eval-linux-musl.json" <<'PY'
+          import json, sys
+          ev = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert ev.get("all_gates_passed") is True, f"offline_smoke eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
+          print(f"OK offline_smoke eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')}")
+          PY
+
+  rust-macos:
+    name: "Rust 1.100.0 (macos-15, arm64 + Candle)"
+    needs: [changes]
+    if: needs.changes.outputs.rust == 'true' && needs.changes.outputs.macos == 'true'
+    runs-on: macos-15
+    timeout-minutes: 35
+    permissions:
+      contents: read
+
+    steps:
+      - name: Checkout repository (non-shallow for DOC-01)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Prepare non-/tmp TMPDIR (DF-05) and pinned Rust 1.100.0 toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          TMP_DIR="${RUNNER_TEMP}/cortex-tmp"
+          mkdir -p "${TMP_DIR}"
+          echo "TMPDIR=${TMP_DIR}" >> "${GITHUB_ENV}"
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: ci-macos-arm64
+          cache-on-failure: false
+
+      - name: Run Clippy (--workspace --all-targets -D warnings) and slim build check
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+          cargo check -p cortex-cli --no-default-features --locked
+
+      - name: Run workspace test suite (ADR-0005 root privdrop supervisor)
+        shell: bash
+        run: |
+          set -euo pipefail
+          # GitHub macOS runners launch jobs under a user LaunchAgent (/bin/bash), which
+          # ADR-0005 intentionally rejects as a PID-1 root. Mirror real macOS login/sshd
+          # boundaries with a root-owned supervisor parent that drops to $USER before exec.
+          PY_BIN="$(command -v python3)"
+          ENV_FILE="${RUNNER_TEMP}/ci-env-$$.json"
+          trap 'rm -f "${ENV_FILE}"' EXIT
+          "${PY_BIN}" -c '
+          import json, os, sys
+          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as fh:
+              json.dump({k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}, fh)
+          ' "${ENV_FILE}"
+          sudo -n -- "${PY_BIN}" -c '
+          import json, os, pwd, signal, sys
+          env_file, user, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+          try:
+              with open(env_file, "r", encoding="utf-8") as fh:
+                  env = json.load(fh)
+          finally:
+              try:
+                  os.unlink(env_file)
+              except FileNotFoundError:
+                  pass
+          if "RUNNER_TEMP" in env:
+              env.setdefault("TMPDIR", env["RUNNER_TEMP"])
+          pw = pwd.getpwnam(user)
+          pid = os.fork()
+          if pid == 0:
+              try:
+                  os.initgroups(pw.pw_name, pw.pw_gid)
+                  os.setgid(pw.pw_gid)
+                  os.setuid(pw.pw_uid)
+                  os.execvpe(cmd[0], cmd, env)
+              except BaseException as exc:
+                  sys.stderr.write(f"macos-ci-privdrop failed: {exc}\n")
+                  os._exit(126)
+          def _fwd(signum, _frame):
+              try:
+                  os.kill(pid, signum)
+              except ProcessLookupError:
+                  pass
+          for sig in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(sig, _fwd)
+          _, st = os.waitpid(pid, 0)
+          rc = os.waitstatus_to_exitcode(st)
+          sys.exit(128 - rc if rc < 0 else rc)
+          ' "${ENV_FILE}" "${USER}" cargo test --workspace --locked
+
+      - name: Build cortex binary (debug on PR, release on main/dispatch/neural parity)
+        id: build_bin
+        shell: bash
+        env:
+          NEED_RELEASE: ${{ github.event_name != 'pull_request' || needs.changes.outputs.neural_parity == 'true' }}
+        run: |
+          set -euo pipefail
+          if [ "${NEED_RELEASE}" = "true" ]; then
+            cargo build --release --locked --package cortex-cli --bin cortex
+            echo "cortex_bin=./target/release/cortex" >> "${GITHUB_OUTPUT}"
+          else
+            cargo build --locked --package cortex-cli --bin cortex
+            echo "cortex_bin=./target/debug/cortex" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Run offline_smoke eval, version-check parity, and cortex doctor
+        shell: bash
+        env:
+          CORTEX_BIN: ${{ steps.build_bin.outputs.cortex_bin }}
+          CORTEX_NO_BUILD: "1"
+        run: |
+          set -euo pipefail
+          CORTEX_EVAL_HOME="${RUNNER_TEMP}/cortex-home-offline"
+          mkdir -p -m 0700 "${CORTEX_EVAL_HOME}"
+          CORTEX_HOME="${CORTEX_EVAL_HOME}" "${CORTEX_BIN}" eval --embedder auto --json > "${TMPDIR}/eval-macos-arm64.json"
+          python3 - "${TMPDIR}/eval-macos-arm64.json" <<'PY'
+          import json, sys
+          ev = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          assert ev.get("all_gates_passed") is True, f"offline_smoke eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
+          print(f"OK offline_smoke eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')}")
+          PY
+
+          python3 - <<'PY'
+          import pathlib, subprocess, tomllib
+          manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
+          script = manifest["tasks"]["version-check"]["run"]
+          subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
+          PY
+
+          CORTEX_TEST_HOME="${RUNNER_TEMP}/cortex-home"
+          mkdir -p -m 0700 "${CORTEX_TEST_HOME}"
+          "${CORTEX_BIN}" doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}"
+          "${CORTEX_BIN}" doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}" --json > "${RUNNER_TEMP}/doctor.json"
+          python3 - <<'PY'
+          import json, os, pathlib, sys
+          report = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "doctor.json").read_text(encoding="utf-8"))
+          if report.get("exit_code") != 0:
+              sys.exit(f"ERROR: cortex doctor reported exit_code={report.get('exit_code')}")
+          PY
+
+      - name: Cache verified multilingual-e5-small weights (opt-in neural parity)
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: ${{ runner.temp }}/cortex-home/models/multilingual-e5-small
+          key: cortex-e5-small-aarch64-apple-darwin-${{ hashFiles('toolchains.lock.json') }}
+
+      - name: Install verified weights, verify DOC-05 & run real --embedder neural parity
+        if: needs.changes.outputs.neural_parity == 'true'
+        shell: bash
+        env:
+          CORTEX_HOME: ${{ runner.temp }}/cortex-home
+          CORTEX_BIN: ${{ steps.build_bin.outputs.cortex_bin }}
+        run: |
+          set -euo pipefail
+          mkdir -p -m 0700 "${CORTEX_HOME}"
+          chmod 0700 "${CORTEX_HOME}"
+          MODEL_DIR="${CORTEX_HOME}/models/multilingual-e5-small"
+          if [ -d "${MODEL_DIR}" ]; then
+            chmod 0700 "${CORTEX_HOME}/models" "${MODEL_DIR}"
+            find "${MODEL_DIR}" -maxdepth 1 -type f -exec chmod 0600 {} +
+          fi
+
+          if [ ! -f "${MODEL_DIR}/sha256.manifest" ]; then
             PY_BIN="$(command -v python3)"
             ENV_FILE="${RUNNER_TEMP}/ci-env-$$.json"
             trap 'rm -f "${ENV_FILE}"' EXIT
@@ -118,58 +592,29 @@ jobs:
           _, st = os.waitpid(pid, 0)
           rc = os.waitstatus_to_exitcode(st)
           sys.exit(128 - rc if rc < 0 else rc)
-          ' "${ENV_FILE}" "${USER}" cargo test --workspace --locked
-          else
-            cargo test --workspace --locked
+          ' "${ENV_FILE}" "${USER}" "${CORTEX_BIN}" toolchain install multilingual-e5-small
           fi
 
-      - name: Build release binary
-        shell: bash
-        run: cargo build --release --locked --package cortex-cli --bin cortex
-
-      - name: Verify mise.toml version-check parity
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib
-          import subprocess
-          import tomllib
-
-          manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
-          script = manifest["tasks"]["version-check"]["run"]
-          subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
+          "${CORTEX_BIN}" doctor --cortex-home "${CORTEX_HOME}" --json > "${TMPDIR}/doctor-neural-macos.json"
+          "${CORTEX_BIN}" eval --embedder neural --json > "${TMPDIR}/eval-neural-macos.json"
+          python3 - "${TMPDIR}/doctor-neural-macos.json" "${TMPDIR}/eval-neural-macos.json" <<'PY'
+          import json, sys
+          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
+          ev = json.loads(open(sys.argv[2], encoding="utf-8").read())
+          assert doc.get("exit_code") == 0, f"doctor failed: {doc}"
+          doc05 = next((c for c in doc.get("checks", []) if c.get("id") == "DOC-05"), {})
+          assert "verified_models=" in doc05.get("detail", ""), f"DOC-05 missing verified_models: {doc05}"
+          kind = str(ev.get("embedder_kind", ""))
+          assert kind.startswith("neural_"), f"expected real neural backend, got embedder_kind={kind!r}"
+          assert ev.get("all_gates_passed") is True, f"neural_semantic eval failed: {ev.get('failures')}"
+          assert ev.get("gate_profile") == "neural_semantic", f"expected neural_semantic gate_profile, got {ev.get('gate_profile')!r}"
+          print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={kind} gate_profile={ev.get('gate_profile')}")
           PY
 
-      - name: Smoke-check cortex doctor
-        shell: bash
-        run: |
-          set -euo pipefail
-          CORTEX_TEST_HOME="${RUNNER_TEMP}/cortex-home"
-          mkdir -p -m 0700 "${CORTEX_TEST_HOME}"
-          ./target/release/cortex doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}"
-          ./target/release/cortex doctor --workspace "${PWD}" --cortex-home "${CORTEX_TEST_HOME}" --json > "${RUNNER_TEMP}/doctor.json"
-          python3 - <<'PY'
-          import json
-          import os
-          import pathlib
-          import sys
-
-          report = json.loads((pathlib.Path(os.environ["RUNNER_TEMP"]) / "doctor.json").read_text(encoding="utf-8"))
-          if report.get("exit_code") != 0:
-              sys.exit(f"ERROR: cortex doctor reported exit_code={report.get('exit_code')}")
-          PY
-
-  docs-ssot-check:
-    name: "Docs & Manifest SSOT Anti-Drift Gate"
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+      - name: Upload real neural eval artifact
+        if: needs.changes.outputs.neural_parity == 'true'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          fetch-depth: 1
-
-      - name: Run scripts/docs-ssot-check.py (6-gate anti-drift)
-        shell: bash
-        run: python3 scripts/docs-ssot-check.py
+          name: eval-neural-macos-arm64-candle
+          path: ${{ runner.temp }}/cortex-tmp/eval-neural-macos.json
+          retention-days: 7

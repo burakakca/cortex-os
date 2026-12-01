@@ -13,16 +13,11 @@ on:
         required: false
         type: boolean
         default: true
-      run_neural_parity:
-        description: "Run cached real-weight multilingual-e5-small neural parity gate (>= 0.992 cosine, ADR-0006/ADR-0007)"
-        required: false
-        type: boolean
-        default: false
 
 permissions: {}
 
 concurrency:
-  group: cortex-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  group: cortex-ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}-${{ (github.event.action == 'labeled' || github.event.action == 'unlabeled') && !startsWith(github.event.label.name, 'cortex:') && 'noop-label' || 'active' }}
   cancel-in-progress: true
 
 env:
@@ -30,12 +25,15 @@ env:
   CORTEX_CI_IMAGE: ${{ vars.CORTEX_CI_IMAGE }}
   CORTEX_SCIP_IMAGE: ${{ vars.CORTEX_SCIP_IMAGE }}
   MI_PURGE_DELAY: "0"
-  RUST_TOOLCHAIN: "1.100.0"
 
 jobs:
   tier1-ast-gate:
     name: "Tier 1: Stateless AST & Policy Tamper Gate (P95 < 15s CI / <= 8s local, <120 MB RSS)"
-    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      startsWith(github.event.label.name, 'cortex:')
+    runs-on: ubuntu-24.04
     timeout-minutes: 5
     permissions:
       contents: read
@@ -217,10 +215,18 @@ jobs:
           fi
 
           if [[ "${CORTEX_CI_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
-            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            GHCR_LOGGED_IN=0
+            cleanup_ghcr() {
+              if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+                GHCR_LOGGED_IN=0
+              fi
+            }
+            trap cleanup_ghcr EXIT
             printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            GHCR_LOGGED_IN=1
             docker pull "${CORTEX_CI_IMAGE}"
-            docker logout ghcr.io >/dev/null 2>&1 || true
+            cleanup_ghcr
             trap - EXIT
           fi
           unset GHCR_TOKEN
@@ -259,245 +265,14 @@ jobs:
           sarif_file: .cortex-ci-out/cortex-tier1.sarif
           category: cortex-tier1-ast
 
-  check-modularity:
-    name: "Modularity Ratchet & Zero-Unsafe Boundary Gate"
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    permissions:
-      contents: read
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 1
-
-      - name: Run mise.toml check-modularity non-test LOC ratchet
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 - <<'PY'
-          import pathlib, subprocess, tomllib
-          manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
-          script = manifest["tasks"]["check-modularity"]["run"]
-          subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
-          PY
-
-      - name: Verify zero unsafe code outside crates/cortex-sys
-        shell: bash
-        run: |
-          set -euo pipefail
-          if git grep -En '(^|[^[:alnum:]_"])unsafe(\s*\{|\s+(fn|impl|trait|extern|mod)\b)' -- crates/cortex-core/src crates/cortex-admin/src crates/cortex-cli/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
-            echo "::error::UNSAFE_BOUNDARY_VIOLATION: unsafe code is strictly restricted to crates/cortex-sys" >&2
-            exit 1
-          fi
-
-  triple-target-neural-parity:
-    name: "Triple-Target Neural Parity & Slim Build (${{ matrix.label }})"
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 30
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - label: macos-arm64-candle
-            os: macos-latest
-            target: aarch64-apple-darwin
-            embedder_mode: auto
-          - label: ubuntu-24.04-ort
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            embedder_mode: auto
-          - label: linux-musl-tract
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            embedder_mode: auto
-    steps:
-      - name: Checkout full commit graph
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 0
-
-      - name: Prepare non-/tmp TMPDIR (DF-05) and pinned Rust toolchain
-        shell: bash
-        run: |
-          set -euo pipefail
-          # DF-05: Keep TMPDIR outside `/tmp` so orchestrate `session_prepare.rs` `/tmp/**` rejection never collides with Linux CI defaults.
-          export TMPDIR="${RUNNER_TEMP}/cortex-tmp"
-          mkdir -p "${TMPDIR}"
-          echo "TMPDIR=${TMPDIR}" >> "${GITHUB_ENV}"
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --component clippy
-          rustup default "${RUST_TOOLCHAIN}"
-          rustup target add "${{ matrix.target }}"
-          if [ "${RUNNER_OS}" = "Linux" ]; then
-            APT_PKGS=(bubblewrap fuse-overlayfs)
-            if [ "${{ matrix.target }}" = "x86_64-unknown-linux-musl" ]; then
-              APT_PKGS+=(musl-tools)
-              echo "CC_x86_64_unknown_linux_musl=musl-gcc" >> "${GITHUB_ENV}"
-            fi
-            sudo apt-get update
-            sudo apt-get install -y --no-install-recommends "${APT_PKGS[@]}"
-          fi
-
-      - name: Cache Cargo registry, git index, and target artifacts
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ matrix.label }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ matrix.label }}-cargo-${{ env.RUST_TOOLCHAIN }}-
-
-      - name: Check full and slim (--no-default-features) builds for ${{ matrix.target }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cargo check --workspace --all-targets --locked --target "${{ matrix.target }}"
-          cargo check -p cortex-cli --no-default-features --locked --target "${{ matrix.target }}"
-
-      - name: Run neural runtime tests & offline_smoke eval (${{ matrix.label }})
-        shell: bash
-        env:
-          CORTEX_HOME: ${{ runner.temp }}/cortex-home-offline
-        run: |
-          set -euo pipefail
-          mkdir -p -m 0700 "${CORTEX_HOME}"
-          cargo test -p cortex-cli --lib --locked --target "${{ matrix.target }}" neural_embed
-          cargo run --locked --target "${{ matrix.target }}" -p cortex-cli --bin cortex -- eval --embedder "${{ matrix.embedder_mode }}" --json > "${TMPDIR}/eval-${{ matrix.label }}.json"
-          python3 - "${TMPDIR}/eval-${{ matrix.label }}.json" <<'PY'
-          import json, sys
-          ev = json.loads(open(sys.argv[1], encoding="utf-8").read())
-          assert ev.get("all_gates_passed") is True, f"offline_smoke eval failed: {ev.get('failures')}"
-          assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
-          print(f"OK offline_smoke eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')} gate_profile={ev.get('gate_profile')}")
-          PY
-
-      - name: Cache verified multilingual-e5-small weights (opt-in / release neural parity only)
-        if: >-
-          contains(matrix.target, 'apple-darwin') &&
-          ((github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
-          startsWith(github.ref, 'refs/tags/v') ||
-          startsWith(github.ref, 'refs/heads/release/'))
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
-        with:
-          path: ${{ runner.temp }}/cortex-home/models/multilingual-e5-small
-          key: cortex-e5-small-${{ matrix.target }}-${{ hashFiles('toolchains.lock.json') }}
-
-      - name: Install verified weights, verify DOC-05 & run real --embedder neural parity (${{ matrix.label }})
-        if: >-
-          contains(matrix.target, 'apple-darwin') &&
-          ((github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
-          startsWith(github.ref, 'refs/tags/v') ||
-          startsWith(github.ref, 'refs/heads/release/'))
-        shell: bash
-        env:
-          CORTEX_HOME: ${{ runner.temp }}/cortex-home
-        run: |
-          set -euo pipefail
-          mkdir -p -m 0700 "${CORTEX_HOME}"
-          chmod 0700 "${CORTEX_HOME}"
-          MODEL_DIR="${CORTEX_HOME}/models/multilingual-e5-small"
-          if [ -d "${MODEL_DIR}" ]; then
-            chmod 0700 "${CORTEX_HOME}/models" "${MODEL_DIR}"
-            find "${MODEL_DIR}" -maxdepth 1 -type f -exec chmod 0600 {} +
-          fi
-
-          cargo build --release --locked --target "${{ matrix.target }}" -p cortex-cli --bin cortex
-          CORTEX_BIN="target/${{ matrix.target }}/release/cortex"
-
-          if [ ! -f "${MODEL_DIR}/sha256.manifest" ]; then
-            if [ "${RUNNER_OS}" = "macOS" ]; then
-              # GitHub macOS runners launch jobs under a user LaunchAgent (/bin/bash), which
-              # ADR-0005 intentionally rejects as a PID-1 root. Mirror real macOS login/sshd
-              # boundaries with a root-owned supervisor parent that drops to $USER before exec.
-              PY_BIN="$(command -v python3)"
-              ENV_FILE="${RUNNER_TEMP}/ci-env-$$.json"
-              trap 'rm -f "${ENV_FILE}"' EXIT
-              "${PY_BIN}" -c '
-          import json, os, sys
-          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-          with os.fdopen(fd, "w", encoding="utf-8") as fh:
-              json.dump({k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}, fh)
-          ' "${ENV_FILE}"
-              sudo -n -- "${PY_BIN}" -c '
-          import json, os, pwd, signal, sys
-          env_file, user, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
-          try:
-              with open(env_file, "r", encoding="utf-8") as fh:
-                  env = json.load(fh)
-          finally:
-              try:
-                  os.unlink(env_file)
-              except FileNotFoundError:
-                  pass
-          if "RUNNER_TEMP" in env:
-              env.setdefault("TMPDIR", env["RUNNER_TEMP"])
-          pw = pwd.getpwnam(user)
-          pid = os.fork()
-          if pid == 0:
-              try:
-                  os.initgroups(pw.pw_name, pw.pw_gid)
-                  os.setgid(pw.pw_gid)
-                  os.setuid(pw.pw_uid)
-                  os.execvpe(cmd[0], cmd, env)
-              except BaseException as exc:
-                  sys.stderr.write(f"macos-ci-privdrop failed: {exc}\n")
-                  os._exit(126)
-          def _fwd(signum, _frame):
-              try:
-                  os.kill(pid, signum)
-              except ProcessLookupError:
-                  pass
-          for sig in (signal.SIGINT, signal.SIGTERM):
-              signal.signal(sig, _fwd)
-          _, st = os.waitpid(pid, 0)
-          rc = os.waitstatus_to_exitcode(st)
-          sys.exit(128 - rc if rc < 0 else rc)
-          ' "${ENV_FILE}" "${USER}" "${CORTEX_BIN}" toolchain install multilingual-e5-small
-            else
-              "${CORTEX_BIN}" toolchain install multilingual-e5-small
-            fi
-          fi
-
-          "${CORTEX_BIN}" doctor --cortex-home "${CORTEX_HOME}" --json > "${TMPDIR}/doctor-neural-${{ matrix.label }}.json"
-          "${CORTEX_BIN}" eval --embedder neural --json > "${TMPDIR}/eval-neural-${{ matrix.label }}.json"
-          python3 - "${TMPDIR}/doctor-neural-${{ matrix.label }}.json" "${TMPDIR}/eval-neural-${{ matrix.label }}.json" <<'PY'
-          import json, sys
-          doc = json.loads(open(sys.argv[1], encoding="utf-8").read())
-          ev = json.loads(open(sys.argv[2], encoding="utf-8").read())
-          assert doc.get("exit_code") == 0, f"doctor failed: {doc}"
-          doc05 = next((c for c in doc.get("checks", []) if c.get("id") == "DOC-05"), {})
-          assert "verified_models=" in doc05.get("detail", ""), f"DOC-05 missing verified_models: {doc05}"
-          kind = str(ev.get("embedder_kind", ""))
-          assert kind.startswith("neural_"), f"expected real neural backend, got embedder_kind={kind!r}"
-          assert ev.get("all_gates_passed") is True, f"neural_semantic eval failed: {ev.get('failures')}"
-          assert ev.get("gate_profile") == "neural_semantic", f"expected neural_semantic gate_profile, got {ev.get('gate_profile')!r}"
-          print(f"OK neural eval verified: model_id={ev.get('model_id')} embedder_kind={kind} gate_profile={ev.get('gate_profile')}")
-          PY
-
-      - name: Upload real neural eval artifact (${{ matrix.label }})
-        if: >-
-          contains(matrix.target, 'apple-darwin') &&
-          ((github.event_name == 'workflow_dispatch' && inputs.run_neural_parity == true) ||
-          startsWith(github.ref, 'refs/tags/v') ||
-          startsWith(github.ref, 'refs/heads/release/'))
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: eval-neural-${{ matrix.label }}
-          path: ${{ runner.temp }}/cortex-tmp/eval-neural-${{ matrix.label }}.json
-          retention-days: 7
-
   tier2-scip-deep-gate:
-    name: "Tier 2: Isolated SCIP Path Assertion Gate (>=16 GB RAM, P95 < 90s)"
+    name: "Tier 2: Isolated SCIP Path Assertion Gate (Opt-In, P95 < 90s)"
     needs: [tier1-ast-gate]
     if: >-
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:tier2-scip')) ||
       (github.event_name == 'workflow_dispatch' && inputs.run_tier2_scip)
-    runs-on: ubuntu-latest
+    # Pinned standard GitHub-hosted runner (ubuntu-24.04); increase if repo SCIP indexing needs larger runner
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
       contents: read
@@ -545,10 +320,6 @@ jobs:
           git config --local --unset-all http.https://github.com/.extraheader || true
 
           # Hydrate Rust/Node dependencies into isolated CI cache dirs BEFORE offline SCIP cut
-          if [ -f "${TIER2_TMP}/base/Cargo.toml" ] || [ -f "${TIER2_TMP}/head/Cargo.toml" ]; then
-            rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
-            rustup default "${RUST_TOOLCHAIN}"
-          fi
           if [ -f "${TIER2_TMP}/base/Cargo.toml" ]; then
             CARGO_HOME="${TIER2_TMP}/cache/cargo" cargo fetch --locked --manifest-path "${TIER2_TMP}/base/Cargo.toml"
           fi
@@ -562,7 +333,7 @@ jobs:
       - name: Generate BASE & HEAD SCIP artifacts via BASE-pinned isolated sandbox (--ci-ephemeral --offline)
         env:
           CI: "true"
-          NODE_OPTIONS: "--max-old-space-size=8192"
+          NODE_OPTIONS: "--max-old-space-size=5120"
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |
@@ -574,10 +345,18 @@ jobs:
           fi
 
           if [[ "${CORTEX_SCIP_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
-            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            GHCR_LOGGED_IN=0
+            cleanup_ghcr() {
+              if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+                GHCR_LOGGED_IN=0
+              fi
+            }
+            trap cleanup_ghcr EXIT
             printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            GHCR_LOGGED_IN=1
             docker pull "${CORTEX_SCIP_IMAGE}"
-            docker logout ghcr.io >/dev/null 2>&1 || true
+            cleanup_ghcr
             trap - EXIT
           fi
           unset GHCR_TOKEN
@@ -622,10 +401,18 @@ jobs:
           fi
 
           if [[ "${CORTEX_CI_IMAGE}" == ghcr.io/* ]] && [ -n "${GHCR_TOKEN:-}" ]; then
-            trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+            GHCR_LOGGED_IN=0
+            cleanup_ghcr() {
+              if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
+                docker logout ghcr.io >/dev/null 2>&1 || true
+                GHCR_LOGGED_IN=0
+              fi
+            }
+            trap cleanup_ghcr EXIT
             printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GITHUB_ACTOR}" --password-stdin
+            GHCR_LOGGED_IN=1
             docker pull "${CORTEX_CI_IMAGE}"
-            docker logout ghcr.io >/dev/null 2>&1 || true
+            cleanup_ghcr
             trap - EXIT
           fi
           unset GHCR_TOKEN

@@ -10,15 +10,25 @@ esac
 
 TARGET="${ARCH}-unknown-linux-gnu"
 DIST_DIR="${DIST_DIR:-./dist/${TARGET}}"
+CARGO_PROFILE="${CARGO_PROFILE:-dist}"
+PROFILE_DIR="${CARGO_PROFILE}"
+if [ "${PROFILE_DIR}" = "dev" ]; then
+  PROFILE_DIR="debug"
+fi
 # ADR-0007 lockstep ORT ABI alignment: ort 2.0.0-rc.15 / ort-sys (`api-31`, ORT_API_VERSION=31)
 ORT_VERSION="${ORT_VERSION:-1.31.0}"
 
 mkdir -p "$DIST_DIR"
 
 # Option A (Preferred): cargo-zigbuild enforcing glibc 2.28 ABI ceiling
-cargo zigbuild --release --target "${TARGET}.2.28" --package cortex-cli --bin cortex
+CARGO_INCREMENTAL=0 cargo zigbuild \
+  --profile "${CARGO_PROFILE}" \
+  --locked \
+  --target "${TARGET}.2.28" \
+  --package cortex-cli \
+  --bin cortex
 
-cp "target/${TARGET}/release/cortex" "${DIST_DIR}/cortex"
+cp "target/${TARGET}/${PROFILE_DIR}/cortex" "${DIST_DIR}/cortex"
 
 # Verify no GLIBC_2.29+ dynamic symbol leaked into the ELF binary
 if objdump -T "${DIST_DIR}/cortex" | grep -E 'GLIBC_2\.(29|3[0-9]|4[0-9])' ; then

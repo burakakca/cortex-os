@@ -16,7 +16,7 @@ Use `git commit -s` when committing:
 git commit -s -m "fix(cli): preserve UTF-8 char boundaries in revoked context truncation"
 ```
 
-Pull requests without DCO sign-off on all commits will be rejected by CI.
+DCO sign-off is a repository contributor policy expected on pull requests (not currently enforced by an automated GitHub Actions workflow).
 
 ---
 
@@ -41,19 +41,35 @@ cortex bootstrap --target <harness> --oss-contributor
 
 `--oss-contributor` applies to `cortex init` (alias for `--contributor`) and `cortex bootstrap` — never `cortex hook-*` subcommands — and activates the zero-download `DeterministicEmbedder` fallback (`offline_smoke` eval profile, passive U-Gate closed) plus `Stateless Read-Only` context fallback.
 
-### 2.2 Required Pre-PR Gates
+### 2.2 Required Pre-PR Gates & Local CI Tasks (`mise.toml`)
 
-Before opening a pull request, run the exact stateless PR, SemVer, living-docs SSOT, and modularity gates executed in CI:
+Before opening a pull request, run the local `mise` CI parity tasks alongside the stateless Tier 1 PR gate:
 
 ```bash
+# Fast local CI gate: docs-ssot-check, check-modularity, zero-unsafe grep outside crates/cortex-sys,
+# workspace + slim (`-p cortex-cli --no-default-features`) check, and clippy (`-D warnings`)
+mise run ci-fast
+
+# Workspace test suite (uses `cargo-nextest` when installed, else `cargo test --workspace --locked`)
+mise run test
+
+# Full local CI parity: ci-fast + tests + offline `cortex eval --embedder auto` smoke +
+# isolated `CORTEX_HOME` `cortex doctor --json` + `version-check`
+mise run ci-full
+
 # Stateless Zero-DB Tier 1 PR gate (< 120 MB RSS, zero SQLite/model loads)
 cortex ci-check --tier 1 --base origin/main --head HEAD --no-ignore --json
-
-# Two-Axis version parity, living-docs anti-drift SSOT check, and Rust modularity ratchet
-mise run version-check
-mise run docs-ssot-check
-mise run check-modularity
 ```
+
+Additional standalone `mise` tasks available locally:
+
+- **`mise run docs-ssot-check`** & **`mise run check-modularity`:** Zero-build living-docs SSOT verifier (`scripts/docs-ssot-check.py`) and Rust non-test LOC ratchet.
+- **`mise run version-check`:** Verifies Two-Axis SemVer parity across Cargo manifests, `Cargo.lock`, `CHANGELOG.md`, `plugin.json`, schema constants, and binary `--version`. Supports `CORTEX_BIN=<path>` override (e.g., `./target/debug/cortex`) and auto-builds `./target/release/cortex` (`--package cortex-cli --bin cortex`) if absent (`CORTEX_NO_BUILD=1` to opt out).
+- **`mise run ci-docker`:** Local `Dockerfile.ci` build & hardened `--network=none --read-only` smoke test.
+- **`mise run release-dry-run`:** Stages the local release tarball + `SHA256SUMS.txt` without Git mutations.
+- **`mise run target-prune`:** Inspects and prunes stale `target/` build artifacts.
+
+In GitHub Actions (`.github/workflows/rust-ci.yml`), docs-only PRs (excluding `docs/adr/` and harness/plugin configs) run only `docs-ssot-check`, code PRs run Linux GNU (`ubuntu-24.04`), Linux musl (`ubuntu-24.04`), and `modularity-and-unsafe` (`ubuntu-slim`), and `rust-macos` (`macos-15`) runs on `main`, macOS-sensitive path changes, or PR labels `ci:macos` / `ci:neural-parity` (with `.github/workflows/cortex-ci.yml` running the stateless Tier 1 AST gate on `ubuntu-24.04`).
 
 ---
 
@@ -78,9 +94,7 @@ mise run check-modularity
 - **Tests & 100% English Documentation:** Every behavior change must include deterministic unit/integration tests and update the single canonical owning guide in English (see [SSOT Ownership Matrix](docs/README.md#canonical-ssot-ownership-matrix)).
 - **PR Checklist:**
   - [ ] All commits signed off (`git commit -s` / `Signed-off-by:`)
-  - [ ] `mise exec -- cargo test --workspace --locked` passes
-  - [ ] `mise exec -- cargo clippy --workspace --all-targets --locked -- -D warnings` passes with `0` warnings and `0` `unsafe` outside `crates/cortex-sys`
+  - [ ] `mise run ci-fast` passes (`docs-ssot-check`, `check-modularity`, zero `unsafe` outside `crates/cortex-sys`, workspace + slim `--no-default-features` check, and `clippy -D warnings`)
+  - [ ] `mise run test` passes (or full `mise run ci-full`, covering workspace tests, offline `cortex eval --embedder auto`, isolated `cortex doctor --json`, and `version-check`)
   - [ ] `cortex ci-check --tier 1 --base origin/main --head HEAD --no-ignore` exits `0`
-  - [ ] `mise run check-modularity` passes (new `.rs` files `<= 800` non-test LOC, zero legacy monolith growth)
-  - [ ] `mise run docs-ssot-check` passes (2-file version SSOT, zero broken links/anchors, `CHANGELOG.md`, 44 CLI subcommands & sole ADR registry parity)
-  - [ ] `mise run version-check` passes (when modifying versioned surfaces or building release binaries)
+  - [ ] `mise run version-check` passes (supports `CORTEX_BIN` override or auto-builds `./target/release/cortex` when absent)

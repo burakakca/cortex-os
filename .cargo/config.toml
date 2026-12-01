@@ -1,8 +1,7 @@
-# CORTEX-OS v3.3-FINAL Triple-Build Linker Configuration
+# CORTEX-OS Triple-Build Linker Configuration
 # Zero RUST_MIN_STACK env mutation: 2 MiB stack size is baked into ELF PT_GNU_STACK at link time.
-
-[build]
-incremental = true
+# Note: Rely on Cargo's profile-aware incremental defaults (`dev`/`test`: true, `release`/`dist`: false)
+# rather than forcing global `[build] incremental = true`, which bloats release/CI artifacts.
 
 [target.x86_64-unknown-linux-musl]
 rustflags = [
