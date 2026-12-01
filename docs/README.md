@@ -1,0 +1,59 @@
+# CORTEX-OS Documentation Index
+
+- **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
+- **Quick Links:** [Repository Home (`README.md`)](../README.md) · [Contributing](../CONTRIBUTING.md) · [Changelog](../CHANGELOG.md) · [Security Policy](../SECURITY.md)
+
+---
+
+## Reading Order & Living Guides
+
+| # | Guide | Focus |
+| :-: | :--- | :--- |
+| 1 | [Product Introduction & Getting Started](./product-overview-and-getting-started.md) | 30-second overview, 4 pillars, tool comparison matrix, canonical installation, 3-minute Greenfield & Brownfield quickstarts, FAQ. |
+| 2 | [Hands-On Antigravity (`agy`) Demo Lab](./antigravity-demo-reproduction-guide.md) | Reproducible 9-experiment microservice lab covering MCP tools, hooks, grants, `ci-check`, `critic`, `orchestrate`, and `upgrade`. |
+| 3 | [Features & Full CLI Reference](./features-and-cli-guide.md) | 3-tier `CommandInitPolicy`, all 44 CLI commands, flags & env vars (`CORTEX_EMBEDDER`), exit codes, 5 MCP tools & prompts, `DIL-01..12`. |
+| 4 | [Integrations, CI Governance & Isolation](./integrations-and-isolation.md) | 5 first-class harnesses (+ `--target gemini-legacy`), GitHub Actions `ci-check`, SCIP OS sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-13`, and Troubleshooting & Recovery runbook. |
+| 5 | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) | Enforcement vs. Personal Cognitive Planes, `policy.lock.json` v1.2 (`13` `PolicyControls` & `parent_controls_floor`), `_genesis/maintainers.toml` RBAC/vetoes, multi-sig ADRs (`cortex_sigs`), and all 6 annotated schemas. |
+| 6 | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | Trust tiers, HITL `/dev/tty` PIN/SSHSIG quorum, language-agnostic U-Gate v2 & `cortex_teach_rule` policy, and `cortex eval` benchmarks. |
+| 7 | [Architecture & Internal Mechanics](./architecture-and-internals.md) | Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` schemas, `RCU` (`CXSNAP34` + `IVF`), triple-target `multilingual-e5-small`, hybrid retrieval, U-Gate v2 internals, `Cortex Relay` E2EE, and `RepoPathPolicy`. |
+| 8 | [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) | Threat model, `crates/cortex-sys` `#![forbid(unsafe_code)]`, 4-Tier path SSOT (`23` filenames / `6` exact paths, `ADR-0002`/`0010`/`0011`), layered peer ancestry, 6-harness boundaries, and fail-closed CI/sandbox gates. |
+| 9 | [4-Layer Versioning & Release Architecture](./versioning-and-release-architecture.md) | Two-Axis SSOT (`Cargo.toml` SemVer vs. `CORTEX_SCHEMA_VERSION`), internal-crate `publish = false`, `build.rs` provenance, `mise` release & `scripts/docs-ssot-check.py` anti-drift gates. |
+
+---
+
+## Canonical SSOT Ownership Matrix
+
+To prevent documentation drift, each cross-cutting topic has **one canonical owner**; other guides keep 1–2 sentence summaries and link here:
+
+| Topic | Single Canonical Owner |
+| :--- | :--- |
+| **Product Version, Schema Version & Release Tasks** | [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth) *(mirrored only in [README.md](../README.md))* |
+| **Installation, Quick Start & Onboarding** | [Product Introduction & Getting Started](./product-overview-and-getting-started.md) |
+| **CLI Subcommands (all 44), Flags, Exit Codes, Env Vars (`CORTEX_EMBEDDER`) & MCP** | [Features & Full CLI Reference](./features-and-cli-guide.md) |
+| **Storage Schemas (v5), RCU, Daemon, Neural Runtime & U-Gate v2 Internals** | [Architecture & Internal Mechanics](./architecture-and-internals.md) |
+| **Harness Layouts, CI/Sandboxes, `DOC-01..DOC-13` Matrix & Troubleshooting** | [Integrations, CI Governance & Isolation](./integrations-and-isolation.md) |
+| **Threat Model, 4-Tier Path SSOT (`23` Filenames / `6` Exact Paths) & Bypass Hardening** | [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) |
+| **`policy.lock.json` v1.2 (`13` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
+| **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
+| **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-0011`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+
+---
+
+## Sealed Architecture Decision Records
+
+Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-immutable (`stamped_blake3` / `cortex_bound_blake3`). This table is the **sole** canonical ADR registry across all living documentation.
+
+| UID | Release | Decision Contract |
+| :--- | :---: | :--- |
+| [ADR-0001](./adr/ADR-0001-cortex-upgrade.md) | `v3.5.0` | Non-destructive `cortex upgrade`, `.cortex/managed.lock.json` ownership manifest & out-of-tree backups |
+| [ADR-0002](./adr/ADR-0002-scoped-access-grants.md) | `v3.7.0` | Scoped human-approved access grants (`cortex grant`) & 4-tier deny-overrides-allow model |
+| [ADR-0003](./adr/ADR-0003-multi-developer-governance-enforcement.md) | `v3.7.1` | Enforcement vs. personal ZPD separation, `policy.lock.json` v1.1 & context-scoped governance |
+| [ADR-0004](./adr/ADR-0004-domain-scoped-maintainer-rbac-and-multisig-adrs.md) | `v3.7.1` | Domain-scoped maintainer RBAC, veto policies, multi-sig Git ADRs (`cortex_sigs`) & uniform quorum-1 closure |
+| [ADR-0005](./adr/ADR-0005-schema-v4-strict-governance-and-layered-ancestry.md) | `v3.8.0` | SQLite Migration v4 (`UNIQUE(namespace, uid)`), strict governance contracts, layered OS peer ancestry & 6-harness boundaries |
+| [ADR-0006](./adr/ADR-0006-triple-target-neural-runtime-and-cortex-sys.md) | `v3.8.0` | Triple-target neural `multilingual-e5-small` runtime, `StatelessZeroDb` capability guard & `crates/cortex-sys` FFI isolation |
+| [ADR-0007](./adr/ADR-0007-pinned-model-installer-and-lockfile-trust-root.md) | `v3.8.1` | Pinned model installer (`model_install.rs`), embedded `toolchains.lock.json` trust root & ORT `1.31.0`/`api-31` alignment |
+| [ADR-0008](./adr/ADR-0008-language-agnostic-ugate-e5-decision-head.md) | `v3.9.0` | Language-agnostic U-Gate v2 (`0` static language files), compile-time pure-Rust `DecisionHead` & `Embedder::is_neural_e5()` gate |
+| [ADR-0009](./adr/ADR-0009-schema-v5-shadow-buffer-and-atomic-supersedes.md) | `v3.9.0` | SQLite Schema v5 (`3.5.0-FINAL`), Tier-2 `shadow_rule_candidates`, 4-path atomic `SUPERSEDES` & 6/6-harness `cortex_teach_rule` |
+| [ADR-0010](./adr/ADR-0010-exact-cortex-path-ssot-and-zero-collision-defaults.md) | `v3.9.1` | Universal `cortex-core` path SSOT (`23` filenames, `6` exact paths), zero generic-dir collisions & bypass/Stop/template parity |
+| [ADR-0011](./adr/ADR-0011-user-configurable-repo-path-policy-and-ratchet.md) | `v3.10.0` | User-configurable repo path policy (`policy.lock.json` v1.2, `parent_controls_floor`), `cortex policy` CLI, bounded `git switch -c` & internal-crate `publish = false` |

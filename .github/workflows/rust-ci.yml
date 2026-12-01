@@ -107,3 +107,17 @@ jobs:
           if report.get("exit_code") != 0:
               sys.exit(f"ERROR: cortex doctor reported exit_code={report.get('exit_code')}")
           PY
+
+  docs-ssot-check:
+    name: "Docs & Manifest SSOT Anti-Drift Gate"
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683 # v4.2.2
+        with:
+          fetch-depth: 1
+
+      - name: Run scripts/docs-ssot-check.py (6-gate anti-drift)
+        shell: bash
+        run: python3 scripts/docs-ssot-check.py
