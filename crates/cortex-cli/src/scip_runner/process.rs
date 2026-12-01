@@ -1,5 +1,5 @@
-//! Host Memory Sizing, `--ci-ephemeral` Gate, Toolchain PATH Builder, and Bounded Subprocess
-//! Timeout Runner for SCIP Sandboxes.
+//! Host Memory Sizing, `--ci-ephemeral` Gate, and Bounded Subprocess Timeout Runner for SCIP
+//! Sandboxes.
 
 #![forbid(unsafe_code)]
 
@@ -9,8 +9,7 @@ use super::os_proc::{
     read_pipe_bounded_cancellable,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
-use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -41,7 +40,7 @@ pub fn detect_host_total_memory_bytes() -> Option<u64> {
     }
     #[cfg(target_os = "linux")]
     {
-        let meminfo = fs::read_to_string("/proc/meminfo").ok()?;
+        let meminfo = std::fs::read_to_string("/proc/meminfo").ok()?;
         for line in meminfo.lines() {
             if let Some(rest) = line.strip_prefix("MemTotal:") {
                 let kb = rest.split_whitespace().next()?.parse::<u64>().ok()?;
@@ -91,41 +90,6 @@ pub(crate) fn outcome_err(
         node_options,
         scip_output_path,
     }
-}
-
-pub(crate) fn build_toolchains_path(toolchain_roots: &[&Path], inherited_path: &str) -> String {
-    let mut parts = Vec::new();
-    for toolchains_dir in toolchain_roots {
-        if !toolchains_dir.is_dir() {
-            continue;
-        }
-        let s = toolchains_dir.to_string_lossy().into_owned();
-        if !parts.contains(&s) {
-            parts.push(s);
-        }
-        if let Ok(entries) = fs::read_dir(toolchains_dir) {
-            for entry in entries.flatten() {
-                let p = entry.path();
-                if p.is_dir() {
-                    parts.push(p.to_string_lossy().into_owned());
-                    if let Ok(ver_entries) = fs::read_dir(&p) {
-                        for ver_entry in ver_entries.flatten() {
-                            let vp = ver_entry.path();
-                            if vp.is_dir() {
-                                parts.push(vp.to_string_lossy().into_owned());
-                                let bin_sub = vp.join("bin");
-                                if bin_sub.is_dir() {
-                                    parts.push(bin_sub.to_string_lossy().into_owned());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-    parts.push(inherited_path.to_string());
-    parts.join(":")
 }
 
 fn map_raw_exit_code(raw: i32, stderr: &str) -> (u8, Option<CanonicalExitCode>) {

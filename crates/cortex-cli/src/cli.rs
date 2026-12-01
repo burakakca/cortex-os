@@ -133,7 +133,7 @@ pub enum Commands {
     SynthesizeRule(SynthesizeRuleArgs),
     /// Thin meta-harness over external `srt` / `container-use` isolation.
     Orchestrate(OrchestrateArgs),
-    /// Manage `SHA-256` pinned SCIP and model toolchains (`toolchains.lock.json`).
+    /// Install `SHA-256` pinned neural model artifacts (`toolchains.lock.json`).
     Toolchain(ToolchainArgs),
 }
 

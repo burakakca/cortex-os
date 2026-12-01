@@ -512,7 +512,6 @@ LEGACY_BASELINES: dict[str, int] = {
     "crates/cortex-core/src/scip_assertion.rs": 1536,
     "crates/cortex-core/src/tensor.rs": 1493,
     "crates/cortex-core/src/lib.rs": 1520,
-    "crates/cortex-cli/src/toolchain.rs": 1339,
     "crates/cortex-core/src/rcu.rs": 1320,
     "crates/cortex-core/src/orchestrate_core.rs": 1242,
     "crates/cortex-cli/src/grants/store.rs": 1196,

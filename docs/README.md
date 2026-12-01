@@ -16,7 +16,7 @@
 | 5 | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) | Enforcement vs. Personal Cognitive Planes, `policy.lock.json` v1.2 (`13` `PolicyControls` & `parent_controls_floor`), `_genesis/maintainers.toml` RBAC/vetoes, multi-sig ADRs (`cortex_sigs`), and all 6 annotated schemas. |
 | 6 | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | Trust tiers, HITL `/dev/tty` PIN/SSHSIG quorum, language-agnostic U-Gate v2 & `cortex_teach_rule` policy, and `cortex eval` benchmarks. |
 | 7 | [Architecture & Internal Mechanics](./architecture-and-internals.md) | Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` schemas, `RCU` (`CXSNAP35` + `IVF`), triple-target `multilingual-e5-small`, hybrid retrieval, U-Gate v2 internals, `Cortex Relay` E2EE, and `RepoPathPolicy`. |
-| 8 | [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) | Threat model, `crates/cortex-sys` `#![forbid(unsafe_code)]`, 4-Tier path SSOT (`23` filenames / `6` exact paths, `ADR-0002`/`0010`/`0011`), layered peer ancestry, 6-harness boundaries, and fail-closed CI/sandbox gates. |
+| 8 | [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) | Threat model, `crates/cortex-sys` `#![forbid(unsafe_code)]`, 4-Tier path SSOT (`23` filenames / `6` exact paths, `ADR-0002`/`0010`–`0012`), layered peer ancestry, 6-harness boundaries, and fail-closed CI/sandbox gates. |
 | 9 | [4-Layer Versioning & Release Architecture](./versioning-and-release-architecture.md) | Two-Axis SSOT (`Cargo.toml` SemVer vs. `CORTEX_SCHEMA_VERSION`), internal-crate `publish = false`, `build.rs` provenance, `mise` release & `scripts/docs-ssot-check.py` anti-drift gates. |
 
 ---
@@ -36,7 +36,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.2 (`13` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-0011`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-0012`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 ---
 
@@ -57,3 +57,4 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-im
 | [ADR-0009](./adr/ADR-0009-schema-v5-shadow-buffer-and-atomic-supersedes.md) | `v3.9.0` | SQLite Schema v5 (`3.5.0-FINAL`), Tier-2 `shadow_rule_candidates`, 4-path atomic `SUPERSEDES` & 6/6-harness `cortex_teach_rule` |
 | [ADR-0010](./adr/ADR-0010-exact-cortex-path-ssot-and-zero-collision-defaults.md) | `v3.9.1` | Universal `cortex-core` path SSOT (`23` filenames, `6` exact paths), zero generic-dir collisions & bypass/Stop/template parity |
 | [ADR-0011](./adr/ADR-0011-user-configurable-repo-path-policy-and-ratchet.md) | `v3.10.0` | User-configurable repo path policy (`policy.lock.json` v1.2, `parent_controls_floor`), `cortex policy` CLI, bounded `git switch -c` & internal-crate `publish = false` |
+| [ADR-0012](./adr/ADR-0012-model-only-lockfile-and-ecosystem-scip-delegation.md) | `v3.11.0` | Model-only `toolchains.lock.json`, ecosystem SCIP indexer delegation, hardened macOS Seatbelt / Linux `bwrap` sandboxes, `DOC-05` alignment & permanent Tier-1 reservation of retired `scripts/cortex-toolchain-install.sh` |

@@ -32,9 +32,18 @@ use std::process::Command;
 use std::time::{Duration, Instant};
 
 pub(crate) const SERVICE_SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(2);
+pub(crate) const SERVICE_START_SOCKET_POLL_TIMEOUT: Duration = Duration::from_secs(8);
 pub(crate) const SERVICE_SOCKET_POLL_INTERVAL: Duration = Duration::from_millis(50);
 pub(crate) const GRACEFUL_UDS_SHUTDOWN_WAIT: Duration = Duration::from_millis(500);
 const HELLO_PROBE_TIMEOUT: Duration = Duration::from_millis(800);
+
+pub(crate) const fn socket_poll_timeout_for(want_listening: bool) -> Duration {
+    if want_listening {
+        SERVICE_START_SOCKET_POLL_TIMEOUT
+    } else {
+        SERVICE_SOCKET_POLL_TIMEOUT
+    }
+}
 
 /// Result of a strictly read-only UDS `HELLO` mismatch probe (`<= 1s` timeout).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -344,7 +353,7 @@ fn run_systemctl_user_verb(
     let listening = poll_socket_listening_until(
         socket_path,
         want_listening,
-        SERVICE_SOCKET_POLL_TIMEOUT,
+        socket_poll_timeout_for(want_listening),
         SERVICE_SOCKET_POLL_INTERVAL,
     );
     let prefix = if graceful { "graceful UDS shutdown + " } else { "" };
@@ -395,7 +404,7 @@ pub fn start_installed_service_verified(
         ServicePlatform::MacOsLaunchd => {
             let (domain, domain_service, plist) = launchd_target(unit_paths, uid)?;
             let detail = launchd_bootstrap_or_kickstart(&domain, &domain_service, plist, socket_path)?;
-            let listening = poll_socket_listening_until(socket_path, true, SERVICE_SOCKET_POLL_TIMEOUT, SERVICE_SOCKET_POLL_INTERVAL);
+            let listening = poll_socket_listening_until(socket_path, true, SERVICE_START_SOCKET_POLL_TIMEOUT, SERVICE_SOCKET_POLL_INTERVAL);
             Ok((detail, listening))
         }
         ServicePlatform::LinuxSystemd => run_systemctl_user_verb("start", socket_path, true, false),
@@ -421,10 +430,24 @@ pub fn restart_installed_service_verified(
             let _ = launchd_bootout_clean(&domain, &domain_service, plist);
             let _ = poll_socket_listening_until(socket_path, false, SERVICE_SOCKET_POLL_TIMEOUT, SERVICE_SOCKET_POLL_INTERVAL);
             let start_detail = launchd_bootstrap_or_kickstart(&domain, &domain_service, plist, socket_path)?;
-            let listening = poll_socket_listening_until(socket_path, true, SERVICE_SOCKET_POLL_TIMEOUT, SERVICE_SOCKET_POLL_INTERVAL);
+            let listening = poll_socket_listening_until(socket_path, true, SERVICE_START_SOCKET_POLL_TIMEOUT, SERVICE_SOCKET_POLL_INTERVAL);
             let prefix = if graceful { "graceful UDS shutdown + restarted" } else { "restarted" };
             Ok((format!("{prefix} ({start_detail})"), listening))
         }
         ServicePlatform::LinuxSystemd => run_systemctl_user_verb("restart", socket_path, true, graceful),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn m1_service_start_socket_poll_timeout_is_8s_and_stop_stays_2s() {
+        assert_eq!(SERVICE_START_SOCKET_POLL_TIMEOUT, Duration::from_secs(8));
+        assert_eq!(SERVICE_SOCKET_POLL_TIMEOUT, Duration::from_secs(2));
+        assert_eq!(socket_poll_timeout_for(true), Duration::from_secs(8));
+        assert_eq!(socket_poll_timeout_for(false), Duration::from_secs(2));
+        assert!(SERVICE_START_SOCKET_POLL_TIMEOUT > SERVICE_SOCKET_POLL_TIMEOUT);
     }
 }

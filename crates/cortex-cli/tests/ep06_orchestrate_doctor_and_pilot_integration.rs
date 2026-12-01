@@ -4,12 +4,14 @@
 
 #![forbid(unsafe_code)]
 
+use cortex_cli::doctor::env_checks::find_binary_in_absolute_path;
 use cortex_cli::exit_codes::{
     CORTEX_ERR_CHECKSUM_MISMATCH, CORTEX_ERR_SHALLOW_REPO, EXIT_OK, HITL_BYPASS_REVIEW,
     NEEDS_HUMAN_INTERVENTION, POLICY_TAMPER_DETECTED,
 };
+use cortex_cli::model_install::{ModelInstallOptions, ModelLockSource, install_model_artifacts};
 use cortex_cli::orchestrate::{CANONICAL_CONTAINER_USE_ENV_JSON, CANONICAL_SRT_SETTINGS_JSON};
-use cortex_cli::toolchain::sha256_file;
+use cortex_cli::toolchain::sha256_hex;
 use cortex_core::{CortexEngine, EpistemicStatus, RecallRequest, Sensitivity};
 use serde_json::{Value, json};
 use std::fs;
@@ -750,40 +752,40 @@ exec /bin/sh -c "$1"
 }
 
 #[test]
-fn mf_v32_05_toolchain_install_sha256_tarslip_and_doc05_reverification() {
-    let tmp = ScopedTempDir::new("tc-doc05");
+fn mf_v32_05_model_install_sha256_and_doc05_reverification() {
+    let tmp = ScopedTempDir::new("model-doc05");
     let repo = tmp.path().join("repo");
     let cortex_home = tmp.path().join("cortex-home");
     init_governed_git_repo(&repo);
+    fs::write(repo.join("go.mod"), "module example.com/test\n\ngo 1.24\n").unwrap();
 
-    // Build a valid `.tar.gz` containing `scip-go` executable.
-    let pkg_src = tmp.path().join("pkg-src");
-    fs::create_dir_all(&pkg_src).unwrap();
-    let bin_file = pkg_src.join("scip-go");
-    write_executable_script(&bin_file, "#!/bin/sh\necho scip-go-0.1.24\n");
+    // Synthetic pinned neural model payloads (`darwin-arm64` artifacts verified uniformly by DOC-05).
+    let src_dir = tmp.path().join("model-src");
+    fs::create_dir_all(&src_dir).unwrap();
+    let weights = b"MOCK_SAFETENSORS_DOC05_V1";
+    let tokenizer = b"MOCK_SENTENCEPIECE_DOC05_V1";
+    fs::write(src_dir.join("model.safetensors"), weights).unwrap();
+    fs::write(src_dir.join("sentencepiece.bpe.model"), tokenizer).unwrap();
+    let weights_sha = sha256_hex(weights);
+    let tokenizer_sha = sha256_hex(tokenizer);
 
-    let valid_tgz = tmp.path().join("scip-go.tar.gz");
-    let tar_st = Command::new("tar")
-        .args(["-czf", valid_tgz.to_str().unwrap(), "-C", pkg_src.to_str().unwrap(), "scip-go"])
-        .status()
-        .unwrap();
-    assert!(tar_st.success());
-    let valid_sha = sha256_file(&valid_tgz).unwrap();
-
-    // 1. Wrong SHA-256 -> `EXIT 74` (`CORTEX_ERR_CHECKSUM_MISMATCH`)
+    // 1. Wrong SHA-256 -> `EXIT 74` (`CORTEX_ERR_CHECKSUM_MISMATCH`) and zero partial model dir!
     let bad_lock = tmp.path().join("bad.lock.json");
     fs::write(
         &bad_lock,
         json!({
-            "schema_version": "3.3.0",
-            "install_root": "~/.cortex/toolchains",
-            "tools": {
-                "scip-go": {
-                    "version": "0.1.24",
+            "schema_version": "3.8.0",
+            "models": {
+                "multilingual-e5-small": {
+                    "version": "1.0.0",
                     "artifacts": {
-                        "darwin-arm64": {
-                            "url": format!("file://{}", valid_tgz.display()),
+                        "model.safetensors": {
+                            "url": format!("file://{}", src_dir.join("model.safetensors").display()),
                             "sha256": "ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+                        },
+                        "sentencepiece.bpe.model": {
+                            "url": format!("file://{}", src_dir.join("sentencepiece.bpe.model").display()),
+                            "sha256": tokenizer_sha
                         }
                     }
                 }
@@ -793,70 +795,72 @@ fn mf_v32_05_toolchain_install_sha256_tarslip_and_doc05_reverification() {
     )
     .unwrap();
 
-    let bad_res = Command::new(cortex_bin())
-        .args([
-            "toolchain",
-            "install",
-            "scip-go",
-            "--lockfile",
-            bad_lock.to_str().unwrap(),
-            "--platform",
-            "darwin-arm64",
-            "--dest-root",
-            cortex_home.join("toolchains").to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(bad_res.status.code(), Some(CORTEX_ERR_CHECKSUM_MISMATCH as i32));
-    assert!(!cortex_home.join("toolchains/scip-go/0.1.24").exists());
+    let bad_err = install_model_artifacts(&ModelInstallOptions {
+        model_id: "multilingual-e5-small".to_string(),
+        lock_source: ModelLockSource::File(bad_lock),
+        platform_override: Some("darwin-arm64".to_string()),
+        from_dir: None,
+        cortex_home_override: Some(cortex_home.clone()),
+        dest_root_override: None,
+    })
+    .expect_err("wrong model SHA-256 must fail closed");
+    assert_eq!(bad_err.exit_code().code(), CORTEX_ERR_CHECKSUM_MISMATCH);
+    assert!(!cortex_home.join("models/multilingual-e5-small").exists());
 
-    // 2. Valid pinned SHA-256 -> extracts into `0700` `<cortex_home>/toolchains/scip-go/0.1.24/`!
-    let good_lock = tmp.path().join("good.lock.json");
-    fs::write(
-        &good_lock,
-        json!({
-            "schema_version": "3.3.0",
-            "install_root": "~/.cortex/toolchains",
-            "tools": {
-                "scip-go": {
-                    "version": "0.1.24",
-                    "artifacts": {
-                        "darwin-arm64": {
-                            "url": format!("file://{}", valid_tgz.display()),
-                            "sha256": valid_sha
-                        }
+    // 2. Valid pinned SHA-256 -> installs into `0700` `<cortex_home>/models/multilingual-e5-small/`!
+    let good_lock_json = json!({
+        "schema_version": "3.8.0",
+        "models": {
+            "multilingual-e5-small": {
+                "version": "1.0.0",
+                "artifacts": {
+                    "model.safetensors": {
+                        "url": format!("file://{}", src_dir.join("model.safetensors").display()),
+                        "sha256": weights_sha
+                    },
+                    "sentencepiece.bpe.model": {
+                        "url": format!("file://{}", src_dir.join("sentencepiece.bpe.model").display()),
+                        "sha256": tokenizer_sha
                     }
                 }
             }
-        })
-        .to_string(),
-    )
-    .unwrap();
+        }
+    })
+    .to_string();
+    let workspace_lock = repo.join("toolchains.lock.json");
+    fs::write(&workspace_lock, &good_lock_json).unwrap();
 
-    let good_res = Command::new(cortex_bin())
-        .args([
-            "toolchain",
-            "install",
-            "scip-go",
-            "--lockfile",
-            good_lock.to_str().unwrap(),
-            "--platform",
-            "darwin-arm64",
-            "--dest-root",
-            cortex_home.join("toolchains").to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(good_res.status.code(), Some(EXIT_OK as i32));
+    let receipt = install_model_artifacts(&ModelInstallOptions {
+        model_id: "multilingual-e5-small".to_string(),
+        lock_source: ModelLockSource::File(workspace_lock.clone()),
+        platform_override: Some("darwin-arm64".to_string()),
+        from_dir: None,
+        cortex_home_override: Some(cortex_home.clone()),
+        dest_root_override: None,
+    })
+    .expect("valid pinned model install must succeed");
 
-    let ver_dir = cortex_home.join("toolchains/scip-go/0.1.24");
-    let ver_meta = fs::symlink_metadata(&ver_dir).unwrap();
-    assert_eq!(ver_meta.permissions().mode() & 0o777, 0o700);
-    assert!(ver_dir.join("sha256.manifest").is_file());
+    let model_dir = receipt.installed_dir;
+    let model_meta = fs::symlink_metadata(&model_dir).unwrap();
+    assert_eq!(model_meta.permissions().mode() & 0o777, 0o700);
+    assert!(model_dir.join("sha256.manifest").is_file());
+    assert!(model_dir.join("toolchains.lock.json").is_file());
 
-    // `DOC-05` in `cortex doctor --json` verifies `verified_toolchains=1`!
-    let doc_ok = Command::new(cortex_bin())
+    // Build an isolated absolute PATH dir with required host tools (`git`, plus Linux sandbox binaries when present).
+    let abs_bin = tmp.path().join("abs-bin");
+    fs::create_dir_all(&abs_bin).unwrap();
+    for host_bin in ["git", "bwrap", "fuse-overlayfs"] {
+        if let Some(real_path) = find_binary_in_absolute_path(host_bin) {
+            symlink(&real_path, abs_bin.join(host_bin)).unwrap();
+        }
+    }
+
+    // 3a. `DOC-05` skips relative PATH segments (`.` / `./local-bin`) and reports advisory `scip_indexer=scip-go:absent` (`EXIT 0`)!
+    write_executable_script(&repo.join("scip-go"), "#!/bin/sh\necho decoy-relative\n");
+    let path_absent = format!(":.:./local-bin:{}", abs_bin.display());
+    let doc_absent = Command::new(cortex_bin())
+        .current_dir(&repo)
+        .env("PATH", &path_absent)
         .args([
             "doctor",
             "--workspace",
@@ -867,20 +871,64 @@ fn mf_v32_05_toolchain_install_sha256_tarslip_and_doc05_reverification() {
         ])
         .output()
         .unwrap();
-    assert_eq!(doc_ok.status.code(), Some(EXIT_OK as i32));
-    let doc_val: Value = serde_json::from_slice(&doc_ok.stdout).unwrap();
-    let doc05 = doc_val["checks"]
+    assert_eq!(
+        doc_absent.status.code(),
+        Some(EXIT_OK as i32),
+        "DOC-05 absent scip_indexer must remain advisory EXIT 0:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&doc_absent.stdout),
+        String::from_utf8_lossy(&doc_absent.stderr)
+    );
+    let doc_absent_val: Value = serde_json::from_slice(&doc_absent.stdout).unwrap();
+    let doc05_absent = doc_absent_val["checks"]
         .as_array()
         .unwrap()
         .iter()
         .find(|c| c["id"] == "DOC-05")
         .unwrap();
-    assert_eq!(doc05["status"], "ok");
-    assert!(doc05["detail"].as_str().unwrap().contains("verified_toolchains=1"));
+    assert_eq!(doc05_absent["status"], "ok");
+    let detail_absent = doc05_absent["detail"].as_str().unwrap();
+    assert!(detail_absent.contains("lockfile_models=1"), "detail={detail_absent}");
+    assert!(detail_absent.contains("verified_models=1"), "detail={detail_absent}");
+    assert!(
+        detail_absent.contains("scip_indexer=scip-go:absent (install: go install github.com/sourcegraph/scip-go/cmd/scip-go@latest)"),
+        "detail={detail_absent}"
+    );
 
-    // Corrupting the installed `scip-go` binary causes `DOC-05` to fail closed with `EXIT 74`!
-    fs::write(ver_dir.join("scip-go"), "#!/bin/sh\necho tampered\n").unwrap();
+    // 3b. Adding `scip-go` onto an absolute PATH directory flips advisory status to `scip_indexer=scip-go:present` (`EXIT 0`)!
+    write_executable_script(&abs_bin.join("scip-go"), "#!/bin/sh\necho scip-go-ok\n");
+    let doc_present = Command::new(cortex_bin())
+        .current_dir(&repo)
+        .env("PATH", &abs_bin)
+        .args([
+            "doctor",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            cortex_home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(doc_present.status.code(), Some(EXIT_OK as i32));
+    let doc_present_val: Value = serde_json::from_slice(&doc_present.stdout).unwrap();
+    let doc05_present = doc_present_val["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|c| c["id"] == "DOC-05")
+        .unwrap();
+    assert_eq!(doc05_present["status"], "ok");
+    let detail_present = doc05_present["detail"].as_str().unwrap();
+    assert!(detail_present.contains("lockfile_models=1"), "detail={detail_present}");
+    assert!(detail_present.contains("verified_models=1"), "detail={detail_present}");
+    assert!(detail_present.contains("scip_indexer=scip-go:present"), "detail={detail_present}");
+
+    // 4. Corrupting an installed model artifact causes `DOC-05` to fail closed with `EXIT 74`!
+    fs::write(model_dir.join("model.safetensors"), b"TAMPERED_WEIGHTS").unwrap();
+    fs::set_permissions(model_dir.join("model.safetensors"), fs::Permissions::from_mode(0o600)).unwrap();
     let doc_corrupt = Command::new(cortex_bin())
+        .current_dir(&repo)
+        .env("PATH", &abs_bin)
         .args([
             "doctor",
             "--workspace",
@@ -894,7 +942,52 @@ fn mf_v32_05_toolchain_install_sha256_tarslip_and_doc05_reverification() {
     assert_eq!(
         doc_corrupt.status.code(),
         Some(CORTEX_ERR_CHECKSUM_MISMATCH as i32),
-        "tampered toolchain binary must trigger DOC-05 EXIT 74"
+        "tampered model artifact must trigger DOC-05 EXIT 74"
+    );
+
+    // 5. Invalid JSON workspace `toolchains.lock.json` -> `EXIT 64`; symlinked -> `EXIT 78`!
+    let clean_home = tmp.path().join("clean-cortex-home");
+    fs::write(&workspace_lock, "{ invalid json").unwrap();
+    let doc_bad_json = Command::new(cortex_bin())
+        .current_dir(&repo)
+        .env("PATH", &abs_bin)
+        .args([
+            "doctor",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            clean_home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        doc_bad_json.status.code(),
+        Some(CORTEX_ERR_SHALLOW_REPO as i32),
+        "invalid toolchains.lock.json must trigger DOC-05 EXIT 64"
+    );
+
+    fs::remove_file(&workspace_lock).unwrap();
+    let decoy_lock = tmp.path().join("decoy.lock.json");
+    fs::write(&decoy_lock, &good_lock_json).unwrap();
+    symlink(&decoy_lock, &workspace_lock).unwrap();
+    let doc_sym_lock = Command::new(cortex_bin())
+        .current_dir(&repo)
+        .env("PATH", &abs_bin)
+        .args([
+            "doctor",
+            "--workspace",
+            repo.to_str().unwrap(),
+            "--cortex-home",
+            clean_home.to_str().unwrap(),
+            "--json",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        doc_sym_lock.status.code(),
+        Some(POLICY_TAMPER_DETECTED as i32),
+        "symlinked toolchains.lock.json must trigger DOC-05 EXIT 78"
     );
 }
 
@@ -1239,179 +1332,6 @@ fn seraph_s5_02_forged_ambient_env_vars_cannot_bypass_ci_check_gitignored_env_pr
         Some(POLICY_TAMPER_DETECTED as i32),
         "forged CORTEX_ORIGIN_TRACE_ID/CORTEX_ATTEMPT must NEVER bypass ci-check gitignored .env probe"
     );
-}
-
-#[test]
-fn seraph_s5_03_toolchain_install_script_exit_74_78_and_doc05_compatibility() {
-    let tmp = ScopedTempDir::new("seraph-s5-03");
-    let repo = tmp.path().join("repo");
-    let cortex_home = tmp.path().join("cortex-home");
-    init_governed_git_repo(&repo);
-    let install_script = workspace_root_dir().join("scripts/cortex-toolchain-install.sh");
-    let live_lockfile = workspace_root_dir().join("toolchains.lock.json");
-
-    // 1. Unpinned placeholder lockfile (`scip-go linux-x86_64`) -> `EXIT 74`!
-    let unpinned_out = Command::new("bash")
-        .env("CORTEX_HOME", &cortex_home)
-        .args([
-            install_script.to_str().unwrap(),
-            live_lockfile.to_str().unwrap(),
-            "scip-go",
-            "linux-x86_64",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        unpinned_out.status.code(),
-        Some(CORTEX_ERR_CHECKSUM_MISMATCH as i32),
-        "unpinned lockfile entry must exit 74:\n{}",
-        String::from_utf8_lossy(&unpinned_out.stderr)
-    );
-
-    // 1b. Symlink archive member (`EXIT 78` `POLICY_TAMPER_DETECTED`)!
-    let sym_src = tmp.path().join("sym-src");
-    fs::create_dir_all(&sym_src).unwrap();
-    symlink("/etc/hosts", sym_src.join("evil-link")).unwrap();
-    let sym_tgz = tmp.path().join("evil-sym.tgz");
-    let sym_tar_ok = Command::new("tar")
-        .args([
-            "-czf",
-            sym_tgz.to_str().unwrap(),
-            "-C",
-            sym_src.to_str().unwrap(),
-            "evil-link",
-        ])
-        .status()
-        .unwrap();
-    assert!(sym_tar_ok.success());
-    let sym_sha = sha256_file(&sym_tgz).unwrap();
-    let sym_lock = tmp.path().join("sym.lock.json");
-    fs::write(
-        &sym_lock,
-        json!({
-            "schema_version": "3.3.0",
-            "install_root": "~/.cortex/toolchains",
-            "tools": {
-                "scip-go": {
-                    "version": "0.1.24",
-                    "artifacts": {
-                        "darwin-arm64": {
-                            "url": format!("file://{}", sym_tgz.display()),
-                            "sha256": sym_sha
-                        }
-                    }
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-    let sym_install = Command::new("bash")
-        .env("CORTEX_HOME", &cortex_home)
-        .args([
-            install_script.to_str().unwrap(),
-            sym_lock.to_str().unwrap(),
-            "scip-go",
-            "darwin-arm64",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        sym_install.status.code(),
-        Some(POLICY_TAMPER_DETECTED as i32),
-        "symlink tar member must exit 78:\n{}",
-        String::from_utf8_lossy(&sym_install.stderr)
-    );
-
-    // 2. npm-style `.tgz` (`package/bin/scip-typescript`) installed via `scripts/cortex-toolchain-install.sh`
-    //    must pass `cortex doctor --json` `DOC-05` (`EXIT 0`, `verified_toolchains=1`)!
-    let pkg_root = tmp.path().join("npm-src");
-    fs::create_dir_all(pkg_root.join("package/bin")).unwrap();
-    write_executable_script(
-        &pkg_root.join("package/bin/scip-typescript"),
-        "#!/bin/sh\necho scip-ts-0.3.15\n",
-    );
-    let npm_tgz = tmp.path().join("scip-typescript-0.3.15.tgz");
-    let tar_ok = Command::new("tar")
-        .args([
-            "-czf",
-            npm_tgz.to_str().unwrap(),
-            "-C",
-            pkg_root.to_str().unwrap(),
-            "package",
-        ])
-        .status()
-        .unwrap();
-    assert!(tar_ok.success());
-    let npm_sha = sha256_file(&npm_tgz).unwrap();
-
-    let custom_lock = tmp.path().join("pinned.lock.json");
-    fs::write(
-        &custom_lock,
-        json!({
-            "schema_version": "3.3.0",
-            "install_root": "~/.cortex/toolchains",
-            "tools": {
-                "scip-typescript": {
-                    "version": "0.3.15",
-                    "artifacts": {
-                        "darwin-arm64": {
-                            "url": format!("file://{}", npm_tgz.display()),
-                            "sha256": npm_sha
-                        }
-                    }
-                }
-            }
-        })
-        .to_string(),
-    )
-    .unwrap();
-
-    let ok_install = Command::new("bash")
-        .env("CORTEX_HOME", &cortex_home)
-        .args([
-            install_script.to_str().unwrap(),
-            custom_lock.to_str().unwrap(),
-            "scip-typescript",
-            "darwin-arm64",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        ok_install.status.code(),
-        Some(EXIT_OK as i32),
-        "valid npm .tgz install via script failed:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&ok_install.stdout),
-        String::from_utf8_lossy(&ok_install.stderr)
-    );
-
-    let doc_after = Command::new(cortex_bin())
-        .args([
-            "doctor",
-            "--workspace",
-            repo.to_str().unwrap(),
-            "--cortex-home",
-            cortex_home.to_str().unwrap(),
-            "--json",
-        ])
-        .output()
-        .unwrap();
-    assert_eq!(
-        doc_after.status.code(),
-        Some(EXIT_OK as i32),
-        "cortex doctor DOC-05 failed after scripts/cortex-toolchain-install.sh:\nstdout={}\nstderr={}",
-        String::from_utf8_lossy(&doc_after.stdout),
-        String::from_utf8_lossy(&doc_after.stderr)
-    );
-    let doc_val: Value = serde_json::from_slice(&doc_after.stdout).unwrap();
-    let doc05 = doc_val["checks"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|c| c["id"] == "DOC-05")
-        .unwrap();
-    assert_eq!(doc05["status"], "ok");
-    assert!(doc05["detail"].as_str().unwrap().contains("verified_toolchains=1"));
 }
 
 #[test]

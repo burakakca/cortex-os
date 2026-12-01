@@ -16,7 +16,9 @@ mod pty_helper;
 
 use clap::Parser;
 use cortex_cli::cli::Cli;
-use cortex_cli::exit_codes::{CORTEX_ERR_CHECKSUM_MISMATCH, POLICY_TAMPER_DETECTED};
+use cortex_cli::exit_codes::{
+    CLI_USAGE_ERROR, CORTEX_ERR_CHECKSUM_MISMATCH, POLICY_TAMPER_DETECTED,
+};
 use cortex_cli::model_install::{
     ModelInstallOptions, ModelLockSource, install_model_artifacts,
 };
@@ -120,18 +122,6 @@ fn darwin_linux_gnu_tgz_and_raw_so_and_musl_file_and_from_dir_installs() {
         &lock_path,
         json!({
             "schema_version": "3.8.0",
-            "install_root": "~/.cortex/toolchains",
-            "tools": {
-                "scip-go": {
-                    "version": "0.1.24",
-                    "artifacts": {
-                        "darwin-arm64": {
-                            "url": "https://example.invalid/scip-go.tgz",
-                            "sha256": "REPLACE_WITH_SHA256_SCIP_GO"
-                        }
-                    }
-                }
-            },
             "models": {
                 "multilingual-e5-small": {
                     "version": "1.0.0",
@@ -897,5 +887,152 @@ fn stateless_zero_db_policy_and_cli_flags_preserved() {
     assert!(!ch.join("cortex_code.sqlite").exists());
     assert!(!ch.join("events.sqlite").exists());
     assert!(!ch.join("toolchains.lock.json").exists());
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn plan08_all_models_scip_delegation_hints_and_archive_rejection() {
+    let root = fresh_temp_dir("plan08-cli");
+    let src = root.join("src");
+    fs::create_dir_all(&src).unwrap();
+
+    let weights = b"PLAN08_MOCK_SAFETENSORS";
+    let tok = b"PLAN08_MOCK_TOKENIZER";
+    fs::write(src.join("model.safetensors"), weights).unwrap();
+    fs::write(src.join("sentencepiece.bpe.model"), tok).unwrap();
+
+    let two_models_lock = root.join("two-models.lock.json");
+    fs::write(
+        &two_models_lock,
+        json!({
+            "schema_version": "3.8.0",
+            "models": {
+                "multilingual-e5-small": {
+                    "version": "1.0.0",
+                    "artifacts": {
+                        "model.safetensors": {
+                            "url": format!("file://{}", src.join("model.safetensors").display()),
+                            "sha256": sha256_hex(weights)
+                        },
+                        "sentencepiece.bpe.model": {
+                            "url": format!("file://{}", src.join("sentencepiece.bpe.model").display()),
+                            "sha256": sha256_hex(tok)
+                        }
+                    }
+                },
+                "nli-cross-encoder-v1": {
+                    "version": "0.1.0",
+                    "artifacts": {
+                        "model.safetensors": {
+                            "url": format!("file://{}", src.join("model.safetensors").display()),
+                            "sha256": sha256_hex(weights)
+                        },
+                        "sentencepiece.bpe.model": {
+                            "url": format!("file://{}", src.join("sentencepiece.bpe.model").display()),
+                            "sha256": sha256_hex(tok)
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    // 1. `--all` installs all lockfile models cleanly (and `--include-models` remains a no-op alias).
+    for (tag, extra_args) in [("all", &[][..]), ("all-compat", &["--include-models"][..])] {
+        let ch = root.join(format!("ch-{tag}"));
+        let mut cmd = Command::new(cortex_bin());
+        cmd.env("CORTEX_HOME", &ch)
+            .env_remove("CORTEX_ORIGIN_TRACE_ID")
+            .args(["toolchain", "install", "--all"])
+            .args(extra_args)
+            .args(["--lockfile"])
+            .arg(&two_models_lock)
+            .args(["--platform", "darwin-arm64", "--json"]);
+        let out = pty_helper::run_with_pty_pin(&mut cmd);
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(0), "tag={tag} stdout={stdout} stderr={stderr}");
+        let receipts: Vec<Value> = serde_json::from_str(&stdout).expect("json receipts array");
+        assert_eq!(receipts.len(), 2, "expected 2 installed models, got {stdout}");
+        for model_id in ["multilingual-e5-small", "nli-cross-encoder-v1"] {
+            let mdir = ch.join("models").join(model_id);
+            assert_dir_0700(&mdir);
+            assert_file_0600(&mdir.join("model.safetensors"));
+            assert_file_0600(&mdir.join("sentencepiece.bpe.model"));
+            assert_file_0600(&mdir.join("sha256.manifest"));
+            assert_file_0600(&mdir.join("toolchains.lock.json"));
+        }
+        assert!(!ch.join("toolchains.lock.json").exists());
+    }
+
+    // 2. `--all` with an empty `models: {}` lockfile fails closed with EXIT 64.
+    let empty_lock = root.join("empty-models.lock.json");
+    fs::write(&empty_lock, json!({ "schema_version": "3.8.0", "models": {} }).to_string()).unwrap();
+    let mut empty_cmd = Command::new(cortex_bin());
+    empty_cmd
+        .env_remove("CORTEX_ORIGIN_TRACE_ID")
+        .args(["toolchain", "install", "--all", "--lockfile"])
+        .arg(&empty_lock);
+    let empty_out = pty_helper::run_headless_no_tty(&mut empty_cmd);
+    assert_eq!(
+        empty_out.status.code(),
+        Some(CLI_USAGE_ERROR as i32),
+        "empty --all lockfile must return EXIT 64, stderr={}",
+        String::from_utf8_lossy(&empty_out.stderr)
+    );
+
+    // 3. All 4 SCIP indexer names return EXIT 64 with their 1-line ecosystem install hint,
+    //    even headless with `--lockfile` (SCIP check runs BEFORE `--lockfile` TTY PIN gate).
+    for (bin, expected_hint) in [
+        ("rust-analyzer", "rustup component add rust-analyzer"),
+        ("scip-typescript", "npm install -g @sourcegraph/scip-typescript"),
+        ("scip-python", "pipx install scip-python"),
+        ("scip-go", "go install github.com/sourcegraph/scip-go/cmd/scip-go@latest"),
+    ] {
+        let mut scip_cmd = Command::new(cortex_bin());
+        scip_cmd
+            .env_remove("CORTEX_ORIGIN_TRACE_ID")
+            .args(["toolchain", "install", bin, "--lockfile"])
+            .arg(&two_models_lock);
+        let scip_out = pty_helper::run_headless_no_tty(&mut scip_cmd);
+        let scip_err = String::from_utf8_lossy(&scip_out.stderr);
+        assert_eq!(
+            scip_out.status.code(),
+            Some(CLI_USAGE_ERROR as i32),
+            "SCIP indexer `{bin}` must return EXIT 64, stderr={scip_err}"
+        );
+        assert!(
+            scip_err.contains(expected_hint),
+            "SCIP indexer `{bin}` stderr missing hint `{expected_hint}`: {scip_err}"
+        );
+    }
+
+    // 4. Legacy `--archive` fails cleanly with EXIT 64 pointing to `--from-dir <DIR>`.
+    let fake_archive = root.join("fake.tgz");
+    fs::write(&fake_archive, b"FAKE_ARCHIVE").unwrap();
+    for args in [
+        vec!["toolchain", "install", "multilingual-e5-small", "--archive"],
+        vec!["toolchain", "install", "--all", "--archive"],
+    ] {
+        let mut arch_cmd = Command::new(cortex_bin());
+        arch_cmd
+            .env_remove("CORTEX_ORIGIN_TRACE_ID")
+            .args(&args)
+            .arg(&fake_archive);
+        let arch_out = pty_helper::run_headless_no_tty(&mut arch_cmd);
+        let arch_err = String::from_utf8_lossy(&arch_out.stderr);
+        assert_eq!(
+            arch_out.status.code(),
+            Some(CLI_USAGE_ERROR as i32),
+            "args={args:?} must return EXIT 64, stderr={arch_err}"
+        );
+        assert!(
+            arch_err.contains("--from-dir"),
+            "args={args:?} stderr should point to --from-dir: {arch_err}"
+        );
+    }
+
     let _ = fs::remove_dir_all(&root);
 }

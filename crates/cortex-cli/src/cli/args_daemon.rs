@@ -115,18 +115,23 @@ pub struct ToolchainArgs {
 
 #[derive(Debug, Clone, Subcommand)]
 pub enum ToolchainSubcommand {
+    /// Verify and install `SHA-256` pinned neural model artifacts (`toolchains.lock.json`).
     Install {
+        /// Model ID from `toolchains.lock.json` (e.g. `multilingual-e5-small`).
+        #[arg(value_name = "MODEL_ID")]
         tool: Option<String>,
+        /// Install all models declared in the active lockfile.
         #[arg(long)]
         all: bool,
-        #[arg(long = "include-models")]
+        #[arg(long = "include-models", hide = true)]
         include_models: bool,
         #[arg(long)]
         lockfile: Option<PathBuf>,
         #[arg(long)]
         platform: Option<String>,
-        #[arg(long)]
+        #[arg(long, hide = true)]
         archive: Option<PathBuf>,
+        /// Offline local directory containing pinned model artifacts.
         #[arg(long = "from-dir", conflicts_with = "archive")]
         from_dir: Option<PathBuf>,
         #[arg(long = "dest-root")]

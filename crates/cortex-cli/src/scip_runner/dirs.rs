@@ -33,6 +33,37 @@ impl ProjectMarkerKind {
             Self::Go => "go",
         }
     }
+
+    /// Canonical ecosystem-managed SCIP indexer binary name for this project marker (`ADR-0012`).
+    pub const fn indexer_binary(self) -> &'static str {
+        match self {
+            Self::Cargo => "rust-analyzer",
+            Self::TypeScript => "scip-typescript",
+            Self::Python => "scip-python",
+            Self::Go => "scip-go",
+        }
+    }
+
+    /// Single-line ecosystem installation command for this project's SCIP indexer (`ADR-0012`).
+    pub const fn ecosystem_install_hint(self) -> &'static str {
+        match self {
+            Self::Cargo => "rustup component add rust-analyzer",
+            Self::TypeScript => "npm install -g @sourcegraph/scip-typescript",
+            Self::Python => "pipx install scip-python",
+            Self::Go => "go install github.com/sourcegraph/scip-go/cmd/scip-go@latest",
+        }
+    }
+
+    /// Resolve a known SCIP indexer binary name back to its canonical `ProjectMarkerKind`.
+    pub fn from_indexer_binary(name: &str) -> Option<Self> {
+        match name {
+            "rust-analyzer" => Some(Self::Cargo),
+            "scip-typescript" => Some(Self::TypeScript),
+            "scip-python" => Some(Self::Python),
+            "scip-go" => Some(Self::Go),
+            _ => None,
+        }
+    }
 }
 
 /// Auto-detect supported project manifest (`Cargo.toml`, `tsconfig.json`, `pyproject.toml`, `go.mod`).

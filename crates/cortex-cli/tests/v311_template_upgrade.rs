@@ -1,0 +1,956 @@
+//! `v3.10.0` & `v3.10.1` -> `v3.11.0` `SAFE_TEMPLATE_UPDATE` drift-guard regression tests
+//! (`ADR-0001`, `ADR-0012`).
+//!
+//! Simulates verbatim `v3.10.0` and `v3.10.1` workspaces covering all 8 snapshotted templates
+//! (2 SCIP sandbox profiles, all 5 `cortex-adr-and-decisions/SKILL.md` paths, and rendered
+//! `.agents/plugins/cortex-os/plugin.json`) and asserts:
+//! 1. `HISTORICAL_V3100_HASHES` and `HISTORICAL_V3101_HASHES` each contain all 8 exact verbatim
+//!    digests and `plan_upgrade` yields **0 `CONFLICT_NEEDS_MERGE`** (`100% SAFE_TEMPLATE_UPDATE`
+//!    for all changed templates, with `v3.10.1` `plugin.json` counted in `up_to_date_managed_files`
+//!    while `CARGO_PKG_VERSION == "3.10.1"`, or `SafeTemplateUpdate` once bumped to `3.11.0`+).
+//! 2. `apply_upgrade_verified` produces **0 `*.cortex-merge` sidecars**, writes updated SCIP
+//!    sandbox profiles (without `.cortex/toolchains`) and updated single-step `--db` ADR skill
+//!    templates, and converges `DOC-10` cleanly to `ok`.
+//! 3. Locally edited `v3.10.x` templates still trigger non-destructive `CONFLICT_NEEDS_MERGE`.
+
+#![forbid(unsafe_code)]
+
+use cortex_cli::doctor::upgrade_checks::run_doc10_template_drift_check_with_cortex_home;
+use cortex_cli::harnesses::skills_templates::SKILL_CORTEX_ADR_MD;
+use cortex_cli::scip_runner::{EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_PROFILE};
+use cortex_cli::upgrade::catalog::{
+    HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, historical_template_records,
+};
+use cortex_cli::upgrade::{
+    HumanApproval, ManagedEntry, ManagedLockManifest, ManagedMode, UpgradeClass, UpgradeOptions,
+    apply_upgrade_verified, match_historical_template, plan_upgrade, write_manifest_nofollow,
+};
+use cortex_core::sha256_hex;
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+
+struct ScopedTempDir {
+    path: PathBuf,
+}
+
+impl ScopedTempDir {
+    fn new(label: &str) -> Self {
+        let nonce = cortex_cli::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let path = std::env::temp_dir().join(format!(
+            "cx-v311-tpl-{label}-{}-{}",
+            std::process::id(),
+            &nonce[..12]
+        ));
+        fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for ScopedTempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+const ADR_SKILL_PATHS: [&str; 5] = [
+    ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+    ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+    ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
+    ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+    ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+];
+
+const V310_SKILL_CORTEX_ADR_MD: &str = concat!(
+    "---\n",
+    "name: cortex-adr-and-decisions\n",
+    "description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting atomic PROVISIONAL ADRs in docs/adr/ without modifying sealed HUMAN_VERIFIED ADRs, distinguishing narrow amendment from full supersession, and preparing human /dev/tty cortex decide and cortex adr stamp/veto/supersede commands.\n",
+    "---\n\n",
+    "# CORTEX-OS ADR & Architectural Decision Workflow\n\n",
+    "## 1. Pre-Decision Recall & Steelman Gate\n",
+    "1. Call `recall_context` with the subsystem/topic to inspect active `HUMAN_VERIFIED` / `CONSTITUTIONAL` rules and `<revoked_decisions>`.\n",
+    "2. For any `one_way_door` decision (schema, auth, cryptography, public API, multi-tenancy), call `cortex_steelman_challenge` FIRST and address every returned blind spot explicitly.\n\n",
+    "## 2. Sealed-ADR Immutability, Atomic Scope & Durable-Contract Hygiene\n",
+    "- **Never Modify Sealed `HUMAN_VERIFIED` ADRs:** Already-sealed ADRs (`epistemic_status: HUMAN_VERIFIED` with `stamped_blake3` / `cortex_sig`) are append-only historical records. Never edit a sealed ADR's body or bound frontmatter (`path_globs`, `risk_tags`) to \"update\" it; draft a new `PROVISIONAL` ADR (`docs/adr/ADR-XXXX-<slug>.md`) instead.\n",
+    "- **Single-Axis Atomic Scope (`one_way_door` Only):** Scope each ADR to one irreversible (`one_way_door`) decision axis. Never bundle unrelated features, multiple release themes, or reversible (`two_way_door`) tweaks into an umbrella ADR.\n",
+    "- **Explicit `path_globs` & `risk_tags`:** Declare targeted `path_globs` in YAML frontmatter (enabling `recall_context`'s `1.25x` path-scope boost and domain-RBAC scoping) alongside accurate `risk_tags` (e.g., `security`, `governance`, `one_way_door`).\n",
+    "- **Durable-Contract Principle:** Write ADRs as timeless, repo-agnostic architectural contracts. Omit volatile source line numbers, scratch/plan/board/dogfood IDs, implementation task checklists, and one-off sealing shell commands from ADR body prose.\n",
+    "- **Never Write `_cortex/decisions/**`:** Protected by `EXIT 78`. Create `docs/adr/ADR-XXXX-<slug>.md` with `epistemic_status: \"PROVISIONAL\"` in YAML frontmatter. Track sealing status strictly via YAML frontmatter using `- **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (epistemic_status, stamped_blake3, cortex_sig / cortex_sigs).` — never hardcode `- **Status:** Provisional` in body prose (`cortex adr lint` flags stale status prose and missing sections as non-blocking `[WARN]` hints).\n",
+    "- **Hard Stop Before Coding (`one_way_door` Gate):** After drafting `docs/adr/ADR-XXXX-<slug>.md` (`PROVISIONAL`), **STOP** and obtain explicit human approval before writing implementation code. Unstamped `PROVISIONAL` ADRs are intentionally ignored by stateless recall and `md_sync` until sealed by a human.\n\n",
+    "## 3. Full Supersession vs. Narrow Amendment\n",
+    "- **Narrow Amendment (Refining Specific Clauses):** When modifying or narrowing specific clauses of prior ADR(s) while keeping the rest of those ADR(s) in force, **omit** `supersedes:` in YAML frontmatter, include a `## Relationship to Prior ADRs / Amended Clauses` table mapping each amended clause vs. clauses remaining in force, and list targeted `path_globs` so `recall_context` boosts the amending ADR.\n",
+    "- **Full Supersession (`cortex adr supersede`):** Set `supersedes: [ADR-YYYY]` in frontmatter and record SQLite `SUPERSEDES` edges **ONLY** when retiring/replacing the entire prior ADR (use `cortex adr revoke` only when fully revoking an obsolete ADR):\n",
+    "  ```sh\n",
+    "  cortex adr supersede ADR-YYYY --by ADR-XXXX --file docs/adr/ADR-XXXX-<slug>.md\n",
+    "  ```\n\n",
+    "## 4. Git Lifecycle, Multi-Sig Co-Signing (`cortex_sigs`) & Veto\n",
+    "- **Immediate Seal (default):** Provide exact single-quoted shell commands with explicit `--uid ADR-XXXX` so SQLite UIDs match Markdown frontmatter and shell backticks/variables never expand (pass `--db <PATH>` for a custom SQLite path, and `--signer <HANDLE> --sign-key <SSH_KEY>` whenever `_genesis/maintainers.toml` is present — unsigned `/dev/tty` never satisfies quorum when `maintainers.toml` exists, even at quorum 1):\n",
+    "  ```sh\n",
+    "  cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>' --reversibility one_way_door --sensitivity shareable\n",
+    "  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged\n",
+    "  git add docs/adr/ADR-XXXX-<slug>.md && git commit -m 'docs(adr): seal ADR-XXXX'\n",
+    "  ```\n",
+    "  Note: `cortex adr stamp --staged` only inspects staged ADR files and skips untracked or unstaged files.\n",
+    "- **Multi-Sig Co-Signing (`cortex_sigs`):** Additional maintainers co-sign an unchanged ADR by running `cortex adr stamp --staged --signer <HANDLE> --sign-key <SSH_KEY>`, which preserves existing valid signatures and idempotently upserts their entry in `cortex_sigs`. Modifying the body or bound frontmatter (`path_globs`, `risk_tags`) atomically clears stale signatures.\n",
+    "- **Domain Veto (`cortex adr veto`):** Active, scope-eligible maintainers in an applicable policy's `veto_roles` can record a domain-separated `cortex-adr-veto-v1` veto (deny-overrides-allow):\n",
+    "  ```sh\n",
+    "  cortex adr veto docs/adr/ADR-XXXX-<slug>.md --signer <HANDLE> --sign-key <SSH_KEY> --reason '<REASON>'\n",
+    "  ```\n",
+    "- **Deferred Seal:** Only commit an unstamped `PROVISIONAL` ADR when the human explicitly approves deferring `/dev/tty` sealing (e.g., until post-release); `cortex doctor` (`DOC-10`) and `cortex status` will passively remind the human about pending `PROVISIONAL` ADRs.\n"
+);
+
+const V3100_ANTIGRAVITY_PLUGIN_JSON: &str = r#"{
+  "author": {
+    "name": "Matrix Engineering Team"
+  },
+  "description": "Neuro-Symbolic Exocortex, Hybrid Memory Broker & Stateless PR Governance Kernel for Google Antigravity (`agy` CLI, IDE & 2.0).",
+  "displayName": "CORTEX-OS Exocortex & Governance",
+  "name": "cortex-os",
+  "repository": "https://github.com/cortex-os/cortex-os",
+  "suggestedPrompts": [
+    "Recall verified architectural decisions before modifying a core module",
+    "Run cortex_steelman_challenge on a proposed one-way-door schema change",
+    "Explain unfamiliar module invariants with cortex_socratic_explain"
+  ],
+  "version": "3.10.0"
+}
+"#;
+
+const V3101_ANTIGRAVITY_PLUGIN_JSON: &str = r#"{
+  "author": {
+    "name": "Matrix Engineering Team"
+  },
+  "description": "Neuro-Symbolic Exocortex, Hybrid Memory Broker & Stateless PR Governance Kernel for Google Antigravity (`agy` CLI, IDE & 2.0).",
+  "displayName": "CORTEX-OS Exocortex & Governance",
+  "name": "cortex-os",
+  "repository": "https://github.com/cortex-os/cortex-os",
+  "suggestedPrompts": [
+    "Recall verified architectural decisions before modifying a core module",
+    "Run cortex_steelman_challenge on a proposed one-way-door schema change",
+    "Explain unfamiliar module invariants with cortex_socratic_explain"
+  ],
+  "version": "3.10.1"
+}
+"#;
+
+const V310_MACOS_SEATBELT_PROFILE: &str = r#";; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`, `#43`, `M13-APFS`)
+(version 1)
+(deny default)
+
+;; 1. Zero network egress during SCIP build.rs / proc-macro / TS / Python / Go indexing
+(deny network*)
+
+;; 2. Minimal process, signal, sysctl, IPC, mach, and executable-mapping primitives for compilers
+(allow process-exec)
+(allow process-fork)
+(allow process-info* (target same-sandbox))
+(allow signal (target same-sandbox))
+(allow sysctl-read)
+(allow mach-lookup)
+(allow ipc-posix-shm-read-data)
+(allow ipc-posix-shm-write-data)
+(allow ipc-posix-shm-write-create)
+(allow file-read-metadata)
+(allow file-map-executable)
+(allow file-ioctl
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/dtracehelper"))
+
+;; 3. Read-only access to OS/compiler/runtime prefixes and safe toolchain caches (never credentials)
+(allow file-read*
+  (literal "/")
+  (subpath "/System")
+  (subpath "/usr")
+  (subpath "/bin")
+  (subpath "/sbin")
+  (subpath "/Library")
+  (subpath "/opt")
+  (subpath "/private/etc")
+  (subpath "/etc")
+  (subpath "/private/var/select")
+  (subpath "/var/select")
+  (subpath "/private/var/db/dyld")
+  (subpath "/private/var/db/timezone")
+  (subpath "/Applications/Xcode.app")
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/random")
+  (literal "/dev/urandom")
+  (literal "/dev/dtracehelper")
+  (literal "/dev/autofs_nowait")
+  (subpath "/dev/fd")
+  (subpath (string-append (param "HOME") "/.rustup"))
+  (subpath (string-append (param "HOME") "/.cargo/registry"))
+  (subpath (string-append (param "HOME") "/.cargo/git"))
+  (subpath (string-append (param "HOME") "/.cargo/bin"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/registry"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/git"))
+  (subpath (string-append (param "CARGO_HOME_DIR") "/bin"))
+  (subpath (string-append (param "HOME") "/.local/share/pnpm"))
+  (subpath (string-append (param "HOME") "/.local/share/mise"))
+  (subpath (string-append (param "HOME") "/.nvm"))
+  (subpath (string-append (param "HOME") "/.pyenv"))
+  (subpath (string-append (param "HOME") "/go/pkg")))
+
+;; 4. Explicit secret, history, credentials, harness, and original-workspace read ban (APFS case-insensitive)
+(deny file-read*
+  (subpath (string-append (param "HOME") "/.ssh"))
+  (subpath (string-append (param "HOME") "/.aws"))
+  (subpath (string-append (param "HOME") "/.gnupg"))
+  (subpath (string-append (param "HOME") "/.kube"))
+  (subpath (string-append (param "HOME") "/.git-credentials"))
+  (subpath (string-append (param "HOME") "/.netrc"))
+  (subpath (string-append (param "HOME") "/.npmrc"))
+  (subpath (string-append (param "HOME") "/.pypirc"))
+  (subpath (string-append (param "HOME") "/.docker"))
+  (subpath (string-append (param "HOME") "/.azure"))
+  (subpath (string-append (param "HOME") "/.config/gh"))
+  (subpath (string-append (param "HOME") "/.config/gcloud"))
+  (subpath (string-append (param "HOME") "/Library/Keychains"))
+  (subpath (string-append (param "HOME") "/Library/Application Support/gcloud"))
+  (subpath (string-append (param "HOME") "/.gemini"))
+  (subpath (string-append (param "HOME") "/.config/opencode"))
+  (subpath (string-append (param "HOME") "/.pi"))
+  (literal (string-append (param "HOME") "/.zsh_history"))
+  (literal (string-append (param "HOME") "/.bash_history"))
+  (literal (string-append (param "HOME") "/.cargo/credentials"))
+  (literal (string-append (param "HOME") "/.cargo/credentials.toml"))
+  (literal (string-append (param "HOME") "/.cargo/config"))
+  (literal (string-append (param "HOME") "/.cargo/config.toml"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/credentials"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/credentials.toml"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/config"))
+  (literal (string-append (param "CARGO_HOME_DIR") "/config.toml"))
+  (subpath (string-append (param "HOME") "/.cortex"))
+  (subpath (param "CORTEX_HOME"))
+  (subpath (param "ORIG_WORKSPACE_DIR"))
+  (regex #"/\.[eE][nN][vV]($|\.[^/]+$)")
+  (regex #"/\.[gG][iI][tT]/[cC][oO][rR][tT][eE][xX](/|$)")
+  (regex #"/\.[cC][oO][rR][tT][eE][xX](/|$)")
+  (regex #"/\.[aA][gG][eE][nN][tT][sS](/|$)"))
+
+;; 4b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
+(allow file-read*
+  (subpath (string-append (param "HOME") "/.cortex/toolchains"))
+  (subpath (string-append (param "CORTEX_HOME") "/toolchains")))
+
+;; 5. Re-open read+write strictly on isolated per-workspace SCIP shadow tree, target cache, and tmp dir
+(allow file-read* file-write*
+  (subpath (param "SCIP_WORKTREE_DIR"))
+  (subpath (param "SCIP_TARGET_DIR"))
+  (subpath (param "SCIP_TMP_DIR")))
+
+;; 6. Re-enforce case-insensitive .env* / .git / .agents read denial and block /dev/tty write
+(deny file-read*
+  (regex #"/\.[eE][nN][vV]($|\.[^/]+$)")
+  (regex #"/\.[gG][iI][tT](/|$)")
+  (regex #"/\.[gG][iI][tT]/[cC][oO][rR][tT][eE][xX](/|$)")
+  (regex #"/\.[aA][gG][eE][nN][tT][sS](/|$)"))
+(deny file-write*
+  (literal "/dev/tty"))
+
+;; 7. Standard non-TTY POSIX character devices needed by rustc / node / go compilers
+(allow file-write*
+  (literal "/dev/null")
+  (literal "/dev/zero")
+  (literal "/dev/dtracehelper"))
+"#;
+
+const V310_LINUX_SANDBOX_SCRIPT: &str = r#"#!/usr/bin/env bash
+# Embedded canonical Linux bwrap SCIP sandbox wrapper (`#34`, `#70`, `H4`)
+set -euo pipefail
+
+CI_EPHEMERAL=0
+OFFLINE=0
+WORKTREE=""
+ORIG_WORKSPACE="${ORIG_WORKSPACE_DIR:-}"
+CARGO_HOME_RO="${CARGO_HOME:-${HOME:-/root}/.cargo}"
+RUSTUP_HOME_RO="${RUSTUP_HOME:-${HOME:-/root}/.rustup}"
+PNPM_STORE_RO="${PNPM_HOME:-${HOME:-/root}/.local/share/pnpm/store}"
+TARGET_CACHE_RW=""
+SCIP_OUT=""
+INDEXER_CMD=""
+
+usage() {
+  cat >&2 <<'EOF'
+Usage: cortex-scip-linux-sandbox.sh --worktree <dir> --scip-out <file> [options]
+  --ci-ephemeral          Allow ephemeral offline temp home ONLY when CI=true
+  --offline               Pass --offline / --frozen-lockfile to indexers
+  --orig-workspace <dir>  Original workspace path masked out of sandbox view
+  --cargo-home <dir>      Read-only host cargo registry/git directory
+  --pnpm-store <dir>      Read-only host pnpm store directory
+  --target-cache <dir>    Isolated persistent LRU target cache (~/.cortex/scip-cache/<ws>/target)
+  --cmd <string>          Custom SCIP command (auto-detected if omitted)
+EOF
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --ci-ephemeral) CI_EPHEMERAL=1; shift ;;
+    --offline) OFFLINE=1; shift ;;
+    --worktree) WORKTREE="$2"; shift 2 ;;
+    --orig-workspace) ORIG_WORKSPACE="$2"; shift 2 ;;
+    --cargo-home) CARGO_HOME_RO="$2"; shift 2 ;;
+    --pnpm-store) PNPM_STORE_RO="$2"; shift 2 ;;
+    --target-cache) TARGET_CACHE_RW="$2"; shift 2 ;;
+    --scip-out) SCIP_OUT="$2"; shift 2 ;;
+    --cmd) INDEXER_CMD="$2"; shift 2 ;;
+    -h|--help) usage; exit 0 ;;
+    *) echo "Unknown argument: $1" >&2; usage; exit 64 ;;
+  esac
+done
+
+[ -n "$WORKTREE" ] && [ -d "$WORKTREE" ] || { echo "Invalid --worktree" >&2; exit 64; }
+[ -n "$SCIP_OUT" ] || { echo "Missing --scip-out" >&2; exit 64; }
+
+WORKTREE_ABS="$(cd "$WORKTREE" && pwd -P)"
+ORIG_WORKSPACE_ABS=""
+if [ -n "${ORIG_WORKSPACE}" ] && [ -d "${ORIG_WORKSPACE}" ]; then
+  ORIG_WORKSPACE_ABS="$(cd "${ORIG_WORKSPACE}" && pwd -P)"
+fi
+mkdir -p "$(dirname "$SCIP_OUT")"
+SCIP_OUT_ABS="$(cd "$(dirname "$SCIP_OUT")" && pwd -P)/$(basename "$SCIP_OUT")"
+if [ -L "${SCIP_OUT_ABS}" ]; then
+  echo "POLICY_TAMPER_DETECTED: refusing symlink SCIP output destination ${SCIP_OUT_ABS}" >&2
+  exit 78
+fi
+if [ -n "$TARGET_CACHE_RW" ]; then
+  mkdir -p "$TARGET_CACHE_RW"
+  TARGET_CACHE_RW="$(cd "$TARGET_CACHE_RW" && pwd -P)"
+fi
+
+detect_cmd() {
+  if [ -n "$INDEXER_CMD" ]; then
+    printf '%s' "$INDEXER_CMD"
+  elif [ -f "${WORKTREE_ABS}/Cargo.toml" ]; then
+    printf '%s' "rust-analyzer scip . --output /out/index.scip"
+  elif [ -f "${WORKTREE_ABS}/tsconfig.json" ]; then
+    printf '%s' "scip-typescript index --output /out/index.scip"
+  elif [ -f "${WORKTREE_ABS}/pyproject.toml" ]; then
+    printf '%s' "scip-python index . --output /out/index.scip"
+  elif [ -f "${WORKTREE_ABS}/go.mod" ]; then
+    printf '%s' "scip-go --output /out/index.scip"
+  else
+    echo "CORTEX_ERR_NO_PROJECT_MARKER: No supported Cargo.toml/tsconfig.json/pyproject.toml/go.mod in ${WORKTREE_ABS}" >&2
+    exit 65
+  fi
+}
+
+RUN_CMD="$(detect_cmd)"
+RUN_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/cortex-scip-run.XXXXXX")"
+OUT_DIR="${RUN_ROOT}/out"
+CARGO_REG_UPPER="${RUN_ROOT}/cargo-reg-upper"
+CARGO_REG_WORK="${RUN_ROOT}/cargo-reg-work"
+CARGO_GIT_UPPER="${RUN_ROOT}/cargo-git-upper"
+CARGO_GIT_WORK="${RUN_ROOT}/cargo-git-work"
+PNPM_UPPER="${RUN_ROOT}/pnpm-upper"
+PNPM_WORK="${RUN_ROOT}/pnpm-work"
+PROBE_SRC="${RUN_ROOT}/probe-src"
+PROBE_UPPER="${RUN_ROOT}/probe-upper"
+PROBE_WORK="${RUN_ROOT}/probe-work"
+CARGO_REG_MNT="${RUN_ROOT}/cargo-reg-overlay"
+CARGO_GIT_MNT="${RUN_ROOT}/cargo-git-overlay"
+PNPM_RO_MNT="${RUN_ROOT}/pnpm-overlay"
+
+cleanup() {
+  set +e
+  if command -v fusermount3 >/dev/null 2>&1; then
+    fusermount3 -u "${CARGO_REG_MNT}" >/dev/null 2>&1 || true
+    fusermount3 -u "${CARGO_GIT_MNT}" >/dev/null 2>&1 || true
+    fusermount3 -u "${PNPM_RO_MNT}" >/dev/null 2>&1 || true
+  fi
+  umount "${CARGO_REG_MNT}" >/dev/null 2>&1 || true
+  umount "${CARGO_GIT_MNT}" >/dev/null 2>&1 || true
+  umount "${PNPM_RO_MNT}" >/dev/null 2>&1 || true
+  rm -rf "${RUN_ROOT}"
+}
+trap cleanup EXIT
+
+mkdir -p "${OUT_DIR}" "${CARGO_REG_UPPER}" "${CARGO_REG_WORK}" "${CARGO_GIT_UPPER}" "${CARGO_GIT_WORK}" \
+  "${PNPM_UPPER}" "${PNPM_WORK}" "${PROBE_SRC}" "${PROBE_UPPER}" "${PROBE_WORK}" \
+  "${CARGO_REG_MNT}" "${CARGO_GIT_MNT}" "${PNPM_RO_MNT}"
+
+MINIMAL_RO_BINDS=()
+add_ro_bind_or_symlink() {
+  local p="$1"
+  if [ -L "${p}" ]; then
+    MINIMAL_RO_BINDS+=(--symlink "$(readlink "${p}")" "${p}")
+  elif [ -e "${p}" ]; then
+    MINIMAL_RO_BINDS+=(--ro-bind "${p}" "${p}")
+  fi
+}
+
+build_minimal_ro_binds() {
+  MINIMAL_RO_BINDS=()
+  for p in /usr /bin /sbin /lib /lib64 /lib32; do
+    add_ro_bind_or_symlink "${p}"
+  done
+  MINIMAL_RO_BINDS+=(--dir /etc)
+  for p in \
+    /etc/alternatives \
+    /etc/ssl \
+    /etc/ca-certificates \
+    /etc/pki \
+    /etc/ld.so.cache \
+    /etc/ld.so.conf \
+    /etc/ld.so.conf.d \
+    /etc/localtime \
+    /etc/timezone \
+    /etc/hosts \
+    /etc/resolv.conf \
+    /etc/nsswitch.conf \
+    /etc/passwd \
+    /etc/group
+  do
+    if [ -e "${p}" ]; then
+      MINIMAL_RO_BINDS+=(--ro-bind "${p}" "${p}")
+    fi
+  done
+  if [ -d /nix/store ]; then
+    MINIMAL_RO_BINDS+=(--ro-bind /nix/store /nix/store)
+  fi
+  for p in /usr/local/go /opt/rust /opt/node /opt/hostedtoolcache; do
+    if [ -d "${p}" ]; then
+      MINIMAL_RO_BINDS+=(--ro-bind "${p}" "${p}")
+    fi
+  done
+}
+build_minimal_ro_binds
+
+add_tmpfs_mask_if_external() {
+  local p="$1"
+  case "${p}" in
+    ""|"/"|"/home"|"/home/"*|"/root"|"/root/"*|"/tmp"|"/tmp/"*) return 0 ;;
+    *)
+      if [ -d "${p}" ]; then
+        EXTRA_MASK_TMPFS+=(--tmpfs "${p}")
+      fi
+      ;;
+  esac
+}
+
+build_extra_mask_tmpfs() {
+  EXTRA_MASK_TMPFS=()
+  add_tmpfs_mask_if_external "${ORIG_WORKSPACE_ABS:-}"
+  add_tmpfs_mask_if_external "${HOME:-}"
+  add_tmpfs_mask_if_external "${CORTEX_HOME:-}"
+  add_tmpfs_mask_if_external "${CARGO_HOME_RO:-}"
+  if [ -n "${HOME:-}" ]; then
+    add_tmpfs_mask_if_external "${HOME}/.config/opencode"
+    add_tmpfs_mask_if_external "${HOME}/.pi"
+    add_tmpfs_mask_if_external "${HOME}/.gemini"
+    add_tmpfs_mask_if_external "${HOME}/.cortex"
+  fi
+  if [ -n "${XDG_CONFIG_HOME:-}" ]; then
+    add_tmpfs_mask_if_external "${XDG_CONFIG_HOME}/opencode"
+  fi
+}
+build_extra_mask_tmpfs
+
+SAFE_SANDBOX_PATH="/usr/local/bin:/usr/bin:/bin"
+if [ -n "${CORTEX_HOME:-}" ] && [ -d "${CORTEX_HOME}/toolchains" ]; then
+  TOOLCHAINS_RO="${CORTEX_HOME}/toolchains"
+elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.cortex/toolchains" ]; then
+  TOOLCHAINS_RO="${HOME}/.cortex/toolchains"
+else
+  TOOLCHAINS_RO=""
+fi
+
+run_bwrap_common() {
+  local cache_bind_args=("$@")
+  local target_in_sandbox="/tmp/scip-target"
+  if [ -n "${TARGET_CACHE_RW}" ]; then
+    target_in_sandbox="/scip-target"
+  fi
+  local toolchains_args=()
+  local rustup_env_args=()
+  local sandbox_path="${SAFE_SANDBOX_PATH}"
+  if [ -d "${CARGO_HOME_RO}/bin" ]; then
+    toolchains_args+=(--ro-bind "${CARGO_HOME_RO}/bin" /opt/cortex-cargo-bin)
+    sandbox_path="/opt/cortex-cargo-bin:${sandbox_path}"
+  fi
+  if [ -d "${RUSTUP_HOME_RO}" ]; then
+    toolchains_args+=(--ro-bind "${RUSTUP_HOME_RO}" /opt/cortex-rustup)
+    rustup_env_args=(--setenv RUSTUP_HOME /opt/cortex-rustup)
+  fi
+  if [ -n "${TOOLCHAINS_RO}" ]; then
+    toolchains_args+=(--ro-bind "${TOOLCHAINS_RO}" /opt/cortex-toolchains)
+    sandbox_path="/opt/cortex-toolchains:${sandbox_path}"
+  fi
+
+  rm -f "${OUT_DIR}/.sandbox_entered"
+  local bwrap_rc=0
+  set +e
+  bwrap \
+    --unshare-all \
+    --unshare-net \
+    --new-session \
+    --die-with-parent \
+    --clearenv \
+    ${MINIMAL_RO_BINDS[@]+"${MINIMAL_RO_BINDS[@]}"} \
+    --tmpfs /home \
+    --tmpfs /root \
+    --tmpfs /tmp \
+    ${EXTRA_MASK_TMPFS[@]+"${EXTRA_MASK_TMPFS[@]}"} \
+    --dir /home/cortex \
+    --proc /proc \
+    --dev /dev \
+    --ro-bind "${WORKTREE_ABS}" /workspace \
+    ${toolchains_args[@]+"${toolchains_args[@]}"} \
+    ${cache_bind_args[@]+"${cache_bind_args[@]}"} \
+    --bind "${OUT_DIR}" /out \
+    --setenv PATH "${sandbox_path}" \
+    --setenv TMPDIR /tmp \
+    --setenv LANG "${LANG:-C.UTF-8}" \
+    --setenv HOME /home/cortex \
+    --setenv CARGO_HOME /home/cortex/.cargo \
+    --setenv PNPM_HOME /home/cortex/.local/share/pnpm \
+    --setenv CARGO_TARGET_DIR "${target_in_sandbox}" \
+    --setenv CARGO_NET_OFFLINE "$([ "$OFFLINE" -eq 1 ] && echo true || echo false)" \
+    --setenv NODE_OPTIONS "${NODE_OPTIONS:---max-old-space-size=8192}" \
+    ${rustup_env_args[@]+"${rustup_env_args[@]}"} \
+    --chdir /workspace \
+    /bin/sh -c 'printf "entered\n" > /out/.sandbox_entered && eval "$1"' _ "${RUN_CMD}"
+  bwrap_rc=$?
+  set -e
+
+  if [ "${bwrap_rc}" -eq 0 ]; then
+    return 0
+  fi
+  if [ -f "${OUT_DIR}/.sandbox_entered" ]; then
+    local indexer_rc="${bwrap_rc}"
+    if [ "${indexer_rc}" -eq 77 ]; then
+      indexer_rc=1
+    fi
+    echo "CORTEX_SCIP_INDEXER_FAILED: sandbox active; indexer exited with code ${bwrap_rc}" >&2
+    exit "${indexer_rc}"
+  fi
+  return 125
+}
+
+run_bwrap_kernel_overlay() {
+  command -v bwrap >/dev/null 2>&1 || return 125
+  bwrap --unshare-all --unshare-net --new-session --die-with-parent --clearenv \
+    ${MINIMAL_RO_BINDS[@]+"${MINIMAL_RO_BINDS[@]}"} \
+    --tmpfs /home --dir /home/probe \
+    --overlay-src "${PROBE_SRC}" --overlay "${PROBE_UPPER}" "${PROBE_WORK}" /home/probe/ov \
+    /bin/true >/dev/null 2>&1 || return 125
+
+  local cache_bind_args=(--dir /home/cortex/.cargo)
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}/registry" --overlay "${CARGO_REG_UPPER}" "${CARGO_REG_WORK}" /home/cortex/.cargo/registry)
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    cache_bind_args+=(--overlay-src "${CARGO_HOME_RO}/git" --overlay "${CARGO_GIT_UPPER}" "${CARGO_GIT_WORK}" /home/cortex/.cargo/git)
+  fi
+  if [ -d "${PNPM_STORE_RO}" ]; then
+    cache_bind_args+=(--overlay-src "${PNPM_STORE_RO}" --overlay "${PNPM_UPPER}" "${PNPM_WORK}" /home/cortex/.local/share/pnpm/store)
+  fi
+  if [ -n "${TARGET_CACHE_RW}" ]; then
+    cache_bind_args+=(--bind "${TARGET_CACHE_RW}" /scip-target)
+  fi
+  run_bwrap_common "${cache_bind_args[@]}"
+}
+
+run_fuse_overlay_bwrap() {
+  command -v bwrap >/dev/null 2>&1 || return 125
+  command -v fuse-overlayfs >/dev/null 2>&1 || return 125
+  [ -c /dev/fuse ] || return 125
+  [ -r /dev/fuse ] && [ -w /dev/fuse ] || return 125
+  bwrap --unshare-all --unshare-net --new-session --die-with-parent --clearenv \
+    ${MINIMAL_RO_BINDS[@]+"${MINIMAL_RO_BINDS[@]}"} \
+    --tmpfs /home /bin/true >/dev/null 2>&1 || return 125
+
+  local cache_bind_args=(--dir /home/cortex/.cargo)
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/registry,upperdir=${CARGO_REG_UPPER},workdir=${CARGO_REG_WORK}" "${CARGO_REG_MNT}" || return 125
+    cache_bind_args+=(--bind "${CARGO_REG_MNT}" /home/cortex/.cargo/registry)
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    fuse-overlayfs -o "lowerdir=${CARGO_HOME_RO}/git,upperdir=${CARGO_GIT_UPPER},workdir=${CARGO_GIT_WORK}" "${CARGO_GIT_MNT}" || return 125
+    cache_bind_args+=(--bind "${CARGO_GIT_MNT}" /home/cortex/.cargo/git)
+  fi
+  if [ -d "${PNPM_STORE_RO}" ]; then
+    fuse-overlayfs -o "lowerdir=${PNPM_STORE_RO},upperdir=${PNPM_UPPER},workdir=${PNPM_WORK}" "${PNPM_RO_MNT}" || return 125
+    cache_bind_args+=(--bind "${PNPM_RO_MNT}" /home/cortex/.local/share/pnpm/store)
+  fi
+  if [ -n "${TARGET_CACHE_RW}" ]; then
+    cache_bind_args+=(--bind "${TARGET_CACHE_RW}" /scip-target)
+  fi
+  run_bwrap_common "${cache_bind_args[@]}"
+}
+
+if run_bwrap_kernel_overlay; then
+  :
+elif run_fuse_overlay_bwrap; then
+  :
+elif [ "${CI:-false}" = "true" ] && [ "${CI_EPHEMERAL}" -eq 1 ]; then
+  if [ "${OFFLINE}" -ne 1 ]; then
+    echo "CORTEX_ERR_SANDBOX_UNAVAILABLE: --ci-ephemeral requires --offline" >&2
+    exit 77
+  fi
+  if ! command -v docker >/dev/null 2>&1; then
+    echo "CORTEX_ERR_SANDBOX_UNAVAILABLE: docker is required when --ci-ephemeral falls back without bwrap/fuse-overlayfs" >&2
+    exit 77
+  fi
+  EPH_HOME="${RUN_ROOT}/eph-home"
+  mkdir -p "${EPH_HOME}/.cargo" "${OUT_DIR}" "${RUN_ROOT}/scip-target"
+  if [ -d "${CARGO_HOME_RO}/registry" ]; then
+    cp -a "${CARGO_HOME_RO}/registry" "${EPH_HOME}/.cargo/registry"
+  fi
+  if [ -d "${CARGO_HOME_RO}/git" ]; then
+    cp -a "${CARGO_HOME_RO}/git" "${EPH_HOME}/.cargo/git"
+  fi
+  if [ -d "${PNPM_STORE_RO}" ]; then
+    mkdir -p "${EPH_HOME}/.local/share/pnpm"
+    cp -a "${PNPM_STORE_RO}" "${EPH_HOME}/.local/share/pnpm/store"
+  fi
+  EPH_TARGET_DIR="${TARGET_CACHE_RW:-${RUN_ROOT}/scip-target}"
+  docker run --rm \
+    --network=none \
+    --cap-drop=ALL \
+    --security-opt=no-new-privileges:true \
+    --user "$(id -u):$(id -g)" \
+    -v "${WORKTREE_ABS}:/workspace:ro" \
+    -v "${EPH_HOME}:/home/cortex:rw" \
+    -v "${EPH_TARGET_DIR}:/scip-target:rw" \
+    -v "${OUT_DIR}:/out:rw" \
+    -e HOME=/home/cortex \
+    -e CARGO_HOME=/home/cortex/.cargo \
+    -e PNPM_HOME=/home/cortex/.local/share/pnpm \
+    -e CARGO_TARGET_DIR=/scip-target \
+    -e CARGO_NET_OFFLINE=true \
+    -e NODE_OPTIONS="${NODE_OPTIONS:---max-old-space-size=8192}" \
+    -w /workspace \
+    "${CORTEX_SCIP_IMAGE:-ghcr.io/cortex-os/cortex-scip-toolchains:v3.3.0}" \
+    /bin/sh -c "${RUN_CMD}"
+else
+  echo "CORTEX_ERR_SANDBOX_UNAVAILABLE: Both kernel OverlayFS/bwrap and /dev/fuse fuse-overlayfs failed." >&2
+  echo "Run 'cortex doctor' for Ubuntu 24.04 AppArmor profile / uidmap setup instructions." >&2
+  exit 77
+fi
+
+if [ -L "${OUT_DIR}/index.scip" ] || [ ! -f "${OUT_DIR}/index.scip" ]; then
+  echo "POLICY_TAMPER_DETECTED: refusing symlink or non-regular SCIP output in sandbox" >&2
+  exit 78
+fi
+if [ -L "${SCIP_OUT_ABS}" ]; then
+  echo "POLICY_TAMPER_DETECTED: refusing symlink SCIP destination ${SCIP_OUT_ABS}" >&2
+  exit 78
+fi
+cp -P "${OUT_DIR}/index.scip" "${SCIP_OUT_ABS}"
+echo "OK: SCIP artifact written to ${SCIP_OUT_ABS}"
+"#;
+
+#[test]
+fn v3100_and_v3101_unmodified_templates_classify_as_safe_template_update_without_conflicts() {
+    assert_eq!(HISTORICAL_V3100_HASHES.len(), 8);
+    assert_eq!(HISTORICAL_V3101_HASHES.len(), 8);
+
+    let seatbelt_sha = sha256_hex(V310_MACOS_SEATBELT_PROFILE.as_bytes());
+    let linux_sha = sha256_hex(V310_LINUX_SANDBOX_SCRIPT.as_bytes());
+    let adr_sha = sha256_hex(V310_SKILL_CORTEX_ADR_MD.as_bytes());
+    let plugin_v3100_sha = sha256_hex(V3100_ANTIGRAVITY_PLUGIN_JSON.as_bytes());
+    let plugin_v3101_sha = sha256_hex(V3101_ANTIGRAVITY_PLUGIN_JSON.as_bytes());
+
+    let records = historical_template_records();
+    let extra = BTreeMap::new();
+
+    for (ver, table, plugin_sha) in [
+        ("3.10.0", HISTORICAL_V3100_HASHES, plugin_v3100_sha.as_str()),
+        ("3.10.1", HISTORICAL_V3101_HASHES, plugin_v3101_sha.as_str()),
+    ] {
+        for (rel, expected_sha) in [
+            ("profiles/scip-macos-seatbelt.sb", seatbelt_sha.as_str()),
+            ("scripts/cortex-scip-linux-sandbox.sh", linux_sha.as_str()),
+            (".agents/plugins/cortex-os/plugin.json", plugin_sha),
+        ] {
+            assert!(
+                table.iter().any(|(p, h)| *p == rel && *h == expected_sha),
+                "HISTORICAL_V{ver}_HASHES missing digest ({expected_sha}) for {rel}"
+            );
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == rel && r.version == ver && r.sha256 == expected_sha),
+                "historical_template_records missing v{ver} {rel}"
+            );
+            let matched = match_historical_template(rel, expected_sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed v{ver} {rel}"));
+            if rel == ".agents/plugins/cortex-os/plugin.json" {
+                assert_eq!(matched.0, ver);
+            } else {
+                assert!(matched.0 == "3.10.0" || matched.0 == "3.10.1");
+            }
+        }
+        for rel in ADR_SKILL_PATHS {
+            assert!(
+                table.iter().any(|(p, h)| *p == rel && *h == adr_sha),
+                "HISTORICAL_V{ver}_HASHES missing ADR skill digest ({adr_sha}) for {rel}"
+            );
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == rel && r.version == ver && r.sha256 == adr_sha),
+                "historical_template_records missing v{ver} {rel}"
+            );
+        }
+    }
+
+    // Current updated templates must differ from their v3.10.0/v3.10.1 digests.
+    assert_ne!(sha256_hex(SKILL_CORTEX_ADR_MD.as_bytes()), adr_sha);
+    assert_ne!(
+        sha256_hex(EMBEDDED_MACOS_SEATBELT_PROFILE.as_bytes()),
+        seatbelt_sha
+    );
+    assert_ne!(
+        sha256_hex(EMBEDDED_LINUX_SANDBOX_SCRIPT.as_bytes()),
+        linux_sha
+    );
+
+    // Verify both unmanaged v3.10.0 and v3.10.1 workspaces plan with 0 conflicts.
+    for (from_ver, plugin_json) in [
+        ("3.10.0", V3100_ANTIGRAVITY_PLUGIN_JSON),
+        ("3.10.1", V3101_ANTIGRAVITY_PLUGIN_JSON),
+    ] {
+        let tmp = ScopedTempDir::new(if from_ver == "3.10.0" {
+            "unmanaged-v3100"
+        } else {
+            "unmanaged-v3101"
+        });
+        let ws = tmp.path.join("ws");
+        let ch = tmp.path.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let mut expected_safe: Vec<&str> = vec![
+            "profiles/scip-macos-seatbelt.sb",
+            "scripts/cortex-scip-linux-sandbox.sh",
+        ];
+        for (rel, body) in [
+            ("profiles/scip-macos-seatbelt.sb", V310_MACOS_SEATBELT_PROFILE),
+            ("scripts/cortex-scip-linux-sandbox.sh", V310_LINUX_SANDBOX_SCRIPT),
+        ] {
+            let full = ws.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, body).unwrap();
+        }
+        for rel in ADR_SKILL_PATHS {
+            let full = ws.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, V310_SKILL_CORTEX_ADR_MD).unwrap();
+            expected_safe.push(rel);
+        }
+
+        let plugin_rel = ".agents/plugins/cortex-os/plugin.json";
+        let plugin_full = ws.join(plugin_rel);
+        fs::create_dir_all(plugin_full.parent().unwrap()).unwrap();
+        fs::write(&plugin_full, plugin_json).unwrap();
+
+        let mut opts = UpgradeOptions::new(ws, ch);
+        opts.skip_db = true;
+        opts.target_version_override = Some("3.11.0".to_string());
+        let plan = plan_upgrade(&opts).expect("plan_upgrade must succeed");
+
+        let conflicts: Vec<_> = plan
+            .entries
+            .iter()
+            .filter(|e| e.classification == UpgradeClass::ConflictNeedsMerge)
+            .collect();
+        assert!(
+            conflicts.is_empty(),
+            "unmodified v{from_ver} workspace produced false CONFLICT_NEEDS_MERGE: {conflicts:?}"
+        );
+
+        for rel in expected_safe {
+            let entry = plan
+                .entries
+                .iter()
+                .find(|e| e.path == rel)
+                .unwrap_or_else(|| panic!("plan (v{from_ver}) missing {rel}"));
+            assert_eq!(
+                entry.classification,
+                UpgradeClass::SafeTemplateUpdate,
+                "v{from_ver} {rel} must classify as SAFE_TEMPLATE_UPDATE, got {:?}",
+                entry.classification
+            );
+        }
+
+        if env!("CARGO_PKG_VERSION") == from_ver {
+            assert!(
+                !plan.entries.iter().any(|e| e.path == plugin_rel),
+                "while CARGO_PKG_VERSION == {from_ver}, plugin.json should be omitted from plan.entries"
+            );
+            assert!(
+                plan.up_to_date_managed_files >= 1,
+                "while CARGO_PKG_VERSION == {from_ver}, plugin.json should be counted in up_to_date_managed_files"
+            );
+        } else {
+            let plugin_entry = plan
+                .entries
+                .iter()
+                .find(|e| e.path == plugin_rel)
+                .unwrap_or_else(|| panic!("plan (v{from_ver}) missing {plugin_rel}"));
+            assert_eq!(
+                plugin_entry.classification,
+                UpgradeClass::SafeTemplateUpdate,
+                "v{from_ver} plugin.json (pkg={}) got {:?}",
+                env!("CARGO_PKG_VERSION"),
+                plugin_entry.classification
+            );
+        }
+    }
+}
+
+#[test]
+fn v3100_and_v3101_managed_workspaces_upgrade_and_converge_doc10_while_edited_files_conflict() {
+    for (from_ver, plugin_json) in [
+        ("3.10.0", V3100_ANTIGRAVITY_PLUGIN_JSON),
+        ("3.10.1", V3101_ANTIGRAVITY_PLUGIN_JSON),
+    ] {
+        let tmp = ScopedTempDir::new(if from_ver == "3.10.0" {
+            "managed-v3100"
+        } else {
+            "managed-v3101"
+        });
+        let ws = tmp.path.join("ws");
+        let ch = tmp.path.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+
+        let plugin_rel = ".agents/plugins/cortex-os/plugin.json";
+        let mut seeded: Vec<(&str, &str)> = vec![
+            ("profiles/scip-macos-seatbelt.sb", V310_MACOS_SEATBELT_PROFILE),
+            ("scripts/cortex-scip-linux-sandbox.sh", V310_LINUX_SANDBOX_SCRIPT),
+            (plugin_rel, plugin_json),
+        ];
+        for rel in ADR_SKILL_PATHS {
+            seeded.push((rel, V310_SKILL_CORTEX_ADR_MD));
+        }
+
+        let mut manifest = ManagedLockManifest::new(from_ver);
+        for (rel, body) in &seeded {
+            let full = ws.join(rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, body).unwrap();
+            manifest.entries.insert(
+                (*rel).to_string(),
+                ManagedEntry {
+                    managed_version: from_ver.to_string(),
+                    template_hash: sha256_hex(body.as_bytes()),
+                    mode: ManagedMode::FullTemplate,
+                },
+            );
+        }
+        write_manifest_nofollow(&ws, &manifest).unwrap();
+
+        // 1. Pre-upgrade DOC-10 warns about safe template updates (0 tamper failures).
+        let mut fail_before = None;
+        let doc10_before = run_doc10_template_drift_check_with_cortex_home(
+            &ws,
+            Some(&ch),
+            Some("3.11.0"),
+            &mut fail_before,
+        );
+        assert!(fail_before.is_none());
+        assert_eq!(doc10_before.check.status, "warn");
+
+        // 2. Apply upgrade -> all changed tracked templates update cleanly with 0 *.cortex-merge sidecars.
+        let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+        opts.skip_db = true;
+        opts.target_version_override = Some("3.11.0".to_string());
+        let report = apply_upgrade_verified(&opts, HumanApproval::verified_tty("tty"))
+            .unwrap_or_else(|e| panic!("v{from_ver} -> v3.11.0 apply must succeed: {e}"));
+        assert!(
+            report.merge_files.is_empty(),
+            "unexpected *.cortex-merge sidecars for v{from_ver}: {:?}",
+            report.merge_files
+        );
+
+        for (rel, _) in &seeded {
+            if *rel == plugin_rel && env!("CARGO_PKG_VERSION") == from_ver {
+                continue;
+            }
+            assert!(
+                report.updated_files.iter().any(|p| p == rel),
+                "expected {rel} in updated_files for v{from_ver}: {:?}",
+                report.updated_files
+            );
+        }
+
+        let upgraded_sb = fs::read_to_string(ws.join("profiles/scip-macos-seatbelt.sb")).unwrap();
+        assert_eq!(upgraded_sb, EMBEDDED_MACOS_SEATBELT_PROFILE);
+        assert!(!upgraded_sb.contains(".cortex/toolchains"));
+
+        let upgraded_linux =
+            fs::read_to_string(ws.join("scripts/cortex-scip-linux-sandbox.sh")).unwrap();
+        assert_eq!(upgraded_linux, EMBEDDED_LINUX_SANDBOX_SCRIPT);
+        assert!(!upgraded_linux.contains(".cortex/toolchains"));
+
+        for rel in ADR_SKILL_PATHS {
+            let upgraded_adr = fs::read_to_string(ws.join(rel)).unwrap();
+            assert_eq!(upgraded_adr, SKILL_CORTEX_ADR_MD);
+            assert!(upgraded_adr.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"));
+        }
+
+        // 3. Post-upgrade DOC-10 converges cleanly to `ok`.
+        let mut fail_after = None;
+        let doc10_after = run_doc10_template_drift_check_with_cortex_home(
+            &ws,
+            Some(&ch),
+            Some("3.11.0"),
+            &mut fail_after,
+        );
+        assert!(fail_after.is_none());
+        assert_eq!(
+            doc10_after.check.status,
+            "ok",
+            "v{from_ver} post-upgrade DOC-10 detail={}",
+            doc10_after.check.detail
+        );
+    }
+
+    // 4. Non-destructive safety: locally edited v3.10.x templates still yield CONFLICT_NEEDS_MERGE.
+    for (label, rel, body) in [
+        (
+            "edited-adr-skill",
+            ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+            format!("{V310_SKILL_CORTEX_ADR_MD}\n## Local Team Note\nCustom edit.\n"),
+        ),
+        (
+            "edited-seatbelt",
+            "profiles/scip-macos-seatbelt.sb",
+            format!("{V310_MACOS_SEATBELT_PROFILE}\n;; local custom team note\n"),
+        ),
+        (
+            "edited-linux-sandbox",
+            "scripts/cortex-scip-linux-sandbox.sh",
+            format!("{V310_LINUX_SANDBOX_SCRIPT}\n# local custom team note\n"),
+        ),
+    ] {
+        let edited_tmp = ScopedTempDir::new(label);
+        let edited_ws = edited_tmp.path.join("ws");
+        let edited_ch = edited_tmp.path.join("ch");
+        fs::create_dir_all(&edited_ws).unwrap();
+        fs::create_dir_all(&edited_ch).unwrap();
+        let edited_path = edited_ws.join(rel);
+        fs::create_dir_all(edited_path.parent().unwrap()).unwrap();
+        fs::write(&edited_path, body).unwrap();
+
+        let mut edited_opts = UpgradeOptions::new(edited_ws, edited_ch);
+        edited_opts.skip_db = true;
+        edited_opts.target_version_override = Some("3.11.0".to_string());
+        let edited_plan = plan_upgrade(&edited_opts).expect("plan edited workspace");
+        let edited_entry = edited_plan
+            .entries
+            .iter()
+            .find(|e| e.path == rel)
+            .unwrap_or_else(|| panic!("missing plan entry for edited {rel}"));
+        assert_eq!(
+            edited_entry.classification,
+            UpgradeClass::ConflictNeedsMerge,
+            "locally edited {rel} must classify as CONFLICT_NEEDS_MERGE"
+        );
+    }
+}

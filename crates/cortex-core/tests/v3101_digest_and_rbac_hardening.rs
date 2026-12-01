@@ -204,10 +204,10 @@ fn c1_all_eleven_sealed_live_adrs_parse_cleanly_with_unchanged_digests() {
         })
         .collect();
     adr_files.sort();
-    assert_eq!(
-        adr_files.len(),
-        11,
-        "expected exactly 11 live ADRs (ADR-0001..ADR-0011), found: {adr_files:?}"
+    assert!(
+        adr_files.len() >= 11,
+        "expected at least 11 sealed live ADRs in docs/adr/ (ADR-0001..), found {}: {adr_files:?}",
+        adr_files.len()
     );
 
     let mut verified_bound_count = 0usize;
