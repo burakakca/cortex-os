@@ -48,6 +48,14 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ---
 
+## [3.9.1] - 2026-12-01
+
+### Fixed
+- fix(governance): unify CORTEX path SSOT, zero-collision defaults, bypass hardening, and 6-harness Stop/template parity (ADR-0010) (`584f3cb`)
+
+### Documentation
+- docs(adr): seal ADR-0010 exact CORTEX path SSOT and zero-collision defaults (`55dff6a`)
+
 ## [3.9.0] - 2026-11-27
 
 ### Added
