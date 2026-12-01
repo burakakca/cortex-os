@@ -787,3 +787,186 @@ fn repo_on_disk_macos_seatbelt_profile_matches_embedded_constant() {
         "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE (apply Patch 2 in target/plan/tier1-operator-patches.md)"
     );
 }
+
+#[test]
+fn copy_vendor_dir_nofollow_preserves_internal_symlinks_and_blocks_all_escapes() {
+    let root = temp_test_dir("vendor-nofollow-symlinks");
+    let outside_dir = root.join("outside_victim");
+    let outside_secret = outside_dir.join("secret.txt");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(&outside_secret, "TOP_SECRET_OUTSIDE\n").unwrap();
+
+    let src_nm = root.join("ws/node_modules");
+    let wt = root.join("wt");
+    let dst_nm = wt.join("node_modules");
+    fs::create_dir_all(src_nm.join("pkg")).unwrap();
+    fs::write(src_nm.join("pkg/index.js"), "module.exports = 1;\n").unwrap();
+    fs::create_dir_all(src_nm.join(".bin")).unwrap();
+    fs::create_dir_all(src_nm.join(".pnpm/pkg@1.0.0/node_modules/pkg")).unwrap();
+    fs::write(
+        src_nm.join(".pnpm/pkg@1.0.0/node_modules/pkg/entry.js"),
+        "export const ok = true;\n",
+    )
+    .unwrap();
+    fs::create_dir_all(src_nm.join("sub")).unwrap();
+    fs::create_dir_all(&wt).unwrap();
+
+    // 1. Valid internal relative symlinks (file, chained alias, and pnpm-style directory symlink).
+    symlink(std::path::Path::new("../pkg/index.js"), src_nm.join(".bin/ok-cli")).unwrap();
+    symlink(std::path::Path::new("ok-cli"), src_nm.join(".bin/ok-alias")).unwrap();
+    symlink(
+        std::path::Path::new(".pnpm/pkg@1.0.0/node_modules/pkg"),
+        src_nm.join("pnpm-pkg"),
+    )
+    .unwrap();
+
+    // 2. Escaping relative symlinks.
+    symlink(
+        std::path::Path::new("../../outside_victim/secret.txt"),
+        src_nm.join("evil_rel"),
+    )
+    .unwrap();
+    symlink(
+        std::path::Path::new("../../../../../outside_victim"),
+        src_nm.join("evil_rel_deep"),
+    )
+    .unwrap();
+
+    // 3. Escaping absolute symlinks (`/etc/hosts`, temp file outside, temp dir outside).
+    symlink(std::path::Path::new("/etc/hosts"), src_nm.join("evil_abs_hosts")).unwrap();
+    symlink(&outside_secret, src_nm.join("evil_abs_file")).unwrap();
+    symlink(&outside_dir, src_nm.join("evil_abs_dir")).unwrap();
+
+    // 4. Symlink chain escapes (direct chain + multi-hop `..` climb passing per-link lexical check).
+    symlink(std::path::Path::new("chain_b"), src_nm.join("chain_a")).unwrap();
+    symlink(
+        std::path::Path::new("../../../outside_victim/secret.txt"),
+        src_nm.join("chain_b"),
+    )
+    .unwrap();
+    symlink(std::path::Path::new(".."), src_nm.join("sub/hop1")).unwrap();
+    symlink(std::path::Path::new("hop1/.."), src_nm.join("sub/hop2")).unwrap();
+    symlink(std::path::Path::new("hop2/.."), src_nm.join("sub/hop3")).unwrap();
+    symlink(
+        std::path::Path::new("hop3/outside_victim/secret.txt"),
+        src_nm.join("sub/hop_escape"),
+    )
+    .unwrap();
+
+    // 5. Directory symlink escape + file symlink traversing through it.
+    symlink(
+        std::path::Path::new("../../outside_victim"),
+        src_nm.join("dir_escape"),
+    )
+    .unwrap();
+    symlink(
+        std::path::Path::new("dir_escape/secret.txt"),
+        src_nm.join("via_dir_escape"),
+    )
+    .unwrap();
+
+    // 6. Dangling symlinks, symlink loop, and bounce-out-and-back-in symlink.
+    symlink(
+        std::path::Path::new("./does-not-exist.js"),
+        src_nm.join("dangling_internal"),
+    )
+    .unwrap();
+    symlink(
+        std::path::Path::new("../../../../does-not-exist"),
+        src_nm.join("dangling_escape"),
+    )
+    .unwrap();
+    symlink(std::path::Path::new("loop_b"), src_nm.join("loop_a")).unwrap();
+    symlink(std::path::Path::new("loop_a"), src_nm.join("loop_b")).unwrap();
+    symlink(
+        std::path::Path::new("../../wt/node_modules/pkg/index.js"),
+        src_nm.join("bounce_escape"),
+    )
+    .unwrap();
+
+    // Pre-plant a malicious symlink at `dst_nm -> outside_dir` to verify non-dereference replacement!
+    symlink(&outside_dir, &dst_nm).unwrap();
+
+    // Directly exercise the Linux / non-clone fallback copy function even when running on macOS.
+    worktree::copy_vendor_dir_nofollow(&src_nm, &dst_nm, &wt)
+        .expect("copy_vendor_dir_nofollow must succeed");
+
+    // Pre-existing dst symlink must be replaced with a real directory; outside_dir untouched!
+    let dst_meta = fs::symlink_metadata(&dst_nm).unwrap();
+    assert!(!dst_meta.file_type().is_symlink() && dst_meta.file_type().is_dir());
+    assert!(!outside_dir.join("pkg").exists());
+    assert_eq!(
+        fs::read_to_string(&outside_secret).unwrap(),
+        "TOP_SECRET_OUTSIDE\n"
+    );
+
+    // Valid internal relative symlinks MUST be preserved as symlinks and resolve cleanly.
+    let ok_cli = dst_nm.join(".bin/ok-cli");
+    assert!(
+        fs::symlink_metadata(&ok_cli)
+            .expect("ok-cli preserved")
+            .file_type()
+            .is_symlink(),
+        "internal relative symlink .bin/ok-cli must remain a symlink"
+    );
+    assert_eq!(
+        fs::read_link(&ok_cli).unwrap(),
+        std::path::Path::new("../pkg/index.js")
+    );
+    assert_eq!(fs::read_to_string(&ok_cli).unwrap(), "module.exports = 1;\n");
+
+    let ok_alias = dst_nm.join(".bin/ok-alias");
+    assert!(
+        fs::symlink_metadata(&ok_alias)
+            .expect("ok-alias preserved")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&ok_alias).unwrap(), "module.exports = 1;\n");
+
+    let pnpm_pkg = dst_nm.join("pnpm-pkg");
+    assert!(
+        fs::symlink_metadata(&pnpm_pkg)
+            .expect("pnpm-pkg preserved")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(pnpm_pkg.join("entry.js")).unwrap(),
+        "export const ok = true;\n"
+    );
+
+    // ALL escaping, chained-escaping, directory-escaping, dangling, loop, and bounce symlinks MUST be absent!
+    for blocked in [
+        "evil_rel",
+        "evil_rel_deep",
+        "evil_abs_hosts",
+        "evil_abs_file",
+        "evil_abs_dir",
+        "chain_a",
+        "chain_b",
+        "sub/hop3",
+        "sub/hop_escape",
+        "dir_escape",
+        "via_dir_escape",
+        "dangling_internal",
+        "dangling_escape",
+        "loop_a",
+        "loop_b",
+        "bounce_escape",
+    ] {
+        assert!(
+            fs::symlink_metadata(dst_nm.join(blocked)).is_err(),
+            "unsafe symlink '{blocked}' MUST be blocked/removed in fallback vendor copy"
+        );
+    }
+
+    // Passing a symlink as `src` to `copy_vendor_dir_nofollow` MUST fail closed with PermissionDenied!
+    let sym_src = root.join("ws/sym_nm");
+    symlink(&outside_dir, &sym_src).unwrap();
+    let err = worktree::copy_vendor_dir_nofollow(&sym_src, &dst_nm, &wt)
+        .expect_err("symlink vendor source must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let _ = fs::remove_dir_all(&root);
+}

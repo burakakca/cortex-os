@@ -69,7 +69,59 @@ jobs:
 
       - name: Run workspace test suite
         shell: bash
-        run: cargo test --workspace --locked
+        run: |
+          set -euo pipefail
+          if [ "${RUNNER_OS}" = "macOS" ]; then
+            # GitHub macOS runners launch jobs under a user LaunchAgent (/bin/bash), which
+            # ADR-0005 intentionally rejects as a PID-1 root. Mirror real macOS login/sshd
+            # boundaries with a root-owned supervisor parent that drops to $USER before exec.
+            PY_BIN="$(command -v python3)"
+            ENV_FILE="${RUNNER_TEMP}/ci-env-$$.json"
+            trap 'rm -f "${ENV_FILE}"' EXIT
+            "${PY_BIN}" -c '
+          import json, os, sys
+          fd = os.open(sys.argv[1], os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+          with os.fdopen(fd, "w", encoding="utf-8") as fh:
+              json.dump({k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}, fh)
+          ' "${ENV_FILE}"
+            sudo -n -- "${PY_BIN}" -c '
+          import json, os, pwd, signal, sys
+          env_file, user, cmd = sys.argv[1], sys.argv[2], sys.argv[3:]
+          try:
+              with open(env_file, "r", encoding="utf-8") as fh:
+                  env = json.load(fh)
+          finally:
+              try:
+                  os.unlink(env_file)
+              except FileNotFoundError:
+                  pass
+          if "RUNNER_TEMP" in env:
+              env.setdefault("TMPDIR", env["RUNNER_TEMP"])
+          pw = pwd.getpwnam(user)
+          pid = os.fork()
+          if pid == 0:
+              try:
+                  os.initgroups(pw.pw_name, pw.pw_gid)
+                  os.setgid(pw.pw_gid)
+                  os.setuid(pw.pw_uid)
+                  os.execvpe(cmd[0], cmd, env)
+              except BaseException as exc:
+                  sys.stderr.write(f"macos-ci-privdrop failed: {exc}\n")
+                  os._exit(126)
+          def _fwd(signum, _frame):
+              try:
+                  os.kill(pid, signum)
+              except ProcessLookupError:
+                  pass
+          for sig in (signal.SIGINT, signal.SIGTERM):
+              signal.signal(sig, _fwd)
+          _, st = os.waitpid(pid, 0)
+          rc = os.waitstatus_to_exitcode(st)
+          sys.exit(128 - rc if rc < 0 else rc)
+          ' "${ENV_FILE}" "${USER}" cargo test --workspace --locked
+          else
+            cargo test --workspace --locked
+          fi
 
       - name: Build release binary
         shell: bash

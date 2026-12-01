@@ -9,12 +9,17 @@ use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::Path;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
+use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "macos")]
 use std::process::Command;
 
-fn ensure_worktree_subdir_nofollow(dst_dir: &Path, canon_worktree_root: &Path) -> io::Result<()> {
+const MAX_SCRUB_PASSES: usize = 64;
+
+fn ensure_worktree_subdir_nofollow(
+    dst_dir: &Path,
+    canon_worktree_root: &Path,
+) -> io::Result<PathBuf> {
     match fs::symlink_metadata(dst_dir) {
         Ok(m) if m.file_type().is_symlink() || !m.file_type().is_dir() => {
             fs::remove_file(dst_dir)?;
@@ -40,7 +45,7 @@ fn ensure_worktree_subdir_nofollow(dst_dir: &Path, canon_worktree_root: &Path) -
             ),
         ));
     }
-    Ok(())
+    Ok(canon_dst)
 }
 
 /// Synchronize workspace source files into `canon_worktree` without following symlinks, pruning
@@ -98,6 +103,61 @@ pub fn stage_shadow_worktree(
     Ok(copied_files)
 }
 
+fn is_excluded_secret_or_governance_name(name_lower: &str) -> bool {
+    matches!(
+        name_lower,
+        ".git"
+            | ".cortex"
+            | ".cortex-tier2-out"
+            | ".agents"
+            | ".agent"
+            | "_agents"
+            | "_agent"
+            | ".claude"
+            | ".cursor"
+            | ".opencode"
+            | ".pi"
+            | ".gemini"
+            | ".cortex-lockfile.blake3"
+    ) || name_lower == ".env"
+        || name_lower.starts_with(".env.")
+}
+
+fn is_relative_symlink_lexically_within_root(
+    canon_parent_dir: &Path,
+    link_target: &Path,
+    canon_worktree_root: &Path,
+) -> bool {
+    if link_target.as_os_str().is_empty() || link_target.is_absolute() {
+        return false;
+    }
+    let Ok(rel_parent) = canon_parent_dir.strip_prefix(canon_worktree_root) else {
+        return false;
+    };
+    let mut depth = 0usize;
+    for comp in rel_parent.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            _ => return false,
+        }
+    }
+    for comp in link_target.components() {
+        match comp {
+            Component::Normal(_) => depth += 1,
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if depth == 0 {
+                    return false;
+                }
+                depth -= 1;
+            }
+            Component::RootDir | Component::Prefix(_) => return false,
+        }
+    }
+    true
+}
+
 pub(crate) fn sync_dir_nofollow(
     src_dir: &Path,
     dst_dir: &Path,
@@ -106,7 +166,7 @@ pub(crate) fn sync_dir_nofollow(
     refresh_node_modules: bool,
     copied_files: &mut usize,
 ) -> io::Result<()> {
-    ensure_worktree_subdir_nofollow(dst_dir, canon_worktree_root)?;
+    let canon_dst_dir = ensure_worktree_subdir_nofollow(dst_dir, canon_worktree_root)?;
     let mut expected_names: HashSet<OsString> = HashSet::new();
     if is_root {
         expected_names.insert(OsString::from(".cortex-lockfile.blake3"));
@@ -119,14 +179,9 @@ pub(crate) fn sync_dir_nofollow(
         let name_lower = name.to_ascii_lowercase();
 
         // Case-insensitive filtering protects macOS APFS / case-insensitive volumes (`M13-APFS`).
-        if matches!(
-            name_lower.as_str(),
-            ".git" | "target" | ".cortex" | ".cortex-tier2-out" | ".agents" | ".agent"
-                | "_agents" | "_agent" | ".claude" | ".cursor" | ".opencode" | ".pi" | ".gemini"
-                | ".cortex-lockfile.blake3"
-        ) || (is_root && name_lower.starts_with(".env"))
-            || name_lower == ".env"
-            || name_lower.starts_with(".env.")
+        if is_excluded_secret_or_governance_name(&name_lower)
+            || name_lower == "target"
+            || (is_root && name_lower.starts_with(".env"))
         {
             continue;
         }
@@ -139,7 +194,7 @@ pub(crate) fn sync_dir_nofollow(
             continue;
         }
 
-        let dst_path = dst_dir.join(&name_os);
+        let dst_path = canon_dst_dir.join(&name_os);
         if name_lower == "node_modules" && meta.is_dir() {
             expected_names.insert(name_os);
             let dst_is_real_dir = fs::symlink_metadata(&dst_path)
@@ -176,7 +231,7 @@ pub(crate) fn sync_dir_nofollow(
     }
 
     // Prune stale or attacker-planted prior-run entries not present in source (`#70`).
-    for dst_entry_res in fs::read_dir(dst_dir)? {
+    for dst_entry_res in fs::read_dir(&canon_dst_dir)? {
         let dst_entry = dst_entry_res?;
         if !expected_names.contains(&dst_entry.file_name()) {
             remove_tree_nofollow(&dst_entry.path())?;
@@ -190,9 +245,19 @@ fn clone_or_copy_vendor_dir(
     dst: &Path,
     canon_worktree_root: &Path,
 ) -> io::Result<()> {
-    remove_tree_nofollow(dst)?;
+    let src_meta = fs::symlink_metadata(src)?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlink or non-directory vendor source '{}'",
+                src.display()
+            ),
+        ));
+    }
     #[cfg(target_os = "macos")]
     {
+        remove_tree_nofollow(dst)?;
         if let Ok(status) = Command::new("/bin/cp").arg("-cR").arg(src).arg(dst).status()
             && status.success()
         {
@@ -200,29 +265,144 @@ fn clone_or_copy_vendor_dir(
             return Ok(());
         }
     }
-    let mut dummy = 0usize;
-    sync_dir_nofollow(src, dst, canon_worktree_root, false, false, &mut dummy)
+    copy_vendor_dir_nofollow(src, dst, canon_worktree_root)
 }
 
-/// Walk a cloned vendor tree strictly via `symlink_metadata`, deleting any escaping symlink and
-/// failing closed on ANY metadata/read_dir/remove error (e.g. `0000` chmod'd subdir, `#70`).
+/// Copy a vendor tree (such as `node_modules`) strictly via `symlink_metadata` and `O_NOFOLLOW`
+/// without dereferencing symlinks, preserving valid internal relative symlinks (e.g.
+/// `node_modules/.bin/* -> ../pkg/...`) while rejecting all absolute, escaping, dangling, and
+/// symlink-chain escapes via post-copy fail-closed scrubbing (`SERAPH-S3-02`, `#70`).
+pub(crate) fn copy_vendor_dir_nofollow(
+    src: &Path,
+    dst: &Path,
+    canon_worktree_root: &Path,
+) -> io::Result<()> {
+    let canon_root = fs::canonicalize(canon_worktree_root)?;
+    let dst_parent = dst.parent().ok_or_else(|| {
+        io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("invalid vendor destination path '{}'", dst.display()),
+        )
+    })?;
+    let canon_dst_parent = fs::canonicalize(dst_parent)?;
+    if !canon_dst_parent.starts_with(&canon_root) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "vendor destination '{}' escaped worktree root '{}'",
+                dst.display(),
+                canon_root.display()
+            ),
+        ));
+    }
+    remove_tree_nofollow(dst)?;
+    copy_vendor_dir_nofollow_inner(src, dst, &canon_root)?;
+    scrub_escaping_symlinks_in_tree(dst, &canon_root)
+}
+
+fn copy_vendor_dir_nofollow_inner(
+    src_dir: &Path,
+    dst_dir: &Path,
+    canon_worktree_root: &Path,
+) -> io::Result<()> {
+    let src_meta = fs::symlink_metadata(src_dir)?;
+    if src_meta.file_type().is_symlink() || !src_meta.file_type().is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "refusing symlink or non-directory vendor source '{}'",
+                src_dir.display()
+            ),
+        ));
+    }
+    let canon_dst_dir = ensure_worktree_subdir_nofollow(dst_dir, canon_worktree_root)?;
+
+    for entry_res in fs::read_dir(src_dir)? {
+        let entry = entry_res?;
+        let name_os = entry.file_name();
+        let name_lower = name_os.to_string_lossy().to_ascii_lowercase();
+        if is_excluded_secret_or_governance_name(&name_lower) {
+            continue;
+        }
+
+        let src_path = entry.path();
+        let meta = match fs::symlink_metadata(&src_path) {
+            Ok(m) => m,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+        };
+        let ft = meta.file_type();
+        let dst_path = canon_dst_dir.join(&name_os);
+
+        if ft.is_symlink() {
+            let link_target = match fs::read_link(&src_path) {
+                Ok(target) => target,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(e),
+            };
+            if is_relative_symlink_lexically_within_root(
+                &canon_dst_dir,
+                &link_target,
+                canon_worktree_root,
+            ) {
+                if fs::symlink_metadata(&dst_path).is_ok() {
+                    remove_tree_nofollow(&dst_path)?;
+                }
+                symlink(&link_target, &dst_path)?;
+            }
+        } else if ft.is_dir() {
+            copy_vendor_dir_nofollow_inner(&src_path, &dst_path, canon_worktree_root)?;
+        } else if ft.is_file() && meta.len() <= MAX_LOCKFILE_BYTES as u64 {
+            if let Ok(dm) = fs::symlink_metadata(&dst_path)
+                && (dm.file_type().is_symlink() || !dm.file_type().is_file())
+            {
+                remove_tree_nofollow(&dst_path)?;
+            }
+            copy_regular_file_nofollow(&src_path, &dst_path, meta.permissions().mode())?;
+        }
+    }
+    Ok(())
+}
+
+/// Walk a cloned or copied vendor tree strictly via `symlink_metadata`, deleting any escaping,
+/// dangling, or non-regular entry to a fixed point and failing closed on ANY metadata/read_dir/
+/// remove error (e.g. `0000` chmod'd subdir, `#70`).
 pub(crate) fn scrub_escaping_symlinks_in_tree(
     dir: &Path,
     canon_worktree_root: &Path,
 ) -> io::Result<()> {
+    let canon_root = fs::canonicalize(canon_worktree_root)?;
+    for _ in 0..MAX_SCRUB_PASSES {
+        if scrub_escaping_symlinks_pass(dir, &canon_root)? == 0 {
+            return Ok(());
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::PermissionDenied,
+        format!(
+            "vendor symlink scrub in '{}' failed to converge within {MAX_SCRUB_PASSES} passes",
+            dir.display()
+        ),
+    ))
+}
+
+fn scrub_escaping_symlinks_pass(dir: &Path, canon_worktree_root: &Path) -> io::Result<usize> {
     let meta = match fs::symlink_metadata(dir) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
         Err(e) => return Err(e),
         Ok(m) => m,
     };
     if meta.file_type().is_symlink() || !meta.file_type().is_dir() {
-        return remove_tree_nofollow(dir);
+        remove_tree_nofollow(dir)?;
+        return Ok(1);
     }
     let canon_dir = fs::canonicalize(dir)?;
     if !canon_dir.starts_with(canon_worktree_root) {
-        return remove_tree_nofollow(dir);
+        remove_tree_nofollow(dir)?;
+        return Ok(1);
     }
 
+    let mut removed = 0usize;
     for entry_res in fs::read_dir(dir)? {
         let entry = entry_res?;
         let entry_path = entry.path();
@@ -230,21 +410,31 @@ pub(crate) fn scrub_escaping_symlinks_in_tree(
         let ft = em.file_type();
         if ft.is_symlink() {
             let allow_internal = match fs::read_link(&entry_path) {
-                Ok(link_target) if !link_target.is_absolute() => fs::canonicalize(&entry_path)
-                    .map(|canon_target| canon_target.starts_with(canon_worktree_root))
-                    .unwrap_or(false),
+                Ok(link_target)
+                    if is_relative_symlink_lexically_within_root(
+                        &canon_dir,
+                        &link_target,
+                        canon_worktree_root,
+                    ) =>
+                {
+                    fs::canonicalize(&entry_path)
+                        .map(|canon_target| canon_target.starts_with(canon_worktree_root))
+                        .unwrap_or(false)
+                }
                 _ => false,
             };
             if !allow_internal {
                 fs::remove_file(&entry_path)?;
+                removed += 1;
             }
         } else if ft.is_dir() {
-            scrub_escaping_symlinks_in_tree(&entry_path, canon_worktree_root)?;
+            removed += scrub_escaping_symlinks_pass(&entry_path, canon_worktree_root)?;
         } else if !ft.is_file() {
             fs::remove_file(&entry_path)?;
+            removed += 1;
         }
     }
-    Ok(())
+    Ok(removed)
 }
 
 fn copy_regular_file_nofollow(src: &Path, dst: &Path, src_mode: u32) -> io::Result<()> {
