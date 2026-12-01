@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-# CORTEX-OS v3.10.0 Reproducible CI & SCIP Toolchain Container Manifest
+# CORTEX-OS v3.10.1 Reproducible CI & SCIP Toolchain Container Manifest
 #
 # Targets:
 #   - runtime (default): Minimal non-root `cortex-ci` image on Alpine 3.24 with a
@@ -12,7 +12,7 @@
 # Build & Push to GHCR (multi-arch linux/amd64,linux/arm64) and pin immutable
 # @sha256:<64-hex> digests in `.github/workflows/cortex-ci.yml`:
 #   export OWNER="<github-owner-lowercase>"
-#   export VERSION="v3.10.0"
+#   export VERSION="v3.10.1"
 #   export VCS_REF="$(git rev-parse HEAD)"
 #   export BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 #
@@ -74,7 +74,7 @@ RUN set -eux; \
 
 FROM rust:1.100.0-slim-bookworm AS scip-toolchains
 
-ARG CORTEX_VERSION=3.10.0
+ARG CORTEX_VERSION=3.10.1
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG REPO_URL=https://github.com/cortex-os/cortex-os
@@ -111,7 +111,7 @@ CMD ["/bin/sh"]
 
 FROM alpine:3.24 AS runtime
 
-ARG CORTEX_VERSION=3.10.0
+ARG CORTEX_VERSION=3.10.1
 ARG VCS_REF=unknown
 ARG BUILD_DATE=unknown
 ARG REPO_URL=https://github.com/cortex-os/cortex-os
