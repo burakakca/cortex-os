@@ -9,7 +9,7 @@ mod routes;
 
 pub use parser::{MAX_HTTP_REQUEST_BYTES, STRICT_CSP_HEADER};
 
-use crate::ipc::peer_process::inspect_current_process_origin_trace;
+use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::ipc::{constant_time_eq, workspace_namespace_from_token_path};
 use crate::serve::rpc_admin::{has_controlling_tty, PromoteChallengeStore};
 use crate::serve::CortexCoreBackend;
@@ -189,12 +189,7 @@ pub async fn start_ui_server(
     config: UiServerConfig,
     backend_opt: Option<Arc<CortexCoreBackend>>,
 ) -> Result<UiServerHandle, String> {
-    if inspect_current_process_origin_trace().is_some() {
-        return Err(
-            "SelfCorroborationForbidden: subagent session carrying CORTEX_ORIGIN_TRACE_ID cannot start cortex ui"
-                .to_string(),
-        );
-    }
+    ensure_human_non_subagent_process("cortex ui")?;
     let bind_addr = validate_loopback_bind_addr(&config.host, config.port)?;
     let listener = TcpListener::bind(bind_addr)
         .await

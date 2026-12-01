@@ -357,7 +357,7 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
     }
 
     let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
-    if fs::symlink_metadata(&socket_path).is_err() {
+    if matches!(fs::symlink_metadata(&socket_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
         return resolve_stateless_offline_fallback(
             effective_ws,
             query,

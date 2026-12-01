@@ -8,7 +8,9 @@ use super::{
 };
 use crate::commands::common::resolve_cortex_home_dir;
 use crate::neural_embed::artifacts::detect_expected_local_model_id;
+use std::fs;
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::UnixStream;
@@ -79,6 +81,26 @@ impl IpcClient {
         F: FnOnce(&Path) -> io::Result<(PathBuf, PathBuf)>,
     {
         let connect_deadline = tokio::time::Instant::now() + opts.timeout;
+        // Verify `socket_path` is a non-symlink Unix socket BEFORE calling `connect(2)`.
+        // On Linux (`net/unix/af_unix.c`), `connect(AF_UNIX)` on a non-socket inode (`!S_ISSOCK`)
+        // returns `ECONNREFUSED`, which would otherwise be misclassified as `DaemonOffline` and
+        // downgrade callers to stateless offline fallback.
+        match fs::symlink_metadata(&opts.socket_path) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(HookConnectError::DaemonOffline(e));
+            }
+            Err(e) => return Err(HookConnectError::AuthOrProtocol(e)),
+            Ok(meta) if meta.file_type().is_symlink() || !meta.file_type().is_socket() => {
+                return Err(HookConnectError::AuthOrProtocol(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!(
+                        "UDS path `{}` is not a non-symlink Unix socket",
+                        opts.socket_path.display()
+                    ),
+                )));
+            }
+            Ok(_) => {}
+        }
         // Connect and verify peer UID BEFORE walking `.git`, reading `ws_cap.token`, or hashing the binary.
         let stream = match tokio::time::timeout_at(connect_deadline, UnixStream::connect(&opts.socket_path)).await {
             Ok(Ok(s)) => s,

@@ -396,6 +396,11 @@ fn is_trusted_linux_root_path(exe_path: &str) -> bool {
     if exe_path.starts_with("/usr/lib/gnome-terminal/") {
         return matches!(base, "gnome-terminal-server" | "gnome-terminal");
     }
+    // GitHub-hosted Linux runner supervisor (systemd PID-1 non-interactive compute agent;
+    // exact canonical path only, zero prefix wildcard, zero env-var trust per `ADR-0005`).
+    if exe_path == "/opt/hca/hosted-compute-agent" {
+        return true;
+    }
     if exe_path.starts_with("/opt/") {
         return is_trusted_linux_ide_or_terminal_basename(base);
     }
