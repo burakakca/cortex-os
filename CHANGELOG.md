@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.10.1`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.11.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, Migration v5 / `user_version = 5`):**
@@ -12,6 +12,20 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading across `3.3.0-FINAL -> 3.4.0-FINAL` (`ADR-0005` §1) and `3.4.0-FINAL -> 3.5.0-FINAL` (`ADR-0009` §1) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v{4,5}-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v{4,5}_backup` recovery.
 
 ---
+
+## [3.11.0] - 2026-12-01
+
+### Added
+- feat(toolchain): simplify toolchains.lock.json to models, delegate SCIP to hardened sandboxes, and align DOC-05/skills (ADR-0012) (`00855f6`)
+
+### Fixed
+- fix(ci): preserve safe vendor symlinks on Linux and mirror macOS root privdrop in Rust CI (`e6a06c6`)
+- fix(linux): trust exact GHA hosted-compute-agent PID-1 root and fail-closed non-socket UDS paths (`6a18db6`)
+- fix(ci): resolve Linux cfg dead_code, unused import, and TMPDIR=/tmp test collisions (`069bad2`)
+- fix(neural): align ort 2.0.0-rc.15 ValueRef fallback lifetime on Linux GNU (`49c8292`)
+
+### Documentation
+- docs(adr): seal ADR-0012 (`f9d9ac3`)
 
 ## [3.10.1] - 2026-12-01
 

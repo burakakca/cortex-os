@@ -2,7 +2,7 @@
 
 **Local-First Hybrid Cognitive Exocortex (`MCP Exocortex`), External-Isolation Meta-Harness, and Two-Tier Stateless PR Governance Kernel**
 
-- **Product / Schema Version:** `v3.10.1` (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, `user_version = 5`, `policy.lock.json` `schema_version = "1.2"`)
+- **Product / Schema Version:** `v3.11.0` (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, `user_version = 5`, `policy.lock.json` `schema_version = "1.2"`)
 - **Workspace & Policy Links:** [Documentation Index & ADR Registry](docs/README.md) · [Changelog](CHANGELOG.md) · [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md) · [Apache-2.0 License](LICENSE)
 - **Rust Toolchain & Safety:** `rust-version = "1.100"` (`edition = "2024"`, `#![forbid(unsafe_code)]` across `cortex-core`, `cortex-admin`, and `cortex-cli`; all OS-FFI `unsafe` isolated in `crates/cortex-sys`; internal crates `publish = false` per [ADR-0011](docs/adr/ADR-0011-user-configurable-repo-path-policy-and-ratchet.md))
 - **Verified Benchmarks:** Workspace test suite passing across all 4 crates with explicit `offline_smoke` vs. `neural_semantic` `cortex eval` gates (see [Epistemic Acceptance Gates](docs/epistemic-acceptance-gates.md))
