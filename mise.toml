@@ -1,4 +1,4 @@
-# CORTEX-OS v3.8.0 Workspace Toolchain & Release Engineering Manifest (mise)
+# CORTEX-OS Workspace Toolchain & Release Engineering Manifest (mise)
 min_version = "2026.7.0"
 
 [tools]
@@ -9,11 +9,12 @@ python = "3.15.2"
 go = "1.27.4"
 
 [tasks.version-check]
-description = "Verify SSOT SemVer parity across Cargo.toml, Cargo.lock, CHANGELOG.md, binary, and decoupled CORTEX_SCHEMA_VERSION"
+description = "Verify SSOT SemVer parity across Cargo.toml, Cargo.lock, CHANGELOG.md, plugin.json, binary, and decoupled CORTEX_SCHEMA_VERSION"
 run = '''
 python3 - <<'PY'
 from __future__ import annotations
 
+import json
 import pathlib
 import re
 import subprocess
@@ -65,10 +66,34 @@ if 'env!("CARGO_PKG_VERSION")' not in lib_rs:
     sys.exit('ERROR: crates/cortex-core/src/lib.rs CORTEX_VERSION must derive from env!("CARGO_PKG_VERSION")')
 
 schema_rs = (root / "crates" / "cortex-core" / "src" / "schema.rs").read_text(encoding="utf-8")
-m_schema = re.search(r'CORTEX_SCHEMA_VERSION:\s*&str\s*=\s*"([^"]+)"', schema_rs)
-if not m_schema or m_schema.group(1) != "3.5.0-FINAL":
-    sys.exit("ERROR: CORTEX_SCHEMA_VERSION decoupled contract drifted from 3.5.0-FINAL")
+m_schema = re.search(r'pub\s+const\s+CORTEX_SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^"]+)"', schema_rs)
+if not m_schema:
+    sys.exit("ERROR: Missing CORTEX_SCHEMA_VERSION constant in crates/cortex-core/src/schema.rs")
 schema_ver = m_schema.group(1)
+if not re.fullmatch(r"\d+\.\d+\.\d+-FINAL", schema_ver):
+    sys.exit(
+        f"ERROR: CORTEX_SCHEMA_VERSION ({schema_ver!r}) must match ^\\d+\\.\\d+\\.\\d+-FINAL$"
+    )
+
+m_user_ver = re.search(
+    r"pub\s+const\s+CORTEX_SCHEMA_USER_VERSION\s*:\s*[iu]\d+\s*=\s*(\d+)\s*;",
+    schema_rs,
+)
+if not m_user_ver:
+    sys.exit("ERROR: Missing CORTEX_SCHEMA_USER_VERSION constant in crates/cortex-core/src/schema.rs")
+user_ver = int(m_user_ver.group(1))
+if user_ver < 5:
+    sys.exit(f"ERROR: CORTEX_SCHEMA_USER_VERSION ({user_ver}) must be >= 5")
+
+plugin_path = root / ".agents" / "plugins" / "cortex-os" / "plugin.json"
+if not plugin_path.is_file():
+    sys.exit(f"ERROR: Missing plugin manifest {plugin_path}")
+plugin_data = json.loads(plugin_path.read_text(encoding="utf-8"))
+plugin_ver = plugin_data.get("version")
+if plugin_ver != ws_ver:
+    sys.exit(
+        f"ERROR: .agents/plugins/cortex-os/plugin.json version ({plugin_ver!r}) != Cargo.toml ({ws_ver!r})"
+    )
 
 bin_path = root / "target" / "release" / "cortex"
 if not bin_path.exists():
@@ -84,10 +109,15 @@ print("version-check: OK")
 print(f"  Cargo.toml [workspace.package] : {ws_ver}")
 print(f"  Cargo.lock (sys/core/admin/cli): {lock_versions['cortex-sys']} / {lock_versions['cortex-core']} / {lock_versions['cortex-admin']} / {lock_versions['cortex-cli']}")
 print(f"  CHANGELOG.md latest header     : {cl_ver}")
-print(f"  CORTEX_SCHEMA_VERSION          : {schema_ver}")
+print(f"  plugin.json version            : {plugin_ver}")
+print(f"  CORTEX_SCHEMA_VERSION          : {schema_ver} (user_version={user_ver})")
 print(f"  target/release/cortex          : {out}")
 PY
 '''
+
+[tasks.docs-ssot-check]
+description = "Fast zero-build 6-gate anti-drift SSOT verifier across 2-file version banners, links/anchors, CHANGELOG.md, CLI commands, sole ADR registry, and manifests"
+run = "python3 scripts/docs-ssot-check.py"
 
 [tasks.next-version]
 description = "Calculate the next SemVer from Conventional Commits since the latest v* tag (zero file mutations)"
@@ -180,7 +210,7 @@ PY
 '''
 
 [tasks.release-prep]
-description = "Deterministic local release runner: test, bump Cargo.toml/Cargo.lock/CHANGELOG.md, commit, tag vX.Y.Z, and rebuild clean binary"
+description = "Deterministic local release runner: test, bump Cargo.toml/Cargo.lock/CHANGELOG.md/Dockerfile.ci + 2 version-SSOT docs, commit, tag vX.Y.Z, and rebuild clean binary"
 usage = 'arg "<bump>" help="Target SemVer bump (auto | patch | minor | major)" default="auto"'
 run = '''
 python3 - "$@" <<'PY'
@@ -195,6 +225,23 @@ import subprocess
 import sys
 
 root = pathlib.Path.cwd()
+
+
+def atomic_write_text(path: pathlib.Path, content: str) -> None:
+    """Atomically write UTF-8 text via sibling temp file + os.replace."""
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            fh.write(content)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        if tmp_path.exists():
+            tmp_path.unlink(missing_ok=True)
+        raise
+
+
 bump_arg = (os.environ.get("usage_bump") or (sys.argv[1] if len(sys.argv) > 1 else "auto")).strip().lower()
 if bump_arg not in {"auto", "patch", "minor", "major"}:
     sys.exit(f"ERROR: Invalid bump '{bump_arg}'. Expected one of: auto, patch, minor, major")
@@ -287,12 +334,112 @@ else:
 print(f"release-prep: Preparing release v{new_ver} (from {current_ver}, mode={bump_arg}->{effective})")
 subprocess.run(["cargo", "test", "--workspace"], cwd=root, check=True)
 
+# Read live decoupled SSOT constants from Rust source before syncing docs & manifests
+schema_rs = (root / "crates" / "cortex-core" / "src" / "schema.rs").read_text(encoding="utf-8")
+m_schema = re.search(r'pub\s+const\s+CORTEX_SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^"]+)"', schema_rs)
+if not m_schema or not re.fullmatch(r"\d+\.\d+\.\d+-FINAL", m_schema.group(1)):
+    sys.exit("ERROR: Missing or invalid CORTEX_SCHEMA_VERSION in crates/cortex-core/src/schema.rs")
+schema_ver = m_schema.group(1)
+
+m_user_ver = re.search(
+    r"pub\s+const\s+CORTEX_SCHEMA_USER_VERSION\s*:\s*[iu]\d+\s*=\s*(\d+)\s*;",
+    schema_rs,
+)
+if not m_user_ver:
+    sys.exit("ERROR: Missing CORTEX_SCHEMA_USER_VERSION in crates/cortex-core/src/schema.rs")
+user_ver = int(m_user_ver.group(1))
+
+lockfile_rs = (root / "crates" / "cortex-core" / "src" / "policy_ratchet" / "lockfile.rs").read_text(encoding="utf-8")
+m_policy = re.search(
+    r'pub\s+const\s+POLICY_LOCK_SCHEMA_VERSION\s*:\s*&str\s*=\s*"([^"]+)"',
+    lockfile_rs,
+)
+if not m_policy:
+    sys.exit("ERROR: Missing POLICY_LOCK_SCHEMA_VERSION in crates/cortex-core/src/policy_ratchet/lockfile.rs")
+policy_ver = m_policy.group(1)
+
 updated_cargo = cargo_toml[: m_ws.start(2)] + new_ver + cargo_toml[m_ws.end(2) :]
-cargo_path.write_text(updated_cargo, encoding="utf-8")
+atomic_write_text(cargo_path, updated_cargo)
 subprocess.run(["cargo", "check", "--workspace", "--offline"], cwd=root, check=True)
 
+staged_paths: list[str] = ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"]
+
+# Atomically sync canonical Product / Schema Version banner in the 2 version-SSOT docs only
+canonical_banner = (
+    f'- **Product / Schema Version:** `v{new_ver}` '
+    f'(`CORTEX_SCHEMA_VERSION = "{schema_ver}"`, '
+    f'`user_version = {user_ver}`, '
+    f'`policy.lock.json` `schema_version = "{policy_ver}"`)'
+)
+for doc_path in (root / "README.md", root / "docs" / "versioning-and-release-architecture.md"):
+    if not doc_path.is_file():
+        sys.exit(f"ERROR: Missing version-SSOT doc {doc_path.relative_to(root).as_posix()}")
+    doc_text = doc_path.read_text(encoding="utf-8")
+    doc_lines = doc_text.splitlines()
+    banner_idx = next(
+        (i for i in range(min(25, len(doc_lines))) if re.match(r"^\s*-\s+\*\*Product\s*/\s*Schema\s+Version:\*\*", doc_lines[i])),
+        None,
+    )
+    if banner_idx is None:
+        sys.exit(f"ERROR: Missing Product / Schema Version banner in lines 1-25 of {doc_path.relative_to(root).as_posix()}")
+    if doc_lines[banner_idx] != canonical_banner:
+        doc_lines[banner_idx] = canonical_banner
+        atomic_write_text(doc_path, "\n".join(doc_lines) + ("\n" if doc_text.endswith("\n") else ""))
+        staged_paths.append(doc_path.relative_to(root).as_posix())
+
+# Atomically sync Dockerfile.ci ARG CORTEX_VERSION and header version references
+df_path = root / "Dockerfile.ci"
+if df_path.is_file():
+    df_text = df_path.read_text(encoding="utf-8")
+    df_updated = re.sub(r"^(ARG\s+CORTEX_VERSION=)[^\s#]+", rf"\g<1>{new_ver}", df_text, flags=re.M)
+    df_updated = re.sub(r"^(#\s+CORTEX-OS\s+v)\d+\.\d+\.\d+", rf"\g<1>{new_ver}", df_updated, count=1, flags=re.M)
+    df_updated = re.sub(
+        r'^(#\s+export\s+VERSION="v)\d+\.\d+\.\d+(")',
+        rf"\g<1>{new_ver}\g<2>",
+        df_updated,
+        flags=re.M,
+    )
+    if df_updated != df_text:
+        atomic_write_text(df_path, df_updated)
+        staged_paths.append("Dockerfile.ci")
+
+# Atomically sync CHANGELOG.md top Two-Axis intro and prepend new release section
 cl_path = root / "CHANGELOG.md"
 cl_text = cl_path.read_text(encoding="utf-8")
+cl_lines = cl_text.splitlines()
+intro_end = min(25, len(cl_lines))
+for idx in range(intro_end):
+    if re.match(r"^## \[", cl_lines[idx]):
+        intro_end = idx
+        break
+for idx in range(intro_end):
+    line = cl_lines[idx]
+    if re.match(r"^\s*1\.\s+\*\*Axis\s+1\b", line):
+        line = re.sub(
+            r"`v?\d+\.\d+\.\d+`(?:\s*,\s*preparing\s+`v?\d+\.\d+\.\d+`[^)]*)?",
+            f"`v{new_ver}`",
+            line,
+            count=1,
+        )
+    if 'CORTEX_SCHEMA_VERSION = "' in line:
+        line = re.sub(
+            r'CORTEX_SCHEMA_VERSION\s*=\s*"\d+\.\d+\.\d+-FINAL"',
+            f'CORTEX_SCHEMA_VERSION = "{schema_ver}"',
+            line,
+        )
+    if re.match(r"^\s*2\.\s+\*\*Axis\s+2\b", line) or "cortex.sqlite" in line:
+        line = re.sub(r"\buser_version\s*=\s*\d+", f"user_version = {user_ver}", line)
+        line = re.sub(r"\bMigration\s+v\d+", f"Migration v{user_ver}", line)
+    if "policy.lock.json" in line:
+        line = re.sub(
+            r'(`policy\.lock\.json`[^`]*`schema_version\s*=\s*")\d+\.\d+(")',
+            rf"\g<1>{policy_ver}\g<2>",
+            line,
+            count=1,
+        )
+    cl_lines[idx] = line
+cl_text = "\n".join(cl_lines) + ("\n" if cl_text.endswith("\n") else "")
+
 today = datetime.date.today().isoformat()
 sec_lines = [f"## [{new_ver}] - {today}", ""]
 for title, items in groups.items():
@@ -309,7 +456,7 @@ if m_first_rel:
     cl_updated = cl_text[: m_first_rel.start()] + new_section + cl_text[m_first_rel.start() :]
 else:
     cl_updated = cl_text.rstrip() + "\n\n" + new_section
-cl_path.write_text(cl_updated, encoding="utf-8")
+atomic_write_text(cl_path, cl_updated)
 
 subprocess.run(["cargo", "build", "--release"], cwd=root, check=True)
 doc_res = subprocess.run(
@@ -322,11 +469,19 @@ doc_res = subprocess.run(
 if json.loads(doc_res.stdout).get("exit_code") != 0:
     sys.exit("ERROR: cortex doctor --json reported non-zero exit_code")
 
-subprocess.run(["git", "add", "Cargo.toml", "Cargo.lock", "CHANGELOG.md"], cwd=root, check=True)
+unique_staged = list(dict.fromkeys(staged_paths))
+subprocess.run(["git", "add", *unique_staged], cwd=root, check=True)
 subprocess.run(["git", "commit", "-m", f"chore(release): v{new_ver}"], cwd=root, check=True)
 subprocess.run(["git", "tag", "-a", f"v{new_ver}", "-m", f"CORTEX-OS v{new_ver}"], cwd=root, check=True)
 subprocess.run(["cargo", "build", "--release"], cwd=root, check=True)
-print(f"release-prep: Tagged v{new_ver} and rebuilt clean release binary.")
+print(f"release-prep: Tagged v{new_ver}, synced {len(unique_staged)} SSOT files, and rebuilt clean release binary.")
+print(
+    "release-prep: NEXT STEPS (D4=A release order — do NOT hand-edit Tier-1 plugin.json):\n"
+    "  1. Install rebuilt binary: cargo install --path crates/cortex-cli --locked --force\n"
+    "  2. Run `cortex upgrade --restart-service` in a human /dev/tty (atomically updates .agents/plugins/cortex-os/plugin.json + .cortex/managed.lock.json)\n"
+    f"  3. Commit `chore(cortex): upgrade managed templates` and move tag `v{new_ver}` onto that commit (`git tag -f -a v{new_ver} -m \"CORTEX-OS v{new_ver}\"`)\n"
+    "  4. Verify full SSOT parity: mise run docs-ssot-check && mise run version-check"
+)
 PY
 '''
 

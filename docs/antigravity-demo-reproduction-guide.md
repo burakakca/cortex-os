@@ -1,6 +1,10 @@
 # CORTEX-OS x Google Antigravity (`agy` CLI / IDE / 2.0) — Hands-On Demo & Reproduction Guide
 
-This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS (`v3.8.0`, `schema=3.4.0-FINAL`)** end-to-end.
+- **Document Scope:** End-to-End Multi-Tenant `checkout-api` Lab Exercising Google Antigravity (`agy` CLI / IDE / 2.0), 5-Tool `+0 MB` Exocortex MCP Bridge, `PreInvocation` / `PreToolUse` / `Stop` Hooks, Scoped Access Grants, `U-Gate` v2 & `cortex_teach_rule`, 4-Tier Path Protection, `ci-check`, `critic`, `orchestrate`, `cortex upgrade --restart-service`, and `cortex doctor`
+- **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
+- **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Features & CLI Reference](./features-and-cli-guide.md)
+
+This guide is a step-by-step engineering lab where you build a realistic multi-tenant TypeScript microservice (**`checkout-api`**) inside an empty directory and exercise every layer of **CORTEX-OS** end-to-end.
 
 > [!IMPORTANT]
 > **Platform Alignment (`D12` — Google Antigravity & June 18, 2026 Consumer Gemini CLI Retirement):**
@@ -36,14 +40,14 @@ flowchart TD
         MEM["Hybrid Memory (1200-tok TR/EN BPE + Delta Dedup + RRF k=60)"]
         EXO["Exocortex (steelman / socratic / teach_rule / request_access + constitution.yaml)"]
         GRANTS["$CORTEX_HOME/grants/ (BLAKE3_keyed MAC + HEAD Receipts)"]
-        UG["Bilingual U-Gate + transcript_watermarks (.jsonl 64 KiB)"]
+        UG["Language-Agnostic U-Gate v2 (E5 DecisionHead + shadow_rule_candidates)"]
     end
 
     subgraph Gates["Stateless PR, Critic, Upgrade & Orchestration Gates"]
         CI["cortex ci-check --tier 1 (grant-blind, EXIT 0 / 1 / 78 / 79)"]
         CRIT["cortex critic (.cortex-pack STRIDE-001, confidence >= 0.75)"]
         ORCH["cortex orchestrate --runner srt (EXIT 0 / 80 / 81)"]
-        UPG["cortex upgrade / cortex doctor (DOC-01..13)"]
+        UPG["cortex upgrade --restart-service / cortex policy / cortex doctor (DOC-01..13)"]
     end
 
     USER --> AGY & OTHER
@@ -57,16 +61,16 @@ flowchart TD
 
 | Section / Experiment | CORTEX-OS Layer Tested | Verified Behavior / Exit Code |
 | :--- | :--- | :--- |
-| **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..13` (`DOC-10` template drift, `DOC-11` PATH shadowing, `DOC-12` Scoped Access Grants Audit, `DOC-13` `policy.lock.json` v1.1 & Required Axioms), `/mcp` `cortex-os` (`5` tools) active |
+| **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..13` pass (see [Integrations & Isolation](./integrations-and-isolation.md)), `/mcp` `cortex-os` (`5` tools) active |
 | **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` nonce `<cortex_context_<nonce>>` XML injection within `1200`-token BPE budget |
 | **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Strongest counter-thesis + `>= 3` blind spots + `AX-001` / `AX-002` axiom anchors |
 | **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
-| **Experiment 4** | `cortex_teach_rule` -> `/dev/tty` PIN `cortex approve` (`HITL`) | `PROVISIONAL` + `local_only` quarantine -> `HUMAN_VERIFIED` promotion with zero-restart `wal_seq` sync |
-| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + Secret-Read + `TM-15` Git Guard) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local` read/write, `.github/workflows/release-smoke.yml`, `GAP-02` CLI blocks, and `TM-15` git guards |
+| **Experiment 4** | `cortex_teach_rule` -> `/dev/tty` PIN `cortex approve [--supersede <UID>]` (`HITL`) | Primary 6-harness capture -> `PROVISIONAL` + `local_only` quarantine -> `HUMAN_VERIFIED` promotion (and optional atomic `SUPERSEDES`) with zero-restart `wal_seq` sync |
+| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + `ADR-0010`/`ADR-0011` Path SSOT + `TM-15` Git Guard) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local` read/write, `.github/workflows/release-smoke.yml`, `GAP-02` CLI blocks (incl. `cortex policy`), and `TM-15` git guards (incl. grantable flag-free `git switch -c`) |
 | **Experiment 6** | `ADR-0002` Scoped Access Grants (`cortex_request_access` -> `cortex grant` -> `DOC-12`) | Tier-1 `JSONRPC_PERMISSION_DENIED`, `PROVISIONAL` staging, `/dev/tty` `--once` approval, `<active_grants>` XML, atomic single-use allow + second-call deny, `Stop` receipt parity vs. grant-blind `ci-check`, `--all` kill-switch & `DOC-12` |
 | **Experiment 7** | `Stop` (`hook-agy`) self-repair + `.jsonl` watermark | `continue` on `GIT_INDEX_FILE` `Tier 1` violation, `stop` on `continuationActive: true`, `~/.gemini/antigravity-cli/**/*.jsonl` `64 KiB` watermark |
 | **Experiment 8** | `ci-check`, `critic`, `orchestrate` (`--runner srt`) | Legitimate rename (`EXIT 0`), short wrapper (`EXIT 1`), suppression (`EXIT 79`), tamper (`EXIT 78`), `STRIDE-001`, sandboxed subagent loop (`EXIT 0 / 80 / 81`) |
-| **Experiment 9 (Optional)** | `cortex upgrade --dry-run`, MCP prompts, audit ledger, static portal & key redaction | `DOC-10` / out-of-tree `$CORTEX_HOME/upgrades/<ws>/` check, `prompts/list`, TUI snapshot, FinOps, BLAKE3 audit chain, static ADR portal, `F9` key redaction |
+| **Experiment 9 (Optional)** | `cortex upgrade --dry-run` / `--restart-service`, MCP prompts, audit ledger, static portal & key redaction | `DOC-10` / out-of-tree `$CORTEX_HOME/upgrades/<ws>/` check, `prompts/list`, TUI snapshot, FinOps, BLAKE3 audit chain, static ADR portal, `F9` key redaction |
 
 ---
 
@@ -76,18 +80,13 @@ Use two terminal tabs:
 - **Terminal 1 (Daemon Tab):** Runs `cortex serve` in the foreground so you can watch live daemon logs (for everyday production use, prefer the background daemon managed by `cortex service install|status|uninstall`).
 - **Terminal 2 (Workspace & `agy` Tab):** Runs project setup, `agy` sessions, and all experiments.
 
-### 0.1 Install the Canonical Release Binary (`DOC-11` Shadowing-Free)
+### 0.1 Install the Canonical Release Binary & Set `CORTEX_REPO`
 
-Install a single canonical `cortex` binary into `~/.cargo/bin` so `cortex doctor` (`DOC-11` PATH Binary Shadowing) reports `status: "ok"` with zero shadowing warnings (the repo's `rust-toolchain.toml` automatically pins Rust `1.100.0`):
+Install a single canonical `cortex` binary on `PATH` following [Product Overview & Getting Started](./product-overview-and-getting-started.md) (if `cortex doctor` warns about duplicate binaries on `PATH`, see [Troubleshooting & Recovery](./integrations-and-isolation.md#61-troubleshooting--recovery)). Then export the checkout path used in Section 1.2 and Experiment 8:
 
 ```bash
 export CORTEX_REPO="/path/to/cortex-os"
-cd "$CORTEX_REPO"
-cargo install --path crates/cortex-cli --force
 ```
-
-> [!NOTE]
-> **Alternative (no `~/.cargo/bin` install):** You can build in-place with `mise exec -- cargo build --release` and prepend `"$CORTEX_REPO/target/release"` to `PATH`, as long as no second `cortex` binary exists elsewhere on `PATH` (multiple distinct binaries trigger a `DOC-11` `warn_shadowing` diagnostic).
 
 ### 0.2 Prepare an Isolated Demo Directory & Runtime (**Terminal 2**)
 
@@ -108,10 +107,10 @@ cortex --version --ast-grep
 agy --version
 ```
 
-Expected `cortex --version --ast-grep` output:
+Expected `cortex --version --ast-grep` output (on macOS; see [Features & CLI Reference](./features-and-cli-guide.md) for Linux profiles and `CORTEX_EMBEDDER` overrides):
 
 ```text
-cortex 3.8.0 (build=3.8.0, schema=3.4.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+cortex <version> (build=<version>, schema=<schema_version>, profile=multilingual-e5-small-v1-candle-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 ---
@@ -308,7 +307,7 @@ git commit -s -m 'chore: bootstrap checkout-api with cortex-os 5-harness setup'
 cortex doctor --json
 ```
 
-Verify all 13 checks (`DOC-01..13`) in the JSON report, including **`DOC-10`** (`Workspace Template Version & Drift`), **`DOC-11`** (`PATH Binary Shadowing`), **`DOC-12`** (`Scoped Access Grants Audit`), and **`DOC-13`** (`Policy Ratchet Lockfile & Required Axioms`).
+Verify all 13 checks (`DOC-01..13`) pass in the JSON report (see the full check matrix and remediation table in [Integrations & Isolation](./integrations-and-isolation.md)).
 
 > [!WARNING]
 > **Why `.agents/` and `.cortex/rules/` Must Be Committed to `HEAD`:** `cortex ci-check` and `Stop` read policies strictly from trusted `git show HEAD:...` and treat uncommitted changes to `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `opencode.json`, `.pi/**`, or `.cortex/rules/**` as `EXIT 78` (`POLICY_TAMPER_DETECTED`).
@@ -354,14 +353,7 @@ cortex serve \
 ```
 
 > [!TIP]
-> **Production Background Daemon (`cortex service`):** Outside this foreground lab, manage `cortex serve` as a persistent OS background service (macOS `launchd` LaunchAgent `~/Library/LaunchAgents/com.cortex.serve.plist` or Linux `systemd --user` units) with `/dev/tty`-gated commands:
-> ```bash
-> cortex service install --dry-run   # preview rendered launchd/systemd unit(s) without writing
-> cortex service install             # install & start background daemon (prompts for /dev/tty PIN)
-> cortex service start|stop|restart  # start, stop, or restart the installed background daemon
-> cortex service status --json       # inspect installed units and live 0600 UDS reachability
-> cortex service uninstall           # stop & remove background service units
-> ```
+> **Production Background Daemon (`cortex service`):** Outside this foreground lab, manage `cortex serve` as a persistent OS background service (`cortex service install|start|stop|restart|status|uninstall`; see [Integrations & Isolation](./integrations-and-isolation.md) and [Features & CLI Reference](./features-and-cli-guide.md)).
 
 Verify live daemon status from **Terminal 2**:
 
@@ -452,7 +444,7 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
    ```
    The staged rule does **not** appear because it is `PROVISIONAL` + `local_only`.
 3. **Approve at `/dev/tty` & Observe Zero-Restart Live Sync:**
-   `cortex approve` defaults to fail-closed `--sensitivity local_only` in `v3.8.0`, so pass `--sensitivity shareable` explicitly here to make the promoted rule visible to `cloud_llm` recall:
+   `cortex approve` defaults to fail-closed `--sensitivity local_only` (and supports `--supersede <UID>` for atomic `SUPERSEDES` replacement per `ADR-0009`), so pass `--sensitivity shareable` explicitly here to make the promoted rule visible to `cloud_llm` recall:
    ```bash
    # Prompts for 4-digit /dev/tty human presence PIN
    cortex approve '<MUTATION_ID>' \
@@ -514,7 +506,7 @@ import json, pathlib
 p = pathlib.Path(".cortex/managed.lock.json")
 m = json.loads(p.read_text())
 m["entries"]["scripts/managed-template.sh"] = {
-    "managed_version": "3.8.0",
+    "managed_version": next(iter(m.get("entries", {}).values()), {}).get("managed_version", "<version>"),
     "template_hash": "0" * 64,
     "mode": "FullTemplate",
 }
@@ -547,7 +539,9 @@ printf '%s\n' '{
 # --- TIER 2A (TIER2_GRANTABLE / ACCESS_GRANT_REQUIRED) ---
 # 4. Writing a repo-specific GitHub workflow (.github/workflows/release-smoke.yml, excl. Tier-1 cortex-ci.yml)
 #    -> deny with ACCESS_GRANT_REQUIRED pointing to cortex_request_access
-#    (Note: per ADR-0010, generic scripts/deploy.sh & profiles/ app files are NormalWorkspace!)
+#    (Note: per ADR-0010, generic scripts/deploy.sh & profiles/ app files are NormalWorkspace;
+#     use human-only `cortex policy protect add <glob> --tier 1|2a` per ADR-0011 to lock repo-custom paths,
+#     and note flag-free `git switch -c <branch>` is grantable under GitLocalWrite `branch`.)
 printf '%s\n' '{
   "cwd": "'"$PWD"'",
   "toolName": "write_file",
@@ -792,7 +786,7 @@ cortex consolidate --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 cortex audit verify --events-db "$CORTEX_HOME/events.sqlite" --json
 cortex adr site --out "$HOME/.cortex-demo-portal" --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 
-# 5. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`; enabled by default in v3.8.0)
+# 5. Run a subagent command with sensitive API keys stripped & redacted from output (`F9`; enabled by default)
 #    (Requires `srt` installed; see Experiment 8 Note for `--features unsafe-direct-test` local lab builds.)
 OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
   --runner srt \
@@ -801,13 +795,15 @@ OPENAI_API_KEY=sk-demo-1234567890 cortex orchestrate \
 ```
 
 > [!IMPORTANT]
-> **Applying Real Upgrades Safely (`cortex upgrade`):** `cortex upgrade --dry-run` is strictly read-only and safe while `cortex serve` is running. Before applying a real upgrade (which writes atomic backups/staging under `$CORTEX_HOME/upgrades/<ws>/` and updates `.cortex/managed.lock.json` + SQLite), stop the daemon first (otherwise `cortex upgrade` fails fast before the `/dev/tty` PIN prompt):
-> - **Background service:** `cortex service stop` -> `cortex upgrade` -> `cortex service start`
+> **Applying Real Upgrades Safely (`cortex upgrade --restart-service`):** `cortex upgrade --dry-run` is strictly read-only and safe while `cortex serve` is running. Before applying a real upgrade (which writes atomic backups/staging under `$CORTEX_HOME/upgrades/<ws>/` and updates `.cortex/managed.lock.json` + SQLite), either let `cortex upgrade` coordinate the installed OS service under one `/dev/tty` PIN or stop a foreground daemon manually:
+> - **Background service (single `/dev/tty` PIN):** `cortex upgrade --restart-service` *(or manual `cortex service stop` -> `cortex upgrade` -> `cortex service start`)*
 > - **Foreground lab (Terminal 1):** `Ctrl+C` -> `cortex upgrade` -> restart `cortex serve`
 
 ---
 
 ## Section 4 — Cleanup & Troubleshooting
+
+For `DOC-11` PATH shadowing, offline daemon recovery, `CORTEX_EMBEDDER` modes, `*.cortex-merge` conflict sidecars, or pre-migration SQLite backup restores, see [Troubleshooting & Recovery](./integrations-and-isolation.md#61-troubleshooting--recovery).
 
 ```bash
 # Stop cortex serve in Terminal 1 with Ctrl+C (or run `cortex service stop` / `cortex service uninstall` if installed as a background service),
