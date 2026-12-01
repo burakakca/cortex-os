@@ -29,10 +29,10 @@ struct ScopedTempDir {
 impl ScopedTempDir {
     fn new(prefix: &str) -> Self {
         let id = S5_TEST_COUNTER.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "cx-ep06-{prefix}-{}-{id}",
-            std::process::id()
-        ));
+        // Keep test workspaces and `cortex_home/run` outside `/tmp` so `orchestrate`
+        // `session_prepare.rs` `/tmp/**` rejection never collides with Linux default `TMPDIR=/tmp`.
+        let base = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        let dir = base.join(format!("cx-ep06-{prefix}-{}-{id}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).expect("create temp dir");
         Self { path: dir }

@@ -21,10 +21,12 @@ use cortex_cli::ipc::{
 };
 use cortex_cli::model_install::{ModelInstallOptions, ModelLockSource, install_model_artifacts};
 use cortex_cli::runtime_init::active_quant_profile_id;
+#[cfg(target_os = "macos")]
+use cortex_cli::scip_runner::execute_macos_seatbelt_scip;
 use cortex_cli::scip_runner::{
     CanonicalScipDirs, EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_PROFILE,
-    SandboxExecParams, execute_linux_sandbox_scip, execute_macos_seatbelt_scip,
-    materialize_trusted_sandbox_assets, stage_shadow_worktree,
+    SandboxExecParams, execute_linux_sandbox_scip, materialize_trusted_sandbox_assets,
+    stage_shadow_worktree,
 };
 use cortex_cli::serve::{
     CortexCoreBackend, DaemonConfig, DaemonState, acquire_daemon_listener, serve_with_listener,

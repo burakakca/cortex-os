@@ -17,12 +17,15 @@ use cortex_sys::proc::ProcInfo;
 use std::fs::{self, OpenOptions};
 use std::io::Read;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
+#[cfg(any(target_os = "macos", test))]
+use std::path::PathBuf;
 
 const ADMIN_TRUSTED_SESSION_ROOTS_PATH: &str = "/etc/cortex/trusted_session_roots";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum OsPlatform {
+    #[cfg(any(target_os = "macos", test))]
     MacOs,
     Linux,
 }
@@ -109,12 +112,14 @@ fn has_unsafe_exe_path(path: &str) -> bool {
             .any(|c| matches!(c, Component::ParentDir))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn macos_app_bundle_name(exe_path: &str) -> Option<&str> {
     let idx = exe_path.find(".app/")?;
     let prefix = &exe_path[..idx + 4];
     prefix.rsplit('/').next()
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_known_macos_app_bundle(bundle: &str) -> bool {
     matches!(
         bundle,
@@ -143,6 +148,7 @@ fn is_known_macos_app_bundle(bundle: &str) -> bool {
 /// Verify that `exe_path` lies strictly under `home` (matching raw or canonicalized `home`),
 /// contains zero symlink components from `home` down to `exe_path`, and resolves to a regular
 /// file owned by `expected_uid` (`uid == euid`).
+#[cfg(any(target_os = "macos", test))]
 fn verify_user_owned_non_symlink_exe(
     exe_path: &str,
     home: &Path,
@@ -203,6 +209,7 @@ fn verify_user_owned_non_symlink_exe(
     Some(rel.to_path_buf())
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_valid_iterm_server_name(name: &str) -> bool {
     let Some(suffix) = name.strip_prefix("iTermServer-") else {
         return false;
@@ -214,6 +221,7 @@ fn is_valid_iterm_server_name(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_trusted_macos_user_root_path(
     info: &ProcInfo,
     exe_path: &str,
@@ -266,6 +274,7 @@ fn is_trusted_macos_user_root_path(
     false
 }
 
+#[cfg(any(target_os = "macos", test))]
 fn is_trusted_macos_root_path(
     info: &ProcInfo,
     exe_path: &str,
@@ -437,7 +446,11 @@ pub(crate) fn is_trusted_session_root_with_home(
         return true;
     }
     match platform {
+        #[cfg(any(target_os = "macos", test))]
         OsPlatform::MacOs => is_trusted_macos_root_path(info, exe, expected_uid, home_dir),
-        OsPlatform::Linux => is_trusted_linux_root_path(exe),
+        OsPlatform::Linux => {
+            let _ = (expected_uid, home_dir);
+            is_trusted_linux_root_path(exe)
+        }
     }
 }
