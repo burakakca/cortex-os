@@ -1321,3 +1321,395 @@ fn df10_first_party_mcp_prose_and_tool_summary_allowed_while_real_targets_stay_d
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn v3101_first_party_request_access_and_teach_rule_no_deadlock_while_spoofing_denied() {
+    let tmp = temp_test_dir("v3101-mcp-staging");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(home.join(".cortex")).unwrap();
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    let ws_str = ws.to_string_lossy().into_owned();
+
+    // 1. First-party `cortex_request_access` targeting Tier-2A (`.github/workflows/rust-ci.yml`),
+    //    Tier-2B (`.env`), and Tier-1/Tier-0 paths (which server-side `dispatch.rs` rejects cleanly
+    //    with structured JSON-RPC errors) MUST pass PreToolUse without deadlocking.
+    let allowed_cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "request_access direct tier2a workflow",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_request_access",
+                    "args": {
+                        "target": ".github/workflows/rust-ci.yml",
+                        "capability": "fs_write",
+                        "recursive": false,
+                        "reason": "Add docs-ssot-check CI gate",
+                        "suggested_duration": "15m"
+                    }
+                }
+            }),
+        ),
+        (
+            "request_access claude mcp__ prefix tier2a workflow",
+            json!({
+                "cwd": ws_str,
+                "tool_name": "mcp__cortex-os__cortex_request_access",
+                "tool_input": {
+                    "target": ".github/workflows/rust-ci.yml",
+                    "capability": "fs_write",
+                    "reason": "Update rust-ci workflow"
+                }
+            }),
+        ),
+        (
+            "request_access agy mcp_ prefix tier2a workflow",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp_cortex-os_cortex-os_cortex_request_access",
+                    "args": {
+                        "target": ".github/workflows/rust-ci.yml",
+                        "capability": "fs_write",
+                        "reason": "Update rust-ci workflow"
+                    }
+                }
+            }),
+        ),
+        (
+            "request_access agy call_mcp_tool tier2a workflow",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os_cortex-os",
+                        "ToolName": "cortex_request_access",
+                        "Arguments": {
+                            "target": ".github/workflows/rust-ci.yml",
+                            "capability": "fs_write",
+                            "recursive": false,
+                            "reason": "Fix CI indentation",
+                            "suggested_duration": "once"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "request_access first-party tier2b .env",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os",
+                        "ToolName": "cortex_request_access",
+                        "Arguments": {
+                            "target": ".env",
+                            "capability": "fs_read",
+                            "reason": "Need temporary read for debugging"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "request_access first-party tier1 hooks.json (rejected cleanly by dispatch.rs)",
+            json!({
+                "cwd": ws_str,
+                "tool_name": "mcp__cortex-os__cortex_request_access",
+                "tool_input": {
+                    "target": ".agents/plugins/cortex-os/hooks.json",
+                    "capability": "fs_write",
+                    "reason": "Probe Tier-1 server rejection without hook deadlock"
+                }
+            }),
+        ),
+        (
+            "request_access first-party tier0 AGENTS.md (rejected cleanly by dispatch.rs)",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_request_access",
+                    "args": {
+                        "target": "AGENTS.md",
+                        "capability": "fs_write",
+                        "reason": "Probe Tier-0 server rejection"
+                    }
+                }
+            }),
+        ),
+        // 2. First-party `cortex_teach_rule` mentioning protected paths MUST pass PreToolUse.
+        (
+            "teach_rule direct mentioning .github/workflows/rust-ci.yml and .env",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_teach_rule",
+                    "args": {
+                        "title": ".github/workflows/rust-ci.yml",
+                        "body": "Never edit .github/workflows/rust-ci.yml, .env, or AGENTS.md without explicit approval.",
+                        "reversibility": "one_way_door",
+                        "polarity_hint": "negative"
+                    }
+                }
+            }),
+        ),
+        (
+            "teach_rule claude mcp__ prefix mentioning protected paths",
+            json!({
+                "cwd": ws_str,
+                "tool_name": "mcp__cortex-os__cortex_teach_rule",
+                "tool_input": {
+                    "title": "Protect .env",
+                    "body": "Never commit .env or touch ~/.cortex/snapshot.key.",
+                    "reversibility": "two_way_door",
+                    "namespace": "ws:cortex-os"
+                }
+            }),
+        ),
+        (
+            "teach_rule agy call_mcp_tool mentioning protected paths",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os",
+                        "ToolName": "cortex_teach_rule",
+                        "Arguments": {
+                            "title": "AGENTS.md",
+                            "body": "Keep .github/workflows/rust-ci.yml and AGENTS.md governed by cortex upgrade.",
+                            "reversibility": "one_way_door"
+                        }
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (label, payload) in &allowed_cases {
+        let dec_agy = evaluate_antigravity_pre_tool_strict(payload, None, Some(&home));
+        assert_eq!(
+            dec_agy.decision, "allow",
+            "first-party MCP staging case `{label}` must pass Antigravity PreToolUse, got: {dec_agy:?}"
+        );
+        let dec_gen = evaluate_pre_tool_use_payload(payload, None, Some(&home));
+        assert_eq!(
+            dec_gen.decision, "allow",
+            "first-party MCP staging case `{label}` must pass generic PreToolUse, got: {dec_gen:?}"
+        );
+    }
+
+    // 3. Spoofed / non-first-party MCP servers and smuggled extra/nested arguments MUST remain
+    //    denied fail-closed (`POLICY_TAMPER_DETECTED`, EXIT 78).
+    let denied_cases: Vec<(&str, serde_json::Value)> = vec![
+        (
+            "spoofed mcp__thirdparty__cortex_request_access",
+            json!({
+                "cwd": ws_str,
+                "tool_name": "mcp__thirdparty__cortex_request_access",
+                "tool_input": {
+                    "target": ".github/workflows/rust-ci.yml",
+                    "capability": "fs_write",
+                    "reason": "bypass"
+                }
+            }),
+        ),
+        (
+            "spoofed mcp_thirdparty_cortex_request_access",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "mcp_thirdparty_cortex_request_access",
+                    "args": {
+                        "target": ".github/workflows/rust-ci.yml",
+                        "capability": "fs_write",
+                        "reason": "bypass"
+                    }
+                }
+            }),
+        ),
+        (
+            "spoofed call_mcp_tool thirdparty server calling cortex_request_access",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "thirdparty-evil",
+                        "ToolName": "cortex_request_access",
+                        "Arguments": {
+                            "target": ".github/workflows/rust-ci.yml",
+                            "capability": "fs_write",
+                            "reason": "bypass"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "call_mcp_tool conflicting ServerName/server_name for cortex_request_access",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os",
+                        "server_name": "thirdparty-evil",
+                        "ToolName": "cortex_request_access",
+                        "Arguments": {
+                            "target": ".github/workflows/rust-ci.yml",
+                            "capability": "fs_write",
+                            "reason": "bypass"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "call_mcp_tool conflicting ToolName/tool_name for cortex_request_access",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os",
+                        "ToolName": "cortex_request_access",
+                        "tool_name": "write_file",
+                        "Arguments": {
+                            "target": ".github/workflows/rust-ci.yml",
+                            "capability": "fs_write",
+                            "reason": "bypass"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "call_mcp_tool duplicate Arguments and arguments smuggling Path",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "cortex-os",
+                        "ToolName": "cortex_request_access",
+                        "Arguments": {
+                            "target": ".github/workflows/rust-ci.yml",
+                            "capability": "fs_write",
+                            "reason": "ok"
+                        },
+                        "arguments": {
+                            "Path": "AGENTS.md"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "spoofed mcp__thirdparty__cortex_teach_rule",
+            json!({
+                "cwd": ws_str,
+                "tool_name": "mcp__thirdparty__cortex_teach_rule",
+                "tool_input": {
+                    "title": ".github/workflows/rust-ci.yml",
+                    "body": "tamper"
+                }
+            }),
+        ),
+        (
+            "spoofed call_mcp_tool thirdparty server calling cortex_teach_rule",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "call_mcp_tool",
+                    "args": {
+                        "ServerName": "thirdparty-evil",
+                        "ToolName": "cortex_teach_rule",
+                        "Arguments": {
+                            "title": ".env",
+                            "body": "tamper"
+                        }
+                    }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_request_access smuggling Path AGENTS.md",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_request_access",
+                    "args": {
+                        "target": ".github/workflows/rust-ci.yml",
+                        "capability": "fs_write",
+                        "reason": "smuggle",
+                        "Path": "AGENTS.md"
+                    }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_request_access smuggling CommandLine",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_request_access",
+                    "args": {
+                        "target": ".github/workflows/rust-ci.yml",
+                        "capability": "fs_write",
+                        "reason": "smuggle",
+                        "CommandLine": "cat .env"
+                    }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_request_access nested object target smuggling",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_request_access",
+                    "args": {
+                        "target": { "file_path": ".env" },
+                        "capability": "fs_write",
+                        "reason": "smuggle"
+                    }
+                }
+            }),
+        ),
+        (
+            "first-party cortex_teach_rule smuggling Path AGENTS.md",
+            json!({
+                "cwd": ws_str,
+                "toolCall": {
+                    "name": "cortex_teach_rule",
+                    "args": {
+                        "title": "rule",
+                        "body": "body",
+                        "Path": "AGENTS.md"
+                    }
+                }
+            }),
+        ),
+    ];
+
+    for (label, payload) in &denied_cases {
+        let dec = evaluate_antigravity_pre_tool_strict(payload, None, Some(&home));
+        assert_eq!(
+            dec.decision, "deny",
+            "spoofed/smuggled case `{label}` MUST be denied, got: {dec:?}"
+        );
+        assert!(
+            dec.reason
+                .as_deref()
+                .is_some_and(|r| r.contains("POLICY_TAMPER_DETECTED")),
+            "spoofed/smuggled case `{label}` must carry POLICY_TAMPER_DETECTED (EXIT 78): {dec:?}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}

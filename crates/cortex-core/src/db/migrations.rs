@@ -1412,6 +1412,11 @@ pub(crate) fn apply_pending_migrations_internal(
 ) -> rusqlite::Result<Vec<PendingMigrationInfo>> {
     conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
     let uv = sqlite_user_version(conn)?;
+    if uv > CORTEX_SCHEMA_USER_VERSION {
+        return Err(msg_err_to_sqlite(format!(
+            "UNSUPPORTED_FUTURE_SCHEMA: cortex.sqlite PRAGMA user_version={uv} exceeds binary maximum {CORTEX_SCHEMA_USER_VERSION}; upgrade cortex before opening this database"
+        )));
+    }
     let pending_before = pending_migrations(conn)?;
     if !is_fresh_db && uv >= CORTEX_SCHEMA_USER_VERSION && pending_before.is_empty() {
         return Ok(Vec::new());

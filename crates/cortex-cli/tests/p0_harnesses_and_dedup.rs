@@ -407,7 +407,7 @@ fn p0_c_session_dedup_suppresses_second_turn_and_graceful_shutdown_persists_cxsn
     srv_thread.join().unwrap();
 
     let snap_bytes = fs::read(&snap_path).expect("snapshot.bin persisted on shutdown");
-    assert_eq!(&snap_bytes[..8], b"CXSNAP34");
+    assert_eq!(&snap_bytes[..8], b"CXSNAP35");
 
     let ev_store = EventsStore::open(&cortex_home.join("events.sqlite")).unwrap();
     let stats = ev_store.query_token_stats_since("1970-01-01T00:00:00Z", 365).unwrap();

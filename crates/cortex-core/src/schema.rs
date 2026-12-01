@@ -988,6 +988,8 @@ pub struct NewNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct EdgeRecord {
     pub edge_id: String,
+    #[serde(default)]
+    pub namespace: String,
     pub src_uid: String,
     pub dst_uid: String,
     pub relation: EdgeRelation,

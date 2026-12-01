@@ -59,7 +59,7 @@ impl RecallBackend for CortexCoreBackend {
             .active_hits
             .into_iter()
             .map(|h| {
-                if let Some(live) = snap.find_live_node(&h.uid) {
+                if let Some(live) = snap.find_live_node_in_namespace(&params.namespace, &h.uid) {
                     node_wal_seqs.insert(h.uid.clone(), live.wal_seq.max(1));
                 }
                 if h.review_due {
@@ -557,5 +557,95 @@ mod tests {
         assert_eq!(parsed.active_grants_count, 0);
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn recall_populates_node_wal_seqs_strictly_within_requested_namespace() {
+        use cortex_core::{
+            ApprovalAttestation, EpistemicStatus, NewNode, NodeType, Reversibility, Sensitivity,
+            StageStatus,
+        };
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "rpc-ns-test".to_string(),
+        };
+        let rec_a = engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "ADR-0002".to_string(),
+                    namespace: "ws:repo-a".to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Repo A Cryptographic Isolation Policy".to_string(),
+                    body: "Workspace repo-a unique alpha cryptographic isolation policy.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-12-01T10:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T10:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert repo-a ADR-0002");
+        let rec_b = engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "ADR-0002".to_string(),
+                    namespace: "ws:repo-b".to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Repo B Telemetry Batching Policy".to_string(),
+                    body: "Workspace repo-b unique beta telemetry batching policy.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Shareable),
+                    model_id: None,
+                    valid_from: "2026-12-01T10:01:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-01T10:01:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert repo-b ADR-0002");
+        assert!(rec_b.wal_seq > rec_a.wal_seq);
+        engine.compact().expect("compact");
+
+        let backend = CortexCoreBackend::with_now_iso(engine, "2026-12-01T12:00:00Z");
+        let out_a = backend
+            .recall(&BackendRecallParams {
+                query: "alpha cryptographic isolation".to_string(),
+                namespace: "ws:repo-a".to_string(),
+                egress_mode: "cloud_llm",
+                token_budget: 1200,
+                code_db_budget: std::time::Duration::from_millis(15),
+                active_paths: Vec::new(),
+            })
+            .expect("recall repo-a");
+        assert_eq!(
+            out_a.node_wal_seqs.get("ADR-0002").copied(),
+            Some((rec_a.wal_seq as u64).max(1)),
+            "ws:repo-a recall must resolve ADR-0002 wal_seq from ws:repo-a, not colliding ws:repo-b"
+        );
+
+        let out_b = backend
+            .recall(&BackendRecallParams {
+                query: "beta telemetry batching".to_string(),
+                namespace: "ws:repo-b".to_string(),
+                egress_mode: "cloud_llm",
+                token_budget: 1200,
+                code_db_budget: std::time::Duration::from_millis(15),
+                active_paths: Vec::new(),
+            })
+            .expect("recall repo-b");
+        assert_eq!(
+            out_b.node_wal_seqs.get("ADR-0002").copied(),
+            Some((rec_b.wal_seq as u64).max(1)),
+            "ws:repo-b recall must resolve ADR-0002 wal_seq from ws:repo-b"
+        );
     }
 }

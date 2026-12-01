@@ -84,11 +84,92 @@ fn split_key_value(line: &str) -> Option<(&str, &str)> {
     None
 }
 
-fn clean_key(raw_key: &str) -> String {
+/// Returns `true` when `b` is a disallowed YAML/frontmatter ASCII control byte
+/// (`0x00..=0x1F` other than `\n`, `\r`, `\t`, plus `0x7F` DEL).
+#[inline]
+pub fn is_disallowed_yaml_control_byte(b: u8) -> bool {
+    (b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t')) || b == 0x7f
+}
+
+/// Reject literal NUL (`0x00`) and disallowed ASCII control bytes (`< 0x20` other than
+/// `\n`, `\r`, `\t`, plus `0x7F` DEL) fail-closed.
+pub fn reject_disallowed_yaml_controls(input: &str, context: &str) -> Result<(), String> {
+    if let Some(b) = input.bytes().find(|&b| is_disallowed_yaml_control_byte(b)) {
+        return Err(format!("disallowed control byte 0x{b:02x} in {context}"));
+    }
+    Ok(())
+}
+
+/// Reject any ASCII control byte (`0x00..=0x1F`, including `\0`, `\r`, `\n`, `\t`, plus `0x7F` DEL)
+/// in single-line frontmatter identifiers (`uid`, `path_globs`, `risk_tags`, `supersedes`).
+pub fn reject_single_line_control_chars(value: &str, field: &str) -> Result<(), String> {
+    if let Some(b) = value.bytes().find(|&b| b < 0x20 || b == 0x7f) {
+        return Err(format!(
+            "disallowed control byte 0x{b:02x} in frontmatter `{field}`"
+        ));
+    }
+    Ok(())
+}
+
+/// Validate multiple single-line frontmatter list fields against ASCII control characters.
+pub fn validate_single_line_fields(fields: &[(&str, &[String])]) -> Result<(), String> {
+    for &(field, values) in fields {
+        for val in values {
+            reject_single_line_control_chars(val, field)?;
+        }
+    }
+    Ok(())
+}
+
+/// Format a canonical inline YAML header line (`<key>: ["a", "b"]`), deduplicating values
+/// (case-insensitively when `case_insensitive` is `true`) and skipping blank entries.
+pub fn format_canonical_inline_yaml_list_header(
+    key: &str,
+    values: &[String],
+    case_insensitive: bool,
+) -> Option<String> {
+    let mut clean: Vec<String> = Vec::new();
+    for raw in values {
+        let t = raw.trim();
+        if t.is_empty() {
+            continue;
+        }
+        let dup = if case_insensitive {
+            clean.iter().any(|existing| existing.eq_ignore_ascii_case(t))
+        } else {
+            clean.iter().any(|existing| existing == t)
+        };
+        if !dup {
+            clean.push(t.to_string());
+        }
+    }
+    if clean.is_empty() {
+        return None;
+    }
+    let items: Vec<String> = clean.iter().map(|v| yaml_quote_string(v)).collect();
+    Some(format!("{key}: [{}]", items.join(", ")))
+}
+
+fn parse_hex_escape(chars: &mut std::str::Chars<'_>, digits: usize) -> Result<u32, String> {
+    let mut val: u32 = 0;
+    for _ in 0..digits {
+        let ch = chars
+            .next()
+            .ok_or_else(|| format!("truncated {digits}-digit hex escape in YAML scalar"))?;
+        let d = ch
+            .to_digit(16)
+            .ok_or_else(|| format!("invalid hex escape character `{ch}` in YAML scalar"))?;
+        val = (val << 4) | d;
+    }
+    Ok(val)
+}
+
+fn clean_key(raw_key: &str) -> Result<String, String> {
     unquote_scalar_str(raw_key.trim())
 }
 
-fn unquote_scalar_str(s: &str) -> String {
+fn unquote_scalar_str(s: &str) -> Result<String, String> {
+    reject_disallowed_yaml_controls(s, "YAML scalar")?;
     let t = s.trim();
     if t.len() >= 2 && t.starts_with('"') && t.ends_with('"') {
         let inner = &t[1..t.len() - 1];
@@ -103,6 +184,53 @@ fn unquote_scalar_str(s: &str) -> String {
                     Some('"') => out.push('"'),
                     Some('\\') => out.push('\\'),
                     Some('/') => out.push('/'),
+                    Some('0') => {
+                        return Err(
+                            "disallowed NUL escape `\\0` in YAML double-quoted scalar".to_string()
+                        );
+                    }
+                    Some('a' | 'b' | 'v' | 'f' | 'e') => {
+                        return Err(
+                            "disallowed ASCII control escape in YAML double-quoted scalar"
+                                .to_string(),
+                        );
+                    }
+                    Some('x') => {
+                        let code = parse_hex_escape(&mut chars, 2)?;
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            format!("invalid \\x escape 0x{code:02x} in YAML scalar")
+                        })?;
+                        if code < 0x80 && is_disallowed_yaml_control_byte(code as u8) {
+                            return Err(format!(
+                                "disallowed control escape \\x{code:02x} in YAML scalar"
+                            ));
+                        }
+                        out.push(ch);
+                    }
+                    Some('u') => {
+                        let code = parse_hex_escape(&mut chars, 4)?;
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            format!("invalid \\u escape 0x{code:04x} in YAML scalar")
+                        })?;
+                        if code < 0x80 && is_disallowed_yaml_control_byte(code as u8) {
+                            return Err(format!(
+                                "disallowed control escape \\u{code:04x} in YAML scalar"
+                            ));
+                        }
+                        out.push(ch);
+                    }
+                    Some('U') => {
+                        let code = parse_hex_escape(&mut chars, 8)?;
+                        let ch = char::from_u32(code).ok_or_else(|| {
+                            format!("invalid \\U escape 0x{code:08x} in YAML scalar")
+                        })?;
+                        if code < 0x80 && is_disallowed_yaml_control_byte(code as u8) {
+                            return Err(format!(
+                                "disallowed control escape \\U{code:08x} in YAML scalar"
+                            ));
+                        }
+                        out.push(ch);
+                    }
                     Some(other) => {
                         out.push('\\');
                         out.push(other);
@@ -113,11 +241,11 @@ fn unquote_scalar_str(s: &str) -> String {
                 out.push(c);
             }
         }
-        out
+        Ok(out)
     } else if t.len() >= 2 && t.starts_with('\'') && t.ends_with('\'') {
-        t[1..t.len() - 1].replace("''", "'")
+        Ok(t[1..t.len() - 1].replace("''", "'"))
     } else {
-        t.to_string()
+        Ok(t.to_string())
     }
 }
 
@@ -205,7 +333,7 @@ fn parse_scalar(raw: &str, depth: usize) -> Result<Value, String> {
         return parse_flow_array(t, depth + 1);
     }
     if (t.starts_with('"') && t.ends_with('"')) || (t.starts_with('\'') && t.ends_with('\'')) {
-        return Ok(Value::String(unquote_scalar_str(t)));
+        return Ok(Value::String(unquote_scalar_str(t)?));
     }
     if t == "true" || t == "True" || t == "TRUE" {
         return Ok(Value::Bool(true));
@@ -372,7 +500,7 @@ fn parse_sequence(
 
         if let Some((raw_k, raw_v)) = split_key_value(rest_trimmed) {
             let mut obj = Map::new();
-            let k = clean_key(raw_k);
+            let k = clean_key(raw_k)?;
             *cursor += 1;
             let v = if raw_v.is_empty() {
                 if *cursor < lines.len() && lines[*cursor].indent > item_prop_indent {
@@ -396,6 +524,9 @@ fn parse_sequence(
                     let extra = parse_mapping(lines, cursor, sibling_indent, depth + 1)?;
                     if let Value::Object(extra_map) = extra {
                         for (ek, ev) in extra_map {
+                            if obj.contains_key(&ek) {
+                                return Err(format!("duplicate YAML mapping key `{ek}`"));
+                            }
                             obj.insert(ek, ev);
                         }
                     }
@@ -435,7 +566,10 @@ fn parse_mapping(
         let Some((raw_k, raw_v)) = split_key_value(&line.text) else {
             return Err(format!("expected `key: value` mapping entry, got `{}`", line.text));
         };
-        let key = clean_key(raw_k);
+        let key = clean_key(raw_k)?;
+        if map.contains_key(&key) {
+            return Err(format!("duplicate YAML mapping key `{key}`"));
+        }
         *cursor += 1;
 
         let val = if raw_v.is_empty() {
@@ -464,6 +598,7 @@ pub fn parse_yaml_to_json_value(yaml: &str) -> Result<Value, String> {
             yaml.len()
         ));
     }
+    reject_disallowed_yaml_controls(yaml, "YAML input")?;
     let lines = preprocess_lines(yaml);
     if lines.is_empty() {
         return Ok(Value::Object(Map::new()));

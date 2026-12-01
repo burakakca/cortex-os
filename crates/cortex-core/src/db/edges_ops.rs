@@ -6,13 +6,29 @@
 use crate::schema::{EdgeRecord, EdgeRelation, NewEdge, Sensitivity, StageStatus};
 use rusqlite::{Connection, OptionalExtension, params};
 
-const EDGE_SELECT_COLS: &str = "\
-    edge_id, src_uid, dst_uid, relation, weight, stage_status,
-    rev_seq, wal_seq, valid_from, valid_until, change_reason, updated_at";
+const EDGE_SELECT_BY_ID_SQL: &str = "\
+    SELECT edge_id, namespace, src_uid, dst_uid, relation, weight, stage_status,
+           rev_seq, wal_seq, valid_from, valid_until, change_reason, updated_at
+    FROM edges
+    WHERE edge_id = ?1";
+
+const EDGE_SELECT_SINCE_WAL_SQL: &str = "\
+    SELECT edge_id, namespace, src_uid, dst_uid, relation, weight, stage_status,
+           rev_seq, wal_seq, valid_from, valid_until, change_reason, updated_at
+    FROM edges
+    WHERE wal_seq > ?1
+    ORDER BY wal_seq ASC";
+
+const EDGE_SELECT_ACTIVE_SQL: &str = "\
+    SELECT edge_id, namespace, src_uid, dst_uid, relation, weight, stage_status,
+           rev_seq, wal_seq, valid_from, valid_until, change_reason, updated_at
+    FROM edges
+    WHERE stage_status = 'ACTIVE'
+    ORDER BY wal_seq ASC";
 
 fn map_edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRecord> {
-    let rel_raw: String = row.get(3)?;
-    let stage_raw: String = row.get(5)?;
+    let rel_raw: String = row.get(4)?;
+    let stage_raw: String = row.get(6)?;
     let parse_err = |msg: String| {
         rusqlite::Error::FromSqlConversionFailure(
             0,
@@ -22,17 +38,18 @@ fn map_edge_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<EdgeRecord> {
     };
     Ok(EdgeRecord {
         edge_id: row.get(0)?,
-        src_uid: row.get(1)?,
-        dst_uid: row.get(2)?,
+        namespace: row.get(1)?,
+        src_uid: row.get(2)?,
+        dst_uid: row.get(3)?,
         relation: rel_raw.parse::<EdgeRelation>().map_err(parse_err)?,
-        weight: row.get(4)?,
+        weight: row.get(5)?,
         stage_status: stage_raw.parse::<StageStatus>().map_err(parse_err)?,
-        rev_seq: row.get(6)?,
-        wal_seq: row.get(7)?,
-        valid_from: row.get(8)?,
-        valid_until: row.get(9)?,
-        change_reason: row.get(10)?,
-        updated_at: row.get(11)?,
+        rev_seq: row.get(7)?,
+        wal_seq: row.get(8)?,
+        valid_from: row.get(9)?,
+        valid_until: row.get(10)?,
+        change_reason: row.get(11)?,
+        updated_at: row.get(12)?,
     })
 }
 
@@ -65,25 +82,21 @@ pub fn insert_edge(conn: &Connection, edge: &NewEdge) -> rusqlite::Result<EdgeRe
 }
 
 pub fn get_edge_by_id(conn: &Connection, edge_id: &str) -> rusqlite::Result<Option<EdgeRecord>> {
-    let sql = format!("SELECT {EDGE_SELECT_COLS} FROM edges WHERE edge_id = ?1");
-    conn.query_row(&sql, params![edge_id], map_edge_row).optional()
+    conn.query_row(EDGE_SELECT_BY_ID_SQL, params![edge_id], map_edge_row)
+        .optional()
 }
 
 pub fn list_edges_since_wal_seq(
     conn: &Connection,
     after_wal_seq: u64,
 ) -> rusqlite::Result<Vec<EdgeRecord>> {
-    let sql =
-        format!("SELECT {EDGE_SELECT_COLS} FROM edges WHERE wal_seq > ?1 ORDER BY wal_seq ASC");
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(EDGE_SELECT_SINCE_WAL_SQL)?;
     let rows = stmt.query_map(params![after_wal_seq as i64], map_edge_row)?;
     rows.collect()
 }
 
 pub fn list_active_edges(conn: &Connection) -> rusqlite::Result<Vec<EdgeRecord>> {
-    let sql =
-        format!("SELECT {EDGE_SELECT_COLS} FROM edges WHERE stage_status = 'ACTIVE' ORDER BY wal_seq ASC");
-    let mut stmt = conn.prepare(&sql)?;
+    let mut stmt = conn.prepare(EDGE_SELECT_ACTIVE_SQL)?;
     let rows = stmt.query_map([], map_edge_row)?;
     rows.collect()
 }

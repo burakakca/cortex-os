@@ -344,51 +344,61 @@ fn is_first_party_cortex_server(server: &str) -> bool {
     )
 }
 
-fn is_first_party_ro_mcp_tool_name(tool: &str) -> bool {
-    matches!(
-        tool.trim().to_ascii_lowercase().as_str(),
-        "cortex_steelman_challenge" | "cortex_socratic_explain" | "recall_context"
-    )
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FirstPartyMcpTool { ReadOnlyEpistemic, RequestAccess, TeachRule }
+
+fn classify_first_party_mcp_tool_name(tool: &str) -> Option<FirstPartyMcpTool> {
+    match tool.trim().to_ascii_lowercase().as_str() {
+        "cortex_steelman_challenge" | "cortex_socratic_explain" | "recall_context" => {
+            Some(FirstPartyMcpTool::ReadOnlyEpistemic)
+        }
+        "cortex_request_access" => Some(FirstPartyMcpTool::RequestAccess),
+        "cortex_teach_rule" => Some(FirstPartyMcpTool::TeachRule),
+        _ => None,
+    }
 }
 
 fn all_present_aliases_agree_and_match(
     map: &serde_json::Map<String, Value>,
     keys: &[&str],
     pred: fn(&str) -> bool,
-) -> bool {
+) -> Option<String> {
     let mut first: Option<String> = None;
     for &k in keys {
         if let Some(v) = map.get(k) {
-            let Some(s) = v.as_str() else {
-                return false;
-            };
-            let norm = s.trim().to_ascii_lowercase();
+            let norm = v.as_str()?.trim().to_ascii_lowercase();
             if !pred(&norm) {
-                return false;
+                return None;
             }
             match &first {
-                Some(prev) if prev != &norm => return false,
+                Some(prev) if prev != &norm => return None,
                 Some(_) => {}
                 None => first = Some(norm),
             }
         }
     }
-    first.is_some()
+    first
 }
 
-/// Narrowly recognize first-party read-only CORTEX-OS epistemic MCP tools (`DF-10`) across
-/// direct tool names, `mcp__<server>__<tool>` / `mcp_<server>_<tool>` prefixes, and Antigravity
-/// `call_mcp_tool` `ServerName`/`ToolName` envelopes. Never matches third-party MCP servers or
-/// conflicting/non-string alias keys.
-fn is_first_party_ro_cortex_mcp_tool(tool_name: &str, args: &Value) -> bool {
+/// Narrowly recognize first-party CORTEX-OS MCP tools (`DF-10` read-only epistemic tools plus
+/// `cortex_request_access` / `cortex_teach_rule` governance staging tools) across direct names,
+/// `mcp__<server>__<tool>` / `mcp_<server>_<tool>` prefixes, and Antigravity `call_mcp_tool`
+/// `ServerName`/`ToolName` envelopes. Never matches third-party MCP servers or conflicting /
+/// non-string alias keys.
+fn resolve_first_party_cortex_mcp_tool(
+    tool_name: &str,
+    args: &Value,
+) -> Option<(FirstPartyMcpTool, bool)> {
     let low = tool_name.trim().to_ascii_lowercase();
-    if is_first_party_ro_mcp_tool_name(&low) {
-        return true;
+    if let Some(kind) = classify_first_party_mcp_tool_name(&low) {
+        return Some((kind, false));
     }
     if let Some(rest) = low.strip_prefix("mcp__")
         && let Some((srv, tool)) = rest.split_once("__")
     {
-        return is_first_party_cortex_server(srv) && is_first_party_ro_mcp_tool_name(tool);
+        return is_first_party_cortex_server(srv)
+            .then(|| classify_first_party_mcp_tool_name(tool).map(|k| (k, false)))
+            .flatten();
     }
     for prefix in [
         "mcp_cortex-os_cortex-os_",
@@ -397,24 +407,56 @@ fn is_first_party_ro_cortex_mcp_tool(tool_name: &str, args: &Value) -> bool {
         "mcp_cortex_os_",
     ] {
         if let Some(tool) = low.strip_prefix(prefix) {
-            return is_first_party_ro_mcp_tool_name(tool);
+            return classify_first_party_mcp_tool_name(tool).map(|k| (k, false));
         }
     }
     if low == "call_mcp_tool" {
-        let Some(map) = args.as_object() else {
-            return false;
-        };
-        return all_present_aliases_agree_and_match(
+        let map = args.as_object()?;
+        all_present_aliases_agree_and_match(
             map,
             &["ServerName", "serverName", "server_name"],
             is_first_party_cortex_server,
-        ) && all_present_aliases_agree_and_match(
+        )?;
+        let agreed = all_present_aliases_agree_and_match(
             map,
             &["ToolName", "toolName", "tool_name"],
-            is_first_party_ro_mcp_tool_name,
-        );
+            |t| classify_first_party_mcp_tool_name(t).is_some(),
+        )?;
+        return classify_first_party_mcp_tool_name(&agreed).map(|k| (k, true));
     }
-    false
+    None
+}
+
+/// Validate that a first-party governance-staging MCP call (`cortex_request_access` or
+/// `cortex_teach_rule`) contains ONLY its exact `additionalProperties: false` scalar argument
+/// keys (matching `mcp_stdio/dispatch.rs`), rejecting any smuggled keys or nested containers.
+fn has_strict_first_party_staging_args(
+    args: &Value,
+    is_top_level_payload: bool,
+    is_call_mcp_tool: bool,
+    allowed_keys: &[&str],
+) -> bool {
+    if is_top_level_payload {
+        return false;
+    }
+    let Some(map) = args.as_object() else { return false; };
+    let inner = if is_call_mcp_tool {
+        let mut arg_obj: Option<&serde_json::Map<String, Value>> = None;
+        for (k, v) in map {
+            match k.as_str() {
+                "ServerName" | "serverName" | "server_name"
+                | "ToolName" | "toolName" | "tool_name" => {}
+                "Arguments" | "arguments" | "args" if arg_obj.is_none() => {
+                    arg_obj = Some(match v.as_object() { Some(o) => o, None => return false });
+                }
+                _ => return false,
+            }
+        }
+        match arg_obj { Some(o) => o, None => return true }
+    } else {
+        map
+    };
+    inner.iter().all(|(k, v)| allowed_keys.contains(&k.as_str()) && !v.is_object() && !v.is_array())
 }
 
 /// Recognize capitalized `"Target"` as an old-code search block ONLY when paired with a
@@ -434,66 +476,40 @@ fn is_edit_search_target_key(ks: &str, map: &serde_json::Map<String, Value>) -> 
             || map.contains_key("replace"))
 }
 
-#[allow(clippy::too_many_arguments)]
+const REQUEST_ACCESS_ALLOWED_KEYS: &[&str] =
+    &["target", "capability", "recursive", "reason", "suggested_duration"];
+const TEACH_RULE_ALLOWED_KEYS: &[&str] =
+    &["title", "body", "reversibility", "namespace", "supersedes_uid", "polarity_hint"];
+
+struct CollectSink<'a, 'b> {
+    is_top_level_payload: bool,
+    targets: &'b mut Vec<&'a str>,
+    dir_targets: &'b mut Vec<&'a str>,
+    contents: &'b mut Vec<&'a str>,
+    patch_texts: &'b mut Vec<&'a str>,
+    shell_cmds: &'b mut Vec<&'a str>,
+    has_non_mcp_fs_target: bool,
+    policy: &'b cortex_core::RepoPathPolicy,
+}
+
 fn collect_skipped_array_nested<'a>(
     arr: &'a [Value],
     depth: usize,
-    is_top_level_payload: bool,
-    targets: &mut Vec<&'a str>,
-    dir_targets: &mut Vec<&'a str>,
-    contents: &mut Vec<&'a str>,
-    patch_texts: &mut Vec<&'a str>,
-    shell_cmds: &mut Vec<&'a str>,
-    has_non_mcp_fs_target: &mut bool,
-    policy: &cortex_core::RepoPathPolicy,
+    sink: &mut CollectSink<'a, '_>,
 ) {
     if depth > MAX_JSON_COLLECT_DEPTH {
         return;
     }
     for item in arr {
         match item {
-            Value::Object(_) => collect_inner(
-                item,
-                depth + 1,
-                is_top_level_payload,
-                targets,
-                dir_targets,
-                contents,
-                patch_texts,
-                shell_cmds,
-                has_non_mcp_fs_target,
-                policy,
-            ),
-            Value::Array(inner) => collect_skipped_array_nested(
-                inner,
-                depth + 1,
-                is_top_level_payload,
-                targets,
-                dir_targets,
-                contents,
-                patch_texts,
-                shell_cmds,
-                has_non_mcp_fs_target,
-                policy,
-            ),
+            Value::Object(_) => collect_inner(item, depth + 1, sink),
+            Value::Array(inner) => collect_skipped_array_nested(inner, depth + 1, sink),
             _ => {}
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn collect_inner<'a>(
-    val: &'a Value,
-    depth: usize,
-    is_top_level_payload: bool,
-    targets: &mut Vec<&'a str>,
-    dir_targets: &mut Vec<&'a str>,
-    contents: &mut Vec<&'a str>,
-    patch_texts: &mut Vec<&'a str>,
-    shell_cmds: &mut Vec<&'a str>,
-    has_non_mcp_fs_target: &mut bool,
-    policy: &cortex_core::RepoPathPolicy,
-) {
+fn collect_inner<'a>(val: &'a Value, depth: usize, sink: &mut CollectSink<'a, '_>) {
     if depth > MAX_JSON_COLLECT_DEPTH {
         return;
     }
@@ -502,26 +518,15 @@ fn collect_inner<'a>(
             for item in arr {
                 if let Some(s) = item.as_str() {
                     let trimmed = s.trim();
-                    if looks_like_leaf_path_with_policy(trimmed, policy) {
-                        targets.push(strip_file_uri_prefix(trimmed));
-                        *has_non_mcp_fs_target = true;
+                    if looks_like_leaf_path_with_policy(trimmed, sink.policy) {
+                        sink.targets.push(strip_file_uri_prefix(trimmed));
+                        sink.has_non_mcp_fs_target = true;
                     }
                     if contains_inline_suppression_comment(s) {
-                        contents.push(s);
+                        sink.contents.push(s);
                     }
                 } else {
-                    collect_inner(
-                        item,
-                        depth + 1,
-                        is_top_level_payload,
-                        targets,
-                        dir_targets,
-                        contents,
-                        patch_texts,
-                        shell_cmds,
-                        has_non_mcp_fs_target,
-                        policy,
-                    );
+                    collect_inner(item, depth + 1, sink);
                 }
             }
         }
@@ -534,15 +539,15 @@ fn collect_inner<'a>(
                         matched_known = true;
                         let trimmed = s.trim();
                         if !trimmed.is_empty() {
-                            shell_cmds.push(trimmed);
+                            sink.shell_cmds.push(trimmed);
                         }
                     }
                     if matches!(ks, "cwd" | "Cwd" | "worktree") {
                         matched_known = true;
-                        if !(is_top_level_payload && depth == 0) {
+                        if !(sink.is_top_level_payload && depth == 0) {
                             let cleaned = strip_file_uri_prefix(s);
                             if !cleaned.is_empty() {
-                                dir_targets.push(cleaned);
+                                sink.dir_targets.push(cleaned);
                             }
                         }
                     }
@@ -559,8 +564,8 @@ fn collect_inner<'a>(
                         matched_known = true;
                         let cleaned = strip_file_uri_prefix(s);
                         if !cleaned.is_empty() {
-                            targets.push(cleaned);
-                            *has_non_mcp_fs_target = true;
+                            sink.targets.push(cleaned);
+                            sink.has_non_mcp_fs_target = true;
                         }
                     }
                     if matches!(
@@ -571,7 +576,7 @@ fn collect_inner<'a>(
                         matched_known = true;
                         let cleaned = strip_file_uri_prefix(s);
                         if !cleaned.is_empty() {
-                            dir_targets.push(cleaned);
+                            sink.dir_targets.push(cleaned);
                         }
                     }
                     if matches!(
@@ -583,40 +588,29 @@ fn collect_inner<'a>(
                             | "diff" | "unified_diff"
                     ) {
                         matched_known = true;
-                        contents.push(s);
+                        sink.contents.push(s);
                     }
                     if matches!(ks, "patch" | "patchText" | "diff" | "unified_diff")
                         && !s.trim().is_empty()
                     {
-                        patch_texts.push(s);
+                        sink.patch_texts.push(s);
                     }
                     if !matched_known
                         && !is_skipped_leaf_key(ks)
                         && !is_edit_search_target_key(ks, map)
                     {
                         let trimmed = s.trim();
-                        if looks_like_leaf_path_with_policy(trimmed, policy) {
-                            targets.push(strip_file_uri_prefix(trimmed));
-                            *has_non_mcp_fs_target = true;
+                        if looks_like_leaf_path_with_policy(trimmed, sink.policy) {
+                            sink.targets.push(strip_file_uri_prefix(trimmed));
+                            sink.has_non_mcp_fs_target = true;
                         }
                         if contains_inline_suppression_comment(s) {
-                            contents.push(s);
+                            sink.contents.push(s);
                         }
                     }
                 } else if let Value::Array(arr) = v {
                     if is_skipped_leaf_key(ks) {
-                        collect_skipped_array_nested(
-                            arr,
-                            depth + 1,
-                            is_top_level_payload,
-                            targets,
-                            dir_targets,
-                            contents,
-                            patch_texts,
-                            shell_cmds,
-                            has_non_mcp_fs_target,
-                            policy,
-                        );
+                        collect_skipped_array_nested(arr, depth + 1, sink);
                         continue;
                     }
                     let is_mcp_path_array = matches!(
@@ -634,53 +628,20 @@ fn collect_inner<'a>(
                             if let Some(s) = item.as_str() {
                                 let cleaned = strip_file_uri_prefix(s);
                                 if !cleaned.is_empty() {
-                                    targets.push(cleaned);
+                                    sink.targets.push(cleaned);
                                     if !is_mcp_path_array {
-                                        *has_non_mcp_fs_target = true;
+                                        sink.has_non_mcp_fs_target = true;
                                     }
                                 }
                             } else {
-                                collect_inner(
-                                    item,
-                                    depth + 1,
-                                    is_top_level_payload,
-                                    targets,
-                                    dir_targets,
-                                    contents,
-                                    patch_texts,
-                                    shell_cmds,
-                                    has_non_mcp_fs_target,
-                                    policy,
-                                );
+                                collect_inner(item, depth + 1, sink);
                             }
                         }
                     } else {
-                        collect_inner(
-                            v,
-                            depth + 1,
-                            is_top_level_payload,
-                            targets,
-                            dir_targets,
-                            contents,
-                            patch_texts,
-                            shell_cmds,
-                            has_non_mcp_fs_target,
-                            policy,
-                        );
+                        collect_inner(v, depth + 1, sink);
                     }
                 } else if v.is_object() {
-                    collect_inner(
-                        v,
-                        depth + 1,
-                        is_top_level_payload,
-                        targets,
-                        dir_targets,
-                        contents,
-                        patch_texts,
-                        shell_cmds,
-                        has_non_mcp_fs_target,
-                        policy,
-                    );
+                    collect_inner(v, depth + 1, sink);
                 }
             }
         }
@@ -689,9 +650,11 @@ fn collect_inner<'a>(
 }
 
 /// Collect targets, directory targets, contents, patches, and shell commands from `args`.
-/// Returns `true` iff `tool_name`/`args` names a narrow first-party read-only CORTEX-OS
-/// epistemic MCP tool (`cortex_steelman_challenge`, `cortex_socratic_explain`, `recall_context`)
-/// with zero non-MCP filesystem/dir/shell/patch/content arguments (`DF-10`).
+/// Returns `true` iff `tool_name`/`args` names a narrow first-party CORTEX-OS MCP tool:
+/// either a read-only epistemic tool (`cortex_steelman_challenge`, `cortex_socratic_explain`,
+/// `recall_context`) with zero non-MCP filesystem/dir/shell/patch/content arguments (`DF-10`),
+/// or a governance-staging tool (`cortex_request_access`, `cortex_teach_rule`) carrying strictly
+/// its `additionalProperties: false` scalar argument keys (preventing PreToolUse deadlock).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
     tool_name: &str,
@@ -704,25 +667,36 @@ pub(crate) fn collect_file_targets_and_contents_with_cmds<'a>(
     shell_cmds: &mut Vec<&'a str>,
     policy: &cortex_core::RepoPathPolicy,
 ) -> bool {
-    let mut has_non_mcp_fs_target = false;
-    collect_inner(
-        args,
-        0,
+    let first_party = resolve_first_party_cortex_mcp_tool(tool_name, args);
+    if let Some((kind, is_call_mcp_tool)) = first_party {
+        let staging_keys = match kind {
+            FirstPartyMcpTool::RequestAccess => Some(REQUEST_ACCESS_ALLOWED_KEYS),
+            FirstPartyMcpTool::TeachRule => Some(TEACH_RULE_ALLOWED_KEYS),
+            FirstPartyMcpTool::ReadOnlyEpistemic => None,
+        };
+        if let Some(allowed) = staging_keys
+            && has_strict_first_party_staging_args(args, is_top_level_payload, is_call_mcp_tool, allowed)
+        {
+            return true;
+        }
+    }
+    let mut sink = CollectSink {
         is_top_level_payload,
         targets,
         dir_targets,
         contents,
         patch_texts,
         shell_cmds,
-        &mut has_non_mcp_fs_target,
+        has_non_mcp_fs_target: false,
         policy,
-    );
-    is_first_party_ro_cortex_mcp_tool(tool_name, args)
-        && !has_non_mcp_fs_target
-        && dir_targets.is_empty()
-        && shell_cmds.is_empty()
-        && patch_texts.is_empty()
-        && contents.is_empty()
+    };
+    collect_inner(args, 0, &mut sink);
+    matches!(first_party, Some((FirstPartyMcpTool::ReadOnlyEpistemic, _)))
+        && !sink.has_non_mcp_fs_target
+        && sink.dir_targets.is_empty()
+        && sink.shell_cmds.is_empty()
+        && sink.patch_texts.is_empty()
+        && sink.contents.is_empty()
 }
 
 pub fn collect_file_targets_and_contents<'a>(
@@ -733,18 +707,16 @@ pub fn collect_file_targets_and_contents<'a>(
     patch_texts: &mut Vec<&'a str>,
 ) {
     let mut ignored_cmds = Vec::new();
-    let mut ignored_non_mcp = false;
     let empty_policy = cortex_core::RepoPathPolicy::empty();
-    collect_inner(
-        args,
-        0,
-        false,
+    let mut sink = CollectSink {
+        is_top_level_payload: false,
         targets,
         dir_targets,
         contents,
         patch_texts,
-        &mut ignored_cmds,
-        &mut ignored_non_mcp,
-        &empty_policy,
-    );
+        shell_cmds: &mut ignored_cmds,
+        has_non_mcp_fs_target: false,
+        policy: &empty_policy,
+    };
+    collect_inner(args, 0, &mut sink);
 }

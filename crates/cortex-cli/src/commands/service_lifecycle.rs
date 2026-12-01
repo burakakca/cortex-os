@@ -156,7 +156,7 @@ pub fn probe_daemon_hello_mismatch(socket_path: &Path, workspace_dir: &Path) -> 
 }
 
 /// Attempt a graceful `0600` UDS `IpcRequest::Shutdown` before OS service stop (`DC-4`) so a
-/// running `cortex serve` daemon flushes WAL, `CXSNAP34` snapshot, and `events.jsonl` cleanly.
+/// running `cortex serve` daemon flushes WAL, `CXSNAP35` snapshot, and `events.jsonl` cleanly.
 pub fn try_graceful_uds_shutdown(
     socket_path: &Path,
     workspace_dir: Option<&Path>,

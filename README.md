@@ -78,7 +78,7 @@ flowchart TD
         DB1["cortex.sqlite (Migration v5 3.5.0-FINAL + shadow_rule_candidates + Atomic SUPERSEDES)"]
         DB2["cortex_code.sqlite (Per-Namespace scip_meta + Egress-Isolated SCIP + scip_symbols_fts)"]
         EVDB["events.sqlite (EventsStore + End-to-End BLAKE3 audit_ledger + JSONL Queue)"]
-        SNAP["snapshot.bin (CXSNAP34 Binary + Keyed BLAKE3 MAC + model_id)"]
+        SNAP["snapshot.bin (CXSNAP35 Binary + Keyed BLAKE3 MAC + model_id)"]
         RELAY["relay.sqlite (cortex relay serve HTTPS/0600 --token-file + E2EE sync)"]
     end
 
@@ -151,7 +151,7 @@ cortex ci-check --tier 1 --base HEAD~1 --head HEAD --json
 - **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** 5-harness (+ `gemini-legacy`) hook/MCP layouts, GitHub Actions `ci-check`, SCIP OS sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-13` matrix, and Troubleshooting & Recovery runbook.
 - **[Team & Multi-Discipline Governance](docs/team-and-multi-discipline-governance.md):** Enforcement vs. Personal Cognitive Planes, `policy.lock.json` v1.2 (`13` `PolicyControls` & `parent_controls_floor`), `_genesis/maintainers.toml` RBAC/vetoes, multi-sig ADRs, and all 6 annotated schemas.
 - **[Epistemic Acceptance Gates](docs/epistemic-acceptance-gates.md):** Trust hierarchy, `/dev/tty` PIN/SSHSIG quorum, language-agnostic `U-Gate v2` & `cortex_teach_rule` policy, and `cortex eval` benchmarks.
-- **[Architecture & Internal Mechanics](docs/architecture-and-internals.md):** Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` schemas, `RCU` (`CXSNAP34` + `IVF`), triple-target `multilingual-e5-small`, hybrid retrieval, `U-Gate v2` internals, `Cortex Relay` E2EE, and `RepoPathPolicy`.
+- **[Architecture & Internal Mechanics](docs/architecture-and-internals.md):** Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` schemas, `RCU` (`CXSNAP35` + `IVF`), triple-target `multilingual-e5-small`, hybrid retrieval, `U-Gate v2` internals, `Cortex Relay` E2EE, and `RepoPathPolicy`.
 - **[Security Hardening & Trust Boundaries](docs/security-hardening-and-trust-boundaries.md):** Threat model, `crates/cortex-sys` `#![forbid(unsafe_code)]`, universal 4-tier path SSOT (`23` filenames / `6` exact paths), layered peer ancestry, 6-harness boundaries, and bypass hardening.
 - **[4-Layer Versioning & Release Engineering](docs/versioning-and-release-architecture.md) · [Changelog](CHANGELOG.md):** Two-Axis SSOT (`Cargo.toml` SemVer vs. `CORTEX_SCHEMA_VERSION`), internal-crate `publish = false`, `build.rs` provenance, and `mise` release & anti-drift tasks.
 - **[Hands-On Antigravity (`agy`) Demo Lab](docs/antigravity-demo-reproduction-guide.md):** Reproducible 9-experiment microservice sandbox exercising MCP tools, hooks, scoped grants, `ci-check`, `critic`, `orchestrate`, and `upgrade`.

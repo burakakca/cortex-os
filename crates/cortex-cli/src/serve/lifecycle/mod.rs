@@ -265,7 +265,7 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
 }
 
 /// Run the `cortex serve` accept loop until `shutdown_flag` is set, then compact,
-/// write verified `CXSNAP34` `snapshot.bin`, and ingest `$CORTEX_HOME/queue/events.jsonl`.
+/// write verified `CXSNAP35` `snapshot.bin`, and ingest `$CORTEX_HOME/queue/events.jsonl`.
 pub async fn serve_with_listener(
     listener: UnixListener,
     state: Arc<DaemonState>,
