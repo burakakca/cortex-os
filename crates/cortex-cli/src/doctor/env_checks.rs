@@ -18,11 +18,17 @@ use std::os::unix::fs::{FileTypeExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-/// Locate an executable regular file named `bin_name` across `PATH`.
-pub fn find_binary_in_path(bin_name: &str) -> Option<PathBuf> {
-    let path_os = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_os) {
-        if dir.as_os_str().is_empty() {
+/// Locate an executable regular file named `bin_name` across absolute `PATH` segments only
+/// (skipping empty and relative segments such as `.` or `./...`).
+pub(crate) fn find_binary_in_absolute_path_var(
+    bin_name: &str,
+    path_os: &std::ffi::OsStr,
+) -> Option<PathBuf> {
+    if bin_name.is_empty() || bin_name.contains(['/', '\\', '\0']) {
+        return None;
+    }
+    for dir in std::env::split_paths(path_os) {
+        if dir.as_os_str().is_empty() || !dir.is_absolute() {
             continue;
         }
         let candidate = dir.join(bin_name);
@@ -34,6 +40,18 @@ pub fn find_binary_in_path(bin_name: &str) -> Option<PathBuf> {
         }
     }
     None
+}
+
+/// Locate an executable regular file named `bin_name` across absolute `PATH` segments only.
+pub fn find_binary_in_absolute_path(bin_name: &str) -> Option<PathBuf> {
+    let path_os = std::env::var_os("PATH")?;
+    find_binary_in_absolute_path_var(bin_name, &path_os)
+}
+
+/// Locate an executable regular file named `bin_name` across `PATH` (skipping empty and
+/// relative segments such as `.` or `./...`).
+pub fn find_binary_in_path(bin_name: &str) -> Option<PathBuf> {
+    find_binary_in_absolute_path(bin_name)
 }
 
 fn parse_git_major_minor(version_stdout: &str) -> Option<(u32, u32)> {
@@ -338,4 +356,44 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
     ));
 
     ast_grep_label
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::OsString;
+
+    #[test]
+    fn doc05_find_binary_in_absolute_path_skips_empty_and_relative_segments() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!(
+            "cx-env-path-{}-{}",
+            std::process::id(),
+            &nonce[..12]
+        ));
+        let abs_dir = root.join("abs-bin");
+        fs::create_dir_all(&abs_dir).expect("create abs dir");
+
+        let bin_name = "fake-scip-indexer";
+        let abs_bin = abs_dir.join(bin_name);
+        fs::write(&abs_bin, "#!/bin/sh\nexit 0\n").expect("write abs bin");
+        fs::set_permissions(&abs_bin, fs::Permissions::from_mode(0o644)).expect("chmod 0644");
+
+        // Non-executable file in absolute dir is ignored.
+        let path_nonexec = OsString::from(format!(":.:./node_modules/.bin:relative/dir:{}", abs_dir.display()));
+        assert_eq!(find_binary_in_absolute_path_var(bin_name, &path_nonexec), None);
+
+        // Relative-only PATH segments are strictly skipped.
+        let rel_only = OsString::from(":.:./node_modules/.bin:relative/dir");
+        assert_eq!(find_binary_in_absolute_path_var(bin_name, &rel_only), None);
+
+        // Executable regular file in absolute dir is discovered while skipping leading empty/relative entries.
+        fs::set_permissions(&abs_bin, fs::Permissions::from_mode(0o755)).expect("chmod 0755");
+        assert_eq!(
+            find_binary_in_absolute_path_var(bin_name, &path_nonexec),
+            Some(abs_bin)
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

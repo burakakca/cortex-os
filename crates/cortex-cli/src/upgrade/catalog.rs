@@ -1,5 +1,5 @@
 //! Canonical managed template catalog sourced directly from existing Cortex SSOT constants and
-//! harness renderers, plus embedded historical (`3.5.0`, `3.6.0`, `3.7.0`) template hashes and
+//! harness renderers, plus embedded historical (`3.5.0`..`3.10.1`) template hashes and
 //! explicit user-data boundary classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
@@ -26,6 +26,7 @@ pub use crate::upgrade::ci_workflow_template::CANONICAL_CORTEX_CI_YML;
 pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
+    HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -119,72 +120,31 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-/// Build the full historical template lookup table (`3.5.0`..`3.9.1`) including computed harness bases.
+const HISTORICAL_VERSION_TABLES: &[(&str, &[(&str, &str)])] = &[
+    ("3.10.1", HISTORICAL_V3101_HASHES),
+    ("3.10.0", HISTORICAL_V3100_HASHES),
+    ("3.9.1", HISTORICAL_V391_HASHES),
+    ("3.9.0", HISTORICAL_V390_HASHES),
+    ("3.8.1", HISTORICAL_V381_HASHES),
+    ("3.8.0", HISTORICAL_V380_HASHES),
+    ("3.7.1", HISTORICAL_V371_HASHES),
+    ("3.7.0", HISTORICAL_V370_HASHES),
+    ("3.6.0", HISTORICAL_V360_HASHES),
+    ("3.5.0", HISTORICAL_V350_HASHES),
+];
+
+/// Build the full historical template lookup table (`3.5.0`..`3.10.1`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_V391_HASHES
+    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_VERSION_TABLES
         .iter()
-        .map(|(rel_path, sha)| HistoricalTemplateRecord {
-            rel_path,
-            version: "3.9.1",
-            sha256: sha,
-            base_content: None,
+        .flat_map(|(version, table)| {
+            table.iter().map(move |(rel_path, sha)| HistoricalTemplateRecord {
+                rel_path,
+                version,
+                sha256: sha,
+                base_content: None,
+            })
         })
-        .chain(HISTORICAL_V390_HASHES.iter().map(|(rel_path, sha)| {
-            HistoricalTemplateRecord {
-                rel_path,
-                version: "3.9.0",
-                sha256: sha,
-                base_content: None,
-            }
-        }))
-        .chain(HISTORICAL_V381_HASHES.iter().map(|(rel_path, sha)| {
-            HistoricalTemplateRecord {
-                rel_path,
-                version: "3.8.1",
-                sha256: sha,
-                base_content: None,
-            }
-        }))
-        .chain(HISTORICAL_V380_HASHES.iter().map(|(rel_path, sha)| {
-            HistoricalTemplateRecord {
-                rel_path,
-                version: "3.8.0",
-                sha256: sha,
-                base_content: None,
-            }
-        }))
-        .chain(HISTORICAL_V371_HASHES.iter().map(|(rel_path, sha)| {
-            HistoricalTemplateRecord {
-                rel_path,
-                version: "3.7.1",
-                sha256: sha,
-                base_content: None,
-            }
-        }))
-        .chain(HISTORICAL_V370_HASHES.iter().map(|(rel_path, sha)| {
-            HistoricalTemplateRecord {
-                rel_path,
-                version: "3.7.0",
-                sha256: sha,
-                base_content: None,
-            }
-        }))
-        .chain(HISTORICAL_V360_HASHES.iter().map(|(rel_path, sha)| {
-            HistoricalTemplateRecord {
-                rel_path,
-                version: "3.6.0",
-                sha256: sha,
-                base_content: None,
-            }
-        }))
-        .chain(HISTORICAL_V350_HASHES.iter().map(|(rel_path, sha)| {
-            HistoricalTemplateRecord {
-                rel_path,
-                version: "3.5.0",
-                sha256: sha,
-                base_content: None,
-            }
-        }))
         .collect();
 
     // Attach rendered `3.5.0` base text for Antigravity hooks.json and add Claude/Gemini `3.5.0` bases.
@@ -240,49 +200,16 @@ pub fn match_historical_template(
             }
         }
     }
-    for (p, h) in HISTORICAL_V391_HASHES {
-        if *p == rel_path && *h == lower {
-            return Some(("3.9.1".to_string(), None));
-        }
-    }
-    for (p, h) in HISTORICAL_V390_HASHES {
-        if *p == rel_path && *h == lower {
-            return Some(("3.9.0".to_string(), None));
-        }
-    }
-    for (p, h) in HISTORICAL_V381_HASHES {
-        if *p == rel_path && *h == lower {
-            return Some(("3.8.1".to_string(), None));
-        }
-    }
-    for (p, h) in HISTORICAL_V380_HASHES {
-        if *p == rel_path && *h == lower {
-            return Some(("3.8.0".to_string(), None));
-        }
-    }
-    for (p, h) in HISTORICAL_V371_HASHES {
-        if *p == rel_path && *h == lower {
-            return Some(("3.7.1".to_string(), None));
-        }
-    }
-    for (p, h) in HISTORICAL_V370_HASHES {
-        if *p == rel_path && *h == lower {
-            return Some(("3.7.0".to_string(), None));
-        }
-    }
-    for (p, h) in HISTORICAL_V360_HASHES {
-        if *p == rel_path && *h == lower {
-            return Some(("3.6.0".to_string(), None));
-        }
-    }
-    for (p, h) in HISTORICAL_V350_HASHES {
-        if *p == rel_path && *h == lower {
-            let base = if *p == ".agents/plugins/cortex-os/hooks.json" {
-                Some(render_v350_antigravity_hooks_json())
-            } else {
-                None
-            };
-            return Some(("3.5.0".to_string(), base));
+    for (version, table) in HISTORICAL_VERSION_TABLES {
+        for (p, h) in *table {
+            if *p == rel_path && *h == lower {
+                let base = if *version == "3.5.0" && *p == ".agents/plugins/cortex-os/hooks.json" {
+                    Some(render_v350_antigravity_hooks_json())
+                } else {
+                    None
+                };
+                return Some(((*version).to_string(), base));
+            }
         }
     }
     if rel_path == ".claude/settings.json" {
@@ -1090,5 +1017,41 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn historical_v3100_and_v3101_templates_register_expected_records_and_match() {
+        let extra = BTreeMap::new();
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V3100_HASHES.len(), 8);
+        assert_eq!(HISTORICAL_V3101_HASHES.len(), 8);
+
+        for (ver, table) in [
+            ("3.10.0", HISTORICAL_V3100_HASHES),
+            ("3.10.1", HISTORICAL_V3101_HASHES),
+        ] {
+            for (rel, sha) in table {
+                assert!(
+                    records
+                        .iter()
+                        .any(|r| r.rel_path == *rel && r.version == ver && r.sha256 == *sha),
+                    "historical_template_records missing v{ver} {rel} ({sha})"
+                );
+                let matched = match_historical_template(rel, sha, &extra)
+                    .unwrap_or_else(|| panic!("match_historical_template missed v{ver} {rel}"));
+                if *rel == ".agents/plugins/cortex-os/plugin.json" {
+                    assert_eq!(matched.0, ver);
+                } else {
+                    assert!(matched.0 == "3.10.0" || matched.0 == "3.10.1");
+                }
+            }
+        }
+
+        // Current SKILL_CORTEX_ADR_MD must differ from its v3.10.0/v3.10.1 digest and document single-step --db sealing.
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_ADR_MD.as_bytes()),
+            "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda"
+        );
+        assert!(SKILL_CORTEX_ADR_MD.contains("cortex adr stamp --staged --db ~/.cortex/cortex.sqlite"));
     }
 }

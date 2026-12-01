@@ -1,6 +1,6 @@
-//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`, `3.8.1`, `3.9.0`, `3.9.1`)
-//! template SHA-256 tables for non-destructive `cortex upgrade` `SAFE_TEMPLATE_UPDATE`
-//! classification (`ADR-0001`).
+//! Embedded historical (`3.5.0`, `3.6.0`, `3.7.0`, `3.7.1`, `3.8.0`, `3.8.1`, `3.9.0`, `3.9.1`,
+//! `3.10.0`, `3.10.1`) template SHA-256 tables for non-destructive `cortex upgrade`
+//! `SAFE_TEMPLATE_UPDATE` classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
 
@@ -568,5 +568,91 @@ pub const HISTORICAL_V391_HASHES: &[(&str, &str)] = &[
     (
         ".github/workflows/cortex-ci.yml",
         "ef1f6d064ca5c3ceb811257d0d99ac308f50aa9110a16e3137c53c5ae95be148",
+    ),
+];
+
+/// Static SHA-256 table of verbatim `v3.10.0` shipped templates that changed under `ADR-0012`
+/// (SCIP sandbox profiles removing `.cortex/toolchains` in favor of ecosystem RO paths,
+/// `cortex-adr-and-decisions/SKILL.md` single-step `--db` seal guidance, and Antigravity
+/// `plugin.json` `"version": "3.10.0"`) so `v3.10.0 -> current` `cortex upgrade` / `DOC-10`
+/// classifies unmodified `v3.10.0` workspaces cleanly as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V3100_HASHES: &[(&str, &str)] = &[
+    // v3.10.0 SCIP OS sandbox profiles
+    (
+        "profiles/scip-macos-seatbelt.sb",
+        "d6f46102390ea3c41f7ea6b8c2fb8ccd46d79723b22d71671c0152a804fc79f8",
+    ),
+    (
+        "scripts/cortex-scip-linux-sandbox.sh",
+        "4c6ccae6ba3e1fb2c0b801dd4027a4e391693a30a56626ec33c406166c207534",
+    ),
+    // v3.10.0 `cortex-adr-and-decisions/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    // v3.10.0 Antigravity plugin manifest (`"version": "3.10.0"`)
+    (
+        ".agents/plugins/cortex-os/plugin.json",
+        "97013cbdfa72a6fb218ef283188b1b21d250ac2c6b1b3849185251e7c44f375a",
+    ),
+];
+
+/// Static SHA-256 table of verbatim `v3.10.1` shipped templates that changed under `ADR-0012`
+/// (SCIP sandbox profiles removing `.cortex/toolchains` in favor of ecosystem RO paths,
+/// `cortex-adr-and-decisions/SKILL.md` single-step `--db` seal guidance, and Antigravity
+/// `plugin.json` `"version": "3.10.1"`) so `v3.10.1 -> current` `cortex upgrade` / `DOC-10`
+/// classifies unmodified `v3.10.1` workspaces cleanly as `SAFE_TEMPLATE_UPDATE`.
+pub const HISTORICAL_V3101_HASHES: &[(&str, &str)] = &[
+    // v3.10.1 SCIP OS sandbox profiles
+    (
+        "profiles/scip-macos-seatbelt.sb",
+        "d6f46102390ea3c41f7ea6b8c2fb8ccd46d79723b22d71671c0152a804fc79f8",
+    ),
+    (
+        "scripts/cortex-scip-linux-sandbox.sh",
+        "4c6ccae6ba3e1fb2c0b801dd4027a4e391693a30a56626ec33c406166c207534",
+    ),
+    // v3.10.1 `cortex-adr-and-decisions/SKILL.md` across all 5 skill-bundle harnesses
+    (
+        ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    (
+        ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+        "6143057a17e269562a7be6544e430fd37c21fd917f350e76825a4b4c454bdeda",
+    ),
+    // v3.10.1 Antigravity plugin manifest (`"version": "3.10.1"`)
+    (
+        ".agents/plugins/cortex-os/plugin.json",
+        "1be35fcdb2458d45e466a01edca15e7615098da82d672fc67e5429796d64bd4c",
     ),
 ];

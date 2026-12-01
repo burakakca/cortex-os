@@ -94,22 +94,50 @@ fn singleflight_and_debounce_coalesce_concurrent_and_rapid_calls() {
 
 #[test]
 fn embedded_profiles_enforce_env_clear_harness_denies_and_symlink_output_guard() {
-    // macOS Seatbelt (#34): denies ~/.config/opencode, ~/.pi, and custom CORTEX_HOME
+    // macOS Seatbelt (#34, ADR-0012): denies ~/.config/opencode, ~/.pi, custom CORTEX_HOME,
+    // removes legacy .cortex/toolchains RO allow, and allows ecosystem indexer prefixes RO.
     assert!(EMBEDDED_MACOS_SEATBELT_PROFILE.contains("/.config/opencode"));
     assert!(EMBEDDED_MACOS_SEATBELT_PROFILE.contains("/.pi"));
     assert!(EMBEDDED_MACOS_SEATBELT_PROFILE.contains("(subpath (param \"CORTEX_HOME\"))"));
+    assert!(!EMBEDDED_MACOS_SEATBELT_PROFILE.contains("/.cortex/toolchains"));
     assert!(
-        EMBEDDED_MACOS_SEATBELT_PROFILE
+        !EMBEDDED_MACOS_SEATBELT_PROFILE
             .contains("(subpath (string-append (param \"CORTEX_HOME\") \"/toolchains\"))")
     );
+    for prefix in [
+        "/go/bin",
+        "/Library/pnpm",
+        "/.npm-global",
+        "/.local/bin",
+        "/.local/share/pipx",
+        "/.volta",
+        "/.fnm",
+    ] {
+        assert!(
+            EMBEDDED_MACOS_SEATBELT_PROFILE
+                .contains(&format!("(subpath (string-append (param \"HOME\") \"{prefix}\"))")),
+            "macOS Seatbelt profile missing ecosystem RO prefix `{prefix}`"
+        );
+    }
 
-    // Linux bwrap (#34 & #70): --clearenv, custom CORTEX_HOME/opencode/pi masks, non-deref cp -P guard
+    // Linux bwrap (#34, #70, ADR-0012): --clearenv, custom CORTEX_HOME/opencode/pi masks,
+    // non-deref cp -P guard, no legacy .cortex/toolchains, GOCACHE + /opt/cortex-* mounts.
     assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--clearenv"));
     assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("${CORTEX_HOME:-}"));
     assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("${HOME}/.config/opencode"));
     assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("${HOME}/.pi"));
     assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("if [ -L \"${OUT_DIR}/index.scip\" ]"));
     assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("cp -P \"${OUT_DIR}/index.scip\" \"${SCIP_OUT_ABS}\""));
+    assert!(!EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("/.cortex/toolchains"));
+    assert!(!EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("/opt/cortex-toolchains"));
+    assert!(!EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("TOOLCHAINS_RO"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("/opt/cortex-go-bin"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("/opt/cortex-local-bin"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("/opt/cortex-gomodcache"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--setenv GOCACHE /tmp/go-build"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("--setenv GOMODCACHE /opt/cortex-gomodcache"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("/usr/local/go/bin"));
+    assert!(EMBEDDED_LINUX_SANDBOX_SCRIPT.contains("CORTEX_SCIP_IMAGE"));
 }
 
 #[test]
@@ -279,7 +307,7 @@ fn embedded_macos_seatbelt_uses_deny_default_blocks_dev_tty_and_secrets() {
         );
     }
 
-    // Positive checks: secret/credential/history/workspace denies & safe toolchain/SCIP re-opens.
+    // Positive checks: secret/credential/history/workspace denies & safe ecosystem/SCIP re-opens.
     for required in [
         "/.cargo/credentials.toml",
         "/.cargo/credentials",
@@ -293,13 +321,18 @@ fn embedded_macos_seatbelt_uses_deny_default_blocks_dev_tty_and_secrets() {
         "(subpath (param \"SCIP_WORKTREE_DIR\"))",
         "(subpath (param \"SCIP_TARGET_DIR\"))",
         "(subpath (param \"SCIP_TMP_DIR\"))",
-        "(subpath (string-append (param \"CORTEX_HOME\") \"/toolchains\"))",
+        "(subpath (string-append (param \"HOME\") \"/go/bin\"))",
+        "(subpath (string-append (param \"HOME\") \"/.local/bin\"))",
     ] {
         assert!(
             EMBEDDED_MACOS_SEATBELT_PROFILE.contains(required),
             "Seatbelt profile missing required rule `{required}`"
         );
     }
+    assert!(
+        !EMBEDDED_MACOS_SEATBELT_PROFILE.contains("/toolchains"),
+        "Seatbelt profile must not reopen legacy /toolchains directories"
+    );
 }
 
 #[test]
@@ -435,6 +468,299 @@ fn embedded_linux_bwrap_h4_drops_root_ro_bind_enables_new_session_and_disambigua
 }
 
 #[test]
+fn project_marker_kind_indexer_binary_and_install_hints_roundtrip() {
+    let cases = [
+        (
+            ProjectMarkerKind::Cargo,
+            "rust-analyzer",
+            "rustup component add rust-analyzer",
+        ),
+        (
+            ProjectMarkerKind::TypeScript,
+            "scip-typescript",
+            "npm install -g @sourcegraph/scip-typescript",
+        ),
+        (
+            ProjectMarkerKind::Python,
+            "scip-python",
+            "pipx install scip-python",
+        ),
+        (
+            ProjectMarkerKind::Go,
+            "scip-go",
+            "go install github.com/sourcegraph/scip-go/cmd/scip-go@latest",
+        ),
+    ];
+    for (kind, bin, hint) in cases {
+        assert_eq!(kind.indexer_binary(), bin);
+        assert_eq!(kind.ecosystem_install_hint(), hint);
+        assert_eq!(ProjectMarkerKind::from_indexer_binary(bin), Some(kind));
+    }
+    assert_eq!(ProjectMarkerKind::from_indexer_binary("multilingual-e5-small"), None);
+    assert_eq!(ProjectMarkerKind::from_indexer_binary(""), None);
+}
+
+#[test]
+fn sanitize_macos_sandbox_path_strips_relative_empty_and_workspace_segments() {
+    let root = temp_test_dir("sanitize-path");
+    let ws = root.join("ws");
+    let ws_bin = ws.join("node_modules/.bin");
+    let wt = root.join("wt");
+    let wt_bin = wt.join("bin");
+    let sibling = root.join("ws-sibling");
+    let symlink_to_ws = root.join("sneaky-link");
+    fs::create_dir_all(&ws_bin).unwrap();
+    fs::create_dir_all(&wt_bin).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    symlink(&ws_bin, &symlink_to_ws).unwrap();
+
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_wt = fs::canonicalize(&wt).unwrap();
+    let ws_nonexistent = ws.join("future/bin");
+
+    let raw = [
+        "",
+        ".",
+        "./node_modules/.bin",
+        "relative/bin",
+        "/usr/bin/../sbin",
+        &ws.to_string_lossy(),
+        &ws_bin.to_string_lossy(),
+        &ws_nonexistent.to_string_lossy(),
+        &wt.to_string_lossy(),
+        &wt_bin.to_string_lossy(),
+        &symlink_to_ws.to_string_lossy(),
+        "/usr/bin",
+        "/opt/homebrew/bin",
+        &sibling.to_string_lossy(),
+        "",
+    ]
+    .join(":");
+
+    let sanitized = exec::sanitize_macos_sandbox_path(&raw, &canon_ws, &canon_wt);
+    assert_eq!(
+        sanitized,
+        format!("/usr/bin:/opt/homebrew/bin:{}", sibling.display())
+    );
+
+    let all_bad = exec::sanitize_macos_sandbox_path(
+        ".::./node_modules/.bin:relative",
+        &canon_ws,
+        &canon_wt,
+    );
+    assert!(all_bad.is_empty(), "expected empty sanitized path, got `{all_bad}`");
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn attach_missing_indexer_hint_fires_only_for_default_exit_127() {
+    let root = temp_test_dir("exit127-hint");
+    let fake_home = root.join("home");
+    let cortex_home = fake_home.join(".cortex");
+    let cases = [
+        ("rust", "Cargo.toml", ProjectMarkerKind::Cargo),
+        ("ts", "tsconfig.json", ProjectMarkerKind::TypeScript),
+        ("py", "pyproject.toml", ProjectMarkerKind::Python),
+        ("go", "go.mod", ProjectMarkerKind::Go),
+    ];
+
+    for (tag, manifest, expected) in cases {
+        let ws = root.join(tag);
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join(manifest), "").unwrap();
+        let dirs = CanonicalScipDirs::prepare(&ws, &cortex_home, &fake_home).unwrap();
+        let params = SandboxExecParams {
+            dirs: dirs.clone(),
+            seatbelt_profile_path: root.join("sb.sb"),
+            linux_sandbox_script_path: root.join("lx.sh"),
+            custom_cmd: None,
+            offline: true,
+            ci_ephemeral: false,
+            ci_env_is_true: false,
+            timeout: Duration::from_secs(5),
+        };
+
+        let out_127 = exec::attach_missing_indexer_hint(
+            SandboxExecOutcome {
+                exit_code: 127,
+                canonical_error: None,
+                stdout: String::new(),
+                stderr: format!("/bin/sh: {}: command not found", expected.indexer_binary()),
+                node_options: String::new(),
+                scip_output_path: dirs.scip_output_path.clone(),
+            },
+            &params,
+        );
+        let expected_hint = format!(
+            "\nHint: install {} via: {}",
+            expected.indexer_binary(),
+            expected.ecosystem_install_hint()
+        );
+        assert!(
+            out_127.stderr.ends_with(&expected_hint),
+            "expected `{expected_hint}` in stderr=`{}`",
+            out_127.stderr
+        );
+
+        // Non-127 exit (even with "not found" in stderr) MUST NOT attach hint!
+        let out_1 = exec::attach_missing_indexer_hint(
+            SandboxExecOutcome {
+                exit_code: 1,
+                canonical_error: None,
+                stdout: String::new(),
+                stderr: "error: module not found".to_string(),
+                node_options: String::new(),
+                scip_output_path: dirs.scip_output_path.clone(),
+            },
+            &params,
+        );
+        assert_eq!(out_1.stderr, "error: module not found");
+
+        // Custom command exit 127 MUST NOT attach default ecosystem hint!
+        let mut custom_params = params.clone();
+        custom_params.custom_cmd = Some("custom-missing-tool".to_string());
+        let out_custom = exec::attach_missing_indexer_hint(
+            SandboxExecOutcome {
+                exit_code: 127,
+                canonical_error: None,
+                stdout: String::new(),
+                stderr: "/bin/sh: custom-missing-tool: command not found".to_string(),
+                node_options: String::new(),
+                scip_output_path: dirs.scip_output_path.clone(),
+            },
+            &custom_params,
+        );
+        assert!(!out_custom.stderr.contains("Hint: install "));
+        dirs.cleanup_ephemeral_tmp();
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn embedded_linux_bwrap_mounts_non_symlink_ecosystem_dirs_after_tmpfs_home_and_sets_gocache() {
+    let root = temp_test_dir("linux-ecosystem-mounts");
+    let fake_bin = root.join("bin");
+    let fake_home = root.join("home");
+    let ws = root.join("ws");
+    let scip_out = root.join("out/index.scip");
+    let log_file = root.join("bwrap-argv.log");
+    fs::create_dir_all(&fake_bin).unwrap();
+    fs::create_dir_all(fake_home.join("go/bin")).unwrap();
+    fs::create_dir_all(fake_home.join("go/pkg")).unwrap();
+    fs::create_dir_all(fake_home.join(".local/bin")).unwrap();
+    fs::create_dir_all(fake_home.join(".cortex/toolchains")).unwrap();
+    fs::create_dir_all(fake_home.join(".ssh")).unwrap();
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("go.mod"), "module example.com/demo\n").unwrap();
+
+    let script_path = root.join("cortex-scip-linux-sandbox.sh");
+    fs::write(&script_path, EMBEDDED_LINUX_SANDBOX_SCRIPT).unwrap();
+    fs::set_permissions(&script_path, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let stub_bwrap = fake_bin.join("bwrap");
+    let stub_body = format!(
+        "#!/bin/sh\nprintf '%s\\n' \"$@\" >> '{}'\nout_dir=''\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = '--bind' ] && [ \"$3\" = '/out' ]; then\n    out_dir=\"$2\"\n  fi\n  shift\ndone\nif [ -n \"$out_dir\" ]; then\n  printf 'OK_SCIP' > \"$out_dir/index.scip\"\nfi\nexit 0\n",
+        log_file.display()
+    );
+    fs::write(&stub_bwrap, stub_body).unwrap();
+    fs::set_permissions(&stub_bwrap, fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!("{}:/usr/bin:/bin", fake_bin.display());
+    let out = std::process::Command::new("/bin/bash")
+        .arg(&script_path)
+        .arg("--worktree")
+        .arg(&ws)
+        .arg("--scip-out")
+        .arg(&scip_out)
+        .arg("--cmd")
+        .arg("true")
+        .env("HOME", &fake_home)
+        .env("CORTEX_HOME", fake_home.join(".cortex"))
+        .env("PATH", &path_env)
+        .output()
+        .expect("run linux sandbox script with ecosystem dirs");
+    assert!(
+        out.status.success(),
+        "stderr={}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    let argv: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    let tmpfs_home_idx = argv
+        .windows(2)
+        .rposition(|w| w[0] == "--tmpfs" && w[1] == "/home")
+        .expect("--tmpfs /home must be present");
+    for target in ["/opt/cortex-go-bin", "/opt/cortex-local-bin", "/opt/cortex-gomodcache"] {
+        let idx = argv
+            .iter()
+            .position(|a| a == target)
+            .unwrap_or_else(|| panic!("missing {target} mount in {argv:?}"));
+        assert!(
+            idx > tmpfs_home_idx,
+            "{target} mount ({idx}) must appear after --tmpfs /home ({tmpfs_home_idx})"
+        );
+    }
+    assert!(
+        argv.windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == "GOCACHE" && w[2] == "/tmp/go-build"),
+        "missing GOCACHE=/tmp/go-build: {argv:?}"
+    );
+    assert!(
+        argv.windows(3)
+            .any(|w| w[0] == "--setenv" && w[1] == "GOMODCACHE" && w[2] == "/opt/cortex-gomodcache"),
+        "missing GOMODCACHE=/opt/cortex-gomodcache: {argv:?}"
+    );
+    let path_val = argv
+        .windows(3)
+        .find(|w| w[0] == "--setenv" && w[1] == "PATH")
+        .map(|w| w[2].as_str())
+        .expect("missing --setenv PATH");
+    assert!(path_val.contains("/opt/cortex-go-bin"), "PATH={path_val}");
+    assert!(path_val.contains("/opt/cortex-local-bin"), "PATH={path_val}");
+    assert!(
+        !argv.iter().any(|a| a.contains("cortex-toolchains")),
+        "legacy /opt/cortex-toolchains must not appear: {argv:?}"
+    );
+
+    // Replace $HOME/go/bin with a symlink -> MUST be skipped by `[ ! -L ... ]`!
+    fs::remove_dir_all(fake_home.join("go/bin")).unwrap();
+    symlink(fake_home.join(".ssh"), fake_home.join("go/bin")).unwrap();
+    let _ = fs::remove_file(&log_file);
+
+    let sym_out = std::process::Command::new("/bin/bash")
+        .arg(&script_path)
+        .arg("--worktree")
+        .arg(&ws)
+        .arg("--scip-out")
+        .arg(&scip_out)
+        .arg("--cmd")
+        .arg("true")
+        .env("HOME", &fake_home)
+        .env("CORTEX_HOME", fake_home.join(".cortex"))
+        .env("PATH", &path_env)
+        .output()
+        .expect("run linux sandbox script with symlinked go/bin");
+    assert!(sym_out.status.success());
+    let sym_argv: Vec<String> = fs::read_to_string(&log_file)
+        .unwrap()
+        .lines()
+        .map(ToOwned::to_owned)
+        .collect();
+    assert!(
+        !sym_argv.iter().any(|a| a.contains("/opt/cortex-go-bin")),
+        "symlinked $HOME/go/bin must never be mounted: {sym_argv:?}"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
 fn repo_on_disk_linux_sandbox_script_matches_embedded_constant() {
     let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -460,4 +786,187 @@ fn repo_on_disk_macos_seatbelt_profile_matches_embedded_constant() {
         on_disk, EMBEDDED_MACOS_SEATBELT_PROFILE,
         "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE (apply Patch 2 in target/plan/tier1-operator-patches.md)"
     );
+}
+
+#[test]
+fn copy_vendor_dir_nofollow_preserves_internal_symlinks_and_blocks_all_escapes() {
+    let root = temp_test_dir("vendor-nofollow-symlinks");
+    let outside_dir = root.join("outside_victim");
+    let outside_secret = outside_dir.join("secret.txt");
+    fs::create_dir_all(&outside_dir).unwrap();
+    fs::write(&outside_secret, "TOP_SECRET_OUTSIDE\n").unwrap();
+
+    let src_nm = root.join("ws/node_modules");
+    let wt = root.join("wt");
+    let dst_nm = wt.join("node_modules");
+    fs::create_dir_all(src_nm.join("pkg")).unwrap();
+    fs::write(src_nm.join("pkg/index.js"), "module.exports = 1;\n").unwrap();
+    fs::create_dir_all(src_nm.join(".bin")).unwrap();
+    fs::create_dir_all(src_nm.join(".pnpm/pkg@1.0.0/node_modules/pkg")).unwrap();
+    fs::write(
+        src_nm.join(".pnpm/pkg@1.0.0/node_modules/pkg/entry.js"),
+        "export const ok = true;\n",
+    )
+    .unwrap();
+    fs::create_dir_all(src_nm.join("sub")).unwrap();
+    fs::create_dir_all(&wt).unwrap();
+
+    // 1. Valid internal relative symlinks (file, chained alias, and pnpm-style directory symlink).
+    symlink(std::path::Path::new("../pkg/index.js"), src_nm.join(".bin/ok-cli")).unwrap();
+    symlink(std::path::Path::new("ok-cli"), src_nm.join(".bin/ok-alias")).unwrap();
+    symlink(
+        std::path::Path::new(".pnpm/pkg@1.0.0/node_modules/pkg"),
+        src_nm.join("pnpm-pkg"),
+    )
+    .unwrap();
+
+    // 2. Escaping relative symlinks.
+    symlink(
+        std::path::Path::new("../../outside_victim/secret.txt"),
+        src_nm.join("evil_rel"),
+    )
+    .unwrap();
+    symlink(
+        std::path::Path::new("../../../../../outside_victim"),
+        src_nm.join("evil_rel_deep"),
+    )
+    .unwrap();
+
+    // 3. Escaping absolute symlinks (`/etc/hosts`, temp file outside, temp dir outside).
+    symlink(std::path::Path::new("/etc/hosts"), src_nm.join("evil_abs_hosts")).unwrap();
+    symlink(&outside_secret, src_nm.join("evil_abs_file")).unwrap();
+    symlink(&outside_dir, src_nm.join("evil_abs_dir")).unwrap();
+
+    // 4. Symlink chain escapes (direct chain + multi-hop `..` climb passing per-link lexical check).
+    symlink(std::path::Path::new("chain_b"), src_nm.join("chain_a")).unwrap();
+    symlink(
+        std::path::Path::new("../../../outside_victim/secret.txt"),
+        src_nm.join("chain_b"),
+    )
+    .unwrap();
+    symlink(std::path::Path::new(".."), src_nm.join("sub/hop1")).unwrap();
+    symlink(std::path::Path::new("hop1/.."), src_nm.join("sub/hop2")).unwrap();
+    symlink(std::path::Path::new("hop2/.."), src_nm.join("sub/hop3")).unwrap();
+    symlink(
+        std::path::Path::new("hop3/outside_victim/secret.txt"),
+        src_nm.join("sub/hop_escape"),
+    )
+    .unwrap();
+
+    // 5. Directory symlink escape + file symlink traversing through it.
+    symlink(
+        std::path::Path::new("../../outside_victim"),
+        src_nm.join("dir_escape"),
+    )
+    .unwrap();
+    symlink(
+        std::path::Path::new("dir_escape/secret.txt"),
+        src_nm.join("via_dir_escape"),
+    )
+    .unwrap();
+
+    // 6. Dangling symlinks, symlink loop, and bounce-out-and-back-in symlink.
+    symlink(
+        std::path::Path::new("./does-not-exist.js"),
+        src_nm.join("dangling_internal"),
+    )
+    .unwrap();
+    symlink(
+        std::path::Path::new("../../../../does-not-exist"),
+        src_nm.join("dangling_escape"),
+    )
+    .unwrap();
+    symlink(std::path::Path::new("loop_b"), src_nm.join("loop_a")).unwrap();
+    symlink(std::path::Path::new("loop_a"), src_nm.join("loop_b")).unwrap();
+    symlink(
+        std::path::Path::new("../../wt/node_modules/pkg/index.js"),
+        src_nm.join("bounce_escape"),
+    )
+    .unwrap();
+
+    // Pre-plant a malicious symlink at `dst_nm -> outside_dir` to verify non-dereference replacement!
+    symlink(&outside_dir, &dst_nm).unwrap();
+
+    // Directly exercise the Linux / non-clone fallback copy function even when running on macOS.
+    worktree::copy_vendor_dir_nofollow(&src_nm, &dst_nm, &wt)
+        .expect("copy_vendor_dir_nofollow must succeed");
+
+    // Pre-existing dst symlink must be replaced with a real directory; outside_dir untouched!
+    let dst_meta = fs::symlink_metadata(&dst_nm).unwrap();
+    assert!(!dst_meta.file_type().is_symlink() && dst_meta.file_type().is_dir());
+    assert!(!outside_dir.join("pkg").exists());
+    assert_eq!(
+        fs::read_to_string(&outside_secret).unwrap(),
+        "TOP_SECRET_OUTSIDE\n"
+    );
+
+    // Valid internal relative symlinks MUST be preserved as symlinks and resolve cleanly.
+    let ok_cli = dst_nm.join(".bin/ok-cli");
+    assert!(
+        fs::symlink_metadata(&ok_cli)
+            .expect("ok-cli preserved")
+            .file_type()
+            .is_symlink(),
+        "internal relative symlink .bin/ok-cli must remain a symlink"
+    );
+    assert_eq!(
+        fs::read_link(&ok_cli).unwrap(),
+        std::path::Path::new("../pkg/index.js")
+    );
+    assert_eq!(fs::read_to_string(&ok_cli).unwrap(), "module.exports = 1;\n");
+
+    let ok_alias = dst_nm.join(".bin/ok-alias");
+    assert!(
+        fs::symlink_metadata(&ok_alias)
+            .expect("ok-alias preserved")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_to_string(&ok_alias).unwrap(), "module.exports = 1;\n");
+
+    let pnpm_pkg = dst_nm.join("pnpm-pkg");
+    assert!(
+        fs::symlink_metadata(&pnpm_pkg)
+            .expect("pnpm-pkg preserved")
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(pnpm_pkg.join("entry.js")).unwrap(),
+        "export const ok = true;\n"
+    );
+
+    // ALL escaping, chained-escaping, directory-escaping, dangling, loop, and bounce symlinks MUST be absent!
+    for blocked in [
+        "evil_rel",
+        "evil_rel_deep",
+        "evil_abs_hosts",
+        "evil_abs_file",
+        "evil_abs_dir",
+        "chain_a",
+        "chain_b",
+        "sub/hop3",
+        "sub/hop_escape",
+        "dir_escape",
+        "via_dir_escape",
+        "dangling_internal",
+        "dangling_escape",
+        "loop_a",
+        "loop_b",
+        "bounce_escape",
+    ] {
+        assert!(
+            fs::symlink_metadata(dst_nm.join(blocked)).is_err(),
+            "unsafe symlink '{blocked}' MUST be blocked/removed in fallback vendor copy"
+        );
+    }
+
+    // Passing a symlink as `src` to `copy_vendor_dir_nofollow` MUST fail closed with PermissionDenied!
+    let sym_src = root.join("ws/sym_nm");
+    symlink(&outside_dir, &sym_src).unwrap();
+    let err = worktree::copy_vendor_dir_nofollow(&sym_src, &dst_nm, &wt)
+        .expect_err("symlink vendor source must fail closed");
+    assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+
+    let _ = fs::remove_dir_all(&root);
 }

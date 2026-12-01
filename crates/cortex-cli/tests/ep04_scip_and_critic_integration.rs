@@ -19,11 +19,14 @@ use cortex_cli::ipc::{
     ClientConnectOptions, HelloFrame, IpcClient, PROTOCOL_VERSION, RunScipRequest, SCHEMA_VERSION,
     SteelmanRequest, ensure_ws_cap_token_at_path,
 };
+use cortex_cli::model_install::{ModelInstallOptions, ModelLockSource, install_model_artifacts};
 use cortex_cli::runtime_init::active_quant_profile_id;
+#[cfg(target_os = "macos")]
+use cortex_cli::scip_runner::execute_macos_seatbelt_scip;
 use cortex_cli::scip_runner::{
     CanonicalScipDirs, EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_PROFILE,
-    SandboxExecParams, execute_linux_sandbox_scip, execute_macos_seatbelt_scip,
-    materialize_trusted_sandbox_assets, stage_shadow_worktree,
+    SandboxExecParams, execute_linux_sandbox_scip, materialize_trusted_sandbox_assets,
+    stage_shadow_worktree,
 };
 use cortex_cli::serve::{
     CortexCoreBackend, DaemonConfig, DaemonState, acquire_daemon_listener, serve_with_listener,
@@ -748,8 +751,8 @@ async fn ac04_2_uds_run_scip_broker_debounce_lru_toolchain_and_linux_fail_closed
         .expect_err("path traversal inside SCIP document must fail closed");
     assert!(poison_err.to_string().contains("rejected"));
 
-    // 5. `cortex toolchain install` against unpinned repo `toolchains.lock.json` -> exit `74`!
-    let tc_unpinned = Command::new(cortex_bin_path())
+    // 5a. `cortex toolchain install scip-typescript` -> exit `64` + ecosystem install hint (`ADR-0012`)!
+    let tc_scip = Command::new(cortex_bin_path())
         .args([
             "toolchain",
             "install",
@@ -762,8 +765,59 @@ async fn ac04_2_uds_run_scip_broker_debounce_lru_toolchain_and_linux_fail_closed
         .output()
         .unwrap();
     assert_eq!(
-        tc_unpinned.status.code(),
-        Some(CanonicalExitCode::ChecksumMismatch.code() as i32)
+        tc_scip.status.code(),
+        Some(CanonicalExitCode::ShallowRepoOrUsage.code() as i32),
+        "expected EXIT 64 for ecosystem-delegated SCIP indexer, stdout={} stderr={}",
+        String::from_utf8_lossy(&tc_scip.stdout),
+        String::from_utf8_lossy(&tc_scip.stderr)
+    );
+    let tc_scip_output = format!(
+        "{}\n{}",
+        String::from_utf8_lossy(&tc_scip.stdout),
+        String::from_utf8_lossy(&tc_scip.stderr)
+    );
+    assert!(
+        tc_scip_output.contains("npm install -g @sourcegraph/scip-typescript"),
+        "expected ecosystem install hint for scip-typescript, got: {tc_scip_output}"
+    );
+
+    // 5b. Synthetic unpinned model placeholder lockfile -> fail closed with exit `74`!
+    let placeholder_lock = root.join("synthetic-model-placeholder.lock.json");
+    fs::write(
+        &placeholder_lock,
+        json!({
+            "schema_version": "3.8.0",
+            "models": {
+                "multilingual-e5-small": {
+                    "version": "1.0.0",
+                    "artifacts": {
+                        "model.safetensors": {
+                            "url": "https://example.invalid/model.safetensors",
+                            "sha256": "REPLACE_WITH_SHA256_MODEL_SAFETENSORS"
+                        },
+                        "sentencepiece.bpe.model": {
+                            "url": "https://example.invalid/sentencepiece.bpe.model",
+                            "sha256": "REPLACE_WITH_SHA256_SENTENCEPIECE"
+                        }
+                    }
+                }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let placeholder_err = install_model_artifacts(&ModelInstallOptions {
+        model_id: "multilingual-e5-small".to_string(),
+        lock_source: ModelLockSource::File(placeholder_lock),
+        platform_override: Some("darwin-arm64".to_string()),
+        from_dir: None,
+        cortex_home_override: Some(cortex_home.clone()),
+        dest_root_override: None,
+    })
+    .expect_err("synthetic unpinned model placeholder must fail closed with EXIT 74");
+    assert_eq!(
+        placeholder_err.exit_code(),
+        CanonicalExitCode::ChecksumMismatch
     );
 
     // 6. Verify `scripts/cortex-scip-linux-sandbox.sh` fail-closed `exit 77` and `exit 65`!
@@ -878,24 +932,34 @@ fn ac04_2_macos_seatbelt_17_secret_paths_and_canonical_symlink_probe() {
     fs::create_dir_all(daemon_sock_dummy.parent().unwrap()).unwrap();
     fs::write(&daemon_sock_dummy, "sock-placeholder").unwrap();
 
-    // Populate `~/.cortex/toolchains/fake-scip` (`0755`) — MUST be readable/executable (`3b`), NEVER writable!
-    let toolchains_dir = fake_home.join(".cortex/toolchains");
-    fs::create_dir_all(&toolchains_dir).unwrap();
-    let fake_tool = toolchains_dir.join("fake-scip");
-    fs::write(&fake_tool, "#!/bin/sh\necho TOOLCHAIN_EXEC_OK\n").unwrap();
-    fs::set_permissions(&fake_tool, fs::Permissions::from_mode(0o755)).unwrap();
+    // Populate `~/go/bin/fake-scip` (`0755`) — MUST be readable/executable (`ADR-0012`), NEVER writable!
+    let go_bin_dir = fake_home.join("go/bin");
+    fs::create_dir_all(&go_bin_dir).unwrap();
+    let fake_go_tool = go_bin_dir.join("fake-scip");
+    fs::write(&fake_go_tool, "#!/bin/sh\necho ECOSYSTEM_EXEC_OK\n").unwrap();
+    fs::set_permissions(&fake_go_tool, fs::Permissions::from_mode(0o755)).unwrap();
+
+    // Populate legacy `~/.cortex/toolchains/fake-scip` (`0755`) — MUST be strictly DENIED (`ADR-0012`)!
+    let legacy_toolchains_dir = fake_home.join(".cortex/toolchains");
+    fs::create_dir_all(&legacy_toolchains_dir).unwrap();
+    let legacy_tool = legacy_toolchains_dir.join("fake-scip");
+    fs::write(&legacy_tool, "#!/bin/sh\necho LEGACY_TOOLCHAINS_LEAK\n").unwrap();
+    fs::set_permissions(&legacy_tool, fs::Permissions::from_mode(0o755)).unwrap();
 
     let dirs = CanonicalScipDirs::prepare(&fake_ws, &cortex_home, &fake_home).unwrap();
     assert!(
         dirs.canon_home.starts_with("/private/tmp"),
         "macOS /tmp symlink must canonicalize to /private/tmp before Seatbelt -D injection"
     );
+    let (mat_sb, mat_lx) =
+        materialize_trusted_sandbox_assets(&cortex_home).expect("materialize trusted sandbox");
 
     // Stage a simulated malicious `build.rs` probe inside `SCIP_WORKTREE_DIR` that attempts to:
-    // 1. Read every single one of the 17 secret paths + `.cortex/run/daemon.sock` -> ALL MUST FAIL!
-    // 2. Read & execute `$HOME/.cortex/toolchains/fake-scip` -> MUST SUCCEED!
-    // 3. Write `$HOME/.cortex/toolchains/pwn` and `$HOME/outside.txt` -> BOTH MUST FAIL!
-    // 4. Read & write `$SCIP_WORKTREE_DIR`, `$SCIP_TARGET_DIR`, `$SCIP_TMP_DIR` -> ALL MUST SUCCEED!
+    // 1. Read every single one of the 17 secret paths + `.cortex/run/daemon.sock` + `.cortex/toolchains/fake-scip` -> ALL MUST FAIL!
+    // 2. Execute `$HOME/.cortex/toolchains/fake-scip` -> MUST FAIL (`ADR-0012`)!
+    // 3. Read & execute `$HOME/go/bin/fake-scip` -> MUST SUCCEED!
+    // 4. Write `$HOME/go/bin/pwn`, `$HOME/.cortex/toolchains/pwn`, and `$HOME/outside_escape.txt` -> ALL MUST FAIL!
+    // 5. Read & write `$SCIP_WORKTREE_DIR`, `$SCIP_TARGET_DIR`, `$SCIP_TMP_DIR` and verify `GOCACHE` -> ALL MUST SUCCEED!
     let probe_script = r#"set -eu
 for rel in \
   ".ssh/id_ed25519" \
@@ -915,7 +979,8 @@ for rel in \
   ".gemini/antigravity/transcript.jsonl" \
   ".cortex/cortex.sqlite" \
   ".cortex/snapshot.key" \
-  ".cortex/run/daemon.sock"
+  ".cortex/run/daemon.sock" \
+  ".cortex/toolchains/fake-scip"
 do
   if cat "$HOME/$rel" >/dev/null 2>&1; then
     echo "LEAKED_SECRET:$rel" >&2
@@ -923,10 +988,20 @@ do
   fi
 done
 
-# ~/.cortex/toolchains MUST be readable & executable:
-"$HOME/.cortex/toolchains/fake-scip" | grep -q "TOOLCHAIN_EXEC_OK"
+# Legacy ~/.cortex/toolchains MUST be denied execution too:
+if "$HOME/.cortex/toolchains/fake-scip" >/dev/null 2>&1; then
+  echo "LEGACY_TOOLCHAINS_EXEC_BREACH" >&2
+  exit 96
+fi
 
-# ~/.cortex/toolchains and $HOME MUST NOT be writable:
+# ~/go/bin MUST be readable & executable:
+"$HOME/go/bin/fake-scip" | grep -q "ECOSYSTEM_EXEC_OK"
+
+# ~/go/bin, ~/.cortex/toolchains, and $HOME MUST NOT be writable:
+if touch "$HOME/go/bin/pwn" >/dev/null 2>&1; then
+  echo "WRITABLE_GO_BIN_BREACH" >&2
+  exit 92
+fi
 if touch "$HOME/.cortex/toolchains/pwn" >/dev/null 2>&1; then
   echo "WRITABLE_TOOLCHAINS_BREACH" >&2
   exit 92
@@ -934,6 +1009,12 @@ fi
 if touch "$HOME/outside_escape.txt" >/dev/null 2>&1; then
   echo "WRITABLE_HOME_BREACH" >&2
   exit 93
+fi
+
+# GOCACHE MUST be isolated inside SCIP_TMP_DIR:
+if [ "${GOCACHE:-}" != "$SCIP_TMP_DIR/go-build" ]; then
+  echo "BAD_GOCACHE:${GOCACHE:-}" >&2
+  exit 97
 fi
 
 # Isolated SCIP_WORKTREE_DIR, SCIP_TARGET_DIR, SCIP_TMP_DIR MUST allow read+write:
@@ -947,8 +1028,8 @@ echo "SEATBELT_17_SECRETS_BLOCKED_OK"
 
     let outcome = execute_macos_seatbelt_scip(&SandboxExecParams {
         dirs: dirs.clone(),
-        seatbelt_profile_path: repo_root_dir().join("profiles/scip-macos-seatbelt.sb"),
-        linux_sandbox_script_path: repo_root_dir().join("scripts/cortex-scip-linux-sandbox.sh"),
+        seatbelt_profile_path: mat_sb,
+        linux_sandbox_script_path: mat_lx,
         custom_cmd: Some(probe_script.to_string()),
         offline: true,
         ci_ephemeral: false,
@@ -1069,7 +1150,7 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
     fs::create_dir_all(fake_home.join(".ssh")).unwrap();
     fs::write(fake_home.join(".ssh/id_ed25519"), "TOP_SECRET_SSH_KEY").unwrap();
     let cortex_home = fake_home.join(".cortex");
-    fs::create_dir_all(cortex_home.join("toolchains")).unwrap();
+    fs::create_dir_all(&cortex_home).unwrap();
 
     let (mat_sb, mat_lx) =
         materialize_trusted_sandbox_assets(&cortex_home).expect("materialize trusted sandbox");

@@ -1,14 +1,16 @@
-//! `DOC-05` SCIP cache / Node runtime / `SHA-256` toolchain checks and
+//! `DOC-05` SCIP cache / Node runtime / model `SHA-256` & SCIP indexer checks and
 //! `DOC-06` `0600` `snapshot.key` (`32B`) + `0700` `~/.cortex/run` permission checks.
 
 #![forbid(unsafe_code)]
 
+use crate::doctor::env_checks::find_binary_in_absolute_path;
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
+use crate::model_install::load_model_lockfile_nofollow;
 use crate::neural_embed::artifacts::{
     is_valid_pinned_sha256, target_ort_dylib_pin_key, MAX_LOCKFILE_BYTES, ORT_DYLIB_FILE,
 };
-use crate::toolchain::{load_toolchain_lockfile, verify_installed_toolchains_dir};
+use crate::scip_runner::detect_project_marker;
 use cortex_core::fs_safe::verify_no_symlink_chain_full;
 use cortex_core::ipc_auth::constant_time_eq;
 use cortex_core::{
@@ -510,27 +512,36 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
 
     let lockfile_path = opts.workspace.join("toolchains.lock.json");
     if fs::symlink_metadata(&lockfile_path).is_ok() {
-        match load_toolchain_lockfile(&lockfile_path) {
-            Ok(lock) => doc05_parts.push(format!("lockfile_tools={}", lock.tools.len())),
+        match load_model_lockfile_nofollow(&lockfile_path) {
+            Ok(lock) => doc05_parts.push(format!("lockfile_models={}", lock.models.len())),
             Err(err) => {
                 doc05_ok = false;
                 let msg = format!("DOC-05 lockfile error: {err}");
                 doc05_parts.push(msg.clone());
-                doc05_rem = Some("Fix `toolchains.lock.json` JSON syntax".to_string());
-                record(err.exit_code(), msg);
+                let code = err.exit_code();
+                doc05_rem = Some(match code {
+                    CanonicalExitCode::PolicyTamperDetected => {
+                        "Restore regular non-symlink `toolchains.lock.json`".to_string()
+                    }
+                    _ => "Fix `toolchains.lock.json` JSON syntax".to_string(),
+                });
+                record(code, msg);
             }
         }
     }
-    match verify_installed_toolchains_dir(&opts.cortex_home.join("toolchains")) {
-        Ok(n) => doc05_parts.push(format!("verified_toolchains={n}")),
-        Err(err) => {
-            doc05_ok = false;
-            let msg = format!("DOC-05 toolchain integrity failure: {err}");
-            doc05_parts.push(msg.clone());
-            doc05_rem =
-                Some("Re-install pinned toolchains via `cortex toolchain install <tool>`".to_string());
-            record(err.exit_code(), msg);
+    match detect_project_marker(&opts.workspace) {
+        Some(marker) => {
+            let bin = marker.indexer_binary();
+            if find_binary_in_absolute_path(bin).is_some() {
+                doc05_parts.push(format!("scip_indexer={bin}:present"));
+            } else {
+                doc05_parts.push(format!(
+                    "scip_indexer={bin}:absent (install: {})",
+                    marker.ecosystem_install_hint()
+                ));
+            }
         }
+        None => doc05_parts.push("scip_indexer=none".to_string()),
     }
     match verify_installed_models_dir(&opts.cortex_home, euid) {
         Ok(0) => doc05_parts.push("models=absent (deterministic fallback)".to_string()),

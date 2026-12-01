@@ -292,6 +292,77 @@ fn c2_linux_legitimate_systemd_tmux_and_sshd_return_clean() {
 }
 
 #[test]
+fn c2_linux_hosted_compute_agent_exact_path_only_and_rejects_spoofs() {
+    // 1. Multi-hop Ubuntu GitHub Actions runner chain (`PID 1 -> /opt/hca/hosted-compute-agent
+    //    (uid=1001, pid=sid, tty=false) -> Runner.Listener -> Runner.Worker -> bash -> cargo -> cortex`) -> Clean.
+    let mut gha_chain = MockProcTable::new()
+        .insert(proc_node(700, 600, 700, 1874, 1001, Some("/usr/local/bin/cortex"), false), None)
+        .insert(proc_node(600, 500, 600, 1874, 1001, Some("/home/runner/.cargo/bin/cargo"), false), None)
+        .insert(proc_node(500, 400, 500, 1874, 1001, Some("/usr/bin/bash"), false), None)
+        .insert(proc_node(400, 300, 400, 1874, 1001, Some("/home/runner/actions-runner/bin/Runner.Worker"), false), None)
+        .insert(proc_node(300, 1874, 300, 1874, 1001, Some("/home/runner/actions-runner/bin/Runner.Listener"), false), None)
+        .insert(proc_node(1874, 1, 1874, 1874, 1001, Some("/opt/hca/hosted-compute-agent"), false), None);
+    assert_eq!(
+        inspect_ancestry_with(700, 9999, 1001, OsPlatform::Linux, &[], &mut gha_chain),
+        PeerTraceInspection::Clean
+    );
+
+    // 2. Direct 1-hop reparent to PID 1 (`hop == 1`) MUST stay Unverified even if exe matches.
+    let mut hop1_hca = MockProcTable::new().insert(
+        proc_node(1874, 1, 1874, 1874, 1001, Some("/opt/hca/hosted-compute-agent"), false),
+        None,
+    );
+    assert!(
+        matches!(
+            inspect_ancestry_with(1874, 9999, 1001, OsPlatform::Linux, &[], &mut hop1_hca),
+            PeerTraceInspection::Unverified(_)
+        ),
+        "1-hop PID-1 process must stay Unverified"
+    );
+
+    // 3. Tainted intermediate ancestor under `/opt/hca/hosted-compute-agent` MUST return FoundTrace.
+    let mut tainted_gha = MockProcTable::new()
+        .insert(proc_node(700, 600, 700, 1874, 1001, Some("/usr/local/bin/cortex"), false), None)
+        .insert(proc_node(600, 500, 600, 1874, 1001, Some("/usr/bin/bash"), false), Some("trace-sub-gha"))
+        .insert(proc_node(500, 1874, 500, 1874, 1001, Some("/home/runner/actions-runner/bin/Runner.Worker"), false), None)
+        .insert(proc_node(1874, 1, 1874, 1874, 1001, Some("/opt/hca/hosted-compute-agent"), false), None);
+    assert_eq!(
+        inspect_ancestry_with(700, 9999, 1001, OsPlatform::Linux, &[], &mut tainted_gha),
+        PeerTraceInspection::FoundTrace("trace-sub-gha".to_string())
+    );
+
+    // 4. Spoofed / non-exact paths MUST ALL be rejected (Unverified).
+    for spoof in [
+        "/opt/evil/hosted-compute-agent",
+        "/tmp/hosted-compute-agent",
+        "/opt/hca/hosted-compute-agent (deleted)",
+        "/opt/hca/start_hca.sh",
+        "/opt/hca/../bin/sh",
+    ] {
+        let mut tbl = MockProcTable::new()
+            .insert(proc_node(500, 400, 500, 300, 1001, Some("/usr/local/bin/cortex"), false), None)
+            .insert(proc_node(400, 300, 400, 300, 1001, Some("/usr/bin/bash"), false), None)
+            .insert(proc_node(300, 1, 300, 300, 1001, Some(spoof), false), None);
+        assert!(
+            matches!(
+                inspect_ancestry_with(500, 9999, 1001, OsPlatform::Linux, &[], &mut tbl),
+                PeerTraceInspection::Unverified(_)
+            ),
+            "spoofed HCA path {spoof} must be Unverified"
+        );
+    }
+
+    // 5. macOS MUST NOT accept `/opt/hca/hosted-compute-agent`.
+    assert!(
+        matches!(
+            inspect_ancestry_with(700, 9999, 1001, OsPlatform::MacOs, &[], &mut gha_chain),
+            PeerTraceInspection::Unverified(_)
+        ),
+        "macOS must reject Linux-only /opt/hca/hosted-compute-agent"
+    );
+}
+
+#[test]
 fn c2_wave6_all_four_cases_empty_argv_systemd_mux_and_ide_roots() {
     // Case 5a: macOS KERN_PROCARGS2 with leading empty argv slots preserves CORTEX_ORIGIN_TRACE_ID.
     let mut procargs = Vec::new();

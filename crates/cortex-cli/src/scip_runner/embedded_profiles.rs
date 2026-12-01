@@ -6,11 +6,11 @@
 
 #![forbid(unsafe_code)]
 
-/// Embedded canonical macOS XNU Seatbelt SCIP sandbox profile (`#34`, `#43`, `M13-APFS`).
+/// Embedded canonical macOS XNU Seatbelt SCIP sandbox profile (`#34`, `#43`, `M13-APFS`, `ADR-0012`).
 /// Uses `(deny default)`, drops `/dev/tty` write, denies host secrets, `~/.cargo/credentials*`,
 /// `~/.zsh_history`, `~/.gemini`, `~/.config/opencode`, `~/.pi`, `~/.cortex`, custom `CORTEX_HOME`,
 /// and `ORIG_WORKSPACE_DIR` (case-insensitive `.env*`, `.git`, `.cortex`, `.agents`, `ws_cap.token`),
-/// re-opening ONLY system prefixes, safe toolchain caches, SHA-256-verified toolchains, and the
+/// re-opening ONLY system prefixes, safe toolchain caches, ecosystem indexer prefixes, and the
 /// per-workspace SCIP dirs.
 pub const EMBEDDED_MACOS_SEATBELT_PROFILE: &str = r#";; Embedded canonical macOS Seatbelt SCIP sandbox profile (`#34`, `#43`, `M13-APFS`)
 (version 1)
@@ -68,8 +68,15 @@ pub const EMBEDDED_MACOS_SEATBELT_PROFILE: &str = r#";; Embedded canonical macOS
   (subpath (string-append (param "CARGO_HOME_DIR") "/bin"))
   (subpath (string-append (param "HOME") "/.local/share/pnpm"))
   (subpath (string-append (param "HOME") "/.local/share/mise"))
+  (subpath (string-append (param "HOME") "/.local/bin"))
+  (subpath (string-append (param "HOME") "/.local/share/pipx"))
+  (subpath (string-append (param "HOME") "/Library/pnpm"))
+  (subpath (string-append (param "HOME") "/.npm-global"))
   (subpath (string-append (param "HOME") "/.nvm"))
+  (subpath (string-append (param "HOME") "/.volta"))
+  (subpath (string-append (param "HOME") "/.fnm"))
   (subpath (string-append (param "HOME") "/.pyenv"))
+  (subpath (string-append (param "HOME") "/go/bin"))
   (subpath (string-append (param "HOME") "/go/pkg")))
 
 ;; 4. Explicit secret, history, credentials, harness, and original-workspace read ban (APFS case-insensitive)
@@ -108,11 +115,6 @@ pub const EMBEDDED_MACOS_SEATBELT_PROFILE: &str = r#";; Embedded canonical macOS
   (regex #"/\.[gG][iI][tT]/[cC][oO][rR][tT][eE][xX](/|$)")
   (regex #"/\.[cC][oO][rR][tT][eE][xX](/|$)")
   (regex #"/\.[aA][gG][eE][nN][tT][sS](/|$)"))
-
-;; 4b. Read-only access ONLY to SHA-256-verified indexer binaries (does NOT reopen sqlite/key/sock)
-(allow file-read*
-  (subpath (string-append (param "HOME") "/.cortex/toolchains"))
-  (subpath (string-append (param "CORTEX_HOME") "/toolchains")))
 
 ;; 5. Re-open read+write strictly on isolated per-workspace SCIP shadow tree, target cache, and tmp dir
 (allow file-read* file-write*
@@ -333,13 +335,6 @@ build_extra_mask_tmpfs() {
 build_extra_mask_tmpfs
 
 SAFE_SANDBOX_PATH="/usr/local/bin:/usr/bin:/bin"
-if [ -n "${CORTEX_HOME:-}" ] && [ -d "${CORTEX_HOME}/toolchains" ]; then
-  TOOLCHAINS_RO="${CORTEX_HOME}/toolchains"
-elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.cortex/toolchains" ]; then
-  TOOLCHAINS_RO="${HOME}/.cortex/toolchains"
-else
-  TOOLCHAINS_RO=""
-fi
 
 run_bwrap_common() {
   local cache_bind_args=("$@")
@@ -348,19 +343,30 @@ run_bwrap_common() {
     target_in_sandbox="/scip-target"
   fi
   local toolchains_args=()
-  local rustup_env_args=()
+  local toolchain_env_args=()
   local sandbox_path="${SAFE_SANDBOX_PATH}"
+  if [ -d "/usr/local/go/bin" ] && [ ! -L "/usr/local/go/bin" ]; then
+    sandbox_path="/usr/local/go/bin:${sandbox_path}"
+  fi
   if [ -d "${CARGO_HOME_RO}/bin" ]; then
     toolchains_args+=(--ro-bind "${CARGO_HOME_RO}/bin" /opt/cortex-cargo-bin)
     sandbox_path="/opt/cortex-cargo-bin:${sandbox_path}"
   fi
   if [ -d "${RUSTUP_HOME_RO}" ]; then
     toolchains_args+=(--ro-bind "${RUSTUP_HOME_RO}" /opt/cortex-rustup)
-    rustup_env_args=(--setenv RUSTUP_HOME /opt/cortex-rustup)
+    toolchain_env_args+=(--setenv RUSTUP_HOME /opt/cortex-rustup)
   fi
-  if [ -n "${TOOLCHAINS_RO}" ]; then
-    toolchains_args+=(--ro-bind "${TOOLCHAINS_RO}" /opt/cortex-toolchains)
-    sandbox_path="/opt/cortex-toolchains:${sandbox_path}"
+  if [ -n "${HOME:-}" ] && [ -d "${HOME}/go/bin" ] && [ ! -L "${HOME}/go/bin" ]; then
+    toolchains_args+=(--ro-bind "${HOME}/go/bin" /opt/cortex-go-bin)
+    sandbox_path="/opt/cortex-go-bin:${sandbox_path}"
+  fi
+  if [ -n "${HOME:-}" ] && [ -d "${HOME}/.local/bin" ] && [ ! -L "${HOME}/.local/bin" ]; then
+    toolchains_args+=(--ro-bind "${HOME}/.local/bin" /opt/cortex-local-bin)
+    sandbox_path="/opt/cortex-local-bin:${sandbox_path}"
+  fi
+  if [ -n "${HOME:-}" ] && [ -d "${HOME}/go/pkg" ] && [ ! -L "${HOME}/go/pkg" ]; then
+    toolchains_args+=(--ro-bind "${HOME}/go/pkg" /opt/cortex-gomodcache)
+    toolchain_env_args+=(--setenv GOMODCACHE /opt/cortex-gomodcache)
   fi
 
   rm -f "${OUT_DIR}/.sandbox_entered"
@@ -386,6 +392,7 @@ run_bwrap_common() {
     --bind "${OUT_DIR}" /out \
     --setenv PATH "${sandbox_path}" \
     --setenv TMPDIR /tmp \
+    --setenv GOCACHE /tmp/go-build \
     --setenv LANG "${LANG:-C.UTF-8}" \
     --setenv HOME /home/cortex \
     --setenv CARGO_HOME /home/cortex/.cargo \
@@ -393,7 +400,7 @@ run_bwrap_common() {
     --setenv CARGO_TARGET_DIR "${target_in_sandbox}" \
     --setenv CARGO_NET_OFFLINE "$([ "$OFFLINE" -eq 1 ] && echo true || echo false)" \
     --setenv NODE_OPTIONS "${NODE_OPTIONS:---max-old-space-size=8192}" \
-    ${rustup_env_args[@]+"${rustup_env_args[@]}"} \
+    ${toolchain_env_args[@]+"${toolchain_env_args[@]}"} \
     --chdir /workspace \
     /bin/sh -c 'printf "entered\n" > /out/.sandbox_entered && eval "$1"' _ "${RUN_CMD}"
   bwrap_rc=$?

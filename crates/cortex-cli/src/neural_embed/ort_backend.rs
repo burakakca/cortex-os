@@ -177,11 +177,20 @@ impl OrtXlmrEmbedder {
         let outputs = session
             .run(inputs)
             .map_err(|e| format!("ort session.run failed: {e}"))?;
-        let out_val = match outputs.get("last_hidden_state") {
+        let fallback_val = if outputs.get("last_hidden_state").is_some() {
+            None
+        } else {
+            Some(
+                outputs
+                    .values()
+                    .next()
+                    .ok_or_else(|| "ort session produced zero outputs".to_string())?,
+            )
+        };
+        let out_val: &ort::value::Value = match outputs.get("last_hidden_state") {
             Some(v) => v,
-            None => outputs
-                .values()
-                .next()
+            None => fallback_val
+                .as_deref()
                 .ok_or_else(|| "ort session produced zero outputs".to_string())?,
         };
         let (shape, data) = out_val

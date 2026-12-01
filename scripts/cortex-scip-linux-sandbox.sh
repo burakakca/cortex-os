@@ -190,13 +190,6 @@ build_extra_mask_tmpfs() {
 build_extra_mask_tmpfs
 
 SAFE_SANDBOX_PATH="/usr/local/bin:/usr/bin:/bin"
-if [ -n "${CORTEX_HOME:-}" ] && [ -d "${CORTEX_HOME}/toolchains" ]; then
-  TOOLCHAINS_RO="${CORTEX_HOME}/toolchains"
-elif [ -n "${HOME:-}" ] && [ -d "${HOME}/.cortex/toolchains" ]; then
-  TOOLCHAINS_RO="${HOME}/.cortex/toolchains"
-else
-  TOOLCHAINS_RO=""
-fi
 
 run_bwrap_common() {
   local cache_bind_args=("$@")
@@ -205,19 +198,30 @@ run_bwrap_common() {
     target_in_sandbox="/scip-target"
   fi
   local toolchains_args=()
-  local rustup_env_args=()
+  local toolchain_env_args=()
   local sandbox_path="${SAFE_SANDBOX_PATH}"
+  if [ -d "/usr/local/go/bin" ] && [ ! -L "/usr/local/go/bin" ]; then
+    sandbox_path="/usr/local/go/bin:${sandbox_path}"
+  fi
   if [ -d "${CARGO_HOME_RO}/bin" ]; then
     toolchains_args+=(--ro-bind "${CARGO_HOME_RO}/bin" /opt/cortex-cargo-bin)
     sandbox_path="/opt/cortex-cargo-bin:${sandbox_path}"
   fi
   if [ -d "${RUSTUP_HOME_RO}" ]; then
     toolchains_args+=(--ro-bind "${RUSTUP_HOME_RO}" /opt/cortex-rustup)
-    rustup_env_args=(--setenv RUSTUP_HOME /opt/cortex-rustup)
+    toolchain_env_args+=(--setenv RUSTUP_HOME /opt/cortex-rustup)
   fi
-  if [ -n "${TOOLCHAINS_RO}" ]; then
-    toolchains_args+=(--ro-bind "${TOOLCHAINS_RO}" /opt/cortex-toolchains)
-    sandbox_path="/opt/cortex-toolchains:${sandbox_path}"
+  if [ -n "${HOME:-}" ] && [ -d "${HOME}/go/bin" ] && [ ! -L "${HOME}/go/bin" ]; then
+    toolchains_args+=(--ro-bind "${HOME}/go/bin" /opt/cortex-go-bin)
+    sandbox_path="/opt/cortex-go-bin:${sandbox_path}"
+  fi
+  if [ -n "${HOME:-}" ] && [ -d "${HOME}/.local/bin" ] && [ ! -L "${HOME}/.local/bin" ]; then
+    toolchains_args+=(--ro-bind "${HOME}/.local/bin" /opt/cortex-local-bin)
+    sandbox_path="/opt/cortex-local-bin:${sandbox_path}"
+  fi
+  if [ -n "${HOME:-}" ] && [ -d "${HOME}/go/pkg" ] && [ ! -L "${HOME}/go/pkg" ]; then
+    toolchains_args+=(--ro-bind "${HOME}/go/pkg" /opt/cortex-gomodcache)
+    toolchain_env_args+=(--setenv GOMODCACHE /opt/cortex-gomodcache)
   fi
 
   rm -f "${OUT_DIR}/.sandbox_entered"
@@ -243,6 +247,7 @@ run_bwrap_common() {
     --bind "${OUT_DIR}" /out \
     --setenv PATH "${sandbox_path}" \
     --setenv TMPDIR /tmp \
+    --setenv GOCACHE /tmp/go-build \
     --setenv LANG "${LANG:-C.UTF-8}" \
     --setenv HOME /home/cortex \
     --setenv CARGO_HOME /home/cortex/.cargo \
@@ -250,7 +255,7 @@ run_bwrap_common() {
     --setenv CARGO_TARGET_DIR "${target_in_sandbox}" \
     --setenv CARGO_NET_OFFLINE "$([ "$OFFLINE" -eq 1 ] && echo true || echo false)" \
     --setenv NODE_OPTIONS "${NODE_OPTIONS:---max-old-space-size=8192}" \
-    ${rustup_env_args[@]+"${rustup_env_args[@]}"} \
+    ${toolchain_env_args[@]+"${toolchain_env_args[@]}"} \
     --chdir /workspace \
     /bin/sh -c 'printf "entered\n" > /out/.sandbox_entered && eval "$1"' _ "${RUN_CMD}"
   bwrap_rc=$?

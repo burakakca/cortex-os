@@ -5,12 +5,11 @@
 
 use super::dirs::{CanonicalScipDirs, default_indexer_shell_cmd, detect_project_marker};
 use super::process::{
-    build_toolchains_path, enforce_ci_ephemeral_gate, outcome_err, recommended_node_options,
-    run_command_with_timeout,
+    enforce_ci_ephemeral_gate, outcome_err, recommended_node_options, run_command_with_timeout,
 };
 use crate::exit_codes::CanonicalExitCode;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -65,6 +64,97 @@ fn apply_minimal_allowlist_env(cmd: &mut Command, allow_keys: &[&str]) {
             cmd.env(key, val);
         }
     }
+}
+
+fn path_is_within_any(candidate: &Path, roots: &[&Path]) -> bool {
+    roots.iter().any(|root| candidate.starts_with(root))
+}
+
+fn canonical_ancestor_within_any(candidate: &Path, roots: &[&Path]) -> bool {
+    let mut cur = Some(candidate);
+    while let Some(p) = cur {
+        if let Ok(canon) = fs::canonicalize(p) {
+            return path_is_within_any(&canon, roots);
+        }
+        cur = p.parent();
+    }
+    false
+}
+
+/// Strip empty segments, relative entries, parent-traversal segments, and any directory inside
+/// `canon_workspace` or `canon_worktree` from host `PATH` before invoking macOS `sandbox-exec`
+/// (`ADR-0012`).
+pub(crate) fn sanitize_macos_sandbox_path(
+    raw_path: &str,
+    canon_workspace: &Path,
+    canon_worktree: &Path,
+) -> String {
+    let resolved_ws = fs::canonicalize(canon_workspace).ok();
+    let resolved_wt = fs::canonicalize(canon_worktree).ok();
+    let mut roots: Vec<&Path> = vec![canon_workspace, canon_worktree];
+    if let Some(ref p) = resolved_ws {
+        roots.push(p.as_path());
+    }
+    if let Some(ref p) = resolved_wt {
+        roots.push(p.as_path());
+    }
+
+    let mut kept = Vec::new();
+    for segment in raw_path.split(':') {
+        if segment.is_empty() {
+            continue;
+        }
+        let candidate = Path::new(segment);
+        if !candidate.is_absolute() {
+            continue;
+        }
+        if candidate
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            continue;
+        }
+        if path_is_within_any(candidate, &roots) {
+            continue;
+        }
+        let resolves_inside_workspace = match fs::canonicalize(candidate) {
+            Ok(canon_candidate) => path_is_within_any(&canon_candidate, &roots),
+            Err(_) => canonical_ancestor_within_any(candidate, &roots),
+        };
+        if resolves_inside_workspace {
+            continue;
+        }
+        kept.push(segment);
+    }
+    kept.join(":")
+}
+
+/// Append a single-line ecosystem install hint strictly when a default (non-custom) SCIP sandbox
+/// invocation exits with code `127` (`ADR-0012`).
+pub(crate) fn attach_missing_indexer_hint(
+    mut outcome: SandboxExecOutcome,
+    params: &SandboxExecParams,
+) -> SandboxExecOutcome {
+    let has_custom_cmd = params
+        .custom_cmd
+        .as_deref()
+        .map(str::trim)
+        .is_some_and(|s| !s.is_empty());
+    if !has_custom_cmd
+        && outcome.exit_code == 127
+        && let Some(marker) = detect_project_marker(&params.dirs.canon_workspace)
+            .or_else(|| detect_project_marker(&params.dirs.canon_worktree))
+    {
+        if !outcome.stderr.is_empty() && !outcome.stderr.ends_with('\n') {
+            outcome.stderr.push('\n');
+        }
+        outcome.stderr.push_str(&format!(
+            "Hint: install {} via: {}",
+            marker.indexer_binary(),
+            marker.ecosystem_install_hint()
+        ));
+    }
+    outcome
 }
 
 /// Execute SCIP indexing inside the platform-native secret-protected OS sandbox.
@@ -169,12 +259,18 @@ pub fn execute_macos_seatbelt_scip(params: &SandboxExecParams) -> SandboxExecOut
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or_else(|| params.dirs.canon_home.join(".cargo"));
     let canon_cargo_home = fs::canonicalize(&raw_cargo_home).unwrap_or(raw_cargo_home);
-    let home_toolchains = params.dirs.canon_home.join(".cortex").join("toolchains");
-    let custom_toolchains = canon_cortex_home.join("toolchains");
     let inherited_path =
         std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".to_string());
-    let augmented_path =
-        build_toolchains_path(&[&custom_toolchains, &home_toolchains], &inherited_path);
+    let sanitized_path = sanitize_macos_sandbox_path(
+        &inherited_path,
+        &params.dirs.canon_workspace,
+        &params.dirs.canon_worktree,
+    );
+    let effective_path = if sanitized_path.is_empty() {
+        "/usr/bin:/bin:/usr/sbin:/sbin"
+    } else {
+        sanitized_path.as_str()
+    };
 
     let mut cmd = Command::new(sandbox_bin);
     apply_minimal_allowlist_env(&mut cmd, SAFE_SCIP_MACOS_ENV_KEYS);
@@ -209,20 +305,22 @@ pub fn execute_macos_seatbelt_scip(params: &SandboxExecParams) -> SandboxExecOut
         .env("SCIP_OUT_FILE", &params.dirs.scip_output_path)
         .env("CARGO_TARGET_DIR", &params.dirs.canon_target)
         .env("TMPDIR", &params.dirs.canon_tmp)
+        .env("GOCACHE", params.dirs.canon_tmp.join("go-build"))
         .env("NODE_OPTIONS", &node_options)
         .env("CARGO_NET_OFFLINE", if params.offline { "true" } else { "false" })
-        .env("PATH", &augmented_path)
+        .env("PATH", effective_path)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 
-    run_command_with_timeout(
+    let outcome = run_command_with_timeout(
         cmd,
         params.timeout,
         node_options,
         params.dirs.scip_output_path.clone(),
         true,
-    )
+    );
+    attach_missing_indexer_hint(outcome, params)
 }
 
 /// Execute Linux `bwrap` + `fuse-overlayfs` SCIP sandbox wrapper with `env_clear()` allowlist (`#34`).
@@ -284,11 +382,12 @@ pub fn execute_linux_sandbox_scip(params: &SandboxExecParams) -> SandboxExecOutc
         .stderr(Stdio::piped());
 
     // H4: Detach controlling session (`setsid`) to prevent TIOCSTI injection even before `bwrap --new-session`.
-    run_command_with_timeout(
+    let outcome = run_command_with_timeout(
         cmd,
         params.timeout,
         node_options,
         params.dirs.scip_output_path.clone(),
         true,
-    )
+    );
+    attach_missing_indexer_hint(outcome, params)
 }

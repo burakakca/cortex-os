@@ -45,6 +45,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
+use std::os::unix::fs::FileTypeExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 
@@ -376,6 +377,12 @@ pub fn ensure_daemon_socket_not_listening(socket_path: &Path) -> Result<(), Upgr
             if meta.file_type().is_symlink() {
                 return Err(UpgradeError::PolicyTamper(format!(
                     "POLICY_TAMPER_DETECTED: daemon socket `{}` is a symlink",
+                    socket_path.display()
+                )));
+            }
+            if !meta.file_type().is_socket() {
+                return Err(UpgradeError::PolicyTamper(format!(
+                    "POLICY_TAMPER_DETECTED: daemon socket `{}` is not a Unix socket",
                     socket_path.display()
                 )));
             }

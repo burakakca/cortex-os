@@ -86,7 +86,7 @@ flowchart TD
         ORCH["cortex orchestrate (srt 0400 / container-use UID 1000 / Default-On Allowlist Secret Proxy)"]
         CI1["cortex ci-check --tier 1 (git cat-file --batch + AST + Rename + policy.lock.json v1.1/v1.2)"]
         CI2["cortex ci-check --tier 2 (RISK-019-SCIP <= 5 Hop + Shards + SARIF 2.1.0)"]
-        SCIPS["SCIP Indexer (macOS Seatbelt Mode A / Linux bwrap --clearenv + OverlayFS)"]
+        SCIPS["Ecosystem SCIP Indexers (macOS Seatbelt Mode A / Linux bwrap --clearenv + OverlayFS)"]
         ADMIN["cortex tui (Sanitized) / ui (Auth /api/* + CSRF) / adr site / consolidate / audit / rules pack"]
     end
 
@@ -138,14 +138,14 @@ cortex ci-check --tier 1 --base HEAD~1 --head HEAD --json
 ```
 
 - **Full Installation, Greenfield/Brownfield Setup & Harness Details:** See [Product Introduction & Getting Started](docs/product-overview-and-getting-started.md) and [Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md) (covers **Google Antigravity** `agy`, **Claude Code**, **Cursor**, **OpenCode**, **Pi Coding Agent**, isolated `--target gemini-legacy`, `DOC-01..DOC-13`, and `agy` `/mcp` discovery).
-- **Triple-Target Neural Runtime & `CORTEX_EMBEDDER`:** macOS (`candle-core` Accelerate), Linux GNU (`ort` QInt8), and Linux musl (`tract-onnx` QInt8) verify weights via SHA-256 against `toolchains.lock.json` with zero-download deterministic fallback; see [Architecture & Internal Mechanics](docs/architecture-and-internals.md) and [Features & Full CLI Reference](docs/features-and-cli-guide.md).
+- **Model-Only `toolchains.lock.json`, Triple-Target Neural Runtime & Ecosystem SCIP Delegation (`ADR-0012`):** `toolchains.lock.json` pins strictly SHA-256-verified `multilingual-e5-small` neural weights across macOS (`candle-core` Accelerate), Linux GNU (`ort` QInt8), and Linux musl (`tract-onnx` QInt8) with zero-download deterministic fallback ([Architecture & Internal Mechanics](docs/architecture-and-internals.md) · [Features & Full CLI Reference](docs/features-and-cli-guide.md)); SCIP language indexers are managed via native ecosystem tools inside hardened OS sandboxes ([Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md) · [ADR Registry](docs/README.md#sealed-architecture-decision-records)).
 
 ---
 
 ## 5. Documentation Map
 
 - **[Documentation Index & SSOT Ownership Matrix](docs/README.md) · [Security Policy](SECURITY.md):** Complete reading order, topic ownership table, and vulnerability disclosure policy.
-- **[Sealed Architecture Decision Records (`ADR-0001..ADR-0011`)](docs/README.md#sealed-architecture-decision-records):** The sole canonical registry of append-only, cryptographically stamped `HUMAN_VERIFIED` architectural decisions (`docs/adr/`).
+- **[Sealed Architecture Decision Records (`ADR-0001..ADR-0012`)](docs/README.md#sealed-architecture-decision-records):** The sole canonical registry of append-only, cryptographically stamped `HUMAN_VERIFIED` architectural decisions (`docs/adr/`).
 - **[Product Introduction & Getting Started](docs/product-overview-and-getting-started.md):** 30-second pitch, tool comparison matrix, canonical installation, Greenfield & Brownfield onboarding, and FAQ.
 - **[Features & Full CLI Reference](docs/features-and-cli-guide.md):** 3-tier `CommandInitPolicy`, all 44 CLI subcommands, flags, `CORTEX_EMBEDDER`, canonical exit codes, 5 MCP tools & prompts, and `DIL-01..12` calibration.
 - **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** 5-harness (+ `gemini-legacy`) hook/MCP layouts, GitHub Actions `ci-check`, SCIP OS sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-13` matrix, and Troubleshooting & Recovery runbook.

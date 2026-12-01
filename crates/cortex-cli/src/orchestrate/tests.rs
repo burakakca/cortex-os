@@ -14,6 +14,18 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+/// Create a fresh test scratch directory under `<workspace>/target/tmp` (never under `/tmp`)
+/// so `session_prepare.rs` `/tmp/**` rejection never collides with Linux default `TMPDIR=/tmp`.
+fn non_tmp_scratch_dir(tag: &str) -> PathBuf {
+    let base = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/tmp");
+    fs::create_dir_all(&base).expect("create target/tmp scratch root");
+    let canon_base = fs::canonicalize(&base).expect("canonicalize target/tmp scratch root");
+    let dir = canon_base.join(format!("{tag}-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    dir
+}
 
 #[test]
 fn canonical_srt_settings_protects_all_5_harnesses_and_validates_cleanly() {
@@ -383,8 +395,7 @@ fn execute_orchestrate_resume_enforces_boundaries_bindings_and_attempt_budget() 
     use super::checkpoint::OrchestrateResumeCheckpoint;
     use super::{OrchestrateOptions, execute_orchestrate};
 
-    let tmp = std::env::temp_dir().join(format!("cx-resume-e2e-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = non_tmp_scratch_dir("cx-resume-e2e");
     let repo = tmp.join("repo");
     let ch = tmp.join("cortex-home");
     fs::create_dir_all(repo.join("src")).unwrap();
@@ -559,8 +570,7 @@ fn m11_resume_enforces_human_non_subagent_guard_identically_to_fresh() {
     use super::checkpoint::OrchestrateResumeCheckpoint;
     use super::session_prepare::PreparedSandboxSession;
 
-    let tmp = std::env::temp_dir().join(format!("cx-m11-res-guard-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&tmp);
+    let tmp = non_tmp_scratch_dir("cx-m11-res-guard");
     let repo = tmp.join("repo");
     let ch = tmp.join("cortex-home");
     fs::create_dir_all(repo.join("src")).unwrap();

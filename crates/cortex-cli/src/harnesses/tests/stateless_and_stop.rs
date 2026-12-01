@@ -448,11 +448,42 @@ fn online_auth_or_timeout_never_downgrades_to_unsigned_stateless_fallback() {
     let _ = srv_handle.join();
     let _ = fs::remove_file(&auth_sock);
 
-    // 3. Regular non-socket file at socket path -> AuthOrProtocol -> None (no downgrade).
+    // 3. Regular non-socket file and symlink at socket path -> AuthOrProtocol -> None (no downgrade).
     let bogus_sock = tmp.join("not-a-socket.sock");
     fs::write(&bogus_sock, "not a socket").unwrap();
+    let bogus_classified = rt.block_on(IpcClient::connect_and_handshake_classified(
+        &ClientConnectOptions {
+            socket_path: bogus_sock.clone(),
+            workspace_dir: ws.clone(),
+            requested_egress_mode: None,
+            local_endpoint_verified: false,
+            origin_trace_id: None,
+            timeout: Duration::from_millis(300),
+        },
+        cortex_core::ipc_auth::resolve_cortex_git_token_path,
+    ));
+    assert!(matches!(bogus_classified, Err(HookConnectError::AuthOrProtocol(_))));
     assert_eq!(
         fetch_hook_recall_xml(&ws, "canary SQL billing", Some("sess-no-dg-2".into()), Some(bogus_sock)),
+        None
+    );
+
+    let symlink_sock = tmp.join("symlink-to-missing.sock");
+    std::os::unix::fs::symlink(tmp.join("missing-target.sock"), &symlink_sock).unwrap();
+    let sym_classified = rt.block_on(IpcClient::connect_and_handshake_classified(
+        &ClientConnectOptions {
+            socket_path: symlink_sock.clone(),
+            workspace_dir: ws.clone(),
+            requested_egress_mode: None,
+            local_endpoint_verified: false,
+            origin_trace_id: None,
+            timeout: Duration::from_millis(300),
+        },
+        cortex_core::ipc_auth::resolve_cortex_git_token_path,
+    ));
+    assert!(matches!(sym_classified, Err(HookConnectError::AuthOrProtocol(_))));
+    assert_eq!(
+        fetch_hook_recall_xml(&ws, "canary SQL billing", Some("sess-no-dg-sym".into()), Some(symlink_sock)),
         None
     );
 
@@ -494,7 +525,7 @@ fn online_auth_or_timeout_never_downgrades_to_unsigned_stateless_fallback() {
         .expect("missing socket must allow stateless fallback");
     assert!(offline.contains("ADR-OFFLINE-LEAK"));
 
-    cleanup_stateless_markers(&ws, &["sess-no-dg-1", "sess-no-dg-2", "sess-no-dg-3", "sess-no-dg-4"]);
+    cleanup_stateless_markers(&ws, &["sess-no-dg-1", "sess-no-dg-2", "sess-no-dg-sym", "sess-no-dg-3", "sess-no-dg-4"]);
     let _ = fs::remove_dir_all(&tmp);
 }
 
