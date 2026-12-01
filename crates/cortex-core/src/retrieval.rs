@@ -218,6 +218,7 @@ pub fn expand_2hop_neighbors(
             .map(|edges| {
                 edges
                     .iter()
+                    .filter(|e| e.namespace == namespace)
                     .map(|e| (sanitize_weight(e.weight), e.dst_uid.as_str()))
                     .collect()
             })
@@ -230,6 +231,7 @@ pub fn expand_2hop_neighbors(
             .map(|edges| {
                 edges
                     .iter()
+                    .filter(|e| e.namespace == namespace)
                     .map(|e| (sanitize_weight(e.weight), e.src_uid.as_str()))
                     .collect()
             })
@@ -1040,6 +1042,7 @@ mod tests {
             entries.push((make_indexed(10 + i as i64, &uid), unit.clone()));
             edges.push(crate::rcu::IndexedEdge {
                 edge_id: format!("EO-{i:02}"),
+                namespace: "ns-g".to_string(),
                 src_uid: "SEED".to_string(),
                 dst_uid: uid,
                 relation: crate::schema::EdgeRelation::DependsOn,
@@ -1052,6 +1055,7 @@ mod tests {
             entries.push((make_indexed(100 + i as i64, &uid), unit.clone()));
             edges.push(crate::rcu::IndexedEdge {
                 edge_id: format!("EI-{i:02}"),
+                namespace: "ns-g".to_string(),
                 src_uid: uid,
                 dst_uid: "SEED".to_string(),
                 relation: crate::schema::EdgeRelation::GovernedBy,

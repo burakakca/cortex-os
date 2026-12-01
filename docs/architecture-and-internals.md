@@ -1,6 +1,6 @@
 # CORTEX-OS Architecture and Internal Mechanics
 
-- **Document Scope:** Internal Data Structures, 3-Tier `CommandInitPolicy`, Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` Schemas, Lock-Free `RCU` (`CXSNAP34` + `IVF`), Triple-Target Neural `multilingual-e5-small` Runtime, Hybrid Retrieval, Language-Agnostic `U-Gate` v2 Internals, `Cortex Relay` E2EE, and `Upgrade`/`Grants`/`RepoPathPolicy` Internals
+- **Document Scope:** Internal Data Structures, 3-Tier `CommandInitPolicy`, Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` Schemas, Lock-Free `RCU` (`CXSNAP35` + `IVF`), Triple-Target Neural `multilingual-e5-small` Runtime, Hybrid Retrieval, Language-Agnostic `U-Gate` v2 Internals, `Cortex Relay` E2EE, and `Upgrade`/`Grants`/`RepoPathPolicy` Internals
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
 - **Workspace Crates:** `crates/cortex-sys`, `crates/cortex-core`, `crates/cortex-admin` (`publish = false`, `semver_check = false` per [ADR-0011](./adr/ADR-0011-user-configurable-repo-path-policy-and-ratchet.md)) & `crates/cortex-cli`
 - **Navigation:** [Home (`README.md`)](../README.md) | [Docs Index & ADR Registry](./README.md) | [Features & CLI Reference](./features-and-cli-guide.md) | [Team Governance](./team-and-multi-discipline-governance.md) | [Security Hardening](./security-hardening-and-trust-boundaries.md) | [Integrations & Isolation](./integrations-and-isolation.md) | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md)
@@ -79,7 +79,7 @@ To keep high-frequency hook telemetry, token usage accounting, and compliance au
 
 ---
 
-## 3. Overflow-Safe Lock-Free `RCU` Memory Engine & `CXSNAP34` Recovery Protocol
+## 3. Overflow-Safe Lock-Free `RCU` Memory Engine & `CXSNAP35` Recovery Protocol
 
 `crates/cortex-core/src/rcu/` implements a non-blocking Read-Copy-Update (`RCU`) layer:
 
@@ -90,7 +90,7 @@ flowchart LR
         DOV["Overflow-Safe DeltaOverlay (1024 Slots + pending_ops Spill)"]
         PCO["pending_compaction_ops Log"]
         CMP["Background Compaction + Microsecond Publish Lock"]
-        SNP["snapshot.bin (CXSNAP34 Binary + Keyed BLAKE3 MAC + model_id)"]
+        SNP["snapshot.bin (CXSNAP35 Binary + Keyed BLAKE3 MAC + model_id)"]
     end
 
     subgraph Readers["Lock-Free Read Path (0 Mutex)"]
@@ -107,7 +107,7 @@ flowchart LR
 - **`ArcSwap<ActiveSnapshot>` & Overflow-Safe `DeltaOverlay` (`C3`):** Hot writes between compactions land in a `1024`-slot ring tracked by `[AtomicU64; 16]`; whenever the overlay saturates (e.g., 2,500+ write bursts or full neural re-embedding rebuilds), `DeltaOverlay::insert` preserves `(node, vector)` ownership into `coord.pending_ops` *before* advancing `last_wal_seq` and merges directly into the unbounded compacted base slice — guaranteeing **zero silently dropped writes**.
 - **Zero-Leakage Compaction (`Deprecated-Leakage == 0.00`) & Zero Dead Counter I/O (`ADR-0009` §4):** Pending diffs recorded in `pending_compaction_ops` during snapshot construction (including atomic `UPSERT_ACTIVE` + `TOMBSTONE_DEPRECATED` pairs from `SUPERSEDES` promotions) are applied under a microsecond publish lock right before `ArcSwap::store`. Per `ADR-0009` §4 (`AX-003`), dead production counter writes, shutdown flushes, and startup reloads against dormant `node_access_counts` are halted.
 - **Bounded Min-Heap `top_k` (`rcu/topk.rs`) & `IVF` Acceleration (`IVF_ACTIVATION_THRESHOLD = 10,000`):** `search_cosine_top_k_with_floor` evaluates cosine similarity using a bounded `BinaryHeap` of `(score, idx)`, cloning only the final `top_k` winners, and automatically activates `IvfIndex` cluster pruning when an `ActiveSnapshot` reaches `10,000` nodes.
-- **`CXSNAP34` Binary Snapshot & Automatic `model_id` Rebuild (`rcu/snapshot_codec.rs`, `H14`):** `write_verified_snapshot` writes a compact **`CXSNAP34`** binary frame embedding the active backend's `model_id` and authenticated with a `32`-byte keyed `BLAKE3` MAC (`~/.cortex/snapshot.key`, `0600`). At startup, `CortexEngine::open_with_embedder` verifies `read_verified_snapshot_model_id` and `cortex_meta.model_id`; any mismatch against the active embedder's `model_id()` triggers a clean full-corpus re-embedding rebuild from canonical `cortex.sqlite` rows so vector spaces from distinct backends never mix, then forward-replays `wal_seq > snapshot_wal_seq` rows from SQLite `WAL`.
+- **`CXSNAP35` Binary Snapshot, `IndexedEdge.namespace` Isolation & Automatic Rebuild (`rcu/snapshot_codec.rs`, `H4`, `H14`):** `write_verified_snapshot` writes a compact **`CXSNAP35`** binary frame embedding the active backend's `model_id` and per-edge `IndexedEdge.namespace` (enforced across both `adj_out` and `adj_in` in 2-hop graph expansion), authenticated with a `32`-byte keyed `BLAKE3` MAC (`~/.cortex/snapshot.key`, `0600`). At startup, `CortexEngine::open_with_embedder` verifies `read_verified_snapshot_model_id` and `cortex_meta.model_id`; any legacy `CXSNAP34` frame (which omitted edge namespaces) or `model_id` mismatch is cleanly rejected and triggers a one-time deterministic rebuild from canonical `cortex.sqlite` rows (rewriting `snapshot.bin` as `CXSNAP35` with zero SQLite migration), then forward-replays `wal_seq > snapshot_wal_seq` rows from SQLite `WAL`.
 
 ---
 

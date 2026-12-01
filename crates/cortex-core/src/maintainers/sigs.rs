@@ -352,6 +352,10 @@ pub(crate) fn is_valid_64_hex(s: &str) -> bool {
     s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
+fn has_ascii_control(s: &str) -> bool {
+    s.bytes().any(|b| b < 0x20 || b == 0x7f)
+}
+
 pub(crate) fn extract_embedded_signer_id(sig_trimmed: &str) -> Option<&str> {
     if let Some(rest) = sig_trimmed.strip_prefix("sshsig:") {
         return rest.split_once(':').map(|(id, _)| id.trim()).filter(|s| !s.is_empty());
@@ -520,7 +524,7 @@ pub fn verify_adr_signature(
 ) -> Option<String> {
     let uid_clean = uid.trim();
     let stamp_clean = stamped_blake3.trim().to_ascii_lowercase();
-    if uid_clean.is_empty() || !is_valid_64_hex(&stamp_clean) {
+    if uid_clean.is_empty() || has_ascii_control(uid_clean) || !is_valid_64_hex(&stamp_clean) {
         return None;
     }
     let payload = canonical_adr_signing_payload(uid_clean, &stamp_clean);
@@ -549,7 +553,7 @@ pub fn verify_adr_veto_sshsig(
 ) -> Option<String> {
     let uid_clean = uid.trim();
     let stamp_clean = stamped_blake3.trim().to_ascii_lowercase();
-    if uid_clean.is_empty() || !is_valid_64_hex(&stamp_clean) {
+    if uid_clean.is_empty() || has_ascii_control(uid_clean) || !is_valid_64_hex(&stamp_clean) {
         return None;
     }
     let payload = canonical_adr_veto_signing_payload(uid_clean, &stamp_clean);
@@ -584,6 +588,9 @@ pub fn verify_hitl_reject_sshsig(
     if mut_clean.is_empty()
         || uid_clean.is_empty()
         || rev_clean.is_empty()
+        || has_ascii_control(mut_clean)
+        || has_ascii_control(uid_clean)
+        || has_ascii_control(rev_clean)
         || !is_valid_64_hex(&hash_clean)
     {
         return None;

@@ -53,6 +53,12 @@ flowchart TD
    - Non-loopback `Cortex Relay` clients reject cleartext `http://` URLs (`RELAY_CLEARTEXT_FORBIDDEN`) and require `https://`.
 3. **Zero Symlink Traversal (`O_NOFOLLOW`):** Every governance config, ADR, lockfile, keyring, token file, checkpoint, SARIF export, and audit export validates ancestor directories (`verify_dir_chain_nofollow` / `verify_no_symlink_chain`) and opens regular files with `O_NOFOLLOW` (and `O_NONBLOCK` where appropriate).
 
+### Parser, RBAC, RCU Isolation, Future-Schema & First-Party MCP Hardening
+- **YAML/ADR NUL, Control-Character & Duplicate-Key Rejection (`[C1]`):** `yaml_lite.rs`, `md_sync.rs`, and `maintainers/sigs.rs` fail closed on raw or escaped NUL (`0x00`), disallowed ASCII control bytes (`< 0x20` except `\n`/`\r`/`\t`, plus `0x7f` DEL), and duplicate YAML mapping keys across mappings and sequence-mapping items, eliminating frontmatter/digest smuggling while keeping sealed ADR digests bit-for-bit stable.
+- **Target `dst_node` `risk_tags` RBAC Persistence & Fail-Closed Future-Schema Guard (`[H3]`, `[C2-guard]`):** `md_sync.rs` persists canonical `risk_tags: [...]` headers into `nodes.body` so cross-domain `SUPERSEDES` RBAC evaluates destination-node `risk_tags` policies, and `db/migrations.rs` aborts fail-closed with `UNSUPPORTED_FUTURE_SCHEMA` whenever SQLite `PRAGMA user_version > CORTEX_SCHEMA_USER_VERSION`.
+- **Namespace-Scoped `RcuIndex` 2-Hop Traversal, `CXSNAP35` & RPC Lookup (`[H4]`):** `EdgeRecord` and `IndexedEdge` propagate SQLite `edges.namespace` into `CXSNAP35` snapshots (rejecting legacy `CXSNAP34` frames to trigger a deterministic SQLite rebuild with zero SQLite migration), `expand_2hop_neighbors` filters both `adj_out` and `adj_in` by `edge.namespace == namespace` before degree budgeting, and `serve/rpc_handlers.rs` resolves live node `wal_seq` strictly via `find_live_node_in_namespace`.
+- **Schema-Gated First-Party `cortex_request_access` & `cortex_teach_rule` `PreToolUse` Allowlist:** `harnesses/patch_shell_scan/payload_and_patch.rs` exempts verified first-party `cortex-os` MCP calls to `cortex_request_access` and `cortex_teach_rule` from generic JSON path-tamper deadlocks only when strict `is_first_party_cortex_server`, alias-agreement, and strict argument-schema validation gates pass; third-party/spoofed servers and non-conforming payloads still fail closed (`EXIT 78`).
+
 ---
 
 ## 2. Principal Separation, `/dev/tty` Presence & HITL Quorum

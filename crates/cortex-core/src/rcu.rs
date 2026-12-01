@@ -1,6 +1,6 @@
 //! Crash-consistent `ArcSwap<ActiveSnapshot>` RCU index, `1024`-slot `DeltaOverlay`,
 //! `pending_compaction_ops` race-free compaction (`Deprecated-Leakage == 0.00`),
-//! `rowid_id`-indexed `PagedAtomicCounter`, bounded min-heap `topk`, `CXSNAP34` binary snapshots,
+//! `rowid_id`-indexed `PagedAtomicCounter`, bounded min-heap `topk`, `CXSNAP35` binary snapshots,
 //! and global `wal_seq` forward recovery across `nodes` and `edges` (`AC-01.3`).
 
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -13,8 +13,9 @@ pub mod topk;
 pub use counter::PagedAtomicCounter;
 pub use ivf::{IVF_ACTIVATION_THRESHOLD, IvfIndex, search_ivf_cosine_top_k_with_floor};
 pub use snapshot_codec::{
-    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, load_or_create_snapshot_key,
-    read_verified_snapshot, write_snapshot_atomic, write_verified_snapshot,
+    MAX_SNAPSHOT_BYTES, SNAPSHOT_MAGIC_V33, SNAPSHOT_MAGIC_V34, SNAPSHOT_MAGIC_V35,
+    load_or_create_snapshot_key, read_verified_snapshot, write_snapshot_atomic,
+    write_verified_snapshot,
 };
 #[cfg(any(test, feature = "test-support"))]
 pub use snapshot_codec::write_legacy_cxsnap33_snapshot;
@@ -89,6 +90,7 @@ impl IndexedNode {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct IndexedEdge {
     pub edge_id: String,
+    pub namespace: String,
     pub src_uid: String,
     pub dst_uid: String,
     pub relation: EdgeRelation,
@@ -100,6 +102,7 @@ impl IndexedEdge {
     pub fn from_record(rec: &EdgeRecord) -> Self {
         Self {
             edge_id: rec.edge_id.clone(),
+            namespace: rec.namespace.clone(),
             src_uid: rec.src_uid.clone(),
             dst_uid: rec.dst_uid.clone(),
             relation: rec.relation,
@@ -1879,6 +1882,7 @@ mod tests {
 
                 rcu_hook.apply_edge_mutation(&crate::schema::EdgeRecord {
                     edge_id: "EDGE-RACE-1".to_string(),
+                    namespace: "ns-wal".to_string(),
                     src_uid: "WAL-FILL-0002".to_string(),
                     dst_uid: "WAL-FILL-0003".to_string(),
                     relation: EdgeRelation::DependsOn,

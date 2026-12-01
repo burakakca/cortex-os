@@ -23,7 +23,10 @@ use crate::schema::{
     Reversibility, Sensitivity, StageStatus,
 };
 use crate::tensor::Embedder;
-use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
+use crate::yaml_lite::{
+    format_canonical_inline_yaml_list_header, from_yaml_str, reject_single_line_control_chars,
+    validate_single_line_fields, yaml_quote_string,
+};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeSet;
 use std::fs::{self, OpenOptions};
@@ -133,6 +136,9 @@ pub fn compute_adr_body_blake3(raw_md: &str) -> String {
 
 /// Split an ADR Markdown document into optional `--- ... ---` YAML frontmatter and Markdown body.
 pub fn parse_markdown_adr(raw_md: &str) -> Result<ParsedAdrDocument, String> {
+    if raw_md.as_bytes().contains(&0) {
+        return Err("ADR markdown contains disallowed NUL byte".to_string());
+    }
     let normalized = raw_md.strip_prefix('\u{feff}').unwrap_or(raw_md);
     let mut lines_iter = normalized.split_inclusive('\n');
     let Some(first_line) = lines_iter.next() else {
@@ -169,6 +175,14 @@ pub fn parse_markdown_adr(raw_md: &str) -> Result<ParsedAdrDocument, String> {
     }
 
     let frontmatter: MarkdownFrontmatter = from_yaml_str(&yaml_buf)?;
+    if let Some(uid) = frontmatter.uid.as_deref() {
+        reject_single_line_control_chars(uid, "uid")?;
+    }
+    validate_single_line_fields(&[
+        ("path_globs", &frontmatter.path_globs),
+        ("risk_tags", &frontmatter.risk_tags),
+        ("supersedes", &frontmatter.supersedes),
+    ])?;
     let body = normalized[consumed_bytes..].trim().to_string();
 
     Ok(ParsedAdrDocument {
@@ -204,6 +218,12 @@ fn read_markdown_readonly_nofollow(path: &Path) -> io::Result<String> {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
             "ADR markdown read exceeded 1 MiB limit",
+        ));
+    }
+    if buf.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ADR markdown contains disallowed NUL byte",
         ));
     }
     String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -654,21 +674,6 @@ pub fn sync_supersedes_edges_idempotent(
     Ok(inserted_count)
 }
 
-fn format_canonical_path_globs_header(globs: &[String]) -> Option<String> {
-    let mut clean: Vec<String> = Vec::new();
-    for g in globs {
-        let t = g.trim();
-        if !t.is_empty() && !clean.iter().any(|existing| existing == t) {
-            clean.push(t.to_string());
-        }
-    }
-    if clean.is_empty() {
-        return None;
-    }
-    let items: Vec<String> = clean.iter().map(|g| yaml_quote_string(g)).collect();
-    Some(format!("path_globs: [{}]", items.join(", ")))
-}
-
 /// Dirty-buffer safe one-way `.md` ingestion (`AC-02.3`, §4.5):
 /// - Strictly `0` writes / truncations / mtime mutations on `md_path`.
 /// - Downgrades unapproved `HUMAN_VERIFIED` or `CONSTITUTIONAL` frontmatter claims to `PROVISIONAL`
@@ -774,13 +779,20 @@ fn sync_markdown_file_readonly_inner(
             .map(extract_path_globs_from_text)
             .unwrap_or_default()
     };
-    let body = if extract_path_globs_from_text(&raw_body).is_empty()
-        && let Some(header) = format_canonical_path_globs_header(&frontmatter_globs)
+    let mut body = raw_body;
+    if !fm.risk_tags.is_empty()
+        && extract_risk_tags_from_node_body(&body).is_empty()
+        && let Some(header) =
+            format_canonical_inline_yaml_list_header("risk_tags", &fm.risk_tags, true)
     {
-        format!("{header}\n{raw_body}")
-    } else {
-        raw_body
-    };
+        body = format!("{header}\n{body}");
+    }
+    if extract_path_globs_from_text(&body).is_empty()
+        && let Some(header) =
+            format_canonical_inline_yaml_list_header("path_globs", &frontmatter_globs, false)
+    {
+        body = format!("{header}\n{body}");
+    }
     let title = fm
         .title
         .as_deref()

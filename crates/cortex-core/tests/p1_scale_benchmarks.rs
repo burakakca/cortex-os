@@ -185,6 +185,7 @@ fn p1_ivf_matches_exact_cosine_and_zero_deprecated_leakage() {
 
     rcu.apply_edge_mutation(&EdgeRecord {
         edge_id: "E-1".to_string(),
+        namespace: "ns-scale".to_string(),
         src_uid: "NODE-0001".to_string(),
         dst_uid: "NODE-0002".to_string(),
         relation: EdgeRelation::DependsOn,
