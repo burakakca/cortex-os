@@ -12,13 +12,14 @@ The `cortex` binary enforces an active **3-tier runtime capability guard** (`Ato
 
 ```bash
 # Print binary version, build provenance, schema contract, and active quantization profile
+# (macOS: `...-candle-f16`; Linux GNU: `...-ort-qint8`; Linux musl: `...-tract-qint8`)
 cortex -V
 cortex --version
-# -> cortex <version> (build=<version>, schema=3.5.0-FINAL, profile=multilingual-e5-small-v1-f16)
+# -> cortex <version> (build=<version>, schema=3.5.0-FINAL, profile=multilingual-e5-small-v1-candle-f16)
 
 # Verify the in-process ast-grep-core engine alongside version metadata (DOC-02)
 cortex --version --ast-grep
-# -> cortex <version> (build=<version>, schema=3.5.0-FINAL, profile=multilingual-e5-small-v1-f16, ast-grep-core=in-process-ok, smoke_matches=1)
+# -> cortex <version> (build=<version>, schema=3.5.0-FINAL, profile=multilingual-e5-small-v1-candle-f16, ast-grep-core=in-process-ok, smoke_matches=1)
 ```
 
 ### Core Environment Variables

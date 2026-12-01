@@ -1,0 +1,18 @@
+# Default-deny Docker build context for Dockerfile.ci:
+# Send only Cargo manifests, linker config, pinned model lockfile, and workspace Rust crates
+# (excludes target/, .git/, dist/, docs/, eval/, .cortex*/, .env*, SQLite DBs, and local scratch files).
+*
+
+!Cargo.toml
+!Cargo.lock
+!toolchains.lock.json
+!.cargo
+!.cargo/**
+!crates
+!crates/**
+
+# Never leak OS metadata, editor backups, or local secrets inside included trees
+**/.DS_Store
+**/*.rs.bk
+**/.env
+**/.env.*

@@ -2,7 +2,7 @@
 
 - **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` v1.2 with `13` `PolicyControls`, `parent_controls_floor`, Glob-Subsumption Ratchet & `"1.1"` Parity, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex-pack/*.pack` vs. `RulePackManifest`, `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, and Multi-Discipline Context-Driven Activation Playbook
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0011`)](./README.md#sealed-architecture-decision-records).
+- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0012`)](./README.md#sealed-architecture-decision-records).
 - **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Architecture](./architecture-and-internals.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
 ---

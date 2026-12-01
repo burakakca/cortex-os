@@ -20,98 +20,175 @@ on:
 
 permissions: {}
 
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
 env:
   CARGO_INCREMENTAL: "0"
   CARGO_TERM_COLOR: always
   RUST_TOOLCHAIN: "1.100.0"
+  RUSTUP_TOOLCHAIN: "1.100.0"
 
 jobs:
-  build-binaries:
-    name: "Build Release (${{ matrix.target }})"
+  build-linux:
+    name: "Build Release (x86_64-unknown-linux-gnu)"
     if: github.event_name != 'workflow_dispatch' || inputs.skip_binaries != true
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 35
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
-          - target: aarch64-apple-darwin
-            os: macos-latest
-          - target: x86_64-apple-darwin
-            os: macos-latest
 
     steps:
-      - name: Checkout repository
+      - name: Checkout repository (full history for build.rs git provenance)
         uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           fetch-depth: 0
 
-      - name: Install pinned Rust 1.100.0 toolchain and target
+      - name: Install pinned Rust 1.100.0 toolchain (minimal, bypasses rust-toolchain.toml components)
         shell: bash
         run: |
           set -euo pipefail
-          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal
-          rustup default "${RUST_TOOLCHAIN}"
-          rustup target add "${{ matrix.target }}"
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --no-self-update
+          if ! rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed | grep -qx "x86_64-unknown-linux-gnu"; then
+            rustup target add --toolchain "${RUST_TOOLCHAIN}" x86_64-unknown-linux-gnu
+          fi
           rustc --version
+          cargo --version
 
-      - name: Cache Cargo artifacts
-        uses: actions/cache@caa296126883cff596d87d8935842f9db880ef25 # v5
+      - name: Cache Cargo registry and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          path: |
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/git/db
-            target
-          key: ${{ runner.os }}-${{ matrix.target }}-cargo-${{ env.RUST_TOOLCHAIN }}-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-${{ matrix.target }}-cargo-${{ env.RUST_TOOLCHAIN }}-
+          shared-key: release-linux-x86_64-dist
+          cache-on-failure: false
 
-      - name: Build release binary (${{ matrix.target }})
+      - name: Build release binary (x86_64-unknown-linux-gnu, --profile dist)
         shell: bash
-        run: cargo build --release --locked --target "${{ matrix.target }}" --package cortex-cli --bin cortex
+        run: |
+          set -euo pipefail
+          # Note: native ubuntu-24.04 build links against glibc 2.39; see scripts/build-linux-gnu-manylinux228.sh
+          # for optional cargo-zigbuild manylinux_2_28 builds.
+          cargo build --profile dist --locked --target x86_64-unknown-linux-gnu --package cortex-cli --bin cortex
+          readelf -d target/x86_64-unknown-linux-gnu/dist/cortex | grep -E '(RUNPATH|RPATH).*\$ORIGIN'
+          ./target/x86_64-unknown-linux-gnu/dist/cortex --version
 
-      - name: Package release archive
+      - name: Package release archive (x86_64-unknown-linux-gnu)
         shell: bash
         run: |
           set -euo pipefail
           VERSION_TAG="${GITHUB_REF_NAME}"
           if [[ "${VERSION_TAG}" != v* ]]; then
-            VERSION_TAG="sha-${GITHUB_SHA::12}"
+            VERSION_TAG="sha-${GITHUB_SHA:0:12}"
           fi
-          STAGE_DIR="dist/cortex-${VERSION_TAG}-${{ matrix.target }}"
+          TARGET="x86_64-unknown-linux-gnu"
+          STAGE_DIR="dist/cortex-${VERSION_TAG}-${TARGET}"
           mkdir -p "${STAGE_DIR}"
-          cp "target/${{ matrix.target }}/release/cortex" "${STAGE_DIR}/cortex"
+          cp "target/${TARGET}/dist/cortex" "${STAGE_DIR}/cortex"
           chmod 0755 "${STAGE_DIR}/cortex"
           cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/"
-          tar -C dist -czf "dist/cortex-${VERSION_TAG}-${{ matrix.target }}.tar.gz" "cortex-${VERSION_TAG}-${{ matrix.target }}"
+          tar -C dist -czf "dist/cortex-${VERSION_TAG}-${TARGET}.tar.gz" "cortex-${VERSION_TAG}-${TARGET}"
 
-      - name: Upload target archive artifact
+      - name: Upload Linux archive artifact
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: dist-${{ matrix.target }}
+          name: dist-x86_64-unknown-linux-gnu
           path: dist/*.tar.gz
+          retention-days: 1
+          if-no-files-found: error
+
+  build-macos:
+    name: "Build Release (macOS arm64 + x86_64)"
+    if: github.event_name != 'workflow_dispatch' || inputs.skip_binaries != true
+    runs-on: macos-15
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      MACOSX_DEPLOYMENT_TARGET: "11.0"
+      CFLAGS_x86_64_apple_darwin: "-arch x86_64"
+      CXXFLAGS_x86_64_apple_darwin: "-arch x86_64"
+
+    steps:
+      - name: Checkout repository (full history for build.rs git provenance)
+        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          fetch-depth: 0
+
+      - name: Install pinned Rust 1.100.0 toolchain and both macOS targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup toolchain install "${RUST_TOOLCHAIN}" --profile minimal --no-self-update
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            if ! rustup target list --toolchain "${RUST_TOOLCHAIN}" --installed | grep -qx "${target}"; then
+              rustup target add --toolchain "${RUST_TOOLCHAIN}" "${target}"
+            fi
+          done
+          SDK_PATH="$(xcrun -sdk macosx --show-sdk-path)"
+          echo "SDKROOT=${SDK_PATH}" >> "${GITHUB_ENV}"
+          rustc --version
+          cargo --version
+
+      - name: Cache Cargo registry and compiled dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: release-macos-universal-dist
+          env-vars: "MACOSX_DEPLOYMENT_TARGET CFLAGS_x86_64_apple_darwin CXXFLAGS_x86_64_apple_darwin"
+          cache-on-failure: false
+
+      - name: Build, verify arch, and package both macOS targets (--profile dist)
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION_TAG="${GITHUB_REF_NAME}"
+          if [[ "${VERSION_TAG}" != v* ]]; then
+            VERSION_TAG="sha-${GITHUB_SHA:0:12}"
+          fi
+
+          # 1. Native Apple Silicon (aarch64-apple-darwin)
+          cargo build --profile dist --locked --target aarch64-apple-darwin --package cortex-cli --bin cortex
+          ARM64_ARCHS="$(lipo -archs target/aarch64-apple-darwin/dist/cortex)"
+          if [ "${ARM64_ARCHS}" != "arm64" ]; then
+            echo "::error::Expected arm64 Mach-O binary for aarch64-apple-darwin, got: ${ARM64_ARCHS}" >&2
+            exit 1
+          fi
+          ./target/aarch64-apple-darwin/dist/cortex --version
+
+          # 2. Cross-compiled Intel macOS (x86_64-apple-darwin) sharing host proc-macros & build scripts
+          cargo build --profile dist --locked --target x86_64-apple-darwin --package cortex-cli --bin cortex
+          X64_ARCHS="$(lipo -archs target/x86_64-apple-darwin/dist/cortex)"
+          if [ "${X64_ARCHS}" != "x86_64" ]; then
+            echo "::error::Expected x86_64 Mach-O binary for x86_64-apple-darwin, got: ${X64_ARCHS}" >&2
+            exit 1
+          fi
+
+          for target in aarch64-apple-darwin x86_64-apple-darwin; do
+            STAGE_DIR="dist/cortex-${VERSION_TAG}-${target}"
+            mkdir -p "${STAGE_DIR}"
+            cp "target/${target}/dist/cortex" "${STAGE_DIR}/cortex"
+            chmod 0755 "${STAGE_DIR}/cortex"
+            cp LICENSE README.md CHANGELOG.md "${STAGE_DIR}/"
+            tar -C dist -czf "dist/cortex-${VERSION_TAG}-${target}.tar.gz" "cortex-${VERSION_TAG}-${target}"
+          done
+
+      - name: Upload macOS archive artifacts
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: dist-macos
+          path: dist/*.tar.gz
+          retention-days: 1
           if-no-files-found: error
 
   publish-release:
     name: "Generate SHA256SUMS & Publish Release"
-    needs: [build-binaries]
+    needs: [build-linux, build-macos]
     if: github.event_name != 'workflow_dispatch' || inputs.skip_binaries != true
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
+    runs-on: ubuntu-slim
+    timeout-minutes: 10
     permissions:
       contents: write
 
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          fetch-depth: 1
-
       - name: Download release target archives
         uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
@@ -124,7 +201,13 @@ jobs:
         run: |
           set -euo pipefail
           cd dist
-          sha256sum *.tar.gz > SHA256SUMS.txt
+          shopt -s nullglob
+          ARCHIVES=(*.tar.gz)
+          if [ "${#ARCHIVES[@]}" -ne 3 ]; then
+            echo "::error::Expected 3 release target archives, found ${#ARCHIVES[@]}: ${ARCHIVES[*]}" >&2
+            exit 1
+          fi
+          LC_ALL=C sha256sum "${ARCHIVES[@]}" > SHA256SUMS.txt
           cat SHA256SUMS.txt
 
       - name: Upload SHA256SUMS.txt artifact
@@ -132,12 +215,14 @@ jobs:
         with:
           name: release-checksums
           path: dist/SHA256SUMS.txt
+          retention-days: 7
           if-no-files-found: error
 
       - name: Publish GitHub Release artifacts
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
         shell: bash
         run: |
           set -euo pipefail
@@ -153,7 +238,7 @@ jobs:
   publish-ci-image:
     name: "Build & Push cortex-ci to GHCR"
     if: startsWith(github.ref, 'refs/tags/v') || (github.event_name == 'workflow_dispatch' && inputs.push_ci_image)
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
       contents: read
@@ -172,34 +257,45 @@ jobs:
           docker buildx create --name cortex-builder --driver docker-container --use
           docker buildx inspect --bootstrap
 
-      - name: Log in to GHCR
+      - name: Build & push Dockerfile.ci to GHCR with registry cache and emit @sha256 digest
+        id: build_image
         shell: bash
         env:
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GHCR_USER: ${{ github.actor }}
+          REPO_OWNER: ${{ github.repository_owner }}
         run: |
           set -euo pipefail
-          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+          GHCR_LOGGED_IN=0
+          cleanup_ghcr() {
+            if [ "${GHCR_LOGGED_IN}" -eq 1 ]; then
+              docker logout ghcr.io >/dev/null 2>&1 || true
+              GHCR_LOGGED_IN=0
+            fi
+          }
+          trap cleanup_ghcr EXIT
 
-      - name: Build & push Dockerfile.ci to GHCR and emit @sha256 digest
-        shell: bash
-        run: |
-          set -euo pipefail
-          OWNER_LC="$(printf '%s' "${{ github.repository_owner }}" | tr '[:upper:]' '[:lower:]')"
+          printf '%s' "${GHCR_TOKEN}" | docker login ghcr.io -u "${GHCR_USER}" --password-stdin
+          GHCR_LOGGED_IN=1
+          unset GHCR_TOKEN
+
+          OWNER_LC="$(printf '%s' "${REPO_OWNER}" | tr '[:upper:]' '[:lower:]')"
           IMAGE_REPO="ghcr.io/${OWNER_LC}/cortex-ci"
           if [[ "${GITHUB_REF_NAME}" == v* ]]; then
             IMAGE_TAG="${GITHUB_REF_NAME}-musl"
             CORTEX_VER="${GITHUB_REF_NAME#v}"
           else
-            IMAGE_TAG="sha-${GITHUB_SHA::12}-musl"
+            IMAGE_TAG="sha-${GITHUB_SHA:0:12}-musl"
             CORTEX_VER="$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')"
           fi
           BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
 
-          # Native linux/amd64 runner build avoids slow QEMU emulation; see Dockerfile.ci for multi-arch buildx usage.
+          # Native linux/amd64 build with GHCR registry cache (preserves the 10 GB GHA cache for Rust).
           docker buildx build \
             --platform linux/amd64 \
             --target runtime \
+            --cache-from "type=registry,ref=${IMAGE_REPO}:buildcache" \
+            --cache-to "type=registry,ref=${IMAGE_REPO}:buildcache,mode=max,ignore-error=true" \
             --build-arg "CORTEX_VERSION=${CORTEX_VER}" \
             --build-arg "VCS_REF=${GITHUB_SHA}" \
             --build-arg "BUILD_DATE=${BUILD_DATE}" \
@@ -209,15 +305,52 @@ jobs:
             --metadata-file /tmp/cortex-ci-meta.json \
             --push .
 
+          cleanup_ghcr
+          trap - EXIT
+
           DIGEST="$(python3 -c 'import json; print(json.load(open("/tmp/cortex-ci-meta.json"))["containerimage.digest"])')"
           PINNED_REF="${IMAGE_REPO}:${IMAGE_TAG}@${DIGEST}"
           echo "Published: ${PINNED_REF}"
-          {
-            echo "### Published \`cortex-ci\` Image"
-            echo ""
-            echo "Pin \`CORTEX_CI_IMAGE\` in \`.github/workflows/cortex-ci.yml\` (or repository variable \`vars.CORTEX_CI_IMAGE\`) to:"
-            echo ""
-            echo '```text'
-            echo "${PINNED_REF}"
-            echo '```'
-          } >> "${GITHUB_STEP_SUMMARY}"
+          echo "pinned_ref=${PINNED_REF}" >> "${GITHUB_OUTPUT}"
+
+      - name: Update vars.CORTEX_CI_IMAGE (optional via CORTEX_VARS_TOKEN) or emit one-liner
+        shell: bash
+        env:
+          PINNED_REF: ${{ steps.build_image.outputs.pinned_ref }}
+          VARS_TOKEN: ${{ secrets.CORTEX_VARS_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          if ! printf '%s' "${PINNED_REF}" | grep -Eq '^ghcr\.io/[^[:space:]@]+@sha256:[0-9a-f]{64}$'; then
+            echo "::error::CHECKSUM_MISMATCH: Refusing to publish invalid image ref: ${PINNED_REF}" >&2
+            exit 74
+          fi
+
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]] && [ -n "${VARS_TOKEN:-}" ]; then
+            GH_TOKEN="${VARS_TOKEN}" gh variable set CORTEX_CI_IMAGE --body "${PINNED_REF}"
+            unset VARS_TOKEN
+            echo "Updated repository variable vars.CORTEX_CI_IMAGE -> ${PINNED_REF}"
+            {
+              echo "### Published & Pinned \`cortex-ci\` Image"
+              echo ""
+              echo "Automatically updated \`vars.CORTEX_CI_IMAGE\` via \`secrets.CORTEX_VARS_TOKEN\`:"
+              echo ""
+              echo '```text'
+              echo "${PINNED_REF}"
+              echo '```'
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            unset VARS_TOKEN
+            {
+              echo "### Published \`cortex-ci\` Image"
+              echo ""
+              echo "You only need to rotate \`vars.CORTEX_CI_IMAGE\` when \`cortex ci-check\` rules, flags, or policy logic change."
+              echo "To rotate manually, run:"
+              echo ""
+              echo '```sh'
+              echo "gh variable set CORTEX_CI_IMAGE --repo \"${GH_REPO}\" --body \"${PINNED_REF}\""
+              echo '```'
+              echo ""
+              echo "Tip: To rotate automatically on every \`v*\` tag release, add a repo-scoped fine-grained PAT with **Variables: Read and write** as secret \`CORTEX_VARS_TOKEN\`."
+            } >> "${GITHUB_STEP_SUMMARY}"
+          fi

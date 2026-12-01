@@ -117,9 +117,12 @@ mise exec -- cargo install --path crates/cortex-cli --locked --force
 mise exec -- cargo build --release --locked
 # Slim zero-weight binary: mise exec -- cargo build --release --locked --no-default-features
 
-# Option C (Prebuilt release binary):
-#   Download the archive for your target triple (darwin-{arm64,x86_64}, linux-gnu-{x86_64,arm64},
-#   or linux-musl-{x86_64,arm64}), verify its SHA-256 digest, place `cortex` on PATH, and confirm:
+# Option C (Prebuilt GitHub Release binary):
+#   Download `cortex-<tag>-<target>.tar.gz` and `SHA256SUMS.txt` for one of the 3 CI-published targets
+#   (`x86_64-unknown-linux-gnu`, `aarch64-apple-darwin`, or `x86_64-apple-darwin`), verify its SHA-256
+#   digest, place `cortex` on PATH, and confirm:
+#   (Static `linux-musl` ships in the `linux/amd64` GHCR `cortex-ci` image via `Dockerfile.ci`;
+#    other Linux targets such as `aarch64-unknown-linux-gnu` or standalone `linux-musl` build from source via Option A/B.)
 cortex --version
 
 # Start the local 0600 UDS daemon (or install macOS launchd / Linux systemd --user via `cortex service install`):

@@ -9,8 +9,15 @@
 #   - scip-toolchains: Optional non-root `cortex-scip-toolchains` image pinned to
 #     Rust 1.100.0 (`rust-analyzer` SCIP indexer) for isolated Tier 2 SCIP runs.
 #
-# Build & Push to GHCR (multi-arch linux/amd64,linux/arm64) and pin immutable
-# @sha256:<64-hex> digests in `.github/workflows/cortex-ci.yml`:
+# Build & Push to GHCR:
+#   - `.github/workflows/release.yml` automates `linux/amd64` `--target runtime` pushes on `v*` tags
+#     using GHCR `:buildcache` and automatically updates `vars.CORTEX_CI_IMAGE` when optional secret
+#     `CORTEX_VARS_TOKEN` (repo-scoped PAT with `Variables: Read and write`) is configured (or emits
+#     a `gh variable set` one-liner in `$GITHUB_STEP_SUMMARY`).
+#   - Use the `docker buildx build` commands below for manual multi-arch (`linux/amd64,linux/arm64`)
+#     `runtime` or `scip-toolchains` pushes, then pin the emitted immutable `@sha256:<64-hex>`
+#     digests in GitHub repository variables `vars.CORTEX_CI_IMAGE` / `vars.CORTEX_SCIP_IMAGE`
+#     (do NOT hand-edit Tier-1 `.github/workflows/cortex-ci.yml`):
 #   export OWNER="<github-owner-lowercase>"
 #   export VERSION="v3.11.1"
 #   export VCS_REF="$(git rev-parse HEAD)"
@@ -38,8 +45,8 @@
 #     --metadata-file /tmp/cortex-scip-meta.json \
 #     --push .
 #
-# Extract the immutable digests for `CORTEX_CI_IMAGE` / `CORTEX_SCIP_IMAGE`
-# (or repository variables `vars.CORTEX_CI_IMAGE` / `vars.CORTEX_SCIP_IMAGE`):
+# Extract the immutable digests for repository variables
+# `vars.CORTEX_CI_IMAGE` / `vars.CORTEX_SCIP_IMAGE`:
 #   jq -r '."containerimage.digest"' /tmp/cortex-ci-meta.json
 #   jq -r '."containerimage.digest"' /tmp/cortex-scip-meta.json
 
@@ -58,16 +65,31 @@ COPY toolchains.lock.json ./
 COPY crates/ crates/
 
 ARG TARGETARCH
-RUN set -eux; \
+# Default slim stateless CI binary (`--no-default-features` omits `tract-onnx` while keeping
+# `mimalloc`, `ast-grep-core`, `ci-check`, and `doctor` for < 60 MB RSS); override to "" if needed.
+ARG CORTEX_CARGO_PROFILE=dist
+ARG CORTEX_CARGO_FLAGS="--no-default-features"
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/build/target,id=cortex-musl-${TARGETARCH:-native},sharing=locked \
+    set -eux; \
     ARCH="${TARGETARCH:-$(uname -m)}"; \
     case "${ARCH}" in \
       amd64|x86_64) RUST_TARGET="x86_64-unknown-linux-musl" ;; \
       arm64|aarch64) RUST_TARGET="aarch64-unknown-linux-musl" ;; \
       *) echo "Unsupported TARGETARCH=${ARCH}" >&2; exit 1 ;; \
     esac; \
-    rustup target add "${RUST_TARGET}"; \
-    CARGO_INCREMENTAL=0 cargo build --release --locked --target "${RUST_TARGET}" --package cortex-cli --bin cortex; \
-    cp "target/${RUST_TARGET}/release/cortex" /usr/local/bin/cortex; \
+    rustup target list --installed | grep -qx "${RUST_TARGET}" || rustup target add "${RUST_TARGET}"; \
+    CARGO_INCREMENTAL=0 cargo build \
+      --profile "${CORTEX_CARGO_PROFILE}" \
+      --locked \
+      --target "${RUST_TARGET}" \
+      --package cortex-cli \
+      --bin cortex \
+      ${CORTEX_CARGO_FLAGS}; \
+    PROFILE_DIR="${CORTEX_CARGO_PROFILE}"; \
+    if [ "${PROFILE_DIR}" = "dev" ]; then PROFILE_DIR="debug"; fi; \
+    cp "target/${RUST_TARGET}/${PROFILE_DIR}/cortex" /usr/local/bin/cortex; \
     strip /usr/local/bin/cortex; \
     PHDRS="$(readelf -lW /usr/local/bin/cortex)"; \
     printf '%s\n' "${PHDRS}" | grep -E 'GNU_STACK.*0x0*200000'; \
