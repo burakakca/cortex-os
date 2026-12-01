@@ -48,6 +48,14 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ---
 
+## [3.10.0] - 2026-12-01
+
+### Added
+- feat(governance): add PolicyControls v1.2, glob ratchet, cortex policy CLI, bounded git switch -c, upgrade --restart-service, and CORTEX_EMBEDDER (ADR-0011) (`b3544b9`)
+
+### Documentation
+- docs(adr): seal ADR-0011 user-configurable repo path policy and ratchet (`ea593eb`)
+
 ## [3.9.1] - 2026-12-01
 
 ### Fixed
