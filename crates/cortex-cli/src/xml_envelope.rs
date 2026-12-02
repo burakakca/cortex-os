@@ -411,8 +411,9 @@ pub fn render_cortex_context_xml_with_report(
         let mut section = String::from("<revoked_decisions>\n");
         let mut added_any = false;
         for item in data.revoked_decisions.iter().take(MAX_REVOKED_DECISIONS_ITEMS) {
+            let cleaned_body = cortex_core::strip_node_metadata_headers(&item.body);
             let body_cow =
-                truncate_body_word_boundary_bytes(&item.body, MAX_REVOKED_BODY_SNIPPET_BYTES);
+                truncate_body_word_boundary_bytes(&cleaned_body, MAX_REVOKED_BODY_SNIPPET_BYTES);
             let entry = format!(
                 "  <decision uid=\"{}\" title=\"{}\">{}</decision>\n",
                 escape_xml(&item.uid),
@@ -436,6 +437,8 @@ pub fn render_cortex_context_xml_with_report(
 
     // 2. `<active_decisions>`: guaranteed `>= 65%` of available_body_bytes (plus any unused revoked quota),
     //    reserving `~15%` for `<active_grants>`, `<code_symbols>` & `<review_reminders>` only when those tail sections exist.
+    //    Distills multi-KB ADRs (stripping `path_globs`/`risk_tags` and prioritizing normative Decision prose)
+    //    with fair per-node budgeting so 2-3 relevant ADRs fit cleanly instead of 1 node starving the envelope.
     if !data.active_nodes.is_empty() {
         let tail_reserve_bytes = if !data.code_symbols.is_empty()
             || !data.review_reminders.is_empty()
@@ -446,48 +449,92 @@ pub fn render_cortex_context_xml_with_report(
             0
         };
         let active_ceiling = max_body_bytes.saturating_sub(tail_reserve_bytes);
+        const CLOSE_ACTIVE_TAG: &str = "</active_decisions>\n";
+        const MIN_DISTILLED_BODY_BYTES: usize = 180;
+        const MAX_MULTI_NODE_BODY_BYTES: usize = 960;
         let mut section = String::from("<active_decisions>\n");
         let mut added_any = false;
-        for node in &data.active_nodes {
-            let entry = format!(
-                "  <node uid=\"{}\" type=\"{}\" epistemic_status=\"{}\" reversibility=\"{}\" sensitivity=\"{}\"><title>{}</title><body>{}</body></node>\n",
+        let total_active = data.active_nodes.len();
+        for (idx, node) in data.active_nodes.iter().enumerate() {
+            let remaining_nodes = total_active - idx;
+            let prefix = format!(
+                "  <node uid=\"{}\" type=\"{}\" epistemic_status=\"{}\" reversibility=\"{}\" sensitivity=\"{}\"><title>{}</title><body>",
                 escape_xml(&node.uid),
                 escape_xml(&node.node_type),
                 escape_xml(&node.epistemic_status),
                 escape_xml(&node.reversibility),
                 escape_xml(&node.sensitivity),
                 escape_xml(&node.title),
-                escape_xml(&node.body),
             );
-            if inner.len() + section.len() + entry.len() + "</active_decisions>\n".len() <= active_ceiling {
+            let suffix = "</body></node>\n";
+            let entry_overhead = prefix.len() + suffix.len();
+            let used_so_far = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
+            let ceiling = if !added_any
+                && active_ceiling.saturating_sub(used_so_far) <= entry_overhead + 32
+            {
+                // Zero-starvation fallback only when the active quota itself cannot hold 1 minimal entry.
+                max_body_bytes
+            } else {
+                active_ceiling
+            };
+            let avail_for_entry = ceiling.saturating_sub(used_so_far);
+            if avail_for_entry <= entry_overhead + 32 {
+                break;
+            }
+            let avail_body_bytes = avail_for_entry - entry_overhead;
+            let fair_body_bytes = if remaining_nodes > 1 {
+                let target_slots = remaining_nodes.min(3);
+                let per_slot_entry = avail_for_entry / target_slots;
+                if per_slot_entry > entry_overhead + MIN_DISTILLED_BODY_BYTES {
+                    (per_slot_entry - entry_overhead).min(MAX_MULTI_NODE_BODY_BYTES)
+                } else {
+                    avail_body_bytes.min(MAX_MULTI_NODE_BODY_BYTES)
+                }
+            } else {
+                avail_body_bytes
+            };
+
+            let cleaned = cortex_core::strip_node_metadata_headers(&node.body);
+            let cleaned_esc = escape_xml(&cleaned);
+            let entry_opt = if cleaned_esc.len() <= fair_body_bytes
+                && used_so_far + entry_overhead + cleaned_esc.len() <= ceiling
+            {
+                Some(format!("{prefix}{cleaned_esc}{suffix}"))
+            } else {
+                // Distill multi-KB ADRs into high-signal normative prose; shrink cleanly if XML escaping expands bytes.
+                let mut cap = fair_body_bytes;
+                let mut fitted: Option<String> = None;
+                for _ in 0..4 {
+                    if cap < 32 {
+                        break;
+                    }
+                    let snippet = cortex_core::distill_decision_body_bytes(&node.body, cap);
+                    let esc = escape_xml(&snippet);
+                    if used_so_far + entry_overhead + esc.len() <= ceiling {
+                        fitted = Some(format!("{prefix}{esc}{suffix}"));
+                        break;
+                    }
+                    let max_esc = ceiling.saturating_sub(used_so_far + entry_overhead);
+                    if max_esc < 32 {
+                        break;
+                    }
+                    // Scale down proportionally to escaping expansion ratio.
+                    let ratio_cap = (cap.saturating_mul(max_esc)) / esc.len().max(1);
+                    cap = ratio_cap.min(cap.saturating_sub(16));
+                }
+                fitted
+            };
+
+            if let Some(entry) = entry_opt {
                 section.push_str(&entry);
                 rendered_active_uids.push(node.uid.clone());
                 added_any = true;
-            } else if !added_any {
-                // Zero-starvation fallback: if the first active node body is huge, truncate its body at a UTF-8 word boundary (`DF-03`).
-                let snippet = truncate_body_word_boundary_bytes(&node.body, 360);
-                let fallback_entry = format!(
-                    "  <node uid=\"{}\" type=\"{}\" epistemic_status=\"{}\" reversibility=\"{}\" sensitivity=\"{}\"><title>{}</title><body>{}</body></node>\n",
-                    escape_xml(&node.uid),
-                    escape_xml(&node.node_type),
-                    escape_xml(&node.epistemic_status),
-                    escape_xml(&node.reversibility),
-                    escape_xml(&node.sensitivity),
-                    escape_xml(&node.title),
-                    escape_xml(&snippet),
-                );
-                if inner.len() + section.len() + fallback_entry.len() + "</active_decisions>\n".len() <= max_body_bytes {
-                    section.push_str(&fallback_entry);
-                    rendered_active_uids.push(node.uid.clone());
-                    added_any = true;
-                }
-                break;
             } else {
                 break;
             }
         }
         if added_any {
-            section.push_str("</active_decisions>\n");
+            section.push_str(CLOSE_ACTIVE_TAG);
             inner.push_str(&section);
         }
     }
@@ -1130,6 +1177,74 @@ mod tests {
         assert!(
             !rep.xml.contains("boundary. Detailed architectural commentary explaining every sandbox parameter and capability boundary. Detailed"),
             "rendered <symbol> body must stay bounded <= 200 B"
+        );
+    }
+
+    #[test]
+    fn wave1_xml_envelope_packs_multiple_large_adrs_without_path_globs_truncation() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let make_adr = |uid: &str, title: &str, rule: &str| RecallNodeItem {
+            uid: uid.to_string(),
+            node_type: "DECISION".to_string(),
+            title: title.to_string(),
+            body: format!(
+                "path_globs: [\"crates/cortex-core/src/schema.rs\", \"crates/cortex-core/src/db/**\", \"crates/cortex-cli/src/harnesses/**\", \"crates/cortex-cli/src/ipc/peer_process/**\"]\n\
+                 risk_tags: [\"security\", \"governance\", \"one_way_door\"]\n\
+                 # {uid}: {title}\n\n\
+                 - **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter.\n\
+                 - **Scope boundary:** {rule}\n\n\
+                 ## Context\n\n\
+                 {}\n\n\
+                 ## Decision\n\n\
+                 1. {rule}\n",
+                "Verbose context paragraph describing historical incidents and trade-offs. ".repeat(120)
+            ),
+            epistemic_status: "HUMAN_VERIFIED".to_string(),
+            reversibility: "one_way_door".to_string(),
+            sensitivity: "public".to_string(),
+        };
+
+        let data = RecallEnvelopeData {
+            active_nodes: vec![
+                make_adr(
+                    "ADR-0005",
+                    "SQLite Migration v4 Namespace Isolation",
+                    "Enforce composite UNIQUE(namespace, uid) and layered OS peer ancestry.",
+                ),
+                make_adr(
+                    "ADR-0013",
+                    "Governed SCIP Egress Sensitivity Ceiling",
+                    "Enforce Tier-1 constitution scip_sensitivity ceiling and instant read-time revocation.",
+                ),
+            ],
+            code_symbols: vec![CodeSymbolItem {
+                file_path: "crates/cortex-core/src/retrieval.rs".to_string(),
+                symbol: "rust-analyzer cargo cortex-core 3.12.0 retrieval/execute_hybrid_recall().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "execute_hybrid_recall".to_string(),
+                doc_summary: Some("Hybrid recall pipeline".to_string()),
+            }],
+            ..RecallEnvelopeData::default()
+        };
+
+        let rep = render_cortex_context_xml_with_report(&nonce, &data, 1200)
+            .expect("render multi-ADR envelope");
+        assert_eq!(
+            rep.rendered_active_uids,
+            vec!["ADR-0005".to_string(), "ADR-0013".to_string()],
+            "both multi-KB ADRs must render within 1200-token budget"
+        );
+        assert!(
+            !rep.xml.contains("path_globs:"),
+            "XML envelope must NEVER dump raw path_globs YAML headers: {}",
+            rep.xml
+        );
+        assert!(rep.xml.contains("UNIQUE(namespace, uid)"));
+        assert!(rep.xml.contains("scip_sensitivity ceiling"));
+        assert_eq!(
+            rep.rendered_symbols.len(),
+            1,
+            "15% tail reserve for <code_symbols> must remain preserved"
         );
     }
 }

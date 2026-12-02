@@ -166,6 +166,185 @@ pub fn truncate_utf8_word_boundary_to_token_budget(raw: &str, token_budget: usiz
     format!("{cut}...")
 }
 
+/// Truncate `raw` to at most `max_bytes` UTF-8 bytes on a clean UTF-8 word boundary with trailing
+/// `"..."` when truncated (`DF-03`), never cutting mid-word or mid-codepoint.
+pub fn truncate_utf8_word_boundary_bytes(raw: &str, max_bytes: usize) -> String {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if max_bytes == 0 || normalized.is_empty() {
+        return String::new();
+    }
+    if normalized.len() <= max_bytes {
+        return normalized;
+    }
+    if max_bytes <= 3 {
+        let end = floor_utf8_char_boundary(&normalized, max_bytes);
+        return normalized[..end].to_string();
+    }
+    let content_cap = max_bytes - 3;
+    let cut = snap_prefix_to_word_boundary(&normalized, content_cap);
+    format!("{cut}...")
+}
+
+fn is_metadata_yaml_key_line(trimmed: &str) -> bool {
+    trimmed.starts_with("path_globs:") || trimmed.starts_with("risk_tags:")
+}
+
+/// Strip canonical `path_globs:` and `risk_tags:` YAML header/trailer blocks (inline `[...]` or
+/// indented bullet lists) from a stored node body so recall envelopes and summaries surface actual
+/// architectural decision prose rather than file-glob metadata (`Wave 1 / DF-A`).
+pub fn strip_node_metadata_headers(raw: &str) -> String {
+    let mut kept: Vec<&str> = Vec::new();
+    let mut in_meta_block = false;
+
+    for raw_line in raw.lines() {
+        let trimmed = raw_line.trim();
+        if in_meta_block {
+            if trimmed.is_empty() {
+                continue;
+            }
+            if trimmed.starts_with("- ") {
+                continue;
+            }
+            in_meta_block = false;
+        }
+        if is_metadata_yaml_key_line(trimmed) {
+            let after_colon = trimmed.split_once(':').map_or("", |(_, v)| v.trim());
+            if after_colon.is_empty() {
+                in_meta_block = true;
+            }
+            continue;
+        }
+        kept.push(raw_line);
+    }
+
+    let cleaned = kept.join("\n").trim().to_string();
+    if cleaned.is_empty() {
+        raw.trim().to_string()
+    } else {
+        cleaned
+    }
+}
+
+fn is_boilerplate_adr_bullet(trimmed: &str) -> bool {
+    let low = trimmed.to_ascii_lowercase();
+    low.starts_with("- **lifecycle:**")
+        || low.starts_with("- **steelman:**")
+        || low.starts_with("- **status:**")
+}
+
+fn is_decision_heading(trimmed: &str) -> bool {
+    if !trimmed.starts_with("## ") {
+        return false;
+    }
+    let title = trimmed[3..].trim().to_ascii_lowercase();
+    title == "decision"
+        || title.starts_with("decision ")
+        || title.starts_with("decision:")
+        || title == "decisions"
+        || title == "summary"
+        || title == "executive summary"
+        || title == "architecture decision"
+        || title == "contract"
+        || title == "invariants"
+}
+
+fn extract_high_signal_adr_prose(cleaned: &str) -> String {
+    let mut scope_line: Option<String> = None;
+    let mut decision_lines: Vec<&str> = Vec::new();
+    let mut in_decision_section = false;
+
+    for raw_line in cleaned.lines() {
+        let trimmed = raw_line.trim();
+        if scope_line.is_none() {
+            let low = trimmed.to_ascii_lowercase();
+            if low.starts_with("- **scope boundary:**") || low.starts_with("- **scope:**") {
+                let text = trimmed
+                    .trim_start_matches('-')
+                    .trim()
+                    .replace("**", "");
+                if !text.is_empty() {
+                    scope_line = Some(text);
+                }
+            }
+        }
+        if trimmed.starts_with("## ") {
+            if is_decision_heading(trimmed) {
+                in_decision_section = true;
+                continue;
+            } else if in_decision_section {
+                in_decision_section = false;
+            }
+        }
+        if in_decision_section && !trimmed.is_empty() {
+            decision_lines.push(trimmed);
+        }
+    }
+
+    if scope_line.is_some() || !decision_lines.is_empty() {
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(scope) = scope_line {
+            parts.push(scope);
+        }
+        if !decision_lines.is_empty() {
+            parts.push(format!("Decision: {}", decision_lines.join(" ")));
+        }
+        return parts.join(" ");
+    }
+
+    // Fallback for non-ADR or custom-structured Markdown: drop top `# Title` and boilerplate bullets.
+    let mut fallback: Vec<&str> = Vec::new();
+    let mut skipped_top_h1 = false;
+    for raw_line in cleaned.lines() {
+        let trimmed = raw_line.trim();
+        if trimmed.is_empty() || trimmed == "---" {
+            continue;
+        }
+        if !skipped_top_h1 && trimmed.starts_with("# ") {
+            skipped_top_h1 = true;
+            continue;
+        }
+        if is_boilerplate_adr_bullet(trimmed) {
+            continue;
+        }
+        fallback.push(trimmed);
+    }
+    if fallback.is_empty() {
+        cleaned.to_string()
+    } else {
+        fallback.join(" ")
+    }
+}
+
+/// Distill a node/ADR body for recall within `token_budget` estimated BPE tokens:
+/// strips `path_globs:`/`risk_tags:` metadata, preserves short rules verbatim, and extracts
+/// high-signal normative `Scope boundary` + `## Decision` prose for multi-KB ADRs (`Wave 1 / DF-A`).
+pub fn distill_decision_body_to_token_budget(raw_body: &str, token_budget: usize) -> String {
+    if token_budget == 0 || raw_body.trim().is_empty() {
+        return String::new();
+    }
+    let cleaned = strip_node_metadata_headers(raw_body);
+    if estimate_bpe_tokens(&cleaned) <= token_budget {
+        return cleaned;
+    }
+    let distilled = extract_high_signal_adr_prose(&cleaned);
+    truncate_utf8_word_boundary_to_token_budget(&distilled, token_budget)
+}
+
+/// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes:
+/// strips `path_globs:`/`risk_tags:` metadata, preserves short bodies when they fit, and extracts
+/// high-signal `Scope boundary` + `## Decision` prose on clean word boundaries (`Wave 1 / DF-A`).
+pub fn distill_decision_body_bytes(raw_body: &str, max_bytes: usize) -> String {
+    if max_bytes == 0 || raw_body.trim().is_empty() {
+        return String::new();
+    }
+    let cleaned = strip_node_metadata_headers(raw_body);
+    if cleaned.len() <= max_bytes {
+        return cleaned;
+    }
+    let distilled = extract_high_signal_adr_prose(&cleaned);
+    truncate_utf8_word_boundary_bytes(&distilled, max_bytes)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -227,5 +406,44 @@ mod tests {
         assert!(tok_cut.ends_with("..."));
         assert!(estimate_bpe_tokens(&tok_cut) <= 10);
         assert!(!tok_cut.contains("ci-ch"));
+    }
+
+    #[test]
+    fn wave1_distill_decision_body_strips_path_globs_and_surfaces_normative_decision_prose() {
+        let realistic_adr = format!(
+            "path_globs: [\"crates/cortex-core/src/schema.rs\", \"crates/cortex-core/src/db/**\", \"crates/cortex-cli/src/harnesses/**\"]\n\
+             risk_tags: [\"security\", \"storage\", \"one_way_door\"]\n\
+             # ADR-0005: Migration v4 Namespace Isolation & Strict Governance\n\n\
+             - **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter.\n\
+             - **Scope boundary:** Covers composite UNIQUE(namespace, uid) isolation, namespace-keyed scip_meta, and layered OS peer ancestry.\n\
+             - **Steelman:** Challenge 1 run against v3.7.1.\n\n\
+             ## Context\n\n\
+             {}\n\n\
+             ## Decision\n\n\
+             1. Replace global UNIQUE(uid) with composite UNIQUE(namespace, uid) across all workspace tables.\n\
+             2. Require typed ApprovalAttestation on every HUMAN_VERIFIED insert.\n",
+            "Long background narrative paragraph explaining historical audit observations. ".repeat(40)
+        );
+        assert!(realistic_adr.len() > 3500);
+
+        let distilled_bytes = distill_decision_body_bytes(&realistic_adr, 480);
+        assert!(distilled_bytes.len() <= 480);
+        assert!(
+            !distilled_bytes.contains("path_globs"),
+            "distilled body must NEVER lead with path_globs YAML: {distilled_bytes}"
+        );
+        assert!(
+            !distilled_bytes.contains("risk_tags"),
+            "distilled body must strip risk_tags YAML: {distilled_bytes}"
+        );
+        assert!(
+            distilled_bytes.contains("UNIQUE(namespace, uid)"),
+            "distilled body must surface Scope boundary / Decision constraints: {distilled_bytes}"
+        );
+
+        let distilled_tokens = distill_decision_body_to_token_budget(&realistic_adr, 120);
+        assert!(estimate_bpe_tokens(&distilled_tokens) <= 120);
+        assert!(!distilled_tokens.contains("path_globs"));
+        assert!(distilled_tokens.contains("UNIQUE(namespace, uid)"));
     }
 }

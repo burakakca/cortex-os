@@ -9,8 +9,9 @@ use super::common::{
 use super::memory::sync_verified_transcript_turn;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
-    build_stateless_offline_xml_fallback_deduped_with_epoch, format_drift_notice_once_for_workspace,
-    format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
+    build_stateless_offline_xml_fallback_deduped_with_epoch,
+    evaluate_pre_invocation_step_fast_path, format_drift_notice_once_for_workspace,
+    format_offline_notice_once_for_workspace, StatelessFallbackOutcome, StepFastPathDecision,
 };
 use crate::hook_agy::{
     snapshot_working_tree_tier1_violation_details,
@@ -269,6 +270,14 @@ pub(super) fn is_continuation_active(payload: &Value) -> bool {
         || payload.get("executionNum").and_then(Value::as_u64).is_some_and(|n| n > 0)
 }
 
+pub(super) fn extract_hook_invocation_num(payload: &Value) -> Option<u64> {
+    payload
+        .get("invocationNum")
+        .or_else(|| payload.get("invocation_num"))
+        .and_then(Value::as_u64)
+        .filter(|&n| n > 0)
+}
+
 fn resolve_stateless_offline_fallback(
     effective_ws: &Path,
     query: &str,
@@ -508,20 +517,49 @@ pub(super) fn run_pre_invocation_flow(
         None
     } else if let Some(ws) = resolve_ws(&payload) {
         let session_id = extract_hook_session_id(&payload);
-        if let Some(drift_notice) =
-            format_drift_notice_once_for_workspace(&ws, session_id.as_deref())
-        {
-            eprintln!("{drift_notice}");
-        }
+        let verified_sid = extract_verified_hook_session_id(&payload);
+        let query = extract_hook_query(&payload);
         let active_paths = extract_hook_active_paths(&payload, &ws);
-        fetch_hook_recall_xml_with_epoch_and_paths(
-            &ws,
-            extract_hook_query(&payload),
-            session_id,
-            compaction_epoch,
-            active_paths,
-            socket,
-        )
+        let mut effective_epoch = compaction_epoch;
+        let skip_unchanged_step = if short_circuit_continuation {
+            match evaluate_pre_invocation_step_fast_path(
+                &ws,
+                verified_sid.as_deref(),
+                extract_hook_invocation_num(&payload),
+                query,
+                effective_epoch.as_deref(),
+                &active_paths,
+            ) {
+                StepFastPathDecision::SkipUnchangedStep => true,
+                StepFastPathDecision::RunRecall {
+                    implicit_reset_epoch,
+                } => {
+                    if effective_epoch.is_none() {
+                        effective_epoch = implicit_reset_epoch;
+                    }
+                    false
+                }
+            }
+        } else {
+            false
+        };
+        if skip_unchanged_step {
+            None
+        } else {
+            if let Some(drift_notice) =
+                format_drift_notice_once_for_workspace(&ws, session_id.as_deref())
+            {
+                eprintln!("{drift_notice}");
+            }
+            fetch_hook_recall_xml_with_epoch_and_paths(
+                &ws,
+                query,
+                session_id,
+                effective_epoch,
+                active_paths,
+                socket,
+            )
+        }
     } else {
         None
     };

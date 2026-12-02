@@ -54,7 +54,8 @@ pub use nodes::{
     list_pending_hitl_mutations, list_revoked_decisions, promote_provisional_teach_rule,
     promote_provisional_teach_rule_in_namespace, read_cortex_meta, reject_hitl_mutation,
     request_hitl_mutation, request_hitl_mutation_for_namespace,
-    request_hitl_mutation_for_namespace_v5, search_revoked_decisions_relevant, set_snapshot_epoch,
+    request_hitl_mutation_for_namespace_v5, search_revoked_decisions_relevant,
+    search_revoked_decisions_strict, set_snapshot_epoch,
 };
 pub use promote_tx::{
     PromoteTeachRuleOutcome, PromoteTeachRuleRequest, apply_promotion_outcome_to_rcu,
@@ -496,6 +497,18 @@ impl SqlitePool {
     ) -> rusqlite::Result<Vec<NodeRecord>> {
         let conn = self.acquire()?;
         nodes::search_revoked_decisions_relevant(&conn, namespace, query, "strictly_local", limit)
+    }
+
+    /// Strictly relevance-gated lookup of `DEPRECATED` verified decisions (zero unrelated backfill
+    /// on non-empty queries; falls back to recent revoked only when `query.trim().is_empty()`).
+    pub fn search_revoked_decisions_strict(
+        &self,
+        namespace: &str,
+        query: &str,
+        limit: usize,
+    ) -> rusqlite::Result<Vec<NodeRecord>> {
+        let conn = self.acquire()?;
+        nodes::search_revoked_decisions_strict(&conn, namespace, query, "strictly_local", limit)
     }
 }
 

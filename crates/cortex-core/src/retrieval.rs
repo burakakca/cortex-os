@@ -5,7 +5,7 @@
 use crate::db::code_search::search_code_symbols_for_paths;
 use crate::db::{
     CodeContextSymbolHit, CodeDbCacheStamp, SqlitePool, query_code_db_cache_stamp,
-    search_revoked_decisions_relevant,
+    search_revoked_decisions_strict,
 };
 use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
 use crate::schema::{
@@ -580,8 +580,25 @@ pub fn execute_hybrid_recall_for_paths(
     }
 
     let query_vec = embedder.embed_query(req.query);
-    let vec_hits =
-        snap.search_cosine_top_k(&query_vec, req.namespace, effective_egress, candidate_k);
+    // Apply embedder-aware cosine similarity floor so out-of-domain prompts abstain cleanly
+    // instead of injecting arbitrary low-similarity ADRs (`Wave 1 / DF-A`).
+    // Neural `multilingual-e5-small` anisotropy baseline is `0.72` (`ugate::normalize_e5_anisotropic_cosine`),
+    // so `0.76` corresponds to calibrated `s_hat >= 0.143`; deterministic FNV-1a uses `0.08`.
+    const RECALL_NEURAL_E5_MIN_COSINE: f32 = 0.76;
+    const RECALL_DETERMINISTIC_MIN_COSINE: f32 = 0.08;
+    let min_cosine = if embedder.is_neural_e5() {
+        RECALL_NEURAL_E5_MIN_COSINE
+    } else {
+        RECALL_DETERMINISTIC_MIN_COSINE
+    };
+    let vec_hits = crate::rcu::topk::search_snapshot_cosine_top_k_with_floor(
+        &snap,
+        &query_vec,
+        req.namespace,
+        effective_egress,
+        candidate_k,
+        min_cosine,
+    );
 
     let (fts_hits, revoked_rows) = {
         let conn = cortex_pool.acquire()?;
@@ -593,7 +610,7 @@ pub fn execute_hybrid_recall_for_paths(
             candidate_k,
         )?;
         let revoked =
-            search_revoked_decisions_relevant(&conn, req.namespace, req.query, effective_egress, 8)?;
+            search_revoked_decisions_strict(&conn, req.namespace, req.query, effective_egress, 8)?;
         (fts, revoked)
     };
 
@@ -677,21 +694,54 @@ pub fn execute_hybrid_recall_for_paths(
     let token_budget = req.token_budget.max(1);
     let mut used_tokens = 0usize;
     let mut active_hits = Vec::new();
-    for mut hit in filtered {
+    let total_candidates = filtered.len().min(top_k);
+    for (idx, mut hit) in filtered.into_iter().enumerate() {
         if active_hits.len() >= top_k {
             break;
         }
         let header_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.uid)
             .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.title))
             .saturating_add(8);
-        let body_tokens = crate::bpe_budget::estimate_bpe_tokens(&hit.body);
-        let est_tokens = header_tokens.saturating_add(body_tokens);
+        let cleaned_body = crate::bpe_budget::strip_node_metadata_headers(&hit.body);
+        let cleaned_body_tokens = crate::bpe_budget::estimate_bpe_tokens(&cleaned_body);
+        let est_tokens = header_tokens.saturating_add(cleaned_body_tokens);
+        let remaining_tokens = token_budget.saturating_sub(used_tokens);
+
+        // Under normal budgets (`>= 256` tokens), distill oversized multi-KB ADR bodies to a fair
+        // per-slot share so 2-3 distinct ADRs fit with normative decision prose instead of 1 huge
+        // ADR exhausting the budget or dropping the final candidate (`Wave 1 / DF-A`).
+        let remaining_slots = total_candidates.saturating_sub(idx).max(1);
+        if token_budget >= 256 {
+            if !active_hits.is_empty() && remaining_tokens <= header_tokens.saturating_add(32) {
+                break;
+            }
+            let target_slots = remaining_slots.min(3);
+            let fair_slot_tokens = (remaining_tokens / target_slots).max(header_tokens + 48);
+            let fair_body_budget = fair_slot_tokens.saturating_sub(header_tokens).max(32);
+            if est_tokens <= fair_slot_tokens && used_tokens.saturating_add(est_tokens) <= token_budget {
+                hit.body = cleaned_body;
+                used_tokens = used_tokens.saturating_add(est_tokens);
+            } else {
+                let capped_body_budget = fair_body_budget
+                    .min(remaining_tokens.saturating_sub(header_tokens).max(1));
+                hit.body = crate::bpe_budget::distill_decision_body_to_token_budget(
+                    &hit.body,
+                    capped_body_budget,
+                );
+                used_tokens = used_tokens.saturating_add(
+                    header_tokens.saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.body)),
+                );
+            }
+            active_hits.push(hit);
+            continue;
+        }
+
         if !active_hits.is_empty() && used_tokens.saturating_add(est_tokens) > token_budget {
             break;
         }
-        if active_hits.is_empty() && est_tokens > token_budget {
-            let body_budget = token_budget.saturating_sub(header_tokens).max(1);
-            hit.body = crate::bpe_budget::truncate_utf8_word_boundary_to_token_budget(
+        if est_tokens > remaining_tokens {
+            let body_budget = remaining_tokens.saturating_sub(header_tokens).max(1);
+            hit.body = crate::bpe_budget::distill_decision_body_to_token_budget(
                 &hit.body,
                 body_budget,
             );
@@ -699,6 +749,7 @@ pub fn execute_hybrid_recall_for_paths(
                 header_tokens.saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.body)),
             );
         } else {
+            hit.body = cleaned_body;
             used_tokens = used_tokens.saturating_add(est_tokens);
         }
         active_hits.push(hit);
@@ -1284,5 +1335,153 @@ mod tests {
             &nan_vec,
             &[],
         ));
+    }
+
+    #[test]
+    fn wave1_recall_distills_multi_kb_adrs_and_abstains_on_unrelated_prompt_and_revoked() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "wave1-test".to_string(),
+        };
+
+        {
+            let conn = cortex_pool.acquire().expect("conn");
+            for (uid, title, core_rule) in [
+                (
+                    "ADR-0005",
+                    "SQLite Migration v4 Namespace Isolation",
+                    "Enforce composite UNIQUE(namespace, uid) isolation and layered peer ancestry.",
+                ),
+                (
+                    "ADR-0013",
+                    "Governed SCIP Egress Sensitivity Ceiling",
+                    "Enforce Tier-1 constitution scip_sensitivity ceiling and instant read-time revocation.",
+                ),
+            ] {
+                let large_body = format!(
+                    "path_globs: [\"crates/cortex-core/src/schema.rs\", \"crates/cortex-core/src/db/**\", \"crates/cortex-cli/src/harnesses/**\"]\n\
+                     risk_tags: [\"security\", \"governance\", \"one_way_door\"]\n\
+                     # {uid}: {title}\n\n\
+                     - **Scope boundary:** {core_rule}\n\n\
+                     ## Context\n\n\
+                     {}\n\n\
+                     ## Decision\n\n\
+                     1. {core_rule}\n",
+                    "Extended historical context narrative for architectural migration audit. ".repeat(80)
+                );
+                let rec = insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: "ws-wave1".to_string(),
+                        node_type: NodeType::Decision,
+                        title: title.to_string(),
+                        body: large_body,
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Public),
+                        model_id: None,
+                        valid_from: "2026-11-27T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-11-27T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .expect("insert adr");
+                let vec = embedder.embed_passage(&rec.title, &rec.body);
+                rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &rec.updated_at)
+                    .expect("upsert adr");
+            }
+            // Insert an unrelated DEPRECATED decision.
+            insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "DEC-OLD-MEMCACHED".to_string(),
+                    namespace: "ws-wave1".to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Legacy Memcached Cluster".to_string(),
+                    body: "Deprecated memcached cluster due to split-brain eviction.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Deprecated,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: None,
+                    valid_from: "2026-01-01T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .expect("insert deprecated");
+        }
+
+        // 1. In-domain query spanning both large ADRs inside 1200-token hook budget fits BOTH ADRs
+        //    with real decision prose and ZERO `path_globs` YAML headers.
+        let in_domain = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "SQLite namespace isolation and SCIP egress sensitivity ceiling",
+                namespace: "ws-wave1",
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 1200,
+                now_iso_opt: None,
+            },
+        )
+        .expect("in-domain recall");
+        assert_eq!(
+            in_domain.active_hits.len(),
+            2,
+            "both multi-KB ADRs should fit within 1200-token budget after distillation"
+        );
+        for hit in &in_domain.active_hits {
+            assert!(
+                !hit.body.contains("path_globs:"),
+                "hit `{}` body must not contain raw path_globs header: {}",
+                hit.uid,
+                hit.body
+            );
+        }
+        assert!(
+            in_domain.revoked_decisions.is_empty(),
+            "unrelated deprecated memcached decision must NOT backfill on unrelated query"
+        );
+
+        // 2. Out-of-domain meta-prompt abstains cleanly (0 active, 0 revoked).
+        let ood = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "start prioritized improvement roadmap within detailed plans should we use swarm",
+                namespace: "ws-wave1",
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 1200,
+                now_iso_opt: None,
+            },
+        )
+        .expect("ood recall");
+        assert!(
+            ood.active_hits.is_empty(),
+            "unrelated meta-prompt should abstain (0 active hits), got {:?}",
+            ood.active_hits.iter().map(|h| &h.uid).collect::<Vec<_>>()
+        );
+        assert!(
+            ood.revoked_decisions.is_empty(),
+            "unrelated meta-prompt must not backfill revoked decisions"
+        );
     }
 }

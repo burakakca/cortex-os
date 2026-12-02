@@ -84,9 +84,10 @@ pub(crate) fn query_has_code_shaped_token(raw_query: &str) -> bool {
     raw_query.split_whitespace().any(is_code_shaped_raw_word)
 }
 
-/// Returns `true` when `(file_path, symbol)` belongs to a test file or `mod tests` namespace
+/// Returns `true` when `(file_path, symbol)` belongs to a test file or inline test module
 /// (`tests/*`, `*/tests/*`, `__tests__/*`, `tests.*`, `*_test.*`, `*_tests.*`, `*.test.*`,
-/// `*.spec.*`, or SCIP descriptor containing `/tests/`).
+/// `*.spec.*`, or SCIP descriptor containing a non-leaf test module segment such as `/tests/`,
+/// `/h11_tests/`, `/unit_test/`, or `::tests::`).
 pub(crate) fn is_test_scip_symbol(file_path: &str, symbol: &str) -> bool {
     let norm = file_path.trim().replace('\\', "/").to_ascii_lowercase();
     let norm = norm.trim_start_matches("./").trim_start_matches('/');
@@ -108,7 +109,38 @@ pub(crate) fn is_test_scip_symbol(file_path: &str, symbol: &str) -> bool {
     {
         return true;
     }
-    symbol.to_ascii_lowercase().contains("/tests/")
+    let sym_low = symbol.to_ascii_lowercase();
+    if sym_low.contains("/tests/") || sym_low.contains("::tests::") {
+        return true;
+    }
+    // Inspect non-leaf module/namespace segments of the stripped SCIP descriptor to catch Rust
+    // inline test modules (`mod h11_tests`, `mod l7_tests`, `mod policy_isolation_tests`, etc.)
+    // without falsely matching production functions like `run_hook_agy_self_test()`.
+    let stripped = strip_scip_symbol_prefix(symbol).to_ascii_lowercase();
+    let mut segs: Vec<&str> = Vec::new();
+    for part in stripped.split('/') {
+        for sub in part.split("::") {
+            let clean = sub.trim_matches(|c: char| c == '`' || c.is_whitespace());
+            if !clean.is_empty() {
+                segs.push(clean);
+            }
+        }
+    }
+    if segs.len() >= 2 {
+        for &mod_seg in &segs[..segs.len() - 1] {
+            if mod_seg == "tests"
+                || mod_seg == "test"
+                || mod_seg == "__tests__"
+                || mod_seg.ends_with("_tests")
+                || mod_seg.ends_with("_test")
+                || mod_seg.ends_with(".test")
+                || mod_seg.ends_with(".spec")
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn query_mentions_test_intent(raw_query: &str) -> bool {
@@ -153,8 +185,57 @@ fn push_alnum_and_camel_segments(text: &str, out: &mut Vec<String>) {
 }
 
 /// Count distinct `len >= 3` query tokens matching alphanumeric / CamelCase segments of
-/// `(display_name, file_path, stripped_symbol)`. Uses exact segment match when
-/// `!allow_prefix || tok.chars().count() < 4`, and prefix segment match otherwise.
+/// `(display_name, file_path, stripped_symbol)`, excluding ubiquitous workspace path prefixes
+/// (e.g., repo/crate directory names appearing in >= 50% of indexed files) from inflating
+/// multi-word coherence (`Wave 1 / DF-B`). Returns `(total_matched, symbol_matched)`.
+pub(crate) fn count_distinct_matched_query_tokens_with_ubiquitous(
+    file_path: &str,
+    symbol: &str,
+    display_name: &str,
+    tokens: &[String],
+    allow_prefix: bool,
+    ubiquitous_path_tokens: &HashSet<String>,
+) -> (usize, usize) {
+    let mut symbol_segments: Vec<String> = Vec::new();
+    push_alnum_and_camel_segments(display_name, &mut symbol_segments);
+    push_alnum_and_camel_segments(strip_scip_symbol_prefix(symbol), &mut symbol_segments);
+
+    let mut path_segments: Vec<String> = Vec::new();
+    push_alnum_and_camel_segments(file_path, &mut path_segments);
+    if !ubiquitous_path_tokens.is_empty() {
+        path_segments.retain(|seg| !ubiquitous_path_tokens.contains(seg));
+    }
+
+    let mut matched_total = 0usize;
+    let mut matched_symbol = 0usize;
+    for tok in tokens {
+        let char_len = tok.chars().count();
+        if char_len < 3 {
+            continue;
+        }
+        let use_prefix = allow_prefix && char_len >= 4;
+        let matches_seg = |seg: &String| {
+            if use_prefix {
+                seg.starts_with(tok.as_str())
+            } else {
+                seg == tok
+            }
+        };
+        let in_sym = symbol_segments.iter().any(matches_seg);
+        let in_path = !ubiquitous_path_tokens.contains(tok) && path_segments.iter().any(matches_seg);
+        if in_sym {
+            matched_symbol += 1;
+            matched_total += 1;
+        } else if in_path {
+            matched_total += 1;
+        }
+    }
+    (matched_total, matched_symbol)
+}
+
+/// Count distinct `len >= 3` query tokens matching alphanumeric / CamelCase segments of
+/// `(display_name, file_path, stripped_symbol)`.
+#[allow(dead_code)]
 pub(crate) fn count_distinct_matched_query_tokens(
     file_path: &str,
     symbol: &str,
@@ -162,30 +243,29 @@ pub(crate) fn count_distinct_matched_query_tokens(
     tokens: &[String],
     allow_prefix: bool,
 ) -> usize {
-    let mut segments: Vec<String> = Vec::new();
-    push_alnum_and_camel_segments(display_name, &mut segments);
-    push_alnum_and_camel_segments(file_path, &mut segments);
-    push_alnum_and_camel_segments(strip_scip_symbol_prefix(symbol), &mut segments);
-
-    let mut matched = 0usize;
-    for tok in tokens {
-        let char_len = tok.chars().count();
-        if char_len < 3 {
-            continue;
-        }
-        let use_prefix = allow_prefix && char_len >= 4;
-        if segments.iter().any(|seg| {
-            if use_prefix {
-                seg.starts_with(tok.as_str())
-            } else {
-                seg == tok
-            }
-        }) {
-            matched += 1;
-        }
-    }
-    matched
+    let empty = HashSet::new();
+    count_distinct_matched_query_tokens_with_ubiquitous(
+        file_path,
+        symbol,
+        display_name,
+        tokens,
+        allow_prefix,
+        &empty,
+    )
+    .0
 }
+
+/// Extract normalized lowercase alphanumeric/CamelCase segments from a file path for workspace-wide
+/// ubiquitous path-prefix estimation (`Wave 1 / DF-B`).
+pub(crate) fn extract_path_segments_for_df(file_path: &str) -> HashSet<String> {
+    let mut segs = Vec::new();
+    push_alnum_and_camel_segments(file_path, &mut segs);
+    segs.into_iter().collect()
+}
+
+/// Maximum number of specificity-ranked query tokens passed to SCIP FTS5 (`Wave 1 / DF-B`:
+/// expanded from 6 -> 16 so multi-sentence prompts retain tail domain keywords).
+pub(crate) const MAX_SCIP_QUERY_TOKENS: usize = 16;
 
 /// Parsed language-agnostic SCIP search query specification (`ADR-0008`: zero static lexicons).
 pub(crate) struct CodeSearchQuerySpec {
@@ -205,8 +285,15 @@ impl CodeSearchQuerySpec {
     }
 
     /// Evaluate whether a candidate SCIP symbol passes language-agnostic test-exclusion and
-    /// multi-word prose multi-token coherence filters.
-    pub(crate) fn candidate_passes(&self, file_path: &str, symbol: &str, display_name: &str) -> bool {
+    /// multi-word prose multi-token coherence filters, discounting ubiquitous workspace path
+    /// prefixes (`Wave 1 / DF-B`).
+    pub(crate) fn candidate_passes_with_ubiquitous(
+        &self,
+        file_path: &str,
+        symbol: &str,
+        display_name: &str,
+        ubiquitous_path_tokens: &HashSet<String>,
+    ) -> bool {
         if is_test_scip_symbol(file_path, symbol) && !self.allow_test_symbols {
             if self.code_shaped_cores.is_empty() {
                 return false;
@@ -227,15 +314,24 @@ impl CodeSearchQuerySpec {
             if display_name.eq_ignore_ascii_case(&self.raw_trimmed) {
                 return true;
             }
-            return count_distinct_matched_query_tokens(
+            let (matched_total, matched_symbol) = count_distinct_matched_query_tokens_with_ubiquitous(
                 file_path,
                 symbol,
                 display_name,
                 &self.tokens,
                 self.allow_prefix,
-            ) >= 2;
+                ubiquitous_path_tokens,
+            );
+            return matched_total >= 2 && matched_symbol >= 1;
         }
         true
+    }
+
+    /// Convenience wrapper without workspace ubiquitous-path discounting.
+    #[cfg(test)]
+    pub(crate) fn candidate_passes(&self, file_path: &str, symbol: &str, display_name: &str) -> bool {
+        let empty = HashSet::new();
+        self.candidate_passes_with_ubiquitous(file_path, symbol, display_name, &empty)
     }
 }
 
@@ -247,7 +343,7 @@ pub(crate) fn analyze_code_search_query(
     let mut ws_word_count = 0usize;
     let mut has_code_shaped_word = false;
     let mut code_shaped_cores: Vec<String> = Vec::new();
-    let mut ranked: Vec<(u8, usize, String)> = Vec::new();
+    let mut ranked: Vec<(u8, usize, usize, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut tok_idx = 0usize;
 
@@ -279,22 +375,44 @@ pub(crate) fn analyze_code_search_query(
                 || (raw.chars().any(char::is_lowercase)
                     && raw.chars().skip(1).any(char::is_uppercase));
             let char_len = lower.chars().count();
-            let tier = if is_direct_code {
-                0
+            // Language-agnostic specificity tiers (`ADR-0008`: zero static stop-word lexicons):
+            // 0 = direct code identifiers, 1 = code-shaped word tokens,
+            // 2 = longer content words (>= 6 chars, ordered longest-first up to 12 chars),
+            // 3 = 5-char content words (`hooks`, `guard`, `grant`, `cache`, `audit`),
+            // 4 = 4-char words, 5 = short tokens (2..=3 chars).
+            let (tier, rev_len) = if is_direct_code {
+                (0u8, 0usize)
             } else if word_is_code && char_len >= 3 {
-                1
-            } else if char_len >= 4 {
-                2
+                (1u8, 0usize)
+            } else if char_len >= 6 {
+                (2u8, 12usize.saturating_sub(char_len.min(12)))
+            } else if char_len == 5 {
+                (3u8, 0usize)
+            } else if char_len == 4 {
+                (4u8, 0usize)
             } else {
-                3
+                (5u8, 0usize)
             };
-            ranked.push((tier, idx, lower));
+            ranked.push((tier, rev_len, idx, lower));
         }
     }
 
     let is_prose_only = ws_word_count >= 4 && !has_code_shaped_word;
-    ranked.sort_by_key(|(tier, idx, _)| (*tier, *idx));
-    let tokens = ranked.into_iter().take(6).map(|(_, _, tok)| tok).collect();
+    ranked.sort_by_key(|(tier, rev_len, idx, _)| (*tier, *rev_len, *idx));
+    // On long natural-language prose prompts with >= 6 long content words (>= 6 chars), drop
+    // 2..=4 char filler words so high-frequency function words never flood FTS5 OR clauses.
+    let long_prose_content_count = ranked.iter().filter(|(tier, _, _, _)| *tier <= 2).count();
+    let max_prose_tier = if is_prose_only && long_prose_content_count >= 6 {
+        3u8
+    } else {
+        5u8
+    };
+    let tokens = ranked
+        .into_iter()
+        .filter(|(tier, _, _, _)| *tier <= max_prose_tier)
+        .take(MAX_SCIP_QUERY_TOKENS)
+        .map(|(_, _, _, tok)| tok)
+        .collect();
     let allow_test_symbols = norm_active_paths.iter().any(|p| is_test_scip_symbol(p, ""))
         || query_mentions_test_intent(raw_query);
 
@@ -977,22 +1095,42 @@ mod tests {
 
     #[test]
     fn extract_code_search_tokens_is_language_agnostic_prioritizes_code_and_gates_prose_prefix() {
+        // Long content words (`>= 6` chars) outrank 5-char and 4-char filler words language-agnostically.
         let (t1, prefix1) = extract_code_search_tokens("do we have still dogfood bugs");
-        assert_eq!(t1, vec!["have", "still", "dogfood", "bugs", "do", "we"]);
+        assert_eq!(t1, vec!["dogfood", "still", "have", "bugs", "do", "we"]);
         assert!(
             !prefix1,
             "multi-word prose without code-shaped tokens must disable prefix wildcards"
         );
 
         let (t2, prefix2) = extract_code_search_tokens("for now i want to continue locally");
-        assert_eq!(t2, vec!["want", "continue", "locally", "for", "now", "to"]);
+        assert_eq!(t2, vec!["continue", "locally", "want", "for", "now", "to"]);
         assert!(!prefix2);
 
-        // Non-English prose (Turkish) receives identical structural treatment (zero static lexicons).
+        // Non-English prose (Turkish) receives identical structural treatment (zero static lexicons)
+        // and retains all 7 words (no premature 6-token cliff).
         let (t_tr, prefix_tr) =
             extract_code_search_tokens("bu konuda simdi yerel olarak devam edelim");
-        assert_eq!(t_tr.len(), 6);
+        assert_eq!(t_tr.len(), 7);
+        assert_eq!(t_tr[0], "konuda");
         assert!(!prefix_tr);
+
+        // Long prose prompt preserves tail domain keywords (`security`, `hallucination`,
+        // `intervention`, `antigravity`, `hooks`) instead of dropping everything after word 6 (`Wave 1 / DF-B`).
+        let long_prompt = "i want you do understand the cortex codebase. mean while we are experiencing cortex itself using it. mostly i am using antigravity ecosystem for hooks intervention and security concerns and hallucination accuracy measurement";
+        let (t_long, prefix_long) = extract_code_search_tokens(long_prompt);
+        assert!(!prefix_long);
+        assert!(t_long.len() <= MAX_SCIP_QUERY_TOKENS);
+        for expected in ["hallucination", "intervention", "antigravity", "security", "accuracy"] {
+            assert!(
+                t_long.iter().any(|tok| tok == expected),
+                "expected tail domain token `{expected}` in {t_long:?}"
+            );
+        }
+        assert!(
+            !t_long.iter().any(|tok| tok == "mean" || tok == "want"),
+            "4-char filler words must not crowd out long domain keywords: {t_long:?}"
+        );
 
         // Short explicit code queries (`< 4` words) retain prefix wildcards for `>= 4`-char tokens
         // while keeping 2-3 char tokens (`rcu`, `db`, `io`) available for exact FTS5 match.
@@ -1187,6 +1325,14 @@ mod tests {
                 "crates/cortex-core/src/scip_prune.rs",
                 "rust-analyzer cargo cortex-core 3.11.2 scip_prune/tests/unit_case().",
             ),
+            (
+                "crates/cortex-cli/src/commands/adr_site_cmd/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.12.0 commands/adr_site_cmd/h11_tests/h11_solo_mode_allows_verified_sqlite().",
+            ),
+            (
+                "crates/cortex-cli/src/harnesses/patch_shell_scan/governance_bypass.rs",
+                "rust-analyzer cargo cortex-cli 3.12.0 harnesses/patch_shell_scan/governance_bypass/policy_isolation_tests/blocks_policy().",
+            ),
         ] {
             assert!(
                 is_test_scip_symbol(fp, sym),
@@ -1196,12 +1342,30 @@ mod tests {
         for (fp, sym) in [
             ("crates/cortex-core/src/attestation.rs", "rust-analyzer cargo cortex-core 3.11.2 attestation/verify()."),
             ("crates/cortex-cli/src/scip_runner/exec.rs", "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/exec/execute_macos_seatbelt_scip()."),
+            ("crates/cortex-cli/src/harnesses/antigravity.rs", "rust-analyzer cargo cortex-cli 3.12.0 harnesses/antigravity/run_hook_agy_self_test()."),
         ] {
             assert!(
                 !is_test_scip_symbol(fp, sym),
                 "production symbol must NOT be classified as test: ({fp}, {sym})"
             );
         }
+
+        // Ubiquitous workspace path prefix (`cortex`, `crates`, `src`) must NOT combine with a
+        // single incidental English word (`mean`) to pass multi-word coherence (`Wave 1 / DF-B`).
+        let ubiq: HashSet<String> = ["crates", "cortex", "src", "rs"]
+            .into_iter()
+            .map(ToOwned::to_owned)
+            .collect();
+        let cortex_mean_spec = analyze_code_search_query("understand cortex codebase mean while", &[]);
+        assert!(
+            !cortex_mean_spec.candidate_passes_with_ubiquitous(
+                "crates/cortex-core/src/tensor.rs",
+                "rust-analyzer cargo cortex-core 3.12.0 tensor/attention_masked_mean_pool().",
+                "attention_masked_mean_pool",
+                &ubiq,
+            ),
+            "ubiquitous repo prefix `cortex` + single word `mean` must NOT pass coherence"
+        );
 
         // Pure multi-word prose excludes test symbols and single incidental sub-word matches.
         let dogfood_spec = analyze_code_search_query("do we have still dogfood bugs", &[]);

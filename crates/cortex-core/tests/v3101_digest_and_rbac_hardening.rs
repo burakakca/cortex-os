@@ -326,8 +326,16 @@ fn h3_dst_node_frontmatter_risk_tags_persisted_into_body_and_enforces_supersedes
             .expect("sync dst");
     assert_eq!(res_dst.effective_epistemic_status, EpistemicStatus::HumanVerified);
     assert!(
-        res_dst.node.body.starts_with("risk_tags: [\"security\"]\n"),
+        res_dst.node.body.contains("risk_tags: [\"security\"]"),
         "frontmatter risk_tags must be persisted into nodes.body, got: {:?}",
+        res_dst.node.body
+    );
+    assert!(
+        res_dst
+            .node
+            .body
+            .starts_with("All session tokens must be bound to device hardware keys."),
+        "nodes.body must lead with decision prose ahead of metadata trailers, got: {:?}",
         res_dst.node.body
     );
 

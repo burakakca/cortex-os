@@ -349,6 +349,38 @@ struct CodeSearchCtx<'a> {
     limit: usize,
     sql_candidate_cap: usize,
     spec: &'a crate::scip_prune::CodeSearchQuerySpec,
+    ubiquitous_path_tokens: &'a HashSet<String>,
+}
+
+/// Sample up to `128` distinct indexed file paths in `namespace` and identify path segments
+/// appearing in `>= 50%` of files (when `>= 4` distinct files exist) so workspace/crate-prefix
+/// tokens (e.g., `crates`, `cortex`, `src`) never flood SCIP FTS or defeat multi-word coherence
+/// (`Wave 1 / DF-B`, language-agnostic per `ADR-0008`).
+fn compute_ubiquitous_path_tokens(
+    conn: &Connection,
+    namespace: &str,
+) -> rusqlite::Result<HashSet<String>> {
+    let mut stmt = conn.prepare(
+        "SELECT DISTINCT file_path FROM scip_symbols WHERE namespace = ?1 LIMIT 128",
+    )?;
+    let paths: Vec<String> = stmt
+        .query_map(params![namespace], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let total = paths.len();
+    if total < 4 {
+        return Ok(HashSet::new());
+    }
+    let mut counts: std::collections::HashMap<String, usize> = std::collections::HashMap::new();
+    for path in &paths {
+        for seg in crate::scip_prune::extract_path_segments_for_df(path) {
+            *counts.entry(seg).or_insert(0) += 1;
+        }
+    }
+    Ok(counts
+        .into_iter()
+        .filter(|(_, c)| c * 2 >= total)
+        .map(|(seg, _)| seg)
+        .collect())
 }
 
 fn append_symbol_rows(
@@ -362,10 +394,12 @@ fn append_symbol_rows(
         if hits.len() >= ctx.limit {
             break;
         }
-        if !ctx
-            .spec
-            .candidate_passes(&file_path, &symbol, &display_name)
-        {
+        if !ctx.spec.candidate_passes_with_ubiquitous(
+            &file_path,
+            &symbol,
+            &display_name,
+            ctx.ubiquitous_path_tokens,
+        ) {
             continue;
         }
         if !seen.insert((file_path.clone(), symbol.clone())) {
@@ -518,6 +552,26 @@ pub fn search_code_symbols_for_paths(
     } else {
         limit.saturating_mul(2).max(limit)
     };
+    let ubiquitous_path_tokens = if spec.is_multiword_non_code_prose {
+        compute_ubiquitous_path_tokens(conn, namespace)?
+    } else {
+        HashSet::new()
+    };
+    let fts_tokens: Vec<String> = if spec.is_multiword_non_code_prose && !ubiquitous_path_tokens.is_empty() {
+        let filtered: Vec<String> = spec
+            .tokens
+            .iter()
+            .filter(|t| !ubiquitous_path_tokens.contains(t.as_str()))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            spec.tokens.clone()
+        } else {
+            filtered
+        }
+    } else {
+        spec.tokens.clone()
+    };
     let sql_candidate_cap = fetch_limit.saturating_mul(6).clamp(24, 64);
     let ctx = CodeSearchCtx {
         namespace,
@@ -525,6 +579,7 @@ pub fn search_code_symbols_for_paths(
         limit: fetch_limit,
         sql_candidate_cap,
         spec: &spec,
+        ubiquitous_path_tokens: &ubiquitous_path_tokens,
     };
     let mut seen: HashSet<(String, String)> = HashSet::with_capacity(fetch_limit);
     let mut hits: Vec<CodeContextSymbolHit> = Vec::with_capacity(fetch_limit);
@@ -538,7 +593,7 @@ pub fn search_code_symbols_for_paths(
     let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
 
     if has_fts
-        && let Some(fts_expr) = build_combined_fts5_query(&spec.tokens, spec.allow_prefix)
+        && let Some(fts_expr) = build_combined_fts5_query(&fts_tokens, spec.allow_prefix)
     {
         let mut fts_primary_stmt = conn.prepare(
             "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
@@ -1007,5 +1062,90 @@ mod tests {
                 .expect("query missing")
                 .is_none()
         );
+    }
+
+    #[test]
+    fn wave1_ubiquitous_repo_prefix_and_inline_test_modules_do_not_pollute_prose_scip_search() {
+        let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+        let conn = pool.acquire().expect("conn");
+        let ns = "ws:cortex-self";
+
+        // Seed 5 files all sharing ubiquitous `crates/cortex-*/src/` path segments.
+        let symbols = [
+            (
+                "crates/cortex-core/src/tensor.rs",
+                "rust-analyzer cargo cortex-core 3.12.0 tensor/attention_masked_mean_pool().",
+                "Function",
+                "attention_masked_mean_pool",
+            ),
+            (
+                "crates/cortex-cli/src/neural_embed/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.12.0 neural_embed/masked_mean_pool_and_l2_normalize().",
+                "Function",
+                "masked_mean_pool_and_l2_normalize",
+            ),
+            (
+                "crates/cortex-cli/src/commands/adr_site_cmd/mod.rs",
+                "rust-analyzer cargo cortex-cli 3.12.0 commands/adr_site_cmd/h11_tests/h11_solo_mode_allows_verified_sqlite().",
+                "Function",
+                "h11_solo_mode_allows_verified_sqlite",
+            ),
+            (
+                "crates/cortex-cli/src/harnesses/guard_core.rs",
+                "rust-analyzer cargo cortex-cli 3.12.0 harnesses/guard_core/evaluate_antigravity_security_guard().",
+                "Function",
+                "evaluate_antigravity_security_guard",
+            ),
+            (
+                "crates/cortex-core/src/retrieval.rs",
+                "rust-analyzer cargo cortex-core 3.12.0 retrieval/execute_hybrid_recall().",
+                "Function",
+                "execute_hybrid_recall",
+            ),
+        ];
+        for (fp, sym, kind, disp) in symbols {
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ns,
+                Sensitivity::Public,
+                &ScipSymbol {
+                    file_path: fp.to_string(),
+                    symbol: sym.to_string(),
+                    kind: kind.to_string(),
+                    display_name: disp.to_string(),
+                    doc_summary: None,
+                },
+            )
+            .expect("upsert sym");
+        }
+
+        // 1. Live Turn-1 regression: repo-name `cortex` + filler `mean while` must NOT surface
+        //    `attention_masked_mean_pool` or inline `h11_tests/...`, while finding the real
+        //    `evaluate_antigravity_security_guard` symbol mentioned late in the prompt!
+        let long_prompt = "i want you do understand the cortex codebase. mean while we are experiencing cortex itself. mostly using antigravity ecosystem for security guard verification and hallucination accuracy measurement";
+        let hits = search_code_symbols(&conn, ns, "cloud_llm", long_prompt, 8).expect("search");
+        assert!(
+            hits.iter().all(|h| h.display_name != "attention_masked_mean_pool"),
+            "irrelevant tensor pooling symbol must NOT be returned: {hits:?}"
+        );
+        assert!(
+            hits.iter().all(|h| !h.symbol.contains("h11_tests")),
+            "inline Rust test module `h11_tests` must NEVER leak on non-test prose: {hits:?}"
+        );
+        assert!(
+            hits.iter().any(|h| h.display_name == "evaluate_antigravity_security_guard"),
+            "relevant tail-of-prompt symbol `evaluate_antigravity_security_guard` should match: {hits:?}"
+        );
+
+        // 2. Unrelated meta-prompt abstains cleanly (0 symbols).
+        let meta_hits = search_code_symbols(
+            &conn,
+            ns,
+            "cloud_llm",
+            "start prioritized improvement roadmap within detailed plans should we use swarm",
+            8,
+        )
+        .expect("meta search");
+        assert!(meta_hits.is_empty(), "unrelated meta-prompt should return 0 SCIP hits, got {meta_hits:?}");
     }
 }

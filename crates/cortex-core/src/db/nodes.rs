@@ -547,6 +547,63 @@ pub fn search_revoked_decisions_relevant(
     Ok(hits)
 }
 
+/// Strictly relevance-gated lookup of `DEPRECATED` verified decisions via `nodes_fts`.
+///
+/// Unlike [`search_revoked_decisions_relevant`], this function NEVER backfills unrelated recent
+/// revoked decisions when `query` is non-empty and matches zero rows (`Wave 1 / DF-A`). Falls back
+/// to [`list_revoked_decisions`] strictly when `query.trim().is_empty()`.
+pub fn search_revoked_decisions_strict(
+    conn: &Connection,
+    namespace: &str,
+    query: &str,
+    egress_mode: &str,
+    limit: usize,
+) -> rusqlite::Result<Vec<NodeRecord>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    if query.trim().is_empty() {
+        return list_revoked_decisions(conn, namespace, egress_mode, limit);
+    }
+
+    let Some(sanitized_match) = crate::retrieval::sanitize_fts5_query(query) else {
+        return Ok(Vec::new());
+    };
+
+    let sql = "SELECT
+            n.rowid_id, n.uid, n.namespace, n.node_type, n.title, n.body,
+            n.reversibility, n.epistemic_status, n.stage_status, n.sensitivity,
+            n.model_id, n.rev_seq, n.wal_seq, n.valid_from, n.valid_until,
+            n.origin_trace_id, n.review_horizon_days, n.change_reason,
+            n.created_at, n.updated_at
+        FROM nodes_fts f
+        JOIN nodes n ON n.rowid_id = f.rowid
+        WHERE f.nodes_fts MATCH ?2
+          AND n.namespace = ?1
+          AND n.stage_status = 'DEPRECATED'
+          AND n.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
+          AND (?3 = 'strictly_local' OR n.sensitivity != 'local_only')
+        ORDER BY bm25(nodes_fts, 0.0, 0.0, 2.5, 1.0) ASC, n.wal_seq DESC
+        LIMIT ?4";
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(
+        params![namespace, sanitized_match, egress_mode, limit as i64],
+        map_node_row,
+    )?;
+    let mut hits = Vec::with_capacity(limit);
+    let mut seen_uids = HashSet::with_capacity(limit);
+    for row in rows {
+        let rec = row?;
+        if seen_uids.insert(rec.uid.clone()) {
+            hits.push(rec);
+            if hits.len() >= limit {
+                break;
+            }
+        }
+    }
+    Ok(hits)
+}
+
 /// Record a namespace-scoped `PENDING` HITL mutation request with Schema v5 supersession and
 /// related-candidate metadata in `pending_hitl_mutations` (`ADR-0009` §3).
 #[allow(clippy::too_many_arguments)]

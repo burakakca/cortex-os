@@ -104,8 +104,9 @@ pub use audit_ledger::{
 #[cfg(any(test, feature = "test-support"))]
 pub use bpe_budget::estimate_envelope_bpe_tokens;
 pub use bpe_budget::{
-    DEFAULT_HOOK_TOKEN_BUDGET, HEX_NONCE_PAIR_TOKENS, estimate_bpe_tokens,
-    max_utf8_bytes_for_token_budget, truncate_utf8_to_token_budget,
+    DEFAULT_HOOK_TOKEN_BUDGET, HEX_NONCE_PAIR_TOKENS, distill_decision_body_bytes,
+    distill_decision_body_to_token_budget, estimate_bpe_tokens, max_utf8_bytes_for_token_budget,
+    strip_node_metadata_headers, truncate_utf8_to_token_budget, truncate_utf8_word_boundary_bytes,
 };
 pub use ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,

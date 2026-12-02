@@ -67,6 +67,37 @@ fn eval_layout_result(
     }
 }
 
+fn is_standard_system_bin_dir(bin_path: &std::path::Path) -> bool {
+    let Some(parent) = bin_path.parent().and_then(|p| p.to_str()) else {
+        return false;
+    };
+    matches!(
+        parent,
+        "/usr/bin" | "/bin" | "/usr/local/bin" | "/opt/homebrew/bin"
+    )
+}
+
+fn workspace_mcp_uses_unpinned_bare_cortex(workspace: &std::path::Path) -> bool {
+    for rel in [
+        ".agents/plugins/cortex-os/mcp_config.json",
+        ".mcp.json",
+        ".cursor/mcp.json",
+        ".pi/mcp.json",
+    ] {
+        let path = workspace.join(rel);
+        if let Ok(raw) = crate::harnesses::io_safe::read_regular_utf8_nofollow(&path, 128 * 1024, rel)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            && val
+                .pointer("/mcpServers/cortex-os/command")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(|cmd| cmd.trim() == "cortex")
+        {
+            return true;
+        }
+    }
+    false
+}
+
 pub(crate) fn run_doc08_harness_checks(
     opts: &DoctorOptions,
     first_failure: &mut Option<(CanonicalExitCode, String)>,
@@ -84,6 +115,16 @@ pub(crate) fn run_doc08_harness_checks(
     match find_binary_in_path("cortex") {
         Some(bin_path) => {
             parts.push(format!("cortex_bin={}", bin_path.display()));
+            if !is_standard_system_bin_dir(&bin_path)
+                && workspace_mcp_uses_unpinned_bare_cortex(&opts.workspace)
+            {
+                parts.push("mcp_bin_pin=advisory_unpinned(use_pin_bin)".to_string());
+                remediation = Some(format!(
+                    "Workspace MCP config invokes bare `cortex` while binary sits outside standard system PATH (`{}`); run `cortex bootstrap --pin-bin {}` if IDE/GUI hosts fail to launch the MCP server",
+                    bin_path.display(),
+                    bin_path.display()
+                ));
+            }
         }
         None => {
             parts.push("cortex_bin=not_in_path(advisory_use_pin_bin_or_install)".to_string());
