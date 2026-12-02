@@ -29,65 +29,29 @@ const MAX_COMPACT_RELATIONS_BYTES: usize = 160;
 const MAX_COMPACT_RELATIONS_WITH_DOC_BYTES: usize = 110;
 const MAX_CODE_SYMBOL_SUMMARY_BYTES: usize = 200;
 
-fn truncate_utf8_with_ellipsis(raw: &str, max_bytes: usize) -> String {
-    if raw.len() <= max_bytes {
-        return raw.to_string();
-    }
-    let cap = max_bytes.saturating_sub(3);
-    let mut end = cap.min(raw.len());
-    while end > 0 && !raw.is_char_boundary(end) {
-        end -= 1;
-    }
-    format!("{}...", raw[..end].trim_end())
-}
-
-fn compact_scip_relation_label(raw: &str) -> String {
-    let trimmed = raw.trim();
-    let (rel_kind, rhs) = trimmed.split_once(" -> ").map_or(("", trimmed), |(k, r)| (k.trim(), r.trim()));
-    let sym_part = rhs.split_once("::").map_or(rhs, |(_, sym)| sym.trim());
-    let clean_desc = sym_part.split_whitespace().last().unwrap_or(sym_part).trim_end_matches(['.', '#']);
-    let short_sym = if clean_desc.contains('/') {
-        let mut parts: Vec<&str> = clean_desc.rsplit('/').take(2).collect();
-        parts.reverse();
-        parts.join("/").replace('#', "::")
-    } else {
-        clean_desc.replace('#', "::")
-    };
-    if rel_kind.is_empty() { short_sym } else { format!("{rel_kind} {short_sym}") }
-}
-
-fn format_compact_code_relations_capped(outgoing: &[String], max_bytes: usize) -> Option<String> {
-    let mut labels = Vec::with_capacity(MAX_COMPACT_RELATIONS);
-    let mut seen = HashSet::new();
-    for raw in outgoing {
-        let label = compact_scip_relation_label(raw);
-        if !label.is_empty() && seen.insert(label.clone()) {
-            labels.push(label);
-            if labels.len() >= MAX_COMPACT_RELATIONS {
-                break;
-            }
-        }
-    }
-    if labels.is_empty() {
-        return None;
-    }
-    Some(truncate_utf8_with_ellipsis(&format!("relations: {}", labels.join(", ")), max_bytes))
-}
-
 pub(crate) fn format_code_symbol_doc_summary(
     doc_summary: Option<String>,
     outgoing: &[String],
 ) -> Option<String> {
     let doc_opt = doc_summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
-    let rel_cap = if doc_opt.is_some() { MAX_COMPACT_RELATIONS_WITH_DOC_BYTES } else { MAX_COMPACT_RELATIONS_BYTES };
-    let rel_opt = format_compact_code_relations_capped(outgoing, rel_cap);
+    let rel_cap = if doc_opt.is_some() {
+        MAX_COMPACT_RELATIONS_WITH_DOC_BYTES
+    } else {
+        MAX_COMPACT_RELATIONS_BYTES
+    };
+    let rel_str =
+        cortex_core::format_compact_scip_relations(outgoing, MAX_COMPACT_RELATIONS, rel_cap);
+    let rel_opt = (!rel_str.is_empty()).then_some(rel_str);
     match (doc_opt, rel_opt) {
         (Some(doc), Some(rel)) => {
-            let doc_budget = MAX_CODE_SYMBOL_SUMMARY_BYTES.saturating_sub(rel.len().saturating_add(3));
+            let doc_budget =
+                MAX_CODE_SYMBOL_SUMMARY_BYTES.saturating_sub(rel.len().saturating_add(3));
             let short_doc = cortex_core::truncate_doc_summary_utf8(doc, doc_budget);
             Some(format!("{short_doc} | {rel}"))
         }
-        (Some(doc), None) => Some(cortex_core::truncate_doc_summary_utf8(doc, MAX_CODE_SYMBOL_SUMMARY_BYTES)),
+        (Some(doc), None) => {
+            Some(cortex_core::truncate_doc_summary_utf8(doc, MAX_CODE_SYMBOL_SUMMARY_BYTES))
+        }
         (None, Some(rel)) => Some(rel),
         (None, None) => None,
     }
@@ -752,20 +716,36 @@ mod tests {
         use cortex_core::db::upsert_scip_symbol_for_namespace;
         use cortex_core::{build_constitution_from_template, PolicyTemplateKind, ScipSymbol};
 
-        // 1. Compact relations strips verbose SCIP prefixes, deduplicates, caps <= 3 and <= 160 B.
+        // 1. Compact relations filters stdlib <external> noise, prioritizes workspace ahead of
+        // non-stdlib <external>, strips verbose SCIP prefixes, deduplicates, caps <= 3 and <= 160 B.
         let verbose_rels = vec![
+            "CALLS -> <external>::rust-analyzer cargo std 0.0.0 vec/Vec#push().".to_string(),
+            "IMPLEMENTS -> <external>::sqlx::query_as".to_string(),
             "CALLS -> crates/cortex-core/src/db.rs::rust-analyzer cargo cortex-core 3.11.2 db/SqlitePool#acquire().".to_string(),
             "CALLS -> crates/cortex-core/src/db.rs::rust-analyzer cargo cortex-core 3.11.2 db/SqlitePool#acquire().".to_string(),
             "REFERENCES -> crates/cortex-core/src/retrieval.rs::rust-analyzer cargo cortex-core 3.11.2 retrieval/execute_hybrid_recall_for_paths().".to_string(),
-            "IMPLEMENTS -> <external>::sqlx::query_as".to_string(),
             "CALLS -> crates/cortex-core/src/extra.rs::rust-analyzer cargo cortex-core 3.11.2 extra/fourth_ignored().".to_string(),
         ];
-        let compact = format_compact_code_relations_capped(&verbose_rels, MAX_COMPACT_RELATIONS_BYTES)
-            .expect("compact relations");
+        let compact = cortex_core::format_compact_scip_relations(
+            &verbose_rels,
+            MAX_COMPACT_RELATIONS,
+            MAX_COMPACT_RELATIONS_BYTES,
+        );
+        assert!(!compact.is_empty(), "compact relations");
         assert!(compact.len() <= MAX_COMPACT_RELATIONS_BYTES, "len={}", compact.len());
         assert!(compact.starts_with("relations: "));
         assert!(!compact.contains("rust-analyzer cargo"));
-        assert!(!compact.contains("fourth_ignored"));
+        assert!(!compact.contains("push"), "stdlib noise must be dropped: {compact}");
+        assert!(compact.contains("SqlitePool"), "workspace relation missing: {compact}");
+        assert!(!compact.contains("sqlx::query_as"), "3 workspace rels should fill slots before <external>: {compact}");
+
+        let ext_only = cortex_core::format_compact_scip_relations(
+            &verbose_rels[..2],
+            MAX_COMPACT_RELATIONS,
+            MAX_COMPACT_RELATIONS_BYTES,
+        );
+        assert!(!ext_only.contains("push"), "stdlib noise must be dropped: {ext_only}");
+        assert!(ext_only.contains("sqlx::query_as"), "non-stdlib external must survive: {ext_only}");
 
         // Long Rustdoc (>200 B) + compact relations must fit strictly within <= 200 B so
         // `xml_envelope.rs` never truncates off `| relations: ...`.

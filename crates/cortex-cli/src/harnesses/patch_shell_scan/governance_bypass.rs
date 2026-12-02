@@ -42,6 +42,21 @@ fn is_critic_synthesize_flag(tok: &str) -> bool {
         || tok.contains('`')
 }
 
+/// Strict literal allowlist for safe brokered `cortex scip` invocations from agent shells:
+/// permits ONLY `cortex scip` or `cortex scip index` followed by zero or more exact literal flags
+/// from `["--offline", "--force", "--json"]`. Rejects `ingest`, `--cmd`, `--direct`, `--profile`,
+/// `--linux-sandbox-script`, `--sensitivity`, `--timeout`, `--code-db`, `--cortex-home`, `--socket`,
+/// `--scip-file`, `--ci-ephemeral`, `--workspace`, variables/substitutions, or any other token.
+fn is_allowed_safe_brokered_scip(args: &[&str]) -> bool {
+    let flags = match args.first().copied() {
+        Some("index") => &args[1..],
+        _ => args,
+    };
+    flags
+        .iter()
+        .all(|tok| matches!(*tok, "--offline" | "--force" | "--json"))
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct GovBypassHit {
     pub(crate) rule_id: &'static str,
@@ -189,10 +204,28 @@ fn detect_cortex_bypass_in_subtokens(subtokens: &[(String, bool)], force_interp:
             }
         }
         if base_low == "cortex" && (is_cmd || saw_interp) {
+            let mut saw_flag_before_sub = false;
             for (offset, (next_tok, next_is_cmd)) in subtokens[idx + 1..].iter().enumerate() {
                 if *next_is_cmd { break; }
-                if next_tok.starts_with('-') { continue; }
+                if next_tok.starts_with('-') {
+                    saw_flag_before_sub = true;
+                    continue;
+                }
                 let sub_low = next_tok.to_ascii_lowercase();
+                if sub_low == "scip" {
+                    let mut tail: Vec<&str> = Vec::new();
+                    for (arg_tok, arg_is_cmd) in &subtokens[idx + 1 + offset + 1..] {
+                        if *arg_is_cmd { break; }
+                        tail.push(arg_tok.as_str());
+                    }
+                    if saw_flag_before_sub
+                        || tail.iter().any(|t| t.contains('$') || t.contains('`'))
+                        || !is_allowed_safe_brokered_scip(&tail)
+                    {
+                        return Some(mutating_cortex_hit("scip"));
+                    }
+                    break;
+                }
                 if !is_read_only_cortex_subcmd(&sub_low) {
                     return Some(mutating_cortex_hit(&sub_low));
                 }
@@ -307,9 +340,14 @@ fn scan_nested_shell_in_place(
 
 fn check_cortex_subcmd(words: &[ShellWord], idx: usize) -> Option<GovBypassHit> {
     let word = &words[idx];
+    let mut saw_flag_before_sub = false;
     for (offset, next) in words[idx + 1..].iter().enumerate() {
         if next.is_cmd_pos || next.cmd_idx != word.cmd_idx { break; }
-        if next.is_redir_target || next.assembled.starts_with('-') { continue; }
+        if next.is_redir_target || next.is_fd_dup { continue; }
+        if next.assembled.starts_with('-') {
+            saw_flag_before_sub = true;
+            continue;
+        }
         if next.had_cmd_subst
             || next.has_unquoted_glob
             || next.has_unquoted_brace
@@ -318,6 +356,33 @@ fn check_cortex_subcmd(words: &[ShellWord], idx: usize) -> Option<GovBypassHit> 
             return Some(mutating_cortex_hit(&next.assembled));
         }
         let sub_low = next.assembled.to_ascii_lowercase();
+        if sub_low == "scip" {
+            let mut tail: Vec<&str> = Vec::new();
+            for arg in &words[idx + 1 + offset + 1..] {
+                if arg.is_cmd_pos || arg.cmd_idx != word.cmd_idx { break; }
+                if arg.is_redir_target || arg.is_fd_dup { continue; }
+                if arg.had_cmd_subst
+                    || arg.has_proc_subst_arg
+                    || arg.has_unquoted_glob
+                    || arg.has_unquoted_brace
+                    || arg.assembled.contains('$')
+                    || arg.assembled.contains('`')
+                    || arg.raw.contains('$')
+                    || arg.raw.contains('`')
+                {
+                    return Some(mutating_cortex_hit("scip"));
+                }
+                tail.push(arg.assembled.as_str());
+            }
+            if saw_flag_before_sub
+                || next.raw.contains('$')
+                || next.raw.contains('`')
+                || !is_allowed_safe_brokered_scip(&tail)
+            {
+                return Some(mutating_cortex_hit("scip"));
+            }
+            break;
+        }
         if !is_read_only_cortex_subcmd(&sub_low) {
             return Some(mutating_cortex_hit(&sub_low));
         }
@@ -662,5 +727,57 @@ mod policy_isolation_tests {
         }
         assert!(detect_forbidden_governance_shell_bypass("cortex status").is_none());
         assert!(detect_forbidden_governance_shell_bypass("cortex doctor --json").is_none());
+    }
+
+    #[test]
+    fn cortex_scip_allows_only_safe_brokered_literals_and_blocks_all_overrides_and_ingest() {
+        assert!(!READ_ONLY_CORTEX_SUBCOMMANDS.contains(&"scip"));
+        for allowed in [
+            "cortex scip",
+            "cortex scip index",
+            "cortex scip --offline",
+            "cortex scip --force",
+            "cortex scip --json",
+            "cortex scip index --force --json",
+            "cortex scip index --offline --force --json",
+            "cortex scip --json 2>&1",
+        ] {
+            let hit = detect_forbidden_governance_shell_bypass(allowed);
+            assert!(hit.is_none(), "expected safe brokered `{allowed}` allowed, got {hit:?}");
+        }
+
+        for blocked in [
+            "cortex scip ingest --scip-file a.scip",
+            "cortex scip ingest",
+            "cortex scip index --direct",
+            "cortex scip --direct",
+            "cortex scip --cmd 'echo pwn'",
+            "cortex scip --cmd=evil",
+            "cortex scip --sensitivity public",
+            "cortex scip --timeout 600",
+            "cortex scip --socket /tmp/x.sock",
+            "cortex scip --cortex-home /tmp/x",
+            "cortex scip --code-db /tmp/x.sqlite",
+            "cortex scip --profile /tmp/x.sb",
+            "cortex scip --linux-sandbox-script /tmp/x.sh",
+            "cortex scip --scip-file a.scip",
+            "cortex scip --ci-ephemeral",
+            "cortex scip --workspace /tmp",
+            "cortex scip --force$(id)",
+            "cortex scip --force=true",
+            "cortex scip index index",
+            "cortex scip $FLAG",
+            "cortex scip --force*",
+            "cortex --direct scip",
+            "bash -c 'cortex scip --direct'",
+            "python3 -c \"import os; os.system('cortex scip --cmd evil')\"",
+        ] {
+            let hit = detect_forbidden_governance_shell_bypass(blocked);
+            assert!(
+                hit.as_deref()
+                    .is_some_and(|m| m.contains("POLICY_TAMPER_DETECTED") && m.contains("cortex scip")),
+                "expected governance bypass denial for `{blocked}`, got {hit:?}"
+            );
+        }
     }
 }

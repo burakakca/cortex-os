@@ -7,6 +7,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::db::CodeContextSymbolHit;
 use crate::exocortex::Constitution;
 use crate::schema::Sensitivity;
 use crate::scip_ingest::{
@@ -19,6 +20,283 @@ use std::collections::HashSet;
 use std::hash::Hash;
 use std::io::Read;
 use std::path::Path;
+
+/// Returns `true` when `raw_word` exhibits language-agnostic code identifier/path syntax
+/// (`_`, `::`, `/`, ASCII digits, dotted path/member/extension such as `exec.rs` or `req.query`,
+/// or mixed-case `CamelCase` such as `RcuIndex` / `verifySession`).
+fn is_code_shaped_raw_word(raw_word: &str) -> bool {
+    let trimmed = raw_word.trim_matches(|c: char| {
+        !c.is_alphanumeric() && c != '_' && c != ':' && c != '.' && c != '/'
+    });
+    let core = trimmed.trim_end_matches('.');
+    if core.is_empty() {
+        return false;
+    }
+    if core.contains('_')
+        || core.contains("::")
+        || core.contains('/')
+        || core.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some(rest) = core.strip_prefix('.')
+        && rest.chars().count() >= 2
+        && rest
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    {
+        return true;
+    }
+    if let Some((lhs, rhs)) = core.split_once('.')
+        && !lhs.is_empty()
+        && !rhs.is_empty()
+        && (lhs.chars().count() >= 2 || rhs.chars().count() >= 2)
+        && lhs.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && rhs
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '.')
+    {
+        return true;
+    }
+    // Mixed-case `CamelCase` (`RcuIndex`, `verifySession`, `SCIPRunner`), excluding ALL-CAPS prose (`OK`).
+    core.chars().any(char::is_lowercase) && core.chars().skip(1).any(char::is_uppercase)
+}
+
+/// Returns `true` when any whitespace-delimited word in `raw_query` has language-agnostic code
+/// syntax (`_`, `::`, `/`, digits, dotted path/extension, or `CamelCase`).
+pub(crate) fn query_has_code_shaped_token(raw_query: &str) -> bool {
+    raw_query.split_whitespace().any(is_code_shaped_raw_word)
+}
+
+/// Extract language-agnostic, code-specificity-prioritized query tokens (up to 6) alongside a
+/// boolean indicating whether `len >= 4` FTS5 prefix wildcards should be enabled (`ADR-0008`:
+/// zero static per-language stop-word lists).
+pub(crate) fn extract_code_search_tokens(raw_query: &str) -> (Vec<String>, bool) {
+    let mut ws_word_count = 0usize;
+    let mut has_code_shaped_word = false;
+    let mut ranked: Vec<(u8, usize, String)> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut tok_idx = 0usize;
+
+    for raw_word in raw_query.split_whitespace() {
+        ws_word_count += 1;
+        let word_is_code = is_code_shaped_raw_word(raw_word);
+        if word_is_code {
+            has_code_shaped_word = true;
+        }
+        for raw in raw_word
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|s| !s.is_empty())
+        {
+            let idx = tok_idx;
+            tok_idx += 1;
+            if raw.chars().count() < 2 {
+                continue;
+            }
+            let lower = raw.to_lowercase();
+            if !seen.insert(lower.clone()) {
+                continue;
+            }
+            let is_direct_code = raw.contains('_')
+                || raw.chars().any(|c| c.is_ascii_digit())
+                || (raw.chars().any(char::is_lowercase)
+                    && raw.chars().skip(1).any(char::is_uppercase));
+            let char_len = lower.chars().count();
+            let tier = if is_direct_code {
+                0
+            } else if word_is_code && char_len >= 3 {
+                1
+            } else if char_len >= 4 {
+                2
+            } else {
+                3
+            };
+            ranked.push((tier, idx, lower));
+        }
+    }
+
+    let is_prose_only = ws_word_count >= 4 && !has_code_shaped_word;
+    ranked.sort_by_key(|(tier, idx, _)| (*tier, *idx));
+    let tokens = ranked.into_iter().take(6).map(|(_, _, tok)| tok).collect();
+    (tokens, !is_prose_only)
+}
+
+fn parse_scip_relation_parts(raw: &str) -> (&str, &str, &str) {
+    let trimmed = raw.trim();
+    let (rel_kind, rhs) = trimmed
+        .split_once(" -> ")
+        .map_or(("", trimmed), |(k, r)| (k.trim(), r.trim()));
+    let (dst_file, dst_sym) = rhs
+        .split_once("::")
+        .map_or(("", rhs), |(f, s)| (f.trim(), s.trim()));
+    (rel_kind, dst_file, dst_sym)
+}
+
+/// Returns `true` when `rel` (`"REL_KIND -> DST_FILE::DST_SYMBOL"`) points to an `<external>`
+/// ubiquitous language-runtime / standard-library target (`core`/`alloc`/`std`, TS `lib.es*`,
+/// Python `stdlib`/`builtins`, Go `github.com/golang/go`/`std`/`builtin`) that creates high-volume
+/// noise in `<code_symbols>` and `code_anchors`. Preserves ALL in-workspace relations and
+/// non-stdlib third-party crates/modules/packages.
+pub fn is_noisy_stdlib_external_relation(rel: &str) -> bool {
+    let (_, dst_file, dst_sym) = parse_scip_relation_parts(rel);
+    if dst_file != "<external>" {
+        return false;
+    }
+    let lower = dst_sym.to_ascii_lowercase();
+    lower.contains("rust-lang/rust/library/core")
+        || lower.contains("rust-lang/rust/library/alloc")
+        || lower.contains("rust-lang/rust/library/std")
+        || lower.starts_with("rust-analyzer cargo core ")
+        || lower.starts_with("rust-analyzer cargo alloc ")
+        || lower.starts_with("rust-analyzer cargo std ")
+        || lower.starts_with("rust-analyzer cargo proc_macro ")
+        || lower.starts_with("core/")
+        || lower.starts_with("alloc/")
+        || lower.starts_with("std/")
+        || lower.starts_with("std::")
+        || (lower.contains("lib.es") && lower.contains(".d.ts"))
+        || (lower.contains("lib.dom") && lower.contains(".d.ts"))
+        || lower.contains("typescript/lib/lib.")
+        || lower.starts_with("builtins/")
+        || lower.contains("/builtins/")
+        || lower.starts_with("scip-python python stdlib ")
+        || lower.starts_with("scip-go gomod github.com/golang/go ")
+        || lower.starts_with("scip-go gomod std ")
+        || lower.starts_with("builtin/")
+}
+
+fn strip_scip_symbol_prefix(sym: &str) -> &str {
+    let trimmed = sym.trim();
+    if trimmed.is_empty() {
+        return trimmed;
+    }
+    if trimmed.starts_with("rust-analyzer ") || trimmed.starts_with("scip-") {
+        let mut spaces = 0usize;
+        let mut in_ticks = false;
+        let bytes = trimmed.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            match bytes[i] {
+                b'`' => in_ticks = !in_ticks,
+                b' ' if !in_ticks => {
+                    while i < bytes.len() && bytes[i] == b' ' {
+                        i += 1;
+                    }
+                    spaces += 1;
+                    if spaces == 4 {
+                        return trimmed[i..].trim();
+                    }
+                    continue;
+                }
+                _ => {}
+            }
+            i += 1;
+        }
+    }
+    let mut in_ticks = false;
+    let mut last_space_end = None;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '`' => in_ticks = !in_ticks,
+            ' ' if !in_ticks => last_space_end = Some(idx + 1),
+            _ => {}
+        }
+    }
+    match last_space_end {
+        Some(pos) if pos < trimmed.len() => trimmed[pos..].trim(),
+        _ => trimmed,
+    }
+}
+
+fn shorten_scip_descriptor(desc: &str) -> String {
+    let clean = desc.trim_end_matches(['.', '#']);
+    let mut slash_positions = Vec::new();
+    let mut in_ticks = false;
+    for (idx, ch) in clean.char_indices() {
+        match ch {
+            '`' => in_ticks = !in_ticks,
+            '/' if !in_ticks => slash_positions.push(idx),
+            _ => {}
+        }
+    }
+    let tail = if slash_positions.len() >= 2 {
+        &clean[slash_positions[slash_positions.len() - 2] + 1..]
+    } else {
+        clean
+    };
+    tail.replace('#', "::")
+}
+
+fn compact_scip_relation_label(raw: &str) -> String {
+    let (rel_kind, _, dst_sym) = parse_scip_relation_parts(raw);
+    let desc = strip_scip_symbol_prefix(dst_sym);
+    let short_sym = shorten_scip_descriptor(desc);
+    if short_sym.is_empty() {
+        String::new()
+    } else if rel_kind.is_empty() {
+        short_sym
+    } else {
+        format!("{rel_kind} {short_sym}")
+    }
+}
+
+/// Format outgoing SCIP relations into a compact, workspace-first, stdlib-filtered summary string
+/// (`""` when empty, otherwise `"relations: <label1>, <label2>, ..."` capped to `max_items` and
+/// `max_bytes` UTF-8 bytes). Preserves backticked generic descriptors containing spaces.
+pub fn format_compact_scip_relations(
+    outgoing: &[String],
+    max_items: usize,
+    max_bytes: usize,
+) -> String {
+    if outgoing.is_empty() || max_items == 0 || max_bytes == 0 {
+        return String::new();
+    }
+    let mut workspace_rels = Vec::new();
+    let mut external_rels = Vec::new();
+    for raw in outgoing {
+        if is_noisy_stdlib_external_relation(raw) {
+            continue;
+        }
+        let (_, dst_file, _) = parse_scip_relation_parts(raw);
+        if dst_file != "<external>" {
+            workspace_rels.push(raw.as_str());
+        } else {
+            external_rels.push(raw.as_str());
+        }
+    }
+
+    let mut labels = Vec::with_capacity(max_items);
+    let mut seen = HashSet::new();
+    for raw in workspace_rels.into_iter().chain(external_rels) {
+        let label = compact_scip_relation_label(raw);
+        if !label.is_empty() && seen.insert(label.clone()) {
+            labels.push(label);
+            if labels.len() >= max_items {
+                break;
+            }
+        }
+    }
+    if labels.is_empty() {
+        return String::new();
+    }
+    truncate_doc_summary_utf8(&format!("relations: {}", labels.join(", ")), max_bytes)
+}
+
+/// Format a SCIP symbol hit as a compact, workspace-first Socratic `code_anchors` entry without
+/// verbose raw `<external>` stdlib URIs (`"{display_name} ({kind}) @ {file_path}"` + optional
+/// `" -> [{<=3 compact labels}]"`).
+pub fn format_socratic_code_anchor(sym: &CodeContextSymbolHit) -> String {
+    let compact = format_compact_scip_relations(&sym.outgoing_relations, 3, 160);
+    let rel_list = compact.strip_prefix("relations: ").unwrap_or(&compact).trim();
+    if rel_list.is_empty() {
+        format!("{} ({}) @ {}", sym.display_name, sym.kind, sym.file_path)
+    } else {
+        format!(
+            "{} ({}) @ {} -> [{}]",
+            sym.display_name, sym.kind, sym.file_path, rel_list
+        )
+    }
+}
 
 /// Resolve the repository's fail-closed SCIP egress sensitivity ceiling (`ADR-0013` §1).
 ///
@@ -497,5 +775,204 @@ mod tests {
 
         let tiny = truncate_doc_summary_utf8("çğı", 3);
         assert!(tiny.len() <= 3);
+    }
+
+    #[test]
+    fn extract_code_search_tokens_is_language_agnostic_prioritizes_code_and_gates_prose_prefix() {
+        let (t1, prefix1) = extract_code_search_tokens("do we have still dogfood bugs");
+        assert_eq!(t1, vec!["have", "still", "dogfood", "bugs", "do", "we"]);
+        assert!(
+            !prefix1,
+            "multi-word prose without code-shaped tokens must disable prefix wildcards"
+        );
+
+        let (t2, prefix2) = extract_code_search_tokens("for now i want to continue locally");
+        assert_eq!(t2, vec!["want", "continue", "locally", "for", "now", "to"]);
+        assert!(!prefix2);
+
+        // Non-English prose (Turkish) receives identical structural treatment (zero static lexicons).
+        let (t_tr, prefix_tr) =
+            extract_code_search_tokens("bu konuda simdi yerel olarak devam edelim");
+        assert_eq!(t_tr.len(), 6);
+        assert!(!prefix_tr);
+
+        // Short explicit code queries (`< 4` words) retain prefix wildcards for `>= 4`-char tokens
+        // while keeping 2-3 char tokens (`rcu`, `db`, `io`) available for exact FTS5 match.
+        let (t_short, prefix_short) = extract_code_search_tokens("rcu db");
+        assert_eq!(t_short, vec!["rcu", "db"]);
+        assert!(prefix_short);
+
+        let (t3, prefix3) = extract_code_search_tokens("go ipc rcu db sql scip");
+        assert_eq!(t3, vec!["scip", "go", "ipc", "rcu", "db", "sql"]);
+        assert!(
+            !prefix3,
+            "6 plain words without code-shaped syntax use exact tokens (no prefix explosion)"
+        );
+
+        let (t4, prefix4) =
+            extract_code_search_tokens("check why execute_macos_seatbelt_scip failed in exec.rs");
+        assert_eq!(t4[0], "execute_macos_seatbelt_scip");
+        assert_eq!(t4[1], "exec");
+        assert!(prefix4, "code-shaped token enables prefix wildcards");
+
+        let (t5, prefix5) = extract_code_search_tokens("for_namespace do_work");
+        assert_eq!(t5, vec!["for_namespace", "do_work"]);
+        assert!(prefix5);
+
+        // `query_has_code_shaped_token` covers `_`, `::`, `/`, digits, dotted paths/extensions,
+        // and mixed-case `CamelCase`, while NOT firing on plain or ALL-CAPS conversational prose.
+        for code_q in [
+            "execute_macos_seatbelt_scip",
+            "std::vec::Vec",
+            "crates/cortex-cli/src/exec.rs",
+            "check exec.rs.",
+            "RcuIndex",
+            "verifySession",
+            "doc08",
+            "req.query",
+            ".env",
+        ] {
+            assert!(
+                query_has_code_shaped_token(code_q),
+                "expected code-shaped detection for `{code_q}`"
+            );
+        }
+        for prose_q in [
+            "ok thanks",
+            "OK THANKS",
+            "do we have still dogfood bugs",
+            "for now i want to continue locally.",
+            "tamam tesekkurler harika oldu",
+            "e.g. continue locally",
+        ] {
+            assert!(
+                !query_has_code_shaped_token(prose_q),
+                "plain prose must NOT trigger code-shaped detection: `{prose_q}`"
+            );
+        }
+    }
+
+    #[test]
+    fn stdlib_noise_filter_compact_relations_and_socratic_anchor_handle_backtick_generics() {
+        for noisy in [
+            "TYPE_REF -> <external>::rust-analyzer cargo core 1.100.0 option/Option#None.",
+            "CALLS -> <external>::rust-analyzer cargo alloc https://github.com/rust-lang/rust/library/alloc vec/impl#[`Vec<T, A>`]push().",
+            "CALLS -> <external>::rust-analyzer cargo std 1.100.0 fs/read_to_string().",
+            "CALLS -> <external>::std::vec::Vec",
+            "TYPE_REF -> <external>::core/option/Option#",
+            "TYPE_REF -> <external>::typescript/lib/lib.es2022.d.ts::Array#",
+            "CALLS -> <external>::scip-python python stdlib 3.12 builtins/len().",
+            "CALLS -> <external>::builtin/append().",
+        ] {
+            assert!(
+                is_noisy_stdlib_external_relation(noisy),
+                "expected stdlib noise filter to match `{noisy}`"
+            );
+        }
+
+        for keep in [
+            "CALLS -> crates/cortex-core/src/db.rs::rust-analyzer cargo cortex-core 3.11.2 db/SqlitePool#acquire().",
+            "IMPLEMENTS -> <external>::sqlx::query_as",
+            "CALLS -> <external>::rust-analyzer cargo rusqlite 0.32.0 Connection#prepare().",
+            "CALLS -> <external>::ext/call().",
+            "CALLS -> crates/cortex-core/src/std_helper.rs::std/my_local_fn().",
+        ] {
+            assert!(
+                !is_noisy_stdlib_external_relation(keep),
+                "signal relation must NOT be filtered: `{keep}`"
+            );
+        }
+
+        let mixed = vec![
+            "CALLS -> <external>::rust-analyzer cargo alloc https://github.com/rust-lang/rust/library/alloc vec/impl#[`Vec<T, A>`]push().".to_string(),
+            "IMPLEMENTS -> <external>::sqlx::query_as".to_string(),
+            "CALLS -> crates/cortex-cli/src/scip_runner/exec.rs::rust-analyzer cargo cortex-cli 3.11.2 scip_runner/vec/impl#[`Vec<T, A>`]len().".to_string(),
+            "CALLS -> crates/cortex-core/src/db.rs::rust-analyzer cargo cortex-core 3.11.2 db/SqlitePool#acquire().".to_string(),
+        ];
+
+        let compact = format_compact_scip_relations(&mixed, 3, 200);
+        assert!(compact.starts_with("relations: "));
+        assert!(
+            compact.contains("impl::[`Vec<T, A>`]len()"),
+            "backticked generic with spaces must stay intact: {compact}"
+        );
+        assert!(!compact.contains("A>`]len") || compact.contains("Vec<T, A>"));
+        assert!(!compact.contains("rust-lang/rust/library/alloc"));
+        let ws_pos = compact.find("db/SqlitePool::acquire()").expect("ws rel");
+        let ext_pos = compact.find("sqlx::query_as").expect("ext rel");
+        assert!(
+            ws_pos < ext_pos,
+            "workspace relations must precede non-stdlib external relations: {compact}"
+        );
+
+        // Only stdlib relations -> empty string.
+        let stdlib_only = vec![
+            "TYPE_REF -> <external>::rust-analyzer cargo core 1.100.0 option/Option#None.".to_string(),
+        ];
+        assert!(format_compact_scip_relations(&stdlib_only, 3, 160).is_empty());
+
+        let sym = CodeContextSymbolHit {
+            file_path: "crates/cortex-core/src/rcu.rs".to_string(),
+            symbol: "rust-analyzer cargo cortex-core 3.11.2 rcu/RcuIndex#".to_string(),
+            kind: "Struct".to_string(),
+            display_name: "RcuIndex".to_string(),
+            doc_summary: None,
+            outgoing_relations: mixed,
+        };
+        let anchor = format_socratic_code_anchor(&sym);
+        assert!(anchor.starts_with("RcuIndex (Struct) @ crates/cortex-core/src/rcu.rs -> ["));
+        assert!(!anchor.contains("rust-lang/rust/library/alloc"));
+        assert!(anchor.contains("db/SqlitePool::acquire()"));
+    }
+
+    #[test]
+    fn cross_language_stdlib_filter_drops_go_ts_py_stdlib_and_preserves_third_party_and_workspace() {
+        for noisy in [
+            "CALLS -> <external>::scip-go gomod github.com/golang/go go1.23.4 fmt/Println().",
+            "TYPE_REF -> <external>::scip-go gomod std go1.23.4 context/Context#",
+            "CALLS -> <external>::builtin/append().",
+            "TYPE_REF -> <external>::scip-typescript npm typescript 5.6.3 lib/`lib.es5.d.ts`/Promise#",
+            "CALLS -> <external>::scip-python python stdlib 3.12 builtins/len().",
+        ] {
+            assert!(
+                is_noisy_stdlib_external_relation(noisy),
+                "expected cross-language stdlib filter to drop `{noisy}`"
+            );
+        }
+
+        for keep in [
+            "TYPE_REF -> <external>::scip-go gomod github.com/jackc/pgx/v5 v5.7.0 pgx/Conn#",
+            "CALLS -> <external>::scip-go gomod golang.org/x/sync v0.10.0 errgroup/Group#Go().",
+            "CALLS -> internal/server/handler.go::scip-go gomod github.com/golang/go go1.23.4 handler/Serve().",
+            "CALLS -> <external>::scip-typescript npm zod 3.23.8 `index.d.ts`/z/object().",
+            "CALLS -> <external>::scip-python python requests 2.32.3 requests/api/get().",
+        ] {
+            assert!(
+                !is_noisy_stdlib_external_relation(keep),
+                "third-party or in-workspace relation must NOT be filtered: `{keep}`"
+            );
+        }
+
+        let go_mixed = vec![
+            "CALLS -> <external>::scip-go gomod github.com/golang/go go1.23.4 fmt/Println().".to_string(),
+            "TYPE_REF -> <external>::scip-go gomod std go1.23.4 context/Context#".to_string(),
+            "TYPE_REF -> <external>::scip-go gomod github.com/jackc/pgx/v5 v5.7.0 pgx/Conn#".to_string(),
+            "CALLS -> <external>::scip-go gomod golang.org/x/sync v0.10.0 errgroup/Group#Go().".to_string(),
+        ];
+        assert_eq!(
+            format_compact_scip_relations(&go_mixed, 3, 200),
+            "relations: TYPE_REF pgx/Conn, CALLS errgroup/Group::Go()"
+        );
+
+        let ts_py_mixed = vec![
+            "TYPE_REF -> <external>::scip-typescript npm typescript 5.6.3 lib/`lib.es5.d.ts`/Promise#".to_string(),
+            "CALLS -> <external>::scip-typescript npm zod 3.23.8 `index.d.ts`/z/object().".to_string(),
+            "CALLS -> <external>::scip-python python stdlib 3.12 builtins/len().".to_string(),
+            "CALLS -> <external>::scip-python python requests 2.32.3 requests/api/get().".to_string(),
+        ];
+        assert_eq!(
+            format_compact_scip_relations(&ts_py_mixed, 3, 200),
+            "relations: CALLS z/object(), CALLS api/get()"
+        );
     }
 }

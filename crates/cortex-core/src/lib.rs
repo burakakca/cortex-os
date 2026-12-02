@@ -376,8 +376,11 @@ pub use scip_ingest::{
     ScipProtoRelationship, decode_scip_index_protobuf, parse_scip_json_index,
     query_one_hop_neighbors_for_files,
 };
+pub use db::code_search::search_code_symbols_for_paths;
+pub type CodeSymbolHit = CodeContextSymbolHit;
 pub use scip_prune::{
-    effective_repo_scip_ceiling, is_sensitive_scip_document_path,
+    effective_repo_scip_ceiling, format_compact_scip_relations, format_socratic_code_anchor,
+    is_noisy_stdlib_external_relation, is_sensitive_scip_document_path,
     resolve_effective_scip_sensitivity, truncate_doc_summary_utf8,
 };
 #[cfg(any(test, feature = "test-support"))]

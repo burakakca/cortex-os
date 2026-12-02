@@ -226,6 +226,18 @@ fn execute_scip_leader(
     match fs::symlink_metadata(&outcome.scip_output_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             dirs.cleanup_ephemeral_tmp();
+            let cache_bytes_after =
+                scan_directory_bytes(&cache_root).unwrap_or(prune_report.final_bytes);
+            if let Some(failed) = missing_scip_output_failure(
+                req.custom_cmd.as_deref(),
+                prune_report.evicted_ws_hashes.len(),
+                cache_bytes_after,
+                &outcome.node_options,
+                &dirs.canon_worktree,
+                &dirs.canon_target,
+            ) {
+                return Ok(failed);
+            }
         }
         Err(e) => {
             dirs.cleanup_ephemeral_tmp();
@@ -282,5 +294,36 @@ fn execute_scip_leader(
         message: format!(
             "SCIP sandbox completed (staged_files={copied_files}, symbols={ingested_symbols}, relations={ingested_relations})"
         ),
+    })
+}
+
+/// Fail closed when a default (non-custom) SCIP indexer exits `0` without writing `index.scip`.
+/// Explicit non-empty `custom_cmd` probes (such as Seatbelt verification probes) return `None`
+/// so they continue completing with `status: "ok"` and `ingested_symbols: 0`.
+pub(crate) fn missing_scip_output_failure(
+    custom_cmd: Option<&str>,
+    evicted_cache_entries: usize,
+    cache_bytes_after: u64,
+    node_options: &str,
+    worktree_dir: &Path,
+    target_dir: &Path,
+) -> Option<RunScipResponse> {
+    if custom_cmd.map(str::trim).is_some_and(|s| !s.is_empty()) {
+        return None;
+    }
+    Some(RunScipResponse {
+        status: "sandbox_failed".to_string(),
+        exit_code: 1,
+        timed_out: false,
+        deduplicated_singleflight: false,
+        debounced_cached: false,
+        ingested_symbols: 0,
+        ingested_relations: 0,
+        evicted_cache_entries,
+        cache_bytes_after,
+        node_options: node_options.to_string(),
+        worktree_dir: worktree_dir.to_string_lossy().into_owned(),
+        target_dir: target_dir.to_string_lossy().into_owned(),
+        message: "SCIP indexer exited 0 without producing index.scip".to_string(),
     })
 }

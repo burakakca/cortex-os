@@ -43,7 +43,7 @@ pub struct CiCheckArgs {
     #[arg(long = "min-normalized-tokens", default_value_t = 25)]
     pub min_normalized_tokens: usize,
 
-    /// Path to `BASE` SCIP index (`.scip` protobuf, `.json`, or `.sqlite`) for `--tier 2`.
+    /// Path to `BASE` SCIP index (`.scip` protobuf or `.json`) for `--tier 2`.
     #[arg(long = "base-scip")]
     pub base_scip: Option<PathBuf>,
 
@@ -51,7 +51,7 @@ pub struct CiCheckArgs {
     #[arg(long = "base-scip-shard")]
     pub base_scip_shards: Vec<PathBuf>,
 
-    /// Path to `HEAD` SCIP index (`.scip` protobuf, `.json`, or `.sqlite`) for `--tier 2`.
+    /// Path to `HEAD` SCIP index (`.scip` protobuf or `.json`) for `--tier 2`.
     #[arg(long = "head-scip")]
     pub head_scip: Option<PathBuf>,
 

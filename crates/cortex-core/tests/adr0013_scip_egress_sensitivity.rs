@@ -718,3 +718,189 @@ fn search_code_symbols_prefers_non_reference_definitions_with_bm25_and_falls_bac
     assert_eq!(fallback_hits[0].kind, "Reference");
     assert_eq!(fallback_hits[0].file_path, "src/only_ref.rs");
 }
+
+#[test]
+fn track3_language_agnostic_prefix_gate_active_paths_and_workspace_first_relations() {
+    use cortex_core::db::upsert_scip_relationship_for_namespace;
+    use cortex_core::schema::ScipRelationship;
+    use cortex_core::{
+        format_compact_scip_relations, format_socratic_code_anchor, search_code_symbols_for_paths,
+    };
+
+    let pool = SqlitePool::open_code_in_memory(2).expect("open code pool");
+    let conn = pool.acquire().expect("conn");
+
+    for (fp, sym, kind, disp) in [
+        (
+            "crates/cortex-cli/src/doctor/mod.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 doctor/DoctorReport#doc08_status.",
+            "Field",
+            "doc08_status",
+        ),
+        (
+            "crates/cortex-cli/src/auth/webauthn.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 auth/WebAuthnStore#",
+            "Struct",
+            "WebAuthnStore",
+        ),
+        (
+            "crates/cortex-cli/src/fmt.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 fmt/format_summary().",
+            "Function",
+            "format_summary",
+        ),
+        (
+            "crates/cortex-core/src/db/migrations.rs",
+            "rust-analyzer cargo cortex-core 3.11.2 db/ForeignKeysRestoreGuard#",
+            "Struct",
+            "ForeignKeysRestoreGuard",
+        ),
+        (
+            "crates/cortex-core/src/rcu.rs",
+            "rust-analyzer cargo cortex-core 3.11.2 rcu/RcuIndex#",
+            "Struct",
+            "RcuIndex",
+        ),
+        (
+            "crates/cortex-core/src/rcu.rs",
+            "rust-analyzer cargo cortex-core 3.11.2 rcu/SnapshotRcuEngine#",
+            "Struct",
+            "SnapshotRcuEngine",
+        ),
+        (
+            "crates/cortex-cli/src/scip_runner/exec.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/exec/execute_macos_seatbelt_scip().",
+            "Function",
+            "execute_macos_seatbelt_scip",
+        ),
+        (
+            "crates/cortex-cli/src/scip_runner/linux_exec.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/linux_exec/execute_macos_seatbelt_scip_helper().",
+            "Function",
+            "execute_macos_seatbelt_scip_helper",
+        ),
+    ] {
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            "ns-t3",
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: fp.to_string(),
+                symbol: sym.to_string(),
+                kind: kind.to_string(),
+                display_name: disp.to_string(),
+                doc_summary: Some(format!("Symbol {disp}")),
+            },
+        )
+        .expect("upsert sym");
+    }
+
+    // 1. Live conversational dogfood sentences (English + Turkish + short 2-3 char prose tokens)
+    //    MUST return 0 unrelated prefix-explosion spam hits with ZERO static stop-word lists.
+    for casual in [
+        "do we have still dogfood bugs",
+        "did we finish everything? what left? give me the local step commands",
+        "for now i want to continue locally",
+        "bu konuda yerel olarak devam edelim mi",
+        "do it",
+        "for me",
+    ] {
+        let hits = search_code_symbols(&conn, "ns-t3", "cloud_llm", casual, 8)
+            .expect("casual query");
+        assert!(
+            hits.is_empty(),
+            "casual prompt `{casual}` must return 0 spam symbols, got: {:?}",
+            hits.iter().map(|h| &h.display_name).collect::<Vec<_>>()
+        );
+    }
+
+    // 2. Legitimate short/CamelCase/prefix/snake_case queries MUST still match cleanly.
+    let rcu_hits = search_code_symbols(&conn, "ns-t3", "cloud_llm", "rcu", 8).expect("rcu");
+    assert!(rcu_hits.iter().any(|h| h.display_name == "RcuIndex"));
+
+    let idx_hits = search_code_symbols(&conn, "ns-t3", "cloud_llm", "Index", 8).expect("Index");
+    assert!(idx_hits.iter().any(|h| h.display_name == "RcuIndex"));
+
+    let snap_hits =
+        search_code_symbols(&conn, "ns-t3", "cloud_llm", "snapshotrcu", 8).expect("snapshotrcu");
+    assert!(
+        snap_hits
+            .iter()
+            .any(|h| h.display_name == "SnapshotRcuEngine")
+    );
+
+    // 3. `active_paths` promotion stably moves active-file symbol ahead of sibling match.
+    let boosted = search_code_symbols_for_paths(
+        &conn,
+        "ns-t3",
+        "cloud_llm",
+        "execute_macos_seatbelt_scip",
+        &["crates/cortex-cli/src/scip_runner/linux_exec.rs".to_string()],
+        8,
+    )
+    .expect("active_paths boosted");
+    assert!(boosted.len() >= 2);
+    assert_eq!(
+        boosted[0].file_path,
+        "crates/cortex-cli/src/scip_runner/linux_exec.rs"
+    );
+
+    // 4. Workspace-first SQL relation ordering prevents `<external>` ASCII `<` starvation!
+    let src_fp = "crates/cortex-cli/src/scip_runner/exec.rs";
+    let src_sym =
+        "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/exec/execute_macos_seatbelt_scip().";
+    for i in 0..10 {
+        upsert_scip_relationship_for_namespace(
+            &conn,
+            "ns-t3",
+            &ScipRelationship {
+                src_file_path: src_fp.to_string(),
+                src_symbol: src_sym.to_string(),
+                dst_file_path: "<external>".to_string(),
+                dst_symbol: format!(
+                    "rust-analyzer cargo core 1.100.0 option/Option#ext_{i}()."
+                ),
+                rel_kind: "CALLS".to_string(),
+            },
+        )
+        .expect("insert stdlib external rel");
+    }
+    upsert_scip_relationship_for_namespace(
+        &conn,
+        "ns-t3",
+        &ScipRelationship {
+            src_file_path: src_fp.to_string(),
+            src_symbol: src_sym.to_string(),
+            dst_file_path: "crates/cortex-core/src/rcu.rs".to_string(),
+            dst_symbol: "rust-analyzer cargo cortex-core 3.11.2 rcu/RcuIndex#".to_string(),
+            rel_kind: "CALLS".to_string(),
+        },
+    )
+    .expect("insert workspace rel");
+
+    let exec_hits = search_code_symbols(
+        &conn,
+        "ns-t3",
+        "cloud_llm",
+        "execute_macos_seatbelt_scip",
+        4,
+    )
+    .expect("exec hits");
+    let exec_sym = exec_hits
+        .iter()
+        .find(|h| h.file_path == src_fp)
+        .expect("exec sym");
+    assert!(
+        exec_sym.outgoing_relations[0].contains("crates/cortex-core/src/rcu.rs"),
+        "workspace relation must sort ahead of all 10 <external> rows: {:?}",
+        exec_sym.outgoing_relations
+    );
+
+    let compact = format_compact_scip_relations(&exec_sym.outgoing_relations, 3, 160);
+    assert_eq!(compact, "relations: CALLS rcu/RcuIndex");
+    let anchor = format_socratic_code_anchor(exec_sym);
+    assert_eq!(
+        anchor,
+        "execute_macos_seatbelt_scip (Function) @ crates/cortex-cli/src/scip_runner/exec.rs -> [CALLS rcu/RcuIndex]"
+    );
+}

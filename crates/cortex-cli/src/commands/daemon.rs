@@ -629,12 +629,17 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                     &cortex_home,
                     env_embedder_mode,
                 );
-            let msg = format!(
-                "cortex status error: {e}. Run 'cortex serve' or 'cortex service install' to start the local daemon. ({})",
-                format_status_embedder_line(env_embedder_mode.as_str(), expected_model)
-            );
+            let err_str = e.to_string();
+            let code = crate::commands::service_lifecycle::classify_hello_mismatch_code(&err_str);
+            let emb = format_status_embedder_line(env_embedder_mode.as_str(), expected_model);
+            let msg = if code.is_some() {
+                format!("cortex status error: {err_str} ({emb})")
+            } else {
+                format!(
+                    "cortex status error: {err_str}. Run 'cortex serve' or 'cortex service install' to start the local daemon. ({emb})"
+                )
+            };
             if args.json {
-                let code = crate::commands::service_lifecycle::classify_hello_mismatch_code(&msg);
                 emit_cli_json_error(CanonicalExitCode::IpcProtocolError, code.as_deref(), &msg);
             } else {
                 eprintln!("{msg}");

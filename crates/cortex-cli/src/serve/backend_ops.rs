@@ -542,19 +542,7 @@ impl CortexCoreBackend {
             let code_anchors = out
                 .code_symbols
                 .iter()
-                .map(|s| {
-                    if s.outgoing_relations.is_empty() {
-                        format!("{} ({}) @ {}", s.display_name, s.symbol, s.file_path)
-                    } else {
-                        format!(
-                            "{} ({}) @ {} -> [{}]",
-                            s.display_name,
-                            s.symbol,
-                            s.file_path,
-                            s.outgoing_relations.join(", ")
-                        )
-                    }
-                })
+                .map(cortex_core::format_socratic_code_anchor)
                 .collect();
             Ok(SocraticResponse {
                 concept: out.concept,

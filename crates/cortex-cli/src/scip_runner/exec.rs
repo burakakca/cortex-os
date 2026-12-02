@@ -222,8 +222,12 @@ pub(crate) fn build_macos_sandbox_path(
         canon_home.join(".cargo/bin"),
         PathBuf::from("/opt/homebrew/bin"),
         PathBuf::from("/usr/local/bin"),
+        PathBuf::from("/usr/local/go/bin"),
         canon_home.join(".local/bin"),
         canon_home.join("go/bin"),
+        canon_home.join("Library/pnpm"),
+        canon_home.join(".npm-global/bin"),
+        canon_home.join(".volta/bin"),
     ];
     for dir in &std_fallbacks {
         if !dir.is_absolute()
@@ -493,6 +497,8 @@ pub(crate) fn execute_macos_seatbelt_scip_with_shutdown(
         .env("XDG_CACHE_HOME", &xdg_cache)
         .env("XDG_STATE_HOME", &xdg_state)
         .env("GOCACHE", params.dirs.canon_tmp.join("go-build"))
+        .env("GOPROXY", "off")
+        .env("GOTOOLCHAIN", "local")
         .env("NODE_OPTIONS", &node_options)
         .env("CARGO_NET_OFFLINE", "true")
         .env("PATH", &effective_path)

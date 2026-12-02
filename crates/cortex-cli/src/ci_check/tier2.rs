@@ -79,6 +79,20 @@ fn load_scip_parsed_checked_with_limit(
         ));
     }
 
+    if path.extension().and_then(|e| e.to_str()).is_some_and(|ext| {
+        ext.eq_ignore_ascii_case("sqlite")
+            || ext.eq_ignore_ascii_case("sqlite3")
+            || ext.eq_ignore_ascii_case("db")
+    }) {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "unsupported SCIP artifact `{}`: `cortex ci-check --tier 2` runs strictly StatelessZeroDb (ADR-0006) and accepts only `.scip` (protobuf) or `.json` artifacts, not SQLite databases",
+                path.display()
+            ),
+        ));
+    }
+
     let mut opts = OpenOptions::new();
     opts.read(true)
         .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
@@ -145,6 +159,16 @@ fn load_scip_parsed_checked_with_limit(
                 path.display(),
                 buf.len(),
                 max_bytes
+            ),
+        ));
+    }
+
+    if buf.starts_with(b"SQLite format 3\0") {
+        return Err((
+            CORTEX_ERR_SHALLOW_REPO,
+            format!(
+                "unsupported SCIP artifact `{}`: `cortex ci-check --tier 2` runs strictly StatelessZeroDb (ADR-0006) and accepts only `.scip` (protobuf) or `.json` artifacts, not SQLite databases",
+                path.display()
             ),
         ));
     }
@@ -264,4 +288,39 @@ pub(crate) fn collect_entrypoint_git_sources(
         }
     }
     Ok(sources)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tier2_rejects_sqlite_extensions_and_sqlite_magic_header_with_exit_64() {
+        let dir = std::env::temp_dir().join(format!(
+            "cx-tier2-sqlite-reject-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        for name in ["base.sqlite", "HEAD.SQLITE3", "code.db"] {
+            let p = dir.join(name);
+            fs::write(&p, b"SQLite format 3\0dummy").unwrap();
+            let (code, msg) = load_scip_graph_checked(&p)
+                .expect_err(&format!("{name} must be rejected by Tier 2 StatelessZeroDb"));
+            assert_eq!(code, CORTEX_ERR_SHALLOW_REPO, "name={name}, msg={msg}");
+            assert!(msg.contains("StatelessZeroDb"), "msg={msg}");
+            assert!(msg.contains(".scip"), "msg={msg}");
+        }
+
+        // Misnamed SQLite file with `.scip` extension also fails cleanly with EXIT 64.
+        let misnamed = dir.join("renamed.scip");
+        fs::write(&misnamed, b"SQLite format 3\0dummy").unwrap();
+        let (code, msg) = load_scip_graph_checked(&misnamed)
+            .expect_err("SQLite magic header must be rejected even with .scip extension");
+        assert_eq!(code, CORTEX_ERR_SHALLOW_REPO, "msg={msg}");
+        assert!(msg.contains("StatelessZeroDb"), "msg={msg}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

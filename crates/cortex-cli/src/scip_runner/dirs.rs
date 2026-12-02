@@ -49,7 +49,7 @@ impl ProjectMarkerKind {
         match self {
             Self::Cargo => "rustup component add rust-analyzer",
             Self::TypeScript => "npm install -g @sourcegraph/scip-typescript",
-            Self::Python => "pipx install scip-python",
+            Self::Python => "npm install -g @sourcegraph/scip-python",
             Self::Go => "go install github.com/sourcegraph/scip-go/cmd/scip-go@latest",
         }
     }

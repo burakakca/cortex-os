@@ -431,11 +431,21 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
             } else if msg.contains("POLICY_TAMPER_DETECTED") {
                 Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(&msg))
             } else {
+                if let Some(notice) = format_hook_mismatch_stderr_notice(&msg) {
+                    eprintln!("{notice}");
+                }
                 None
             }
         }
         Ok(Ok(Err(_))) | Err(_) => None,
     }
+}
+
+fn format_hook_mismatch_stderr_notice(msg: &str) -> Option<String> {
+    let code = crate::commands::service_lifecycle::classify_hello_mismatch_code(msg)?;
+    Some(format!(
+        "[CORTEX-OS: daemon/client mismatch ({code}) — run `cortex service restart` and reload IDE MCP servers]"
+    ))
 }
 
 pub(crate) fn extract_non_empty_recall_xml(out: crate::ipc::RecallContextResponse) -> Option<String> {
@@ -715,5 +725,22 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hook_mismatch_stderr_notice_matches_hello_mismatch_codes_only() {
+        let mismatch = format_hook_mismatch_stderr_notice(
+            "HELLO rejected (BUILD_HASH_MISMATCH): daemon binary differs",
+        )
+        .expect("BUILD_HASH_MISMATCH must produce concise stderr notice");
+        assert!(mismatch.contains("BUILD_HASH_MISMATCH"), "notice={mismatch}");
+        assert!(mismatch.contains("cortex service restart"), "notice={mismatch}");
+        assert!(mismatch.contains("reload IDE MCP servers"), "notice={mismatch}");
+
+        assert!(
+            format_hook_mismatch_stderr_notice("HELLO rejected (PEER_CRED_DENIED): uid mismatch")
+                .is_none(),
+            "non-mismatch auth error must not emit mismatch notice"
+        );
     }
 }

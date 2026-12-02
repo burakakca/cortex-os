@@ -483,7 +483,7 @@ fn project_marker_kind_indexer_binary_and_install_hints_roundtrip() {
         (
             ProjectMarkerKind::Python,
             "scip-python",
-            "pipx install scip-python",
+            "npm install -g @sourcegraph/scip-python",
         ),
         (
             ProjectMarkerKind::Go,
@@ -773,7 +773,7 @@ fn repo_on_disk_linux_sandbox_script_matches_embedded_constant() {
         .expect("read scripts/cortex-scip-linux-sandbox.sh");
     assert_eq!(
         on_disk, EMBEDDED_LINUX_SANDBOX_SCRIPT,
-        "scripts/cortex-scip-linux-sandbox.sh drifted from EMBEDDED_LINUX_SANDBOX_SCRIPT (apply Patch 3 in target/plan/tier1-operator-patches.md)"
+        "scripts/cortex-scip-linux-sandbox.sh drifted from EMBEDDED_LINUX_SANDBOX_SCRIPT"
     );
 }
 
@@ -787,7 +787,7 @@ fn repo_on_disk_macos_seatbelt_profile_matches_embedded_constant() {
         .expect("read profiles/scip-macos-seatbelt.sb");
     assert_eq!(
         on_disk, EMBEDDED_MACOS_SEATBELT_PROFILE,
-        "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE (apply Patch 2 in target/plan/tier1-operator-patches.md)"
+        "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE"
     );
 }
 
@@ -992,6 +992,9 @@ fn sanitize_and_build_macos_sandbox_path_strips_mise_shims_and_verifies_fallback
     fs::create_dir_all(&real_mise_shims).unwrap();
     fs::create_dir_all(fake_home.join(".cargo/bin")).unwrap();
     fs::create_dir_all(fake_home.join(".local/bin")).unwrap();
+    fs::create_dir_all(fake_home.join("Library/pnpm")).unwrap();
+    fs::create_dir_all(fake_home.join(".npm-global/bin")).unwrap();
+    fs::create_dir_all(fake_home.join(".volta/bin")).unwrap();
     fs::create_dir_all(custom_cargo.join("bin")).unwrap();
     fs::create_dir_all(&mise_node_ver_bin).unwrap();
     fs::create_dir_all(outside.join("bin")).unwrap();
@@ -1035,6 +1038,9 @@ fn sanitize_and_build_macos_sandbox_path_strips_mise_shims_and_verifies_fallback
     let canon_cargo_bin = canon_cargo.join("bin").to_string_lossy().into_owned();
     let home_cargo_bin = canon_home.join(".cargo/bin").to_string_lossy().into_owned();
     let home_local_bin = canon_home.join(".local/bin").to_string_lossy().into_owned();
+    let home_pnpm_bin = canon_home.join("Library/pnpm").to_string_lossy().into_owned();
+    let home_npm_global_bin = canon_home.join(".npm-global/bin").to_string_lossy().into_owned();
+    let home_volta_bin = canon_home.join(".volta/bin").to_string_lossy().into_owned();
     let canon_node_str = canon_node_bin.to_string_lossy().into_owned();
     let outside_bin_str = fs::canonicalize(outside.join("bin"))
         .unwrap()
@@ -1044,10 +1050,38 @@ fn sanitize_and_build_macos_sandbox_path_strips_mise_shims_and_verifies_fallback
     assert!(parts.contains(&canon_cargo_bin.as_str()));
     assert!(parts.contains(&home_cargo_bin.as_str()));
     assert!(parts.contains(&home_local_bin.as_str()));
+    assert!(parts.contains(&home_pnpm_bin.as_str()));
+    assert!(parts.contains(&home_npm_global_bin.as_str()));
+    assert!(parts.contains(&home_volta_bin.as_str()));
     assert!(parts.contains(&canon_node_str.as_str()));
     assert!(!parts.contains(&outside_bin_str.as_str()));
     assert!(!parts.iter().any(|p| p.contains(canon_ws.to_string_lossy().as_ref())));
     assert!(!parts.iter().any(|p| p.to_ascii_lowercase().ends_with("mise/shims")));
+
+    // Symlinked `Library/pnpm`, `.npm-global/bin`, and `.volta/bin` pointing into workspace MUST be rejected!
+    let poison_home = root.join("poison-home");
+    fs::create_dir_all(poison_home.join("Library")).unwrap();
+    fs::create_dir_all(poison_home.join(".npm-global")).unwrap();
+    fs::create_dir_all(poison_home.join(".volta")).unwrap();
+    symlink(&ws, poison_home.join("Library/pnpm")).unwrap();
+    symlink(&ws, poison_home.join(".npm-global/bin")).unwrap();
+    symlink(&ws, poison_home.join(".volta/bin")).unwrap();
+    let canon_poison_home = fs::canonicalize(&poison_home).unwrap();
+    let poison_built = exec::build_macos_sandbox_path(
+        "/usr/bin:/bin",
+        &canon_poison_home,
+        &canon_cargo,
+        &canon_ws,
+        &canon_wt,
+    );
+    let poison_parts: Vec<&str> = poison_built.split(':').collect();
+    let poison_pnpm = canon_poison_home.join("Library/pnpm").to_string_lossy().into_owned();
+    let poison_npm = canon_poison_home.join(".npm-global/bin").to_string_lossy().into_owned();
+    let poison_volta = canon_poison_home.join(".volta/bin").to_string_lossy().into_owned();
+    assert!(!poison_parts.contains(&poison_pnpm.as_str()));
+    assert!(!poison_parts.contains(&poison_npm.as_str()));
+    assert!(!poison_parts.contains(&poison_volta.as_str()));
+    assert!(!poison_parts.iter().any(|p| p.contains(canon_ws.to_string_lossy().as_ref())));
 
     let _ = fs::remove_dir_all(&root);
 }
@@ -1272,4 +1306,48 @@ fn scip_timeout_and_shutdown_cancellation_set_distinct_flags_and_unblock_coordin
         .expect("coordinator must recover after leader panic");
     assert_eq!(after_panic, 42);
     assert_eq!(res, FlightResolution::ExecutedLeader);
+}
+
+#[test]
+fn pipeline_fails_closed_when_default_indexer_omits_index_scip_but_allows_custom_cmd_probe() {
+    let wt = PathBuf::from("/tmp/cx3-wt");
+    let tgt = PathBuf::from("/tmp/cx3-target");
+
+    // Default indexer (`custom_cmd = None` or whitespace-only) exiting 0 without `index.scip` MUST fail closed.
+    for empty_cmd in [None, Some(""), Some("   ")] {
+        let failed = pipeline::missing_scip_output_failure(
+            empty_cmd,
+            2,
+            4096,
+            "--max-old-space-size=8192",
+            &wt,
+            &tgt,
+        )
+        .expect("default indexer missing index.scip must fail closed");
+        assert_eq!(failed.status, "sandbox_failed");
+        assert_eq!(failed.exit_code, 1);
+        assert!(!failed.timed_out);
+        assert_eq!(failed.ingested_symbols, 0);
+        assert_eq!(failed.ingested_relations, 0);
+        assert_eq!(failed.evicted_cache_entries, 2);
+        assert_eq!(failed.cache_bytes_after, 4096);
+        assert_eq!(
+            failed.message,
+            "SCIP indexer exited 0 without producing index.scip"
+        );
+    }
+
+    // Explicit `custom_cmd` probes without `index.scip` remain allowed (`None` -> caller returns `ok`, `symbols = 0`).
+    let probe = pipeline::missing_scip_output_failure(
+        Some("echo SEATBELT_OK"),
+        0,
+        1024,
+        "--max-old-space-size=8192",
+        &wt,
+        &tgt,
+    );
+    assert!(
+        probe.is_none(),
+        "custom_cmd probe without index.scip must remain ok"
+    );
 }
