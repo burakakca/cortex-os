@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.12.0`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.13.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, Migration v5 / `user_version = 5`):**
@@ -12,6 +12,20 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading across `3.3.0-FINAL -> 3.4.0-FINAL` (`ADR-0005` §1) and `3.4.0-FINAL -> 3.5.0-FINAL` (`ADR-0009` §1) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v{4,5}-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v{4,5}_backup` recovery.
 
 ---
+
+## [3.13.0] - 2026-12-02
+
+### Added
+- feat(quality): implement ADR-0017 delegation guard, P0-P2 retrieval/SCIP/cognitive/eval hardening, and DF-Q1..Q20 fixes (`3ba1371`)
+- feat(wave4): grounded cognitive assemblers, DF-N/O/P fixes, critic cleanup, and Layer 6 agent A/B eval (`db94e57`)
+- feat(wave3): implement ADR-0014/0015/0016 hardening and upgrade managed templates (`cfe7fcb`)
+- feat(eval): Wave 2 6-layer eval harness, local quality telemetry & DF-I/J/L/M fixes (`a0b6d99`)
+- feat(retrieval): Wave 1 ADR distillation, SCIP precision & Antigravity step fast-path (`f7a222e`)
+
+### Documentation
+- docs(ssot): update living documentation for ADR-0014..0017, 6-layer eval suite, and v3.13.0 (`f5f5a9b`)
+- docs(adr): seal ADR-0017 capability-scoped read-only research delegation (`7b369fe`)
+- docs(adr): seal ADR-0014, ADR-0015, and ADR-0016 (`6730a1c`)
 
 ## [3.12.0] - 2026-12-02
 
