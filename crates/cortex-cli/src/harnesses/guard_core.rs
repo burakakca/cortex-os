@@ -3,19 +3,17 @@
 
 #![forbid(unsafe_code)]
 
-use crate::commands::common::resolve_workspace_namespace;
-use crate::commands::hooks_common::extract_verified_hook_session_id;
 use crate::grants::{
-    BatchGrantDecision, BatchGrantRequirement, GrantStoreError, canonical_workspace_root_str,
-    check_and_consume_grants_for_batch, check_non_subagent_for_grant_use,
-    classify_target_for_workspace_with_policy, collect_home_roots, current_unix_secs,
-    resolve_strict_cortex_home_with_env, verify_private_dir_strict,
+    BatchGrantRequirement, GrantStoreError, canonical_workspace_root_str,
+    classify_target_for_workspace_with_policy, collect_home_roots,
+    resolve_strict_cortex_home_with_env,
 };
 use crate::harnesses::HarnessId;
 use crate::harnesses::guard_core_denials::{
-    Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2_batch_failure,
-    deny_tier2b_dir, push_tier2_candidate, truncate_token, with_rule_prefix,
+    Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2b_dir,
+    push_tier2_candidate, truncate_token, with_rule_prefix,
 };
+use crate::harnesses::guard_phase2::evaluate_tier2_grant_phase2;
 use crate::harnesses::guard_core_tools::{
     evaluate_delegation_or_schedule_tool, evaluate_manage_task_tool,
     evaluate_read_only_search_sweep, evaluate_read_resource_tool, evaluate_run_workflow_tool,
@@ -693,12 +691,24 @@ fn evaluate_pre_tool_use_inner(
     let loaded_policy = load_guard_repo_path_policy(ws_root);
     let tool_obj = payload.get("toolCall").unwrap_or(payload);
     let tool_name = tool_obj.get("name").or_else(|| payload.get("toolName")).or_else(|| payload.get("tool_name")).and_then(Value::as_str).unwrap_or("");
-    let args = tool_obj.get("args").or_else(|| tool_obj.get("arguments")).or_else(|| payload.get("toolInput")).or_else(|| payload.get("tool_input")).unwrap_or(tool_obj);
+    let explicit_args = tool_obj
+        .get("args")
+        .or_else(|| tool_obj.get("arguments"))
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("tool_input"));
+    let has_explicit_args = explicit_args.is_some();
+    let args = explicit_args.unwrap_or(tool_obj);
 
-    // ADR-0014 §1: Delegation & scheduling tools (`invoke_subagent`, `define_subagent`,
-    // `send_message`, `schedule`, `swarm`) are evaluated strictly as prompt-text tools so
-    // mentioning protected paths in prose never falsely triggers `FsWrite` denials.
-    if let Some(dec) = evaluate_delegation_or_schedule_tool(tool_name, args) {
+    // ADR-0017 (amending ADR-0014 §1, ADR-0011 §3, ADR-0005 §4): Harness-scoped delegation &
+    // scheduling evaluation with reserved-name anti-shadowing, closed-world read-only research
+    // exemption, tamper-lock parity, and non-Antigravity defense-in-depth fallthrough.
+    if let Some(dec) = evaluate_delegation_or_schedule_tool(
+        harness_opt,
+        tool_name,
+        args,
+        has_explicit_args,
+        loaded_policy.tamper_error.as_deref(),
+    ) {
         return dec;
     }
 
@@ -873,111 +883,4 @@ fn evaluate_pre_tool_use_inner(
     }
 
     evaluate_tier2_grant_phase2(ws_root, payload, &cortex_home_res, &candidates)
-}
-
-fn evaluate_tier2_grant_phase2(
-    ws_root: &Path,
-    payload: &Value,
-    cortex_home_res: &Result<PathBuf, GrantStoreError>,
-    candidates: &[Tier2Candidate],
-) -> PreToolUseDecision {
-    // Phase 2: If zero Tier-2 candidates remain -> ALLOW (`0` grant-store I/O)!
-    if candidates.is_empty() {
-        return PreToolUseDecision::allow();
-    }
-
-    // Subagent quarantine (`TM-28`): subagents NEVER consume or inherit grants.
-    if let Err(msg) = check_non_subagent_for_grant_use() {
-        let first = &candidates[0];
-        let clean = msg.strip_prefix("POLICY_TAMPER_DETECTED: ").unwrap_or(&msg);
-        return PreToolUseDecision::deny_with_diag(
-            first.rule_id,
-            Some(first.matched_token.clone()),
-            format!(
-                "POLICY_TAMPER_DETECTED: [rule={}] TIER1_CORTEX_INVARIANT: {clean}. Subagents cannot use scoped access grants. Do NOT attempt workarounds.",
-                first.rule_id
-            ),
-        );
-    }
-
-    // Fail-closed strict grant store directory check (never falls back to `/tmp/.cortex`).
-    let grants_dir = match cortex_home_res {
-        Ok(ch) => ch.join("grants"),
-        Err(e) => {
-            let first = &candidates[0];
-            return PreToolUseDecision::deny_with_diag(
-                first.rule_id,
-                Some(first.matched_token.clone()),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule={}] {}: {e}. Do NOT attempt workarounds.",
-                    first.rule_id,
-                    first.tier.denial_code()
-                ),
-            );
-        }
-    };
-
-    match verify_private_dir_strict(&grants_dir) {
-        Ok(false) => {
-            // Fast path when no grants store exists yet: emit tier-accurate denial without touching git/ws_cap.
-            let code = if candidates
-                .iter()
-                .any(|c| c.tier == GrantTier::Tier2SensitiveBreakGlass)
-            {
-                "TIER2_SENSITIVE_BREAK_GLASS"
-            } else {
-                "ACCESS_GRANT_REQUIRED"
-            };
-            return deny_tier2_batch_failure(candidates, code, "no grant store initialized");
-        }
-        Err(e) => {
-            let first = &candidates[0];
-            return PreToolUseDecision::deny_with_diag(
-                first.rule_id,
-                Some(first.matched_token.clone()),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule={}] {}: {e}. Do NOT attempt workarounds.",
-                    first.rule_id,
-                    first.tier.denial_code()
-                ),
-            );
-        }
-        Ok(true) => {}
-    }
-
-    let session_id = extract_verified_hook_session_id(payload);
-    let workspace_ns = resolve_workspace_namespace(ws_root, None);
-    let needs_head_oid = candidates.iter().any(|c| {
-        matches!(
-            &c.req,
-            BatchGrantRequirement::Path {
-                capability: GrantCapability::FsWrite,
-                workspace_rel_path: Some(_),
-                ..
-            }
-        )
-    });
-    let head_oid = if needs_head_oid {
-        resolve_git_head_oid(ws_root)
-    } else {
-        None
-    };
-
-    let reqs: Vec<BatchGrantRequirement> = candidates.iter().map(|c| c.req.clone()).collect();
-    let now_unix = current_unix_secs();
-
-    match check_and_consume_grants_for_batch(
-        &grants_dir,
-        ws_root,
-        &workspace_ns,
-        session_id.as_deref(),
-        head_oid.as_deref(),
-        &reqs,
-        now_unix,
-    ) {
-        BatchGrantDecision::Allowed { .. } => PreToolUseDecision::allow(),
-        BatchGrantDecision::Denied { code, reason } => {
-            deny_tier2_batch_failure(candidates, &code, &reason)
-        }
-    }
 }

@@ -137,12 +137,30 @@ pub fn canonicalize_units_for_verbatim_eq(text: &str) -> String {
     trim_benign_trailing_period(normalize_unicode_lower(&out))
 }
 
-/// Return `true` iff two sets of canonical unit parameters diverge (value change or added/dropped unit).
+/// Return `true` iff two sets of canonical unit parameters diverge symmetrically
+/// (value change, added unit, OR dropped unit; `DF-Q9`).
 pub fn unit_params_conflict(event_units: &[CanonicalUnitParam], node_units: &[CanonicalUnitParam]) -> bool {
     if event_units.is_empty() && node_units.is_empty() { return false; }
     if event_units.is_empty() || node_units.is_empty() { return true; }
-    event_units.iter().any(|ev_u| {
-        let mut same = node_units.iter().filter(|nu| nu.base_unit == ev_u.base_unit).peekable();
-        same.peek().is_none() || !same.any(|nu| nu.base_value == ev_u.base_value)
-    })
+    let all_matched_in = |lhs: &[CanonicalUnitParam], rhs: &[CanonicalUnitParam]| {
+        lhs.iter().all(|lu| {
+            rhs.iter()
+                .any(|ru| ru.base_unit == lu.base_unit && ru.base_value == lu.base_value)
+        })
+    };
+    !all_matched_in(event_units, node_units) || !all_matched_in(node_units, event_units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p12_df_q9_unit_params_conflict_is_symmetric_for_dropped_units() {
+        let two = extract_canonical_unit_params("timeout 30s and body cap 5MB");
+        let one = extract_canonical_unit_params("timeout 30s");
+        assert!(unit_params_conflict(&one, &two), "dropping 5MB must conflict");
+        assert!(unit_params_conflict(&two, &one), "adding 5MB must conflict");
+        assert!(!unit_params_conflict(&two, &two), "identical sets must not conflict");
+    }
 }

@@ -694,50 +694,21 @@ pub(crate) fn is_authorized_harness_runtime_target(
     is_dir_target: bool,
     home_dir_opt: Option<&Path>,
 ) -> bool {
-    let Some(harness) = harness_opt else {
-        return false;
-    };
-    let Some(home) = home_dir_opt else {
-        return false;
-    };
-    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else {
-        return false;
-    };
+    let Some(harness) = harness_opt else { return false; };
+    let Some(home) = home_dir_opt else { return false; };
+    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else { return false; };
     let is_ro = read_only_tool && is_read_only_tool_name(tool_name);
     let is_write_edit = !read_only_tool && is_harness_write_tool(harness, tool_name);
-    if !is_ro && !is_write_edit {
-        return false;
-    }
+    if !is_ro && !is_write_edit { return false; }
     let vctx = RuntimeVerifyCtx {
-        tool_name,
-        payload,
-        is_ro,
-        is_write_edit,
-        is_dir_target,
-        home,
-        canon_home: &canon_home,
-        euid,
+        tool_name, payload, is_ro, is_write_edit, is_dir_target, home, canon_home: &canon_home, euid,
     };
     match harness {
         HarnessId::Antigravity => verify_antigravity_runtime_target(&segs, &vctx),
-        HarnessId::Claude => verify_claude_runtime_target(
-            &segs,
-            is_ro,
-            is_write_edit,
-            is_dir_target,
-            home,
-            &canon_home,
-            euid,
-        ),
-        HarnessId::Cursor => {
-            verify_cursor_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid)
-        }
-        HarnessId::GeminiLegacy => {
-            verify_gemini_cli_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid)
-        }
-        HarnessId::OpenCode => {
-            verify_opencode_runtime_target(&segs, is_ro, home, &canon_home, euid)
-        }
+        HarnessId::Claude => verify_claude_runtime_target(&segs, is_ro, is_write_edit, is_dir_target, home, &canon_home, euid),
+        HarnessId::Cursor => verify_cursor_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid),
+        HarnessId::GeminiLegacy => verify_gemini_cli_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid),
+        HarnessId::OpenCode => verify_opencode_runtime_target(&segs, is_ro, home, &canon_home, euid),
         HarnessId::Pi => verify_pi_runtime_target(&segs, is_ro, home, &canon_home, euid),
     }
 }
@@ -751,21 +722,10 @@ pub(crate) fn is_verified_antigravity_scratch_script_path(
     payload: &Value,
     home_dir_opt: Option<&Path>,
 ) -> bool {
-    if harness_opt != Some(HarnessId::Antigravity) {
-        return false;
-    }
-    let Some(home) = home_dir_opt else {
-        return false;
-    };
-    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else {
-        return false;
-    };
-    if segs.len() < 6
-        || segs[0] != ".gemini"
-        || segs[1] != "antigravity"
-        || segs[2] != "brain"
-        || segs[4] != "scratch"
-    {
+    if harness_opt != Some(HarnessId::Antigravity) { return false; }
+    let Some(home) = home_dir_opt else { return false; };
+    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else { return false; };
+    if segs.len() < 6 || segs[0] != ".gemini" || segs[1] != "antigravity" || segs[2] != "brain" || segs[4] != "scratch" {
         return false;
     }
     let Some(conv_id) = payload
@@ -774,12 +734,8 @@ pub(crate) fn is_verified_antigravity_scratch_script_path(
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|s| is_valid_conversation_slug(s))
-    else {
-        return false;
-    };
-    if segs[3] != conv_id {
-        return false;
-    }
+    else { return false; };
+    if segs[3] != conv_id { return false; }
     let tail = &segs[4..];
     if tail.iter().any(|s| s.starts_with('.')) || contains_forbidden_runtime_secret_or_config(tail) {
         return false;
@@ -797,23 +753,9 @@ pub(crate) fn is_suppression_exempt_runtime_artifact(
     payload: &Value,
     home_dir_opt: Option<&Path>,
 ) -> bool {
-    if !is_authorized_harness_runtime_target(
-        harness_opt,
-        raw_target,
-        tool_name,
-        payload,
-        false,
-        false,
-        home_dir_opt,
-    ) {
+    if !is_authorized_harness_runtime_target(harness_opt, raw_target, tool_name, payload, false, false, home_dir_opt) {
         return false;
     }
-    let ext = Path::new(raw_target.trim())
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    matches!(
-        ext.as_deref(),
-        Some("md" | "markdown" | "json" | "txt" | "rst")
-    )
+    let ext = Path::new(raw_target.trim()).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    matches!(ext.as_deref(), Some("md" | "markdown" | "json" | "txt" | "rst"))
 }

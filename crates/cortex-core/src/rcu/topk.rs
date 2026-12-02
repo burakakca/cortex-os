@@ -192,6 +192,42 @@ pub fn search_snapshot_cosine_top_k_with_floor(
         .collect()
 }
 
+/// Compute exact cosine similarity between `query_vec` and a specific live node `(namespace, uid)`
+/// in `snap` (`O(1)` lookup on base snapshot after checking active delta overlay; `P1.2` / `DF-Q11`).
+pub fn snapshot_cosine_for_uid(
+    snap: &ActiveSnapshot,
+    query_vec: &[f32],
+    namespace: &str,
+    uid: &str,
+) -> Option<f32> {
+    if query_vec.len() != snap.dim {
+        return None;
+    }
+    let mut delta_sim: Option<f32> = None;
+    for entry in snap.delta.iter_active() {
+        if entry.node.namespace == namespace
+            && entry.node.uid == uid
+            && entry.node.is_live_recallable()
+            && entry.vector.len() == snap.dim
+        {
+            delta_sim = Some(sanitize_score(cosine_similarity(query_vec, &entry.vector)));
+        }
+    }
+    if delta_sim.is_some() {
+        return delta_sim;
+    }
+    if let Some(&slot) = snap
+        .ns_uid_to_slot
+        .get(&(namespace.to_string(), uid.to_string()))
+        && snap.is_slot_active(slot)
+        && snap.nodes[slot].is_live_recallable()
+    {
+        let vec_slice = &snap.vectors[slot * snap.dim..(slot + 1) * snap.dim];
+        return Some(sanitize_score(cosine_similarity(query_vec, vec_slice)));
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

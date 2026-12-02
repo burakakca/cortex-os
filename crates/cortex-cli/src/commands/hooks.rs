@@ -14,7 +14,7 @@ use super::common::{read_stdin_json_checked, resolve_home_dir_opt, StdinJsonRead
 use super::hooks_common::{
     emit_pre_tool_decision, emit_self_test_result, fail_closed_stop_stdin_error,
     is_continuation_active, maybe_sync_transcript_turn, run_pre_invocation_flow,
-    run_simple_stop_flow, snapshot_tier1_if_active,
+    run_simple_stop_flow, snapshot_tier1_if_active, stop_output_requests_continue,
 };
 use crate::cli::{
     HookAgyArgs, HookAgyEvent, HookClaudeArgs, HookClaudeEvent, HookGeminiArgs, HookGeminiEvent,
@@ -38,6 +38,7 @@ use crate::runtime_init::SubcommandLazyResource;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 fn agy_workspace_from_payload(payload: &Value) -> Option<PathBuf> {
     let stdin_cwd = payload.get("cwd").and_then(Value::as_str);
@@ -47,19 +48,6 @@ fn agy_workspace_from_payload(payload: &Value) -> Option<PathBuf> {
         .map(|arr| arr.iter().filter_map(Value::as_str).map(ToOwned::to_owned).collect())
         .unwrap_or_default();
     effective_hook_workspace(stdin_cwd, &ws_paths).map(Path::to_path_buf)
-}
-
-fn with_stop_baseline(payload: &Value, ws_opt: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(ref ws) = ws_opt {
-        let home_opt = resolve_home_dir_opt();
-        let session_id = extract_verified_hook_session_id(payload);
-        crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
-            ws,
-            home_opt.as_deref(),
-            session_id.as_deref(),
-        );
-    }
-    ws_opt
 }
 
 /// Minimal Antigravity `PreToolUse` JSON wire envelope (`DF-01`): Antigravity's strict
@@ -96,17 +84,26 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
             true,
             true,
             args.socket,
-            |p| with_stop_baseline(p, agy_workspace_from_payload(p)),
+            agy_workspace_from_payload,
             format_pre_invocation_output,
         ),
         Some(HookAgyEvent::Stop) => {
+            let started = Instant::now();
             let home_opt = resolve_home_dir_opt();
-            let decision = match read_stdin_json_checked() {
+            let (decision, violations, outcome_kind) = match read_stdin_json_checked() {
                 StdinJsonRead::OversizedOrMalformed(msg) => {
                     let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-                    decide_stop_action_with_details("NO_TOOL_CALL", false, violations, &details)
+                    (
+                        decide_stop_action_with_details("NO_TOOL_CALL", false, violations, &details),
+                        violations,
+                        "stop_stdin_error",
+                    )
                 }
-                StdinJsonRead::Empty => decide_stop_action_with_details("", false, 0, &[]),
+                StdinJsonRead::Empty => (
+                    decide_stop_action_with_details("", false, 0, &[]),
+                    0,
+                    "stop_clean",
+                ),
                 StdinJsonRead::Ok(payload) => {
                     let ws_opt = agy_workspace_from_payload(&payload);
                     let session_id = extract_verified_hook_session_id(&payload);
@@ -127,10 +124,23 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                         home_opt.as_deref(),
                         session_id.as_deref(),
                     );
-                    decide_stop_action_with_details(term, cont, violations, &details)
+                    let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
+                    (
+                        decide_stop_action_with_details(term, cont, violations, &details),
+                        violations,
+                        kind,
+                    )
                 }
             };
-            println!("{}", decision.to_json_line());
+            let json_line = decision.to_json_line();
+            crate::quality_metrics::record_stop_metric(
+                "antigravity",
+                started.elapsed().as_secs_f64() * 1000.0,
+                violations,
+                stop_output_requests_continue(&json_line),
+                outcome_kind,
+            );
+            println!("{json_line}");
             ExitCode::from(EXIT_OK)
         }
         None => {
@@ -159,22 +169,28 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
             false,
             args.socket,
             |p| {
-                with_stop_baseline(
-                    p,
-                    effective_gemini_workspace(p.get("cwd").and_then(Value::as_str))
-                        .map(Path::to_path_buf),
-                )
+                effective_gemini_workspace(p.get("cwd").and_then(Value::as_str))
+                    .map(Path::to_path_buf)
             },
             format_before_agent_output,
         ),
         Some(HookGeminiEvent::AfterAgent) => {
+            let started = Instant::now();
             let home_opt = resolve_home_dir_opt();
-            let decision = match read_stdin_json_checked() {
+            let (decision, violations, outcome_kind) = match read_stdin_json_checked() {
                 StdinJsonRead::OversizedOrMalformed(msg) => {
                     let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-                    decide_after_agent_action_with_details(false, false, violations, &details)
+                    (
+                        decide_after_agent_action_with_details(false, false, violations, &details),
+                        violations,
+                        "stop_stdin_error",
+                    )
                 }
-                StdinJsonRead::Empty => decide_after_agent_action_with_details(false, false, 0, &[]),
+                StdinJsonRead::Empty => (
+                    decide_after_agent_action_with_details(false, false, 0, &[]),
+                    0,
+                    "stop_clean",
+                ),
                 StdinJsonRead::Ok(payload) => {
                     let ws_opt = effective_gemini_workspace(payload.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf);
                     let session_id = extract_verified_hook_session_id(&payload);
@@ -195,10 +211,23 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
                         home_opt.as_deref(),
                         session_id.as_deref(),
                     );
-                    decide_after_agent_action_with_details(stop_active, cont, violations, &details)
+                    let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
+                    (
+                        decide_after_agent_action_with_details(stop_active, cont, violations, &details),
+                        violations,
+                        kind,
+                    )
                 }
             };
-            println!("{}", decision.to_json_line());
+            let json_line = decision.to_json_line();
+            crate::quality_metrics::record_stop_metric(
+                "gemini-legacy",
+                started.elapsed().as_secs_f64() * 1000.0,
+                violations,
+                stop_output_requests_continue(&json_line),
+                outcome_kind,
+            );
+            println!("{json_line}");
             ExitCode::from(EXIT_OK)
         }
         None => {
@@ -227,11 +256,8 @@ pub fn run_hook_claude_cli(args: HookClaudeArgs, heavy_gate: &SubcommandLazyReso
             false,
             args.socket,
             |p| {
-                with_stop_baseline(
-                    p,
-                    effective_claude_workspace(p.get("cwd").and_then(Value::as_str))
-                        .map(Path::to_path_buf),
-                )
+                effective_claude_workspace(p.get("cwd").and_then(Value::as_str))
+                    .map(Path::to_path_buf)
             },
             format_user_prompt_submit_output,
         ),

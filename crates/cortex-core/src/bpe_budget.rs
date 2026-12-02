@@ -241,108 +241,439 @@ fn is_decision_heading(trimmed: &str) -> bool {
         || title.starts_with("decision ")
         || title.starts_with("decision:")
         || title == "decisions"
+        || title == "decision outcome"
         || title == "summary"
         || title == "executive summary"
         || title == "architecture decision"
         || title == "contract"
         || title == "invariants"
+        || title == "rules"
+        || title == "policy"
+        || title == "karar"
+        || title == "kararlar"
 }
 
-fn extract_high_signal_adr_prose(cleaned: &str) -> String {
+fn strip_list_marker(trimmed: &str) -> Option<&str> {
+    if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
+        return Some(rest.trim());
+    }
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
+        return Some(trimmed[i + 2..].trim());
+    }
+    None
+}
+
+fn strip_markdown_bold_outside_backticks(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let bytes = raw.as_bytes();
+    let mut in_backticks = false;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'`' {
+            in_backticks = !in_backticks;
+            out.push('`');
+            i += 1;
+            continue;
+        }
+        if !in_backticks && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
+            i += 2;
+            continue;
+        }
+        let ch = raw[i..].chars().next().expect("valid UTF-8 boundary");
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn clean_clause_markdown(raw: &str) -> String {
+    let no_bold = strip_markdown_bold_outside_backticks(raw);
+    no_bold.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn split_complete_sentences(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let chars: Vec<(usize, char)> = text.char_indices().collect();
+    let mut in_backticks = false;
+    let mut paren_depth = 0usize;
+    let mut i = 0usize;
+    while i < chars.len() {
+        let (bidx, ch) = chars[i];
+        if ch == '`' {
+            in_backticks = !in_backticks;
+            i += 1;
+            continue;
+        }
+        if !in_backticks {
+            if matches!(ch, '(' | '（') {
+                paren_depth = paren_depth.saturating_add(1);
+                i += 1;
+                continue;
+            }
+            if matches!(ch, ')' | '）') {
+                paren_depth = paren_depth.saturating_sub(1);
+                i += 1;
+                continue;
+            }
+        }
+        if in_backticks || paren_depth > 0 {
+            i += 1;
+            continue;
+        }
+        let is_cjk_end = matches!(ch, '。' | '！' | '？');
+        let is_ascii_end = matches!(ch, '.' | '!' | '?')
+            && (i + 1 == chars.len()
+                || chars[i + 1].1.is_whitespace()
+                || matches!(chars[i + 1].1, ')' | ']' | '"' | '\''));
+        // Avoid splitting on version numbers (`v3.10.0`), decimals (`0.95`), filenames
+        // (`policy.lock.json`), or inline numbered-list markers (`1. Foo > 2. Bar`, `DF-Q19`).
+        let prev_is_digit = i > 0 && chars[i - 1].1.is_ascii_digit();
+        let next_is_digit = i + 1 < chars.len() && chars[i + 1].1.is_ascii_digit();
+        let next_is_alnum = i + 1 < chars.len() && chars[i + 1].1.is_alphanumeric();
+        let is_list_number_dot = ch == '.'
+            && prev_is_digit
+            && i + 1 < chars.len()
+            && chars[i + 1].1.is_whitespace()
+            && {
+                let mut j = i;
+                let mut digits = 0usize;
+                while j > 0 && chars[j - 1].1.is_ascii_digit() {
+                    j -= 1;
+                    digits += 1;
+                }
+                if (1..=2).contains(&digits) && (j == 0 || chars[j - 1].1.is_whitespace()) {
+                    let mut k = j;
+                    while k > 0 && chars[k - 1].1.is_whitespace() {
+                        k -= 1;
+                    }
+                    k == 0
+                        || matches!(
+                            chars[k - 1].1,
+                            ':' | '>'
+                                | ';'
+                                | ','
+                                | '('
+                                | '['
+                                | '-'
+                                | '–'
+                                | '—'
+                                | '/'
+                                | '·'
+                                | '|'
+                                | '+'
+                        )
+                } else {
+                    false
+                }
+            };
+        let real_boundary = is_cjk_end
+            || (is_ascii_end
+                && !(ch == '.'
+                    && ((prev_is_digit && next_is_digit) || next_is_alnum || is_list_number_dot)));
+        if real_boundary {
+            let end_byte = bidx + ch.len_utf8();
+            let seg = text[start..end_byte].trim();
+            if !seg.is_empty() {
+                out.push(seg.to_string());
+            }
+            start = end_byte;
+        }
+        i += 1;
+    }
+    let tail = text[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail.to_string());
+    }
+    out
+}
+
+/// Condense an overly long single normative clause to 1-2 complete leading sentences within
+/// `preferred_max_bytes` so 3-5 distinct rules across subsections fit cleanly with zero mid-sentence `...`.
+fn condense_clause_on_sentence_boundary(clause: &str, preferred_max_bytes: usize) -> String {
+    if clause.len() <= preferred_max_bytes {
+        return clause.to_string();
+    }
+    let sentences = split_complete_sentences(clause);
+    if sentences.len() <= 1 {
+        return clause.to_string();
+    }
+    let mut acc = String::new();
+    for s in sentences {
+        let candidate_len = if acc.is_empty() { s.len() } else { acc.len() + 1 + s.len() };
+        if !acc.is_empty() && candidate_len > preferred_max_bytes {
+            break;
+        }
+        if !acc.is_empty() {
+            acc.push(' ');
+        }
+        acc.push_str(&s);
+        if acc.len() >= preferred_max_bytes / 2 {
+            break;
+        }
+    }
+    if acc.is_empty() { clause.to_string() } else { acc }
+}
+
+fn is_markdown_table_or_rule(trimmed: &str) -> bool {
+    trimmed.starts_with('|')
+        || trimmed == "---"
+        || trimmed == "***"
+        || trimmed == "___"
+        || trimmed.starts_with("```")
+}
+
+/// Extract ordered, table-free normative decision clauses from a Markdown ADR or rule body.
+/// Prioritizes `## Decision` / `## Invariants` / `## Contract` / `## Karar` clauses FIRST so
+/// verbose `Scope boundary:` headers never starve actionable rules (`P0.1` / `DF-Q13`).
+fn extract_normative_clauses(cleaned: &str) -> Vec<String> {
+    let mut decision_clauses: Vec<String> = Vec::new();
     let mut scope_line: Option<String> = None;
-    let mut decision_lines: Vec<&str> = Vec::new();
     let mut in_decision_section = false;
+    let mut in_code_fence = false;
+    let mut pending_label: Option<String> = None;
 
     for raw_line in cleaned.lines() {
         let trimmed = raw_line.trim();
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence {
+            continue;
+        }
         if scope_line.is_none() {
             let low = trimmed.to_ascii_lowercase();
             if low.starts_with("- **scope boundary:**") || low.starts_with("- **scope:**") {
-                let text = trimmed
-                    .trim_start_matches('-')
-                    .trim()
-                    .replace("**", "");
+                let text = clean_clause_markdown(trimmed.trim_start_matches('-').trim());
                 if !text.is_empty() {
                     scope_line = Some(text);
                 }
             }
         }
         if trimmed.starts_with("## ") {
-            if is_decision_heading(trimmed) {
-                in_decision_section = true;
+            pending_label = None;
+            in_decision_section = is_decision_heading(trimmed);
+            continue;
+        }
+        if !in_decision_section || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
+            continue;
+        }
+        if trimmed.starts_with("### ") || trimmed.starts_with("#### ") {
+            pending_label = None;
+            continue;
+        }
+        if let Some(item) = strip_list_marker(trimmed) {
+            let clean = clean_clause_markdown(item);
+            if clean.is_empty() {
                 continue;
-            } else if in_decision_section {
-                in_decision_section = false;
+            }
+            if let Some(lbl) = pending_label.take() {
+                decision_clauses.push(format!("{lbl} {clean}"));
+            } else if clean.ends_with(':') && clean.len() <= 96 {
+                pending_label = Some(clean);
+            } else {
+                decision_clauses.push(clean);
+            }
+        } else {
+            let clean = clean_clause_markdown(trimmed);
+            if clean.is_empty() || clean.ends_with(':') {
+                continue;
+            }
+            for sent in split_complete_sentences(&clean) {
+                if sent.len() >= 16 {
+                    decision_clauses.push(sent);
+                }
             }
         }
-        if in_decision_section && !trimmed.is_empty() {
-            decision_lines.push(trimmed);
-        }
+    }
+    if let Some(lbl) = pending_label {
+        decision_clauses.push(lbl);
     }
 
-    if scope_line.is_some() || !decision_lines.is_empty() {
-        let mut parts: Vec<String> = Vec::new();
-        if let Some(scope) = scope_line {
-            parts.push(scope);
-        }
-        if !decision_lines.is_empty() {
-            parts.push(format!("Decision: {}", decision_lines.join(" ")));
-        }
-        return parts.join(" ");
+    if !decision_clauses.is_empty() {
+        return decision_clauses;
     }
 
-    // Fallback for non-ADR or custom-structured Markdown: drop top `# Title` and boilerplate bullets.
-    let mut fallback: Vec<&str> = Vec::new();
+    // Fallback 1: `Scope boundary:` split into clean sentences when no `## Decision` exists.
+    if let Some(scope) = scope_line {
+        let sents = split_complete_sentences(&scope);
+        if !sents.is_empty() {
+            return sents;
+        }
+        return vec![scope];
+    }
+
+    // Fallback 2: non-ADR / already-distilled bullet or plain-prose body.
+    let mut fallback: Vec<String> = Vec::new();
     let mut skipped_top_h1 = false;
+    in_code_fence = false;
     for raw_line in cleaned.lines() {
         let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed == "---" {
+        if trimmed.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
             continue;
         }
         if !skipped_top_h1 && trimmed.starts_with("# ") {
             skipped_top_h1 = true;
             continue;
         }
-        if is_boilerplate_adr_bullet(trimmed) {
+        if is_boilerplate_adr_bullet(trimmed) || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
             continue;
         }
-        fallback.push(trimmed);
+        if let Some(item) = strip_list_marker(trimmed) {
+            let clean = clean_clause_markdown(item);
+            if !clean.is_empty() {
+                fallback.push(clean);
+            }
+        } else {
+            let clean = clean_clause_markdown(trimmed);
+            if !clean.is_empty() {
+                fallback.extend(split_complete_sentences(&clean));
+            }
+        }
     }
     if fallback.is_empty() {
-        cleaned.to_string()
+        let single = clean_clause_markdown(cleaned);
+        if single.is_empty() { Vec::new() } else { vec![single] }
     } else {
-        fallback.join(" ")
+        fallback
     }
+}
+
+/// Structured result of ADR/decision distillation, reporting whether any clause had to be
+/// hard-truncated mid-sentence with `"..."` due to a tight budget.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DistilledBody {
+    pub text: String,
+    pub truncated: bool,
+}
+
+fn pack_clauses_within_bytes(clauses: &[String], max_bytes: usize) -> DistilledBody {
+    if max_bytes == 0 || clauses.is_empty() {
+        return DistilledBody {
+            text: String::new(),
+            truncated: false,
+        };
+    }
+    let per_clause_pref = (max_bytes / 2).clamp(160, 280);
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    for raw_clause in clauses {
+        let condensed = condense_clause_on_sentence_boundary(raw_clause, per_clause_pref);
+        let bullet = format!("- {condensed}");
+        let needed = if lines.is_empty() { bullet.len() } else { 1 + bullet.len() };
+        if used + needed <= max_bytes {
+            used += needed;
+            lines.push(bullet);
+            continue;
+        }
+        // Try just the very first sentence of this clause before stopping.
+        if let Some(first_sent) = split_complete_sentences(raw_clause).into_iter().next() {
+            let short_bullet = format!("- {first_sent}");
+            let short_needed = if lines.is_empty() {
+                short_bullet.len()
+            } else {
+                1 + short_bullet.len()
+            };
+            if used + short_needed <= max_bytes {
+                used += short_needed;
+                lines.push(short_bullet);
+                continue;
+            }
+        }
+        break;
+    }
+
+    if !lines.is_empty() {
+        return DistilledBody {
+            text: lines.join("\n"),
+            truncated: false,
+        };
+    }
+
+    // Zero-starvation fallback: even the first clause alone exceeded `max_bytes`; snap on a clean
+    // UTF-8 word boundary with trailing `"..."` and mark `truncated = true`.
+    let fallback_text = truncate_utf8_word_boundary_bytes(&clauses[0], max_bytes);
+    let truncated = fallback_text.ends_with("...");
+    DistilledBody {
+        text: fallback_text,
+        truncated,
+    }
+}
+
+/// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes, prioritizing
+/// complete `## Decision` clauses (skipping tables and verbose `Scope boundary:` headers) and
+/// reporting whether a mid-sentence fallback cutoff occurred (`P0.1` / `DF-Q13`).
+pub fn distill_decision_body_bytes_detailed(raw_body: &str, max_bytes: usize) -> DistilledBody {
+    if max_bytes == 0 || raw_body.trim().is_empty() {
+        return DistilledBody {
+            text: String::new(),
+            truncated: false,
+        };
+    }
+    let cleaned = strip_node_metadata_headers(raw_body);
+    let has_adr_sections = cleaned.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("## ") || t.starts_with("| ") || is_boilerplate_adr_bullet(t)
+    });
+    if !has_adr_sections && cleaned.len() <= max_bytes {
+        return DistilledBody {
+            text: cleaned,
+            truncated: false,
+        };
+    }
+    let clauses = extract_normative_clauses(&cleaned);
+    pack_clauses_within_bytes(&clauses, max_bytes)
 }
 
 /// Distill a node/ADR body for recall within `token_budget` estimated BPE tokens:
 /// strips `path_globs:`/`risk_tags:` metadata, preserves short rules verbatim, and extracts
-/// high-signal normative `Scope boundary` + `## Decision` prose for multi-KB ADRs (`Wave 1 / DF-A`).
+/// complete normative `## Decision` bullets for multi-KB ADRs (`Wave 1 / DF-A`, `P0.1`).
 pub fn distill_decision_body_to_token_budget(raw_body: &str, token_budget: usize) -> String {
     if token_budget == 0 || raw_body.trim().is_empty() {
         return String::new();
     }
     let cleaned = strip_node_metadata_headers(raw_body);
-    if estimate_bpe_tokens(&cleaned) <= token_budget {
+    let has_adr_sections = cleaned.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("## ") || t.starts_with("| ") || is_boilerplate_adr_bullet(t)
+    });
+    if !has_adr_sections && estimate_bpe_tokens(&cleaned) <= token_budget {
         return cleaned;
     }
-    let distilled = extract_high_signal_adr_prose(&cleaned);
-    truncate_utf8_word_boundary_to_token_budget(&distilled, token_budget)
-}
-
-/// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes:
-/// strips `path_globs:`/`risk_tags:` metadata, preserves short bodies when they fit, and extracts
-/// high-signal `Scope boundary` + `## Decision` prose on clean word boundaries (`Wave 1 / DF-A`).
-pub fn distill_decision_body_bytes(raw_body: &str, max_bytes: usize) -> String {
-    if max_bytes == 0 || raw_body.trim().is_empty() {
+    let clauses = extract_normative_clauses(&cleaned);
+    if clauses.is_empty() {
         return String::new();
     }
-    let cleaned = strip_node_metadata_headers(raw_body);
-    if cleaned.len() <= max_bytes {
-        return cleaned;
+    let byte_cap = max_utf8_bytes_for_token_budget(&cleaned, token_budget);
+    let mut distilled = pack_clauses_within_bytes(&clauses, byte_cap).text;
+    if estimate_bpe_tokens(&distilled) > token_budget {
+        // Trim whole lines from the end first to avoid mid-sentence truncation.
+        let mut kept: Vec<&str> = distilled.lines().collect();
+        while kept.len() > 1 && estimate_bpe_tokens(&kept.join("\n")) > token_budget {
+            kept.pop();
+        }
+        distilled = kept.join("\n");
+        if estimate_bpe_tokens(&distilled) > token_budget {
+            distilled = truncate_utf8_word_boundary_to_token_budget(&distilled, token_budget);
+        }
     }
-    let distilled = extract_high_signal_adr_prose(&cleaned);
-    truncate_utf8_word_boundary_bytes(&distilled, max_bytes)
+    distilled
+}
+
+/// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes (`P0.1`).
+pub fn distill_decision_body_bytes(raw_body: &str, max_bytes: usize) -> String {
+    distill_decision_body_bytes_detailed(raw_body, max_bytes).text
 }
 
 #[cfg(test)]
@@ -445,5 +776,72 @@ mod tests {
         assert!(estimate_bpe_tokens(&distilled_tokens) <= 120);
         assert!(!distilled_tokens.contains("path_globs"));
         assert!(distilled_tokens.contains("UNIQUE(namespace, uid)"));
+    }
+
+    #[test]
+    fn p01_distill_prioritizes_decision_over_verbose_scope_and_skips_markdown_tables() {
+        let huge_scope = "Covers historical migration boundaries across crates/cortex-core and crates/cortex-cli with extensive cross-crate rationale. ".repeat(8);
+        assert!(huge_scope.len() > 900);
+        let real_shape_adr = format!(
+            "# ADR-0011: Example Decision With Table\n\n\
+             - **Lifecycle:** Sealed.\n\
+             - **Scope boundary:** {huge_scope}\n\n\
+             ## Context\n\n\
+             Background discussion.\n\n\
+             ## Decision\n\n\
+             | Column A | Column B |\n\
+             | --- | --- |\n\
+             | TableCellNoise1 | TableCellNoise2 |\n\n\
+             ### 1. Core Invariant\n\n\
+             - Enforce atomic O_NOFOLLOW verification on every write path.\n\
+             - Never ship inline AST suppressions in generated diffs.\n\
+             - **Audit rule:**\n\
+               - Record canonical Blake3 hashes before sealing.\n"
+        );
+        let detailed = distill_decision_body_bytes_detailed(&real_shape_adr, 420);
+        assert!(
+            !detailed.truncated,
+            "complete decision clauses must fit without mid-sentence truncation: {:?}",
+            detailed
+        );
+        assert!(detailed.text.contains("O_NOFOLLOW verification"));
+        assert!(detailed.text.contains("inline AST suppressions"));
+        assert!(detailed.text.contains("Audit rule: Record canonical Blake3 hashes"));
+        assert!(!detailed.text.contains("TableCellNoise1"), "tables must be skipped");
+        assert!(!detailed.text.contains("| --- |"), "table separators must be skipped");
+        assert!(!detailed.text.contains("Scope boundary"), "900B Scope boundary must not starve ## Decision");
+        assert!(!detailed.text.ends_with("..."), "must not truncate mid-sentence");
+
+        // Tight budget smaller than clause #1 triggers explicit truncated=true on word boundary.
+        let tight = distill_decision_body_bytes_detailed(&real_shape_adr, 32);
+        assert!(tight.truncated);
+        assert!(tight.text.ends_with("..."));
+    }
+
+    #[test]
+    fn df_q19_sentence_splitter_ignores_backticks_parens_and_numbered_list_dots() {
+        let adr15 = "Operator-Safe Terminal-Period Normalization: trims strictly benign trailing sentence-terminal periods (`.` and CJK `。`) while preserving all intra-sentence tokens and every negation operator. True restatements drop cleanly.";
+        let parts15 = split_complete_sentences(adr15);
+        assert_eq!(parts15.len(), 2, "must not split inside (`.` and CJK `。`): {parts15:?}");
+        assert!(parts15[0].contains("(`.` and CJK `。`) while preserving"));
+
+        let adr11_backticked = "6-Layer Precedence: `1. TIER1_CORTEX_INVARIANT (ADR-0010)` > `2. TIER0_MANAGED_TEMPLATE` > `3. TIER2_SENSITIVE_BREAK_GLASS` > `4. protected_paths_tier1` > `NormalWorkspace`. Second sentence.";
+        let parts11_bt = split_complete_sentences(adr11_backticked);
+        assert_eq!(parts11_bt.len(), 2, "must not split backticked list numbers: {parts11_bt:?}");
+        assert!(parts11_bt[0].contains("4. protected_paths_tier1"));
+
+        let adr11_bare = "Enforce strict precedence: 1. Tier-1 > 2. Tier-0 > 3. Tier-2B > 4. Custom Tier-1. Next rule applies.";
+        let parts11_bare = split_complete_sentences(adr11_bare);
+        assert_eq!(parts11_bare.len(), 2, "must not split inline numbered list dots: {parts11_bare:?}");
+        assert!(parts11_bare[0].contains("4. Custom Tier-1."));
+
+        // Version numbers and normal sentence boundaries after digits still split cleanly.
+        let ver = "Targets v3.10.0. Next clause enforces strict parity.";
+        let parts_ver = split_complete_sentences(ver);
+        assert_eq!(parts_ver.len(), 2, "version sentence boundary must still split: {parts_ver:?}");
+
+        // Markdown bold stripping preserves `**` inside backticked path globs (`DF-Q19`).
+        let cleaned = clean_clause_markdown("**6-Layer Precedence:** `dir/**` and `.github/workflows/**` stay intact.");
+        assert_eq!(cleaned, "6-Layer Precedence: `dir/**` and `.github/workflows/**` stay intact.");
     }
 }

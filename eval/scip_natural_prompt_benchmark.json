@@ -7,7 +7,8 @@
     "min_precision_at_3": 0.70,
     "max_test_symbol_leak_rate": 0.0,
     "min_prompt_tail_recall": 0.70,
-    "min_abstention_precision": 0.85
+    "min_abstention_precision": 0.85,
+    "min_active_paths_recall": 0.85
   },
   "symbols": [
     {
@@ -104,6 +105,62 @@
       "kind": "Function",
       "display_name": "execute_macos_seatbelt_scip",
       "doc_summary": "Runs SCIP indexer inside hardened macOS Seatbelt sandbox.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/mod.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 harnesses/HookEvent#PreInvocation.",
+      "kind": "EnumMember",
+      "display_name": "PreInvocation",
+      "doc_summary": "Hook event fired before agent model invocation to inject recalled context.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/tests/stateless_and_stop.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 harnesses/tests/stateless_and_stop/preinvocation_dedup_edge_cases_and_truncation().",
+      "kind": "Function",
+      "display_name": "preinvocation_dedup_edge_cases_and_truncation",
+      "doc_summary": "Unit test covering PreInvocation dedup edge cases and truncation.",
+      "is_test": true
+    },
+    {
+      "file_path": "crates/cortex-core/src/lib.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.12.0 crate/",
+      "kind": "Reference",
+      "display_name": "crate",
+      "doc_summary": "External crate reference noise.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/crypto/webauthn.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.12.0 crypto/webauthn/verify_webauthn_for_origins().",
+      "kind": "Function",
+      "display_name": "verify_webauthn_for_origins",
+      "doc_summary": "Verifies WebAuthn assertions for approved FIDO2 origins.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/crypto/hash.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.12.0 crypto/hash/Sha256Hasher#update().",
+      "kind": "Method",
+      "display_name": "update",
+      "doc_summary": "Feeds additional bytes into the incremental SHA-256 digest.",
+      "is_test": false
+    },
+    {
+      "file_path": "services/billing/webhook.ts",
+      "symbol": "scip-typescript npm billing 1.0.0 src/`webhook.ts`/verifyStripeWebhookSignature().",
+      "kind": "Function",
+      "display_name": "verifyStripeWebhookSignature",
+      "doc_summary": "Validates HMAC-SHA256 Stripe webhook signatures with constant-time compare.",
+      "is_test": false
+    },
+    {
+      "file_path": "services/grpc/limiter.go",
+      "symbol": "scip-go gomod services 1.0.0 grpc/CheckTenantQuota().",
+      "kind": "Function",
+      "display_name": "CheckTenantQuota",
+      "doc_summary": "Enforces per-tenant gRPC rate limit quota buckets.",
       "is_test": false
     }
   ],
@@ -224,6 +281,60 @@
       "expected_display_names": [],
       "forbidden_display_names": ["attention_masked_mean_pool", "df02c_dogfood_bugs_do_not_false_fire"],
       "expect_empty": true
+    },
+    {
+      "id": "SCIP-CAMEL-TEST-01",
+      "bucket": "camelcase_test_trap",
+      "query": "fix PreInvocation truncation and XML envelope rendering",
+      "active_paths": ["crates/cortex-cli/src/xml_envelope.rs"],
+      "expected_display_names": ["render_cortex_context_xml_with_report", "PreInvocation"],
+      "forbidden_display_names": ["preinvocation_dedup_edge_cases_and_truncation", "crate"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-ACTIVE-01",
+      "bucket": "active_paths",
+      "query": "refactor envelope budget formatting",
+      "active_paths": ["crates/cortex-cli/src/xml_envelope.rs"],
+      "expected_display_names": ["render_cortex_context_xml_with_report"],
+      "forbidden_display_names": ["crate", "preinvocation_dedup_edge_cases_and_truncation"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-REF-NOISE-01",
+      "bucket": "reference_noise_trap",
+      "query": "unsafe FFI crate model download verification",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["crate"],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-META-OOD-01",
+      "bucket": "meta_ood",
+      "query": "step by step make adversarial plan for each Priority and verify it. also keep update if you catch new dogfoods.",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["verify_webauthn_for_origins", "update", "crate"],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-EXT-TS-01",
+      "bucket": "external_lang",
+      "query": "audit stripe webhook signature verification in billing",
+      "active_paths": ["services/billing/webhook.ts"],
+      "expected_display_names": ["verifyStripeWebhookSignature"],
+      "forbidden_display_names": ["crate"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-EXT-GO-01",
+      "bucket": "external_lang",
+      "query": "inspect grpc tenant quota limiter bucket enforcement",
+      "active_paths": ["services/grpc/limiter.go"],
+      "expected_display_names": ["CheckTenantQuota"],
+      "forbidden_display_names": ["crate"],
+      "expect_empty": false
     }
   ]
 }

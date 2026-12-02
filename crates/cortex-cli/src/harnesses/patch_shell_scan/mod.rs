@@ -9,9 +9,12 @@ mod deobfuscate;
 pub mod git_local;
 mod git_local_inline;
 mod governance_bypass;
+mod governance_bypass_rules;
 mod home_env;
 mod payload_and_patch;
 pub(crate) mod protected_targets;
+mod search_wrappers;
+mod secret_globs;
 mod shell_cwd;
 mod shell_lexer;
 mod shell_quotes;
@@ -58,6 +61,11 @@ pub(crate) use git_local_inline::scan_workflow_script_git;
 pub(crate) use governance_bypass::{
     detect_delegation_prompt_governance_bypass, detect_governance_bypass_parsed,
     scan_host_inline_script_governance,
+};
+#[cfg(test)]
+pub(crate) use governance_bypass_rules::{
+    CONDITIONAL_DELEGATION_CORTEX_SUBCOMMANDS, FORBIDDEN_DELEGATION_CORTEX_SUBCOMMANDS,
+    READ_ONLY_CORTEX_SUBCOMMANDS,
 };
 pub(crate) use payload_and_patch::{
     collect_file_targets_and_contents_with_cmds, extract_unified_patch_target_paths_for_ws,

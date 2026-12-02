@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 mod backend_ops;
+mod backend_ops_scip;
 pub mod lifecycle;
 pub mod rpc_admin;
 pub mod rpc_handlers;

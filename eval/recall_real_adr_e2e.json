@@ -11,7 +11,9 @@
     "min_multi_adr_coverage_at_1200": 2.0,
     "min_mrr_at_5": 0.75,
     "min_ndcg_at_3": 0.75,
-    "max_local_only_leaks": 0
+    "max_local_only_leaks": 0,
+    "min_expected_prose_hit_rate": 0.90,
+    "max_mid_sentence_truncation_rate": 0.15
   },
   "adrs": [
     {
@@ -51,9 +53,16 @@
         "toolchains.lock.json"
       ],
       "risk_tags": ["runtime", "ffi", "ml_inference", "supply_chain", "one_way_door"],
-      "scope_boundary": "Establishes the local triple-target multilingual-e5-small embedding runtime (macOS candle Accelerate, Linux GNU ort QInt8, Linux musl tract QInt8), SHA-256 lockfile verification, StatelessZeroDb capability guard, and isolating all OS FFI unsafe code inside crates/cortex-sys.",
+      "scope_boundary": "Establishes the local triple-target multilingual-e5-small embedding runtime (macOS candle Accelerate, Linux GNU ort QInt8, Linux musl tract QInt8), SHA-256 lockfile verification, StatelessZeroDb capability guard, and isolating all OS FFI unsafe code inside crates/cortex-sys. This boundary explicitly spans binary packaging, release matrix verification, offline fallback invariants, CI reproducibility, deterministic test fixtures, and runtime memory budget limits across every supported architecture without delegating weight verification to external wrappers or runtime shells. Every CLI entrypoint declares its runtime initialization capability tier upfront so fast PreToolUse guards never initialize SQLite pools or load neural embedding matrices on the critical hook execution path.",
       "context_repeat": 30,
       "context_paragraph": "Previous prototypes mixed POSIX libc FFI calls directly into cortex-core and cortex-cli while hook subprocesses risked loading heavy neural weights on latency-sensitive pre-tool checks.",
+      "decision_table": [
+        "| Target Triple | Backend Crate | Quantization |",
+        "| :--- | :--- | :--- |",
+        "| aarch64-apple-darwin | candle-core (Accelerate) | FP16 |",
+        "| x86_64-unknown-linux-gnu | ort (ONNX Runtime) | QInt8 |",
+        "| x86_64-unknown-linux-musl | tract-onnx | QInt8 |"
+      ],
       "decision_clauses": [
         "1. Enforce #![forbid(unsafe_code)] across cortex-core, cortex-admin, and cortex-cli by confining audited FFI wrappers into crates/cortex-sys.",
         "2. Enforce 3-tier runtime initialization capability guards (StatelessZeroDb, SqliteOnlyZeroModel, LazyStatefulAllowed) so PreToolUse and doctor stay zero-model.",
@@ -92,9 +101,15 @@
         "crates/cortex-cli/src/harnesses/patch_shell_scan/git_local.rs"
       ],
       "risk_tags": ["security", "governance", "policy_ratchet", "one_way_door"],
-      "scope_boundary": "Extends policy.lock.json to schema_version 1.2 with custom Tier-1/Tier-2A repository path protection, monotonic glob-subsumption ratchet verification, human-only /dev/tty cortex policy CLI, and bounded flag-free git switch -c grants.",
+      "scope_boundary": "Extends policy.lock.json to schema_version 1.2 with custom Tier-1/Tier-2A repository path protection, monotonic glob-subsumption ratchet verification, human-only /dev/tty cortex policy CLI, and bounded flag-free git switch -c grants. Teams declare protected directories for billing, migrations, and infrastructure modules without relaxing baseline tamper boundaries or weakening read-only inspection across unaffected directories. Every lockfile mutation is bound to BLAKE3 integrity verification and human terminal attestation so automated agent pipelines cannot downgrade path tiers.",
       "context_repeat": 30,
       "context_paragraph": "Teams needed custom protected paths for billing and terraform directories without weakening built-in Tier-1 governance invariants or allowing agents to relax policy lockfiles in pull requests.",
+      "decision_table": [
+        "| Policy Tier | Agent Write | Grantable |",
+        "| :--- | :--- | :--- |",
+        "| Tier-1 Custom | Denied (EXIT 78) | No |",
+        "| Tier-2A Custom | Denied unless granted | Yes (TTL/session) |"
+      ],
       "decision_clauses": [
         "1. Seal custom_tier1_paths and custom_tier2a_paths inside policy.lock.json v1.2 with monotonic ratchet verification.",
         "2. Block all cortex policy subcommands in agent shells and require /dev/tty human execution plus maintainer SSHSIG quorum for relaxations.",
@@ -152,6 +167,22 @@
       "decision_clauses": [
         "1. Revoked: do not re-introduce memcached consistent-hashing session rings."
       ]
+    },
+    {
+      "uid": "ADR-EXT-BILLING",
+      "title": "PostgreSQL Advisory Locks and Stripe Webhook Idempotency Ledger",
+      "sensitivity": "public",
+      "stage_status": "ACTIVE",
+      "reversibility": "one_way_door",
+      "path_globs": ["services/billing/**", "src/webhooks/**"],
+      "risk_tags": ["payments", "idempotency", "postgres"],
+      "scope_boundary": "Governs external TypeScript and Go billing settlement handlers ingesting Stripe payment webhooks and ledger reconciliation jobs.",
+      "context_repeat": 12,
+      "context_paragraph": "Duplicate webhook retries under network partitions previously caused double-credited customer balances before advisory locking was introduced.",
+      "decision_clauses": [
+        "1. Acquire pg_advisory_xact_lock keyed by invoice hash before mutating billing ledger entries.",
+        "2. Persist every Stripe event_id inside webhook_idempotency_keys with a UNIQUE constraint and return HTTP 200 on replay."
+      ]
     }
   ],
   "queries": [
@@ -172,7 +203,7 @@
       "query": "Where is unsafe FFI code isolated and how are local neural embedding model downloads verified?",
       "active_paths": [],
       "expected_uids": ["ADR-0006"],
-      "expected_prose_substrings": ["cortex-sys"],
+      "expected_prose_substrings": ["EXIT 74", "forbid(unsafe_code)"],
       "expect_revoked": false
     },
     {
@@ -293,6 +324,66 @@
       "active_paths": [],
       "expected_uids": [],
       "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-06",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "step by step make adversarial plan for each Priority and verify it. also keep update if you catch new dogfoods.",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-07",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "please summarize our progress so far and outline the next checklist items cleanly",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-SCOPED-01",
+      "bucket": "active_path_scoped",
+      "egress_mode": "cloud_llm",
+      "query": "audit embedding weight verification and FFI isolation rules",
+      "active_paths": ["crates/cortex-cli/src/neural_embed/mod.rs"],
+      "expected_uids": ["ADR-0006"],
+      "expected_prose_substrings": ["EXIT 74"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-SCOPED-02",
+      "bucket": "active_path_scoped",
+      "egress_mode": "cloud_llm",
+      "query": "check custom path protection lockfile rules and maintainer quorum",
+      "active_paths": ["crates/cortex-core/src/policy_ratchet/mod.rs"],
+      "expected_uids": ["ADR-0011"],
+      "expected_prose_substrings": ["SSHSIG quorum"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-EXT-01",
+      "bucket": "external_domain",
+      "egress_mode": "cloud_llm",
+      "query": "How do we prevent double-credited invoices on duplicate Stripe webhook retries in PostgreSQL?",
+      "active_paths": ["services/billing/webhooks.ts"],
+      "expected_uids": ["ADR-EXT-BILLING"],
+      "expected_prose_substrings": ["pg_advisory_xact_lock", "webhook_idempotency_keys"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-CROSS-TR-01",
+      "bucket": "cross_lingual_neural",
+      "egress_mode": "cloud_llm",
+      "query": "güvensiz FFI kodu nerede izole ediliyor ve model ağırlıkları nasıl doğrulanıyor?",
+      "active_paths": [],
+      "expected_uids": ["ADR-0006"],
+      "expected_prose_substrings": ["EXIT 74"],
       "expect_revoked": false
     }
   ]

@@ -15,6 +15,7 @@ pub mod governance;
 pub mod hooks;
 pub(crate) mod hooks_common;
 pub mod hooks_ext;
+pub(crate) mod hooks_payload;
 pub mod init_cmd;
 pub mod memory;
 pub mod outbox_cmd;

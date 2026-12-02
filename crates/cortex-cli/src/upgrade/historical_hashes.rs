@@ -762,44 +762,17 @@ pub const HISTORICAL_V3112_HASHES: &[(&str, &str)] = &[
 /// `DOC-10` classifies unmodified `v3.12.0` workspaces cleanly as `100% SAFE_TEMPLATE_UPDATE`.
 pub const HISTORICAL_V312_HASHES: &[(&str, &str)] = &[
     // v3.12.0 Antigravity hooks.json (default + --oss-contributor)
-    (
-        ".agents/plugins/cortex-os/hooks.json",
-        "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0",
-    ),
-    (
-        ".agents/plugins/cortex-os/hooks.json",
-        "a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271",
-    ),
+    (".agents/plugins/cortex-os/hooks.json", "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0"),
+    (".agents/plugins/cortex-os/hooks.json", "a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271"),
     // v3.12.0 Antigravity rules/AGENTS.md (socratic + --profile lean)
-    (
-        ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec",
-    ),
-    (
-        ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "14db2f96df7b7942749b16b992b313484d6de6ee7a169d5043a15cbc65374923",
-    ),
+    (".agents/plugins/cortex-os/rules/AGENTS.md", "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec"),
+    (".agents/plugins/cortex-os/rules/AGENTS.md", "14db2f96df7b7942749b16b992b313484d6de6ee7a169d5043a15cbc65374923"),
     // v3.12.0 Antigravity plugin manifest (`"version": "3.12.0"`)
-    (
-        ".agents/plugins/cortex-os/plugin.json",
-        "9b17cbec57067acb45d6c65cde66a6ba089becf1672227868f2850340538f1f6",
-    ),
+    (".agents/plugins/cortex-os/plugin.json", "9b17cbec57067acb45d6c65cde66a6ba089becf1672227868f2850340538f1f6"),
     // v3.12.0 OpenCode plugin (default + --oss-contributor)
-    (
-        ".opencode/plugins/cortex-os.ts",
-        "463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891",
-    ),
-    (
-        ".opencode/plugins/cortex-os.ts",
-        "9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c",
-    ),
+    (".opencode/plugins/cortex-os.ts", "463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891"),
+    (".opencode/plugins/cortex-os.ts", "9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c"),
     // v3.12.0 Pi extension (default + --oss-contributor)
-    (
-        ".pi/extensions/cortex-os.ts",
-        "7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e",
-    ),
-    (
-        ".pi/extensions/cortex-os.ts",
-        "320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c",
-    ),
+    (".pi/extensions/cortex-os.ts", "7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e"),
+    (".pi/extensions/cortex-os.ts", "320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c"),
 ];

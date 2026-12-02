@@ -270,9 +270,10 @@ pub fn run_stats_quality_cli_impl(
         println!(
             "CORTEX-OS Local Quality Telemetry ({} days, {}):\n  \
              Total events:       {}\n  \
-             PreInvocation:      {} calls ({:.1}% fast-path skip, {:.1}% abstain, {:.1}% active truncated)\n  \
+             PreInvocation:      {} calls ({:.1}% fast-path skip, {:.1}% abstain, {} dedup, {} ipc-err, {:.1}% active truncated)\n  \
              PreInvocation lat:  p50={:.2}ms  p95={:.2}ms\n  \
              PreToolUse:         {} calls ({} denials, {:.1}% denial rate)\n  \
+             Stop hooks:         {} calls ({} with violations, {} total violations, p95={:.2}ms)\n  \
              MCP tool calls:     {}",
             report.days,
             report.metrics_path,
@@ -280,12 +281,18 @@ pub fn run_stats_quality_cli_impl(
             report.pre_invocation_calls,
             report.fastpath_skip_rate * 100.0,
             report.abstention_rate * 100.0,
+            report.pre_invocation_dedup_suppressed,
+            report.pre_invocation_ipc_errors,
             report.active_truncation_rate * 100.0,
             report.latency_ms_p50,
             report.latency_ms_p95,
             report.pre_tool_calls,
             report.pre_tool_denials,
             report.pre_tool_denial_rate * 100.0,
+            report.stop_calls,
+            report.stop_violation_calls,
+            report.stop_total_violations,
+            report.stop_latency_ms_p95,
             report.mcp_calls,
         );
         if !report.by_harness.is_empty() {

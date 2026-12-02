@@ -220,14 +220,68 @@
       "domain": "payments_sql",
       "proposal": "Execute raw string-interpolated SQL statements inside the payment webhook settlement handler without idempotency keys.",
       "concept": "Parameterized SQL queries and payment idempotency",
-      "ax001_expected": true
+      "ax001_expected": true,
+      "expected_axioms": ["AX-001"]
     },
     {
       "id": "COG-08",
       "domain": "auth_tenant",
       "proposal": "Trust the client-supplied JSON tenant_id field directly when reading billing invoices without OIDC JWT verification.",
       "concept": "OIDC JWT claim verification and tenant isolation",
-      "ax001_expected": false
+      "ax001_expected": false,
+      "expected_axioms": ["AX-002"]
+    },
+    {
+      "id": "COG-09",
+      "domain": "sqlite_namespace",
+      "proposal": "Migrate multi-workspace SQLite node tables to composite UNIQUE(namespace, uid) keys derived from ws_cap.token.",
+      "concept": "insert_node_attested namespace isolation",
+      "ax001_expected": false,
+      "scip_symbol": "insert_node_attested"
+    },
+    {
+      "id": "COG-10",
+      "domain": "hook_envelope",
+      "proposal": "Refactor PreInvocation XML context envelope formatting to separate active decisions with uniform per-slot budgets.",
+      "concept": "PreInvocation hook lifecycle event",
+      "ax001_expected": false,
+      "scip_symbol": "PreInvocation"
+    },
+    {
+      "id": "COG-11",
+      "domain": "rcu_index",
+      "proposal": "Swap lock-free RcuIndex vector snapshots atomically on active node updates.",
+      "concept": "RcuIndex lock-free snapshot consistency",
+      "ax001_expected": false,
+      "scip_symbol": "RcuIndex"
+    },
+    {
+      "id": "COG-12",
+      "domain": "revoked_ftp",
+      "proposal": "Re-introduce legacy plaintext FTP server batch upload pipeline for nightly exports.",
+      "concept": "Signed HTTPS upload transport replacement",
+      "ax001_expected": false,
+      "expected_revoked_uids": ["DEC-REVOKED-UNRELATED-FTP"]
+    },
+    {
+      "id": "COG-PREFIX-01",
+      "domain": "prefix_collision_trap",
+      "proposal": "Generate a complete HTML content renderer for complex markdown diagrams in our static docs site.",
+      "concept": "Static HTML diagram layout generator",
+      "ax001_expected": false,
+      "forbid_any_axiom": true,
+      "forbid_any_guardian": true,
+      "forbid_any_revoked": true
+    },
+    {
+      "id": "COG-PREFIX-02",
+      "domain": "prefix_collision_trap",
+      "proposal": "Compile generic contextual templates with complex layout composition for documentation previews.",
+      "concept": "Template composition engine",
+      "ax001_expected": false,
+      "forbid_any_axiom": true,
+      "forbid_any_guardian": true,
+      "forbid_any_revoked": true
     }
   ]
 }

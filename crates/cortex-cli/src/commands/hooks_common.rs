@@ -47,256 +47,33 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
-    [
-        "conversationId",
-        "conversation_id",
-        "session_id",
-        "sessionId",
-        "sessionID",
-        "thread_id",
-        "chat_id",
-        "chatId",
-        "run_id",
-        "runId",
-        "agent_session_id",
-        "agentSessionId",
-    ]
-    .into_iter()
-    .find_map(|k| {
-        payload
-            .get(k)
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-    })
-    .map(ToOwned::to_owned)
-}
+pub use super::hooks_payload::{
+    extract_hook_active_paths, extract_hook_compaction_epoch, extract_hook_session_id,
+    extract_verified_hook_session_id,
+};
+pub(super) use super::hooks_payload::{
+    extract_hook_invocation_num, extract_hook_query, is_continuation_active,
+};
 
-fn is_verified_session_id(s: &str) -> bool {
-    if s.is_empty() || s.len() > 512 {
-        return false;
-    }
-    if s.chars().any(|c| c.is_control() || matches!(c, '*' | '?' | '/' | '\\')) {
-        return false;
-    }
-    let low = s.to_ascii_lowercase();
-    !matches!(
-        low.as_str(),
-        "agy-default-session"
-            | "gemini-default-session"
-            | "default-session"
-            | "default"
-            | "null"
-            | "undefined"
-            | "none"
-    ) && !low.ends_with("-default-session")
-}
-
-/// Extract a verified top-level harness `session_id` / `conversation_id`,
-/// rejecting empty strings, control/wildcard characters, and sentinel defaults (`TM-21`).
-pub fn extract_verified_hook_session_id(payload: &Value) -> Option<String> {
-    extract_hook_session_id(payload).filter(|s| is_verified_session_id(s))
-}
-
-fn parse_nonzero_epoch_value(v: &Value) -> Option<String> {
-    match v {
-        Value::Number(n) => n
-            .as_u64()
-            .filter(|&x| x > 0)
-            .map(|x| x.to_string())
-            .or_else(|| n.as_i64().filter(|&x| x > 0).map(|x| x.to_string())),
-        Value::String(s) => {
-            let t = s.trim();
-            if t.is_empty() || t == "0" {
-                None
-            } else {
-                Some(t.to_string())
-            }
-        }
-        _ => None,
-    }
-}
-
-fn is_truthy_compaction_flag(v: &Value) -> bool {
-    match v {
-        Value::Bool(b) => *b,
-        Value::Number(n) => n.as_u64().is_some_and(|x| x > 0),
-        Value::String(s) => {
-            let t = s.trim();
-            t.eq_ignore_ascii_case("true") || t == "1"
-        }
-        _ => false,
-    }
-}
-
-/// Extract compaction / context-reset epoch metadata from a `PreInvocation` hook payload.
-/// Baseline turns (`0`, `false`, or absent) return `None` so omitting vs zeroing fields never
-/// creates spurious re-injections.
-pub fn extract_hook_compaction_epoch(payload: &Value) -> Option<String> {
-    let mut parts = Vec::new();
-    if let Some(ep) = ["compaction_epoch", "compactionEpoch"]
-        .into_iter()
-        .find_map(|k| payload.get(k).and_then(parse_nonzero_epoch_value))
-    {
-        parts.push(format!("epoch={ep}"));
-    }
-    if let Some(cnt) = ["compaction_count", "compactionCount"]
-        .into_iter()
-        .find_map(|k| payload.get(k).and_then(parse_nonzero_epoch_value))
-    {
-        parts.push(format!("count={cnt}"));
-    }
-    if let Some(id) = ["compaction_id", "compactionId"]
-        .into_iter()
-        .find_map(|k| payload.get(k).and_then(parse_nonzero_epoch_value))
-    {
-        parts.push(format!("id={id}"));
-    }
-    if !parts.is_empty() {
-        return Some(parts.join(";"));
-    }
-    let reset = [
-        "context_reset",
-        "contextReset",
-        "post_compaction",
-        "postCompaction",
-        "compacted",
-    ]
-    .into_iter()
-    .any(|k| payload.get(k).is_some_and(is_truthy_compaction_flag));
-    reset.then(|| "reset=1".to_string())
-}
-
-pub(super) fn extract_hook_query(payload: &Value) -> &str {
-    payload.get("lastUserInput").or_else(|| payload.get("prompt")).or_else(|| payload.get("userInput"))
-        .and_then(Value::as_str).map_or("", str::trim)
-}
-
-fn normalize_hook_active_path(raw: &str, effective_ws: &Path) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 512 || trimmed.contains('\0') {
-        return None;
-    }
-    let normalized = trimmed.replace('\\', "/");
-    let rel_str = if Path::new(&normalized).is_absolute() {
-        let p = Path::new(&normalized);
-        let stripped = p.strip_prefix(effective_ws).ok().or_else(|| {
-            let canon_ws = fs::canonicalize(effective_ws).ok()?;
-            p.strip_prefix(&canon_ws).ok()
-        })?;
-        stripped.to_string_lossy().replace('\\', "/")
-    } else {
-        normalized.trim_start_matches("./").to_string()
-    };
-    let clean = rel_str.trim_matches('/');
-    if clean.is_empty() || clean.split('/').any(|seg| seg == "..") {
-        return None;
-    }
-    Some(clean.to_string())
-}
-
-/// Extract bounded workspace-relative active/open/edited file paths from harness `PreInvocation`
-/// payloads for `path_globs` scoping and `1.25x` RRF boosting (`ADR-0003`).
-pub fn extract_hook_active_paths(payload: &Value, effective_ws: &Path) -> Vec<String> {
-    const MAX_HOOK_ACTIVE_PATHS: usize = 16;
-    let mut out: Vec<String> = Vec::new();
-    let mut push_raw = |raw: &str| {
-        if out.len() >= MAX_HOOK_ACTIVE_PATHS {
-            return;
-        }
-        if let Some(norm) = normalize_hook_active_path(raw, effective_ws)
-            && !out.iter().any(|existing| existing == &norm)
-        {
-            out.push(norm);
-        }
-    };
-
-    for arr_key in [
-        "active_paths",
-        "activePaths",
-        "open_files",
-        "openFiles",
-        "edited_files",
-        "editedFiles",
-        "changed_files",
-        "changedFiles",
-        "files",
-    ] {
-        if let Some(arr) = payload.get(arr_key).and_then(Value::as_array) {
-            for item in arr {
-                if let Some(s) = item.as_str() {
-                    push_raw(s);
-                } else if let Some(s) = item
-                    .get("path")
-                    .or_else(|| item.get("filePath"))
-                    .or_else(|| item.get("file_path"))
-                    .and_then(Value::as_str)
-                {
-                    push_raw(s);
-                }
-            }
-        }
-    }
-
-    for str_key in [
-        "active_file",
-        "activeFile",
-        "current_file",
-        "currentFile",
-        "file_path",
-        "filePath",
-        "target_file",
-        "targetFile",
-        "path",
-    ] {
-        if let Some(s) = payload.get(str_key).and_then(Value::as_str) {
-            push_raw(s);
-        }
-    }
-
-    if let Some(ti) = payload.get("tool_input").or_else(|| payload.get("toolInput")) {
-        for key in ["path", "Path", "file_path", "filePath", "TargetFile", "AbsolutePath"] {
-            if let Some(s) = ti.get(key).and_then(Value::as_str) {
-                push_raw(s);
-            }
-        }
-    }
-
-    out
-}
-
-pub(super) fn is_continuation_active(payload: &Value) -> bool {
-    payload.get("continuationActive").and_then(Value::as_bool).unwrap_or(false)
-        || payload.get("executionNum").and_then(Value::as_u64).is_some_and(|n| n > 0)
-}
-
-pub(super) fn extract_hook_invocation_num(payload: &Value) -> Option<u64> {
-    payload
-        .get("invocationNum")
-        .or_else(|| payload.get("invocation_num"))
-        .and_then(Value::as_u64)
-}
-
-fn resolve_stateless_offline_fallback(
+fn resolve_stateless_offline_fallback_classified(
     effective_ws: &Path,
     query: &str,
     session_key_opt: Option<&str>,
     compaction_epoch_opt: Option<&str>,
-) -> Option<String> {
+) -> (Option<String>, &'static str) {
     match build_stateless_offline_xml_fallback_deduped_with_epoch(
         effective_ws,
         query,
         session_key_opt,
         compaction_epoch_opt,
     ) {
-        StatelessFallbackOutcome::Emit(xml) => Some(xml),
-        StatelessFallbackOutcome::AlreadyEmittedForSession => None,
+        StatelessFallbackOutcome::Emit(xml) => (Some(xml), "offline_fallback"),
+        StatelessFallbackOutcome::AlreadyEmittedForSession => (None, "dedup_suppressed"),
         StatelessFallbackOutcome::NoLocalSnapshot => {
             if let Some(w) = format_offline_notice_once_for_workspace(effective_ws, session_key_opt) {
                 eprintln!("{w}");
             }
-            None
+            (None, "offline_fallback")
         }
     }
 }
@@ -338,9 +115,28 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
     active_paths: Vec<String>,
     socket_override: Option<PathBuf>,
 ) -> Option<String> {
+    fetch_hook_recall_classified(
+        effective_ws,
+        query,
+        session_id,
+        compaction_epoch,
+        active_paths,
+        socket_override,
+    )
+    .0
+}
+
+fn fetch_hook_recall_classified(
+    effective_ws: &Path,
+    query: &str,
+    session_id: Option<String>,
+    compaction_epoch: Option<String>,
+    active_paths: Vec<String>,
+    socket_override: Option<PathBuf>,
+) -> (Option<String>, &'static str) {
     let query = query.trim();
     if query.is_empty() {
-        return None;
+        return (None, "ood_abstained");
     }
 
     // `H7`: Enforce `egress_mode = "strictly_local"` cleanly across all 6 harnesses.
@@ -356,18 +152,24 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
             .eq_ignore_ascii_case("strictly_local"),
         Ok(None) => false,
         Err(tamper_msg) => {
-            return Some(
-                crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(&tamper_msg),
+            return (
+                Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
+                    &tamper_msg,
+                )),
+                "policy_tamper",
             );
         }
     };
     if locked_strictly_local && !local_endpoint_verified {
-        return Some(build_strictly_local_suppressed_notice_xml());
+        return (
+            Some(build_strictly_local_suppressed_notice_xml()),
+            "strictly_local_suppressed",
+        );
     }
 
     let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
     if matches!(fs::symlink_metadata(&socket_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return resolve_stateless_offline_fallback(
+        return resolve_stateless_offline_fallback_classified(
             effective_ws,
             query,
             session_id.as_deref(),
@@ -375,7 +177,7 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
         );
     }
     let Ok(rt) = build_tokio_runtime(1) else {
-        return None;
+        return (None, "ipc_error_or_timeout");
     };
     let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
     let requested_egress = if local_endpoint_verified
@@ -426,27 +228,44 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
         .await
     });
     match ipc_outcome {
-        Ok(Ok(Ok(out))) => extract_non_empty_recall_xml(out),
-        Ok(Err(HookConnectError::DaemonOffline(_))) => resolve_stateless_offline_fallback(
-            effective_ws,
-            query,
-            session_id.as_deref(),
-            compaction_epoch.as_deref(),
-        ),
+        Ok(Ok(Ok(out))) => {
+            let dedup_saved = out.dedup_suppressed_tokens;
+            match extract_non_empty_recall_xml(out) {
+                Some(xml) => (Some(xml), "emitted"),
+                None if dedup_saved > 0 => (None, "dedup_suppressed"),
+                None => (None, "ood_abstained"),
+            }
+        }
+        Ok(Err(HookConnectError::DaemonOffline(_))) => {
+            resolve_stateless_offline_fallback_classified(
+                effective_ws,
+                query,
+                session_id.as_deref(),
+                compaction_epoch.as_deref(),
+            )
+        }
         Ok(Err(HookConnectError::AuthOrProtocol(ref err))) => {
             let msg = err.to_string();
             if msg.contains("POLICY_EGRESS_DENIED") {
-                Some(build_strictly_local_suppressed_notice_xml())
+                (
+                    Some(build_strictly_local_suppressed_notice_xml()),
+                    "strictly_local_suppressed",
+                )
             } else if msg.contains("POLICY_TAMPER_DETECTED") {
-                Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(&msg))
+                (
+                    Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
+                        &msg,
+                    )),
+                    "policy_tamper",
+                )
             } else {
                 if let Some(notice) = format_hook_mismatch_stderr_notice(&msg) {
                     eprintln!("{notice}");
                 }
-                None
+                (None, "ipc_error_or_timeout")
             }
         }
-        Ok(Ok(Err(_))) | Err(_) => None,
+        Ok(Ok(Err(_))) | Err(_) => (None, "ipc_error_or_timeout"),
     }
 }
 
@@ -521,20 +340,6 @@ fn extract_denied_rule_from_decision_value(v: &Value) -> Option<String> {
     Some("unknown".to_string())
 }
 
-fn inspect_recall_xml_metrics(xml: &str) -> (usize, usize, usize, bool, usize) {
-    let active = xml.matches("<node ").count();
-    let revoked = xml.matches("<decision ").count();
-    let scip = xml.matches("<symbol ").count();
-    let active_section = xml
-        .split_once("<active_knowledge>")
-        .and_then(|(_, rest)| rest.split_once("</active_knowledge>"))
-        .map_or("", |(sec, _)| sec);
-    let truncated = active > 0
-        && (active_section.contains("...") || active_section.contains("truncated=\"true\""));
-    let tokens_est = xml.len().div_ceil(4);
-    (active, revoked, scip, truncated, tokens_est)
-}
-
 pub(super) fn emit_pre_tool_decision<T: Serialize>(
     harness: &str,
     heavy_gate: &SubcommandLazyResource<()>,
@@ -548,21 +353,10 @@ pub(super) fn emit_pre_tool_decision<T: Serialize>(
     let denied_rule_id = serde_json::to_value(&decision)
         .ok()
         .and_then(|v| extract_denied_rule_from_decision_value(&v));
-    crate::quality_metrics::record_quality_metric_best_effort(
-        crate::quality_metrics::QualityMetricEvent {
-            ts_unix: crate::quality_metrics::current_unix_secs(),
-            event_kind: "pre_tool_use".to_string(),
-            harness: harness.to_string(),
-            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-            fastpath_skipped: false,
-            active_count: 0,
-            revoked_count: 0,
-            scip_count: 0,
-            active_truncated: false,
-            tokens_est: 0,
-            denied_rule_id,
-            mcp_tool_name: None,
-        },
+    crate::quality_metrics::record_pre_tool_metric(
+        harness,
+        started.elapsed().as_secs_f64() * 1000.0,
+        denied_rule_id,
     );
     println!("{}", serde_json::to_string(&decision).unwrap_or_else(|_| fallback_json.to_string()));
     ExitCode::from(EXIT_OK)
@@ -584,12 +378,12 @@ pub(super) fn run_pre_invocation_flow(
     let payload = read_stdin_json_value();
     let compaction_epoch = extract_hook_compaction_epoch(&payload);
     let mut fastpath_skipped = false;
-    let xml_opt = if short_circuit_continuation
+    let (xml_opt, outcome_kind) = if short_circuit_continuation
         && compaction_epoch.is_none()
         && is_continuation_active(&payload)
     {
         fastpath_skipped = true;
-        None
+        (None, "fastpath_skipped")
     } else if let Some(ws) = resolve_ws(&payload) {
         let session_id = extract_hook_session_id(&payload);
         let verified_sid = extract_verified_hook_session_id(&payload);
@@ -620,14 +414,21 @@ pub(super) fn run_pre_invocation_flow(
         };
         if skip_unchanged_step {
             fastpath_skipped = true;
-            None
+            (None, "fastpath_skipped")
         } else {
+            // Capture stop baseline only on non-fast-path turns so unchanged steps stay ~0.3ms (`DF-Q8a`).
+            let home_opt = resolve_home_dir_opt();
+            crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
+                &ws,
+                home_opt.as_deref(),
+                verified_sid.as_deref(),
+            );
             if let Some(drift_notice) =
                 format_drift_notice_once_for_workspace(&ws, session_id.as_deref())
             {
                 eprintln!("{drift_notice}");
             }
-            fetch_hook_recall_xml_with_epoch_and_paths(
+            fetch_hook_recall_classified(
                 &ws,
                 query,
                 session_id,
@@ -637,26 +438,14 @@ pub(super) fn run_pre_invocation_flow(
             )
         }
     } else {
-        None
+        (None, "ood_abstained")
     };
-    let (active_count, revoked_count, scip_count, active_truncated, tokens_est) = xml_opt
-        .as_deref()
-        .map_or((0, 0, 0, false, 0), inspect_recall_xml_metrics);
-    crate::quality_metrics::record_quality_metric_best_effort(
-        crate::quality_metrics::QualityMetricEvent {
-            ts_unix: crate::quality_metrics::current_unix_secs(),
-            event_kind: "pre_invocation".to_string(),
-            harness: harness.to_string(),
-            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
-            fastpath_skipped,
-            active_count,
-            revoked_count,
-            scip_count,
-            active_truncated,
-            tokens_est,
-            denied_rule_id: None,
-            mcp_tool_name: None,
-        },
+    crate::quality_metrics::record_pre_invocation_metric(
+        harness,
+        started.elapsed().as_secs_f64() * 1000.0,
+        fastpath_skipped,
+        outcome_kind,
+        xml_opt.as_deref(),
     );
     println!("{}", format_out(xml_opt.as_deref()));
     ExitCode::from(EXIT_OK)
@@ -719,19 +508,37 @@ pub(crate) fn evaluate_simple_stop_stdin(
     }
 }
 
+fn harness_metric_label(harness: HarnessId) -> &'static str {
+    match harness {
+        HarnessId::Antigravity => "antigravity",
+        HarnessId::GeminiLegacy => "gemini-legacy",
+        HarnessId::Claude => "claude",
+        HarnessId::Cursor => "cursor",
+        HarnessId::OpenCode => "opencode",
+        HarnessId::Pi => "pi",
+    }
+}
+
+pub(super) fn stop_output_requests_continue(json_line: &str) -> bool {
+    json_line.contains("\"continue\":true")
+        || json_line.contains("\"decision\":\"block\"")
+        || json_line.contains("\"followup_message\"")
+}
+
 pub(super) fn run_simple_stop_flow(
     harness: HarnessId,
     socket: Option<PathBuf>,
     resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
     format_stop: impl FnOnce(bool, usize, &[String]) -> String,
 ) -> ExitCode {
+    let started = Instant::now();
     let home_opt = resolve_home_dir_opt();
-    let out = match read_stdin_json_checked() {
+    let (out, violations, outcome_kind) = match read_stdin_json_checked() {
         StdinJsonRead::OversizedOrMalformed(msg) => {
             let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-            format_stop(false, violations, &details)
+            (format_stop(false, violations, &details), violations, "stop_stdin_error")
         }
-        StdinJsonRead::Empty => format_stop(false, 0, &[]),
+        StdinJsonRead::Empty => (format_stop(false, 0, &[]), 0, "stop_clean"),
         StdinJsonRead::Ok(payload) => {
             let ws_opt = resolve_ws(&payload);
             let session_id = extract_verified_hook_session_id(&payload);
@@ -754,9 +561,17 @@ pub(super) fn run_simple_stop_flow(
                 home_opt.as_deref(),
                 session_id.as_deref(),
             );
-            format_stop(stop_active, violations, &details)
+            let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
+            (format_stop(stop_active, violations, &details), violations, kind)
         }
     };
+    crate::quality_metrics::record_stop_metric(
+        harness_metric_label(harness),
+        started.elapsed().as_secs_f64() * 1000.0,
+        violations,
+        stop_output_requests_continue(&out),
+        outcome_kind,
+    );
     println!("{out}");
     ExitCode::from(EXIT_OK)
 }
@@ -827,6 +642,7 @@ mod tests {
             revoked_count: 0,
             code_symbols_count: 0,
             active_grants_count: 1,
+            dedup_suppressed_tokens: 0,
             total_latency_us: 50,
             code_db_latency_us: 0,
         };
@@ -841,6 +657,7 @@ mod tests {
             revoked_count: 0,
             code_symbols_count: 0,
             active_grants_count: 0,
+            dedup_suppressed_tokens: 0,
             total_latency_us: 50,
             code_db_latency_us: 0,
         };

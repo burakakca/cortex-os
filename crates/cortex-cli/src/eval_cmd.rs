@@ -766,22 +766,14 @@ pub fn run_full_evaluation_with_suite(
     let (quality_suites_opt, quality_ok) = if suite == crate::eval_quality::EvalSuiteFilter::Legacy {
         (None, true)
     } else {
-        let eval_dir = recall_corpus_path
-            .parent()
-            .or_else(|| ugate_corpus_path.parent())
-            .unwrap_or_else(|| Path::new("eval"));
-        let (q_rep, q_failures) = crate::eval_quality::run_quality_eval_suites(
-            eval_dir,
-            suite,
-            Arc::clone(&resolved.embedder),
-        )?;
+        let eval_dir = recall_corpus_path.parent().or_else(|| ugate_corpus_path.parent()).unwrap_or_else(|| Path::new("eval"));
+        let (q_rep, q_failures) = crate::eval_quality::run_quality_eval_suites(eval_dir, suite, Arc::clone(&resolved.embedder))?;
         let ok = q_rep.all_passed;
         failures.extend(q_failures);
         (Some(q_rep), ok)
     };
 
-    let all_gates_passed =
-        ugate.passed && ugate_v2_ok && recall.passed && pr_ok && quality_ok && failures.is_empty();
+    let all_gates_passed = ugate.passed && ugate_v2_ok && recall.passed && pr_ok && quality_ok && failures.is_empty();
     let gate_profile = recall.gate_profile.clone();
     Ok(Sprint2EvalReport {
         model_id: resolved.model_id,

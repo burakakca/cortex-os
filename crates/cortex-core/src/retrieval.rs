@@ -2,26 +2,35 @@
 //! bounded `2-hop` graph expansion, parameterless Hybrid RRF (`k = 60`), `LRU-4096` cache,
 //! and CSPRNG XML envelope formatting (`AC-01.2`, `AC-01.4`).
 
+mod cache;
+mod fts_filter;
+mod graph;
+
+pub use cache::{QUERY_LRU_CAPACITY, QueryLruCache};
+pub use graph::{
+    GRAPH_RRF_WEIGHT, MAX_GRAPH_DEGREE, RRF_K, expand_2hop_neighbors, rrf_fuse_ranked_lists,
+    rrf_fuse_weighted_ranked_lists,
+};
+
+use cache::CacheKey;
 use crate::db::code_search::search_code_symbols_for_paths;
+use crate::db::revoked::resolve_superseded_by_map;
 use crate::db::{
-    CodeContextSymbolHit, CodeDbCacheStamp, SqlitePool, query_code_db_cache_stamp,
+    CodeContextSymbolHit, SqlitePool, query_code_db_cache_stamp,
     search_revoked_decisions_strict,
 };
-use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
+use crate::path_globs::{PathGlobMatch, node_matches_active_paths};
+use crate::rcu::{IndexedNode, RcuIndex};
 use crate::schema::{
     EpistemicStatus, NodeRecord, NodeType, Reversibility, Sensitivity, StageStatus,
 };
 use crate::tensor::Embedder;
+use fts_filter::{filter_fts_hits_by_corpus_idf_and_semantics, filter_revoked_rows_by_semantics};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, HashSet};
 use std::io;
-use std::sync::Mutex;
 use std::time::Instant;
-
-pub const RRF_K: f64 = 60.0;
-pub const MAX_GRAPH_DEGREE: usize = 32;
-pub const QUERY_LRU_CAPACITY: usize = 4096;
 
 /// Sanitize raw user/agent search input into a safe FTS5 query string (§3.4).
 /// Strips FTS5 syntax/operator hazards (`AND`, `OR`, `NOT`, `NEAR`, `()`, `:`, `-`, `+`, `*`, `^`),
@@ -167,121 +176,6 @@ pub fn fts5_joined_search(
     rows.collect()
 }
 
-/// Parameterless Reciprocal Rank Fusion (`k = 60`, unweighted sum across ranked lists).
-/// Each input slice is an ordered list of candidate `uid`s (`index 0 == 1-based rank 1`).
-pub fn rrf_fuse_ranked_lists(ranked_lists: &[&[String]], k: f64) -> Vec<(String, f64)> {
-    let mut scores: HashMap<String, f64> = HashMap::new();
-    for list in ranked_lists {
-        let mut seen_in_list = HashSet::with_capacity(list.len());
-        for (idx, uid) in list.iter().enumerate() {
-            if seen_in_list.insert(uid.as_str()) {
-                let rank_1based = (idx + 1) as f64;
-                *scores.entry(uid.clone()).or_insert(0.0) += 1.0 / (k + rank_1based);
-            }
-        }
-    }
-
-    let mut out: Vec<(String, f64)> = scores.into_iter().collect();
-    out.sort_by(|a, b| {
-        b.1.partial_cmp(&a.1)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.0.cmp(&b.0))
-    });
-    out
-}
-
-/// Bounded `2-hop` graph expansion (`max_degree = 32`) over `ActiveSnapshot` adjacency lists,
-/// deterministically sorted by `(weight DESC, uid ASC)` with a balanced outgoing (`<= 16`) +
-/// incoming (`<= 16`) budget so incoming edges are never starved (`M14`), strictly re-applying
-/// `namespace`, `ACTIVE`, `epistemic_status != 'PROVISIONAL'`, and `egress_mode`.
-pub fn expand_2hop_neighbors(
-    snap: &ActiveSnapshot,
-    seed_uids: &[String],
-    namespace: &str,
-    effective_egress: &str,
-    max_degree: usize,
-) -> Vec<IndexedNode> {
-    let mut visited: HashSet<String> = seed_uids.iter().cloned().collect();
-    let mut queue: VecDeque<(String, u8)> = seed_uids.iter().cloned().map(|u| (u, 0u8)).collect();
-    let mut expanded = Vec::new();
-
-    let in_budget = (max_degree / 2).min(16);
-    let out_budget = max_degree.saturating_sub(in_budget).min(16);
-    let sanitize_weight = |w: f64| if w.is_nan() { f64::NEG_INFINITY } else { w };
-
-    while let Some((curr_uid, hop)) = queue.pop_front() {
-        if hop >= 2 {
-            continue;
-        }
-        let mut out_ranked: Vec<(f64, &str)> = snap
-            .adj_out
-            .get(&curr_uid)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| e.namespace == namespace)
-                    .map(|e| (sanitize_weight(e.weight), e.dst_uid.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        out_ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-
-        let mut in_ranked: Vec<(f64, &str)> = snap
-            .adj_in
-            .get(&curr_uid)
-            .map(|edges| {
-                edges
-                    .iter()
-                    .filter(|e| e.namespace == namespace)
-                    .map(|e| (sanitize_weight(e.weight), e.src_uid.as_str()))
-                    .collect()
-            })
-            .unwrap_or_default();
-        in_ranked.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(b.1)));
-
-        let mut selected: Vec<&str> = Vec::with_capacity(out_budget + in_budget);
-        let mut picked_local: HashSet<&str> = HashSet::with_capacity(out_budget + in_budget);
-
-        let mut out_taken = 0usize;
-        for (_, nb_uid) in out_ranked {
-            if out_taken >= out_budget {
-                break;
-            }
-            if !visited.contains(nb_uid) && picked_local.insert(nb_uid) {
-                selected.push(nb_uid);
-                out_taken += 1;
-            }
-        }
-
-        let mut in_taken = 0usize;
-        for (_, nb_uid) in in_ranked {
-            if in_taken >= in_budget {
-                break;
-            }
-            if !visited.contains(nb_uid) && picked_local.insert(nb_uid) {
-                selected.push(nb_uid);
-                in_taken += 1;
-            }
-        }
-
-        for nb_uid in selected {
-            if visited.contains(nb_uid) {
-                continue;
-            }
-            visited.insert(nb_uid.to_string());
-            if let Some(node) = snap.find_live_node_in_namespace(namespace, nb_uid)
-                && node.is_live_recallable()
-                && node.sensitivity.is_allowed_for_egress(effective_egress)
-            {
-                expanded.push(node.clone());
-                queue.push_back((node.uid.clone(), hop + 1));
-            }
-        }
-    }
-
-    expanded
-}
-
 pub use crate::xml_safe::{generate_csprng_nonce_hex, xml_escape};
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -306,6 +200,8 @@ pub struct RevokedDecisionHit {
     pub body: String,
     pub sensitivity: Sensitivity,
     pub valid_from: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -385,69 +281,6 @@ impl RecallResponse {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct CacheKey {
-    normalized_query: String,
-    namespace: String,
-    egress_mode: &'static str,
-    snapshot_epoch: u64,
-    last_wal_seq: u64,
-    top_k: usize,
-    token_budget: usize,
-    now_iso_opt: Option<String>,
-    code_db_stamp: Option<CodeDbCacheStamp>,
-    active_paths: Vec<String>,
-}
-
-/// Bounded `LRU-4096` query response cache (§3.4).
-pub struct QueryLruCache {
-    capacity: usize,
-    inner: Mutex<(VecDeque<CacheKey>, HashMap<CacheKey, RecallResponse>)>,
-}
-
-impl Default for QueryLruCache {
-    fn default() -> Self {
-        Self::new(QUERY_LRU_CAPACITY)
-    }
-}
-
-impl QueryLruCache {
-    pub fn new(capacity: usize) -> Self {
-        let cap = capacity.max(1);
-        Self {
-            capacity: cap,
-            inner: Mutex::new((VecDeque::with_capacity(cap), HashMap::with_capacity(cap))),
-        }
-    }
-
-    fn get(&self, key: &CacheKey) -> Option<RecallResponse> {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (order, map) = &mut *guard;
-        let resp = map.get(key)?.clone();
-        if let Some(pos) = order.iter().position(|k| k == key) {
-            order.remove(pos);
-        }
-        order.push_back(key.clone());
-        Some(resp)
-    }
-
-    fn insert(&self, key: CacheKey, value: RecallResponse) {
-        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        let (order, map) = &mut *guard;
-        if map.contains_key(&key) {
-            if let Some(pos) = order.iter().position(|k| k == &key) {
-                order.remove(pos);
-            }
-        } else if map.len() >= self.capacity
-            && let Some(oldest) = order.pop_front()
-        {
-            map.remove(&oldest);
-        }
-        order.push_back(key.clone());
-        map.insert(key, value);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct RecallRequest<'a> {
     pub query: &'a str,
@@ -522,7 +355,7 @@ pub(crate) fn should_skip_scip_for_chatter_with_head(
 }
 
 /// Execute end-to-end hybrid `recall_context` (`ArcSwap` cosine + `FTS5 JOIN` BM25 + `2-hop` graph +
-/// `RRF k=60` + `<revoked_decisions>` + optional `cortex_code.sqlite` symbol lookup + `LRU-4096`).
+/// weighted `RRF k=60` + `<revoked_decisions>` + optional `cortex_code.sqlite` symbol lookup + `LRU-4096`).
 pub fn execute_hybrid_recall(
     cortex_pool: &SqlitePool,
     code_pool_opt: Option<&SqlitePool>,
@@ -534,201 +367,8 @@ pub fn execute_hybrid_recall(
     execute_hybrid_recall_for_paths(cortex_pool, code_pool_opt, rcu, embedder, cache, req, &[])
 }
 
-/// Language-agnostic (`ADR-0008`: zero static stop-word lists) corpus-IDF + multi-token
-/// coherence filter over FTS5 hits in [`execute_hybrid_recall_for_paths`] (`Wave 2 / DF-L`).
-///
-/// Prevents high-frequency function words (`"is"`, `"a"`, `"for"`, `"with"`, `"bir"`, `"ile"`,
-/// etc.) or a single stray word in a long out-of-domain prompt from bypassing the cosine floor
-/// via FTS5 `OR`-join and pulling unrelated ADRs into `active_hits`.
-fn filter_fts_hits_by_corpus_idf(
-    snap: &ActiveSnapshot,
-    namespace: &str,
-    effective_egress: &str,
-    raw_query: &str,
-    fts_hits: Vec<FtsSearchHit>,
-) -> Vec<FtsSearchHit> {
-    if fts_hits.is_empty() {
-        return fts_hits;
-    }
-
-    let mut query_tokens: Vec<String> = Vec::new();
-    let mut code_query_tokens: HashSet<String> = HashSet::new();
-    for raw_word in raw_query.split_whitespace() {
-        let word_is_code = crate::scip_prune::query_has_code_shaped_token(raw_word);
-        for tok in raw_word.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if tok.chars().count() < 3 {
-                continue;
-            }
-            let upper = tok.to_ascii_uppercase();
-            if matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
-                continue;
-            }
-            let low = tok.to_lowercase();
-            if word_is_code {
-                code_query_tokens.insert(low.clone());
-            }
-            if !query_tokens.contains(&low) {
-                query_tokens.push(low);
-            }
-        }
-    }
-    if query_tokens.len() < 2 {
-        return fts_hits;
-    }
-
-    let delta_active = snap.delta.iter_active();
-    let mut live_nodes: Vec<&IndexedNode> = Vec::new();
-    let mut seen_uids: HashSet<&str> = HashSet::new();
-    for entry in &delta_active {
-        let n = &entry.node;
-        if n.namespace == namespace
-            && n.is_live_recallable()
-            && n.sensitivity.is_allowed_for_egress(effective_egress)
-            && seen_uids.insert(n.uid.as_str())
-        {
-            live_nodes.push(n);
-            if live_nodes.len() >= 256 {
-                break;
-            }
-        }
-    }
-    if live_nodes.len() < 256 {
-        for (slot, n) in snap.nodes.iter().enumerate() {
-            if !snap.is_slot_active(slot) {
-                continue;
-            }
-            if n.namespace == namespace
-                && n.is_live_recallable()
-                && n.sensitivity.is_allowed_for_egress(effective_egress)
-                && seen_uids.insert(n.uid.as_str())
-            {
-                live_nodes.push(n);
-                if live_nodes.len() >= 256 {
-                    break;
-                }
-            }
-        }
-    }
-    let total_docs = live_nodes.len();
-    if total_docs < 4 && query_tokens.len() != 2 {
-        return fts_hits;
-    }
-
-    let mut df: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
-    for node in &live_nodes {
-        let mut doc_toks: HashSet<String> = HashSet::new();
-        for tok in node
-            .title
-            .split(|c: char| !c.is_alphanumeric() && c != '_')
-            .chain(node.body.split(|c: char| !c.is_alphanumeric() && c != '_'))
-        {
-            if tok.chars().count() >= 3 {
-                doc_toks.insert(tok.to_lowercase());
-            }
-        }
-        for qt in &query_tokens {
-            if doc_toks.contains(qt.as_str()) {
-                *df.entry(qt.as_str()).or_insert(0) += 1;
-            }
-        }
-    }
-
-    // A token is discriminative if it occurs in < 60% of live namespace docs (when `total_docs >= 4`)
-    // AND is either >= 4 chars / code-shaped or a rare 3-char domain acronym (<= 25% DF).
-    let discriminative: HashSet<&str> = query_tokens
-        .iter()
-        .filter(|qt| {
-            let doc_freq = df.get(qt.as_str()).copied().unwrap_or(0);
-            let char_len = qt.chars().count();
-            let rare_enough = total_docs < 4 || doc_freq * 5 < total_docs * 3;
-            let len_ok = char_len >= 4
-                || code_query_tokens.contains(qt.as_str())
-                || (char_len == 3 && (total_docs < 4 || doc_freq * 4 <= total_docs));
-            rare_enough && len_ok
-        })
-        .map(String::as_str)
-        .collect();
-
-    let len4_query_tokens: Vec<&str> = query_tokens
-        .iter()
-        .filter(|qt| qt.chars().count() >= 4)
-        .map(String::as_str)
-        .collect();
-    let total_len4_query = len4_query_tokens.len();
-
-    if discriminative.is_empty() && total_len4_query < 2 {
-        return Vec::new();
-    }
-
-    let long_prose_query = query_tokens.len() >= 6;
-    fts_hits
-        .into_iter()
-        .filter(|hit| {
-            let title_toks: HashSet<String> = hit
-                .node
-                .title
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|t| t.chars().count() >= 3)
-                .map(str::to_lowercase)
-                .collect();
-            let body_toks: HashSet<String> = hit
-                .node
-                .body
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|t| t.chars().count() >= 3)
-                .map(str::to_lowercase)
-                .collect();
-
-            let mut disc_matches = 0usize;
-            let mut disc_title_matches = 0usize;
-            let mut long_title_disc_matches = 0usize;
-            let mut code_matches = 0usize;
-            for &qt in &discriminative {
-                let in_title = title_toks.contains(qt);
-                let in_body = body_toks.contains(qt);
-                if in_title || in_body {
-                    disc_matches += 1;
-                    if in_title {
-                        disc_title_matches += 1;
-                    }
-                    if in_title
-                        && qt.chars().count() >= 7
-                        && df.get(qt).copied().unwrap_or(0) * 4 <= total_docs
-                    {
-                        long_title_disc_matches += 1;
-                    }
-                    if code_query_tokens.contains(qt) {
-                        code_matches += 1;
-                    }
-                }
-            }
-            let homogeneous_majority_match = if total_len4_query >= 2 {
-                let len4_matches = len4_query_tokens
-                    .iter()
-                    .filter(|&&qt| title_toks.contains(qt) || body_toks.contains(qt))
-                    .count();
-                len4_matches >= 2 && len4_matches * 2 >= total_len4_query
-            } else {
-                false
-            };
-            if homogeneous_majority_match {
-                return true;
-            }
-            if query_tokens.len() == 2 {
-                // `Wave 4 / DF-P`: Prevent 2-word non-code chatter like `"okey continue"` from
-                // matching multi-KB ADR body prose on a single generic word (`"continue"`).
-                disc_matches >= 2 || disc_title_matches >= 1 || code_matches >= 1
-            } else if long_prose_query {
-                disc_matches >= 2 || long_title_disc_matches >= 1 || code_matches >= 1
-            } else {
-                disc_matches >= 1
-            }
-        })
-        .collect()
-}
-
 /// Path-aware variant of [`execute_hybrid_recall`] that filters out mismatched `path_globs`
-/// nodes and boosts active-path matches by `1.25x` (`P1-4`).
+/// nodes and boosts active-path matches by `1.25x` (`P1-4`, `P1.2`).
 pub fn execute_hybrid_recall_for_paths(
     cortex_pool: &SqlitePool,
     code_pool_opt: Option<&SqlitePool>,
@@ -802,11 +442,12 @@ pub fn execute_hybrid_recall_for_paths(
     // Apply embedder-aware cosine similarity floor so out-of-domain prompts abstain cleanly
     // instead of injecting arbitrary low-similarity ADRs (`Wave 1 / DF-A`, calibrated `DF-I`/`DF-L`).
     // Neural `multilingual-e5-small` anisotropy baseline is `0.72` (`ugate::normalize_e5_anisotropic_cosine`),
-    // where unrelated software-adjacent English prompts cluster around `0.78–0.82` (`s_hat ~ 0.21–0.36`);
-    // `0.83` (`s_hat >= 0.393`) cleanly rejects OOD prose while keeping in-domain & cross-lingual recall intact.
-    // Deterministic FNV-1a uses `0.22` to reject common-word + common-trigram collisions on multi-KB ADRs.
-    const RECALL_NEURAL_E5_MIN_COSINE: f32 = 0.83;
-    const RECALL_DETERMINISTIC_MIN_COSINE: f32 = 0.22;
+    // where unrelated software-adjacent English meta-planning prompts cluster around `0.78–0.838`
+    // (`s_hat ~ 0.21–0.42`); `0.84` (`s_hat >= 0.429`) cleanly rejects meta-prompt OOD prose (`DF-Q11`)
+    // while preserving in-domain & cross-lingual recall (`MRR@5`, `Recall@5`).
+    // Deterministic FNV-1a uses `0.24` to reject common-word + common-trigram collisions on multi-KB ADRs.
+    const RECALL_NEURAL_E5_MIN_COSINE: f32 = 0.84;
+    const RECALL_DETERMINISTIC_MIN_COSINE: f32 = 0.24;
     let min_cosine = if embedder.is_neural_e5() {
         RECALL_NEURAL_E5_MIN_COSINE
     } else {
@@ -821,7 +462,7 @@ pub fn execute_hybrid_recall_for_paths(
         min_cosine,
     );
 
-    let (raw_fts_hits, revoked_rows) = {
+    let (raw_fts_hits, raw_revoked_rows, superseded_by_map) = {
         let conn = cortex_pool.acquire()?;
         let fts = fts5_joined_search(
             &conn,
@@ -832,14 +473,33 @@ pub fn execute_hybrid_recall_for_paths(
         )?;
         let revoked =
             search_revoked_decisions_strict(&conn, req.namespace, req.query, effective_egress, 8)?;
-        (fts, revoked)
+        let rev_uids: Vec<String> = revoked.iter().map(|r| r.uid.clone()).collect();
+        let sup_map = resolve_superseded_by_map(&conn, req.namespace, &rev_uids)?;
+        (fts, revoked, sup_map)
     };
-    let fts_hits = filter_fts_hits_by_corpus_idf(
+    let vec_uid_set: HashSet<&str> = vec_hits.iter().map(|(n, _)| n.uid.as_str()).collect();
+    let fts_hits = filter_fts_hits_by_corpus_idf_and_semantics(
         &snap,
         req.namespace,
         effective_egress,
         req.query,
+        embedder.is_neural_e5(),
+        &query_vec,
+        &vec_uid_set,
         raw_fts_hits,
+    );
+    let has_active_paths = active_paths.iter().any(|p| !p.trim().is_empty());
+    let revoked_rows: Vec<NodeRecord> = filter_revoked_rows_by_semantics(
+        req.query,
+        embedder,
+        &query_vec,
+        raw_revoked_rows
+            .into_iter()
+            .filter(|r| {
+                !has_active_paths
+                    || node_matches_active_paths(&r.body, active_paths) != PathGlobMatch::Excluded
+            })
+            .collect(),
     );
 
     let mut node_lookup: HashMap<String, IndexedNode> = HashMap::new();
@@ -883,8 +543,12 @@ pub fn execute_hybrid_recall_for_paths(
         })
         .collect();
 
-    let lists: Vec<&[String]> = vec![&vec_ranked, &fts_ranked, &graph_ranked];
-    let fused = rrf_fuse_ranked_lists(&lists, RRF_K);
+    let weighted_lists: Vec<(&[String], f64)> = vec![
+        (&vec_ranked, 1.0),
+        (&fts_ranked, 1.0),
+        (&graph_ranked, GRAPH_RRF_WEIGHT),
+    ];
+    let fused = rrf_fuse_weighted_ranked_lists(&weighted_lists, RRF_K);
 
     let mut candidates = Vec::new();
     for (uid, score) in fused {
@@ -918,12 +582,34 @@ pub fn execute_hybrid_recall_for_paths(
         });
     }
 
-    let filtered = crate::path_globs::apply_path_globs_filter_and_boost(candidates, active_paths);
+    let mut filtered = crate::path_globs::apply_path_globs_filter_and_boost(candidates, active_paths);
+    // `DF-Q10`: When `active_paths` matches at least one path-scoped ADR, prioritize scoped matches
+    // ahead of unscoped ADRs so path-scoped governance always leads.
+    if has_active_paths
+        && filtered
+            .iter()
+            .any(|h| node_matches_active_paths(&h.body, active_paths) == PathGlobMatch::Matched)
+    {
+        filtered.sort_by(|a, b| {
+            let a_scoped =
+                node_matches_active_paths(&a.body, active_paths) == PathGlobMatch::Matched;
+            let b_scoped =
+                node_matches_active_paths(&b.body, active_paths) == PathGlobMatch::Matched;
+            b_scoped
+                .cmp(&a_scoped)
+                .then_with(|| b.rrf_score.total_cmp(&a.rrf_score))
+                .then_with(|| a.uid.cmp(&b.uid))
+        });
+    }
     let token_budget = req.token_budget.max(1);
     let mut used_tokens = 0usize;
     let mut active_hits = Vec::new();
     let total_candidates = filtered.len().min(top_k);
-    for (idx, mut hit) in filtered.into_iter().enumerate() {
+    // Uniform slot budgeting (eliminates `(2/3)^k` compounding decay across retrieval + XML envelope; `P0.1`).
+    let max_distilled_slots = (token_budget / 380).clamp(2, 5);
+    let planned_slots = total_candidates.clamp(1, max_distilled_slots);
+    let uniform_slot_tokens = (token_budget / planned_slots).max(120);
+    for mut hit in filtered {
         if active_hits.len() >= top_k {
             break;
         }
@@ -931,27 +617,30 @@ pub fn execute_hybrid_recall_for_paths(
             .saturating_add(crate::bpe_budget::estimate_bpe_tokens(&hit.title))
             .saturating_add(8);
         let cleaned_body = crate::bpe_budget::strip_node_metadata_headers(&hit.body);
+        let has_adr_sections = cleaned_body.lines().any(|l| {
+            let t = l.trim();
+            t.starts_with("## ") || t.starts_with("| ")
+        });
         let cleaned_body_tokens = crate::bpe_budget::estimate_bpe_tokens(&cleaned_body);
         let est_tokens = header_tokens.saturating_add(cleaned_body_tokens);
         let remaining_tokens = token_budget.saturating_sub(used_tokens);
 
-        // Under normal budgets (`>= 256` tokens), distill oversized multi-KB ADR bodies to a fair
-        // per-slot share so 2-3 distinct ADRs fit with normative decision prose instead of 1 huge
-        // ADR exhausting the budget or dropping the final candidate (`Wave 1 / DF-A`).
-        let remaining_slots = total_candidates.saturating_sub(idx).max(1);
         if token_budget >= 256 {
-            if !active_hits.is_empty() && remaining_tokens <= header_tokens.saturating_add(32) {
+            if !active_hits.is_empty() && remaining_tokens < header_tokens.saturating_add(48) {
                 break;
             }
-            let target_slots = remaining_slots.min(3);
-            let fair_slot_tokens = (remaining_tokens / target_slots).max(header_tokens + 48);
-            let fair_body_budget = fair_slot_tokens.saturating_sub(header_tokens).max(32);
-            if est_tokens <= fair_slot_tokens && used_tokens.saturating_add(est_tokens) <= token_budget {
+            if !has_adr_sections
+                && est_tokens <= uniform_slot_tokens
+                && used_tokens.saturating_add(est_tokens) <= token_budget
+            {
                 hit.body = cleaned_body;
                 used_tokens = used_tokens.saturating_add(est_tokens);
             } else {
-                let capped_body_budget = fair_body_budget
-                    .min(remaining_tokens.saturating_sub(header_tokens).max(1));
+                let target_slot_tokens = uniform_slot_tokens.max(header_tokens.saturating_add(64));
+                let capped_body_budget = target_slot_tokens
+                    .saturating_sub(header_tokens)
+                    .min(remaining_tokens.saturating_sub(header_tokens))
+                    .max(32);
                 hit.body = crate::bpe_budget::distill_decision_body_to_token_budget(
                     &hit.body,
                     capped_body_budget,
@@ -985,39 +674,32 @@ pub fn execute_hybrid_recall_for_paths(
 
     let revoked_decisions: Vec<RevokedDecisionHit> = revoked_rows
         .into_iter()
-        .map(|r: NodeRecord| RevokedDecisionHit {
-            uid: r.uid,
-            title: r.title,
-            body: r.body,
-            sensitivity: r.sensitivity,
-            valid_from: r.valid_from,
+        .map(|r: NodeRecord| {
+            let superseded_by = superseded_by_map.get(&r.uid).cloned();
+            RevokedDecisionHit {
+                uid: r.uid,
+                title: r.title,
+                body: r.body,
+                sensitivity: r.sensitivity,
+                valid_from: r.valid_from,
+                superseded_by,
+            }
         })
         .collect();
 
     let code_started = Instant::now();
+    // Confident neural-E5 chatter already returned early above (`DF-Q8b`: no duplicate head call).
     let code_symbols = match code_pool_opt {
         Some(cp) => {
-            let skip_chatter = embedder.is_neural_e5()
-                && should_skip_scip_for_chatter_with_head(
-                    embedder,
-                    &crate::ugate::DecisionHead::v2_calibrated_mlp(),
-                    req.query,
-                    &query_vec,
-                    active_paths,
-                );
-            if skip_chatter {
-                Vec::new()
-            } else {
-                let code_conn = cp.acquire()?;
-                search_code_symbols_for_paths(
-                    &code_conn,
-                    req.namespace,
-                    effective_egress,
-                    req.query,
-                    active_paths,
-                    8,
-                )?
-            }
+            let code_conn = cp.acquire()?;
+            search_code_symbols_for_paths(
+                &code_conn,
+                req.namespace,
+                effective_egress,
+                req.query,
+                active_paths,
+                8,
+            )?
         }
         None => Vec::new(),
     };
@@ -1042,6 +724,7 @@ pub fn execute_hybrid_recall_for_paths(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::rcu::ActiveSnapshot;
     use crate::db::{
         ApprovalAttestation, insert_node_attested, upsert_scip_relationship_for_namespace,
         upsert_scip_symbol_for_namespace,
@@ -1817,5 +1500,197 @@ mod tests {
             domain.active_hits.iter().any(|h| h.uid == "ADR-0013"),
             "genuine 2-word domain query `SCIP sensitivity` must recall ADR-0013"
         );
+    }
+
+    #[test]
+    fn p12_df_q11_meta_prompt_abstains_graph_downweighted_and_superseded_by_resolved() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let ns = "ws-p12";
+
+        {
+            let conn = cortex_pool.acquire().expect("conn");
+            // Seed 6 distinct ADRs containing common engineering verbs (`verify`, `update`, `plan`, `step`)
+            // in their bodies, plus 1 deprecated ADR superseded by ADR-0006.
+            let filler = " Architectural invariants govern deterministic schema integrity, cryptographic verification, and workspace boundary enforcement across storage layers and tool adapters.";
+            let adrs = [
+                ("ADR-0001", "Non-Destructive Upgrade Manifest", format!("path_globs: [\"crates/cortex-cli/src/upgrade/**\"]\n## Decision\n- Verify managed lockfile digests and update managed templates safely during upgrade step execution.{filler}{filler}")),
+                ("ADR-0002", "Scoped Access Grants", format!("path_globs: [\"crates/cortex-cli/src/grants/**\"]\n## Decision\n- Verify human TTY grant approvals and update grant tombstones before each access grant step.{filler}{filler}")),
+                ("ADR-0003", "Multi-Developer Governance", format!("path_globs: [\"crates/cortex-core/src/policy/**\"]\n## Decision\n- Verify policy lock controls and plan enforcement priority updates cleanly.{filler}{filler}")),
+                ("ADR-0004", "Maintainer RBAC Quorum", format!("path_globs: [\"crates/cortex-core/src/maintainers/**\"]\n## Decision\n- Verify maintainer SSH signatures and update quorum state.{filler}{filler}")),
+                ("ADR-0005", "Namespace Isolation Migration", format!("path_globs: [\"crates/cortex-core/src/db/**\"]\n## Decision\n- Verify composite UNIQUE(namespace, uid) keys on schema update.{filler}{filler}")),
+                ("ADR-0006", "Triple-Target Neural Runtime", format!("path_globs: [\"crates/cortex-core/src/tensor.rs\"]\n## Decision\n- Verify E5 embeddings and isolate FFI inside crates/cortex-sys.{filler}{filler}")),
+            ];
+            let att = ApprovalAttestation::TtyPin {
+                reviewer_id: "alice".to_string(),
+                pin_nonce_hash: "p12-test-seed".to_string(),
+            };
+            for (uid, title, body) in adrs {
+                let rec = insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: NodeType::Decision,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Public),
+                        model_id: Some(embedder.model_id().to_string()),
+                        valid_from: "2026-12-02T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-12-02T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .unwrap();
+                let vec = embedder.embed_passage(&rec.title, &rec.body);
+                rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &rec.updated_at)
+                    .unwrap();
+            }
+            let _old = insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "ADR-OLD-FFI".to_string(),
+                    namespace: ns.to_string(),
+                    node_type: NodeType::Decision,
+                    title: "Legacy Raw FFI Wrappers".to_string(),
+                    body: "Deprecated raw FFI bindings superseded by ADR-0006.".to_string(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Deprecated,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some(embedder.model_id().to_string()),
+                    valid_from: "2026-12-02T00:00:00Z".to_string(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-02T00:00:00Z".to_string(),
+                },
+                &att,
+            )
+            .unwrap();
+            crate::db::edges_ops::insert_edge_for_namespace(
+                &conn,
+                ns,
+                &crate::schema::NewEdge {
+                    edge_id: "edge-p12-sup-1".to_string(),
+                    src_uid: "ADR-0006".to_string(),
+                    dst_uid: "ADR-OLD-FFI".to_string(),
+                    relation: crate::schema::EdgeRelation::Supersedes,
+                    weight: 1.0,
+                    stage_status: StageStatus::Active,
+                    valid_from: "2026-12-02T00:00:00Z".to_string(),
+                    updated_at: "2026-12-02T00:00:00Z".to_string(),
+                },
+            )
+            .unwrap();
+        }
+
+        // 1. DF-Q11: 15-word meta-planning prompt must abstain (0 active ADRs) instead of matching
+        //    generic verbs `verify`/`update`/`step`/`plan`!
+        let meta = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "step by step make adversarial plan for each Priority and verify it. also keep update if you catch new dogfoods.",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 1200,
+                now_iso_opt: None,
+            },
+        )
+        .unwrap();
+        assert!(
+            meta.active_hits.is_empty(),
+            "DF-Q11: meta-planning prompt must abstain, got {:?}",
+            meta.active_hits.iter().map(|h| &h.uid).collect::<Vec<_>>()
+        );
+
+        // 2. SUPERSEDES edge populates `superseded_by = Some("ADR-0006")` on revoked hit!
+        let rev = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "Legacy Raw FFI Wrappers",
+                namespace: ns,
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 1200,
+                now_iso_opt: None,
+            },
+        )
+        .unwrap();
+        let old_hit = rev
+            .revoked_decisions
+            .iter()
+            .find(|r| r.uid == "ADR-OLD-FFI")
+            .expect("revoked FFI ADR must recall");
+        assert_eq!(old_hit.superseded_by.as_deref(), Some("ADR-0006"));
+
+        // 3. Neural secondary cosine floor (0.785) blocks low-similarity FTS-only hits,
+        //    while explicit UID queries (`ADR-0001`) bypass the floor cleanly.
+        let snap = rcu.load_snapshot();
+        let conn = cortex_pool.acquire().unwrap();
+        let raw_fts = fts5_joined_search(
+            &conn,
+            ns,
+            "verify managed lockfile digests and templates",
+            "cloud_llm",
+            8,
+        )
+        .unwrap();
+        assert!(!raw_fts.is_empty());
+        let zero_vec = vec![0.0f32; snap.dim];
+        let empty_vec_uids = HashSet::new();
+        let blocked = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "verify managed lockfile digests and templates",
+            true,
+            &zero_vec,
+            &empty_vec_uids,
+            raw_fts.clone(),
+        );
+        assert!(
+            blocked.is_empty(),
+            "neural secondary cosine floor (0.785) must drop FTS-only hit with 0.0 cosine"
+        );
+        let uid_bypass = filter_fts_hits_by_corpus_idf_and_semantics(
+            &snap,
+            ns,
+            "cloud_llm",
+            "check ADR-0001 managed lockfile",
+            true,
+            &zero_vec,
+            &empty_vec_uids,
+            raw_fts,
+        );
+        assert!(
+            uid_bypass.iter().any(|h| h.node.uid == "ADR-0001"),
+            "explicit UID citation must bypass neural secondary cosine floor"
+        );
+
+        // 4. Weighted RRF down-weights 2-hop graph neighbors (`0.35x`) below rank-1 direct hits.
+        let direct = vec!["ADR-DIRECT".to_string()];
+        let graph = vec!["ADR-GRAPH".to_string()];
+        let fused = rrf_fuse_weighted_ranked_lists(
+            &[(&direct, 1.0), (&graph, GRAPH_RRF_WEIGHT)],
+            RRF_K,
+        );
+        assert_eq!(fused[0].0, "ADR-DIRECT");
+        assert!(fused[0].1 > fused[1].1 * 2.5);
     }
 }

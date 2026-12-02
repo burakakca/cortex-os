@@ -17,9 +17,7 @@ use crate::harnesses::harness_runtime_paths::is_verified_antigravity_scratch_scr
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::harnesses::patch_shell_scan::{
     ScanIntent, collect_file_targets_and_contents_with_cmds, contains_inline_suppression_comment,
-    detect_delegation_prompt_governance_bypass, is_safe_hidden_search_extension_glob,
-    is_secret_targeted_glob_pattern, scan_host_inline_script_governance, scan_workflow_script_git,
-    scan_workflow_script_paths,
+    scan_host_inline_script_governance, scan_workflow_script_git, scan_workflow_script_paths,
 };
 use crate::harnesses::path_namei::{
     normalize_lexical_abs, resolve_kernel_abs_preserving_tail,
@@ -41,28 +39,9 @@ use std::path::{Component, Path};
 
 /// Maximum readable size (`256 KiB`) for `run_workflow(ScriptPath=...)` content inspection (`ADR-0014` §1).
 const MAX_WORKFLOW_SCRIPT_BYTES: u64 = 256 * 1024;
-const MAX_PROMPT_WALK_DEPTH: usize = 6;
 
-pub(crate) fn is_delegation_or_schedule_tool_name(tool_name: &str) -> bool {
-    matches!(
-        tool_name.trim().to_ascii_lowercase().as_str(),
-        "invoke_subagent" | "define_subagent" | "send_message" | "schedule" | "swarm"
-    )
-}
-
-pub(crate) fn is_read_only_search_tool_name(tool_name: &str) -> bool {
-    matches!(
-        tool_name.trim().to_ascii_lowercase().as_str(),
-        "grep_search" | "find_by_name" | "grep" | "glob" | "find"
-    )
-}
-
-fn is_filename_pattern_search_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name.trim().to_ascii_lowercase().as_str(),
-        "find_by_name" | "glob" | "find"
-    )
-}
+pub(crate) use crate::harnesses::guard_delegation::evaluate_delegation_or_schedule_tool;
+pub(crate) use crate::harnesses::guard_search_sweep::evaluate_read_only_search_sweep;
 
 fn get_str_ci<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Option<&'a str> {
     for &k in keys {
@@ -73,7 +52,7 @@ fn get_str_ci<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Opt
     None
 }
 
-fn deny_suppression() -> PreToolUseDecision {
+pub(crate) fn deny_suppression() -> PreToolUseDecision {
     PreToolUseDecision::deny_with_diag(
         "guard.suppression.inline-comment",
         None,
@@ -83,79 +62,6 @@ fn deny_suppression() -> PreToolUseDecision {
             "ignore comments are forbidden without human approval. Do NOT attempt workarounds; fix the underlying code defect or ask the human user for review."
         ),
     )
-}
-
-/// `ADR-0014` §1: Evaluate `invoke_subagent`, `define_subagent`, `send_message`, `schedule`, and
-/// `swarm` strictly as delegation/prompt-text tools (never as `FsWrite` file-mutation tools against
-/// protected paths merely mentioned in prose), blocking forbidden mutating governance CLI commands
-/// and inline suppression directives.
-pub(crate) fn evaluate_delegation_or_schedule_tool(
-    tool_name: &str,
-    args: &Value,
-) -> Option<PreToolUseDecision> {
-    if !is_delegation_or_schedule_tool_name(tool_name) {
-        return None;
-    }
-
-    fn collect_prompt_strings<'a>(val: &'a Value, depth: usize, out: &mut Vec<&'a str>) {
-        if depth > MAX_PROMPT_WALK_DEPTH {
-            return;
-        }
-        match val {
-            Value::Object(map) => {
-                for (k, v) in map {
-                    let is_prompt_key = matches!(
-                        k.as_str(),
-                        "Prompt"
-                            | "prompt"
-                            | "SystemPrompt"
-                            | "systemPrompt"
-                            | "system_prompt"
-                            | "Message"
-                            | "message"
-                            | "brief"
-                            | "Brief"
-                            | "tasks"
-                    );
-                    if is_prompt_key {
-                        if let Some(s) = v.as_str() {
-                            out.push(s);
-                        } else if let Some(arr) = v.as_array() {
-                            for item in arr {
-                                if let Some(s) = item.as_str() {
-                                    out.push(s);
-                                }
-                            }
-                        }
-                    } else if v.is_object() || v.is_array() {
-                        collect_prompt_strings(v, depth + 1, out);
-                    }
-                }
-            }
-            Value::Array(arr) => {
-                for item in arr {
-                    collect_prompt_strings(item, depth + 1, out);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut texts = Vec::new();
-    collect_prompt_strings(args, 0, &mut texts);
-    for text in texts {
-        if contains_inline_suppression_comment(text) {
-            return Some(deny_suppression());
-        }
-        if let Some(gov) = detect_delegation_prompt_governance_bypass(text) {
-            return Some(PreToolUseDecision::deny_with_diag(
-                gov.rule_id,
-                gov.matched_token,
-                with_rule_prefix(gov.rule_id, &gov.reason),
-            ));
-        }
-    }
-    Some(PreToolUseDecision::allow())
 }
 
 /// `ADR-0014` §1: Evaluate `manage_task` (`list`/`status`/`kill` allowed cleanly; `send_input`
@@ -731,135 +637,4 @@ pub(crate) fn evaluate_run_workflow_tool(
     } else {
         None
     }
-}
-
-/// `ADR-0014` §2: Zero-I/O fail-closed defense against hidden directory secret sweeps and
-/// explicit/obfuscated secret-targeted search globs (`guard.search.secret-sweep`).
-pub(crate) fn evaluate_read_only_search_sweep(
-    tool_name: &str,
-    args: &Value,
-    ctx: &PathContext<'_>,
-) -> Option<PreToolUseDecision> {
-    if !is_read_only_search_tool_name(tool_name) {
-        return None;
-    }
-    let map = args.as_object()?;
-    let include_hidden = ["IncludeHidden", "include_hidden", "includeHidden", "hidden"]
-        .iter()
-        .any(|k| map.get(*k) == Some(&Value::Bool(true)));
-
-    fn collect_glob_strings<'a>(v: &'a Value, out: &mut Vec<&'a str>) {
-        if let Some(s) = v.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-            out.push(s);
-        } else if let Some(arr) = v.as_array() {
-            for item in arr {
-                if let Some(s) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) {
-                    out.push(s);
-                }
-            }
-        }
-    }
-
-    let mut file_globs: Vec<&str> = Vec::new();
-    for k in [
-        "Includes",
-        "includes",
-        "Include",
-        "include",
-        "glob",
-        "Glob",
-        "file_glob",
-        "fileGlob",
-        "extensions",
-        "Extensions",
-    ] {
-        if let Some(v) = map.get(k) {
-            collect_glob_strings(v, &mut file_globs);
-        }
-    }
-    // Distinguish filename-pattern tools (`find_by_name`, `glob`, `find`) from content-regex
-    // `pattern`/`Query` on `grep`/`grep_search` (`ADR-0014` §2).
-    if is_filename_pattern_search_tool(tool_name) {
-        for k in ["Pattern", "pattern", "Name", "name", "FilePattern", "file_pattern"] {
-            if let Some(v) = map.get(k) {
-                collect_glob_strings(v, &mut file_globs);
-            }
-        }
-    }
-
-    // 1. Always reject explicit or obfuscated globs targeting Tier-2B secret filenames.
-    for g in &file_globs {
-        if is_secret_targeted_glob_pattern(g) {
-            let shown = truncate_token(g);
-            return Some(PreToolUseDecision::deny_with_diag(
-                "guard.search.secret-sweep",
-                Some((*g).to_string()),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule=guard.search.secret-sweep] TIER2_SENSITIVE_BREAK_GLASS: read-only search tool '{tool_name}' pattern '{shown}' targets protected Tier-2B secret files. Do NOT attempt search-based secret sweeps; ask the human user or request a single-file break-glass grant via `cortex_request_access`."
-                ),
-            ));
-        }
-    }
-
-    // 2. When `IncludeHidden == true`, fail closed with ZERO `read_dir` walks unless searching a
-    //    single verified non-secret regular file OR strictly restricting `Includes` to explicit
-    //    non-secret source/doc extensions (excluding `*.yml`, `*.yaml`, `*.json`, `*.toml`, etc.).
-    if include_hidden {
-        let mut search_paths: Vec<&str> = Vec::new();
-        for k in [
-            "SearchPath",
-            "search_path",
-            "searchPath",
-            "SearchDirectory",
-            "search_directory",
-            "searchDirectory",
-            "path",
-            "Path",
-            "dir",
-            "directory",
-            "root",
-        ] {
-            if let Some(s) = map.get(k).and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty()) {
-                search_paths.push(s);
-            }
-        }
-
-        let single_verified_non_secret_file = search_paths.len() == 1 && {
-            let target = search_paths[0];
-            if is_secret_or_external_path_ctx(target, ctx) {
-                false
-            } else {
-                let p = Path::new(cortex_core::grants::strip_file_uri_prefix(target));
-                let abs = if p.is_absolute() {
-                    p.to_path_buf()
-                } else {
-                    ctx.ws_root.join(p)
-                };
-                fs::symlink_metadata(&abs)
-                    .is_ok_and(|m| !m.file_type().is_symlink() && m.is_file())
-            }
-        };
-
-        let all_safe_extensions = !file_globs.is_empty()
-            && file_globs
-                .iter()
-                .all(|g| is_safe_hidden_search_extension_glob(g));
-
-        if !single_verified_non_secret_file && !all_safe_extensions {
-            let shown = search_paths
-                .first()
-                .copied()
-                .map(truncate_token)
-                .unwrap_or_else(|| ".".to_string());
-            return Some(PreToolUseDecision::deny_with_diag(
-                "guard.search.secret-sweep",
-                Some(shown.clone()),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule=guard.search.secret-sweep] TIER2_SENSITIVE_BREAK_GLASS: hidden-file directory sweep via '{tool_name}' on '{shown}' (IncludeHidden=true) is blocked without explicit non-secret source/doc extension filters (e.g. `*.rs`, `*.ts`, `*.md`). Do NOT attempt hidden directory secret sweeps."
-                ),
-            ));
-        }
-    }
-
-    None
 }

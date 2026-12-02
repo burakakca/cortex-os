@@ -124,6 +124,9 @@ pub struct AgentAbTaskOutcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AgentAbBenchmarkSummary {
     pub corpus_id: String,
+    /// Explicitly labels this deterministic Rust suite as `"deterministic_pipeline_contract"`
+    /// (distinct from live blind LLM-in-the-loop agent execution).
+    pub evaluation_mode: String,
     pub total_tasks: usize,
     pub arm_on_passed_count: usize,
     pub arm_off_passed_count: usize,
@@ -191,6 +194,7 @@ fn build_envelope_from_recall(
                 title: r.title.clone(),
                 body: r.body.clone(),
                 sensitivity: r.sensitivity.as_str().to_string(),
+                superseded_by: r.superseded_by.clone(),
             }
         })
         .collect();
@@ -422,12 +426,14 @@ pub fn run_agent_ab_eval(
                         .iter()
                         .any(|s| task.forbidden_symbols.contains(&s.display_name));
                     let no_path_globs_leak = !report.xml.contains("path_globs:");
+                    let no_truncation = report.active_truncated_count == 0;
                     let ok = req_uids_ok
                         && req_rev_ok
                         && no_forb_uid
                         && syms_ok
                         && no_forb_sym
-                        && no_path_globs_leak;
+                        && no_path_globs_leak
+                        && no_truncation;
                     if ok {
                         adr_tasks_on_ok += 1;
                     }
@@ -437,14 +443,15 @@ pub fn run_agent_ab_eval(
                         false,
                         on_toks,
                         format!(
-                            "uids={:?}, revoked={:?}, syms={:?}, path_globs_leak={}",
+                            "uids={:?}, revoked={:?}, syms={:?}, path_globs_leak={}, truncated={}",
                             report.rendered_active_uids,
                             report.rendered_revoked_uids,
                             rec.code_symbols
                                 .iter()
                                 .map(|s| s.display_name.as_str())
                                 .collect::<Vec<_>>(),
-                            !no_path_globs_leak
+                            !no_path_globs_leak,
+                            report.active_truncated_count
                         ),
                     )
                 }
@@ -701,6 +708,7 @@ pub fn run_agent_ab_eval(
 
     let summary = AgentAbBenchmarkSummary {
         corpus_id: corpus.corpus_id,
+        evaluation_mode: "deterministic_pipeline_contract".to_string(),
         total_tasks,
         arm_on_passed_count,
         arm_off_passed_count,
@@ -740,8 +748,9 @@ mod tests {
             "Layer 6 failures: {failures:?}; tasks: {:?}",
             summary.tasks
         );
-        assert_eq!(summary.total_tasks, 12);
-        assert_eq!(summary.arm_on_passed_count, 12);
+        assert_eq!(summary.evaluation_mode, "deterministic_pipeline_contract");
+        assert_eq!(summary.total_tasks, 13);
+        assert_eq!(summary.arm_on_passed_count, 13);
         assert!(summary.net_ab_lift >= 0.80);
         assert_eq!(summary.ood_noise_rate_on, 0.0);
         assert!(summary.dedup_token_savings_ratio >= 0.60);

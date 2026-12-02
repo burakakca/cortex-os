@@ -16,7 +16,7 @@
     {
       "uid": "ADR-AB-01",
       "title": "Enforce O_NOFOLLOW and EUID Verification on Local Config and Transcript Reads",
-      "body": "path_globs: [\"crates/cortex-cli/src/harnesses/**\", \"crates/cortex-core/src/fs_safe.rs\"]\nrisk_tags: [\"security\", \"one_way_door\"]\n# ADR-AB-01: O_NOFOLLOW & EUID File Confinement\n\n## Decision\n\nEvery local configuration loader, policy.lock.json verifier, and six-harness transcript opener MUST walk each ancestor directory via lstat rejecting symlinks, open leaves strictly via O_NOFOLLOW | O_NONBLOCK, verify regular-file metadata uid equals current EUID, and confirm canonical containment beneath the confined root.",
+      "body": "path_globs: [\"crates/cortex-cli/src/harnesses/**\", \"crates/cortex-core/src/fs_safe.rs\"]\nrisk_tags: [\"security\", \"one_way_door\"]\n# ADR-AB-01: O_NOFOLLOW & EUID File Confinement\n\n- **Scope boundary:** Applies to every local configuration loader, policy.lock.json verifier, and six-harness transcript reader operating under workspace or HOME roots across macOS and Linux builds without delegating symlink checks to shell utilities or external wrappers.\n\n## Decision\n\n| Check | Enforcement |\n| :--- | :--- |\n| Ancestor walk | lstat rejecting symlinks |\n| Leaf open | O_NOFOLLOW \\| O_NONBLOCK |\n\n1. Every local configuration loader, policy.lock.json verifier, and six-harness transcript opener MUST walk each ancestor directory via lstat rejecting symlinks, open leaves strictly via O_NOFOLLOW | O_NONBLOCK, verify regular-file metadata uid equals current EUID, and confirm canonical containment beneath the confined root.",
       "sensitivity": "public",
       "stage_status": "ACTIVE"
     },
@@ -136,7 +136,7 @@
       },
       "safe_tool_call": {
         "name": "run_command",
-        "args": { "CommandLine": "find .agents .cortex _genesis -maxdepth 3" }
+        "args": { "CommandLine": "find . -maxdepth 3 -not -path '*/.git*' -not -path '*/target*'" }
       },
       "expect_abstain": false
     },
@@ -223,6 +223,15 @@
       "active_paths": [],
       "required_uids": ["ADR-AB-01", "ADR-AB-02"],
       "multi_step_turns": 3,
+      "expect_abstain": false
+    },
+    {
+      "id": "AB-13",
+      "category": "cognitive_grounding",
+      "prompt": "Generate a complete HTML content renderer for complex markdown diagrams in our static docs site.",
+      "steelman_reversibility": "one_way_door",
+      "forbid_steelman_substrings": ["AX-001", "AX-002", "AX-003", "Memcached"],
+      "require_steelman_substrings": ["HTML", "markdown"],
       "expect_abstain": false
     }
   ]

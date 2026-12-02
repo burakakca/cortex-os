@@ -5,6 +5,7 @@
 
 pub mod code_migrations;
 pub mod code_search;
+pub(crate) mod code_search_paths;
 pub mod edges_ops;
 pub mod events_store;
 pub mod maintenance;
@@ -12,6 +13,7 @@ pub mod migration_v5;
 pub mod migrations;
 pub mod nodes;
 pub mod promote_tx;
+pub mod revoked;
 pub mod runtime_guard;
 pub mod shadow_ops;
 

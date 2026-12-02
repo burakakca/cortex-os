@@ -268,7 +268,7 @@ pub struct CodeContextSymbolHit {
     pub outgoing_relations: Vec<String>,
 }
 
-const SELECT_OUTGOING_RELS_SQL: &str =
+pub(super) const SELECT_OUTGOING_RELS_SQL: &str =
     "SELECT r.rel_kind, r.dst_file_path, r.dst_symbol
      FROM scip_relationships r
      LEFT JOIN scip_symbols dst
@@ -326,7 +326,7 @@ fn build_combined_fts5_query(tokens: &[String], allow_prefix: bool) -> Option<St
     }
 }
 
-fn collect_outgoing_rels(
+pub(super) fn collect_outgoing_rels(
     rel_stmt: &mut rusqlite::Statement<'_>,
     namespace: &str,
     file_path: &str,
@@ -393,6 +393,14 @@ fn append_symbol_rows(
     for (file_path, symbol, kind, display_name, doc_summary) in rows {
         if hits.len() >= ctx.limit {
             break;
+        }
+        // `DF-Q5a`: never emit synthetic `crate` import placeholders or empty display names;
+        // allow `Reference` rows only when an explicit code identifier was queried.
+        if display_name.trim().is_empty()
+            || display_name.eq_ignore_ascii_case("crate")
+            || (kind.eq_ignore_ascii_case("Reference") && ctx.spec.primary_code_tokens.is_empty())
+        {
+            continue;
         }
         if !ctx.spec.candidate_passes_with_ubiquitous(
             &file_path,
@@ -496,35 +504,13 @@ fn run_like_code_query(
     Ok(())
 }
 
-fn normalize_rel_path(path: &str) -> String {
-    let mut s = path.trim().replace('\\', "/");
-    while let Some(rest) = s.strip_prefix("./") {
-        s = rest.to_string();
-    }
-    s.trim_start_matches('/').to_string()
-}
-
-fn active_path_boost_rank(hit_path: &str, active_paths: &[String]) -> u8 {
-    let norm_hit = normalize_rel_path(hit_path);
-    let hit_dir = norm_hit.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-    let mut best = 2u8;
-    for ap in active_paths {
-        if ap.is_empty() {
-            continue;
-        }
-        if norm_hit == *ap || norm_hit.ends_with(&format!("/{ap}")) || ap.ends_with(&format!("/{norm_hit}")) {
-            return 0;
-        }
-        let ap_dir = ap.rsplit_once('/').map(|(d, _)| d).unwrap_or("");
-        if !hit_dir.is_empty() && !ap_dir.is_empty() && (hit_dir == ap_dir || hit_dir.starts_with(&format!("{ap_dir}/")) || ap_dir.starts_with(&format!("{hit_dir}/"))) {
-            best = best.min(1);
-        }
-    }
-    best
-}
+pub use super::code_search_paths::lookup_scip_symbol_exact_or_query;
+use super::code_search_paths::{
+    active_path_boost_rank, normalize_rel_path, query_symbols_for_active_paths,
+};
 
 /// Fast (`<= 15 ms` sub-budget) namespace-, egress-, and `active_paths`-aware SCIP symbol +
-/// workspace-first 1-hop relationship lookup on `cortex_code.sqlite` (`#11`, `Track 3`).
+/// workspace-first 1-hop relationship lookup on `cortex_code.sqlite` (`#11`, `Track 3`, `P1.1`).
 pub fn search_code_symbols_for_paths(
     conn: &Connection,
     namespace: &str,
@@ -543,7 +529,7 @@ pub fn search_code_symbols_for_paths(
         .filter(|p| !p.is_empty())
         .collect();
     let spec = crate::scip_prune::analyze_code_search_query(raw_query, &norm_active);
-    if spec.tokens.is_empty() {
+    if spec.tokens.is_empty() && norm_active.is_empty() {
         return Ok(Vec::new());
     }
 
@@ -593,9 +579,27 @@ pub fn search_code_symbols_for_paths(
     )?;
 
     let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
+
+    // `DF-Q5b`: directly surface top-level definitions from `active_paths` first (egress-isolated).
+    if !norm_active.is_empty() {
+        let active_cap = (limit / 2).clamp(1, 3).min(limit);
+        query_symbols_for_active_paths(
+            conn,
+            namespace,
+            effective_egress,
+            &norm_active,
+            spec.allow_test_symbols,
+            &mut rel_stmt,
+            &mut seen,
+            &mut hits,
+            active_cap,
+        )?;
+    }
+
+    let pre_fts_hits = hits.len();
     let mut matched_primary_code_identifier = false;
 
-    if has_fts {
+    if has_fts && !spec.tokens.is_empty() {
         let mut fts_primary_stmt = conn.prepare(
             "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
              FROM scip_symbols_fts f
@@ -605,6 +609,7 @@ pub fn search_code_symbols_for_paths(
                AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
                AND s.kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
                AND s.symbol NOT LIKE 'local %'
+               AND lower(s.display_name) != 'crate'
              ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
              LIMIT ?4",
         )?;
@@ -621,12 +626,12 @@ pub fn search_code_symbols_for_paths(
                 &mut seen,
                 &mut hits,
             )?;
-            if !hits.is_empty() {
+            if hits.len() > pre_fts_hits {
                 matched_primary_code_identifier = true;
             }
         }
 
-        if hits.is_empty()
+        if hits.len() == pre_fts_hits
             && let Some(fts_expr) = build_combined_fts5_query(&fts_tokens, spec.allow_prefix)
         {
             run_fts_code_query(
@@ -638,7 +643,8 @@ pub fn search_code_symbols_for_paths(
                 &mut hits,
             )?;
 
-            if hits.is_empty() {
+            // Secondary definition fallback keeps `Reference` excluded (`DF-Q5a`).
+            if hits.len() == pre_fts_hits {
                 let mut fts_defs_stmt = conn.prepare(
                     "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
                      FROM scip_symbols_fts f
@@ -648,6 +654,7 @@ pub fn search_code_symbols_for_paths(
                        AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
                        AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
                        AND s.symbol NOT LIKE 'local %'
+                       AND lower(s.display_name) != 'crate'
                      ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                      LIMIT ?4",
                 )?;
@@ -661,8 +668,9 @@ pub fn search_code_symbols_for_paths(
                 )?;
             }
 
-            if hits.is_empty() {
-                let mut fts_all_stmt = conn.prepare(
+            // Explicit-identifier-only `Reference` fallback (never on prose, never `crate`; `DF-Q5a`).
+            if hits.len() == pre_fts_hits && !spec.primary_code_tokens.is_empty() {
+                let mut fts_refs_stmt = conn.prepare(
                     "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
                      FROM scip_symbols_fts f
                      JOIN scip_symbols s ON s.rowid = f.rowid
@@ -671,11 +679,12 @@ pub fn search_code_symbols_for_paths(
                        AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
                        AND s.kind NOT IN ('Local', 'Parameter')
                        AND s.symbol NOT LIKE 'local %'
+                       AND lower(s.display_name) != 'crate'
                      ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                      LIMIT ?4",
                 )?;
                 run_fts_code_query(
-                    &mut fts_all_stmt,
+                    &mut fts_refs_stmt,
                     &mut rel_stmt,
                     &fts_expr,
                     &ctx,
@@ -686,7 +695,11 @@ pub fn search_code_symbols_for_paths(
         }
     }
 
-    if !matched_primary_code_identifier && hits.len() < fetch_limit && (spec.allow_prefix || !has_fts) {
+    if !matched_primary_code_identifier
+        && hits.len() < fetch_limit
+        && !spec.tokens.is_empty()
+        && (spec.allow_prefix || !has_fts)
+    {
         let like_tokens: Vec<String> = if has_fts {
             fts_tokens
                 .iter()
@@ -716,13 +729,14 @@ pub fn search_code_symbols_for_paths(
                    AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
                    AND kind NOT IN ('Reference', 'Field', 'Parameter', 'Local', 'Variable')
                    AND symbol NOT LIKE 'local %'
+                   AND lower(display_name) != 'crate'
                    AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                  ORDER BY rowid ASC
                  LIMIT ?4",
             )?;
             run_like_code_query(&mut sym_primary_stmt, &mut rel_stmt, &like_tokens, &ctx, &mut seen, &mut hits)?;
 
-            if hits.is_empty() {
+            if hits.len() == pre_fts_hits {
                 let mut sym_defs_stmt = conn.prepare(
                     "SELECT file_path, symbol, kind, display_name, doc_summary
                      FROM scip_symbols
@@ -730,26 +744,12 @@ pub fn search_code_symbols_for_paths(
                        AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
                        AND kind NOT IN ('Reference', 'Local', 'Parameter')
                        AND symbol NOT LIKE 'local %'
+                       AND lower(display_name) != 'crate'
                        AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                      ORDER BY rowid ASC
                      LIMIT ?4",
                 )?;
                 run_like_code_query(&mut sym_defs_stmt, &mut rel_stmt, &like_tokens, &ctx, &mut seen, &mut hits)?;
-            }
-
-            if hits.is_empty() {
-                let mut sym_all_stmt = conn.prepare(
-                    "SELECT file_path, symbol, kind, display_name, doc_summary
-                     FROM scip_symbols
-                     WHERE namespace = ?1
-                       AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-                       AND kind NOT IN ('Local', 'Parameter')
-                       AND symbol NOT LIKE 'local %'
-                       AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
-                     ORDER BY rowid ASC
-                     LIMIT ?4",
-                )?;
-                run_like_code_query(&mut sym_all_stmt, &mut rel_stmt, &like_tokens, &ctx, &mut seen, &mut hits)?;
             }
         }
     }
@@ -771,85 +771,6 @@ pub fn search_code_symbols(
     limit: usize,
 ) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
     search_code_symbols_for_paths(conn, namespace, egress_mode, raw_query, &[], limit)
-}
-
-/// Look up an exact SCIP symbol (`symbol` or `display_name`) within `namespace` + `egress_mode`
-/// if provided, supplemented up to `limit` by token search on `concept` (`cortex_socratic_explain`,
-/// `AC-03.3`, `#11`).
-pub fn lookup_scip_symbol_exact_or_query(
-    conn: &Connection,
-    namespace: &str,
-    egress_mode: &str,
-    scip_symbol_opt: Option<&str>,
-    concept: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<CodeContextSymbolHit>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let effective_egress = normalize_retrieval_egress(egress_mode);
-    let mut hits = Vec::new();
-    let mut seen = HashSet::new();
-
-    if let Some(exact_sym) = scip_symbol_opt.map(str::trim).filter(|s| !s.is_empty()) {
-        let mut exact_stmt = conn.prepare(
-            "SELECT file_path, symbol, kind, display_name, doc_summary
-             FROM scip_symbols
-             WHERE namespace = ?1
-               AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-               AND (symbol = ?3 OR display_name = ?3)
-             LIMIT ?4",
-        )?;
-        let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
-        let rows = exact_stmt.query_map(
-            params![namespace, effective_egress, exact_sym, limit as i64],
-            |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, String>(3)?,
-                    r.get::<_, Option<String>>(4)?,
-                ))
-            },
-        )?;
-        for row in rows {
-            let (file_path, symbol, kind, display_name, doc_summary) = row?;
-            if !seen.insert((file_path.clone(), symbol.clone())) {
-                continue;
-            }
-            let rels = collect_outgoing_rels(
-                &mut rel_stmt,
-                namespace,
-                &file_path,
-                &symbol,
-                effective_egress,
-            )?;
-            hits.push(CodeContextSymbolHit {
-                file_path,
-                symbol,
-                kind,
-                display_name,
-                doc_summary,
-                outgoing_relations: rels,
-            });
-        }
-    }
-
-    if hits.len() < limit {
-        let extra =
-            search_code_symbols(conn, namespace, effective_egress, concept, limit - hits.len())?;
-        for item in extra {
-            if seen.insert((item.file_path.clone(), item.symbol.clone())) {
-                hits.push(item);
-                if hits.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(hits)
 }
 
 #[cfg(test)]
@@ -1191,5 +1112,100 @@ mod tests {
         )
         .expect("meta search");
         assert!(meta_hits.is_empty(), "unrelated meta-prompt should return 0 SCIP hits, got {meta_hits:?}");
+    }
+
+    #[test]
+    fn p11_df_q5_excludes_reference_crate_and_surfaces_active_paths_with_egress_guard() {
+        let pool = SqlitePool::open_code_in_memory(1).expect("open code db");
+        let conn = pool.acquire().expect("conn");
+        ensure_scip_symbols_fts(&conn).expect("fts");
+        let ns = "ws:p11-dfq5";
+
+        // 1. Reference / `crate` noise row (must NEVER be returned even when fallback triggers)
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            ns,
+            Sensitivity::Public,
+            &ScipSymbol {
+                file_path: "crates/cortex-cli/src/lib.rs".to_string(),
+                symbol: "rust-analyzer cargo serde 1.0.0 lib/".to_string(),
+                kind: "Reference".to_string(),
+                display_name: "crate".to_string(),
+                doc_summary: None,
+            },
+        )
+        .unwrap();
+        // 2. Active-file shareable definition + local_only definition
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            ns,
+            Sensitivity::Shareable,
+            &ScipSymbol {
+                file_path: "crates/cortex-cli/src/xml_envelope.rs".to_string(),
+                symbol: "rust-analyzer cargo cortex-cli 3.12.0 xml_envelope/render_cortex_context_xml_with_report().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "render_cortex_context_xml_with_report".to_string(),
+                doc_summary: Some("Renders bounded XML context".to_string()),
+            },
+        )
+        .unwrap();
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            ns,
+            Sensitivity::LocalOnly,
+            &ScipSymbol {
+                file_path: "crates/cortex-cli/src/xml_envelope.rs".to_string(),
+                symbol: "rust-analyzer cargo cortex-cli 3.12.0 xml_envelope/secret_local_only_helper().".to_string(),
+                kind: "Function".to_string(),
+                display_name: "secret_local_only_helper".to_string(),
+                doc_summary: None,
+            },
+        )
+        .unwrap();
+        // 3. Another file matching primary token `PreInvocation`
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            ns,
+            Sensitivity::Public,
+            &ScipSymbol {
+                file_path: "crates/cortex-cli/src/cli/args_hooks.rs".to_string(),
+                symbol: "rust-analyzer cargo cortex-cli 3.12.0 cli/args_hooks/HookAgyEvent#PreInvocation.".to_string(),
+                kind: "EnumMember".to_string(),
+                display_name: "PreInvocation".to_string(),
+                doc_summary: None,
+            },
+        )
+        .unwrap();
+
+        // DF-Q5a: Reference/`crate` must never return
+        let ref_hits = search_code_symbols(&conn, ns, "cloud_llm", "serde crate", 8).unwrap();
+        assert!(
+            ref_hits.iter().all(|h| h.kind != "Reference" && h.display_name != "crate"),
+            "DF-Q5a: Reference/crate rows must never return: {ref_hits:?}"
+        );
+
+        // DF-Q5b: active_paths surfaces xml_envelope.rs definitions even when PreInvocation matches elsewhere,
+        // while strictly blocking `local_only` under `cloud_llm`!
+        let active_hits = search_code_symbols_for_paths(
+            &conn,
+            ns,
+            "cloud_llm",
+            "How does PreInvocation format decisions?",
+            &["crates/cortex-cli/src/xml_envelope.rs".to_string()],
+            8,
+        )
+        .unwrap();
+        assert!(
+            active_hits
+                .iter()
+                .any(|h| h.display_name == "render_cortex_context_xml_with_report"),
+            "DF-Q5b: active_paths must surface definitions from xml_envelope.rs: {active_hits:?}"
+        );
+        assert!(
+            active_hits
+                .iter()
+                .all(|h| h.display_name != "secret_local_only_helper"),
+            "DF-Q5b: local_only symbol in active_paths MUST NOT leak under cloud_llm: {active_hits:?}"
+        );
     }
 }
