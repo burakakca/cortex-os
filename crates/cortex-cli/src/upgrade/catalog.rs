@@ -1,5 +1,5 @@
 //! Canonical managed template catalog sourced directly from existing Cortex SSOT constants and
-//! harness renderers, plus embedded historical (`3.5.0`..`3.11.2`) template hashes and
+//! harness renderers, plus embedded historical (`3.5.0`..`3.13.0+`) template hashes and
 //! explicit user-data boundary classification (`ADR-0001`).
 
 #![forbid(unsafe_code)]
@@ -29,7 +29,9 @@ pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
     HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
-    HISTORICAL_V3112_HASHES, HISTORICAL_V312_HASHES,
+    HISTORICAL_V3112_HASHES, HISTORICAL_V312_HASHES, HISTORICAL_V313_HASHES,
+    HistoricalVersionEntries, HistoricalVersionTable, historical_hashes_for_version,
+    historical_version_tables,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -123,28 +125,13 @@ fn render_v350_gemini_settings_json() -> String {
     s
 }
 
-const HISTORICAL_VERSION_TABLES: &[(&str, &[(&str, &str)])] = &[
-    ("3.12.0", HISTORICAL_V312_HASHES),
-    ("3.11.2", HISTORICAL_V3112_HASHES),
-    ("3.11.0", HISTORICAL_V3110_HASHES),
-    ("3.10.1", HISTORICAL_V3101_HASHES),
-    ("3.10.0", HISTORICAL_V3100_HASHES),
-    ("3.9.1", HISTORICAL_V391_HASHES),
-    ("3.9.0", HISTORICAL_V390_HASHES),
-    ("3.8.1", HISTORICAL_V381_HASHES),
-    ("3.8.0", HISTORICAL_V380_HASHES),
-    ("3.7.1", HISTORICAL_V371_HASHES),
-    ("3.7.0", HISTORICAL_V370_HASHES),
-    ("3.6.0", HISTORICAL_V360_HASHES),
-    ("3.5.0", HISTORICAL_V350_HASHES),
-];
-
-/// Build the full historical template lookup table (`3.5.0`..`3.11.0`) including computed harness bases.
+/// Build the full historical template lookup table (`3.5.0`..`3.13.0`) including computed harness bases.
 pub fn historical_template_records() -> Vec<HistoricalTemplateRecord> {
-    let mut out: Vec<HistoricalTemplateRecord> = HISTORICAL_VERSION_TABLES
+    let mut out: Vec<HistoricalTemplateRecord> = historical_version_tables()
         .iter()
-        .flat_map(|(version, table)| {
-            table.iter().map(move |(rel_path, sha)| HistoricalTemplateRecord {
+        .flat_map(|tbl| {
+            let version = tbl.version;
+            tbl.entries.iter().map(move |(rel_path, sha)| HistoricalTemplateRecord {
                 rel_path,
                 version,
                 sha256: sha,
@@ -206,15 +193,15 @@ pub fn match_historical_template(
             }
         }
     }
-    for (version, table) in HISTORICAL_VERSION_TABLES {
-        for (p, h) in *table {
-            if *p == rel_path && *h == lower {
-                let base = if *version == "3.5.0" && *p == ".agents/plugins/cortex-os/hooks.json" {
+    for tbl in historical_version_tables() {
+        for &(p, h) in &tbl.entries {
+            if p == rel_path && h == lower {
+                let base = if tbl.version == "3.5.0" && p == ".agents/plugins/cortex-os/hooks.json" {
                     Some(render_v350_antigravity_hooks_json())
                 } else {
                     None
                 };
-                return Some(((*version).to_string(), base));
+                return Some((tbl.version.to_string(), base));
             }
         }
     }
@@ -713,6 +700,12 @@ mod tests {
     use crate::harnesses::skills_templates::{SKILL_CORTEX_ADR_MD, SKILL_CORTEX_DIAGNOSTICS_MD};
 
     #[test]
+    fn v350_antigravity_hooks_hash_matches_catalog() {
+        let h = sha256_hex(render_v350_antigravity_hooks_json().as_bytes());
+        assert_eq!(historical_v350_hash_for(".agents/plugins/cortex-os/hooks.json").as_deref(), Some(h.as_str()));
+    }
+
+    #[test]
     fn historical_v371_skill_hashes_classify_v371_skills_as_safe_template_update() {
         let extra = BTreeMap::new();
         for rel in [
@@ -1011,11 +1004,11 @@ mod tests {
         let recs_b = historical_template_records();
         let claude_a = recs_a
             .iter()
-            .find(|r| r.rel_path == ".claude/settings.json")
+            .find(|r| r.rel_path == ".claude/settings.json" && r.version == "3.5.0")
             .expect("claude v3.5.0 record");
         let claude_b = recs_b
             .iter()
-            .find(|r| r.rel_path == ".claude/settings.json")
+            .find(|r| r.rel_path == ".claude/settings.json" && r.version == "3.5.0")
             .expect("claude v3.5.0 record");
         assert_eq!(claude_a.sha256, claude_b.sha256);
         assert!(std::ptr::eq(claude_a.sha256, claude_b.sha256));
@@ -1026,11 +1019,11 @@ mod tests {
 
         let gemini_a = recs_a
             .iter()
-            .find(|r| r.rel_path == ".gemini/settings.json")
+            .find(|r| r.rel_path == ".gemini/settings.json" && r.version == "3.5.0")
             .expect("gemini v3.5.0 record");
         let gemini_b = recs_b
             .iter()
-            .find(|r| r.rel_path == ".gemini/settings.json")
+            .find(|r| r.rel_path == ".gemini/settings.json" && r.version == "3.5.0")
             .expect("gemini v3.5.0 record");
         assert_eq!(gemini_a.sha256, gemini_b.sha256);
         assert!(std::ptr::eq(gemini_a.sha256, gemini_b.sha256));
@@ -1093,7 +1086,13 @@ mod tests {
             );
             let matched = match_historical_template(rel, sha, &extra)
                 .unwrap_or_else(|| panic!("match_historical_template missed v3.11.0 {rel}"));
-            assert_eq!(matched.0, "3.11.0");
+            if *rel == ".github/workflows/cortex-ci.yml"
+                || *rel == ".agents/plugins/cortex-os/plugin.json"
+            {
+                assert_eq!(matched.0, "3.11.0");
+            } else {
+                assert!(matched.0 == "3.11.0" || matched.0 == "3.13.0");
+            }
         }
 
         // Current CANONICAL_CORTEX_CI_YML must differ from its pre-edit v3.11.0 digest.

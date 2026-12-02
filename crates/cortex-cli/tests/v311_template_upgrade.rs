@@ -1386,7 +1386,11 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
         );
         let matched = match_historical_template(rel, expected_sha, &extra)
             .unwrap_or_else(|| panic!("match_historical_template missed v3.11.0 {rel}"));
-        assert_eq!(matched.0, "3.11.0");
+        if rel == ".github/workflows/cortex-ci.yml" {
+            assert_eq!(matched.0, "3.11.0");
+        } else {
+            assert!(matched.0 == "3.11.0" || matched.0 == "3.13.0");
+        }
     }
     for rel in ADR_SKILL_PATHS {
         assert!(
@@ -1411,11 +1415,14 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
     let parsed: serde_yaml::Value =
         serde_yaml::from_str(CANONICAL_CORTEX_CI_YML).expect("CANONICAL_CORTEX_CI_YML valid YAML");
     let jobs = parsed["jobs"].as_mapping().expect("jobs mapping");
-    for job_name in ["tier1-ast-gate", "tier2-scip-deep-gate"] {
+    for (job_name, expected_runner) in [
+        ("tier1-ast-gate", "${{ vars.CORTEX_TIER1_RUNNER || 'ubuntu-24.04' }}"),
+        ("tier2-scip-deep-gate", "${{ vars.CORTEX_TIER2_RUNNER || 'ubuntu-24.04' }}"),
+    ] {
         let job = jobs
             .get(serde_yaml::Value::String(job_name.to_string()))
             .unwrap_or_else(|| panic!("missing job {job_name}"));
-        assert_eq!(job["runs-on"].as_str(), Some("ubuntu-latest"));
+        assert_eq!(job["runs-on"].as_str(), Some(expected_runner));
         assert_eq!(job["permissions"]["packages"].as_str(), Some("read"));
         let steps = job["steps"].as_sequence().expect("steps sequence");
         for step in steps {
@@ -1423,6 +1430,10 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
                 assert!(
                     !run_block.contains("${{ secrets."),
                     "secret interpolated directly inside run: in {job_name}"
+                );
+                assert!(
+                    !run_block.contains("${{ vars."),
+                    "vars.* interpolated directly inside run: in {job_name}"
                 );
             }
         }

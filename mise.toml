@@ -143,9 +143,13 @@ PY
 description = "Fast zero-build 6-gate anti-drift SSOT verifier across 2-file version banners, links/anchors, CHANGELOG.md, CLI commands, sole ADR registry, and manifests"
 run = "python3 scripts/docs-ssot-check.py"
 
+[tasks.check-historical-hashes]
+description = "Verify deterministic sorting, strict lowercase 64-hex SHA-256 digests, uniqueness, and workspace/tag coverage of crates/cortex-cli/assets/historical_template_hashes.json"
+run = "python3 scripts/check-historical-hashes.py"
+
 [tasks.ci-fast]
-description = "Fast local pre-PR gate: docs-ssot-check, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, and clippy -D warnings"
-depends = ["docs-ssot-check", "check-modularity"]
+description = "Fast local pre-PR gate: docs-ssot-check, check-historical-hashes, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, and clippy -D warnings"
+depends = ["docs-ssot-check", "check-historical-hashes", "check-modularity"]
 run = '''
 set -euo pipefail
 if git grep -En '(^|[^[:alnum:]_"])unsafe(\s*\{|\s+(fn|impl|trait|extern|mod)\b)' -- crates/cortex-core/src crates/cortex-admin/src crates/cortex-cli/src | grep -vE '^[^:]+:[0-9]+:[[:space:]]*//'; then
@@ -489,7 +493,7 @@ PY
 '''
 
 [tasks.release-prep]
-description = "Deterministic local release runner: pre-release gates, bump Cargo.toml/Cargo.lock/CHANGELOG.md/Dockerfile.ci + 2 SSOT docs, DCO-signed commit, tag vX.Y.Z, and single release binary build/doctor verification (supports --dry-run)"
+description = "Stage 1 deterministic local release runner: pre-release gates, bump Cargo.toml/Cargo.lock/CHANGELOG.md/Dockerfile.ci + 2 SSOT docs, and build ./target/release/cortex WITHOUT creating a premature commit or tag (supports --dry-run)"
 usage = '''
 arg "<bump>" help="Target SemVer bump (auto | patch | minor | major)" default="auto"
 flag "--dry-run" help="Run pre-release checks and print planned release actions without mutating files, commits, or tags"
@@ -528,8 +532,9 @@ def atomic_write_text(path: pathlib.Path, content: str) -> None:
 
 def run_pre_release_gates() -> None:
     """Run all deterministic local CI gates prior to mutating release files."""
-    print("release-prep: Running pre-release gates (docs-ssot, check-modularity, zero-unsafe, slim check, clippy, locked tests)...")
+    print("release-prep: Running pre-release gates (docs-ssot, check-historical-hashes, check-modularity, zero-unsafe, slim check, clippy, locked tests)...")
     subprocess.run([sys.executable, "scripts/docs-ssot-check.py"], cwd=root, check=True)
+    subprocess.run([sys.executable, "scripts/check-historical-hashes.py"], cwd=root, check=True)
     manifest = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))
     subprocess.run(
         ["bash", "-euo", "pipefail", "-c", manifest["tasks"]["check-modularity"]["run"]],
@@ -655,6 +660,15 @@ elif effective == "minor":
 else:
     new_ver = f"{maj}.{min_v}.{pat + 1}"
 
+tag_check = subprocess.run(
+    ["git", "rev-parse", "-q", "--verify", f"refs/tags/v{new_ver}"],
+    cwd=root,
+    capture_output=True,
+    text=True,
+)
+if tag_check.returncode == 0:
+    sys.exit(f"ERROR: Tag v{new_ver} already exists; refusing to prepare duplicate release.")
+
 today = datetime.date.today().isoformat()
 sec_lines = [f"## [{new_ver}] - {today}", ""]
 for title, items in groups.items():
@@ -674,9 +688,9 @@ run_pre_release_gates()
 
 if dry_run:
     print("release-prep (--dry-run): Pre-release gates passed. Planned mutations (NOT applied):")
-    print("  Files : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, README.md, docs/versioning-and-release-architecture.md")
-    print(f"  Commit: git commit -s -m \"chore(release): v{new_ver}\"")
-    print(f"  Tag   : git tag -a v{new_ver} -m \"CORTEX-OS v{new_ver}\"")
+    print("  Files  : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, README.md, docs/versioning-and-release-architecture.md")
+    print("  Build  : ./target/release/cortex (no premature commit or tag)")
+    print(f"  Next   : install binary -> `cortex upgrade --restart-service` in /dev/tty -> `mise run release-finalize` (single DCO commit + single tag v{new_ver})")
     print("  Changelog section preview:")
     for line in new_section.rstrip().splitlines():
         print(f"    {line}")
@@ -797,11 +811,8 @@ else:
 atomic_write_text(cl_path, cl_updated)
 
 unique_staged = list(dict.fromkeys(staged_paths))
-subprocess.run(["git", "add", *unique_staged], cwd=root, check=True)
-subprocess.run(["git", "commit", "-s", "-m", f"chore(release): v{new_ver}"], cwd=root, check=True)
-subprocess.run(["git", "tag", "-a", f"v{new_ver}", "-m", f"CORTEX-OS v{new_ver}"], cwd=root, check=True)
 
-# Single clean release binary build on the tagged HEAD (avoids double workspace release builds)
+# Build release binary for the bumped version WITHOUT creating a premature commit or tag.
 build_env = os.environ.copy()
 build_env["CARGO_INCREMENTAL"] = "0"
 subprocess.run(
@@ -811,7 +822,159 @@ subprocess.run(
     check=True,
 )
 
-# Verify doctor against an isolated 0700 temp CORTEX_HOME (matches rust-ci.yml parity)
+print(
+    f"release-prep: Prepared v{new_ver} across {len(unique_staged)} SSOT files and built ./target/release/cortex "
+    "(0 commits, 0 tags created)."
+)
+print(
+    "release-prep: NEXT STEPS (single-commit release flow — do NOT hand-edit Tier-1 plugin.json or managed.lock.json):\n"
+    "  1. Install rebuilt binary: cargo install --path crates/cortex-cli --locked --force\n"
+    "  2. Run `cortex upgrade --restart-service` in a human /dev/tty (converges plugin.json + all managed.lock.json entries to v"
+    f"{new_ver} with zero *.cortex-merge sidecars)\n"
+    f"  3. Run `mise run release-finalize` (verifies 6/6 docs-ssot-check + check-historical-hashes + zero *.cortex-merge, "
+    f"creates single DCO commit + single annotated tag v{new_ver} with zero `git tag -f`, rebuilds on tagged HEAD so CORTEX_GIT_SHA matches v{new_ver}, and passes version-check)"
+)
+PY
+'''
+
+[tasks.release-finalize]
+description = "Stage 2 single-commit release finalizer: verify 6/6 docs-ssot-check + check-historical-hashes + zero *.cortex-merge, create single DCO commit + annotated tag vX.Y.Z (zero git tag -f), rebuild cleanly on tagged HEAD, verify CORTEX_GIT_SHA + doctor + version-check"
+usage = 'flag "--dry-run" help="Run all finalization verifications and print planned commit/tag without mutating Git"'
+run = '''
+python3 - "$@" <<'PY'
+from __future__ import annotations
+
+import json
+import os
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+import tomllib
+
+root = pathlib.Path.cwd()
+raw_args = sys.argv[1:]
+dry_run = (
+    os.environ.get("usage_dry_run", "").strip().lower() in {"1", "true", "yes"}
+    or os.environ.get("DRY_RUN", "").strip().lower() in {"1", "true", "yes"}
+    or "--dry-run" in raw_args
+)
+
+cargo_toml = (root / "Cargo.toml").read_text(encoding="utf-8")
+m_ws = re.search(r'\[workspace\.package\][\s\S]*?^version\s*=\s*"([^"]+)"', cargo_toml, re.M)
+if not m_ws:
+    sys.exit("ERROR: Missing [workspace.package].version in Cargo.toml")
+ws_ver = m_ws.group(1)
+tag_name = f"v{ws_ver}"
+
+# Refuse tag force-moves: annotated release tag MUST NOT already exist.
+tag_exists = subprocess.run(
+    ["git", "rev-parse", "-q", "--verify", f"refs/tags/{tag_name}"],
+    cwd=root,
+    capture_output=True,
+    text=True,
+)
+if tag_exists.returncode == 0:
+    sys.exit(
+        f"ERROR: Tag {tag_name} already exists (zero `git tag -f` policy). "
+        "Bump to a new version via `mise run release-prep` before finalizing."
+    )
+
+# Refuse any unresolved *.cortex-merge sidecars anywhere in the repo.
+sidecars: list[str] = []
+for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+    dirnames[:] = sorted(d for d in dirnames if d not in (".git", "target", "node_modules"))
+    for fname in sorted(filenames):
+        if fname.endswith(".cortex-merge"):
+            sidecars.append((pathlib.Path(dirpath) / fname).relative_to(root).as_posix())
+if sidecars:
+    sys.exit(f"ERROR: Unresolved *.cortex-merge sidecar(s) present: {', '.join(sidecars)}")
+
+# Run 6/6 docs-ssot-check, historical hash catalog, and modularity ratchet BEFORE committing.
+print(f"release-finalize: Verifying 6/6 docs-ssot-check, check-historical-hashes, and check-modularity for {tag_name}...")
+subprocess.run([sys.executable, "scripts/docs-ssot-check.py"], cwd=root, check=True)
+subprocess.run([sys.executable, "scripts/check-historical-hashes.py"], cwd=root, check=True)
+mod_script = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))["tasks"]["check-modularity"]["run"]
+subprocess.run(["bash", "-euo", "pipefail", "-c", mod_script], cwd=root, check=True)
+
+status_lines = [
+    line
+    for line in subprocess.run(
+        ["git", "-c", "core.quotePath=false", "status", "--porcelain", "-uall"],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    if line.strip()
+]
+if not status_lines:
+    sys.exit("ERROR: Working tree has no staged/unstaged release changes to commit.")
+
+managed_paths: set[str] = set()
+managed_lock = root / ".cortex" / "managed.lock.json"
+if managed_lock.is_file():
+    lock_entries = json.loads(managed_lock.read_text(encoding="utf-8")).get("entries", {})
+    if isinstance(lock_entries, dict):
+        managed_paths = set(lock_entries.keys())
+
+untracked_managed: list[str] = []
+unexpected_untracked: list[str] = []
+for line in status_lines:
+    if line.startswith("?? "):
+        rel = line[3:].rstrip("\r\n")
+        if rel in managed_paths or rel == ".cortex/managed.lock.json":
+            untracked_managed.append(rel)
+        else:
+            unexpected_untracked.append(rel)
+if unexpected_untracked:
+    sys.exit(
+        "ERROR: Refusing to finalize release with unexpected untracked file(s): "
+        + ", ".join(unexpected_untracked)
+    )
+
+if dry_run:
+    print(f"release-finalize (--dry-run): All gates passed for {tag_name}. Planned actions (NOT applied):")
+    for line in status_lines:
+        print(f"  {line}")
+    print(f"  Commit : git commit -s -m \"chore(release): {tag_name}\"")
+    print(f"  Tag    : git tag -a {tag_name} -m \"CORTEX-OS {tag_name}\"")
+    print("  Rebuild: CARGO_INCREMENTAL=0 cargo build --release --locked --package cortex-cli --bin cortex")
+    print("  Verify : CORTEX_GIT_SHA == HEAD + isolated cortex doctor + mise run version-check")
+    sys.exit(0)
+
+subprocess.run(["git", "add", "-u"], cwd=root, check=True)
+if untracked_managed:
+    subprocess.run(["git", "add", "--", *untracked_managed], cwd=root, check=True)
+
+subprocess.run(["git", "commit", "-s", "-m", f"chore(release): {tag_name}"], cwd=root, check=True)
+subprocess.run(["git", "tag", "-a", tag_name, "-m", f"CORTEX-OS {tag_name}"], cwd=root, check=True)
+
+head_short10 = subprocess.run(
+    ["git", "rev-parse", "--short=10", "HEAD"],
+    cwd=root,
+    capture_output=True,
+    text=True,
+    check=True,
+).stdout.strip()
+
+# Rebuild cleanly on tagged HEAD so build.rs embeds exact tagged CORTEX_GIT_SHA & clean CORTEX_BUILD_VERSION.
+build_env = os.environ.copy()
+build_env["CARGO_INCREMENTAL"] = "0"
+subprocess.run(
+    ["cargo", "build", "--release", "--locked", "--package", "cortex-cli", "--bin", "cortex"],
+    cwd=root,
+    env=build_env,
+    check=True,
+)
+
+bin_path = root / "target" / "release" / "cortex"
+ver_out = subprocess.run([str(bin_path), "--version"], cwd=root, capture_output=True, text=True, check=True).stdout.strip()
+if f"build={ws_ver}," not in ver_out or ".dirty" in ver_out:
+    sys.exit(f"ERROR: Rebuilt release binary lacks clean tagged build provenance: `{ver_out}`")
+
+# Verify isolated doctor + exact CORTEX_GIT_SHA parity with tagged HEAD.
 tmp_base = root / "target" / "tmp"
 tmp_base.mkdir(parents=True, exist_ok=True)
 with tempfile.TemporaryDirectory(prefix="release-doctor-", dir=tmp_base) as tmp_dir:
@@ -820,7 +983,7 @@ with tempfile.TemporaryDirectory(prefix="release-doctor-", dir=tmp_base) as tmp_
     os.chmod(cortex_home, 0o700)
     doc_res = subprocess.run(
         [
-            str(root / "target" / "release" / "cortex"),
+            str(bin_path),
             "doctor",
             "--workspace",
             str(root),
@@ -833,16 +996,33 @@ with tempfile.TemporaryDirectory(prefix="release-doctor-", dir=tmp_base) as tmp_
         text=True,
         check=True,
     )
-    if json.loads(doc_res.stdout).get("exit_code") != 0:
-        sys.exit("ERROR: cortex doctor --json reported non-zero exit_code")
+    doc_json = json.loads(doc_res.stdout)
+    if doc_json.get("exit_code") != 0:
+        sys.exit(f"ERROR: cortex doctor --json reported exit_code={doc_json.get('exit_code')}")
+    if doc_json.get("git_sha") != head_short10:
+        sys.exit(
+            f"ERROR: Rebuilt binary CORTEX_GIT_SHA ({doc_json.get('git_sha')!r}) != tagged HEAD ({head_short10!r})"
+        )
 
-print(f"release-prep: Tagged v{new_ver} (DCO-signed), synced {len(unique_staged)} SSOT files, and built clean release binary.")
+# Run version-check against the freshly rebuilt release binary.
+manifest = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))
+vc_env = os.environ.copy()
+vc_env["CORTEX_BIN"] = str(bin_path)
+subprocess.run(
+    ["bash", "-euo", "pipefail", "-c", manifest["tasks"]["version-check"]["run"]],
+    cwd=root,
+    env=vc_env,
+    check=True,
+)
+
 print(
-    "release-prep: NEXT STEPS (D4=A release order — do NOT hand-edit Tier-1 plugin.json):\n"
-    "  1. Install rebuilt binary: cargo install --path crates/cortex-cli --locked --force\n"
-    "  2. Run `cortex upgrade --restart-service` in a human /dev/tty (atomically updates .agents/plugins/cortex-os/plugin.json + .cortex/managed.lock.json)\n"
-    f"  3. Commit `chore(cortex): upgrade managed templates` (with `git commit -s`) and move tag `v{new_ver}` onto that commit (`git tag -f -a v{new_ver} -m \"CORTEX-OS v{new_ver}\"`)\n"
-    "  4. Verify full SSOT parity: mise run docs-ssot-check && mise run version-check"
+    f"release-finalize: OK — single DCO commit + annotated tag {tag_name} ({head_short10}), "
+    "clean tagged release binary verified (`doctor` + `version-check` + `CORTEX_GIT_SHA` match)."
+)
+print(
+    "release-finalize: NEXT STEPS:\n"
+    "  1. Re-install final tagged binary locally (optional): cargo install --path crates/cortex-cli --locked --force\n"
+    f"  2. Push branch and tag when ready: git push origin main && git push origin {tag_name}"
 )
 PY
 '''

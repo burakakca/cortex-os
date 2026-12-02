@@ -151,7 +151,10 @@ fn rt01_n1_manifest_compatibility_downgrade_refusal_and_partial_bootstrap_profil
     fs::create_dir_all(&home).unwrap();
 
     // 1. Serialize v3.14 manifest with BOTH `bootstrap_profile` and `customization`.
-    let custom_ci = CANONICAL_CORTEX_CI_YML.replace("ubuntu-latest", "self-hosted-cortex");
+    let custom_ci = CANONICAL_CORTEX_CI_YML.replace(
+        "${{ vars.CORTEX_TIER1_RUNNER || 'ubuntu-24.04' }}",
+        "self-hosted-cortex",
+    );
     let upstream_hash = sha256_hex(CANONICAL_CORTEX_CI_YML.as_bytes());
     let local_hash = sha256_hex(custom_ci.as_bytes());
     assert_ne!(upstream_hash, local_hash, "fixture must actually differ from canonical");
@@ -640,7 +643,10 @@ fn rt03_profile_preservation_bootstrap_upgrade_adopt_and_doc10() {
 
     // 5. Same-version `DOC-10` detects upstream template change on a customized file (`ConflictNeedsMerge`)!
     let ci_rel = ".github/workflows/cortex-ci.yml";
-    let custom_ci = CANONICAL_CORTEX_CI_YML.replace("ubuntu-latest", "custom-runner-rt03");
+    let custom_ci = CANONICAL_CORTEX_CI_YML.replace(
+        "${{ vars.CORTEX_TIER1_RUNNER || 'ubuntu-24.04' }}",
+        "custom-runner-rt03",
+    );
     assert_ne!(custom_ci, CANONICAL_CORTEX_CI_YML);
     fs::create_dir_all(adopt_ws.join(".github/workflows")).unwrap();
     fs::write(adopt_ws.join(ci_rel), &custom_ci).unwrap();
@@ -792,14 +798,23 @@ fn rt04_default_deny_category_a_and_category_bc_validators_plus_preinvocation_sp
 
     // 3. Category B `.github/workflows/cortex-ci.yml` bypass gauntlet!
     let valid_custom_ci = CANONICAL_CORTEX_CI_YML
-        .replace("ubuntu-latest", "self-hosted-cortex")
+        .replace(
+            "${{ vars.CORTEX_TIER1_RUNNER || 'ubuntu-24.04' }}",
+            "self-hosted-cortex",
+        )
         .replace("--max-old-space-size=5120", "--max-old-space-size=8192");
     assert_ne!(valid_custom_ci, CANONICAL_CORTEX_CI_YML);
     validate_cortex_ci_workflow_yaml_str(&valid_custom_ci)
         .expect("legitimately customized cortex-ci.yml must pass");
 
     let ci_policy_expr = "HAS_POLICY_APPROVAL: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved')) || (github.event_name == 'push' && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) }}";
+    let canonical_job_if = "\
+    if: >-
+      github.event_name != 'pull_request' ||
+      (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+      startsWith(github.event.label.name, 'cortex:')";
     assert!(CANONICAL_CORTEX_CI_YML.contains(ci_policy_expr));
+    assert!(CANONICAL_CORTEX_CI_YML.contains(canonical_job_if));
     let ci_bypasses: &[(&str, String)] = &[
         (
             "commented-out exit 78",
@@ -811,11 +826,11 @@ fn rt04_default_deny_category_a_and_category_bc_validators_plus_preinvocation_sp
         ),
         (
             "job if: false",
-            CANONICAL_CORTEX_CI_YML.replace("  tier1-ast-gate:\n", "  tier1-ast-gate:\n    if: false\n"),
+            CANONICAL_CORTEX_CI_YML.replacen(canonical_job_if, "    if: false", 1),
         ),
         (
             "job if: ${{ false }}",
-            CANONICAL_CORTEX_CI_YML.replace("  tier1-ast-gate:\n", "  tier1-ast-gate:\n    if: ${{ false }}\n"),
+            CANONICAL_CORTEX_CI_YML.replacen(canonical_job_if, "    if: ${{ false }}", 1),
         ),
         (
             "job continue-on-error: true",
@@ -992,7 +1007,7 @@ fn rt04_default_deny_category_a_and_category_bc_validators_plus_preinvocation_sp
     let split_ch = root.join("split-ch");
     fs::create_dir_all(split_ws.join(".github/workflows")).unwrap();
     fs::create_dir_all(&split_ch).unwrap();
-    let tampered_ci = CANONICAL_CORTEX_CI_YML.replace("  tier1-ast-gate:\n", "  tier1-ast-gate:\n    if: false\n");
+    let tampered_ci = CANONICAL_CORTEX_CI_YML.replacen(canonical_job_if, "    if: false", 1);
     fs::write(split_ws.join(".github/workflows/cortex-ci.yml"), &tampered_ci).unwrap();
     let mut split_m = ManagedLockManifest::new(cortex_cli::CORTEX_CLI_VERSION);
     split_m.entries.insert(
@@ -1046,7 +1061,10 @@ fn rt05_reconciliation_lifecycle_base_cache_and_offline_git_fallback() {
 
     let ci_rel = ".github/workflows/cortex-ci.yml";
     let base_v1 = CANONICAL_CORTEX_CI_YML.to_string();
-    let custom_v1 = base_v1.replace("ubuntu-latest", "my-custom-runner");
+    let custom_v1 = base_v1.replace(
+        "${{ vars.CORTEX_TIER1_RUNNER || 'ubuntu-24.04' }}",
+        "my-custom-runner",
+    );
     assert_ne!(custom_v1, base_v1);
     let base_v1_hash = sha256_hex(base_v1.as_bytes());
     fs::write(ws.join(ci_rel), &custom_v1).unwrap();

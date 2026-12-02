@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import pathlib
 import re
 import sys
@@ -484,8 +485,23 @@ def main() -> int:
                 fail(df_path, idx, "G6-MANIFESTS", f'stale example VERSION="v{m.group(1)}" != "v{ws_ver}"')
         if arg_count == 0:
             fail(df_path, 1, "G6-MANIFESTS", f"missing 'ARG CORTEX_VERSION={ws_ver}'")
-        if not re.search(r"^\s*COPY\s+.*\btoolchains\.lock\.json\b", df_text, re.M):
-            fail(df_path, 1, "G6-MANIFESTS", "missing 'COPY toolchains.lock.json'")
+        required_copy_assets = (
+            "toolchains.lock.json",
+            "profiles/scip-macos-seatbelt.sb",
+            "scripts/cortex-scip-linux-sandbox.sh",
+            "profiles/.srt-settings.json",
+            ".container-use/environment.json",
+            ".github/workflows/cortex-ci.yml",
+        )
+        for asset in required_copy_assets:
+            if not re.search(rf"^\s*COPY\s+.*(?<!\S){re.escape(asset)}(?!\S)", df_text, re.M):
+                fail(df_path, 1, "G6-MANIFESTS", f"missing 'COPY' line for include_str! asset '{asset}'")
+        di_path = root / ".dockerignore"
+        if di_path.is_file() and not di_path.is_symlink():
+            di_text = di_path.read_text(encoding="utf-8")
+            for asset in required_copy_assets:
+                if not re.search(rf"^!{re.escape(asset)}\s*$", di_text, re.M):
+                    fail(di_path, 1, "G6-MANIFESTS", f"missing '!{asset}' allowlist line for include_str! asset")
 
     plugin_path = root / ".agents" / "plugins" / "cortex-os" / "plugin.json"
     if not plugin_path.is_file():
@@ -497,15 +513,47 @@ def main() -> int:
             fail(plugin_path, vl, "G6-MANIFESTS", f'plugin.json "version" ({p_ver!r}) != Cargo.toml ({ws_ver!r})')
 
     managed_path = root / ".cortex" / "managed.lock.json"
-    if managed_path.is_file() and (parsed := read_json(managed_path, "G6-MANIFESTS")):
+    if managed_path.is_symlink():
+        fail(managed_path, 1, "G6-MANIFESTS", "refusing symlinked .cortex/managed.lock.json")
+    elif managed_path.is_file() and (parsed := read_json(managed_path, "G6-MANIFESTS")):
         m_text, m_data = parsed
-        key = ".agents/plugins/cortex-os/plugin.json"
+        m_lines = m_text.splitlines()
+        if (lock_ver := m_data.get("cortex_version")) != ws_ver:
+            vl = next((i for i, l in enumerate(m_lines, 1) if '"cortex_version"' in l), 1)
+            fail(
+                managed_path,
+                vl,
+                "G6-MANIFESTS",
+                f'cortex_version ({lock_ver!r}) != {ws_ver!r}; run `cortex upgrade --restart-service` in /dev/tty',
+            )
         entries = m_data.get("entries")
-        entry = entries.get(key) if isinstance(entries, dict) else None
-        m_ver = entry.get("managed_version") if isinstance(entry, dict) else None
-        if m_ver != ws_ver:
-            el = next((i for i, l in enumerate(m_text.splitlines(), 1) if key in l), 1)
-            fail(managed_path, el, "G6-MANIFESTS", f'entries["{key}"].managed_version ({m_ver!r}) != {ws_ver!r}; run `cortex upgrade --restart-service` in /dev/tty')
+        if not isinstance(entries, dict) or not entries:
+            fail(managed_path, 1, "G6-MANIFESTS", "missing or empty 'entries' map in .cortex/managed.lock.json")
+        else:
+            for key, entry in sorted(entries.items()):
+                m_ver = entry.get("managed_version") if isinstance(entry, dict) else None
+                if m_ver != ws_ver:
+                    el = next((i for i, l in enumerate(m_lines, 1) if f'"{key}"' in l), 1)
+                    fail(
+                        managed_path,
+                        el,
+                        "G6-MANIFESTS",
+                        f'entries["{key}"].managed_version ({m_ver!r}) != {ws_ver!r}; run `cortex upgrade --restart-service` (or `--resolve {key}`) in /dev/tty',
+                    )
+
+    merge_sidecars: list[pathlib.Path] = []
+    for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=False):
+        dirnames[:] = sorted(d for d in dirnames if d not in (".git", "target", "node_modules"))
+        for fname in sorted(filenames):
+            if fname.endswith(".cortex-merge"):
+                merge_sidecars.append(pathlib.Path(dirpath) / fname)
+    for sidecar in merge_sidecars:
+        fail(
+            sidecar,
+            1,
+            "G6-MANIFESTS",
+            "unresolved '*.cortex-merge' sidecar exists in repository; reconcile via `cortex upgrade --resolve <path>` in /dev/tty",
+        )
 
     mise_path = root / "mise.toml"
     if mise_path.is_file():

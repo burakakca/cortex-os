@@ -12,6 +12,7 @@ description: Troubleshooting CORTEX-OS agent setups including exit status 127, E
   install -m 0755 ./target/release/cortex ~/.local/bin/cortex
   cortex bootstrap --target all --pin-bin ~/.local/bin/cortex
   ```
+- Note: `--pin-bin` is workstation-scoped (persisted in `$CORTEX_HOME/upgrades/<ws>/local_prefs.json`); shared team repos should prefer `--no-pin-bin` so harness configs stay `PATH`-resolved (`"cortex"`).
 
 ## 2. Offline `cortex serve` UDS Socket, `BUILD_HASH_MISMATCH` (`EXIT 76`), Service & `CORTEX_EMBEDDER`
 - When `[CORTEX-OS: daemon offline — stateless Git snapshot active]` appears, hooks are serving read-only `_genesis/constitution.yaml` and stamped `docs/adr/*.md` without SQLite.
@@ -20,11 +21,13 @@ description: Troubleshooting CORTEX-OS agent setups including exit status 127, E
 - Set `CORTEX_EMBEDDER=auto|neural|deterministic` (`--embedder` overrides env on `cortex eval`) to control the local embedding backend; `cortex status` and `cortex doctor` (`DOC-05`) report `embedder_mode`, `effective_model_id`, and `passive U-Gate disabled (non-neural)` whenever a non-neural embedder is active.
 
 ## 3. Template Drift & Non-Destructive Upgrades (`DOC-10`)
-- When `cortex doctor` (`DOC-10`) reports managed template drift or version skew, ask the user to preview and apply non-destructive updates in their own terminal (use `--restart-service` to stop and restart an installed OS daemon service cleanly around the upgrade):
+- When `cortex doctor` (`DOC-10`) reports managed template drift or version skew, ask the user to preview and apply non-destructive updates in their own terminal (use `--restart-service` to stop and restart an installed OS daemon service cleanly, and add `--refresh-service-unit` when switching the installed `cortex` binary path):
   ```sh
   cortex upgrade --dry-run --restart-service
   cortex upgrade --restart-service
   ```
+- **Profile Preservation & Overrides:** `cortex upgrade` preserves your recorded bootstrap profile (`--profile <default|lean>`, `--oss-contributor` / `--no-oss-contributor`) and host-local `--pin-bin` / `--no-pin-bin` preference automatically; pass those flags explicitly only when intentionally changing profiles, or `--backup-db` to force an SQLite snapshot even on `0`-migration upgrades.
+- **Reconciling `*.cortex-merge` Sidecars:** Reconcile customized managed files via `cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template` (Category A security kernels allow `--accept-template` only; verified Category B/C customizations stay tracked across future upgrades without re-triggering drift loops).
 - `DOC-10` also passively surfaces pending unstamped `PROVISIONAL` ADRs in `docs/adr/`.
 
 ## 4. Scoped Access Grants Audit (`DOC-12`)

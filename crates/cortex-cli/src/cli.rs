@@ -9,11 +9,13 @@ pub mod args_analysis;
 pub mod args_daemon;
 pub mod args_governance;
 pub mod args_hooks;
+pub mod args_upgrade;
 
 pub use args_analysis::*;
 pub use args_daemon::*;
 pub use args_governance::*;
 pub use args_hooks::*;
+pub use args_upgrade::*;
 
 use crate::runtime_init::CommandInitPolicy;
 use clap::{Parser, Subcommand};

@@ -16,6 +16,10 @@ pub use super::service_cmd::{
     inspect_installed_service_bin, parse_macos_plist_program_bin, parse_systemd_exec_start_bin,
     service_unit_bin_differs_from_current,
 };
+pub use super::upgrade_restart::{
+    refresh_installed_service_units_verified, resolve_service_bin,
+    write_refreshed_service_units_nofollow,
+};
 use crate::harnesses::io_safe::ensure_real_dir;
 use crate::ipc::{
     ClientConnectOptions, HelloFrame, IpcClient, PROTOCOL_VERSION, SCHEMA_VERSION,

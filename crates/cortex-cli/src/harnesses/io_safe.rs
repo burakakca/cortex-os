@@ -170,7 +170,7 @@ fn is_allowed_os_root_bin_symlink(cur: &Path) -> bool {
 
 /// Walk every ancestor component of absolute executable path `p` with `lstat`, rejecting any
 /// symlink outside [`is_allowed_os_root_bin_symlink`].
-fn verify_no_symlink_chain_for_bin(p: &Path, bin_spec: &str) -> Result<(), String> {
+pub(crate) fn verify_no_symlink_chain_for_bin(p: &Path, bin_spec: &str) -> Result<(), String> {
     let mut cur = PathBuf::new();
     let comps: Vec<Component<'_>> = p.components().collect();
     for (idx, comp) in comps.iter().enumerate() {

@@ -11,14 +11,19 @@ use super::service_cmd::ServicePlatform;
 use super::service_lifecycle::{is_service_unit_active, stop_installed_service_verified};
 use super::upgrade_dry_run::run_upgrade_dry_run_cli;
 use super::upgrade_render::{
-    emit_json_with_optional_restart, parse_resolve_mode_flags, print_apply_report_text,
-    print_resolve_report, prompt_interactive_merge_resolutions_on_tty,
-    resolve_pin_bin_upgrade_override,
+    emit_json_with_optional_restart, format_commit_guidance_for_workspace,
+    parse_resolve_mode_flags, print_apply_report_text, print_resolve_report,
+    prompt_interactive_merge_resolutions_on_tty, resolve_pin_bin_upgrade_override,
 };
-use super::upgrade_restart::{classify_restart_plan_err, maybe_restart_service_after_success};
+use super::upgrade_restart::{
+    classify_restart_plan_err, inspect_upgrade_restart_plan_with_refresh,
+    maybe_restart_service_after_success,
+};
 pub use super::upgrade_restart::{
     UpgradeRestartPlan, inspect_upgrade_restart_plan, preflight_daemon_not_listening_before_tty,
+    refresh_installed_service_units_verified, resolve_service_bin,
     should_restart_service_after_upgrade, validate_upgrade_restart_pre_pin,
+    write_refreshed_service_units_nofollow,
 };
 use crate::cli::{BootstrapProfile, UpgradeArgs};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
@@ -89,6 +94,14 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
         eprintln!("cortex upgrade: `--adopt` and `--restart-service` cannot be combined");
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
+    if args.refresh_service_unit && !args.restart_service {
+        eprintln!("cortex upgrade: `--refresh-service-unit` requires `--restart-service`");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if args.refresh_service_unit && (args.adopt || args.resolve.is_some()) {
+        eprintln!("cortex upgrade: `--refresh-service-unit` cannot be combined with `--adopt` or `--resolve`");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
     if args.backup_db && args.skip_db {
         eprintln!("cortex upgrade: `--backup-db` and `--skip-db` cannot be combined");
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
@@ -157,7 +170,7 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
         let approval = HumanApproval::verified_tty(verified_channel);
         return match resolve_merge_verified(&opts, &rel_target, mode, approval) {
             Ok(report) => {
-                print_resolve_report(&report, args.json);
+                print_resolve_report(&ws, &report, args.json);
                 ExitCode::from(EXIT_OK)
             }
             Err(err) => {
@@ -175,18 +188,20 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
             args.adopt,
             args.rollback.as_deref(),
             args.restart_service,
+            args.refresh_service_unit,
             args.json,
         );
     }
 
     // 2b. Fail-fast active-daemon / restart-service pre-PIN guard BEFORE `/dev/tty` 4-digit PIN (`DF-12`).
+    let mut restart_home_dir = None;
     let mutating_restart_plan = if !args.adopt && args.restart_service {
         let Some(home_dir) = resolve_home_dir_opt() else {
             eprintln!("cortex upgrade --restart-service: HOME environment variable is unset");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
         let sock = opts.effective_socket_path();
-        let rp = match inspect_upgrade_restart_plan(
+        let rp = match inspect_upgrade_restart_plan_with_refresh(
             ServicePlatform::current(),
             &home_dir,
             &opts.cortex_home,
@@ -194,6 +209,7 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
             &ws,
             args.rollback.is_some(),
             None,
+            args.refresh_service_unit,
         ) {
             Ok(rp) => rp,
             Err(msg) => {
@@ -213,6 +229,7 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
                 "note: live daemon HELLO reported `{code}`; `--restart-service` will stop and restart the service cleanly"
             );
         }
+        restart_home_dir = Some(home_dir);
         Some(rp)
     } else {
         if !args.adopt
@@ -232,10 +249,14 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
     // 3. Mutating modes (`apply`, `--adopt`, `--rollback`) STRICTLY require real `/dev/tty` approval (`EXIT 78`).
     let action_desc = if args.adopt {
         "adopt"
+    } else if args.rollback.is_some() && args.restart_service && args.refresh_service_unit {
+        "rollback + restart service + refresh service unit"
     } else if args.rollback.is_some() && args.restart_service {
         "rollback + restart service"
     } else if args.rollback.is_some() {
         "rollback"
+    } else if args.restart_service && args.refresh_service_unit {
+        "apply + restart service + refresh service unit"
     } else if args.restart_service {
         "apply + restart service"
     } else {
@@ -273,8 +294,9 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
                     if let Some(ref git_cmd) = report.git_commit_guidance
                         && !git_cmd.is_empty()
                     {
+                        let adapted = format_commit_guidance_for_workspace(&ws, git_cmd);
                         println!("next step (commit protected files so Stop hook stays clean):");
-                        println!("  {git_cmd}");
+                        println!("  {adapted}");
                     }
                 }
                 ExitCode::from(EXIT_OK)
@@ -339,9 +361,15 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
                 let restart_json = maybe_restart_service_after_success(
                     stopped_service,
                     mutating_restart_plan.as_ref(),
+                    restart_home_dir.as_deref(),
                     &opts.cortex_home,
                     &opts.effective_socket_path(),
                 );
+                let refresh_tampered = restart_json.as_ref().is_some_and(|rj| {
+                    rj.get("refresh_error")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(|s| s.contains("POLICY_TAMPER_DETECTED"))
+                });
                 if args.json {
                     emit_json_with_optional_restart(
                         &report,
@@ -354,13 +382,21 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
                         report.restored_files.len(),
                         report.restored_databases.len()
                     );
-                    if let Some(ref rj) = restart_json
-                        && rj.get("started").and_then(|v| v.as_bool()) == Some(true)
-                    {
-                        println!(
-                            "cortex service restart: OK ({})",
-                            rj.get("detail").and_then(|v| v.as_str()).unwrap_or("started")
-                        );
+                    if let Some(ref rj) = restart_json {
+                        if rj.get("unit_refreshed").and_then(|v| v.as_bool()) == Some(true) {
+                            println!(
+                                "cortex service unit refresh: OK (bin={})",
+                                rj.get("refreshed_bin")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("current")
+                            );
+                        }
+                        if rj.get("started").and_then(|v| v.as_bool()) == Some(true) {
+                            println!(
+                                "cortex service restart: OK ({})",
+                                rj.get("detail").and_then(|v| v.as_str()).unwrap_or("started")
+                            );
+                        }
                     }
                     let git_cmd = crate::upgrade::format_git_commit_guidance(
                         &report.restored_files,
@@ -368,11 +404,16 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
                         &report.backup_id,
                     );
                     if !git_cmd.is_empty() {
+                        let adapted = format_commit_guidance_for_workspace(&ws, &git_cmd);
                         println!("next step (commit restored protected files):");
-                        println!("  {git_cmd}");
+                        println!("  {adapted}");
                     }
                 }
-                ExitCode::from(EXIT_OK)
+                if refresh_tampered {
+                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+                } else {
+                    ExitCode::from(EXIT_OK)
+                }
             }
             Err(err) => {
                 eprintln!("cortex upgrade --rollback failed: {err}");
@@ -395,18 +436,28 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
             let restart_json = maybe_restart_service_after_success(
                 stopped_service,
                 mutating_restart_plan.as_ref(),
+                restart_home_dir.as_deref(),
                 &opts.cortex_home,
                 &opts.effective_socket_path(),
             );
+            let refresh_tampered = restart_json.as_ref().is_some_and(|rj| {
+                rj.get("refresh_error")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|s| s.contains("POLICY_TAMPER_DETECTED"))
+            });
             if args.json {
                 emit_json_with_optional_restart(
                     &report,
                     restart_json.map(|v| ("service_restart", v)),
                 );
             } else {
-                print_apply_report_text(&report, restart_json.as_ref());
+                print_apply_report_text(&ws, &report, restart_json.as_ref());
             }
-            ExitCode::from(EXIT_OK)
+            if refresh_tampered {
+                ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+            } else {
+                ExitCode::from(EXIT_OK)
+            }
         }
         Err(err) => {
             eprintln!("cortex upgrade failed: {err}");
