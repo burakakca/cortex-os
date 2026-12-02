@@ -641,6 +641,9 @@ pub fn run_calibrate_with_options(
         ));
     }
 
+    // Fail closed BEFORE writing `_genesis/constitution.yaml` if `.cortex/managed.lock.json`
+    // is tampered or targets a newer Cortex version (`ADR-0018` §1).
+    crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(workspace_root)?;
     let doc = build_constitution_from_choices(choices);
     let written_path = write_constitution_yaml(workspace_root, &doc)?;
     crate::upgrade::manifest::record_generated_managed_files_nofollow(

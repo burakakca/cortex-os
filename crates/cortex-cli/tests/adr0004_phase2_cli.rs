@@ -1781,6 +1781,7 @@ fn upgrade_dry_run_on_v371_classifies_prior_skills_as_safe_and_preserves_user_da
             managed_version: "3.7.1".to_string(),
             template_hash: adr_v371_sha,
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     manifest.entries.insert(
@@ -1789,6 +1790,7 @@ fn upgrade_dry_run_on_v371_classifies_prior_skills_as_safe_and_preserves_user_da
             managed_version: "3.7.1".to_string(),
             template_hash: diag_v371_sha,
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &manifest).unwrap();

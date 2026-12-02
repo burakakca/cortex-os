@@ -6,21 +6,39 @@
 
 #![forbid(unsafe_code)]
 
+pub mod adopt;
 pub mod backup;
+pub mod base_cache;
 pub mod catalog;
 mod ci_workflow_template;
 pub mod drift;
-mod historical_hashes;
 pub mod engine;
+pub mod git_base;
+mod historical_hashes;
 pub mod journal;
+pub mod local_prefs;
 pub mod manifest;
+pub mod manifest_io;
 pub mod merge;
+pub mod planner;
+mod policy_reseal;
+pub mod preflight;
+pub mod profile_infer;
+pub mod resolve;
+mod stage;
+pub mod types;
+pub mod validators;
 
 pub use backup::{
     BACKUP_MANIFEST_FILENAME, BACKUPS_REL_DIR, BackupDbEntry, BackupFileEntry, BackupManifest,
     RollbackReport, backup_sqlite_online, create_verified_backup, list_backup_ids,
     resolve_backup_dir, restore_verified_backup, validate_backup_id, verify_backup_dir,
     verify_backups_dir_security,
+};
+pub use base_cache::{
+    UPGRADE_BASES_SUBDIR, gc_base_cache_safe, load_verified_base_nofollow,
+    resolve_git_history_base_offline, resolve_merge_base_offline, resolve_upgrade_bases_dir,
+    store_canonical_base_nofollow, verify_bases_dir_security,
 };
 pub use catalog::{
     CANONICAL_CORTEX_CI_YML, CanonicalTemplate, ExtraHistoricalBases, HISTORICAL_V350_HASHES,
@@ -31,7 +49,7 @@ pub use catalog::{
 };
 pub use drift::{
     WorkspaceDriftStatus, quick_drift_notice_line, summarize_workspace_drift,
-    summarize_workspace_drift_with_cortex_home,
+    summarize_workspace_drift_fast_hash_only, summarize_workspace_drift_with_cortex_home,
 };
 pub use engine::{
     AdoptEntryReport, AdoptReport, HumanApproval, MergeFileWritten, PendingProvisionalAdr,
@@ -42,17 +60,32 @@ pub use engine::{
 };
 pub use journal::{
     JOURNAL_REL_PATH, JournalState, STAGING_REL_DIR, UpgradeJournal, cleanup_staged_payload,
-    compute_upgrade_id, load_journal_nofollow, save_journal_nofollow,
+    compute_upgrade_id, compute_upgrade_id_with_profile, load_journal_nofollow,
+    save_journal_nofollow,
+};
+pub use local_prefs::{
+    LOCAL_PREFS_FILENAME, LOCAL_PREFS_SCHEMA_VERSION, LocalUpgradePrefs, UpgradeProfileOverrides,
+    infer_bootstrap_profile_from_workspace, load_local_prefs_nofollow,
+    resolve_effective_bootstrap_options, resolve_local_prefs_path,
+    verify_local_prefs_file_security, write_local_prefs_nofollow,
 };
 pub use manifest::{
-    MANIFEST_REL_PATH, MANIFEST_SCHEMA_VERSION, MAX_MANIFEST_BYTES, ManagedEntry,
-    ManagedLockManifest, ManagedMode, ManifestError, SemverDelta, classify_semver_delta,
-    load_manifest_nofollow, parse_semver, record_generated_managed_files_nofollow,
+    BootstrapProfileRecord, CustomizationRecord, MANIFEST_REL_PATH, MANIFEST_SCHEMA_VERSION,
+    MAX_MANIFEST_BYTES, ManagedEntry, ManagedLockManifest, ManagedMode, ManifestError, SemverDelta,
+    classify_semver_delta, is_strict_lowercase_sha256, load_manifest_nofollow, parse_semver,
+    record_generated_managed_files_nofollow, record_generated_managed_files_with_profile_nofollow,
     validate_manifest_rel_path, write_manifest_nofollow,
 };
 pub use merge::{
     ConstitutionMergeResult, ThreeWayMergeResult, constitution_managed_keys_hash,
     format_no_base_conflict_preview, merge_constitution_yaml_keys, three_way_merge,
+};
+pub use resolve::{ResolveMode, ResolveReport, remove_merge_sidecar_verified, resolve_merge_verified};
+pub use validators::{
+    CustomizationCategory, MAX_CATEGORY_C_MARKDOWN_BYTES, ManagedValidationError,
+    classify_customization_category, find_unresolved_conflict_marker_line,
+    is_policy_lock_sealed_path_norm, normalize_managed_rel_path,
+    validate_cortex_ci_workflow_yaml_str, validate_customized_managed_bytes,
 };
 
 use crate::grants::workspace_ns_file_stem;

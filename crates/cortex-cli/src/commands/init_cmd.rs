@@ -5,9 +5,11 @@
 
 use super::common::{
     check_not_shallow_repo, open_local_cli_engine, read_nofollow_utf8_with_tamper_code,
-    resolve_workspace_namespace, resolve_workspace_or_cwd,
+    resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
-use crate::bootstrap::{generate_bootstrap_packages_with_options, BootstrapOptions};
+use crate::bootstrap::{
+    BootstrapOptions, generate_bootstrap_packages_with_options_and_cortex_home,
+};
 use crate::cli::{BootstrapArgs, BootstrapProfile, InitArgs};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
@@ -161,6 +163,17 @@ pub fn run_init_with_template(
 
     let mut generated_managed_paths: Vec<PathBuf> = Vec::new();
     if let Some(kind) = template_opt {
+        if output_constitution_override.is_none()
+            && !is_contributor
+            && let Err(e) = crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(&ws)
+        {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                eprintln!("POLICY_TAMPER_DETECTED: {e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            eprintln!("cortex init failed checking managed.lock.json: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
         let tpl_doc = build_constitution_from_template(kind, None);
         let write_res = if let Some(out_override) = output_constitution_override {
             write_constitution_override_nofollow(out_override, &tpl_doc).map(|()| out_override.to_path_buf())
@@ -437,13 +450,34 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
         }
     };
 
-    let pin_bin = match resolve_pin_bin_arg(args.pin_bin) {
+    let cortex_home = args.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
+    let explicit_pin_bin = match resolve_pin_bin_arg(args.pin_bin) {
         Ok(p) => p,
         Err(e) => {
             eprintln!("cortex bootstrap error: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    let pin_bin = if args.no_pin_bin {
+        None
+    } else if explicit_pin_bin.is_some() {
+        explicit_pin_bin
+    } else {
+        match crate::upgrade::local_prefs::load_local_prefs_nofollow(&ws, &cortex_home) {
+            Ok(Some(prefs)) => prefs.pin_bin.map(PathBuf::from),
+            Ok(None) => None,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+        }
+    };
+    if let Some(ref p) = pin_bin {
+        eprintln!(
+            "note: --pin-bin ({}) is workstation-scoped and embeds an absolute host path in generated harness configs; shared team repos should omit --pin-bin (or pass --no-pin-bin) and use PATH-resolved \"cortex\"",
+            p.display()
+        );
+    }
 
     if args.db.is_some()
         && let Err((code, msg)) = verify_policy_lock_for_bootstrap_db(&ws)
@@ -452,15 +486,41 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
         return ExitCode::from(code);
     }
 
+    let inherited_profile = match crate::upgrade::manifest::load_manifest_nofollow(&ws) {
+        Ok(Some(m)) => m.bootstrap_profile,
+        Ok(None) => None,
+        Err(e) => {
+            eprintln!("POLICY_TAMPER_DETECTED: cortex bootstrap failed: {e}");
+            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+        }
+    };
+    let lean_profile = match args.profile {
+        Some(BootstrapProfile::Lean) => true,
+        Some(BootstrapProfile::Default) => false,
+        None => inherited_profile.is_some_and(|p| p.lean_profile),
+    };
+    let oss_contributor = if args.oss_contributor {
+        true
+    } else if args.no_oss_contributor {
+        false
+    } else {
+        inherited_profile.is_some_and(|p| p.oss_contributor)
+    };
+
     let boot_opts = BootstrapOptions {
         pin_bin,
-        oss_contributor: args.oss_contributor,
-        lean_profile: args.profile == BootstrapProfile::Lean,
+        oss_contributor,
+        lean_profile,
         install_git_hooks: args.git_hooks,
         force_git_hooks: args.force_git_hooks,
     };
 
-    let report = match generate_bootstrap_packages_with_options(&ws, args.target, &boot_opts) {
+    let report = match generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        args.target,
+        &boot_opts,
+        Some(&cortex_home),
+    ) {
         Ok(r) => r,
         Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
             eprintln!("POLICY_TAMPER_DETECTED: cortex bootstrap failed: {e}");
@@ -471,6 +531,12 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
     };
+    if args.no_pin_bin
+        && let Err(msg) = crate::upgrade::local_prefs::write_local_prefs_nofollow(&ws, &cortex_home, None)
+    {
+        eprintln!("{msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+    }
 
     let mut synced_nodes = 0usize;
     if args.db.is_some() {

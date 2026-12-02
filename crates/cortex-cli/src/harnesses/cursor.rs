@@ -8,13 +8,11 @@ use crate::harnesses::git_hooks::render_cursor_adr_mdc;
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
-    write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, render_harness_rules_md,
-    verify_progressive_skills_bundle_if_present, verify_standard_mcp_servers_json,
-    write_progressive_skills_bundle,
+    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle,
 };
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
 use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
@@ -97,6 +95,35 @@ pub fn bootstrap_cursor(
 }
 
 /// `DOC-08` Cursor native layout verifier (`O_NOFOLLOW`).
+/// Pure-value `DOC-08` `.cursor/hooks.json` validator (`ADR-0018` §3).
+pub fn verify_cursor_hooks_json_val(
+    hooks_val: &Value,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    let bp_cmd = hooks_val.pointer("/hooks/beforeSubmitPrompt/0/command").and_then(Value::as_str).unwrap_or("");
+    let bs_cmd = hooks_val.pointer("/hooks/beforeShellExecution/0/command").and_then(Value::as_str).unwrap_or("");
+    let bm_cmd = hooks_val.pointer("/hooks/beforeMCPExecution/0/command").and_then(Value::as_str).unwrap_or("");
+    let pt_cmd = hooks_val.pointer("/hooks/preToolUse/0/command").and_then(Value::as_str).unwrap_or("");
+    let stp_cmd = hooks_val.pointer("/hooks/stop/0/command").and_then(Value::as_str).unwrap_or("");
+    if hooks_val.get("version").and_then(Value::as_u64) != Some(1)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(bp_cmd, "hook-cursor before-prompt", workspace_root)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(bs_cmd, "hook-cursor before-shell", workspace_root)
+        || hooks_val.pointer("/hooks/beforeShellExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(bm_cmd, "hook-cursor pre-tool-use", workspace_root)
+        || hooks_val.pointer("/hooks/beforeMCPExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(pt_cmd, "hook-cursor pre-tool-use", workspace_root)
+        || hooks_val.pointer("/hooks/preToolUse/0/failClosed").and_then(Value::as_bool) != Some(true)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(stp_cmd, "hook-cursor stop", workspace_root)
+        || hooks_val.pointer("/hooks/stop/0/loop_limit").and_then(Value::as_u64) != Some(1)
+    {
+        return Err(
+            "DOC-08 .cursor/hooks.json must set `version: 1`, `beforeSubmitPrompt`, `beforeShellExecution` (`failClosed: true`), `beforeMCPExecution` (`failClosed: true`), `preToolUse` (`failClosed: true`), and `stop` (`loop_limit: 1`)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 pub fn verify_cursor_layout(workspace_root: &Path) -> Result<bool, String> {
     if !verify_dir_chain_nofollow(workspace_root, &[".cursor"])? {
         return Ok(false);
@@ -117,32 +144,16 @@ pub fn verify_cursor_layout(workspace_root: &Path) -> Result<bool, String> {
     let mcp_raw = read_regular_utf8_nofollow(&mcp_path, 64 * 1024, ".cursor/mcp.json")?;
     let mcp_val: Value = serde_json::from_str(&mcp_raw)
         .map_err(|e| format!("DOC-08 invalid .cursor/mcp.json syntax: {e}"))?;
-    verify_standard_mcp_servers_json(&mcp_val, ".cursor/mcp.json")?;
+    crate::harnesses::skills_templates::verify_standard_mcp_servers_json_for_workspace(
+        &mcp_val,
+        ".cursor/mcp.json",
+        Some(workspace_root),
+    )?;
 
     let hooks_raw = read_regular_utf8_nofollow(&hooks_path, 64 * 1024, ".cursor/hooks.json")?;
     let hooks_val: Value = serde_json::from_str(&hooks_raw)
         .map_err(|e| format!("DOC-08 invalid .cursor/hooks.json syntax: {e}"))?;
-    let bp_cmd = hooks_val.pointer("/hooks/beforeSubmitPrompt/0/command").and_then(Value::as_str).unwrap_or("");
-    let bs_cmd = hooks_val.pointer("/hooks/beforeShellExecution/0/command").and_then(Value::as_str).unwrap_or("");
-    let bm_cmd = hooks_val.pointer("/hooks/beforeMCPExecution/0/command").and_then(Value::as_str).unwrap_or("");
-    let pt_cmd = hooks_val.pointer("/hooks/preToolUse/0/command").and_then(Value::as_str).unwrap_or("");
-    let stp_cmd = hooks_val.pointer("/hooks/stop/0/command").and_then(Value::as_str).unwrap_or("");
-    if hooks_val.get("version").and_then(Value::as_u64) != Some(1)
-        || !verify_hook_command_str(bp_cmd, "hook-cursor before-prompt")
-        || !verify_hook_command_str(bs_cmd, "hook-cursor before-shell")
-        || hooks_val.pointer("/hooks/beforeShellExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
-        || !verify_hook_command_str(bm_cmd, "hook-cursor pre-tool-use")
-        || hooks_val.pointer("/hooks/beforeMCPExecution/0/failClosed").and_then(Value::as_bool) != Some(true)
-        || !verify_hook_command_str(pt_cmd, "hook-cursor pre-tool-use")
-        || hooks_val.pointer("/hooks/preToolUse/0/failClosed").and_then(Value::as_bool) != Some(true)
-        || !verify_hook_command_str(stp_cmd, "hook-cursor stop")
-        || hooks_val.pointer("/hooks/stop/0/loop_limit").and_then(Value::as_u64) != Some(1)
-    {
-        return Err(
-            "DOC-08 .cursor/hooks.json must set `version: 1`, `beforeSubmitPrompt`, `beforeShellExecution` (`failClosed: true`), `beforeMCPExecution` (`failClosed: true`), `preToolUse` (`failClosed: true`), and `stop` (`loop_limit: 1`)"
-                .to_string(),
-        );
-    }
+    verify_cursor_hooks_json_val(&hooks_val, Some(workspace_root))?;
 
     let mdc_raw = read_regular_utf8_nofollow(&mdc_path, 24 * 1024, ".cursor/rules/cortex-os.mdc")?;
     if mdc_raw.len() >= 24 * 1024 || !mdc_raw.starts_with("---\n") || !mdc_raw.contains("alwaysApply: true") {

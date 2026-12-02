@@ -12,7 +12,7 @@ use crate::harnesses::io_safe::{
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, verify_progressive_skills_bundle_if_present,
-    verify_standard_mcp_servers_json, write_progressive_skills_bundle,
+    write_progressive_skills_bundle,
 };
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
 use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
@@ -266,7 +266,11 @@ pub fn verify_pi_layout(workspace_root: &Path) -> Result<bool, String> {
     let mcp_raw = read_regular_utf8_nofollow(&mcp_path, 64 * 1024, ".pi/mcp.json")?;
     let mcp_val: Value = serde_json::from_str(&mcp_raw)
         .map_err(|e| format!("DOC-08 invalid .pi/mcp.json syntax: {e}"))?;
-    verify_standard_mcp_servers_json(&mcp_val, ".pi/mcp.json")?;
+    crate::harnesses::skills_templates::verify_standard_mcp_servers_json_for_workspace(
+        &mcp_val,
+        ".pi/mcp.json",
+        Some(workspace_root),
+    )?;
 
     let ext_raw = read_regular_utf8_nofollow(&ext_path, 64 * 1024, ".pi/extensions/cortex-os.ts")?;
     for req_token in [

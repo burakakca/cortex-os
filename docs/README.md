@@ -36,7 +36,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.2 (`13` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-0017`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-0018`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 ---
 
@@ -63,3 +63,4 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-im
 | [ADR-0015](./adr/ADR-0015-ugate-negation-safe-drop-duplicate.md) | `v3.13.0` | Negation-safe U-Gate v2 `DropDuplicate` contract requiring canonical unit-normalized verbatim equivalence |
 | [ADR-0016](./adr/ADR-0016-six-harness-verified-stop-transcript-sync.md) | `v3.13.0` | Six-harness verified, workspace-bound passive `Stop`-hook transcript synchronization & harness-scoped IPC contract |
 | [ADR-0017](./adr/ADR-0017-capability-scoped-readonly-research-delegation.md) | `v3.13.0` | Harness-scoped delegation hardening (`HarnessId::Antigravity` isolation, `policy.lock.json` tamper parity), closed-world read-only `research` exemption, strict ASCII `define_subagent` anti-shadowing & universal delegation prompt-scanner parity |
+| [ADR-0018](./adr/ADR-0018-managed-lock-profile-and-customization-lifecycle.md) | `v3.14.0` | N-1-safe `.cortex/managed.lock.json` `bootstrap_profile` persistence, tiered default-deny customization reconciliation (`--resolve`), strictly offline path-filtered 3-way merge bases & fail-closed conditional SQLite backup |

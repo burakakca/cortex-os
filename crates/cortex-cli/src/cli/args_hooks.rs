@@ -162,7 +162,7 @@ pub enum BootstrapTarget {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, ValueEnum)]
 pub enum BootstrapProfile {
     #[default]
-    #[value(name = "default")]
+    #[value(name = "default", alias = "socratic")]
     Default,
     #[value(name = "lean")]
     Lean,
@@ -172,16 +172,28 @@ pub enum BootstrapProfile {
 pub struct BootstrapArgs {
     #[arg(long, value_enum, default_value_t = BootstrapTarget::Antigravity)]
     pub target: BootstrapTarget,
-    /// Pin absolute `/.../cortex` binary path in generated MCP and hook configs (`GAP-01`).
+    /// Pin absolute `/.../cortex` binary path in generated MCP and hook configs (`GAP-01`, workstation-scoped).
     /// Pass bare `--pin-bin` to auto-resolve the running `cortex` executable, or `--pin-bin <PATH>`.
-    #[arg(long = "pin-bin", num_args = 0..=1, default_missing_value = "auto", value_name = "PATH")]
+    #[arg(
+        long = "pin-bin",
+        num_args = 0..=1,
+        default_missing_value = "auto",
+        value_name = "PATH",
+        conflicts_with = "no_pin_bin"
+    )]
     pub pin_bin: Option<PathBuf>,
+    /// Explicitly clear any inherited workstation-scoped `--pin-bin` preference in `local_prefs.json` and render PATH-resolved `"cortex"` (`ADR-0018` §2).
+    #[arg(long = "no-pin-bin")]
+    pub no_pin_bin: bool,
     /// Wrap shell hook commands in POSIX `command -v cortex` advisory fallback (`D10`).
-    #[arg(long = "oss-contributor")]
+    #[arg(long = "oss-contributor", conflicts_with = "no_oss_contributor")]
     pub oss_contributor: bool,
-    /// Rule directive profile (`default` enables proactive Socratic coaching; `lean` omits it).
-    #[arg(long, value_enum, default_value_t = BootstrapProfile::Default)]
-    pub profile: BootstrapProfile,
+    /// Explicitly disable POSIX `--oss-contributor` wrapper (overrides inherited `managed.lock.json` profile).
+    #[arg(long = "no-oss-contributor")]
+    pub no_oss_contributor: bool,
+    /// Rule directive profile (`default`/`socratic` enables proactive Socratic coaching; `lean` omits it; omits to inherit existing `managed.lock.json` profile).
+    #[arg(long, value_enum)]
+    pub profile: Option<BootstrapProfile>,
     /// Install managed `.git/hooks/pre-commit` and `pre-push` governance bridges (`GAP-05`).
     #[arg(long = "git-hooks")]
     pub git_hooks: bool,
@@ -190,6 +202,9 @@ pub struct BootstrapArgs {
     pub force_git_hooks: bool,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
+    /// Explicit `$CORTEX_HOME` directory override (for out-of-tree `local_prefs.json` and base cache).
+    #[arg(long = "cortex-home")]
+    pub cortex_home: Option<PathBuf>,
     #[arg(long)]
     pub db: Option<PathBuf>,
 }

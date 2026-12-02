@@ -202,6 +202,7 @@ fn tier1_and_tier0_unconditional_floor_defeats_active_recursive_and_forged_grant
             managed_version: "3.6.0".to_string(),
             template_hash: sha256_hex(b"name: managed\n"),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &manifest).unwrap();

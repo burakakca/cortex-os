@@ -6,13 +6,11 @@
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, matcher_covers_required};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
-    write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, render_harness_rules_md,
-    verify_progressive_skills_bundle_if_present, verify_standard_mcp_servers_json,
-    write_progressive_skills_bundle,
+    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle,
 };
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
 use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
@@ -96,6 +94,32 @@ pub fn bootstrap_claude(
     Ok(written)
 }
 
+/// Pure-value `DOC-08` `.claude/settings.json` validator (`ADR-0018` §3).
+pub fn verify_claude_settings_json_val(
+    settings_val: &Value,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    let ups = settings_val.pointer("/hooks/UserPromptSubmit/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let ptu = settings_val.pointer("/hooks/PreToolUse/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let stp = settings_val.pointer("/hooks/Stop/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let ptu_matcher = settings_val
+        .pointer("/hooks/PreToolUse/0/matcher")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(ups, "hook-claude user-prompt-submit", workspace_root)
+        || !matcher_covers_required(ptu_matcher, CLAUDE_REQUIRED_MATCHERS)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(ptu, "hook-claude pre-tool-use", workspace_root)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(stp, "hook-claude stop", workspace_root)
+        || settings_val.pointer("/hooks/Stop/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20)
+    {
+        return Err(
+            "DOC-08 .claude/settings.json must configure UserPromptSubmit, PreToolUse, and Stop (`timeout: 20`)"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// `DOC-08` Claude Code native layout verifier (`O_NOFOLLOW`).
 pub fn verify_claude_code_layout(workspace_root: &Path) -> Result<bool, String> {
     let root_mcp = workspace_root.join(".mcp.json");
@@ -117,29 +141,16 @@ pub fn verify_claude_code_layout(workspace_root: &Path) -> Result<bool, String> 
     let mcp_raw = read_regular_utf8_nofollow(&root_mcp, 64 * 1024, ".mcp.json")?;
     let mcp_val: Value = serde_json::from_str(&mcp_raw)
         .map_err(|e| format!("DOC-08 invalid .mcp.json syntax: {e}"))?;
-    verify_standard_mcp_servers_json(&mcp_val, ".mcp.json")?;
+    crate::harnesses::skills_templates::verify_standard_mcp_servers_json_for_workspace(
+        &mcp_val,
+        ".mcp.json",
+        Some(workspace_root),
+    )?;
 
     let settings_raw = read_regular_utf8_nofollow(&settings_path, 64 * 1024, ".claude/settings.json")?;
     let settings_val: Value = serde_json::from_str(&settings_raw)
         .map_err(|e| format!("DOC-08 invalid .claude/settings.json syntax: {e}"))?;
-    let ups = settings_val.pointer("/hooks/UserPromptSubmit/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
-    let ptu = settings_val.pointer("/hooks/PreToolUse/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
-    let stp = settings_val.pointer("/hooks/Stop/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
-    let ptu_matcher = settings_val
-        .pointer("/hooks/PreToolUse/0/matcher")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !verify_hook_command_str(ups, "hook-claude user-prompt-submit")
-        || !matcher_covers_required(ptu_matcher, CLAUDE_REQUIRED_MATCHERS)
-        || !verify_hook_command_str(ptu, "hook-claude pre-tool-use")
-        || !verify_hook_command_str(stp, "hook-claude stop")
-        || settings_val.pointer("/hooks/Stop/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20)
-    {
-        return Err(
-            "DOC-08 .claude/settings.json must configure UserPromptSubmit, PreToolUse, and Stop (`timeout: 20`)"
-                .to_string(),
-        );
-    }
+    verify_claude_settings_json_val(&settings_val, Some(workspace_root))?;
 
     let claude_md_raw = read_regular_utf8_nofollow(&claude_md_path, 24 * 1024, ".claude/CLAUDE.md")?;
     if claude_md_raw.len() >= 24 * 1024 {

@@ -30,6 +30,9 @@ pub mod service_lifecycle;
 pub mod spec_cmd;
 pub mod synth_export_cmd;
 pub mod upgrade_cmd;
+pub(crate) mod upgrade_dry_run;
+pub(crate) mod upgrade_render;
+pub mod upgrade_restart;
 
 use crate::cli::{
     AuditSubcommand, Commands, DevcontainerSubcommand, RelaySubcommand, SpecSubcommand,

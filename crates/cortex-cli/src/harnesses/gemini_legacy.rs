@@ -10,12 +10,9 @@ use crate::harnesses::guard_core::{
 };
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, verify_hook_command_str,
-    write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
 };
-use crate::harnesses::skills_templates::{
-    render_harness_rules_md, verify_standard_mcp_servers_json,
-};
+use crate::harnesses::skills_templates::render_harness_rules_md;
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
 use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
 use crate::ipc::resolve_client_egress_mode;
@@ -143,6 +140,49 @@ pub fn bootstrap_gemini_legacy(ws: &Path, opts: &BootstrapOptions) -> io::Result
     Ok(vec![settings_path, gemini_md_path, ext_manifest_path])
 }
 
+/// Pure-value `DOC-08` `.gemini/extensions/cortex-os/gemini-extension.json` validator (`ADR-0018` §3).
+pub fn verify_gemini_extension_json_val(
+    ext_val: &Value,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    if ext_val.get("name").and_then(Value::as_str) != Some("cortex-os") {
+        return Err("DOC-08 gemini-extension.json `name` must equal \"cortex-os\"".to_string());
+    }
+    crate::harnesses::skills_templates::verify_standard_mcp_servers_json_for_workspace(
+        ext_val,
+        ".gemini/extensions/cortex-os/gemini-extension.json",
+        workspace_root,
+    )
+}
+
+/// Pure-value `DOC-08` `.gemini/settings.json` validator (`ADR-0018` §3).
+pub fn verify_gemini_settings_json_val(
+    val: &Value,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    crate::harnesses::skills_templates::verify_standard_mcp_servers_json_for_workspace(
+        val,
+        ".gemini/settings.json",
+        workspace_root,
+    )?;
+    let ba = val.pointer("/hooks/BeforeAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let bt = val.pointer("/hooks/BeforeTool/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let aa = val.pointer("/hooks/AfterAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
+    let bt_matcher = val
+        .pointer("/hooks/BeforeTool/0/matcher")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(ba, "hook-gemini before-agent", workspace_root)
+        || !matcher_covers_required(bt_matcher, GEMINI_REQUIRED_MATCHERS)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(bt, "hook-gemini before-tool", workspace_root)
+        || !crate::harnesses::io_safe::verify_hook_command_str_for_workspace(aa, "hook-gemini after-agent", workspace_root)
+        || val.pointer("/hooks/AfterAgent/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20000)
+    {
+        return Err("DOC-08 .gemini/settings.json hook configuration mismatch".to_string());
+    }
+    Ok(())
+}
+
 /// `DOC-08` Gemini Legacy layout verifier (`O_NOFOLLOW`), rejecting duplicate `BeforeAgent` hooks.
 pub fn verify_gemini_cli_layout(workspace_root: &Path) -> Result<bool, String> {
     if !verify_dir_chain_nofollow(workspace_root, &[".gemini"])? {
@@ -176,35 +216,13 @@ pub fn verify_gemini_cli_layout(workspace_root: &Path) -> Result<bool, String> {
         )?;
         let ext_val: Value = serde_json::from_str(&ext_raw)
             .map_err(|e| format!("DOC-08 invalid .gemini/extensions/cortex-os/gemini-extension.json syntax: {e}"))?;
-        if ext_val.get("name").and_then(Value::as_str) != Some("cortex-os") {
-            return Err("DOC-08 gemini-extension.json `name` must equal \"cortex-os\"".to_string());
-        }
-        verify_standard_mcp_servers_json(
-            &ext_val,
-            ".gemini/extensions/cortex-os/gemini-extension.json",
-        )?;
+        verify_gemini_extension_json_val(&ext_val, Some(workspace_root))?;
     }
 
     let settings_raw = read_regular_utf8_nofollow(&settings_path, 64 * 1024, ".gemini/settings.json")?;
     let val: Value = serde_json::from_str(&settings_raw)
         .map_err(|e| format!("DOC-08 invalid .gemini/settings.json syntax: {e}"))?;
-    verify_standard_mcp_servers_json(&val, ".gemini/settings.json")?;
-
-    let ba = val.pointer("/hooks/BeforeAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
-    let bt = val.pointer("/hooks/BeforeTool/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
-    let aa = val.pointer("/hooks/AfterAgent/0/hooks/0/command").and_then(Value::as_str).unwrap_or("");
-    let bt_matcher = val
-        .pointer("/hooks/BeforeTool/0/matcher")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !verify_hook_command_str(ba, "hook-gemini before-agent")
-        || !matcher_covers_required(bt_matcher, GEMINI_REQUIRED_MATCHERS)
-        || !verify_hook_command_str(bt, "hook-gemini before-tool")
-        || !verify_hook_command_str(aa, "hook-gemini after-agent")
-        || val.pointer("/hooks/AfterAgent/0/hooks/0/timeout").and_then(Value::as_u64) != Some(20000)
-    {
-        return Err("DOC-08 .gemini/settings.json hook configuration mismatch".to_string());
-    }
+    verify_gemini_settings_json_val(&val, Some(workspace_root))?;
     let md_raw = read_regular_utf8_nofollow(&gemini_md_path, 24 * 1024, ".gemini/GEMINI.md")?;
     if md_raw.len() >= 24 * 1024 {
         return Err("DOC-08 .gemini/GEMINI.md must be < 24 KB".to_string());

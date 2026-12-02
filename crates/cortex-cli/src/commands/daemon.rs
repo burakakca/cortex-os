@@ -481,10 +481,19 @@ pub fn format_status_workspace_lines(
         crate::upgrade::WorkspaceDriftStatus::UpToDate {
             version,
             managed_count,
+            customized_files,
         } => {
-            lines.push(format!(
-                "template_drift: up_to_date (version={version}, managed_files={managed_count})"
-            ));
+            if customized_files.is_empty() {
+                lines.push(format!(
+                    "template_drift: up_to_date (version={version}, managed_files={managed_count})"
+                ));
+            } else {
+                lines.push(format!(
+                    "template_drift: up_to_date (version={version}, managed_files={managed_count}, customized_files={} [{}])",
+                    customized_files.len(),
+                    customized_files.join(", ")
+                ));
+            }
         }
         crate::upgrade::WorkspaceDriftStatus::NotCortexWorkspace => {
             lines.push("template_drift: none (no managed templates)".to_string());

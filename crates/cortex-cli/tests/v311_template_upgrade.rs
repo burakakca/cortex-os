@@ -843,6 +843,7 @@ fn v3100_and_v3101_managed_workspaces_upgrade_and_converge_doc10_while_edited_fi
                     managed_version: from_ver.to_string(),
                     template_hash: sha256_hex(body.as_bytes()),
                     mode: ManagedMode::FullTemplate,
+                    customization: None,
                 },
             );
         }
@@ -1476,6 +1477,7 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
             managed_version: "3.11.0".to_string(),
             template_hash: v3110_ci_sha,
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&managed_ws, &manifest).unwrap();

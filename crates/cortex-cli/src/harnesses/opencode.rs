@@ -8,8 +8,7 @@
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_cortex_bin_spec, verify_dir_chain_nofollow,
-    write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
 };
 use crate::harnesses::skills_templates::{
     verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle,
@@ -263,6 +262,37 @@ pub fn bootstrap_opencode(
     Ok(written)
 }
 
+/// Pure-value `DOC-08` `opencode.json` validator (`ADR-0018` §3).
+pub fn verify_opencode_config_json_val(
+    val: &Value,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    if val.get("$schema").and_then(Value::as_str) != Some("https://opencode.ai/config.json") {
+        return Err("DOC-08 opencode.json `$schema` must equal \"https://opencode.ai/config.json\"".to_string());
+    }
+    if val.pointer("/mcp/cortex-os/type").and_then(Value::as_str) != Some("local")
+        || val.pointer("/mcp/cortex-os/environment/CORTEX_EGRESS_MODE").and_then(Value::as_str) != Some("cloud_llm")
+    {
+        return Err("DOC-08 opencode.json must configure `mcp.cortex-os` (`type: \"local\"`, `CORTEX_EGRESS_MODE: \"cloud_llm\"`)".to_string());
+    }
+    let cmd_arr = val.pointer("/mcp/cortex-os/command").and_then(Value::as_array)
+        .ok_or_else(|| "DOC-08 opencode.json missing `mcp.cortex-os.command` array".to_string())?;
+    if cmd_arr.len() < 2 || cmd_arr[1].as_str() != Some("mcp-stdio") {
+        return Err("DOC-08 opencode.json `mcp.cortex-os.command` must be `[<cortex>, \"mcp-stdio\"]`".to_string());
+    }
+    crate::harnesses::io_safe::verify_cortex_bin_spec_for_workspace(
+        cmd_arr[0].as_str().ok_or_else(|| "DOC-08 opencode.json `command[0]` must be a string".to_string())?,
+        workspace_root,
+    )?;
+
+    let plugins = val.get("plugin").and_then(Value::as_array)
+        .ok_or_else(|| "DOC-08 opencode.json missing `plugin` array".to_string())?;
+    if !plugins.iter().any(|p| p.as_str() == Some("./.opencode/plugins/cortex-os.ts")) {
+        return Err("DOC-08 opencode.json `plugin` must include \"./.opencode/plugins/cortex-os.ts\"".to_string());
+    }
+    Ok(())
+}
+
 /// `DOC-08` OpenCode layout verifier (`O_NOFOLLOW`).
 pub fn verify_opencode_layout(workspace_root: &Path) -> Result<bool, String> {
     let cfg_path = workspace_root.join("opencode.json");
@@ -283,26 +313,7 @@ pub fn verify_opencode_layout(workspace_root: &Path) -> Result<bool, String> {
     let cfg_raw = read_regular_utf8_nofollow(&cfg_path, 64 * 1024, "opencode.json")?;
     let val: Value = serde_json::from_str(&cfg_raw)
         .map_err(|e| format!("DOC-08 invalid opencode.json syntax: {e}"))?;
-    if val.get("$schema").and_then(Value::as_str) != Some("https://opencode.ai/config.json") {
-        return Err("DOC-08 opencode.json `$schema` must equal \"https://opencode.ai/config.json\"".to_string());
-    }
-    if val.pointer("/mcp/cortex-os/type").and_then(Value::as_str) != Some("local")
-        || val.pointer("/mcp/cortex-os/environment/CORTEX_EGRESS_MODE").and_then(Value::as_str) != Some("cloud_llm")
-    {
-        return Err("DOC-08 opencode.json must configure `mcp.cortex-os` (`type: \"local\"`, `CORTEX_EGRESS_MODE: \"cloud_llm\"`)".to_string());
-    }
-    let cmd_arr = val.pointer("/mcp/cortex-os/command").and_then(Value::as_array)
-        .ok_or_else(|| "DOC-08 opencode.json missing `mcp.cortex-os.command` array".to_string())?;
-    if cmd_arr.len() < 2 || cmd_arr[1].as_str() != Some("mcp-stdio") {
-        return Err("DOC-08 opencode.json `mcp.cortex-os.command` must be `[<cortex>, \"mcp-stdio\"]`".to_string());
-    }
-    verify_cortex_bin_spec(cmd_arr[0].as_str().ok_or_else(|| "DOC-08 opencode.json `command[0]` must be a string".to_string())?)?;
-
-    let plugins = val.get("plugin").and_then(Value::as_array)
-        .ok_or_else(|| "DOC-08 opencode.json missing `plugin` array".to_string())?;
-    if !plugins.iter().any(|p| p.as_str() == Some("./.opencode/plugins/cortex-os.ts")) {
-        return Err("DOC-08 opencode.json `plugin` must include \"./.opencode/plugins/cortex-os.ts\"".to_string());
-    }
+    verify_opencode_config_json_val(&val, Some(workspace_root))?;
 
     let plugin_raw = read_regular_utf8_nofollow(&plugin_path, 64 * 1024, ".opencode/plugins/cortex-os.ts")?;
     if !plugin_raw.contains("tool.execute.before") || !plugin_raw.contains("hook-opencode") {

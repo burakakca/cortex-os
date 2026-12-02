@@ -8,7 +8,9 @@ use crate::calibrate::{build_constitution_from_choices, default_dilemma_choices}
 use crate::harnesses::antigravity::{antigravity_hooks_json_with_options, antigravity_plugin_json};
 use crate::harnesses::claude::claude_settings_json_with_options;
 use crate::harnesses::cursor::cursor_hooks_json_with_options;
-use crate::harnesses::gemini_legacy::gemini_settings_json_with_options;
+use crate::harnesses::gemini_legacy::{
+    gemini_extension_json_with_options, gemini_settings_json_with_options,
+};
 use crate::harnesses::git_hooks::{
     MANAGED_HOOK_MARKER, PRE_COMMIT_SCRIPT, PRE_PUSH_SCRIPT, render_cursor_adr_mdc,
 };
@@ -520,6 +522,22 @@ pub fn build_workspace_template_catalog(
         {
             push_full(&mut catalog, ".gemini/settings.json", b, 0o644);
         }
+        if (has_non_symlink_path(
+            workspace_root,
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+        ) || manifest_tracks_prefix(
+            existing_manifest,
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+        )) && let Ok(val) = gemini_extension_json_with_options(opts)
+            && let Ok(b) = serialize_pretty_json(&val)
+        {
+            push_full(
+                &mut catalog,
+                ".gemini/extensions/cortex-os/gemini-extension.json",
+                b,
+                0o644,
+            );
+        }
         push_full(
             &mut catalog,
             ".gemini/GEMINI.md",
@@ -965,6 +983,7 @@ mod tests {
                 template_hash: "df4a061eb7ac0ad5fe4c9521455710dbf5e3e0de2cc5e5d6d930c5242d69ce7a"
                     .to_string(),
                 mode: ManagedMode::FullTemplate,
+                customization: None,
             },
         );
         let catalog_missing =

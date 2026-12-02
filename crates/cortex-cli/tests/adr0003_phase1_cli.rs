@@ -1874,6 +1874,7 @@ fn upgrade_migrates_legacy_v1_policy_lock_to_v11_with_verified_rollback_and_tamp
             managed_version: "3.7.0".to_string(),
             template_hash: sha256_hex(tpl_old),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &manifest).expect("write managed.lock.json");

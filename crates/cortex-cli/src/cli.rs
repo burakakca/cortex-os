@@ -373,7 +373,7 @@ mod tests {
         if let Some(Commands::Bootstrap(b)) = boot.command {
             assert_eq!(b.target, BootstrapTarget::OpenCode);
             assert!(b.oss_contributor);
-            assert_eq!(b.profile, BootstrapProfile::Lean);
+            assert_eq!(b.profile, Some(BootstrapProfile::Lean));
         } else {
             panic!("expected Bootstrap subcommand");
         }

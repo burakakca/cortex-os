@@ -7,222 +7,32 @@
 #![forbid(unsafe_code)]
 
 use super::common::{resolve_cortex_home_dir, resolve_home_dir_opt, resolve_workspace_or_cwd};
-use super::service_cmd::{ServicePlatform, inspect_service_status};
-use super::service_lifecycle::{
-    ServiceHelloProbe, inspect_installed_service_bin, is_service_unit_active,
-    probe_daemon_hello_mismatch, service_unit_bin_differs_from_current,
-    start_installed_service_verified, stop_installed_service_verified,
-    verify_service_units_regular,
+use super::service_cmd::ServicePlatform;
+use super::service_lifecycle::{is_service_unit_active, stop_installed_service_verified};
+use super::upgrade_dry_run::run_upgrade_dry_run_cli;
+use super::upgrade_render::{
+    emit_json_with_optional_restart, parse_resolve_mode_flags, print_apply_report_text,
+    print_resolve_report, prompt_interactive_merge_resolutions_on_tty,
+    resolve_pin_bin_upgrade_override,
 };
-use crate::cli::UpgradeArgs;
+use super::upgrade_restart::{classify_restart_plan_err, maybe_restart_service_after_success};
+pub use super::upgrade_restart::{
+    UpgradeRestartPlan, inspect_upgrade_restart_plan, preflight_daemon_not_listening_before_tty,
+    should_restart_service_after_upgrade, validate_upgrade_restart_pre_pin,
+};
+use crate::cli::{BootstrapProfile, UpgradeArgs};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::verify_human_tty_presence_for_db;
 use crate::upgrade::{
-    HumanApproval, UpgradeError, UpgradeOptions, adopt_workspace_plan, adopt_workspace_verified,
-    apply_upgrade_verified, ensure_daemon_socket_not_listening, list_backup_ids, plan_upgrade,
-    resolve_backup_dir, rollback_upgrade_verified, verify_backup_dir,
+    HumanApproval, UpgradeOptions, adopt_workspace_verified, apply_upgrade_verified,
+    ensure_daemon_socket_not_listening, plan_upgrade, resolve_merge_verified,
+    rollback_upgrade_verified,
 };
-use serde::Serialize;
-use serde_json::json;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-
-/// Read-only inspection summary for `cortex upgrade --restart-service` (`--dry-run` and pre-PIN guard).
-#[derive(Debug, Clone, Serialize)]
-pub struct UpgradeRestartPlan {
-    pub enabled: bool,
-    pub platform: ServicePlatform,
-    pub service_installed: bool,
-    pub daemon_listening: bool,
-    pub standalone_daemon_detected: bool,
-    pub unit_paths: Vec<PathBuf>,
-    pub planned_steps: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub installed_service_bin: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub current_bin: Option<String>,
-    pub unit_bin_mismatch: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub unit_bin_warning: Option<String>,
-    pub hello_probe: ServiceHelloProbe,
-}
-
-/// Inspect installed OS service, unit binary path, and UDS `HELLO` status strictly read-only (`0` side effects).
-pub fn inspect_upgrade_restart_plan(
-    platform: ServicePlatform,
-    home_dir: &Path,
-    cortex_home: &Path,
-    socket_path: &Path,
-    workspace_dir: &Path,
-    is_rollback: bool,
-    current_bin: Option<&Path>,
-) -> Result<UpgradeRestartPlan, String> {
-    if fs::symlink_metadata(socket_path).is_ok_and(|m| m.file_type().is_symlink()) {
-        return Err(format!(
-            "POLICY_TAMPER_DETECTED: refusing symlinked daemon socket path `{}`",
-            socket_path.display()
-        ));
-    }
-    let status = inspect_service_status(platform, home_dir, cortex_home, socket_path);
-    verify_service_units_regular(&status.unit_paths)?;
-    let installed_bin = inspect_installed_service_bin(platform, &status.unit_paths)?;
-    let resolved_current = current_bin
-        .map(Path::to_path_buf)
-        .or_else(|| std::env::current_exe().ok());
-    let (unit_bin_mismatch, unit_bin_warning) = match (&installed_bin, &resolved_current) {
-        (Some(inst), Some(cur)) if service_unit_bin_differs_from_current(inst, cur) => (
-            true,
-            Some(format!(
-                "installed service unit points to `{}` instead of current `cortex` binary `{}`; run `cortex service install` to refresh the unit binary path",
-                inst.display(),
-                cur.display()
-            )),
-        ),
-        _ => (false, None),
-    };
-    let hello_probe = probe_daemon_hello_mismatch(socket_path, workspace_dir);
-    let standalone_daemon_detected = status.daemon_listening && !status.installed;
-    let op = if is_rollback { "rollback" } else { "upgrade" };
-    let planned_steps = if standalone_daemon_detected {
-        vec![
-            "refuse: standalone `cortex serve` detected; stop it manually and re-run `cortex upgrade`"
-                .to_string(),
-        ]
-    } else if status.installed {
-        vec![
-            "stop installed cortex service".to_string(),
-            format!("apply cortex {op}"),
-            "start installed cortex service (only if apply succeeds)".to_string(),
-        ]
-    } else {
-        vec![format!(
-            "apply cortex {op} (no installed OS service detected; skipping stop/start)"
-        )]
-    };
-    Ok(UpgradeRestartPlan {
-        enabled: true,
-        platform,
-        service_installed: status.installed,
-        daemon_listening: status.daemon_listening,
-        standalone_daemon_detected,
-        unit_paths: status.unit_paths,
-        planned_steps,
-        installed_service_bin: installed_bin.map(|p| p.display().to_string()),
-        current_bin: resolved_current.map(|p| p.display().to_string()),
-        unit_bin_mismatch,
-        unit_bin_warning,
-        hello_probe,
-    })
-}
-
-/// Fail-fast pre-PIN guard for `cortex upgrade --restart-service`.
-pub fn validate_upgrade_restart_pre_pin(
-    plan: &UpgradeRestartPlan,
-    socket_path: &Path,
-) -> Result<(), UpgradeError> {
-    if plan.standalone_daemon_detected {
-        return Err(UpgradeError::DaemonActive(format!(
-            "standalone `cortex serve` detected on `{}`; stop it manually and re-run `cortex upgrade`",
-            socket_path.display()
-        )));
-    }
-    Ok(())
-}
-
-/// Restart the OS service ONLY if `cortex upgrade --restart-service` stopped it AND the
-/// upgrade/rollback succeeded cleanly (never restart after a mid-apply failure).
-#[inline]
-pub const fn should_restart_service_after_upgrade(
-    stopped_service: bool,
-    upgrade_succeeded: bool,
-) -> bool {
-    stopped_service && upgrade_succeeded
-}
-
-fn print_restart_plan_text(plan: &UpgradeRestartPlan) {
-    println!(
-        "restart-service plan: platform={} service_installed={} daemon_listening={} standalone_daemon={} unit_bin_mismatch={}",
-        plan.platform.as_str(),
-        plan.service_installed,
-        plan.daemon_listening,
-        plan.standalone_daemon_detected,
-        plan.unit_bin_mismatch
-    );
-    if let Some(ref code) = plan.hello_probe.mismatch_code {
-        println!("  hello_mismatch: {code}");
-    }
-    if let Some(ref warn) = plan.unit_bin_warning {
-        println!("  warning: {warn}");
-    }
-    for step in &plan.planned_steps {
-        println!("  step: {step}");
-    }
-}
-
-fn classify_restart_plan_err(msg: &str) -> CanonicalExitCode {
-    if msg.contains("POLICY_TAMPER_DETECTED") {
-        CanonicalExitCode::PolicyTamperDetected
-    } else {
-        CanonicalExitCode::ShallowRepoOrUsage
-    }
-}
-
-fn emit_json_with_optional_restart<T: Serialize>(
-    payload: &T,
-    extra_key: Option<(&str, serde_json::Value)>,
-) {
-    if let Some((k, v)) = extra_key
-        && let Ok(mut root) = serde_json::to_value(payload)
-        && let Some(obj) = root.as_object_mut()
-    {
-        obj.insert(k.to_string(), v);
-        if let Ok(s) = serde_json::to_string_pretty(&root) {
-            println!("{s}");
-        }
-        return;
-    }
-    if let Ok(s) = serde_json::to_string_pretty(payload) {
-        println!("{s}");
-    }
-}
-
-fn maybe_restart_service_after_success(
-    stopped_service: bool,
-    plan: Option<&UpgradeRestartPlan>,
-    cortex_home: &Path,
-    socket_path: &Path,
-) -> Option<serde_json::Value> {
-    if !should_restart_service_after_upgrade(stopped_service, true) {
-        return plan.map(|_| json!({ "attempted": false, "started": false }));
-    }
-    let rp = plan?;
-    let uid = crate::ipc::current_euid();
-    match start_installed_service_verified(rp.platform, &rp.unit_paths, cortex_home, socket_path, uid)
-    {
-        Ok((detail, listening)) => {
-            Some(json!({
-                "attempted": true,
-                "started": true,
-                "daemon_listening": listening,
-                "detail": detail,
-            }))
-        }
-        Err(msg) => {
-            eprintln!(
-                "warning: upgrade succeeded, but restarting cortex service failed: {msg}; run `cortex service start` manually"
-            );
-            Some(json!({
-                "attempted": true,
-                "started": false,
-                "error": msg,
-            }))
-        }
-    }
-}
 
 fn prompt_major_version_on_tty(from_ver: &str, to_ver: &str) -> Result<String, String> {
     let mut tty = OpenOptions::new()
@@ -264,30 +74,6 @@ fn prompt_major_version_on_tty(from_ver: &str, to_ver: &str) -> Result<String, S
     }
 }
 
-/// Fail-fast pre-TTY check verifying no live `cortex serve` daemon is listening on
-/// `opts.effective_socket_path()` before prompting for the 4-digit `/dev/tty` PIN (`DF-12`).
-///
-/// The same check remains inside `apply_upgrade_verified` and `rollback_upgrade_verified` as
-/// defense-in-depth.
-pub fn preflight_daemon_not_listening_before_tty(
-    opts: &UpgradeOptions,
-) -> Result<(), UpgradeError> {
-    let sock = opts.effective_socket_path();
-    match ensure_daemon_socket_not_listening(&sock) {
-        Ok(()) => Ok(()),
-        Err(UpgradeError::DaemonActive(msg)) if msg.contains("actively listening") => {
-            Err(UpgradeError::DaemonActive(format!(
-                "cortex serve daemon is actively listening on `{}`; stop it first with `cortex service stop` (or stop `cortex serve`), run `cortex upgrade`, then run `cortex service start`.",
-                sock.display()
-            )))
-        }
-        Err(UpgradeError::DaemonActive(msg)) => Err(UpgradeError::DaemonActive(format!(
-            "{msg}; stop it first with `cortex service stop` (or stop `cortex serve`), run `cortex upgrade`, then run `cortex service start`."
-        ))),
-        Err(other) => Err(other),
-    }
-}
-
 pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
     // 1. ALWAYS block agent/subagent ancestry (`EXIT 78`), including `--dry-run`.
     if let Err(msg) = ensure_human_non_subagent_process("cortex upgrade") {
@@ -301,6 +87,26 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
     }
     if args.adopt && args.restart_service {
         eprintln!("cortex upgrade: `--adopt` and `--restart-service` cannot be combined");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if args.backup_db && args.skip_db {
+        eprintln!("cortex upgrade: `--backup-db` and `--skip-db` cannot be combined");
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    let resolve_mode = match parse_resolve_mode_flags(
+        args.resolve.is_some(),
+        args.accept_local,
+        args.accept_merged,
+        args.accept_template,
+    ) {
+        Ok(m) => m,
+        Err(msg) => {
+            eprintln!("cortex upgrade: {msg}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+    if args.resolve.is_some() && (args.adopt || args.rollback.is_some() || args.restart_service || args.dry_run) {
+        eprintln!("cortex upgrade: `--resolve` cannot be combined with `--adopt`, `--rollback`, `--restart-service`, or `--dry-run`");
         return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
     }
 
@@ -317,176 +123,60 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
     opts.socket_override = args.socket;
     opts.confirm_major = args.confirm_major;
     opts.skip_db = args.skip_db;
-
-    // 2. Strictly read-only `--dry-run` paths (writes ZERO files).
-    if args.dry_run {
-        if args.adopt {
-            return match adopt_workspace_plan(&opts) {
-                Ok((_manifest, report)) => {
-                    if args.json {
-                        if let Ok(s) = serde_json::to_string_pretty(&report) {
-                            println!("{s}");
-                        }
-                    } else {
-                        println!(
-                            "cortex upgrade --adopt --dry-run (version={}, entries={}, preserved_user_data={})",
-                            report.cortex_version,
-                            report.adopted_entries.len(),
-                            report.preserved_user_data.len()
-                        );
-                        for e in &report.adopted_entries {
-                            println!("  [{}] {} ({:?}, {})", e.status, e.path, e.mode, e.managed_version);
-                        }
-                        for u in &report.preserved_user_data {
-                            println!("  [USER_DATA_PRESERVED] {u}");
-                        }
-                    }
-                    ExitCode::from(EXIT_OK)
-                }
-                Err(err) => {
-                    eprintln!("cortex upgrade --adopt --dry-run failed: {err}");
-                    ExitCode::from(err.exit_code())
-                }
-            };
+    opts.force_backup_db = args.backup_db;
+    opts.profile_overrides.lean_profile = args.profile.map(|p| p == BootstrapProfile::Lean);
+    opts.profile_overrides.oss_contributor = if args.oss_contributor {
+        Some(true)
+    } else if args.no_oss_contributor {
+        Some(false)
+    } else {
+        None
+    };
+    opts.profile_overrides.pin_bin = match resolve_pin_bin_upgrade_override(args.pin_bin, args.no_pin_bin) {
+        Ok(p) => p,
+        Err(msg) => {
+            eprintln!("cortex upgrade: {msg}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
+    };
 
-        let restart_plan_opt = if args.restart_service {
-            let Some(home_dir) = resolve_home_dir_opt() else {
-                eprintln!("cortex upgrade --restart-service: HOME environment variable is unset");
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-            };
-            match inspect_upgrade_restart_plan(
-                ServicePlatform::current(),
-                &home_dir,
-                &opts.cortex_home,
-                &opts.effective_socket_path(),
-                &ws,
-                args.rollback.is_some(),
-                None,
-            ) {
-                Ok(rp) => Some(rp),
-                Err(msg) => {
-                    eprintln!("cortex upgrade --restart-service --dry-run failed: {msg}");
-                    return ExitCode::from(classify_restart_plan_err(&msg));
-                }
+    if let (Some(rel_target), Some(mode)) = (args.resolve, resolve_mode) {
+        let target_summary = format!("{} (resolve {} -> {})", ws.display(), rel_target, mode.as_str());
+        let verified_channel = match verify_human_tty_presence_for_db(
+            "cortex upgrade",
+            &target_summary,
+            opts.db_override.as_deref(),
+            false,
+        ) {
+            Ok(ch) => ch,
+            Err(msg) => {
+                eprintln!("{msg}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
-        } else {
-            None
         };
-
-        if let Some(ref bid_raw) = args.rollback {
-            let chosen = if bid_raw.is_empty() || bid_raw == "latest" {
-                match list_backup_ids(&opts.workspace, &opts.cortex_home) {
-                    Ok(ids) => match ids.into_iter().next() {
-                        Some(id) => id,
-                        None => {
-                            eprintln!(
-                                "cortex upgrade --rollback --dry-run: no backups found under `{}` or legacy `.cortex/backups/`",
-                                crate::upgrade::resolve_upgrade_backups_dir(
-                                    &opts.cortex_home,
-                                    &opts.workspace
-                                )
-                                .display()
-                            );
-                            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-                        }
-                    },
-                    Err(e) => {
-                        eprintln!("cortex upgrade --rollback --dry-run failed: {e}");
-                        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-                    }
-                }
-            } else {
-                bid_raw.clone()
-            };
-            let bdir = match resolve_backup_dir(&opts.workspace, &opts.cortex_home, &chosen) {
-                Ok(dir) => dir,
-                Err(msg) => {
-                    eprintln!("cortex upgrade --rollback --dry-run failed: {msg}");
-                    let code = if msg.contains("POLICY_TAMPER_DETECTED") {
-                        CanonicalExitCode::PolicyTamperDetected
-                    } else {
-                        CanonicalExitCode::ShallowRepoOrUsage
-                    };
-                    return ExitCode::from(code);
-                }
-            };
-            return match verify_backup_dir(&bdir) {
-                Ok(manifest) => {
-                    if args.json {
-                        let base = json!({
-                            "dry_run": true,
-                            "action": "rollback",
-                            "verified": true,
-                            "backup": manifest,
-                        });
-                        let extra = restart_plan_opt
-                            .as_ref()
-                            .and_then(|rp| serde_json::to_value(rp).ok())
-                            .map(|v| ("restart_service", v));
-                        emit_json_with_optional_restart(&base, extra);
-                    } else {
-                        println!(
-                            "cortex upgrade --rollback --dry-run: backup `{}` verified (files={}, databases={})",
-                            manifest.backup_id,
-                            manifest.files.len(),
-                            manifest.databases.len()
-                        );
-                        if let Some(ref rp) = restart_plan_opt {
-                            print_restart_plan_text(rp);
-                        }
-                    }
-                    ExitCode::from(EXIT_OK)
-                }
-                Err(msg) => {
-                    eprintln!("cortex upgrade --rollback --dry-run failed: {msg}");
-                    let code = if msg.contains("CHECKSUM_MISMATCH") {
-                        CanonicalExitCode::ChecksumMismatch
-                    } else {
-                        CanonicalExitCode::PolicyTamperDetected
-                    };
-                    ExitCode::from(code)
-                }
-            };
-        }
-
-        return match plan_upgrade(&opts) {
-            Ok(plan) => {
-                if args.json {
-                    let extra = restart_plan_opt
-                        .as_ref()
-                        .and_then(|rp| serde_json::to_value(rp).ok())
-                        .map(|v| ("restart_service", v));
-                    emit_json_with_optional_restart(&plan, extra);
-                } else {
-                    println!(
-                        "cortex upgrade --dry-run: {} -> {} (delta={}, manifest_present={}, up_to_date={})",
-                        plan.from_version,
-                        plan.to_version,
-                        plan.semver_delta.as_str(),
-                        plan.manifest_present,
-                        plan.up_to_date_managed_files
-                    );
-                    for item in &plan.entries {
-                        println!(
-                            "  [{}] {}: {}",
-                            item.classification.as_str(),
-                            item.path,
-                            item.detail
-                        );
-                    }
-                    println!("recommendation: {}", plan.recommendation);
-                    if let Some(ref rp) = restart_plan_opt {
-                        print_restart_plan_text(rp);
-                    }
-                }
+        let approval = HumanApproval::verified_tty(verified_channel);
+        return match resolve_merge_verified(&opts, &rel_target, mode, approval) {
+            Ok(report) => {
+                print_resolve_report(&report, args.json);
                 ExitCode::from(EXIT_OK)
             }
             Err(err) => {
-                eprintln!("cortex upgrade --dry-run failed: {err}");
+                eprintln!("cortex upgrade --resolve failed: {err}");
                 ExitCode::from(err.exit_code())
             }
         };
+    }
+
+    // 2. Strictly read-only `--dry-run` paths (writes ZERO files).
+    if args.dry_run {
+        return run_upgrade_dry_run_cli(
+            &opts,
+            &ws,
+            args.adopt,
+            args.rollback.as_deref(),
+            args.restart_service,
+            args.json,
+        );
     }
 
     // 2b. Fail-fast active-daemon / restart-service pre-PIN guard BEFORE `/dev/tty` 4-digit PIN (`DF-12`).
@@ -696,8 +386,12 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
         };
     }
 
-    match apply_upgrade_verified(&opts, approval) {
-        Ok(report) => {
+    match apply_upgrade_verified(&opts, approval.clone()) {
+        Ok(mut report) => {
+            // Interactive `/dev/tty` conflict resolution runs BEFORE restarting OS service (`ADR-0018` §3).
+            if !args.json && !report.merge_files.is_empty() {
+                prompt_interactive_merge_resolutions_on_tty(&opts, &mut report, &approval);
+            }
             let restart_json = maybe_restart_service_after_success(
                 stopped_service,
                 mutating_restart_plan.as_ref(),
@@ -710,49 +404,7 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
                     restart_json.map(|v| ("service_restart", v)),
                 );
             } else {
-                println!(
-                    "cortex upgrade: OK ({} -> {}, delta={}, backup={}, updated={}, merge_files={}, migrations={})",
-                    report.from_version,
-                    report.to_version,
-                    report.semver_delta.as_str(),
-                    report.backup_id,
-                    report.updated_files.len(),
-                    report.merge_files.len(),
-                    report.applied_migrations.len()
-                );
-                if let Some(ref rj) = restart_json
-                    && rj.get("started").and_then(|v| v.as_bool()) == Some(true)
-                {
-                    println!(
-                        "cortex service restart: OK ({})",
-                        rj.get("detail").and_then(|v| v.as_str()).unwrap_or("started")
-                    );
-                }
-                if !report.merge_files.is_empty() {
-                    for mf in &report.merge_files {
-                        println!(
-                            "  [MERGE_REVIEW] {} -> {} (conflict_markers={})",
-                            mf.original_path, mf.merge_path, mf.had_conflict_markers
-                        );
-                    }
-                    let quoted_sidecars: Vec<String> = report
-                        .merge_files
-                        .iter()
-                        .map(|mf| format!("'{}'", mf.merge_path.replace('\'', "'\\''")))
-                        .collect();
-                    println!(
-                        "merge-sidecar cleanup (required before committing — uncommitted *.cortex-merge sidecars trigger Stop-hook POLICY_TAMPER_DETECTED):"
-                    );
-                    println!(
-                        "  1. Review each [MERGE_REVIEW] sidecar and reconcile any local customizations into the target file."
-                    );
-                    println!("  2. Delete the sidecar file(s) once reconciled:");
-                    println!("     rm -- {}", quoted_sidecars.join(" "));
-                }
-                if !report.git_commit_guidance.is_empty() {
-                    println!("next step (commit modified protected paths so agent Stop hook stays clean):");
-                    println!("  {}", report.git_commit_guidance);
-                }
+                print_apply_report_text(&report, restart_json.as_ref());
             }
             ExitCode::from(EXIT_OK)
         }
@@ -771,6 +423,8 @@ pub fn run_upgrade_cli(args: UpgradeArgs) -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::upgrade::UpgradeError;
+    use std::fs;
     use std::os::unix::net::UnixListener;
 
     #[test]

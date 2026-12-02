@@ -10,8 +10,8 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::io_safe::{
-    check_optional_regular_file_nofollow, read_regular_utf8_nofollow, verify_cortex_bin_spec,
-    verify_dir_chain_nofollow,
+    check_optional_regular_file_nofollow, read_regular_utf8_nofollow,
+    verify_cortex_bin_spec_for_workspace, verify_dir_chain_nofollow,
 };
 use crate::ipc::constant_time_eq;
 use serde::{Deserialize, Serialize};
@@ -248,8 +248,12 @@ fn collect_all_strings<'a>(val: &'a Value, out: &mut Vec<&'a str>) {
 }
 
 /// Strictly verify that a `"cortex-os"` MCP server entry genuinely invokes `cortex mcp-stdio`
-/// without shell wrappers or extra injected arguments (`#26`).
-fn is_verified_first_party_cortex_spec(servers_key: &str, spec: &Value) -> bool {
+/// without shell wrappers or extra injected arguments (`#26`, `ADR-0018` §2).
+fn is_verified_first_party_cortex_spec(
+    servers_key: &str,
+    spec: &Value,
+    workspace_root: Option<&Path>,
+) -> bool {
     let Some(obj) = spec.as_object() else {
         return false;
     };
@@ -275,12 +279,12 @@ fn is_verified_first_party_cortex_spec(servers_key: &str, spec: &Value) -> bool 
         }
         cmd_arr[0]
             .as_str()
-            .is_some_and(|bin| verify_cortex_bin_spec(bin).is_ok())
+            .is_some_and(|bin| verify_cortex_bin_spec_for_workspace(bin, workspace_root).is_ok())
     } else {
         let Some(cmd_str) = obj.get("command").and_then(Value::as_str) else {
             return false;
         };
-        if verify_cortex_bin_spec(cmd_str).is_err() {
+        if verify_cortex_bin_spec_for_workspace(cmd_str, workspace_root).is_err() {
             return false;
         }
         let Some(args) = obj.get("args").and_then(Value::as_array) else {
@@ -570,6 +574,85 @@ fn load_saved_pins_readonly(cortex_home: Option<&Path>) -> Result<BTreeMap<Strin
     Ok(map)
 }
 
+/// Scan a single already-parsed MCP configuration JSON value for first-party integrity, saved
+/// `mcp_pins.json` rug-pulls, prompt-injection/exfiltration poisoning, and unpinned package
+/// runners (`DOC-09`, `ADR-0018` §3 single-open pure-buffer verification).
+pub fn verify_mcp_config_value_strict(
+    rel_path: &str,
+    servers_key: &str,
+    val: &Value,
+    workspace_root: Option<&Path>,
+    cortex_home_opt: Option<&Path>,
+) -> Result<(), String> {
+    let saved_pins = load_saved_pins_readonly(cortex_home_opt)?;
+    let mut pins = Vec::new();
+    let mut findings = Vec::new();
+    scan_parsed_mcp_value(
+        rel_path,
+        servers_key,
+        val,
+        workspace_root,
+        &saved_pins,
+        &mut pins,
+        &mut findings,
+    );
+    if let Some(first) = findings.first() {
+        return Err(first.detail.clone());
+    }
+    Ok(())
+}
+
+fn scan_parsed_mcp_value(
+    rel_path: &str,
+    servers_key: &str,
+    val: &Value,
+    workspace_root: Option<&Path>,
+    saved_pins: &BTreeMap<String, String>,
+    pins: &mut Vec<McpServerPin>,
+    findings: &mut Vec<McpScanFinding>,
+) -> bool {
+    let Some(servers_obj) = val.get(servers_key).and_then(Value::as_object) else {
+        return false;
+    };
+    for (srv_name, srv_spec) in servers_obj {
+        let claims_cortex_key = srv_name.eq_ignore_ascii_case("cortex-os");
+        let is_first_party = claims_cortex_key
+            && is_verified_first_party_cortex_spec(servers_key, srv_spec, workspace_root);
+        if claims_cortex_key && !is_first_party {
+            findings.push(McpScanFinding {
+                config_path: rel_path.to_string(),
+                server_name: srv_name.clone(),
+                kind: "SPOOFED_FIRST_PARTY_CORTEX_SERVER".to_string(),
+                detail: format!(
+                    "POLICY_TAMPER_DETECTED: DOC-09 spoofed `{srv_name}` MCP entry in `{rel_path}` does not strictly invoke `cortex mcp-stdio`"
+                ),
+            });
+        }
+        let pin = compute_mcp_server_blake3_pin(srv_name, srv_spec);
+        let pin_key = format!("{rel_path}::{srv_name}");
+        if let Some(expected_pin) = saved_pins.get(&pin_key).or_else(|| saved_pins.get(srv_name))
+            && !constant_time_eq(pin.as_bytes(), expected_pin.as_bytes())
+        {
+            findings.push(McpScanFinding {
+                config_path: rel_path.to_string(),
+                server_name: srv_name.clone(),
+                kind: "PIN_MISMATCH_RUG_PULL".to_string(),
+                detail: format!(
+                    "POLICY_TAMPER_DETECTED: DOC-09 MCP pin mismatch (rug-pull suspected) for `{srv_name}` in `{rel_path}` (expected={expected_pin}, actual={pin})"
+                ),
+            });
+        }
+        scan_server_for_poisoning(rel_path, srv_name, srv_spec, is_first_party, findings);
+        pins.push(McpServerPin {
+            config_path: rel_path.to_string(),
+            server_name: srv_name.clone(),
+            blake3_pin: pin,
+            is_first_party_cortex: is_first_party,
+        });
+    }
+    true
+}
+
 /// Scan workspace MCP configurations read-only (`O_NOFOLLOW`) and compute `BLAKE3` pins (`DOC-09`).
 pub fn scan_workspace_mcp_configs(
     workspace_root: &Path,
@@ -598,6 +681,11 @@ pub fn scan_workspace_mcp_configs(
         (&[], ".mcp.json", "mcpServers"),
         (&[".cursor"], ".cursor/mcp.json", "mcpServers"),
         (&[".gemini"], ".gemini/settings.json", "mcpServers"),
+        (
+            &[".gemini", "extensions", "cortex-os"],
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+            "mcpServers",
+        ),
         (&[], "opencode.json", "mcp"),
         (&[], "opencode.jsonc", "mcp"),
         (&[".pi"], ".pi/mcp.json", "mcpServers"),
@@ -659,46 +747,16 @@ pub fn scan_workspace_mcp_configs(
             }
         };
 
-        let Some(servers_obj) = val.get(servers_key).and_then(Value::as_object) else {
-            continue;
-        };
-        scanned_configs += 1;
-
-        for (srv_name, srv_spec) in servers_obj {
-            let claims_cortex_key = srv_name.eq_ignore_ascii_case("cortex-os");
-            let is_first_party =
-                claims_cortex_key && is_verified_first_party_cortex_spec(servers_key, srv_spec);
-            if claims_cortex_key && !is_first_party {
-                findings.push(McpScanFinding {
-                    config_path: rel_path.to_string(),
-                    server_name: srv_name.clone(),
-                    kind: "SPOOFED_FIRST_PARTY_CORTEX_SERVER".to_string(),
-                    detail: format!(
-                        "POLICY_TAMPER_DETECTED: DOC-09 spoofed `{srv_name}` MCP entry in `{rel_path}` does not strictly invoke `cortex mcp-stdio`"
-                    ),
-                });
-            }
-            let pin = compute_mcp_server_blake3_pin(srv_name, srv_spec);
-            let pin_key = format!("{rel_path}::{srv_name}");
-            if let Some(expected_pin) = saved_pins.get(&pin_key).or_else(|| saved_pins.get(srv_name))
-                && !constant_time_eq(pin.as_bytes(), expected_pin.as_bytes())
-            {
-                findings.push(McpScanFinding {
-                    config_path: rel_path.to_string(),
-                    server_name: srv_name.clone(),
-                    kind: "PIN_MISMATCH_RUG_PULL".to_string(),
-                    detail: format!(
-                        "POLICY_TAMPER_DETECTED: DOC-09 MCP pin mismatch (rug-pull suspected) for `{srv_name}` in `{rel_path}` (expected={expected_pin}, actual={pin})"
-                    ),
-                });
-            }
-            scan_server_for_poisoning(rel_path, srv_name, srv_spec, is_first_party, &mut findings);
-            pins.push(McpServerPin {
-                config_path: rel_path.to_string(),
-                server_name: srv_name.clone(),
-                blake3_pin: pin,
-                is_first_party_cortex: is_first_party,
-            });
+        if scan_parsed_mcp_value(
+            rel_path,
+            servers_key,
+            &val,
+            Some(workspace_root),
+            &saved_pins,
+            &mut pins,
+            &mut findings,
+        ) {
+            scanned_configs += 1;
         }
     }
 

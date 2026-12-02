@@ -198,6 +198,7 @@ mod tests {
                 managed_version: "3.6.0".to_string(),
                 template_hash: cortex_core::sha256_hex(b"managed"),
                 mode: crate::upgrade::manifest::ManagedMode::FullTemplate,
+                customization: None,
             },
         );
         crate::upgrade::manifest::write_manifest_nofollow(&tmp_ws, &manifest).unwrap();
