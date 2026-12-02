@@ -145,7 +145,7 @@ cortex ci-check --tier 1 --base HEAD~1 --head HEAD --json
 ## 5. Documentation Map
 
 - **[Documentation Index & SSOT Ownership Matrix](docs/README.md) · [Security Policy](SECURITY.md):** Complete reading order, topic ownership table, and vulnerability disclosure policy.
-- **[Sealed Architecture Decision Records (`ADR-0001..ADR-0012`)](docs/README.md#sealed-architecture-decision-records):** The sole canonical registry of append-only, cryptographically stamped `HUMAN_VERIFIED` architectural decisions (`docs/adr/`).
+- **[Sealed Architecture Decision Records (`ADR-0001..ADR-0013`)](docs/README.md#sealed-architecture-decision-records):** The sole canonical registry of append-only, cryptographically stamped `HUMAN_VERIFIED` architectural decisions (`docs/adr/`).
 - **[Product Introduction & Getting Started](docs/product-overview-and-getting-started.md):** 30-second pitch, tool comparison matrix, canonical installation, Greenfield & Brownfield onboarding, and FAQ.
 - **[Features & Full CLI Reference](docs/features-and-cli-guide.md):** 3-tier `CommandInitPolicy`, all 44 CLI subcommands, flags, `CORTEX_EMBEDDER`, canonical exit codes, 5 MCP tools & prompts, and `DIL-01..12` calibration.
 - **[Integrations, CI Governance & Isolation](docs/integrations-and-isolation.md):** 5-harness (+ `gemini-legacy`) hook/MCP layouts, GitHub Actions `ci-check`, SCIP OS sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-13` matrix, and Troubleshooting & Recovery runbook.

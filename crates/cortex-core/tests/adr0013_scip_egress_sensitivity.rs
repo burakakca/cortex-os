@@ -779,6 +779,73 @@ fn track3_language_agnostic_prefix_gate_active_paths_and_workspace_first_relatio
             "Function",
             "execute_macos_seatbelt_scip_helper",
         ),
+        (
+            "crates/cortex-cli/src/ci_check/policy_lock.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 ci_check/policy_lock/verify_policy_lock_nofollow().",
+            "Function",
+            "verify_policy_lock_nofollow",
+        ),
+        (
+            "crates/cortex-core/src/gateway.rs",
+            "rust-analyzer cargo cortex-core 3.11.2 gateway/PublicGateway#",
+            "Struct",
+            "PublicGateway",
+        ),
+        (
+            "crates/cortex-core/src/db/postgres_guard.rs",
+            "rust-analyzer cargo cortex-core 3.11.2 db/verify_postgres_query().",
+            "Function",
+            "verify_postgres_query",
+        ),
+        // Dogfood noise traps: anonymous `local N` vars, test functions, and single-word coincidental fns.
+        (
+            "crates/cortex-cli/src/commands/fix.rs",
+            "local 22",
+            "Variable",
+            "p_it",
+        ),
+        (
+            "crates/cortex-cli/src/commands/fix.rs",
+            "local 51",
+            "Variable",
+            "fix",
+        ),
+        (
+            "crates/cortex-cli/src/teach.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 teach/can_teach_rule().",
+            "Function",
+            "can_teach_rule",
+        ),
+        (
+            "crates/cortex-cli/src/quorum.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 quorum/check_quorum().",
+            "Function",
+            "check_quorum",
+        ),
+        (
+            "crates/cortex-core/src/flow.rs",
+            "rust-analyzer cargo cortex-core 3.11.2 flow/StepAction#Continue.",
+            "EnumMember",
+            "Continue",
+        ),
+        (
+            "crates/cortex-core/src/yaml.rs",
+            "rust-analyzer cargo cortex-core 3.11.2 yaml/format_yaml_key().",
+            "Function",
+            "format_yaml_key",
+        ),
+        (
+            "crates/cortex-cli/tests/v311_dogfood.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 v311_dogfood/df02c_scip_dogfood_bugs_do_not_false_fire().",
+            "Function",
+            "df02c_scip_dogfood_bugs_do_not_false_fire",
+        ),
+        (
+            "crates/cortex-cli/src/router.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 router/route_args_have_auth_guard().",
+            "Function",
+            "route_args_have_auth_guard",
+        ),
     ] {
         upsert_scip_symbol_for_namespace(
             &conn,
@@ -795,9 +862,13 @@ fn track3_language_agnostic_prefix_gate_active_paths_and_workspace_first_relatio
         .expect("upsert sym");
     }
 
-    // 1. Live conversational dogfood sentences (English + Turkish + short 2-3 char prose tokens)
-    //    MUST return 0 unrelated prefix-explosion spam hits with ZERO static stop-word lists.
+    // 1. Live conversational dogfood sentences (English + Turkish + short 2-3 char prose tokens +
+    //    local vars + test functions + single-word coincidences) MUST return 0 spam hits with
+    //    ZERO static stop-word lists.
     for casual in [
+        "okey fix it",
+        "okey i did, you can check",
+        "key continue",
         "do we have still dogfood bugs",
         "did we finish everything? what left? give me the local step commands",
         "for now i want to continue locally",
@@ -810,11 +881,60 @@ fn track3_language_agnostic_prefix_gate_active_paths_and_workspace_first_relatio
         assert!(
             hits.is_empty(),
             "casual prompt `{casual}` must return 0 spam symbols, got: {:?}",
-            hits.iter().map(|h| &h.display_name).collect::<Vec<_>>()
+            hits.iter().map(|h| (&h.file_path, &h.symbol, &h.display_name)).collect::<Vec<_>>()
         );
     }
 
-    // 2. Legitimate short/CamelCase/prefix/snake_case queries MUST still match cleanly.
+    // 2. Real multi-word technical prose (`>= 2` distinct segments), single-word lookups,
+    //    explicit test queries, and code-shaped queries MUST still match cleanly.
+    let seatbelt_prose =
+        search_code_symbols(&conn, "ns-t3", "cloud_llm", "macos seatbelt", 8).expect("seatbelt");
+    assert!(
+        seatbelt_prose
+            .iter()
+            .any(|h| h.display_name == "execute_macos_seatbelt_scip")
+    );
+
+    let policy_prose = search_code_symbols(&conn, "ns-t3", "cloud_llm", "policy lock verify", 8)
+        .expect("policy lock verify");
+    assert!(
+        policy_prose
+            .iter()
+            .any(|h| h.display_name == "verify_policy_lock_nofollow")
+    );
+
+    let explicit_test = search_code_symbols(
+        &conn,
+        "ns-t3",
+        "cloud_llm",
+        "df02c_scip_dogfood_bugs_do_not_false_fire",
+        8,
+    )
+    .expect("explicit test symbol");
+    assert!(
+        explicit_test
+            .iter()
+            .any(|h| h.display_name == "df02c_scip_dogfood_bugs_do_not_false_fire")
+    );
+
+    let gw_hits = search_code_symbols(
+        &conn,
+        "ns-t3",
+        "cloud_llm",
+        "PublicGateway Tenant Isolation",
+        8,
+    )
+    .expect("PublicGateway");
+    assert!(gw_hits.iter().any(|h| h.display_name == "PublicGateway"));
+
+    let ast_pg = search_code_symbols(&conn, "ns-t3", "cloud_llm", "ast-grep postgres", 8)
+        .expect("ast-grep postgres");
+    assert!(
+        ast_pg
+            .iter()
+            .any(|h| h.display_name == "verify_postgres_query")
+    );
+
     let rcu_hits = search_code_symbols(&conn, "ns-t3", "cloud_llm", "rcu", 8).expect("rcu");
     assert!(rcu_hits.iter().any(|h| h.display_name == "RcuIndex"));
 

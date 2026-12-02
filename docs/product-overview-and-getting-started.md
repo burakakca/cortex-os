@@ -75,7 +75,7 @@ CORTEX-OS equips your agent with **5 MCP tools** and **5 MCP workflow prompts** 
 
 ### Pillar 3 — Smart PR & Code Gate (`ci-check` & `3-Hop` Chess Critic)
 - **Legacy-Friendly `Tier 1` Gate:** Uses a `git cat-file --batch` pipeline (`< 120 MB` RSS, `P95 <= 8s` local warm binary) to inspect only net-new AST patterns in the PR diff, tolerating legitimate refactors via Kuhn-Munkres reconciliation while blocking short-wrapper disguises.
-- **Multi-Hop Call Graph Verification (`Tier 2 SCIP` & `3-Hop` Critic):** Queries `cortex_code.sqlite` (including sharded monorepo SCIP graphs) to prove whether a PR opens an unauthenticated `<= 5`-hop path (`RISK-019-SCIP`) from a public entrypoint to a sensitive sink, exporting `SARIF 2.1.0`.
+- **Multi-Hop Call Graph Verification (`Tier 2 SCIP` & `3-Hop` Critic):** `cortex ci-check --tier 2` runs strictly `StatelessZeroDb` over protobuf `.scip` / `.json` graphs (including sharded monorepo graphs; rejecting `.sqlite`/`.sqlite3`/`.db` files with `EXIT 64`) to prove whether a PR opens an unauthenticated `<= 5`-hop path (`RISK-019-SCIP`) from a public entrypoint to a sensitive sink and exports `SARIF 2.1.0`, while local `cortex critic` and `cortex_steelman_challenge` query `cortex_code.sqlite` for bounded `3-Hop` neighborhood analysis.
 
 ### Pillar 4 — Safe Autonomous Cage, Admin Surfaces & Self-Hosted Team Sync
 - **Sub-15 ms Live Hooks (`StatelessZeroDb`):** Inspect shell commands and file edits before execution—blocking touches to `.env*`, `.git`, harness plugins, symlink escapes, and agent governance bypasses (`EXIT 78`). Optional `--git-hooks` installs managed `pre-commit` and `pre-push` guards (see [Integrations, CI Governance & Isolation](./integrations-and-isolation.md)).

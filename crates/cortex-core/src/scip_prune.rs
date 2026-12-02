@@ -21,14 +21,20 @@ use std::hash::Hash;
 use std::io::Read;
 use std::path::Path;
 
+fn trim_code_word_core(raw_word: &str) -> &str {
+    raw_word
+        .trim_matches(|c: char| {
+            !c.is_alphanumeric() && c != '_' && c != ':' && c != '.' && c != '/'
+        })
+        .trim_end_matches('.')
+}
+
 /// Returns `true` when `raw_word` exhibits language-agnostic code identifier/path syntax
-/// (`_`, `::`, `/`, ASCII digits, dotted path/member/extension such as `exec.rs` or `req.query`,
-/// or mixed-case `CamelCase` such as `RcuIndex` / `verifySession`).
+/// (`_`, `::`, `/`, ASCII digits, hyphenated package/CLI tokens like `ast-grep` or `cortex-core`,
+/// dotfiles/dotted paths/extensions such as `exec.rs` or `req.query`, or mixed-case `CamelCase`
+/// such as `RcuIndex` / `verifySession`).
 fn is_code_shaped_raw_word(raw_word: &str) -> bool {
-    let trimmed = raw_word.trim_matches(|c: char| {
-        !c.is_alphanumeric() && c != '_' && c != ':' && c != '.' && c != '/'
-    });
-    let core = trimmed.trim_end_matches('.');
+    let core = trim_code_word_core(raw_word);
     if core.is_empty() {
         return false;
     }
@@ -36,6 +42,16 @@ fn is_code_shaped_raw_word(raw_word: &str) -> bool {
         || core.contains("::")
         || core.contains('/')
         || core.chars().any(|c| c.is_ascii_digit())
+    {
+        return true;
+    }
+    if let Some((lhs, rhs)) = core.split_once('-')
+        && lhs.chars().count() >= 2
+        && rhs.chars().count() >= 2
+        && lhs.chars().all(|c| c.is_alphanumeric() || c == '_')
+        && rhs
+            .chars()
+            .all(|c| c.is_alphanumeric() || c == '_' || c == '-')
     {
         return true;
     }
@@ -63,17 +79,174 @@ fn is_code_shaped_raw_word(raw_word: &str) -> bool {
 }
 
 /// Returns `true` when any whitespace-delimited word in `raw_query` has language-agnostic code
-/// syntax (`_`, `::`, `/`, digits, dotted path/extension, or `CamelCase`).
+/// syntax (`_`, `::`, `/`, `-`, digits, dotted path/extension, or `CamelCase`).
 pub(crate) fn query_has_code_shaped_token(raw_query: &str) -> bool {
     raw_query.split_whitespace().any(is_code_shaped_raw_word)
 }
 
-/// Extract language-agnostic, code-specificity-prioritized query tokens (up to 6) alongside a
-/// boolean indicating whether `len >= 4` FTS5 prefix wildcards should be enabled (`ADR-0008`:
-/// zero static per-language stop-word lists).
-pub(crate) fn extract_code_search_tokens(raw_query: &str) -> (Vec<String>, bool) {
+/// Returns `true` when `(file_path, symbol)` belongs to a test file or `mod tests` namespace
+/// (`tests/*`, `*/tests/*`, `__tests__/*`, `tests.*`, `*_test.*`, `*_tests.*`, `*.test.*`,
+/// `*.spec.*`, or SCIP descriptor containing `/tests/`).
+pub(crate) fn is_test_scip_symbol(file_path: &str, symbol: &str) -> bool {
+    let norm = file_path.trim().replace('\\', "/").to_ascii_lowercase();
+    let norm = norm.trim_start_matches("./").trim_start_matches('/');
+    if norm.starts_with("tests/")
+        || norm.contains("/tests/")
+        || norm.starts_with("__tests__/")
+        || norm.contains("/__tests__/")
+    {
+        return true;
+    }
+    let fname = norm.rsplit('/').next().unwrap_or(norm);
+    if let Some((stem, _ext)) = fname.rsplit_once('.')
+        && (stem == "tests"
+            || stem == "test"
+            || stem.ends_with("_test")
+            || stem.ends_with("_tests")
+            || stem.ends_with(".test")
+            || stem.ends_with(".spec"))
+    {
+        return true;
+    }
+    symbol.to_ascii_lowercase().contains("/tests/")
+}
+
+fn query_mentions_test_intent(raw_query: &str) -> bool {
+    raw_query
+        .split(|c: char| !c.is_alphanumeric())
+        .any(|tok| {
+            tok.eq_ignore_ascii_case("test")
+                || tok.eq_ignore_ascii_case("tests")
+                || tok.eq_ignore_ascii_case("spec")
+                || tok.eq_ignore_ascii_case("specs")
+        })
+}
+
+fn push_alnum_and_camel_segments(text: &str, out: &mut Vec<String>) {
+    for raw_seg in text.split(|c: char| !c.is_alphanumeric()) {
+        if raw_seg.chars().count() < 2 {
+            continue;
+        }
+        out.push(raw_seg.to_lowercase());
+        if raw_seg.chars().any(char::is_lowercase) && raw_seg.chars().any(char::is_uppercase) {
+            let chars: Vec<char> = raw_seg.chars().collect();
+            let mut start = 0usize;
+            for i in 1..chars.len() {
+                let prev = chars[i - 1];
+                let cur = chars[i];
+                let next_lower = chars.get(i + 1).is_some_and(|c| c.is_lowercase());
+                let boundary = (prev.is_lowercase() && cur.is_uppercase())
+                    || (prev.is_uppercase() && cur.is_uppercase() && next_lower)
+                    || (prev.is_ascii_digit() != cur.is_ascii_digit());
+                if boundary {
+                    if i - start >= 2 {
+                        out.push(chars[start..i].iter().collect::<String>().to_lowercase());
+                    }
+                    start = i;
+                }
+            }
+            if chars.len() - start >= 2 {
+                out.push(chars[start..].iter().collect::<String>().to_lowercase());
+            }
+        }
+    }
+}
+
+/// Count distinct `len >= 3` query tokens matching alphanumeric / CamelCase segments of
+/// `(display_name, file_path, stripped_symbol)`. Uses exact segment match when
+/// `!allow_prefix || tok.chars().count() < 4`, and prefix segment match otherwise.
+pub(crate) fn count_distinct_matched_query_tokens(
+    file_path: &str,
+    symbol: &str,
+    display_name: &str,
+    tokens: &[String],
+    allow_prefix: bool,
+) -> usize {
+    let mut segments: Vec<String> = Vec::new();
+    push_alnum_and_camel_segments(display_name, &mut segments);
+    push_alnum_and_camel_segments(file_path, &mut segments);
+    push_alnum_and_camel_segments(strip_scip_symbol_prefix(symbol), &mut segments);
+
+    let mut matched = 0usize;
+    for tok in tokens {
+        let char_len = tok.chars().count();
+        if char_len < 3 {
+            continue;
+        }
+        let use_prefix = allow_prefix && char_len >= 4;
+        if segments.iter().any(|seg| {
+            if use_prefix {
+                seg.starts_with(tok.as_str())
+            } else {
+                seg == tok
+            }
+        }) {
+            matched += 1;
+        }
+    }
+    matched
+}
+
+/// Parsed language-agnostic SCIP search query specification (`ADR-0008`: zero static lexicons).
+pub(crate) struct CodeSearchQuerySpec {
+    pub(crate) tokens: Vec<String>,
+    pub(crate) allow_prefix: bool,
+    pub(crate) is_multiword_non_code_prose: bool,
+    pub(crate) allow_test_symbols: bool,
+    raw_trimmed: String,
+    code_shaped_cores: Vec<String>,
+}
+
+impl CodeSearchQuerySpec {
+    /// Returns `true` when post-filtering is active (either excluding test symbols or requiring
+    /// `>= 2` distinct token matches for multi-word non-code prose).
+    pub(crate) fn needs_candidate_overfetch(&self) -> bool {
+        !self.allow_test_symbols || self.is_multiword_non_code_prose
+    }
+
+    /// Evaluate whether a candidate SCIP symbol passes language-agnostic test-exclusion and
+    /// multi-word prose multi-token coherence filters.
+    pub(crate) fn candidate_passes(&self, file_path: &str, symbol: &str, display_name: &str) -> bool {
+        if is_test_scip_symbol(file_path, symbol) && !self.allow_test_symbols {
+            if self.code_shaped_cores.is_empty() {
+                return false;
+            }
+            let disp_lower = display_name.to_ascii_lowercase();
+            let fp_lower = file_path.to_ascii_lowercase();
+            let sym_lower = strip_scip_symbol_prefix(symbol).to_ascii_lowercase();
+            let direct_code_match = self.code_shaped_cores.iter().any(|core| {
+                disp_lower.contains(core.as_str())
+                    || fp_lower.contains(core.as_str())
+                    || sym_lower.contains(core.as_str())
+            });
+            if !direct_code_match {
+                return false;
+            }
+        }
+        if self.is_multiword_non_code_prose {
+            if display_name.eq_ignore_ascii_case(&self.raw_trimmed) {
+                return true;
+            }
+            return count_distinct_matched_query_tokens(
+                file_path,
+                symbol,
+                display_name,
+                &self.tokens,
+                self.allow_prefix,
+            ) >= 2;
+        }
+        true
+    }
+}
+
+/// Analyze `raw_query` + normalized `active_paths` into a [`CodeSearchQuerySpec`].
+pub(crate) fn analyze_code_search_query(
+    raw_query: &str,
+    norm_active_paths: &[String],
+) -> CodeSearchQuerySpec {
     let mut ws_word_count = 0usize;
     let mut has_code_shaped_word = false;
+    let mut code_shaped_cores: Vec<String> = Vec::new();
     let mut ranked: Vec<(u8, usize, String)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut tok_idx = 0usize;
@@ -83,6 +256,10 @@ pub(crate) fn extract_code_search_tokens(raw_query: &str) -> (Vec<String>, bool)
         let word_is_code = is_code_shaped_raw_word(raw_word);
         if word_is_code {
             has_code_shaped_word = true;
+            let core = trim_code_word_core(raw_word).to_ascii_lowercase();
+            if !core.is_empty() {
+                code_shaped_cores.push(core);
+            }
         }
         for raw in raw_word
             .split(|c: char| !c.is_alphanumeric() && c != '_')
@@ -118,7 +295,28 @@ pub(crate) fn extract_code_search_tokens(raw_query: &str) -> (Vec<String>, bool)
     let is_prose_only = ws_word_count >= 4 && !has_code_shaped_word;
     ranked.sort_by_key(|(tier, idx, _)| (*tier, *idx));
     let tokens = ranked.into_iter().take(6).map(|(_, _, tok)| tok).collect();
-    (tokens, !is_prose_only)
+    let allow_test_symbols = norm_active_paths.iter().any(|p| is_test_scip_symbol(p, ""))
+        || query_mentions_test_intent(raw_query);
+
+    CodeSearchQuerySpec {
+        tokens,
+        allow_prefix: !is_prose_only,
+        is_multiword_non_code_prose: ws_word_count >= 2
+            && !has_code_shaped_word
+            && norm_active_paths.is_empty(),
+        allow_test_symbols,
+        raw_trimmed: raw_query.trim().to_string(),
+        code_shaped_cores,
+    }
+}
+
+/// Extract language-agnostic, code-specificity-prioritized query tokens (up to 6) alongside a
+/// boolean indicating whether `len >= 4` FTS5 prefix wildcards should be enabled (`ADR-0008`:
+/// zero static per-language stop-word lists).
+#[cfg(test)]
+pub(crate) fn extract_code_search_tokens(raw_query: &str) -> (Vec<String>, bool) {
+    let spec = analyze_code_search_query(raw_query, &[]);
+    (spec.tokens, spec.allow_prefix)
 }
 
 fn parse_scip_relation_parts(raw: &str) -> (&str, &str, &str) {
@@ -974,5 +1172,84 @@ mod tests {
             format_compact_scip_relations(&ts_py_mixed, 3, 200),
             "relations: CALLS z/object(), CALLS api/get()"
         );
+    }
+
+    #[test]
+    fn test_symbol_exclusion_and_multiword_prose_distinct_token_coherence_are_language_agnostic() {
+        for (fp, sym) in [
+            ("tests/adr0013_scip_egress_sensitivity.rs", "rust-analyzer cargo app 0.1.0 fn()."),
+            ("crates/cortex-cli/tests/v311_dogfood.rs", "rust-analyzer cargo cli 0.1.0 df02c()."),
+            ("crates/cortex-cli/src/scip_runner/tests.rs", "rust-analyzer cargo cli 0.1.0 t()."),
+            ("pkg/auth/login_test.go", "scip-go gomod app . auth/TestLogin()."),
+            ("src/ui/button.test.tsx", "scip-typescript npm app 1.0 `button.test.tsx`/t()."),
+            ("src/ui/button.spec.ts", "scip-typescript npm app 1.0 `button.spec.ts`/t()."),
+            (
+                "crates/cortex-core/src/scip_prune.rs",
+                "rust-analyzer cargo cortex-core 3.11.2 scip_prune/tests/unit_case().",
+            ),
+        ] {
+            assert!(
+                is_test_scip_symbol(fp, sym),
+                "expected test symbol classification for ({fp}, {sym})"
+            );
+        }
+        for (fp, sym) in [
+            ("crates/cortex-core/src/attestation.rs", "rust-analyzer cargo cortex-core 3.11.2 attestation/verify()."),
+            ("crates/cortex-cli/src/scip_runner/exec.rs", "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/exec/execute_macos_seatbelt_scip()."),
+        ] {
+            assert!(
+                !is_test_scip_symbol(fp, sym),
+                "production symbol must NOT be classified as test: ({fp}, {sym})"
+            );
+        }
+
+        // Pure multi-word prose excludes test symbols and single incidental sub-word matches.
+        let dogfood_spec = analyze_code_search_query("do we have still dogfood bugs", &[]);
+        assert!(dogfood_spec.is_multiword_non_code_prose);
+        assert!(!dogfood_spec.allow_test_symbols);
+        assert!(!dogfood_spec.candidate_passes(
+            "crates/cortex-cli/tests/v311_dogfood.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 v311_dogfood/df02c_dogfood_bugs_do_not_false_fire().",
+            "df02c_dogfood_bugs_do_not_false_fire",
+        ));
+        assert!(!dogfood_spec.candidate_passes(
+            "crates/cortex-cli/src/router.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 router/route_args_have_auth_guard().",
+            "route_args_have_auth_guard",
+        ));
+
+        // Explicit test query or code-shaped test symbol name allows the test symbol.
+        let explicit_test = analyze_code_search_query("test dogfood bugs", &[]);
+        assert!(explicit_test.allow_test_symbols);
+        assert!(explicit_test.candidate_passes(
+            "crates/cortex-cli/tests/v311_dogfood.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 v311_dogfood/df02c_dogfood_bugs_do_not_false_fire().",
+            "df02c_dogfood_bugs_do_not_false_fire",
+        ));
+        let direct_code_test = analyze_code_search_query("df02c_dogfood_bugs_do_not_false_fire", &[]);
+        assert!(direct_code_test.candidate_passes(
+            "crates/cortex-cli/tests/v311_dogfood.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 v311_dogfood/df02c_dogfood_bugs_do_not_false_fire().",
+            "df02c_dogfood_bugs_do_not_false_fire",
+        ));
+
+        // Multi-word technical prose matching >= 2 distinct segments passes (snake_case & CamelCase).
+        let seatbelt_spec = analyze_code_search_query("macos seatbelt", &[]);
+        assert!(seatbelt_spec.is_multiword_non_code_prose);
+        assert!(seatbelt_spec.candidate_passes(
+            "crates/cortex-cli/src/scip_runner/exec.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/exec/execute_macos_seatbelt_scip().",
+            "execute_macos_seatbelt_scip",
+        ));
+        assert!(!seatbelt_spec.candidate_passes(
+            "crates/cortex-cli/src/scip_runner/exec.rs",
+            "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/exec/detect_macos_version().",
+            "detect_macos_version",
+        ));
+
+        // Hyphenated package/CLI tokens (`ast-grep`) stay code-shaped (Case A).
+        assert!(query_has_code_shaped_token("ast-grep postgres"));
+        let ast_spec = analyze_code_search_query("ast-grep postgres", &[]);
+        assert!(!ast_spec.is_multiword_non_code_prose);
     }
 }

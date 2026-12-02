@@ -347,6 +347,8 @@ struct CodeSearchCtx<'a> {
     namespace: &'a str,
     effective_egress: &'a str,
     limit: usize,
+    sql_candidate_cap: usize,
+    spec: &'a crate::scip_prune::CodeSearchQuerySpec,
 }
 
 fn append_symbol_rows(
@@ -359,6 +361,12 @@ fn append_symbol_rows(
     for (file_path, symbol, kind, display_name, doc_summary) in rows {
         if hits.len() >= ctx.limit {
             break;
+        }
+        if !ctx
+            .spec
+            .candidate_passes(&file_path, &symbol, &display_name)
+        {
+            continue;
         }
         if !seen.insert((file_path.clone(), symbol.clone())) {
             continue;
@@ -393,7 +401,12 @@ fn run_fts_code_query(
     if hits.len() >= ctx.limit {
         return Ok(());
     }
-    let fetch_cap = ((ctx.limit - hits.len()) + seen.len()) as i64;
+    let min_cap = (ctx.limit - hits.len()) + seen.len();
+    let fetch_cap = if ctx.spec.needs_candidate_overfetch() {
+        ctx.sql_candidate_cap.max(min_cap) as i64
+    } else {
+        min_cap as i64
+    };
     let rows = stmt
         .query_map(
             params![fts_expr, ctx.namespace, ctx.effective_egress, fetch_cap],
@@ -424,7 +437,12 @@ fn run_like_code_query(
             break;
         }
         let pattern = format!("%{tok}%");
-        let fetch_cap = ((ctx.limit - hits.len()) + seen.len()) as i64;
+        let min_cap = (ctx.limit - hits.len()) + seen.len();
+        let fetch_cap = if ctx.spec.needs_candidate_overfetch() {
+            ctx.sql_candidate_cap.max(min_cap) as i64
+        } else {
+            min_cap as i64
+        };
         let rows = stmt
             .query_map(
                 params![ctx.namespace, ctx.effective_egress, pattern, fetch_cap],
@@ -484,26 +502,29 @@ pub fn search_code_symbols_for_paths(
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let (tokens, allow_prefix) = crate::scip_prune::extract_code_search_tokens(raw_query);
-    if tokens.is_empty() {
-        return Ok(Vec::new());
-    }
-
     let effective_egress = normalize_retrieval_egress(egress_mode);
     let norm_active: Vec<String> = active_paths
         .iter()
         .map(|p| normalize_rel_path(p))
         .filter(|p| !p.is_empty())
         .collect();
+    let spec = crate::scip_prune::analyze_code_search_query(raw_query, &norm_active);
+    if spec.tokens.is_empty() {
+        return Ok(Vec::new());
+    }
+
     let fetch_limit = if norm_active.is_empty() {
         limit
     } else {
         limit.saturating_mul(2).max(limit)
     };
+    let sql_candidate_cap = fetch_limit.saturating_mul(6).clamp(24, 64);
     let ctx = CodeSearchCtx {
         namespace,
         effective_egress,
         limit: fetch_limit,
+        sql_candidate_cap,
+        spec: &spec,
     };
     let mut seen: HashSet<(String, String)> = HashSet::with_capacity(fetch_limit);
     let mut hits: Vec<CodeContextSymbolHit> = Vec::with_capacity(fetch_limit);
@@ -517,7 +538,7 @@ pub fn search_code_symbols_for_paths(
     let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
 
     if has_fts
-        && let Some(fts_expr) = build_combined_fts5_query(&tokens, allow_prefix)
+        && let Some(fts_expr) = build_combined_fts5_query(&spec.tokens, spec.allow_prefix)
     {
         let mut fts_primary_stmt = conn.prepare(
             "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
@@ -541,7 +562,7 @@ pub fn search_code_symbols_for_paths(
                  WHERE f.scip_symbols_fts MATCH ?1
                    AND s.namespace = ?2
                    AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-                   AND s.kind != 'Reference'
+                   AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
                    AND s.symbol NOT LIKE 'local %'
                  ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                  LIMIT ?4",
@@ -557,6 +578,8 @@ pub fn search_code_symbols_for_paths(
                  WHERE f.scip_symbols_fts MATCH ?1
                    AND s.namespace = ?2
                    AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
+                   AND s.kind NOT IN ('Local', 'Parameter')
+                   AND s.symbol NOT LIKE 'local %'
                  ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
                  LIMIT ?4",
             )?;
@@ -564,15 +587,15 @@ pub fn search_code_symbols_for_paths(
         }
     }
 
-    if hits.len() < fetch_limit && (allow_prefix || !has_fts) {
+    if hits.len() < fetch_limit && (spec.allow_prefix || !has_fts) {
         let like_tokens: Vec<String> = if has_fts {
-            tokens
+            spec.tokens
                 .iter()
                 .filter(|t| t.chars().count() >= 4)
                 .cloned()
                 .collect()
         } else {
-            tokens.clone()
+            spec.tokens.clone()
         };
         let exceeds_small_cap: bool = if like_tokens.is_empty() {
             true
@@ -606,7 +629,7 @@ pub fn search_code_symbols_for_paths(
                      FROM scip_symbols
                      WHERE namespace = ?1
                        AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-                       AND kind != 'Reference'
+                       AND kind NOT IN ('Reference', 'Local', 'Parameter')
                        AND symbol NOT LIKE 'local %'
                        AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                      ORDER BY rowid ASC
@@ -621,6 +644,8 @@ pub fn search_code_symbols_for_paths(
                      FROM scip_symbols
                      WHERE namespace = ?1
                        AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
+                       AND kind NOT IN ('Local', 'Parameter')
+                       AND symbol NOT LIKE 'local %'
                        AND (lower(display_name) LIKE ?3 OR lower(file_path) LIKE ?3)
                      ORDER BY rowid ASC
                      LIMIT ?4",
