@@ -718,6 +718,7 @@ fn tm06_tier0_and_tier1_carving_inside_recursive_scripts_and_workflows() {
                 managed_version: "3.6.0".to_string(),
                 template_hash: sha256_hex(b"managed"),
                 mode: ManagedMode::FullTemplate,
+                customization: None,
             },
         );
     }

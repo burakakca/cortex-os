@@ -603,12 +603,14 @@ fn adr0010_tier0_managed_lock_entries_blocked_in_stage1_shell_globs_and_tamper_f
                 managed_version: "3.9.1".to_string(),
                 template_hash: "0".repeat(64),
                 mode: ManagedMode::FullTemplate,
+                customization: None,
             },
         );
     }
     let manifest = ManagedLockManifest {
         manifest_schema: MANIFEST_SCHEMA_VERSION,
         cortex_version: "3.9.1".to_string(),
+        bootstrap_profile: None,
         entries,
     };
     write_manifest_nofollow(&ws, &manifest).expect("write managed.lock.json");

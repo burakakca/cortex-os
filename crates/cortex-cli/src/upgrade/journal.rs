@@ -48,6 +48,10 @@ pub struct UpgradeJournal {
     pub applied_files: BTreeMap<String, String>,
     pub merge_files: Vec<String>,
     pub db_migrated: bool,
+    /// `true` iff Step 1 created verified online SQLite backups (`ADR-0018` §5).
+    /// Defaults to `false` fail-closed when deserializing pre-`ADR-0018` `v3.13.0` journals.
+    #[serde(default)]
+    pub db_backed_up: bool,
     pub started_at: String,
     pub updated_at: String,
 }
@@ -58,6 +62,28 @@ pub fn compute_upgrade_id(from_version: &str, to_version: &str, manifest_hash: &
     sha256_hex(payload.as_bytes())
 }
 
+/// Compute the profile-bound idempotency key (`ADR-0018` §3): preserves the exact legacy
+/// `compute_upgrade_id` digest for default (`lean=false, oss=false`) profiles while binding
+/// non-default `bootstrap_profile` choices so crashing mid-upgrade under `--profile lean`
+/// cannot silently resume under default templates.
+pub fn compute_upgrade_id_with_profile(
+    from_version: &str,
+    to_version: &str,
+    manifest_hash: &str,
+    profile: Option<crate::upgrade::manifest::BootstrapProfileRecord>,
+) -> String {
+    match profile {
+        Some(p) if p.lean_profile || p.oss_contributor => {
+            let payload = format!(
+                "{from_version}\0{to_version}\0{manifest_hash}\0lean={}\0oss={}",
+                p.lean_profile, p.oss_contributor
+            );
+            sha256_hex(payload.as_bytes())
+        }
+        _ => compute_upgrade_id(from_version, to_version, manifest_hash),
+    }
+}
+
 impl UpgradeJournal {
     pub fn new(
         from_version: impl Into<String>,
@@ -65,10 +91,22 @@ impl UpgradeJournal {
         manifest_hash: impl Into<String>,
         backup_id: impl Into<String>,
     ) -> Self {
+        Self::new_with_id(from_version, to_version, manifest_hash, backup_id, None, false)
+    }
+
+    pub fn new_with_id(
+        from_version: impl Into<String>,
+        to_version: impl Into<String>,
+        manifest_hash: impl Into<String>,
+        backup_id: impl Into<String>,
+        upgrade_id_override: Option<String>,
+        db_backed_up: bool,
+    ) -> Self {
         let from_version = from_version.into();
         let to_version = to_version.into();
         let manifest_hash = manifest_hash.into();
-        let upgrade_id = compute_upgrade_id(&from_version, &to_version, &manifest_hash);
+        let upgrade_id = upgrade_id_override
+            .unwrap_or_else(|| compute_upgrade_id(&from_version, &to_version, &manifest_hash));
         let now = monotonic_iso8601_utc();
         Self {
             upgrade_id,
@@ -80,6 +118,7 @@ impl UpgradeJournal {
             applied_files: BTreeMap::new(),
             merge_files: Vec::new(),
             db_migrated: false,
+            db_backed_up,
             started_at: now.clone(),
             updated_at: now,
         }

@@ -3,21 +3,18 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::git_hooks::MANAGED_HOOK_MARKER;
-use crate::harnesses::io_safe::{
-    HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK, verify_dir_chain_nofollow, write_regular_nofollow,
+pub use crate::upgrade::manifest_io::{
+    ensure_manifest_allows_write_for_current_cli, load_manifest_nofollow,
+    record_generated_managed_files_nofollow, record_generated_managed_files_with_profile_nofollow,
+    write_manifest_nofollow,
 };
-use crate::toolchain::is_valid_pinned_sha256;
-use crate::upgrade::catalog::is_explicit_user_data_path;
-use crate::upgrade::merge::constitution_managed_keys_hash;
-use crate::upgrade::read_regular_bytes_nofollow;
+use crate::upgrade::validators::{
+    CustomizationCategory, classify_customization_category, is_policy_lock_sealed_path_norm,
+};
 use cortex_core::sha256_hex;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::fs::{self, OpenOptions};
-use std::io::{self, Read};
-use std::os::unix::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 
 /// Relative workspace path for the committed ownership manifest (`ADR-0001`).
 pub const MANIFEST_REL_PATH: &str = ".cortex/managed.lock.json";
@@ -36,12 +33,38 @@ pub enum ManagedMode {
     KeyManagedConstitution,
 }
 
+/// Strict untrimmed lowercase 64-character SHA-256 hex validator (`^[0-9a-f]{64}$`; `ADR-0018` §1).
+#[inline]
+pub fn is_strict_lowercase_sha256(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+}
+
+/// Workspace-portable boolean bootstrap profile persisted in `.cortex/managed.lock.json`
+/// (`ADR-0018` §1 — NEVER stores host-local executable paths such as `pin_bin`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BootstrapProfileRecord {
+    #[serde(default)]
+    pub lean_profile: bool,
+    #[serde(default)]
+    pub oss_contributor: bool,
+}
+
+/// Reconciled local customization metadata anchored against `ManagedEntry.template_hash`
+/// (`ADR-0018` §1 — `template_hash` ALWAYS remains the upstream canonical base SHA-256).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomizationRecord {
+    pub local_hash: String,
+    pub acknowledged_version: String,
+}
+
 /// Single entry recorded in `.cortex/managed.lock.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ManagedEntry {
     pub managed_version: String,
     pub template_hash: String,
     pub mode: ManagedMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub customization: Option<CustomizationRecord>,
 }
 
 /// Workspace ownership manifest serialized at `.cortex/managed.lock.json`.
@@ -49,6 +72,8 @@ pub struct ManagedEntry {
 pub struct ManagedLockManifest {
     pub manifest_schema: u32,
     pub cortex_version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bootstrap_profile: Option<BootstrapProfileRecord>,
     pub entries: BTreeMap<String, ManagedEntry>,
 }
 
@@ -160,11 +185,13 @@ impl ManagedLockManifest {
         Self {
             manifest_schema: MANIFEST_SCHEMA_VERSION,
             cortex_version: cortex_version.into(),
+            bootstrap_profile: None,
             entries: BTreeMap::new(),
         }
     }
 
-    /// Validate schema version, SemVer strings, relative paths, and SHA-256 digests.
+    /// Validate schema version, SemVer strings, relative paths, strict lowercase SHA-256 digests,
+    /// and `ADR-0018` §1/§3 `customization` category locks.
     pub fn validate(&self) -> Result<(), String> {
         if self.manifest_schema != MANIFEST_SCHEMA_VERSION {
             return Err(format!(
@@ -186,11 +213,33 @@ impl ManagedLockManifest {
                     entry.managed_version
                 ));
             }
-            if !is_valid_pinned_sha256(&entry.template_hash) {
+            if !is_strict_lowercase_sha256(&entry.template_hash) {
                 return Err(format!(
-                    "POLICY_TAMPER_DETECTED: invalid SHA-256 template_hash `{}` for `{rel_path}`",
+                    "POLICY_TAMPER_DETECTED: invalid SHA-256 template_hash `{}` for `{rel_path}` (must be strict lowercase 64-hex)",
                     entry.template_hash
                 ));
+            }
+            if let Some(ref cust) = entry.customization {
+                if !is_strict_lowercase_sha256(&cust.local_hash) {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: invalid customization.local_hash `{}` for `{rel_path}` (must be strict lowercase 64-hex)",
+                        cust.local_hash
+                    ));
+                }
+                if parse_semver(&cust.acknowledged_version).is_none() {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: invalid customization.acknowledged_version `{}` for `{rel_path}`",
+                        cust.acknowledged_version
+                    ));
+                }
+                if entry.mode == ManagedMode::KeyManagedConstitution
+                    || is_policy_lock_sealed_path_norm(rel_path)
+                    || classify_customization_category(rel_path) == CustomizationCategory::CategoryA
+                {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: customization is forbidden on Category A / sealed managed path `{rel_path}`"
+                    ));
+                }
             }
         }
         Ok(())
@@ -223,187 +272,10 @@ impl ManagedLockManifest {
     }
 }
 
-/// Strictly read-only `O_NOFOLLOW` loader for `.cortex/managed.lock.json`.
-///
-/// Returns `Ok(None)` when `.cortex` or `managed.lock.json` does not exist.
-/// Returns `Err(ManifestError::TamperedOrMalformed(..))` if `.cortex` or `managed.lock.json` is
-/// symlinked, non-regular, oversized, malformed JSON, or fails schema validation (`EXIT 78`).
-pub fn load_manifest_nofollow(
-    workspace_root: &Path,
-) -> Result<Option<ManagedLockManifest>, ManifestError> {
-    match verify_dir_chain_nofollow(workspace_root, &[".cortex"]) {
-        Ok(false) => return Ok(None),
-        Ok(true) => {}
-        Err(msg) => return Err(ManifestError::TamperedOrMalformed(msg)),
-    }
-
-    let manifest_path = workspace_root.join(MANIFEST_REL_PATH);
-    let meta = match fs::symlink_metadata(&manifest_path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => {
-            return Err(ManifestError::Io(format!(
-                "failed stating `{MANIFEST_REL_PATH}`: {e}"
-            )));
-        }
-        Ok(m) => m,
-    };
-    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
-        return Err(ManifestError::TamperedOrMalformed(format!(
-            "POLICY_TAMPER_DETECTED: `{}` must be a regular non-symlink file",
-            manifest_path.display()
-        )));
-    }
-    if meta.len() > MAX_MANIFEST_BYTES {
-        return Err(ManifestError::TamperedOrMalformed(format!(
-            "POLICY_TAMPER_DETECTED: `{MANIFEST_REL_PATH}` exceeds {MAX_MANIFEST_BYTES}-byte limit"
-        )));
-    }
-
-    let mut opts = OpenOptions::new();
-    opts.read(true)
-        .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-    let file = opts.open(&manifest_path).map_err(|e| {
-        if e.raw_os_error() == Some(libc::ELOOP) {
-            ManifestError::TamperedOrMalformed(format!(
-                "POLICY_TAMPER_DETECTED: `{MANIFEST_REL_PATH}` is a symlink (ELOOP)"
-            ))
-        } else {
-            ManifestError::Io(format!("failed opening `{MANIFEST_REL_PATH}`: {e}"))
-        }
-    })?;
-    let mut raw = String::new();
-    file.take(MAX_MANIFEST_BYTES + 1)
-        .read_to_string(&mut raw)
-        .map_err(|e| {
-            ManifestError::TamperedOrMalformed(format!(
-                "POLICY_TAMPER_DETECTED: `{MANIFEST_REL_PATH}` is not valid UTF-8: {e}"
-            ))
-        })?;
-    if raw.len() as u64 > MAX_MANIFEST_BYTES {
-        return Err(ManifestError::TamperedOrMalformed(format!(
-            "POLICY_TAMPER_DETECTED: `{MANIFEST_REL_PATH}` exceeds {MAX_MANIFEST_BYTES}-byte limit"
-        )));
-    }
-
-    let manifest: ManagedLockManifest = serde_json::from_str(&raw).map_err(|e| {
-        ManifestError::TamperedOrMalformed(format!(
-            "POLICY_TAMPER_DETECTED: malformed `{MANIFEST_REL_PATH}` JSON: {e}"
-        ))
-    })?;
-    manifest
-        .validate()
-        .map_err(ManifestError::TamperedOrMalformed)?;
-    Ok(Some(manifest))
-}
-
-/// Atomically write `.cortex/managed.lock.json` via `O_NOFOLLOW` + fsync + rename.
-pub fn write_manifest_nofollow(
-    workspace_root: &Path,
-    manifest: &ManagedLockManifest,
-) -> io::Result<PathBuf> {
-    manifest
-        .validate()
-        .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-    let mut rendered = serde_json::to_string_pretty(manifest)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
-    rendered.push('\n');
-    let path = workspace_root.join(MANIFEST_REL_PATH);
-    write_regular_nofollow(&path, rendered.as_bytes())?;
-    Ok(path)
-}
-
-const MAX_RECORDED_MANAGED_FILE_BYTES: u64 = 8 * 1024 * 1024;
-
-fn workspace_rel_posix(workspace_root: &Path, path: &Path) -> Option<String> {
-    let rel_path = if let Ok(r) = path.strip_prefix(workspace_root) {
-        r.to_path_buf()
-    } else {
-        let ws_canon = fs::canonicalize(workspace_root).ok()?;
-        let parent = path.parent()?;
-        let fname = path.file_name()?;
-        let p_canon = fs::canonicalize(parent).ok()?.join(fname);
-        p_canon.strip_prefix(&ws_canon).ok()?.to_path_buf()
-    };
-    let raw = rel_path.to_string_lossy().replace('\\', "/");
-    let trimmed = raw.trim_start_matches("./");
-    if validate_manifest_rel_path(trimmed).is_ok() {
-        Some(trimmed.to_string())
-    } else {
-        None
-    }
-}
-
-/// Upsert newly generated Cortex-managed files into `<workspace_root>/.cortex/managed.lock.json`
-/// via [`write_manifest_nofollow`] (`ADR-0001`, `M8`).
-///
-/// - Preserves all existing entries in `.cortex/managed.lock.json` (failing closed with
-///   `PermissionDenied` if the existing manifest is symlinked, tampered, or malformed).
-/// - Never records paths outside `workspace_root`, explicit user-data paths
-///   (`is_explicit_user_data_path`), `.cortex/managed.lock.json` itself, or non-CORTEX `.git/hooks/*`.
-/// - Records `_genesis/constitution.yaml` with [`ManagedMode::KeyManagedConstitution`]
-///   (`constitution_managed_keys_hash`) and all other generated templates with
-///   [`ManagedMode::FullTemplate`] (`sha256_hex`).
-/// - Returns `Ok(None)` without touching disk when `written_paths` yields zero managed workspace files.
-pub fn record_generated_managed_files_nofollow(
-    workspace_root: &Path,
-    written_paths: &[PathBuf],
-) -> io::Result<Option<PathBuf>> {
-    let mut updates: Vec<(String, ManagedMode, String)> = Vec::new();
-    for path in written_paths {
-        let Some(rel) = workspace_rel_posix(workspace_root, path) else {
-            continue;
-        };
-        if rel == MANIFEST_REL_PATH || is_explicit_user_data_path(&rel) {
-            continue;
-        }
-        let full = workspace_root.join(&rel);
-        let bytes = read_regular_bytes_nofollow(&full, MAX_RECORDED_MANAGED_FILE_BYTES)?;
-        if rel.starts_with(".git/hooks/")
-            && !String::from_utf8_lossy(&bytes).contains(MANAGED_HOOK_MARKER)
-        {
-            continue;
-        }
-        let (mode, template_hash) = if rel == "_genesis/constitution.yaml" {
-            let text = String::from_utf8_lossy(&bytes);
-            let h = constitution_managed_keys_hash(&text)
-                .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-            (ManagedMode::KeyManagedConstitution, h)
-        } else {
-            (ManagedMode::FullTemplate, sha256_hex(&bytes))
-        };
-        updates.push((rel, mode, template_hash));
-    }
-
-    if updates.is_empty() {
-        return Ok(None);
-    }
-
-    let mut manifest = match load_manifest_nofollow(workspace_root) {
-        Ok(Some(existing)) => existing,
-        Ok(None) => ManagedLockManifest::new(crate::CORTEX_CLI_VERSION),
-        Err(ManifestError::TamperedOrMalformed(msg)) => {
-            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
-        }
-        Err(ManifestError::Io(msg)) => return Err(io::Error::other(msg)),
-    };
-    manifest.cortex_version = crate::CORTEX_CLI_VERSION.to_string();
-    for (rel, mode, template_hash) in updates {
-        manifest.entries.insert(
-            rel,
-            ManagedEntry {
-                managed_version: crate::CORTEX_CLI_VERSION.to_string(),
-                template_hash,
-                mode,
-            },
-        );
-    }
-
-    write_manifest_nofollow(workspace_root, &manifest).map(Some)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn semver_delta_classification_covers_all_cases() {
@@ -430,6 +302,7 @@ mod tests {
                 managed_version: "3.5.0".to_string(),
                 template_hash: sha256_hex(b"hello"),
                 mode: ManagedMode::FullTemplate,
+                customization: None,
             },
         );
         write_manifest_nofollow(&tmp, &m).expect("write manifest");

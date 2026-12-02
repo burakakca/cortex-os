@@ -638,6 +638,16 @@ pub fn verify_backups_dir_security(
                     euid,
                     "$CORTEX_HOME/upgrades/<ws>/staging",
                 )?;
+                verify_optional_private_dir_strict(
+                    &ws_dir.join(crate::upgrade::base_cache::UPGRADE_BASES_SUBDIR),
+                    euid,
+                    "$CORTEX_HOME/upgrades/<ws>/bases",
+                )?;
+                crate::upgrade::local_prefs::verify_local_prefs_file_security(
+                    ch,
+                    workspace_root,
+                    euid,
+                )?;
             }
         }
     }

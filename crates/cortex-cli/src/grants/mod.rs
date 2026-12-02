@@ -328,6 +328,7 @@ mod tests {
                 managed_version: "3.6.0".to_string(),
                 template_hash: sha256_hex(b"managed"),
                 mode: ManagedMode::FullTemplate,
+                customization: None,
             },
         );
         write_manifest_nofollow(&ws, &manifest).unwrap();

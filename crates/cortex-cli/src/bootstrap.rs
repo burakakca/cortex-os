@@ -56,12 +56,23 @@ pub fn generate_bootstrap_packages_with_options(
     target: BootstrapTarget,
     opts: &BootstrapOptions,
 ) -> io::Result<BootstrapReport> {
-    // Fail closed before writing any templates if an existing `.cortex/managed.lock.json` is tampered.
-    if let Err(crate::upgrade::manifest::ManifestError::TamperedOrMalformed(msg)) =
-        crate::upgrade::manifest::load_manifest_nofollow(workspace_root)
-    {
-        return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
-    }
+    generate_bootstrap_packages_with_options_and_cortex_home(workspace_root, target, opts, None)
+}
+
+/// Materialize native harness packages, persist `bootstrap_profile` in `.cortex/managed.lock.json`,
+/// and (when `cortex_home` is provided) persist workstation-scoped `pin_bin` out-of-tree in
+/// `local_prefs.json` plus cache canonical bases in `$CORTEX_HOME/upgrades/<ws_stem>/bases/`
+/// (`ADR-0018` §1, §2, §4).
+pub fn generate_bootstrap_packages_with_options_and_cortex_home(
+    workspace_root: &Path,
+    target: BootstrapTarget,
+    opts: &BootstrapOptions,
+    cortex_home: Option<&Path>,
+) -> io::Result<BootstrapReport> {
+    // Fail closed BEFORE writing any templates if `.cortex/managed.lock.json` is tampered or
+    // targets a newer Cortex version than the running binary (`ADR-0018` §1).
+    crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(workspace_root)?;
+    let _ = opts.resolve_cortex_bin_string_for_workspace(Some(workspace_root))?;
     let (harnesses, write_root_agents): (Vec<HarnessId>, bool) = match target {
         BootstrapTarget::Antigravity => (vec![HarnessId::Antigravity], false),
         BootstrapTarget::Gemini | BootstrapTarget::GeminiLegacy => {
@@ -74,10 +85,34 @@ pub fn generate_bootstrap_packages_with_options(
         BootstrapTarget::All => (HarnessId::all_modern().to_vec(), true),
     };
     let written_files = bootstrap_harnesses(workspace_root, &harnesses, write_root_agents, opts)?;
-    crate::upgrade::manifest::record_generated_managed_files_nofollow(
+    let profile_record = crate::upgrade::manifest::BootstrapProfileRecord {
+        lean_profile: opts.lean_profile,
+        oss_contributor: opts.oss_contributor,
+    };
+    crate::upgrade::manifest::record_generated_managed_files_with_profile_nofollow(
         workspace_root,
         &written_files,
+        Some(profile_record),
     )?;
+    if let Some(ch) = cortex_home {
+        if let Some(ref pin_bin) = opts.pin_bin {
+            crate::upgrade::local_prefs::write_local_prefs_nofollow(
+                workspace_root,
+                ch,
+                Some(pin_bin.as_path()),
+            )
+            .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
+        }
+        for path in &written_files {
+            if let Ok(bytes) = crate::upgrade::read_regular_bytes_nofollow(path, 8 * 1024 * 1024) {
+                let _ = crate::upgrade::base_cache::store_canonical_base_nofollow(
+                    ch,
+                    workspace_root,
+                    &bytes,
+                );
+            }
+        }
+    }
     Ok(BootstrapReport {
         written_files,
         target,

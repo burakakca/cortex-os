@@ -243,6 +243,7 @@ fn v381_managed_workspace_upgrades_to_v390_and_converges_doc10_while_edited_file
             managed_version: "3.8.1".to_string(),
             template_hash: sha256_hex(V381_SKILL_CORTEX_WORKFLOW_MD.as_bytes()),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     manifest.entries.insert(
@@ -251,6 +252,7 @@ fn v381_managed_workspace_upgrades_to_v390_and_converges_doc10_while_edited_file
             managed_version: "3.8.1".to_string(),
             template_hash: sha256_hex(agy_rules_v381.as_bytes()),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &manifest).unwrap();

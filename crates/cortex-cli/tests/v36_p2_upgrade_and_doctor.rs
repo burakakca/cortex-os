@@ -309,6 +309,7 @@ axioms: []
             managed_version: "3.5.0".to_string(),
             template_hash: sha256_hex(base_script.as_bytes()),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     initial_manifest.entries.insert(
@@ -317,6 +318,7 @@ axioms: []
             managed_version: "3.5.0".to_string(),
             template_hash: sha256_hex(base_conf.as_bytes()),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     initial_manifest.entries.insert(
@@ -328,6 +330,7 @@ axioms: []
             )
             .unwrap(),
             mode: ManagedMode::KeyManagedConstitution,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &initial_manifest).expect("write v3.5.0 manifest");
@@ -529,6 +532,7 @@ fn upgrade_enforces_major_confirmation_downgrade_guard_journal_replay_and_active
             managed_version: "3.5.0".to_string(),
             template_hash: sha256_hex(b"v1\n"),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &m).unwrap();
@@ -746,6 +750,7 @@ fn doc10_template_drift_and_doc11_path_shadowing_cover_ok_warn_and_tamper() {
             managed_version: "3.6.0".to_string(),
             template_hash: sha256_hex(b"clean\n"),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &m).unwrap();
@@ -902,6 +907,7 @@ fn status_and_mcp_stdio_offline_hints_and_pre_invocation_drift_dedup() {
             managed_version: "3.4.0".to_string(),
             template_hash: sha256_hex(b"original\n"),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &m).unwrap();
@@ -997,6 +1003,7 @@ fn upgrade_conflicting_journal_clean_3way_merge_and_no_tty_fail_closed() {
             managed_version: "3.5.0".to_string(),
             template_hash: sha256_hex(base.as_bytes()),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &m).unwrap();
@@ -1367,6 +1374,7 @@ fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback
             managed_version: "3.7.0".to_string(),
             template_hash: v370_plugin_sha.clone(),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     m.entries.insert(
@@ -1375,6 +1383,7 @@ fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback
             managed_version: "3.6.0".to_string(),
             template_hash: sha256_hex(cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON.as_bytes()),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     m.entries.insert(
@@ -1386,6 +1395,7 @@ fn v371_out_of_tree_backups_staging_stop_gate_clean_and_legacy_rollback_fallback
             )
             .unwrap(),
             mode: ManagedMode::KeyManagedConstitution,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &m).unwrap();
@@ -1584,6 +1594,7 @@ fn v371_converges_manifest_when_all_templates_match_but_min_managed_version_lags
             managed_version: "3.6.0".to_string(),
             template_hash: sha256_hex(cortex_cli::orchestrate::CANONICAL_SRT_SETTINGS_JSON.as_bytes()),
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     stale_manifest.entries.insert(
@@ -1595,6 +1606,7 @@ fn v371_converges_manifest_when_all_templates_match_but_min_managed_version_lags
             )
             .unwrap(),
             mode: ManagedMode::KeyManagedConstitution,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &stale_manifest).unwrap();
@@ -1640,7 +1652,7 @@ fn v371_converges_manifest_when_all_templates_match_but_min_managed_version_lags
     let after = summarize_workspace_drift_with_cortex_home(&ws, Some(&ch), Some("3.7.1"));
     assert!(matches!(
         after,
-        WorkspaceDriftStatus::UpToDate { ref version, managed_count: 2 } if version == "3.7.1"
+        WorkspaceDriftStatus::UpToDate { ref version, managed_count: 2, .. } if version == "3.7.1"
     ));
 
     let _ = fs::remove_dir_all(&root);
@@ -1919,6 +1931,7 @@ fn df13_doc10_detects_same_version_template_updates_and_doctor_prints_doc13_poli
             managed_version: cortex_cli::CORTEX_CLI_VERSION.to_string(),
             template_hash: old_sha,
             mode: ManagedMode::FullTemplate,
+            customization: None,
         },
     );
     write_manifest_nofollow(&ws, &m).unwrap();

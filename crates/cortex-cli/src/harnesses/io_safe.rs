@@ -12,7 +12,7 @@ use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 pub const HARNESS_O_NOFOLLOW: i32 = 0x0100;
@@ -102,10 +102,120 @@ pub fn verify_dir_chain_nofollow(
     }
 }
 
-/// Verify a `cortex` command binary specification (`"cortex"` or a pinned `/.../cortex` executable).
-pub fn verify_cortex_bin_spec(bin_spec: &str) -> Result<(), String> {
+#[inline]
+fn is_forbidden_bin_spec_char(c: char) -> bool {
+    c.is_whitespace()
+        || c.is_control()
+        || matches!(
+            c,
+            '\u{00AD}'
+                | '\u{061C}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2060}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+        || matches!(
+            c,
+            '\'' | '"'
+                | ';'
+                | '|'
+                | '&'
+                | '$'
+                | '`'
+                | '('
+                | ')'
+                | '<'
+                | '>'
+                | '\\'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '#'
+                | '~'
+                | '!'
+        )
+}
+
+/// Exempt standard OS root symlinks on macOS (`/tmp`, `/var`, `/etc`) and standard Linux
+/// usrmerge root symlinks (`/bin -> usr/bin`, `/sbin -> usr/sbin`) while rejecting all other
+/// symlinks along a pinned executable path (`ADR-0018` §2).
+fn is_allowed_os_root_bin_symlink(cur: &Path) -> bool {
+    if cfg!(target_os = "macos")
+        && matches!(cur.to_str(), Some("/tmp" | "/var" | "/etc"))
+    {
+        return true;
+    }
+    if cfg!(target_os = "linux")
+        && matches!(cur.to_str(), Some("/bin" | "/sbin"))
+        && let Ok(target) = fs::read_link(cur)
+    {
+        let t = target.to_string_lossy();
+        let expected = if cur == Path::new("/bin") {
+            "usr/bin"
+        } else {
+            "usr/sbin"
+        };
+        if t == expected || t == format!("/{expected}") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Walk every ancestor component of absolute executable path `p` with `lstat`, rejecting any
+/// symlink outside [`is_allowed_os_root_bin_symlink`].
+fn verify_no_symlink_chain_for_bin(p: &Path, bin_spec: &str) -> Result<(), String> {
+    let mut cur = PathBuf::new();
+    let comps: Vec<Component<'_>> = p.components().collect();
+    for (idx, comp) in comps.iter().enumerate() {
+        cur.push(comp);
+        if matches!(comp, Component::RootDir) {
+            continue;
+        }
+        let is_leaf = idx + 1 == comps.len();
+        let meta = fs::symlink_metadata(&cur).map_err(|e| {
+            format!("DOC-08 pinned cortex binary `{bin_spec}` is missing or unreadable: {e}")
+        })?;
+        if meta.file_type().is_symlink() {
+            if !is_leaf && is_allowed_os_root_bin_symlink(&cur) {
+                continue;
+            }
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: DOC-08 pinned cortex binary `{bin_spec}` traverses symlink `{}`",
+                cur.display()
+            ));
+        }
+        if !is_leaf && !meta.file_type().is_dir() {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: DOC-08 pinned cortex binary `{bin_spec}` has non-directory ancestor `{}`",
+                cur.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Verify a `cortex` command binary specification (`"cortex"` or a pinned `/.../cortex` executable),
+/// enforcing full non-symlink ancestor/leaf checks, non-world-writable permissions, extended
+/// shell/glob/control/bidi rejection, and (when `workspace_root` is provided) canonical
+/// non-workspace containment (`ADR-0018` §2).
+pub fn verify_cortex_bin_spec_for_workspace(
+    bin_spec: &str,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
     if bin_spec == "cortex" {
         return Ok(());
+    }
+    if bin_spec.is_empty() || bin_spec.chars().any(is_forbidden_bin_spec_char) {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: DOC-08 pinned cortex binary `{bin_spec}` contains forbidden shell/glob/control/bidi characters"
+        ));
     }
     let p = Path::new(bin_spec);
     if !p.is_absolute()
@@ -114,9 +224,10 @@ pub fn verify_cortex_bin_spec(bin_spec: &str) -> Result<(), String> {
         || p.file_name() != Some(OsStr::new("cortex"))
     {
         return Err(format!(
-            "DOC-08 invalid cortex command `{bin_spec}` (expected \"cortex\" or absolute `/.../cortex`)"
+            "POLICY_TAMPER_DETECTED: DOC-08 invalid cortex command `{bin_spec}` (expected \"cortex\" or absolute `/.../cortex`)"
         ));
     }
+    verify_no_symlink_chain_for_bin(p, bin_spec)?;
     let meta = fs::symlink_metadata(p).map_err(|e| {
         format!(
             "DOC-08 pinned cortex binary `{bin_spec}` is missing or unreadable: {e}"
@@ -127,13 +238,42 @@ pub fn verify_cortex_bin_spec(bin_spec: &str) -> Result<(), String> {
             "POLICY_TAMPER_DETECTED: DOC-08 pinned cortex binary `{bin_spec}` must be a non-symlink regular file"
         ));
     }
-    if (meta.permissions().mode() & 0o111) == 0 {
+    let mode = meta.permissions().mode();
+    if (mode & 0o111) == 0 {
         return Err(format!(
-            "DOC-08 pinned cortex binary `{bin_spec}` is not executable (mode {:04o})",
-            meta.permissions().mode() & 0o777
+            "POLICY_TAMPER_DETECTED: DOC-08 pinned cortex binary `{bin_spec}` is not executable (mode {:04o})",
+            mode & 0o777
         ));
     }
+    if (mode & 0o002) != 0 {
+        return Err(format!(
+            "POLICY_TAMPER_DETECTED: DOC-08 pinned cortex binary `{bin_spec}` is world-writable (mode {:04o})",
+            mode & 0o777
+        ));
+    }
+    if let Some(ws) = workspace_root {
+        let bin_canon = fs::canonicalize(p).map_err(|e| {
+            format!("POLICY_TAMPER_DETECTED: failed canonicalizing pinned cortex binary `{bin_spec}`: {e}")
+        })?;
+        let ws_canon = fs::canonicalize(ws).map_err(|e| {
+            format!(
+                "POLICY_TAMPER_DETECTED: failed canonicalizing workspace `{}` during pin_bin containment check: {e}",
+                ws.display()
+            )
+        })?;
+        if bin_canon.starts_with(&ws_canon) {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: DOC-08 pinned cortex binary `{bin_spec}` must not reside inside workspace `{}`",
+                ws_canon.display()
+            ));
+        }
+    }
     Ok(())
+}
+
+/// Verify a `cortex` command binary specification (`"cortex"` or a pinned `/.../cortex` executable).
+pub fn verify_cortex_bin_spec(bin_spec: &str) -> Result<(), String> {
+    verify_cortex_bin_spec_for_workspace(bin_spec, None)
 }
 
 /// Check whether `path` exists as a non-symlink regular file (`Ok(true)`), is absent (`Ok(false)`),
@@ -150,8 +290,13 @@ pub fn check_optional_regular_file_nofollow(path: &Path, label: &str) -> Result<
 }
 
 /// Verify that `cmd_str` invokes `<cortex_bin> <expected_subargs>` directly or via the
-/// canonical `--oss-contributor` POSIX `sh -c` advisory wrapper.
-pub fn verify_hook_command_str(cmd_str: &str, expected_subargs: &str) -> bool {
+/// canonical `--oss-contributor` POSIX `sh -c` advisory wrapper, optionally enforcing
+/// non-workspace containment against `workspace_root` (`ADR-0018` §2).
+pub fn verify_hook_command_str_for_workspace(
+    cmd_str: &str,
+    expected_subargs: &str,
+    workspace_root: Option<&Path>,
+) -> bool {
     let trimmed = cmd_str.trim();
     if let Some(prefix) = trimmed.strip_suffix(expected_subargs) {
         let bin_part = prefix.trim();
@@ -160,7 +305,7 @@ pub fn verify_hook_command_str(cmd_str: &str, expected_subargs: &str) -> bool {
             .and_then(|s| s.strip_suffix('\''))
             .or_else(|| bin_part.strip_prefix('"').and_then(|s| s.strip_suffix('"')))
             .unwrap_or(bin_part);
-        if verify_cortex_bin_spec(unquoted).is_ok() {
+        if verify_cortex_bin_spec_for_workspace(unquoted, workspace_root).is_ok() {
             return true;
         }
     }
@@ -169,16 +314,10 @@ pub fn verify_hook_command_str(cmd_str: &str, expected_subargs: &str) -> bool {
     if let Some(rest) = trimmed.strip_prefix("sh -c 'if command -v ")
         && let Some((bin_spec, after_mid)) = rest.split_once(" >/dev/null 2>&1; then exec ")
     {
-        let has_shell_meta = bin_spec.chars().any(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '\'' | '"' | ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\\'
-                )
-        });
+        let has_shell_meta = bin_spec.chars().any(is_forbidden_bin_spec_char);
         let exec_prefix = format!("{bin_spec} {expected_subargs}; fi; printf \"%s\\n\" '\\''");
         if !has_shell_meta
-            && verify_cortex_bin_spec(bin_spec).is_ok()
+            && verify_cortex_bin_spec_for_workspace(bin_spec, workspace_root).is_ok()
             && let Some(json_tail) = after_mid.strip_prefix(&exec_prefix)
             && let Some(fallback_json) = json_tail.strip_suffix("'\\'''")
             && !fallback_json.contains(['\'', '`', '$', ';', '\n', '\r'])
@@ -188,4 +327,10 @@ pub fn verify_hook_command_str(cmd_str: &str, expected_subargs: &str) -> bool {
         }
     }
     false
+}
+
+/// Verify that `cmd_str` invokes `<cortex_bin> <expected_subargs>` directly or via the
+/// canonical `--oss-contributor` POSIX `sh -c` advisory wrapper.
+pub fn verify_hook_command_str(cmd_str: &str, expected_subargs: &str) -> bool {
+    verify_hook_command_str_for_workspace(cmd_str, expected_subargs, None)
 }

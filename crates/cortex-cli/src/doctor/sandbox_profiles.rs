@@ -63,10 +63,57 @@ const REQUIRED_SRT_DENY_WRITE: &[&str] = &[
     ".env", ".env.*", "**/.env", "**/.env.*",
 ];
 
-/// Validate `profiles/.srt-settings.json` JSON structure (`DOC-07` & `cortex orchestrate`).
+/// Validate `profiles/.srt-settings.json` JSON structure (`DOC-07` & `cortex orchestrate`),
+/// including a strict schema key allowlist rejecting unknown sandbox-escape keys (`ADR-0018` §3).
 pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
     let val: Value =
         serde_json::from_str(raw).map_err(|e| format!("invalid .srt-settings.json JSON: {e}"))?;
+    let root_obj = val
+        .as_object()
+        .ok_or_else(|| ".srt-settings.json root must be a JSON object".to_string())?;
+    for key in root_obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "network"
+                | "filesystem"
+                | "allowUnixSockets"
+                | "allowAllUnixSockets"
+                | "allowLocalBinding"
+                | "enableWeakerNestedSandbox"
+        ) {
+            return Err(format!(
+                "POLICY_TAMPER_DETECTED: .srt-settings.json contains forbidden unknown root key `{key}`"
+            ));
+        }
+    }
+    if let Some(net_obj) = val.get("network").and_then(Value::as_object) {
+        for key in net_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "allowedDomains"
+                    | "deniedDomains"
+                    | "allowUnixSockets"
+                    | "allowAllUnixSockets"
+                    | "allowLocalBinding"
+            ) {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: .srt-settings.json contains forbidden unknown `network.{key}` key"
+                ));
+            }
+        }
+    }
+    if let Some(fs_obj) = val.get("filesystem").and_then(Value::as_object) {
+        for key in fs_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "denyRead" | "allowWrite" | "denyWrite" | "enableWeakerNestedSandbox"
+            ) {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: .srt-settings.json contains forbidden unknown `filesystem.{key}` key"
+                ));
+            }
+        }
+    }
     let allowed_domains = val
         .pointer("/network/allowedDomains")
         .and_then(Value::as_array)
@@ -179,16 +226,17 @@ pub fn validate_srt_settings_json_str(raw: &str) -> Result<usize, String> {
     Ok(deny_read.len())
 }
 
-/// Strip unquoted POSIX `#` comments from each line of a shell command string so commented-out
-/// commands can never satisfy `.container-use/environment.json` structural validation (`#66`).
-fn strip_shell_comments(cmd: &str) -> String {
+/// Strip unquoted POSIX `#` comments from a shell command string while carrying single/double
+/// quote state across newlines so multiline quoted strings cannot spoof comments (`#66`,
+/// `ADR-0018` §3).
+pub(crate) fn strip_shell_comments(cmd: &str) -> String {
     let mut kept = Vec::new();
+    let mut in_single = false;
+    let mut in_double = false;
     for line in cmd.lines() {
         let mut out = String::new();
-        let mut in_single = false;
-        let mut in_double = false;
         let mut escaped = false;
-        let mut prev_sep = true;
+        let mut prev_sep = !in_single && !in_double;
         for ch in line.chars() {
             if escaped {
                 out.push(ch);
@@ -217,7 +265,9 @@ fn strip_shell_comments(cmd: &str) -> String {
             if ch == '#' && !in_single && !in_double && prev_sep {
                 break;
             }
-            prev_sep = ch.is_ascii_whitespace() || matches!(ch, ';' | '&' | '|' | '(');
+            prev_sep = !in_single
+                && !in_double
+                && (ch.is_ascii_whitespace() || matches!(ch, ';' | '&' | '|' | '('));
             out.push(ch);
         }
         let trimmed = out.trim();

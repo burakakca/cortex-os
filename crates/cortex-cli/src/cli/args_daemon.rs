@@ -424,6 +424,36 @@ pub struct UpgradeArgs {
     /// Skip SQLite backup and additive schema migrations.
     #[arg(long = "skip-db")]
     pub skip_db: bool,
+    /// Force online SQLite backup even when zero SQLite migrations are pending (`ADR-0018` §5).
+    #[arg(long = "backup-db")]
+    pub backup_db: bool,
+    /// Resolve a managed template merge conflict and update `.cortex/managed.lock.json` (`ADR-0018` §3).
+    #[arg(long, value_name = "REL_PATH")]
+    pub resolve: Option<String>,
+    /// With `--resolve`: validate and keep the current local workspace file (deletes `*.cortex-merge`).
+    #[arg(long = "accept-local")]
+    pub accept_local: bool,
+    /// With `--resolve`: validate and promote `<REL_PATH>.cortex-merge` into `<REL_PATH>` (backed up first).
+    #[arg(long = "accept-merged")]
+    pub accept_merged: bool,
+    /// With `--resolve`: back up and overwrite `<REL_PATH>` with the canonical template (deletes `*.cortex-merge`).
+    #[arg(long = "accept-template")]
+    pub accept_template: bool,
+    /// Override workspace rule directive profile (`default`/`socratic` or `lean`; `ADR-0018` §2).
+    #[arg(long, value_enum)]
+    pub profile: Option<crate::cli::BootstrapProfile>,
+    /// Enable POSIX `--oss-contributor` hook wrapper (`ADR-0018` §2).
+    #[arg(long = "oss-contributor", conflicts_with = "no_oss_contributor")]
+    pub oss_contributor: bool,
+    /// Explicitly disable POSIX `--oss-contributor` hook wrapper (`ADR-0018` §2).
+    #[arg(long = "no-oss-contributor")]
+    pub no_oss_contributor: bool,
+    /// Workstation-scoped binary pin stored out-of-tree in `local_prefs.json` (`ADR-0018` §2).
+    #[arg(long = "pin-bin", num_args = 0..=1, default_missing_value = "auto", value_name = "PATH", conflicts_with = "no_pin_bin")]
+    pub pin_bin: Option<PathBuf>,
+    /// Clear workstation-scoped `pin_bin` preference and revert to `PATH`-resolved `"cortex"`.
+    #[arg(long = "no-pin-bin")]
+    pub no_pin_bin: bool,
     /// Stop the installed OS daemon service before applying/rolling back and restart it only on success.
     #[arg(long = "restart-service")]
     pub restart_service: bool,

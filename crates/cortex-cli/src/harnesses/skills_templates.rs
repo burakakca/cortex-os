@@ -7,7 +7,8 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::io_safe::{
-    ensure_real_dir, read_regular_utf8_nofollow, verify_cortex_bin_spec, write_regular_nofollow,
+    ensure_real_dir, read_regular_utf8_nofollow, verify_cortex_bin_spec_for_workspace,
+    write_regular_nofollow,
 };
 use crate::harnesses::{BootstrapOptions, HarnessId};
 use serde_json::{json, Value};
@@ -351,13 +352,18 @@ pub fn canonical_mcp_config_json() -> Value {
         .expect("default MCP config JSON")
 }
 
-/// Validate `mcpServers.cortex-os` inside a parsed MCP config JSON value (`DOC-08`).
-pub fn verify_standard_mcp_servers_json(val: &Value, label: &str) -> Result<(), String> {
+/// Validate `mcpServers.cortex-os` inside a parsed MCP config JSON value (`DOC-08`), optionally
+/// enforcing non-workspace containment on pinned binaries against `workspace_root` (`ADR-0018` §2).
+pub fn verify_standard_mcp_servers_json_for_workspace(
+    val: &Value,
+    label: &str,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
     let cmd = val
         .pointer("/mcpServers/cortex-os/command")
         .and_then(Value::as_str)
         .ok_or_else(|| format!("DOC-08 {label} missing `mcpServers.cortex-os.command`"))?;
-    verify_cortex_bin_spec(cmd)?;
+    verify_cortex_bin_spec_for_workspace(cmd, workspace_root)?;
     let args = val
         .pointer("/mcpServers/cortex-os/args")
         .and_then(Value::as_array)
@@ -376,6 +382,11 @@ pub fn verify_standard_mcp_servers_json(val: &Value, label: &str) -> Result<(), 
         ));
     }
     Ok(())
+}
+
+/// Validate `mcpServers.cortex-os` inside a parsed MCP config JSON value (`DOC-08`).
+pub fn verify_standard_mcp_servers_json(val: &Value, label: &str) -> Result<(), String> {
+    verify_standard_mcp_servers_json_for_workspace(val, label, None)
 }
 
 #[cfg(test)]

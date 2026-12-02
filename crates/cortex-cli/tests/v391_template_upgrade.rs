@@ -983,6 +983,7 @@ fn v390_managed_workspace_upgrades_to_v391_and_converges_doc10_while_edited_file
                 managed_version: "3.9.0".to_string(),
                 template_hash: sha256_hex(body.as_bytes()),
                 mode: ManagedMode::FullTemplate,
+                customization: None,
             },
         );
     }

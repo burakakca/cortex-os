@@ -6,8 +6,8 @@
 use crate::doctor::{DoctorCheckResult, DoctorOptions};
 use crate::exit_codes::CanonicalExitCode;
 use crate::upgrade::{
-    PendingProvisionalAdr, SemverDelta, UpgradeClass, UpgradeOptions, WorkspaceDriftStatus,
-    plan_upgrade, scan_pending_provisional_adrs_nofollow,
+    PendingProvisionalAdr, SemverDelta, UpgradeClass, UpgradeError, UpgradeOptions,
+    WorkspaceDriftStatus, plan_upgrade, scan_pending_provisional_adrs_nofollow,
     summarize_workspace_drift_with_cortex_home,
 };
 use serde::{Deserialize, Serialize};
@@ -64,26 +64,29 @@ pub fn run_doc10_template_drift_check(
     )
 }
 
-fn detect_same_version_safe_template_updates(
+fn detect_same_version_pending_template_updates(
     workspace: &Path,
     cortex_home: Option<&Path>,
-) -> Vec<String> {
+) -> Result<Vec<String>, UpgradeError> {
     let mut opts = UpgradeOptions::new(
         workspace.to_path_buf(),
-        cortex_home
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| workspace.join(".cortex-nonexistent-home")),
+        cortex_home.map(Path::to_path_buf).unwrap_or_else(|| {
+            std::env::temp_dir().join("cortex-os-nonexistent-home-sentinel")
+        }),
     );
     opts.skip_db = true;
-    match plan_upgrade(&opts) {
-        Ok(plan) => plan
-            .entries
+    plan_upgrade(&opts).map(|plan| {
+        plan.entries
             .into_iter()
-            .filter(|e| e.classification == UpgradeClass::SafeTemplateUpdate)
+            .filter(|e| {
+                matches!(
+                    e.classification,
+                    UpgradeClass::SafeTemplateUpdate | UpgradeClass::ConflictNeedsMerge
+                )
+            })
             .map(|e| e.path)
-            .collect(),
-        Err(_) => Vec::new(),
-    }
+            .collect()
+    })
 }
 
 /// Evaluate `DOC-10` with an explicit optional `cortex_home` so out-of-tree
@@ -103,11 +106,39 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
         WorkspaceDriftStatus::UpToDate {
             version,
             managed_count,
+            customized_files,
         } => {
-            let same_version_updates = if version == crate::CORTEX_CLI_VERSION {
-                detect_same_version_safe_template_updates(workspace, cortex_home)
+            let same_version_res = if version == crate::CORTEX_CLI_VERSION {
+                detect_same_version_pending_template_updates(workspace, cortex_home)
             } else {
-                Vec::new()
+                Ok(Vec::new())
+            };
+            let same_version_updates = match same_version_res {
+                Ok(updates) => updates,
+                Err(UpgradeError::PolicyTamper(detail)) => {
+                    if first_failure
+                        .as_ref()
+                        .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
+                    {
+                        *first_failure =
+                            Some((CanonicalExitCode::PolicyTamperDetected, detail.clone()));
+                    }
+                    return Doc10Result {
+                        summary_label: "failed".to_string(),
+                        pending_provisional_adrs,
+                        check: DoctorCheckResult {
+                            id: "DOC-10".to_string(),
+                            title: "Workspace Template Version & Drift".to_string(),
+                            status: "failed".to_string(),
+                            detail,
+                            remediation: Some(
+                                "Resolve tampered workspace/out-of-tree upgrade configuration or restore a valid `.cortex/managed.lock.json`"
+                                    .to_string(),
+                            ),
+                        },
+                    };
+                }
+                Err(_) => Vec::new(),
             };
             if !same_version_updates.is_empty() {
                 let preview: Vec<&str> = same_version_updates
@@ -134,6 +165,20 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
                     },
                 }
             } else {
+                let custom_suffix = if customized_files.is_empty() {
+                    String::new()
+                } else {
+                    let preview: Vec<&str> = customized_files
+                        .iter()
+                        .take(6)
+                        .map(String::as_str)
+                        .collect();
+                    format!(
+                        ", customized_files={} [{}]",
+                        customized_files.len(),
+                        preview.join(", ")
+                    )
+                };
                 Doc10Result {
                     summary_label: "ok".to_string(),
                     pending_provisional_adrs: Vec::new(),
@@ -142,7 +187,7 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
                         title: "Workspace Template Version & Drift".to_string(),
                         status: "ok".to_string(),
                         detail: format!(
-                            "managed.lock.json up to date (version={version}, managed_files={managed_count}, drift=0)"
+                            "managed.lock.json up to date (version={version}, managed_files={managed_count}, drift=0{custom_suffix})"
                         ),
                         remediation: None,
                     },

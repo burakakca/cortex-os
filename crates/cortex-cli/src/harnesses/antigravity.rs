@@ -14,11 +14,11 @@ use crate::harnesses::guard_core::{
 };
 use crate::harnesses::io_safe::{
     ensure_real_dir, read_regular_utf8_nofollow, serialize_pretty_json, verify_dir_chain_nofollow,
-    verify_hook_command_str, write_regular_nofollow,
+    verify_hook_command_str_for_workspace, write_regular_nofollow,
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, render_harness_rules_md,
-    verify_progressive_skills_bundle_if_present, verify_standard_mcp_servers_json,
+    verify_progressive_skills_bundle_if_present, verify_standard_mcp_servers_json_for_workspace,
     write_progressive_skills_bundle,
 };
 use crate::harnesses::stop_gate::{decide_stop_action, StopHookDecision};
@@ -167,6 +167,48 @@ pub fn bootstrap_antigravity(
 }
 
 /// `DOC-08` Antigravity native plugin verifier (`O_NOFOLLOW`).
+/// Pure-value `DOC-08` Antigravity `hooks.json` validator (`ADR-0018` §3).
+pub fn verify_antigravity_hooks_json_val(
+    hooks_val: &Value,
+    workspace_root: Option<&Path>,
+) -> Result<(), String> {
+    let pre_inv = hooks_val
+        .pointer("/cortex-os-governance/PreInvocation/0/command")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let pre_tool = hooks_val
+        .pointer("/cortex-os-governance/PreToolUse/0/hooks/0/command")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let stop_cmd = hooks_val
+        .pointer("/cortex-os-governance/Stop/0/command")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !verify_hook_command_str_for_workspace(pre_inv, "hook-agy pre-invocation", workspace_root)
+        || !verify_hook_command_str_for_workspace(pre_tool, "hook-agy pre-tool-use", workspace_root)
+        || !verify_hook_command_str_for_workspace(stop_cmd, "hook-agy stop", workspace_root)
+    {
+        return Err("DOC-08 hooks.json contains invalid `hook-agy` command entry".to_string());
+    }
+    let actual_matcher = hooks_val
+        .pointer("/cortex-os-governance/PreToolUse/0/matcher")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    if !matcher_covers_required(actual_matcher, AGY_REQUIRED_MATCHERS) {
+        return Err(format!(
+            "DOC-08 hooks.json `PreToolUse[0].matcher` must be `*` or cover all required tools \"{AGY_PRE_TOOL_MATCHER}\""
+        ));
+    }
+    if hooks_val
+        .pointer("/cortex-os-governance/Stop/0/timeout")
+        .and_then(Value::as_u64)
+        != Some(20)
+    {
+        return Err("DOC-08 hooks.json `Stop[0].timeout` must equal 20".to_string());
+    }
+    Ok(())
+}
+
 pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, String> {
     if !verify_dir_chain_nofollow(workspace_root, &[".agents", "plugins", "cortex-os"])? {
         return Ok(false);
@@ -194,46 +236,17 @@ pub fn verify_antigravity_plugin_layout(workspace_root: &Path) -> Result<bool, S
     )?;
     let mcp_val: Value = serde_json::from_str(&mcp_raw)
         .map_err(|e| format!("DOC-08 invalid mcp_config.json syntax: {e}"))?;
-    verify_standard_mcp_servers_json(&mcp_val, "mcp_config.json")?;
+    verify_standard_mcp_servers_json_for_workspace(
+        &mcp_val,
+        "mcp_config.json",
+        Some(workspace_root),
+    )?;
 
     let hooks_raw =
         read_regular_utf8_nofollow(&plugin_root.join("hooks.json"), 64 * 1024, "hooks.json")?;
     let hooks_val: Value = serde_json::from_str(&hooks_raw)
         .map_err(|e| format!("DOC-08 invalid hooks.json syntax: {e}"))?;
-    let pre_inv = hooks_val
-        .pointer("/cortex-os-governance/PreInvocation/0/command")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let pre_tool = hooks_val
-        .pointer("/cortex-os-governance/PreToolUse/0/hooks/0/command")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    let stop_cmd = hooks_val
-        .pointer("/cortex-os-governance/Stop/0/command")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !verify_hook_command_str(pre_inv, "hook-agy pre-invocation")
-        || !verify_hook_command_str(pre_tool, "hook-agy pre-tool-use")
-        || !verify_hook_command_str(stop_cmd, "hook-agy stop")
-    {
-        return Err("DOC-08 hooks.json contains invalid `hook-agy` command entry".to_string());
-    }
-    let actual_matcher = hooks_val
-        .pointer("/cortex-os-governance/PreToolUse/0/matcher")
-        .and_then(Value::as_str)
-        .unwrap_or("");
-    if !matcher_covers_required(actual_matcher, AGY_REQUIRED_MATCHERS) {
-        return Err(format!(
-            "DOC-08 hooks.json `PreToolUse[0].matcher` must be `*` or cover all required tools \"{AGY_PRE_TOOL_MATCHER}\""
-        ));
-    }
-    if hooks_val
-        .pointer("/cortex-os-governance/Stop/0/timeout")
-        .and_then(Value::as_u64)
-        != Some(20)
-    {
-        return Err("DOC-08 hooks.json `Stop[0].timeout` must equal 20".to_string());
-    }
+    verify_antigravity_hooks_json_val(&hooks_val, Some(workspace_root))?;
 
     let _ = verify_dir_chain_nofollow(&plugin_root, &["rules"])?;
     let rules_raw = read_regular_utf8_nofollow(

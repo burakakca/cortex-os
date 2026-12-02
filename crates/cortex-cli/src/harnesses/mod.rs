@@ -38,7 +38,9 @@ use crate::harnesses::antigravity::AntigravityAdapter;
 use crate::harnesses::claude::ClaudeAdapter;
 use crate::harnesses::cursor::CursorAdapter;
 use crate::harnesses::gemini_legacy::GeminiLegacyAdapter;
-use crate::harnesses::io_safe::{ensure_real_dir, verify_cortex_bin_spec, write_regular_nofollow};
+use crate::harnesses::io_safe::{
+    ensure_real_dir, verify_cortex_bin_spec_for_workspace, write_regular_nofollow,
+};
 use crate::harnesses::opencode::OpenCodeAdapter;
 use crate::harnesses::pi::PiAdapter;
 use crate::harnesses::skills_templates::render_root_agents_md;
@@ -103,32 +105,36 @@ pub struct BootstrapOptions {
 }
 
 impl BootstrapOptions {
-    /// Resolve `"cortex"` or validate `pin_bin` (`O_NOFOLLOW`, executable regular `/.../cortex` without shell metacharacters).
-    pub fn resolve_cortex_bin_string(&self) -> io::Result<String> {
+    /// Resolve `"cortex"` or validate `pin_bin` (`O_NOFOLLOW`, full non-symlink chain,
+    /// executable non-world-writable regular `/.../cortex`, non-workspace containment when
+    /// `workspace_root` is provided, zero shell/glob/control/bidi chars; `ADR-0018` §2).
+    pub fn resolve_cortex_bin_string_for_workspace(
+        &self,
+        workspace_root: Option<&Path>,
+    ) -> io::Result<String> {
         let Some(ref p) = self.pin_bin else {
             return Ok("cortex".to_string());
         };
         let s = p.to_str().ok_or_else(|| {
             io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--pin-bin path must be valid UTF-8",
+                io::ErrorKind::PermissionDenied,
+                "POLICY_TAMPER_DETECTED: --pin-bin path must be valid UTF-8",
             )
         })?;
-        if s.chars().any(|c| {
-            c.is_whitespace()
-                || matches!(
-                    c,
-                    '\'' | '"' | ';' | '|' | '&' | '$' | '`' | '(' | ')' | '<' | '>' | '\\'
-                )
-        }) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "--pin-bin path forbids whitespace and shell metacharacters",
-            ));
-        }
-        verify_cortex_bin_spec(s)
-            .map_err(|msg| io::Error::new(io::ErrorKind::InvalidInput, msg))?;
+        verify_cortex_bin_spec_for_workspace(s, workspace_root).map_err(|msg| {
+            let kind = if msg.contains("POLICY_TAMPER_DETECTED") {
+                io::ErrorKind::PermissionDenied
+            } else {
+                io::ErrorKind::InvalidInput
+            };
+            io::Error::new(kind, msg)
+        })?;
         Ok(s.to_string())
+    }
+
+    /// Resolve `"cortex"` or validate `pin_bin` (`O_NOFOLLOW`, executable regular `/.../cortex` without shell metacharacters).
+    pub fn resolve_cortex_bin_string(&self) -> io::Result<String> {
+        self.resolve_cortex_bin_string_for_workspace(None)
     }
 
     /// Build a hook command string (`"<bin> <subargs>"` in strict mode, or POSIX `sh -c` wrapper in `--oss-contributor` mode).
@@ -180,6 +186,7 @@ pub fn bootstrap_harnesses(
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
     ensure_real_dir(workspace_root)?;
+    let _ = opts.resolve_cortex_bin_string_for_workspace(Some(workspace_root))?;
     let mut written = Vec::new();
     if write_root_agents_md {
         let root_agents = workspace_root.join("AGENTS.md");
