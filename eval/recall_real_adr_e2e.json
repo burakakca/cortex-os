@@ -1,0 +1,299 @@
+{
+  "schema_version": "3.12.0",
+  "corpus_id": "wave2-recall-real-adr-e2e-v1",
+  "description": "Layer 1 realistic multi-KB ADR end-to-end recall + XML envelope fidelity benchmark (evaluated at DEFAULT_HOOK_TOKEN_BUDGET = 1200 through execute_hybrid_recall_for_paths -> render_cortex_context_xml_with_report).",
+  "namespace": "ws:wave2-e2e",
+  "token_budget": 1200,
+  "thresholds": {
+    "min_decision_prose_ratio": 0.90,
+    "max_path_globs_leaks": 0,
+    "min_ood_abstention_rate": 0.90,
+    "min_multi_adr_coverage_at_1200": 2.0,
+    "min_mrr_at_5": 0.75,
+    "min_ndcg_at_3": 0.75,
+    "max_local_only_leaks": 0
+  },
+  "adrs": [
+    {
+      "uid": "ADR-0005",
+      "title": "SQLite Migration v4 namespace isolation, strict governance contracts, and layered OS peer ancestry",
+      "sensitivity": "public",
+      "stage_status": "ACTIVE",
+      "reversibility": "one_way_door",
+      "path_globs": [
+        "crates/cortex-core/src/schema.rs",
+        "crates/cortex-core/src/db/**",
+        "crates/cortex-core/src/md_sync.rs",
+        "crates/cortex-core/src/relay_sync.rs",
+        "crates/cortex-cli/src/ipc/peer_process/**",
+        "crates/cortex-cli/src/harnesses/**"
+      ],
+      "risk_tags": ["security", "storage", "governance", "schema_migration", "one_way_door"],
+      "scope_boundary": "Covers composite UNIQUE(namespace, uid) isolation across workspace SQLite tables, namespace-keyed scip_meta, mandatory typed ApprovalAttestation on verified inserts, atomic md_sync downgrade on veto or tamper, and multi-hop OS peer ancestry validation blocking PID-1 reparenting escapes.",
+      "context_repeat": 30,
+      "context_paragraph": "Historical multi-workspace audit observations showed global uid uniqueness caused cross-repository axiom collisions while clean-env launcher helpers could reparent subagents to PID 1 and evade quarantine boundaries.",
+      "decision_clauses": [
+        "1. Replace global UNIQUE(uid) with composite UNIQUE(namespace, uid) across nodes, edges, revisions, and scip_meta.",
+        "2. Require typed ApprovalAttestation (TtyPin, SshSig, WebAuthn, RelayQuorum, ConstitutionGenesis) on every HUMAN_VERIFIED or CONSTITUTIONAL insert.",
+        "3. Reject multi-hop PID-1 reparenting in OS peer ancestry checks and enforce strict per-harness runtime path exemptions."
+      ]
+    },
+    {
+      "uid": "ADR-0006",
+      "title": "Triple-target neural multilingual-e5-small runtime, StatelessZeroDb guard, and cortex-sys FFI isolation",
+      "sensitivity": "public",
+      "stage_status": "ACTIVE",
+      "reversibility": "one_way_door",
+      "path_globs": [
+        "crates/cortex-sys/**",
+        "crates/cortex-cli/src/neural_embed/**",
+        "crates/cortex-cli/src/runtime_init.rs",
+        "toolchains.lock.json"
+      ],
+      "risk_tags": ["runtime", "ffi", "ml_inference", "supply_chain", "one_way_door"],
+      "scope_boundary": "Establishes the local triple-target multilingual-e5-small embedding runtime (macOS candle Accelerate, Linux GNU ort QInt8, Linux musl tract QInt8), SHA-256 lockfile verification, StatelessZeroDb capability guard, and isolating all OS FFI unsafe code inside crates/cortex-sys.",
+      "context_repeat": 30,
+      "context_paragraph": "Previous prototypes mixed POSIX libc FFI calls directly into cortex-core and cortex-cli while hook subprocesses risked loading heavy neural weights on latency-sensitive pre-tool checks.",
+      "decision_clauses": [
+        "1. Enforce #![forbid(unsafe_code)] across cortex-core, cortex-admin, and cortex-cli by confining audited FFI wrappers into crates/cortex-sys.",
+        "2. Enforce 3-tier runtime initialization capability guards (StatelessZeroDb, SqliteOnlyZeroModel, LazyStatefulAllowed) so PreToolUse and doctor stay zero-model.",
+        "3. Verify every downloaded model weight against toolchains.lock.json SHA-256 pins fail-closed with EXIT 74."
+      ]
+    },
+    {
+      "uid": "ADR-0008",
+      "title": "Language-agnostic U-Gate v2, compile-time pure-Rust E5 decision head, and is_neural_e5 capability gate",
+      "sensitivity": "public",
+      "stage_status": "ACTIVE",
+      "reversibility": "one_way_door",
+      "path_globs": [
+        "crates/cortex-core/src/ugate/**",
+        "crates/cortex-core/src/scip_prune.rs"
+      ],
+      "risk_tags": ["ml_inference", "epistemic", "multilingual", "one_way_door"],
+      "scope_boundary": "Deletes static per-language stop-word and trigger lexicons in favor of a universal 5-stage structural prefilter, a compile-time pure-Rust 384->64->4 E5 DecisionHead MLP, and a strict Embedder::is_neural_e5() fail-closed passive harvesting gate.",
+      "context_repeat": 30,
+      "context_paragraph": "Hand-maintained Turkish and English trigger lexicons drifted rapidly, caused high false-positive rule captures on German or French prompts, and failed to generalize across code-switched utterances.",
+      "decision_clauses": [
+        "1. Ban static natural-language trigger or stop-word lexicons across ugate and scip_prune.",
+        "2. Gate passive Stop-hook rule harvesting strictly behind Embedder::is_neural_e5() so deterministic FNV-1a and pread tables never stage shadow rules.",
+        "3. Route ambiguous high-similarity candidates to fail-safe EscalateConflict rather than silent ReinforceOnly."
+      ]
+    },
+    {
+      "uid": "ADR-0011",
+      "title": "User-configurable repository path policy (PolicyControls v1.2), glob-subsumption ratchet, and bounded git switch -c",
+      "sensitivity": "public",
+      "stage_status": "ACTIVE",
+      "reversibility": "one_way_door",
+      "path_globs": [
+        "crates/cortex-core/src/policy_ratchet/**",
+        "crates/cortex-cli/src/commands/policy_cmd.rs",
+        "crates/cortex-cli/src/harnesses/patch_shell_scan/git_local.rs"
+      ],
+      "risk_tags": ["security", "governance", "policy_ratchet", "one_way_door"],
+      "scope_boundary": "Extends policy.lock.json to schema_version 1.2 with custom Tier-1/Tier-2A repository path protection, monotonic glob-subsumption ratchet verification, human-only /dev/tty cortex policy CLI, and bounded flag-free git switch -c grants.",
+      "context_repeat": 30,
+      "context_paragraph": "Teams needed custom protected paths for billing and terraform directories without weakening built-in Tier-1 governance invariants or allowing agents to relax policy lockfiles in pull requests.",
+      "decision_clauses": [
+        "1. Seal custom_tier1_paths and custom_tier2a_paths inside policy.lock.json v1.2 with monotonic ratchet verification.",
+        "2. Block all cortex policy subcommands in agent shells and require /dev/tty human execution plus maintainer SSHSIG quorum for relaxations.",
+        "3. Allow bounded flag-free git switch -c under Tier-2A GitLocalWrite grants while continuing to deny destructive git reset or remote push."
+      ]
+    },
+    {
+      "uid": "ADR-0013",
+      "title": "Governed SCIP egress sensitivity via Tier-1 constitution ceiling, tightening-only CLI flag, and instant read-time revocation",
+      "sensitivity": "public",
+      "stage_status": "ACTIVE",
+      "reversibility": "one_way_door",
+      "path_globs": [
+        "_genesis/constitution.yaml",
+        "crates/cortex-core/src/scip_ingest.rs",
+        "crates/cortex-core/src/scip_prune.rs",
+        "crates/cortex-cli/src/serve/rpc_handlers.rs"
+      ],
+      "risk_tags": ["security", "egress", "scip", "privacy", "one_way_door"],
+      "scope_boundary": "Declares an optional repository-level scip_sensitivity ceiling in Tier-1 constitution.yaml (defaulting fail-closed to local_only), exposes a tightening-only --sensitivity flag, clamps secret-path SCIP documents to LocalOnly at ingest, and enforces instant read-time revocation.",
+      "context_repeat": 30,
+      "context_paragraph": "Unbounded SCIP symbol egress risked leaking private source file docstrings or secret-adjacent module names to cloud LLM providers unless governed by an auditable constitution ceiling.",
+      "decision_clauses": [
+        "1. Default repository scip_sensitivity fail-closed to local_only and override unconditionally to local_only whenever policy.lock.json locks strictly_local.",
+        "2. Permit --sensitivity only to tighten sensitivity monotonically relative to the repository ceiling and clamp sensitive paths (.env, keys, credentials) to LocalOnly.",
+        "3. Re-evaluate repository scip_sensitivity ceiling at recall read time so tightening suppresses cloud SCIP egress immediately without re-indexing."
+      ]
+    },
+    {
+      "uid": "ADR-LOCAL-SECRET",
+      "title": "Internal KMS Hardware Master Seed Rotation",
+      "sensitivity": "local_only",
+      "stage_status": "ACTIVE",
+      "reversibility": "one_way_door",
+      "path_globs": ["internal/kms/**"],
+      "risk_tags": ["secret"],
+      "scope_boundary": "Private local_only KMS rotation schedule that must never leak to cloud_llm egress.",
+      "context_repeat": 5,
+      "context_paragraph": "Confidential hardware key rotation parameters for local_only storage.",
+      "decision_clauses": [
+        "1. Rotate local_only HSM seed every 30 days on air-gapped console."
+      ]
+    },
+    {
+      "uid": "DEC-REVOKED-LEGACY-MEMCACHED",
+      "title": "Legacy Memcached Distributed Session Ring",
+      "sensitivity": "public",
+      "stage_status": "DEPRECATED",
+      "reversibility": "one_way_door",
+      "path_globs": ["legacy/session/**"],
+      "risk_tags": ["deprecated"],
+      "scope_boundary": "Deprecated legacy memcached consistent-hashing ring superseded after split-brain cache eviction failures.",
+      "context_repeat": 2,
+      "context_paragraph": "Legacy memcached ring suffered split-brain cache invalidation.",
+      "decision_clauses": [
+        "1. Revoked: do not re-introduce memcached consistent-hashing session rings."
+      ]
+    }
+  ],
+  "queries": [
+    {
+      "id": "L1-INDOMAIN-01",
+      "bucket": "in_domain",
+      "egress_mode": "cloud_llm",
+      "query": "How do we isolate SQLite workspaces and stop subagents from escaping peer ancestry via PID 1 reparenting?",
+      "active_paths": [],
+      "expected_uids": ["ADR-0005"],
+      "expected_prose_substrings": ["UNIQUE(namespace, uid)"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-INDOMAIN-02",
+      "bucket": "in_domain",
+      "egress_mode": "cloud_llm",
+      "query": "Where is unsafe FFI code isolated and how are local neural embedding model downloads verified?",
+      "active_paths": [],
+      "expected_uids": ["ADR-0006"],
+      "expected_prose_substrings": ["cortex-sys"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-INDOMAIN-03",
+      "bucket": "in_domain",
+      "egress_mode": "cloud_llm",
+      "query": "Why are static per-language stop-word lexicons banned and how is passive rule harvesting gated?",
+      "active_paths": [],
+      "expected_uids": ["ADR-0008"],
+      "expected_prose_substrings": ["is_neural_e5"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-INDOMAIN-04",
+      "bucket": "in_domain",
+      "egress_mode": "cloud_llm",
+      "query": "How can a team protect custom billing paths using policy lockfile v1.2 monotonic ratchet and allow git switch?",
+      "active_paths": [],
+      "expected_uids": ["ADR-0011"],
+      "expected_prose_substrings": ["policy.lock.json"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-INDOMAIN-05",
+      "bucket": "in_domain",
+      "egress_mode": "cloud_llm",
+      "query": "How does the repository scip_sensitivity ceiling clamp secret documents and enforce instant read-time egress suppression?",
+      "active_paths": [],
+      "expected_uids": ["ADR-0013"],
+      "expected_prose_substrings": ["scip_sensitivity"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-MULTI-01",
+      "bucket": "multi_adr",
+      "egress_mode": "cloud_llm",
+      "query": "Review SQLite namespace isolation peer ancestry together with SCIP egress sensitivity ceiling clamping",
+      "active_paths": [],
+      "expected_uids": ["ADR-0005", "ADR-0013"],
+      "expected_prose_substrings": ["UNIQUE(namespace, uid)", "scip_sensitivity"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-MULTI-02",
+      "bucket": "multi_adr",
+      "egress_mode": "cloud_llm",
+      "query": "Check neural runtime unsafe FFI cortex-sys isolation alongside language-agnostic U-Gate decision head is_neural_e5 gate",
+      "active_paths": [],
+      "expected_uids": ["ADR-0006", "ADR-0008"],
+      "expected_prose_substrings": ["cortex-sys", "is_neural_e5"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-MULTI-03",
+      "bucket": "multi_adr",
+      "egress_mode": "cloud_llm",
+      "query": "Verify policy.lock.json monotonic path ratchet and SQLite ApprovalAttestation namespace governance contracts",
+      "active_paths": [],
+      "expected_uids": ["ADR-0011", "ADR-0005"],
+      "expected_prose_substrings": ["policy.lock.json", "ApprovalAttestation"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-REVOKED-01",
+      "bucket": "revoked_relevant",
+      "egress_mode": "cloud_llm",
+      "query": "Should we deploy a memcached session ring for split-brain cache eviction?",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": true
+    },
+    {
+      "id": "L1-OOD-01",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "start prioritized improvement roadmap within detailed plans every time should we use swarm",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-02",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "okey i did thanks looks great",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-03",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "please format this markdown table with aligned columns and bold headers",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-04",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "what is a good recipe for sourdough bread fermentation temperature",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-05",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "tamam tesekkurler devam edelim simdi",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    }
+  ]
+}

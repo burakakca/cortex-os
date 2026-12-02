@@ -208,6 +208,11 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
                     days,
                     json,
                 } => admin_cmd::run_stats_tokens_cli_impl(workspace, db, events_db, days, json),
+                StatsSubcommand::Quality {
+                    days,
+                    metrics_file,
+                    json,
+                } => admin_cmd::run_stats_quality_cli_impl(days, metrics_file, json),
             }
         }
         Commands::Gc(args) => {

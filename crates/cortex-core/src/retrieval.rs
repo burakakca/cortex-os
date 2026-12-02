@@ -534,6 +534,191 @@ pub fn execute_hybrid_recall(
     execute_hybrid_recall_for_paths(cortex_pool, code_pool_opt, rcu, embedder, cache, req, &[])
 }
 
+/// Language-agnostic (`ADR-0008`: zero static stop-word lists) corpus-IDF + multi-token
+/// coherence filter over FTS5 hits in [`execute_hybrid_recall_for_paths`] (`Wave 2 / DF-L`).
+///
+/// Prevents high-frequency function words (`"is"`, `"a"`, `"for"`, `"with"`, `"bir"`, `"ile"`,
+/// etc.) or a single stray word in a long out-of-domain prompt from bypassing the cosine floor
+/// via FTS5 `OR`-join and pulling unrelated ADRs into `active_hits`.
+fn filter_fts_hits_by_corpus_idf(
+    snap: &ActiveSnapshot,
+    namespace: &str,
+    effective_egress: &str,
+    raw_query: &str,
+    fts_hits: Vec<FtsSearchHit>,
+) -> Vec<FtsSearchHit> {
+    if fts_hits.is_empty() {
+        return fts_hits;
+    }
+
+    let mut query_tokens: Vec<String> = Vec::new();
+    let mut code_query_tokens: HashSet<String> = HashSet::new();
+    for raw_word in raw_query.split_whitespace() {
+        let word_is_code = crate::scip_prune::query_has_code_shaped_token(raw_word);
+        for tok in raw_word.split(|c: char| !c.is_alphanumeric() && c != '_') {
+            if tok.chars().count() < 3 {
+                continue;
+            }
+            let upper = tok.to_ascii_uppercase();
+            if matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
+                continue;
+            }
+            let low = tok.to_lowercase();
+            if word_is_code {
+                code_query_tokens.insert(low.clone());
+            }
+            if !query_tokens.contains(&low) {
+                query_tokens.push(low);
+            }
+        }
+    }
+    if query_tokens.len() < 3 {
+        return fts_hits;
+    }
+
+    let delta_active = snap.delta.iter_active();
+    let mut live_nodes: Vec<&IndexedNode> = Vec::new();
+    let mut seen_uids: HashSet<&str> = HashSet::new();
+    for entry in &delta_active {
+        let n = &entry.node;
+        if n.namespace == namespace
+            && n.is_live_recallable()
+            && n.sensitivity.is_allowed_for_egress(effective_egress)
+            && seen_uids.insert(n.uid.as_str())
+        {
+            live_nodes.push(n);
+            if live_nodes.len() >= 256 {
+                break;
+            }
+        }
+    }
+    if live_nodes.len() < 256 {
+        for (slot, n) in snap.nodes.iter().enumerate() {
+            if !snap.is_slot_active(slot) {
+                continue;
+            }
+            if n.namespace == namespace
+                && n.is_live_recallable()
+                && n.sensitivity.is_allowed_for_egress(effective_egress)
+                && seen_uids.insert(n.uid.as_str())
+            {
+                live_nodes.push(n);
+                if live_nodes.len() >= 256 {
+                    break;
+                }
+            }
+        }
+    }
+    let total_docs = live_nodes.len();
+    if total_docs < 4 {
+        return fts_hits;
+    }
+
+    let mut df: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
+    for node in &live_nodes {
+        let mut doc_toks: HashSet<String> = HashSet::new();
+        for tok in node
+            .title
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .chain(node.body.split(|c: char| !c.is_alphanumeric() && c != '_'))
+        {
+            if tok.chars().count() >= 3 {
+                doc_toks.insert(tok.to_lowercase());
+            }
+        }
+        for qt in &query_tokens {
+            if doc_toks.contains(qt.as_str()) {
+                *df.entry(qt.as_str()).or_insert(0) += 1;
+            }
+        }
+    }
+
+    // A token is discriminative if it occurs in < 60% of live namespace docs AND is either
+    // >= 4 chars / code-shaped or a rare 3-char domain acronym (<= 25% DF).
+    let discriminative: HashSet<&str> = query_tokens
+        .iter()
+        .filter(|qt| {
+            let doc_freq = df.get(qt.as_str()).copied().unwrap_or(0);
+            let char_len = qt.chars().count();
+            let rare_enough = doc_freq * 5 < total_docs * 3;
+            let len_ok = char_len >= 4
+                || code_query_tokens.contains(qt.as_str())
+                || (char_len == 3 && doc_freq * 4 <= total_docs);
+            rare_enough && len_ok
+        })
+        .map(String::as_str)
+        .collect();
+
+    let len4_query_tokens: Vec<&str> = query_tokens
+        .iter()
+        .filter(|qt| qt.chars().count() >= 4)
+        .map(String::as_str)
+        .collect();
+    let total_len4_query = len4_query_tokens.len();
+
+    if discriminative.is_empty() && total_len4_query < 2 {
+        return Vec::new();
+    }
+
+    let long_prose_query = query_tokens.len() >= 6;
+    fts_hits
+        .into_iter()
+        .filter(|hit| {
+            let title_toks: HashSet<String> = hit
+                .node
+                .title
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|t| t.chars().count() >= 3)
+                .map(str::to_lowercase)
+                .collect();
+            let body_toks: HashSet<String> = hit
+                .node
+                .body
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|t| t.chars().count() >= 3)
+                .map(str::to_lowercase)
+                .collect();
+
+            let mut disc_matches = 0usize;
+            let mut long_title_disc_matches = 0usize;
+            let mut code_matches = 0usize;
+            for &qt in &discriminative {
+                let in_title = title_toks.contains(qt);
+                let in_body = body_toks.contains(qt);
+                if in_title || in_body {
+                    disc_matches += 1;
+                    if in_title
+                        && qt.chars().count() >= 7
+                        && df.get(qt).copied().unwrap_or(0) * 4 <= total_docs
+                    {
+                        long_title_disc_matches += 1;
+                    }
+                    if code_query_tokens.contains(qt) {
+                        code_matches += 1;
+                    }
+                }
+            }
+            let homogeneous_majority_match = if total_len4_query >= 2 {
+                let len4_matches = len4_query_tokens
+                    .iter()
+                    .filter(|&&qt| title_toks.contains(qt) || body_toks.contains(qt))
+                    .count();
+                len4_matches >= 2 && len4_matches * 2 >= total_len4_query
+            } else {
+                false
+            };
+            if homogeneous_majority_match {
+                return true;
+            }
+            if long_prose_query {
+                disc_matches >= 2 || long_title_disc_matches >= 1 || code_matches >= 1
+            } else {
+                disc_matches >= 1
+            }
+        })
+        .collect()
+}
+
 /// Path-aware variant of [`execute_hybrid_recall`] that filters out mismatched `path_globs`
 /// nodes and boosts active-path matches by `1.25x` (`P1-4`).
 pub fn execute_hybrid_recall_for_paths(
@@ -580,12 +765,40 @@ pub fn execute_hybrid_recall_for_paths(
     }
 
     let query_vec = embedder.embed_query(req.query);
+    // Confident neural-E5 pure conversational chatter (`ChatterAck` with no `active_paths` and
+    // zero code tokens) abstains across active decisions, revoked decisions, and SCIP (`DF-I`).
+    let is_confident_chatter = embedder.is_neural_e5()
+        && should_skip_scip_for_chatter_with_head(
+            embedder,
+            &crate::ugate::DecisionHead::v2_calibrated_mlp(),
+            req.query,
+            &query_vec,
+            active_paths,
+        );
+    if is_confident_chatter {
+        let response = RecallResponse {
+            namespace: req.namespace.to_string(),
+            effective_egress_mode: effective_egress.to_string(),
+            snapshot_epoch: snap.snapshot_epoch,
+            cache_hit: false,
+            total_latency_micros: started.elapsed().as_micros() as u64,
+            code_db_latency_micros: 0,
+            active_hits: Vec::new(),
+            revoked_decisions: Vec::new(),
+            code_symbols: Vec::new(),
+        };
+        cache.insert(cache_key, response.clone());
+        return Ok(response);
+    }
+
     // Apply embedder-aware cosine similarity floor so out-of-domain prompts abstain cleanly
-    // instead of injecting arbitrary low-similarity ADRs (`Wave 1 / DF-A`).
+    // instead of injecting arbitrary low-similarity ADRs (`Wave 1 / DF-A`, calibrated `DF-I`/`DF-L`).
     // Neural `multilingual-e5-small` anisotropy baseline is `0.72` (`ugate::normalize_e5_anisotropic_cosine`),
-    // so `0.76` corresponds to calibrated `s_hat >= 0.143`; deterministic FNV-1a uses `0.08`.
-    const RECALL_NEURAL_E5_MIN_COSINE: f32 = 0.76;
-    const RECALL_DETERMINISTIC_MIN_COSINE: f32 = 0.08;
+    // where unrelated software-adjacent English prompts cluster around `0.78–0.82` (`s_hat ~ 0.21–0.36`);
+    // `0.83` (`s_hat >= 0.393`) cleanly rejects OOD prose while keeping in-domain & cross-lingual recall intact.
+    // Deterministic FNV-1a uses `0.22` to reject common-word + common-trigram collisions on multi-KB ADRs.
+    const RECALL_NEURAL_E5_MIN_COSINE: f32 = 0.83;
+    const RECALL_DETERMINISTIC_MIN_COSINE: f32 = 0.22;
     let min_cosine = if embedder.is_neural_e5() {
         RECALL_NEURAL_E5_MIN_COSINE
     } else {
@@ -600,7 +813,7 @@ pub fn execute_hybrid_recall_for_paths(
         min_cosine,
     );
 
-    let (fts_hits, revoked_rows) = {
+    let (raw_fts_hits, revoked_rows) = {
         let conn = cortex_pool.acquire()?;
         let fts = fts5_joined_search(
             &conn,
@@ -613,6 +826,13 @@ pub fn execute_hybrid_recall_for_paths(
             search_revoked_decisions_strict(&conn, req.namespace, req.query, effective_egress, 8)?;
         (fts, revoked)
     };
+    let fts_hits = filter_fts_hits_by_corpus_idf(
+        &snap,
+        req.namespace,
+        effective_egress,
+        req.query,
+        raw_fts_hits,
+    );
 
     let mut node_lookup: HashMap<String, IndexedNode> = HashMap::new();
     let vec_ranked: Vec<String> = vec_hits

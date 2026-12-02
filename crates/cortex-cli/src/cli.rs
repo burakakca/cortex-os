@@ -768,4 +768,54 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn wave2_eval_suite_and_stats_quality_cli_flags_parse() {
+        let eval_cmd = Cli::try_parse_from([
+            "cortex",
+            "eval",
+            "--suite",
+            "recall-e2e",
+            "--embedder",
+            "deterministic",
+            "--json",
+        ])
+        .expect("parse cortex eval --suite recall-e2e");
+        match eval_cmd.command {
+            Some(Commands::Eval(e)) => {
+                assert_eq!(e.suite, crate::eval_quality::EvalSuiteFilter::RecallE2e);
+                assert!(e.json);
+            }
+            _ => panic!("expected Eval subcommand"),
+        }
+
+        let stats_q = Cli::try_parse_from([
+            "cortex",
+            "stats",
+            "quality",
+            "--days",
+            "14",
+            "--metrics-file",
+            "metrics.jsonl",
+            "--json",
+        ])
+        .expect("parse cortex stats quality");
+        let cmd = stats_q.command.expect("command present");
+        assert_eq!(cmd.init_policy(), CommandInitPolicy::SqliteOnlyZeroModel);
+        match cmd {
+            Commands::Stats(StatsArgs {
+                action:
+                    StatsSubcommand::Quality {
+                        days,
+                        metrics_file,
+                        json,
+                    },
+            }) => {
+                assert_eq!(days, 14);
+                assert_eq!(metrics_file, Some(PathBuf::from("metrics.jsonl")));
+                assert!(json);
+            }
+            _ => panic!("expected Stats Quality subcommand"),
+        }
+    }
 }

@@ -66,6 +66,7 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
 
     match args.event {
         Some(HookCursorEvent::BeforePrompt) => run_pre_invocation_flow(
+            "cursor",
             heavy_gate,
             true,
             false,
@@ -74,11 +75,13 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
             format_cursor_before_prompt_output,
         ),
         Some(HookCursorEvent::BeforeShell) => emit_pre_tool_decision(
+            "cursor",
             heavy_gate,
             "{\"permission\":\"deny\"}",
             evaluate_cursor_before_shell_json,
         ),
         Some(HookCursorEvent::PreToolUse) => emit_pre_tool_decision(
+            "cursor",
             heavy_gate,
             "{\"permission\":\"deny\"}",
             evaluate_cursor_pre_tool_use_json,
@@ -126,11 +129,13 @@ pub fn run_hook_opencode_cli(
 
     match args.event {
         Some(HookOpenCodeEvent::PreToolUse) => emit_pre_tool_decision(
+            "opencode",
             heavy_gate,
             "{\"decision\":\"deny\"}",
             evaluate_opencode_pre_tool_use,
         ),
         Some(HookOpenCodeEvent::PreInvocation) => run_pre_invocation_flow(
+            "opencode",
             heavy_gate,
             true,
             false,
@@ -156,11 +161,13 @@ pub fn run_hook_pi_cli(args: HookPiArgs, heavy_gate: &SubcommandLazyResource<()>
 
     match args.event {
         Some(HookPiEvent::PreToolUse) => emit_pre_tool_decision(
+            "pi",
             heavy_gate,
             "{\"decision\":\"deny\"}",
             evaluate_pi_pre_tool_use,
         ),
         Some(HookPiEvent::BeforeAgent) => run_pre_invocation_flow(
+            "pi",
             heavy_gate,
             true,
             false,

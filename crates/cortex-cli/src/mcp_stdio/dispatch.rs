@@ -767,17 +767,68 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                 }
             };
             let session_id = resolve_request_session_id(params);
-            Some(
-                dispatch_tool_call(
-                    id,
-                    tool_name,
-                    &args,
-                    effective_trace.as_deref(),
-                    session_id.as_deref(),
-                    cfg,
-                )
-                .await,
+            let started = std::time::Instant::now();
+            let reply = dispatch_tool_call(
+                id,
+                tool_name,
+                &args,
+                effective_trace.as_deref(),
+                session_id.as_deref(),
+                cfg,
             )
+            .await;
+            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+            let (active_count, revoked_count, scip_count, active_truncated, tokens_est) =
+                if tool_name == "recall_context" {
+                    let sc = reply.pointer("/result/structuredContent");
+                    let text = reply
+                        .pointer("/result/content/0/text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let active = sc
+                        .and_then(|v| v.get("matched_nodes"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let revoked = sc
+                        .and_then(|v| v.get("revoked_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let scip = sc
+                        .and_then(|v| v.get("code_symbols_count"))
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0) as usize;
+                    let active_sec = text
+                        .split_once("<active_knowledge>")
+                        .and_then(|(_, rest)| rest.split_once("</active_knowledge>"))
+                        .map_or("", |(sec, _)| sec);
+                    let trunc = active > 0 && active_sec.contains("...");
+                    (active, revoked, scip, trunc, text.len().div_ceil(4))
+                } else {
+                    (0, 0, 0, false, 0)
+                };
+            let denied_rule_id = reply
+                .get("error")
+                .and_then(|e| e.get("data"))
+                .and_then(|d| d.get("code"))
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            crate::quality_metrics::record_quality_metric_best_effort(
+                crate::quality_metrics::QualityMetricEvent {
+                    ts_unix: crate::quality_metrics::current_unix_secs(),
+                    event_kind: "mcp_tool".to_string(),
+                    harness: "mcp-stdio".to_string(),
+                    latency_ms,
+                    fastpath_skipped: false,
+                    active_count,
+                    revoked_count,
+                    scip_count,
+                    active_truncated,
+                    tokens_est,
+                    denied_rule_id,
+                    mcp_tool_name: Some(tool_name.to_string()),
+                },
+            );
+            Some(reply)
         }
         other => Some(jsonrpc_err(id, JSONRPC_METHOD_NOT_FOUND, format!("unsupported JSON-RPC method: {other}"), None)),
     }

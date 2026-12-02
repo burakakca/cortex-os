@@ -270,6 +270,9 @@ pub(crate) const MAX_SCIP_QUERY_TOKENS: usize = 16;
 /// Parsed language-agnostic SCIP search query specification (`ADR-0008`: zero static lexicons).
 pub(crate) struct CodeSearchQuerySpec {
     pub(crate) tokens: Vec<String>,
+    /// Direct code identifier tokens (`tier == 0`: `snake_case`, `CamelCase`, or digits) tried
+    /// first before widening to filename stems or prose tokens (`Wave 2 / DF-M`).
+    pub(crate) primary_code_tokens: Vec<String>,
     pub(crate) allow_prefix: bool,
     pub(crate) is_multiword_non_code_prose: bool,
     pub(crate) allow_test_symbols: bool,
@@ -401,15 +404,27 @@ pub(crate) fn analyze_code_search_query(
     ranked.sort_by_key(|(tier, rev_len, idx, _)| (*tier, *rev_len, *idx));
     // On long natural-language prose prompts with >= 6 long content words (>= 6 chars), drop
     // 2..=4 char filler words so high-frequency function words never flood FTS5 OR clauses.
+    // On code-shaped queries that already have code-identifier / filename-stem tokens (`tier <= 1`),
+    // drop short `2..=4` char filler/extension tokens (`in`, `rs`, `ts`, `py`, `go`) so e.g.
+    // `retrieval.rs` never expands to `OR "rs"` matching every Rust file in the repo (`DF-M`).
     let long_prose_content_count = ranked.iter().filter(|(tier, _, _, _)| *tier <= 2).count();
-    let max_prose_tier = if is_prose_only && long_prose_content_count >= 6 {
+    let has_specific_code_token = ranked.iter().any(|(tier, _, _, _)| *tier <= 1);
+    let max_tier = if is_prose_only && long_prose_content_count >= 6 {
         3u8
+    } else if has_code_shaped_word && has_specific_code_token {
+        2u8
     } else {
         5u8
     };
+    let primary_code_tokens: Vec<String> = ranked
+        .iter()
+        .filter(|(tier, _, _, _)| *tier == 0)
+        .take(MAX_SCIP_QUERY_TOKENS)
+        .map(|(_, _, _, tok)| tok.clone())
+        .collect();
     let tokens = ranked
         .into_iter()
-        .filter(|(tier, _, _, _)| *tier <= max_prose_tier)
+        .filter(|(tier, _, _, _)| *tier <= max_tier)
         .take(MAX_SCIP_QUERY_TOKENS)
         .map(|(_, _, _, tok)| tok)
         .collect();
@@ -418,6 +433,7 @@ pub(crate) fn analyze_code_search_query(
 
     CodeSearchQuerySpec {
         tokens,
+        primary_code_tokens,
         allow_prefix: !is_prose_only,
         is_multiword_non_code_prose: ws_word_count >= 2
             && !has_code_shaped_word

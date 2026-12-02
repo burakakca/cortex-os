@@ -78,6 +78,7 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
 
     match args.event {
         Some(HookAgyEvent::PreToolUse) => emit_pre_tool_decision(
+            "antigravity",
             heavy_gate,
             "{\"decision\":\"deny\"}",
             |payload, fallback_ws, home| {
@@ -89,6 +90,7 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
             },
         ),
         Some(HookAgyEvent::PreInvocation) => run_pre_invocation_flow(
+            "antigravity",
             heavy_gate,
             true,
             true,
@@ -136,11 +138,13 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
 
     match args.event {
         Some(HookGeminiEvent::BeforeTool) => emit_pre_tool_decision(
+            "gemini-legacy",
             heavy_gate,
             "{\"decision\":\"deny\"}",
             evaluate_before_tool_payload,
         ),
         Some(HookGeminiEvent::BeforeAgent) => run_pre_invocation_flow(
+            "gemini-legacy",
             heavy_gate,
             true,
             false,
@@ -194,11 +198,13 @@ pub fn run_hook_claude_cli(args: HookClaudeArgs, heavy_gate: &SubcommandLazyReso
 
     match args.event {
         Some(HookClaudeEvent::PreToolUse) => emit_pre_tool_decision(
+            "claude",
             heavy_gate,
             "{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\"}}",
             evaluate_claude_pre_tool_use_json,
         ),
         Some(HookClaudeEvent::UserPromptSubmit) => run_pre_invocation_flow(
+            "claude",
             heavy_gate,
             true,
             false,

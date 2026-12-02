@@ -668,11 +668,11 @@ fn evaluate_pre_invocation_step_fast_path_in_dir(
         {
             if !has_explicit_epoch
                 && input.active_paths.is_empty()
-                && inv_num > prev_inv
+                && inv_num >= prev_inv
                 && prev_hash == prompt_hash
             {
                 decision = StepFastPathDecision::SkipUnchangedStep;
-            } else if !has_explicit_epoch && inv_num <= prev_inv {
+            } else if !has_explicit_epoch && inv_num < prev_inv {
                 decision = StepFastPathDecision::RunRecall {
                     implicit_reset_epoch: Some(format!("inv-reset-{now_secs}-{inv_num}")),
                 };
@@ -973,7 +973,24 @@ mod tests {
             StepFastPathDecision::RunRecall { implicit_reset_epoch: None }
         );
 
-        // 2. Step 2 (same Turn 1 prompt) -> SkipUnchangedStep!
+        // 2. Step 2 (same Turn 1 prompt, both inv_num==1 and inv_num==2) -> SkipUnchangedStep (DF-J)!
+        assert_eq!(
+            evaluate_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &StepFastPathInput {
+                    ws: &ws,
+                    session_id_opt: sess,
+                    invocation_num_opt: Some(1),
+                    query: "audit hooks security",
+                    compaction_epoch_opt: None,
+                    active_paths: &[],
+                },
+                now + 1,
+                2,
+            ),
+            StepFastPathDecision::SkipUnchangedStep
+        );
         assert_eq!(
             evaluate_pre_invocation_step_fast_path_in_dir(
                 &dedup_dir,
@@ -987,7 +1004,7 @@ mod tests {
                     active_paths: &[],
                 },
                 now + 1,
-                2,
+                3,
             ),
             StepFastPathDecision::SkipUnchangedStep
         );

@@ -195,6 +195,15 @@ pub enum StatsSubcommand {
         #[arg(long)]
         json: bool,
     },
+    /// Summarize local hook and MCP quality telemetry from `$CORTEX_HOME/metrics.jsonl`.
+    Quality {
+        #[arg(long, default_value_t = 7)]
+        days: u32,
+        #[arg(long = "metrics-file")]
+        metrics_file: Option<PathBuf>,
+        #[arg(long)]
+        json: bool,
+    },
 }
 
 #[derive(Debug, Clone, Args)]

@@ -1,0 +1,229 @@
+{
+  "schema_version": "3.12.0",
+  "corpus_id": "wave2-scip-natural-prompt-v1",
+  "description": "Layer 2 realistic SCIP symbol retrieval precision, inline-test leakage, ubiquitous workspace-prefix neutralization, tail-of-prompt recall, and OOD abstention benchmark.",
+  "namespace": "ws:wave2-scip",
+  "thresholds": {
+    "min_precision_at_3": 0.70,
+    "max_test_symbol_leak_rate": 0.0,
+    "min_prompt_tail_recall": 0.70,
+    "min_abstention_precision": 0.85
+  },
+  "symbols": [
+    {
+      "file_path": "crates/cortex-core/src/tensor.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.12.0 tensor/attention_masked_mean_pool().",
+      "kind": "Function",
+      "display_name": "attention_masked_mean_pool",
+      "doc_summary": "Attention-masked mean pooling over token embeddings.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/neural_embed/mod.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 neural_embed/masked_mean_pool_and_l2_normalize().",
+      "kind": "Function",
+      "display_name": "masked_mean_pool_and_l2_normalize",
+      "doc_summary": "L2-normalize pooled neural embedding tensor.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/commands/adr_site_cmd/mod.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 commands/adr_site_cmd/h11_tests/h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp().",
+      "kind": "Function",
+      "display_name": "h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp",
+      "doc_summary": "Inline unit test for ADR site solo mode.",
+      "is_test": true
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/patch_shell_scan/governance_bypass.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 harnesses/patch_shell_scan/governance_bypass/policy_isolation_tests/cortex_policy_subcommands_are_strictly_excluded().",
+      "kind": "Function",
+      "display_name": "cortex_policy_subcommands_are_strictly_excluded",
+      "doc_summary": "Inline unit test for policy shell bypasses.",
+      "is_test": true
+    },
+    {
+      "file_path": "crates/cortex-cli/tests/v311_dogfood.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 v311_dogfood/df02c_dogfood_bugs_do_not_false_fire().",
+      "kind": "Function",
+      "display_name": "df02c_dogfood_bugs_do_not_false_fire",
+      "doc_summary": "Integration test for dogfood regressions.",
+      "is_test": true
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/guard_core.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 harnesses/guard_core/evaluate_pre_tool_use_for_harness().",
+      "kind": "Function",
+      "display_name": "evaluate_pre_tool_use_for_harness",
+      "doc_summary": "Stateless two-phase PreToolUse security boundary evaluator.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/antigravity.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 harnesses/antigravity/run_hook_agy_self_test().",
+      "kind": "Function",
+      "display_name": "run_hook_agy_self_test",
+      "doc_summary": "Antigravity runtime hook integrity self-test.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/harnesses/antigravity.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 harnesses/antigravity/evaluate_antigravity_pre_tool_strict().",
+      "kind": "Function",
+      "display_name": "evaluate_antigravity_pre_tool_strict",
+      "doc_summary": "Strict Antigravity PreToolUse security guard.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/retrieval.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.12.0 retrieval/execute_hybrid_recall_for_paths().",
+      "kind": "Function",
+      "display_name": "execute_hybrid_recall_for_paths",
+      "doc_summary": "Hybrid cosine + FTS5 + 2-hop RRF retrieval pipeline.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/xml_envelope.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 xml_envelope/render_cortex_context_xml_with_report().",
+      "kind": "Function",
+      "display_name": "render_cortex_context_xml_with_report",
+      "doc_summary": "CSPRNG nonce XML envelope renderer with token budget quotas.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-core/src/ugate/route.rs",
+      "symbol": "rust-analyzer cargo cortex-core 3.12.0 ugate/route/route_ugate_v2().",
+      "kind": "Function",
+      "display_name": "route_ugate_v2",
+      "doc_summary": "4-outcome language-agnostic U-Gate v2 router.",
+      "is_test": false
+    },
+    {
+      "file_path": "crates/cortex-cli/src/scip_runner/exec.rs",
+      "symbol": "rust-analyzer cargo cortex-cli 3.12.0 scip_runner/exec/execute_macos_seatbelt_scip().",
+      "kind": "Function",
+      "display_name": "execute_macos_seatbelt_scip",
+      "doc_summary": "Runs SCIP indexer inside hardened macOS Seatbelt sandbox.",
+      "is_test": false
+    }
+  ],
+  "queries": [
+    {
+      "id": "SCIP-CODE-01",
+      "bucket": "code_identifier",
+      "query": "inspect execute_hybrid_recall_for_paths in retrieval.rs",
+      "active_paths": [],
+      "expected_display_names": ["execute_hybrid_recall_for_paths"],
+      "forbidden_display_names": ["attention_masked_mean_pool", "h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-CODE-02",
+      "bucket": "code_identifier",
+      "query": "check render_cortex_context_xml_with_report in xml_envelope.rs",
+      "active_paths": [],
+      "expected_display_names": ["render_cortex_context_xml_with_report"],
+      "forbidden_display_names": ["attention_masked_mean_pool"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-CODE-03",
+      "bucket": "code_identifier",
+      "query": "debug run_hook_agy_self_test in antigravity.rs",
+      "active_paths": [],
+      "expected_display_names": ["run_hook_agy_self_test"],
+      "forbidden_display_names": ["df02c_dogfood_bugs_do_not_false_fire"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-TAIL-01",
+      "bucket": "prompt_tail",
+      "query": "i want you do understand the cortex codebase. mean while we are experiencing cortex itself using it. mostly i am using antigravity ecosystem and want to inspect strict tool evaluation",
+      "active_paths": [],
+      "expected_display_names": ["evaluate_antigravity_pre_tool_strict"],
+      "forbidden_display_names": ["attention_masked_mean_pool", "masked_mean_pool_and_l2_normalize", "h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-TAIL-02",
+      "bucket": "prompt_tail",
+      "query": "we have been reviewing several architectural documents today and now we want to check how macos seatbelt executes scip indexing",
+      "active_paths": [],
+      "expected_display_names": ["execute_macos_seatbelt_scip"],
+      "forbidden_display_names": ["attention_masked_mean_pool"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-TAIL-03",
+      "bucket": "prompt_tail",
+      "query": "please review the cortex workspace carefully and focus on hybrid recall retrieval paths",
+      "active_paths": [],
+      "expected_display_names": ["execute_hybrid_recall_for_paths"],
+      "forbidden_display_names": ["attention_masked_mean_pool", "h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-TAIL-04",
+      "bucket": "prompt_tail",
+      "query": "i am analyzing overall cortex performance across harnesses and specifically want to inspect xml envelope context rendering",
+      "active_paths": [],
+      "expected_display_names": ["render_cortex_context_xml_with_report"],
+      "forbidden_display_names": ["attention_masked_mean_pool"],
+      "expect_empty": false
+    },
+    {
+      "id": "SCIP-TRAP-01",
+      "bucket": "inline_test_trap",
+      "query": "check cortex solo mode verified sqlite tampered stamp behavior",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp"],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-TRAP-02",
+      "bucket": "inline_test_trap",
+      "query": "do we still have dogfood bugs firing falsely in cortex",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["df02c_dogfood_bugs_do_not_false_fire"],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-TRAP-03",
+      "bucket": "inline_test_trap",
+      "query": "verify cortex policy subcommands strictly excluded in shell bypass",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["cortex_policy_subcommands_are_strictly_excluded"],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-OOD-01",
+      "bucket": "ood_abstain",
+      "query": "i want you do understand the cortex codebase mean while experiencing it",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["attention_masked_mean_pool", "masked_mean_pool_and_l2_normalize"],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-OOD-02",
+      "bucket": "ood_abstain",
+      "query": "start prioritized improvement roadmap within detailed plans should we use swarm",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["attention_masked_mean_pool"],
+      "expect_empty": true
+    },
+    {
+      "id": "SCIP-OOD-03",
+      "bucket": "ood_abstain",
+      "query": "okey i did keep continue and track dogfoods",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": ["attention_masked_mean_pool", "df02c_dogfood_bugs_do_not_false_fire"],
+      "expect_empty": true
+    }
+  ]
+}

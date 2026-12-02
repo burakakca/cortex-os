@@ -239,6 +239,82 @@ pub fn run_stats_tokens_cli_impl(
     ExitCode::from(EXIT_OK)
 }
 
+pub fn run_stats_quality_cli_impl(
+    days: u32,
+    metrics_file: Option<PathBuf>,
+    emit_json: bool,
+) -> ExitCode {
+    let path = metrics_file.unwrap_or_else(crate::quality_metrics::default_metrics_jsonl_path);
+    let now = crate::quality_metrics::current_unix_secs();
+    let report = match crate::quality_metrics::summarize_metrics_file_nofollow(&path, days, now) {
+        Ok(r) => r,
+        Err(e) => {
+            if e.contains("POLICY_TAMPER_DETECTED") {
+                eprintln!("{e}");
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            eprintln!("cortex stats quality error: {e}");
+            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+        }
+    };
+
+    if emit_json {
+        match serde_json::to_string_pretty(&report) {
+            Ok(j) => println!("{j}"),
+            Err(e) => {
+                eprintln!("cortex stats quality JSON encode failed: {e}");
+                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            }
+        }
+    } else {
+        println!(
+            "CORTEX-OS Local Quality Telemetry ({} days, {}):\n  \
+             Total events:       {}\n  \
+             PreInvocation:      {} calls ({:.1}% fast-path skip, {:.1}% abstain, {:.1}% active truncated)\n  \
+             PreInvocation lat:  p50={:.2}ms  p95={:.2}ms\n  \
+             PreToolUse:         {} calls ({} denials, {:.1}% denial rate)\n  \
+             MCP tool calls:     {}",
+            report.days,
+            report.metrics_path,
+            report.total_events,
+            report.pre_invocation_calls,
+            report.fastpath_skip_rate * 100.0,
+            report.abstention_rate * 100.0,
+            report.active_truncation_rate * 100.0,
+            report.latency_ms_p50,
+            report.latency_ms_p95,
+            report.pre_tool_calls,
+            report.pre_tool_denials,
+            report.pre_tool_denial_rate * 100.0,
+            report.mcp_calls,
+        );
+        if !report.by_harness.is_empty() {
+            let summary: Vec<String> = report
+                .by_harness
+                .iter()
+                .map(|(h, c)| format!("{h}={c}"))
+                .collect();
+            println!("  By harness:         {}", summary.join(", "));
+        }
+        if !report.top_denial_rules.is_empty() {
+            println!("  Top denial rules:");
+            for (rule, count) in &report.top_denial_rules {
+                println!("    - {rule}: {count}");
+            }
+        }
+        if !report.mcp_tools_breakdown.is_empty() {
+            println!("  MCP tool breakdown:");
+            for (tool, count) in &report.mcp_tools_breakdown {
+                println!("    - {tool}: {count}");
+            }
+        }
+        for alert in &report.alerts {
+            println!("  ALERT: {alert}");
+        }
+    }
+    ExitCode::from(EXIT_OK)
+}
+
 pub fn run_gc_cli_impl(
     db: Option<PathBuf>,
     events_db: Option<PathBuf>,

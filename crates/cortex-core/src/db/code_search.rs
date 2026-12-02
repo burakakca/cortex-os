@@ -552,26 +552,28 @@ pub fn search_code_symbols_for_paths(
     } else {
         limit.saturating_mul(2).max(limit)
     };
-    let ubiquitous_path_tokens = if spec.is_multiword_non_code_prose {
-        compute_ubiquitous_path_tokens(conn, namespace)?
-    } else {
-        HashSet::new()
-    };
-    let fts_tokens: Vec<String> = if spec.is_multiword_non_code_prose && !ubiquitous_path_tokens.is_empty() {
-        let filtered: Vec<String> = spec
-            .tokens
+    let ubiquitous_path_tokens = compute_ubiquitous_path_tokens(conn, namespace)?;
+    let filter_ubiquitous = |raw_toks: &[String]| -> Vec<String> {
+        if ubiquitous_path_tokens.is_empty() {
+            return raw_toks.to_vec();
+        }
+        let filtered: Vec<String> = raw_toks
             .iter()
             .filter(|t| !ubiquitous_path_tokens.contains(t.as_str()))
             .cloned()
             .collect();
         if filtered.is_empty() {
-            spec.tokens.clone()
+            raw_toks.to_vec()
         } else {
             filtered
         }
-    } else {
-        spec.tokens.clone()
     };
+    let primary_fts_tokens = if !spec.primary_code_tokens.is_empty() {
+        filter_ubiquitous(&spec.primary_code_tokens)
+    } else {
+        Vec::new()
+    };
+    let fts_tokens = filter_ubiquitous(&spec.tokens);
     let sql_candidate_cap = fetch_limit.saturating_mul(6).clamp(24, 64);
     let ctx = CodeSearchCtx {
         namespace,
@@ -591,10 +593,9 @@ pub fn search_code_symbols_for_paths(
     )?;
 
     let mut rel_stmt = conn.prepare(SELECT_OUTGOING_RELS_SQL)?;
+    let mut matched_primary_code_identifier = false;
 
-    if has_fts
-        && let Some(fts_expr) = build_combined_fts5_query(&fts_tokens, spec.allow_prefix)
-    {
+    if has_fts {
         let mut fts_primary_stmt = conn.prepare(
             "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
              FROM scip_symbols_fts f
@@ -607,50 +608,93 @@ pub fn search_code_symbols_for_paths(
              ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
              LIMIT ?4",
         )?;
-        run_fts_code_query(&mut fts_primary_stmt, &mut rel_stmt, &fts_expr, &ctx, &mut seen, &mut hits)?;
 
-        if hits.is_empty() {
-            let mut fts_defs_stmt = conn.prepare(
-                "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
-                 FROM scip_symbols_fts f
-                 JOIN scip_symbols s ON s.rowid = f.rowid
-                 WHERE f.scip_symbols_fts MATCH ?1
-                   AND s.namespace = ?2
-                   AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-                   AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
-                   AND s.symbol NOT LIKE 'local %'
-                 ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
-                 LIMIT ?4",
+        if !primary_fts_tokens.is_empty()
+            && let Some(primary_expr) =
+                build_combined_fts5_query(&primary_fts_tokens, spec.allow_prefix)
+        {
+            run_fts_code_query(
+                &mut fts_primary_stmt,
+                &mut rel_stmt,
+                &primary_expr,
+                &ctx,
+                &mut seen,
+                &mut hits,
             )?;
-            run_fts_code_query(&mut fts_defs_stmt, &mut rel_stmt, &fts_expr, &ctx, &mut seen, &mut hits)?;
+            if !hits.is_empty() {
+                matched_primary_code_identifier = true;
+            }
         }
 
-        if hits.is_empty() {
-            let mut fts_all_stmt = conn.prepare(
-                "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
-                 FROM scip_symbols_fts f
-                 JOIN scip_symbols s ON s.rowid = f.rowid
-                 WHERE f.scip_symbols_fts MATCH ?1
-                   AND s.namespace = ?2
-                   AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
-                   AND s.kind NOT IN ('Local', 'Parameter')
-                   AND s.symbol NOT LIKE 'local %'
-                 ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
-                 LIMIT ?4",
+        if hits.is_empty()
+            && let Some(fts_expr) = build_combined_fts5_query(&fts_tokens, spec.allow_prefix)
+        {
+            run_fts_code_query(
+                &mut fts_primary_stmt,
+                &mut rel_stmt,
+                &fts_expr,
+                &ctx,
+                &mut seen,
+                &mut hits,
             )?;
-            run_fts_code_query(&mut fts_all_stmt, &mut rel_stmt, &fts_expr, &ctx, &mut seen, &mut hits)?;
+
+            if hits.is_empty() {
+                let mut fts_defs_stmt = conn.prepare(
+                    "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
+                     FROM scip_symbols_fts f
+                     JOIN scip_symbols s ON s.rowid = f.rowid
+                     WHERE f.scip_symbols_fts MATCH ?1
+                       AND s.namespace = ?2
+                       AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
+                       AND s.kind NOT IN ('Reference', 'Local', 'Parameter')
+                       AND s.symbol NOT LIKE 'local %'
+                     ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
+                     LIMIT ?4",
+                )?;
+                run_fts_code_query(
+                    &mut fts_defs_stmt,
+                    &mut rel_stmt,
+                    &fts_expr,
+                    &ctx,
+                    &mut seen,
+                    &mut hits,
+                )?;
+            }
+
+            if hits.is_empty() {
+                let mut fts_all_stmt = conn.prepare(
+                    "SELECT s.file_path, s.symbol, s.kind, s.display_name, s.doc_summary
+                     FROM scip_symbols_fts f
+                     JOIN scip_symbols s ON s.rowid = f.rowid
+                     WHERE f.scip_symbols_fts MATCH ?1
+                       AND s.namespace = ?2
+                       AND (?3 = 'strictly_local' OR s.sensitivity != 'local_only')
+                       AND s.kind NOT IN ('Local', 'Parameter')
+                       AND s.symbol NOT LIKE 'local %'
+                     ORDER BY bm25(scip_symbols_fts, 1.0, 5.0, 1.5), s.rowid ASC
+                     LIMIT ?4",
+                )?;
+                run_fts_code_query(
+                    &mut fts_all_stmt,
+                    &mut rel_stmt,
+                    &fts_expr,
+                    &ctx,
+                    &mut seen,
+                    &mut hits,
+                )?;
+            }
         }
     }
 
-    if hits.len() < fetch_limit && (spec.allow_prefix || !has_fts) {
+    if !matched_primary_code_identifier && hits.len() < fetch_limit && (spec.allow_prefix || !has_fts) {
         let like_tokens: Vec<String> = if has_fts {
-            spec.tokens
+            fts_tokens
                 .iter()
                 .filter(|t| t.chars().count() >= 4)
                 .cloned()
                 .collect()
         } else {
-            spec.tokens.clone()
+            fts_tokens.clone()
         };
         let exceeds_small_cap: bool = if like_tokens.is_empty() {
             true

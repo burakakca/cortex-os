@@ -44,7 +44,7 @@ use serde_json::Value;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 pub fn extract_hook_session_id(payload: &Value) -> Option<String> {
     [
@@ -485,19 +485,91 @@ pub(super) fn emit_self_test_result(
     ExitCode::from(EXIT_OK)
 }
 
+fn extract_denied_rule_from_decision_value(v: &Value) -> Option<String> {
+    let is_denied = v.get("decision").and_then(Value::as_str) == Some("deny")
+        || v.get("permission").and_then(Value::as_str) == Some("deny")
+        || v.pointer("/hookSpecificOutput/permissionDecision").and_then(Value::as_str)
+            == Some("deny");
+    if !is_denied {
+        return None;
+    }
+    if let Some(rule) = v
+        .get("rule_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        return Some(rule.to_string());
+    }
+    for msg_opt in [
+        v.get("reason").and_then(Value::as_str),
+        v.get("user_message").and_then(Value::as_str),
+        v.pointer("/hookSpecificOutput/permissionDecisionReason").and_then(Value::as_str),
+    ] {
+        if let Some(msg) = msg_opt
+            && let Some(start) = msg.find("[rule=")
+        {
+            let rest = &msg[start + 6..];
+            if let Some(end) = rest.find(']') {
+                let rule = rest[..end].trim();
+                if !rule.is_empty() {
+                    return Some(rule.to_string());
+                }
+            }
+        }
+    }
+    Some("unknown".to_string())
+}
+
+fn inspect_recall_xml_metrics(xml: &str) -> (usize, usize, usize, bool, usize) {
+    let active = xml.matches("<node ").count();
+    let revoked = xml.matches("<decision ").count();
+    let scip = xml.matches("<symbol ").count();
+    let active_section = xml
+        .split_once("<active_knowledge>")
+        .and_then(|(_, rest)| rest.split_once("</active_knowledge>"))
+        .map_or("", |(sec, _)| sec);
+    let truncated = active > 0
+        && (active_section.contains("...") || active_section.contains("truncated=\"true\""));
+    let tokens_est = xml.len().div_ceil(4);
+    (active, revoked, scip, truncated, tokens_est)
+}
+
 pub(super) fn emit_pre_tool_decision<T: Serialize>(
+    harness: &str,
     heavy_gate: &SubcommandLazyResource<()>,
     fallback_json: &str,
     eval: impl FnOnce(&Value, Option<&Path>, Option<&Path>) -> T,
 ) -> ExitCode {
     debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+    let started = Instant::now();
     let payload = read_stdin_json_value();
     let decision = eval(&payload, None, resolve_home_dir_opt().as_deref());
+    let denied_rule_id = serde_json::to_value(&decision)
+        .ok()
+        .and_then(|v| extract_denied_rule_from_decision_value(&v));
+    crate::quality_metrics::record_quality_metric_best_effort(
+        crate::quality_metrics::QualityMetricEvent {
+            ts_unix: crate::quality_metrics::current_unix_secs(),
+            event_kind: "pre_tool_use".to_string(),
+            harness: harness.to_string(),
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            fastpath_skipped: false,
+            active_count: 0,
+            revoked_count: 0,
+            scip_count: 0,
+            active_truncated: false,
+            tokens_est: 0,
+            denied_rule_id,
+            mcp_tool_name: None,
+        },
+    );
     println!("{}", serde_json::to_string(&decision).unwrap_or_else(|_| fallback_json.to_string()));
     ExitCode::from(EXIT_OK)
 }
 
 pub(super) fn run_pre_invocation_flow(
+    harness: &str,
     heavy_gate: &SubcommandLazyResource<()>,
     expect_stateless: bool,
     short_circuit_continuation: bool,
@@ -508,12 +580,15 @@ pub(super) fn run_pre_invocation_flow(
     if expect_stateless {
         debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
     }
+    let started = Instant::now();
     let payload = read_stdin_json_value();
     let compaction_epoch = extract_hook_compaction_epoch(&payload);
+    let mut fastpath_skipped = false;
     let xml_opt = if short_circuit_continuation
         && compaction_epoch.is_none()
         && is_continuation_active(&payload)
     {
+        fastpath_skipped = true;
         None
     } else if let Some(ws) = resolve_ws(&payload) {
         let session_id = extract_hook_session_id(&payload);
@@ -544,6 +619,7 @@ pub(super) fn run_pre_invocation_flow(
             false
         };
         if skip_unchanged_step {
+            fastpath_skipped = true;
             None
         } else {
             if let Some(drift_notice) =
@@ -563,6 +639,25 @@ pub(super) fn run_pre_invocation_flow(
     } else {
         None
     };
+    let (active_count, revoked_count, scip_count, active_truncated, tokens_est) = xml_opt
+        .as_deref()
+        .map_or((0, 0, 0, false, 0), inspect_recall_xml_metrics);
+    crate::quality_metrics::record_quality_metric_best_effort(
+        crate::quality_metrics::QualityMetricEvent {
+            ts_unix: crate::quality_metrics::current_unix_secs(),
+            event_kind: "pre_invocation".to_string(),
+            harness: harness.to_string(),
+            latency_ms: started.elapsed().as_secs_f64() * 1000.0,
+            fastpath_skipped,
+            active_count,
+            revoked_count,
+            scip_count,
+            active_truncated,
+            tokens_est,
+            denied_rule_id: None,
+            mcp_tool_name: None,
+        },
+    );
     println!("{}", format_out(xml_opt.as_deref()));
     ExitCode::from(EXIT_OK)
 }

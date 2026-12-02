@@ -586,14 +586,54 @@ pub fn search_revoked_decisions_strict(
         ORDER BY bm25(nodes_fts, 0.0, 0.0, 2.5, 1.0) ASC, n.wal_seq DESC
         LIMIT ?4";
     let mut stmt = conn.prepare(sql)?;
+    let fetch_cap = limit.saturating_mul(3).max(limit) as i64;
     let rows = stmt.query_map(
-        params![namespace, sanitized_match, egress_mode, limit as i64],
+        params![namespace, sanitized_match, egress_mode, fetch_cap],
         map_node_row,
     )?;
+    // On multi-word prose queries (`>= 4` distinct `len >= 3` tokens), require either `>= 2`
+    // distinct query tokens across `(title, body)` OR `>= 1` direct match in `rec.title` so a
+    // single incidental body token (like the repo name `cortex` inside `.cortex-pack`) never drags
+    // an unrelated deprecated ADR into every turn (`DF-I`), while title-relevant revoked decisions
+    // (e.g. `"Dynamic SQL Builder"` on `"payment SQL ..."` ) remain reliably recalled.
+    let mut query_tokens: Vec<String> = Vec::new();
+    for raw in query.split(|c: char| !c.is_alphanumeric() && c != '_') {
+        let low = raw.to_lowercase();
+        if low.chars().count() >= 3 && !query_tokens.contains(&low) {
+            query_tokens.push(low);
+        }
+    }
+    let min_distinct_matches = if query_tokens.len() >= 4 { 2usize } else { 1usize };
+
     let mut hits = Vec::with_capacity(limit);
     let mut seen_uids = HashSet::with_capacity(limit);
     for row in rows {
         let rec = row?;
+        if min_distinct_matches > 1 {
+            let title_lower = rec.title.to_lowercase();
+            let title_tokens: HashSet<&str> = title_lower
+                .split(|c: char| !c.is_alphanumeric() && c != '_')
+                .filter(|s| !s.is_empty())
+                .collect();
+            let title_matched = query_tokens
+                .iter()
+                .filter(|qt| title_tokens.contains(qt.as_str()))
+                .count();
+            if title_matched == 0 {
+                let body_lower = rec.body.to_lowercase();
+                let body_tokens: HashSet<&str> = body_lower
+                    .split(|c: char| !c.is_alphanumeric() && c != '_')
+                    .filter(|s| !s.is_empty())
+                    .collect();
+                let body_matched = query_tokens
+                    .iter()
+                    .filter(|qt| body_tokens.contains(qt.as_str()))
+                    .count();
+                if body_matched < min_distinct_matches {
+                    continue;
+                }
+            }
+        }
         if seen_uids.insert(rec.uid.clone()) {
             hits.push(rec);
             if hits.len() >= limit {

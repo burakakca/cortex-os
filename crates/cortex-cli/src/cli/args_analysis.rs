@@ -110,6 +110,9 @@ pub struct EvalArgs {
     /// Embedding backend selection (`auto`, `neural`, or `deterministic`; overrides `CORTEX_EMBEDDER`).
     #[arg(long, value_enum)]
     pub embedder: Option<crate::neural_embed::EmbedderSelectionMode>,
+    /// Benchmark suite filter (`all`, `legacy`, `recall-e2e`, `scip`, `cognitive`, `guard-redteam`).
+    #[arg(long, value_enum, default_value_t = crate::eval_quality::EvalSuiteFilter::All)]
+    pub suite: crate::eval_quality::EvalSuiteFilter,
     /// Emit structured JSON benchmark summary.
     #[arg(long)]
     pub json: bool,
