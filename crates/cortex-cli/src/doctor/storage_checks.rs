@@ -344,6 +344,15 @@ pub(crate) fn verify_installed_models_dir(
     verify_no_symlink_chain_full(&models_dir).map_err(tamper)?;
     match fs::symlink_metadata(&models_dir) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
+            return Err((
+                CanonicalExitCode::SandboxUnavailable,
+                format!(
+                    "SANDBOX_EPERM: DOC-05 cannot inspect `{}` under OS sandbox: {e}",
+                    models_dir.display()
+                ),
+            ));
+        }
         Err(e) => {
             return Err(tamper(format!(
                 "POLICY_TAMPER_DETECTED: DOC-05 lstat `{}` failed: {e}",
@@ -447,6 +456,7 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
 
     // --- DOC-05: SCIP cache, Node >= 18 LTS, & toolchain SHA-256 ---
     let mut doc05_ok = true;
+    let mut doc05_sandbox_restricted = false;
     let mut doc05_parts = Vec::new();
     let mut doc05_rem = None;
     let scip_cache_dir = opts.cortex_home.join("scip-cache");
@@ -457,6 +467,18 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
                 SCIP_CACHE_TARGET_BYTES / (1024 * 1024 * 1024),
                 SCIP_CACHE_HIGH_WATERMARK_BYTES / (1024 * 1024 * 1024)
             ));
+        }
+        Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
+            doc05_sandbox_restricted = true;
+            let msg = format!(
+                "SANDBOX_EPERM: DOC-05 cannot inspect `{}` under OS sandbox: {e}",
+                scip_cache_dir.display()
+            );
+            doc05_parts.push(msg.clone());
+            if doc05_rem.is_none() {
+                doc05_rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
+            }
+            record(CanonicalExitCode::SandboxUnavailable, msg);
         }
         Err(e) => {
             doc05_ok = false;
@@ -546,6 +568,14 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     match verify_installed_models_dir(&opts.cortex_home, euid) {
         Ok(0) => doc05_parts.push("models=absent (deterministic fallback)".to_string()),
         Ok(n) => doc05_parts.push(format!("verified_models={n}")),
+        Err((CanonicalExitCode::SandboxUnavailable, msg)) => {
+            doc05_sandbox_restricted = true;
+            doc05_parts.push(msg.clone());
+            if doc05_rem.is_none() {
+                doc05_rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
+            }
+            record(CanonicalExitCode::SandboxUnavailable, msg);
+        }
         Err((code, msg)) => {
             doc05_ok = false;
             doc05_parts.push(msg.clone());
@@ -584,13 +614,21 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     checks.push(DoctorCheckResult {
         id: "DOC-05".to_string(),
         title: "SCIP 8-10 GiB Cache, Node Runtime & Toolchain SHA-256".to_string(),
-        status: if doc05_ok { "ok" } else { "failed" }.to_string(),
+        status: if !doc05_ok {
+            "failed"
+        } else if doc05_sandbox_restricted {
+            "sandbox_restricted"
+        } else {
+            "ok"
+        }
+        .to_string(),
         detail: doc05_parts.join("; "),
         remediation: doc05_rem,
     });
 
     // --- DOC-06: `0600` `snapshot.key` (32B) & `0700` `~/.cortex/run` ---
     let mut doc06_ok = true;
+    let mut doc06_sandbox_restricted = false;
     let mut doc06_parts = Vec::new();
     let mut doc06_rem = None;
     if let Ok(hmeta) = fs::symlink_metadata(&opts.cortex_home)
@@ -612,6 +650,18 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     match fs::symlink_metadata(&snap_key_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             doc06_parts.push("snapshot_key=absent_lazy_init".to_string());
+        }
+        Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
+            doc06_sandbox_restricted = true;
+            let msg = format!(
+                "SANDBOX_EPERM: DOC-06 cannot inspect `{}` under OS sandbox: {e}",
+                snap_key_path.display()
+            );
+            doc06_parts.push(msg.clone());
+            if doc06_rem.is_none() {
+                doc06_rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
+            }
+            record(CanonicalExitCode::SandboxUnavailable, msg);
         }
         Err(e) => {
             doc06_ok = false;
@@ -646,6 +696,18 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             doc06_parts.push("run_dir=absent_lazy_init".to_string());
         }
+        Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
+            doc06_sandbox_restricted = true;
+            let msg = format!(
+                "SANDBOX_EPERM: DOC-06 cannot inspect `{}` under OS sandbox: {e}",
+                run_dir.display()
+            );
+            doc06_parts.push(msg.clone());
+            if doc06_rem.is_none() {
+                doc06_rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
+            }
+            record(CanonicalExitCode::SandboxUnavailable, msg);
+        }
         Err(e) => {
             doc06_ok = false;
             let msg = format!("DOC-06 lstat `{}` failed: {e}", run_dir.display());
@@ -675,7 +737,14 @@ pub(crate) fn run_storage_and_toolchain_checks_doc05_doc06(
     checks.push(DoctorCheckResult {
         id: "DOC-06".to_string(),
         title: "0600 snapshot.key (32B) & 0700 ~/.cortex/run Directory".to_string(),
-        status: if doc06_ok { "ok" } else { "failed" }.to_string(),
+        status: if !doc06_ok {
+            "failed"
+        } else if doc06_sandbox_restricted {
+            "sandbox_restricted"
+        } else {
+            "ok"
+        }
+        .to_string(),
         detail: doc06_parts.join("; "),
         remediation: doc06_rem,
     });

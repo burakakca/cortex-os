@@ -11,7 +11,7 @@
 //!    guaranteeing `0` rejected candidates enter output or rule synthesis.
 
 use crate::db::SqlitePool;
-use crate::exocortex::{Constitution, SteelmanChallengeResponse};
+use crate::exocortex::Constitution;
 use crate::ipc_auth::{constant_time_eq, validate_scip_relative_path};
 use crate::scip_ingest::{
     SCIP_EXTERNAL_FILE_SENTINEL, ScipNeighborHit, query_one_hop_neighbors_for_files_scoped,
@@ -581,23 +581,44 @@ fn is_finops_saas_billing_pack(pack: &CortexPack, pack_tags_lower: &[String]) ->
             .any(|t| matches!(t.as_str(), "finops" | "saas-cost" | "billing" | "token-economics"))
 }
 
-fn is_local_offline_rust_ml_path(path: &str) -> bool {
+fn is_local_offline_ml_or_manifest_path(path: &str) -> bool {
     let norm = path.trim().trim_start_matches("./").to_ascii_lowercase();
     let file_name = norm.rsplit('/').next().unwrap_or(norm.as_str());
-    matches!(
+    if matches!(
         file_name,
         "cargo.toml"
             | "cargo.lock"
-            | "tensor.rs"
-            | "rcu.rs"
-            | "pread_embedder.rs"
-            | "embedder.rs"
-            | "tokenizer.rs"
-            | "quant.rs"
-            | "ivf.rs"
-            | "runtime_init.rs"
-    ) || norm.contains("/rcu/")
-        || norm.contains("/tensor/")
+            | "build.rs"
+            | "package.json"
+            | "pnpm-lock.yaml"
+            | "pyproject.toml"
+            | "go.mod"
+            | "go.sum"
+            | "cmakelists.txt"
+    ) {
+        return true;
+    }
+    norm.split(['/', '_', '-', '.']).any(|seg| {
+        matches!(
+            seg,
+            "tensor"
+                | "tensors"
+                | "embedder"
+                | "tokenizer"
+                | "quant"
+                | "quantize"
+                | "quantization"
+                | "ivf"
+                | "hnsw"
+                | "faiss"
+                | "onnx"
+                | "candle"
+                | "tract"
+                | "gguf"
+                | "safetensors"
+                | "rcu"
+        )
+    })
 }
 
 fn is_ambiguous_local_ml_keyword(tok: &str) -> bool {
@@ -768,16 +789,25 @@ pub fn route_packs_for_context_with_dropped(
         let local_ml_files_only = !changed_files.is_empty()
             && changed_files
                 .iter()
-                .all(|cf| is_local_offline_rust_ml_path(cf));
+                .all(|cf| is_local_offline_ml_or_manifest_path(cf));
         let local_ml_hint_only = changed_files.is_empty()
-            && (hint_lower.contains("tensor")
-                || hint_lower.contains("pread")
-                || hint_lower.contains("candle")
-                || hint_lower.contains("tract")
-                || hint_lower.contains("onnx")
-                || hint_lower.contains("rcu")
-                || hint_lower.contains("offline")
-                || hint_lower.contains("cargo.toml"));
+            && [
+                "tensor",
+                "offline",
+                "local model",
+                "local embed",
+                "candle",
+                "tract",
+                "onnx",
+                "gguf",
+                "safetensors",
+                "tokenizer",
+                "quantiz",
+                "hnsw",
+                "ivf",
+            ]
+            .iter()
+            .any(|sig| hint_lower.contains(sig));
         let suppress_ambiguous_ml_finops = finops_pack
             && file_glob_score == 0
             && (local_ml_files_only || local_ml_hint_only)
@@ -1587,106 +1617,11 @@ fn evaluate_chess_critic_with_three_hop(
     })
 }
 
-/// Namespace- and egress-scoped `.cortex-pack` enrichment for [`SteelmanChallengeResponse`]
-/// with an optional bounded SCIP query deadline (`DF-02a`, `ADR-0003`).
-#[allow(clippy::too_many_arguments)]
-pub fn enrich_steelman_with_packs_scoped_bounded(
-    resp: &mut SteelmanChallengeResponse,
-    packs: &[CortexPack],
-    code_pool: Option<&SqlitePool>,
-    constitution: &Constitution,
-    changed_files: &[String],
-    namespace: &str,
-    egress_mode: &str,
-    scip_deadline: Option<Instant>,
-) -> rusqlite::Result<()> {
-    if packs.is_empty() {
-        return Ok(());
-    }
-    let eff_egress = crate::retrieval::normalize_retrieval_egress(egress_mode);
-    let neighbors = match code_pool {
-        Some(pool) if !changed_files.is_empty() => {
-            if scip_deadline.is_some_and(|dl| Instant::now() >= dl) {
-                Vec::new()
-            } else {
-                let conn = pool.acquire()?;
-                query_three_hop_scip_neighbors_scoped(
-                    &conn,
-                    namespace,
-                    eff_egress,
-                    changed_files,
-                    32,
-                    scip_deadline,
-                )?
-                .all_hits()
-            }
-        }
-        _ => Vec::new(),
-    };
-    let routing = route_packs_for_context_with_dropped(
-        packs,
-        changed_files,
-        &neighbors,
-        constitution,
-        Some(&resp.decision_summary),
-    );
-    resp.active_pack_ids = routing.selected.iter().map(|s| s.pack_id.clone()).collect();
-    resp.dropped_pack_ids = routing.dropped.iter().map(|s| s.pack_id.clone()).collect();
-    let mut blind_spots = Vec::new();
-    for sel in &routing.selected {
-        if let Some(pack) = packs.iter().find(|p| p.pack_id == sel.pack_id) {
-            for bs in &pack.blind_spots {
-                blind_spots.push(format!("[{}] {}", pack.pack_id, bs));
-            }
-        }
-    }
-    resp.pack_blind_spots = blind_spots;
-    Ok(())
-}
-
-/// Namespace- and egress-scoped `.cortex-pack` enrichment for [`SteelmanChallengeResponse`] (`ADR-0003`):
-/// queries `cortex_code.sqlite` bounded SCIP neighbors strictly within `(namespace, egress_mode)`
-/// and surfaces both `active_pack_ids` (`<= 2`) and `dropped_pack_ids`.
-pub fn enrich_steelman_with_packs_scoped(
-    resp: &mut SteelmanChallengeResponse,
-    packs: &[CortexPack],
-    code_pool: Option<&SqlitePool>,
-    constitution: &Constitution,
-    changed_files: &[String],
-    namespace: &str,
-    egress_mode: &str,
-) -> rusqlite::Result<()> {
-    enrich_steelman_with_packs_scoped_bounded(
-        resp,
-        packs,
-        code_pool,
-        constitution,
-        changed_files,
-        namespace,
-        egress_mode,
-        Some(Instant::now() + DEFAULT_STEELMAN_SCIP_DEADLINE),
-    )
-}
-
-/// Backward-compatible wrapper around [`enrich_steelman_with_packs_scoped`] using fail-closed
-/// `cloud_llm` egress when the caller does not pass an explicit workspace namespace/egress.
-pub fn enrich_steelman_with_packs(
-    resp: &mut SteelmanChallengeResponse,
-    packs: &[CortexPack],
-    code_pool: Option<&SqlitePool>,
-    constitution: &Constitution,
-    changed_files: &[String],
-) -> rusqlite::Result<()> {
-    enrich_steelman_with_packs_scoped(
-        resp,
-        packs,
-        code_pool,
-        constitution,
-        changed_files,
-        "",
-        "cloud_llm",
-    )
-}
+mod enrich;
+pub use enrich::{
+    enrich_steelman_with_packs, enrich_steelman_with_packs_scoped,
+    enrich_steelman_with_packs_scoped_bounded,
+};
 
 #[cfg(test)]
 mod tests {

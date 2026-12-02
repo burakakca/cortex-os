@@ -426,6 +426,22 @@ fn verify_antigravity_runtime_target(segs: &[String], v: &RuntimeVerifyCtx<'_>) 
                     );
                     return is_ro && ro_file_tool && !is_dir_target;
                 }
+                // ADR-0014 §1 (DF-K): Read-only on `.system_generated/tasks/<safe-slug>.log`.
+                if tail.len() == 3 && tail[1] == "tasks" {
+                    let leaf = &tail[2];
+                    let slug_ok = !leaf.starts_with('.')
+                        && leaf.ends_with(".log")
+                        && leaf
+                            .strip_suffix(".log")
+                            .is_some_and(|stem| is_valid_id_slug(stem, 1, 128))
+                        && !contains_forbidden_runtime_secret_or_config(&tail[1..])
+                        && !is_existing_dir_under(home, segs);
+                    let ro_file_tool = matches!(
+                        tool_name.trim().to_ascii_lowercase().as_str(),
+                        "read_file" | "view_file" | "read"
+                    );
+                    return is_ro && ro_file_tool && !is_dir_target && slug_ok;
+                }
                 // DF-01b: Read+write on `.system_generated/swarm/plan.json` (while `.system_generated/logs/**` stays DENIED!).
                 if tail.len() == 3 && tail[1] == "swarm" && tail[2] == "plan.json" {
                     let ok_leaf = !is_dir_target || (is_ro && !is_existing_dir_under(home, segs));
@@ -678,52 +694,53 @@ pub(crate) fn is_authorized_harness_runtime_target(
     is_dir_target: bool,
     home_dir_opt: Option<&Path>,
 ) -> bool {
-    let Some(harness) = harness_opt else {
-        return false;
-    };
-    let Some(home) = home_dir_opt else {
-        return false;
-    };
-    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else {
-        return false;
-    };
+    let Some(harness) = harness_opt else { return false; };
+    let Some(home) = home_dir_opt else { return false; };
+    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else { return false; };
     let is_ro = read_only_tool && is_read_only_tool_name(tool_name);
     let is_write_edit = !read_only_tool && is_harness_write_tool(harness, tool_name);
-    if !is_ro && !is_write_edit {
-        return false;
-    }
+    if !is_ro && !is_write_edit { return false; }
     let vctx = RuntimeVerifyCtx {
-        tool_name,
-        payload,
-        is_ro,
-        is_write_edit,
-        is_dir_target,
-        home,
-        canon_home: &canon_home,
-        euid,
+        tool_name, payload, is_ro, is_write_edit, is_dir_target, home, canon_home: &canon_home, euid,
     };
     match harness {
         HarnessId::Antigravity => verify_antigravity_runtime_target(&segs, &vctx),
-        HarnessId::Claude => verify_claude_runtime_target(
-            &segs,
-            is_ro,
-            is_write_edit,
-            is_dir_target,
-            home,
-            &canon_home,
-            euid,
-        ),
-        HarnessId::Cursor => {
-            verify_cursor_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid)
-        }
-        HarnessId::GeminiLegacy => {
-            verify_gemini_cli_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid)
-        }
-        HarnessId::OpenCode => {
-            verify_opencode_runtime_target(&segs, is_ro, home, &canon_home, euid)
-        }
+        HarnessId::Claude => verify_claude_runtime_target(&segs, is_ro, is_write_edit, is_dir_target, home, &canon_home, euid),
+        HarnessId::Cursor => verify_cursor_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid),
+        HarnessId::GeminiLegacy => verify_gemini_cli_runtime_target(&segs, is_ro, is_dir_target, home, &canon_home, euid),
+        HarnessId::OpenCode => verify_opencode_runtime_target(&segs, is_ro, home, &canon_home, euid),
         HarnessId::Pi => verify_pi_runtime_target(&segs, is_ro, home, &canon_home, euid),
     }
+}
+
+/// Return `true` iff `raw_target` is an authorized Antigravity conversation runtime scratch script
+/// (`~/.gemini/antigravity/brain/<conversationId>/scratch/**`, non-secret, `O_NOFOLLOW`, EUID)
+/// permitted as `run_workflow(ScriptPath=...)` input (`ADR-0014` §1).
+pub(crate) fn is_verified_antigravity_scratch_script_path(
+    harness_opt: Option<HarnessId>,
+    raw_target: &str,
+    payload: &Value,
+    home_dir_opt: Option<&Path>,
+) -> bool {
+    if harness_opt != Some(HarnessId::Antigravity) { return false; }
+    let Some(home) = home_dir_opt else { return false; };
+    let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else { return false; };
+    if segs.len() < 6 || segs[0] != ".gemini" || segs[1] != "antigravity" || segs[2] != "brain" || segs[4] != "scratch" {
+        return false;
+    }
+    let Some(conv_id) = payload
+        .get("conversationId")
+        .or_else(|| payload.get("conversation_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| is_valid_conversation_slug(s))
+    else { return false; };
+    if segs[3] != conv_id { return false; }
+    let tail = &segs[4..];
+    if tail.iter().any(|s| s.starts_with('.')) || contains_forbidden_runtime_secret_or_config(tail) {
+        return false;
+    }
+    verify_home_chain_nofollow_euid(home, &canon_home, euid, &segs, 5)
 }
 
 /// Return `true` iff `raw_target` is an authorized non-code prose/JSON runtime artifact (e.g.
@@ -736,23 +753,9 @@ pub(crate) fn is_suppression_exempt_runtime_artifact(
     payload: &Value,
     home_dir_opt: Option<&Path>,
 ) -> bool {
-    if !is_authorized_harness_runtime_target(
-        harness_opt,
-        raw_target,
-        tool_name,
-        payload,
-        false,
-        false,
-        home_dir_opt,
-    ) {
+    if !is_authorized_harness_runtime_target(harness_opt, raw_target, tool_name, payload, false, false, home_dir_opt) {
         return false;
     }
-    let ext = Path::new(raw_target.trim())
-        .extension()
-        .and_then(|e| e.to_str())
-        .map(str::to_ascii_lowercase);
-    matches!(
-        ext.as_deref(),
-        Some("md" | "markdown" | "json" | "txt" | "rst")
-    )
+    let ext = Path::new(raw_target.trim()).extension().and_then(|e| e.to_str()).map(str::to_ascii_lowercase);
+    matches!(ext.as_deref(), Some("md" | "markdown" | "json" | "txt" | "rst"))
 }

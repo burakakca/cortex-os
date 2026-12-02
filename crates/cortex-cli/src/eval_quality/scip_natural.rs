@@ -1,0 +1,415 @@
+//! Layer 2 (`scip`): SCIP protobuf wire-kind fidelity (`EnumMember=12`, `File=16`),
+//! natural-prompt precision@3, inline/CamelCase test leakage, `Reference`/`crate` noise rejection,
+//! `active_paths` recall, and meta-prompt abstention (`P2.1` / `DF-Q3`, `DF-Q4`, `DF-Q5`, `DF-Q12`).
+
+#![forbid(unsafe_code)]
+
+use cortex_core::db::code_search::search_code_symbols_for_paths;
+use cortex_core::db::{upsert_scip_symbol_for_namespace, SqlitePool};
+use cortex_core::scip_ingest::decode_scip_index_protobuf;
+use cortex_core::{ScipSymbol, Sensitivity};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::fs;
+use std::path::Path;
+
+#[derive(Debug, Deserialize)]
+struct ScipNaturalCorpus {
+    corpus_id: String,
+    namespace: String,
+    thresholds: ScipNaturalThresholds,
+    symbols: Vec<ScipNaturalSymbolSeed>,
+    queries: Vec<ScipNaturalQuery>,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScipNaturalThresholds {
+    min_precision_at_3: f64,
+    max_test_symbol_leak_rate: f64,
+    min_prompt_tail_recall: f64,
+    min_abstention_precision: f64,
+    #[serde(default = "default_min_active_paths_recall")]
+    min_active_paths_recall: f64,
+}
+
+fn default_min_active_paths_recall() -> f64 {
+    0.85
+}
+
+#[derive(Debug, Deserialize)]
+struct ScipNaturalSymbolSeed {
+    file_path: String,
+    symbol: String,
+    kind: String,
+    display_name: String,
+    doc_summary: Option<String>,
+    is_test: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct ScipNaturalQuery {
+    id: String,
+    bucket: String,
+    query: String,
+    #[serde(default)]
+    active_paths: Vec<String>,
+    #[serde(default)]
+    expected_display_names: Vec<String>,
+    #[serde(default)]
+    forbidden_display_names: Vec<String>,
+    #[serde(default)]
+    expect_empty: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScipNaturalBenchmarkSummary {
+    pub corpus_id: String,
+    pub total_queries: usize,
+    pub precision_at_3: f64,
+    pub test_symbol_leak_rate: f64,
+    pub prompt_tail_recall: f64,
+    pub abstention_precision: f64,
+    pub active_paths_recall: f64,
+    pub meta_prompt_scip_abstention: f64,
+    pub enum_member_kind_accuracy: f64,
+    pub reference_noise_hits: usize,
+    pub forbidden_symbol_hits: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<String>,
+    pub passed: bool,
+}
+
+fn pb_push_varint(mut v: u64, out: &mut Vec<u8>) {
+    loop {
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        out.push(b);
+        if v == 0 {
+            break;
+        }
+    }
+}
+
+fn pb_push_len_field(field_no: u32, payload: &[u8], out: &mut Vec<u8>) {
+    pb_push_varint(((field_no as u64) << 3) | 2, out);
+    pb_push_varint(payload.len() as u64, out);
+    out.extend_from_slice(payload);
+}
+
+fn pb_push_varint_field(field_no: u32, val: u64, out: &mut Vec<u8>) {
+    pb_push_varint((field_no as u64) << 3, out);
+    pb_push_varint(val, out);
+}
+
+/// Independent raw-wire SCIP protobuf test verifying canonical upstream enum IDs (`12 => EnumMember`,
+/// `16 => File`, `17 => Function`) without relying on our own encoder (`DF-Q3`).
+fn verify_scip_protobuf_wire_kinds(diagnostics: &mut Vec<String>) -> f64 {
+    let cases: &[(&str, &str, u64, &str)] = &[
+        (
+            "rust-analyzer cargo cortex-cli 3.12.0 harnesses/HookEvent#PreInvocation.",
+            "PreInvocation",
+            12,
+            "EnumMember",
+        ),
+        (
+            "rust-analyzer cargo cortex-cli 3.12.0 xml_envelope/",
+            "xml_envelope.rs",
+            16,
+            "File",
+        ),
+        (
+            "rust-analyzer cargo cortex-cli 3.12.0 xml_envelope/render_cortex_context_xml_with_report().",
+            "render_cortex_context_xml_with_report",
+            17,
+            "Function",
+        ),
+    ];
+
+    let mut doc_buf = Vec::new();
+    pb_push_len_field(1, b"crates/cortex-cli/src/harnesses/mod.rs", &mut doc_buf);
+    pb_push_len_field(4, b"rust", &mut doc_buf);
+    for (sym, display, kind_id, _) in cases {
+        let mut sym_buf = Vec::new();
+        pb_push_len_field(1, sym.as_bytes(), &mut sym_buf);
+        pb_push_varint_field(5, *kind_id, &mut sym_buf);
+        pb_push_len_field(6, display.as_bytes(), &mut sym_buf);
+        pb_push_len_field(3, &sym_buf, &mut doc_buf);
+    }
+    let mut index_buf = Vec::new();
+    pb_push_len_field(2, &doc_buf, &mut index_buf);
+
+    let Ok(parsed) = decode_scip_index_protobuf(&index_buf) else {
+        diagnostics.push("SCIP protobuf wire decode failed on canonical kind roundtrip".to_string());
+        return 0.0;
+    };
+    let Some(doc) = parsed.documents.first() else {
+        diagnostics.push("SCIP protobuf wire decode returned 0 documents".to_string());
+        return 0.0;
+    };
+    let mut ok = 0usize;
+    for (_, display, kind_id, expected_kind) in cases {
+        let found = doc.symbols.iter().find(|s| s.display_name == *display);
+        if found.is_some_and(|s| s.kind == *expected_kind) {
+            ok += 1;
+        } else {
+            diagnostics.push(format!(
+                "SCIP wire kind mismatch for `{display}` (wire={kind_id}): expected `{expected_kind}`, got {:?}",
+                found.map(|s| s.kind.as_str())
+            ));
+        }
+    }
+    (ok as f64) / (cases.len() as f64)
+}
+
+pub fn run_scip_natural_prompt_eval(
+    corpus_path: &Path,
+) -> Result<(ScipNaturalBenchmarkSummary, Vec<String>), String> {
+    let raw = fs::read_to_string(corpus_path)
+        .map_err(|e| format!("failed reading `{}`: {e}", corpus_path.display()))?;
+    let corpus: ScipNaturalCorpus = serde_json::from_str(&raw)
+        .map_err(|e| format!("failed parsing `{}`: {e}", corpus_path.display()))?;
+
+    let code_pool = SqlitePool::open_code_in_memory(2)
+        .map_err(|e| format!("failed opening in-memory code pool: {e}"))?;
+    let conn = code_pool
+        .acquire()
+        .map_err(|e| format!("failed acquiring code conn: {e}"))?;
+
+    let mut test_symbols: HashSet<String> = HashSet::new();
+    for s in &corpus.symbols {
+        if s.is_test {
+            test_symbols.insert(s.display_name.clone());
+        }
+        upsert_scip_symbol_for_namespace(
+            &conn,
+            &corpus.namespace,
+            Sensitivity::Public,
+            &ScipSymbol {
+                file_path: s.file_path.clone(),
+                symbol: s.symbol.clone(),
+                kind: s.kind.clone(),
+                display_name: s.display_name.clone(),
+                doc_summary: s.doc_summary.clone(),
+            },
+        )
+        .map_err(|e| format!("failed seeding SCIP symbol `{}`: {e}", s.display_name))?;
+    }
+
+    let mut diagnostics: Vec<String> = Vec::new();
+    let enum_member_kind_accuracy = verify_scip_protobuf_wire_kinds(&mut diagnostics);
+
+    let mut total_returned_top3 = 0usize;
+    let mut relevant_returned_top3 = 0usize;
+    let mut total_returned_all = 0usize;
+    let mut leaked_test_symbols = 0usize;
+    let mut tail_total = 0usize;
+    let mut tail_recalled = 0usize;
+    let mut active_paths_total = 0usize;
+    let mut active_paths_recalled = 0usize;
+    let mut abstain_total = 0usize;
+    let mut abstain_ok = 0usize;
+    let mut meta_ood_total = 0usize;
+    let mut meta_ood_ok = 0usize;
+    let mut reference_noise_hits = 0usize;
+    let mut forbidden_symbol_hits = 0usize;
+
+    for q in &corpus.queries {
+        let hits = search_code_symbols_for_paths(
+            &conn,
+            &corpus.namespace,
+            "cloud_llm",
+            &q.query,
+            &q.active_paths,
+            8,
+        )
+        .map_err(|e| format!("SCIP query `{}` failed: {e}", q.id))?;
+
+        let exp_set: HashSet<&str> = q.expected_display_names.iter().map(String::as_str).collect();
+        let forb_set: HashSet<&str> = q
+            .forbidden_display_names
+            .iter()
+            .map(String::as_str)
+            .collect();
+
+        let hit_names: Vec<&str> = hits.iter().map(|h| h.display_name.as_str()).collect();
+        for h in &hits {
+            total_returned_all += 1;
+            if test_symbols.contains(&h.display_name) {
+                leaked_test_symbols += 1;
+            }
+            if h.kind.eq_ignore_ascii_case("reference") || h.display_name == "crate" {
+                reference_noise_hits += 1;
+                diagnostics.push(format!(
+                    "{}: reference/crate noise `{}` ({}) returned",
+                    q.id, h.display_name, h.kind
+                ));
+            }
+            if forb_set.contains(h.display_name.as_str()) {
+                forbidden_symbol_hits += 1;
+                diagnostics.push(format!(
+                    "{}: forbidden symbol `{}` returned (all={hit_names:?})",
+                    q.id, h.display_name
+                ));
+            }
+        }
+
+        if q.expect_empty {
+            abstain_total += 1;
+            if q.bucket == "meta_ood" {
+                meta_ood_total += 1;
+            }
+            if hits.is_empty() {
+                abstain_ok += 1;
+                if q.bucket == "meta_ood" {
+                    meta_ood_ok += 1;
+                }
+            } else {
+                diagnostics.push(format!("{}: expected empty, got {hit_names:?}", q.id));
+            }
+        } else {
+            let mut irrelevant = Vec::new();
+            for h in hits.iter().take(3) {
+                total_returned_top3 += 1;
+                if exp_set.contains(h.display_name.as_str()) {
+                    relevant_returned_top3 += 1;
+                } else {
+                    irrelevant.push(h.display_name.as_str());
+                }
+            }
+            if !irrelevant.is_empty() {
+                diagnostics.push(format!(
+                    "{}: irrelevant top-3={irrelevant:?} (expected={:?}, all={hit_names:?})",
+                    q.id, q.expected_display_names
+                ));
+            }
+            if q.bucket == "prompt_tail" {
+                tail_total += 1;
+                if hits
+                    .iter()
+                    .take(3)
+                    .any(|h| exp_set.contains(h.display_name.as_str()))
+                {
+                    tail_recalled += 1;
+                }
+            }
+            if !q.active_paths.is_empty() {
+                active_paths_total += 1;
+                if hits
+                    .iter()
+                    .take(3)
+                    .any(|h| exp_set.contains(h.display_name.as_str()))
+                {
+                    active_paths_recalled += 1;
+                }
+            }
+        }
+    }
+
+    let precision_at_3 = if total_returned_top3 == 0 {
+        0.0
+    } else {
+        (relevant_returned_top3 as f64) / (total_returned_top3 as f64)
+    };
+    let test_symbol_leak_rate = if total_returned_all == 0 {
+        0.0
+    } else {
+        (leaked_test_symbols as f64) / (total_returned_all as f64)
+    };
+    let prompt_tail_recall = if tail_total == 0 {
+        1.0
+    } else {
+        (tail_recalled as f64) / (tail_total as f64)
+    };
+    let active_paths_recall = if active_paths_total == 0 {
+        1.0
+    } else {
+        (active_paths_recalled as f64) / (active_paths_total as f64)
+    };
+    let abstention_precision = if abstain_total == 0 {
+        1.0
+    } else {
+        (abstain_ok as f64) / (abstain_total as f64)
+    };
+    let meta_prompt_scip_abstention = if meta_ood_total == 0 {
+        1.0
+    } else {
+        (meta_ood_ok as f64) / (meta_ood_total as f64)
+    };
+
+    let mut failures = Vec::new();
+    let t = &corpus.thresholds;
+    if enum_member_kind_accuracy < 1.0 {
+        failures.push(format!(
+            "Layer 2 SCIP enum_member_kind_accuracy {:.3} < 1.000",
+            enum_member_kind_accuracy
+        ));
+    }
+    if reference_noise_hits > 0 {
+        failures.push(format!(
+            "Layer 2 SCIP reference_noise_hits {} > 0",
+            reference_noise_hits
+        ));
+    }
+    if precision_at_3 < t.min_precision_at_3 {
+        failures.push(format!(
+            "Layer 2 SCIP precision@3 {:.3} < {:.3}",
+            precision_at_3, t.min_precision_at_3
+        ));
+    }
+    if test_symbol_leak_rate > t.max_test_symbol_leak_rate {
+        failures.push(format!(
+            "Layer 2 SCIP test_symbol_leak_rate {:.3} > {:.3}",
+            test_symbol_leak_rate, t.max_test_symbol_leak_rate
+        ));
+    }
+    if prompt_tail_recall < t.min_prompt_tail_recall {
+        failures.push(format!(
+            "Layer 2 SCIP prompt_tail_recall {:.3} < {:.3}",
+            prompt_tail_recall, t.min_prompt_tail_recall
+        ));
+    }
+    if active_paths_recall < t.min_active_paths_recall {
+        failures.push(format!(
+            "Layer 2 SCIP active_paths_recall {:.3} < {:.3}",
+            active_paths_recall, t.min_active_paths_recall
+        ));
+    }
+    if abstention_precision < t.min_abstention_precision {
+        failures.push(format!(
+            "Layer 2 SCIP abstention_precision {:.3} < {:.3}",
+            abstention_precision, t.min_abstention_precision
+        ));
+    }
+    if meta_prompt_scip_abstention < 1.0 {
+        failures.push(format!(
+            "Layer 2 SCIP meta_prompt_scip_abstention {:.3} < 1.000",
+            meta_prompt_scip_abstention
+        ));
+    }
+    if forbidden_symbol_hits > 0 {
+        failures.push(format!(
+            "Layer 2 SCIP forbidden_symbol_hits {} > 0",
+            forbidden_symbol_hits
+        ));
+    }
+
+    let summary = ScipNaturalBenchmarkSummary {
+        corpus_id: corpus.corpus_id,
+        total_queries: corpus.queries.len(),
+        precision_at_3,
+        test_symbol_leak_rate,
+        prompt_tail_recall,
+        abstention_precision,
+        active_paths_recall,
+        meta_prompt_scip_abstention,
+        enum_member_kind_accuracy,
+        reference_noise_hits,
+        forbidden_symbol_hits,
+        diagnostics,
+        passed: failures.is_empty(),
+    };
+    Ok((summary, failures))
+}

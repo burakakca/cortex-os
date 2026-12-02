@@ -83,30 +83,42 @@ function invokePiHook(event: string, payload: unknown, timeoutMs: number): Recor
   }}
 }}
 
-const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
-const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", ".git", ".git/cortex", "ws_cap.token", "snapshot.key", "dek_keyring.json", "grants.key", "webauthn_creds.json", ".git-credentials", ".pypirc", "*", "?", "[", "{{", "\\", "/etc", "/proc", "/root", "/var"];
+const READ_ONLY_TOOLS = new Set(["read", "read_file", "view_file"]);
+const UNSAFE_READ_TOKENS = ["~", "$", "..", ".env", ".ssh", ".aws", ".gnupg", ".kube", ".netrc", ".npmrc", ".docker", ".cortex", ".git", ".git/cortex", "ws_cap.token", "snapshot.key", "dek_keyring.json", "grants.key", "webauthn_creds.json", ".git-credentials", ".pypirc", "*", "?", "[", "{{", "\\", "/etc", "/proc", "/root", "/var", "%2e", "%2f", "%5c", "%00", ".gemini", ".agents", ".agent", "_agents", "_agent", ".claude", ".cursor", ".opencode", ".pi", "_cortex", "_genesis", ".cortex-pack", ".container-use", ".antigravity-plugin", ".gemini-plugin", ".claude-plugin", ".azure", "keychains", "launchagents", "application support", ".cargo", ".config/gh", ".config/gcloud", ".config/fish", ".config/git", ".config/systemd", ".zshrc", ".bashrc", ".zprofile", ".zshenv", ".bash_profile", ".profile", ".gitconfig", "credentials", ".pem", ".key", ".p12", ".pfx", "id_rsa", "id_ed25519", "id_ecdsa", "id_dsa", "oauth", "settings.json", "hooks.json", "mcp.json", "mcp_config.json", "opencode.json", "gemini-extension.json", "agents.md", "claude.md", "gemini.md", "policy.lock.json", "toolchains.lock.json", "cortex-ci.yml", ".srt-settings.json", "scip-macos-seatbelt.sb", "cortex-scip-linux-sandbox.sh", "cortex-orchestrate-guard.sh", "cortex-toolchain-install.sh", "com.cortex.serve.plist", "cortex-serve.socket", "cortex-serve.service"];
 function hasUnsafeToken(s: string): boolean {{
+  if (/[^\x20-\x7e]/.test(s)) return true;
   const low = s.toLowerCase();
   return UNSAFE_READ_TOKENS.some((t) => low.includes(t));
 }}
-function isSafeReadArg(val: unknown, wsReal: string): boolean {{
+function isSafeReadArg(val: unknown, wsReal: string, state: {{ foundPath: boolean }}): boolean {{
   if (typeof val === "string") {{
     const s = val.trim().replace(/^file:\/\//i, "");
     if (!s || hasUnsafeToken(s)) return false;
+    state.foundPath = true;
     try {{
       const real = realpathSync(resolve(wsReal, s));
       return (real === wsReal || real.startsWith(wsReal + sep)) && !hasUnsafeToken(real);
     }} catch {{ return false; }}
   }}
-  if (Array.isArray(val)) return val.every((v) => isSafeReadArg(v, wsReal));
-  if (val && typeof val === "object") return Object.values(val).every((v) => isSafeReadArg(v, wsReal));
+  if (Array.isArray(val)) return val.every((v) => isSafeReadArg(v, wsReal, state));
+  if (val && typeof val === "object") {{
+    return Object.entries(val as Record<string, unknown>).every(([k, v]) => {{
+      if (typeof v === "number" || typeof v === "boolean" || v === null || v === undefined) return true;
+      if (typeof v === "string" && !["path", "filepath", "file_path", "target_file", "targetfile", "file", "filename", "uri"].includes(k.toLowerCase())) {{
+        return !hasUnsafeToken(v);
+      }}
+      return isSafeReadArg(v, wsReal, state);
+    }});
+  }}
   return true;
 }}
 function isSafeReadOnlyTool(toolName: string, args: unknown, ws: string): boolean {{
   if (!READ_ONLY_TOOLS.has(toolName.toLowerCase()) || !ws || !ws.trim()) return false;
+  if (!args || typeof args !== "object") return false;
   try {{
     const wsReal = realpathSync(ws.trim());
-    return !hasUnsafeToken(JSON.stringify(args ?? {{}})) && isSafeReadArg(args ?? {{}}, wsReal);
+    const state = {{ foundPath: false }};
+    return !hasUnsafeToken(JSON.stringify(args)) && isSafeReadArg(args, wsReal, state) && state.foundPath;
   }} catch {{ return false; }}
 }}
 
@@ -196,6 +208,7 @@ export default function cortexOsExtension(pi: any) {{
     const reply = invokePiHook("stop", {{
       cwd: ctx?.cwd ?? "",
       session_id: ctx?.sessionManager?.getSessionId?.() ?? ctx?.sessionId ?? event?.sessionId ?? "",
+      transcript_path: ctx?.sessionManager?.getSessionFile?.() ?? ctx?.transcriptPath ?? event?.transcriptPath ?? "",
       stop_hook_active: active,
     }}, 20000);
     if (!active && reply.decision === "continue" && typeof reply.reason === "string" && reply.reason.length > 0 && typeof pi?.sendUserMessage === "function") {{

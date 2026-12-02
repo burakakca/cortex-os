@@ -71,9 +71,17 @@ pub fn antigravity_plugin_json() -> Value {
 }
 
 const AGY_PRE_TOOL_MATCHER: &str =
-    "run_command|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|call_mcp_tool|mcp__.*|mcp_.*";
+    "run_command|run_workflow|manage_task|read_resource|invoke_subagent|define_subagent|send_message|schedule|swarm|edit_file|write_file|replace_file_content|multi_replace_file_content|apply_patch|read_file|view_file|view_file_outline|view_code_item|grep_search|find_by_name|list_dir|call_mcp_tool|mcp__.*|mcp_.*";
 const AGY_REQUIRED_MATCHERS: &[&str] = &[
     "run_command",
+    "run_workflow",
+    "manage_task",
+    "read_resource",
+    "invoke_subagent",
+    "define_subagent",
+    "send_message",
+    "schedule",
+    "swarm",
     "edit_file",
     "write_file",
     "replace_file_content",

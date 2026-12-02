@@ -5,13 +5,14 @@
 use super::common::{read_stdin_json_checked, resolve_home_dir_opt, StdinJsonRead};
 use super::hooks_common::{
     emit_pre_tool_decision, emit_self_test_result, extract_verified_hook_session_id,
-    fail_closed_stop_stdin_error, run_pre_invocation_flow, run_simple_stop_flow,
-    snapshot_tier1_if_active,
+    fail_closed_stop_stdin_error, maybe_sync_transcript_turn, run_pre_invocation_flow,
+    run_simple_stop_flow, snapshot_tier1_if_active, stop_output_requests_continue,
 };
 use crate::cli::{
     HookCursorArgs, HookCursorEvent, HookOpenCodeArgs, HookOpenCodeEvent, HookPiArgs, HookPiEvent,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::harnesses::HarnessId;
 use crate::harnesses::cursor::{
     effective_cursor_workspace, evaluate_cursor_before_shell_json,
     evaluate_cursor_pre_tool_use_json, extract_cursor_workspace_roots,
@@ -31,6 +32,7 @@ use crate::runtime_init::SubcommandLazyResource;
 use serde_json::Value;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Instant;
 
 fn cursor_workspace_from_payload(payload: &Value) -> Option<PathBuf> {
     let roots = extract_cursor_workspace_roots(payload);
@@ -46,19 +48,6 @@ fn opencode_workspace_from_payload(payload: &Value) -> Option<PathBuf> {
     .map(Path::to_path_buf)
 }
 
-fn with_stop_baseline(payload: &Value, ws_opt: Option<PathBuf>) -> Option<PathBuf> {
-    if let Some(ref ws) = ws_opt {
-        let home_opt = resolve_home_dir_opt();
-        let session_id = extract_verified_hook_session_id(payload);
-        crate::harnesses::stop_gate::record_stop_ignored_baseline_if_absent(
-            ws,
-            home_opt.as_deref(),
-            session_id.as_deref(),
-        );
-    }
-    ws_opt
-}
-
 pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyResource<()>) -> ExitCode {
     if args.self_test {
         return emit_self_test_result("hook-cursor", run_hook_cursor_self_test(), heavy_gate);
@@ -66,46 +55,79 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
 
     match args.event {
         Some(HookCursorEvent::BeforePrompt) => run_pre_invocation_flow(
+            "cursor",
             heavy_gate,
             true,
             false,
             args.socket,
-            |p| with_stop_baseline(p, cursor_workspace_from_payload(p)),
+            cursor_workspace_from_payload,
             format_cursor_before_prompt_output,
         ),
         Some(HookCursorEvent::BeforeShell) => emit_pre_tool_decision(
+            "cursor",
             heavy_gate,
             "{\"permission\":\"deny\"}",
             evaluate_cursor_before_shell_json,
         ),
         Some(HookCursorEvent::PreToolUse) => emit_pre_tool_decision(
+            "cursor",
             heavy_gate,
             "{\"permission\":\"deny\"}",
             evaluate_cursor_pre_tool_use_json,
         ),
         Some(HookCursorEvent::Stop) => {
+            let started = Instant::now();
             let home_opt = resolve_home_dir_opt();
-            let out = match read_stdin_json_checked() {
+            let (out, violations, outcome_kind) = match read_stdin_json_checked() {
                 StdinJsonRead::OversizedOrMalformed(msg) => {
                     let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-                    format_cursor_stop_output_with_details(0, false, violations, &details)
+                    (
+                        format_cursor_stop_output_with_details(0, false, violations, &details),
+                        violations,
+                        "stop_stdin_error",
+                    )
                 }
-                StdinJsonRead::Empty => format_cursor_stop_output_with_details(0, false, 0, &[]),
+                StdinJsonRead::Empty => (
+                    format_cursor_stop_output_with_details(0, false, 0, &[]),
+                    0,
+                    "stop_clean",
+                ),
                 StdinJsonRead::Ok(payload) => {
                     let ws_opt = cursor_workspace_from_payload(&payload);
                     let session_id = extract_verified_hook_session_id(&payload);
                     let loop_count = payload.get("loop_count").and_then(Value::as_u64).unwrap_or(0);
                     let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
                     let status_skip = payload.get("status").and_then(Value::as_str).is_some_and(|s| s != "completed");
+                    maybe_sync_transcript_turn(
+                        HarnessId::Cursor,
+                        loop_count > 0 || stop_active || status_skip,
+                        &payload,
+                        ws_opt.as_deref(),
+                        home_opt.as_deref(),
+                        args.socket,
+                        None,
+                    );
                     let (violations, details) = snapshot_tier1_if_active(
                         loop_count > 0 || stop_active || status_skip,
                         ws_opt.as_deref(),
                         home_opt.as_deref(),
                         session_id.as_deref(),
                     );
-                    format_cursor_stop_output_with_details(loop_count, stop_active || status_skip, violations, &details)
+                    let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
+                    (
+                        format_cursor_stop_output_with_details(loop_count, stop_active || status_skip, violations, &details),
+                        violations,
+                        kind,
+                    )
                 }
             };
+            crate::quality_metrics::record_stop_metric(
+                "cursor",
+                started.elapsed().as_secs_f64() * 1000.0,
+                violations,
+                stop_output_requests_continue(&out),
+                outcome_kind,
+            );
             println!("{out}");
             ExitCode::from(EXIT_OK)
         }
@@ -126,19 +148,23 @@ pub fn run_hook_opencode_cli(
 
     match args.event {
         Some(HookOpenCodeEvent::PreToolUse) => emit_pre_tool_decision(
+            "opencode",
             heavy_gate,
             "{\"decision\":\"deny\"}",
             evaluate_opencode_pre_tool_use,
         ),
         Some(HookOpenCodeEvent::PreInvocation) => run_pre_invocation_flow(
+            "opencode",
             heavy_gate,
             true,
             false,
             args.socket,
-            |p| with_stop_baseline(p, opencode_workspace_from_payload(p)),
+            opencode_workspace_from_payload,
             format_opencode_pre_invocation_output,
         ),
         Some(HookOpenCodeEvent::Stop) => run_simple_stop_flow(
+            HarnessId::OpenCode,
+            args.socket,
             opencode_workspace_from_payload,
             format_opencode_stop_output_with_details,
         ),
@@ -156,25 +182,26 @@ pub fn run_hook_pi_cli(args: HookPiArgs, heavy_gate: &SubcommandLazyResource<()>
 
     match args.event {
         Some(HookPiEvent::PreToolUse) => emit_pre_tool_decision(
+            "pi",
             heavy_gate,
             "{\"decision\":\"deny\"}",
             evaluate_pi_pre_tool_use,
         ),
         Some(HookPiEvent::BeforeAgent) => run_pre_invocation_flow(
+            "pi",
             heavy_gate,
             true,
             false,
             args.socket,
             |p| {
-                with_stop_baseline(
-                    p,
-                    effective_pi_workspace(p.get("cwd").and_then(Value::as_str))
-                        .map(Path::to_path_buf),
-                )
+                effective_pi_workspace(p.get("cwd").and_then(Value::as_str))
+                    .map(Path::to_path_buf)
             },
             format_pi_before_agent_output,
         ),
         Some(HookPiEvent::Stop) => run_simple_stop_flow(
+            HarnessId::Pi,
+            args.socket,
             |p| effective_pi_workspace(p.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf),
             format_pi_stop_output_with_details,
         ),

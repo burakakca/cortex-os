@@ -288,6 +288,7 @@ fn looks_like_leaf_path(s: &str) -> bool {
         || cortex_core::grants::tiers::PROTECTED_ANCESTOR_ROOT_DIRS
             .iter()
             .any(|d| low == *d)
+        || cortex_core::grants::tiers::is_tier2b_secret_filename(&low)
 }
 
 fn looks_like_leaf_path_with_policy(s: &str, policy: &cortex_core::RepoPathPolicy) -> bool {

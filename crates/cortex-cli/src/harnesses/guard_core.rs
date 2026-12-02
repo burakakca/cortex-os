@@ -3,18 +3,20 @@
 
 #![forbid(unsafe_code)]
 
-use crate::commands::common::resolve_workspace_namespace;
-use crate::commands::hooks_common::extract_verified_hook_session_id;
 use crate::grants::{
-    BatchGrantDecision, BatchGrantRequirement, GrantStoreError, canonical_workspace_root_str,
-    check_and_consume_grants_for_batch, check_non_subagent_for_grant_use,
-    classify_target_for_workspace_with_policy, collect_home_roots, current_unix_secs,
-    resolve_strict_cortex_home_with_env, verify_private_dir_strict,
+    BatchGrantRequirement, GrantStoreError, canonical_workspace_root_str,
+    classify_target_for_workspace_with_policy, collect_home_roots,
+    resolve_strict_cortex_home_with_env,
 };
 use crate::harnesses::HarnessId;
 use crate::harnesses::guard_core_denials::{
-    Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2_batch_failure,
-    deny_tier2b_dir, push_tier2_candidate, truncate_token, with_rule_prefix,
+    Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2b_dir,
+    push_tier2_candidate, truncate_token, with_rule_prefix,
+};
+use crate::harnesses::guard_phase2::evaluate_tier2_grant_phase2;
+use crate::harnesses::guard_core_tools::{
+    evaluate_delegation_or_schedule_tool, evaluate_manage_task_tool,
+    evaluate_read_only_search_sweep, evaluate_read_resource_tool, evaluate_run_workflow_tool,
 };
 use crate::harnesses::guard_policy::{deny_tampered_policy_lock, load_guard_repo_path_policy};
 pub use crate::harnesses::guard_policy::is_protected_governance_path_with_policy;
@@ -157,6 +159,87 @@ pub(crate) fn resolve_git_head_oid(workspace_root: &Path) -> Option<String> {
     }
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!oid.is_empty()).then_some(oid)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_protected_candidate_pub(
+    raw_target: &str,
+    rule_id: &'static str,
+    capability: GrantCapability,
+    is_dir_target: bool,
+    ctx: &PathContext<'_>,
+    ws_canon: &str,
+    home_roots: &[String],
+    cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    classify_protected_candidate(
+        raw_target,
+        rule_id,
+        capability,
+        is_dir_target,
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+        candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_file_and_dir_phase1_pub(
+    harness_opt: Option<HarnessId>,
+    files: &[&str],
+    dirs: &[&str],
+    tool_name: &str,
+    payload: &Value,
+    has_shell_cmd: bool,
+    read_only_tool: bool,
+    ctx: &PathContext<'_>,
+    ws_canon: &str,
+    home_roots: &[String],
+    cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    collect_file_and_dir_phase1(
+        harness_opt,
+        files,
+        dirs,
+        tool_name,
+        payload,
+        has_shell_cmd,
+        read_only_tool,
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+        candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_shell_command_phase1_pub(
+    cmd_str: &str,
+    tool_name: &str,
+    ctx: &PathContext<'_>,
+    shell_cwd_rel: Option<&[String]>,
+    shell_cwd_tainted: bool,
+    ws_canon: &str,
+    home_roots: &[String],
+    cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    collect_shell_command_phase1(
+        cmd_str,
+        tool_name,
+        ctx,
+        shell_cwd_rel,
+        shell_cwd_tainted,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+        candidates,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +572,9 @@ fn collect_shell_command_phase1(
                 "guard.shell.tainted-cwd" => {
                     format!("writes relative target '{shown}' after dynamic/unresolved working-directory change")
                 }
+                "guard.search.secret-sweep" => {
+                    format!("targets Tier-2B secret files via search pattern '{shown}'")
+                }
                 _ => format!(
                     "targets protected path '{shown}' via non-grantable construct `{reason_tag}`"
                 ),
@@ -605,7 +691,68 @@ fn evaluate_pre_tool_use_inner(
     let loaded_policy = load_guard_repo_path_policy(ws_root);
     let tool_obj = payload.get("toolCall").unwrap_or(payload);
     let tool_name = tool_obj.get("name").or_else(|| payload.get("toolName")).or_else(|| payload.get("tool_name")).and_then(Value::as_str).unwrap_or("");
-    let args = tool_obj.get("args").or_else(|| tool_obj.get("arguments")).or_else(|| payload.get("toolInput")).or_else(|| payload.get("tool_input")).unwrap_or(tool_obj);
+    let explicit_args = tool_obj
+        .get("args")
+        .or_else(|| tool_obj.get("arguments"))
+        .or_else(|| payload.get("toolInput"))
+        .or_else(|| payload.get("tool_input"));
+    let has_explicit_args = explicit_args.is_some();
+    let args = explicit_args.unwrap_or(tool_obj);
+
+    // ADR-0017 (amending ADR-0014 §1, ADR-0011 §3, ADR-0005 §4): Harness-scoped delegation &
+    // scheduling evaluation with reserved-name anti-shadowing, closed-world read-only research
+    // exemption, tamper-lock parity, and non-Antigravity defense-in-depth fallthrough.
+    if let Some(dec) = evaluate_delegation_or_schedule_tool(
+        harness_opt,
+        tool_name,
+        args,
+        has_explicit_args,
+        loaded_policy.tamper_error.as_deref(),
+    ) {
+        return dec;
+    }
+
+    let cortex_home_res =
+        resolve_effective_cortex_home_with_override(home_dir_opt, cortex_home_override);
+    let cortex_home_opt = cortex_home_res.as_ref().ok().map(PathBuf::as_path);
+    let ws_canon = canonical_workspace_root_str(ws_root);
+    let home_roots = collect_home_roots(home_dir_opt);
+
+    // ADR-0014 §1: Specialized evaluators for `manage_task`, `read_resource`, and `run_workflow`.
+    let tool_low = tool_name.trim().to_ascii_lowercase();
+    if matches!(tool_low.as_str(), "manage_task" | "read_resource" | "run_workflow") {
+        let is_ro_special = tool_low == "read_resource";
+        if !is_ro_special
+            && let Some(ref policy_err) = loaded_policy.tamper_error
+        {
+            return deny_tampered_policy_lock(policy_err);
+        }
+        let ctx = PathContext::new_with_policy(ws_root, home_dir_opt, loaded_policy.policy);
+        let mut candidates: Vec<Tier2Candidate> = Vec::new();
+        let phase1 = if tool_low == "manage_task" {
+            evaluate_manage_task_tool(
+                tool_name, args, &ctx, &ws_canon, &home_roots, cortex_home_opt, &mut candidates,
+            )
+        } else if tool_low == "read_resource" {
+            evaluate_read_resource_tool(
+                tool_name, args, &ctx, &ws_canon, &home_roots, cortex_home_opt, &mut candidates,
+            )
+        } else {
+            evaluate_run_workflow_tool(
+                harness_opt, tool_name, payload, args, &ctx, &ws_canon, &home_roots, cortex_home_opt,
+                &mut candidates,
+            )
+        };
+        if let Some(dec) = phase1 {
+            return dec;
+        }
+        return evaluate_tier2_grant_phase2(
+            ws_root,
+            payload,
+            &cortex_home_res,
+            &candidates,
+        );
+    }
 
     let (mut targets, mut dir_targets, mut contents, mut patch_texts, mut shell_cmds) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
@@ -687,13 +834,15 @@ fn evaluate_pre_tool_use_inner(
         );
     }
 
-    // Phase 1B: Multi-target classification across ALL files, dir_targets, and shell commands.
-    let cortex_home_res =
-        resolve_effective_cortex_home_with_override(home_dir_opt, cortex_home_override);
-    let cortex_home_opt = cortex_home_res.as_ref().ok().map(PathBuf::as_path);
-    let ws_canon = canonical_workspace_root_str(ws_root);
-    let home_roots = collect_home_roots(home_dir_opt);
+    // Phase 1B: Multi-target classification across ALL files, dir_targets, search sweeps, and shell commands.
     let mut candidates: Vec<Tier2Candidate> = Vec::new();
+
+    if read_only
+        && !has_shell_cmd
+        && let Some(dec) = evaluate_read_only_search_sweep(tool_name, args, &ctx)
+    {
+        return dec;
+    }
 
     if let Some(dec) = collect_file_and_dir_phase1(
         harness_opt,
@@ -733,103 +882,5 @@ fn evaluate_pre_tool_use_inner(
         }
     }
 
-    // Phase 2: If zero Tier-2 candidates remain -> ALLOW (`0` grant-store I/O)!
-    if candidates.is_empty() {
-        return PreToolUseDecision::allow();
-    }
-
-    // Subagent quarantine (`TM-28`): subagents NEVER consume or inherit grants.
-    if let Err(msg) = check_non_subagent_for_grant_use() {
-        let first = &candidates[0];
-        let clean = msg.strip_prefix("POLICY_TAMPER_DETECTED: ").unwrap_or(&msg);
-        return PreToolUseDecision::deny_with_diag(
-            first.rule_id,
-            Some(first.matched_token.clone()),
-            format!(
-                "POLICY_TAMPER_DETECTED: [rule={}] TIER1_CORTEX_INVARIANT: {clean}. Subagents cannot use scoped access grants. Do NOT attempt workarounds.",
-                first.rule_id
-            ),
-        );
-    }
-
-    // Fail-closed strict grant store directory check (never falls back to `/tmp/.cortex`).
-    let grants_dir = match cortex_home_res {
-        Ok(ch) => ch.join("grants"),
-        Err(e) => {
-            let first = &candidates[0];
-            return PreToolUseDecision::deny_with_diag(
-                first.rule_id,
-                Some(first.matched_token.clone()),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule={}] {}: {e}. Do NOT attempt workarounds.",
-                    first.rule_id,
-                    first.tier.denial_code()
-                ),
-            );
-        }
-    };
-
-    match verify_private_dir_strict(&grants_dir) {
-        Ok(false) => {
-            // Fast path when no grants store exists yet: emit tier-accurate denial without touching git/ws_cap.
-            let code = if candidates
-                .iter()
-                .any(|c| c.tier == GrantTier::Tier2SensitiveBreakGlass)
-            {
-                "TIER2_SENSITIVE_BREAK_GLASS"
-            } else {
-                "ACCESS_GRANT_REQUIRED"
-            };
-            return deny_tier2_batch_failure(&candidates, code, "no grant store initialized");
-        }
-        Err(e) => {
-            let first = &candidates[0];
-            return PreToolUseDecision::deny_with_diag(
-                first.rule_id,
-                Some(first.matched_token.clone()),
-                format!(
-                    "POLICY_TAMPER_DETECTED: [rule={}] {}: {e}. Do NOT attempt workarounds.",
-                    first.rule_id,
-                    first.tier.denial_code()
-                ),
-            );
-        }
-        Ok(true) => {}
-    }
-
-    let session_id = extract_verified_hook_session_id(payload);
-    let workspace_ns = resolve_workspace_namespace(ws_root, None);
-    let needs_head_oid = candidates.iter().any(|c| {
-        matches!(
-            &c.req,
-            BatchGrantRequirement::Path {
-                capability: GrantCapability::FsWrite,
-                workspace_rel_path: Some(_),
-                ..
-            }
-        )
-    });
-    let head_oid = if needs_head_oid {
-        resolve_git_head_oid(ws_root)
-    } else {
-        None
-    };
-
-    let reqs: Vec<BatchGrantRequirement> = candidates.iter().map(|c| c.req.clone()).collect();
-    let now_unix = current_unix_secs();
-
-    match check_and_consume_grants_for_batch(
-        &grants_dir,
-        ws_root,
-        &workspace_ns,
-        session_id.as_deref(),
-        head_oid.as_deref(),
-        &reqs,
-        now_unix,
-    ) {
-        BatchGrantDecision::Allowed { .. } => PreToolUseDecision::allow(),
-        BatchGrantDecision::Denied { code, reason } => {
-            deny_tier2_batch_failure(&candidates, &code, &reason)
-        }
-    }
+    evaluate_tier2_grant_phase2(ws_root, payload, &cortex_home_res, &candidates)
 }

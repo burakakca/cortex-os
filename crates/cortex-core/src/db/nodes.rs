@@ -12,6 +12,11 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
+pub use super::revoked::{
+    list_revoked_decisions, resolve_superseded_by_map, search_revoked_decisions_relevant,
+    search_revoked_decisions_strict,
+};
+
 /// Default quota of revoked decisions recalled when backfilling (`D4` `<= 4` items).
 pub const DEFAULT_REVOKED_DECISIONS_LIMIT: usize = 4;
 
@@ -456,95 +461,6 @@ pub fn list_active_recall_nodes(conn: &Connection) -> rusqlite::Result<Vec<NodeR
     let mut stmt = conn.prepare(&sql)?;
     let rows = stmt.query_map([], map_node_row)?;
     rows.collect()
-}
-
-pub fn list_revoked_decisions(
-    conn: &Connection,
-    namespace: &str,
-    egress_mode: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<NodeRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-    let sql = format!(
-        "SELECT {NODE_SELECT_COLS}
-         FROM nodes
-         WHERE namespace = ?1
-           AND stage_status = 'DEPRECATED'
-           AND epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
-           AND (?2 = 'strictly_local' OR sensitivity != 'local_only')
-         ORDER BY wal_seq DESC
-         LIMIT ?3"
-    );
-    let mut stmt = conn.prepare(&sql)?;
-    let rows = stmt.query_map(params![namespace, egress_mode, limit as i64], map_node_row)?;
-    rows.collect()
-}
-
-/// Search `DEPRECATED` verified decisions matching `query` via `nodes_fts` first,
-/// backfilling up to `limit` with the most recent `DEPRECATED` decisions (`wal_seq DESC`)
-/// so older revoked decisions (`#9+`) remain recallable when relevant to the active prompt.
-pub fn search_revoked_decisions_relevant(
-    conn: &Connection,
-    namespace: &str,
-    query: &str,
-    egress_mode: &str,
-    limit: usize,
-) -> rusqlite::Result<Vec<NodeRecord>> {
-    if limit == 0 {
-        return Ok(Vec::new());
-    }
-
-    let mut hits = Vec::with_capacity(limit);
-    let mut seen_uids = HashSet::with_capacity(limit);
-
-    if let Some(sanitized_match) = crate::retrieval::sanitize_fts5_query(query) {
-        let sql = "SELECT
-                n.rowid_id, n.uid, n.namespace, n.node_type, n.title, n.body,
-                n.reversibility, n.epistemic_status, n.stage_status, n.sensitivity,
-                n.model_id, n.rev_seq, n.wal_seq, n.valid_from, n.valid_until,
-                n.origin_trace_id, n.review_horizon_days, n.change_reason,
-                n.created_at, n.updated_at
-            FROM nodes_fts f
-            JOIN nodes n ON n.rowid_id = f.rowid
-            WHERE f.nodes_fts MATCH ?2
-              AND n.namespace = ?1
-              AND n.stage_status = 'DEPRECATED'
-              AND n.epistemic_status IN ('HUMAN_VERIFIED', 'CONSTITUTIONAL')
-              AND (?3 = 'strictly_local' OR n.sensitivity != 'local_only')
-            ORDER BY bm25(nodes_fts, 0.0, 0.0, 2.5, 1.0) ASC, n.wal_seq DESC
-            LIMIT ?4";
-        let mut stmt = conn.prepare(sql)?;
-        let rows = stmt.query_map(
-            params![namespace, sanitized_match, egress_mode, limit as i64],
-            map_node_row,
-        )?;
-        for row in rows {
-            let rec = row?;
-            if seen_uids.insert(rec.uid.clone()) {
-                hits.push(rec);
-                if hits.len() >= limit {
-                    return Ok(hits);
-                }
-            }
-        }
-    }
-
-    if hits.len() < limit {
-        let backfill_cap = limit.saturating_add(hits.len());
-        let recent = list_revoked_decisions(conn, namespace, egress_mode, backfill_cap)?;
-        for rec in recent {
-            if seen_uids.insert(rec.uid.clone()) {
-                hits.push(rec);
-                if hits.len() >= limit {
-                    break;
-                }
-            }
-        }
-    }
-
-    Ok(hits)
 }
 
 /// Record a namespace-scoped `PENDING` HITL mutation request with Schema v5 supersession and

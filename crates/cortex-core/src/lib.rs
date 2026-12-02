@@ -46,6 +46,7 @@ pub mod critic;
 pub mod db;
 pub mod ears_spec;
 pub mod exocortex;
+pub(crate) mod exocortex_cognitive;
 pub mod exocortex_teach;
 pub mod fs_safe;
 pub mod gemini_transcript;
@@ -71,6 +72,7 @@ pub mod scip_assertion;
 pub mod scip_cache;
 pub mod scip_ingest;
 pub(crate) mod scip_prune;
+pub(crate) mod scip_query;
 pub mod sha256_verify;
 pub mod sp_proto;
 pub mod suppression_scan;
@@ -79,7 +81,6 @@ pub mod ugate;
 pub mod util;
 pub mod xml_safe;
 pub mod yaml_lite;
-
 pub use adr_registry::{
     ADR_LOCKFILE_SCHEMA_VERSION, ADR_WARN_MISSING_SECTION, ADR_WARN_MULTI_PHASE_BLOAT,
     ADR_WARN_STALE_STATUS_PROSE, AdrAuditMismatch, AdrAuditReport, AdrLintFinding, AdrLintReport,
@@ -104,8 +105,9 @@ pub use audit_ledger::{
 #[cfg(any(test, feature = "test-support"))]
 pub use bpe_budget::estimate_envelope_bpe_tokens;
 pub use bpe_budget::{
-    DEFAULT_HOOK_TOKEN_BUDGET, HEX_NONCE_PAIR_TOKENS, estimate_bpe_tokens,
-    max_utf8_bytes_for_token_budget, truncate_utf8_to_token_budget,
+    DEFAULT_HOOK_TOKEN_BUDGET, DistilledBody, HEX_NONCE_PAIR_TOKENS, distill_decision_body_bytes,
+    distill_decision_body_bytes_detailed, distill_decision_body_to_token_budget, estimate_bpe_tokens,
+    max_utf8_bytes_for_token_budget, strip_node_metadata_headers, truncate_utf8_to_token_budget, truncate_utf8_word_boundary_bytes,
 };
 pub use ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,
@@ -117,7 +119,6 @@ pub use ci_ast_diff::{
     normalize_ast_tokens_preserving_taint_sinks, parse_git_rename_map_tsv,
     reconcile_tier1_ast_diff,
 };
-
 pub use critic::{
     ChessCriticContext, CortexPack, CriticDropReason, CriticEvaluationReport, CriticFilterOutcome,
     CriticFinding, CriticPackError, DEFAULT_STEELMAN_SCIP_DEADLINE, DroppedCriticCandidate,
@@ -1639,14 +1640,31 @@ mod h19_engine_tests {
         let near_dup = engine
             .ingest_ugate_sentence(
                 ns,
-                "near_verbatim_redis tokens stay cached in Redis with 5 s timeout.",
+                "Session tokens are stored in Redis cache with 5 s timeout.",
                 "sess-3",
                 IngestOrigin::AutoIngestHook,
                 None,
                 "2026-11-26T19:01:30Z",
             )
-            .expect("near-verbatim dup");
+            .expect("canonical unit-equivalent dup");
         assert!(matches!(near_dup.decision, UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "DEC-H19-REDIS"));
+
+        // ADR-0015: non-identical text at `s_hat = 0.982 >= 0.96` must EscalateConflict (never silently DropDuplicate).
+        let non_verbatim_high = engine
+            .ingest_ugate_sentence(
+                ns,
+                "near_verbatim_redis tokens never stay cached in Redis with 5 s timeout.",
+                "sess-3",
+                IngestOrigin::AutoIngestHook,
+                None,
+                "2026-11-26T19:01:45Z",
+            )
+            .expect("high-sim non-verbatim");
+        assert!(matches!(
+            non_verbatim_high.decision,
+            UGateV2Decision::EscalateConflict { ref related_uid, unit_conflict: false, .. }
+            if related_uid == "DEC-H19-REDIS"
+        ));
 
         let conflict = engine
             .ingest_ugate_sentence(

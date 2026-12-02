@@ -27,7 +27,7 @@ pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V350_HASHES, HISTORICAL_V360_HASHES, HISTORICAL_V370_HASHES, HISTORICAL_V371_HASHES,
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
     HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
-    HISTORICAL_V3112_HASHES,
+    HISTORICAL_V3112_HASHES, HISTORICAL_V312_HASHES,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -122,6 +122,7 @@ fn render_v350_gemini_settings_json() -> String {
 }
 
 const HISTORICAL_VERSION_TABLES: &[(&str, &[(&str, &str)])] = &[
+    ("3.12.0", HISTORICAL_V312_HASHES),
     ("3.11.2", HISTORICAL_V3112_HASHES),
     ("3.11.0", HISTORICAL_V3110_HASHES),
     ("3.10.1", HISTORICAL_V3101_HASHES),
@@ -1133,5 +1134,44 @@ mod tests {
                 "SKILL_CORTEX_WORKFLOW_MD missing token `{tok}`"
             );
         }
+    }
+
+    #[test]
+    fn historical_v312_templates_classify_as_safe_template_update() {
+        let extra = BTreeMap::new();
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V312_HASHES.len(), 9);
+
+        for (rel, sha) in HISTORICAL_V312_HASHES {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == *rel && r.version == "3.12.0" && r.sha256 == *sha),
+                "historical_template_records missing v3.12.0 {rel} ({sha})"
+            );
+            let matched = match_historical_template(rel, sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed v3.12.0 {rel}"));
+            assert_eq!(matched.0, "3.12.0");
+        }
+
+        // Updated ADR-0014/ADR-0016 templates must differ from verbatim v3.12.0 digests so `cortex upgrade`
+        // classifies unmodified v3.12.0 workspaces as `100% SAFE_TEMPLATE_UPDATE`.
+        let def = BootstrapOptions::default();
+        let oss = BootstrapOptions { oss_contributor: true, ..BootstrapOptions::default() };
+        let lean = BootstrapOptions { lean_profile: true, ..BootstrapOptions::default() };
+        let agy_hooks_def = sha256_hex(&serialize_pretty_json(&antigravity_hooks_json_with_options(&def).unwrap()).unwrap());
+        let agy_hooks_oss = sha256_hex(&serialize_pretty_json(&antigravity_hooks_json_with_options(&oss).unwrap()).unwrap());
+        let agy_rules_soc = render_harness_rules_md(HarnessId::Antigravity, &def);
+        let agy_rules_lean = render_harness_rules_md(HarnessId::Antigravity, &lean);
+        assert!(agy_rules_soc.len() <= 2400, "Antigravity socratic rules exceeded 2400B: {}", agy_rules_soc.len());
+        assert!(agy_rules_lean.len() <= 2400, "Antigravity lean rules exceeded 2400B: {}", agy_rules_lean.len());
+        assert_ne!(agy_hooks_def, "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0");
+        assert_ne!(agy_hooks_oss, "a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271");
+        assert_ne!(sha256_hex(agy_rules_soc.as_bytes()), "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec");
+        assert_ne!(sha256_hex(agy_rules_lean.as_bytes()), "14db2f96df7b7942749b16b992b313484d6de6ee7a169d5043a15cbc65374923");
+        assert_ne!(sha256_hex(opencode_plugin_ts(&def).unwrap().as_bytes()), "463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891");
+        assert_ne!(sha256_hex(opencode_plugin_ts(&oss).unwrap().as_bytes()), "9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c");
+        assert_ne!(sha256_hex(pi_extension_ts(&def).unwrap().as_bytes()), "7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e");
+        assert_ne!(sha256_hex(pi_extension_ts(&oss).unwrap().as_bytes()), "320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c");
     }
 }

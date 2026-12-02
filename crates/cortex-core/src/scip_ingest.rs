@@ -297,56 +297,22 @@ fn read_tag(buf: &[u8], cursor: &mut usize) -> Result<(u32, u32), ScipIngestErro
 
 fn scip_kind_id_to_name(kind_id: i32) -> &'static str {
     match kind_id {
-        0 => "UnspecifiedKind",
-        7 => "Class",
-        8 => "Constant",
-        9 => "Constructor",
-        11 => "Enum",
-        12 => "File",
-        15 => "Field",
-        17 => "Function",
-        21 => "Interface",
-        26 => "Method",
-        29 => "Module",
-        30 => "Namespace",
-        35 => "Package",
-        37 => "Parameter",
-        41 => "Property",
-        49 => "Struct",
-        53 => "Trait",
-        54 => "Type",
-        55 => "TypeAlias",
-        58 => "TypeParameter",
-        61 => "Variable",
-        _ => "Symbol",
+        0 => "UnspecifiedKind", 7 => "Class", 8 => "Constant", 9 => "Constructor",
+        11 => "Enum", 12 => "EnumMember", 15 => "Field", 16 => "File", 17 => "Function",
+        21 => "Interface", 26 => "Method", 29 => "Module", 30 => "Namespace", 35 => "Package",
+        37 => "Parameter", 41 => "Property", 49 => "Struct", 53 => "Trait", 54 => "Type",
+        55 => "TypeAlias", 58 => "TypeParameter", 61 => "Variable", _ => "Symbol",
     }
 }
 
 #[cfg(any(test, feature = "test-support"))]
 fn scip_kind_name_to_id(kind: &str) -> u64 {
     match kind {
-        "UnspecifiedKind" => 0,
-        "Class" => 7,
-        "Constant" => 8,
-        "Constructor" => 9,
-        "Enum" => 11,
-        "File" => 12,
-        "Field" => 15,
-        "Function" => 17,
-        "Interface" => 21,
-        "Method" => 26,
-        "Module" => 29,
-        "Namespace" => 30,
-        "Package" => 35,
-        "Parameter" => 37,
-        "Property" => 41,
-        "Struct" => 49,
-        "Trait" => 53,
-        "Type" => 54,
-        "TypeAlias" => 55,
-        "TypeParameter" => 58,
-        "Variable" | "Local" => 61,
-        _ => 0,
+        "UnspecifiedKind" => 0, "Class" => 7, "Constant" => 8, "Constructor" => 9,
+        "Enum" => 11, "EnumMember" => 12, "Field" => 15, "File" => 16, "Function" => 17,
+        "Interface" => 21, "Method" => 26, "Module" => 29, "Namespace" => 30, "Package" => 35,
+        "Parameter" => 37, "Property" => 41, "Struct" => 49, "Trait" => 53, "Type" => 54,
+        "TypeAlias" => 55, "TypeParameter" => 58, "Variable" | "Local" => 61, _ => 0,
     }
 }
 

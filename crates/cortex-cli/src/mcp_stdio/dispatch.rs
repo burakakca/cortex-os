@@ -767,17 +767,19 @@ pub async fn handle_mcp_request(req: &Value, cfg: &McpBridgeConfig) -> Option<Va
                 }
             };
             let session_id = resolve_request_session_id(params);
-            Some(
-                dispatch_tool_call(
-                    id,
-                    tool_name,
-                    &args,
-                    effective_trace.as_deref(),
-                    session_id.as_deref(),
-                    cfg,
-                )
-                .await,
+            let started = std::time::Instant::now();
+            let reply = dispatch_tool_call(
+                id,
+                tool_name,
+                &args,
+                effective_trace.as_deref(),
+                session_id.as_deref(),
+                cfg,
             )
+            .await;
+            let latency_ms = started.elapsed().as_secs_f64() * 1000.0;
+            crate::quality_metrics::record_mcp_tool_metric(tool_name, &reply, latency_ms);
+            Some(reply)
         }
         other => Some(jsonrpc_err(id, JSONRPC_METHOD_NOT_FOUND, format!("unsupported JSON-RPC method: {other}"), None)),
     }

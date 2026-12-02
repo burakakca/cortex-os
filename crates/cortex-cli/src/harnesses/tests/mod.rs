@@ -2,6 +2,7 @@
 
 #![forbid(unsafe_code)]
 
+mod adr0017_delegation;
 mod bootstrap_and_parity;
 mod path_and_suppression;
 mod shell_guard;

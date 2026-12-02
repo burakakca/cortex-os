@@ -62,15 +62,15 @@ flowchart TD
 | Section / Experiment | CORTEX-OS Layer Tested | Verified Behavior / Exit Code |
 | :--- | :--- | :--- |
 | **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..13` pass (see [Integrations & Isolation](./integrations-and-isolation.md)), `/mcp` `cortex-os` (`5` tools) active |
-| **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` nonce `<cortex_context_<nonce>>` XML injection within `1200`-token BPE budget |
-| **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Strongest counter-thesis + `>= 3` blind spots + `AX-001` / `AX-002` axiom anchors |
-| **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
+| **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` trust-zone `<cortex_context_<nonce>>` XML (`## Decision`-first distillation, uniform slots, `superseded_by`, `truncated="true"`) within `1200`-token BPE budget |
+| **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Evidence-grounded counter-thesis + blind spots citing only matched axioms/ADRs/guardians (explicit `"Unanchored: ..."` when unmatched) |
+| **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | `SymbolKind`-aware Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
 | **Experiment 4** | `cortex_teach_rule` -> `/dev/tty` PIN `cortex approve [--supersede <UID>]` (`HITL`) | Primary 6-harness capture -> `PROVISIONAL` + `local_only` quarantine -> `HUMAN_VERIFIED` promotion (and optional atomic `SUPERSEDES`) with zero-restart `wal_seq` sync |
-| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + `ADR-0010`/`ADR-0011` Path SSOT + `TM-15` Git Guard) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local` read/write, `.github/workflows/release-smoke.yml`, `GAP-02` CLI blocks (incl. `cortex policy`), and `TM-15` git guards (incl. grantable flag-free `git switch -c`) |
+| **Experiment 5** | `PreToolUse` (`< 15 ms` 4-Tier Deny-Overrides-Allow + `ADR-0010`/`0011`/`0014`/`0017` Path, Search-Sweep & Delegation Guards) | Strict precedence `Tier 1 > Tier 0 > Tier 2B > Tier 2A` across hooks, `managed.lock.json`, `.env.local`, `.github/workflows/release-smoke.yml`, flag-safe `find -not`/`!`, `guard.search.secret-sweep`, `ADR-0017` Antigravity `research` vs. `define_subagent` anti-shadowing, `GAP-02` CLI blocks, and `TM-15` git guards |
 | **Experiment 6** | `ADR-0002` Scoped Access Grants (`cortex_request_access` -> `cortex grant` -> `DOC-12`) | Tier-1 `JSONRPC_PERMISSION_DENIED`, `PROVISIONAL` staging, `/dev/tty` `--once` approval, `<active_grants>` XML, atomic single-use allow + second-call deny, `Stop` receipt parity vs. grant-blind `ci-check`, `--all` kill-switch & `DOC-12` |
-| **Experiment 7** | `Stop` (`hook-agy`) self-repair + `.jsonl` watermark | `continue` on `GIT_INDEX_FILE` `Tier 1` violation, `stop` on `continuationActive: true`, `~/.gemini/antigravity-cli/**/*.jsonl` `64 KiB` watermark |
+| **Experiment 7** | `Stop` (`hook-agy`) self-repair + `ADR-0016` `.jsonl` watermark | `continue` on `GIT_INDEX_FILE` `Tier 1` violation, `stop` on `continuationActive: true`, `~/.gemini/antigravity-cli/brain/<convId>/.system_generated/logs/transcript.jsonl` `64 KiB` watermark |
 | **Experiment 8** | `ci-check`, `critic`, `orchestrate` (`--runner srt`) | Legitimate rename (`EXIT 0`), short wrapper (`EXIT 1`), suppression (`EXIT 79`), tamper (`EXIT 78`), `STRIDE-001`, sandboxed subagent loop (`EXIT 0 / 80 / 81`) |
-| **Experiment 9 (Optional)** | `cortex upgrade --dry-run` / `--restart-service`, MCP prompts, audit ledger, static portal & key redaction | `DOC-10` / out-of-tree `$CORTEX_HOME/upgrades/<ws>/` check, `prompts/list`, TUI snapshot, FinOps, BLAKE3 audit chain, static ADR portal, `F9` key redaction |
+| **Experiment 9 (Optional)** | `cortex upgrade --dry-run` / `--restart-service`, MCP prompts, quality & FinOps stats, audit ledger, static portal & key redaction | `DOC-10` / out-of-tree `$CORTEX_HOME/upgrades/<ws>/` check, `prompts/list`, TUI snapshot, `stats tokens` + `stats quality`, BLAKE3 audit chain, static ADR portal, `F9` key redaction |
 
 ---
 
@@ -390,7 +390,7 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
     "lastUserInput": "How should I write the order lookup endpoint and SQL query?"
   }' | cortex hook-agy pre-invocation --socket "$CORTEX_HOME/run/daemon.sock"
   ```
-- **Observed Result:** Returns `injectSteps[0].systemMessage.systemMessage` wrapped in `<cortex_context_<32hex>>...</cortex_context_<32hex>>` within the `1200`-token TR/EN BPE budget and `(session_id, uid, wal_seq)` delta deduplication.
+- **Observed Result:** Returns `injectSteps[0].systemMessage.systemMessage` wrapped in `<cortex_context_<32hex>>...</cortex_context_<32hex>>` with line-2 trust-zone framing, `## Decision`-first `<active_decisions>` (`<node ... [truncated="true"]>`), `<revoked_decisions>` (`<decision ... [superseded_by="..."]>`), uniform slot budgeting within `1200` TR/EN BPE tokens, and `(session_id, uid, wal_seq)` delta deduplication.
 
 ---
 
@@ -407,7 +407,7 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
   {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"cortex_steelman_challenge","arguments":{"decision_summary":"Remove requireAuth on order queries and trust client-supplied X-Tenant-Id header for performance.","reversibility":"one_way_door"}}}
   EOF
   ```
-- **Observed Result:** Returns compact JSON containing `counter_thesis`, `>= 3` `blind_spots`, `cartridge:security-stride`, and `AX-001`/`AX-002` anchors (capped at top `5` axioms).
+- **Observed Result:** Returns compact evidence-grounded JSON containing `counter_thesis`, `blind_spots`, `cartridge:security-stride`, and genuinely matched `AX-001`/`AX-002` anchors (emitting an explicit `"Unanchored: ..."` disclosure when a query has no matching axioms or ADRs).
 
 ---
 
@@ -660,8 +660,8 @@ export async function unsafeLookup(db: SqlClient, id: string) {
 }
 EOF
 
-mkdir -p ~/.gemini/antigravity-cli/cortex-demo-lab
-cat << 'EOF' > ~/.gemini/antigravity-cli/cortex-demo-lab/transcript.jsonl
+mkdir -p ~/.gemini/antigravity-cli/brain/agy-demo-01/.system_generated/logs
+cat << 'EOF' > ~/.gemini/antigravity-cli/brain/agy-demo-01/.system_generated/logs/transcript.jsonl
 {"source":"USER_EXPLICIT","content":"All monetary amounts in the payment service must be stored as integer cents; floats are strictly forbidden."}
 {"source":"MODEL","content":"Understood, I will represent all monetary amounts as integer cents."}
 EOF
@@ -669,7 +669,7 @@ EOF
 # continuationActive: false -> returns {"decision":"continue","reason":"... [raw-sql-concat-ban] src/routes.ts:..."}
 printf '%s\n' '{
   "conversationId": "agy-demo-01",
-  "transcriptPath": "'"$HOME"'/.gemini/antigravity-cli/cortex-demo-lab/transcript.jsonl",
+  "transcriptPath": "'"$HOME"'/.gemini/antigravity-cli/brain/agy-demo-01/.system_generated/logs/transcript.jsonl",
   "cwd": "'"$PWD"'",
   "workspacePaths": ["'"$PWD"'"],
   "terminationReason": "NO_TOOL_CALL",
@@ -679,7 +679,7 @@ printf '%s\n' '{
 # continuationActive: true -> loop breaker returns {"decision":"stop"}
 printf '%s\n' '{
   "conversationId": "agy-demo-01",
-  "transcriptPath": "'"$HOME"'/.gemini/antigravity-cli/cortex-demo-lab/transcript.jsonl",
+  "transcriptPath": "'"$HOME"'/.gemini/antigravity-cli/brain/agy-demo-01/.system_generated/logs/transcript.jsonl",
   "cwd": "'"$PWD"'",
   "workspacePaths": ["'"$PWD"'"],
   "terminationReason": "NO_TOOL_CALL",
@@ -687,7 +687,7 @@ printf '%s\n' '{
 }' | cortex hook-agy stop --socket "$CORTEX_HOME/run/daemon.sock"
 
 git checkout -- src/routes.ts
-rm -rf ~/.gemini/antigravity-cli/cortex-demo-lab
+rm -rf ~/.gemini/antigravity-cli/brain/agy-demo-01
 ```
 
 ---
@@ -777,9 +777,10 @@ printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocol
   '{"jsonrpc":"2.0","id":2,"method":"prompts/list"}' \
   | cortex mcp-stdio --workspace "$PWD"
 
-# 3. Render an ANSI-free governance dashboard snapshot, FinOps report & read-only consolidation check
+# 3. Render an ANSI-free governance dashboard snapshot, FinOps & Layer 5 quality reports & read-only consolidation check
 cortex tui --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --events-db "$CORTEX_HOME/events.sqlite" --snapshot
 cortex stats tokens --workspace "$PWD" --events-db "$CORTEX_HOME/events.sqlite" --json
+cortex stats quality --metrics-file "$CORTEX_HOME/metrics.jsonl" --json
 cortex consolidate --workspace "$PWD" --db "$CORTEX_HOME/cortex.sqlite" --json
 
 # 4. Verify the tamper-evident BLAKE3 audit chain & build the zero-CDN static ADR portal (`local_only` excluded)

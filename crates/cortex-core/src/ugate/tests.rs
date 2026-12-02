@@ -545,3 +545,111 @@ fn canonical_unit_verbatim_dedup_across_6_languages_preserves_negation_and_unit_
         if related_uid == "RULE-UNIT"
     ));
 }
+
+#[test]
+fn adr0015_negation_safe_drop_duplicate_trailing_period_operators_and_top_candidate_isolation() {
+    let head = DecisionHead::v2_alpha_bootstrap();
+    let rule_score = head.score(&basis_quadrant(IntentClass::StandingRule));
+
+    // 1. Single-word polarity reversals at `s_hat >= 0.96` across 6 languages MUST EscalateConflict!
+    for (lang, existing, flipped) in [
+        ("en", "Always enable mTLS across internal services.", "Never enable mTLS across internal services."),
+        ("tr", "Üretimde tüm veritabanı sorguları parametreli olmalıdır.", "Üretimde tüm veritabanı sorguları parametreli olmamalıdır."),
+        ("de", "Alle API-Endpunkte müssen immer authentifiziert werden.", "Alle API-Endpunkte müssen niemals authentifiziert werden."),
+        ("fr", "Toujours activer la validation stricte des jetons JWT.", "Jamais activer la validation stricte des jetons JWT."),
+        ("ja", "本番環境では常にmTLS認証を有効にしてください。", "本番環境では常にmTLS認証を無効にしてください。"),
+        ("zh", "生产环境必须允许自动回滚数据库迁移。", "生产环境必须禁止自动回滚数据库迁移。"),
+    ] {
+        let cand = UGateCandidateMatch {
+            uid: format!("RULE-NEG-{lang}"),
+            rowid_id: 10,
+            title: String::new(),
+            body: existing.to_string(),
+            sensitivity: Sensitivity::Shareable,
+            s_hat_cos: 0.985,
+        };
+        assert!(
+            matches!(
+                route_ugate_v2(flipped, &rule_score, &head, &[cand]),
+                UGateV2Decision::EscalateConflict { ref related_uid, unit_conflict: false, .. }
+                if related_uid == &format!("RULE-NEG-{lang}")
+            ),
+            "ADR-0015: 1-word polarity flip at s_hat=0.985 must EscalateConflict ({lang})"
+        );
+    }
+
+    // 2. Operator-safe trailing period trimming (`.` and CJK `。`) drops benign restatements cleanly
+    //    while preserving `!`, `!=`, `<`, `>`, `-`, and `...`.
+    assert_eq!(
+        canonicalize_units_for_verbatim_eq("Always enforce mTLS."),
+        canonicalize_units_for_verbatim_eq("Always enforce mTLS")
+    );
+    assert_eq!(
+        canonicalize_units_for_verbatim_eq("本番環境では常にmTLS認証を有効にしてください。"),
+        canonicalize_units_for_verbatim_eq("本番環境では常にmTLS認証を有効にしてください")
+    );
+    assert_ne!(
+        canonicalize_units_for_verbatim_eq("Enforce retry count != 0."),
+        canonicalize_units_for_verbatim_eq("Enforce retry count = 0.")
+    );
+    assert_ne!(
+        canonicalize_units_for_verbatim_eq("Timeout must stay < 5 s."),
+        canonicalize_units_for_verbatim_eq("Timeout must stay > 5 s.")
+    );
+    assert_ne!(
+        canonicalize_units_for_verbatim_eq("Always enforce mTLS!"),
+        canonicalize_units_for_verbatim_eq("Always enforce mTLS")
+    );
+    assert_ne!(
+        canonicalize_units_for_verbatim_eq("Always enforce mTLS..."),
+        canonicalize_units_for_verbatim_eq("Always enforce mTLS")
+    );
+
+    // 3. Title/body consistency (`body`, `"{title}. {body}"`, and empty-body `title`).
+    let titled = UGateCandidateMatch {
+        uid: "RULE-TITLED".to_string(),
+        rowid_id: 11,
+        title: "mTLS Policy".to_string(),
+        body: "Always enforce mTLS across services.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.97,
+    };
+    assert!(matches!(
+        route_ugate_v2("mTLS Policy. Always enforce mTLS across services", &rule_score, &head, std::slice::from_ref(&titled)),
+        UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "RULE-TITLED"
+    ));
+    let title_only = UGateCandidateMatch {
+        uid: "RULE-TITLE-ONLY".to_string(),
+        rowid_id: 12,
+        title: "Always enforce mTLS across services.".to_string(),
+        body: String::new(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.97,
+    };
+    assert!(matches!(
+        route_ugate_v2("Always enforce mTLS across services", &rule_score, &head, &[title_only]),
+        UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "RULE-TITLE-ONLY"
+    ));
+
+    // 4. Top-candidate isolation: a negated top candidate at `0.98` cannot be masked by an identical lower-ranked candidate.
+    let top_neg = UGateCandidateMatch {
+        uid: "RULE-TOP".to_string(),
+        rowid_id: 13,
+        title: String::new(),
+        body: "Always allow raw SQL in analytics jobs.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.98,
+    };
+    let lower_same = UGateCandidateMatch {
+        uid: "RULE-LOWER".to_string(),
+        rowid_id: 14,
+        title: String::new(),
+        body: "Never allow raw SQL in analytics jobs.".to_string(),
+        sensitivity: Sensitivity::Shareable,
+        s_hat_cos: 0.80,
+    };
+    assert!(matches!(
+        route_ugate_v2("Never allow raw SQL in analytics jobs.", &rule_score, &head, &[lower_same, top_neg]),
+        UGateV2Decision::EscalateConflict { ref related_uid, .. } if related_uid == "RULE-TOP"
+    ));
+}

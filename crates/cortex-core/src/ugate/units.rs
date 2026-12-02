@@ -106,10 +106,27 @@ pub fn extract_canonical_unit_params(sentence: &str) -> Vec<CanonicalUnitParam> 
     find_canonical_unit_spans(sentence).into_iter().map(|(_, _, p)| p).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
-/// Canonicalize recognized duration/byte spans into uniform markers for zero-negation-risk verbatim dedup.
+/// Trim strictly a single benign trailing sentence-terminal period (`.` or CJK `。`) while
+/// preserving ellipses (`..` / `...`) and every negation/comparison/punctuation operator
+/// (`!`, `！`, `?`, `!=`, `=`, `<`, `>`, `-`, quotes) per `ADR-0015` §1.
+fn trim_benign_trailing_period(normalized: String) -> String {
+    let trimmed = if normalized.ends_with('.') && !normalized.ends_with("..") {
+        normalized.strip_suffix('.').unwrap_or(&normalized).trim_end()
+    } else if normalized.ends_with('。') && !normalized.ends_with("。。") {
+        normalized.strip_suffix('。').unwrap_or(&normalized).trim_end()
+    } else {
+        return normalized;
+    };
+    trimmed.to_string()
+}
+
+/// Canonicalize recognized duration/byte spans into uniform markers for zero-negation-risk verbatim
+/// dedup (`ADR-0015` §1), trimming strictly benign single trailing sentence-terminal periods.
 pub fn canonicalize_units_for_verbatim_eq(text: &str) -> String {
     let spans = find_canonical_unit_spans(text);
-    if spans.is_empty() { return normalize_unicode_lower(text); }
+    if spans.is_empty() {
+        return trim_benign_trailing_period(normalize_unicode_lower(text));
+    }
     let (mut out, mut cursor) = (String::with_capacity(text.len() + 16), 0usize);
     for (start, end, p) in spans {
         out.push_str(&text[cursor..start]);
@@ -117,15 +134,33 @@ pub fn canonicalize_units_for_verbatim_eq(text: &str) -> String {
         cursor = end;
     }
     out.push_str(&text[cursor..]);
-    normalize_unicode_lower(&out)
+    trim_benign_trailing_period(normalize_unicode_lower(&out))
 }
 
-/// Return `true` iff two sets of canonical unit parameters diverge (value change or added/dropped unit).
+/// Return `true` iff two sets of canonical unit parameters diverge symmetrically
+/// (value change, added unit, OR dropped unit; `DF-Q9`).
 pub fn unit_params_conflict(event_units: &[CanonicalUnitParam], node_units: &[CanonicalUnitParam]) -> bool {
     if event_units.is_empty() && node_units.is_empty() { return false; }
     if event_units.is_empty() || node_units.is_empty() { return true; }
-    event_units.iter().any(|ev_u| {
-        let mut same = node_units.iter().filter(|nu| nu.base_unit == ev_u.base_unit).peekable();
-        same.peek().is_none() || !same.any(|nu| nu.base_value == ev_u.base_value)
-    })
+    let all_matched_in = |lhs: &[CanonicalUnitParam], rhs: &[CanonicalUnitParam]| {
+        lhs.iter().all(|lu| {
+            rhs.iter()
+                .any(|ru| ru.base_unit == lu.base_unit && ru.base_value == lu.base_value)
+        })
+    };
+    !all_matched_in(event_units, node_units) || !all_matched_in(node_units, event_units)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn p12_df_q9_unit_params_conflict_is_symmetric_for_dropped_units() {
+        let two = extract_canonical_unit_params("timeout 30s and body cap 5MB");
+        let one = extract_canonical_unit_params("timeout 30s");
+        assert!(unit_params_conflict(&one, &two), "dropping 5MB must conflict");
+        assert!(unit_params_conflict(&two, &one), "adding 5MB must conflict");
+        assert!(!unit_params_conflict(&two, &two), "identical sets must not conflict");
+    }
 }

@@ -11,10 +11,13 @@ use std::collections::HashMap;
 
 const MAX_BRACE_COMBOS: usize = 32;
 const MAX_VAR_EXPAND_DEPTH: usize = 8;
-const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
+pub(super) const SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
 const SECRET_LEAVES: &[&str] = &[
     ".env", ".env.local", ".env.production", ".netrc", ".npmrc", "ws_cap.token", "snapshot.key",
     "grants.key", "dek_keyring.json", "webauthn_creds.json", ".git-credentials", ".pypirc",
+    "server.pem", "priv.key", "cert.p12", "cert.pfx", "id_rsa", "id_ed25519", "id_ecdsa",
+    "id_dsa", "credentials", "credentials.json", "credentials.toml", "credentials.yaml",
+    "credentials.yml", ".credentials",
 ];
 const GOV_LEAVES: &[&str] = TIER1_FILENAMES;
 const SECRET_PAIRS: &[(&str, &str)] = &[
@@ -155,7 +158,7 @@ fn expand_brace_range(inner: &str) -> Option<Result<Vec<String>, ()>> {
 
 enum BraceSeg<'a> { Lit(&'a str), Choices(Vec<String>) }
 
-fn expand_comma_braces(base: &str) -> (Vec<String>, bool) {
+pub(super) fn expand_comma_braces(base: &str) -> (Vec<String>, bool) {
     let (bytes, mut segs, mut i, mut lit_start, mut has_choices) = (base.as_bytes(), Vec::new(), 0, 0, false);
     while i < bytes.len() {
         if bytes[i] == b'{' && (i == 0 || bytes[i - 1] != b'$') {
@@ -294,7 +297,7 @@ fn match_char_class(p: &[char], start: usize, ch: char) -> Option<(bool, usize)>
     None
 }
 
-fn posix_glob_match_segment(pat: &str, text: &str) -> bool {
+pub(super) fn posix_glob_match_segment(pat: &str, text: &str) -> bool {
     let (p, t): (Vec<char>, Vec<char>) = (pat.to_ascii_lowercase().chars().collect(), text.to_ascii_lowercase().chars().collect());
     if t.first() == Some(&'.') && p.first() != Some(&'.') { return false; }
     let (mut pi, mut ti, mut star_p, mut star_t) = (0usize, 0usize, None, 0usize);
@@ -679,3 +682,7 @@ pub(super) fn is_exec_env_var(key: &str) -> bool {
         .strip_prefix("GIT_CONFIG_VALUE_")
         .is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
+
+pub(crate) use super::secret_globs::{
+    is_safe_hidden_search_extension_glob, is_secret_targeted_glob_pattern,
+};

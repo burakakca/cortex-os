@@ -14,7 +14,9 @@ pub mod cli;
 pub mod commands;
 #[path = "doctor.rs"]
 pub mod doctor;
+pub mod eval_agent_ab;
 pub mod eval_cmd;
+pub mod eval_quality;
 pub mod eval_ugate_v2;
 pub mod exit_codes;
 pub mod grants;
@@ -29,6 +31,7 @@ pub mod mcp_stdio;
 pub mod model_install;
 pub mod neural_embed;
 pub mod orchestrate;
+pub mod quality_metrics;
 pub mod relay;
 pub mod rule_synth_gate;
 pub mod runtime_init;

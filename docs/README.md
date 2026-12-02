@@ -11,12 +11,12 @@
 | :-: | :--- | :--- |
 | 1 | [Product Introduction & Getting Started](./product-overview-and-getting-started.md) | 30-second overview, 4 pillars, tool comparison matrix, canonical installation, 3-minute Greenfield & Brownfield quickstarts, FAQ. |
 | 2 | [Hands-On Antigravity (`agy`) Demo Lab](./antigravity-demo-reproduction-guide.md) | Reproducible 9-experiment microservice lab covering MCP tools, hooks, grants, `ci-check`, `critic`, `orchestrate`, and `upgrade`. |
-| 3 | [Features & Full CLI Reference](./features-and-cli-guide.md) | 3-tier `CommandInitPolicy`, all 44 CLI commands, flags & env vars (`CORTEX_EMBEDDER`), exit codes, 5 MCP tools & prompts, `DIL-01..12`. |
-| 4 | [Integrations, CI Governance & Isolation](./integrations-and-isolation.md) | 5 first-class harnesses (+ `--target gemini-legacy`), GitHub Actions `ci-check`, SCIP OS sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-13`, and Troubleshooting & Recovery runbook. |
+| 3 | [Features & Full CLI Reference](./features-and-cli-guide.md) | 3-tier `CommandInitPolicy`, all 44 CLI commands (incl. `eval --suite` & `stats quality`), flags & env vars (`CORTEX_EMBEDDER`, `CORTEX_LOCAL_METRICS`), exit codes, 5 MCP tools & prompts, `DIL-01..12`. |
+| 4 | [Integrations, CI Governance & Isolation](./integrations-and-isolation.md) | 5 first-class harnesses (+ `--target gemini-legacy`), `ADR-0014`/`0016`/`0017` hook & transcript contracts, GitHub Actions `ci-check`, SCIP OS sandboxes, `orchestrate`, `cortex service`, `DOC-01..DOC-13`, and Troubleshooting & Recovery runbook. |
 | 5 | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) | Enforcement vs. Personal Cognitive Planes, `policy.lock.json` v1.2 (`13` `PolicyControls` & `parent_controls_floor`), `_genesis/maintainers.toml` RBAC/vetoes, multi-sig ADRs (`cortex_sigs`), and all 6 annotated schemas. |
-| 6 | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | Trust tiers, HITL `/dev/tty` PIN/SSHSIG quorum, language-agnostic U-Gate v2 & `cortex_teach_rule` policy, and `cortex eval` benchmarks. |
-| 7 | [Architecture & Internal Mechanics](./architecture-and-internals.md) | Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` schemas, `RCU` (`CXSNAP35` + `IVF`), triple-target `multilingual-e5-small`, hybrid retrieval, U-Gate v2 internals, `Cortex Relay` E2EE, and `RepoPathPolicy`. |
-| 8 | [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) | Threat model, `crates/cortex-sys` `#![forbid(unsafe_code)]`, 4-Tier path SSOT (`23` filenames / `6` exact paths, `ADR-0002`/`0010`–`0013`), layered peer ancestry, 6-harness boundaries, and fail-closed CI/sandbox gates. |
+| 6 | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) | Trust tiers, HITL `/dev/tty` PIN/SSHSIG quorum, negation-safe U-Gate v2 (`ADR-0015`), 6/6-harness `Stop` sync (`ADR-0016`), and the 6-Layer `cortex eval --suite all` + opt-in blind LLM A/B gates. |
+| 7 | [Architecture & Internal Mechanics](./architecture-and-internals.md) | Dual-SQLite (`Migration v5`) + `events.sqlite` + `relay.sqlite` schemas, `RCU` (`CXSNAP35` + `IVF`), triple-target `multilingual-e5-small`, hybrid retrieval & `PreInvocation` XML distillation, SCIP precision & grounded cognitive assemblers, U-Gate v2 internals, Layer 5 local telemetry, `Cortex Relay` E2EE, and `RepoPathPolicy`. |
+| 8 | [Security Hardening & Trust Boundaries](./security-hardening-and-trust-boundaries.md) | Threat model, `crates/cortex-sys` `#![forbid(unsafe_code)]`, 4-Tier path SSOT (`23` filenames / `6` exact paths, `ADR-0002`/`0010`–`0017`), layered peer ancestry, 6-harness boundaries, `ADR-0014`/`0017` delegation/search-sweep hardening, and fail-closed CI/sandbox gates. |
 | 9 | [4-Layer Versioning & Release Architecture](./versioning-and-release-architecture.md) | Two-Axis SSOT (`Cargo.toml` SemVer vs. `CORTEX_SCHEMA_VERSION`), internal-crate `publish = false`, `build.rs` provenance, `mise` release & `scripts/docs-ssot-check.py` anti-drift gates. |
 
 ---
@@ -36,7 +36,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.2 (`13` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-0013`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-0017`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 ---
 
@@ -59,3 +59,7 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-im
 | [ADR-0011](./adr/ADR-0011-user-configurable-repo-path-policy-and-ratchet.md) | `v3.10.0` | User-configurable repo path policy (`policy.lock.json` v1.2, `parent_controls_floor`), `cortex policy` CLI, bounded `git switch -c` & internal-crate `publish = false` |
 | [ADR-0012](./adr/ADR-0012-model-only-lockfile-and-ecosystem-scip-delegation.md) | `v3.11.0` | Model-only `toolchains.lock.json`, ecosystem SCIP indexer delegation, hardened macOS Seatbelt / Linux `bwrap` sandboxes, `DOC-05` alignment & permanent Tier-1 reservation of retired `scripts/cortex-toolchain-install.sh` |
 | [ADR-0013](./adr/ADR-0013-governed-scip-egress-sensitivity.md) | `v3.11.2` | Governed SCIP egress sensitivity (`scip_sensitivity` Tier-1 constitution ceiling, `policy.lock.json` `strictly_local` floor, tightening-only `--sensitivity` + 3-layer subagent quarantine, secret-path `LocalOnly` clamping & instant read-time revocation) |
+| [ADR-0014](./adr/ADR-0014-cross-harness-pretooluse-boundary-hardening.md) | `v3.13.0` | Cross-harness `PreToolUse` execution-boundary hardening (`run_workflow`, delegation/schedule tools), SSOT secret-sweep defense (`guard.search.secret-sweep`), single-file TypeScript fast-path parity & read-only precision |
+| [ADR-0015](./adr/ADR-0015-ugate-negation-safe-drop-duplicate.md) | `v3.13.0` | Negation-safe U-Gate v2 `DropDuplicate` contract requiring canonical unit-normalized verbatim equivalence |
+| [ADR-0016](./adr/ADR-0016-six-harness-verified-stop-transcript-sync.md) | `v3.13.0` | Six-harness verified, workspace-bound passive `Stop`-hook transcript synchronization & harness-scoped IPC contract |
+| [ADR-0017](./adr/ADR-0017-capability-scoped-readonly-research-delegation.md) | `v3.13.0` | Harness-scoped delegation hardening (`HarnessId::Antigravity` isolation, `policy.lock.json` tamper parity), closed-world read-only `research` exemption, strict ASCII `define_subagent` anti-shadowing & universal delegation prompt-scanner parity |

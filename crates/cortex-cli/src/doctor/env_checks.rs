@@ -624,9 +624,22 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
             opts.cortex_home.join("run/daemon.sock")
         }
     });
+    let mut doc04_sandbox_restricted = false;
     match fs::symlink_metadata(&sock_path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
             doc04_parts.push("daemon_sock=absent_ready_for_0600_bind".to_string());
+        }
+        Err(e) if crate::doctor::is_os_sandbox_eperm_io(&e) => {
+            doc04_sandbox_restricted = true;
+            let msg = format!(
+                "SANDBOX_EPERM: DOC-04 cannot inspect `{}` under OS sandbox: {e}",
+                sock_path.display()
+            );
+            doc04_parts.push(msg.clone());
+            if doc04_rem.is_none() {
+                doc04_rem = Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string());
+            }
+            record(CanonicalExitCode::SandboxUnavailable, msg);
         }
         Err(e) => {
             doc04_ok = false;
@@ -660,7 +673,14 @@ pub(crate) fn run_env_checks_doc01_to_doc07(
     checks.push(DoctorCheckResult {
         id: "DOC-04".to_string(),
         title: "macOS XNU Seatbelt & 0600 UDS Socket Security".to_string(),
-        status: if doc04_ok { "ok" } else { "failed" }.to_string(),
+        status: if !doc04_ok {
+            "failed"
+        } else if doc04_sandbox_restricted {
+            "sandbox_restricted"
+        } else {
+            "ok"
+        }
+        .to_string(),
         detail: doc04_parts.join("; "),
         remediation: doc04_rem,
     });

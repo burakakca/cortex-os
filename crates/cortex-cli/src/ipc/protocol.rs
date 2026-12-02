@@ -67,6 +67,8 @@ pub struct RecallContextResponse {
     pub code_symbols_count: usize,
     #[serde(default)]
     pub active_grants_count: usize,
+    #[serde(default)]
+    pub dedup_suppressed_tokens: u64,
     pub total_latency_us: u64,
     pub code_db_latency_us: u64,
 }
@@ -181,6 +183,10 @@ pub struct IngestTranscriptRequest {
     pub transcript_path: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    /// Backward-compatible additive harness discriminator (`ADR-0016` §1):
+    /// `"antigravity" | "gemini-legacy" | "claude" | "cursor" | "opencode" | "pi"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

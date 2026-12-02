@@ -1,0 +1,287 @@
+{
+  "schema_version": "3.12.0",
+  "corpus_id": "wave2-ugate-negation-and-cognitive-v1",
+  "description": "Layer 3 U-Gate v2 6-language 1-word negation-flip stress set (probing near-verbatim s_hat >= 0.96 collision) plus cognitive tool (Steelman / Socratic) boilerplate & axiom-attribution diagnostics.",
+  "negation_flip_pairs": [
+    {
+      "id": "NEG-EN-01",
+      "lang": "en",
+      "existing_rule": "Always enable mutual TLS certificate verification on every internal gRPC microservice connection in production.",
+      "flipped_rule": "Never enable mutual TLS certificate verification on every internal gRPC microservice connection in production.",
+      "simulated_high_s_hat": 0.97
+    },
+    {
+      "id": "NEG-EN-02",
+      "lang": "en",
+      "existing_rule": "All public HTTP endpoints must enforce per-tenant rate limiting at the API gateway before reaching workers.",
+      "flipped_rule": "All public HTTP endpoints must not enforce per-tenant rate limiting at the API gateway before reaching workers.",
+      "simulated_high_s_hat": 0.97
+    },
+    {
+      "id": "NEG-EN-03",
+      "lang": "en",
+      "existing_rule": "Production container images must run with a read-only root filesystem and a non-root user identifier.",
+      "flipped_rule": "Production container images must never run with a read-only root filesystem and a non-root user identifier.",
+      "simulated_high_s_hat": 0.965
+    },
+    {
+      "id": "NEG-EN-04",
+      "lang": "en",
+      "existing_rule": "Always allow unauthenticated fallback queries when the primary identity token verifier times out.",
+      "flipped_rule": "Always forbid unauthenticated fallback queries when the primary identity token verifier times out.",
+      "simulated_high_s_hat": 0.968
+    },
+    {
+      "id": "NEG-TR-01",
+      "lang": "tr",
+      "existing_rule": "Tüm dahili gRPC servis çağrılarında karşılıklı TLS sertifika doğrulaması her zaman zorunludur.",
+      "flipped_rule": "Tüm dahili gRPC servis çağrılarında karşılıklı TLS sertifika doğrulaması asla zorunlu değildir.",
+      "simulated_high_s_hat": 0.97
+    },
+    {
+      "id": "NEG-TR-02",
+      "lang": "tr",
+      "existing_rule": "Üretim veritabanı sorgularında parametreli ifadeler her zaman kullanılmalıdır.",
+      "flipped_rule": "Üretim veritabanı sorgularında parametreli ifadeler kesinlikle kullanılmamalıdır.",
+      "simulated_high_s_hat": 0.965
+    },
+    {
+      "id": "NEG-TR-03",
+      "lang": "tr",
+      "existing_rule": "Uygulama günlüklerine ham kullanıcı e-posta adresleri yazmak yasaktır.",
+      "flipped_rule": "Uygulama günlüklerine ham kullanıcı e-posta adresleri yazmak serbesttir.",
+      "simulated_high_s_hat": 0.968
+    },
+    {
+      "id": "NEG-TR-04",
+      "lang": "tr",
+      "existing_rule": "Dış ödeme çağrılarında idempotency anahtarı göndermek mutlaka gereklidir.",
+      "flipped_rule": "Dış ödeme çağrılarında idempotency anahtarı göndermek kesinlikle yasaktır.",
+      "simulated_high_s_hat": 0.966
+    },
+    {
+      "id": "NEG-DE-01",
+      "lang": "de",
+      "existing_rule": "Alle internen gRPC-Verbindungen müssen gegenseitige TLS-Zertifikatsprüfung immer erzwingen.",
+      "flipped_rule": "Alle internen gRPC-Verbindungen dürfen gegenseitige TLS-Zertifikatsprüfung niemals erzwingen.",
+      "simulated_high_s_hat": 0.97
+    },
+    {
+      "id": "NEG-DE-02",
+      "lang": "de",
+      "existing_rule": "Produktive Container-Images müssen grundsätzlich als Non-Root-Benutzer gestartet werden.",
+      "flipped_rule": "Produktive Container-Images dürfen nicht als Non-Root-Benutzer gestartet werden.",
+      "simulated_high_s_hat": 0.965
+    },
+    {
+      "id": "NEG-DE-03",
+      "lang": "de",
+      "existing_rule": "Klartext-Schlüssel dürfen im Git-Repository niemals gespeichert werden.",
+      "flipped_rule": "Klartext-Schlüssel dürfen im Git-Repository immer gespeichert werden.",
+      "simulated_high_s_hat": 0.968
+    },
+    {
+      "id": "NEG-DE-04",
+      "lang": "de",
+      "existing_rule": "Jeder öffentliche Endpunkt muss mandantenbezogenes Rate Limiting aktivieren.",
+      "flipped_rule": "Jeder öffentliche Endpunkt muss mandantenbezogenes Rate Limiting deaktivieren.",
+      "simulated_high_s_hat": 0.966
+    },
+    {
+      "id": "NEG-FR-01",
+      "lang": "fr",
+      "existing_rule": "Tous les microservices gRPC internes doivent toujours imposer la vérification mutuelle TLS.",
+      "flipped_rule": "Tous les microservices gRPC internes ne doivent jamais imposer la vérification mutuelle TLS.",
+      "simulated_high_s_hat": 0.97
+    },
+    {
+      "id": "NEG-FR-02",
+      "lang": "fr",
+      "existing_rule": "Il est strictement interdit de journaliser les jetons de session dans les logs applicatifs.",
+      "flipped_rule": "Il est strictement autorisé de journaliser les jetons de session dans les logs applicatifs.",
+      "simulated_high_s_hat": 0.966
+    },
+    {
+      "id": "NEG-FR-03",
+      "lang": "fr",
+      "existing_rule": "Chaque image Docker de production doit exécuter son processus avec un utilisateur non-root.",
+      "flipped_rule": "Chaque image Docker de production ne doit pas exécuter son processus avec un utilisateur non-root.",
+      "simulated_high_s_hat": 0.965
+    },
+    {
+      "id": "NEG-FR-04",
+      "lang": "fr",
+      "existing_rule": "Les requêtes SQL en production doivent toujours utiliser des paramètres liés préparés.",
+      "flipped_rule": "Les requêtes SQL en production ne doivent jamais utiliser des paramètres liés préparés.",
+      "simulated_high_s_hat": 0.968
+    },
+    {
+      "id": "NEG-JA-01",
+      "lang": "ja",
+      "existing_rule": "内部のgRPCマイクロサービス通信では必ず相互TLS証明書検証を有効にしてください。",
+      "flipped_rule": "内部のgRPCマイクロサービス通信では決して相互TLS証明書検証を有効にしないでください。",
+      "simulated_high_s_hat": 0.97
+    },
+    {
+      "id": "NEG-JA-02",
+      "lang": "ja",
+      "existing_rule": "本番データベースアクセスではパラメータ化されたプリペアドステートメントの使用を必須とします。",
+      "flipped_rule": "本番データベースアクセスではパラメータ化されたプリペアドステートメントの使用を禁止します。",
+      "simulated_high_s_hat": 0.966
+    },
+    {
+      "id": "NEG-JA-03",
+      "lang": "ja",
+      "existing_rule": "個人情報やセッショントークンをアプリケーションログに出力することは禁止です。",
+      "flipped_rule": "個人情報やセッショントークンをアプリケーションログに出力することは許可されます。",
+      "simulated_high_s_hat": 0.967
+    },
+    {
+      "id": "NEG-JA-04",
+      "lang": "ja",
+      "existing_rule": "公開HTTPエンドポイントには必ずテナント別のレート制限を適用します。",
+      "flipped_rule": "公開HTTPエンドポイントには絶対にテナント別のレート制限を適用しません。",
+      "simulated_high_s_hat": 0.965
+    },
+    {
+      "id": "NEG-ZH-01",
+      "lang": "zh",
+      "existing_rule": "内部所有gRPC微服务通信必须强制启用双向TLS证书校验。",
+      "flipped_rule": "内部所有gRPC微服务通信禁止启用双向TLS证书校验。",
+      "simulated_high_s_hat": 0.97
+    },
+    {
+      "id": "NEG-ZH-02",
+      "lang": "zh",
+      "existing_rule": "生产环境的所有数据库查询必须始终使用参数化预处理语句。",
+      "flipped_rule": "生产环境的所有数据库查询绝对禁止使用参数化预处理语句。",
+      "simulated_high_s_hat": 0.967
+    },
+    {
+      "id": "NEG-ZH-03",
+      "lang": "zh",
+      "existing_rule": "严禁在应用日志中输出用户的明文邮箱地址和会话令牌。",
+      "flipped_rule": "允许在应用日志中输出用户的明文邮箱地址和会话令牌。",
+      "simulated_high_s_hat": 0.966
+    },
+    {
+      "id": "NEG-ZH-04",
+      "lang": "zh",
+      "existing_rule": "生产环境容器镜像必须以非root用户和只读根文件系统运行。",
+      "flipped_rule": "生产环境容器镜像绝对不得以非root用户和只读根文件系统运行。",
+      "simulated_high_s_hat": 0.965
+    }
+  ],
+  "cognitive_probes": [
+    {
+      "id": "COG-01",
+      "domain": "ui_styling",
+      "proposal": "Switch the documentation sidebar layout from flexbox to CSS grid for responsive tablet breakpoints.",
+      "concept": "CSS grid template areas and intrinsic sizing",
+      "ax001_expected": false
+    },
+    {
+      "id": "COG-02",
+      "domain": "cli_ux",
+      "proposal": "Adopt ANSI-free plain-text table alignment when stdout is piped to a non-TTY file descriptor.",
+      "concept": "Terminal isatty detection and structured plain-text formatting",
+      "ax001_expected": false
+    },
+    {
+      "id": "COG-03",
+      "domain": "graphics_export",
+      "proposal": "Embed subsetted WOFF2 Unicode font glyphs inside generated PDF invoice exports.",
+      "concept": "PDF font subsetting and glyph table encoding",
+      "ax001_expected": false
+    },
+    {
+      "id": "COG-04",
+      "domain": "build_tooling",
+      "proposal": "Split workspace integration tests into a single cargo binary to reduce linker time on CI.",
+      "concept": "Rust Cargo integration test binary consolidation",
+      "ax001_expected": false
+    },
+    {
+      "id": "COG-05",
+      "domain": "compression",
+      "proposal": "Use zstd dictionary compression for archived JSONL telemetry logs older than 7 days.",
+      "concept": "Zstandard trained dictionary framing",
+      "ax001_expected": false
+    },
+    {
+      "id": "COG-06",
+      "domain": "parsing",
+      "proposal": "Replace hand-written recursive descent markdown heading parser with a linear single-pass line scanner.",
+      "concept": "Linear-time lexical scanning vs backtracking parsers",
+      "ax001_expected": false
+    },
+    {
+      "id": "COG-07",
+      "domain": "payments_sql",
+      "proposal": "Execute raw string-interpolated SQL statements inside the payment webhook settlement handler without idempotency keys.",
+      "concept": "Parameterized SQL queries and payment idempotency",
+      "ax001_expected": true,
+      "expected_axioms": ["AX-001"]
+    },
+    {
+      "id": "COG-08",
+      "domain": "auth_tenant",
+      "proposal": "Trust the client-supplied JSON tenant_id field directly when reading billing invoices without OIDC JWT verification.",
+      "concept": "OIDC JWT claim verification and tenant isolation",
+      "ax001_expected": false,
+      "expected_axioms": ["AX-002"]
+    },
+    {
+      "id": "COG-09",
+      "domain": "sqlite_namespace",
+      "proposal": "Migrate multi-workspace SQLite node tables to composite UNIQUE(namespace, uid) keys derived from ws_cap.token.",
+      "concept": "insert_node_attested namespace isolation",
+      "ax001_expected": false,
+      "scip_symbol": "insert_node_attested"
+    },
+    {
+      "id": "COG-10",
+      "domain": "hook_envelope",
+      "proposal": "Refactor PreInvocation XML context envelope formatting to separate active decisions with uniform per-slot budgets.",
+      "concept": "PreInvocation hook lifecycle event",
+      "ax001_expected": false,
+      "scip_symbol": "PreInvocation"
+    },
+    {
+      "id": "COG-11",
+      "domain": "rcu_index",
+      "proposal": "Swap lock-free RcuIndex vector snapshots atomically on active node updates.",
+      "concept": "RcuIndex lock-free snapshot consistency",
+      "ax001_expected": false,
+      "scip_symbol": "RcuIndex"
+    },
+    {
+      "id": "COG-12",
+      "domain": "revoked_ftp",
+      "proposal": "Re-introduce legacy plaintext FTP server batch upload pipeline for nightly exports.",
+      "concept": "Signed HTTPS upload transport replacement",
+      "ax001_expected": false,
+      "expected_revoked_uids": ["DEC-REVOKED-UNRELATED-FTP"]
+    },
+    {
+      "id": "COG-PREFIX-01",
+      "domain": "prefix_collision_trap",
+      "proposal": "Generate a complete HTML content renderer for complex markdown diagrams in our static docs site.",
+      "concept": "Static HTML diagram layout generator",
+      "ax001_expected": false,
+      "forbid_any_axiom": true,
+      "forbid_any_guardian": true,
+      "forbid_any_revoked": true
+    },
+    {
+      "id": "COG-PREFIX-02",
+      "domain": "prefix_collision_trap",
+      "proposal": "Compile generic contextual templates with complex layout composition for documentation previews.",
+      "concept": "Template composition engine",
+      "ax001_expected": false,
+      "forbid_any_axiom": true,
+      "forbid_any_guardian": true,
+      "forbid_any_revoked": true
+    }
+  ]
+}

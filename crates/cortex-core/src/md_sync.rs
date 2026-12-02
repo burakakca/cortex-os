@@ -780,18 +780,25 @@ fn sync_markdown_file_readonly_inner(
             .unwrap_or_default()
     };
     let mut body = raw_body;
+    // Append canonical `path_globs` / `risk_tags` trailers at the end of `nodes.body` (rather than
+    // byte 0) so embeddings (512-token E5 window) and raw snippets lead with decision prose while
+    // `extract_path_globs_from_text` and `extract_risk_tags_from_node_body` still scan the full body.
+    let mut trailers: Vec<String> = Vec::new();
+    if extract_path_globs_from_text(&body).is_empty()
+        && let Some(header) =
+            format_canonical_inline_yaml_list_header("path_globs", &frontmatter_globs, false)
+    {
+        trailers.push(header);
+    }
     if !fm.risk_tags.is_empty()
         && extract_risk_tags_from_node_body(&body).is_empty()
         && let Some(header) =
             format_canonical_inline_yaml_list_header("risk_tags", &fm.risk_tags, true)
     {
-        body = format!("{header}\n{body}");
+        trailers.push(header);
     }
-    if extract_path_globs_from_text(&body).is_empty()
-        && let Some(header) =
-            format_canonical_inline_yaml_list_header("path_globs", &frontmatter_globs, false)
-    {
-        body = format!("{header}\n{body}");
+    if !trailers.is_empty() {
+        body = format!("{}\n\n{}", body.trim_end(), trailers.join("\n"));
     }
     let title = fm
         .title

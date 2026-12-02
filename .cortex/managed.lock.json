@@ -4,7 +4,7 @@
   "entries": {
     ".agents/plugins/cortex-os/hooks.json": {
       "managed_version": "3.12.0",
-      "template_hash": "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0",
+      "template_hash": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/mcp_config.json": {
@@ -19,7 +19,7 @@
     },
     ".agents/plugins/cortex-os/rules/AGENTS.md": {
       "managed_version": "3.12.0",
-      "template_hash": "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec",
+      "template_hash": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {

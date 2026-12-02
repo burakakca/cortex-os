@@ -374,6 +374,7 @@ impl SessionDedupCache {
                 rendered_revoked_uids: filtered.revoked_decisions.iter().map(|r| r.uid.clone()).collect(),
                 rendered_symbols: filtered.code_symbols.iter().map(|s| (s.file_path.clone(), s.symbol.clone())).collect(),
                 rendered_grant_ids: filtered.active_grants.iter().map(|g| g.grant_id.clone()).collect(),
+                active_truncated_count: 0,
             };
             self.record_rendered_scoped(session_id_opt, &filtered, &synthetic, node_wal_seqs);
         }
@@ -396,6 +397,7 @@ mod tests {
             revoked_decisions: vec![RevokedDecisionItem {
                 uid: "REV-1".into(), title: "Legacy raw SQL".into(),
                 body: "Superseded due to injection risk.".into(), sensitivity: "shareable".into(),
+                superseded_by: None,
             }],
             code_symbols: vec![CodeSymbolItem {
                 file_path: "src/db.rs".into(), symbol: "db::query_safe".into(), kind: "Function".into(),

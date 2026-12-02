@@ -137,6 +137,28 @@ pub struct DoctorOptions {
     pub heavy_inits: usize,
 }
 
+/// Return `true` iff `err` is strictly an OS sandbox denial (`libc::EPERM`, `os error 1` on
+/// macOS Seatbelt / Linux seccomp) rather than symlink (`ELOOP`) or POSIX mode (`EACCES`) tamper (`DF-F`).
+pub(crate) fn is_os_sandbox_eperm_io(err: &std::io::Error) -> bool {
+    err.raw_os_error() == Some(libc::EPERM)
+}
+
+/// Return `true` iff a lower-layer filesystem error message reflects OS sandbox `EPERM`
+/// (`Operation not permitted (os error 1)`) without any symlink, mode, UID, or MAC tamper indicator (`DF-F`).
+pub(crate) fn is_os_sandbox_eperm_msg(msg: &str) -> bool {
+    let has_eperm = msg.contains("Operation not permitted") || msg.contains("os error 1)");
+    let has_tamper = msg.contains("symlink")
+        || msg.contains("ELOOP")
+        || msg.contains("MAC")
+        || msg.contains("rollback")
+        || msg.contains("UID")
+        || msg.contains("mode=");
+    has_eperm && !has_tamper
+}
+
+pub(crate) const SANDBOX_EPERM_REMEDIATION: &str =
+    "Run `cortex doctor` from an unsandboxed human terminal (or pass `--cortex-home <DIR>` inside the sandbox) to audit `$CORTEX_HOME` integrity.";
+
 /// Execute the full read-only `DOC-01..DOC-09` audit matrix (`0` files created).
 pub fn execute_doctor_checks(opts: &DoctorOptions) -> DoctorReport {
     let euid = current_euid();

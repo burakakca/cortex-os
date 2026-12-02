@@ -1149,7 +1149,13 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
         "antigravity",
         "antigravity-acp",
     ] {
-        let tdir = fake_home.join(".gemini").join(surface).join("sessions");
+        let tdir = fake_home
+            .join(".gemini")
+            .join(surface)
+            .join("brain")
+            .join(format!("conv-{surface}"))
+            .join(".system_generated")
+            .join("logs");
         fs::create_dir_all(&tdir).expect("mkdir transcript surface");
         let tpath = tdir.join("conv.jsonl");
         let mut big_jsonl = String::new();
@@ -1465,7 +1471,7 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
     assert!(sock_path.exists(), "UDS socket must exist");
 
     // Build an exact `80,000`-byte (`800` unique lines * `100` bytes/line) verified `.jsonl` transcript!
-    let tdir = fake_home.join(".gemini/antigravity-acp/sessions");
+    let tdir = fake_home.join(".gemini/antigravity-acp/brain/uds-80k-conv/.system_generated/logs");
     fs::create_dir_all(&tdir).expect("mkdir tdir");
     let tpath = tdir.join("live80k.jsonl");
     let mut exact_80k = String::with_capacity(80_000);
@@ -1643,6 +1649,7 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
             conversation_id: "forged-conv".to_string(),
             transcript_path: outside_jsonl.to_string_lossy().into_owned(),
             namespace: None,
+            harness: Some("antigravity".to_string()),
         },
     );
     assert!(

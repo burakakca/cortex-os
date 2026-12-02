@@ -91,10 +91,12 @@ pub fn open_verified_antigravity_transcript(raw_path: &Path, home_dir: &Path) ->
     };
 
     let comps: Vec<_> = rel.components().collect();
-    if comps.len() < 3 || !comps.iter().all(|c| matches!(c, Component::Normal(_))) {
+    // ADR-0016 §2: Antigravity transcripts MUST reside strictly in
+    // `~/.gemini/{antigravity,antigravity-cli,antigravity-ide,antigravity-acp}/brain/<convId>/.system_generated/logs/*.jsonl`.
+    if comps.len() != 7 || !comps.iter().all(|c| matches!(c, Component::Normal(_))) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "invalid Antigravity transcript directory depth",
+            "invalid Antigravity transcript path layout (expected .gemini/<surface>/brain/<convId>/.system_generated/logs/*.jsonl)",
         ));
     }
     let Component::Normal(gemini_dir) = comps[0] else {
@@ -103,14 +105,26 @@ pub fn open_verified_antigravity_transcript(raw_path: &Path, home_dir: &Path) ->
     let Component::Normal(surface_dir) = comps[1] else {
         unreachable!();
     };
+    let Component::Normal(brain_dir) = comps[2] else {
+        unreachable!();
+    };
+    let Component::Normal(sysgen_dir) = comps[4] else {
+        unreachable!();
+    };
+    let Component::Normal(logs_dir) = comps[5] else {
+        unreachable!();
+    };
     if gemini_dir != ".gemini"
         || !surface_dir
             .to_str()
             .is_some_and(|s| ALLOWED_ANTIGRAVITY_SURFACES.contains(&s))
+        || brain_dir != "brain"
+        || sysgen_dir != ".system_generated"
+        || logs_dir != "logs"
     {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "transcript path is outside allowed Antigravity roots",
+            "transcript path is outside allowed Antigravity brain/<convId>/.system_generated/logs roots",
         ));
     }
 

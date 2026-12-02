@@ -97,6 +97,7 @@ impl CortexCoreBackend {
                 title: r.title,
                 body: r.body,
                 sensitivity: r.sensitivity.as_str().to_string(),
+                superseded_by: r.superseded_by,
             })
             .collect();
 
@@ -196,12 +197,12 @@ impl RecallBackend for CortexCoreBackend {
 
     fn ingest_transcript(
         &self,
-        _workspace_root: &Path,
+        workspace_root: &Path,
         authorized_namespace: &str,
         origin_trace_id: Option<&str>,
         req: &IngestTranscriptRequest,
     ) -> Result<IngestTranscriptResponse, String> {
-        self.exec_ingest_transcript(authorized_namespace, origin_trace_id, req)
+        self.exec_ingest_transcript(Some(workspace_root), authorized_namespace, origin_trace_id, req)
     }
 
     fn run_scip(
@@ -368,7 +369,7 @@ pub(crate) fn execute_recall_context(
                 req.compaction_epoch.as_deref(),
             )
         });
-    let (deduped, session_nonce_opt, _saved_tokens) = state
+    let (deduped, session_nonce_opt, saved_tokens) = state
         .session_dedup
         .filter_envelope_scoped_with_grant_deltas(
             scoped_key_opt.as_deref(),
@@ -400,6 +401,7 @@ pub(crate) fn execute_recall_context(
         revoked_count: report.rendered_revoked_uids.len(),
         code_symbols_count: report.rendered_symbols.len(),
         active_grants_count: report.rendered_grant_ids.len(),
+        dedup_suppressed_tokens: saved_tokens,
         total_latency_us,
         code_db_latency_us: raw_out.code_db_latency_us,
     })

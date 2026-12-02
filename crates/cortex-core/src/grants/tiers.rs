@@ -231,6 +231,51 @@ fn is_tier1_home_rel_segments(segs: &[&str]) -> bool {
     false
 }
 
+/// Return `true` iff `leaf` names a Tier-2B sensitive secret, private key/keystore, or exact
+/// non-code credential config filename at any depth (`ADR-0010` + `ADR-0014` §2 SSOT).
+///
+/// Deliberately excludes ordinary source-code filenames (e.g., `credentials_store.rs`,
+/// `key_manager.ts`), `.env` templates (`.env.example`, etc.), and public keys (`*.pub`).
+pub fn is_tier2b_secret_filename(leaf: &str) -> bool {
+    let low = leaf.trim().to_ascii_lowercase();
+    if low.is_empty() {
+        return false;
+    }
+    if low == ".env" || (low.starts_with(".env.") && !is_env_template_filename(&low)) {
+        return true;
+    }
+    if TIER2B_ANY_DEPTH_FILENAMES
+        .iter()
+        .any(|f| low == *f)
+    {
+        return true;
+    }
+    if low.ends_with(".pem")
+        || low.ends_with(".key")
+        || low.ends_with(".p12")
+        || low.ends_with(".pfx")
+    {
+        return true;
+    }
+    for stem in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"] {
+        if low == stem
+            || (low.starts_with(stem)
+                && low.as_bytes().get(stem.len()) == Some(&b'.')
+                && !low.ends_with(".pub"))
+        {
+            return true;
+        }
+    }
+    matches!(
+        low.as_str(),
+        "credentials"
+            | "credentials.json"
+            | "credentials.toml"
+            | "credentials.yaml"
+            | "credentials.yml"
+    ) || low.starts_with(".credentials")
+}
+
 fn is_tier2b_any_depth(segs: &[&str]) -> bool {
     if segs.iter().any(|s| {
         TIER2B_HOME_SECRET_DIRS
@@ -239,19 +284,7 @@ fn is_tier2b_any_depth(segs: &[&str]) -> bool {
     }) {
         return true;
     }
-    if let Some(leaf) = segs.last() {
-        let low = leaf.to_ascii_lowercase();
-        if low == ".env" || (low.starts_with(".env.") && !is_env_template_filename(&low)) {
-            return true;
-        }
-        if TIER2B_ANY_DEPTH_FILENAMES
-            .iter()
-            .any(|f| leaf.eq_ignore_ascii_case(f))
-        {
-            return true;
-        }
-    }
-    false
+    segs.last().is_some_and(|leaf| is_tier2b_secret_filename(leaf))
 }
 
 fn is_tier2b_home_rel_segments(segs: &[&str]) -> bool {

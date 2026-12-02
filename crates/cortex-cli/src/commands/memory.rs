@@ -8,6 +8,10 @@ use super::common::{
 };
 use crate::cli::IngestHookArgs;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::harnesses::transcript_sync::{
+    open_verified_harness_transcript, read_and_extract_verified_transcript_turn,
+};
+use crate::harnesses::HarnessId;
 use crate::hook_agy::{
     extract_transcript_utterances, open_verified_antigravity_transcript,
     read_bounded_transcript_delta,
@@ -25,25 +29,51 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub fn sync_verified_transcript_turn(
+#[allow(clippy::too_many_arguments)]
+pub fn sync_verified_transcript_turn_for_harness(
     workspace: &Path,
     home_dir: &Path,
     transcript_path: &Path,
     conversation_id: &str,
+    harness: Option<HarnessId>,
+    allow_local_db_fallback: bool,
     explicit_socket: Option<PathBuf>,
     explicit_db: Option<PathBuf>,
     origin_trace_id: Option<String>,
 ) -> Result<(usize, u64), String> {
-    let agy_file_opt = match open_verified_antigravity_transcript(transcript_path, home_dir) {
-        Ok(f) => Some(f),
-        Err(agy_err) => match open_verified_gemini_transcript(transcript_path, home_dir) {
-            Ok(_f) => None,
-            Err(gem_err) => {
-                return Err(format!(
-                    "transcript verification failed (agy: {agy_err}; gemini: {gem_err})"
-                ));
-            }
-        },
+    enum VerifiedClientOpen {
+        SingleHarness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
+        LegacyAgy(std::fs::File),
+        LegacyGemini,
+    }
+
+    let verified_open = if let Some(h) = harness {
+        let handle = open_verified_harness_transcript(
+            h,
+            transcript_path,
+            home_dir,
+            Some(workspace),
+            conversation_id,
+        )
+        .map_err(|e| {
+            format!(
+                "PermissionDenied: {} transcript verification failed: {e}",
+                h.as_str()
+            )
+        })?;
+        VerifiedClientOpen::SingleHarness(handle)
+    } else {
+        match open_verified_antigravity_transcript(transcript_path, home_dir) {
+            Ok(f) => VerifiedClientOpen::LegacyAgy(f),
+            Err(agy_err) => match open_verified_gemini_transcript(transcript_path, home_dir) {
+                Ok(_f) => VerifiedClientOpen::LegacyGemini,
+                Err(gem_err) => {
+                    return Err(format!(
+                        "transcript verification failed (agy: {agy_err}; gemini: {gem_err})"
+                    ));
+                }
+            },
+        }
     };
 
     if explicit_db.is_none() {
@@ -85,6 +115,7 @@ pub fn sync_verified_transcript_turn(
                 conversation_id: conversation_id.to_string(),
                 transcript_path: transcript_path.to_string_lossy().into_owned(),
                 namespace: None,
+                harness: harness.map(|h| h.as_str().to_string()),
             };
             let ipc_outcome = rt.block_on(async move {
                 let mut client =
@@ -94,85 +125,171 @@ pub fn sync_verified_transcript_turn(
             match ipc_outcome {
                 Ok(Ok(resp)) => return Ok((resp.accepted_count, resp.watermarked_offset)),
                 Ok(Err(rpc_err)) => return Err(rpc_err.to_string()),
-                Err(_daemon_offline) => {}
+                Err(_daemon_offline) => {
+                    if !allow_local_db_fallback {
+                        // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
+                        // (0 in-process SQLite/E5 opens during Stop).
+                        return Ok((0, 0));
+                    }
+                }
             }
+        } else if !allow_local_db_fallback {
+            return Ok((0, 0));
         }
+    } else if !allow_local_db_fallback {
+        return Ok((0, 0));
     }
 
     let engine = open_local_cli_engine(explicit_db)?;
     let ns = resolve_workspace_namespace(workspace, None);
     let now_iso = monotonic_iso8601_utc();
 
-    let Some(mut file) = agy_file_opt else {
-        let sid_opt = Some(conversation_id).filter(|s| !s.trim().is_empty());
-        let (delta, outcomes) = engine
-            .ingest_gemini_transcript_incremental(
-                transcript_path,
-                Some(home_dir),
-                sid_opt,
-                &ns,
-                Sensitivity::LocalOnly,
-                origin_trace_id.as_deref(),
-                &now_iso,
-            )
-            .map_err(|e| format!("Gemini transcript incremental ingest failed: {e}"))?;
-        let accepted = outcomes
-            .iter()
-            .filter(|o| !o.decision.is_dropped())
-            .count();
-        let _ = engine.persist_snapshot();
-        return Ok((accepted, delta.next_watermark));
-    };
+    match verified_open {
+        VerifiedClientOpen::SingleHarness(mut handle) => {
+            let saved_offset = {
+                let conn = engine
+                    .cortex_pool()
+                    .acquire()
+                    .map_err(|e| format!("acquire failed: {e}"))?;
+                cortex_core::db::get_transcript_watermark(&conn, conversation_id, &ns)
+                    .map_err(|e| format!("watermark lookup failed: {e}"))?
+                    .unwrap_or(0)
+                    .max(0) as u64
+            };
+            let turn = read_and_extract_verified_transcript_turn(
+                &mut handle,
+                saved_offset,
+                Some(workspace),
+            )?;
+            let mut accepted = 0usize;
+            for utt in turn.utterances {
+                let outcomes = engine
+                    .ingest_ugate_text_block(
+                        &ns,
+                        &utt,
+                        conversation_id,
+                        IngestOrigin::AutoIngestHook,
+                        origin_trace_id.as_deref(),
+                        &now_iso,
+                    )
+                    .map_err(|e| format!("U-Gate ingest failed: {e}"))?;
+                accepted += outcomes
+                    .iter()
+                    .filter(|o| !o.decision.is_dropped())
+                    .count();
+            }
+            {
+                let conn = engine
+                    .cortex_pool()
+                    .acquire()
+                    .map_err(|e| format!("acquire failed: {e}"))?;
+                cortex_core::db::upsert_transcript_watermark(
+                    &conn,
+                    conversation_id,
+                    &ns,
+                    &transcript_path.to_string_lossy(),
+                    turn.next_watermark as i64,
+                    &now_iso,
+                )
+                .map_err(|e| format!("watermark update failed: {e}"))?;
+            }
+            let _ = engine.persist_snapshot();
+            Ok((accepted, turn.next_watermark))
+        }
+        VerifiedClientOpen::LegacyGemini => {
+            let sid_opt = Some(conversation_id).filter(|s| !s.trim().is_empty());
+            let (delta, outcomes) = engine
+                .ingest_gemini_transcript_incremental(
+                    transcript_path,
+                    Some(home_dir),
+                    sid_opt,
+                    &ns,
+                    Sensitivity::LocalOnly,
+                    origin_trace_id.as_deref(),
+                    &now_iso,
+                )
+                .map_err(|e| format!("Gemini transcript incremental ingest failed: {e}"))?;
+            let accepted = outcomes
+                .iter()
+                .filter(|o| !o.decision.is_dropped())
+                .count();
+            let _ = engine.persist_snapshot();
+            Ok((accepted, delta.next_watermark))
+        }
+        VerifiedClientOpen::LegacyAgy(mut file) => {
+            let saved_offset = {
+                let conn = engine
+                    .cortex_pool()
+                    .acquire()
+                    .map_err(|e| format!("acquire failed: {e}"))?;
+                cortex_core::db::get_transcript_watermark(&conn, conversation_id, &ns)
+                    .map_err(|e| format!("watermark lookup failed: {e}"))?
+                    .unwrap_or(0)
+                    .max(0) as u64
+            };
 
-    let saved_offset = {
-        let conn = engine
-            .cortex_pool()
-            .acquire()
-            .map_err(|e| format!("acquire failed: {e}"))?;
-        cortex_core::db::get_transcript_watermark(&conn, conversation_id, &ns)
-            .map_err(|e| format!("watermark lookup failed: {e}"))?
-            .unwrap_or(0)
-            .max(0) as u64
-    };
+            let (delta_text, next_offset) = read_bounded_transcript_delta(&mut file, saved_offset)
+                .map_err(|e| format!("bounded transcript read failed: {e}"))?;
 
-    let (delta_text, next_offset) = read_bounded_transcript_delta(&mut file, saved_offset)
-        .map_err(|e| format!("bounded transcript read failed: {e}"))?;
+            let mut accepted = 0usize;
+            for utt in extract_transcript_utterances(&delta_text) {
+                let outcomes = engine
+                    .ingest_ugate_text_block(
+                        &ns,
+                        &utt,
+                        conversation_id,
+                        IngestOrigin::AutoIngestHook,
+                        origin_trace_id.as_deref(),
+                        &now_iso,
+                    )
+                    .map_err(|e| format!("U-Gate ingest failed: {e}"))?;
+                accepted += outcomes
+                    .iter()
+                    .filter(|o| !o.decision.is_dropped())
+                    .count();
+            }
 
-    let mut accepted = 0usize;
-    for utt in extract_transcript_utterances(&delta_text) {
-        let outcomes = engine
-            .ingest_ugate_text_block(
-                &ns,
-                &utt,
-                conversation_id,
-                IngestOrigin::AutoIngestHook,
-                origin_trace_id.as_deref(),
-                &now_iso,
-            )
-            .map_err(|e| format!("U-Gate ingest failed: {e}"))?;
-        accepted += outcomes
-            .iter()
-            .filter(|o| !o.decision.is_dropped())
-            .count();
+            {
+                let conn = engine
+                    .cortex_pool()
+                    .acquire()
+                    .map_err(|e| format!("acquire failed: {e}"))?;
+                cortex_core::db::upsert_transcript_watermark(
+                    &conn,
+                    conversation_id,
+                    &ns,
+                    &transcript_path.to_string_lossy(),
+                    next_offset as i64,
+                    &now_iso,
+                )
+                .map_err(|e| format!("watermark update failed: {e}"))?;
+            }
+            let _ = engine.persist_snapshot();
+            Ok((accepted, next_offset))
+        }
     }
+}
 
-    {
-        let conn = engine
-            .cortex_pool()
-            .acquire()
-            .map_err(|e| format!("acquire failed: {e}"))?;
-        cortex_core::db::upsert_transcript_watermark(
-            &conn,
-            conversation_id,
-            &ns,
-            &transcript_path.to_string_lossy(),
-            next_offset as i64,
-            &now_iso,
-        )
-        .map_err(|e| format!("watermark update failed: {e}"))?;
-    }
-    let _ = engine.persist_snapshot();
-    Ok((accepted, next_offset))
+pub fn sync_verified_transcript_turn(
+    workspace: &Path,
+    home_dir: &Path,
+    transcript_path: &Path,
+    conversation_id: &str,
+    explicit_socket: Option<PathBuf>,
+    explicit_db: Option<PathBuf>,
+    origin_trace_id: Option<String>,
+) -> Result<(usize, u64), String> {
+    sync_verified_transcript_turn_for_harness(
+        workspace,
+        home_dir,
+        transcript_path,
+        conversation_id,
+        None,
+        true,
+        explicit_socket,
+        explicit_db,
+        origin_trace_id,
+    )
 }
 
 pub fn run_ingest_hook_cli(args: IngestHookArgs) -> ExitCode {
@@ -476,6 +593,62 @@ mod m14_tests {
             count_nodes(&eng_explicit),
             "--lang tr must act as a no-op with identical ingestion outcome"
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn adr0016_stop_hook_transcript_sync_skips_silently_when_daemon_offline_with_zero_db_opens() {
+        let base = std::env::temp_dir().join(format!("cx_adr0016_offline_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_string_lossy().to_string();
+        let claude_slug: String = ws_str
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let tpath = home.join(format!(".claude/projects/{claude_slug}/s1.jsonl"));
+        fs::create_dir_all(tpath.parent().unwrap()).unwrap();
+        fs::write(
+            &tpath,
+            format!("{{\"type\":\"user\",\"cwd\":\"{ws_str}\",\"message\":{{\"role\":\"user\",\"content\":\"Always enforce mTLS.\"}}}}\n"),
+        )
+        .unwrap();
+
+        let missing_sock = base.join("no-such-daemon.sock");
+        let res = sync_verified_transcript_turn_for_harness(
+            &ws,
+            &home,
+            &tpath,
+            "sess-offline-1",
+            Some(HarnessId::Claude),
+            false,
+            Some(missing_sock),
+            None,
+            None,
+        )
+        .expect("offline Stop hook must skip silently without error");
+        assert_eq!(res, (0, 0));
+
+        // Explicit `--db` with allow_local_db_fallback=false also skips cleanly,
+        // and cross-harness mismatch fails closed even before touching UDS/DB.
+        let wrong_harness = sync_verified_transcript_turn_for_harness(
+            &ws,
+            &home,
+            &tpath,
+            "sess-offline-1",
+            Some(HarnessId::Pi),
+            false,
+            Some(base.join("no-such-daemon.sock")),
+            None,
+            None,
+        )
+        .expect_err("Pi harness must reject Claude transcript path before IPC");
+        assert!(wrong_harness.contains("PermissionDenied"), "{wrong_harness}");
 
         let _ = fs::remove_dir_all(&base);
     }

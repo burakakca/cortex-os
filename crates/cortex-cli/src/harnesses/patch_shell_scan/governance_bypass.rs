@@ -15,252 +15,144 @@ use super::deobfuscate::{
     collapse_script_string_concats, deobfuscate_variants, expand_ifs_splits, expand_known_vars,
     glob_matches_cortex, is_exec_env_var,
 };
-use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
+use super::shell_lexer::{
+    ParsedShell, ShellWord, parse_shell_command, parse_shell_command_no_shadow,
+};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
 use super::wrappers::{collect_combined_emitter_streams, decode_printf_escapes};
 use std::collections::HashMap;
 
-/// Strict read-only allowlist of `cortex` subcommands permitted from agent shells (`#3`, `#34`).
-/// Any other subcommand (`approve`, `reject`, `decide`, `adr`, `grant`, `policy`, `init`,
-/// `bootstrap`, `upgrade`, `service`, `calibrate`, `synthesize-rule`, `export-rule`, `outbox`,
-/// `feedback`, `ui`, `rules`, `sync`, `gc`, `toolchain`, `ingest-hook`, `consolidate`, or dynamic
-/// expansions) fails closed.
-const READ_ONLY_CORTEX_SUBCOMMANDS: &[&str] = &[
-    "status", "doctor", "recall", "ci-check", "stats", "eval", "critic", "help",
-];
+use super::governance_bypass_rules::{
+    check_multiplexer_cmd_words, contains_github_approval_label, detect_cortex_bypass_in_code,
+    github_approval_label_hit, is_allowed_safe_brokered_scip, is_critic_synthesize_flag,
+    is_multiplexer_cmd, is_read_only_cortex_subcmd, max_depth_hit, multiplexer_escape_hit,
+    mutating_cortex_hit,
+};
+#[cfg(test)]
+use super::governance_bypass_rules::READ_ONLY_CORTEX_SUBCOMMANDS;
+pub(crate) use super::governance_bypass_rules::{
+    GovBypassHit, detect_delegation_prompt_governance_bypass,
+};
 
-fn is_read_only_cortex_subcmd(sub_low: &str) -> bool {
-    READ_ONLY_CORTEX_SUBCOMMANDS.contains(&sub_low)
-}
-
-fn is_critic_synthesize_flag(tok: &str) -> bool {
-    let low = tok.to_ascii_lowercase();
-    low == "--synthesize-rule"
-        || low.starts_with("--synthesize-rule=")
-        || low.starts_with("--syn")
-        || tok.contains('$')
-        || tok.contains('`')
-}
-
-/// Strict literal allowlist for safe brokered `cortex scip` invocations from agent shells:
-/// permits ONLY `cortex scip` or `cortex scip index` followed by zero or more exact literal flags
-/// from `["--offline", "--force", "--json"]`. Rejects `ingest`, `--cmd`, `--direct`, `--profile`,
-/// `--linux-sandbox-script`, `--sensitivity`, `--timeout`, `--code-db`, `--cortex-home`, `--socket`,
-/// `--scip-file`, `--ci-ephemeral`, `--workspace`, variables/substitutions, or any other token.
-fn is_allowed_safe_brokered_scip(args: &[&str]) -> bool {
-    let flags = match args.first().copied() {
-        Some("index") => &args[1..],
-        _ => args,
-    };
-    flags
-        .iter()
-        .all(|tok| matches!(*tok, "--offline" | "--force" | "--json"))
-}
-
-#[derive(Debug, Clone)]
-pub(crate) struct GovBypassHit {
-    pub(crate) rule_id: &'static str,
-    pub(crate) matched_token: Option<String>,
-    pub(crate) reason: String,
-}
-
-fn mutating_cortex_hit(sub_low: &str) -> GovBypassHit {
-    GovBypassHit {
-        rule_id: "guard.shell.governance-bypass",
-        matched_token: Some(format!("cortex {sub_low}")),
-        reason: format!(
-            "POLICY_TAMPER_DETECTED: agent shell invocation of `cortex {sub_low}` is forbidden (requires direct human `/dev/tty` execution). Do NOT attempt workarounds; ask the human user to run `cortex {sub_low} ...` in their terminal."
-        ),
-    }
-}
-
-fn max_depth_hit() -> GovBypassHit {
-    GovBypassHit {
-        rule_id: "guard.shell.max-depth-exceeded",
-        matched_token: Some("max-depth".to_string()),
-        reason: "POLICY_TAMPER_DETECTED: shell command exceeds maximum nested interpreter scan depth. Do NOT attempt workarounds; simplify the command or ask the human user to run it in their terminal.".to_string(),
-    }
-}
-
-fn multiplexer_escape_hit(cmd: &str) -> GovBypassHit {
-    GovBypassHit {
-        rule_id: "guard.shell.multiplexer-escape",
-        matched_token: Some(cmd.to_string()),
-        reason: format!(
-            "POLICY_TAMPER_DETECTED: agent shell invocation of detached/mutating terminal multiplexer `{cmd}` is forbidden (C2 process-ancestry escape vector). Do NOT attempt workarounds; ask the human user to manage tmux/screen/zellij sessions in their terminal."
-        ),
-    }
-}
-
-fn is_multiplexer_cmd(base_low: &str) -> bool {
-    matches!(base_low, "tmux" | "screen" | "zellij")
-}
-
-/// Allow ONLY pure read-only session listing / version queries on `tmux`/`screen`/`zellij`
-/// without custom sockets (`-L`/`-S`), config (`-f`/`-c`), or detach/spawn flags (`C2`).
-fn is_allowed_read_only_multiplexer(base_low: &str, args: &[&str]) -> bool {
-    if args.is_empty() {
-        return false;
-    }
-    match base_low {
-        "tmux" => {
-            if args.iter().any(|a| {
-                matches!(*a, "-L" | "-S" | "-f" | "-d" | "-C" | "-c")
-                    || a.starts_with("-L")
-                    || a.starts_with("-S")
-                    || a.starts_with("-f")
-                    || a.contains('$')
-                    || a.contains('`')
-            }) {
-                return false;
-            }
-            if args.iter().all(|a| matches!(*a, "-V" | "--version")) {
-                return true;
-            }
-            let first_pos = args.iter().find(|a| !a.starts_with('-')).copied();
-            matches!(
-                first_pos.map(str::to_ascii_lowercase).as_deref(),
-                Some(
-                    "ls" | "list-sessions"
-                        | "list-windows"
-                        | "lsw"
-                        | "list-panes"
-                        | "lsp"
-                        | "list-clients"
-                        | "lsc"
-                        | "list-keys"
-                        | "lsk"
-                        | "list-commands"
-                        | "lscm"
-                        | "info"
-                )
-            )
-        }
-        "screen" => {
-            args.iter()
-                .all(|a| matches!(*a, "-ls" | "-list" | "-v" | "--version" | "-q"))
-                && args
-                    .iter()
-                    .any(|a| matches!(*a, "-ls" | "-list" | "-v" | "--version"))
-        }
-        "zellij" => {
-            if args.iter().any(|a| {
-                matches!(*a, "-s" | "-b" | "--session" | "--create-background")
-                    || a.starts_with("-s")
-                    || a.contains('$')
-                    || a.contains('`')
-            }) {
-                return false;
-            }
-            if args.iter().all(|a| matches!(*a, "-V" | "--version")) {
-                return true;
-            }
-            let first_pos = args.iter().find(|a| !a.starts_with('-')).copied();
-            matches!(
-                first_pos.map(str::to_ascii_lowercase).as_deref(),
-                Some("ls" | "list-sessions")
-            )
-        }
-        _ => true,
-    }
-}
-
-fn check_multiplexer_cmd_words(base_low: &str, words: &[ShellWord], idx: usize) -> Option<GovBypassHit> {
-    let cmd_idx = words[idx].cmd_idx;
-    let mut args: Vec<&str> = Vec::new();
-    for next in &words[idx + 1..] {
-        if next.is_cmd_pos || next.cmd_idx != cmd_idx {
-            break;
-        }
-        if next.is_redir_target || next.is_fd_dup {
+/// Extract quoted string literals (`'...'`, `"..."`, triple-quoted, and `` `...` ``) from
+/// host-language inline scripts (`python`, `node`, `ruby`, `perl`, etc.), capped at 256 literals.
+fn extract_host_string_literals(code: &str) -> Vec<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() && out.len() < 256 {
+        let q = chars[i];
+        if !matches!(q, '\'' | '"' | '`') {
+            i += 1;
             continue;
         }
-        if next.had_cmd_subst || next.has_unquoted_glob || next.has_unquoted_brace {
-            return Some(multiplexer_escape_hit(base_low));
-        }
-        args.push(next.assembled.as_str());
-    }
-    if is_allowed_read_only_multiplexer(base_low, &args) {
-        None
-    } else {
-        Some(multiplexer_escape_hit(base_low))
-    }
-}
-
-fn detect_cortex_bypass_in_subtokens(subtokens: &[(String, bool)], force_interp: bool) -> Option<GovBypassHit> {
-    let mut saw_interp = force_interp;
-    for idx in 0..subtokens.len() {
-        let (ref tok, is_cmd) = subtokens[idx];
-        let base_low = cmd_base_lower(tok);
-        if is_cmd && is_bypass_interpreter(&base_low) { saw_interp = true; }
-        if is_multiplexer_cmd(&base_low) && (is_cmd || saw_interp) {
-            let mut tail: Vec<&str> = Vec::new();
-            for (next_tok, next_is_cmd) in &subtokens[idx + 1..] {
-                if *next_is_cmd { break; }
-                tail.push(next_tok.as_str());
-            }
-            if !is_allowed_read_only_multiplexer(&base_low, &tail) {
-                return Some(multiplexer_escape_hit(&base_low));
-            }
-        }
-        if base_low == "cortex" && (is_cmd || saw_interp) {
-            let mut saw_flag_before_sub = false;
-            for (offset, (next_tok, next_is_cmd)) in subtokens[idx + 1..].iter().enumerate() {
-                if *next_is_cmd { break; }
-                if next_tok.starts_with('-') {
-                    saw_flag_before_sub = true;
-                    continue;
-                }
-                let sub_low = next_tok.to_ascii_lowercase();
-                if sub_low == "scip" {
-                    let mut tail: Vec<&str> = Vec::new();
-                    for (arg_tok, arg_is_cmd) in &subtokens[idx + 1 + offset + 1..] {
-                        if *arg_is_cmd { break; }
-                        tail.push(arg_tok.as_str());
-                    }
-                    if saw_flag_before_sub
-                        || tail.iter().any(|t| t.contains('$') || t.contains('`'))
-                        || !is_allowed_safe_brokered_scip(&tail)
-                    {
-                        return Some(mutating_cortex_hit("scip"));
-                    }
+        let is_triple = matches!(q, '\'' | '"')
+            && chars.get(i + 1) == Some(&q)
+            && chars.get(i + 2) == Some(&q);
+        i += if is_triple { 3 } else { 1 };
+        let mut buf = String::new();
+        while i < chars.len() {
+            if is_triple {
+                if chars[i] == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                    i += 3;
                     break;
                 }
-                if !is_read_only_cortex_subcmd(&sub_low) {
-                    return Some(mutating_cortex_hit(&sub_low));
-                }
-                if sub_low == "critic" {
-                    for (flag_tok, flag_is_cmd) in &subtokens[idx + 1 + offset + 1..] {
-                        if *flag_is_cmd { break; }
-                        if is_critic_synthesize_flag(flag_tok) {
-                            return Some(mutating_cortex_hit("critic --synthesize-rule"));
-                        }
+            } else if chars[i] == q {
+                i += 1;
+                break;
+            }
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                let nxt = chars[i + 1];
+                match nxt {
+                    'n' => buf.push('\n'),
+                    'r' => buf.push('\r'),
+                    't' => buf.push('\t'),
+                    '\\' | '\'' | '"' | '`' => buf.push(nxt),
+                    _ => {
+                        buf.push('\\');
+                        buf.push(nxt);
                     }
                 }
-                break;
+                i += 2;
+            } else {
+                buf.push(chars[i]);
+                i += 1;
+            }
+        }
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn literal_may_contain_shell_bypass(lit: &str) -> bool {
+    let low = lit.to_ascii_lowercase();
+    lit.contains(['$', '`', ';', '|', '&', '\n'])
+        || low.contains("cortex")
+        || low.contains("tmux")
+        || low.contains("screen")
+        || low.contains("zellij")
+        || low.contains("eval")
+        || low.contains("base64")
+        || low.contains("printf")
+        || low.contains("gh ")
+        || low.contains("sh ")
+        || low.contains("bash")
+        || low.contains("zsh")
+        || low.contains("policy-approved")
+        || low.contains("suppression-approved")
+        || (lit.contains(['*', '?', '[', '{']) && lit.contains(char::is_whitespace))
+}
+
+fn scan_nested_shell_host_inline(
+    code: &str,
+    depth: usize,
+    shadowed: &[String],
+    eval_tainted: bool,
+    vars: &HashMap<String, String>,
+) -> Option<GovBypassHit> {
+    if let Some(hit) = detect_cortex_bypass_in_code(code) {
+        return Some(hit);
+    }
+    if depth >= MAX_SHELL_SCAN_DEPTH {
+        return Some(max_depth_hit());
+    }
+    let collapsed = collapse_script_string_concats(code);
+    for text in std::iter::once(code).chain(collapsed.as_deref()) {
+        // 1. Parse host-language text without POSIX `foo()` function-shadowing recursion so
+        //    benign multi-line scripts never trip `MAX_SHELL_SCAN_DEPTH` (`ADR-0014` §4).
+        let parsed = parse_shell_command_no_shadow(text);
+        let mut sh = shadowed.to_vec();
+        let mut et = eval_tainted;
+        let mut vs = vars.clone();
+        if let Some(hit) =
+            detect_governance_bypass_inner(&parsed, text, depth + 1, &mut sh, &mut et, &mut vs)
+        {
+            return Some(hit);
+        }
+        // 2. Scan extracted string literals through full POSIX shell deobfuscation
+        //    (`expand_known_vars`, `glob_matches_cortex`, `deobfuscate_variants`,
+        //    `expand_ifs_splits`, `decode_printf_escapes`) to catch `os.system("c=cortex; $c ...")`.
+        for lit in extract_host_string_literals(text) {
+            if !literal_may_contain_shell_bypass(&lit) {
+                continue;
+            }
+            if let Some(hit) = scan_nested_shell_child(&lit, depth, shadowed, eval_tainted, vars)
+                .or_else(|| detect_cortex_bypass_in_code(&lit))
+            {
+                return Some(hit);
             }
         }
     }
     None
 }
 
-fn detect_cortex_bypass_in_code(code: &str) -> Option<GovBypassHit> {
-    detect_cortex_bypass_in_subtokens(&scan_command_subtokens(code), true).or_else(|| {
-        collapse_script_string_concats(code)
-            .and_then(|c| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&c), true))
-    })
-}
-
-fn contains_github_approval_label(text: &str) -> Option<&'static str> {
-    let low = text.to_ascii_lowercase();
-    [
-        "cortex:policy-approved",
-        "cortex:suppression-approved",
-        "cortex%3apolicy-approved",
-        "cortex%3asuppression-approved",
-    ]
-    .into_iter()
-    .find(|&pat| low.contains(pat))
+/// Public crate entry point for scanning host-language inline workflow scripts (`run_workflow`,
+/// `ADR-0014` §1 & §4) with full shell deobfuscation and zero POSIX function-shadowing false positives.
+pub(crate) fn scan_host_inline_script_governance(code: &str) -> Option<GovBypassHit> {
+    scan_nested_shell_host_inline(code, 0, &[], false, &HashMap::new())
 }
 
 fn is_net_or_script_tool(base_low: &str) -> bool {
@@ -587,7 +479,9 @@ fn detect_governance_bypass_inner(
             }
             ArgRole::InlineScript { code, recurse_shell, is_sed, .. } => {
                 if let Some(hit) = detect_cortex_bypass_in_code(code) { return Some(hit); }
-                if recurse_shell && let Some(hit) = scan_nested_shell_child(code, depth, shadowed, *eval_tainted, vars) {
+                if recurse_shell
+                    && let Some(hit) = scan_nested_shell_host_inline(code, depth, shadowed, *eval_tainted, vars)
+                {
                     return Some(hit);
                 }
                 if is_sed {
@@ -680,11 +574,7 @@ fn detect_governance_bypass_inner(
             is_net_or_script_tool(&b) || is_shell_interpreter(&b) || b == "eval"
         }) || scan_command_subtokens(raw_cmd).iter().any(|(t, _)| is_net_or_script_tool(&cmd_base_lower(t)));
         if net_or_script {
-            return Some(GovBypassHit {
-                rule_id: "guard.shell.github-label-bypass",
-                matched_token: Some(lbl.to_string()),
-                reason: "POLICY_TAMPER_DETECTED: agent shell command attempts to apply `cortex:policy-approved` or `cortex:suppression-approved` GitHub approval labels. Do NOT attempt workarounds; ask a human maintainer to review and label the PR directly.".to_string(),
-            });
+            return Some(github_approval_label_hit(lbl));
         }
     }
     None

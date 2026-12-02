@@ -196,6 +196,8 @@ pub struct Sprint2EvalReport {
     pub recall: RecallBenchmarkSummary,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pr_benchmark: Option<PrBenchmarkSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub quality_suites: Option<crate::eval_quality::QualityEvalSuitesReport>,
     pub all_gates_passed: bool,
     pub failures: Vec<String>,
 }
@@ -682,6 +684,22 @@ pub fn run_full_evaluation_with_embedder_mode(
     pr_corpus_path_opt: Option<&Path>,
     mode: EmbedderSelectionMode,
 ) -> Result<Sprint2EvalReport, String> {
+    run_full_evaluation_with_suite(
+        ugate_corpus_path,
+        recall_corpus_path,
+        pr_corpus_path_opt,
+        mode,
+        crate::eval_quality::EvalSuiteFilter::All,
+    )
+}
+
+pub fn run_full_evaluation_with_suite(
+    ugate_corpus_path: &Path,
+    recall_corpus_path: &Path,
+    pr_corpus_path_opt: Option<&Path>,
+    mode: EmbedderSelectionMode,
+    suite: crate::eval_quality::EvalSuiteFilter,
+) -> Result<Sprint2EvalReport, String> {
     let resolved = resolve_workspace_embedder_detailed(&EmbedderResolveOptions::for_cortex_home(
         resolve_cortex_home_dir(),
         mode,
@@ -745,7 +763,17 @@ pub fn run_full_evaluation_with_embedder_mode(
         pr_summary_opt = Some(pr_sum);
     }
 
-    let all_gates_passed = ugate.passed && ugate_v2_ok && recall.passed && pr_ok && failures.is_empty();
+    let (quality_suites_opt, quality_ok) = if suite == crate::eval_quality::EvalSuiteFilter::Legacy {
+        (None, true)
+    } else {
+        let eval_dir = recall_corpus_path.parent().or_else(|| ugate_corpus_path.parent()).unwrap_or_else(|| Path::new("eval"));
+        let (q_rep, q_failures) = crate::eval_quality::run_quality_eval_suites(eval_dir, suite, Arc::clone(&resolved.embedder))?;
+        let ok = q_rep.all_passed;
+        failures.extend(q_failures);
+        (Some(q_rep), ok)
+    };
+
+    let all_gates_passed = ugate.passed && ugate_v2_ok && recall.passed && pr_ok && quality_ok && failures.is_empty();
     let gate_profile = recall.gate_profile.clone();
     Ok(Sprint2EvalReport {
         model_id: resolved.model_id,
@@ -757,6 +785,7 @@ pub fn run_full_evaluation_with_embedder_mode(
         ugate_v2: ugate_v2_opt,
         recall,
         pr_benchmark: pr_summary_opt,
+        quality_suites: quality_suites_opt,
         all_gates_passed,
         failures,
     })

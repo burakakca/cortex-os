@@ -11,7 +11,11 @@ pub mod gemini_legacy;
 pub mod git_hooks;
 pub mod guard_core;
 pub(crate) mod guard_core_denials;
+pub(crate) mod guard_core_tools;
+pub(crate) mod guard_delegation;
+pub(crate) mod guard_phase2;
 pub(crate) mod guard_policy;
+pub(crate) mod guard_search_sweep;
 pub(crate) mod harness_runtime_paths;
 pub mod io_safe;
 pub mod opencode;
@@ -24,6 +28,8 @@ pub mod stateless_fallback;
 pub mod stop_gate;
 pub(crate) mod stop_gate_diag;
 pub(crate) mod stop_policy;
+pub(crate) mod transcript_parsers;
+pub mod transcript_sync;
 
 #[cfg(test)]
 mod tests;
