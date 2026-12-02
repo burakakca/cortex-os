@@ -11,5 +11,5 @@
     "Run cortex_steelman_challenge on a proposed one-way-door schema change",
     "Explain unfamiliar module invariants with cortex_socratic_explain"
   ],
-  "version": "3.12.0"
+  "version": "3.13.0"
 }
