@@ -18,6 +18,8 @@ mod tests;
 use std::time::Duration;
 
 pub const DEFAULT_SCIP_TIMEOUT: Duration = Duration::from_secs(180);
+pub const MIN_SCIP_TIMEOUT_SECS: u64 = 1;
+pub const MAX_SCIP_TIMEOUT_SECS: u64 = 1800;
 pub const DEFAULT_DEBOUNCE_WINDOW: Duration = Duration::from_secs(10);
 
 pub use assets::{materialize_trusted_sandbox_assets, verify_scip_regular_file_within_root};

@@ -169,8 +169,12 @@ async fn connect_uds_for_call(
 }
 
 fn format_daemon_connect_error(err: &io::Error) -> String {
+    let raw = err.to_string();
+    if crate::commands::service_lifecycle::classify_hello_mismatch_code(&raw).is_some() {
+        return format!("UDS daemon handshake failed: {raw}");
+    }
     format!(
-        "UDS daemon connection failed: {err}. Run 'cortex serve' or 'cortex service install' to start the local daemon."
+        "UDS daemon connection failed: {raw}. Run 'cortex serve' or 'cortex service install' to start the local daemon."
     )
 }
 
@@ -1236,5 +1240,24 @@ mod tests {
         assert_eq!(local_resp.related_candidates[4].title, "Empty sensitivity rule");
         assert_eq!(local_resp.related_candidates[5].title, "Unrecognized sensitivity rule");
         assert!(local_resp.related_candidates.iter().all(|c| c.sensitivity.is_none()));
+    }
+
+    #[test]
+    fn format_daemon_connect_error_omits_start_hint_on_hello_mismatch_only() {
+        let mismatch = io::Error::new(
+            io::ErrorKind::InvalidData,
+            "HELLO rejected (BUILD_HASH_MISMATCH): daemon binary differs; run `cortex service restart`",
+        );
+        let mismatch_msg = format_daemon_connect_error(&mismatch);
+        assert!(mismatch_msg.contains("BUILD_HASH_MISMATCH"), "msg={mismatch_msg}");
+        assert!(
+            !mismatch_msg.contains("cortex service install"),
+            "mismatch must omit redundant daemon-start suffix: {mismatch_msg}"
+        );
+
+        let offline = io::Error::new(io::ErrorKind::ConnectionRefused, "connection refused");
+        let offline_msg = format_daemon_connect_error(&offline);
+        assert!(offline_msg.contains("cortex serve"), "msg={offline_msg}");
+        assert!(offline_msg.contains("cortex service install"), "msg={offline_msg}");
     }
 }

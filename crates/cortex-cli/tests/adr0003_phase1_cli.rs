@@ -770,8 +770,9 @@ fn serve_backend_steelman_routes_packs_via_changed_files_and_scoped_scip_1hop() 
     fs::create_dir_all(&ws).expect("mkdir ws");
     fs::create_dir_all(&cortex_home).expect("mkdir cortex_home");
 
-    let strict_const =
+    let mut strict_const =
         build_constitution_from_template(PolicyTemplateKind::Strict, Some("checkout-api"));
+    strict_const.scip_sensitivity = Some(Sensitivity::Shareable);
     strict_const
         .write_to_workspace_nofollow(&ws)
         .expect("write strict constitution");
@@ -873,6 +874,35 @@ fn serve_backend_steelman_routes_packs_via_changed_files_and_scoped_scip_1hop() 
     assert!(
         !isolated_cartridges.contains(&"security-stride"),
         "other_ns must NOT route security-stride via ws_ns SCIP 1-hop edge, got: {isolated_cartridges:?}"
+    );
+
+    // ADR-0013 §4 instant zero-window read-time revocation: tightening `_genesis/constitution.yaml`
+    // back to `local_only` immediately suppresses SCIP 1-hop routing under `cloud_llm`.
+    strict_const.scip_sensitivity = Some(Sensitivity::LocalOnly);
+    strict_const
+        .write_to_workspace_nofollow(&ws)
+        .expect("tighten constitution back to local_only");
+    let revoked_resp = backend
+        .steelman_challenge(
+            &ws,
+            ws_ns,
+            "cloud_llm",
+            &SteelmanRequest {
+                decision_summary: "Rename helper struct fields in order handler".to_string(),
+                reversibility: "two_way_door".to_string(),
+                namespace: None,
+                changed_files: vec!["app/handlers/order.rs".to_string()],
+            },
+        )
+        .expect("steelman_challenge after tightening scip_sensitivity");
+    let revoked_cartridges: Vec<&str> = revoked_resp
+        .guardian_domains
+        .iter()
+        .filter_map(|g| g.strip_prefix("cartridge:"))
+        .collect();
+    assert!(
+        !revoked_cartridges.contains(&"security-stride"),
+        "tightening scip_sensitivity to local_only must immediately revoke SCIP 1-hop routing under cloud_llm, got: {revoked_cartridges:?}"
     );
 }
 

@@ -489,12 +489,41 @@ pub fn open_local_cli_engine_with_code_db(
     explicit_db: Option<PathBuf>,
     explicit_code_db: Option<PathBuf>,
 ) -> Result<CortexEngine, String> {
-    let is_default_db = explicit_db.is_none();
-    let db_path = resolve_cortex_db_path(explicit_db)?;
+    open_local_cli_engine_in_cortex_home(None, explicit_db, explicit_code_db)
+}
+
+pub fn open_local_cli_engine_in_cortex_home(
+    explicit_cortex_home: Option<&Path>,
+    explicit_db: Option<PathBuf>,
+    explicit_code_db: Option<PathBuf>,
+) -> Result<CortexEngine, String> {
+    let default_cortex_home = resolve_cortex_home_dir();
+    let effective_cortex_home = match explicit_cortex_home {
+        Some(h) => {
+            ensure_private_dir(h)
+                .map_err(|e| format!("failed creating {}: {e}", h.display()))?;
+            h.to_path_buf()
+        }
+        None => default_cortex_home.clone(),
+    };
+    let targets_default_home = match explicit_cortex_home {
+        None => true,
+        Some(h) => {
+            let canon_h = fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+            let canon_def = fs::canonicalize(&default_cortex_home).unwrap_or(default_cortex_home);
+            canon_h == canon_def
+        }
+    };
+    let is_default_db = explicit_db.is_none() && targets_default_home;
+    let db_path = match explicit_db {
+        Some(p) => resolve_cortex_db_path(Some(p))?,
+        None if explicit_cortex_home.is_some() => effective_cortex_home.join("cortex.sqlite"),
+        None => resolve_cortex_db_path(None)?,
+    };
     let parent_dir = db_path
         .parent()
         .map(Path::to_path_buf)
-        .unwrap_or_else(resolve_cortex_home_dir);
+        .unwrap_or_else(|| effective_cortex_home.clone());
     let code_db_path = match explicit_code_db {
         Some(cp) => {
             if let Some(parent) = cp.parent()
@@ -516,7 +545,7 @@ pub fn open_local_cli_engine_with_code_db(
         .is_some_and(|v| !v.trim().is_empty());
     let mode = crate::neural_embed::resolve_embedder_selection_mode(None)?;
     let mut emb_opts = crate::neural_embed::EmbedderResolveOptions::for_cortex_home(
-        resolve_cortex_home_dir(),
+        effective_cortex_home,
         mode,
     );
     emb_opts.db_parent_dir = Some(parent_dir);
@@ -552,6 +581,26 @@ pub fn open_local_cli_engine_with_code_db(
         embedder,
     )
     .map_err(|e| format!("failed opening CortexEngine at {}: {e}", db_path.display()))
+}
+
+pub(crate) fn emit_cli_json_error(
+    exit_code: CanonicalExitCode,
+    error_code: Option<&str>,
+    message: &str,
+) {
+    let code_str = error_code
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| exit_code.symbol());
+    let payload = json!({
+        "status": "error",
+        "exit_code": exit_code.code(),
+        "error_code": code_str,
+        "message": message,
+    });
+    if let Ok(rendered) = serde_json::to_string_pretty(&payload) {
+        println!("{rendered}");
+    }
 }
 
 pub fn read_nofollow_utf8_bounded(path: &Path, max_bytes: u64) -> Result<String, String> {
@@ -713,6 +762,22 @@ mod tests {
         let ns_nongit = resolve_workspace_namespace(&PathBuf::from(&non_git), None);
         assert!(ns_nongit.starts_with("ws:"));
         assert_ne!(ns_nongit, "proj:payments-core");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn open_local_cli_engine_in_cortex_home_isolates_dbs_inside_explicit_home() {
+        let base = std::env::temp_dir().join(format!("cx-common-iso-home-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let iso_home = base.join("isolated-cortex-home");
+
+        let engine = super::open_local_cli_engine_in_cortex_home(Some(&iso_home), None, None)
+            .expect("open isolated CLI engine in explicit cortex_home");
+        drop(engine);
+
+        assert!(iso_home.join("cortex.sqlite").is_file());
+        assert!(iso_home.join("cortex_code.sqlite").is_file());
 
         let _ = fs::remove_dir_all(&base);
     }

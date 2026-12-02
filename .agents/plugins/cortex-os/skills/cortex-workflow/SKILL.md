@@ -31,3 +31,8 @@ description: CORTEX-OS governance workflow for handling PreToolUse/Stop hook den
 - If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.
 - If the `Stop` hook reports ONLY `[POLICY_TAMPER_DETECTED]` on uncommitted Tier-1/managed files or `*.cortex-merge` sidecars, do **NOT** touch those files — ask the human operator to commit `/dev/tty` patches or review and `rm` any `*.cortex-merge` sidecars.
 - Fix code structure directly (e.g., parameterized SQL, restored auth guard); never insert inline suppression comments.
+
+## 5. SCIP Egress Sensitivity & Subagent Boundaries
+- **Fail-Closed `local_only` Default:** Indexed SCIP symbols default to `local_only` and remain hidden under `cloud_llm` harnesses unless a human operator explicitly opts the repository in via Tier-1 `_genesis/constitution.yaml` (`scip_sensitivity: shareable | public`, sealed by `policy.lock.json` when present and unconditionally overridden to `local_only` whenever `policy.lock.json` locks `egress_mode: strictly_local`).
+- **Secret Clamping & Instant Revocation:** Sensitive paths (`.env*`, `.git/**`, credentials, private keys, and governance/harness directories) are always clamped to `local_only` at ingest; reverting `_genesis/constitution.yaml` to `local_only` immediately suppresses `cloud_llm` SCIP reads without waiting for re-indexing.
+- **Non-Escalatable Limits:** CLI `--sensitivity` is strictly tightening-only (never relaxes above the human repository ceiling); agents and subagents can never escalate SCIP visibility above the repository ceiling or exceed the `180s` SCIP sandbox timeout cap.

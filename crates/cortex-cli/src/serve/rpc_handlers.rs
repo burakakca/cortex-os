@@ -19,13 +19,50 @@ use crate::xml_envelope::{
     render_cortex_context_xml_with_report, CodeSymbolItem, LoadedRecallGrants, RecallEnvelopeData,
     RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
 };
-use cortex_core::RecallRequest;
+use cortex_core::{execute_hybrid_recall_for_paths, RecallRequest, Sensitivity};
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-impl RecallBackend for CortexCoreBackend {
-    fn recall(&self, params: &BackendRecallParams) -> Result<BackendRecallOutput, String> {
+const MAX_COMPACT_RELATIONS: usize = 3;
+const MAX_COMPACT_RELATIONS_BYTES: usize = 160;
+const MAX_COMPACT_RELATIONS_WITH_DOC_BYTES: usize = 110;
+const MAX_CODE_SYMBOL_SUMMARY_BYTES: usize = 200;
+
+pub(crate) fn format_code_symbol_doc_summary(
+    doc_summary: Option<String>,
+    outgoing: &[String],
+) -> Option<String> {
+    let doc_opt = doc_summary.as_deref().map(str::trim).filter(|s| !s.is_empty());
+    let rel_cap = if doc_opt.is_some() {
+        MAX_COMPACT_RELATIONS_WITH_DOC_BYTES
+    } else {
+        MAX_COMPACT_RELATIONS_BYTES
+    };
+    let rel_str =
+        cortex_core::format_compact_scip_relations(outgoing, MAX_COMPACT_RELATIONS, rel_cap);
+    let rel_opt = (!rel_str.is_empty()).then_some(rel_str);
+    match (doc_opt, rel_opt) {
+        (Some(doc), Some(rel)) => {
+            let doc_budget =
+                MAX_CODE_SYMBOL_SUMMARY_BYTES.saturating_sub(rel.len().saturating_add(3));
+            let short_doc = cortex_core::truncate_doc_summary_utf8(doc, doc_budget);
+            Some(format!("{short_doc} | {rel}"))
+        }
+        (Some(doc), None) => {
+            Some(cortex_core::truncate_doc_summary_utf8(doc, MAX_CODE_SYMBOL_SUMMARY_BYTES))
+        }
+        (None, Some(rel)) => Some(rel),
+        (None, None) => None,
+    }
+}
+
+impl CortexCoreBackend {
+    pub(crate) fn recall_with_code_db_policy(
+        &self,
+        params: &BackendRecallParams,
+        suppress_code_db: bool,
+    ) -> Result<BackendRecallOutput, String> {
         self.sync_external_sqlite_wal()?;
         let core_req = RecallRequest {
             query: &params.query,
@@ -35,11 +72,21 @@ impl RecallBackend for CortexCoreBackend {
             token_budget: params.token_budget,
             now_iso_opt: self.now_iso_override.as_deref(),
         };
-
-        let resp = self
-            .engine
-            .recall_context_for_paths(&core_req, &params.active_paths)
-            .map_err(|e| format!("cortex_core hybrid recall failed: {e}"))?;
+        let code_pool_opt = if suppress_code_db {
+            None
+        } else {
+            self.engine.code_pool()
+        };
+        let resp = execute_hybrid_recall_for_paths(
+            self.engine.cortex_pool(),
+            code_pool_opt,
+            self.engine.rcu(),
+            self.engine.embedder().as_ref(),
+            self.engine.cache(),
+            &core_req,
+            &params.active_paths,
+        )
+        .map_err(|e| format!("cortex_core hybrid recall failed: {e}"))?;
         let snap = self.engine.rcu().load_snapshot();
 
         let revoked_decisions = resp
@@ -84,25 +131,12 @@ impl RecallBackend for CortexCoreBackend {
         let code_symbols = resp
             .code_symbols
             .into_iter()
-            .map(|sym| {
-                let summary = match (sym.doc_summary, sym.outgoing_relations.is_empty()) {
-                    (Some(doc), true) => Some(doc),
-                    (Some(doc), false) => Some(format!(
-                        "{doc} | relations: {}",
-                        sym.outgoing_relations.join(", ")
-                    )),
-                    (None, false) => {
-                        Some(format!("relations: {}", sym.outgoing_relations.join(", ")))
-                    }
-                    (None, true) => None,
-                };
-                CodeSymbolItem {
-                    file_path: sym.file_path,
-                    symbol: sym.symbol,
-                    kind: sym.kind,
-                    display_name: sym.display_name,
-                    doc_summary: summary,
-                }
+            .map(|sym| CodeSymbolItem {
+                file_path: sym.file_path,
+                symbol: sym.symbol,
+                kind: sym.kind,
+                display_name: sym.display_name,
+                doc_summary: format_code_symbol_doc_summary(sym.doc_summary, &sym.outgoing_relations),
             })
             .collect();
 
@@ -117,6 +151,12 @@ impl RecallBackend for CortexCoreBackend {
             code_db_latency_us: resp.code_db_latency_micros,
             node_wal_seqs,
         })
+    }
+}
+
+impl RecallBackend for CortexCoreBackend {
+    fn recall(&self, params: &BackendRecallParams) -> Result<BackendRecallOutput, String> {
+        self.recall_with_code_db_policy(params, false)
     }
 
     fn active_node_count(&self, namespace: &str) -> Result<usize, String> {
@@ -234,10 +274,32 @@ pub(crate) fn execute_recall_context(
         active_paths: req.active_paths.clone(),
     };
 
-    let mut raw_out = state
-        .backend
-        .recall(&params)
-        .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?;
+    let mut raw_out = if let Some(cb) = state.backend.as_cortex_backend() {
+        let suppress_code_db = if session.effective_egress_mode == "strictly_local" {
+            false
+        } else {
+            match cb.resolve_verified_repo_scip_ceiling(
+                &session.canonical_workspace_root,
+                Some(session.effective_egress_mode),
+            ) {
+                Ok(ceiling) => ceiling == Sensitivity::LocalOnly,
+                Err(msg) if msg.starts_with("POLICY_TAMPER_DETECTED") => {
+                    return Err(("POLICY_TAMPER_DETECTED".to_string(), msg));
+                }
+                Err(msg) if msg.starts_with("POLICY_EGRESS_DENIED") => {
+                    return Err(("POLICY_EGRESS_DENIED".to_string(), msg));
+                }
+                Err(_) => true,
+            }
+        };
+        cb.recall_with_code_db_policy(&params, suppress_code_db)
+            .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
+    } else {
+        state
+            .backend
+            .recall(&params)
+            .map_err(|e| ("RECALL_BACKEND_ERROR".to_string(), e))?
+    };
 
     let is_subagent = session.is_subagent();
     let loaded_grants = if !is_subagent {
@@ -647,5 +709,131 @@ mod tests {
             Some((rec_b.wal_seq as u64).max(1)),
             "ws:repo-b recall must resolve ADR-0002 wal_seq from ws:repo-b"
         );
+    }
+
+    #[test]
+    fn adr0013_compact_relations_and_instant_read_time_scip_revocation() {
+        use cortex_core::db::upsert_scip_symbol_for_namespace;
+        use cortex_core::{build_constitution_from_template, PolicyTemplateKind, ScipSymbol};
+
+        // 1. Compact relations filters stdlib <external> noise, prioritizes workspace ahead of
+        // non-stdlib <external>, strips verbose SCIP prefixes, deduplicates, caps <= 3 and <= 160 B.
+        let verbose_rels = vec![
+            "CALLS -> <external>::rust-analyzer cargo std 0.0.0 vec/Vec#push().".to_string(),
+            "IMPLEMENTS -> <external>::sqlx::query_as".to_string(),
+            "CALLS -> crates/cortex-core/src/db.rs::rust-analyzer cargo cortex-core 3.11.2 db/SqlitePool#acquire().".to_string(),
+            "CALLS -> crates/cortex-core/src/db.rs::rust-analyzer cargo cortex-core 3.11.2 db/SqlitePool#acquire().".to_string(),
+            "REFERENCES -> crates/cortex-core/src/retrieval.rs::rust-analyzer cargo cortex-core 3.11.2 retrieval/execute_hybrid_recall_for_paths().".to_string(),
+            "CALLS -> crates/cortex-core/src/extra.rs::rust-analyzer cargo cortex-core 3.11.2 extra/fourth_ignored().".to_string(),
+        ];
+        let compact = cortex_core::format_compact_scip_relations(
+            &verbose_rels,
+            MAX_COMPACT_RELATIONS,
+            MAX_COMPACT_RELATIONS_BYTES,
+        );
+        assert!(!compact.is_empty(), "compact relations");
+        assert!(compact.len() <= MAX_COMPACT_RELATIONS_BYTES, "len={}", compact.len());
+        assert!(compact.starts_with("relations: "));
+        assert!(!compact.contains("rust-analyzer cargo"));
+        assert!(!compact.contains("push"), "stdlib noise must be dropped: {compact}");
+        assert!(compact.contains("SqlitePool"), "workspace relation missing: {compact}");
+        assert!(!compact.contains("sqlx::query_as"), "3 workspace rels should fill slots before <external>: {compact}");
+
+        let ext_only = cortex_core::format_compact_scip_relations(
+            &verbose_rels[..2],
+            MAX_COMPACT_RELATIONS,
+            MAX_COMPACT_RELATIONS_BYTES,
+        );
+        assert!(!ext_only.contains("push"), "stdlib noise must be dropped: {ext_only}");
+        assert!(ext_only.contains("sqlx::query_as"), "non-stdlib external must survive: {ext_only}");
+
+        // Long Rustdoc (>200 B) + compact relations must fit strictly within <= 200 B so
+        // `xml_envelope.rs` never truncates off `| relations: ...`.
+        let long_doc = "Enforces strict parameterized SQL bindings and zero-allocation WAL replay across all concurrent storage pool connections while guaranteeing deterministic fail-closed boundary checks on every query path.".repeat(3);
+        let combined = format_code_symbol_doc_summary(Some(long_doc), &verbose_rels)
+            .expect("combined doc + relations");
+        assert!(combined.len() <= MAX_CODE_SYMBOL_SUMMARY_BYTES, "combined len={}", combined.len());
+        assert!(combined.contains(" | relations: "), "combined={combined}");
+        assert_eq!(
+            cortex_core::truncate_doc_summary_utf8(&combined, MAX_CODE_SYMBOL_SUMMARY_BYTES),
+            combined,
+            "xml_envelope 200 B truncation must preserve `| relations: ...` intact"
+        );
+
+        // 2. Instant zero-window read-time SCIP revocation when constitution tightens to local_only.
+        let base = std::env::temp_dir().join(format!("cx-rpc-adr0013-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("cortex-home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:adr0013revoketest00000000000000";
+
+        let mut c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("rev-demo"));
+        c.scip_sensitivity = Some(Sensitivity::Shareable);
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        {
+            let conn = engine.code_pool().unwrap().acquire().unwrap();
+            upsert_scip_symbol_for_namespace(
+                &conn,
+                ws_ns,
+                Sensitivity::Shareable,
+                &ScipSymbol {
+                    file_path: "src/ledger.rs".to_string(),
+                    symbol: "rust-analyzer cargo demo 0.1.0 ledger/settle_payment().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "settle_payment".to_string(),
+                    doc_summary: Some("Settles idempotent payment transfer".to_string()),
+                },
+            )
+            .unwrap();
+        }
+        let backend = Arc::new(CortexCoreBackend::new(engine).with_cortex_home(&ch));
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            backend,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let cloud_sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let req = RecallContextRequest {
+            query: "settle_payment".to_string(),
+            namespace: None,
+            token_budget: 1200,
+            session_id: None,
+            active_paths: Vec::new(),
+            compaction_epoch: None,
+        };
+
+        // Visible while constitution allows `shareable`.
+        let before = execute_recall_context(&req, &cloud_sess, &state).expect("before revoke");
+        assert_eq!(before.code_symbols_count, 1);
+        assert!(before.xml_context.contains("settle_payment"));
+
+        // Tighten constitution back to `local_only` -> instant zero-window suppression under `cloud_llm`!
+        c.scip_sensitivity = Some(Sensitivity::LocalOnly);
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let after = execute_recall_context(&req, &cloud_sess, &state).expect("after revoke");
+        assert_eq!(after.code_symbols_count, 0);
+        assert!(!after.xml_context.contains("settle_payment"));
+
+        // Verified `strictly_local` still sees the symbol!
+        let local_sess = AuthenticatedSession {
+            effective_egress_mode: "strictly_local",
+            ..cloud_sess
+        };
+        let local_out = execute_recall_context(&req, &local_sess, &state).expect("strictly_local");
+        assert_eq!(local_out.code_symbols_count, 1);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

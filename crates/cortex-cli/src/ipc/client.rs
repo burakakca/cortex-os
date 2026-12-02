@@ -172,10 +172,19 @@ impl IpcClient {
 
         match resp {
             IpcResponse::Hello(ack) if ack.ok => Ok(Self { conn, ack, timeout }),
-            IpcResponse::Hello(ack) => Err(io::Error::new(
-                io::ErrorKind::PermissionDenied,
-                format!("HELLO rejected ({}): {}", ack.error_code.as_deref().unwrap_or("AUTH_FAILED"), ack.message.as_deref().unwrap_or("handshake failed")),
-            )),
+            IpcResponse::Hello(ack) => {
+                let code = ack.error_code.as_deref().unwrap_or("AUTH_FAILED");
+                let detail = ack.message.as_deref().unwrap_or("handshake failed");
+                let msg = if code == "BUILD_HASH_MISMATCH" {
+                    format!(
+                        "HELLO rejected ({code}): {detail} [client={}] — run `cortex service restart` and reload any long-lived IDE MCP server (`cortex mcp-stdio`)",
+                        crate::CORTEX_BUILD_VERSION
+                    )
+                } else {
+                    format!("HELLO rejected ({code}): {detail}")
+                };
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, msg))
+            }
             IpcResponse::Error { code, message } => {
                 Err(io::Error::new(io::ErrorKind::PermissionDenied, format!("HELLO error ({code}): {message}")))
             }
@@ -377,7 +386,16 @@ impl IpcClient {
     }
 
     pub async fn run_scip(&mut self, req: RunScipRequest) -> io::Result<RunScipResponse> {
-        let scip_rpc_timeout = self.timeout.max(Duration::from_secs(185));
+        let effective_secs = req
+            .timeout_secs
+            .unwrap_or(crate::scip_runner::DEFAULT_SCIP_TIMEOUT.as_secs())
+            .clamp(
+                crate::scip_runner::MIN_SCIP_TIMEOUT_SECS,
+                crate::scip_runner::MAX_SCIP_TIMEOUT_SECS,
+            );
+        let scip_rpc_timeout = self
+            .timeout
+            .max(Duration::from_secs(effective_secs.saturating_add(15)));
         match self.call_rpc(IpcRequest::RunScip(req), scip_rpc_timeout).await? {
             IpcResponse::RunScip(out) => Ok(out),
             IpcResponse::Error { code, message } => {

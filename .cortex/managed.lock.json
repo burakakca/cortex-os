@@ -29,12 +29,12 @@
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
       "managed_version": "3.11.2",
-      "template_hash": "1bd4cd8d1b774e6e8c5423081055b28157fcdc673fa3b45e2f6bb238fbb9e700",
+      "template_hash": "e1ad7b73f2628c87b5f6c4ed115dbb8f38950d9d8ed018c1bcbedcc17070d31b",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.11.2",
-      "template_hash": "e8bb27959615852b1ffab6fc34e1756795dccb1220812922060c7c1583d8e9ce",
+      "template_hash": "c1ee4e783e7f19abc0c678b633a5ff57583465001459ee8d467dc4a6883a2b3c",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {

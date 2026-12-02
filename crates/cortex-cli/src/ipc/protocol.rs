@@ -204,6 +204,10 @@ pub struct RunScipRequest {
     pub custom_cmd: Option<String>,
     #[serde(default)]
     pub namespace: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeout_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sensitivity: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -212,6 +216,8 @@ pub struct RunScipResponse {
     pub exit_code: u8,
     pub deduplicated_singleflight: bool,
     pub debounced_cached: bool,
+    #[serde(default)]
+    pub timed_out: bool,
     pub ingested_symbols: usize,
     pub ingested_relations: usize,
     pub evicted_cache_entries: usize,
@@ -341,5 +347,33 @@ mod tests {
         let v5_resp_round: TeachRuleResponse =
             serde_json::from_str(&serde_json::to_string(&v5_resp).unwrap()).unwrap();
         assert_eq!(v5_resp_round, v5_resp);
+    }
+
+    #[test]
+    fn run_scip_wire_frames_preserve_backwards_compat_for_timeout_and_timed_out() {
+        let legacy_req: RunScipRequest =
+            serde_json::from_str(r#"{"force":true,"offline":true}"#).unwrap();
+        assert_eq!(legacy_req.timeout_secs, None);
+        assert_eq!(legacy_req.sensitivity, None);
+        let serialized_legacy = serde_json::to_value(&legacy_req).unwrap();
+        assert!(serialized_legacy.get("timeout_secs").is_none());
+        assert!(serialized_legacy.get("sensitivity").is_none());
+
+        let with_timeout = RunScipRequest {
+            force: true,
+            offline: true,
+            timeout_secs: Some(600),
+            sensitivity: Some("local_only".to_string()),
+            ..Default::default()
+        };
+        let req_round: RunScipRequest =
+            serde_json::from_str(&serde_json::to_string(&with_timeout).unwrap()).unwrap();
+        assert_eq!(req_round, with_timeout);
+
+        let legacy_resp: RunScipResponse = serde_json::from_str(
+            r#"{"status":"ok","exit_code":0,"deduplicated_singleflight":false,"debounced_cached":false,"ingested_symbols":4,"ingested_relations":2,"evicted_cache_entries":0,"cache_bytes_after":128,"node_options":"","worktree_dir":"/tmp/wt","target_dir":"/tmp/tg","message":"ok"}"#,
+        )
+        .unwrap();
+        assert!(!legacy_resp.timed_out);
     }
 }

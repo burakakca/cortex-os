@@ -1,5 +1,6 @@
 version: "3.3"
 project_id: "cortex-os"
+scip_sensitivity: public
 identity:
   profile: "Principal-Track Rust Systems, Agent Governance & DevOps Engineer"
   primary_language: "en"

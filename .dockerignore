@@ -1,6 +1,6 @@
 # Default-deny Docker build context for Dockerfile.ci:
-# Send only Cargo manifests, linker config, pinned model lockfile, and workspace Rust crates
-# (excludes target/, .git/, dist/, docs/, eval/, .cortex*/, .env*, SQLite DBs, and local scratch files).
+# Send only Cargo manifests, linker config, pinned model lockfile, embedded SCIP sandbox assets,
+# and workspace Rust crates (excludes target/, .git/, dist/, docs/, eval/, .cortex*/, .env*, SQLite DBs).
 *
 
 !Cargo.toml
@@ -8,6 +8,12 @@
 !toolchains.lock.json
 !.cargo
 !.cargo/**
+!profiles
+profiles/*
+!profiles/scip-macos-seatbelt.sb
+!scripts
+scripts/*
+!scripts/cortex-scip-linux-sandbox.sh
 !crates
 !crates/**
 

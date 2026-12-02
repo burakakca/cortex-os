@@ -90,6 +90,8 @@ pub struct Constitution {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_sensitivity: Option<Sensitivity>,
     pub identity: IdentityProfile,
     #[serde(default)]
     pub expertise_map: ExpertiseMap,
@@ -137,6 +139,7 @@ impl Constitution {
         Self {
             version: "3.3".to_string(),
             project_id: None,
+            scip_sensitivity: None,
             identity: IdentityProfile {
                 profile: "Principal-Track Full-Stack, Distributed Systems & DevOps Engineer"
                     .to_string(),
@@ -218,6 +221,12 @@ impl Constitution {
         out.push_str(&format!("version: {}\n", yaml_quote_string(&self.version)));
         if let Some(pid) = self.project_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             out.push_str(&format!("project_id: {}\n", yaml_quote_string(pid)));
+        }
+        if let Some(scip_sens) = self.scip_sensitivity {
+            out.push_str(&format!(
+                "scip_sensitivity: {}\n",
+                yaml_quote_string(scip_sens.as_str())
+            ));
         }
         out.push_str("identity:\n");
         out.push_str(&format!(
@@ -674,6 +683,7 @@ pub fn calibrate_constitution_from_answers(
     Constitution {
         version: "3.3".to_string(),
         project_id: None,
+        scip_sensitivity: None,
         identity: IdentityProfile {
             profile,
             primary_language: lang.to_string(),
@@ -1153,7 +1163,7 @@ pub fn execute_socratic_explain(
     let is_active_growth_topic = matches_active_growth || !matches_mastery;
 
     let effective_egress = normalize_retrieval_egress(req.egress_mode);
-    let code_symbols = match code_pool_opt {
+    let mut code_symbols = match code_pool_opt {
         Some(pool) => {
             let conn = pool.acquire()?;
             lookup_scip_symbol_exact_or_query(
@@ -1167,6 +1177,13 @@ pub fn execute_socratic_explain(
         }
         None => Vec::new(),
     };
+    for sym in &mut code_symbols {
+        if let Some(doc) = sym.doc_summary.as_deref()
+            && doc.len() > 200
+        {
+            sym.doc_summary = Some(crate::scip_prune::truncate_doc_summary_utf8(doc, 200));
+        }
+    }
 
     let related_axioms = rank_axioms_for_text(constitution, req.concept);
 

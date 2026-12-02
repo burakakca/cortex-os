@@ -62,6 +62,8 @@ WORKDIR /build
 COPY .cargo/ .cargo/
 COPY Cargo.toml Cargo.lock ./
 COPY toolchains.lock.json ./
+COPY profiles/scip-macos-seatbelt.sb profiles/scip-macos-seatbelt.sb
+COPY scripts/cortex-scip-linux-sandbox.sh scripts/cortex-scip-linux-sandbox.sh
 COPY crates/ crates/
 
 ARG TARGETARCH

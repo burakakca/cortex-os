@@ -7,6 +7,7 @@ use super::{
     CortexCoreBackend, FileStatFingerprint, WorkspacePolicyFingerprint,
     MAX_POLICY_CACHE_WORKSPACES,
 };
+use crate::cli::parse_scip_sensitivity_arg;
 use crate::ipc::{
     IngestTranscriptRequest, IngestTranscriptResponse, RelatedRuleCandidateDto, RunScipRequest,
     RunScipResponse, SocraticRequest, SocraticResponse, SteelmanRequest, SteelmanResponse,
@@ -14,25 +15,30 @@ use crate::ipc::{
 };
 use crate::scip_runner::{
     materialize_trusted_sandbox_assets, run_full_scip_pipeline, ScipPipelineContext,
-    DEFAULT_SCIP_TIMEOUT,
+    DEFAULT_SCIP_TIMEOUT, MAX_SCIP_TIMEOUT_SECS, MIN_SCIP_TIMEOUT_SECS,
 };
 use cortex_core::{
-    check_egress_allowed, check_required_axioms, enrich_steelman_with_packs_scoped_bounded,
-    execute_socratic_explain, execute_steelman_challenge, load_packs_from_dir_nofollow,
-    merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
-    CortexPack, EventsStore, IngestOrigin, PersonalProfile, Reversibility, Sensitivity,
-    SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest, TeachRuleError,
-    TeachRuleOptions, TeachRuleRequest as CoreTeachRuleRequest,
-    DEFAULT_EVENTS_RETENTION_DAYS, DEFAULT_STEELMAN_SCIP_DEADLINE, POLICY_LOCK_FILENAME,
+    check_egress_allowed, check_required_axioms, effective_repo_scip_ceiling,
+    enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain,
+    execute_steelman_challenge, load_packs_from_dir_nofollow,
+    merge_personal_profile_into_constitution, resolve_effective_scip_sensitivity,
+    verify_policy_lock_nofollow, Constitution, CortexPack, EventsStore, IngestOrigin,
+    PersonalProfile, PolicyLockfile, Reversibility, Sensitivity, SocraticExplainRequest,
+    SteelmanRequest as CoreSteelmanRequest, TeachRuleError, TeachRuleOptions,
+    TeachRuleRequest as CoreTeachRuleRequest, DEFAULT_EVENTS_RETENTION_DAYS,
+    DEFAULT_STEELMAN_SCIP_DEADLINE, POLICY_LOCK_FILENAME,
 };
 use std::fs;
 use std::io;
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 const MAX_STAT_WALK_ENTRIES: usize = 512;
+
+type VerifiedWorkspaceBundle = (Constitution, Option<PolicyLockfile>, Arc<Vec<CortexPack>>);
 
 fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
     FileStatFingerprint {
@@ -207,17 +213,13 @@ impl CortexCoreBackend {
 
     /// Load stat-fingerprint-cached verified `policy.lock.json`, effective `Constitution`
     /// (with personal `$CORTEX_HOME/profile.yaml` ZPD overlay), and verified `.cortex-pack/*.pack`
-    /// cartridges (`DF-02a`, `#100`, `ADR-0003`).
-    ///
-    /// **Fail-closed guarantee:** Whenever any file's `(ino, mtime_ns, ctime_ns, len)` changes,
-    /// any symlink appears anywhere in the watched set, or the cache is cold, full `O_NOFOLLOW`
-    /// + constant-time `BLAKE3` verification runs immediately and errors are never cached.
-    fn load_verified_workspace_bundle(
+    /// cartridges (`DF-02a`, `#100`, `ADR-0003`, `ADR-0013`).
+    fn load_verified_workspace_bundle_full(
         &self,
         workspace_root: &Path,
-        egress_mode: &str,
+        egress_mode_opt: Option<&str>,
         load_packs: bool,
-    ) -> Result<(Constitution, Arc<Vec<CortexPack>>), String> {
+    ) -> Result<VerifiedWorkspaceBundle, String> {
         let cortex_home = self.resolve_effective_cortex_home();
         let fp_opt = compute_workspace_policy_fingerprint(workspace_root, &cortex_home);
         let cache_key = (workspace_root.to_path_buf(), cortex_home.clone());
@@ -227,7 +229,7 @@ impl CortexCoreBackend {
             if let Some(cached) = guard.get(&cache_key)
                 && cached.fingerprint == *fp
             {
-                if let Some(ref lock) = cached.policy_lock {
+                if let (Some(egress_mode), Some(lock)) = (egress_mode_opt, cached.policy_lock.as_ref()) {
                     check_egress_allowed(&lock.effective_controls, egress_mode).map_err(|e| {
                         if e.starts_with("POLICY_EGRESS_DENIED") {
                             e
@@ -238,6 +240,7 @@ impl CortexCoreBackend {
                 }
                 return Ok((
                     cached.effective_constitution.clone(),
+                    cached.policy_lock.clone(),
                     Arc::clone(&cached.packs),
                 ));
             }
@@ -248,13 +251,15 @@ impl CortexCoreBackend {
         let (repo_constitution, _) = Constitution::load_from_workspace(workspace_root)
             .map_err(|e| format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"))?;
         if let Some(ref lock) = lock_opt {
-            check_egress_allowed(&lock.effective_controls, egress_mode).map_err(|e| {
-                if e.starts_with("POLICY_EGRESS_DENIED") {
-                    e
-                } else {
-                    format!("POLICY_EGRESS_DENIED: {e}")
-                }
-            })?;
+            if let Some(egress_mode) = egress_mode_opt {
+                check_egress_allowed(&lock.effective_controls, egress_mode).map_err(|e| {
+                    if e.starts_with("POLICY_EGRESS_DENIED") {
+                        e
+                    } else {
+                        format!("POLICY_EGRESS_DENIED: {e}")
+                    }
+                })?;
+            }
             let axiom_violations = check_required_axioms(&lock.effective_controls, &repo_constitution);
             if !axiom_violations.is_empty() {
                 return Err(format!(
@@ -279,10 +284,8 @@ impl CortexCoreBackend {
             Arc::new(Vec::new())
         };
 
-        // Cache ONLY complete, verified bundles whose post-verification stat fingerprint matches
-        // the pre-verification fingerprint identically (eliminating TOCTOU swap races, `DF-02a`).
-        if load_packs
-            && let Some(fp_before) = fp_opt
+        if let Some(fp_before) = fp_opt
+            && (load_packs || fp_before.packs_entries.is_empty())
             && let Some(fp_after) = compute_workspace_policy_fingerprint(workspace_root, &cortex_home)
             && fp_after == fp_before
         {
@@ -294,27 +297,30 @@ impl CortexCoreBackend {
                 cache_key,
                 CachedWorkspacePolicyBundle {
                     fingerprint: fp_after,
-                    policy_lock: lock_opt,
+                    policy_lock: lock_opt.clone(),
                     effective_constitution: effective_constitution.clone(),
                     packs: Arc::clone(&packs),
                 },
             );
         }
 
-        Ok((effective_constitution, packs))
+        Ok((effective_constitution, lock_opt, packs))
     }
 
-    /// Load per-workspace `Constitution`, verify any active `policy.lock.json` (`egress_mode` +
-    /// `required_axiom_ids`), and apply the strictly non-authoritative `$CORTEX_HOME/profile.yaml`
-    /// ZPD overlay locally per request without mutating shared `ArcSwap<Constitution>` (`#100`, `ADR-0003`).
-    fn load_effective_constitution_for_request(
+    /// Resolve the effective Tier-1 repository SCIP sensitivity ceiling (`ADR-0013` §1, §4).
+    pub(crate) fn resolve_verified_repo_scip_ceiling(
         &self,
         workspace_root: &Path,
-        egress_mode: &str,
-    ) -> Result<Constitution, String> {
-        let (constitution, _) =
-            self.load_verified_workspace_bundle(workspace_root, egress_mode, false)?;
-        Ok(constitution)
+        egress_mode_opt: Option<&str>,
+    ) -> Result<Sensitivity, String> {
+        let (constitution, policy_lock, _) =
+            self.load_verified_workspace_bundle_full(workspace_root, egress_mode_opt, false)?;
+        Ok(effective_repo_scip_ceiling(
+            Some(&constitution),
+            policy_lock
+                .as_ref()
+                .map(|l| l.effective_controls.egress_mode.as_str()),
+        ))
     }
 
     pub(crate) fn exec_steelman(
@@ -326,8 +332,14 @@ impl CortexCoreBackend {
     ) -> Result<SteelmanResponse, String> {
         run_blocking_safe(|| {
             self.sync_external_sqlite_wal()?;
-            let (constitution, packs) =
-                self.load_verified_workspace_bundle(workspace_root, egress_mode, true)?;
+            let (constitution, policy_lock, packs) =
+                self.load_verified_workspace_bundle_full(workspace_root, Some(egress_mode), true)?;
+            let repo_ceiling = effective_repo_scip_ceiling(
+                Some(&constitution),
+                policy_lock
+                    .as_ref()
+                    .map(|l| l.effective_controls.egress_mode.as_str()),
+            );
             let rev = req
                 .reversibility
                 .parse::<Reversibility>()
@@ -353,10 +365,16 @@ impl CortexCoreBackend {
             .map_err(|e| format!("steelman_challenge failed: {e}"))?;
 
             let scip_deadline = Instant::now() + DEFAULT_STEELMAN_SCIP_DEADLINE;
+            let code_pool_opt =
+                if egress_mode != "strictly_local" && repo_ceiling == Sensitivity::LocalOnly {
+                    None
+                } else {
+                    self.engine.code_pool()
+                };
             enrich_steelman_with_packs_scoped_bounded(
                 &mut out,
                 &packs,
-                self.engine.code_pool(),
+                code_pool_opt,
                 &constitution,
                 &req.changed_files,
                 authorized_namespace,
@@ -494,15 +512,27 @@ impl CortexCoreBackend {
                 );
             }
             self.sync_external_sqlite_wal()?;
-            let constitution =
-                self.load_effective_constitution_for_request(workspace_root, egress_mode)?;
+            let (constitution, policy_lock, _) =
+                self.load_verified_workspace_bundle_full(workspace_root, Some(egress_mode), false)?;
+            let repo_ceiling = effective_repo_scip_ceiling(
+                Some(&constitution),
+                policy_lock
+                    .as_ref()
+                    .map(|l| l.effective_controls.egress_mode.as_str()),
+            );
+            let code_pool_opt =
+                if egress_mode != "strictly_local" && repo_ceiling == Sensitivity::LocalOnly {
+                    None
+                } else {
+                    self.engine.code_pool()
+                };
             let core_req = SocraticExplainRequest {
                 concept,
                 scip_symbol_opt: req.scip_symbol_opt.as_deref(),
                 namespace: authorized_namespace,
                 egress_mode,
             };
-            let out = execute_socratic_explain(self.engine.code_pool(), &constitution, &core_req)
+            let out = execute_socratic_explain(code_pool_opt, &constitution, &core_req)
                 .map_err(|e| format!("socratic_explain failed: {e}"))?;
             let target_growth_domain = out
                 .active_growth
@@ -512,19 +542,7 @@ impl CortexCoreBackend {
             let code_anchors = out
                 .code_symbols
                 .iter()
-                .map(|s| {
-                    if s.outgoing_relations.is_empty() {
-                        format!("{} ({}) @ {}", s.display_name, s.symbol, s.file_path)
-                    } else {
-                        format!(
-                            "{} ({}) @ {} -> [{}]",
-                            s.display_name,
-                            s.symbol,
-                            s.file_path,
-                            s.outgoing_relations.join(", ")
-                        )
-                    }
-                })
+                .map(cortex_core::format_socratic_code_anchor)
                 .collect();
             Ok(SocraticResponse {
                 concept: out.concept,
@@ -655,35 +673,85 @@ impl CortexCoreBackend {
         origin_trace_id: Option<&str>,
         req: &RunScipRequest,
     ) -> Result<RunScipResponse, String> {
-        if origin_trace_id.is_some_and(|s| !s.trim().is_empty()) && req.custom_cmd.is_some() {
-            return Err("PermissionDenied: custom SCIP commands are forbidden in subagent sessions".to_string());
-        }
-        let home_dir = self
-            .home_dir_override
-            .clone()
-            .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
-            .ok_or_else(|| "daemon HOME directory is unavailable for SCIP sandbox".to_string())?;
-        let cortex_home = self.resolve_effective_cortex_home();
-        let (seatbelt_profile, linux_script) = materialize_trusted_sandbox_assets(&cortex_home)
-            .map_err(|e| format!("POLICY_TAMPER_DETECTED: trusted sandbox asset error: {e}"))?;
-        let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
-        let ci_env_is_true = std::env::var("CI").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
-        let ctx = ScipPipelineContext {
-            engine: &self.engine,
-            namespace: authorized_namespace,
-            sensitivity: Sensitivity::LocalOnly,
+        self.exec_run_scip_with_shutdown(
             workspace_root,
-            home_dir: &home_dir,
-            cortex_home: &cortex_home,
-            seatbelt_profile_path: &seatbelt_profile,
-            linux_sandbox_script_path: &linux_script,
-            cache_watermarks: self.scip_cache_watermarks,
-            coordinator: &self.scip_coordinator,
-            now_iso: &now_iso,
-            ci_env_is_true,
-            timeout: DEFAULT_SCIP_TIMEOUT,
+            authorized_namespace,
+            origin_trace_id,
+            req,
+            None,
+        )
+    }
+
+    pub(crate) fn exec_run_scip_with_shutdown(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+        origin_trace_id: Option<&str>,
+        req: &RunScipRequest,
+        shutdown_flag: Option<Arc<AtomicBool>>,
+    ) -> Result<RunScipResponse, String> {
+        let is_subagent = origin_trace_id.is_some_and(|s| !s.trim().is_empty());
+        if is_subagent && req.custom_cmd.is_some() {
+            return Err(
+                "PermissionDenied: custom SCIP commands are forbidden in subagent sessions"
+                    .to_string(),
+            );
+        }
+        let requested_sensitivity = req
+            .sensitivity
+            .as_deref()
+            .map(parse_scip_sensitivity_arg)
+            .transpose()
+            .map_err(|e| format!("INVALID_REQUEST: {e}"))?;
+        if is_subagent && requested_sensitivity.is_some_and(|s| s != Sensitivity::LocalOnly) {
+            return Err(
+                "PermissionDenied: non-local_only --sensitivity is forbidden in subagent sessions"
+                    .to_string(),
+            );
+        }
+        let max_secs = if is_subagent {
+            DEFAULT_SCIP_TIMEOUT.as_secs()
+        } else {
+            MAX_SCIP_TIMEOUT_SECS
         };
-        run_full_scip_pipeline(&ctx, req)
+        let clamped_secs = req
+            .timeout_secs
+            .unwrap_or(DEFAULT_SCIP_TIMEOUT.as_secs())
+            .clamp(MIN_SCIP_TIMEOUT_SECS, max_secs);
+        run_blocking_safe(|| {
+            let repo_ceiling = self.resolve_verified_repo_scip_ceiling(workspace_root, None)?;
+            let effective_sensitivity =
+                resolve_effective_scip_sensitivity(requested_sensitivity, repo_ceiling)
+                    .map_err(|msg| format!("PermissionDenied: {msg}"))?;
+            let home_dir = self
+                .home_dir_override
+                .clone()
+                .or_else(|| std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from))
+                .ok_or_else(|| "daemon HOME directory is unavailable for SCIP sandbox".to_string())?;
+            let cortex_home = self.resolve_effective_cortex_home();
+            let (seatbelt_profile, linux_script) = materialize_trusted_sandbox_assets(&cortex_home)
+                .map_err(|e| format!("POLICY_TAMPER_DETECTED: trusted sandbox asset error: {e}"))?;
+            let now_iso = self.now_iso_override.clone().unwrap_or_else(monotonic_iso8601_utc);
+            let ci_env_is_true =
+                std::env::var("CI").is_ok_and(|v| v.trim().eq_ignore_ascii_case("true"));
+            let ctx = ScipPipelineContext {
+                engine: &self.engine,
+                namespace: authorized_namespace,
+                sensitivity: effective_sensitivity,
+                workspace_root,
+                home_dir: &home_dir,
+                cortex_home: &cortex_home,
+                seatbelt_profile_path: &seatbelt_profile,
+                linux_sandbox_script_path: &linux_script,
+                cache_watermarks: self.scip_cache_watermarks,
+                coordinator: &self.scip_coordinator,
+                now_iso: &now_iso,
+                ci_env_is_true,
+                timeout: Duration::from_secs(clamped_secs),
+                shutdown_flag,
+            };
+            run_full_scip_pipeline(&ctx, req)
+        })
     }
 
     pub(crate) fn exec_graceful_shutdown(&self) -> Result<(), String> {
@@ -1269,5 +1337,162 @@ mod l7_tests {
             )
             .expect_err("subagent must be rejected");
         assert!(sub_err.starts_with("PermissionDenied:"), "{sub_err}");
+    }
+
+    #[test]
+    fn exec_run_scip_with_shutdown_runs_via_run_blocking_safe_and_enforces_subagent_gate() {
+        let dir = std::env::temp_dir().join(format!("cx-scip-backend-ops-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let ws = dir.join("ws");
+        let ch = dir.join("cortex-home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        fs::write(
+            ws.join("sample.json"),
+            r#"{"scip_version":"0.4.0","documents":[{"relative_path":"src/lib.rs","language":"Rust","symbols":[{"symbol":"rust-analyzer cargo demo 0.1.0 lib/ok().","kind":"Function","display_name":"ok"}]}]}"#,
+        )
+        .unwrap();
+
+        let eng = Arc::new(CortexEngine::open_in_memory().expect("open in-memory engine"));
+        let backend = CortexCoreBackend::new(eng)
+            .with_home_dir(&dir)
+            .with_cortex_home(&ch);
+
+        // Subagent custom_cmd must fail closed before entering blocking pipeline.
+        let sub_err = backend
+            .exec_run_scip_with_shutdown(
+                &ws,
+                "ws:test",
+                Some("subagent-trace-1"),
+                &RunScipRequest {
+                    custom_cmd: Some("echo bad".to_string()),
+                    timeout_secs: Some(600),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect_err("subagent custom_cmd must be denied");
+        assert!(sub_err.starts_with("PermissionDenied:"), "{sub_err}");
+
+        // Exercise `run_blocking_safe` -> `block_in_place` on a real multi-thread Tokio worker
+        // with an explicit `shutdown_flag` and `timeout_secs`.
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()
+            .expect("build multi-thread tokio runtime");
+        let backend_arc = Arc::new(backend);
+        let backend_for_spawn = Arc::clone(&backend_arc);
+        let ws_clone = ws.clone();
+        let shutdown_flag = Arc::new(AtomicBool::new(false));
+        let resp = rt.block_on(async move {
+            tokio::spawn(async move {
+                backend_for_spawn
+                    .exec_run_scip_with_shutdown(
+                        &ws_clone,
+                        "ws:test",
+                        None,
+                        &RunScipRequest {
+                            force: true,
+                            scip_relative_path: Some("sample.json".to_string()),
+                            timeout_secs: Some(600),
+                            ..Default::default()
+                        },
+                        Some(Arc::clone(&shutdown_flag)),
+                    )
+                    .expect("in-memory scip_relative_path ingest must succeed via run_blocking_safe")
+            })
+            .await
+            .expect("tokio worker join")
+        });
+        assert_eq!(resp.exit_code, 0);
+        assert!(!resp.timed_out);
+        assert_eq!(resp.ingested_symbols, 1);
+
+        // ADR-0013: subagent explicit non-local_only sensitivity must fail closed, and loosening
+        // above repo ceiling (default LocalOnly) must also fail closed with PermissionDenied!
+        let sub_sens_err = backend_arc
+            .exec_run_scip_with_shutdown(
+                &ws,
+                "ws:test",
+                Some("subagent-trace-2"),
+                &RunScipRequest {
+                    sensitivity: Some("shareable".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect_err("subagent non-local_only sensitivity must be denied");
+        assert!(sub_sens_err.starts_with("PermissionDenied:"), "{sub_sens_err}");
+
+        let loosen_err = backend_arc
+            .exec_run_scip_with_shutdown(
+                &ws,
+                "ws:test",
+                None,
+                &RunScipRequest {
+                    scip_relative_path: Some("sample.json".to_string()),
+                    sensitivity: Some("shareable".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect_err("loosening above implicit LocalOnly ceiling must be denied");
+        assert!(loosen_err.starts_with("PermissionDenied:"), "{loosen_err}");
+
+        // Instant read-time suppression in `exec_socratic`: ingest Shareable symbol after opting in,
+        // confirm `code_anchors` visible under `cloud_llm`, then tighten back to `local_only` -> 0 anchors!
+        let mut opt_in = cortex_core::build_constitution_from_template(
+            cortex_core::PolicyTemplateKind::Balanced,
+            Some("soc-demo"),
+        );
+        opt_in.scip_sensitivity = Some(Sensitivity::Shareable);
+        opt_in.write_to_workspace_nofollow(&ws).unwrap();
+        let share_resp = backend_arc
+            .exec_run_scip_with_shutdown(
+                &ws,
+                "ws:test",
+                None,
+                &RunScipRequest {
+                    force: true,
+                    scip_relative_path: Some("sample.json".to_string()),
+                    ..Default::default()
+                },
+                None,
+            )
+            .expect("ingest under shareable constitution");
+        assert_eq!(share_resp.ingested_symbols, 1);
+
+        let soc_before = backend_arc
+            .exec_socratic(
+                &ws,
+                "ws:test",
+                "cloud_llm",
+                &SocraticRequest {
+                    concept: "ok".to_string(),
+                    scip_symbol_opt: Some("rust-analyzer cargo demo 0.1.0 lib/ok().".to_string()),
+                    namespace: None,
+                },
+            )
+            .expect("socratic before revoke");
+        assert!(!soc_before.code_anchors.is_empty());
+
+        opt_in.scip_sensitivity = Some(Sensitivity::LocalOnly);
+        opt_in.write_to_workspace_nofollow(&ws).unwrap();
+        let soc_after = backend_arc
+            .exec_socratic(
+                &ws,
+                "ws:test",
+                "cloud_llm",
+                &SocraticRequest {
+                    concept: "ok".to_string(),
+                    scip_symbol_opt: Some("rust-analyzer cargo demo 0.1.0 lib/ok().".to_string()),
+                    namespace: None,
+                },
+            )
+            .expect("socratic after revoke");
+        assert!(soc_after.code_anchors.is_empty());
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

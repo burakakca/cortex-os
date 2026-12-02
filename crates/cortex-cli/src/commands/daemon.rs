@@ -3,7 +3,7 @@
 #![forbid(unsafe_code)]
 
 use super::common::{
-    ensure_private_dir, resolve_cortex_home_dir, resolve_workspace_namespace,
+    emit_cli_json_error, ensure_private_dir, resolve_cortex_home_dir, resolve_workspace_namespace,
     resolve_workspace_or_cwd,
 };
 use crate::cli::{
@@ -223,6 +223,7 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         }
         serve_with_listener(listener, state).await
     });
+    rt.shutdown_timeout(Duration::from_secs(3));
 
     match res {
         Ok(()) => ExitCode::from(EXIT_OK),
@@ -288,7 +289,13 @@ pub fn run_recall_cli(args: RecallArgs) -> ExitCode {
             ExitCode::from(EXIT_OK)
         }
         Err(e) => {
-            eprintln!("cortex recall error: {e}");
+            let msg = format!("cortex recall error: {e}");
+            if args.json {
+                let code = crate::commands::service_lifecycle::classify_hello_mismatch_code(&msg);
+                emit_cli_json_error(CanonicalExitCode::IpcProtocolError, code.as_deref(), &msg);
+            } else {
+                eprintln!("{msg}");
+            }
             ExitCode::from(CanonicalExitCode::IpcProtocolError)
         }
     }
@@ -622,10 +629,21 @@ pub fn run_status_cli(args: StatusArgs) -> ExitCode {
                     &cortex_home,
                     env_embedder_mode,
                 );
-            eprintln!(
-                "cortex status error: {e}. Run 'cortex serve' or 'cortex service install' to start the local daemon. ({})",
-                format_status_embedder_line(env_embedder_mode.as_str(), expected_model)
-            );
+            let err_str = e.to_string();
+            let code = crate::commands::service_lifecycle::classify_hello_mismatch_code(&err_str);
+            let emb = format_status_embedder_line(env_embedder_mode.as_str(), expected_model);
+            let msg = if code.is_some() {
+                format!("cortex status error: {err_str} ({emb})")
+            } else {
+                format!(
+                    "cortex status error: {err_str}. Run 'cortex serve' or 'cortex service install' to start the local daemon. ({emb})"
+                )
+            };
+            if args.json {
+                emit_cli_json_error(CanonicalExitCode::IpcProtocolError, code.as_deref(), &msg);
+            } else {
+                eprintln!("{msg}");
+            }
             ExitCode::from(CanonicalExitCode::IpcProtocolError)
         }
     }

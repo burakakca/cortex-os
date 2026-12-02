@@ -13,7 +13,7 @@ use crate::schema::Sensitivity;
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
-use std::io::{self, Read};
+use std::io;
 use std::path::Path;
 
 /// Upper bound (`256 MiB`) when reading an `index.scip` artifact from disk.
@@ -957,6 +957,26 @@ pub fn ingest_parsed_scip_index_for_namespace(
     commit_sha: &str,
     indexed_at: &str,
 ) -> Result<ScipIngestSummary, ScipIngestError> {
+    ingest_parsed_scip_index_for_namespace_with_prune(
+        conn,
+        namespace,
+        sensitivity,
+        index,
+        commit_sha,
+        indexed_at,
+        false,
+    )
+}
+
+pub(crate) fn ingest_parsed_scip_index_for_namespace_with_prune(
+    conn: &Connection,
+    namespace: &str,
+    sensitivity: Sensitivity,
+    index: &ScipParsedIndex,
+    commit_sha: &str,
+    indexed_at: &str,
+    prune_absent_files: bool,
+) -> Result<ScipIngestSummary, ScipIngestError> {
     // Pass 1: Strict path & schema pre-validation BEFORE touching SQLite.
     let mut validated_doc_paths = Vec::with_capacity(index.documents.len());
     let mut global_symbol_defs: HashMap<String, String> = HashMap::new();
@@ -1007,7 +1027,7 @@ pub fn ingest_parsed_scip_index_for_namespace(
     }
 
     // Supplement `global_symbol_defs` and `global_symbol_kinds` with already-indexed definitions in `namespace`.
-    {
+    if !prune_absent_files {
         let mut existing_stmt = conn.prepare(
             "SELECT symbol, file_path, kind
              FROM scip_symbols
@@ -1040,8 +1060,6 @@ pub fn ingest_parsed_scip_index_for_namespace(
         })
         .unwrap_or_else(|| format!("scip-proto-{}", index.protocol_version));
 
-    let sens_str = sensitivity.as_str();
-
     // Pass 2: Atomic transaction upserting `scip_meta`, `scip_symbols`, `scip_occurrences`, `scip_relationships`.
     let tx = conn.unchecked_transaction()?;
 
@@ -1064,6 +1082,9 @@ pub fn ingest_parsed_scip_index_for_namespace(
                 params![namespace, rel_path],
             )?;
         }
+    }
+    if prune_absent_files {
+        crate::scip_prune::prune_absent_scip_files_in_tx(&tx, namespace, &cleared_paths)?;
     }
 
     let mut symbols_upserted = 0usize;
@@ -1116,6 +1137,12 @@ pub fn ingest_parsed_scip_index_for_namespace(
         };
 
         for (doc, rel_path) in index.documents.iter().zip(validated_doc_paths.iter()) {
+            let doc_sensitivity = if crate::scip_prune::is_sensitive_scip_document_path(rel_path) {
+                sensitivity.inherit_max(Sensitivity::LocalOnly)
+            } else {
+                sensitivity
+            };
+            let doc_sens_str = doc_sensitivity.as_str();
             for sym in &doc.symbols {
                 let display = derive_display_name(&sym.symbol, &sym.display_name);
                 let doc_summary = if sym.documentation.is_empty() {
@@ -1130,7 +1157,7 @@ pub fn ingest_parsed_scip_index_for_namespace(
                     &sym.kind,
                     &display,
                     doc_summary,
-                    sens_str,
+                    doc_sens_str,
                 ])?;
                 symbols_upserted += 1;
             }
@@ -1186,7 +1213,7 @@ pub fn ingest_parsed_scip_index_for_namespace(
                     &occ.symbol,
                     stub_kind,
                     &stub_display,
-                    sens_str,
+                    doc_sens_str,
                 ])?;
                 symbols_upserted += inserted_stub;
 
@@ -1261,7 +1288,7 @@ pub fn ingest_parsed_scip_index_for_namespace(
                     &er.src_symbol,
                     "Symbol",
                     &stub_display,
-                    sens_str,
+                    doc_sens_str,
                 ])?;
                 let rk = validate_rel_kind_str(&er.rel_kind)?;
                 let dst_fp =
@@ -1341,56 +1368,15 @@ pub fn ingest_scip_file_nofollow_for_namespace(
     commit_sha: &str,
     indexed_at: &str,
 ) -> Result<ScipIngestSummary, ScipIngestError> {
-    let mut file = crate::fs_safe::open_read_nofollow(scip_path)?;
-    let meta = file.metadata()?;
-    if meta.len() > MAX_SCIP_INDEX_BYTES as u64 {
-        return Err(ScipIngestError::WireFormat(format!(
-            "SCIP file exceeds {} bytes limit",
-            MAX_SCIP_INDEX_BYTES
-        )));
-    }
-    let mut buf = Vec::with_capacity(meta.len() as usize + 1);
-    (&mut file)
-        .take((MAX_SCIP_INDEX_BYTES + 1) as u64)
-        .read_to_end(&mut buf)?;
-    if buf.len() > MAX_SCIP_INDEX_BYTES {
-        return Err(ScipIngestError::WireFormat(format!(
-            "SCIP file read exceeded {} bytes limit",
-            MAX_SCIP_INDEX_BYTES
-        )));
-    }
-
-    let is_json = scip_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("json"))
-        || buf
-            .iter()
-            .copied()
-            .find(|b| !b.is_ascii_whitespace())
-            .is_some_and(|b| b == b'{');
-
-    if is_json {
-        let raw_json = std::str::from_utf8(&buf)
-            .map_err(|_| ScipIngestError::JsonFormat("non-UTF8 JSON SCIP file".to_string()))?;
-        ingest_scip_json_str_for_namespace(
-            conn,
-            namespace,
-            sensitivity,
-            raw_json,
-            commit_sha,
-            indexed_at,
-        )
-    } else {
-        ingest_scip_protobuf_bytes_for_namespace(
-            conn,
-            namespace,
-            sensitivity,
-            &buf,
-            commit_sha,
-            indexed_at,
-        )
-    }
+    crate::scip_prune::ingest_scip_file_nofollow_for_namespace_with_prune(
+        conn,
+        namespace,
+        sensitivity,
+        scip_path,
+        commit_sha,
+        indexed_at,
+        false,
+    )
 }
 
 /// Fast (`<= 15 ms` sub-budget) namespace- & egress-scoped 1-hop incoming & outgoing neighbor lookup

@@ -13,6 +13,10 @@ use crate::schema::CORTEX_CODE_SQLITE_DDL;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
 
+/// Additive lookup index accelerating exact `(namespace, symbol)` queries without a schema bump.
+pub const SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL: &str =
+    "CREATE INDEX IF NOT EXISTS idx_scip_sym_ns_symbol ON scip_symbols(namespace, symbol);";
+
 fn table_columns(conn: &Connection, table: &str) -> rusqlite::Result<HashSet<String>> {
     let sql = format!("PRAGMA table_info({table});");
     let mut stmt = conn.prepare(&sql)?;
@@ -65,6 +69,9 @@ pub fn migrate_code_db_namespace_isolation(conn: &Connection) -> rusqlite::Resul
     let occ_ok = occ_cols.is_empty() || occ_cols.contains("namespace");
 
     if meta_ok && sym_ok && rel_cols_ok && rel_type_ref_ok && occ_ok {
+        if !sym_cols.is_empty() && sym_cols.contains("namespace") {
+            conn.execute_batch(SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
+        }
         return Ok(false);
     }
 
@@ -158,6 +165,7 @@ pub fn migrate_code_db_namespace_isolation(conn: &Connection) -> rusqlite::Resul
         }
 
         conn.execute_batch(CORTEX_CODE_SQLITE_DDL)?;
+        conn.execute_batch(SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
 
         if !meta_ok {
             conn.execute_batch(
@@ -310,6 +318,14 @@ mod tests {
 
         // Second migration call is a no-op.
         assert!(!migrate_code_db_namespace_isolation(&conn).expect("idempotent"));
+        let has_ns_sym_idx: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'index' AND name = 'idx_scip_sym_ns_symbol')",
+                [],
+                |r| r.get(0),
+            )
+            .expect("check idx_scip_sym_ns_symbol");
+        assert!(has_ns_sym_idx, "idx_scip_sym_ns_symbol must exist after code DB init/migration");
 
         // Legacy `scip_meta(id = 1)` row is migrated to `namespace = ''` matching legacy `scip_symbols`.
         let (ver, sha, ts): (String, String, String) = conn

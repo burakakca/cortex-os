@@ -483,7 +483,7 @@ fn project_marker_kind_indexer_binary_and_install_hints_roundtrip() {
         (
             ProjectMarkerKind::Python,
             "scip-python",
-            "pipx install scip-python",
+            "npm install -g @sourcegraph/scip-python",
         ),
         (
             ProjectMarkerKind::Go,
@@ -589,6 +589,7 @@ fn attach_missing_indexer_hint_fires_only_for_default_exit_127() {
                 stderr: format!("/bin/sh: {}: command not found", expected.indexer_binary()),
                 node_options: String::new(),
                 scip_output_path: dirs.scip_output_path.clone(),
+                timed_out: false,
             },
             &params,
         );
@@ -612,6 +613,7 @@ fn attach_missing_indexer_hint_fires_only_for_default_exit_127() {
                 stderr: "error: module not found".to_string(),
                 node_options: String::new(),
                 scip_output_path: dirs.scip_output_path.clone(),
+                timed_out: false,
             },
             &params,
         );
@@ -628,6 +630,7 @@ fn attach_missing_indexer_hint_fires_only_for_default_exit_127() {
                 stderr: "/bin/sh: custom-missing-tool: command not found".to_string(),
                 node_options: String::new(),
                 scip_output_path: dirs.scip_output_path.clone(),
+                timed_out: false,
             },
             &custom_params,
         );
@@ -770,7 +773,7 @@ fn repo_on_disk_linux_sandbox_script_matches_embedded_constant() {
         .expect("read scripts/cortex-scip-linux-sandbox.sh");
     assert_eq!(
         on_disk, EMBEDDED_LINUX_SANDBOX_SCRIPT,
-        "scripts/cortex-scip-linux-sandbox.sh drifted from EMBEDDED_LINUX_SANDBOX_SCRIPT (apply Patch 3 in target/plan/tier1-operator-patches.md)"
+        "scripts/cortex-scip-linux-sandbox.sh drifted from EMBEDDED_LINUX_SANDBOX_SCRIPT"
     );
 }
 
@@ -784,7 +787,7 @@ fn repo_on_disk_macos_seatbelt_profile_matches_embedded_constant() {
         .expect("read profiles/scip-macos-seatbelt.sb");
     assert_eq!(
         on_disk, EMBEDDED_MACOS_SEATBELT_PROFILE,
-        "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE (apply Patch 2 in target/plan/tier1-operator-patches.md)"
+        "profiles/scip-macos-seatbelt.sb drifted from EMBEDDED_MACOS_SEATBELT_PROFILE"
     );
 }
 
@@ -969,4 +972,382 @@ fn copy_vendor_dir_nofollow_preserves_internal_symlinks_and_blocks_all_escapes()
     assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
 
     let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn sanitize_and_build_macos_sandbox_path_strips_mise_shims_and_verifies_fallbacks() {
+    let root = temp_test_dir("macos-path-mise");
+    let ws = root.join("ws");
+    let wt = root.join("wt");
+    let fake_home = root.join("home");
+    let custom_cargo = root.join("custom-cargo");
+    let outside = root.join("outside");
+    let real_mise_shims = fake_home.join(".local/share/mise/shims");
+    let symlink_to_shims = root.join("shims-alias");
+    let mise_node_ver_bin = fake_home.join(".local/share/mise/installs/node/26.13.1/bin");
+    let mise_node_latest = fake_home.join(".local/share/mise/installs/node/latest");
+    let mise_py_latest = fake_home.join(".local/share/mise/installs/python/latest");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&wt).unwrap();
+    fs::create_dir_all(&real_mise_shims).unwrap();
+    fs::create_dir_all(fake_home.join(".cargo/bin")).unwrap();
+    fs::create_dir_all(fake_home.join(".local/bin")).unwrap();
+    fs::create_dir_all(fake_home.join("Library/pnpm")).unwrap();
+    fs::create_dir_all(fake_home.join(".npm-global/bin")).unwrap();
+    fs::create_dir_all(fake_home.join(".volta/bin")).unwrap();
+    fs::create_dir_all(custom_cargo.join("bin")).unwrap();
+    fs::create_dir_all(&mise_node_ver_bin).unwrap();
+    fs::create_dir_all(outside.join("bin")).unwrap();
+    fs::create_dir_all(fake_home.join(".local/share/mise/installs/python")).unwrap();
+    symlink(&real_mise_shims, &symlink_to_shims).unwrap();
+    symlink(PathBuf::from("26.13.1"), &mise_node_latest).unwrap();
+    // Poisoned `python/latest` symlink escaping outside `mise/installs` MUST be rejected!
+    symlink(&outside, &mise_py_latest).unwrap();
+    // Symlinked `~/go/bin` pointing into workspace MUST be rejected!
+    fs::create_dir_all(fake_home.join("go")).unwrap();
+    symlink(&ws, fake_home.join("go/bin")).unwrap();
+
+    let canon_ws = fs::canonicalize(&ws).unwrap();
+    let canon_wt = fs::canonicalize(&wt).unwrap();
+    let canon_home = fs::canonicalize(&fake_home).unwrap();
+    let canon_cargo = fs::canonicalize(&custom_cargo).unwrap();
+    let canon_node_bin = fs::canonicalize(&mise_node_ver_bin).unwrap();
+
+    let raw_with_shims = [
+        real_mise_shims.to_string_lossy().into_owned(),
+        format!("{}/", real_mise_shims.display()),
+        format!("{}/.local/share/Mise/Shims", canon_home.display()),
+        symlink_to_shims.to_string_lossy().into_owned(),
+        canon_node_bin.to_string_lossy().into_owned(),
+        "/usr/bin".to_string(),
+    ]
+    .join(":");
+    let sanitized = exec::sanitize_macos_sandbox_path(&raw_with_shims, &canon_ws, &canon_wt);
+    assert_eq!(sanitized, format!("{}:/usr/bin", canon_node_bin.display()));
+
+    // `launchd`-minimal PATH gets verified fallbacks + safe `mise/installs/node/latest/bin`,
+    // never poisoned `python/latest` or symlinked `go/bin -> ws`.
+    let built = exec::build_macos_sandbox_path(
+        "/usr/bin:/bin",
+        &canon_home,
+        &canon_cargo,
+        &canon_ws,
+        &canon_wt,
+    );
+    let parts: Vec<&str> = built.split(':').collect();
+    let canon_cargo_bin = canon_cargo.join("bin").to_string_lossy().into_owned();
+    let home_cargo_bin = canon_home.join(".cargo/bin").to_string_lossy().into_owned();
+    let home_local_bin = canon_home.join(".local/bin").to_string_lossy().into_owned();
+    let home_pnpm_bin = canon_home.join("Library/pnpm").to_string_lossy().into_owned();
+    let home_npm_global_bin = canon_home.join(".npm-global/bin").to_string_lossy().into_owned();
+    let home_volta_bin = canon_home.join(".volta/bin").to_string_lossy().into_owned();
+    let canon_node_str = canon_node_bin.to_string_lossy().into_owned();
+    let outside_bin_str = fs::canonicalize(outside.join("bin"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    assert!(parts.contains(&"/usr/bin"));
+    assert!(parts.contains(&canon_cargo_bin.as_str()));
+    assert!(parts.contains(&home_cargo_bin.as_str()));
+    assert!(parts.contains(&home_local_bin.as_str()));
+    assert!(parts.contains(&home_pnpm_bin.as_str()));
+    assert!(parts.contains(&home_npm_global_bin.as_str()));
+    assert!(parts.contains(&home_volta_bin.as_str()));
+    assert!(parts.contains(&canon_node_str.as_str()));
+    assert!(!parts.contains(&outside_bin_str.as_str()));
+    assert!(!parts.iter().any(|p| p.contains(canon_ws.to_string_lossy().as_ref())));
+    assert!(!parts.iter().any(|p| p.to_ascii_lowercase().ends_with("mise/shims")));
+
+    // Symlinked `Library/pnpm`, `.npm-global/bin`, and `.volta/bin` pointing into workspace MUST be rejected!
+    let poison_home = root.join("poison-home");
+    fs::create_dir_all(poison_home.join("Library")).unwrap();
+    fs::create_dir_all(poison_home.join(".npm-global")).unwrap();
+    fs::create_dir_all(poison_home.join(".volta")).unwrap();
+    symlink(&ws, poison_home.join("Library/pnpm")).unwrap();
+    symlink(&ws, poison_home.join(".npm-global/bin")).unwrap();
+    symlink(&ws, poison_home.join(".volta/bin")).unwrap();
+    let canon_poison_home = fs::canonicalize(&poison_home).unwrap();
+    let poison_built = exec::build_macos_sandbox_path(
+        "/usr/bin:/bin",
+        &canon_poison_home,
+        &canon_cargo,
+        &canon_ws,
+        &canon_wt,
+    );
+    let poison_parts: Vec<&str> = poison_built.split(':').collect();
+    let poison_pnpm = canon_poison_home.join("Library/pnpm").to_string_lossy().into_owned();
+    let poison_npm = canon_poison_home.join(".npm-global/bin").to_string_lossy().into_owned();
+    let poison_volta = canon_poison_home.join(".volta/bin").to_string_lossy().into_owned();
+    assert!(!poison_parts.contains(&poison_pnpm.as_str()));
+    assert!(!poison_parts.contains(&poison_npm.as_str()));
+    assert!(!poison_parts.contains(&poison_volta.as_str()));
+    assert!(!poison_parts.iter().any(|p| p.contains(canon_ws.to_string_lossy().as_ref())));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn attach_missing_indexer_hint_handles_rustup_exit_1_without_false_positives() {
+    let root = temp_test_dir("rustup-exit1-hint");
+    let fake_home = root.join("home");
+    let cortex_home = fake_home.join(".cortex");
+    let ws = root.join("rust-ws");
+    fs::create_dir_all(&ws).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    let dirs = CanonicalScipDirs::prepare(&ws, &cortex_home, &fake_home).unwrap();
+    let params = SandboxExecParams {
+        dirs: dirs.clone(),
+        seatbelt_profile_path: root.join("sb.sb"),
+        linux_sandbox_script_path: root.join("lx.sh"),
+        custom_cmd: None,
+        offline: true,
+        ci_ephemeral: false,
+        ci_env_is_true: false,
+        timeout: Duration::from_secs(5),
+    };
+
+    let rustup_err = exec::attach_missing_indexer_hint(
+        SandboxExecOutcome {
+            exit_code: 1,
+            canonical_error: None,
+            stdout: String::new(),
+            stderr: "error: Unknown binary 'rust-analyzer' in official toolchain '1.100.0-aarch64-apple-darwin'.".to_string(),
+            node_options: String::new(),
+            scip_output_path: dirs.scip_output_path.clone(),
+            timed_out: false,
+        },
+        &params,
+    );
+    assert!(
+        rustup_err
+            .stderr
+            .ends_with("\nHint: install rust-analyzer via: rustup component add rust-analyzer"),
+        "stderr={}",
+        rustup_err.stderr
+    );
+
+    // Calling again does not duplicate existing Hint.
+    let dedup = exec::attach_missing_indexer_hint(rustup_err.clone(), &params);
+    assert_eq!(dedup.stderr, rustup_err.stderr);
+
+    // Custom command exit 1 with rustup text must not attach default hint.
+    let mut custom_params = params.clone();
+    custom_params.custom_cmd = Some("custom-cmd".to_string());
+    let custom_out = exec::attach_missing_indexer_hint(
+        SandboxExecOutcome {
+            exit_code: 1,
+            canonical_error: None,
+            stdout: String::new(),
+            stderr: "error: Unknown binary 'rust-analyzer'".to_string(),
+            node_options: String::new(),
+            scip_output_path: dirs.scip_output_path.clone(),
+            timed_out: false,
+        },
+        &custom_params,
+    );
+    assert!(!custom_out.stderr.contains("Hint: install "));
+
+    dirs.cleanup_ephemeral_tmp();
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn worktree_preserves_mtime_on_unchanged_files_and_keeps_src_target_module() {
+    let root = temp_test_dir("worktree-mtime-target");
+    let ws = root.join("ws");
+    let wt = root.join("wt");
+    fs::create_dir_all(ws.join("src/target")).unwrap();
+    fs::create_dir_all(ws.join("target/debug")).unwrap();
+    fs::create_dir_all(ws.join("crates/sub/target/debug")).unwrap();
+    fs::create_dir_all(ws.join("misc/target")).unwrap();
+    fs::write(ws.join("Cargo.toml"), "[workspace]\nmembers = [\"crates/sub\"]\n").unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub mod target;\n").unwrap();
+    fs::write(ws.join("src/target/mod.rs"), "pub fn keep() {}\n").unwrap();
+    fs::write(ws.join("target/debug/artifact"), "root-build-artifact").unwrap();
+    fs::write(ws.join("crates/sub/Cargo.toml"), "[package]\nname = \"sub\"\n").unwrap();
+    fs::write(ws.join("crates/sub/target/debug/sub_art"), "sub-artifact").unwrap();
+    fs::write(ws.join("misc/target/CACHEDIR.TAG"), "Signature: 8a477f597d28d172789f06886806bc55\n").unwrap();
+    fs::write(ws.join("misc/target/cached"), "cached-artifact").unwrap();
+
+    stage_shadow_worktree(&ws, &wt).expect("first stage");
+    assert!(wt.join("src/target/mod.rs").is_file(), "nested src/target/ Rust module must be staged");
+    assert!(!wt.join("target").exists(), "root target/ build dir must be excluded");
+    assert!(!wt.join("crates/sub/target").exists(), "sub-crate target/ must be excluded");
+    assert!(!wt.join("misc/target").exists(), "CACHEDIR.TAG target/ must be excluded");
+
+    let lib_dst = wt.join("src/lib.rs");
+    let mod_dst = wt.join("src/target/mod.rs");
+    let mtime_lib_before = fs::metadata(&lib_dst).unwrap().modified().unwrap();
+    let mtime_mod_before = fs::metadata(&mod_dst).unwrap().modified().unwrap();
+
+    // Sleep briefly and change `src/target/mod.rs` with identical byte length while leaving `src/lib.rs` untouched.
+    thread::sleep(Duration::from_millis(50));
+    fs::write(ws.join("src/target/mod.rs"), "pub fn edit() {}\n").unwrap();
+    stage_shadow_worktree(&ws, &wt).expect("second stage");
+
+    let mtime_lib_after = fs::metadata(&lib_dst).unwrap().modified().unwrap();
+    assert_eq!(mtime_lib_before, mtime_lib_after, "unchanged file mtime must be preserved");
+    assert_eq!(fs::read_to_string(&mod_dst).unwrap(), "pub fn edit() {}\n");
+    assert!(fs::metadata(&mod_dst).unwrap().modified().unwrap() >= mtime_mod_before);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn scip_timeout_and_shutdown_cancellation_set_distinct_flags_and_unblock_coordinator() {
+    use std::process::{Command, Stdio};
+    use std::sync::atomic::AtomicBool;
+
+    // 1. Real timeout sets `timed_out = true`, exit 77, and actionable `--timeout` hint.
+    let mut timeout_cmd = Command::new("/bin/sh");
+    timeout_cmd
+        .args(["-c", "sleep 8"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let timed = process::run_command_with_timeout(
+        timeout_cmd,
+        Duration::from_millis(200),
+        "--max-old-space-size=4096".to_string(),
+        PathBuf::from("/tmp/index.scip"),
+        true,
+        None,
+    );
+    assert!(timed.timed_out);
+    assert_eq!(timed.exit_code, CanonicalExitCode::SandboxUnavailable.code());
+    assert!(timed.stderr.contains("timed out"));
+    assert!(timed.stderr.contains("--timeout"));
+    assert!(timed.stderr.contains("SCIP_TARGET_DIR"));
+
+    // 2. Shutdown flag cancels child promptly with `timed_out = false`.
+    let shutdown = Arc::new(AtomicBool::new(false));
+    let sh_trigger = Arc::clone(&shutdown);
+    let trigger_handle = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(120));
+        sh_trigger.store(true, Ordering::Release);
+    });
+    let mut cancel_cmd = Command::new("/bin/sh");
+    cancel_cmd
+        .args(["-c", "sleep 10"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let started = std::time::Instant::now();
+    let cancelled = process::run_command_with_timeout(
+        cancel_cmd,
+        Duration::from_secs(10),
+        "--max-old-space-size=4096".to_string(),
+        PathBuf::from("/tmp/index.scip"),
+        true,
+        Some(shutdown.as_ref()),
+    );
+    trigger_handle.join().unwrap();
+    assert!(!cancelled.timed_out);
+    assert!(cancelled.stderr.contains("daemon shutdown"), "stderr={}", cancelled.stderr);
+    assert!(started.elapsed() < Duration::from_secs(2));
+
+    // 3. Coordinator follower unblocks on shutdown_flag, and leader panic never wedges `in_flight`.
+    let coord = Arc::new(WorkspaceScipCoordinator::<usize>::new(Duration::from_secs(10)));
+    let ws = PathBuf::from("/tmp/cx3-coord-shutdown-ws");
+    let coord_shutdown = Arc::new(AtomicBool::new(false));
+    let leader_entered = Arc::new(AtomicBool::new(false));
+    let c_leader = Arc::clone(&coord);
+    let ws_leader = ws.clone();
+    let entered_flag = Arc::clone(&leader_entered);
+    let leader_h = thread::spawn(move || {
+        let _ = c_leader.execute_or_coalesce_with_shutdown(
+            &ws_leader,
+            true,
+            None,
+            |_| true,
+            || {
+                entered_flag.store(true, Ordering::Release);
+                thread::sleep(Duration::from_millis(250));
+                Ok(1)
+            },
+        );
+    });
+    while !leader_entered.load(Ordering::Acquire) {
+        thread::sleep(Duration::from_millis(5));
+    }
+    let sh_flip = Arc::clone(&coord_shutdown);
+    let flip_h = thread::spawn(move || {
+        thread::sleep(Duration::from_millis(40));
+        sh_flip.store(true, Ordering::Release);
+    });
+    let follower_res = coord.execute_or_coalesce_with_shutdown(
+        &ws,
+        false,
+        Some(coord_shutdown.as_ref()),
+        |_| true,
+        || Ok(2),
+    );
+    flip_h.join().unwrap();
+    leader_h.join().unwrap();
+    assert!(
+        follower_res
+            .as_ref()
+            .is_err_and(|e| e.contains("daemon shutting down")),
+        "expected shutdown abort, got {follower_res:?}"
+    );
+
+    // Leader panic must clear `in_flight` via RAII guard so subsequent calls succeed.
+    let ws_panic = PathBuf::from("/tmp/cx3-coord-panic-ws");
+    let c_panic = Arc::clone(&coord);
+    let ws_p = ws_panic.clone();
+    let panic_h = thread::spawn(move || {
+        let _ = c_panic.execute_or_coalesce(&ws_p, true, |_| true, || -> Result<usize, String> {
+            panic!("simulated leader panic");
+        });
+    });
+    assert!(panic_h.join().is_err());
+    let (after_panic, res) = coord
+        .execute_or_coalesce(&ws_panic, true, |_| true, || Ok(42))
+        .expect("coordinator must recover after leader panic");
+    assert_eq!(after_panic, 42);
+    assert_eq!(res, FlightResolution::ExecutedLeader);
+}
+
+#[test]
+fn pipeline_fails_closed_when_default_indexer_omits_index_scip_but_allows_custom_cmd_probe() {
+    let wt = PathBuf::from("/tmp/cx3-wt");
+    let tgt = PathBuf::from("/tmp/cx3-target");
+
+    // Default indexer (`custom_cmd = None` or whitespace-only) exiting 0 without `index.scip` MUST fail closed.
+    for empty_cmd in [None, Some(""), Some("   ")] {
+        let failed = pipeline::missing_scip_output_failure(
+            empty_cmd,
+            2,
+            4096,
+            "--max-old-space-size=8192",
+            &wt,
+            &tgt,
+        )
+        .expect("default indexer missing index.scip must fail closed");
+        assert_eq!(failed.status, "sandbox_failed");
+        assert_eq!(failed.exit_code, 1);
+        assert!(!failed.timed_out);
+        assert_eq!(failed.ingested_symbols, 0);
+        assert_eq!(failed.ingested_relations, 0);
+        assert_eq!(failed.evicted_cache_entries, 2);
+        assert_eq!(failed.cache_bytes_after, 4096);
+        assert_eq!(
+            failed.message,
+            "SCIP indexer exited 0 without producing index.scip"
+        );
+    }
+
+    // Explicit `custom_cmd` probes without `index.scip` remain allowed (`None` -> caller returns `ok`, `symbols = 0`).
+    let probe = pipeline::missing_scip_output_failure(
+        Some("echo SEATBELT_OK"),
+        0,
+        1024,
+        "--max-old-space-size=8192",
+        &wt,
+        &tgt,
+    );
+    assert!(
+        probe.is_none(),
+        "custom_cmd probe without index.scip must remain ok"
+    );
 }

@@ -3,12 +3,12 @@
 
 #![forbid(unsafe_code)]
 
-use super::assets::{read_nofollow_bytes_exact_cap, remove_tree_nofollow};
+use super::assets::{is_regular_file_nofollow, read_nofollow_bytes_exact_cap, remove_tree_nofollow};
 use super::dirs::{MAX_LOCKFILE_BYTES, compute_workspace_lockfile_digest};
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::fs::{self, OpenOptions};
-use std::io::{self, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 #[cfg(target_os = "macos")]
@@ -158,6 +158,14 @@ fn is_relative_symlink_lexically_within_root(
     true
 }
 
+fn is_build_target_dir(src_dir: &Path, entry_path: &Path, is_root: bool) -> bool {
+    is_root
+        || is_regular_file_nofollow(&entry_path.join("CACHEDIR.TAG"))
+        || ["Cargo.toml", "pom.xml", "build.sbt", "build.gradle", "build.gradle.kts"]
+            .iter()
+            .any(|m| is_regular_file_nofollow(&src_dir.join(m)))
+}
+
 pub(crate) fn sync_dir_nofollow(
     src_dir: &Path,
     dst_dir: &Path,
@@ -180,7 +188,6 @@ pub(crate) fn sync_dir_nofollow(
 
         // Case-insensitive filtering protects macOS APFS / case-insensitive volumes (`M13-APFS`).
         if is_excluded_secret_or_governance_name(&name_lower)
-            || name_lower == "target"
             || (is_root && name_lower.starts_with(".env"))
         {
             continue;
@@ -190,7 +197,11 @@ pub(crate) fn sync_dir_nofollow(
         let Ok(meta) = fs::symlink_metadata(&src_path) else {
             continue;
         };
-        if meta.file_type().is_symlink() {
+        if meta.file_type().is_symlink()
+            || (name_lower == "target"
+                && meta.is_dir()
+                && is_build_target_dir(src_dir, &src_path, is_root))
+        {
             continue;
         }
 
@@ -437,26 +448,48 @@ fn scrub_escaping_symlinks_pass(dir: &Path, canon_worktree_root: &Path) -> io::R
     Ok(removed)
 }
 
+fn files_byte_equal(a: &mut fs::File, b: &mut fs::File) -> io::Result<bool> {
+    let (mut ba, mut bb) = ([0u8; 8192], [0u8; 8192]);
+    loop {
+        let na = a.read(&mut ba)?;
+        if na == 0 {
+            return Ok(b.read(&mut bb[..1])? == 0);
+        }
+        let mut off = 0;
+        while off < na {
+            let nb = b.read(&mut bb[off..na])?;
+            if nb == 0 { return Ok(false); }
+            off += nb;
+        }
+        if ba[..na] != bb[..na] { return Ok(false); }
+    }
+}
+
 fn copy_regular_file_nofollow(src: &Path, dst: &Path, src_mode: u32) -> io::Result<()> {
     let mut r_opts = OpenOptions::new();
-    r_opts
-        .read(true)
-        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    r_opts.read(true).custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     let mut reader = r_opts.open(src)?;
     let r_meta = reader.metadata()?;
     if !r_meta.file_type().is_file() {
         return Ok(());
     }
-
     let mode = if (src_mode & 0o111) != 0 { 0o700 } else { 0o600 };
+    if let Ok(mut existing) = r_opts.open(dst)
+        && let Ok(d_meta) = existing.metadata()
+        && d_meta.file_type().is_file()
+        && d_meta.len() == r_meta.len()
+        && files_byte_equal(&mut reader, &mut existing).unwrap_or(false)
+    {
+        if (d_meta.permissions().mode() & 0o777) != mode {
+            let _ = existing.set_permissions(fs::Permissions::from_mode(mode));
+        }
+        return Ok(());
+    }
+    reader.seek(io::SeekFrom::Start(0))?;
     let mut w_opts = OpenOptions::new();
-    w_opts
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .mode(mode)
-        .custom_flags(libc::O_NOFOLLOW);
+    w_opts.write(true).create(true).truncate(true).mode(mode).custom_flags(libc::O_NOFOLLOW);
     let mut writer = w_opts.open(dst)?;
     io::copy(&mut reader, &mut writer)?;
+    let _ = writer.set_permissions(fs::Permissions::from_mode(mode));
     Ok(())
 }

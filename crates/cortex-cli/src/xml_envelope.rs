@@ -556,10 +556,14 @@ pub fn render_cortex_context_xml_with_report(
             0
         };
         let symbols_ceiling = max_body_bytes.saturating_sub(reminder_reserve);
+        const MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES: usize = 200;
         let mut section = String::from("<code_symbols>\n");
         let mut added_any = false;
         for sym in &data.code_symbols {
-            let summary = sym.doc_summary.as_deref().unwrap_or("");
+            let truncated = sym.doc_summary.as_deref().map(|raw| {
+                cortex_core::truncate_doc_summary_utf8(raw, MAX_CODE_SYMBOL_DOC_SUMMARY_BYTES)
+            });
+            let summary = truncated.as_deref().unwrap_or("");
             let entry = format!(
                 "  <symbol file_path=\"{}\" symbol=\"{}\" kind=\"{}\" display_name=\"{}\">{}</symbol>\n",
                 escape_xml(&sym.file_path),
@@ -1073,6 +1077,59 @@ mod tests {
         assert!(
             !rev_xml.contains("ci-ch...") && !rev_xml.contains("ci-check-p..."),
             "DF-03: revoked decision snippet must snap to clean word boundary: {rev_xml}"
+        );
+    }
+
+    #[test]
+    fn code_symbols_doc_summary_truncation_prevents_zero_symbol_starvation() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let verbose_rustdoc = format!(
+            "Executes hardened macOS Seatbelt SCIP sandbox with strict environment isolation and Turkish UTF-8 çğıİöşü safety. {}",
+            "Detailed architectural commentary explaining every sandbox parameter and capability boundary. ".repeat(25)
+        );
+        assert!(verbose_rustdoc.len() > 2000);
+
+        let data = RecallEnvelopeData {
+            active_nodes: vec![RecallNodeItem {
+                uid: "ACT-SCIP-01".to_string(),
+                node_type: "DECISION".to_string(),
+                title: "SCIP Egress Governance".to_string(),
+                body: "Keep code symbols visible under governed shareable ceiling.".to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "shareable".to_string(),
+            }],
+            code_symbols: vec![
+                CodeSymbolItem {
+                    file_path: "crates/cortex-cli/src/scip_runner/exec.rs".to_string(),
+                    symbol: "rust-analyzer cargo cortex-cli 3.11.2 scip_runner/exec/execute_macos_seatbelt_scip().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "execute_macos_seatbelt_scip".to_string(),
+                    doc_summary: Some(verbose_rustdoc.clone()),
+                },
+                CodeSymbolItem {
+                    file_path: "crates/cortex-core/src/scip_prune.rs".to_string(),
+                    symbol: "rust-analyzer cargo cortex-core 3.11.2 scip_prune/effective_repo_scip_ceiling().".to_string(),
+                    kind: "Function".to_string(),
+                    display_name: "effective_repo_scip_ceiling".to_string(),
+                    doc_summary: Some(verbose_rustdoc),
+                },
+            ],
+            ..RecallEnvelopeData::default()
+        };
+
+        let rep = render_cortex_context_xml_with_report(&nonce, &data, 450)
+            .expect("render with verbose rustdoc");
+        assert!(
+            !rep.rendered_symbols.is_empty(),
+            "verbose Rustdoc must be truncated <= 200 B so <code_symbols> never starves to 0"
+        );
+        assert!(rep.xml.contains("<code_symbols>"));
+        assert!(rep.xml.contains("execute_macos_seatbelt_scip"));
+        assert!(rep.xml.contains("..."));
+        assert!(
+            !rep.xml.contains("boundary. Detailed architectural commentary explaining every sandbox parameter and capability boundary. Detailed"),
+            "rendered <symbol> body must stay bounded <= 200 B"
         );
     }
 }

@@ -147,7 +147,11 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "## 4. Loop-Free `Stop` Gate Remediation\n",
     "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
     "- If the `Stop` hook reports ONLY `[POLICY_TAMPER_DETECTED]` on uncommitted Tier-1/managed files or `*.cortex-merge` sidecars, do **NOT** touch those files — ask the human operator to commit `/dev/tty` patches or review and `rm` any `*.cortex-merge` sidecars.\n",
-    "- Fix code structure directly (e.g., parameterized SQL, restored auth guard); never insert inline suppression comments.\n"
+    "- Fix code structure directly (e.g., parameterized SQL, restored auth guard); never insert inline suppression comments.\n\n",
+    "## 5. SCIP Egress Sensitivity & Subagent Boundaries\n",
+    "- **Fail-Closed `local_only` Default:** Indexed SCIP symbols default to `local_only` and remain hidden under `cloud_llm` harnesses unless a human operator explicitly opts the repository in via Tier-1 `_genesis/constitution.yaml` (`scip_sensitivity: shareable | public`, sealed by `policy.lock.json` when present and unconditionally overridden to `local_only` whenever `policy.lock.json` locks `egress_mode: strictly_local`).\n",
+    "- **Secret Clamping & Instant Revocation:** Sensitive paths (`.env*`, `.git/**`, credentials, private keys, and governance/harness directories) are always clamped to `local_only` at ingest; reverting `_genesis/constitution.yaml` to `local_only` immediately suppresses `cloud_llm` SCIP reads without waiting for re-indexing.\n",
+    "- **Non-Escalatable Limits:** CLI `--sensitivity` is strictly tightening-only (never relaxes above the human repository ceiling); agents and subagents can never escalate SCIP visibility above the repository ceiling or exceed the `180s` SCIP sandbox timeout cap.\n"
 );
 
 pub const SKILL_CORTEX_ADR_MD: &str = concat!(
@@ -190,7 +194,7 @@ pub const SKILL_CORTEX_ADR_MD: &str = concat!(
 pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "---\n",
     "name: cortex-diagnostics\n",
-    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, offline cortex serve UDS socket fallback, CORTEX_EMBEDDER modes, cortex service background activation, cortex upgrade --restart-service template drift, cortex policy lockfile checks, and cortex doctor DOC-01..DOC-13 checks.\n",
+    "description: Troubleshooting CORTEX-OS agent setups including exit status 127, EXIT 76 BUILD_HASH_MISMATCH, offline cortex serve UDS socket fallback, CORTEX_EMBEDDER modes, SCIP indexing/timeouts/egress visibility, cortex service activation, cortex upgrade --restart-service drift, policy lockfiles, and cortex doctor DOC-01..DOC-13 checks.\n",
     "---\n\n",
     "# CORTEX-OS Diagnostics & Environment Troubleshooting\n\n",
     "## 1. Fixing `exit status 127` (`cortex: command not found`) & `PATH` Shadowing (`DOC-11`)\n",
@@ -200,9 +204,10 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "  install -m 0755 ./target/release/cortex ~/.local/bin/cortex\n",
     "  cortex bootstrap --target all --pin-bin ~/.local/bin/cortex\n",
     "  ```\n\n",
-    "## 2. Offline `cortex serve` UDS Socket, Background Service & `CORTEX_EMBEDDER`\n",
+    "## 2. Offline `cortex serve` UDS Socket, `BUILD_HASH_MISMATCH` (`EXIT 76`), Service & `CORTEX_EMBEDDER`\n",
     "- When `[CORTEX-OS: daemon offline — stateless Git snapshot active]` appears, hooks are serving read-only `_genesis/constitution.yaml` and stamped `docs/adr/*.md` without SQLite.\n",
     "- Ask the user to start the local daemon (`cortex serve`), install the persistent OS background service (`cortex service install` for macOS `launchd` or Linux `systemd --user`; check with `cortex service status`), or inspect health via `cortex status` and `cortex doctor`.\n",
+    "- **`EXIT 76` (`BUILD_HASH_MISMATCH`):** After upgrading or rebuilding `cortex`, the running daemon and any long-lived IDE MCP bridge (`cortex mcp-stdio`) may hold stale binary digests. Run `cortex service restart` AND reload the IDE/editor MCP server so client and daemon digests match; isolate development builds with `--cortex-home <DIR>` and `--socket <PATH>`.\n",
     "- Set `CORTEX_EMBEDDER=auto|neural|deterministic` (`--embedder` overrides env on `cortex eval`) to control the local embedding backend; `cortex status` and `cortex doctor` (`DOC-05`) report `embedder_mode`, `effective_model_id`, and `passive U-Gate disabled (non-neural)` whenever a non-neural embedder is active.\n\n",
     "## 3. Template Drift & Non-Destructive Upgrades (`DOC-10`)\n",
     "- When `cortex doctor` (`DOC-10`) reports managed template drift or version skew, ask the user to preview and apply non-destructive updates in their own terminal (use `--restart-service` to stop and restart an installed OS daemon service cleanly around the upgrade):\n",
@@ -217,12 +222,17 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "## 5. Policy Lockfile, Custom Path Tiers & Required Axioms Integrity (`DOC-13`)\n",
     "- `DOC-13` verifies `policy.lock.json` (`schema_version = \"1.1\" | \"1.2\"`) `BLAKE3` digests across `_genesis/constitution.yaml`, `.cortex/rules/**`, `_genesis/maintainers.toml`, and `.cortex-pack/*.pack`, along with locked `required_axiom_ids`, `rule_severities`, `egress_mode` floors, `parent_controls_floor`, and v1.2 custom repo path tiers (`protected_paths_tier1`, `protected_paths_tier2a`, `relaxed_default_tier2a_paths`, `ci_block_custom_tier2a`).\n",
     "- Legacy `1.0` lockfiles migrate non-destructively via `cortex upgrade`; intentional governance edits or custom path policies must be managed strictly in human `/dev/tty` via `cortex policy show|verify|reseal|protect|relax-default|ci-block-tier2a|sign` (or `cortex init --write-policy-lock`).\n\n",
-    "## 6. Canonical `cortex doctor` (`DOC-01..DOC-13`) Exit Codes\n",
+    "## 6. SCIP Indexing, `DOC-05` & `cloud_llm` Egress Visibility\n",
+    "- **`DOC-05` Sanitized Host Indexer & `rustup` Proxy Probe:** `DOC-05` resolves project indexers across workspace-sanitized `PATH` (stripping relative/`..`, workspace-contained directories, and `mise/shims`) and probes `rust-analyzer` `rustup` proxies read-only via `rustup which --toolchain <resolved> rust-analyzer` (zero surprise downloads, advisory `EXIT 0`). If reported `absent`, run `rustup component add rust-analyzer` (or install the ecosystem indexer shown by `DOC-05`).\n",
+    "- **macOS Seatbelt Isolation & Cold-Build Timeouts (`--timeout`):** macOS SCIP indexing sets `CARGO_NET_OFFLINE=true` unconditionally under `(deny network*)`, strips `mise/shims`, appends verified ecosystem `PATH` fallbacks, and isolates ephemeral `XDG_{CONFIG,CACHE,STATE}_HOME` inside `$SCIP_TMP_DIR`. Cold builds exceeding the `180s` default exit `77` (`timed_out: true`) while preserving the warm `SCIP_TARGET_DIR` cache — retry in `/dev/tty` with `cortex scip index --timeout 600` (humans: `1..=1800s`; subagents capped `<= 180s`). Use `--cortex-home <DIR>` to isolate dev DBs, caches, models, and default socket.\n",
+    "- **Zero SCIP Symbols in `cloud_llm` Harnesses:** SCIP symbols default fail-closed to `local_only` and stay hidden in `cloud_llm` MCP sessions (`recall_context`, `cortex_socratic_explain`, `cortex_steelman_challenge`) until a human operator sets `scip_sensitivity: shareable` (or `public`) in Tier-1 `_genesis/constitution.yaml` in `/dev/tty` (unless `policy.lock.json` locks `egress_mode: strictly_local`) and re-indexes with `cortex scip index`. CLI `--sensitivity` is strictly tightening-only (e.g., `--sensitivity local-only` for a single run).\n\n",
+    "## 7. Canonical `cortex doctor` (`DOC-01..DOC-13`) & SCIP Exit Codes\n",
     "- `64`: Shallow clone (`.git/shallow` -> `git fetch --unshallow`) or invalid configuration (including invalid `CORTEX_EMBEDDER`).\n",
     "- `71`: Nested macOS XNU Seatbelt detected; run SCIP via `cortex serve`.\n",
     "- `74`: `toolchains.lock.json` `SHA-256` mismatch (`DOC-05`).\n",
-    "- `77`: Linux `bwrap` / `OverlayFS` sandbox prerequisite missing (`DOC-03`).\n",
-    "- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, `DOC-09` third-party MCP tool-poisoning / pin mismatch, `DOC-12` tampered grant MAC / permissions, or `DOC-13` `policy.lock.json` v1.1/v1.2 drift / missing required axiom.\n"
+    "- `76`: `CORTEX_ERR_IPC_PROTOCOL` / `BUILD_HASH_MISMATCH` — restart daemon (`cortex service restart`) and reload IDE `cortex mcp-stdio` (`--json` on `status`/`recall`/`scip` emits structured error JSON).\n",
+    "- `77`: Linux `bwrap` / `OverlayFS` sandbox prerequisite missing (`DOC-03`), or SCIP indexer timed out (`timed_out: true` -> retry with `--timeout <SECS>`).\n",
+    "- `78`: `POLICY_TAMPER_DETECTED` — symlink, unsafe `0600`/`0700` permission, weakened sandbox profile, `DOC-09` third-party MCP tool-poisoning / pin mismatch, `DOC-12` tampered grant MAC / permissions, `DOC-13` `policy.lock.json` v1.1/v1.2 drift / missing required axiom, or unauthorized `--sensitivity` relaxation above repo ceiling.\n"
 );
 
 fn core_body(opts: &BootstrapOptions) -> &'static str {

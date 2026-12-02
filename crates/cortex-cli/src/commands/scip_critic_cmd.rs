@@ -3,11 +3,11 @@
 #![forbid(unsafe_code)]
 
 use super::common::{
-    check_not_shallow_repo, open_local_cli_engine_with_code_db, read_nofollow_utf8_bounded,
-    resolve_cortex_home_dir, resolve_home_dir_opt, resolve_workspace_namespace,
-    resolve_workspace_or_cwd,
+    check_not_shallow_repo, emit_cli_json_error, open_local_cli_engine_in_cortex_home,
+    open_local_cli_engine_with_code_db, read_nofollow_utf8_bounded, resolve_cortex_home_dir,
+    resolve_home_dir_opt, resolve_workspace_namespace, resolve_workspace_or_cwd,
 };
-use crate::cli::{CriticArgs, ScipArgs, ScipSubcommand};
+use crate::cli::{parse_scip_sensitivity_arg, CriticArgs, ScipArgs, ScipSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::ipc::{resolve_default_socket_path, ClientConnectOptions, IpcClient, RunScipRequest};
 use crate::rule_synth_gate::{validate_and_stage_rule_bundle, DualAgentRuleBundle};
@@ -15,22 +15,104 @@ use crate::runtime_init::build_tokio_runtime;
 use crate::scip_runner::{
     materialize_trusted_sandbox_assets, resolve_git_head_sha, run_full_scip_pipeline,
     verify_scip_regular_file_within_root, ScipPipelineContext, WorkspaceScipCoordinator,
-    DEFAULT_DEBOUNCE_WINDOW, DEFAULT_SCIP_TIMEOUT,
+    DEFAULT_DEBOUNCE_WINDOW, DEFAULT_SCIP_TIMEOUT, MAX_SCIP_TIMEOUT_SECS, MIN_SCIP_TIMEOUT_SECS,
 };
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ipc_auth::{
     ensure_ws_cap_token, resolve_cortex_git_token_path, validate_scip_relative_path,
 };
 use cortex_core::{
-    load_packs_from_dir_nofollow, CriticFinding, CriticPackError, SCIP_CACHE_HIGH_WATERMARK_BYTES,
-    SCIP_CACHE_TARGET_BYTES,
+    effective_repo_scip_ceiling, load_packs_from_dir_nofollow,
+    resolve_effective_scip_sensitivity, CriticFinding, CriticPackError, Sensitivity,
+    SCIP_CACHE_HIGH_WATERMARK_BYTES, SCIP_CACHE_TARGET_BYTES,
 };
 use serde_json::Value;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
+
+fn emit_scip_err(
+    json: bool,
+    code: CanonicalExitCode,
+    err_code: Option<&str>,
+    msg: &str,
+) -> ExitCode {
+    if json {
+        emit_cli_json_error(code, err_code, msg);
+    } else {
+        eprintln!("{msg}");
+    }
+    ExitCode::from(code)
+}
+
+pub(crate) fn validate_scip_timeout_secs(timeout_secs: Option<u64>) -> Result<Duration, String> {
+    match timeout_secs {
+        None => Ok(DEFAULT_SCIP_TIMEOUT),
+        Some(secs) if (MIN_SCIP_TIMEOUT_SECS..=MAX_SCIP_TIMEOUT_SECS).contains(&secs) => {
+            Ok(Duration::from_secs(secs))
+        }
+        Some(secs) => Err(format!(
+            "invalid --timeout {secs}: must be between {MIN_SCIP_TIMEOUT_SECS} and {MAX_SCIP_TIMEOUT_SECS} seconds"
+        )),
+    }
+}
+
+pub(crate) fn resolve_scip_socket_path(
+    explicit_socket: Option<PathBuf>,
+    explicit_cortex_home: Option<&Path>,
+) -> PathBuf {
+    explicit_socket
+        .or_else(|| explicit_cortex_home.map(|h| h.join("run/daemon.sock")))
+        .unwrap_or_else(resolve_default_socket_path)
+}
+
+pub(crate) fn resolve_local_scip_sensitivity(
+    canon_ws: &Path,
+    requested: Option<Sensitivity>,
+) -> Result<Sensitivity, (CanonicalExitCode, String)> {
+    if requested.is_some_and(|s| s != Sensitivity::LocalOnly)
+        && let Err(msg) =
+            crate::ipc::peer_process::ensure_human_non_subagent_process("cortex scip --sensitivity")
+    {
+        return Err((CanonicalExitCode::PolicyTamperDetected, msg));
+    }
+    let lock_opt = cortex_core::verify_policy_lock_nofollow(canon_ws).map_err(|msg| {
+        (
+            CanonicalExitCode::PolicyTamperDetected,
+            format!("POLICY_TAMPER_DETECTED: {msg}"),
+        )
+    })?;
+    let (constitution, _) =
+        cortex_core::Constitution::load_from_workspace(canon_ws).map_err(|e| {
+            (
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"),
+            )
+        })?;
+    if let Some(ref lock) = lock_opt {
+        let ax_errs = cortex_core::check_required_axioms(&lock.effective_controls, &constitution);
+        if !ax_errs.is_empty() {
+            return Err((
+                CanonicalExitCode::PolicyTamperDetected,
+                format!("POLICY_TAMPER_DETECTED: {}", ax_errs.join("; ")),
+            ));
+        }
+    }
+    let repo_ceiling = effective_repo_scip_ceiling(
+        Some(&constitution),
+        lock_opt
+            .as_ref()
+            .map(|l| l.effective_controls.egress_mode.as_str()),
+    );
+    resolve_effective_scip_sensitivity(requested, repo_ceiling).map_err(|msg| {
+        (
+            CanonicalExitCode::PolicyTamperDetected,
+            format!("POLICY_TAMPER_DETECTED: {msg}"),
+        )
+    })
+}
 
 pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
     let (is_ingest_only, opts) = match args.action {
@@ -38,12 +120,22 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
         Some(ScipSubcommand::Ingest(o)) => (true, o),
         None => (false, args.opts),
     };
+    let effective_timeout = match validate_scip_timeout_secs(opts.timeout_secs) {
+        Ok(d) => d,
+        Err(e) => return emit_scip_err(opts.json, CanonicalExitCode::ShallowRepoOrUsage, None, &e),
+    };
+    let requested_sensitivity = match opts
+        .sensitivity
+        .as_deref()
+        .map(parse_scip_sensitivity_arg)
+        .transpose()
+    {
+        Ok(s) => s,
+        Err(e) => return emit_scip_err(opts.json, CanonicalExitCode::ShallowRepoOrUsage, None, &e),
+    };
     let ws = match resolve_workspace_or_cwd(opts.workspace) {
         Ok(w) => w,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
-        }
+        Err(e) => return emit_scip_err(opts.json, CanonicalExitCode::ShallowRepoOrUsage, None, &e),
     };
     if let Err(code) = check_not_shallow_repo(&ws) {
         return ExitCode::from(code);
@@ -51,33 +143,61 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
     let canon_ws = match fs::canonicalize(&ws) {
         Ok(c) => c,
         Err(e) => {
-            eprintln!("failed canonicalizing workspace {}: {e}", ws.display());
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            return emit_scip_err(
+                opts.json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                &format!("failed canonicalizing workspace {}: {e}", ws.display()),
+            );
         }
     };
 
     if is_ingest_only {
         let Some(scip_file) = opts.scip_file.as_deref() else {
-            eprintln!("cortex scip ingest requires `--scip-file <path>`");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            return emit_scip_err(
+                opts.json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                "cortex scip ingest requires `--scip-file <path>`",
+            );
         };
         let raw_scip = if scip_file.is_absolute() { scip_file.to_path_buf() } else { canon_ws.join(scip_file) };
         let target_scip = match verify_scip_regular_file_within_root(&raw_scip, &canon_ws) {
             Ok(p) => p,
             Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
-                eprintln!("{}: cortex scip ingest rejected '{}': {e}", CanonicalExitCode::PolicyTamperDetected.symbol(), raw_scip.display());
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                return emit_scip_err(
+                    opts.json,
+                    CanonicalExitCode::PolicyTamperDetected,
+                    None,
+                    &format!(
+                        "{}: cortex scip ingest rejected '{}': {e}",
+                        CanonicalExitCode::PolicyTamperDetected.symbol(),
+                        raw_scip.display()
+                    ),
+                );
             }
             Err(e) => {
-                eprintln!("cortex scip ingest failed: {e}");
-                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                return emit_scip_err(
+                    opts.json,
+                    CanonicalExitCode::ShallowRepoOrUsage,
+                    None,
+                    &format!("cortex scip ingest failed: {e}"),
+                );
             }
         };
-        let engine = match open_local_cli_engine_with_code_db(None, opts.code_db) {
+        let effective_sensitivity =
+            match resolve_local_scip_sensitivity(&canon_ws, requested_sensitivity) {
+                Ok(s) => s,
+                Err((code, msg)) => return emit_scip_err(opts.json, code, None, &msg),
+            };
+        let engine = match open_local_cli_engine_in_cortex_home(
+            opts.cortex_home.as_deref(),
+            None,
+            opts.code_db,
+        ) {
             Ok(eng) => eng,
             Err(e) => {
-                eprintln!("{e}");
-                return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+                return emit_scip_err(opts.json, CanonicalExitCode::SandboxUnavailable, None, &e);
             }
         };
         let ns = resolve_workspace_namespace(&canon_ws, None);
@@ -85,7 +205,7 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
         let now_iso = monotonic_iso8601_utc();
         return match engine.ingest_scip_file_for_namespace(
             &ns,
-            cortex_core::Sensitivity::LocalOnly,
+            effective_sensitivity,
             &target_scip,
             &commit_sha,
             &now_iso,
@@ -103,10 +223,12 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
                 }
                 ExitCode::from(EXIT_OK)
             }
-            Err(e) => {
-                eprintln!("cortex scip ingest failed: {e}");
-                ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-            }
+            Err(e) => emit_scip_err(
+                opts.json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                &format!("cortex scip ingest failed: {e}"),
+            ),
         };
     }
 
@@ -115,16 +237,28 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
             match sf.strip_prefix(&canon_ws) {
                 Ok(rel) => rel.to_string_lossy().into_owned(),
                 Err(_) => {
-                    eprintln!("cortex scip: --scip-file {} must reside inside workspace {}", sf.display(), canon_ws.display());
-                    return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                    return emit_scip_err(
+                        opts.json,
+                        CanonicalExitCode::ShallowRepoOrUsage,
+                        None,
+                        &format!(
+                            "cortex scip: --scip-file {} must reside inside workspace {}",
+                            sf.display(),
+                            canon_ws.display()
+                        ),
+                    );
                 }
             }
         } else {
             sf.to_string_lossy().into_owned()
         };
         if let Err(e) = validate_scip_relative_path(&rel_str) {
-            eprintln!("cortex scip: invalid relative path '{rel_str}': {e}");
-            return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+            return emit_scip_err(
+                opts.json,
+                CanonicalExitCode::ShallowRepoOrUsage,
+                None,
+                &format!("cortex scip: invalid relative path '{rel_str}': {e}"),
+            );
         }
         Some(rel_str)
     } else {
@@ -138,6 +272,8 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
         scip_relative_path,
         custom_cmd: opts.cmd,
         namespace: None,
+        timeout_secs: opts.timeout_secs,
+        sensitivity: requested_sensitivity.map(|s| s.as_str().to_string()),
     };
 
     if !opts.direct {
@@ -145,31 +281,44 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
             && fs::symlink_metadata(&token_path)
                 .is_ok_and(|meta| meta.file_type().is_symlink())
         {
-            eprintln!(
-                "{}: refusing symlinked workspace capability token at {}",
-                CanonicalExitCode::PolicyTamperDetected.symbol(),
-                token_path.display()
+            return emit_scip_err(
+                opts.json,
+                CanonicalExitCode::PolicyTamperDetected,
+                None,
+                &format!(
+                    "{}: refusing symlinked workspace capability token at {}",
+                    CanonicalExitCode::PolicyTamperDetected.symbol(),
+                    token_path.display()
+                ),
             );
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
         }
         if let Err(e) = ensure_ws_cap_token(&canon_ws) {
-            eprintln!(
-                "{}: failed initializing workspace capability token for {}: {e}",
-                CanonicalExitCode::PolicyTamperDetected.symbol(),
-                canon_ws.display()
-            );
-            return ExitCode::from(if e.kind() == io::ErrorKind::PermissionDenied {
+            let code = if e.kind() == io::ErrorKind::PermissionDenied {
                 CanonicalExitCode::PolicyTamperDetected
             } else {
                 CanonicalExitCode::SandboxUnavailable
-            });
+            };
+            return emit_scip_err(
+                opts.json,
+                code,
+                None,
+                &format!(
+                    "{}: failed initializing workspace capability token for {}: {e}",
+                    CanonicalExitCode::PolicyTamperDetected.symbol(),
+                    canon_ws.display()
+                ),
+            );
         }
         let Ok(rt) = build_tokio_runtime(2) else {
-            eprintln!("failed building tokio runtime");
-            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            return emit_scip_err(
+                opts.json,
+                CanonicalExitCode::SandboxUnavailable,
+                None,
+                "failed building tokio runtime",
+            );
         };
         let connect_opts = ClientConnectOptions {
-            socket_path: opts.socket.unwrap_or_else(resolve_default_socket_path),
+            socket_path: resolve_scip_socket_path(opts.socket, opts.cortex_home.as_deref()),
             workspace_dir: canon_ws,
             requested_egress_mode: std::env::var("CORTEX_EGRESS_MODE").ok(),
             local_endpoint_verified: false,
@@ -197,26 +346,41 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
                 ExitCode::from(resp.exit_code)
             }
             Err(e) => {
-                eprintln!("cortex scip UDS broker error: {e}");
-                if e.kind() == io::ErrorKind::PermissionDenied {
-                    ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+                let msg = format!("cortex scip UDS broker error: {e}");
+                let code = if e.kind() == io::ErrorKind::PermissionDenied {
+                    CanonicalExitCode::PolicyTamperDetected
                 } else {
-                    ExitCode::from(CanonicalExitCode::IpcProtocolError)
-                }
+                    CanonicalExitCode::IpcProtocolError
+                };
+                let err_code = crate::commands::service_lifecycle::classify_hello_mismatch_code(&msg);
+                emit_scip_err(opts.json, code, err_code.as_deref(), &msg)
             }
         };
     }
 
     let Some(home_dir) = resolve_home_dir_opt() else {
-        eprintln!("HOME environment variable is required for direct SCIP sandbox execution");
-        return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+        return emit_scip_err(
+            opts.json,
+            CanonicalExitCode::SandboxUnavailable,
+            None,
+            "HOME environment variable is required for direct SCIP sandbox execution",
+        );
     };
+    let effective_sensitivity =
+        match resolve_local_scip_sensitivity(&canon_ws, requested_sensitivity) {
+            Ok(s) => s,
+            Err((code, msg)) => return emit_scip_err(opts.json, code, None, &msg),
+        };
+    let explicit_cortex_home = opts.cortex_home.clone();
     let cortex_home = opts.cortex_home.unwrap_or_else(resolve_cortex_home_dir);
-    let engine = match open_local_cli_engine_with_code_db(None, opts.code_db) {
+    let engine = match open_local_cli_engine_in_cortex_home(
+        explicit_cortex_home.as_deref(),
+        None,
+        opts.code_db,
+    ) {
         Ok(eng) => eng,
         Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+            return emit_scip_err(opts.json, CanonicalExitCode::SandboxUnavailable, None, &e);
         }
     };
     let (seatbelt_profile, linux_script) = match (opts.profile, opts.linux_sandbox_script) {
@@ -224,8 +388,16 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
         (sb_opt, lx_opt) => match materialize_trusted_sandbox_assets(&cortex_home) {
             Ok((tsb, tlx)) => (sb_opt.unwrap_or(tsb), lx_opt.unwrap_or(tlx)),
             Err(e) => {
-                eprintln!("{}: failed materializing trusted sandbox assets in {}: {e}", CanonicalExitCode::PolicyTamperDetected.symbol(), cortex_home.display());
-                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+                return emit_scip_err(
+                    opts.json,
+                    CanonicalExitCode::PolicyTamperDetected,
+                    None,
+                    &format!(
+                        "{}: failed materializing trusted sandbox assets in {}: {e}",
+                        CanonicalExitCode::PolicyTamperDetected.symbol(),
+                        cortex_home.display()
+                    ),
+                );
             }
         },
     };
@@ -236,7 +408,7 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
     let ctx = ScipPipelineContext {
         engine: &engine,
         namespace: &ns,
-        sensitivity: cortex_core::Sensitivity::LocalOnly,
+        sensitivity: effective_sensitivity,
         workspace_root: &canon_ws,
         home_dir: &home_dir,
         cortex_home: &cortex_home,
@@ -246,7 +418,8 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
         coordinator: &coordinator,
         now_iso: &now_iso,
         ci_env_is_true,
-        timeout: DEFAULT_SCIP_TIMEOUT,
+        timeout: effective_timeout,
+        shutdown_flag: None,
     };
     match run_full_scip_pipeline(&ctx, &rpc_req) {
         Ok(resp) => {
@@ -261,10 +434,12 @@ pub fn run_scip_cli(args: ScipArgs) -> ExitCode {
             }
             ExitCode::from(resp.exit_code)
         }
-        Err(e) => {
-            eprintln!("cortex scip --direct error: {e}");
-            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
-        }
+        Err(e) => emit_scip_err(
+            opts.json,
+            CanonicalExitCode::ShallowRepoOrUsage,
+            None,
+            &format!("cortex scip --direct error: {e}"),
+        ),
     }
 }
 
@@ -689,6 +864,8 @@ mod h18_tests {
                 cortex_home: None,
                 profile: None,
                 linux_sandbox_script: None,
+                sensitivity: None,
+                timeout_secs: None,
                 json: true,
             },
         });
@@ -717,6 +894,8 @@ mod h18_tests {
                 cortex_home: None,
                 profile: None,
                 linux_sandbox_script: None,
+                sensitivity: None,
+                timeout_secs: None,
                 json: true,
             },
         });
@@ -727,5 +906,126 @@ mod h18_tests {
         );
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn scip_timeout_validation_and_cortex_home_socket_resolution() {
+        assert_eq!(validate_scip_timeout_secs(None).unwrap(), DEFAULT_SCIP_TIMEOUT);
+        assert_eq!(
+            validate_scip_timeout_secs(Some(MIN_SCIP_TIMEOUT_SECS)).unwrap(),
+            Duration::from_secs(MIN_SCIP_TIMEOUT_SECS)
+        );
+        assert_eq!(
+            validate_scip_timeout_secs(Some(600)).unwrap(),
+            Duration::from_secs(600)
+        );
+        assert_eq!(
+            validate_scip_timeout_secs(Some(MAX_SCIP_TIMEOUT_SECS)).unwrap(),
+            Duration::from_secs(MAX_SCIP_TIMEOUT_SECS)
+        );
+        assert!(validate_scip_timeout_secs(Some(0)).is_err());
+        assert!(validate_scip_timeout_secs(Some(MAX_SCIP_TIMEOUT_SECS + 1)).is_err());
+
+        // CLI rejects out-of-range --timeout with EXIT 64 before touching workspace or socket.
+        for bad in [0u64, MAX_SCIP_TIMEOUT_SECS + 1] {
+            let code = run_scip_cli(ScipArgs {
+                action: None,
+                opts: crate::cli::ScipCommonOpts {
+                    timeout_secs: Some(bad),
+                    json: true,
+                    ..Default::default()
+                },
+            });
+            assert_eq!(code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+        }
+
+        // Socket resolution: explicit --socket wins; else --cortex-home/run/daemon.sock.
+        let ch = Path::new("/tmp/cortex-iso-home");
+        let explicit_sock = PathBuf::from("/tmp/custom.sock");
+        assert_eq!(
+            resolve_scip_socket_path(Some(explicit_sock.clone()), Some(ch)),
+            explicit_sock
+        );
+        assert_eq!(
+            resolve_scip_socket_path(None, Some(ch)),
+            ch.join("run/daemon.sock")
+        );
+        assert_eq!(
+            resolve_scip_socket_path(None, None),
+            resolve_default_socket_path()
+        );
+    }
+
+    #[test]
+    fn adr0013_sensitivity_arg_parsing_and_local_ceiling_enforcement() {
+        assert_eq!(parse_scip_sensitivity_arg("local-only").unwrap(), Sensitivity::LocalOnly);
+        assert_eq!(parse_scip_sensitivity_arg("LOCAL_ONLY").unwrap(), Sensitivity::LocalOnly);
+        assert_eq!(parse_scip_sensitivity_arg(" shareable ").unwrap(), Sensitivity::Shareable);
+        assert_eq!(parse_scip_sensitivity_arg("Public").unwrap(), Sensitivity::Public);
+        assert!(parse_scip_sensitivity_arg("internal").is_err());
+
+        // Invalid CLI --sensitivity returns EXIT 64 before touching workspace.
+        let bad_code = run_scip_cli(ScipArgs {
+            action: None,
+            opts: crate::cli::ScipCommonOpts {
+                sensitivity: Some("bogus".to_string()),
+                json: true,
+                ..Default::default()
+            },
+        });
+        assert_eq!(bad_code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
+
+        let base = std::env::temp_dir().join(format!("cx-scip-adr0013-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(&ws).unwrap();
+
+        // 1. Missing constitution defaults fail-closed to LocalOnly; loosening rejected EXIT 78.
+        assert_eq!(
+            resolve_local_scip_sensitivity(&ws, None).unwrap(),
+            Sensitivity::LocalOnly
+        );
+        let (code, _) = resolve_local_scip_sensitivity(&ws, Some(Sensitivity::Shareable))
+            .expect_err("loosening above implicit LocalOnly ceiling must fail closed");
+        assert_eq!(code, CanonicalExitCode::PolicyTamperDetected);
+
+        // 2. Constitution declaring `scip_sensitivity: shareable` allows None/Shareable/LocalOnly,
+        //    but rejects loosening to Public.
+        let mut shareable_c =
+            build_constitution_from_template(PolicyTemplateKind::Balanced, Some("demo"));
+        shareable_c.scip_sensitivity = Some(Sensitivity::Shareable);
+        shareable_c.write_to_workspace_nofollow(&ws).unwrap();
+        assert_eq!(
+            resolve_local_scip_sensitivity(&ws, None).unwrap(),
+            Sensitivity::Shareable
+        );
+        assert_eq!(
+            resolve_local_scip_sensitivity(&ws, Some(Sensitivity::LocalOnly)).unwrap(),
+            Sensitivity::LocalOnly
+        );
+        let (pub_code, _) = resolve_local_scip_sensitivity(&ws, Some(Sensitivity::Public))
+            .expect_err("loosening from Shareable to Public must fail closed");
+        assert_eq!(pub_code, CanonicalExitCode::PolicyTamperDetected);
+
+        // 3. `policy.lock.json` locking `egress_mode: strictly_local` overrides `scip_sensitivity: public`.
+        let mut pub_c =
+            build_constitution_from_template(PolicyTemplateKind::Strict, Some("locked-demo"));
+        pub_c.scip_sensitivity = Some(Sensitivity::Public);
+        pub_c.write_to_workspace_nofollow(&ws).unwrap();
+        let controls = PolicyControls {
+            egress_mode: "strictly_local".to_string(),
+            ..PolicyControls::default()
+        };
+        let lock = compute_policy_lock(&ws, &controls, &[]).unwrap();
+        write_policy_lock_nofollow(&ws, &lock).unwrap();
+        assert_eq!(
+            resolve_local_scip_sensitivity(&ws, None).unwrap(),
+            Sensitivity::LocalOnly
+        );
+        let (lock_code, _) = resolve_local_scip_sensitivity(&ws, Some(Sensitivity::Shareable))
+            .expect_err("strictly_local lock must force LocalOnly ceiling");
+        assert_eq!(lock_code, CanonicalExitCode::PolicyTamperDetected);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -2,7 +2,7 @@
 
 - **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` v1.2 with `13` `PolicyControls`, `parent_controls_floor`, Glob-Subsumption Ratchet & `"1.1"` Parity, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex-pack/*.pack` vs. `RulePackManifest`, `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, and Multi-Discipline Context-Driven Activation Playbook
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0012`)](./README.md#sealed-architecture-decision-records).
+- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0013`)](./README.md#sealed-architecture-decision-records).
 - **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Architecture](./architecture-and-internals.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
 ---
@@ -310,6 +310,9 @@ Parsed by `Constitution::from_yaml_str` / `Constitution::load_from_workspace` (`
 # _genesis/constitution.yaml (L2 Project Governance Root — committed to Git)
 version: "3.3"
 project_id: "acme-payments-platform"   # Metadata only; NEVER trusted for BOLA namespace binding
+# Optional SCIP egress sensitivity ceiling (`ADR-0013`): "local_only" (default when omitted) | "shareable" | "public"
+# Sealed by `policy.lock.json` `constitution_blake3`; overridden to `local_only` if `policy.lock.json` locks `egress_mode: "strictly_local"`.
+# scip_sensitivity: "shareable"
 
 identity:
   profile: "Distributed Payments, Zero-Trust Auth & Polyglot API Platform"
@@ -358,7 +361,8 @@ axioms:
 
 - **Axiom Drift Sync (`sync_constitution_axioms_into_store`):** On `cortex init` / `cortex bootstrap --db` (and constitution reloads), CORTEX-OS idempotently seeds and synchronizes every entry in `constitution.axioms` into `cortex.sqlite` and `RcuIndex` as `NodeType::Axiom` / `EpistemicStatus::Constitutional`. If `title` (`Constitutional Axiom <id> (weight=<w>)`), `body`, `reversibility`, `review_horizon_days`, or `epistemic_status` changed in `_genesis/constitution.yaml`, it applies an atomic `SAVEPOINT` update backed by a `MODIFY_CONSTITUTIONAL` `constitution_sync` anchor; unchanged axioms are a zero-write no-op.
 - **Namespace Security (BOLA Defense):** `project_id` is informational only. The daemon's `authorized_namespace` (`ws:<32-hex>`) is derived strictly from `<common_git_dir>/cortex/ws_cap.token` (or canonical non-git root digest) during UDS `HELLO`.
-- **Why Personal ZPD Lives in `$CORTEX_HOME/profile.yaml`:** Editing `_genesis/constitution.yaml` per developer causes Git merge conflicts, drifts `constitution_blake3` in `policy.lock.json`, and mixes personal learning preferences with team red lines. Team members run `cortex calibrate --personal` instead; maintainers updating shared defaults run `cortex calibrate --project --force` (which preserves existing `project_id`, `axioms`, and `guardian_watch`) and re-seal via `cortex init --write-policy-lock`.
+- **SCIP Egress Sensitivity Ceiling (`scip_sensitivity`, `ADR-0013`):** Optional top-level `scip_sensitivity` (`local_only` | `shareable` | `public`) defaults fail-closed to `local_only` when omitted (and omits `None` from `Constitution::canonical_blake3()`, preserving existing digests). Because `_genesis/constitution.yaml` is Tier-1 `NON_GRANTABLE_INVARIANT` and sealed by `policy.lock.json` `constitution_blake3`, agents cannot alter it; whenever `policy.lock.json` locks `egress_mode: "strictly_local"`, the effective SCIP ceiling is unconditionally overridden to `local_only`. CLI `--sensitivity` may only tighten (`requested >= repo_ceiling`), never relax, and reverting `scip_sensitivity` back to `local_only` (or removing the key) revokes `cloud_llm` SCIP reads immediately on the next daemon RPC.
+- **Why Personal ZPD Lives in `$CORTEX_HOME/profile.yaml`:** Editing `_genesis/constitution.yaml` per developer causes Git merge conflicts, drifts `constitution_blake3` in `policy.lock.json`, and mixes personal learning preferences with team red lines (`PersonalProfile` uses `#[serde(deny_unknown_fields)]` and never accepts `scip_sensitivity`, `guardian_watch`, `axioms`, or `project_id`). Team members run `cortex calibrate --personal` instead; maintainers updating shared defaults run `cortex calibrate --project --force` (which preserves existing `project_id`, `axioms`, and `guardian_watch`) and re-seal via `cortex init --write-policy-lock`.
 
 ---
 
@@ -890,7 +894,7 @@ When Carol (Backend/Rust mastery, Frontend growth) and Dave (Frontend mastery, R
      - **Excluded (`PathGlobMatch::Excluded`):** Filters out unrelated discipline ADRs (e.g., `apps/mobile/**` ADRs never pollute a `migrations/**` backend edit).
 3. **Workspace-Scoped SCIP 1-Hop + Hardened `.cortex-pack` Routing (`cortex_steelman_challenge` / `cortex critic`):**
    - When an agent calls MCP `cortex_steelman_challenge` with `changed_files` (up to `64` items) — or an operator runs `cortex critic --files ...` / `--diff origin/main...HEAD` — CORTEX-OS queries `cortex_code.sqlite` via `query_one_hop_neighbors_for_files_scoped(conn, authorized_namespace, effective_egress_mode, changed_files, 32)`.
-   - Workspace-scoped SCIP 1-hop neighbors (`limit = 32`) ensure a change in `crates/payments/src/checkout.rs` that calls `crates/auth/src/jwt.rs::verify_jwt` automatically activates `security-auth.pack` even when no file under `crates/auth/**` was directly edited — while respecting `(authorized_namespace, effective_egress_mode)` so `local_only` symbols never leak into `cloud_llm` sessions.
+   - Workspace-scoped SCIP 1-hop neighbors (`limit = 32`) ensure a change in `crates/payments/src/checkout.rs` that calls `crates/auth/src/jwt.rs::verify_jwt` automatically activates `security-auth.pack` even when no file under `crates/auth/**` was directly edited — while respecting `(authorized_namespace, effective_egress_mode)` and the repository's `ADR-0013` `_genesis/constitution.yaml` `scip_sensitivity` ceiling (default `local_only`; overridden to `local_only` whenever `policy.lock.json` locks `egress_mode: "strictly_local"`) so `local_only` symbols never leak into `cloud_llm` sessions.
    - **Flood-Resistant, Non-Evictable `STRICT` Security Slot (`MAX_ACTIVE_PACKS = 2`):** Per-pack changed-file scores are capped at `MAX_FILE_GLOB_SCORE_PER_PACK = 80` (`2 x 40`) and `MAX_FILE_TAG_SCORE_PER_PACK = 36` (`2 x 18`). Even if a PR touches 25 frontend and backend files, a matched `STRICT` `guardian_watch` pack (`security-auth.pack`) is guaranteed **Slot 1** inside the frozen `MAX_ACTIVE_PACKS = 2` budget; any 3rd+ matched pack is explicitly surfaced in `dropped_pack_ids` (`cortex_steelman_challenge`) and `dropped_packs` (`cortex critic`).
 
 ```sh

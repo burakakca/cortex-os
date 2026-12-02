@@ -3,12 +3,16 @@
 
 #![forbid(unsafe_code)]
 
+use crate::cli::parse_scip_sensitivity_arg;
 use crate::ipc::peer_process::{verify_privileged_human_peer, PeerCredentials};
 use crate::ipc::{resolve_authorized_namespace, DaemonStatusResponse, IpcRequest, IpcResponse};
 use crate::runtime_init::active_quant_profile_id;
+use crate::scip_runner::DEFAULT_SCIP_TIMEOUT;
 use crate::serve::rpc_handlers::{execute_recall_context, execute_request_access};
 use crate::serve::{AuthenticatedSession, DaemonState};
+use cortex_core::Sensitivity;
 use std::sync::atomic::Ordering;
+use std::sync::Arc;
 
 fn err_resp(code: &str, message: impl Into<String>) -> IpcResponse {
     IpcResponse::Error {
@@ -159,25 +163,57 @@ pub(crate) fn dispatch_authenticated_request(
             {
                 return (denied, false);
             }
-            let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
-                Ok(auth_ns) => match state.backend.run_scip(
-                    &sess.canonical_workspace_root,
-                    &auth_ns,
-                    sess.origin_trace_id.as_deref(),
-                    &r,
-                ) {
-                    Ok(ok) => IpcResponse::RunScip(ok),
-                    Err(message) => {
-                        let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
-                            "POLICY_TAMPER_DETECTED"
-                        } else if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
-                            "PERMISSION_DENIED"
-                        } else {
-                            "RUN_SCIP_BACKEND_ERROR"
-                        };
-                        err_resp(code, message)
+            if r.timeout_secs.is_some_and(|s| s > DEFAULT_SCIP_TIMEOUT.as_secs())
+                && let Some(denied) = require_verified_human_session(sess, peer_creds, "run_scip(timeout>180s)")
+            {
+                return (denied, false);
+            }
+            if let Some(ref raw_sens) = r.sensitivity {
+                match parse_scip_sensitivity_arg(raw_sens) {
+                    Ok(Sensitivity::LocalOnly) => {}
+                    Ok(_) => {
+                        if let Some(denied) =
+                            require_verified_human_session(sess, peer_creds, "run_scip(sensitivity)")
+                        {
+                            return (denied, false);
+                        }
                     }
-                },
+                    Err(msg) => return (err_resp("INVALID_REQUEST", msg), false),
+                }
+            }
+            let resp = match resolve_authorized_namespace(&sess.bound_namespace, r.namespace.as_deref()) {
+                Ok(auth_ns) => {
+                    let run_res = match state.backend.as_cortex_backend() {
+                        Some(cb) => cb.exec_run_scip_with_shutdown(
+                            &sess.canonical_workspace_root,
+                            &auth_ns,
+                            sess.origin_trace_id.as_deref(),
+                            &r,
+                            Some(Arc::clone(&state.shutdown_flag)),
+                        ),
+                        None => state.backend.run_scip(
+                            &sess.canonical_workspace_root,
+                            &auth_ns,
+                            sess.origin_trace_id.as_deref(),
+                            &r,
+                        ),
+                    };
+                    match run_res {
+                        Ok(ok) => IpcResponse::RunScip(ok),
+                        Err(message) => {
+                            let code = if message.starts_with("POLICY_TAMPER_DETECTED") {
+                                "POLICY_TAMPER_DETECTED"
+                            } else if message.starts_with("INVALID_REQUEST") {
+                                "INVALID_REQUEST"
+                            } else if message.contains("PermissionDenied") || message.contains("PERMISSION_DENIED") {
+                                "PERMISSION_DENIED"
+                            } else {
+                                "RUN_SCIP_BACKEND_ERROR"
+                            };
+                            err_resp(code, message)
+                        }
+                    }
+                }
                 Err(msg) => err_resp("NAMESPACE_BOLA_DENIED", msg),
             };
             (resp, false)

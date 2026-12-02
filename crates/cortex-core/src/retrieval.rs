@@ -2,9 +2,10 @@
 //! bounded `2-hop` graph expansion, parameterless Hybrid RRF (`k = 60`), `LRU-4096` cache,
 //! and CSPRNG XML envelope formatting (`AC-01.2`, `AC-01.4`).
 
+use crate::db::code_search::search_code_symbols_for_paths;
 use crate::db::{
     CodeContextSymbolHit, CodeDbCacheStamp, SqlitePool, query_code_db_cache_stamp,
-    search_code_symbols, search_revoked_decisions_relevant,
+    search_revoked_decisions_relevant,
 };
 use crate::rcu::{ActiveSnapshot, IndexedNode, RcuIndex};
 use crate::schema::{
@@ -478,6 +479,48 @@ fn is_review_horizon_due(valid_from: &str, horizon_days: i64, now_iso_opt: Optio
     now_d.saturating_sub(start_d) >= horizon_days
 }
 
+/// Minimum `IntentClass::ChatterAck` softmax probability required to skip SCIP code-symbol
+/// lookup on pure conversational turns (`ADR-0008` U-Gate v2).
+pub(crate) const SCIP_CHATTER_PROB_FLOOR: f32 = 0.50;
+/// Minimum probability margin between `ChatterAck` and the strongest non-chatter class required
+/// to skip SCIP code-symbol lookup (`QuestionExplain` and `EphemeralTaskDebug` are never muted).
+pub(crate) const SCIP_CHATTER_MARGIN_FLOOR: f32 = 0.20;
+
+/// Returns `true` when `recall_context` should skip `cortex_code.sqlite` SCIP symbol lookup
+/// because the prompt is confident pure conversational chatter (`ADR-0008` U-Gate v2
+/// `IntentClass::ChatterAck`).
+///
+/// Strictly fails open (returns `false`, preserving SCIP lookup) unless ALL hold:
+/// 1. `embedder.is_neural_e5()` is `true` (`ADR-0008` §3 — never score deterministic/pread vectors),
+/// 2. `active_paths` has no non-empty path focus,
+/// 3. `!query_has_code_shaped_token(raw_query)` (any `_`, `::`, `/`, digits, dotted path, or `CamelCase`),
+/// 4. `query_vec` is a valid finite 384-dim E5 vector,
+/// 5. `head.score(query_vec)` classifies `IntentClass::ChatterAck` with confident probability & margin.
+pub(crate) fn should_skip_scip_for_chatter_with_head(
+    embedder: &dyn Embedder,
+    head: &crate::ugate::DecisionHead,
+    raw_query: &str,
+    query_vec: &[f32],
+    active_paths: &[String],
+) -> bool {
+    if !embedder.is_neural_e5()
+        || active_paths.iter().any(|p| !p.trim().is_empty())
+        || crate::scip_prune::query_has_code_shaped_token(raw_query)
+        || query_vec.len() != crate::ugate::DECISION_HEAD_INPUT_DIM
+        || query_vec.iter().any(|v| !v.is_finite())
+    {
+        return false;
+    }
+    let score = head.score(query_vec);
+    let chatter_prob = score.probs[crate::ugate::IntentClass::ChatterAck as usize];
+    let best_non_chatter = score.probs[crate::ugate::IntentClass::StandingRule as usize]
+        .max(score.probs[crate::ugate::IntentClass::QuestionExplain as usize])
+        .max(score.probs[crate::ugate::IntentClass::EphemeralTaskDebug as usize]);
+    score.best_class == crate::ugate::IntentClass::ChatterAck
+        && chatter_prob >= SCIP_CHATTER_PROB_FLOOR
+        && (chatter_prob - best_non_chatter) >= SCIP_CHATTER_MARGIN_FLOOR
+}
+
 /// Execute end-to-end hybrid `recall_context` (`ArcSwap` cosine + `FTS5 JOIN` BM25 + `2-hop` graph +
 /// `RRF k=60` + `<revoked_decisions>` + optional `cortex_code.sqlite` symbol lookup + `LRU-4096`).
 pub fn execute_hybrid_recall(
@@ -675,8 +718,27 @@ pub fn execute_hybrid_recall_for_paths(
     let code_started = Instant::now();
     let code_symbols = match code_pool_opt {
         Some(cp) => {
-            let code_conn = cp.acquire()?;
-            search_code_symbols(&code_conn, req.namespace, effective_egress, req.query, 8)?
+            let skip_chatter = embedder.is_neural_e5()
+                && should_skip_scip_for_chatter_with_head(
+                    embedder,
+                    &crate::ugate::DecisionHead::v2_calibrated_mlp(),
+                    req.query,
+                    &query_vec,
+                    active_paths,
+                );
+            if skip_chatter {
+                Vec::new()
+            } else {
+                let code_conn = cp.acquire()?;
+                search_code_symbols_for_paths(
+                    &code_conn,
+                    req.namespace,
+                    effective_egress,
+                    req.query,
+                    active_paths,
+                    8,
+                )?
+            }
         }
         None => Vec::new(),
     };
@@ -1081,5 +1143,146 @@ mod tests {
         assert_eq!(in_hits.len(), 16, "incoming edges must NOT be starved by 24 outgoing edges");
         assert_eq!(out_hits[0], "OUT-23", "highest-weight outgoing edge comes first");
         assert_eq!(in_hits[0], "IN-19", "highest-weight incoming edge comes first");
+    }
+
+    #[test]
+    fn ugate_chatter_gate_skips_only_confident_neural_e5_chatter_without_code_or_active_paths() {
+        use crate::ugate::{
+            DECISION_HEAD_INPUT_DIM, DecisionHead, IntentClass, V2_ALPHA_BOOTSTRAP_PROTOTYPES,
+        };
+
+        struct StubEmbedder {
+            neural: bool,
+        }
+        impl Embedder for StubEmbedder {
+            fn is_neural_e5(&self) -> bool {
+                self.neural
+            }
+            fn model_id(&self) -> &str {
+                if self.neural {
+                    "stub-neural-e5"
+                } else {
+                    "stub-deterministic"
+                }
+            }
+            fn embed_query(&self, _query: &str) -> Vec<f32> {
+                vec![0.0; DECISION_HEAD_INPUT_DIM]
+            }
+            fn embed_passage(&self, _title: &str, _body: &str) -> Vec<f32> {
+                vec![0.0; DECISION_HEAD_INPUT_DIM]
+            }
+        }
+
+        let neural = StubEmbedder { neural: true };
+        let non_neural = StubEmbedder { neural: false };
+        let det = DeterministicEmbedder::default();
+        let head = DecisionHead::v2_alpha_bootstrap();
+
+        let chatter_vec = V2_ALPHA_BOOTSTRAP_PROTOTYPES[IntentClass::ChatterAck as usize].to_vec();
+        let question_vec =
+            V2_ALPHA_BOOTSTRAP_PROTOTYPES[IntentClass::QuestionExplain as usize].to_vec();
+        let debug_vec =
+            V2_ALPHA_BOOTSTRAP_PROTOTYPES[IntentClass::EphemeralTaskDebug as usize].to_vec();
+        let rule_vec = V2_ALPHA_BOOTSTRAP_PROTOTYPES[IntentClass::StandingRule as usize].to_vec();
+
+        // 1. Confident neural-E5 ChatterAck with prose query & empty active_paths skips SCIP.
+        assert!(should_skip_scip_for_chatter_with_head(
+            &neural,
+            &head,
+            "ok thanks sounds good",
+            &chatter_vec,
+            &[],
+        ));
+        assert!(should_skip_scip_for_chatter_with_head(
+            &neural,
+            &head,
+            "tamam tesekkurler",
+            &chatter_vec,
+            &["".to_string()],
+        ));
+
+        // 2. Non-ChatterAck intents (QuestionExplain, EphemeralTaskDebug, StandingRule) NEVER skip.
+        for (label, vec) in [
+            ("QuestionExplain", &question_vec),
+            ("EphemeralTaskDebug", &debug_vec),
+            ("StandingRule", &rule_vec),
+        ] {
+            assert!(
+                !should_skip_scip_for_chatter_with_head(
+                    &neural,
+                    &head,
+                    "how does this work",
+                    vec,
+                    &[],
+                ),
+                "{label} must never be suppressed by chatter gate"
+            );
+        }
+
+        // 3. Non-empty `active_paths` bypasses chatter gate.
+        assert!(!should_skip_scip_for_chatter_with_head(
+            &neural,
+            &head,
+            "ok thanks",
+            &chatter_vec,
+            &["crates/cortex-core/src/retrieval.rs".to_string()],
+        ));
+
+        // 4. Any code-shaped token (`_`, `::`, `/`, digits, dotted path, CamelCase) bypasses gate.
+        for code_q in [
+            "check execute_macos_seatbelt_scip",
+            "look at crates/cortex-cli/src/exec.rs",
+            "check RcuIndex",
+            "std::vec::Vec",
+            "see exec.rs",
+        ] {
+            assert!(
+                !should_skip_scip_for_chatter_with_head(&neural, &head, code_q, &chatter_vec, &[]),
+                "code-shaped prompt `{code_q}` must bypass chatter gate"
+            );
+        }
+
+        // 5. Non-neural embedders (`ADR-0008` §3) NEVER invoke chatter suppression.
+        assert!(!should_skip_scip_for_chatter_with_head(
+            &non_neural,
+            &head,
+            "ok thanks",
+            &chatter_vec,
+            &[],
+        ));
+        assert!(!should_skip_scip_for_chatter_with_head(
+            &det,
+            &head,
+            "ok thanks",
+            &chatter_vec,
+            &[],
+        ));
+
+        // 6. Low-confidence / borderline chatter or malformed embeddings fail open (preserve SCIP).
+        let mut borderline = vec![0.0f32; DECISION_HEAD_INPUT_DIM];
+        borderline[288] = 0.05;
+        assert!(!should_skip_scip_for_chatter_with_head(
+            &neural,
+            &head,
+            "ok thanks",
+            &borderline,
+            &[],
+        ));
+        assert!(!should_skip_scip_for_chatter_with_head(
+            &neural,
+            &head,
+            "ok thanks",
+            &[0.0f32; 16],
+            &[],
+        ));
+        let mut nan_vec = chatter_vec;
+        nan_vec[0] = f32::NAN;
+        assert!(!should_skip_scip_for_chatter_with_head(
+            &neural,
+            &head,
+            "ok thanks",
+            &nan_vec,
+            &[],
+        ));
     }
 }

@@ -89,6 +89,7 @@ pub(crate) fn outcome_err(
         stderr,
         node_options,
         scip_output_path,
+        timed_out: false,
     }
 }
 
@@ -116,14 +117,30 @@ fn map_raw_exit_code(raw: i32, stderr: &str) -> (u8, Option<CanonicalExitCode>) 
     }
 }
 
+enum ChildWaitOutcome {
+    Exited(std::process::ExitStatus),
+    TimedOut,
+    Cancelled,
+    WaitError,
+}
+
 pub(crate) fn run_command_with_timeout(
     mut cmd: Command,
     timeout: Duration,
     node_options: String,
     scip_output_path: PathBuf,
     detach_session: bool,
+    shutdown_flag: Option<&AtomicBool>,
 ) -> SandboxExecOutcome {
     const MAX_SCIP_STREAM_BYTES: usize = 2 * 1024 * 1024;
+    if shutdown_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+        return outcome_err(
+            CanonicalExitCode::SandboxUnavailable,
+            "SCIP indexer terminated due to daemon shutdown".to_string(),
+            node_options,
+            scip_output_path,
+        );
+    }
     configure_isolated_process_group(&mut cmd, detach_session);
     let mut child = match cmd.spawn() {
         Ok(c) => c,
@@ -178,20 +195,28 @@ pub(crate) fn run_command_with_timeout(
             .unwrap_or_default()
     });
 
-    let status_opt = loop {
+    let wait_outcome = loop {
         match child.try_wait() {
             Ok(Some(status)) => {
                 child_exited.store(true, Ordering::Release);
-                break Some(status);
+                break ChildWaitOutcome::Exited(status);
             }
             Ok(None) => {
+                if shutdown_flag.is_some_and(|f| f.load(Ordering::Acquire)) {
+                    kill_process_group_sigkill(pgid);
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    kill_process_group_sigkill(pgid);
+                    cancel.store(true, Ordering::Release);
+                    break ChildWaitOutcome::Cancelled;
+                }
                 if started.elapsed() >= timeout {
                     kill_process_group_sigkill(pgid);
                     let _ = child.kill();
                     let _ = child.wait();
                     kill_process_group_sigkill(pgid);
                     cancel.store(true, Ordering::Release);
-                    break None;
+                    break ChildWaitOutcome::TimedOut;
                 }
                 thread::sleep(Duration::from_millis(15));
             }
@@ -201,7 +226,7 @@ pub(crate) fn run_command_with_timeout(
                 let _ = child.wait();
                 kill_process_group_sigkill(pgid);
                 cancel.store(true, Ordering::Release);
-                break None;
+                break ChildWaitOutcome::WaitError;
             }
         }
     };
@@ -209,23 +234,59 @@ pub(crate) fn run_command_with_timeout(
     let stdout = out_handle.join().unwrap_or_default();
     let mut stderr = err_handle.join().unwrap_or_default();
 
-    let Some(status) = status_opt else {
-        let code = CanonicalExitCode::SandboxUnavailable;
-        if !stderr.is_empty() && !stderr.ends_with('\n') {
-            stderr.push('\n');
+    let status = match wait_outcome {
+        ChildWaitOutcome::Exited(s) => s,
+        ChildWaitOutcome::TimedOut => {
+            let code = CanonicalExitCode::SandboxUnavailable;
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str(&format!(
+                "SCIP indexer timed out after {}s and was terminated (re-run with `--timeout <SECS>`, e.g. `--timeout 600`; compiled deps in SCIP_TARGET_DIR are preserved)",
+                timeout.as_secs()
+            ));
+            return SandboxExecOutcome {
+                exit_code: code.code(),
+                canonical_error: Some(code),
+                stdout,
+                stderr,
+                node_options,
+                scip_output_path,
+                timed_out: true,
+            };
         }
-        stderr.push_str(&format!(
-            "SCIP indexer timed out after {}s and was terminated",
-            timeout.as_secs()
-        ));
-        return SandboxExecOutcome {
-            exit_code: code.code(),
-            canonical_error: Some(code),
-            stdout,
-            stderr,
-            node_options,
-            scip_output_path,
-        };
+        ChildWaitOutcome::Cancelled => {
+            let code = CanonicalExitCode::SandboxUnavailable;
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str("SCIP indexer terminated due to daemon shutdown");
+            return SandboxExecOutcome {
+                exit_code: code.code(),
+                canonical_error: Some(code),
+                stdout,
+                stderr,
+                node_options,
+                scip_output_path,
+                timed_out: false,
+            };
+        }
+        ChildWaitOutcome::WaitError => {
+            let code = CanonicalExitCode::SandboxUnavailable;
+            if !stderr.is_empty() && !stderr.ends_with('\n') {
+                stderr.push('\n');
+            }
+            stderr.push_str("SCIP indexer wait failed and process was terminated");
+            return SandboxExecOutcome {
+                exit_code: code.code(),
+                canonical_error: Some(code),
+                stdout,
+                stderr,
+                node_options,
+                scip_output_path,
+                timed_out: false,
+            };
+        }
     };
 
     let raw_code = status.code().unwrap_or(1);
@@ -251,6 +312,7 @@ pub(crate) fn run_command_with_timeout(
         stderr,
         node_options,
         scip_output_path,
+        timed_out: false,
     }
 }
 
@@ -275,9 +337,11 @@ mod tests {
             "--max-old-space-size=4096".to_string(),
             PathBuf::from("/tmp/index.scip"),
             true,
+            None,
         );
         let elapsed = started.elapsed();
         assert_eq!(out.canonical_error, Some(CanonicalExitCode::SandboxUnavailable));
+        assert!(out.timed_out);
         assert!(out.stderr.contains("timed out"), "stderr={}", out.stderr);
         assert!(
             elapsed < Duration::from_secs(3),
@@ -298,8 +362,10 @@ mod tests {
             "--max-old-space-size=4096".to_string(),
             PathBuf::from("/tmp/index.scip"),
             true,
+            None,
         );
         assert_eq!(ok_out.exit_code, EXIT_OK);
+        assert!(!ok_out.timed_out);
         assert_eq!(ok_out.stdout.trim(), "NO_TTY", "setsid child must be detached from /dev/tty");
     }
 }

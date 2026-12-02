@@ -988,7 +988,7 @@ fn plan08_all_models_scip_delegation_hints_and_archive_rejection() {
     for (bin, expected_hint) in [
         ("rust-analyzer", "rustup component add rust-analyzer"),
         ("scip-typescript", "npm install -g @sourcegraph/scip-typescript"),
-        ("scip-python", "pipx install scip-python"),
+        ("scip-python", "npm install -g @sourcegraph/scip-python"),
         ("scip-go", "go install github.com/sourcegraph/scip-go/cmd/scip-go@latest"),
     ] {
         let mut scip_cmd = Command::new(cortex_bin());
