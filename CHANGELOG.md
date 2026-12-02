@@ -4,7 +4,7 @@ All notable changes in this project are documented in accordance with [Keep a Ch
 
 ## Two-Axis Single Source of Truth (`Two-Axis SSOT`) Policy
 
-1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.11.2`):**
+1. **Axis 1 — Product and Binary Version (`SemVer` — `v3.12.0`):**
    - Defined solely in `[workspace.package].version` in root `Cargo.toml` and propagated at compile time via `env!("CARGO_PKG_VERSION")` and `crates/cortex-cli/build.rs` (`CORTEX_BUILD_VERSION`, `CORTEX_GIT_SHA`, `CORTEX_GIT_DESCRIBE`) to all CLI, MCP (`serverInfo.version`), native agent plugins (`plugin.json`, `gemini-extension.json`), `SARIF 2.1.0` (`driver.version`), and `doctor` / `status` surfaces. Internal workspace crates (`cortex-sys`, `cortex-core`, `cortex-admin`) are `publish = false` (`ADR-0011`).
    - Advances via Conventional Commits: `feat` -> **MINOR** (`3.x.0`), `fix` / `perf` / `security` -> **PATCH** (`3.x.y`), `BREAKING CHANGE` or `!:` -> **MAJOR** (`x.0.0`).
 2. **Axis 2 — Decoupled Storage and Wire Schema Contract (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, Migration v5 / `user_version = 5`):**
@@ -12,6 +12,15 @@ All notable changes in this project are documented in accordance with [Keep a Ch
    - Upgrading across `3.3.0-FINAL -> 3.4.0-FINAL` (`ADR-0005` §1) and `3.4.0-FINAL -> 3.5.0-FINAL` (`ADR-0009` §1) runs automatically with a verified `0600` `O_NOFOLLOW` SQLite Online Backup (`$CORTEX_HOME/backups/cortex-pre-v{4,5}-<utc-ts>.sqlite`), `PRAGMA integrity_check`, atomic rollback on failure, and `restore_pre_v{4,5}_backup` recovery.
 
 ---
+
+## [3.12.0] - 2026-12-02
+
+### Added
+- feat(scip): harden macOS Seatbelt/launchd/DOC-05, add governed SCIP egress sensitivity (ADR-0013), and update skills & docs (`46dcfcb`)
+
+### Fixed
+- fix(scip): harden language-agnostic SCIP recall precision, U-Gate ChatterAck, cross-language sandbox, safe PreToolUse scip, include_str profiles, and living docs (`61354a8`)
+- fix(scip): add U-Gate ChatterAck & language-agnostic FTS gating, cross-language macOS/Go/TS/Python hardening, safe PreToolUse scip, and include_str profiles (`c74bc27`)
 
 ## [3.11.2] - 2026-12-01
 
