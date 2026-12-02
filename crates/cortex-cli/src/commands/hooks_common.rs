@@ -6,7 +6,8 @@
 use super::common::{
     read_stdin_json_checked, read_stdin_json_value, resolve_home_dir_opt, StdinJsonRead,
 };
-use super::memory::sync_verified_transcript_turn;
+use super::memory::sync_verified_transcript_turn_for_harness;
+use crate::harnesses::HarnessId;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
     build_stateless_offline_xml_fallback_deduped_with_epoch,
@@ -691,6 +692,7 @@ pub(crate) fn fail_closed_stop_stdin_error(
     (violations, details)
 }
 
+#[cfg(test)]
 pub(crate) fn evaluate_simple_stop_stdin(
     read: StdinJsonRead,
     home_opt: Option<&Path>,
@@ -719,36 +721,95 @@ pub(crate) fn evaluate_simple_stop_stdin(
 }
 
 pub(super) fn run_simple_stop_flow(
+    harness: HarnessId,
+    socket: Option<PathBuf>,
     resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
     format_stop: impl FnOnce(bool, usize, &[String]) -> String,
 ) -> ExitCode {
     let home_opt = resolve_home_dir_opt();
-    let out = evaluate_simple_stop_stdin(
-        read_stdin_json_checked(),
-        home_opt.as_deref(),
-        resolve_ws,
-        format_stop,
-    );
+    let out = match read_stdin_json_checked() {
+        StdinJsonRead::OversizedOrMalformed(msg) => {
+            let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
+            format_stop(false, violations, &details)
+        }
+        StdinJsonRead::Empty => format_stop(false, 0, &[]),
+        StdinJsonRead::Ok(payload) => {
+            let ws_opt = resolve_ws(&payload);
+            let session_id = extract_verified_hook_session_id(&payload);
+            let stop_active = payload
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            maybe_sync_transcript_turn(
+                harness,
+                stop_active,
+                &payload,
+                ws_opt.as_deref(),
+                home_opt.as_deref(),
+                socket,
+                None,
+            );
+            let (violations, details) = snapshot_tier1_if_active(
+                stop_active,
+                ws_opt.as_deref(),
+                home_opt.as_deref(),
+                session_id.as_deref(),
+            );
+            format_stop(stop_active, violations, &details)
+        }
+    };
     println!("{out}");
     ExitCode::from(EXIT_OK)
 }
 
 pub(super) fn maybe_sync_transcript_turn(
+    harness: HarnessId,
+    skip_sync: bool,
     payload: &Value,
     ws_opt: Option<&Path>,
     home_opt: Option<&Path>,
-    default_session: &str,
     socket: Option<PathBuf>,
     db: Option<PathBuf>,
 ) {
-    if let (Some(ws), Some(home)) = (ws_opt, home_opt)
-        && let Some(raw_tp) = payload.get("transcript_path").or_else(|| payload.get("transcriptPath"))
-            .and_then(Value::as_str).map(str::trim).filter(|s| !s.is_empty())
+    if skip_sync
+        || payload
+            .get("stop_hook_active")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
     {
-        let sid = extract_hook_session_id(payload).unwrap_or_else(|| default_session.to_string());
-        let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID").ok();
-        let _ = sync_verified_transcript_turn(ws, home, Path::new(raw_tp), &sid, socket, db, trace);
+        return;
     }
+    let (Some(ws), Some(home)) = (ws_opt, home_opt) else {
+        return;
+    };
+    let Some(raw_tp) = payload
+        .get("transcript_path")
+        .or_else(|| payload.get("transcriptPath"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    else {
+        return;
+    };
+    // ADR-0016 §3: require verified non-sentinel session_id so missing IDs never falsely corroborate.
+    let Some(sid) = extract_verified_hook_session_id(payload) else {
+        return;
+    };
+    let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID").ok();
+    // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
+    // (0 in-process SQLite/E5 opens unless explicit `--db` was requested on CLI).
+    let allow_local_db_fallback = db.is_some();
+    let _ = sync_verified_transcript_turn_for_harness(
+        ws,
+        home,
+        Path::new(raw_tp),
+        &sid,
+        Some(harness),
+        allow_local_db_fallback,
+        socket,
+        db,
+        trace,
+    );
 }
 
 #[cfg(test)]

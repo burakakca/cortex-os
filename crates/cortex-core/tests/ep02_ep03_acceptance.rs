@@ -285,19 +285,36 @@ fn ac_02_2_e5_normalization_units_ugate_v2_routing_shadow_and_zero_outbox() {
         )
         .expect("seed decision");
 
-    // Near-verbatim with compatible units (`5 sn` == `5000 ms`) -> DropDuplicate (0 counter bumps!).
+    // Unit-equivalent canonical verbatim (`5 sn` == `5000 ms`, trailing `.` optional) -> DropDuplicate (0 counter bumps!).
     let dup_out = engine
         .ingest_ugate_sentence(
             "ws-ugate",
-            "near_verbatim session tokens stay in Redis cache with 5000 ms timeout.",
+            "Session tokens are stored in Redis cache with 5000 ms timeout",
             "sess-1",
             IngestOrigin::AutoIngestHook,
             None,
             "2026-11-15T12:01:00Z",
         )
-        .expect("ingest near-verbatim");
+        .expect("ingest canonical verbatim");
     assert!(matches!(dup_out.decision, UGateV2Decision::DropDuplicate { ref matched_uid, .. } if matched_uid == "DEC-REDIS-CACHE"));
     assert_eq!(engine.rcu().counters().get(seeded.rowid_id), 0);
+
+    // Non-identical high-similarity rewrite at `s_hat >= 0.96` (`ADR-0015`) -> EscalateConflict (never silently dropped!).
+    let non_verbatim_high_sim = engine
+        .ingest_ugate_sentence(
+            "ws-ugate",
+            "near_verbatim session tokens never stay in Redis cache with 5000 ms timeout.",
+            "sess-1",
+            IngestOrigin::AutoIngestHook,
+            None,
+            "2026-11-15T12:01:30Z",
+        )
+        .expect("ingest high-sim non-verbatim");
+    assert!(matches!(
+        non_verbatim_high_sim.decision,
+        UGateV2Decision::EscalateConflict { ref related_uid, unit_conflict: false, .. }
+        if related_uid == "DEC-REDIS-CACHE"
+    ));
 
     // Opposite technology swap -> `EscalateConflict` (zero `outbox_queue` writes!).
     let conf_out = engine

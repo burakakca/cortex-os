@@ -215,11 +215,15 @@ pub(crate) fn is_secret_segments(segs: &[&str]) -> bool {
         w[0].eq_ignore_ascii_case(".git") && w[1].eq_ignore_ascii_case("cortex")
     }) || segs.last().is_some_and(|last| {
         let low = last.to_ascii_lowercase();
-        matches!(
-            low.as_str(),
-            ".env" | ".netrc" | ".npmrc" | "ws_cap.token" | "snapshot.key" | "grants.key"
-                | "dek_keyring.json" | "webauthn_creds.json" | ".git-credentials" | ".pypirc"
-        ) || (low.starts_with(".env.") && !is_env_template_filename(&low))
+        cortex_core::grants::tiers::is_tier2b_secret_filename(last)
+            || matches!(
+                low.as_str(),
+                "ws_cap.token"
+                    | "snapshot.key"
+                    | "grants.key"
+                    | "dek_keyring.json"
+                    | "webauthn_creds.json"
+            )
     })
 }
 
@@ -380,7 +384,7 @@ fn check_canon_abs_against_workspace<F: Fn(&[&str]) -> bool>(abs_canon: &str, ws
     seg_pred(&refs)
 }
 
-fn has_percent_encoded_path_smuggling(s: &str) -> bool {
+pub(crate) fn has_percent_encoded_path_smuggling(s: &str) -> bool {
     let low = s.to_ascii_lowercase();
     low.contains("%2e") || low.contains("%2f") || low.contains("%5c") || low.contains("%00")
 }

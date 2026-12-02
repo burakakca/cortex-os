@@ -15,7 +15,9 @@ use super::deobfuscate::{
     collapse_script_string_concats, deobfuscate_variants, expand_ifs_splits, expand_known_vars,
     glob_matches_cortex, is_exec_env_var,
 };
-use super::shell_lexer::{ParsedShell, ShellWord, parse_shell_command};
+use super::shell_lexer::{
+    ParsedShell, ShellWord, parse_shell_command, parse_shell_command_no_shadow,
+};
 use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtokens};
 use super::wrappers::{collect_combined_emitter_streams, decode_printf_escapes};
 use std::collections::HashMap;
@@ -249,6 +251,213 @@ fn detect_cortex_bypass_in_code(code: &str) -> Option<GovBypassHit> {
         collapse_script_string_concats(code)
             .and_then(|c| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&c), true))
     })
+}
+
+/// Detect forbidden mutating `cortex` governance CLI commands inside delegation/scheduling prompt
+/// text (`ADR-0014` §1) without false-firing on ordinary English prose words like `"screen"`.
+pub(crate) fn detect_delegation_prompt_governance_bypass(text: &str) -> Option<GovBypassHit> {
+    fn check_subtokens(subtokens: &[(String, bool)]) -> Option<GovBypassHit> {
+        for idx in 0..subtokens.len() {
+            let base_low = cmd_base_lower(&subtokens[idx].0);
+            if base_low != "cortex" {
+                continue;
+            }
+            let mut saw_flag_before_sub = false;
+            for (offset, (next_tok, next_is_cmd)) in subtokens[idx + 1..].iter().enumerate() {
+                if *next_is_cmd {
+                    break;
+                }
+                if next_tok.starts_with('-') {
+                    saw_flag_before_sub = true;
+                    continue;
+                }
+                let sub_low = next_tok.to_ascii_lowercase();
+                if sub_low == "scip" {
+                    let mut tail: Vec<&str> = Vec::new();
+                    for (arg_tok, arg_is_cmd) in &subtokens[idx + 1 + offset + 1..] {
+                        if *arg_is_cmd {
+                            break;
+                        }
+                        tail.push(arg_tok.as_str());
+                    }
+                    if saw_flag_before_sub
+                        || tail.iter().any(|t| t.contains('$') || t.contains('`'))
+                        || !is_allowed_safe_brokered_scip(&tail)
+                    {
+                        return Some(mutating_cortex_hit("scip"));
+                    }
+                    break;
+                }
+                // Strictly catch known mutating governance CLI subcommands (not arbitrary prose
+                // like "cortex codebase" or "cortex memory").
+                if matches!(
+                    sub_low.as_str(),
+                    "approve"
+                        | "reject"
+                        | "decide"
+                        | "adr"
+                        | "grant"
+                        | "policy"
+                        | "init"
+                        | "bootstrap"
+                        | "upgrade"
+                        | "service"
+                        | "calibrate"
+                        | "synthesize-rule"
+                        | "export-rule"
+                        | "outbox"
+                        | "feedback"
+                        | "ui"
+                        | "rules"
+                        | "sync"
+                        | "gc"
+                        | "toolchain"
+                        | "ingest-hook"
+                        | "consolidate"
+                ) {
+                    return Some(mutating_cortex_hit(&sub_low));
+                }
+                if sub_low == "critic" {
+                    for (flag_tok, flag_is_cmd) in &subtokens[idx + 1 + offset + 1..] {
+                        if *flag_is_cmd {
+                            break;
+                        }
+                        if is_critic_synthesize_flag(flag_tok) {
+                            return Some(mutating_cortex_hit("critic --synthesize-rule"));
+                        }
+                    }
+                }
+                break;
+            }
+        }
+        None
+    }
+
+    check_subtokens(&scan_command_subtokens(text)).or_else(|| {
+        collapse_script_string_concats(text)
+            .and_then(|c| check_subtokens(&scan_command_subtokens(&c)))
+    })
+}
+
+/// Extract quoted string literals (`'...'`, `"..."`, triple-quoted, and `` `...` ``) from
+/// host-language inline scripts (`python`, `node`, `ruby`, `perl`, etc.), capped at 256 literals.
+fn extract_host_string_literals(code: &str) -> Vec<String> {
+    let chars: Vec<char> = code.chars().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while i < chars.len() && out.len() < 256 {
+        let q = chars[i];
+        if !matches!(q, '\'' | '"' | '`') {
+            i += 1;
+            continue;
+        }
+        let is_triple = matches!(q, '\'' | '"')
+            && chars.get(i + 1) == Some(&q)
+            && chars.get(i + 2) == Some(&q);
+        i += if is_triple { 3 } else { 1 };
+        let mut buf = String::new();
+        while i < chars.len() {
+            if is_triple {
+                if chars[i] == q && chars.get(i + 1) == Some(&q) && chars.get(i + 2) == Some(&q) {
+                    i += 3;
+                    break;
+                }
+            } else if chars[i] == q {
+                i += 1;
+                break;
+            }
+            if chars[i] == '\\' && i + 1 < chars.len() {
+                let nxt = chars[i + 1];
+                match nxt {
+                    'n' => buf.push('\n'),
+                    'r' => buf.push('\r'),
+                    't' => buf.push('\t'),
+                    '\\' | '\'' | '"' | '`' => buf.push(nxt),
+                    _ => {
+                        buf.push('\\');
+                        buf.push(nxt);
+                    }
+                }
+                i += 2;
+            } else {
+                buf.push(chars[i]);
+                i += 1;
+            }
+        }
+        let trimmed = buf.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed.to_string());
+        }
+    }
+    out
+}
+
+fn literal_may_contain_shell_bypass(lit: &str) -> bool {
+    let low = lit.to_ascii_lowercase();
+    lit.contains(['$', '`', ';', '|', '&', '\n'])
+        || low.contains("cortex")
+        || low.contains("tmux")
+        || low.contains("screen")
+        || low.contains("zellij")
+        || low.contains("eval")
+        || low.contains("base64")
+        || low.contains("printf")
+        || low.contains("gh ")
+        || low.contains("sh ")
+        || low.contains("bash")
+        || low.contains("zsh")
+        || low.contains("policy-approved")
+        || low.contains("suppression-approved")
+        || (lit.contains(['*', '?', '[', '{']) && lit.contains(char::is_whitespace))
+}
+
+fn scan_nested_shell_host_inline(
+    code: &str,
+    depth: usize,
+    shadowed: &[String],
+    eval_tainted: bool,
+    vars: &HashMap<String, String>,
+) -> Option<GovBypassHit> {
+    if let Some(hit) = detect_cortex_bypass_in_code(code) {
+        return Some(hit);
+    }
+    if depth >= MAX_SHELL_SCAN_DEPTH {
+        return Some(max_depth_hit());
+    }
+    let collapsed = collapse_script_string_concats(code);
+    for text in std::iter::once(code).chain(collapsed.as_deref()) {
+        // 1. Parse host-language text without POSIX `foo()` function-shadowing recursion so
+        //    benign multi-line scripts never trip `MAX_SHELL_SCAN_DEPTH` (`ADR-0014` §4).
+        let parsed = parse_shell_command_no_shadow(text);
+        let mut sh = shadowed.to_vec();
+        let mut et = eval_tainted;
+        let mut vs = vars.clone();
+        if let Some(hit) =
+            detect_governance_bypass_inner(&parsed, text, depth + 1, &mut sh, &mut et, &mut vs)
+        {
+            return Some(hit);
+        }
+        // 2. Scan extracted string literals through full POSIX shell deobfuscation
+        //    (`expand_known_vars`, `glob_matches_cortex`, `deobfuscate_variants`,
+        //    `expand_ifs_splits`, `decode_printf_escapes`) to catch `os.system("c=cortex; $c ...")`.
+        for lit in extract_host_string_literals(text) {
+            if !literal_may_contain_shell_bypass(&lit) {
+                continue;
+            }
+            if let Some(hit) = scan_nested_shell_child(&lit, depth, shadowed, eval_tainted, vars)
+                .or_else(|| detect_cortex_bypass_in_code(&lit))
+            {
+                return Some(hit);
+            }
+        }
+    }
+    None
+}
+
+/// Public crate entry point for scanning host-language inline workflow scripts (`run_workflow`,
+/// `ADR-0014` §1 & §4) with full shell deobfuscation and zero POSIX function-shadowing false positives.
+pub(crate) fn scan_host_inline_script_governance(code: &str) -> Option<GovBypassHit> {
+    scan_nested_shell_host_inline(code, 0, &[], false, &HashMap::new())
 }
 
 fn contains_github_approval_label(text: &str) -> Option<&'static str> {
@@ -587,7 +796,9 @@ fn detect_governance_bypass_inner(
             }
             ArgRole::InlineScript { code, recurse_shell, is_sed, .. } => {
                 if let Some(hit) = detect_cortex_bypass_in_code(code) { return Some(hit); }
-                if recurse_shell && let Some(hit) = scan_nested_shell_child(code, depth, shadowed, *eval_tainted, vars) {
+                if recurse_shell
+                    && let Some(hit) = scan_nested_shell_host_inline(code, depth, shadowed, *eval_tainted, vars)
+                {
                     return Some(hit);
                 }
                 if is_sed {

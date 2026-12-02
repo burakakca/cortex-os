@@ -230,11 +230,12 @@ fn print_quality_suites_human(q: &QualityEvalSuitesReport) {
     }
     if let Some(ref l3) = q.cognitive_and_negation {
         println!(
-            "  Layer 3 (cognitive):  negation_conflict_recall={:.1}% ({}/{} escalated, {} silent_drops) | steelman_jaccard={:.3}, socratic_jaccard={:.3}, spurious_ax001={:.1}% [diagnostic]",
+            "  Layer 3 (cognitive):  negation_conflict_recall={:.1}% ({}/{} escalated, {} silent_drops) -> {} | steelman_jaccard={:.3}, socratic_jaccard={:.3}, spurious_ax001={:.1}% [wave4-diag]",
             l3.negation_conflict_recall * 100.0,
             l3.negation_escalated_conflict,
             l3.negation_pairs_total,
             l3.negation_silent_drop_count,
+            if l3.passed { "PASS" } else { "FAIL" },
             l3.steelman_boilerplate_jaccard,
             l3.socratic_boilerplate_jaccard,
             l3.spurious_ax001_fallback_rate * 100.0

@@ -49,8 +49,8 @@ const CORE_GOVERNANCE_BODY_LEAN: &str = concat!(
     "-ignore`, or `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` or `gh pr edit` labels. Stop on denials; see `cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`.\n"
 );
 
-/// Post-`H5`/`DF-01` Antigravity runtime boundary clarification (`DF-04`).
-pub const ANTIGRAVITY_RUNTIME_BOUNDARY_NOTE: &str = "- **Antigravity Runtime:** Read/write `~/.gemini/antigravity/brain/<conversationId>/**` (artifacts/scratch/`plan.json`) plus read-only `steps/*/output.txt` and `~/.gemini/antigravity/mcp/*.json` are allowed; `~/.gemini/config/**`, `settings.json`, and `oauth*` remain Tier-1 read/write denied.\n";
+/// Post-`H5`/`DF-01`/`ADR-0014` Antigravity runtime boundary clarification (`DF-04`, `DF-K`).
+pub const ANTIGRAVITY_RUNTIME_BOUNDARY_NOTE: &str = "- **Antigravity Runtime:** Read/write `~/.gemini/antigravity/brain/<conversationId>/**` (artifacts/scratch/`plan.json`) + read-only `steps/*/output.txt`, `tasks/*.log`, `~/.gemini/antigravity/mcp/*.json`; `~/.gemini/config/**`, `settings.json`, `oauth*` stay Tier-1 denied.\n";
 
 pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
     "# CORTEX-OS Workspace Governance Rules (Google Antigravity)\n\n",
@@ -63,7 +63,7 @@ pub const ANTIGRAVITY_AGENTS_MD: &str = concat!(
     "- **Tier-1 Write-Denied (Non-Grantable):** `.cortex/**`, `_cortex/**`, `_genesis/**`, `.{agents,claude,cursor,opencode,pi,gemini}/**`, `{AGENTS,CLAUDE,GEMINI}.md`, `.mcp.json`, `opencode.json*`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json` (+ repo-custom tiers), CORTEX files (`cortex-ci.yml`, `.srt-settings.json`, `scip-macos-seatbelt.sb`, `cortex-*.sh`).\n",
     "- **Tier-2A Grantable:** Non-`cortex-ci.yml` `.github/workflows/**`, custom Tier-2A paths, & local Git (`add|commit|branch|switch -c|stash`). Call `cortex_request_access`; share `/dev/tty` `cortex grant approve <ID>` (`--ttl 15m`/`--session` with `git add`).\n",
     "- **Read+Write-Denied Secrets:** Never read or write `.env*`, `~/.cortex/**`, `~/.gemini/{config/**,settings.json,oauth*}`, `~/.config/opencode/**`, `~/.pi/**`.\n",
-    "- **Antigravity Runtime:** Read/write `~/.gemini/antigravity/brain/<conversationId>/**` (artifacts/scratch/`plan.json`) plus read-only `steps/*/output.txt` and `~/.gemini/antigravity/mcp/*.json` are allowed; `~/.gemini/config/**`, `settings.json`, and `oauth*` remain Tier-1 read/write denied.\n",
+    "- **Antigravity Runtime:** Read/write `~/.gemini/antigravity/brain/<conversationId>/**` (artifacts/scratch/`plan.json`) + read-only `steps/*/output.txt`, `tasks/*.log`, `~/.gemini/antigravity/mcp/*.json`; `~/.gemini/config/**`, `settings.json`, `oauth*` stay Tier-1 denied.\n",
     "- **Zero Suppressions / CLI:** No `// cortex",
     "-ignore` / `// ast-grep",
     "-ignore`, or `cortex approve|decide|reject|adr|grant|policy|init|bootstrap|upgrade|service|calibrate` or `gh pr edit` labels. Stop on denials; see `cortex-workflow`, `cortex-adr-and-decisions`, `cortex-diagnostics`.\n"

@@ -86,13 +86,16 @@ struct ShellLexer {
     expect_func_name: bool, cur_cmd_base: Option<String>, next_is_redir: bool, next_is_herestring: bool,
     next_is_fd_dup_cand: bool, after_pipe: bool, cmd_idx: usize, max_cmd_idx: usize, pipe_group: usize,
     max_pipe_group: usize, env_eq_valid: bool, has_unquoted_env_assign: bool, unclosed_quote: bool,
-    undecodable_ansi_c: bool,
+    undecodable_ansi_c: bool, allow_func_shadow: bool,
 }
 
 impl ShellLexer {
-    fn new() -> Self { Self { at_cmd_start: true, env_eq_valid: true, ..Self::default() } }
+    fn new() -> Self { Self { at_cmd_start: true, env_eq_valid: true, allow_func_shadow: true, ..Self::default() } }
+
+    fn new_no_shadow() -> Self { Self { at_cmd_start: true, env_eq_valid: true, allow_func_shadow: false, ..Self::default() } }
 
     fn record_shadowed(&mut self, name: &str) {
+        if !self.allow_func_shadow { return; }
         let low = name.rsplit(['/', '\\']).next().unwrap_or(name).to_ascii_lowercase();
         if !low.is_empty() && !self.shadowed_cmds.iter().any(|s| s == &low) { self.shadowed_cmds.push(low); }
     }
@@ -536,3 +539,10 @@ impl ShellLexer {
 }
 
 pub(crate) fn parse_shell_command(cmd_str: &str) -> ParsedShell { ShellLexer::new().lex(cmd_str) }
+
+/// Parse host-language inline script text without recording POSIX `foo()` / `function` / `alias`
+/// command shadowing (`ADR-0014` §4), preventing benign multi-line scripts from tripping
+/// `MAX_SHELL_SCAN_DEPTH` while preserving shell deobfuscation and nested-command checks.
+pub(super) fn parse_shell_command_no_shadow(cmd_str: &str) -> ParsedShell {
+    ShellLexer::new_no_shadow().lex(cmd_str)
+}

@@ -672,7 +672,10 @@ fn v37_p1b_cursor_opencode_pi_session_id_and_unsafe_read_tokens() {
     assert!(oc_ts.contains("\".git\""));
     assert!(oc_ts.contains("\"grants.key\""));
     assert!(oc_ts.contains("session_id: String(input?.sessionID || \"\")"));
-    assert!(oc_ts.contains("invokeCortexHook(\"stop\", { cwd: ws, session_id: sid, stop_hook_active: stopHookActive }"));
+    assert!(oc_ts.contains("invokeCortexHook(\"stop\", {"));
+    assert!(oc_ts.contains("session_id: sid,"));
+    assert!(oc_ts.contains("transcript_path: transcriptPath,"));
+    assert!(oc_ts.contains("stop_hook_active: stopHookActive,"));
 
     let pi_ts = pi_extension_ts(&BootstrapOptions::default()).unwrap();
     assert!(pi_ts.contains("\".git\""));

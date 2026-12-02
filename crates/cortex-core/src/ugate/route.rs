@@ -1,4 +1,5 @@
-//! Language-agnostic 4-outcome U-Gate v2 router (`ADR-0008` §4; bans silent `ReinforceOnly`).
+//! Language-agnostic 4-outcome U-Gate v2 router (`ADR-0008` §4, amended by `ADR-0015`;
+//! bans silent `ReinforceOnly` and raw-cosine non-identical `DropDuplicate`).
 
 #![forbid(unsafe_code)]
 
@@ -7,6 +8,8 @@ use super::units::{canonicalize_units_for_verbatim_eq, extract_canonical_unit_pa
 use crate::schema::Sensitivity;
 use serde::{Deserialize, Serialize};
 
+/// Diagnostic/telemetry similarity threshold retained for public API compatibility (`ADR-0015` §1:
+/// never used as a silent `DropDuplicate` short-circuit without canonical verbatim equivalence).
 pub const UGATE_V2_NEAR_VERBATIM_THRESHOLD: f32 = 0.96;
 pub const UGATE_V2_CONFLICT_THRESHOLD: f32 = 0.65;
 
@@ -93,8 +96,19 @@ pub fn route_ugate_v2(
     }
 
     let Some((top, unit_conflict)) = best else { return UGateV2Decision::ShadowStage { rule_score: head_score.rule_prob }; };
-    let verbatim_eq = !unit_conflict && (top.s_hat_cos >= UGATE_V2_NEAR_VERBATIM_THRESHOLD
-        || (top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD && canonicalize_units_for_verbatim_eq(sentence) == canonicalize_units_for_verbatim_eq(&top.body)));
+    let canonical_sentence = canonicalize_units_for_verbatim_eq(sentence);
+    let top_title = top.title.trim();
+    let top_body = top.body.trim();
+    let matches_top_verbatim = if !top_body.is_empty() {
+        canonical_sentence == canonicalize_units_for_verbatim_eq(top_body)
+            || (!top_title.is_empty()
+                && canonical_sentence
+                    == canonicalize_units_for_verbatim_eq(&format!("{top_title}. {top_body}")))
+    } else {
+        !top_title.is_empty() && canonical_sentence == canonicalize_units_for_verbatim_eq(top_title)
+    };
+    let verbatim_eq =
+        !unit_conflict && top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD && matches_top_verbatim;
     if verbatim_eq { return UGateV2Decision::DropDuplicate { matched_uid: top.uid.clone(), s_hat: top.s_hat_cos }; }
     if top.s_hat_cos >= UGATE_V2_CONFLICT_THRESHOLD {
         return UGateV2Decision::EscalateConflict { related_uid: top.uid.clone(), s_hat: top.s_hat_cos, unit_conflict, rule_score: head_score.rule_prob };

@@ -196,12 +196,12 @@ impl RecallBackend for CortexCoreBackend {
 
     fn ingest_transcript(
         &self,
-        _workspace_root: &Path,
+        workspace_root: &Path,
         authorized_namespace: &str,
         origin_trace_id: Option<&str>,
         req: &IngestTranscriptRequest,
     ) -> Result<IngestTranscriptResponse, String> {
-        self.exec_ingest_transcript(authorized_namespace, origin_trace_id, req)
+        self.exec_ingest_transcript(Some(workspace_root), authorized_namespace, origin_trace_id, req)
     }
 
     fn run_scip(

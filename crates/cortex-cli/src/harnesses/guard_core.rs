@@ -16,6 +16,10 @@ use crate::harnesses::guard_core_denials::{
     Tier2Candidate, deny_tier0_managed, deny_tier1_invariant, deny_tier2_batch_failure,
     deny_tier2b_dir, push_tier2_candidate, truncate_token, with_rule_prefix,
 };
+use crate::harnesses::guard_core_tools::{
+    evaluate_delegation_or_schedule_tool, evaluate_manage_task_tool,
+    evaluate_read_only_search_sweep, evaluate_read_resource_tool, evaluate_run_workflow_tool,
+};
 use crate::harnesses::guard_policy::{deny_tampered_policy_lock, load_guard_repo_path_policy};
 pub use crate::harnesses::guard_policy::is_protected_governance_path_with_policy;
 use crate::harnesses::harness_runtime_paths::{
@@ -157,6 +161,87 @@ pub(crate) fn resolve_git_head_oid(workspace_root: &Path) -> Option<String> {
     }
     let oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
     (!oid.is_empty()).then_some(oid)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn classify_protected_candidate_pub(
+    raw_target: &str,
+    rule_id: &'static str,
+    capability: GrantCapability,
+    is_dir_target: bool,
+    ctx: &PathContext<'_>,
+    ws_canon: &str,
+    home_roots: &[String],
+    cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    classify_protected_candidate(
+        raw_target,
+        rule_id,
+        capability,
+        is_dir_target,
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+        candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_file_and_dir_phase1_pub(
+    harness_opt: Option<HarnessId>,
+    files: &[&str],
+    dirs: &[&str],
+    tool_name: &str,
+    payload: &Value,
+    has_shell_cmd: bool,
+    read_only_tool: bool,
+    ctx: &PathContext<'_>,
+    ws_canon: &str,
+    home_roots: &[String],
+    cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    collect_file_and_dir_phase1(
+        harness_opt,
+        files,
+        dirs,
+        tool_name,
+        payload,
+        has_shell_cmd,
+        read_only_tool,
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+        candidates,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn collect_shell_command_phase1_pub(
+    cmd_str: &str,
+    tool_name: &str,
+    ctx: &PathContext<'_>,
+    shell_cwd_rel: Option<&[String]>,
+    shell_cwd_tainted: bool,
+    ws_canon: &str,
+    home_roots: &[String],
+    cortex_home_opt: Option<&Path>,
+    candidates: &mut Vec<Tier2Candidate>,
+) -> Option<PreToolUseDecision> {
+    collect_shell_command_phase1(
+        cmd_str,
+        tool_name,
+        ctx,
+        shell_cwd_rel,
+        shell_cwd_tainted,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+        candidates,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -489,6 +574,9 @@ fn collect_shell_command_phase1(
                 "guard.shell.tainted-cwd" => {
                     format!("writes relative target '{shown}' after dynamic/unresolved working-directory change")
                 }
+                "guard.search.secret-sweep" => {
+                    format!("targets Tier-2B secret files via search pattern '{shown}'")
+                }
                 _ => format!(
                     "targets protected path '{shown}' via non-grantable construct `{reason_tag}`"
                 ),
@@ -607,6 +695,55 @@ fn evaluate_pre_tool_use_inner(
     let tool_name = tool_obj.get("name").or_else(|| payload.get("toolName")).or_else(|| payload.get("tool_name")).and_then(Value::as_str).unwrap_or("");
     let args = tool_obj.get("args").or_else(|| tool_obj.get("arguments")).or_else(|| payload.get("toolInput")).or_else(|| payload.get("tool_input")).unwrap_or(tool_obj);
 
+    // ADR-0014 §1: Delegation & scheduling tools (`invoke_subagent`, `define_subagent`,
+    // `send_message`, `schedule`, `swarm`) are evaluated strictly as prompt-text tools so
+    // mentioning protected paths in prose never falsely triggers `FsWrite` denials.
+    if let Some(dec) = evaluate_delegation_or_schedule_tool(tool_name, args) {
+        return dec;
+    }
+
+    let cortex_home_res =
+        resolve_effective_cortex_home_with_override(home_dir_opt, cortex_home_override);
+    let cortex_home_opt = cortex_home_res.as_ref().ok().map(PathBuf::as_path);
+    let ws_canon = canonical_workspace_root_str(ws_root);
+    let home_roots = collect_home_roots(home_dir_opt);
+
+    // ADR-0014 §1: Specialized evaluators for `manage_task`, `read_resource`, and `run_workflow`.
+    let tool_low = tool_name.trim().to_ascii_lowercase();
+    if matches!(tool_low.as_str(), "manage_task" | "read_resource" | "run_workflow") {
+        let is_ro_special = tool_low == "read_resource";
+        if !is_ro_special
+            && let Some(ref policy_err) = loaded_policy.tamper_error
+        {
+            return deny_tampered_policy_lock(policy_err);
+        }
+        let ctx = PathContext::new_with_policy(ws_root, home_dir_opt, loaded_policy.policy);
+        let mut candidates: Vec<Tier2Candidate> = Vec::new();
+        let phase1 = if tool_low == "manage_task" {
+            evaluate_manage_task_tool(
+                tool_name, args, &ctx, &ws_canon, &home_roots, cortex_home_opt, &mut candidates,
+            )
+        } else if tool_low == "read_resource" {
+            evaluate_read_resource_tool(
+                tool_name, args, &ctx, &ws_canon, &home_roots, cortex_home_opt, &mut candidates,
+            )
+        } else {
+            evaluate_run_workflow_tool(
+                harness_opt, tool_name, payload, args, &ctx, &ws_canon, &home_roots, cortex_home_opt,
+                &mut candidates,
+            )
+        };
+        if let Some(dec) = phase1 {
+            return dec;
+        }
+        return evaluate_tier2_grant_phase2(
+            ws_root,
+            payload,
+            &cortex_home_res,
+            &candidates,
+        );
+    }
+
     let (mut targets, mut dir_targets, mut contents, mut patch_texts, mut shell_cmds) =
         (Vec::new(), Vec::new(), Vec::new(), Vec::new(), Vec::new());
     let first_party_ro_mcp = collect_file_targets_and_contents_with_cmds(
@@ -687,13 +824,15 @@ fn evaluate_pre_tool_use_inner(
         );
     }
 
-    // Phase 1B: Multi-target classification across ALL files, dir_targets, and shell commands.
-    let cortex_home_res =
-        resolve_effective_cortex_home_with_override(home_dir_opt, cortex_home_override);
-    let cortex_home_opt = cortex_home_res.as_ref().ok().map(PathBuf::as_path);
-    let ws_canon = canonical_workspace_root_str(ws_root);
-    let home_roots = collect_home_roots(home_dir_opt);
+    // Phase 1B: Multi-target classification across ALL files, dir_targets, search sweeps, and shell commands.
     let mut candidates: Vec<Tier2Candidate> = Vec::new();
+
+    if read_only
+        && !has_shell_cmd
+        && let Some(dec) = evaluate_read_only_search_sweep(tool_name, args, &ctx)
+    {
+        return dec;
+    }
 
     if let Some(dec) = collect_file_and_dir_phase1(
         harness_opt,
@@ -733,6 +872,15 @@ fn evaluate_pre_tool_use_inner(
         }
     }
 
+    evaluate_tier2_grant_phase2(ws_root, payload, &cortex_home_res, &candidates)
+}
+
+fn evaluate_tier2_grant_phase2(
+    ws_root: &Path,
+    payload: &Value,
+    cortex_home_res: &Result<PathBuf, GrantStoreError>,
+    candidates: &[Tier2Candidate],
+) -> PreToolUseDecision {
     // Phase 2: If zero Tier-2 candidates remain -> ALLOW (`0` grant-store I/O)!
     if candidates.is_empty() {
         return PreToolUseDecision::allow();
@@ -780,7 +928,7 @@ fn evaluate_pre_tool_use_inner(
             } else {
                 "ACCESS_GRANT_REQUIRED"
             };
-            return deny_tier2_batch_failure(&candidates, code, "no grant store initialized");
+            return deny_tier2_batch_failure(candidates, code, "no grant store initialized");
         }
         Err(e) => {
             let first = &candidates[0];
@@ -829,7 +977,7 @@ fn evaluate_pre_tool_use_inner(
     ) {
         BatchGrantDecision::Allowed { .. } => PreToolUseDecision::allow(),
         BatchGrantDecision::Denied { code, reason } => {
-            deny_tier2_batch_failure(&candidates, &code, &reason)
+            deny_tier2_batch_failure(candidates, &code, &reason)
         }
     }
 }

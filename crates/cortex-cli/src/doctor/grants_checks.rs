@@ -63,28 +63,49 @@ pub fn run_doc12_access_grants_check(
             },
         },
         Err(err) => {
-            let msg = format!("GRANT_STORE_TAMPERED: {err}");
-            if first_failure
-                .as_ref()
-                .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
-            {
-                *first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
-            }
-            Doc12Result {
-                summary_label: "fail".to_string(),
-                active_grants: 0,
-                standing_grants: 0,
-                overdue_standing_grants: 0,
-                check: DoctorCheckResult {
-                    id: "DOC-12".to_string(),
-                    title: "Scoped Access Grants Audit".to_string(),
-                    status: "fail".to_string(),
-                    detail: msg,
-                    remediation: Some(
-                        "Inspect `$CORTEX_HOME/grants/` permissions (0700 dir / 0600 files), symlinks, and MAC integrity, or remove `$CORTEX_HOME/grants/` to reset to strict default-deny."
-                            .to_string(),
-                    ),
-                },
+            let err_str = err.to_string();
+            if crate::doctor::is_os_sandbox_eperm_msg(&err_str) {
+                let msg = format!("SANDBOX_EPERM: cannot audit `$CORTEX_HOME/grants` under OS sandbox: {err_str}");
+                if first_failure.is_none() {
+                    *first_failure = Some((CanonicalExitCode::SandboxUnavailable, msg.clone()));
+                }
+                Doc12Result {
+                    summary_label: "sandbox_restricted".to_string(),
+                    active_grants: 0,
+                    standing_grants: 0,
+                    overdue_standing_grants: 0,
+                    check: DoctorCheckResult {
+                        id: "DOC-12".to_string(),
+                        title: "Scoped Access Grants Audit".to_string(),
+                        status: "sandbox_restricted".to_string(),
+                        detail: msg,
+                        remediation: Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string()),
+                    },
+                }
+            } else {
+                let msg = format!("GRANT_STORE_TAMPERED: {err_str}");
+                if first_failure
+                    .as_ref()
+                    .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
+                {
+                    *first_failure = Some((CanonicalExitCode::PolicyTamperDetected, msg.clone()));
+                }
+                Doc12Result {
+                    summary_label: "fail".to_string(),
+                    active_grants: 0,
+                    standing_grants: 0,
+                    overdue_standing_grants: 0,
+                    check: DoctorCheckResult {
+                        id: "DOC-12".to_string(),
+                        title: "Scoped Access Grants Audit".to_string(),
+                        status: "fail".to_string(),
+                        detail: msg,
+                        remediation: Some(
+                            "Inspect `$CORTEX_HOME/grants/` permissions (0700 dir / 0600 files), symlinks, and MAC integrity, or remove `$CORTEX_HOME/grants/` to reset to strict default-deny."
+                                .to_string(),
+                        ),
+                    },
+                }
             }
         }
         Ok(Some(None)) => Doc12Result {

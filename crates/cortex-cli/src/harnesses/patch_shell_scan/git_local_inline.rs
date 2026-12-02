@@ -281,3 +281,14 @@ pub(super) fn scan_inline_script_for_git(
         }
     }
 }
+
+/// Public crate wrapper for scanning workflow script text (`run_workflow`, `ADR-0014` §1) for
+/// forbidden or non-read-only `git` invocations (`TM-15`).
+pub(crate) fn scan_workflow_script_git(
+    code: &str,
+    ctx: &PathContext<'_>,
+) -> GitLocalEvalOutcome {
+    let mut out = GitLocalEvalOutcome::default();
+    scan_inline_script_for_git(code, ctx, &mut out);
+    out
+}

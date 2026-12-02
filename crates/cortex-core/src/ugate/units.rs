@@ -106,10 +106,27 @@ pub fn extract_canonical_unit_params(sentence: &str) -> Vec<CanonicalUnitParam> 
     find_canonical_unit_spans(sentence).into_iter().map(|(_, _, p)| p).collect::<BTreeSet<_>>().into_iter().collect()
 }
 
-/// Canonicalize recognized duration/byte spans into uniform markers for zero-negation-risk verbatim dedup.
+/// Trim strictly a single benign trailing sentence-terminal period (`.` or CJK `。`) while
+/// preserving ellipses (`..` / `...`) and every negation/comparison/punctuation operator
+/// (`!`, `！`, `?`, `!=`, `=`, `<`, `>`, `-`, quotes) per `ADR-0015` §1.
+fn trim_benign_trailing_period(normalized: String) -> String {
+    let trimmed = if normalized.ends_with('.') && !normalized.ends_with("..") {
+        normalized.strip_suffix('.').unwrap_or(&normalized).trim_end()
+    } else if normalized.ends_with('。') && !normalized.ends_with("。。") {
+        normalized.strip_suffix('。').unwrap_or(&normalized).trim_end()
+    } else {
+        return normalized;
+    };
+    trimmed.to_string()
+}
+
+/// Canonicalize recognized duration/byte spans into uniform markers for zero-negation-risk verbatim
+/// dedup (`ADR-0015` §1), trimming strictly benign single trailing sentence-terminal periods.
 pub fn canonicalize_units_for_verbatim_eq(text: &str) -> String {
     let spans = find_canonical_unit_spans(text);
-    if spans.is_empty() { return normalize_unicode_lower(text); }
+    if spans.is_empty() {
+        return trim_benign_trailing_period(normalize_unicode_lower(text));
+    }
     let (mut out, mut cursor) = (String::with_capacity(text.len() + 16), 0usize);
     for (start, end, p) in spans {
         out.push_str(&text[cursor..start]);
@@ -117,7 +134,7 @@ pub fn canonicalize_units_for_verbatim_eq(text: &str) -> String {
         cursor = end;
     }
     out.push_str(&text[cursor..]);
-    normalize_unicode_lower(&out)
+    trim_benign_trailing_period(normalize_unicode_lower(&out))
 }
 
 /// Return `true` iff two sets of canonical unit parameters diverge (value change or added/dropped unit).

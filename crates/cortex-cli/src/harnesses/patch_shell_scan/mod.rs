@@ -49,13 +49,20 @@ pub use payload_and_patch::{
 pub use protected_targets::find_protected_shell_command_target;
 pub use shell_quotes::scan_command_subtokens;
 
+pub(crate) use deobfuscate::{
+    is_safe_hidden_search_extension_glob, is_secret_targeted_glob_pattern,
+};
 pub(crate) use git_local::evaluate_git_local_write_command;
+pub(crate) use git_local_inline::scan_workflow_script_git;
 
-pub(crate) use governance_bypass::detect_governance_bypass_parsed;
+pub(crate) use governance_bypass::{
+    detect_delegation_prompt_governance_bypass, detect_governance_bypass_parsed,
+    scan_host_inline_script_governance,
+};
 pub(crate) use payload_and_patch::{
     collect_file_targets_and_contents_with_cmds, extract_unified_patch_target_paths_for_ws,
 };
-pub(crate) use protected_targets::ScanIntent;
+pub(crate) use protected_targets::{ScanIntent, scan_workflow_script_paths};
 #[cfg(test)]
 pub(crate) use protected_targets::scan_shell_targets_and_checks;
 pub(crate) use shell_lexer::parse_shell_command;

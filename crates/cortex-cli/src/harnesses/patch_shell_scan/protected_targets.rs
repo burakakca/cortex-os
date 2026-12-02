@@ -983,6 +983,16 @@ pub(crate) fn scan_shell_targets_and_checks(parsed: &ParsedShell, ctx: &PathCont
     scan_shell_targets_and_checks_with_cwd(parsed, ctx, None, false)
 }
 
+/// Scan an inline workflow script (e.g., Antigravity `run_workflow` `Script` or `ScriptPath` file
+/// contents, `ADR-0014` §1) for protected/secret paths, link ops, and `$HOME` env access.
+pub(crate) fn scan_workflow_script_paths(
+    code: &str,
+    ctx: &PathContext<'_>,
+) -> Vec<ShellTargetHit> {
+    let cwd = ShellCwdState::default();
+    scan_inline_script_paths(code, None, &cwd, false, ctx)
+}
+
 pub fn find_protected_shell_command_target(
     cmd_str: &str,
     ws_root: &Path,

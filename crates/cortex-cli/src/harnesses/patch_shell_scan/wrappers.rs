@@ -526,6 +526,7 @@ pub(super) fn check_workspace_root_sweep(
     }
 
     let mut hits = Vec::new();
+    let mut extra_find_hits: Vec<ShellTargetHit> = Vec::new();
     let mut push_sweep = |tok: &str| {
         let hit = ShellTargetHit {
             rule_id: "guard.shell.workspace-root-sweep",
@@ -671,21 +672,83 @@ pub(super) fn check_workspace_root_sweep(
             continue;
         }
 
-        if base == "find" && (meta.has_find_exec || meta.pipe_has_reader_or_xargs) {
-            let mut roots: Vec<&str> = Vec::new();
+        if base == "find" {
+            if meta.has_find_symlink_follow {
+                extra_find_hits.push(ShellTargetHit {
+                    rule_id: "guard.shell.protected-target",
+                    matched_token: "find -L/-H/-follow".to_string(),
+                    intent: ScanIntent::WriteOrExec,
+                    non_grantable_reason: Some("find_symlink_follow"),
+                    is_dir_target: false,
+                });
+            }
+            // ADR-0014 §4: screen `-name`/`-iname`/`-path`/`-ipath`/`-wholename`/`-regex`/`-iregex`
+            // operands against Tier-2B secret patterns even when neither `-exec` nor a pipe is present.
+            let mut expect_pattern = false;
+            let mut expect_regex = false;
             for w in args {
                 let t = w.assembled.as_str();
-                if t.starts_with('-') || matches!(t, "(" | ")" | "!" | ",") {
-                    break;
+                if expect_pattern {
+                    expect_pattern = false;
+                    if super::deobfuscate::is_secret_targeted_glob_pattern(t) {
+                        extra_find_hits.push(ShellTargetHit {
+                            rule_id: "guard.search.secret-sweep",
+                            matched_token: t.to_string(),
+                            intent: ScanIntent::ReadOnly,
+                            non_grantable_reason: Some("secret_search_pattern"),
+                            is_dir_target: false,
+                        });
+                    }
+                    continue;
                 }
-                roots.push(t);
+                if expect_regex {
+                    expect_regex = false;
+                    let cleaned = t.replace("\\.", ".").replace(".*", "*");
+                    if super::deobfuscate::is_secret_targeted_glob_pattern(&cleaned)
+                        || t.to_ascii_lowercase().contains(".env")
+                        || t.to_ascii_lowercase().contains("id_rsa")
+                        || t.to_ascii_lowercase().contains("id_ed25519")
+                        || t.to_ascii_lowercase().contains("credentials")
+                        || t.to_ascii_lowercase().contains(".pem")
+                        || t.to_ascii_lowercase().contains(".key")
+                    {
+                        extra_find_hits.push(ShellTargetHit {
+                            rule_id: "guard.search.secret-sweep",
+                            matched_token: t.to_string(),
+                            intent: ScanIntent::ReadOnly,
+                            non_grantable_reason: Some("secret_search_pattern"),
+                            is_dir_target: false,
+                        });
+                    }
+                    continue;
+                }
+                let low = t.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename"
+                ) {
+                    expect_pattern = true;
+                } else if matches!(low.as_str(), "-regex" | "-iregex") {
+                    expect_regex = true;
+                }
             }
-            if roots.is_empty() {
-                push_sweep(".");
-            } else {
-                for r in roots {
-                    if is_workspace_root_or_sweep_root_ctx(r, ctx) {
-                        push_sweep(r);
+
+            if meta.has_find_exec || meta.pipe_has_reader_or_xargs {
+                let mut roots: Vec<&str> = Vec::new();
+                for w in args {
+                    let t = w.assembled.as_str();
+                    if t.starts_with('-') || matches!(t, "(" | ")" | "!" | ",") {
+                        break;
+                    }
+                    roots.push(t);
+                }
+                if roots.is_empty() {
+                    push_sweep(".");
+                } else {
+                    for r in roots {
+                        if meta.pipe_has_reader_or_xargs || is_workspace_root_or_sweep_root_ctx(r, ctx) {
+                            push_sweep(r);
+                        }
                     }
                 }
             }
@@ -790,5 +853,11 @@ pub(super) fn check_workspace_root_sweep(
         }
     }
 
+    drop(push_sweep);
+    for h in extra_find_hits {
+        if !hits.contains(&h) {
+            hits.push(h);
+        }
+    }
     hits
 }

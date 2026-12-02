@@ -20,6 +20,7 @@ use crate::cli::{
     HookAgyArgs, HookAgyEvent, HookClaudeArgs, HookClaudeEvent, HookGeminiArgs, HookGeminiEvent,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
+use crate::harnesses::HarnessId;
 use crate::hook_agy::{
     decide_stop_action_with_details, effective_hook_workspace, evaluate_antigravity_pre_tool_strict,
     format_pre_invocation_output, run_hook_agy_self_test,
@@ -109,7 +110,15 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                 StdinJsonRead::Ok(payload) => {
                     let ws_opt = agy_workspace_from_payload(&payload);
                     let session_id = extract_verified_hook_session_id(&payload);
-                    maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "agy-default-session", args.socket, args.db);
+                    maybe_sync_transcript_turn(
+                        HarnessId::Antigravity,
+                        false,
+                        &payload,
+                        ws_opt.as_deref(),
+                        home_opt.as_deref(),
+                        args.socket,
+                        args.db,
+                    );
                     let term = payload.get("terminationReason").and_then(Value::as_str).unwrap_or("");
                     let cont = is_continuation_active(&payload);
                     let (violations, details) = snapshot_tier1_if_active(
@@ -169,9 +178,17 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
                 StdinJsonRead::Ok(payload) => {
                     let ws_opt = effective_gemini_workspace(payload.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf);
                     let session_id = extract_verified_hook_session_id(&payload);
-                    maybe_sync_transcript_turn(&payload, ws_opt.as_deref(), home_opt.as_deref(), "gemini-default-session", args.socket, args.db);
                     let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
                     let cont = is_continuation_active(&payload);
+                    maybe_sync_transcript_turn(
+                        HarnessId::GeminiLegacy,
+                        stop_active,
+                        &payload,
+                        ws_opt.as_deref(),
+                        home_opt.as_deref(),
+                        args.socket,
+                        args.db,
+                    );
                     let (violations, details) = snapshot_tier1_if_active(
                         stop_active || cont,
                         ws_opt.as_deref(),
@@ -219,6 +236,8 @@ pub fn run_hook_claude_cli(args: HookClaudeArgs, heavy_gate: &SubcommandLazyReso
             format_user_prompt_submit_output,
         ),
         Some(HookClaudeEvent::Stop) => run_simple_stop_flow(
+            HarnessId::Claude,
+            args.socket,
             |p| effective_claude_workspace(p.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf),
             format_claude_stop_output_with_details,
         ),

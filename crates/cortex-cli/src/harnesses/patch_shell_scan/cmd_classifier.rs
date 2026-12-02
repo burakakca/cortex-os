@@ -156,6 +156,8 @@ pub(super) struct CmdMeta {
     pub(super) has_custom_fd_dup: bool,
     pub(super) has_heredoc: bool,
     pub(super) has_find_exec: bool,
+    pub(super) has_find_unsafe_ro_flag: bool,
+    pub(super) has_find_symlink_follow: bool,
     pub(super) in_proc_subst: bool,
     pub(super) has_proc_subst_arg: bool,
     pub(super) is_link_op: bool,
@@ -183,9 +185,9 @@ fn is_file_reader_or_exec_pipe_cmd(b: &str) -> bool {
         || is_sed_cmd(b)
         || matches!(
             b,
-            "cat" | "head" | "tail" | "less" | "more" | "grep" | "egrep" | "fgrep" | "rg"
+            "cat" | "less" | "more" | "grep" | "egrep" | "fgrep" | "rg"
                 | "tar" | "zip" | "cp" | "mv" | "rm" | "curl" | "base64" | "xxd" | "od"
-                | "hexdump" | "strings" | "tee" | "dd" | "cpio" | "pax" | "rsync"
+                | "hexdump" | "strings" | "tee" | "dd" | "cpio" | "pax" | "rsync" | "parallel"
         )
 }
 
@@ -257,10 +259,24 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
                 } else if is_cp_link_flag(&w.assembled) {
                     meta[w.cmd_idx].is_link_op = true;
                 }
-            } else if meta[w.cmd_idx].cmd_base.as_deref() == Some("find")
-                && matches!(w.assembled.as_str(), "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete")
-            {
-                meta[w.cmd_idx].has_find_exec = true;
+            } else if meta[w.cmd_idx].cmd_base.as_deref() == Some("find") {
+                let low = w.assembled.to_ascii_lowercase();
+                if matches!(
+                    low.as_str(),
+                    "-exec" | "-execdir" | "-ok" | "-okdir" | "-delete" | "-fls"
+                        | "-fprint" | "-fprint0" | "-fprintf"
+                ) || low.starts_with("-exec")
+                    || low.starts_with("-ok")
+                    || low.starts_with("-fprint")
+                {
+                    meta[w.cmd_idx].has_find_exec = true;
+                }
+                if matches!(w.assembled.as_str(), "-L" | "-H") || low == "-follow" {
+                    meta[w.cmd_idx].has_find_symlink_follow = true;
+                    meta[w.cmd_idx].has_find_unsafe_ro_flag = true;
+                } else if low == "-files0-from" || low.starts_with("-files0-from=") {
+                    meta[w.cmd_idx].has_find_unsafe_ro_flag = true;
+                }
             }
         }
         if w.is_redir_target && !is_null_device(&w.assembled) {
@@ -455,6 +471,11 @@ impl CommandCursor {
         }
         match self.st.active_cmd.as_deref() {
             Some("ls" | "cat" | "head" | "tail" | "wc" | "stat" | "file" | "rg" | "grep" | "egrep" | "fgrep") => true,
+            Some("find") => {
+                !meta.has_find_exec
+                    && !meta.has_find_unsafe_ro_flag
+                    && !meta.pipe_has_reader_or_xargs
+            }
             Some("git") => matches!(
                 self.st.git_sub.as_deref(),
                 Some("status" | "diff" | "log" | "show" | "grep" | "ls-files" | "rev-parse" | "describe" | "blame")

@@ -181,6 +181,10 @@ pub struct IngestTranscriptRequest {
     pub transcript_path: String,
     #[serde(default)]
     pub namespace: Option<String>,
+    /// Backward-compatible additive harness discriminator (`ADR-0016` §1):
+    /// `"antigravity" | "gemini-legacy" | "claude" | "cursor" | "opencode" | "pi"`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harness: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

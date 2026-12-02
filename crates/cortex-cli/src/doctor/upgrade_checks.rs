@@ -214,25 +214,43 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
             }
         }
         WorkspaceDriftStatus::TamperedOrMalformed { detail } => {
-            if first_failure
-                .as_ref()
-                .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
-            {
-                *first_failure = Some((CanonicalExitCode::PolicyTamperDetected, detail.clone()));
-            }
-            Doc10Result {
-                summary_label: "failed".to_string(),
-                pending_provisional_adrs: Vec::new(),
-                check: DoctorCheckResult {
-                    id: "DOC-10".to_string(),
-                    title: "Workspace Template Version & Drift".to_string(),
-                    status: "failed".to_string(),
-                    detail,
-                    remediation: Some(
-                        "Restore a valid, non-symlink `.cortex/managed.lock.json` (or run `cortex upgrade --adopt` from a human terminal)"
-                            .to_string(),
-                    ),
-                },
+            if crate::doctor::is_os_sandbox_eperm_msg(&detail) {
+                let msg = format!("SANDBOX_EPERM: {detail}");
+                if first_failure.is_none() {
+                    *first_failure = Some((CanonicalExitCode::SandboxUnavailable, msg.clone()));
+                }
+                Doc10Result {
+                    summary_label: "sandbox_restricted".to_string(),
+                    pending_provisional_adrs: Vec::new(),
+                    check: DoctorCheckResult {
+                        id: "DOC-10".to_string(),
+                        title: "Workspace Template Version & Drift".to_string(),
+                        status: "sandbox_restricted".to_string(),
+                        detail: msg,
+                        remediation: Some(crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string()),
+                    },
+                }
+            } else {
+                if first_failure
+                    .as_ref()
+                    .is_none_or(|(c, _)| *c != CanonicalExitCode::PolicyTamperDetected)
+                {
+                    *first_failure = Some((CanonicalExitCode::PolicyTamperDetected, detail.clone()));
+                }
+                Doc10Result {
+                    summary_label: "failed".to_string(),
+                    pending_provisional_adrs: Vec::new(),
+                    check: DoctorCheckResult {
+                        id: "DOC-10".to_string(),
+                        title: "Workspace Template Version & Drift".to_string(),
+                        status: "failed".to_string(),
+                        detail,
+                        remediation: Some(
+                            "Restore a valid, non-symlink `.cortex/managed.lock.json` (or run `cortex upgrade --adopt` from a human terminal)"
+                                .to_string(),
+                        ),
+                    },
+                }
             }
         }
     };
