@@ -15,28 +15,10 @@ use std::process::Command;
 
 /// Embedded canonical `.container-use/environment.json` with full 5-harness, `policy.lock.json`,
 /// nested `.cortex`, and `/home/agent/{.gemini,.config/opencode,.pi}` read-only lockdown (`#66`).
-pub const CANONICAL_CONTAINER_USE_ENV_JSON: &str = r#"{
-  "workdir": "/workdir",
-  "base_image": "cgr.dev/chainguard/wolfi-base:latest",
-  "setup_commands": [
-    "apk add --no-cache git ca-certificates nodejs npm",
-    "id -u agent >/dev/null 2>&1 || adduser -D -u 1000 agent"
-  ],
-  "install_commands": [
-    "find /workdir -mindepth 1 -maxdepth 1 ! -name '.git' ! -name '.cortex' ! -name '_cortex' ! -name '_genesis' ! -name '.agents' ! -name '.agent' ! -name '_agents' ! -name '_agent' ! -name '.antigravity-plugin' ! -name '.gemini-plugin' ! -name '.claude-plugin' ! -name '.gemini' ! -name 'gemini-extension.json' ! -name 'GEMINI.md' ! -name 'AGENTS.md' ! -name 'CLAUDE.md' ! -name '.mcp.json' ! -name '.claude' ! -name '.cursor' ! -name '.opencode' ! -name 'opencode.json' ! -name 'opencode.jsonc' ! -name '.pi' ! -name '.github' ! -name '.container-use' ! -name '.srt-settings.json' ! -name '.cortex-pack' ! -name '*.cortex-pack' ! -name 'toolchains.lock.json' ! -name 'policy.lock.json' ! -name '.env*' -exec chown -Rh agent:agent {} +",
-    "chown root:root /workdir && chmod 0755 /workdir",
-    "for p in .git .cortex .cortex/rules _cortex/decisions _genesis .agents .agent _agents _agent .antigravity-plugin .gemini-plugin .claude-plugin .gemini gemini-extension.json GEMINI.md AGENTS.md CLAUDE.md .mcp.json .claude .cursor .opencode opencode.json opencode.jsonc .pi .github .github/workflows .github/workflows/cortex-ci.yml .container-use .srt-settings.json profiles/.srt-settings.json profiles/scip-macos-seatbelt.sb scripts/cortex-scip-linux-sandbox.sh scripts/cortex-orchestrate-guard.sh scripts/cortex-toolchain-install.sh .cortex-pack toolchains.lock.json policy.lock.json; do [ -e \"/workdir/$p\" ] && chown -Rh root:root \"/workdir/$p\" && chmod -R a-w \"/workdir/$p\" || true; done; for p in /workdir/*.cortex-pack; do [ -e \"$p\" ] && chown -Rh root:root \"$p\" && chmod -R a-w \"$p\" || true; done",
-    "find /workdir -mindepth 1 \\( -name '.cortex' -o -name '.agents' -o -name '.agent' -o -name '_agents' -o -name '_agent' -o -name '.antigravity-plugin' -o -name '.gemini-plugin' -o -name '.claude-plugin' -o -name '.gemini' -o -name '.claude' -o -name '.cursor' -o -name '.opencode' -o -name 'opencode.json' -o -name 'opencode.jsonc' -o -name '.pi' -o -name 'gemini-extension.json' -o -name 'GEMINI.md' -o -name 'AGENTS.md' -o -name 'CLAUDE.md' -o -name '.mcp.json' -o -name '.container-use' -o -name '.srt-settings.json' -o -name 'scip-macos-seatbelt.sb' -o -name 'cortex-scip-linux-sandbox.sh' -o -name 'cortex-orchestrate-guard.sh' -o -name 'cortex-toolchain-install.sh' -o -name 'cortex-ci.yml' -o -name 'toolchains.lock.json' -o -name 'policy.lock.json' -o -name '.cortex-pack' -o -name '*.cortex-pack' -o -name '.env' -o -name '.env.*' \\) -exec chown -Rh root:root {} + -exec chmod -R a-w {} +",
-    "find /workdir -mindepth 1 \\( -name '.env' -o \\( -name '.env.*' ! -name '.env.example' ! -name '.env.sample' ! -name '.env.template' ! -name '.env.dist' \\) \\) -exec chown -Rh root:root {} + -exec chmod -R 000 {} + && ( [ ! -e /workdir/.git/cortex ] || ( chown -Rh root:root /workdir/.git/cortex && chmod -R 000 /workdir/.git/cortex ) )",
-    "mkdir -p /home/agent/.gemini /home/agent/.config/opencode /home/agent/.pi && chown -Rh root:root /home/agent/.gemini /home/agent/.config/opencode /home/agent/.pi && chmod 0500 /home/agent/.gemini /home/agent/.config/opencode /home/agent/.pi"
-  ],
-  "env": [
-    "CORTEX_SUBAGENT_HARNESS=container-use",
-    "CORTEX_PROTECTED_RO_PATHS=.git:.cortex:_cortex/decisions:_genesis:.agents:.claude:.cursor:.opencode:opencode.json:opencode.jsonc:.pi:.gemini:GEMINI.md:AGENTS.md:CLAUDE.md:.mcp.json:.github:.github/workflows/cortex-ci.yml:profiles/.srt-settings.json:profiles/scip-macos-seatbelt.sb:scripts/cortex-scip-linux-sandbox.sh:scripts/cortex-orchestrate-guard.sh:scripts/cortex-toolchain-install.sh:.cortex-pack:*.cortex-pack:toolchains.lock.json:policy.lock.json:.container-use:.srt-settings.json:.env:/home/agent/.gemini:/home/agent/.config/opencode:/home/agent/.pi",
-    "HOME=/home/agent"
-  ]
-}
-"#;
+///
+/// Compiled directly from the single canonical on-disk source via `include_str!`.
+pub const CANONICAL_CONTAINER_USE_ENV_JSON: &str =
+    include_str!("../../../../.container-use/environment.json");
 
 pub(crate) fn load_trusted_container_use_env_bytes(
     workspace: &Path,

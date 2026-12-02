@@ -1,6 +1,6 @@
 # CORTEX-OS 4-Layer Versioning and Release Engineering Architecture
 
-- **Document Scope:** Two-Axis Single Source of Truth (`Two-Axis SSOT`), `build.rs` Compile-Time Git Provenance, English `cliff.toml` Conventional Commits Rules, Active `mise.toml` + `scripts/docs-ssot-check.py` Local CI, Release, Anti-Drift Docs SSOT & Modularity Workflow (`ci-fast`, `test`, `ci-full`, `ci-docker`, `release-dry-run`, `target-prune`, `version-check`, `docs-ssot-check`, `next-version`, `release-prep`, `check-modularity`), `.github/workflows/release.yml` + `Dockerfile.ci` Publishing, and Optional Manual `release-plz.toml` / `release.toml` Configs
+- **Document Scope:** Two-Axis Single Source of Truth (`Two-Axis SSOT`), `build.rs` Compile-Time Git Provenance, English `cliff.toml` Conventional Commits Rules, Active `mise.toml` + `scripts/docs-ssot-check.py` + `scripts/check-historical-hashes.py` Local CI, Two-Stage Single-Commit Release, Anti-Drift Docs SSOT & Modularity Workflow (`ci-fast`, `test`, `ci-full`, `ci-docker`, `release-dry-run`, `target-prune`, `version-check`, `docs-ssot-check`, `check-historical-hashes`, `next-version`, `release-prep`, `release-finalize`, `check-modularity`), `.github/workflows/release.yml` + `Dockerfile.ci` Publishing, and Optional Manual `release-plz.toml` / `release.toml` Configs
 - **Product / Schema Version:** `v3.13.0` (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, `user_version = 5`, `policy.lock.json` `schema_version = "1.2"`)
 - **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index & ADR Registry](./README.md#sealed-architecture-decision-records) · [Changelog](../CHANGELOG.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Product Overview](./product-overview-and-getting-started.md) · [Features & CLI Reference](./features-and-cli-guide.md)
 
@@ -37,10 +37,12 @@ flowchart TD
     subgraph L3["Layer 3: Active Local CI, Release SSOT, Anti-Drift Docs & Modularity Gate (mise.toml)"]
         CILOC["mise run ci-fast / test / ci-full / ci-docker / release-dry-run / target-prune"]
         VCHK["mise run version-check (4-Crate + CHANGELOG + Dynamic Schema + Plugin + Binary / CORTEX_BIN Parity)"]
-        DCHK["mise run docs-ssot-check (scripts/docs-ssot-check.py: 6-Gate 2-File SSOT, Links, Sole ADR Registry, CLI & Manifests)"]
+        DCHK["mise run docs-ssot-check (scripts/docs-ssot-check.py: 6-Gate 2-File SSOT, Links, Sole ADR Registry, CLI & Full Manifests)"]
+        HCHK["mise run check-historical-hashes (scripts/check-historical-hashes.py: Sorted JSON Catalog & Tag Coverage)"]
         MCHK["mise run check-modularity (Non-Test LOC <= 500 Soft / <= 800 Hard Ratchet)"]
         NVER["mise run next-version (Read-Only SemVer Calculator)"]
-        RPREP["mise run release-prep (Preflight + Test + Bump Cargo/2 SSOT Docs/Dockerfile/CHANGELOG + Tag + Build/Doctor)"]
+        RPREP["mise run release-prep (Preflight + Bump Cargo/2 SSOT Docs/Dockerfile/CHANGELOG + Build; 0 Commits/Tags)"]
+        RFIN["mise run release-finalize (6/6 Docs SSOT + Historical Hashes + 0 *.cortex-merge + Single DCO Commit & Tag + Clean Rebuild)"]
     end
 
     subgraph L4["Layer 4: GitHub Release Workflow & Optional Manual Configs"]
@@ -55,10 +57,11 @@ flowchart TD
     GIT --> CLIFF --> CHLOG
     ENVPKG & ENVGIT --> VCHK
     CARGO & SCHEMA & CHLOG --> DCHK
-    DCHK & MCHK & VCHK --> CILOC
-    GIT --> NVER --> RPREP
-    RPREP --> DCHK
-    RPREP --> RELWF
+    DCHK & HCHK & MCHK & VCHK --> CILOC
+    GIT --> NVER --> RPREP --> RFIN
+    RFIN --> DCHK
+    RFIN --> HCHK
+    RFIN --> RELWF
     CARGO --> SEMCHK --> RELPR
     CHLOG --> RELPR
 ```
@@ -127,10 +130,10 @@ Root [`cliff.toml`](../cliff.toml) (100% English per `P12`; invoked manually via
 [`mise.toml`](../mise.toml) is the **active single source of truth** for local CI verification, release engineering, documentation anti-drift enforcement, and workspace quality gates across all **4 workspace crates** (`crates/cortex-sys`, `crates/cortex-core`, `crates/cortex-admin`, `crates/cortex-cli`):
 
 1. **`mise run ci-fast`, `mise run test` & `mise run ci-full` (Local CI Parity Gates):**
-   - **`mise run ci-fast`:** Runs `docs-ssot-check`, `check-modularity`, zero-`unsafe` verification outside `crates/cortex-sys`, workspace + slim (`-p cortex-cli --no-default-features`) checks, and `cargo clippy --workspace --all-targets --locked -- -D warnings`.
+   - **`mise run ci-fast`:** Runs `docs-ssot-check`, `check-historical-hashes`, `check-modularity`, zero-`unsafe` verification outside `crates/cortex-sys`, workspace + slim (`-p cortex-cli --no-default-features`) checks, and `cargo clippy --workspace --all-targets --locked -- -D warnings`.
    - **`mise run test`:** Runs the workspace test suite using `cargo-nextest` when installed, falling back cleanly to `cargo test --workspace --locked`.
    - **`mise run ci-full`:** Full local parity combining `ci-fast`, workspace tests, offline `cortex eval --embedder auto --json` (defaults to `--suite all` covering legacy + 6-layer quality suites in `offline_smoke` mode), isolated-`CORTEX_HOME` `cortex doctor --json`, and `version-check`.
-   - **`mise run ci-docker`:** Builds `Dockerfile.ci` locally and executes a hardened `--network=none --read-only` smoke check.
+   - **`mise run ci-docker`:** Builds `Dockerfile.ci` locally (copying all compile-time `include_str!` workspace assets explicitly through the default-deny `.dockerignore`) and executes a hardened `--network=none --read-only` smoke check.
    - **`mise run release-dry-run`:** Stages the release binary tarball and `SHA256SUMS.txt` without mutating Git commits or tags.
    - **`mise run target-prune`:** Inspects and prunes stale `target/` build artifacts.
 2. **`mise run version-check` (Dynamic Multi-Surface Parity Gate):** Verifies that all 4 workspace crate manifests (`crates/cortex-{sys,core,admin,cli}/Cargo.toml`) inherit `version.workspace = true`, that `Cargo.toml`, `Cargo.lock` (`cortex-sys` + `cortex-core` + `cortex-admin` + `cortex-cli`), `.agents/plugins/cortex-os/plugin.json`, and the top numbered `## [X.Y.Z]` header in `CHANGELOG.md` match identically, dynamically parses `CORTEX_SCHEMA_VERSION` (`^\d+\.\d+\.\d+-FINAL$`) and `CORTEX_SCHEMA_USER_VERSION` (`>= 5`) from `crates/cortex-core/src/schema.rs`, and verifies binary `--version` matches both axes. Supports `CORTEX_BIN=<path>` override (e.g., `./target/debug/cortex`) and auto-builds `./target/release/cortex` (`--package cortex-cli --bin cortex`) if absent (`CORTEX_NO_BUILD=1` opt-out).
@@ -140,16 +143,21 @@ Root [`cliff.toml`](../cliff.toml) (100% English per `P12`; invoked manually via
    - **Gate 3 (`G3-CHANGELOG`) — `CHANGELOG.md` Hygiene:** Top `## [X.Y.Z]` matches `Cargo.toml`, no stale `## [Unreleased]` heading targets `<= ws_ver`, and the top 25 lines match live schema & `user_version`.
    - **Gate 4 (`G4-CLI`) — Top-Level CLI Subcommand Parity:** Every `pub enum Commands` variant in `crates/cortex-cli/src/cli.rs` is documented in `docs/features-and-cli-guide.md`.
    - **Gate 5 (`G5-ADRS`) — Sole ADR Registry Parity:** Every `HUMAN_VERIFIED` `docs/adr/ADR-*.md` is linked in **`docs/README.md`** (the sole canonical ADR registry at [`docs/README.md#sealed-architecture-decision-records`](./README.md#sealed-architecture-decision-records)), and `README.md` links to `docs/README.md` without duplicating the full ADR table.
-   - **Gate 6 (`G6-MANIFESTS`) — Manifest Version Coherence:** All `ARG CORTEX_VERSION` occurrences, `# CORTEX-OS vX.Y.Z` header / `# export VERSION="vX.Y.Z"` example comments, and `COPY toolchains.lock.json` in `Dockerfile.ci`, `.agents/plugins/cortex-os/plugin.json`, `.cortex/managed.lock.json` (`managed_version`, when present), and `mise.toml:1` align cleanly with `Cargo.toml`.
-4. **`mise run check-modularity` (Idiomatic Rust Non-Test LOC Ratchet):** Scans every `.rs` source file across `crates/*/src/**/*.rs` (excluding `#[cfg(test)]` blocks, sibling `tests.rs`, and `tests/` modules), warning above the `500` non-test LOC soft target and failing closed if any newly created `.rs` file exceeds the `800` non-test LOC hard ceiling or any ratcheted legacy monolith grows beyond its baseline.
-5. **`mise run next-version` (Read-Only SemVer Calculator):** Analyzes Conventional Commits since the latest `v*` tag without mutating any file.
-6. **`mise run release-prep [auto|patch|minor|major] [--dry-run]` (Atomic Local Release Runner):**
-   1. Verifies clean Git working tree (`git status --porcelain`; warns and continues read-only under `--dry-run`).
-   2. Computes target SemVer and runs pre-release gates (`docs-ssot-check`, `check-modularity`, zero-`unsafe` check outside `crates/cortex-sys`, slim `-p cortex-cli --no-default-features` check, `clippy -D warnings`, and `cargo test --workspace --locked`), exiting with a planned-mutation preview when `--dry-run` is passed.
+   - **Gate 6 (`G6-MANIFESTS`) — Full Manifest, Sidecar & `include_str!` Asset Coherence:** Verifies all `ARG CORTEX_VERSION` occurrences, `# CORTEX-OS vX.Y.Z` header / `# export VERSION="vX.Y.Z"` example comments, and explicit `COPY` lines for all 6 compile-time `include_str!` workspace assets (`toolchains.lock.json`, `profiles/scip-macos-seatbelt.sb`, `scripts/cortex-scip-linux-sandbox.sh`, `profiles/.srt-settings.json`, `.container-use/environment.json`, `.github/workflows/cortex-ci.yml`) in `Dockerfile.ci`; verifies `.agents/plugins/cortex-os/plugin.json`, `mise.toml:1`, and **every** entry's `managed_version` (plus top-level `cortex_version`) in `.cortex/managed.lock.json` match `Cargo.toml` identically; and fails closed if any uncommitted `*.cortex-merge` sidecar exists anywhere in the repository.
+4. **`mise run check-historical-hashes` (`scripts/check-historical-hashes.py`, `< 1s`):** Verifies the compile-time JSON data catalog [`crates/cortex-cli/assets/historical_template_hashes.json`](../crates/cortex-cli/assets/historical_template_hashes.json) (loaded once via `include_str!` + `OnceLock` in `historical_hashes.rs`) for strictly ascending SemVer keys, deterministic `(path, sha256)` sorting, strict lowercase 64-hex SHA-256 digests, zero duplicate rows, and full coverage of prior release tags and live `.cortex/managed.lock.json` templates.
+5. **`mise run check-modularity` (Idiomatic Rust Non-Test LOC Ratchet):** Scans every `.rs` source file across `crates/*/src/**/*.rs` (excluding `#[cfg(test)]` blocks, sibling `tests.rs`, and `tests/` modules), warning above the `500` non-test LOC soft target and failing closed if any newly created `.rs` file exceeds the `800` non-test LOC hard ceiling or any ratcheted legacy monolith grows beyond its baseline.
+6. **`mise run next-version` (Read-Only SemVer Calculator):** Analyzes Conventional Commits since the latest `v*` tag without mutating any file.
+7. **`mise run release-prep [auto|patch|minor|major] [--dry-run]` (Stage 1 — Local Bump & Build; Zero Premature Commits/Tags):**
+   1. Verifies clean Git working tree (`git status --porcelain`; warns and continues read-only under `--dry-run`) and refuses to overwrite an existing `vX.Y.Z` tag.
+   2. Computes target SemVer and runs pre-release gates (`docs-ssot-check`, `check-historical-hashes`, `check-modularity`, zero-`unsafe` check outside `crates/cortex-sys`, slim `-p cortex-cli --no-default-features` check, `clippy -D warnings`, and `cargo test --workspace --locked`), exiting with a planned-mutation preview when `--dry-run` is passed.
    3. Updates root `Cargo.toml` and refreshes `Cargo.lock` (`cargo check --workspace --offline`) across all 4 crates (`cortex-sys`, `cortex-core`, `cortex-admin`, `cortex-cli`).
-   4. Atomically synchronizes the canonical `- **Product / Schema Version:**` banner in **only the 2 SSOT docs** (`README.md` and `docs/versioning-and-release-architecture.md`), updates `Dockerfile.ci` (`ARG CORTEX_VERSION`, `# CORTEX-OS vX.Y.Z` header, and `# export VERSION="vX.Y.Z"`), updates the `CHANGELOG.md` Two-Axis intro, and prepends `## [X.Y.Z] - YYYY-MM-DD` to `CHANGELOG.md` (never mutating Tier-1 `.agents/plugins/cortex-os/plugin.json` outside `cortex upgrade`).
-   5. Stages synced SSOT files, commits `chore(release): vX.Y.Z` with DCO `-s`, and creates annotated tag `vX.Y.Z`.
-   6. Runs a single clean release build (`cargo build --release --locked --package cortex-cli --bin cortex` with `CARGO_INCREMENTAL=0`) on the tagged `HEAD` for clean `build=X.Y.Z` provenance, verifies `cortex doctor --json` exits `0` against an isolated `0700` temp `CORTEX_HOME`, and prints the post-release `/dev/tty` finish steps: install the canonical binary (see [Product Overview & Getting Started](./product-overview-and-getting-started.md)), run `cortex upgrade --restart-service` to atomically update `.agents/plugins/cortex-os/plugin.json` and `.cortex/managed.lock.json`, commit (`git commit -s`) & move tag `vX.Y.Z` onto the upgrade commit if templates changed, and confirm `mise run docs-ssot-check && mise run version-check`.
+   4. Atomically synchronizes the canonical `- **Product / Schema Version:**` banner in **only the 2 SSOT docs** (`README.md` and `docs/versioning-and-release-architecture.md`), updates `Dockerfile.ci` (`ARG CORTEX_VERSION`, `# CORTEX-OS vX.Y.Z` header, and `# export VERSION="vX.Y.Z"`), updates the `CHANGELOG.md` Two-Axis intro, and prepends `## [X.Y.Z] - YYYY-MM-DD` to `CHANGELOG.md` (never mutating Tier-1 `.agents/plugins/cortex-os/plugin.json` outside `cortex upgrade`, and creating **0 commits and 0 tags**).
+   5. Builds `./target/release/cortex` (`CARGO_INCREMENTAL=0`) and prints the human `/dev/tty` handoff: install the canonical binary (`cargo install --path crates/cortex-cli --locked --force`), run `cortex upgrade --restart-service` (plus `--resolve` if any merge sidecars appear) to converge all managed templates and `.cortex/managed.lock.json`, and then run `mise run release-finalize`.
+8. **`mise run release-finalize [--dry-run]` (Stage 2 — Single DCO Commit, Single Annotated Tag & Clean Provenance Rebuild):**
+   1. Refuses if tag `vX.Y.Z` already exists (**zero `git tag -f`**) or if unexpected untracked files or any `*.cortex-merge` sidecars exist.
+   2. Verifies **6/6** `docs-ssot-check` (confirming every `.cortex/managed.lock.json` entry and `plugin.json` converged to `ws_ver`), `check-historical-hashes`, and `check-modularity`.
+   3. Creates **one** DCO commit (`chore(release): vX.Y.Z`) and **one** annotated tag `vX.Y.Z`.
+   4. Rebuilds `./target/release/cortex` cleanly (`CARGO_INCREMENTAL=0`) directly on the tagged `HEAD` so `CORTEX_BUILD_VERSION` (`build=X.Y.Z`, zero `.dirty`) and `CORTEX_GIT_SHA` match the annotated tag identically, verifies isolated-`CORTEX_HOME` `cortex doctor --json` (`git_sha == git rev-parse --short=10 HEAD`), and confirms `mise run version-check`.
 
 ---
 
@@ -165,7 +173,7 @@ Root [`cliff.toml`](../cliff.toml) (100% English per `P12`; invoked manually via
 | **`publish-ci-image`** | `ubuntu-24.04` (`timeout: 30m`) | Builds [`Dockerfile.ci`](../Dockerfile.ci) (`--platform linux/amd64 --target runtime` only — default slim `--profile dist --no-default-features` static musl `cortex` on Alpine 3.24) using GHCR registry cache (`type=registry,ref=${IMAGE_REPO}:buildcache,mode=max,ignore-error=true`, keeping the 10 GB GHA cache free for Rust), pushes `ghcr.io/<owner>/cortex-ci:<tag>-musl`, validates the immutable `@sha256:<64-hex>` digest, and on `refs/tags/v*` automatically updates `vars.CORTEX_CI_IMAGE` when optional secret `CORTEX_VARS_TOKEN` (repo-scoped fine-grained PAT with `Variables: Read and write`) is set — or emits a ready-to-run `gh variable set CORTEX_CI_IMAGE` one-liner in `$GITHUB_STEP_SUMMARY`. *(Optional `Dockerfile.ci` target `scip-toolchains` and multi-arch `linux/arm64` builds are manual, not built by `release.yml`.)* |
 
 > [!NOTE]
-> Neither [`release-plz.toml`](../release-plz.toml) nor [`release.toml`](../release.toml) is wired into `.github/workflows/release.yml` (which builds and publishes artifacts from tagged releases created by `mise run release-prep`). Both files are kept aligned with the 4-crate workspace strictly for optional manual `release-plz` or `cargo-release` invocations.
+> Neither [`release-plz.toml`](../release-plz.toml) nor [`release.toml`](../release.toml) is wired into `.github/workflows/release.yml` (which builds and publishes artifacts from tagged releases created by `mise run release-prep` -> `mise run release-finalize`). Both files are kept aligned with the 4-crate workspace strictly for optional manual `release-plz` or `cargo-release` invocations.
 
 - **[`release-plz.toml`](../release-plz.toml):** Locks `cortex-sys`, `cortex-core`, `cortex-admin`, and `cortex-cli` in `version_group = "cortex-os"` with `publish = false` on the three internal workspace library crates (`crates/cortex-{sys,core,admin}/Cargo.toml`) and `semver_check = false` workspace-wide (`ADR-0011`), documenting that SemVer stability guarantees apply strictly to the distributed `cortex` CLI binary and on-disk/wire contracts (`policy.lock.json`, SQLite schema, SARIF, MCP/JSON-RPC, exit codes) rather than unpublished internal Rust crate structs. Uses `changelog_config = "cliff.toml"` and `git_tag_name = "v{{ version }}"`.
 - **[`release.toml`](../release.toml):** Mirrors `shared-version = true`, `tag-name = "v{{version}}"`, `publish = false`, `push = false`, and `allow-branch = ["main"]` for optional manual `cargo release` workflows.

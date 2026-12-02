@@ -23,6 +23,7 @@ use crate::upgrade::merge::{
 };
 use crate::upgrade::preflight::inspect_pending_db_migrations_readonly;
 use crate::upgrade::read_regular_bytes_nofollow;
+use crate::upgrade::retire::evaluate_deprecated_managed_paths;
 use crate::upgrade::types::{PlanEntry, UpgradeClass, UpgradeError, UpgradeOptions, UpgradePlan};
 use crate::upgrade::validators::{
     audit_manifest_customizations_nofollow, is_policy_lock_sealed_path_norm,
@@ -279,6 +280,18 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
                 }
             }
         }
+    }
+
+    // Evaluate deprecated managed paths (`DEPRECATED_MANAGED_PATHS` pristine-only retirement).
+    let retired_decisions = evaluate_deprecated_managed_paths(
+        &opts.workspace,
+        manifest_opt.as_ref(),
+        &catalog,
+        &opts.extra_historical_bases,
+        opts.deprecated_paths_override.as_deref(),
+    )?;
+    for decision in &retired_decisions {
+        entries.push(decision.to_plan_entry());
     }
 
     // Audit EVERY customized entry in `managed.lock.json`, including any entry outside the active

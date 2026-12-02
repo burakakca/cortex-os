@@ -19,6 +19,9 @@ use crate::upgrade::merge::{
     three_way_merge,
 };
 use crate::upgrade::planner::{MAX_MANAGED_READ_BYTES, read_on_disk_template_hash};
+use crate::upgrade::retire::{
+    RetiredPathDecision, StagedRemoval, evaluate_deprecated_managed_paths,
+};
 use crate::upgrade::types::{
     MergeFileWritten, UpgradeClass, UpgradeError, UpgradeOptions, UpgradePlan,
 };
@@ -37,6 +40,7 @@ pub(super) struct StagedWrite {
 
 pub(super) struct StagedUpgradePayload {
     pub(super) staged_writes: Vec<StagedWrite>,
+    pub(super) staged_removals: Vec<StagedRemoval>,
     pub(super) merge_files: Vec<MergeFileWritten>,
     pub(super) preserved_user_data: Vec<String>,
     pub(super) next_manifest: ManagedLockManifest,
@@ -299,8 +303,42 @@ pub(super) fn stage_upgrade_plan_entries(
         }
     }
 
+    // Stage pristine-only retirement of deprecated managed paths (`retire.rs`).
+    let mut staged_removals: Vec<StagedRemoval> = Vec::new();
+    let retired_decisions = evaluate_deprecated_managed_paths(
+        &opts.workspace,
+        existing_manifest,
+        catalog,
+        &opts.extra_historical_bases,
+        opts.deprecated_paths_override.as_deref(),
+    )?;
+    for decision in retired_decisions {
+        match decision {
+            RetiredPathDecision::DeleteAndUntrack {
+                rel_path,
+                on_disk_sha256,
+            } => {
+                next_manifest.entries.remove(&rel_path);
+                staged_removals.push(StagedRemoval {
+                    rel_path,
+                    expected_on_disk_sha256: on_disk_sha256,
+                });
+            }
+            RetiredPathDecision::UntrackMissing { rel_path } => {
+                next_manifest.entries.remove(&rel_path);
+            }
+            RetiredPathDecision::DetachModified { rel_path } => {
+                next_manifest.entries.remove(&rel_path);
+                if !preserved_user_data.contains(&rel_path) {
+                    preserved_user_data.push(rel_path);
+                }
+            }
+        }
+    }
+
     Ok(StagedUpgradePayload {
         staged_writes,
+        staged_removals,
         merge_files,
         preserved_user_data,
         next_manifest,

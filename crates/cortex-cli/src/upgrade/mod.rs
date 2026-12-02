@@ -1,6 +1,6 @@
-//! Non-destructive `cortex upgrade` subsystem (`ADR-0001`):
+//! Non-destructive `cortex upgrade` subsystem (`ADR-0001`, `ADR-0018`):
 //! workspace ownership manifest (`.cortex/managed.lock.json`), embedded SSOT template catalog &
-//! historical (`3.5.0`, `3.6.0`, `3.7.0`) hash tables, 3-way merge & key-level constitution merge,
+//! historical (`3.5.0`..`3.13.0+`) hash catalog, 3-way merge & key-level constitution merge,
 //! out-of-tree verified `0700` backups under `$CORTEX_HOME/upgrades/<ws_stem>/` with online SQLite
 //! backup, crash-safe journal, backward-compatible rollback, and read-only drift summary.
 
@@ -25,6 +25,8 @@ mod policy_reseal;
 pub mod preflight;
 pub mod profile_infer;
 pub mod resolve;
+pub mod retention;
+pub mod retire;
 mod stage;
 pub mod types;
 pub mod validators;
@@ -81,6 +83,15 @@ pub use merge::{
     format_no_base_conflict_preview, merge_constitution_yaml_keys, three_way_merge,
 };
 pub use resolve::{ResolveMode, ResolveReport, remove_merge_sidecar_verified, resolve_merge_verified};
+pub use retention::{
+    BackupRetentionReport, MAX_RETAINED_BACKUPS, prune_out_of_tree_backups_safe,
+    remove_tree_nofollow,
+};
+pub use retire::{
+    DEPRECATED_MANAGED_PATHS, DeprecatedManagedPath, RetiredPathDecision, StagedRemoval,
+    active_deprecated_managed_paths, deprecated_paths_for_backup, evaluate_deprecated_managed_paths,
+    remove_pristine_retired_file_nofollow,
+};
 pub use validators::{
     CustomizationCategory, MAX_CATEGORY_C_MARKDOWN_BYTES, ManagedValidationError,
     classify_customization_category, find_unresolved_conflict_marker_line,

@@ -15,16 +15,18 @@ use serde::Serialize;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::fs::{FileTypeExt, OpenOptionsExt};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
 pub(crate) fn print_restart_plan_text(plan: &UpgradeRestartPlan) {
     println!(
-        "restart-service plan: platform={} service_installed={} daemon_listening={} standalone_daemon={} unit_bin_mismatch={}",
+        "restart-service plan: platform={} service_installed={} daemon_listening={} standalone_daemon={} unit_bin_mismatch={} refresh_service_unit={}",
         plan.platform.as_str(),
         plan.service_installed,
         plan.daemon_listening,
         plan.standalone_daemon_detected,
-        plan.unit_bin_mismatch
+        plan.unit_bin_mismatch,
+        plan.refresh_service_unit
     );
     if let Some(ref code) = plan.hello_probe.mismatch_code {
         println!("  hello_mismatch: {code}");
@@ -326,7 +328,42 @@ pub(crate) fn prompt_interactive_merge_resolutions_on_tty(
     );
 }
 
-pub(crate) fn print_resolve_report(report: &ResolveReport, json_mode: bool) {
+/// Detect whether `workspace` uses DCO (`git commit -s` / `Signed-off-by:`) via `CONTRIBUTING.md`
+/// or recent commit messages (strictly read-only, offline, `O_NOFOLLOW`).
+pub(crate) fn workspace_uses_dco_signoff(workspace: &Path) -> bool {
+    let contributing = workspace.join("CONTRIBUTING.md");
+    if let Ok(bytes) = read_regular_bytes_nofollow(&contributing, 64 * 1024) {
+        let lower = String::from_utf8_lossy(&bytes).to_ascii_lowercase();
+        if lower.contains("signed-off-by")
+            || lower.contains("developer certificate of origin")
+            || lower.contains("git commit -s")
+        {
+            return true;
+        }
+    }
+    Command::new("git")
+        .arg("-C")
+        .arg(workspace)
+        .args(["log", "-n", "5", "--format=%B"])
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .output()
+        .is_ok_and(|o| {
+            o.status.success() && String::from_utf8_lossy(&o.stdout).contains("Signed-off-by:")
+        })
+}
+
+pub(crate) fn format_commit_guidance_for_workspace(workspace: &Path, guidance: &str) -> String {
+    if guidance.is_empty() || !workspace_uses_dco_signoff(workspace) {
+        return guidance.to_string();
+    }
+    if guidance.contains("git commit -m ") && !guidance.contains("git commit -s ") {
+        guidance.replacen("git commit -m ", "git commit -s -m ", 1)
+    } else {
+        guidance.to_string()
+    }
+}
+
+pub(crate) fn print_resolve_report(workspace: &Path, report: &ResolveReport, json_mode: bool) {
     if json_mode {
         if let Ok(s) = serde_json::to_string_pretty(report) {
             println!("{s}");
@@ -345,36 +382,53 @@ pub(crate) fn print_resolve_report(report: &ResolveReport, json_mode: bool) {
         println!("  backup: {bid}");
     }
     if !report.git_commit_guidance.is_empty() {
+        let cmd = format_commit_guidance_for_workspace(workspace, &report.git_commit_guidance);
         println!("next step (commit modified protected paths so agent Stop hook stays clean):");
-        println!("  {}", report.git_commit_guidance);
+        println!("  {cmd}");
     }
 }
 
 pub(crate) fn print_apply_report_text(
+    workspace: &Path,
     report: &UpgradeApplyReport,
     restart_json: Option<&serde_json::Value>,
 ) {
     println!(
-        "cortex upgrade: OK ({} -> {}, delta={}, backup={}, updated={}, merge_files={}, migrations={})",
+        "cortex upgrade: OK ({} -> {}, delta={}, backup={}, updated={}, retired={}, merge_files={}, migrations={}, pruned_backups={})",
         report.from_version,
         report.to_version,
         report.semver_delta.as_str(),
         report.backup_id,
         report.updated_files.len(),
+        report.retired_files.len(),
         report.merge_files.len(),
-        report.applied_migrations.len()
+        report.applied_migrations.len(),
+        report.pruned_backups.len()
     );
-    if let Some(rj) = restart_json
-        && rj.get("started").and_then(|v| v.as_bool()) == Some(true)
-    {
-        println!(
-            "cortex service restart: OK ({})",
-            rj.get("detail").and_then(|v| v.as_str()).unwrap_or("started")
-        );
-        println!(
-            "action required: reload any long-lived IDE/agent MCP servers (`cortex mcp-stdio`) so client digests match the restarted v{} daemon (prevents EXIT 76 BUILD_HASH_MISMATCH).",
-            report.to_version
-        );
+    if let Some(rj) = restart_json {
+        if rj.get("unit_refreshed").and_then(|v| v.as_bool()) == Some(true) {
+            println!(
+                "cortex service unit refresh: OK (bin={})",
+                rj.get("refreshed_bin")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("current")
+            );
+        }
+        if rj.get("started").and_then(|v| v.as_bool()) == Some(true) {
+            println!(
+                "cortex service restart: OK ({})",
+                rj.get("detail").and_then(|v| v.as_str()).unwrap_or("started")
+            );
+            println!(
+                "action required: reload any long-lived IDE/agent MCP servers (`cortex mcp-stdio`) so client digests match the restarted v{} daemon (prevents EXIT 76 BUILD_HASH_MISMATCH).",
+                report.to_version
+            );
+        }
+    }
+    if !report.retired_files.is_empty() {
+        for retired in &report.retired_files {
+            println!("  [RETIRED] {retired} (pristine deprecated template removed; restorable via --rollback)");
+        }
     }
     if !report.merge_files.is_empty() {
         for mf in &report.merge_files {
@@ -402,11 +456,112 @@ pub(crate) fn print_apply_report_text(
             }
         }
     }
+    let has_cortex_ci = fs::symlink_metadata(workspace.join(".github/workflows/cortex-ci.yml"))
+        .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_file())
+        || report
+            .updated_files
+            .iter()
+            .any(|p| p == ".github/workflows/cortex-ci.yml");
     if !report.git_commit_guidance.is_empty() {
+        let cmd = format_commit_guidance_for_workspace(workspace, &report.git_commit_guidance);
         println!("next step (commit modified protected paths so agent Stop hook stays clean):");
-        println!("  {}", report.git_commit_guidance);
+        println!("  {cmd}");
         println!(
             "  note: on GitHub PRs modifying protected templates, a maintainer must apply the `cortex:policy-approved` label."
         );
+    }
+    if has_cortex_ci {
+        println!(
+            "  note: ensure GitHub repository variable `vars.CORTEX_CI_IMAGE` points to a matching v{} immutable `@sha256:<64-hex>` image digest (and `vars.CORTEX_SCIP_IMAGE` if Tier-2 SCIP is enabled).",
+            report.to_version
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command as ProcCommand;
+
+    #[test]
+    fn dco_guidance_adds_signoff_when_contributing_or_git_log_uses_dco() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!(
+            "cx-upgrade-render-dco-{}-{}",
+            std::process::id(),
+            &nonce[..8]
+        ));
+        let _ = fs::remove_dir_all(&root);
+        let ws_plain = root.join("plain");
+        let ws_contrib = root.join("contrib");
+        let ws_git = root.join("git-dco");
+        fs::create_dir_all(&ws_plain).unwrap();
+        fs::create_dir_all(&ws_contrib).unwrap();
+        fs::create_dir_all(&ws_git).unwrap();
+
+        let base = "git add -- '.cortex/managed.lock.json' && git commit -m 'chore(cortex): upgrade managed templates (3.13.0 -> 3.14.0)'";
+
+        // 1. No CONTRIBUTING.md and no git repo -> leaves command without `-s`.
+        assert!(!workspace_uses_dco_signoff(&ws_plain));
+        assert_eq!(format_commit_guidance_for_workspace(&ws_plain, base), base);
+
+        // 2. CONTRIBUTING.md referencing Signed-off-by / DCO -> adds `-s`.
+        fs::write(
+            ws_contrib.join("CONTRIBUTING.md"),
+            "# Contributing\nAll commits require Developer Certificate of Origin (`git commit -s`).\n",
+        )
+        .unwrap();
+        assert!(workspace_uses_dco_signoff(&ws_contrib));
+        let with_s = format_commit_guidance_for_workspace(&ws_contrib, base);
+        assert!(with_s.contains("git commit -s -m "), "got: {with_s}");
+        // Idempotent if `-s` is already present.
+        assert_eq!(format_commit_guidance_for_workspace(&ws_contrib, &with_s), with_s);
+
+        // 3. Git history with Signed-off-by trailer (no CONTRIBUTING.md) -> adds `-s`.
+        assert!(
+            ProcCommand::new("git")
+                .current_dir(&ws_git)
+                .args(["init", "-q"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            ProcCommand::new("git")
+                .current_dir(&ws_git)
+                .args(["config", "user.name", "Test User"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            ProcCommand::new("git")
+                .current_dir(&ws_git)
+                .args(["config", "user.email", "test@example.com"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        fs::write(ws_git.join("README.md"), "# Test\n").unwrap();
+        assert!(
+            ProcCommand::new("git")
+                .current_dir(&ws_git)
+                .args(["add", "README.md"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(
+            ProcCommand::new("git")
+                .current_dir(&ws_git)
+                .args(["commit", "-q", "-s", "-m", "chore: initial"])
+                .status()
+                .unwrap()
+                .success()
+        );
+        assert!(workspace_uses_dco_signoff(&ws_git));
+        assert!(format_commit_guidance_for_workspace(&ws_git, base).contains("git commit -s -m "));
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

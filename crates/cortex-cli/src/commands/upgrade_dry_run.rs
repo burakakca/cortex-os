@@ -6,7 +6,9 @@
 use super::common::resolve_home_dir_opt;
 use super::service_cmd::ServicePlatform;
 use super::upgrade_render::{emit_json_with_optional_restart, print_restart_plan_text};
-use super::upgrade_restart::{classify_restart_plan_err, inspect_upgrade_restart_plan};
+use super::upgrade_restart::{
+    classify_restart_plan_err, inspect_upgrade_restart_plan_with_refresh,
+};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::upgrade::{
     UpgradeOptions, adopt_workspace_plan, list_backup_ids, plan_upgrade, resolve_backup_dir,
@@ -23,6 +25,7 @@ pub(super) fn run_upgrade_dry_run_cli(
     adopt: bool,
     rollback: Option<&str>,
     restart_service: bool,
+    refresh_service_unit: bool,
     json_out: bool,
 ) -> ExitCode {
     if adopt {
@@ -63,7 +66,7 @@ pub(super) fn run_upgrade_dry_run_cli(
             eprintln!("cortex upgrade --restart-service: HOME environment variable is unset");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         };
-        match inspect_upgrade_restart_plan(
+        match inspect_upgrade_restart_plan_with_refresh(
             ServicePlatform::current(),
             &home_dir,
             &opts.cortex_home,
@@ -71,6 +74,7 @@ pub(super) fn run_upgrade_dry_run_cli(
             ws,
             rollback.is_some(),
             None,
+            refresh_service_unit,
         ) {
             Ok(rp) => Some(rp),
             Err(msg) => {

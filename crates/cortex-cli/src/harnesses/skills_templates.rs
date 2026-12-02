@@ -134,7 +134,7 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "- Explain which governance boundary was hit and follow the 4-Tier scoped access model below or ask the human user to act in their own terminal.\n\n",
     "## 2. 4-Tier Scoped Access Grants\n",
     "- **`TIER1_CORTEX_INVARIANT` (Never Grantable):** `_genesis/**`, `.cortex/**`, `_cortex/**`, `.agents/**`, `.claude/**`, `.cursor/**`, `.opencode/**`, `.pi/**`, `.gemini/**`, `$CORTEX_HOME/**`, `.container-use/**`, `toolchains.lock.json`, `policy.lock.json`, exact CORTEX files (`profiles/.srt-settings.json`, `profiles/scip-macos-seatbelt.sb`, `scripts/cortex-scip-linux-sandbox.sh`, `scripts/cortex-orchestrate-guard.sh`, `scripts/cortex-toolchain-install.sh`, `.github/workflows/cortex-ci.yml`), repo-custom `protected_paths_tier1` patterns in `policy.lock.json`, and destructive parent-dir ops (`rm`/`mv` of `.github`, `profiles`, `scripts`, or any strict proper ancestor containing protected children) are strictly immutable to agents (custom repo Tier-1 paths stay readable unless listed as secrets).\n",
-    "- **`TIER0_MANAGED_TEMPLATE` (Managed Lifecycle):** Cortex-managed templates (`AGENTS.md`, `profiles/.srt-settings.json`, `.container-use/environment.json`, etc.) are never grantable to agents; ask the human to run `cortex upgrade` in `/dev/tty`.\n",
+    "- **`TIER0_MANAGED_TEMPLATE` (Managed Lifecycle):** Cortex-managed templates (`AGENTS.md`, `profiles/.srt-settings.json`, `.container-use/environment.json`, etc.) are never grantable to agents; ask the human to run `cortex upgrade` (or `cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template` for customized Category B/C files) in `/dev/tty`.\n",
     "- **`TIER2_GRANTABLE` (Scoped Human Grants):** For repo-specific `.github/workflows/**` (excluding Tier-1 `cortex-ci.yml`, unless explicitly relaxed via `relaxed_default_tier2a_paths`), repo-custom `protected_paths_tier2a` patterns in `policy.lock.json`, non-secret external host paths, or bounded local Git writes (`GitLocalWrite`: `add`, `commit`, `branch`, flag-free `switch -c <branch>` / `switch --create <branch>`, `stash`; note `git switch <existing>` and `git checkout -b` remain Tier-1), proactively call MCP `cortex_request_access` to stage a `PROVISIONAL` request, share the returned `request_id` and `/dev/tty` `cortex grant approve <REQ_ID>` command (recommend `--ttl 15m` or `--session` when combining edits with `git add` instead of single-use `--once`), and wait. Generic `profiles/`, `scripts/`, and `toolchains/` application files outside exact CORTEX filenames and repo-custom `policy.lock.json` globs are `NormalWorkspace`.\n",
     "- **`TIER2_SENSITIVE_BREAK_GLASS` (Default-Denied Secrets/Persistence):** Non-CORTEX user secrets (`.env*`, `~/.ssh/*`, `~/.aws/*`, shell rc files) are default-denied; only an explicit single-file ephemeral human break-glass grant (`cortex grant add ... --ack-secret-risk`, short TTL, non-recursive, never `--permanent`) can authorize read/write.\n\n",
     "## 3. Human-in-the-Loop (`HITL`) Rule Capture & Promotion\n",
@@ -147,7 +147,7 @@ pub const SKILL_CORTEX_WORKFLOW_MD: &str = concat!(
     "3. Never invoke `cortex approve`, `cortex decide`, `cortex adr`, `cortex grant`, `cortex policy`, `cortex init`, `cortex bootstrap`, `cortex upgrade`, `cortex service`, or `gh pr edit --add-label` from an agent shell tool.\n\n",
     "## 4. Loop-Free `Stop` Gate Remediation\n",
     "- If the `Stop` hook reports `[rule_id] file:line` Tier 1 violations, you receive **at most 1 continuation turn** to remediate the underlying AST or route-guard defect cleanly.\n",
-    "- If the `Stop` hook reports ONLY `[POLICY_TAMPER_DETECTED]` on uncommitted Tier-1/managed files or `*.cortex-merge` sidecars, do **NOT** touch those files — ask the human operator to commit `/dev/tty` patches or review and `rm` any `*.cortex-merge` sidecars.\n",
+    "- If the `Stop` hook reports ONLY `[POLICY_TAMPER_DETECTED]` on uncommitted Tier-1/managed files or `*.cortex-merge` sidecars, do **NOT** touch those files — ask the human operator to commit `/dev/tty` patches or reconcile any `*.cortex-merge` sidecars via `cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template` (Category A security files allow `--accept-template` only).\n",
     "- Fix code structure directly (e.g., parameterized SQL, restored auth guard); never insert inline suppression comments.\n\n",
     "## 5. SCIP Egress Sensitivity & Subagent Boundaries\n",
     "- **Fail-Closed `local_only` Default:** Indexed SCIP symbols default to `local_only` and remain hidden under `cloud_llm` harnesses unless a human operator explicitly opts the repository in via Tier-1 `_genesis/constitution.yaml` (`scip_sensitivity: shareable | public`, sealed by `policy.lock.json` when present and unconditionally overridden to `local_only` whenever `policy.lock.json` locks `egress_mode: strictly_local`).\n",
@@ -204,18 +204,21 @@ pub const SKILL_CORTEX_DIAGNOSTICS_MD: &str = concat!(
     "  ```sh\n",
     "  install -m 0755 ./target/release/cortex ~/.local/bin/cortex\n",
     "  cortex bootstrap --target all --pin-bin ~/.local/bin/cortex\n",
-    "  ```\n\n",
+    "  ```\n",
+    "- Note: `--pin-bin` is workstation-scoped (persisted in `$CORTEX_HOME/upgrades/<ws>/local_prefs.json`); shared team repos should prefer `--no-pin-bin` so harness configs stay `PATH`-resolved (`\"cortex\"`).\n\n",
     "## 2. Offline `cortex serve` UDS Socket, `BUILD_HASH_MISMATCH` (`EXIT 76`), Service & `CORTEX_EMBEDDER`\n",
     "- When `[CORTEX-OS: daemon offline — stateless Git snapshot active]` appears, hooks are serving read-only `_genesis/constitution.yaml` and stamped `docs/adr/*.md` without SQLite.\n",
     "- Ask the user to start the local daemon (`cortex serve`), install the persistent OS background service (`cortex service install` for macOS `launchd` or Linux `systemd --user`; check with `cortex service status`), or inspect health via `cortex status` and `cortex doctor`.\n",
     "- **`EXIT 76` (`BUILD_HASH_MISMATCH`):** After upgrading or rebuilding `cortex`, the running daemon and any long-lived IDE MCP bridge (`cortex mcp-stdio`) may hold stale binary digests. Run `cortex service restart` AND reload the IDE/editor MCP server so client and daemon digests match; isolate development builds with `--cortex-home <DIR>` and `--socket <PATH>`.\n",
     "- Set `CORTEX_EMBEDDER=auto|neural|deterministic` (`--embedder` overrides env on `cortex eval`) to control the local embedding backend; `cortex status` and `cortex doctor` (`DOC-05`) report `embedder_mode`, `effective_model_id`, and `passive U-Gate disabled (non-neural)` whenever a non-neural embedder is active.\n\n",
     "## 3. Template Drift & Non-Destructive Upgrades (`DOC-10`)\n",
-    "- When `cortex doctor` (`DOC-10`) reports managed template drift or version skew, ask the user to preview and apply non-destructive updates in their own terminal (use `--restart-service` to stop and restart an installed OS daemon service cleanly around the upgrade):\n",
+    "- When `cortex doctor` (`DOC-10`) reports managed template drift or version skew, ask the user to preview and apply non-destructive updates in their own terminal (use `--restart-service` to stop and restart an installed OS daemon service cleanly, and add `--refresh-service-unit` when switching the installed `cortex` binary path):\n",
     "  ```sh\n",
     "  cortex upgrade --dry-run --restart-service\n",
     "  cortex upgrade --restart-service\n",
     "  ```\n",
+    "- **Profile Preservation & Overrides:** `cortex upgrade` preserves your recorded bootstrap profile (`--profile <default|lean>`, `--oss-contributor` / `--no-oss-contributor`) and host-local `--pin-bin` / `--no-pin-bin` preference automatically; pass those flags explicitly only when intentionally changing profiles, or `--backup-db` to force an SQLite snapshot even on `0`-migration upgrades.\n",
+    "- **Reconciling `*.cortex-merge` Sidecars:** Reconcile customized managed files via `cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template` (Category A security kernels allow `--accept-template` only; verified Category B/C customizations stay tracked across future upgrades without re-triggering drift loops).\n",
     "- `DOC-10` also passively surfaces pending unstamped `PROVISIONAL` ADRs in `docs/adr/`.\n\n",
     "## 4. Scoped Access Grants Audit (`DOC-12`)\n",
     "- `DOC-12` audits `$CORTEX_HOME/grants/` (`0700` dir / `0600` files), `grants.key` `BLAKE3_keyed` MAC integrity, expired or overdue standing (`--permanent`) grants (`> 90d` review horizon), and `HEAD`-bound `Stop` receipts.\n",
@@ -494,10 +497,24 @@ mod tests {
             "protected_paths_tier2a",
             "switch -c",
             "`cortex policy`",
+            "cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template",
         ] {
             assert!(
                 SKILL_CORTEX_WORKFLOW_MD.contains(required),
                 "SKILL_CORTEX_WORKFLOW_MD missing required token: {required}"
+            );
+        }
+        for required in [
+            "--refresh-service-unit",
+            "--no-pin-bin",
+            "--oss-contributor",
+            "--no-oss-contributor",
+            "--backup-db",
+            "cortex upgrade --resolve <PATH> --accept-local|--accept-merged|--accept-template",
+        ] {
+            assert!(
+                SKILL_CORTEX_DIAGNOSTICS_MD.contains(required),
+                "SKILL_CORTEX_DIAGNOSTICS_MD missing required token: {required}"
             );
         }
 

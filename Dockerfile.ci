@@ -63,7 +63,10 @@ COPY .cargo/ .cargo/
 COPY Cargo.toml Cargo.lock ./
 COPY toolchains.lock.json ./
 COPY profiles/scip-macos-seatbelt.sb profiles/scip-macos-seatbelt.sb
+COPY profiles/.srt-settings.json profiles/.srt-settings.json
 COPY scripts/cortex-scip-linux-sandbox.sh scripts/cortex-scip-linux-sandbox.sh
+COPY .container-use/environment.json .container-use/environment.json
+COPY .github/workflows/cortex-ci.yml .github/workflows/cortex-ci.yml
 COPY crates/ crates/
 
 ARG TARGETARCH

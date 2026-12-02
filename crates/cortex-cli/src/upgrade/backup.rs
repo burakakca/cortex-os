@@ -416,11 +416,29 @@ fn collect_backups_from_dir(
             if seen.contains_key(&name) {
                 continue;
             }
-            let sort_key = fs::read_to_string(p.join(BACKUP_MANIFEST_FILENAME))
-                .ok()
-                .and_then(|raw| serde_json::from_str::<BackupManifest>(&raw).ok())
-                .map(|m| m.created_at)
-                .unwrap_or_else(|| name.clone());
+            let manifest_path = p.join(BACKUP_MANIFEST_FILENAME);
+            let sort_key = match read_regular_bytes_nofollow(
+                &manifest_path,
+                MAX_BACKUP_MANIFEST_BYTES,
+            ) {
+                Ok(bytes) => serde_json::from_slice::<BackupManifest>(&bytes)
+                    .ok()
+                    .map(|m| m.created_at)
+                    .unwrap_or_default(),
+                Err(e)
+                    if e.kind() == io::ErrorKind::PermissionDenied
+                        || e.raw_os_error() == Some(libc::ELOOP) =>
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::PermissionDenied,
+                        format!(
+                            "POLICY_TAMPER_DETECTED: unsafe backup manifest `{}`: {e}",
+                            manifest_path.display()
+                        ),
+                    ));
+                }
+                Err(_) => String::new(),
+            };
             seen.insert(name, sort_key);
         }
     }

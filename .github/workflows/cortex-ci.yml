@@ -5,7 +5,7 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, labeled, unlabeled]
   push:
-    branches: [main]
+    branches: [main, master]
   workflow_dispatch:
     inputs:
       run_tier2_scip:
@@ -33,7 +33,7 @@ jobs:
       github.event_name != 'pull_request' ||
       (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
       startsWith(github.event.label.name, 'cortex:')
-    runs-on: ubuntu-24.04
+    runs-on: ${{ vars.CORTEX_TIER1_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 5
     permissions:
       contents: read
@@ -271,8 +271,8 @@ jobs:
     if: >-
       (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:tier2-scip')) ||
       (github.event_name == 'workflow_dispatch' && inputs.run_tier2_scip)
-    # Pinned standard GitHub-hosted runner (ubuntu-24.04); increase if repo SCIP indexing needs larger runner
-    runs-on: ubuntu-24.04
+    # Pinned standard GitHub-hosted runner (ubuntu-24.04); override via vars.CORTEX_TIER2_RUNNER if repo SCIP indexing needs a larger runner
+    runs-on: ${{ vars.CORTEX_TIER2_RUNNER || 'ubuntu-24.04' }}
     timeout-minutes: 20
     permissions:
       contents: read
@@ -333,7 +333,7 @@ jobs:
       - name: Generate BASE & HEAD SCIP artifacts via BASE-pinned isolated sandbox (--ci-ephemeral --offline)
         env:
           CI: "true"
-          NODE_OPTIONS: "--max-old-space-size=5120"
+          NODE_OPTIONS: ${{ vars.CORTEX_SCIP_NODE_OPTIONS || '--max-old-space-size=5120' }}
           GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: bash
         run: |

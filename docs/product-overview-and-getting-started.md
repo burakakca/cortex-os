@@ -142,7 +142,7 @@ cortex calibrate --defaults
 
 # 2. Materialize native hooks, MCP configs, root AGENTS.md, and 3 SKILL.md bundles
 #    Options: antigravity | claude | cursor | opencode | pi | all
-#    (Add --profile lean for minimal directives, --git-hooks for pre-commit/pre-push, or --pin-bin)
+#    (Add --profile lean for minimal directives, --git-hooks for pre-commit/pre-push, or --pin-bin / --no-pin-bin)
 cortex bootstrap --target all
 ```
 
@@ -192,14 +192,14 @@ Existing 10-year-old repositories are never blocked by pre-existing technical de
    git add docs/adr/
    cortex adr stamp --staged
    ```
-   For multi-team repositories adopting domain-scoped RBAC/vetoes (`_genesis/maintainers.toml`), multi-sig ADRs (`cortex_sigs`), hierarchical `policy.lock.json` v1.2 ratchets (`cortex policy`), and non-destructive `cortex upgrade --restart-service` rollouts, follow [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) and [Features & Full CLI Reference](./features-and-cli-guide.md).
+   For multi-team repositories adopting domain-scoped RBAC/vetoes (`_genesis/maintainers.toml`), multi-sig ADRs (`cortex_sigs`), hierarchical `policy.lock.json` v1.2 ratchets (`cortex policy`), and non-destructive `cortex upgrade` rollouts (with automatic `--profile` / `--oss-contributor` / `--pin-bin` preservation, `--resolve <PATH> --accept-local|--accept-merged|--accept-template` merge reconciliation, and `--restart-service [--refresh-service-unit]`), follow [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) and [Features & Full CLI Reference](./features-and-cli-guide.md).
 3. **Only Net-New Violations Fail `ci-check`:** `4`-rule Kuhn-Munkres AST reconciliation exempts moved/renamed legacy code while blocking short-wrapper evasions.
 4. **Partial-Clone CI (`filter: blob:none`):** Runs `Tier 1` in `< 15s` and `< 120 MB` RSS in GitHub Actions without downloading full Git blob history.
 
 ### Zero-Friction OSS Contributor Setup
 External contributors forking your repository do not need team maintainer keys, embedding model downloads, or background daemons:
 - `cortex init --contributor` (alias: `cortex init --oss-contributor`) sets up a zero-friction contributor workspace (`DeterministicEmbedder` fallback + `Stateless Read-Only` context fallback).
-- `cortex bootstrap --oss-contributor` generates contributor-friendly hook commands that run safely without requiring local `cortex serve` or model weights (note: `--oss-contributor` is a flag on `init` and `bootstrap`, not on `cortex hook-*` subcommands).
+- `cortex bootstrap --oss-contributor` generates contributor-friendly hook commands that run safely without requiring local `cortex serve` or model weights (preserved automatically by future `cortex upgrade` runs; toggle explicitly with `--oss-contributor` or `--no-oss-contributor`; note: `--oss-contributor` is a flag on `init`, `bootstrap`, and `upgrade`, not on `cortex hook-*` subcommands).
 - `git commit -s` attaches DCO `Signed-off-by:` trailers per [CONTRIBUTING.md](../CONTRIBUTING.md).
 
 ---

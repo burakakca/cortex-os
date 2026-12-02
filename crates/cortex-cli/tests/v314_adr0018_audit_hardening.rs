@@ -134,9 +134,10 @@ fn audit_b1_ci_workflow_canonical_pinning_blocks_all_bypasses_and_accepts_repo_c
         ),
         (
             "expression if: ${{ !true }}",
-            CANONICAL_CORTEX_CI_YML.replace(
-                "  tier1-ast-gate:\n",
-                "  tier1-ast-gate:\n    if: ${{ !true }}\n",
+            CANONICAL_CORTEX_CI_YML.replacen(
+                "    if: >-\n      github.event_name != 'pull_request' ||\n      (github.event.action != 'labeled' && github.event.action != 'unlabeled') ||\n      startsWith(github.event.label.name, 'cortex:')",
+                "    if: ${{ !true }}",
+                1,
             ),
         ),
         (

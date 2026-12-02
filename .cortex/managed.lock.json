@@ -1,6 +1,10 @@
 {
   "manifest_schema": 1,
   "cortex_version": "3.13.0",
+  "bootstrap_profile": {
+    "lean_profile": false,
+    "oss_contributor": false
+  },
   "entries": {
     ".agents/plugins/cortex-os/hooks.json": {
       "managed_version": "3.13.0",
@@ -29,12 +33,12 @@
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
       "managed_version": "3.13.0",
-      "template_hash": "e1ad7b73f2628c87b5f6c4ed115dbb8f38950d9d8ed018c1bcbedcc17070d31b",
+      "template_hash": "43c7caae2f14477e2bc6205a5a0dbf4044b3253d8e67eeed6e753c4393ef6f68",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
       "managed_version": "3.13.0",
-      "template_hash": "c1ee4e783e7f19abc0c678b633a5ff57583465001459ee8d467dc4a6883a2b3c",
+      "template_hash": "ba1dc78045185c1d087f826b912589004f6cf7b4e1f1995c0185ad14ac614dcb",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {
@@ -43,8 +47,8 @@
       "mode": "FullTemplate"
     },
     ".github/workflows/cortex-ci.yml": {
-      "managed_version": "3.7.1",
-      "template_hash": "df4a061eb7ac0ad5fe4c9521455710dbf5e3e0de2cc5e5d6d930c5242d69ce7a",
+      "managed_version": "3.13.0",
+      "template_hash": "4365983230ebc29e7714b53185cfd7dd0db81a193564244cdb5657fc73478271",
       "mode": "FullTemplate"
     },
     "_genesis/constitution.yaml": {

@@ -40,6 +40,11 @@ use crate::upgrade::manifest::{
 };
 use crate::upgrade::policy_reseal::apply_policy_lock_reseal_step4b;
 use crate::upgrade::preflight::inspect_pending_db_migrations_readonly;
+use crate::upgrade::retention::{MAX_RETAINED_BACKUPS, prune_out_of_tree_backups_safe};
+use crate::upgrade::retire::{
+    deprecated_paths_for_backup, evaluate_deprecated_managed_paths,
+    remove_pristine_retired_file_nofollow,
+};
 use crate::upgrade::stage::{StagedUpgradePayload, stage_upgrade_plan_entries};
 use crate::upgrade::{
     UPGRADE_STAGING_SUBDIR, ensure_strict_private_dir, ensure_upgrade_state_dir_nofollow,
@@ -127,6 +132,18 @@ pub fn apply_upgrade_verified(
             // Step (1): Verified atomic backup out-of-tree under
             // `<cortex_home>/upgrades/<ws_stem>/backups/<from>-to-<to>-<ts>/` (`0700`).
             let mut managed_paths: Vec<String> = catalog.keys().cloned().collect();
+            let retired_decisions = evaluate_deprecated_managed_paths(
+                &opts.workspace,
+                existing_manifest.as_ref(),
+                &catalog,
+                &opts.extra_historical_bases,
+                opts.deprecated_paths_override.as_deref(),
+            )?;
+            for dep_rel in deprecated_paths_for_backup(&retired_decisions) {
+                if !managed_paths.contains(&dep_rel) {
+                    managed_paths.push(dep_rel);
+                }
+            }
             if fs::symlink_metadata(opts.workspace.join(cortex_core::POLICY_LOCK_FILENAME)).is_ok()
             {
                 managed_paths.push(cortex_core::POLICY_LOCK_FILENAME.to_string());
@@ -205,6 +222,7 @@ pub fn apply_upgrade_verified(
 
     let StagedUpgradePayload {
         staged_writes,
+        staged_removals,
         merge_files,
         preserved_user_data,
         next_manifest,
@@ -239,6 +257,13 @@ pub fn apply_upgrade_verified(
             .applied_files
             .insert(sw.rel_path.clone(), sw.target_sha256.clone());
         updated_files.push(sw.rel_path.clone());
+    }
+    let mut retired_files = Vec::new();
+    for rem in &staged_removals {
+        if remove_pristine_retired_file_nofollow(&opts.workspace, rem)? {
+            retired_files.push(rem.rel_path.clone());
+            updated_files.push(rem.rel_path.clone());
+        }
     }
     // Step (4b): Non-destructive `policy.lock.json` upgrade/re-seal (`H10`, `ADR-0003`):
     apply_policy_lock_reseal_step4b(
@@ -315,6 +340,19 @@ pub fn apply_upgrade_verified(
     save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
         .map_err(|e| UpgradeError::UsageOrIo(format!("failed finalizing journal: {e}")))?;
     cleanup_staged_payload(&opts.workspace, &opts.cortex_home);
+    let retention = prune_out_of_tree_backups_safe(
+        &opts.workspace,
+        &opts.cortex_home,
+        Some(&backup_id),
+        MAX_RETAINED_BACKUPS,
+    )
+    .map_err(|msg| {
+        if msg.contains("POLICY_TAMPER_DETECTED") {
+            UpgradeError::PolicyTamper(msg)
+        } else {
+            UpgradeError::UsageOrIo(msg)
+        }
+    })?;
     gc_base_cache_safe(&opts.workspace, &opts.cortex_home, &next_manifest);
 
     let mut modified_protected_paths: Vec<String> = updated_files
@@ -336,6 +374,7 @@ pub fn apply_upgrade_verified(
         backup_id,
         backup_dir,
         updated_files,
+        retired_files,
         merge_files,
         preserved_user_data,
         applied_migrations,
@@ -343,6 +382,7 @@ pub fn apply_upgrade_verified(
         resumed_from_journal,
         modified_protected_paths,
         git_commit_guidance,
+        pruned_backups: retention.pruned,
     })
 }
 

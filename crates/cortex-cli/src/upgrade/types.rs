@@ -70,6 +70,8 @@ pub struct UpgradeOptions {
     pub catalog_override: Option<BTreeMap<String, CanonicalTemplate>>,
     /// Extra historical `(version, sha256, optional_base_text)` entries keyed by `rel_path`.
     pub extra_historical_bases: ExtraHistoricalBases,
+    /// Optional additional deprecated managed relative paths for deterministic library/RT tests.
+    pub deprecated_paths_override: Option<Vec<String>>,
 }
 
 impl UpgradeOptions {
@@ -87,6 +89,7 @@ impl UpgradeOptions {
             target_version_override: None,
             catalog_override: None,
             extra_historical_bases: BTreeMap::new(),
+            deprecated_paths_override: None,
         }
     }
 
@@ -205,6 +208,8 @@ pub struct UpgradeApplyReport {
     pub backup_id: String,
     pub backup_dir: PathBuf,
     pub updated_files: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub retired_files: Vec<String>,
     pub merge_files: Vec<MergeFileWritten>,
     pub preserved_user_data: Vec<String>,
     pub applied_migrations: Vec<PendingMigrationInfo>,
@@ -212,6 +217,8 @@ pub struct UpgradeApplyReport {
     pub resumed_from_journal: bool,
     pub modified_protected_paths: Vec<String>,
     pub git_commit_guidance: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_backups: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
