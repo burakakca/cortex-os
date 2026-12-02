@@ -276,7 +276,6 @@ pub(super) fn extract_hook_invocation_num(payload: &Value) -> Option<u64> {
         .get("invocationNum")
         .or_else(|| payload.get("invocation_num"))
         .and_then(Value::as_u64)
-        .filter(|&n| n > 0)
 }
 
 fn resolve_stateless_offline_fallback(

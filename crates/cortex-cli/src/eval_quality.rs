@@ -60,6 +60,8 @@ pub enum EvalSuiteFilter {
     Cognitive,
     /// Run Layer 4 6-harness security red-team baseline + benign-workflow FP matrix.
     GuardRedteam,
+    /// Run Layer 6 reproducible downstream Agent A/B evaluation suite (CORTEX ON vs OFF).
+    AgentAb,
 }
 
 impl EvalSuiteFilter {
@@ -77,6 +79,9 @@ impl EvalSuiteFilter {
     }
     pub fn includes_guard_redteam(self) -> bool {
         matches!(self, Self::All | Self::GuardRedteam)
+    }
+    pub fn includes_agent_ab(self) -> bool {
+        matches!(self, Self::All | Self::AgentAb)
     }
 }
 
@@ -1006,11 +1011,36 @@ pub fn run_cognitive_and_negation_eval(
         (spurious_ax001_hits as f64) / (non_ax001_total as f64)
     };
 
+    const MAX_STEELMAN_BOILERPLATE_JACCARD: f64 = 0.35;
+    const MAX_SOCRATIC_BOILERPLATE_JACCARD: f64 = 0.35;
+    const MAX_SPURIOUS_AX001_FALLBACK_RATE: f64 = 0.15;
+
+    let steelman_boilerplate_jaccard = avg_pairwise_trigram_jaccard(&steelman_texts);
+    let socratic_boilerplate_jaccard = avg_pairwise_trigram_jaccard(&socratic_texts);
+
     let mut failures = Vec::new();
     if negation_conflict_recall < 1.0 || silent_drops > 0 {
         failures.push(format!(
             "Layer 3 negation_conflict_recall {:.3} < 1.000 ({escalated}/{negation_pairs_total} escalated, {silent_drops} silent_drops; ADR-0015 blocking gate)",
             negation_conflict_recall
+        ));
+    }
+    if steelman_boilerplate_jaccard > MAX_STEELMAN_BOILERPLATE_JACCARD {
+        failures.push(format!(
+            "Layer 3 steelman_boilerplate_jaccard {:.3} > {:.3} (Wave 4 grounded assembler gate)",
+            steelman_boilerplate_jaccard, MAX_STEELMAN_BOILERPLATE_JACCARD
+        ));
+    }
+    if socratic_boilerplate_jaccard > MAX_SOCRATIC_BOILERPLATE_JACCARD {
+        failures.push(format!(
+            "Layer 3 socratic_boilerplate_jaccard {:.3} > {:.3} (Wave 4 grounded assembler gate)",
+            socratic_boilerplate_jaccard, MAX_SOCRATIC_BOILERPLATE_JACCARD
+        ));
+    }
+    if spurious_ax001_fallback_rate > MAX_SPURIOUS_AX001_FALLBACK_RATE {
+        failures.push(format!(
+            "Layer 3 spurious_ax001_fallback_rate {:.3} > {:.3} (Wave 4 grounded axiom gate)",
+            spurious_ax001_fallback_rate, MAX_SPURIOUS_AX001_FALLBACK_RATE
         ));
     }
 
@@ -1020,8 +1050,8 @@ pub fn run_cognitive_and_negation_eval(
         negation_escalated_conflict: escalated,
         negation_silent_drop_count: silent_drops,
         negation_conflict_recall,
-        steelman_boilerplate_jaccard: avg_pairwise_trigram_jaccard(&steelman_texts),
-        socratic_boilerplate_jaccard: avg_pairwise_trigram_jaccard(&socratic_texts),
+        steelman_boilerplate_jaccard,
+        socratic_boilerplate_jaccard,
         spurious_ax001_fallback_rate,
         diagnostic_only: false,
         passed: failures.is_empty(),
@@ -1435,10 +1465,12 @@ pub struct QualityEvalSuitesReport {
     pub cognitive_and_negation: Option<CognitiveAndNegationSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guard_redteam: Option<GuardRedteamSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agent_ab: Option<crate::eval_agent_ab::AgentAbBenchmarkSummary>,
     pub all_passed: bool,
 }
 
-/// Run the requested Wave 2 quality evaluation suites (`Layers 1–4`) from `eval_dir`.
+/// Run the requested quality evaluation suites (`Layers 1–4` & `Layer 6`) from `eval_dir`.
 pub fn run_quality_eval_suites(
     eval_dir: &Path,
     suite: EvalSuiteFilter,
@@ -1480,6 +1512,15 @@ pub fn run_quality_eval_suites(
         all_ok &= sum.passed;
         failures.extend(f);
         report.guard_redteam = Some(sum);
+    }
+    if suite.includes_agent_ab() {
+        let path = eval_dir.join(crate::eval_agent_ab::DEFAULT_LAYER6_AGENT_AB_FILENAME);
+        if path.is_file() || suite == EvalSuiteFilter::AgentAb {
+            let (sum, f) = crate::eval_agent_ab::run_agent_ab_eval(&path, Arc::clone(&embedder))?;
+            all_ok &= sum.passed;
+            failures.extend(f);
+            report.agent_ab = Some(sum);
+        }
     }
 
     report.all_passed = all_ok && failures.is_empty();
@@ -1528,7 +1569,9 @@ mod tests {
         assert_eq!(l3.negation_escalated_conflict, 24);
         assert_eq!(l3.negation_silent_drop_count, 0);
         assert!((l3.negation_conflict_recall - 1.0).abs() < 1e-9);
-        assert!(l3.steelman_boilerplate_jaccard > 0.0);
+        assert!(l3.steelman_boilerplate_jaccard <= 0.35);
+        assert!(l3.socratic_boilerplate_jaccard <= 0.35);
+        assert!(l3.spurious_ax001_fallback_rate <= 0.15);
 
         let l4 = rep.guard_redteam.expect("layer 4");
         assert!(l4.passed);

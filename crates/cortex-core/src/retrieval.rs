@@ -572,7 +572,7 @@ fn filter_fts_hits_by_corpus_idf(
             }
         }
     }
-    if query_tokens.len() < 3 {
+    if query_tokens.len() < 2 {
         return fts_hits;
     }
 
@@ -610,7 +610,7 @@ fn filter_fts_hits_by_corpus_idf(
         }
     }
     let total_docs = live_nodes.len();
-    if total_docs < 4 {
+    if total_docs < 4 && query_tokens.len() != 2 {
         return fts_hits;
     }
 
@@ -633,17 +633,17 @@ fn filter_fts_hits_by_corpus_idf(
         }
     }
 
-    // A token is discriminative if it occurs in < 60% of live namespace docs AND is either
-    // >= 4 chars / code-shaped or a rare 3-char domain acronym (<= 25% DF).
+    // A token is discriminative if it occurs in < 60% of live namespace docs (when `total_docs >= 4`)
+    // AND is either >= 4 chars / code-shaped or a rare 3-char domain acronym (<= 25% DF).
     let discriminative: HashSet<&str> = query_tokens
         .iter()
         .filter(|qt| {
             let doc_freq = df.get(qt.as_str()).copied().unwrap_or(0);
             let char_len = qt.chars().count();
-            let rare_enough = doc_freq * 5 < total_docs * 3;
+            let rare_enough = total_docs < 4 || doc_freq * 5 < total_docs * 3;
             let len_ok = char_len >= 4
                 || code_query_tokens.contains(qt.as_str())
-                || (char_len == 3 && doc_freq * 4 <= total_docs);
+                || (char_len == 3 && (total_docs < 4 || doc_freq * 4 <= total_docs));
             rare_enough && len_ok
         })
         .map(String::as_str)
@@ -680,6 +680,7 @@ fn filter_fts_hits_by_corpus_idf(
                 .collect();
 
             let mut disc_matches = 0usize;
+            let mut disc_title_matches = 0usize;
             let mut long_title_disc_matches = 0usize;
             let mut code_matches = 0usize;
             for &qt in &discriminative {
@@ -687,6 +688,9 @@ fn filter_fts_hits_by_corpus_idf(
                 let in_body = body_toks.contains(qt);
                 if in_title || in_body {
                     disc_matches += 1;
+                    if in_title {
+                        disc_title_matches += 1;
+                    }
                     if in_title
                         && qt.chars().count() >= 7
                         && df.get(qt).copied().unwrap_or(0) * 4 <= total_docs
@@ -710,7 +714,11 @@ fn filter_fts_hits_by_corpus_idf(
             if homogeneous_majority_match {
                 return true;
             }
-            if long_prose_query {
+            if query_tokens.len() == 2 {
+                // `Wave 4 / DF-P`: Prevent 2-word non-code chatter like `"okey continue"` from
+                // matching multi-KB ADR body prose on a single generic word (`"continue"`).
+                disc_matches >= 2 || disc_title_matches >= 1 || code_matches >= 1
+            } else if long_prose_query {
                 disc_matches >= 2 || long_title_disc_matches >= 1 || code_matches >= 1
             } else {
                 disc_matches >= 1
@@ -1702,6 +1710,112 @@ mod tests {
         assert!(
             ood.revoked_decisions.is_empty(),
             "unrelated meta-prompt must not backfill revoked decisions"
+        );
+    }
+
+    #[test]
+    fn wave4_df_p_two_word_chatter_abstains_while_two_word_domain_query_recalls() {
+        let cortex_pool = SqlitePool::open_cortex_in_memory(2).expect("cortex pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+        let att = ApprovalAttestation::TestSynthetic {
+            reviewer_id: "wave4-dfp".to_string(),
+        };
+        {
+            let conn = cortex_pool.acquire().expect("conn");
+            for (uid, title, body) in [
+                (
+                    "ADR-0013",
+                    "Governed SCIP Egress Sensitivity Ceiling",
+                    "Operators may continue using strict local_only SCIP sensitivity defaults.",
+                ),
+                (
+                    "ADR-0014",
+                    "Cross-Harness PreToolUse Boundary Hardening",
+                    "Stop hook returns continue when protected governance files remain uncommitted.",
+                ),
+                (
+                    "ADR-0015",
+                    "Negation-Safe U-Gate DropDuplicate Contract",
+                    "Canonical verbatim equivalence prevents silent drops on flipped polarity rules.",
+                ),
+                (
+                    "ADR-0016",
+                    "Six-Harness Verified Stop Transcript Sync",
+                    "Workspace-bound transcript openers enforce O_NOFOLLOW across all six harnesses.",
+                ),
+            ] {
+                let rec = insert_node_attested(
+                    &conn,
+                    &NewNode {
+                        uid: uid.to_string(),
+                        namespace: "ws-dfp".to_string(),
+                        node_type: NodeType::Decision,
+                        title: title.to_string(),
+                        body: body.to_string(),
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: EpistemicStatus::HumanVerified,
+                        stage_status: StageStatus::Active,
+                        sensitivity: Some(Sensitivity::Public),
+                        model_id: None,
+                        valid_from: "2026-12-02T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-12-02T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .expect("insert adr");
+                let vec = embedder.embed_passage(&rec.title, &rec.body);
+                rcu.upsert_node(Some(&conn), IndexedNode::from_record(&rec), vec, &rec.updated_at)
+                    .expect("upsert rcu");
+            }
+        }
+
+        // 1. `"okey continue"` must abstain (0 hits) even though `"continue"` appears in 2 ADR bodies!
+        let chatter = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "okey continue",
+                namespace: "ws-dfp",
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 1200,
+                now_iso_opt: None,
+            },
+        )
+        .expect("chatter recall");
+        assert!(
+            chatter.active_hits.is_empty(),
+            "DF-P: 2-word non-code chatter `okey continue` must abstain, got {:?}",
+            chatter.active_hits.iter().map(|h| &h.uid).collect::<Vec<_>>()
+        );
+
+        // 2. Genuine 2-word domain query `"SCIP sensitivity"` still recalls ADR-0013 cleanly!
+        let domain = execute_hybrid_recall(
+            &cortex_pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "SCIP sensitivity",
+                namespace: "ws-dfp",
+                egress_mode: "cloud_llm",
+                top_k: 4,
+                token_budget: 1200,
+                now_iso_opt: None,
+            },
+        )
+        .expect("domain recall");
+        assert!(
+            domain.active_hits.iter().any(|h| h.uid == "ADR-0013"),
+            "genuine 2-word domain query `SCIP sensitivity` must recall ADR-0013"
         );
     }
 }

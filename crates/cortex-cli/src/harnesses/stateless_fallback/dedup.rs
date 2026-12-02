@@ -617,6 +617,29 @@ struct StepFastPathInput<'a> {
     active_paths: &'a [String],
 }
 
+fn compute_active_paths_hash(active_paths: &[String]) -> String {
+    if active_paths.is_empty() {
+        return "0".to_string();
+    }
+    let mut sorted: Vec<&str> = active_paths
+        .iter()
+        .map(String::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if sorted.is_empty() {
+        return "0".to_string();
+    }
+    sorted.sort_unstable();
+    sorted.dedup();
+    let mut h = blake3::Hasher::new();
+    for p in sorted {
+        h.update(p.as_bytes());
+        h.update(b"\0");
+    }
+    h.finalize().to_hex().as_str()[..16].to_string()
+}
+
 fn evaluate_pre_invocation_step_fast_path_in_dir(
     dir: &Path,
     euid: u32,
@@ -624,11 +647,6 @@ fn evaluate_pre_invocation_step_fast_path_in_dir(
     now_secs: u64,
     now_nanos: u32,
 ) -> StepFastPathDecision {
-    let Some(inv_num) = input.invocation_num_opt.filter(|&n| n > 0) else {
-        return StepFastPathDecision::RunRecall {
-            implicit_reset_epoch: None,
-        };
-    };
     let Some(sid) = normalize_session_id(input.session_id_opt) else {
         return StepFastPathDecision::RunRecall {
             implicit_reset_epoch: None,
@@ -643,8 +661,28 @@ fn evaluate_pre_invocation_step_fast_path_in_dir(
         };
     };
     let prompt_hash = blake3::hash(input.query.trim().as_bytes()).to_hex().as_str()[..24].to_string();
+    let paths_hash = compute_active_paths_hash(input.active_paths);
+    let state_pair = format!("{prompt_hash}:{paths_hash}");
     let prefix = format!("cortex-step-{}", &scope_hex[..24]);
     let marker = dir.join(format!("{prefix}.seen"));
+
+    // `Wave 4 / DF-O`: When `invocationNum` is absent on Step 1 of a turn, still record
+    // `(0, prompt_hash, paths_hash)` so Step 2 (`invocationNum: Some(1)`) hits `SkipUnchangedStep`
+    // instead of comparing against a stale higher `prev_inv` from the previous turn!
+    let Some(inv_num) = input.invocation_num_opt else {
+        let mac = compute_seen_entry_mac(&dk, &scope_hex, "0", &state_pair, now_secs);
+        write_marker_atomic(
+            dir,
+            &marker,
+            &prefix,
+            format!("0\t{state_pair}\t{now_secs}\t{mac}\n").as_bytes(),
+            now_secs,
+            now_nanos,
+        );
+        return StepFastPathDecision::RunRecall {
+            implicit_reset_epoch: None,
+        };
+    };
 
     let mut decision = StepFastPathDecision::RunRecall {
         implicit_reset_epoch: None,
@@ -653,40 +691,41 @@ fn evaluate_pre_invocation_step_fast_path_in_dir(
 
     if let Some(raw) = read_verified_marker(&marker, 256, euid) {
         let mut parts = raw.trim().split('\t');
-        if let (Some(prev_inv_s), Some(prev_hash), Some(ts_s), Some(mac), None) = (
+        if let (Some(prev_inv_s), Some(prev_state), Some(ts_s), Some(mac), None) = (
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
             parts.next(),
-        ) && let (Ok(prev_inv), Ok(prev_ts)) = (prev_inv_s.parse::<u64>(), ts_s.parse::<u64>())
+        ) && let (Ok(_prev_inv), Ok(prev_ts)) = (prev_inv_s.parse::<u64>(), ts_s.parse::<u64>())
             && is_timestamp_fresh(prev_ts, now_secs)
             && constant_time_eq(
-                compute_seen_entry_mac(&dk, &scope_hex, prev_inv_s, prev_hash, prev_ts).as_bytes(),
+                compute_seen_entry_mac(&dk, &scope_hex, prev_inv_s, prev_state, prev_ts).as_bytes(),
                 mac.as_bytes(),
             )
         {
+            let (prev_prompt_hash, prev_paths_hash) = prev_state
+                .split_once(':')
+                .unwrap_or((prev_state, "0"));
             if !has_explicit_epoch
-                && input.active_paths.is_empty()
-                && inv_num >= prev_inv
-                && prev_hash == prompt_hash
+                && prev_prompt_hash == prompt_hash
+                && prev_paths_hash == paths_hash
             {
+                // `DF-O`: Same prompt & same active_paths within TTL with no explicit compaction
+                // epoch -> skip unchanged step even if the host harness restarts per-turn
+                // `invocationNum` (e.g., `5 -> 1`) after a reactive background-task wakeup!
                 decision = StepFastPathDecision::SkipUnchangedStep;
-            } else if !has_explicit_epoch && inv_num < prev_inv {
-                decision = StepFastPathDecision::RunRecall {
-                    implicit_reset_epoch: Some(format!("inv-reset-{now_secs}-{inv_num}")),
-                };
             }
         }
     }
 
     let inv_str = inv_num.to_string();
-    let mac = compute_seen_entry_mac(&dk, &scope_hex, &inv_str, &prompt_hash, now_secs);
+    let mac = compute_seen_entry_mac(&dk, &scope_hex, &inv_str, &state_pair, now_secs);
     write_marker_atomic(
         dir,
         &marker,
         &prefix,
-        format!("{inv_str}\t{prompt_hash}\t{now_secs}\t{mac}\n").as_bytes(),
+        format!("{inv_str}\t{state_pair}\t{now_secs}\t{mac}\n").as_bytes(),
         now_secs,
         now_nanos,
     );
@@ -704,7 +743,7 @@ pub fn evaluate_pre_invocation_step_fast_path(
     compaction_epoch_opt: Option<&str>,
     active_paths: &[String],
 ) -> StepFastPathDecision {
-    if invocation_num_opt.is_none() || normalize_session_id(session_id_opt).is_none() {
+    if normalize_session_id(session_id_opt).is_none() {
         return StepFastPathDecision::RunRecall {
             implicit_reset_epoch: None,
         };
@@ -1047,7 +1086,8 @@ mod tests {
             StepFastPathDecision::SkipUnchangedStep
         );
 
-        // 5. Explicit active_paths forces RunRecall even with same prompt!
+        // 5. Explicit new active_paths forces RunRecall even with same prompt, while repeating
+        //    the identical active_paths on the next step skips cleanly (`DF-O`).
         let ap = ["crates/cortex-core/src/retrieval.rs".to_string()];
         assert_eq!(
             evaluate_pre_invocation_step_fast_path_in_dir(
@@ -1066,28 +1106,99 @@ mod tests {
             ),
             StepFastPathDecision::RunRecall { implicit_reset_epoch: None }
         );
-
-        // 6. invocationNum drops back to 1 (session/compaction reset) -> RunRecall with implicit reset epoch!
-        let reset = evaluate_pre_invocation_step_fast_path_in_dir(
-            &dedup_dir,
-            euid,
-            &StepFastPathInput {
-                ws: &ws,
-                session_id_opt: sess,
-                invocation_num_opt: Some(1),
-                query: "start wave 1 roadmap",
-                compaction_epoch_opt: None,
-                active_paths: &[],
-            },
-            now + 5,
-            6,
+        assert_eq!(
+            evaluate_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &StepFastPathInput {
+                    ws: &ws,
+                    session_id_opt: sess,
+                    invocation_num_opt: Some(6),
+                    query: "start wave 1 roadmap",
+                    compaction_epoch_opt: None,
+                    active_paths: &ap,
+                },
+                now + 4,
+                6,
+            ),
+            StepFastPathDecision::SkipUnchangedStep
         );
-        match reset {
-            StepFastPathDecision::RunRecall { implicit_reset_epoch: Some(ep) } => {
-                assert!(ep.starts_with("inv-reset-"));
-            }
-            other => panic!("expected implicit reset epoch when invocationNum drops, got {other:?}"),
-        }
+
+        // 6. Reactive background-task wakeup where `invocationNum` restarts (`6 -> 1`) on the SAME
+        //    prompt + active_paths must STILL SkipUnchangedStep (no false `inv-reset` nonce churn, `DF-O`)!
+        assert_eq!(
+            evaluate_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &StepFastPathInput {
+                    ws: &ws,
+                    session_id_opt: sess,
+                    invocation_num_opt: Some(1),
+                    query: "start wave 1 roadmap",
+                    compaction_epoch_opt: None,
+                    active_paths: &ap,
+                },
+                now + 5,
+                7,
+            ),
+            StepFastPathDecision::SkipUnchangedStep
+        );
+
+        // 7. New user turn with absent or 0-based `invocationNum` records `(0, prompt_hash)` so
+        //    Step 2 (`invocationNum: Some(1)`) skips cleanly without rotating the session nonce (`DF-O`)!
+        assert_eq!(
+            evaluate_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &StepFastPathInput {
+                    ws: &ws,
+                    session_id_opt: sess,
+                    invocation_num_opt: None,
+                    query: "okey continue wave 4",
+                    compaction_epoch_opt: None,
+                    active_paths: &[],
+                },
+                now + 6,
+                8,
+            ),
+            StepFastPathDecision::RunRecall { implicit_reset_epoch: None }
+        );
+        assert_eq!(
+            evaluate_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &StepFastPathInput {
+                    ws: &ws,
+                    session_id_opt: sess,
+                    invocation_num_opt: Some(1),
+                    query: "okey continue wave 4",
+                    compaction_epoch_opt: None,
+                    active_paths: &[],
+                },
+                now + 7,
+                9,
+            ),
+            StepFastPathDecision::SkipUnchangedStep
+        );
+
+        // 8. Explicit compaction epoch STILL forces RunRecall cleanly!
+        assert_eq!(
+            evaluate_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &StepFastPathInput {
+                    ws: &ws,
+                    session_id_opt: sess,
+                    invocation_num_opt: Some(1),
+                    query: "okey continue wave 4",
+                    compaction_epoch_opt: Some("epoch=2"),
+                    active_paths: &[],
+                },
+                now + 8,
+                10,
+            ),
+            StepFastPathDecision::RunRecall { implicit_reset_epoch: None }
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

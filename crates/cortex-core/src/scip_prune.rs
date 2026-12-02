@@ -41,7 +41,8 @@ fn is_code_shaped_raw_word(raw_word: &str) -> bool {
     if core.contains('_')
         || core.contains("::")
         || core.contains('/')
-        || core.chars().any(|c| c.is_ascii_digit())
+        || (core.chars().any(|c| c.is_ascii_digit())
+            && core.chars().any(|c| c.is_ascii_alphabetic()))
     {
         return true;
     }
@@ -305,9 +306,11 @@ impl CodeSearchQuerySpec {
             let fp_lower = file_path.to_ascii_lowercase();
             let sym_lower = strip_scip_symbol_prefix(symbol).to_ascii_lowercase();
             let direct_code_match = self.code_shaped_cores.iter().any(|core| {
-                disp_lower.contains(core.as_str())
-                    || fp_lower.contains(core.as_str())
-                    || sym_lower.contains(core.as_str())
+                core.chars().count() >= 4
+                    && core.chars().any(|c| c.is_ascii_alphabetic())
+                    && (disp_lower.contains(core.as_str())
+                        || fp_lower.contains(core.as_str())
+                        || sym_lower.contains(core.as_str()))
             });
             if !direct_code_match {
                 return false;
@@ -374,7 +377,8 @@ pub(crate) fn analyze_code_search_query(
                 continue;
             }
             let is_direct_code = raw.contains('_')
-                || raw.chars().any(|c| c.is_ascii_digit())
+                || (raw.chars().any(|c| c.is_ascii_digit())
+                    && raw.chars().any(|c| c.is_ascii_alphabetic()))
                 || (raw.chars().any(char::is_lowercase)
                     && raw.chars().skip(1).any(char::is_uppercase));
             let char_len = lower.chars().count();
@@ -1429,6 +1433,27 @@ mod tests {
 
         // Hyphenated package/CLI tokens (`ast-grep`) stay code-shaped (Case A).
         assert!(query_has_code_shaped_token("ast-grep postgres"));
+
+        // `Wave 4 / DF-N`: Standalone numeric tokens (`"15"`, `"2026"`) are NOT code identifiers
+        // and MUST NOT bypass test-file exclusion to leak `security_15_...` integration tests.
+        let df_n_spec = analyze_code_search_query(
+            "okey, i verified with another session for these adrs and splited the adr 15 to the two adrs",
+            &[],
+        );
+        assert!(df_n_spec.is_multiword_non_code_prose);
+        assert!(!df_n_spec.allow_test_symbols);
+        assert!(
+            !df_n_spec.candidate_passes(
+                "crates/cortex-cli/tests/ep01_ipc_and_cli_integration.rs",
+                "rust-analyzer cargo cortex-cli 3.12.0 security_15_and_61_subagent_child_env_spoofing_and_shutdown_denied().",
+                "security_15_and_61_subagent_child_env_spoofing_and_shutdown_denied",
+            ),
+            "DF-N: standalone numeric token `15` must not leak integration test symbols"
+        );
+        // Alphanumeric code tokens with digits (`sha256`, `ADR-0015`, `f16`) still stay code-shaped.
+        assert!(query_has_code_shaped_token("verify sha256 digest"));
+        assert!(query_has_code_shaped_token("check ADR-0015 routing"));
+        assert!(!query_has_code_shaped_token("split adr 15 into two"));
         let ast_spec = analyze_code_search_query("ast-grep postgres", &[]);
         assert!(!ast_spec.is_multiword_non_code_prose);
     }

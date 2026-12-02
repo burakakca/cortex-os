@@ -581,23 +581,44 @@ fn is_finops_saas_billing_pack(pack: &CortexPack, pack_tags_lower: &[String]) ->
             .any(|t| matches!(t.as_str(), "finops" | "saas-cost" | "billing" | "token-economics"))
 }
 
-fn is_local_offline_rust_ml_path(path: &str) -> bool {
+fn is_local_offline_ml_or_manifest_path(path: &str) -> bool {
     let norm = path.trim().trim_start_matches("./").to_ascii_lowercase();
     let file_name = norm.rsplit('/').next().unwrap_or(norm.as_str());
-    matches!(
+    if matches!(
         file_name,
         "cargo.toml"
             | "cargo.lock"
-            | "tensor.rs"
-            | "rcu.rs"
-            | "pread_embedder.rs"
-            | "embedder.rs"
-            | "tokenizer.rs"
-            | "quant.rs"
-            | "ivf.rs"
-            | "runtime_init.rs"
-    ) || norm.contains("/rcu/")
-        || norm.contains("/tensor/")
+            | "build.rs"
+            | "package.json"
+            | "pnpm-lock.yaml"
+            | "pyproject.toml"
+            | "go.mod"
+            | "go.sum"
+            | "cmakelists.txt"
+    ) {
+        return true;
+    }
+    norm.split(['/', '_', '-', '.']).any(|seg| {
+        matches!(
+            seg,
+            "tensor"
+                | "tensors"
+                | "embedder"
+                | "tokenizer"
+                | "quant"
+                | "quantize"
+                | "quantization"
+                | "ivf"
+                | "hnsw"
+                | "faiss"
+                | "onnx"
+                | "candle"
+                | "tract"
+                | "gguf"
+                | "safetensors"
+                | "rcu"
+        )
+    })
 }
 
 fn is_ambiguous_local_ml_keyword(tok: &str) -> bool {
@@ -768,16 +789,25 @@ pub fn route_packs_for_context_with_dropped(
         let local_ml_files_only = !changed_files.is_empty()
             && changed_files
                 .iter()
-                .all(|cf| is_local_offline_rust_ml_path(cf));
+                .all(|cf| is_local_offline_ml_or_manifest_path(cf));
         let local_ml_hint_only = changed_files.is_empty()
-            && (hint_lower.contains("tensor")
-                || hint_lower.contains("pread")
-                || hint_lower.contains("candle")
-                || hint_lower.contains("tract")
-                || hint_lower.contains("onnx")
-                || hint_lower.contains("rcu")
-                || hint_lower.contains("offline")
-                || hint_lower.contains("cargo.toml"));
+            && [
+                "tensor",
+                "offline",
+                "local model",
+                "local embed",
+                "candle",
+                "tract",
+                "onnx",
+                "gguf",
+                "safetensors",
+                "tokenizer",
+                "quantiz",
+                "hnsw",
+                "ivf",
+            ]
+            .iter()
+            .any(|sig| hint_lower.contains(sig));
         let suppress_ambiguous_ml_finops = finops_pack
             && file_glob_score == 0
             && (local_ml_files_only || local_ml_hint_only)

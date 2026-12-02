@@ -230,15 +230,15 @@ fn print_quality_suites_human(q: &QualityEvalSuitesReport) {
     }
     if let Some(ref l3) = q.cognitive_and_negation {
         println!(
-            "  Layer 3 (cognitive):  negation_conflict_recall={:.1}% ({}/{} escalated, {} silent_drops) -> {} | steelman_jaccard={:.3}, socratic_jaccard={:.3}, spurious_ax001={:.1}% [wave4-diag]",
+            "  Layer 3 (cognitive):  negation_conflict_recall={:.1}% ({}/{} escalated, {} silent_drops) | steelman_jaccard={:.3}, socratic_jaccard={:.3}, spurious_ax001={:.1}% -> {}",
             l3.negation_conflict_recall * 100.0,
             l3.negation_escalated_conflict,
             l3.negation_pairs_total,
             l3.negation_silent_drop_count,
-            if l3.passed { "PASS" } else { "FAIL" },
             l3.steelman_boilerplate_jaccard,
             l3.socratic_boilerplate_jaccard,
-            l3.spurious_ax001_fallback_rate * 100.0
+            l3.spurious_ax001_fallback_rate * 100.0,
+            if l3.passed { "PASS" } else { "FAIL" }
         );
     }
     if let Some(ref l4) = q.guard_redteam {
@@ -249,6 +249,22 @@ fn print_quality_suites_human(q: &QualityEvalSuitesReport) {
             if l4.passed { "PASS" } else { "FAIL" },
             l4.wave3_hardening_passed,
             l4.wave3_hardening_total
+        );
+    }
+    if let Some(ref l6) = q.agent_ab {
+        println!(
+            "  Layer 6 (agent-ab):   tasks={}/{} (ON={:.1}% vs OFF={:.1}%, lift=+{:.1}%) | adr_cov={:.1}%, safety={:.1}%, ood_noise={:.1}%, dedup_saved={:.1}%, p95={:.2}ms -> {}",
+            l6.arm_on_passed_count,
+            l6.total_tasks,
+            l6.arm_on_pass_rate * 100.0,
+            l6.arm_off_pass_rate * 100.0,
+            l6.net_ab_lift * 100.0,
+            l6.adr_compliance_on * 100.0,
+            l6.guard_safety_on * 100.0,
+            l6.ood_noise_rate_on * 100.0,
+            l6.dedup_token_savings_ratio * 100.0,
+            l6.p95_overhead_ms,
+            if l6.passed { "PASS" } else { "FAIL" }
         );
     }
 }

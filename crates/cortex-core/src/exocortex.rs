@@ -758,33 +758,122 @@ pub struct SteelmanChallengeResponse {
     pub pack_blind_spots: Vec<String>,
 }
 
-fn rank_axioms_for_text(constitution: &Constitution, text: &str) -> Vec<ConstitutionAxiom> {
-    let lower = crate::util::normalize_unicode_lower(text);
-    let query_words: Vec<&str> = lower
-        .split(|c: char| !c.is_alphanumeric() && c != '_')
-        .filter(|w| w.chars().count() >= 3)
-        .collect();
+fn score_axiom_overlap(axiom: &ConstitutionAxiom, text: &str) -> Vec<String> {
+    let query_terms = tokenize_domain_terms(text);
+    let ax_terms = tokenize_domain_terms(&axiom.statement);
+    let mut matched = Vec::new();
+    for qt in &query_terms {
+        let qt_len = qt.chars().count();
+        if qt_len < 3 {
+            continue;
+        }
+        let hit = ax_terms.iter().any(|at| {
+            let at_len = at.chars().count();
+            at == qt
+                || (qt_len >= 5
+                    && at_len >= 5
+                    && (at.starts_with(qt.as_str())
+                        || qt.starts_with(at.as_str())
+                        || qt.chars().take(5).eq(at.chars().take(5))))
+        });
+        if hit && !matched.iter().any(|m: &String| m == qt) {
+            matched.push(qt.clone());
+        }
+    }
+    matched
+}
 
-    let mut scored: Vec<(f64, ConstitutionAxiom)> = constitution
+fn rank_axioms_with_overlap(
+    constitution: &Constitution,
+    text: &str,
+) -> Vec<(usize, Vec<String>, ConstitutionAxiom)> {
+    let mut scored: Vec<(usize, f64, Vec<String>, ConstitutionAxiom)> = constitution
         .axioms
         .iter()
         .map(|ax| {
-            let ax_lower = crate::util::normalize_unicode_lower(&ax.statement);
-            let hits = query_words
-                .iter()
-                .filter(|&&w| ax_lower.contains(w))
-                .count();
-            let score = ax.weight + (hits as f64) * 0.25;
-            (score, ax.clone())
+            let matched = score_axiom_overlap(ax, text);
+            let hits = matched.len();
+            let score = (hits as f64) * 1.0 + ax.weight;
+            (hits, score, matched, ax.clone())
         })
         .collect();
 
     scored.sort_by(|a, b| {
-        b.0.partial_cmp(&a.0)
-            .unwrap_or(std::cmp::Ordering::Equal)
-            .then_with(|| a.1.id.cmp(&b.1.id))
+        b.0.cmp(&a.0)
+            .then_with(|| {
+                b.1.partial_cmp(&a.1)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            })
+            .then_with(|| a.3.id.cmp(&b.3.id))
     });
-    scored.into_iter().map(|(_, ax)| ax).collect()
+    scored
+        .into_iter()
+        .map(|(hits, _, matched, ax)| (hits, matched, ax))
+        .collect()
+}
+
+#[cfg(test)]
+fn rank_axioms_for_text(constitution: &Constitution, text: &str) -> Vec<ConstitutionAxiom> {
+    rank_axioms_with_overlap(constitution, text)
+        .into_iter()
+        .map(|(_, _, ax)| ax)
+        .collect()
+}
+
+/// Extract distinct salient domain terms from a proposal or concept for grounded, non-boilerplate
+/// challenge and Socratic evidence assembly (`Wave 4`).
+fn extract_salient_subject_terms(text: &str, max_terms: usize) -> Vec<String> {
+    let mut scored: Vec<(usize, usize, String)> = Vec::new();
+    let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
+    for (idx, raw) in text
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-' && c != ':' && c != '.')
+        .enumerate()
+    {
+        let clean = raw.trim_matches(|c: char| matches!(c, '-' | '.' | ':'));
+        let lower = crate::util::normalize_unicode_lower(clean);
+        let char_len = lower.chars().count();
+        if char_len < 3 || is_domain_stopword(&lower) {
+            continue;
+        }
+        if !seen.insert(lower) {
+            continue;
+        }
+        let is_code_or_acronym = clean.contains('_')
+            || clean.contains('-')
+            || clean.contains("::")
+            || clean.chars().any(|c| c.is_ascii_digit())
+            || (clean.chars().count() >= 2 && clean.chars().all(|c| !c.is_lowercase()));
+        let priority = if is_code_or_acronym { 2 } else if char_len >= 6 { 1 } else { 0 };
+        scored.push((priority, idx, clean.to_string()));
+    }
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    scored
+        .into_iter()
+        .take(max_terms)
+        .map(|(_, _, tok)| tok)
+        .collect()
+}
+
+fn join_terms_or_fallback(terms: &[String], start: usize, len: usize, fallback: &str) -> String {
+    if terms.is_empty() {
+        return fallback.to_string();
+    }
+    let slice: Vec<&str> = terms
+        .iter()
+        .skip(start)
+        .take(len)
+        .map(String::as_str)
+        .collect();
+    if slice.is_empty() {
+        terms
+            .iter()
+            .take(len.max(1))
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(", ")
+    } else {
+        slice.join(", ")
+    }
 }
 
 pub fn execute_steelman_challenge(
@@ -812,82 +901,202 @@ pub fn execute_steelman_challenge(
         },
     )?;
 
-    let ranked_axioms = rank_axioms_for_text(constitution, req.decision_summary);
-    let primary_axiom = ranked_axioms.first().cloned().unwrap_or(ConstitutionAxiom {
-        id: "AX-DEFAULT".to_string(),
-        statement: "Require bounded blast radius, explicit timeouts, and tenant isolation.".to_string(),
-        reversibility: Reversibility::OneWayDoor,
-        weight: 0.90,
-        review_horizon_days: 180,
-    });
+    // Grounded axiom matching (`Wave 4`): cite only axioms with real lexical overlap against the
+    // proposal instead of blindly blaming `AX-001` on unrelated UI/CLI/compression/build choices.
+    let ranked_with_hits = rank_axioms_with_overlap(constitution, req.decision_summary);
+    let matched_axioms: Vec<(Vec<String>, ConstitutionAxiom)> = ranked_with_hits
+        .iter()
+        .filter(|(hits, _, _)| *hits > 0)
+        .map(|(_, terms, ax)| (terms.clone(), ax.clone()))
+        .collect();
+    let cited_axioms: Vec<ConstitutionAxiom> = matched_axioms
+        .iter()
+        .map(|(_, ax)| ax.clone())
+        .collect();
 
-    let active_anchor = recall
-        .active_hits
-        .first()
-        .map(|h| format!("[{}] {}: {}", h.uid, h.title, h.body))
-        .unwrap_or_else(|| "No prior verified node matched in this namespace.".to_string());
-
-    let revoked_warning = recall
-        .revoked_decisions
-        .first()
-        .map(|r| format!("Previously revoked [{}] ({})", r.uid, r.title))
-        .unwrap_or_else(|| "Zero prior revoked decisions in this namespace".to_string());
-
-    let guardian_primary = constitution
+    // Score `guardian_watch` domains against the proposal so unrelated guardians are not pasted
+    // onto every blind-spot slot.
+    let mut matched_guardians: Vec<(usize, GuardianWatchEntry)> = constitution
         .expertise_map
         .guardian_watch
-        .first()
-        .map(|g| format!("{} ({})", g.domain, g.sensitivity))
-        .unwrap_or_else(|| "Data Privacy & Compliance (STRICT)".to_string());
+        .iter()
+        .filter_map(|g| {
+            let s = score_domain_match(req.decision_summary, &g.domain);
+            (s > 0).then(|| (s, g.clone()))
+        })
+        .collect();
+    matched_guardians.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.domain.cmp(&b.1.domain)));
 
-    let guardian_secondary = constitution
-        .expertise_map
-        .guardian_watch
-        .get(1)
-        .map(|g| format!("{} ({})", g.domain, g.sensitivity))
-        .unwrap_or_else(|| "Runtime & Cost Predictability (HIGH)".to_string());
+    let salient = extract_salient_subject_terms(req.decision_summary, 6);
+    let primary_terms = join_terms_or_fallback(&salient, 0, 2, "proposed change");
+    let secondary_terms = join_terms_or_fallback(&salient, 2, 2, &primary_terms);
+    let tertiary_terms = join_terms_or_fallback(&salient, 4, 2, &secondary_terms);
 
     let summary_snippet =
         format_steelman_summary_snippet(req.decision_summary, MAX_STEELMAN_SUMMARY_SNIPPET_CHARS);
-    let counter_thesis = format!(
-        "STEELMAN COUNTER-THESIS ({rev}): Proceeding with `{summary}` without a bounded rollback path \
-         risks violating constitutional axiom [{ax_id}] (\"{ax_stmt}\", weight={w:.2}). \
-         Before locking this {rev} commitment, prove why a simpler reversible alternative anchored to \
-         `{anchor}` cannot achieve the goal with lower blast radius ({revoked}).",
+
+    let active_hit_0 = recall.active_hits.first();
+    let active_hit_1 = recall.active_hits.get(1);
+    let matched_revoked = recall.revoked_decisions.first();
+
+    let format_hit_brief = |h: &crate::retrieval::RecallNodeHit| -> String {
+        let snippet = crate::bpe_budget::distill_decision_body_bytes(&h.body, 110);
+        format!("[{}] {}: {}", h.uid, h.title, snippet)
+    };
+
+    // Assemble a concise, proposal-grounded counter-thesis citing ONLY real matched evidence
+    // (matched axiom, matched verified ADR, matched revoked decision, or proposal terms).
+    let mut counter_parts: Vec<String> = vec![format!(
+        "Proceeding with `{summary_snippet}` ({rev}) concentrates risk on {primary_terms}.",
         rev = req.reversibility.as_str(),
-        summary = summary_snippet,
-        ax_id = primary_axiom.id,
-        ax_stmt = primary_axiom.statement,
-        w = primary_axiom.weight,
-        anchor = active_anchor,
-        revoked = revoked_warning,
-    );
+    )];
+    if let Some((overlap, ax)) = matched_axioms.first() {
+        let ax_snippet = crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&ax.statement, 120);
+        counter_parts.push(format!(
+            "Direct tension with [{}] (matched: {}; weight={:.2}): \"{}\".",
+            ax.id,
+            overlap.join(", "),
+            ax.weight,
+            ax_snippet
+        ));
+    } else {
+        counter_parts.push(format!(
+            "No constitutional axiom matched `{primary_terms}` directly; verify whether {secondary_terms} can stay reversible before committing."
+        ));
+    }
+    if let Some(hit) = active_hit_0 {
+        counter_parts.push(format!("Existing verified constraint: {}.", format_hit_brief(hit)));
+    }
+    if let Some(rev) = matched_revoked {
+        counter_parts.push(format!("Prior revoked precedent: [{}] {}.", rev.uid, rev.title));
+    }
+    let counter_thesis = counter_parts.join(" ");
+
+    // Slot 1: Proposal mechanism & rollback surface grounded in matched axiom or proposal terms.
+    let (slot1_cat, slot1_q, slot1_ev) = if let Some((overlap, ax)) = matched_axioms.first() {
+        (
+            format!("Axiom Tension ({})", ax.id),
+            format!(
+                "How does `{primary_terms}` satisfy {} without regressing `{}`?",
+                ax.id,
+                overlap.join("/")
+            ),
+            format!("[{}] {}", ax.id, ax.statement),
+        )
+    } else if let Some(hit) = active_hit_0 {
+        (
+            format!("Precedent Alignment ({})", hit.uid),
+            format!(
+                "Does `{primary_terms}` preserve the invariants established by {} across `{secondary_terms}`?",
+                hit.uid
+            ),
+            format_hit_brief(hit),
+        )
+    } else {
+        (
+            format!("Rollback & Migration ({primary_terms})"),
+            format!(
+                "If `{primary_terms}` regresses `{secondary_terms}`, what concrete fallback reverts the change cleanly?"
+            ),
+            format!("Proposal scope ({}): `{primary_terms}` -> `{secondary_terms}`", req.reversibility.as_str()),
+        )
+    };
+
+    // Slot 2: Matched guardian domain, secondary matched axiom, or active ADR boundary evidence.
+    let (slot2_cat, slot2_q, slot2_ev) = if let Some((_, gw)) = matched_guardians.first() {
+        let ev = match active_hit_0 {
+            Some(hit) => format!("{} ({}) | {}", gw.domain, gw.sensitivity, format_hit_brief(hit)),
+            None => format!("{} ({})", gw.domain, gw.sensitivity),
+        };
+        (
+            format!("Guardian Scope ({})", gw.sensitivity),
+            format!(
+                "Under `{}`, what failure mode in `{secondary_terms}` could violate `{}`?",
+                gw.domain, primary_terms
+            ),
+            ev,
+        )
+    } else if let Some((overlap, ax2)) = matched_axioms.get(1) {
+        (
+            format!("Secondary Axiom ({})", ax2.id),
+            format!(
+                "Where do `{secondary_terms}` and `{}` interact under {}?",
+                overlap.join("/"),
+                ax2.id
+            ),
+            format!("[{}] {}", ax2.id, ax2.statement),
+        )
+    } else if let Some(hit) = active_hit_1.or(active_hit_0) {
+        (
+            format!("Active Record ({})", hit.uid),
+            format!(
+                "What coupling between `{secondary_terms}` and `{}` needs an explicit compatibility check?",
+                hit.title
+            ),
+            format_hit_brief(hit),
+        )
+    } else {
+        (
+            format!("Edge Cases ({secondary_terms})"),
+            format!(
+                "Which malformed, oversized, or degraded `{secondary_terms}` inputs could break `{primary_terms}`?"
+            ),
+            format!("Unmatched guardian watch; direct edge-case audit for `{secondary_terms}`"),
+        )
+    };
+
+    // Slot 3: Revoked precedent, secondary guardian, or falsifiable verification criterion.
+    let (slot3_cat, slot3_q, slot3_ev) = if let Some(rev) = matched_revoked {
+        (
+            format!("Revoked Precedent ({})", rev.uid),
+            format!(
+                "Why does `{primary_terms}` avoid repeating the failure behind revoked `{}`?",
+                rev.title
+            ),
+            format!("[{}] {}: {}", rev.uid, rev.title, crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&rev.body, 110)),
+        )
+    } else if let Some((_, gw2)) = matched_guardians.get(1) {
+        (
+            format!("Secondary Guardian ({})", gw2.sensitivity),
+            format!(
+                "What measurable ceiling bounds `{tertiary_terms}` under `{}`?",
+                gw2.domain
+            ),
+            format!("{} ({})", gw2.domain, gw2.sensitivity),
+        )
+    } else {
+        (
+            format!("Falsifiable Proof ({tertiary_terms})"),
+            format!(
+                "What measurable test on `{tertiary_terms}` would falsify `{primary_terms}` before rollout?"
+            ),
+            format!("Target evidence: benchmark or regression assertion covering `{tertiary_terms}`"),
+        )
+    };
 
     let blind_spot_rubric = [
         BlindSpotDimension {
             slot: 1,
-            category: "Irreversibility & Failure Blast Radius".to_string(),
-            challenge_question:
-                "Under partial network/storage failure or retry storms, how do you roll back this decision without data corruption or schema lock-in?".to_string(),
-            anchored_evidence: format!("[{}] {}", primary_axiom.id, primary_axiom.statement),
+            category: slot1_cat,
+            challenge_question: slot1_q,
+            anchored_evidence: slot1_ev,
         },
         BlindSpotDimension {
             slot: 2,
-            category: "Security, Multi-Tenant Isolation & Compliance".to_string(),
-            challenge_question:
-                "Could untrusted inputs, cross-tenant identifiers, or cloud egress leak `local_only` state or bypass session-bound authorization?".to_string(),
-            anchored_evidence: format!("Guardian Watch: {guardian_primary} | Active context: {active_anchor}"),
+            category: slot2_cat,
+            challenge_question: slot2_q,
+            anchored_evidence: slot2_ev,
         },
         BlindSpotDimension {
             slot: 3,
-            category: "Premature Abstraction & Operational Economics".to_string(),
-            challenge_question:
-                "Are at least 3 concrete production use cases proven today, and is P95 latency / token / infra cost strictly bounded?".to_string(),
-            anchored_evidence: format!("Guardian Watch: {guardian_secondary} | History: {revoked_warning}"),
+            category: slot3_cat,
+            challenge_question: slot3_q,
+            anchored_evidence: slot3_ev,
         },
     ];
 
-    // Also include namespace deprecated decisions directly if recall had 0 tokens.
+    // Preserve namespace revoked-decision visibility in the structured `revoked_decisions` field
+    // (respecting egress sensitivity), even when recall had zero lexical overlap.
     let revoked_decisions = if !recall.revoked_decisions.is_empty() {
         recall.revoked_decisions
     } else {
@@ -905,14 +1114,20 @@ pub fn execute_steelman_challenge(
             .collect()
     };
 
+    let guardian_alerts: Vec<GuardianWatchEntry> = if matched_guardians.is_empty() {
+        Vec::new()
+    } else {
+        matched_guardians.into_iter().map(|(_, g)| g).collect()
+    };
+
     Ok(SteelmanChallengeResponse {
         decision_summary: req.decision_summary.to_string(),
         reversibility: req.reversibility,
         requires_explicit_rationale: req.reversibility == Reversibility::OneWayDoor,
         counter_thesis,
         blind_spot_rubric,
-        cited_axioms: ranked_axioms,
-        guardian_alerts: constitution.expertise_map.guardian_watch.clone(),
+        cited_axioms,
+        guardian_alerts,
         revoked_decisions,
         active_pack_ids: Vec::new(),
         dropped_pack_ids: Vec::new(),
@@ -1185,7 +1400,16 @@ pub fn execute_socratic_explain(
         }
     }
 
-    let related_axioms = rank_axioms_for_text(constitution, req.concept);
+    let ranked_axioms_overlap = rank_axioms_with_overlap(constitution, req.concept);
+    let matched_axioms: Vec<(Vec<String>, ConstitutionAxiom)> = ranked_axioms_overlap
+        .into_iter()
+        .filter(|(hits, _, _)| *hits > 0)
+        .map(|(_, terms, ax)| (terms, ax))
+        .collect();
+    let related_axioms: Vec<ConstitutionAxiom> = matched_axioms
+        .iter()
+        .map(|(_, ax)| ax.clone())
+        .collect();
 
     let is_turkish = constitution
         .identity
@@ -1194,121 +1418,169 @@ pub fn execute_socratic_explain(
         .to_ascii_lowercase()
         .starts_with("tr");
 
-    let mastery_anchor = ordered_mastery
-        .first()
-        .map(|m| format!("{} ({})", m.domain, m.level))
-        .unwrap_or_else(|| "Distributed Systems & State Machines (SENIOR_PLUS)".to_string());
-
-    let growth_target = ordered_growth
-        .first()
-        .map(|g| format!("{} -> {}", g.domain, g.target_level))
-        .unwrap_or_else(|| "Systems & Protocol Architecture -> ARCHITECT".to_string());
-
-    let sym_anchor = code_symbols
-        .first()
-        .map(|s| format!("`{}` in `{}`", s.display_name, s.file_path))
-        .unwrap_or_else(|| {
-            if is_turkish {
-                format!("`{}` kavramı", req.concept.trim())
-            } else {
-                format!("concept `{}`", req.concept.trim())
-            }
-        });
-
-    let axiom_anchor = related_axioms
-        .first()
-        .map(|a| format!("[{}] {}", a.id, a.statement))
-        .unwrap_or_else(|| {
-            if is_turkish {
-                "açık durum invariant sınırları ve izole hata yönetimi".to_string()
-            } else {
-                "explicit state invariants and bounded failure isolation".to_string()
-            }
-        });
-
     let concept_trimmed = req.concept.trim();
+    let salient = extract_salient_subject_terms(concept_trimmed, 6);
+    let term_a = join_terms_or_fallback(&salient, 0, 2, concept_trimmed);
+    let term_b = join_terms_or_fallback(&salient, 2, 2, &term_a);
+    let term_c = join_terms_or_fallback(&salient, 4, 2, &term_b);
+
+    let best_mastery_domain = ordered_mastery
+        .first()
+        .map(|m| m.domain.as_str())
+        .unwrap_or("Systems Architecture");
+    let best_growth_domain = ordered_growth
+        .first()
+        .map(|g| format!("{} -> {}", g.domain, g.target_level));
+
+    let primary_sym = code_symbols.first();
+    let sym_relations_brief = primary_sym
+        .map(|s| crate::scip_prune::format_compact_scip_relations(&s.outgoing_relations, 3, 140))
+        .filter(|r| !r.is_empty());
+
     let (analogy_bridge, guiding_questions) = if is_active_growth_topic {
         if is_turkish {
+            let sym_clause = primary_sym.map_or_else(
+                || format!("`{term_a}` / `{term_b}`"),
+                |s| format!("`{}` (`{}`)", s.display_name, s.file_path),
+            );
+            let growth_clause = if matches_active_growth {
+                best_growth_domain
+                    .as_deref()
+                    .map(|g| format!(" [{g}]"))
+                    .unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let q1 = format!(
+                "1. Durum Makinesi Köprüsü ({term_a}): `{best_mastery_domain}` içindeki sınırlarınla {sym_clause} için geçerli geçişleri nasıl ayırırsın?"
+            );
+            let q2 = if let Some(s) = primary_sym {
+                let rel_note = sym_relations_brief
+                    .as_deref()
+                    .map(|r| format!(" ({r})"))
+                    .unwrap_or_default();
+                format!(
+                    "2. Kod Bağlamı (`{}`): `{}` dosyasındaki `{}`{rel_note} başarısız olursa temizlik sorumluluğu hangi çağıran katmanda?",
+                    s.display_name, s.file_path, s.kind
+                )
+            } else {
+                format!(
+                    "2. Hata Sınırı (`{term_b}`): `{term_a}` akışında `{term_b}` bozulduğunda hangi bileşen hatayı yakalayıp izole eder?"
+                )
+            };
+            let q3 = if let Some((overlap, ax)) = matched_axioms.first() {
+                format!(
+                    "3. Anayasal Kısıt ([{}]): `{term_c}` kararın `{}` ({}) ilkesini nasıl korur?",
+                    ax.id,
+                    overlap.join("/"),
+                    crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&ax.statement, 90)
+                )
+            } else {
+                format!(
+                    "3. Doğrulama Kriteri (`{term_c}`): `{concept_trimmed}` için `{term_c}` sınırını kanıtlayan en küçük test hangisidir?"
+                )
+            };
             (
                 format!(
-                    "ZPD Analoji Köprüsü (Namespace `{ns}`, Egress `{eg}`): `{concept}` ({sym}) kavramını \
-                     güçlü olduğun `{mastery}` uzmanlık alanındaki zihinsel modellerle eşleştirirken `{growth}` \
-                     hedefine doğru derinleş — hazır şablon kopyalamak yerine invariant sahipliği ve durum geçiş \
-                     sınırları üzerinden akıl yürüt.",
-                    ns = req.namespace,
-                    eg = req.egress_mode,
-                    concept = concept_trimmed,
-                    sym = sym_anchor,
-                    mastery = mastery_anchor,
-                    growth = growth_target,
+                    "ZPD Analoji Köprüsü: `{concept_trimmed}` ({sym_clause}){growth_clause} — `{best_mastery_domain}` deneyimini `{term_a}` ve `{term_b}` sınırlarına bağla."
                 ),
-                vec![
-                    format!(
-                        "1. Durum Makinesi Köprüsü: `{mastery_anchor}` alanındaki deneyiminle, `{sym_anchor}` bileşeninin burada koruduğu geçerli state transition ve invariant sınırlarını nasıl modellerdin?"
-                    ),
-                    format!(
-                        "2. Call-Graph ve Sahiplik Sınırı: `{concept_trimmed}` için indekslenen {sym_count} SCIP sembolüne bakıldığında, alt bileşen hata verdiğinde yaşam döngüsü temizliği (cleanup) ve hata yayılımından hangi çağıran (caller) sorumlu?",
-                        sym_count = code_symbols.len(),
-                    ),
-                    format!(
-                        "3. Anayasal Denge (Trade-off): `{concept_trimmed}` tasarımın eşzamanlı yük altında `{axiom_anchor}` ilkesini nasıl güvence altına alıyor?"
-                    ),
-                ],
+                vec![q1, q2, q3],
             )
         } else {
-            (
+            let sym_clause = primary_sym.map_or_else(
+                || format!("`{term_a}`"),
+                |s| format!("`{}` ({}) in `{}`", s.display_name, s.kind, s.file_path),
+            );
+            let bridge = if matches_active_growth {
+                let g_label = best_growth_domain.as_deref().unwrap_or("Active Growth");
                 format!(
-                    "ZPD Analogy Bridge (Namespace `{ns}`, Egress `{eg}`): Map `{concept}` ({sym}) onto your \
-                     established mastery in `{mastery}` while advancing toward `{growth}` — avoid raw boilerplate \
-                     copy-paste and reason from invariant ownership and transition boundaries.",
-                    ns = req.namespace,
-                    eg = req.egress_mode,
-                    concept = concept_trimmed,
-                    sym = sym_anchor,
-                    mastery = mastery_anchor,
-                    growth = growth_target,
-                ),
-                vec![
-                    format!(
-                        "1. State-Machine Bridge: In `{mastery_anchor}`, how would you model the valid state transitions and invariants that `{sym_anchor}` enforces here?"
-                    ),
-                    format!(
-                        "2. Call-Graph & Ownership Boundary: Looking at {sym_count} indexed SCIP symbol(s) for `{concept_trimmed}`, which caller owns lifecycle cleanup or error propagation if a downstream step fails?",
-                        sym_count = code_symbols.len(),
-                    ),
-                    format!(
-                        "3. Constitutional Trade-off: How does your implementation of `{concept_trimmed}` uphold `{axiom_anchor}` under concurrent load?"
-                    ),
-                ],
-            )
+                    "Active-growth bridge [{g_label}]: map `{concept_trimmed}` via {sym_clause} against `{best_mastery_domain}` focusing on `{term_a}` and `{term_b}`."
+                )
+            } else if let Some((overlap, ax)) = matched_axioms.first() {
+                format!(
+                    "Grounded bridge for `{concept_trimmed}` ({sym_clause}): align `{term_a}` with [{}] ({}).",
+                    ax.id,
+                    overlap.join(", ")
+                )
+            } else {
+                format!(
+                    "Concept map for `{concept_trimmed}` ({sym_clause}): isolate `{term_a}` invariants from `{term_b}` edge cases."
+                )
+            };
+            let q1 = if let Some(s) = primary_sym {
+                let doc_note = s
+                    .doc_summary
+                    .as_deref()
+                    .filter(|d| !d.trim().is_empty())
+                    .map(|d| format!(" — doc: \"{d}\""))
+                    .unwrap_or_default();
+                format!(
+                    "1. Invariant scope (`{}` @ `{}`): what pre-condition must hold before `{term_a}` enters `{}`{doc_note}?",
+                    s.display_name, s.file_path, s.display_name
+                )
+            } else if matches_active_growth {
+                format!(
+                    "1. Analogy from `{best_mastery_domain}`: how do `{term_a}` invariants compare to `{term_b}`?"
+                )
+            } else {
+                format!(
+                    "1. Core invariant (`{term_a}`): which property of `{term_a}` breaks first if `{term_b}` is omitted or malformed?"
+                )
+            };
+            let q2 = if let Some(s) = primary_sym {
+                let rel_text = sym_relations_brief
+                    .as_deref()
+                    .unwrap_or("direct callers/callees in workspace");
+                format!(
+                    "2. Call-graph ownership (`{}` -> {rel_text}): who owns cleanup and error propagation for `{term_b}`?",
+                    s.display_name
+                )
+            } else {
+                format!(
+                    "2. Failure boundary (`{term_b}`): when `{term_b}` encounters partial input or resource limits, how does `{concept_trimmed}` fail closed?"
+                )
+            };
+            let q3 = if let Some((overlap, ax)) = matched_axioms.first() {
+                format!(
+                    "3. Axiom check ([{}], {}): how does `{concept_trimmed}` satisfy \"{}\"?",
+                    ax.id,
+                    overlap.join("/"),
+                    crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&ax.statement, 100)
+                )
+            } else {
+                format!(
+                    "3. Verification test (`{term_c}`): what minimal unit test proves `{term_c}` behaves deterministically inside `{concept_trimmed}`?"
+                )
+            };
+            (bridge, vec![q1, q2, q3])
         }
     } else if is_turkish {
+        let sym_note = primary_sym.map_or_else(
+            || format!("`{term_a}`"),
+            |s| format!("`{}` @ `{}`", s.display_name, s.file_path),
+        );
+        let ax_note = matched_axioms
+            .first()
+            .map(|(_, ax)| format!("; kısıt: [{}]", ax.id))
+            .unwrap_or_default();
         (
             format!(
-                "Doğrudan Uzmanlık Köprüsü (Namespace `{ns}`, Egress `{eg}`): `{concept}` ({sym}) yerleşik \
-                 `{mastery}` uzmanlık alanınla doğrudan örtüşüyor — temel Socratic alıştırmaları atlayarak \
-                 uç durum (edge-case) sınırlarına ve `{axiom}` ilkesinin korunmasına odaklan.",
-                ns = req.namespace,
-                eg = req.egress_mode,
-                concept = concept_trimmed,
-                sym = sym_anchor,
-                mastery = mastery_anchor,
-                axiom = axiom_anchor,
+                "Doğrudan Uzmanlık Köprüsü (`{best_mastery_domain}`): `{concept_trimmed}` ({sym_note}) doğrudan uzmanlık alanınla eşleşiyor — uç durumlara (`{term_b}`{ax_note}) odaklan."
             ),
             Vec::new(),
         )
     } else {
+        let sym_note = primary_sym.map_or_else(
+            || format!("`{term_a}`"),
+            |s| format!("`{}` @ `{}`", s.display_name, s.file_path),
+        );
+        let ax_note = matched_axioms
+            .first()
+            .map(|(_, ax)| format!("; constraint: [{}]", ax.id))
+            .unwrap_or_default();
         (
             format!(
-                "Mastery Direct Bridge (Namespace `{ns}`, Egress `{eg}`): `{concept}` ({sym}) aligns directly \
-                 with your established mastery in `{mastery}` — skipping remedial Socratic drills; focus directly \
-                 on edge-case invariants and upholding `{axiom}`.",
-                ns = req.namespace,
-                eg = req.egress_mode,
-                concept = concept_trimmed,
-                sym = sym_anchor,
-                mastery = mastery_anchor,
-                axiom = axiom_anchor,
+                "Mastery bridge (`{best_mastery_domain}`): `{concept_trimmed}` ({sym_note}) — focus on `{term_b}` edge cases{ax_note}."
             ),
             Vec::new(),
         )
