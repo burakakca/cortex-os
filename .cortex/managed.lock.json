@@ -46,6 +46,16 @@
       "template_hash": "befa792973e5a08840fb11688baf50a5fd3a3a8d59c85baa4cae97be59b92759",
       "mode": "FullTemplate"
     },
+    ".git/hooks/pre-commit": {
+      "managed_version": "3.14.1",
+      "template_hash": "3d5e0531c7d60f64bfa1081b48edfb197c0a85abc991a095809474e1736c5af1",
+      "mode": "FullTemplate"
+    },
+    ".git/hooks/pre-push": {
+      "managed_version": "3.14.1",
+      "template_hash": "15de0f0e04c65b4ad93b2f6b582837aa5d59ad641a1f65d67fcac992599052c5",
+      "mode": "FullTemplate"
+    },
     ".github/workflows/cortex-ci.yml": {
       "managed_version": "3.14.1",
       "template_hash": "4365983230ebc29e7714b53185cfd7dd0db81a193564244cdb5657fc73478271",
