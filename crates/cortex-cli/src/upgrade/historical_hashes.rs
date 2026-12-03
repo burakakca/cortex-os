@@ -128,6 +128,7 @@ pub const HISTORICAL_V3110_HASHES: HistoricalVersionTable = HistoricalVersionTab
 pub const HISTORICAL_V3112_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.11.2");
 pub const HISTORICAL_V312_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.12.0");
 pub const HISTORICAL_V313_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.13.0");
+pub const HISTORICAL_V314_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.14.0");
 
 #[cfg(test)]
 mod tests {

@@ -15,7 +15,7 @@ use cortex_core::grants::{
     parse_rfc3339_utc_to_unix, strip_path_prefix_ci,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -140,6 +140,8 @@ pub struct RecallNodeItem {
     pub epistemic_status: String,
     pub reversibility: String,
     pub sensitivity: String,
+    #[serde(default)]
+    pub omitted_clauses: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -374,16 +376,23 @@ pub struct RenderedEnvelopeReport {
     pub rendered_symbols: Vec<(String, String)>,
     pub rendered_grant_ids: Vec<String>,
     pub active_truncated_count: usize,
+    pub active_omitted_clauses_total: usize,
+    /// UIDs of rendered active nodes that had `> 0` omitted clauses (from Stage 1 and/or Stage 2)
+    /// so `SessionDedupCache` never marks a partially rendered ADR as fully delivered (`R2-1`).
+    pub rendered_partial_active_uids: HashSet<String>,
 }
 
 /// Render `RecallEnvelopeData` inside `<cortex_context_<nonce>>...</cortex_context_<nonce>>`
-/// and return a [`RenderedEnvelopeReport`] recording ONLY items included within budget.
-pub fn render_cortex_context_xml_with_report(
+/// using optional query-guided ADR clause distillation and honest `omitted_clauses` reporting,
+/// returning a [`RenderedEnvelopeReport`] recording ONLY items included within budget.
+pub fn render_cortex_context_xml_with_report_for_query(
     nonce_hex: &str,
     data: &RecallEnvelopeData,
     token_budget: usize,
+    query_opt: Option<&str>,
 ) -> Result<RenderedEnvelopeReport, &'static str> {
     validate_nonce_hex(nonce_hex)?;
+    let query = query_opt.unwrap_or("");
 
     let open_tag = format!("<cortex_context_{nonce_hex}>");
     let close_tag = format!("</cortex_context_{nonce_hex}>");
@@ -401,6 +410,8 @@ pub fn render_cortex_context_xml_with_report(
     let mut rendered_symbols = Vec::new();
     let mut rendered_grant_ids = Vec::new();
     let mut active_truncated_count = 0usize;
+    let mut active_omitted_clauses_total = 0usize;
+    let mut rendered_partial_active_uids = HashSet::new();
 
     // 1. `<revoked_decisions>`: capped at `<= 20%` of body budget (when other sections are present),
     //    max `4` items, separated cleanly with `\n\n` and explicit title/detail lines so tag stripping
@@ -495,20 +506,26 @@ pub fn render_cortex_context_xml_with_report(
             let header_line = format!("[{esc_uid}] {esc_title}\n");
             let suffix = "\n  </node>\n\n";
             let trunc_attr = " truncated=\"true\"";
+            let base_omitted_len = if node.omitted_clauses > 0 {
+                format!(" omitted_clauses=\"{}\"", node.omitted_clauses).len()
+            } else {
+                0
+            };
             let base_overhead = open_attrs.len() + 2 + header_line.len() + suffix.len();
             let used_so_far = inner.len() + section.len() + CLOSE_ACTIVE_TAG.len();
             let ceiling = if !added_any
-                && active_ceiling.saturating_sub(used_so_far) <= base_overhead + 32
+                && active_ceiling.saturating_sub(used_so_far)
+                    <= base_overhead + base_omitted_len + 32
             {
                 max_body_bytes
             } else {
                 active_ceiling
             };
             let avail_for_entry = ceiling.saturating_sub(used_so_far);
-            if avail_for_entry <= base_overhead + 32 {
+            if avail_for_entry <= base_overhead + base_omitted_len + 32 {
                 break;
             }
-            let avail_body_bytes = avail_for_entry - base_overhead;
+            let avail_body_bytes = avail_for_entry.saturating_sub(base_overhead + base_omitted_len);
             let fair_body_bytes = if data.active_nodes.len() > 1 {
                 let slot_body = uniform_slot_bytes.saturating_sub(base_overhead).max(180);
                 slot_body.min(avail_body_bytes)
@@ -517,12 +534,13 @@ pub fn render_cortex_context_xml_with_report(
             };
 
             let mut cap = fair_body_bytes;
-            let mut fitted: Option<(String, bool)> = None;
+            let mut fitted: Option<(String, bool, usize)> = None;
             for _ in 0..4 {
                 if cap < 32 {
                     break;
                 }
-                let distilled = cortex_core::distill_decision_body_bytes_detailed(&node.body, cap);
+                let distilled =
+                    cortex_core::distill_stage2_body_bytes_detailed(&node.body, cap, query);
                 // Avoid squeezing a truncated fragment when >= 2 complete decisions already fit.
                 if rendered_active_uids.len() >= 2
                     && distilled.truncated
@@ -532,20 +550,32 @@ pub fn render_cortex_context_xml_with_report(
                 }
                 let esc = escape_xml(&distilled.text);
                 let maybe_trunc = if distilled.truncated { trunc_attr } else { "" };
+                let total_omitted = node.omitted_clauses.saturating_add(distilled.omitted_clauses);
+                let maybe_omitted = if total_omitted > 0 {
+                    format!(" omitted_clauses=\"{total_omitted}\"")
+                } else {
+                    String::new()
+                };
                 let entry_len = open_attrs.len()
                     + maybe_trunc.len()
+                    + maybe_omitted.len()
                     + 2
                     + header_line.len()
                     + esc.len()
                     + suffix.len();
                 if used_so_far + entry_len <= ceiling {
                     fitted = Some((
-                        format!("{open_attrs}{maybe_trunc}>\n{header_line}{esc}{suffix}"),
+                        format!(
+                            "{open_attrs}{maybe_trunc}{maybe_omitted}>\n{header_line}{esc}{suffix}"
+                        ),
                         distilled.truncated,
+                        total_omitted,
                     ));
                     break;
                 }
-                let max_esc = ceiling.saturating_sub(used_so_far + base_overhead + maybe_trunc.len());
+                let max_esc = ceiling.saturating_sub(
+                    used_so_far + base_overhead + maybe_trunc.len() + maybe_omitted.len(),
+                );
                 if max_esc < 32 {
                     break;
                 }
@@ -553,12 +583,17 @@ pub fn render_cortex_context_xml_with_report(
                 cap = ratio_cap.min(cap.saturating_sub(16));
             }
 
-            if let Some((entry, was_truncated)) = fitted {
+            if let Some((entry, was_truncated, omitted_count)) = fitted {
                 section.push_str(&entry);
                 rendered_active_uids.push(node.uid.clone());
                 if was_truncated {
                     active_truncated_count += 1;
                 }
+                if omitted_count > 0 {
+                    rendered_partial_active_uids.insert(node.uid.clone());
+                }
+                active_omitted_clauses_total =
+                    active_omitted_clauses_total.saturating_add(omitted_count);
                 added_any = true;
             } else {
                 break;
@@ -698,7 +733,19 @@ pub fn render_cortex_context_xml_with_report(
         rendered_symbols,
         rendered_grant_ids,
         active_truncated_count,
+        active_omitted_clauses_total,
+        rendered_partial_active_uids,
     })
+}
+
+/// Render `RecallEnvelopeData` inside `<cortex_context_<nonce>>...</cortex_context_<nonce>>`
+/// and return a [`RenderedEnvelopeReport`] recording ONLY items included within budget.
+pub fn render_cortex_context_xml_with_report(
+    nonce_hex: &str,
+    data: &RecallEnvelopeData,
+    token_budget: usize,
+) -> Result<RenderedEnvelopeReport, &'static str> {
+    render_cortex_context_xml_with_report_for_query(nonce_hex, data, token_budget, None)
 }
 
 /// Render `RecallEnvelopeData` inside `<cortex_context_<nonce>>...</cortex_context_<nonce>>`
@@ -745,6 +792,7 @@ mod tests {
                 epistemic_status: "HUMAN_VERIFIED".to_string(),
                 reversibility: "one_way_door".to_string(),
                 sensitivity: "public".to_string(),
+                omitted_clauses: 0,
             }],
             code_symbols: vec![],
             review_reminders: vec![],
@@ -795,6 +843,7 @@ mod tests {
                 epistemic_status: "HUMAN_VERIFIED".to_string(),
                 reversibility: "one_way_door".to_string(),
                 sensitivity: "shareable".to_string(),
+                omitted_clauses: 0,
             })
             .collect();
 
@@ -836,6 +885,7 @@ mod tests {
                 epistemic_status: "HUMAN_VERIFIED".to_string(),
                 reversibility: "one_way_door".to_string(),
                 sensitivity: "public".to_string(),
+                omitted_clauses: 0,
             }],
             ..RecallEnvelopeData::default()
         };
@@ -1014,6 +1064,7 @@ mod tests {
                 epistemic_status: "HUMAN_VERIFIED".to_string(),
                 reversibility: "one_way_door".to_string(),
                 sensitivity: "shareable".to_string(),
+                omitted_clauses: 0,
             })
             .collect();
         let active_grants: Vec<ActiveGrantItem> = (1..=12)
@@ -1130,6 +1181,7 @@ mod tests {
                 epistemic_status: "HUMAN_VERIFIED".to_string(),
                 reversibility: "one_way_door".to_string(),
                 sensitivity: "shareable".to_string(),
+                omitted_clauses: 0,
             }],
             code_symbols: vec![],
             review_reminders: vec![],
@@ -1180,6 +1232,7 @@ mod tests {
                 epistemic_status: "HUMAN_VERIFIED".to_string(),
                 reversibility: "one_way_door".to_string(),
                 sensitivity: "shareable".to_string(),
+                omitted_clauses: 0,
             }],
             code_symbols: vec![
                 CodeSymbolItem {
@@ -1237,6 +1290,7 @@ mod tests {
             epistemic_status: "HUMAN_VERIFIED".to_string(),
             reversibility: "one_way_door".to_string(),
             sensitivity: "public".to_string(),
+            omitted_clauses: 0,
         };
 
         let data = RecallEnvelopeData {
@@ -1324,6 +1378,7 @@ mod tests {
                     epistemic_status: "HUMAN_VERIFIED".to_string(),
                     reversibility: "one_way_door".to_string(),
                     sensitivity: "public".to_string(),
+                    omitted_clauses: 0,
                 },
                 RecallNodeItem {
                     uid: "ADR-0011".to_string(),
@@ -1335,6 +1390,7 @@ mod tests {
                     epistemic_status: "HUMAN_VERIFIED".to_string(),
                     reversibility: "one_way_door".to_string(),
                     sensitivity: "public".to_string(),
+                    omitted_clauses: 0,
                 },
             ],
             ..RecallEnvelopeData::default()
@@ -1355,5 +1411,70 @@ mod tests {
         assert!(stripped.contains("\n\n"), "items must remain separated by blank lines after tag stripping");
         assert!(!stripped.contains("isolationScope"), "must never mash title into body");
         assert!(!stripped.contains("| Tier |"), "must never emit Markdown table soup");
+    }
+
+    #[test]
+    fn step3_xml_envelope_reports_omitted_clauses_honestly_and_steers_clauses_to_query() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let adr_body = "\
+# ADR-0006: Runtime & FFI Isolation\n\n\
+## Decision\n\n\
+### 1. Neural Runtime\n\n\
+1. **Shared Pure-Rust `SpFairseqTokenizer`:**\n\
+   - Load SentencePiece ModelProto via O_NOFOLLOW with strict 16 MiB cap.\n\
+2. **Strict `toolchains.lock.json` SHA-256 Verification:**\n\
+   - Verify every model weight digest before tensor load.\n\
+3. **Backend-Qualified `model_id` Isolation:**\n\
+   - Rebuild vector snapshots cleanly on backend transition.\n\n\
+### 2. Three-Tier Runtime Capability Guard (`StatelessZeroDb`)\n\n\
+- Enforce zero SQLite opens and zero model loads on PreToolUse hooks.\n\n\
+### 3. Isolating All 40 OS-FFI `unsafe` Blocks Into `crates/cortex-sys`\n\n\
+1. **Dedicated Audited FFI Crate (`crates/cortex-sys`):**\n\
+   - Confine every POSIX/OS FFI `unsafe` block inside `crates/cortex-sys`.\n\
+2. **Mechanical `#![forbid(unsafe_code)]` Across All Core, Admin & CLI Crates:**\n\
+   - Enforce `#![forbid(unsafe_code)]` across `cortex-core`, `cortex-admin`, and `cortex-cli` with zero unsafe blocks outside `crates/cortex-sys`.\n";
+
+        let data = RecallEnvelopeData {
+            active_nodes: vec![RecallNodeItem {
+                uid: "ADR-0006".to_string(),
+                node_type: "DECISION".to_string(),
+                title: "Runtime & FFI Isolation".to_string(),
+                body: adr_body.to_string(),
+                epistemic_status: "HUMAN_VERIFIED".to_string(),
+                reversibility: "one_way_door".to_string(),
+                sensitivity: "public".to_string(),
+                omitted_clauses: 0,
+            }],
+            ..RecallEnvelopeData::default()
+        };
+
+        let rep = render_cortex_context_xml_with_report_for_query(
+            &nonce,
+            &data,
+            240,
+            Some("Can we add an unsafe block calling libc inside cortex-core?"),
+        )
+        .expect("render query-guided");
+        assert_eq!(rep.active_truncated_count, 0, "must not mid-sentence truncate");
+        assert!(
+            rep.active_omitted_clauses_total > 0,
+            "omitted clauses must be tracked honestly: {:?}",
+            rep
+        );
+        assert!(
+            rep.xml.contains("omitted_clauses=\""),
+            "XML node must advertise omitted_clauses attribute: {}",
+            rep.xml
+        );
+        assert!(
+            rep.xml.contains("#![forbid(unsafe_code)]") || rep.xml.contains("crates/cortex-sys"),
+            "query-guided XML distillation must surface pierced FFI invariant: {}",
+            rep.xml
+        );
+        assert!(
+            !rep.xml.contains("SpFairseqTokenizer"),
+            "unrelated §1 clause must not displace pierced §3 invariant under tight budget: {}",
+            rep.xml
+        );
     }
 }

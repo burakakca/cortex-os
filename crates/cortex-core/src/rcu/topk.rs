@@ -8,7 +8,7 @@
 use crate::rcu::{ActiveSnapshot, IndexedNode};
 use crate::tensor::cosine_similarity;
 use std::cmp::Ordering;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::atomic::Ordering as AtomicOrdering;
 
 #[derive(Clone, Copy)]
@@ -103,11 +103,34 @@ pub fn search_snapshot_cosine_top_k_with_floor(
     top_k: usize,
     min_score: f32,
 ) -> Vec<(IndexedNode, f32)> {
+    search_snapshot_cosine_top_k_with_floor_and_median(
+        snap,
+        query_vec,
+        namespace,
+        egress_mode,
+        top_k,
+        min_score,
+    )
+    .0
+}
+
+/// Same as [`search_snapshot_cosine_top_k_with_floor`], also returning the exact lower-median
+/// (`(n - 1) / 2`) cosine similarity across all live recallable egress-allowed nodes in
+/// `namespace` whenever `snap.ivf` is `None` and at least `6` nodes are scored (`Step 5`
+/// language-agnostic hubness calibration).
+pub fn search_snapshot_cosine_top_k_with_floor_and_median(
+    snap: &ActiveSnapshot,
+    query_vec: &[f32],
+    namespace: &str,
+    egress_mode: &str,
+    top_k: usize,
+    min_score: f32,
+) -> (Vec<(IndexedNode, f32)>, Option<f32>) {
     if top_k == 0 || query_vec.len() != snap.dim {
-        return Vec::new();
+        return (Vec::new(), None);
     }
     if let Some(ivf) = snap.ivf.as_deref() {
-        return crate::rcu::ivf::search_ivf_cosine_top_k_with_floor(
+        let hits = crate::rcu::ivf::search_ivf_cosine_top_k_with_floor(
             snap,
             ivf,
             query_vec,
@@ -117,16 +140,25 @@ pub fn search_snapshot_cosine_top_k_with_floor(
             min_score,
             None,
         );
+        return (hits, None);
     }
 
     let delta_entries = snap.delta.iter_active();
+    let mut seen_delta_uids: HashSet<&str> = HashSet::with_capacity(delta_entries.len());
     let mut delta_latest_by_uid: HashMap<&str, (&IndexedNode, f32)> =
         HashMap::with_capacity(delta_entries.len());
 
-    for entry in delta_entries {
+    // Walk newest delta entries first and mark every namespace-matching UID as masked so a newer
+    // tombstoned or local_only delta entry cannot fall through to a stale base slot.
+    for entry in delta_entries.iter().rev() {
         let node = &entry.node;
-        if node.namespace == namespace
-            && node.is_live_recallable()
+        if node.namespace != namespace {
+            continue;
+        }
+        if !seen_delta_uids.insert(node.uid.as_str()) {
+            continue;
+        }
+        if node.is_live_recallable()
             && node.sensitivity.is_allowed_for_egress(egress_mode)
             && entry.vector.len() == snap.dim
         {
@@ -137,6 +169,12 @@ pub fn search_snapshot_cosine_top_k_with_floor(
 
     let mut heap: BinaryHeap<WorstFirstCandidate<'_>> =
         BinaryHeap::with_capacity(top_k.min(256) + 1);
+    let mut scored_sims: Vec<f32> = Vec::with_capacity(
+        snap.nodes
+            .len()
+            .saturating_add(delta_latest_by_uid.len())
+            .min(512),
+    );
 
     for (word_idx, atom_word) in snap.active_word_bitset.iter().enumerate() {
         let mut word = atom_word.load(AtomicOrdering::Acquire);
@@ -148,10 +186,13 @@ pub fn search_snapshot_cosine_top_k_with_floor(
                 if node.namespace == namespace
                     && node.is_live_recallable()
                     && node.sensitivity.is_allowed_for_egress(egress_mode)
-                    && !delta_latest_by_uid.contains_key(node.uid.as_str())
+                    && !seen_delta_uids.contains(node.uid.as_str())
                 {
                     let vec_slice = &snap.vectors[slot * snap.dim..(slot + 1) * snap.dim];
                     let sim = sanitize_score(cosine_similarity(query_vec, vec_slice));
+                    if sim.is_finite() {
+                        scored_sims.push(sim);
+                    }
                     if sim >= min_score {
                         push_bounded(
                             &mut heap,
@@ -170,6 +211,9 @@ pub fn search_snapshot_cosine_top_k_with_floor(
     }
 
     for (&uid, &(node, sim)) in &delta_latest_by_uid {
+        if sim.is_finite() {
+            scored_sims.push(sim);
+        }
         if sim >= min_score {
             push_bounded(
                 &mut heap,
@@ -183,13 +227,22 @@ pub fn search_snapshot_cosine_top_k_with_floor(
         }
     }
 
+    let bg_median = if scored_sims.len() >= 6 {
+        let mid = (scored_sims.len() - 1) / 2;
+        let (_, med_ref, _) = scored_sims.select_nth_unstable_by(mid, |a, b| a.total_cmp(b));
+        Some(*med_ref)
+    } else {
+        None
+    };
+
     let mut winners = heap.into_vec();
     winners.sort();
 
-    winners
+    let hits = winners
         .into_iter()
         .map(|w| (w.node_ref.resolve(snap).clone(), w.score))
-        .collect()
+        .collect();
+    (hits, bg_median)
 }
 
 /// Compute exact cosine similarity between `query_vec` and a specific live node `(namespace, uid)`
@@ -292,5 +345,76 @@ mod tests {
 
         let floored = snap.search_cosine_top_k_with_floor(&q, "ns", "cloud_llm", 10, 0.55);
         assert_eq!(floored.len(), 3, "RULE-LOW (cos=0.0) must be filtered by min_score=0.55");
+    }
+
+    #[test]
+    fn step5_topk_with_median_masks_delta_tombstones_ignores_nan_and_computes_lower_median() {
+        let mut q = vec![0.0f32; E5_HIDDEN_SIZE];
+        q[0] = 1.0;
+        let vec_cos = |c: f32| {
+            let mut v = vec![0.0f32; E5_HIDDEN_SIZE];
+            v[0] = c;
+            v[1] = (1.0f32 - c * c).max(0.0).sqrt();
+            v
+        };
+
+        // 5 live nodes (< 6) -> bg_median must be None.
+        let snap5 = ActiveSnapshot::build(
+            1,
+            5,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            (1..=5)
+                .map(|i| (make_node(i, &format!("N-{i}")), vec_cos(0.5 + 0.05 * i as f32)))
+                .collect(),
+            Vec::new(),
+            Arc::new(DeltaOverlay::new()),
+        );
+        let (_, med5) =
+            search_snapshot_cosine_top_k_with_floor_and_median(&snap5, &q, "ns", "cloud_llm", 5, 0.0);
+        assert!(med5.is_none(), "n=5 (< 6) must yield bg_median=None");
+
+        // 7 base nodes including 1 NaN vector + 1 shareable base node downgraded to LocalOnly in delta:
+        // Effective finite cloud_llm scores: [0.50, 0.60, 0.70, 0.80, 0.90, 0.95] -> n=6 -> lower-median idx 2 = 0.70!
+        let delta = Arc::new(DeltaOverlay::new());
+        let mut downgraded = make_node(7, "N-DOWNGRADED");
+        downgraded.sensitivity = Sensitivity::LocalOnly;
+        downgraded.wal_seq = 99;
+        assert!(delta.insert(downgraded, vec_cos(0.99)).expect("insert delta"));
+
+        let mut nan_vec = vec![0.0f32; E5_HIDDEN_SIZE];
+        nan_vec[0] = f32::NAN;
+
+        let snap7 = ActiveSnapshot::build(
+            2,
+            8,
+            "test-model".to_string(),
+            E5_HIDDEN_SIZE,
+            vec![
+                (make_node(1, "N-1"), vec_cos(0.50)),
+                (make_node(2, "N-2"), vec_cos(0.60)),
+                (make_node(3, "N-3"), vec_cos(0.70)),
+                (make_node(4, "N-4"), vec_cos(0.80)),
+                (make_node(5, "N-5"), vec_cos(0.90)),
+                (make_node(6, "N-6"), vec_cos(0.95)),
+                (make_node(7, "N-DOWNGRADED"), vec_cos(0.99)),
+                (make_node(8, "N-NAN"), nan_vec),
+            ],
+            Vec::new(),
+            delta,
+        );
+        let (hits, med6) =
+            search_snapshot_cosine_top_k_with_floor_and_median(&snap7, &q, "ns", "cloud_llm", 10, 0.85);
+        let uids: Vec<&str> = hits.iter().map(|(n, _)| n.uid.as_str()).collect();
+        assert_eq!(
+            uids,
+            vec!["N-6", "N-5"],
+            "LocalOnly delta downgrade must mask base N-DOWNGRADED and NaN node must be excluded: {uids:?}"
+        );
+        let med = med6.expect("n=6 finite nodes must compute lower-median");
+        assert!(
+            (med - 0.70).abs() < 1e-4,
+            "lower-median of [0.50,0.60,0.70,0.80,0.90,0.95] must be 0.70 (idx 2), got {med}"
+        );
     }
 }

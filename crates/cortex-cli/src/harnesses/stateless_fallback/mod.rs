@@ -6,13 +6,18 @@
 #![forbid(unsafe_code)]
 
 mod dedup;
+mod step_fast_path;
 
 pub use dedup::{
     build_stateless_offline_xml_fallback_deduped,
     build_stateless_offline_xml_fallback_deduped_with_epoch,
-    evaluate_pre_invocation_step_fast_path, format_drift_notice_once_for_workspace,
-    format_offline_notice_once, format_offline_notice_once_for_workspace, StatelessFallbackOutcome,
-    StepFastPathDecision, OFFLINE_DAEMON_SESSION_WARNING, STATELESS_DEDUP_TTL_SECS,
+    format_drift_notice_once_for_workspace, format_offline_notice_once,
+    format_offline_notice_once_for_workspace, should_emit_mismatch_notice_once_for_workspace,
+    StatelessFallbackOutcome, OFFLINE_DAEMON_SESSION_WARNING, STATELESS_DEDUP_TTL_SECS,
+};
+pub use step_fast_path::{
+    check_pre_invocation_step_fast_path, commit_pre_invocation_step_fast_path,
+    evaluate_pre_invocation_step_fast_path, StepFastPathDecision,
 };
 
 use crate::adr::split_markdown_frontmatter;
@@ -21,8 +26,8 @@ use crate::ipc::constant_time_eq;
 use crate::serve::monotonic_iso8601_utc;
 use crate::xml_envelope::{
     generate_csprng_nonce_128, load_recall_grants_for_workspace,
-    render_cortex_context_xml_with_report, ActiveGrantItem, LoadedRecallGrants, RecallEnvelopeData,
-    RecallNodeItem,
+    render_cortex_context_xml_with_report_for_query, ActiveGrantItem, LoadedRecallGrants,
+    RecallEnvelopeData, RecallNodeItem,
 };
 use cortex_core::{
     adr_frontmatter_signing_digest, effective_quorum_floor, extract_path_globs_from_text,
@@ -204,10 +209,11 @@ fn verify_stamped_adr_markdown_with_policy(
         uid,
         node_type: "Decision".to_string(),
         title,
-        body: truncate_utf8_bytes(parsed.body.trim(), 320),
+        body: parsed.body.trim().to_string(),
         epistemic_status: status.as_str().to_string(),
         reversibility: rev,
         sensitivity: sens.as_str().to_string(),
+        omitted_clauses: 0,
     })
 }
 
@@ -313,6 +319,7 @@ pub(super) fn collect_stateless_fallback_candidates(
                         epistemic_status: "CONSTITUTIONAL".to_string(),
                         reversibility: ax.reversibility.as_str().to_string(),
                         sensitivity: "public".to_string(),
+                        omitted_clauses: 0,
                     });
                 }
             }
@@ -453,6 +460,7 @@ pub(super) fn load_stateless_recall_grants(
 pub(super) fn render_stateless_fallback_xml_with_report(
     candidates: Vec<RecallNodeItem>,
     active_grants: Vec<ActiveGrantItem>,
+    query: &str,
 ) -> Option<(String, Vec<String>, Vec<String>)> {
     let nonce = generate_csprng_nonce_128().ok()?;
     let env_data = RecallEnvelopeData {
@@ -460,7 +468,8 @@ pub(super) fn render_stateless_fallback_xml_with_report(
         active_grants,
         ..RecallEnvelopeData::default()
     };
-    let report = render_cortex_context_xml_with_report(&nonce, &env_data, 800).ok()?;
+    let report =
+        render_cortex_context_xml_with_report_for_query(&nonce, &env_data, 800, Some(query)).ok()?;
     if report.rendered_active_uids.is_empty() && report.rendered_grant_ids.is_empty() {
         return None;
     }
@@ -486,7 +495,7 @@ pub fn build_stateless_offline_xml_fallback(workspace_root: &Path, query: &str) 
     if candidates.is_empty() && grants.active.is_empty() {
         return None;
     }
-    render_stateless_fallback_xml_with_report(candidates, grants.active).map(|(xml, _, _)| xml)
+    render_stateless_fallback_xml_with_report(candidates, grants.active, query).map(|(xml, _, _)| xml)
 }
 
 #[cfg(test)]

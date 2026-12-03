@@ -335,6 +335,19 @@
       "expected_display_names": ["CheckTenantQuota"],
       "forbidden_display_names": ["crate"],
       "expect_empty": false
+    },
+    {
+      "id": "SCIP-UNIT-TEST-LEAK-01",
+      "bucket": "inline_test_trap",
+      "query": "Add unit tests for formatting durations in milliseconds",
+      "active_paths": [],
+      "expected_display_names": [],
+      "forbidden_display_names": [
+        "preinvocation_dedup_edge_cases_and_truncation",
+        "df02c_dogfood_bugs_do_not_false_fire",
+        "h11_solo_mode_allows_verified_sqlite_while_blocking_tampered_stamp"
+      ],
+      "expect_empty": true
     }
   ]
 }

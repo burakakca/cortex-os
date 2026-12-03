@@ -3,260 +3,20 @@
 
 #![forbid(unsafe_code)]
 
-use crate::ipc_auth::validate_scip_relative_path;
 use crate::retrieval::normalize_retrieval_egress;
-use crate::schema::{ScipRelationship, ScipSymbol, Sensitivity};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static CODE_DB_WRITE_EPOCH: AtomicU64 = AtomicU64::new(1);
-
-/// Increment the in-process `cortex_code.sqlite` write epoch so `QueryLruCache` immediately
-/// invalidates cached `code_symbols` after SCIP symbol or relationship writes.
-#[inline]
-pub fn bump_code_db_write_epoch() {
-    CODE_DB_WRITE_EPOCH.fetch_add(1, Ordering::Release);
-}
-
-/// Live cache-invalidation stamp for `cortex_code.sqlite` covering external writes
-/// (`PRAGMA data_version`), in-process API writes (`CODE_DB_WRITE_EPOCH`), and direct SQL
-/// sensitivity/relationship mutations within `namespace`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct CodeDbCacheStamp {
-    pub data_version: i64,
-    pub write_epoch: u64,
-    pub total_symbols: i64,
-    pub local_only_symbols: i64,
-    pub total_rels: i64,
-}
-
-/// Query a lightweight index-backed stamp from `cortex_code.sqlite` for `QueryLruCache`.
-pub fn query_code_db_cache_stamp(
-    conn: &Connection,
-    namespace: &str,
-) -> rusqlite::Result<CodeDbCacheStamp> {
-    let data_version: i64 = conn.query_row("PRAGMA data_version;", [], |r| r.get(0))?;
-    let write_epoch = CODE_DB_WRITE_EPOCH.load(Ordering::Acquire);
-    let total_symbols: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM scip_symbols WHERE namespace = ?1",
-        params![namespace],
-        |r| r.get(0),
-    )?;
-    let local_only_symbols: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM scip_symbols WHERE namespace = ?1 AND sensitivity = 'local_only'",
-        params![namespace],
-        |r| r.get(0),
-    )?;
-    let total_rels: i64 = conn.query_row(
-        "SELECT COUNT(*) FROM scip_relationships WHERE namespace = ?1",
-        params![namespace],
-        |r| r.get(0),
-    )?;
-    Ok(CodeDbCacheStamp {
-        data_version,
-        write_epoch,
-        total_symbols,
-        local_only_symbols,
-        total_rels,
-    })
-}
-
-/// Additive `FTS5` virtual table and synchronization triggers for `scip_symbols`.
-pub const SCIP_SYMBOLS_FTS_DDL: &str = r#"
-CREATE VIRTUAL TABLE IF NOT EXISTS scip_symbols_fts USING fts5(
-    symbol,
-    display_name,
-    file_path,
-    tokenize='unicode61'
-);
-
-CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_ai
-AFTER INSERT ON scip_symbols
-BEGIN
-    DELETE FROM scip_symbols_fts WHERE rowid = NEW.rowid;
-    INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
-    VALUES (NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path);
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_ad
-AFTER DELETE ON scip_symbols
-BEGIN
-    DELETE FROM scip_symbols_fts WHERE rowid = OLD.rowid;
-END;
-
-CREATE TRIGGER IF NOT EXISTS trg_scip_symbols_fts_au
-AFTER UPDATE ON scip_symbols
-BEGIN
-    DELETE FROM scip_symbols_fts WHERE rowid = OLD.rowid;
-    INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
-    VALUES (NEW.rowid, NEW.symbol, NEW.display_name, NEW.file_path);
-END;
-"#;
+pub use crate::db::code_search_store::{
+    CodeDbCacheStamp, SCIP_SYMBOLS_FTS_DDL, ScipMetaRecord, bump_code_db_write_epoch,
+    ensure_scip_symbols_fts, get_scip_meta_for_namespace, query_code_db_cache_stamp,
+    query_code_db_cache_stamp_for_pool, upsert_scip_meta_for_namespace, upsert_scip_relationship,
+    upsert_scip_relationship_for_namespace, upsert_scip_symbol, upsert_scip_symbol_for_namespace,
+};
 
 /// Threshold above which `search_code_symbols` strictly avoids `LIKE '%tok%'` fallback scans.
 const SMALL_REPO_LIKE_FALLBACK_MAX_ROWS: i64 = 5_000;
-
-/// Provision `scip_symbols_fts` + triggers, additive `(namespace, symbol)` lookup index,
-/// and backfill existing `scip_symbols` rows if needed.
-pub fn ensure_scip_symbols_fts(conn: &Connection) -> rusqlite::Result<()> {
-    conn.execute_batch(SCIP_SYMBOLS_FTS_DDL)?;
-    conn.execute_batch(crate::db::code_migrations::SCIP_SYMBOLS_NS_SYMBOL_INDEX_DDL)?;
-    let has_symbols: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM scip_symbols LIMIT 1)",
-        [],
-        |r| r.get(0),
-    )?;
-    if has_symbols {
-        let has_fts_rows: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM scip_symbols_fts LIMIT 1)",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_fts_rows {
-            conn.execute_batch(
-                "INSERT INTO scip_symbols_fts(rowid, symbol, display_name, file_path)
-                 SELECT rowid, symbol, display_name, file_path FROM scip_symbols;",
-            )?;
-        }
-    }
-    Ok(())
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ScipMetaRecord {
-    pub namespace: String,
-    pub scip_version: String,
-    pub commit_sha: String,
-    pub indexed_at: String,
-}
-
-/// Upsert per-namespace SCIP index metadata in `cortex_code.sqlite::scip_meta` (`C4`).
-pub fn upsert_scip_meta_for_namespace(
-    conn: &Connection,
-    namespace: &str,
-    scip_version: &str,
-    commit_sha: &str,
-    indexed_at: &str,
-) -> rusqlite::Result<()> {
-    conn.execute(
-        "INSERT INTO scip_meta (namespace, scip_version, commit_sha, indexed_at)
-         VALUES (?1, ?2, ?3, ?4)
-         ON CONFLICT(namespace) DO UPDATE SET
-             scip_version = excluded.scip_version,
-             commit_sha = excluded.commit_sha,
-             indexed_at = excluded.indexed_at",
-        params![namespace, scip_version, commit_sha, indexed_at],
-    )?;
-    bump_code_db_write_epoch();
-    Ok(())
-}
-
-/// Read per-namespace SCIP index metadata from `cortex_code.sqlite::scip_meta` (`C4`).
-pub fn get_scip_meta_for_namespace(
-    conn: &Connection,
-    namespace: &str,
-) -> rusqlite::Result<Option<ScipMetaRecord>> {
-    let mut stmt = conn.prepare(
-        "SELECT namespace, scip_version, commit_sha, indexed_at
-         FROM scip_meta
-         WHERE namespace = ?1",
-    )?;
-    let mut rows = stmt.query_map(params![namespace], |r| {
-        Ok(ScipMetaRecord {
-            namespace: r.get(0)?,
-            scip_version: r.get(1)?,
-            commit_sha: r.get(2)?,
-            indexed_at: r.get(3)?,
-        })
-    })?;
-    match rows.next() {
-        Some(row) => Ok(Some(row?)),
-        None => Ok(None),
-    }
-}
-
-/// Upsert a SCIP symbol scoped to `namespace` with explicit `sensitivity` (`#11`).
-pub fn upsert_scip_symbol_for_namespace(
-    conn: &Connection,
-    namespace: &str,
-    sensitivity: Sensitivity,
-    sym: &ScipSymbol,
-) -> rusqlite::Result<()> {
-    validate_scip_relative_path(&sym.file_path).map_err(|msg| {
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
-            Some(msg.to_string()),
-        )
-    })?;
-    conn.execute(
-        "INSERT INTO scip_symbols (
-            namespace, file_path, symbol, kind, display_name, doc_summary, sensitivity
-         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)
-         ON CONFLICT(namespace, file_path, symbol) DO UPDATE SET
-             kind = excluded.kind,
-             display_name = excluded.display_name,
-             doc_summary = excluded.doc_summary,
-             sensitivity = excluded.sensitivity",
-        params![
-            namespace,
-            sym.file_path,
-            sym.symbol,
-            sym.kind,
-            sym.display_name,
-            sym.doc_summary,
-            sensitivity.as_str(),
-        ],
-    )?;
-    bump_code_db_write_epoch();
-    Ok(())
-}
-
-pub fn upsert_scip_symbol(conn: &Connection, sym: &ScipSymbol) -> rusqlite::Result<()> {
-    upsert_scip_symbol_for_namespace(conn, "", Sensitivity::LocalOnly, sym)
-}
-
-/// Upsert a SCIP relationship scoped to `namespace` (`#11`).
-pub fn upsert_scip_relationship_for_namespace(
-    conn: &Connection,
-    namespace: &str,
-    rel: &ScipRelationship,
-) -> rusqlite::Result<()> {
-    validate_scip_relative_path(&rel.src_file_path).map_err(|msg| {
-        rusqlite::Error::SqliteFailure(
-            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
-            Some(msg.to_string()),
-        )
-    })?;
-    if rel.dst_file_path != "<external>" {
-        validate_scip_relative_path(&rel.dst_file_path).map_err(|msg| {
-            rusqlite::Error::SqliteFailure(
-                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_CHECK),
-                Some(msg.to_string()),
-            )
-        })?;
-    }
-    conn.execute(
-        "INSERT OR IGNORE INTO scip_relationships (
-            namespace, src_file_path, src_symbol, dst_file_path, dst_symbol, rel_kind
-        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        params![
-            namespace,
-            rel.src_file_path,
-            rel.src_symbol,
-            rel.dst_file_path,
-            rel.dst_symbol,
-            rel.rel_kind
-        ],
-    )?;
-    bump_code_db_write_epoch();
-    Ok(())
-}
-
-pub fn upsert_scip_relationship(conn: &Connection, rel: &ScipRelationship) -> rusqlite::Result<()> {
-    upsert_scip_relationship_for_namespace(conn, "", rel)
-}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CodeContextSymbolHit {
@@ -777,6 +537,7 @@ pub fn search_code_symbols(
 mod tests {
     use super::*;
     use crate::db::SqlitePool;
+    use crate::schema::{ScipRelationship, ScipSymbol, Sensitivity};
 
     #[test]
     fn scip_symbols_fts_syncs_upserts_updates_and_searches_cleanly() {

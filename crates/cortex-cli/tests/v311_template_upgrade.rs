@@ -1389,7 +1389,7 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
         if rel == ".github/workflows/cortex-ci.yml" {
             assert_eq!(matched.0, "3.11.0");
         } else {
-            assert!(matched.0 == "3.11.0" || matched.0 == "3.13.0");
+            assert!(matches!(matched.0.as_str(), "3.11.0" | "3.13.0" | "3.14.0"));
         }
     }
     for rel in ADR_SKILL_PATHS {

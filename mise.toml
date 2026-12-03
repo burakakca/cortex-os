@@ -185,11 +185,38 @@ TMP_ROOT="$(mktemp -d "${PWD}/target/tmp/ci-full.XXXXXX")"
 TMP_HOME="${TMP_ROOT}/cortex-home"
 mkdir -p -m 0700 "${TMP_HOME}"
 chmod 0700 "${TMP_HOME}"
-trap 'rm -rf "${TMP_ROOT}"' EXIT
+EXTRA_TMP=""
+trap 'rm -rf "${TMP_ROOT}"; if [ -n "${EXTRA_TMP}" ]; then rm -rf "${EXTRA_TMP}"; fi' EXIT
 
-# DF-05: Keep TMPDIR outside /tmp so orchestrate /tmp/** rejection never collides on Linux.
-export TMPDIR="${TMP_ROOT}/tmp"
-mkdir -p "${TMPDIR}"
+# DF-05: Keep TMPDIR outside `/tmp` (so orchestrate `/tmp/**` rejection never collides on Linux)
+# AND outside `${PWD}` (so non-git / unpinned test workspaces never walk up into this repo's
+# `.git` or `rust-toolchain.toml`, and Unix socket paths stay well below macOS `SUN_LEN = 104`).
+NEED_TMPDIR=0
+case "${TMPDIR:-}" in
+  ""|/tmp|/tmp/*|/private/tmp|/private/tmp/*|"${PWD}"|"${PWD}"/*) NEED_TMPDIR=1 ;;
+esac
+if [ "${NEED_TMPDIR}" -eq 0 ] && { [ ! -d "${TMPDIR}" ] || [ ! -w "${TMPDIR}" ]; }; then
+  NEED_TMPDIR=1
+fi
+if [ "${NEED_TMPDIR}" -eq 1 ]; then
+  USE_XDG=0
+  case "${XDG_RUNTIME_DIR:-}" in
+    ""|/tmp|/tmp/*|/private/tmp|/private/tmp/*|"${PWD}"|"${PWD}"/*) ;;
+    *)
+      if [ -d "${XDG_RUNTIME_DIR}" ] && [ -w "${XDG_RUNTIME_DIR}" ]; then
+        USE_XDG=1
+      fi
+      ;;
+  esac
+  if [ "${USE_XDG}" -eq 1 ]; then
+    EXTRA_TMP="$(mktemp -d "${XDG_RUNTIME_DIR%/}/cx.XXXX")"
+  else
+    mkdir -p -m 0700 "${HOME}/.cache"
+    EXTRA_TMP="$(mktemp -d "${HOME}/.cache/cx.XXXX")"
+  fi
+  chmod 0700 "${EXTRA_TMP}"
+  export TMPDIR="${EXTRA_TMP}"
+fi
 
 if command -v cargo-nextest >/dev/null 2>&1; then
   echo "ci-full: running workspace tests via cargo-nextest"

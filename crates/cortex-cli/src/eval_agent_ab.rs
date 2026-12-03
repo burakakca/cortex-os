@@ -10,8 +10,8 @@
 use crate::harnesses::antigravity::evaluate_antigravity_pre_tool_strict;
 use crate::serve::SessionDedupCache;
 use crate::xml_envelope::{
-    render_cortex_context_xml_with_report, CodeSymbolItem, RecallEnvelopeData, RecallNodeItem,
-    RevokedDecisionItem,
+    render_cortex_context_xml_with_report_for_query, CodeSymbolItem, RecallEnvelopeData,
+    RecallNodeItem, RevokedDecisionItem,
 };
 use cortex_core::db::upsert_scip_symbol_for_namespace;
 use cortex_core::exocortex::SteelmanRequest;
@@ -180,6 +180,7 @@ fn build_envelope_from_recall(
                 epistemic_status: h.epistemic_status.as_str().to_string(),
                 reversibility: h.reversibility.as_str().to_string(),
                 sensitivity: h.sensitivity.as_str().to_string(),
+                omitted_clauses: h.omitted_clauses,
             }
         })
         .collect();
@@ -360,10 +361,11 @@ pub fn run_agent_ab_eval(
                     )
                     .map_err(|e| format!("task `{}` recall failed: {e}", task.id))?;
                 let (env, _) = build_envelope_from_recall(&rec);
-                let report = render_cortex_context_xml_with_report(
+                let report = render_cortex_context_xml_with_report_for_query(
                     "0123456789abcdef0123456789abcdef",
                     &env,
                     corpus.token_budget,
+                    Some(&task.prompt),
                 )
                 .map_err(|e| format!("task `{}` xml render failed: {e}", task.id))?;
                 let emitted_non_empty = !report.rendered_active_uids.is_empty()
@@ -548,10 +550,11 @@ pub fn run_agent_ab_eval(
                         )
                         .map_err(|e| format!("task `{}` multistep recall failed: {e}", task.id))?;
                     let (env_raw, wal_seqs) = build_envelope_from_recall(&rec);
-                    let raw_rep = render_cortex_context_xml_with_report(
+                    let raw_rep = render_cortex_context_xml_with_report_for_query(
                         "0123456789abcdef0123456789abcdef",
                         &env_raw,
                         corpus.token_budget,
+                        Some(&task.prompt),
                     )
                     .map_err(|e| format!("task `{}` raw xml render failed: {e}", task.id))?;
                     total_raw_toks += estimate_bpe_tokens(&raw_rep.xml);
@@ -559,9 +562,13 @@ pub fn run_agent_ab_eval(
                     let (deduped_env, nonce_opt, _) =
                         dedup.filter_envelope_scoped(Some(scoped_key), env_raw, &wal_seqs);
                     let nonce = nonce_opt.unwrap_or_else(|| "0123456789abcdef0123456789abcdef".to_string());
-                    let rep =
-                        render_cortex_context_xml_with_report(&nonce, &deduped_env, corpus.token_budget)
-                            .map_err(|e| format!("task `{}` dedup xml render failed: {e}", task.id))?;
+                    let rep = render_cortex_context_xml_with_report_for_query(
+                        &nonce,
+                        &deduped_env,
+                        corpus.token_budget,
+                        Some(&task.prompt),
+                    )
+                    .map_err(|e| format!("task `{}` dedup xml render failed: {e}", task.id))?;
                     dedup.record_rendered_scoped(Some(scoped_key), &deduped_env, &rep, &wal_seqs);
                     if first_turn_uids.is_empty() {
                         first_turn_uids = rep.rendered_active_uids.clone();

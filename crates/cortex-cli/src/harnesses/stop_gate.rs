@@ -35,6 +35,7 @@ pub use crate::harnesses::stop_policy::{
 };
 use crate::harnesses::stop_policy::{
     is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_ctx,
+    run_git_ls_files_ignored_for_stop,
 };
 use crate::ipc::current_euid;
 use cortex_core::RepoPathPolicy;
@@ -499,19 +500,7 @@ fn snapshot_working_tree_tier1_scan_inner(
         }
 
         // 2. `.gitignore`-hidden `.env*`, protected governance files & `*.cortex-merge` sidecars.
-        match Command::new("git")
-            .current_dir(workspace_root)
-            .args([
-                "-c",
-                "core.quotePath=false",
-                "ls-files",
-                "-z",
-                "--others",
-                "--ignored",
-                "--exclude-standard",
-            ])
-            .output()
-        {
+        match run_git_ls_files_ignored_for_stop(workspace_root, &path_ctx.policy) {
             Ok(ignored_out) if ignored_out.status.success() => {
                 let mut recs: Vec<&[u8]> = ignored_out.stdout.split(|&b| b == 0).collect();
                 if recs.last().copied() == Some(&b""[..]) {

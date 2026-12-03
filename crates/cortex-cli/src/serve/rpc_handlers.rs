@@ -16,8 +16,8 @@ use crate::ipc::{
 };
 use crate::xml_envelope::{
     generate_csprng_nonce_128, load_recall_grants_for_workspace,
-    render_cortex_context_xml_with_report, CodeSymbolItem, LoadedRecallGrants, RecallEnvelopeData,
-    RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
+    render_cortex_context_xml_with_report_for_query, CodeSymbolItem, LoadedRecallGrants,
+    RecallEnvelopeData, RecallNodeItem, ReviewReminderItem, RevokedDecisionItem,
 };
 use cortex_core::{execute_hybrid_recall_for_paths, RecallRequest, Sensitivity};
 use std::collections::{HashMap, HashSet};
@@ -125,6 +125,7 @@ impl CortexCoreBackend {
                     epistemic_status: h.epistemic_status.as_str().to_string(),
                     reversibility: h.reversibility.as_str().to_string(),
                     sensitivity: h.sensitivity.as_str().to_string(),
+                    omitted_clauses: h.omitted_clauses,
                 }
             })
             .collect();
@@ -382,8 +383,13 @@ pub(crate) fn execute_recall_context(
         Some(n) => n,
         None => generate_csprng_nonce_128().map_err(|e| ("CSPRNG_ERROR".to_string(), e.to_string()))?,
     };
-    let report = render_cortex_context_xml_with_report(&nonce, &deduped, params.token_budget)
-        .map_err(|e| ("XML_ENVELOPE_ERROR".to_string(), e.to_string()))?;
+    let report = render_cortex_context_xml_with_report_for_query(
+        &nonce,
+        &deduped,
+        params.token_budget,
+        Some(&params.query),
+    )
+    .map_err(|e| ("XML_ENVELOPE_ERROR".to_string(), e.to_string()))?;
     state.session_dedup.record_rendered_scoped(
         scoped_key_opt.as_deref(),
         &deduped,

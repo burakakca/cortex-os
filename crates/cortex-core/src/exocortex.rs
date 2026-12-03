@@ -722,6 +722,7 @@ pub fn calibrate_constitution_from_answers(
 pub use crate::exocortex_cognitive::{
     BlindSpotDimension, SocraticExplainRequest, SocraticExplainResponse, SteelmanChallengeResponse,
     SteelmanRequest, execute_socratic_explain, execute_steelman_challenge,
+    execute_steelman_challenge_for_paths,
 };
 #[cfg(test)]
 use crate::exocortex_cognitive::{

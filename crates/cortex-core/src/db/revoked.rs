@@ -173,7 +173,9 @@ pub fn search_revoked_decisions_strict(
     let mut seen_uids = HashSet::with_capacity(limit);
     for row in rows {
         let rec = row?;
-        if min_distinct_matches > 1 {
+        let explicit_uid =
+            crate::retrieval::fts_filter::query_explicitly_mentions_uid(query, &rec.uid);
+        if min_distinct_matches > 1 && !explicit_uid {
             let title_lower = rec.title.to_lowercase();
             let title_tokens: HashSet<&str> = title_lower
                 .split(|c: char| !c.is_alphanumeric() && c != '_')

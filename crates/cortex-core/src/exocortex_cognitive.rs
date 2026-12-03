@@ -3,14 +3,14 @@
 
 #![forbid(unsafe_code)]
 
-use crate::db::{CodeContextSymbolHit, SqlitePool, lookup_scip_symbol_exact_or_query};
-use crate::exocortex::{
-    ActiveGrowthEntry, Constitution, ConstitutionAxiom, GuardianWatchEntry, MasteryEntry,
+use crate::db::SqlitePool;
+use crate::exocortex::{Constitution, ConstitutionAxiom, GuardianWatchEntry};
+pub use crate::exocortex_socratic::{
+    SocraticExplainRequest, SocraticExplainResponse, execute_socratic_explain,
 };
 use crate::rcu::RcuIndex;
 use crate::retrieval::{
-    RecallNodeHit, RecallRequest, RevokedDecisionHit, execute_hybrid_recall,
-    normalize_retrieval_egress,
+    RecallNodeHit, RecallRequest, RevokedDecisionHit, execute_hybrid_recall_for_paths,
 };
 use crate::schema::Reversibility;
 use crate::tensor::{Embedder, cosine_similarity};
@@ -52,26 +52,6 @@ pub struct SteelmanChallengeResponse {
     pub dropped_pack_ids: Vec<String>,
     #[serde(default)]
     pub pack_blind_spots: Vec<String>,
-}
-
-#[derive(Debug, Clone)]
-pub struct SocraticExplainRequest<'a> {
-    pub concept: &'a str,
-    pub scip_symbol_opt: Option<&'a str>,
-    pub namespace: &'a str,
-    pub egress_mode: &'a str,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SocraticExplainResponse {
-    pub concept: String,
-    pub is_active_growth_topic: bool,
-    pub mastery: Vec<MasteryEntry>,
-    pub active_growth: Vec<ActiveGrowthEntry>,
-    pub code_symbols: Vec<CodeContextSymbolHit>,
-    pub related_axioms: Vec<ConstitutionAxiom>,
-    pub analogy_bridge: String,
-    pub guiding_questions: Vec<String>,
 }
 
 pub(crate) fn format_steelman_summary_snippet(raw: &str, max_chars: usize) -> String {
@@ -172,7 +152,7 @@ fn score_axiom_overlap(axiom: &ConstitutionAxiom, text: &str) -> Vec<String> {
     matched
 }
 
-fn rank_axioms_with_overlap(
+pub(crate) fn rank_axioms_with_overlap(
     constitution: &Constitution,
     text: &str,
     neural_embedder: Option<&dyn Embedder>,
@@ -246,8 +226,8 @@ pub(crate) fn score_domain_match(concept: &str, domain: &str) -> usize {
     score
 }
 
-fn format_hit_brief(h: &RecallNodeHit) -> String {
-    let snippet = crate::bpe_budget::distill_decision_body_bytes(&h.body, 140);
+fn format_hit_brief(h: &RecallNodeHit, query: &str) -> String {
+    let snippet = crate::bpe_budget::distill_stage2_body_bytes(&h.body, 260, query);
     format!("[{}] {}: {}", h.uid, h.title, snippet)
 }
 
@@ -260,7 +240,33 @@ pub fn execute_steelman_challenge(
     constitution: &Constitution,
     req: &SteelmanRequest<'_>,
 ) -> rusqlite::Result<SteelmanChallengeResponse> {
-    let recall = execute_hybrid_recall(
+    execute_steelman_challenge_for_paths(
+        cortex_pool,
+        code_pool_opt,
+        rcu,
+        embedder,
+        cache,
+        constitution,
+        req,
+        &[],
+    )
+}
+
+/// Path-aware variant of [`execute_steelman_challenge`] that feeds `changed_files` into
+/// non-destructive `path_globs` recall (`Step 4` + `Step 5`), boosting directly touched ADRs
+/// while keeping strongly pierced out-of-scope ADRs anchored alongside them (`P12`).
+#[allow(clippy::too_many_arguments)]
+pub fn execute_steelman_challenge_for_paths(
+    cortex_pool: &SqlitePool,
+    code_pool_opt: Option<&SqlitePool>,
+    rcu: &RcuIndex,
+    embedder: &dyn Embedder,
+    cache: &crate::retrieval::QueryLruCache,
+    constitution: &Constitution,
+    req: &SteelmanRequest<'_>,
+    changed_files: &[String],
+) -> rusqlite::Result<SteelmanChallengeResponse> {
+    let recall = execute_hybrid_recall_for_paths(
         cortex_pool,
         code_pool_opt,
         rcu,
@@ -274,6 +280,7 @@ pub fn execute_steelman_challenge(
             token_budget: 2048,
             now_iso_opt: None,
         },
+        changed_files,
     )?;
 
     let ranked_with_hits =
@@ -323,7 +330,16 @@ pub fn execute_steelman_challenge(
         ));
     }
     if let Some(hit) = active_hit_0 {
-        counter_parts.push(format!("Matched verified record: {}.", format_hit_brief(hit)));
+        counter_parts.push(format!(
+            "Matched verified record: {}.",
+            format_hit_brief(hit, req.decision_summary)
+        ));
+    }
+    if let Some(hit2) = active_hit_1 {
+        counter_parts.push(format!(
+            "Additional verified record: {}.",
+            format_hit_brief(hit2, req.decision_summary)
+        ));
     }
     if let Some(rev) = matched_revoked {
         let sup_note = rev
@@ -344,6 +360,11 @@ pub fn execute_steelman_challenge(
     }
     let counter_thesis = counter_parts.join(" ");
 
+    // Consume active recall hits monotonically across Slots 1–3 so no ADR is duplicated across
+    // rubric slots and `#1` active ADR (`active_hit_0`) is never skipped when Slot 1 cites an
+    // axiom (`Step 5` Round-2 B1).
+    let mut next_hit_idx: usize = 0;
+
     // Slot 1: Matched constitutional axiom, matched active ADR, or honest reversibility checkpoint.
     let (slot1_cat, slot1_q, slot1_ev) = if let Some((overlap, ax)) = matched_axioms.first() {
         (
@@ -355,14 +376,15 @@ pub fn execute_steelman_challenge(
             ),
             format!("[{}] {}", ax.id, ax.statement),
         )
-    } else if let Some(hit) = active_hit_0 {
+    } else if let Some(hit) = recall.active_hits.get(next_hit_idx) {
+        next_hit_idx += 1;
         (
             format!("Active Record Alignment ({})", hit.uid),
             format!(
                 "Does this proposal preserve every normative constraint established in [{}] ({})?",
                 hit.uid, hit.title
             ),
-            format_hit_brief(hit),
+            format_hit_brief(hit, req.decision_summary),
         )
     } else {
         (
@@ -375,10 +397,18 @@ pub fn execute_steelman_challenge(
         )
     };
 
-    // Slot 2: Matched guardian domain, secondary axiom/ADR, or honest input/failure boundary check.
+    // Slot 2: Matched guardian domain, secondary axiom, next unconsumed active ADR, or input boundary check.
     let (slot2_cat, slot2_q, slot2_ev) = if let Some((_, gw)) = matched_guardians.first() {
-        let ev = match active_hit_0 {
-            Some(hit) => format!("{} ({}) | {}", gw.domain, gw.sensitivity, format_hit_brief(hit)),
+        let ev = match recall.active_hits.get(next_hit_idx) {
+            Some(hit) => {
+                next_hit_idx += 1;
+                format!(
+                    "{} ({}) | {}",
+                    gw.domain,
+                    gw.sensitivity,
+                    format_hit_brief(hit, req.decision_summary)
+                )
+            }
             None => format!("{} ({})", gw.domain, gw.sensitivity),
         };
         (
@@ -399,14 +429,15 @@ pub fn execute_steelman_challenge(
             ),
             format!("[{}] {}", ax2.id, ax2.statement),
         )
-    } else if let Some(hit) = active_hit_1.or(active_hit_0) {
+    } else if let Some(hit) = recall.active_hits.get(next_hit_idx) {
+        next_hit_idx += 1;
         (
             format!("Precedent Boundary ({})", hit.uid),
             format!(
                 "What coupling or invariant conflict with [{}] ({}) needs an explicit compatibility check?",
                 hit.uid, hit.title
             ),
-            format_hit_brief(hit),
+            format_hit_brief(hit, req.decision_summary),
         )
     } else {
         (
@@ -416,7 +447,7 @@ pub fn execute_steelman_challenge(
         )
     };
 
-    // Slot 3: Matched revoked precedent, secondary guardian, or falsifiable verification proof.
+    // Slot 3: Matched revoked precedent, secondary guardian, next unconsumed active ADR, or verification proof.
     let (slot3_cat, slot3_q, slot3_ev) = if let Some(rev) = matched_revoked {
         let sup_note = rev
             .superseded_by
@@ -437,13 +468,31 @@ pub fn execute_steelman_challenge(
             ),
         )
     } else if let Some((_, gw2)) = matched_guardians.get(1) {
+        let ev = match recall.active_hits.get(next_hit_idx) {
+            Some(hit) => format!(
+                "{} ({}) | {}",
+                gw2.domain,
+                gw2.sensitivity,
+                format_hit_brief(hit, req.decision_summary)
+            ),
+            None => format!("{} ({})", gw2.domain, gw2.sensitivity),
+        };
         (
             format!("Secondary Guardian ({})", gw2.sensitivity),
             format!(
                 "What measurable ceiling or invariant protects `{}` ({}) under this design?",
                 gw2.domain, gw2.sensitivity
             ),
-            format!("{} ({})", gw2.domain, gw2.sensitivity),
+            ev,
+        )
+    } else if let Some(hit) = recall.active_hits.get(next_hit_idx) {
+        (
+            format!("Secondary Precedent ({})", hit.uid),
+            format!(
+                "What additional invariant from [{}] ({}) must be proven compatible before merge?",
+                hit.uid, hit.title
+            ),
+            format_hit_brief(hit, req.decision_summary),
         )
     } else {
         (
@@ -492,317 +541,6 @@ pub fn execute_steelman_challenge(
         active_pack_ids: Vec::new(),
         dropped_pack_ids: Vec::new(),
         pack_blind_spots: Vec::new(),
-    })
-}
-
-fn socratic_symbol_questions(
-    sym: &CodeContextSymbolHit,
-    sym_relations_brief: Option<&str>,
-    concept_trimmed: &str,
-    best_mastery_domain: &str,
-    is_turkish: bool,
-) -> (String, String) {
-    let kind_low = sym.kind.to_ascii_lowercase();
-    let doc_note = sym
-        .doc_summary
-        .as_deref()
-        .filter(|d| !d.trim().is_empty())
-        .map(|d| format!(" — doc: \"{d}\""))
-        .unwrap_or_default();
-    let rel_note = sym_relations_brief
-        .map(|r| format!(" ({r})"))
-        .unwrap_or_default();
-
-    if is_turkish {
-        let q1 = format!(
-            "1. Durum Makinesi Köprüsü (`{}` @ `{}`): `{best_mastery_domain}` içindeki sınırlarınla `{}` ({}) için geçerli durum geçişlerini nasıl tanımlarsın{doc_note}?",
-            sym.display_name, sym.file_path, sym.display_name, sym.kind
-        );
-        let q2 = match kind_low.as_str() {
-            "enum" | "enummember" => format!(
-                "2. Varyant ve Dağıtım Sınırı (`{}`): `{}` içindeki `{}` varyantı/türü{rel_note} hangi tüketici dallarda işleniyor ve yeni bir varyant eklendiğinde derleme-zamanı kapsama nasıl korunur?",
-                sym.display_name, sym.file_path, sym.kind
-            ),
-            "struct" | "trait" | "interface" | "class" | "type" | "typealias" => format!(
-                "2. Tip Değişmezi ve Sahiplik (`{}`): `{}` içindeki `{}` tipi{rel_note} hangi veri değişmezlerini korumalı ve geçersiz durumlar nasıl engellenir?",
-                sym.display_name, sym.file_path, sym.kind
-            ),
-            _ => format!(
-                "2. Çağrı Grafiği ve Hata Sınırı (`{}`): `{}` dosyasındaki `{}`{rel_note} başarısız olursa hata yayılımı ve temizlik sorumluluğu hangi katmanda?",
-                sym.display_name, sym.file_path, sym.kind
-            ),
-        };
-        return (q1, q2);
-    }
-
-    match kind_low.as_str() {
-        "enum" | "enummember" => (
-            format!(
-                "1. Variant contract (`{}` ({}) @ `{}`): what state transition or dispatch behavior does `{}` represent for `{concept_trimmed}`{doc_note}?",
-                sym.display_name, sym.kind, sym.file_path, sym.display_name
-            ),
-            format!(
-                "2. Exhaustiveness & dispatch (`{}`{rel_note}): which match arms or callers branch on `{}` and how do they fail closed on unexpected inputs?",
-                sym.display_name, sym.display_name
-            ),
-        ),
-        "struct" | "trait" | "interface" | "class" | "type" | "typealias" => (
-            format!(
-                "1. Type invariant (`{}` ({}) @ `{}`): what structural invariant must every valid `{}` instance maintain{doc_note}?",
-                sym.display_name, sym.kind, sym.file_path, sym.display_name
-            ),
-            format!(
-                "2. Boundary ownership (`{}`{rel_note}): which modules construct, mutate, or implement `{}` and where are untrusted inputs validated?",
-                sym.display_name, sym.display_name
-            ),
-        ),
-        _ => (
-            format!(
-                "1. Preconditions (`{}` ({}) @ `{}`): what preconditions must hold before invoking `{}` for `{concept_trimmed}`{doc_note}?",
-                sym.display_name, sym.kind, sym.file_path, sym.display_name
-            ),
-            format!(
-                "2. Call-graph & error handling (`{}`{rel_note}): when `{}` fails or hits budget/resource limits, how do its callers recover or fail closed?",
-                sym.display_name, sym.display_name
-            ),
-        ),
-    }
-}
-
-pub fn execute_socratic_explain(
-    code_pool_opt: Option<&SqlitePool>,
-    constitution: &Constitution,
-    req: &SocraticExplainRequest<'_>,
-) -> rusqlite::Result<SocraticExplainResponse> {
-    let mut scored_mastery: Vec<(usize, usize, MasteryEntry)> = constitution
-        .expertise_map
-        .mastery
-        .iter()
-        .enumerate()
-        .map(|(idx, m)| (score_domain_match(req.concept, &m.domain), idx, m.clone()))
-        .collect();
-    scored_mastery.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    let mut scored_growth: Vec<(usize, usize, ActiveGrowthEntry)> = constitution
-        .expertise_map
-        .active_growth
-        .iter()
-        .enumerate()
-        .map(|(idx, g)| (score_domain_match(req.concept, &g.domain), idx, g.clone()))
-        .collect();
-    scored_growth.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-
-    let best_mastery_score = scored_mastery.first().map_or(0, |(s, _, _)| *s);
-    let best_growth_score = scored_growth.first().map_or(0, |(s, _, _)| *s);
-
-    let ordered_mastery: Vec<MasteryEntry> =
-        scored_mastery.into_iter().map(|(_, _, m)| m).collect();
-    let ordered_growth: Vec<ActiveGrowthEntry> =
-        scored_growth.into_iter().map(|(_, _, g)| g).collect();
-
-    let matches_active_growth = best_growth_score > 0;
-    let matches_mastery = best_mastery_score > 0;
-    let is_active_growth_topic = matches_active_growth || !matches_mastery;
-
-    let effective_egress = normalize_retrieval_egress(req.egress_mode);
-    let mut code_symbols = match code_pool_opt {
-        Some(pool) => {
-            let conn = pool.acquire()?;
-            lookup_scip_symbol_exact_or_query(
-                &conn,
-                req.namespace,
-                effective_egress,
-                req.scip_symbol_opt,
-                req.concept,
-                8,
-            )?
-        }
-        None => Vec::new(),
-    };
-    for sym in &mut code_symbols {
-        if let Some(doc) = sym.doc_summary.as_deref()
-            && doc.len() > 200
-        {
-            sym.doc_summary = Some(crate::scip_prune::truncate_doc_summary_utf8(doc, 200));
-        }
-    }
-
-    let ranked_axioms_overlap = rank_axioms_with_overlap(constitution, req.concept, None);
-    let matched_axioms: Vec<(Vec<String>, ConstitutionAxiom)> = ranked_axioms_overlap
-        .into_iter()
-        .filter(|(hits, _, _)| *hits > 0)
-        .map(|(_, terms, ax)| (terms, ax))
-        .collect();
-    let related_axioms: Vec<ConstitutionAxiom> = matched_axioms
-        .iter()
-        .map(|(_, ax)| ax.clone())
-        .collect();
-
-    let is_turkish = constitution
-        .identity
-        .primary_language
-        .trim()
-        .to_ascii_lowercase()
-        .starts_with("tr");
-
-    let concept_trimmed = req.concept.trim();
-    let best_mastery_domain = ordered_mastery
-        .first()
-        .map(|m| m.domain.as_str())
-        .unwrap_or("Systems Architecture");
-    let best_growth_domain = ordered_growth
-        .first()
-        .map(|g| format!("{} -> {}", g.domain, g.target_level));
-
-    let primary_sym = code_symbols.first();
-    let sym_relations_brief = primary_sym
-        .map(|s| crate::scip_prune::format_compact_scip_relations(&s.outgoing_relations, 3, 140))
-        .filter(|r| !r.is_empty());
-
-    let (analogy_bridge, guiding_questions) = if is_active_growth_topic {
-        if is_turkish {
-            let sym_clause = primary_sym.map_or_else(
-                || "doğrudan SCIP sembolü eşleşmedi".to_string(),
-                |s| format!("`{}` ({}) @ `{}`", s.display_name, s.kind, s.file_path),
-            );
-            let growth_clause = if matches_active_growth {
-                best_growth_domain
-                    .as_deref()
-                    .map(|g| format!(" [{g}]"))
-                    .unwrap_or_default()
-            } else {
-                String::new()
-            };
-            let (q1, q2) = if let Some(s) = primary_sym {
-                socratic_symbol_questions(
-                    s,
-                    sym_relations_brief.as_deref(),
-                    concept_trimmed,
-                    best_mastery_domain,
-                    true,
-                )
-            } else {
-                (
-                    format!(
-                        "1. Durum Makinesi Köprüsü: `{best_mastery_domain}` içindeki sınırlarınla `{concept_trimmed}` için geçerli durum geçişlerini nasıl ayırırsın?"
-                    ),
-                    format!(
-                        "2. Hata Sınırı: `{concept_trimmed}` içinde beklenmeyen veya bozuk bir girdi geldiğinde hangi katman hatayı yakalayıp izole eder?"
-                    ),
-                )
-            };
-            let q3 = if let Some((overlap, ax)) = matched_axioms.first() {
-                format!(
-                    "3. Anayasal Kısıt ([{}]): `{concept_trimmed}` tasarımı `{}` ({}) ilkesini nasıl korur?",
-                    ax.id,
-                    overlap.join(", "),
-                    crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&ax.statement, 100)
-                )
-            } else {
-                format!(
-                    "3. Doğrulama Kriteri: `{concept_trimmed}` için temel değişmezi kanıtlayan en küçük deterministik test hangisidir?"
-                )
-            };
-            (
-                format!(
-                    "ZPD Analoji Köprüsü: `{concept_trimmed}` ({sym_clause}){growth_clause} — `{best_mastery_domain}` deneyimini bu bileşenin sınırlarına bağla."
-                ),
-                vec![q1, q2, q3],
-            )
-        } else {
-            let sym_clause = primary_sym.map_or_else(
-                || "no SCIP symbol matched".to_string(),
-                |s| format!("`{}` ({}) in `{}`", s.display_name, s.kind, s.file_path),
-            );
-            let bridge = if matches_active_growth {
-                let g_label = best_growth_domain.as_deref().unwrap_or("Active Growth");
-                format!(
-                    "Active-growth bridge [{g_label}]: map `{concept_trimmed}` ({sym_clause}) against your `{best_mastery_domain}` mental model."
-                )
-            } else if let Some((overlap, ax)) = matched_axioms.first() {
-                format!(
-                    "Grounded bridge for `{concept_trimmed}` ({sym_clause}): align this component with [{}] ({}).",
-                    ax.id,
-                    overlap.join(", ")
-                )
-            } else {
-                format!(
-                    "Concept map for `{concept_trimmed}` ({sym_clause}): clarify core invariants, failure boundaries, and verification tests."
-                )
-            };
-            let (q1, q2) = if let Some(s) = primary_sym {
-                socratic_symbol_questions(
-                    s,
-                    sym_relations_brief.as_deref(),
-                    concept_trimmed,
-                    best_mastery_domain,
-                    false,
-                )
-            } else {
-                (
-                    format!(
-                        "1. Core invariant (bridging from `{best_mastery_domain}`): what invariant must hold across `{concept_trimmed}` even under partial failure?"
-                    ),
-                    format!(
-                        "2. Failure boundary: when inputs to `{concept_trimmed}` are malformed or exceed resource budgets, where does execution fail closed?"
-                    ),
-                )
-            };
-            let q3 = if let Some((overlap, ax)) = matched_axioms.first() {
-                format!(
-                    "3. Axiom check ([{}], {}): how does `{concept_trimmed}` uphold \"{}\"?",
-                    ax.id,
-                    overlap.join(", "),
-                    crate::bpe_budget::truncate_utf8_word_boundary_ellipsis(&ax.statement, 100)
-                )
-            } else {
-                format!(
-                    "3. Verification test: what minimal unit test proves `{concept_trimmed}` preserves its contract deterministically?"
-                )
-            };
-            (bridge, vec![q1, q2, q3])
-        }
-    } else if is_turkish {
-        let sym_note = primary_sym.map_or_else(
-            || "sembol eşleşmesi yok".to_string(),
-            |s| format!("`{}` ({}) @ `{}`", s.display_name, s.kind, s.file_path),
-        );
-        let ax_note = matched_axioms
-            .first()
-            .map(|(_, ax)| format!("; kısıt: [{}]", ax.id))
-            .unwrap_or_default();
-        (
-            format!(
-                "Doğrudan Uzmanlık Köprüsü (`{best_mastery_domain}`): `{concept_trimmed}` ({sym_note}) doğrudan uzmanlık alanınla eşleşiyor{ax_note}."
-            ),
-            Vec::new(),
-        )
-    } else {
-        let sym_note = primary_sym.map_or_else(
-            || "no SCIP symbol matched".to_string(),
-            |s| format!("`{}` ({}) @ `{}`", s.display_name, s.kind, s.file_path),
-        );
-        let ax_note = matched_axioms
-            .first()
-            .map(|(_, ax)| format!("; constraint: [{}]", ax.id))
-            .unwrap_or_default();
-        (
-            format!(
-                "Mastery bridge (`{best_mastery_domain}`): `{concept_trimmed}` ({sym_note}) aligns directly with your mastery profile{ax_note}."
-            ),
-            Vec::new(),
-        )
-    };
-
-    Ok(SocraticExplainResponse {
-        concept: req.concept.to_string(),
-        is_active_growth_topic,
-        mastery: ordered_mastery,
-        active_growth: ordered_growth,
-        code_symbols,
-        related_axioms,
-        analogy_bridge,
-        guiding_questions,
     })
 }
 
@@ -965,6 +703,175 @@ mod tests {
             resp.guiding_questions[1].contains("Exhaustiveness"),
             "EnumMember q2 should check match exhaustiveness, got: {:?}",
             resp.guiding_questions
+        );
+    }
+
+    #[test]
+    fn step5_p12_steelman_changed_files_grounds_both_adr0008_and_adr0006_with_pierced_clauses() {
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let embedder = crate::tensor::DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = crate::retrieval::QueryLruCache::new(64);
+        let ns = "ws:step5-p12";
+
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let adr_paths = [
+            (
+                "ADR-0005",
+                "SQLite Migration v4 namespace isolation and layered ancestry",
+                "docs/adr/ADR-0005-schema-v4-strict-governance-and-layered-ancestry.md",
+            ),
+            (
+                "ADR-0006",
+                "Triple-target neural runtime, StatelessZeroDb guard, and cortex-sys FFI isolation",
+                "docs/adr/ADR-0006-triple-target-neural-runtime-and-cortex-sys.md",
+            ),
+            (
+                "ADR-0008",
+                "Language-agnostic U-Gate v2, pure-Rust E5 decision head, and is_neural_e5 gate",
+                "docs/adr/ADR-0008-language-agnostic-ugate-e5-decision-head.md",
+            ),
+            (
+                "ADR-0013",
+                "Governed SCIP egress sensitivity ceiling and instant read-time revocation",
+                "docs/adr/ADR-0013-governed-scip-egress-sensitivity.md",
+            ),
+        ];
+        {
+            let att = crate::db::ApprovalAttestation::TestSynthetic {
+                reviewer_id: "step5_p12".to_string(),
+            };
+            let conn = pool.acquire().expect("conn");
+            for (uid, title, rel_path) in adr_paths {
+                let body = std::fs::read_to_string(workspace_root.join(rel_path)).expect("read adr");
+                let rec = crate::db::insert_node_attested(
+                    &conn,
+                    &crate::schema::NewNode {
+                        uid: uid.to_string(),
+                        namespace: ns.to_string(),
+                        node_type: crate::schema::NodeType::Decision,
+                        title: title.to_string(),
+                        body,
+                        reversibility: Reversibility::OneWayDoor,
+                        epistemic_status: crate::schema::EpistemicStatus::HumanVerified,
+                        stage_status: crate::schema::StageStatus::Active,
+                        sensitivity: Some(crate::schema::Sensitivity::Public),
+                        model_id: None,
+                        valid_from: "2026-12-01T00:00:00Z".to_string(),
+                        origin_trace_id: None,
+                        review_horizon_days: Some(180),
+                        created_at: "2026-12-01T00:00:00Z".to_string(),
+                    },
+                    &att,
+                )
+                .expect("insert");
+                let vec = embedder.embed_passage(&rec.title, &rec.body);
+                rcu.upsert_node(
+                    None,
+                    crate::rcu::IndexedNode::from_record(&rec),
+                    vec,
+                    "2026-12-01T00:00:00Z",
+                )
+                .expect("upsert");
+            }
+        }
+
+        let constitution = Constitution::default_profile();
+        let resp = execute_steelman_challenge_for_paths(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &constitution,
+            &SteelmanRequest {
+                decision_summary: "Add an unsafe libc FFI wrapper directly inside cortex-core and introduce a static English/Turkish stop-word lexicon in ugate",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: ns,
+                egress_mode: "cloud_llm",
+            },
+            &["crates/cortex-core/src/ugate/mod.rs".to_string()],
+        )
+        .expect("P12 steelman");
+
+        assert!(
+            resp.counter_thesis.contains("[ADR-0008]"),
+            "P12 Steelman with changed_files=ugate/mod.rs must cite ADR-0008: {}",
+            resp.counter_thesis
+        );
+        assert!(
+            resp.counter_thesis.contains("[ADR-0006]"),
+            "P12 Steelman must also retain pierced ADR-0006: {}",
+            resp.counter_thesis
+        );
+        assert!(
+            resp.counter_thesis.contains("unsafe_code") || resp.counter_thesis.contains("cortex-sys"),
+            "P12 ADR-0006 brief must quote the pierced unsafe/cortex-sys clause, not unrelated tokenizer prose: {}",
+            resp.counter_thesis
+        );
+        assert!(
+            !resp.counter_thesis.contains("SpFairseqTokenizer"),
+            "P12 ADR-0006 brief must not dump irrelevant SpFairseqTokenizer prose: {}",
+            resp.counter_thesis
+        );
+        // Step 5 Round-2 B1: default_profile() matches AX-003 (Slot 1), so Slot 2 MUST consume
+        // active_hit_0 (`ADR-0008`) without skipping it and Slot 3 MUST consume active_hit_1 (`ADR-0006`)
+        // without duplication!
+        assert!(
+            resp.blind_spot_rubric[0].category.contains("AX-003"),
+            "Slot 1 must cite AX-003: {:?}",
+            resp.blind_spot_rubric
+        );
+        assert!(
+            resp.blind_spot_rubric[1].category.contains("ADR-0008"),
+            "Slot 2 must consume active_hit_0 (ADR-0008) rather than skipping it: {:?}",
+            resp.blind_spot_rubric
+        );
+        assert!(
+            resp.blind_spot_rubric[2].category.contains("ADR-0006"),
+            "Slot 3 must consume active_hit_1 (ADR-0006) without duplication: {:?}",
+            resp.blind_spot_rubric
+        );
+
+        // Step 5 Round-2 B1 repro #1: When 0 axioms and 0 guardians match, Slot 1 takes ADR-0008,
+        // Slot 2 takes ADR-0006, and Slot 3 MUST fall back to Falsifiable Verification (NOT duplicate ADR-0006!).
+        let mut c_no_ax = Constitution::default_profile();
+        c_no_ax.axioms.clear();
+        c_no_ax.expertise_map.guardian_watch.clear();
+        let resp_no_ax = execute_steelman_challenge_for_paths(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &c_no_ax,
+            &SteelmanRequest {
+                decision_summary: "Add an unsafe libc FFI wrapper directly inside cortex-core and introduce a static English/Turkish stop-word lexicon in ugate",
+                reversibility: Reversibility::OneWayDoor,
+                namespace: ns,
+                egress_mode: "cloud_llm",
+            },
+            &["crates/cortex-core/src/ugate/mod.rs".to_string()],
+        )
+        .expect("P12 steelman with 0 axioms");
+        assert!(
+            resp_no_ax.blind_spot_rubric[0].category.contains("ADR-0008"),
+            "Slot 1 must cite ADR-0008: {:?}",
+            resp_no_ax.blind_spot_rubric
+        );
+        assert!(
+            resp_no_ax.blind_spot_rubric[1].category.contains("ADR-0006"),
+            "Slot 2 must cite ADR-0006: {:?}",
+            resp_no_ax.blind_spot_rubric
+        );
+        assert!(
+            !resp_no_ax.blind_spot_rubric[2].category.contains("ADR-0006")
+                && resp_no_ax.blind_spot_rubric[2].category == "Falsifiable Verification",
+            "Slot 3 must fall back to Falsifiable Verification rather than duplicating ADR-0006: {:?}",
+            resp_no_ax.blind_spot_rubric
         );
     }
 }

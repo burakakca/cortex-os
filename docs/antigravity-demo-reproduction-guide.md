@@ -62,7 +62,7 @@ flowchart TD
 | Section / Experiment | CORTEX-OS Layer Tested | Verified Behavior / Exit Code |
 | :--- | :--- | :--- |
 | **Sections 0–2** | `calibrate`, `bootstrap --target all`, `doctor`, `decide`, `serve` / `service`, `agy` `/mcp` | 5-harness layouts + `.agents/plugins/cortex-os/*` + `.cortex/managed.lock.json`, `DOC-01..13` pass (see [Integrations & Isolation](./integrations-and-isolation.md)), `/mcp` `cortex-os` (`5` tools) active |
-| **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` trust-zone `<cortex_context_<nonce>>` XML (`## Decision`-first distillation, uniform slots, `superseded_by`, `truncated="true"`) within `1200`-token BPE budget |
+| **Experiment 1** | `PreInvocation` (`hook-agy`) + `recall_context` | `128-bit CSPRNG` trust-zone `<cortex_context_<nonce>>` XML (query-guided `## Decision`-first distillation, uniform slots, `superseded_by`, `truncated="true"`, `omitted_clauses="N"`) within `1200`-token BPE budget |
 | **Experiment 2** | `cortex_steelman_challenge` (`one_way_door` MCP call) | Evidence-grounded counter-thesis + blind spots citing only matched axioms/ADRs/guardians (explicit `"Unanchored: ..."` when unmatched) |
 | **Experiment 3** | `cortex_socratic_explain` (default-enabled Socratic MCP bridge) | `SymbolKind`-aware Socratic bridge between `_genesis/constitution.yaml` `mastery` and `active_growth` domains |
 | **Experiment 4** | `cortex_teach_rule` -> `/dev/tty` PIN `cortex approve [--supersede <UID>]` (`HITL`) | Primary 6-harness capture -> `PROVISIONAL` + `local_only` quarantine -> `HUMAN_VERIFIED` promotion (and optional atomic `SUPERSEDES`) with zero-restart `wal_seq` sync |
@@ -390,7 +390,7 @@ Inside `agy`, run `/mcp` and verify `cortex-os` is connected with all **5** Exoc
     "lastUserInput": "How should I write the order lookup endpoint and SQL query?"
   }' | cortex hook-agy pre-invocation --socket "$CORTEX_HOME/run/daemon.sock"
   ```
-- **Observed Result:** Returns `injectSteps[0].systemMessage.systemMessage` wrapped in `<cortex_context_<32hex>>...</cortex_context_<32hex>>` with line-2 trust-zone framing, `## Decision`-first `<active_decisions>` (`<node ... [truncated="true"]>`), `<revoked_decisions>` (`<decision ... [superseded_by="..."]>`), uniform slot budgeting within `1200` TR/EN BPE tokens, and `(session_id, uid, wal_seq)` delta deduplication.
+- **Observed Result:** Returns `injectSteps[0].systemMessage.systemMessage` wrapped in `<cortex_context_<32hex>>...</cortex_context_<32hex>>` with line-2 trust-zone framing, query-guided `## Decision`-first `<active_decisions>` (`<node ... [truncated="true"] [omitted_clauses="N"]>`), `<revoked_decisions>` (`<decision ... [superseded_by="..."]>`), uniform slot budgeting within `1200` TR/EN BPE tokens, and `(session_id, uid, wal_seq)` delta deduplication.
 
 ---
 

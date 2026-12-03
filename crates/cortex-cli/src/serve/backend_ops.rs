@@ -14,7 +14,7 @@ use crate::ipc::{
 use cortex_core::{
     check_egress_allowed, check_required_axioms, effective_repo_scip_ceiling,
     enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain,
-    execute_steelman_challenge, load_packs_from_dir_nofollow,
+    execute_steelman_challenge_for_paths, load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
     CortexPack, IngestOrigin, PersonalProfile, PolicyLockfile, Reversibility, Sensitivity,
     SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest, TeachRuleError,
@@ -342,10 +342,11 @@ impl CortexCoreBackend {
                 namespace: authorized_namespace,
                 egress_mode,
             };
-            // `execute_steelman_challenge` does not emit `code_symbols`, so passing `None` avoids
-            // a redundant full `cortex_code.sqlite` FTS5 + COUNT scan prior to bounded SCIP pack
-            // enrichment below (`DF-02a`).
-            let mut out = execute_steelman_challenge(
+            // `execute_steelman_challenge_for_paths` does not emit `code_symbols`, so passing `None`
+            // avoids a redundant full `cortex_code.sqlite` FTS5 + COUNT scan prior to bounded SCIP
+            // pack enrichment below (`DF-02a`), while forwarding `&req.changed_files` boosts touched
+            // ADRs and retains pierced cross-domain ADRs (`Step 5`).
+            let mut out = execute_steelman_challenge_for_paths(
                 self.engine.cortex_pool(),
                 None,
                 self.engine.rcu(),
@@ -353,6 +354,7 @@ impl CortexCoreBackend {
                 self.engine.cache(),
                 &constitution,
                 &core_req,
+                &req.changed_files,
             )
             .map_err(|e| format!("steelman_challenge failed: {e}"))?;
 
