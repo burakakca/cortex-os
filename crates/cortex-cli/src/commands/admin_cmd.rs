@@ -267,34 +267,62 @@ pub fn run_stats_quality_cli_impl(
             }
         }
     } else {
+        let non_skipped = report
+            .pre_invocation_calls
+            .saturating_sub(report.pre_invocation_fastpath_skips);
         println!(
             "CORTEX-OS Local Quality Telemetry ({} days, {}):\n  \
              Total events:       {}\n  \
-             PreInvocation:      {} calls ({:.1}% fast-path skip, {:.1}% abstain, {} dedup, {} ipc-err, {:.1}% active truncated)\n  \
-             PreInvocation lat:  p50={:.2}ms  p95={:.2}ms\n  \
-             PreToolUse:         {} calls ({} denials, {:.1}% denial rate)\n  \
+             PreInvocation:      {} calls ({:.1}% fast-path skip, {} real: {} emitted [active={}, scip_only={}, revoked_only={}, offline={}, mean_tok={:.0}], {:.1}% abstain, {} dedup, {} ipc-err [{:.1}%], {:.1}% active truncated)\n  \
+             PreInvocation lat:  overall p50={:.2}ms p95={:.2}ms | fastpath p50={:.2}ms p95={:.2}ms | recall p50={:.2}ms p95={:.2}ms\n  \
+             PreToolUse:         {} calls ({} denials, {:.1}% denial rate, p95={:.2}ms)\n  \
              Stop hooks:         {} calls ({} with violations, {} total violations, p95={:.2}ms)\n  \
-             MCP tool calls:     {}",
+             MCP tool calls:     {} calls ({} errors [{:.1}%], p50={:.2}ms p95={:.2}ms)",
             report.days,
             report.metrics_path,
             report.total_events,
             report.pre_invocation_calls,
             report.fastpath_skip_rate * 100.0,
+            non_skipped,
+            report.pre_invocation_emitted,
+            report.pre_invocation_emitted_with_active,
+            report.pre_invocation_emitted_scip_only,
+            report.pre_invocation_emitted_revoked_only,
+            report.pre_invocation_offline_fallbacks,
+            report.pre_invocation_emitted_tokens_mean,
             report.abstention_rate * 100.0,
             report.pre_invocation_dedup_suppressed,
             report.pre_invocation_ipc_errors,
+            report.pre_invocation_ipc_error_rate * 100.0,
             report.active_truncation_rate * 100.0,
             report.latency_ms_p50,
             report.latency_ms_p95,
+            report.pre_invocation_fastpath_latency_ms_p50,
+            report.pre_invocation_fastpath_latency_ms_p95,
+            report.pre_invocation_recall_latency_ms_p50,
+            report.pre_invocation_recall_latency_ms_p95,
             report.pre_tool_calls,
             report.pre_tool_denials,
             report.pre_tool_denial_rate * 100.0,
+            report.pre_tool_latency_ms_p95,
             report.stop_calls,
             report.stop_violation_calls,
             report.stop_total_violations,
             report.stop_latency_ms_p95,
             report.mcp_calls,
+            report.mcp_errors,
+            report.mcp_error_rate * 100.0,
+            report.mcp_latency_ms_p50,
+            report.mcp_latency_ms_p95,
         );
+        if !report.stop_outcomes.is_empty() {
+            let stop_summary: Vec<String> = report
+                .stop_outcomes
+                .iter()
+                .map(|(k, c)| format!("{k}={c}"))
+                .collect();
+            println!("  Stop outcomes:      {}", stop_summary.join(", "));
+        }
         if !report.by_harness.is_empty() {
             let summary: Vec<String> = report
                 .by_harness

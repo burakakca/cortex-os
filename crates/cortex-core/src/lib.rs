@@ -47,6 +47,7 @@ pub mod db;
 pub mod ears_spec;
 pub mod exocortex;
 pub(crate) mod exocortex_cognitive;
+pub(crate) mod exocortex_socratic;
 pub mod exocortex_teach;
 pub mod fs_safe;
 pub mod gemini_transcript;
@@ -106,8 +107,13 @@ pub use audit_ledger::{
 pub use bpe_budget::estimate_envelope_bpe_tokens;
 pub use bpe_budget::{
     DEFAULT_HOOK_TOKEN_BUDGET, DistilledBody, HEX_NONCE_PAIR_TOKENS, distill_decision_body_bytes,
-    distill_decision_body_bytes_detailed, distill_decision_body_to_token_budget, estimate_bpe_tokens,
-    max_utf8_bytes_for_token_budget, strip_node_metadata_headers, truncate_utf8_to_token_budget, truncate_utf8_word_boundary_bytes,
+    distill_decision_body_bytes_detailed, distill_decision_body_bytes_detailed_for_query,
+    distill_decision_body_bytes_for_query, distill_decision_body_to_token_budget,
+    distill_decision_body_to_token_budget_detailed_for_query,
+    distill_decision_body_to_token_budget_for_query, distill_stage2_body_bytes,
+    distill_stage2_body_bytes_detailed, estimate_bpe_tokens,
+    max_utf8_bytes_for_token_budget, strip_node_metadata_headers, truncate_utf8_to_token_budget,
+    truncate_utf8_word_boundary_bytes,
 };
 pub use ci_ast_diff::{
     DEFAULT_MAX_FANOUT_FILES, DEFAULT_MIN_AST_NODES, DEFAULT_MIN_NORMALIZED_TOKENS,
@@ -164,7 +170,8 @@ pub use exocortex::{
     TeachRuleOptions, TeachRuleOutcome, TeachRuleRequest, TeachRuleResult,
     calibrate_constitution_from_answers, execute_approve_teach_rule,
     execute_approve_teach_rule_with_options, execute_human_decide, execute_human_decide_attested,
-    execute_socratic_explain, execute_steelman_challenge, execute_teach_rule,
+    execute_socratic_explain, execute_steelman_challenge, execute_steelman_challenge_for_paths,
+    execute_teach_rule,
     execute_teach_rule_with_options, sync_constitution_axioms_into_store, validate_polarity_hint,
 };
 pub use fs_safe::{
@@ -267,8 +274,10 @@ pub use suppression_scan::{
     scan_git_diff_added_suppressions_with_head, text_has_inline_suppression_comment,
 };
 pub use path_globs::{
+    ExcludedRescueDecision, MAX_RESCUED_EXCLUDED_HITS, PATH_GLOB_EXCLUDED_RESCUE_PENALTY,
     PATH_GLOB_MATCH_BOOST, PathGlobMatch, apply_path_globs_filter_and_boost,
-    extract_path_globs_from_text, node_matches_active_paths,
+    apply_path_globs_filter_and_boost_with_rescue, extract_path_globs_from_text,
+    node_matches_active_paths,
 };
 pub use path_policy_glob::{
     MAX_PATH_POLICY_PATTERN_BYTES, MAX_PATH_POLICY_PATTERNS, RepoPathPolicy,
@@ -1081,8 +1090,17 @@ impl CortexEngine {
         packs: &[CortexPack],
         changed_files: &[String],
     ) -> rusqlite::Result<SteelmanChallengeResponse> {
-        let mut resp = self.steelman_challenge(req)?;
         let c = self.constitution.load_full();
+        let mut resp = execute_steelman_challenge_for_paths(
+            &self.cortex_pool,
+            None,
+            &self.rcu,
+            self.embedder.as_ref(),
+            &self.cache,
+            &c,
+            req,
+            changed_files,
+        )?;
         enrich_steelman_with_packs_scoped(
             &mut resp,
             packs,

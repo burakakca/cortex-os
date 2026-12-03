@@ -74,6 +74,7 @@ fn make_hit(uid: &str, body: &str, rrf_score: f64) -> RecallNodeHit {
         rrf_score,
         review_horizon_days: 90,
         review_due: false,
+        omitted_clauses: 0,
     }
 }
 

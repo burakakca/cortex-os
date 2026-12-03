@@ -230,20 +230,20 @@ pub(crate) fn collect_gitignored_protected_paths_in_worktree_with_policy(
     workspace: &Path,
     policy: &RepoPathPolicy,
 ) -> (Vec<String>, Vec<String>) {
-    let Ok(out) = Command::new("git")
-        .arg("-C")
-        .arg(workspace)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-        ])
-        .output()
-    else {
+    let prune_target = !crate::harnesses::stop_policy::policy_protects_root_dir(policy, "target");
+    let prune_node_modules =
+        !crate::harnesses::stop_policy::policy_protects_root_dir(policy, "node_modules");
+    let mut pruned_dirs: Vec<&str> = Vec::with_capacity(2);
+    if prune_target {
+        pruned_dirs.push("target");
+    }
+    if prune_node_modules {
+        pruned_dirs.push("node_modules");
+    }
+    let Ok(out) = crate::harnesses::stop_policy::run_git_ls_files_ignored_pruned_raw(
+        workspace,
+        &pruned_dirs,
+    ) else {
         return (vec!["<git-ls-files-exec-failed>".to_string()], Vec::new());
     };
     if !out.status.success() {
@@ -270,11 +270,37 @@ pub(crate) fn collect_gitignored_protected_paths_in_worktree_with_policy(
         if rel.is_empty() || is_ephemeral_ci_scratch_path(rel) {
             continue;
         }
+        let exact_first_seg = rel.split('/').next().unwrap_or("");
         let low = rel.to_ascii_lowercase();
-        let first_seg = low.split('/').next().unwrap_or("");
         let fname = low.rsplit('/').next().unwrap_or(&low);
-        if first_seg == "target" || first_seg == "node_modules" || fname == ".ds_store" {
+        if fname == ".ds_store" {
             continue;
+        }
+        let is_real_pruned_root = |root: &str, enabled: bool| {
+            enabled
+                && exact_first_seg == root
+                && rel.contains('/')
+                && fs::symlink_metadata(workspace.join(root))
+                    .is_ok_and(|m| !m.file_type().is_symlink() && m.file_type().is_dir())
+        };
+        if is_real_pruned_root("target", prune_target)
+            || is_real_pruned_root("node_modules", prune_node_modules)
+        {
+            continue;
+        }
+        if (rel == "target" || rel == "node_modules")
+            && fs::symlink_metadata(workspace.join(rel))
+                .is_ok_and(|m| m.file_type().is_symlink())
+        {
+            let ctx = crate::harnesses::path_policy::PathContext::new_with_policy(
+                workspace,
+                None,
+                policy.clone(),
+            );
+            if crate::harnesses::path_policy::is_protected_governance_path_ctx(rel, &ctx) {
+                hard_hits.push(rel.to_string());
+                continue;
+            }
         }
         match is_ci_protected_tamper_path_with_policy(rel, policy) {
             CiPathClassification::HardTamper => hard_hits.push(rel.to_string()),

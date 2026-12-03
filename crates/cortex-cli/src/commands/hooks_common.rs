@@ -10,9 +10,10 @@ use super::memory::sync_verified_transcript_turn_for_harness;
 use crate::harnesses::HarnessId;
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
-    build_stateless_offline_xml_fallback_deduped_with_epoch,
-    evaluate_pre_invocation_step_fast_path, format_drift_notice_once_for_workspace,
-    format_offline_notice_once_for_workspace, StatelessFallbackOutcome, StepFastPathDecision,
+    build_stateless_offline_xml_fallback_deduped_with_epoch, check_pre_invocation_step_fast_path,
+    commit_pre_invocation_step_fast_path, format_drift_notice_once_for_workspace,
+    format_offline_notice_once_for_workspace, should_emit_mismatch_notice_once_for_workspace,
+    StatelessFallbackOutcome, StepFastPathDecision, STATELESS_OFFLINE_BANNER,
 };
 use crate::hook_agy::{
     snapshot_working_tree_tier1_violation_details,
@@ -123,7 +124,13 @@ pub fn fetch_hook_recall_xml_with_epoch_and_paths(
         active_paths,
         socket_override,
     )
-    .0
+    .xml
+}
+
+struct HookRecallOutcome {
+    xml: Option<String>,
+    outcome_kind: &'static str,
+    allow_step_commit: bool,
 }
 
 fn fetch_hook_recall_classified(
@@ -133,10 +140,14 @@ fn fetch_hook_recall_classified(
     compaction_epoch: Option<String>,
     active_paths: Vec<String>,
     socket_override: Option<PathBuf>,
-) -> (Option<String>, &'static str) {
+) -> HookRecallOutcome {
     let query = query.trim();
     if query.is_empty() {
-        return (None, "ood_abstained");
+        return HookRecallOutcome {
+            xml: None,
+            outcome_kind: "ood_abstained",
+            allow_step_commit: true,
+        };
     }
 
     // `H7`: Enforce `egress_mode = "strictly_local"` cleanly across all 6 harnesses.
@@ -152,32 +163,43 @@ fn fetch_hook_recall_classified(
             .eq_ignore_ascii_case("strictly_local"),
         Ok(None) => false,
         Err(tamper_msg) => {
-            return (
-                Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
+            return HookRecallOutcome {
+                xml: Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
                     &tamper_msg,
                 )),
-                "policy_tamper",
-            );
+                outcome_kind: "policy_tamper",
+                allow_step_commit: true,
+            };
         }
     };
     if locked_strictly_local && !local_endpoint_verified {
-        return (
-            Some(build_strictly_local_suppressed_notice_xml()),
-            "strictly_local_suppressed",
-        );
+        return HookRecallOutcome {
+            xml: Some(build_strictly_local_suppressed_notice_xml()),
+            outcome_kind: "strictly_local_suppressed",
+            allow_step_commit: true,
+        };
     }
 
     let socket_path = socket_override.unwrap_or_else(resolve_default_socket_path);
     if matches!(fs::symlink_metadata(&socket_path), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
-        return resolve_stateless_offline_fallback_classified(
+        let (xml, outcome_kind) = resolve_stateless_offline_fallback_classified(
             effective_ws,
             query,
             session_id.as_deref(),
             compaction_epoch.as_deref(),
         );
+        return HookRecallOutcome {
+            xml,
+            outcome_kind,
+            allow_step_commit: true,
+        };
     }
     let Ok(rt) = build_tokio_runtime(1) else {
-        return (None, "ipc_error_or_timeout");
+        return HookRecallOutcome {
+            xml: None,
+            outcome_kind: "ipc_error_or_timeout",
+            allow_step_commit: false,
+        };
     };
     let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
     let requested_egress = if local_endpoint_verified
@@ -231,46 +253,144 @@ fn fetch_hook_recall_classified(
         Ok(Ok(Ok(out))) => {
             let dedup_saved = out.dedup_suppressed_tokens;
             match extract_non_empty_recall_xml(out) {
-                Some(xml) => (Some(xml), "emitted"),
-                None if dedup_saved > 0 => (None, "dedup_suppressed"),
-                None => (None, "ood_abstained"),
+                Some(xml) => HookRecallOutcome {
+                    xml: Some(xml),
+                    outcome_kind: "emitted",
+                    allow_step_commit: true,
+                },
+                None if dedup_saved > 0 => HookRecallOutcome {
+                    xml: None,
+                    outcome_kind: "dedup_suppressed",
+                    allow_step_commit: true,
+                },
+                None => HookRecallOutcome {
+                    xml: None,
+                    outcome_kind: "ood_abstained",
+                    allow_step_commit: true,
+                },
             }
         }
         Ok(Err(HookConnectError::DaemonOffline(_))) => {
-            resolve_stateless_offline_fallback_classified(
+            let (xml, outcome_kind) = resolve_stateless_offline_fallback_classified(
                 effective_ws,
                 query,
                 session_id.as_deref(),
                 compaction_epoch.as_deref(),
-            )
+            );
+            HookRecallOutcome {
+                xml,
+                outcome_kind,
+                allow_step_commit: true,
+            }
         }
         Ok(Err(HookConnectError::AuthOrProtocol(ref err))) => {
             let msg = err.to_string();
             if msg.contains("POLICY_EGRESS_DENIED") {
-                (
-                    Some(build_strictly_local_suppressed_notice_xml()),
-                    "strictly_local_suppressed",
-                )
+                HookRecallOutcome {
+                    xml: Some(build_strictly_local_suppressed_notice_xml()),
+                    outcome_kind: "strictly_local_suppressed",
+                    allow_step_commit: true,
+                }
             } else if msg.contains("POLICY_TAMPER_DETECTED") {
-                (
-                    Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
+                HookRecallOutcome {
+                    xml: Some(crate::harnesses::stateless_fallback::build_policy_tamper_warning_xml(
                         &msg,
                     )),
-                    "policy_tamper",
-                )
-            } else {
-                if let Some(notice) = format_hook_mismatch_stderr_notice(&msg) {
+                    outcome_kind: "policy_tamper",
+                    allow_step_commit: true,
+                }
+            } else if let Some(code) = extract_anchored_hello_mismatch_code(&msg) {
+                let first_notice_for_session = should_emit_mismatch_notice_once_for_workspace(
+                    effective_ws,
+                    session_id.as_deref(),
+                    &code,
+                );
+                if first_notice_for_session
+                    && let Some(notice) = format_hook_mismatch_stderr_notice(&msg)
+                {
                     eprintln!("{notice}");
                 }
-                (None, "ipc_error_or_timeout")
+                let xml = match build_stateless_offline_xml_fallback_deduped_with_epoch(
+                    effective_ws,
+                    query,
+                    session_id.as_deref(),
+                    compaction_epoch.as_deref(),
+                ) {
+                    StatelessFallbackOutcome::Emit(raw_xml) => {
+                        Some(attach_daemon_mismatch_notice_xml(&code, Some(raw_xml)))
+                    }
+                    StatelessFallbackOutcome::AlreadyEmittedForSession => None,
+                    StatelessFallbackOutcome::NoLocalSnapshot => {
+                        first_notice_for_session
+                            .then(|| attach_daemon_mismatch_notice_xml(&code, None))
+                    }
+                };
+                // Keep `outcome_kind = "ipc_error_or_timeout"` so telemetry still alerts on stale
+                // daemon mismatches, while setting `allow_step_commit = true` so subsequent steps
+                // of the same turn skip cleanly instead of looping on deterministic mismatches.
+                HookRecallOutcome {
+                    xml,
+                    outcome_kind: "ipc_error_or_timeout",
+                    allow_step_commit: true,
+                }
+            } else {
+                HookRecallOutcome {
+                    xml: None,
+                    outcome_kind: "ipc_error_or_timeout",
+                    allow_step_commit: false,
+                }
             }
         }
-        Ok(Ok(Err(_))) | Err(_) => (None, "ipc_error_or_timeout"),
+        Ok(Ok(Err(_))) | Err(_) => HookRecallOutcome {
+            xml: None,
+            outcome_kind: "ipc_error_or_timeout",
+            allow_step_commit: false,
+        },
     }
 }
 
-fn format_hook_mismatch_stderr_notice(msg: &str) -> Option<String> {
+/// Strictly match an explicit `HELLO rejected (<code>):` prefix so socket-path tamper
+/// errors whose path happens to contain `"HELLO rejected (BUILD_HASH_MISMATCH)"` never downgrade.
+fn extract_anchored_hello_mismatch_code(msg: &str) -> Option<String> {
     let code = crate::commands::service_lifecycle::classify_hello_mismatch_code(msg)?;
+    let anchor = format!("HELLO rejected ({code}):");
+    msg.starts_with(&anchor).then_some(code)
+}
+
+fn attach_daemon_mismatch_notice_xml(code: &str, offline_xml_opt: Option<String>) -> String {
+    let esc_code = crate::xml_envelope::escape_xml(code);
+    let notice_line = format!(
+        "<policy_notice code=\"{esc_code}\" mode=\"stateless_fallback\">daemon/client mismatch ({esc_code}) — stateless fallback active; run `cortex service restart` and reload IDE MCP servers</policy_notice>"
+    );
+    if let Some(raw_xml) = offline_xml_opt {
+        let xml = if let Some(rest) = raw_xml.strip_prefix(STATELESS_OFFLINE_BANNER) {
+            format!(
+                "[CORTEX-OS: daemon mismatch ({esc_code}) — stateless Git snapshot active]{rest}"
+            )
+        } else {
+            raw_xml
+        };
+        if let Some(close_pos) = xml.rfind("</cortex_context_") {
+            let mut out = String::with_capacity(xml.len() + notice_line.len() + 2);
+            out.push_str(&xml[..close_pos]);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(&notice_line);
+            out.push('\n');
+            out.push_str(&xml[close_pos..]);
+            return out;
+        }
+    }
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128()
+        .unwrap_or_else(|_| "00000000000000000000000000000000".to_string());
+    format!(
+        "<cortex_context_{nonce}>\n{notice_line}\n</cortex_context_{nonce}>"
+    )
+}
+
+fn format_hook_mismatch_stderr_notice(msg: &str) -> Option<String> {
+    let code = extract_anchored_hello_mismatch_code(msg)?;
     Some(format!(
         "[CORTEX-OS: daemon/client mismatch ({code}) — run `cortex service restart` and reload IDE MCP servers]"
     ))
@@ -389,12 +509,13 @@ pub(super) fn run_pre_invocation_flow(
         let verified_sid = extract_verified_hook_session_id(&payload);
         let query = extract_hook_query(&payload);
         let active_paths = extract_hook_active_paths(&payload, &ws);
+        let invocation_num = extract_hook_invocation_num(&payload);
         let mut effective_epoch = compaction_epoch;
         let skip_unchanged_step = if short_circuit_continuation {
-            match evaluate_pre_invocation_step_fast_path(
+            match check_pre_invocation_step_fast_path(
                 &ws,
                 verified_sid.as_deref(),
-                extract_hook_invocation_num(&payload),
+                invocation_num,
                 query,
                 effective_epoch.as_deref(),
                 &active_paths,
@@ -428,14 +549,27 @@ pub(super) fn run_pre_invocation_flow(
             {
                 eprintln!("{drift_notice}");
             }
-            fetch_hook_recall_classified(
+            let recall_out = fetch_hook_recall_classified(
                 &ws,
                 query,
                 session_id,
-                effective_epoch,
-                active_paths,
+                effective_epoch.clone(),
+                active_paths.clone(),
                 socket,
-            )
+            );
+            // Commit the `.seen` step marker ONLY after recall completes (or hits a deterministic
+            // mismatch handled via stateless fallback), never before recall or on transient timeout/kill.
+            if short_circuit_continuation && recall_out.allow_step_commit {
+                commit_pre_invocation_step_fast_path(
+                    &ws,
+                    verified_sid.as_deref(),
+                    invocation_num,
+                    query,
+                    effective_epoch.as_deref(),
+                    &active_paths,
+                );
+            }
+            (recall_out.xml, recall_out.outcome_kind)
         }
     } else {
         (None, "ood_abstained")
@@ -752,5 +886,27 @@ mod tests {
                 .is_none(),
             "non-mismatch auth error must not emit mismatch notice"
         );
+        assert!(
+            extract_anchored_hello_mismatch_code(
+                "UDS path `/tmp/HELLO rejected (BUILD_HASH_MISMATCH)/daemon.sock` is not a non-symlink Unix socket"
+            )
+            .is_none(),
+            "socket-path tamper containing embedded HELLO rejected substring must never trigger mismatch fallback"
+        );
+
+        let standalone = attach_daemon_mismatch_notice_xml("BUILD_HASH_MISMATCH", None);
+        assert!(standalone.starts_with("<cortex_context_"));
+        assert!(standalone.contains("code=\"BUILD_HASH_MISMATCH\""));
+        assert!(standalone.contains("cortex service restart"));
+
+        let offline = format!(
+            "{STATELESS_OFFLINE_BANNER}\n<cortex_context_0123456789abcdef0123456789abcdef>\n<active_decisions><node uid=\"ADR-1\">ok</node></active_decisions>\n</cortex_context_0123456789abcdef0123456789abcdef>"
+        );
+        let merged = attach_daemon_mismatch_notice_xml("BUILD_HASH_MISMATCH", Some(offline));
+        assert!(!merged.contains("daemon offline"), "must not emit contradictory offline banner: {merged}");
+        assert!(merged.contains("daemon mismatch (BUILD_HASH_MISMATCH)"));
+        assert!(merged.ends_with("</cortex_context_0123456789abcdef0123456789abcdef>"));
+        assert!(merged.contains("ADR-1"));
+        assert!(merged.contains("code=\"BUILD_HASH_MISMATCH\""));
     }
 }

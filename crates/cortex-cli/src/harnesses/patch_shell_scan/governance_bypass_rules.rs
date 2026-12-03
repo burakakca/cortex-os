@@ -5,6 +5,7 @@
 
 use super::cmd_classifier::{cmd_base_lower, is_bypass_interpreter};
 use super::deobfuscate::collapse_script_string_concats;
+use super::host_readonly::is_benign_host_readonly_file_api_call;
 use super::shell_lexer::ShellWord;
 use super::shell_quotes::scan_command_subtokens;
 
@@ -237,9 +238,15 @@ pub(super) fn check_multiplexer_cmd_words(
     }
 }
 
-pub(super) fn detect_cortex_bypass_in_subtokens(
+pub(super) fn is_forbidden_or_conditional_cortex_subcmd(sub_low: &str) -> bool {
+    FORBIDDEN_DELEGATION_CORTEX_SUBCOMMANDS.contains(&sub_low)
+        || matches!(sub_low, "scip" | "critic" | "spec" | "audit")
+}
+
+fn detect_cortex_bypass_in_subtokens_with_raw(
     subtokens: &[(String, bool)],
     force_interp: bool,
+    raw_code_opt: Option<&str>,
 ) -> Option<GovBypassHit> {
     let mut saw_interp = force_interp;
     for idx in 0..subtokens.len() {
@@ -271,6 +278,13 @@ pub(super) fn detect_cortex_bypass_in_subtokens(
                     continue;
                 }
                 let sub_low = next_tok.to_ascii_lowercase();
+                if force_interp
+                    && !saw_flag_before_sub
+                    && let Some(raw_code) = raw_code_opt
+                    && is_benign_host_readonly_file_api_call(raw_code, subtokens, idx, &sub_low)
+                {
+                    break;
+                }
                 if sub_low == "scip" {
                     let mut tail: Vec<&str> = Vec::new();
                     for (arg_tok, arg_is_cmd) in &subtokens[idx + 1 + offset + 1..] {
@@ -308,10 +322,12 @@ pub(super) fn detect_cortex_bypass_in_subtokens(
 }
 
 pub(super) fn detect_cortex_bypass_in_code(code: &str) -> Option<GovBypassHit> {
-    detect_cortex_bypass_in_subtokens(&scan_command_subtokens(code), true).or_else(|| {
-        collapse_script_string_concats(code)
-            .and_then(|c| detect_cortex_bypass_in_subtokens(&scan_command_subtokens(&c), true))
-    })
+    detect_cortex_bypass_in_subtokens_with_raw(&scan_command_subtokens(code), true, Some(code))
+        .or_else(|| {
+            collapse_script_string_concats(code).and_then(|c| {
+                detect_cortex_bypass_in_subtokens_with_raw(&scan_command_subtokens(&c), true, Some(&c))
+            })
+        })
 }
 
 /// Detect forbidden mutating `cortex` governance CLI commands and GitHub approval labels inside

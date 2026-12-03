@@ -8,9 +8,11 @@ use crate::rcu::{ActiveSnapshot, IndexedNode};
 use crate::rcu::topk::snapshot_cosine_for_uid;
 use std::collections::{HashMap, HashSet};
 
-/// Secondary semantic cosine floor applied to FTS-only hits under neural E5 (`DF-Q11`), bypassed
-/// when the query explicitly cites a node UID or matches a code-shaped token.
-pub(super) const RECALL_NEURAL_FTS_SECONDARY_COSINE: f32 = 0.785;
+/// Secondary semantic cosine floor applied to FTS-only hits under neural E5 (`DF-Q11`, `Step 5`),
+/// calibrated at `0.835` (closing the `0.820..0.838` E5-small software-adjacent OOD gap while
+/// staying below `RECALL_NEURAL_E5_MIN_COSINE = 0.84`) and bypassed when the query explicitly cites
+/// a node UID or matches a discriminative directly code-shaped token.
+pub(super) const RECALL_NEURAL_FTS_SECONDARY_COSINE: f32 = 0.835;
 
 /// Secondary neural E5 semantic cosine floor applied to FTS-matched `DEPRECATED`
 /// (`revoked_decisions`) candidates (`DF-Q20a`), aligned with `RECALL_NEURAL_E5_MIN_COSINE`
@@ -23,6 +25,7 @@ pub(super) fn filter_revoked_rows_by_semantics(
     embedder: &dyn crate::tensor::Embedder,
     query_vec: &[f32],
     revoked_rows: Vec<crate::schema::NodeRecord>,
+    cache: Option<&super::QueryLruCache>,
 ) -> Vec<crate::schema::NodeRecord> {
     if !embedder.is_neural_e5() || raw_query.trim().is_empty() || revoked_rows.is_empty() {
         return revoked_rows;
@@ -50,19 +53,67 @@ pub(super) fn filter_revoked_rows_by_semantics(
                     return true;
                 }
             }
-            let doc_vec = embedder.embed_passage(&r.title, &r.body);
-            let sim = crate::tensor::cosine_similarity(query_vec, &doc_vec);
+            let sim = if let Some(lru) = cache {
+                let doc_vec = lru.get_or_embed_revoked_passage(r, embedder, query_vec.len());
+                crate::tensor::cosine_similarity(query_vec, &doc_vec)
+            } else {
+                let doc_vec = embedder.embed_passage(&r.title, &r.body);
+                crate::tensor::cosine_similarity(query_vec, &doc_vec)
+            };
             sim >= RECALL_NEURAL_REVOKED_MIN_COSINE
         })
         .collect()
 }
 
-fn query_explicitly_mentions_uid(raw_query: &str, uid: &str) -> bool {
+/// Lowercase `tok` into `buf` with exact `str::to_lowercase()` Unicode semantics (preserving
+/// context-dependent Greek `Final_Sigma` `Σ -> ς` while avoiding per-token heap allocations on
+/// all non-`Σ` tokens).
+#[inline]
+fn lower_token_into(tok: &str, buf: &mut String) {
+    buf.clear();
+    if !tok.contains('Σ') {
+        for ch in tok.chars() {
+            for lc in ch.to_lowercase() {
+                buf.push(lc);
+            }
+        }
+    } else {
+        buf.push_str(&tok.to_lowercase());
+    }
+}
+
+/// Returns `true` when `raw_query` explicitly cites `uid` on non-identifier token boundaries
+/// (case-insensitive, preventing `"ADR-10"` from falsely matching `"ADR-1"`).
+pub(crate) fn query_explicitly_mentions_uid(raw_query: &str, uid: &str) -> bool {
     let uid_low = uid.trim().to_ascii_lowercase();
     if uid_low.len() < 3 {
         return false;
     }
-    raw_query.to_ascii_lowercase().contains(&uid_low)
+    let query_low = raw_query.to_ascii_lowercase();
+    let qbytes = query_low.as_bytes();
+    let mut search_start = 0usize;
+    while let Some(rel) = query_low[search_start..].find(&uid_low) {
+        let start = search_start + rel;
+        let end = start + uid_low.len();
+        let left_ok = start == 0
+            || !query_low[..start]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+        let right_ok = end == qbytes.len()
+            || !query_low[end..]
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '-');
+        if left_ok && right_ok {
+            return true;
+        }
+        search_start = start + 1;
+        while search_start < qbytes.len() && !query_low.is_char_boundary(search_start) {
+            search_start += 1;
+        }
+    }
+    false
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -82,19 +133,37 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
 
     let mut query_tokens: Vec<String> = Vec::new();
     let mut code_query_tokens: HashSet<String> = HashSet::new();
+    let mut acronym_query_tokens: HashSet<String> = HashSet::new();
     for raw_word in raw_query.split_whitespace() {
-        let word_is_code = crate::scip_prune::query_has_code_shaped_token(raw_word);
         for tok in raw_word.split(|c: char| !c.is_alphanumeric() && c != '_') {
-            if tok.chars().count() < 3 {
+            let char_len = tok.chars().count();
+            if char_len < 3 {
                 continue;
             }
             let upper = tok.to_ascii_uppercase();
             if matches!(upper.as_str(), "AND" | "OR" | "NOT" | "NEAR") {
                 continue;
             }
+            // Only mark tokens that are THEMSELVES directly code-shaped (`_`, CamelCase, or
+            // alnum+digit) so hyphenated English (`human-readable`) or generic path segments
+            // (`src/time/format.rs`, `src/utils/helper.rs`) never bypass the neural cosine floor
+            // or long-prose gating (`Step 5` Round-2 B3-1).
+            let tok_is_direct_code = tok.contains('_')
+                || (tok.chars().any(|c| c.is_ascii_digit())
+                    && tok.chars().any(|c| c.is_ascii_alphabetic()))
+                || (tok.chars().any(char::is_lowercase)
+                    && tok.chars().skip(1).any(char::is_uppercase));
+            let tok_is_acronym = (3..=6).contains(&char_len)
+                && tok.chars().any(|c| c.is_ascii_uppercase())
+                && tok
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit());
             let low = tok.to_lowercase();
-            if word_is_code {
+            if tok_is_direct_code {
                 code_query_tokens.insert(low.clone());
+            }
+            if tok_is_acronym {
+                acronym_query_tokens.insert(low.clone());
             }
             if !query_tokens.contains(&low) {
                 query_tokens.push(low);
@@ -108,13 +177,15 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
     let delta_active = snap.delta.iter_active();
     let mut live_nodes: Vec<&IndexedNode> = Vec::new();
     let mut seen_uids: HashSet<&str> = HashSet::new();
-    for entry in &delta_active {
+    for entry in delta_active.iter().rev() {
         let n = &entry.node;
-        if n.namespace == namespace
-            && n.is_live_recallable()
-            && n.sensitivity.is_allowed_for_egress(effective_egress)
-            && seen_uids.insert(n.uid.as_str())
-        {
+        if n.namespace != namespace {
+            continue;
+        }
+        if !seen_uids.insert(n.uid.as_str()) {
+            continue;
+        }
+        if n.is_live_recallable() && n.sensitivity.is_allowed_for_egress(effective_egress) {
             live_nodes.push(n);
             if live_nodes.len() >= 256 {
                 break;
@@ -126,11 +197,13 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             if !snap.is_slot_active(slot) {
                 continue;
             }
-            if n.namespace == namespace
-                && n.is_live_recallable()
-                && n.sensitivity.is_allowed_for_egress(effective_egress)
-                && seen_uids.insert(n.uid.as_str())
-            {
+            if n.namespace != namespace {
+                continue;
+            }
+            if !seen_uids.insert(n.uid.as_str()) {
+                continue;
+            }
+            if n.is_live_recallable() && n.sensitivity.is_allowed_for_egress(effective_egress) {
                 live_nodes.push(n);
                 if live_nodes.len() >= 256 {
                     break;
@@ -143,43 +216,58 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         return fts_hits;
     }
 
+    let query_token_set: HashSet<&str> = query_tokens.iter().map(String::as_str).collect();
     let mut df: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
+    let mut lower_buf = String::with_capacity(64);
+    let mut matched_in_doc: HashSet<&str> = HashSet::with_capacity(query_tokens.len());
     for node in &live_nodes {
-        let mut doc_toks: HashSet<String> = HashSet::new();
+        matched_in_doc.clear();
         for tok in node
             .title
             .split(|c: char| !c.is_alphanumeric() && c != '_')
             .chain(node.body.split(|c: char| !c.is_alphanumeric() && c != '_'))
         {
-            if tok.chars().count() >= 3 {
-                doc_toks.insert(tok.to_lowercase());
+            if tok.chars().count() < 3 {
+                continue;
+            }
+            lower_token_into(tok, &mut lower_buf);
+            if let Some(&qt) = query_token_set.get(lower_buf.as_str())
+                && matched_in_doc.insert(qt)
+                && matched_in_doc.len() == query_token_set.len()
+            {
+                break;
             }
         }
-        for qt in &query_tokens {
-            if doc_toks.contains(qt.as_str()) {
-                *df.entry(qt.as_str()).or_insert(0) += 1;
-            }
+        for &qt in &matched_in_doc {
+            *df.entry(qt).or_insert(0) += 1;
         }
     }
 
-    // Tightened corpus-DF ceiling (`<= 40%` for `>= 6` docs, `< 60%` for 4..5 docs) so generic
-    // engineering words (`verify`, `update`, `plan`, `step`) appearing across half the ADR corpus
-    // never defeat OOD abstention (`P1.2` / `DF-Q11`).
+    // Tightened corpus-DF ceiling (`<= 40%` for code/long `>= 6`-char tokens, `<= 30%` for short
+    // 4..=5-char prose tokens when `total_docs >= 6`, `< 60%` for 4..5 docs, and ALL-CAPS acronym
+    // guard at len 3) so generic short words (`time`, `tests`, `unit`, `src`, `add`) never defeat
+    // OOD abstention (`P1.2` / `DF-Q11` / `Step 5` Round 2).
     let discriminative: HashSet<&str> = query_tokens
         .iter()
         .filter(|qt| {
             let doc_freq = df.get(qt.as_str()).copied().unwrap_or(0);
             let char_len = qt.chars().count();
+            let is_code = code_query_tokens.contains(qt.as_str());
+            let is_acronym = acronym_query_tokens.contains(qt.as_str());
             let rare_enough = if total_docs >= 6 {
-                doc_freq * 5 <= total_docs * 2
+                if is_code || char_len >= 6 {
+                    doc_freq * 5 <= total_docs * 2
+                } else {
+                    doc_freq * 10 <= total_docs * 3
+                }
             } else if total_docs >= 4 {
                 doc_freq * 5 < total_docs * 3
             } else {
                 true
             };
             let len_ok = char_len >= 4
-                || code_query_tokens.contains(qt.as_str())
-                || (char_len == 3 && (total_docs < 4 || doc_freq * 4 <= total_docs));
+                || is_code
+                || (char_len == 3 && is_acronym && (total_docs < 4 || doc_freq * 4 <= total_docs));
             rare_enough && len_ok
         })
         .map(String::as_str)
@@ -196,7 +284,22 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
         return Vec::new();
     }
 
+    let ultra_rare_long_set: HashSet<&str> = if total_docs >= 6 {
+        discriminative
+            .iter()
+            .copied()
+            .filter(|qt| qt.chars().count() >= 7 && df.get(qt).copied().unwrap_or(0) * 5 <= total_docs)
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
     let long_prose_query = query_tokens.len() >= 6;
+    let mut title_matched: HashSet<&str> = HashSet::with_capacity(query_tokens.len());
+    let mut h3_matched: HashSet<&str> = HashSet::with_capacity(query_tokens.len());
+    let mut body_matched: HashMap<&str, usize> = HashMap::with_capacity(query_tokens.len());
+    let mut line_ultra_rare: HashSet<&str> = HashSet::with_capacity(ultra_rare_long_set.len());
+    let mut tok_buf = String::with_capacity(64);
     fts_hits
         .into_iter()
         .filter(|hit| {
@@ -205,47 +308,142 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 return true;
             }
 
-            let title_toks: HashSet<String> = hit
+            title_matched.clear();
+            h3_matched.clear();
+            body_matched.clear();
+            for tok in hit
                 .node
                 .title
                 .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|t| t.chars().count() >= 3)
-                .map(str::to_lowercase)
-                .collect();
-            let body_toks: HashSet<String> = hit
-                .node
-                .body
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .filter(|t| t.chars().count() >= 3)
-                .map(str::to_lowercase)
-                .collect();
+            {
+                if tok.chars().count() < 3 {
+                    continue;
+                }
+                lower_token_into(tok, &mut tok_buf);
+                if let Some(&qt) = query_token_set.get(tok_buf.as_str())
+                    && title_matched.insert(qt)
+                    && title_matched.len() == query_token_set.len()
+                {
+                    break;
+                }
+            }
+
+            // Single fenced-code-block-aware pass over `hit.node.body` (`Step 5` Round-2 B2 & B3):
+            // 1. Collects `### ` headings inside `## Decision` into `title_matched` (ignoring fenced
+            //    code blocks, `## Context`, `## Alternatives Considered`, and `## Steelman Coverage`).
+            // 2. Counts per-token occurrences in `body_matched` (for `dominant_heading_disc_matches`).
+            // 3. Detects co-occurrence of >= 2 distinct ultra-rare (`<= 20%` DF, len >= 7) query
+            //    tokens on the same non-table, non-fenced, non-metadata prose line (prevents two
+            //    unrelated rare words 100 lines apart from leaking while preserving stealth `P3`
+            //    even when an unmatched code identifier is present).
+            let mut in_decision = false;
+            let mut in_steelman = false;
+            let mut fence_state: Option<(u8, usize)> = None;
+            let mut ultra_rare_same_line_pair = false;
+            for line in hit.node.body.lines() {
+                let trimmed = line.trim();
+                let first_b = trimmed.as_bytes().first().copied();
+                if let Some((f_char, f_len)) = fence_state {
+                    if first_b == Some(f_char) {
+                        let run = trimmed.bytes().take_while(|&b| b == f_char).count();
+                        if run >= f_len && trimmed[run..].trim().is_empty() {
+                            fence_state = None;
+                        }
+                    }
+                } else if matches!(first_b, Some(b'`') | Some(b'~')) {
+                    let f_char = first_b.unwrap();
+                    let run = trimmed.bytes().take_while(|&b| b == f_char).count();
+                    if run >= 3 && (f_char == b'~' || !trimmed[run..].contains('`')) {
+                        fence_state = Some((f_char, run));
+                    }
+                }
+
+                let in_fence = fence_state.is_some();
+                if !in_fence && let Some(h2) = trimmed.strip_prefix("## ") {
+                    let h2_t = h2.trim();
+                    in_decision = h2_t.eq_ignore_ascii_case("decision");
+                    in_steelman = h2_t.eq_ignore_ascii_case("steelman coverage");
+                }
+                // Skip `## Steelman Coverage` checklist boilerplate tables so generic engineering
+                // words inside Steelman answers (`helper`, `function`, `headers`) never falsely
+                // inflate `disc_matches` (`Step 5` Round-2 B3-2a).
+                if in_steelman {
+                    continue;
+                }
+                let is_decision_h3 =
+                    !in_fence && in_decision && trimmed.starts_with("### ");
+                let check_same_line_ultra_rare = !ultra_rare_same_line_pair
+                    && ultra_rare_long_set.len() >= 2
+                    && !in_fence
+                    && !trimmed.starts_with('|')
+                    && !trimmed.starts_with("path_globs:")
+                    && !trimmed.starts_with("risk_tags:")
+                    && !trimmed.contains("Scope boundary:");
+                if check_same_line_ultra_rare {
+                    line_ultra_rare.clear();
+                }
+
+                for tok in line.split(|c: char| !c.is_alphanumeric() && c != '_') {
+                    if tok.chars().count() < 3 {
+                        continue;
+                    }
+                    lower_token_into(tok, &mut tok_buf);
+                    if let Some(&qt) = query_token_set.get(tok_buf.as_str()) {
+                        *body_matched.entry(qt).or_insert(0) += 1;
+                        if is_decision_h3 {
+                            h3_matched.insert(qt);
+                        }
+                        if check_same_line_ultra_rare && ultra_rare_long_set.contains(qt) {
+                            line_ultra_rare.insert(qt);
+                            if line_ultra_rare.len() >= 2 {
+                                ultra_rare_same_line_pair = true;
+                            }
+                        }
+                    }
+                }
+            }
 
             let mut disc_matches = 0usize;
             let mut disc_title_matches = 0usize;
+            let mut specific_title_disc_matches = 0usize;
+            let mut dominant_heading_disc_matches = 0usize;
             let mut long_title_disc_matches = 0usize;
             let mut code_matches = 0usize;
             for &qt in &discriminative {
-                let in_title = title_toks.contains(qt);
-                let in_body = body_toks.contains(qt);
-                if in_title || in_body {
+                let in_primary_title = title_matched.contains(qt);
+                let in_any_heading = in_primary_title || h3_matched.contains(qt);
+                let body_tf = body_matched.get(qt).copied().unwrap_or(0);
+                if in_any_heading || body_tf > 0 {
+                    let tok_df = df.get(qt).copied().unwrap_or(0);
+                    let tok_len = qt.chars().count();
+                    let is_code_tok = code_query_tokens.contains(qt);
+                    let is_acronym_tok = acronym_query_tokens.contains(qt);
+                    let is_specific = tok_len >= 5 || is_code_tok || is_acronym_tok;
                     disc_matches += 1;
-                    if in_title {
+                    if in_primary_title {
                         disc_title_matches += 1;
+                        if is_specific {
+                            specific_title_disc_matches += 1;
+                        }
+                        if tok_len >= 7 && tok_df * 4 <= total_docs {
+                            long_title_disc_matches += 1;
+                        }
                     }
-                    if in_title
-                        && qt.chars().count() >= 7
-                        && df.get(qt).copied().unwrap_or(0) * 4 <= total_docs
-                    {
-                        long_title_disc_matches += 1;
+                    // `### ` Decision sub-headings (`h3_matched`) count ONLY when the matched
+                    // heading word is a dominant subject of the ADR (`body_tf >= 10`, e.g. `unsafe`
+                    // in `ADR-0006`), preventing passing sub-heading words (`parsing` in `ADR-0016`)
+                    // from relaxing `long_prose_query` on unrelated dev prompts (`B3-2b`).
+                    if in_any_heading && is_specific && body_tf >= 10 {
+                        dominant_heading_disc_matches += 1;
                     }
-                    if code_query_tokens.contains(qt) {
+                    if is_code_tok {
                         code_matches += 1;
                     }
                 }
             }
 
-            // Neural secondary cosine floor on FTS-only hits (`DF-Q11`): rejects unrelated prose
-            // prompts that accidentally collide on 2 generic verbs while keeping code/UID hits intact.
+            // Neural secondary cosine floor on FTS-only hits (`DF-Q11`, `Step 5`): rejects unrelated
+            // dev/prose prompts while keeping directly code-shaped and UID hits intact.
             if is_neural_e5
                 && code_matches == 0
                 && !vec_uid_set.contains(hit.node.uid.as_str())
@@ -255,12 +453,28 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
                 return false;
             }
 
-            let homogeneous_majority_match = if total_len4_query >= 2 {
+            // Only invoke the homogeneous-corpus fallback when `discriminative` is genuinely empty
+            // AND the query carries a long (>= 7 char) or directly code-shaped term matching the
+            // title+body — preventing short ubiquitous dev prompts (`"read this local file"`,
+            // `"write safe rust code"`) from leaking on real heterogeneous ADR workspaces (`Step 5` B3-3).
+            let homogeneous_majority_match = if discriminative.is_empty() && total_len4_query >= 2 {
                 let len4_matches = len4_query_tokens
                     .iter()
-                    .filter(|&&qt| title_toks.contains(qt) || body_toks.contains(qt))
+                    .filter(|&&qt| title_matched.contains(qt) || body_matched.contains_key(qt))
                     .count();
-                len4_matches >= 2 && len4_matches * 2 >= total_len4_query
+                let len4_title_matches = len4_query_tokens
+                    .iter()
+                    .filter(|&&qt| title_matched.contains(qt))
+                    .count();
+                let has_long_or_code_match = len4_query_tokens.iter().any(|&qt| {
+                    (qt.chars().count() >= 7 || code_query_tokens.contains(qt))
+                        && (title_matched.contains(qt) || body_matched.contains_key(qt))
+                });
+                len4_matches >= 2
+                    && len4_matches * 2 >= total_len4_query
+                    && has_long_or_code_match
+                    && (len4_title_matches >= 2
+                        || (len4_title_matches >= 1 && len4_matches == total_len4_query))
             } else {
                 false
             };
@@ -270,16 +484,21 @@ pub(super) fn filter_fts_hits_by_corpus_idf_and_semantics(
             if query_tokens.len() == 2 {
                 disc_matches >= 2 || disc_title_matches >= 1 || code_matches >= 1
             } else if long_prose_query {
-                // `DF-Q11`: long meta/planning prompts without code tokens require >= 3 rare
-                // discriminative matches OR title+body agreement (prevents 2 stray verbs like
-                // `verify` + `update` from leaking 4 unrelated ADRs).
-                if code_query_tokens.is_empty() {
-                    disc_matches >= 3
-                        || (disc_title_matches >= 1 && disc_matches >= 2)
-                        || long_title_disc_matches >= 1
-                } else {
-                    disc_matches >= 2 || long_title_disc_matches >= 1 || code_matches >= 1
-                }
+                // `DF-Q11` + `Step 5` Round 2: require either:
+                // - a matched discriminative directly code-shaped token, OR
+                // - `>= 3` rare discriminative matches, OR
+                // - a specific rare title/`###` heading token (`len >= 5`, code, or ALL-CAPS acronym
+                //   such as `FFI`/`SCIP`/`JWT`) paired with a 2nd rare match, OR
+                // - a dominant heading subject (`tf >= 10` in the ADR, e.g. `unsafe` in `ADR-0006`), OR
+                // - a long rare title/heading token (`len >= 7`, `df <= 25%`), OR
+                // - `>= 2` ultra-rare (`<= 20%` DF, `len >= 7`) domain tokens co-occurring on the
+                //   exact same non-table prose line (e.g. stealth `P3` `Turkish` + `English`).
+                code_matches >= 1
+                    || disc_matches >= 3
+                    || (specific_title_disc_matches >= 1 && disc_matches >= 2)
+                    || dominant_heading_disc_matches >= 1
+                    || long_title_disc_matches >= 1
+                    || ultra_rare_same_line_pair
             } else {
                 disc_matches >= 1
             }
@@ -363,6 +582,7 @@ mod tests {
             &emb,
             &qv,
             rows.clone(),
+            None,
         );
         let uids: Vec<&str> = filtered.iter().map(|r| r.uid.as_str()).collect();
         assert_eq!(uids, vec!["DEC-MEMCACHED-01"]);
@@ -373,6 +593,7 @@ mod tests {
             &emb,
             &qv,
             rows.clone(),
+            None,
         );
         assert!(uid_cited.iter().any(|r| r.uid == "DEC-49AF277CBD37"));
 
@@ -382,7 +603,134 @@ mod tests {
             &emb,
             &qv,
             rows,
+            None,
         );
         assert!(code_title.iter().any(|r| r.uid == "DEC-49AF277CBD37"));
+    }
+
+    #[test]
+    fn step2_revoked_embedding_cache_eliminates_repeat_embeds_and_isolates_tenant_model_and_body_mutations()
+    {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        struct CountingNeuralEmbedder {
+            model: &'static str,
+            passage_calls: AtomicUsize,
+        }
+        impl Embedder for CountingNeuralEmbedder {
+            fn model_id(&self) -> &str {
+                self.model
+            }
+            fn is_neural_e5(&self) -> bool {
+                true
+            }
+            fn embed_query(&self, _query: &str) -> Vec<f32> {
+                vec![1.0, 0.0, 0.0, 0.0]
+            }
+            fn embed_passage(&self, title: &str, body: &str) -> Vec<f32> {
+                self.passage_calls.fetch_add(1, Ordering::Relaxed);
+                if title.contains("Memcached") || body.contains("mutated-match") {
+                    vec![0.95, 0.31225, 0.0, 0.0]
+                } else {
+                    vec![0.50, 0.866025, 0.0, 0.0]
+                }
+            }
+        }
+
+        let cache = super::super::QueryLruCache::new(32);
+        let emb_v1 = CountingNeuralEmbedder {
+            model: "e5-v1",
+            passage_calls: AtomicUsize::new(0),
+        };
+        let qv = emb_v1.embed_query("q");
+        let r1 = mk_revoked("DEC-REV-1", "Umbrella Policy", "First body");
+        let r2 = mk_revoked("DEC-REV-2", "Legacy Memcached Ring", "Second body");
+
+        // 1. Cold pass embeds both revoked rows (2 calls).
+        let out1 = filter_revoked_rows_by_semantics(
+            "first unrelated prompt",
+            &emb_v1,
+            &qv,
+            vec![r1.clone(), r2.clone()],
+            Some(&cache),
+        );
+        assert_eq!(out1.len(), 1);
+        assert_eq!(emb_v1.passage_calls.load(Ordering::Relaxed), 2);
+
+        // 2. Different query with same revoked rows hits cache (0 new passage embeds!).
+        let out2 = filter_revoked_rows_by_semantics(
+            "second completely different prompt",
+            &emb_v1,
+            &qv,
+            vec![r1.clone(), r2.clone()],
+            Some(&cache),
+        );
+        assert_eq!(out2.len(), 1);
+        assert_eq!(emb_v1.passage_calls.load(Ordering::Relaxed), 2);
+
+        // 3. Raw SQL body mutation with unchanged rev_seq/wal_seq invalidates via content_hash!
+        let mut r1_mut = r1.clone();
+        r1_mut.body = "mutated-match body".to_string();
+        let out3 = filter_revoked_rows_by_semantics(
+            "third prompt",
+            &emb_v1,
+            &qv,
+            vec![r1_mut],
+            Some(&cache),
+        );
+        assert_eq!(out3.len(), 1, "mutated body must re-embed and match");
+        assert_eq!(emb_v1.passage_calls.load(Ordering::Relaxed), 3);
+
+        // 4. Different namespace isolates cache entries cleanly.
+        let mut r1_other_ns = r1.clone();
+        r1_other_ns.namespace = "ws:other".to_string();
+        let _ = filter_revoked_rows_by_semantics(
+            "fourth prompt",
+            &emb_v1,
+            &qv,
+            vec![r1_other_ns],
+            Some(&cache),
+        );
+        assert_eq!(emb_v1.passage_calls.load(Ordering::Relaxed), 4);
+
+        // 5. Different model_id isolates cache entries cleanly.
+        let emb_v2 = CountingNeuralEmbedder {
+            model: "e5-v2",
+            passage_calls: AtomicUsize::new(0),
+        };
+        let _ = filter_revoked_rows_by_semantics(
+            "fifth prompt",
+            &emb_v2,
+            &qv,
+            vec![r1.clone()],
+            Some(&cache),
+        );
+        assert_eq!(emb_v2.passage_calls.load(Ordering::Relaxed), 1);
+
+        // 6. Length-prefixed content hash distinguishes NUL-shifted title/body splits.
+        let mut r_nul_a = r1.clone();
+        r_nul_a.title = "a\0b".to_string();
+        r_nul_a.body = "c".to_string();
+        let mut r_nul_b = r1;
+        r_nul_b.title = "a".to_string();
+        r_nul_b.body = "b\0c".to_string();
+        let _ = filter_revoked_rows_by_semantics(
+            "nul split a",
+            &emb_v2,
+            &qv,
+            vec![r_nul_a, r_nul_b],
+            Some(&cache),
+        );
+        assert_eq!(
+            emb_v2.passage_calls.load(Ordering::Relaxed),
+            3,
+            "length-prefixed content hash must not collide on embedded NUL boundaries"
+        );
+
+        // 7. Greek Final_Sigma (`Σ -> ς`) lowercasing parity with `str::to_lowercase()`.
+        let mut buf = String::new();
+        lower_token_into("ΛΟΓΟΣ", &mut buf);
+        assert_eq!(buf, "ΛΟΓΟΣ".to_lowercase());
+        assert_eq!(buf, "λογος");
     }
 }

@@ -90,8 +90,8 @@ pub fn compute_scoped_session_key(
 fn hash_u64_nonzero(parts: &[&[u8]]) -> u64 {
     let mut h = blake3::Hasher::new();
     for p in parts {
+        h.update(&(p.len() as u64).to_le_bytes());
         h.update(p);
-        h.update(b"\0");
     }
     let mut le = [0u8; 8];
     le.copy_from_slice(&h.finalize().as_bytes()[..8]);
@@ -101,6 +101,31 @@ fn hash_u64_nonzero(parts: &[&[u8]]) -> u64 {
 fn fallback_node_version_tag(n: &RecallNodeItem) -> u64 {
     hash_u64_nonzero(&[n.uid.as_bytes(), n.title.as_bytes(), n.body.as_bytes(), n.epistemic_status.as_bytes()])
 }
+
+/// Compute `(wal_seq_or_0, body_tag)` for an active node in `SessionDedupCache`:
+/// `body_tag` hashes `(wal_seq, uid, title, body, epistemic_status)` via length-prefixed BLAKE3.
+/// When a prior turn delivered the complete ADR (`is_full == true`, i.e., `wal_seq > 0` and zero
+/// Stage-1 + Stage-2 omitted clauses), subsequent turns deduplicate on `wal_seq` alone; when a
+/// prior turn delivered a partial slice (`is_full == false`, whether omitted in Stage 1 or Stage 2),
+/// identical slices deduplicate while newly pierced or re-ordered slices emit cleanly (`R2-1`).
+fn active_node_dedup_key(n: &RecallNodeItem, node_wal_seqs: &HashMap<String, u64>) -> (u64, u64) {
+    let wal_seq = node_wal_seqs.get(&n.uid).copied().unwrap_or(0);
+    if wal_seq > 0 {
+        let w_bytes = wal_seq.to_le_bytes();
+        let tag = hash_u64_nonzero(&[
+            &w_bytes,
+            n.uid.as_bytes(),
+            n.title.as_bytes(),
+            n.body.as_bytes(),
+            n.epistemic_status.as_bytes(),
+        ]);
+        (wal_seq, tag)
+    } else {
+        (0, fallback_node_version_tag(n))
+    }
+}
+
+const MAX_SEEN_PARTIAL_SLICES_PER_NODE: usize = 4;
 
 fn fallback_revoked_version_tag(r: &RevokedDecisionItem) -> u64 {
     hash_u64_nonzero(&[r.uid.as_bytes(), r.title.as_bytes(), r.body.as_bytes(), r.sensitivity.as_bytes()])
@@ -135,7 +160,11 @@ fn insert_bounded<K: Eq + Hash, V>(map: &mut HashMap<K, V>, key: K, val: V) {
 
 #[derive(Debug, Default)]
 struct SessionEntry {
-    sent_nodes: HashMap<String, u64>,
+    /// Maps `uid -> (wal_seq_or_0, is_full_delivery, seen_body_tags)`.
+    /// True full deliveries (`wal_seq > 0` and zero Stage-1 + Stage-2 omitted clauses) set
+    /// `is_full_delivery = true`; partial deliveries retain up to 4 seen slice digests for the
+    /// current `wal_seq` so newly pierced omitted clauses are never suppressed (`R2-1`).
+    sent_nodes: HashMap<String, (u64, bool, Vec<u64>)>,
     sent_revoked: HashMap<String, u64>,
     sent_symbols: HashMap<(String, String), u64>,
     sent_grants: HashMap<String, (u64, ActiveGrantItem)>,
@@ -212,9 +241,15 @@ impl SessionDedupCache {
         let mut kept_nodes = Vec::with_capacity(envelope.active_nodes.len());
         let mut surviving_uids = HashSet::with_capacity(envelope.active_nodes.len());
         for node in envelope.active_nodes {
-            let ver = node_wal_seqs.get(&node.uid).copied().filter(|&w| w > 0)
-                .unwrap_or_else(|| fallback_node_version_tag(&node));
-            if entry.sent_nodes.get(&node.uid) == Some(&ver) {
+            let (wal_seq, body_tag) = active_node_dedup_key(&node, node_wal_seqs);
+            let already_seen =
+                entry
+                    .sent_nodes
+                    .get(&node.uid)
+                    .is_some_and(|(seen_wal, is_full, tags)| {
+                        *seen_wal == wal_seq && (*is_full || tags.contains(&body_tag))
+                    });
+            if already_seen {
                 saved_tokens = saved_tokens.saturating_add((estimate_bpe_tokens(&node.title) + estimate_bpe_tokens(&node.body)) as u64);
             } else {
                 surviving_uids.insert(node.uid.clone());
@@ -329,9 +364,34 @@ impl SessionDedupCache {
 
         for node in &candidate_envelope.active_nodes {
             if active_set.contains(node.uid.as_str()) {
-                let ver = node_wal_seqs.get(&node.uid).copied().filter(|&w| w > 0)
-                    .unwrap_or_else(|| fallback_node_version_tag(node));
-                insert_bounded(&mut entry.sent_nodes, node.uid.clone(), ver);
+                let (wal_seq, body_tag) = active_node_dedup_key(node, node_wal_seqs);
+                let is_partial = node.omitted_clauses > 0
+                    || report.rendered_partial_active_uids.contains(node.uid.as_str());
+                let is_full = wal_seq > 0 && !is_partial;
+                if !entry.sent_nodes.contains_key(&node.uid)
+                    && entry.sent_nodes.len() >= MAX_TRACKED_ITEMS_PER_SESSION
+                {
+                    entry.sent_nodes.clear();
+                }
+                let slot = entry
+                    .sent_nodes
+                    .entry(node.uid.clone())
+                    .or_insert_with(|| (wal_seq, false, Vec::new()));
+                if slot.0 != wal_seq {
+                    slot.0 = wal_seq;
+                    slot.1 = is_full;
+                    slot.2.clear();
+                    slot.2.push(body_tag);
+                } else if is_full {
+                    slot.1 = true;
+                    slot.2.clear();
+                    slot.2.push(body_tag);
+                } else if !slot.1 && !slot.2.contains(&body_tag) {
+                    if slot.2.len() >= MAX_SEEN_PARTIAL_SLICES_PER_NODE {
+                        slot.2.remove(0);
+                    }
+                    slot.2.push(body_tag);
+                }
             }
         }
         for rev in &candidate_envelope.revoked_decisions {
@@ -375,6 +435,13 @@ impl SessionDedupCache {
                 rendered_symbols: filtered.code_symbols.iter().map(|s| (s.file_path.clone(), s.symbol.clone())).collect(),
                 rendered_grant_ids: filtered.active_grants.iter().map(|g| g.grant_id.clone()).collect(),
                 active_truncated_count: 0,
+                active_omitted_clauses_total: 0,
+                rendered_partial_active_uids: filtered
+                    .active_nodes
+                    .iter()
+                    .filter(|n| n.omitted_clauses > 0)
+                    .map(|n| n.uid.clone())
+                    .collect(),
             };
             self.record_rendered_scoped(session_id_opt, &filtered, &synthetic, node_wal_seqs);
         }
@@ -393,6 +460,7 @@ mod tests {
                 uid: "DEC-1".into(), node_type: "DECISION".into(), title: "Title DEC-1".into(),
                 body: "Enforce parameterized SQL queries.".into(), epistemic_status: "HUMAN_VERIFIED".into(),
                 reversibility: "one_way_door".into(), sensitivity: "shareable".into(),
+                omitted_clauses: 0,
             }],
             revoked_decisions: vec![RevokedDecisionItem {
                 uid: "REV-1".into(), title: "Legacy raw SQL".into(),
@@ -547,5 +615,91 @@ mod tests {
         assert_eq!(t5.active_grants.len(), 1);
         assert_eq!(t5.active_grants[0].grant_id, "GRT-DEDUP-02");
         assert_eq!(t5.active_grants[0].status, "active");
+    }
+
+    #[test]
+    fn step3_b4_partial_distilled_node_emits_newly_pierced_clauses_on_turn2_while_deduping_repeats() {
+        let cache = SessionDedupCache::with_boot_secret([0x66u8; 32]);
+        let seqs = HashMap::from([("ADR-0006".to_string(), 42u64)]);
+        let mk_slice = |body: &str, omitted: usize| RecallEnvelopeData {
+            active_nodes: vec![RecallNodeItem {
+                uid: "ADR-0006".into(),
+                node_type: "DECISION".into(),
+                title: "Runtime & FFI Isolation".into(),
+                body: body.into(),
+                epistemic_status: "HUMAN_VERIFIED".into(),
+                reversibility: "one_way_door".into(),
+                sensitivity: "public".into(),
+                omitted_clauses: omitted,
+            }],
+            ..RecallEnvelopeData::default()
+        };
+
+        let slice1 = mk_slice("- Shared Pure-Rust SpFairseqTokenizer loads SentencePiece.", 12);
+        let slice2 = mk_slice("- Mechanical #![forbid(unsafe_code)] across cortex-core.", 12);
+
+        // Turn 1: §1 emitted.
+        let (t1, _, _) = cache.filter_and_record_envelope(Some("sess-b4"), slice1.clone(), &seqs);
+        assert_eq!(t1.active_nodes.len(), 1);
+
+        // Turn 2: identical §1 repeat is cleanly deduplicated.
+        let (t2, _, saved2) = cache.filter_and_record_envelope(Some("sess-b4"), slice1.clone(), &seqs);
+        assert!(t2.active_nodes.is_empty(), "identical partial slice must still deduplicate");
+        assert!(saved2 > 0);
+
+        // Turn 3: new query pierces previously omitted §3 clauses on the SAME wal_seq -> MUST emit!
+        let (t3, _, _) = cache.filter_and_record_envelope(Some("sess-b4"), slice2.clone(), &seqs);
+        assert_eq!(
+            t3.active_nodes.len(),
+            1,
+            "newly pierced omitted clauses must NOT be suppressed by Turn 1 wal_seq"
+        );
+        assert!(t3.active_nodes[0].body.contains("#![forbid(unsafe_code)]"));
+
+        // Turn 4: returning to §1 does not ping-pong because both slices are remembered (cap=4).
+        let (t4, _, _) = cache.filter_and_record_envelope(Some("sess-b4"), slice1, &seqs);
+        assert!(t4.active_nodes.is_empty(), "remembered §1 slice must not ping-pong");
+
+        // Turn 5: WAL seq advances (ADR updated) -> re-emits even for previously seen text.
+        let seqs_v2 = HashMap::from([("ADR-0006".to_string(), 43u64)]);
+        let (t5, _, _) = cache.filter_and_record_envelope(Some("sess-b4"), slice2, &seqs_v2);
+        assert_eq!(t5.active_nodes.len(), 1);
+
+        // R2-1: Stage-1 omitted_clauses == 0, but Stage-2 XML budget omits clauses (`rendered_partial_active_uids`):
+        // Turn 2 with re-ordered clauses on the SAME wal_seq MUST emit instead of being suppressed!
+        let medium_body_turn1 = "\
+- Clause 1: Enforce deterministic SHA-256 verification across every model artifact before tensor initialization.\n\
+- Clause 2: Bind backend-qualified model_id tags so distinct runtime snapshots never cross-pollinate.\n\
+- Clause 3: Isolate all forty POSIX FFI unsafe blocks strictly inside audited crates/cortex-sys wrappers.\n\
+- Clause 4: Enforce mechanical #![forbid(unsafe_code)] across cortex-core, cortex-admin, and cortex-cli.\n";
+        let medium_body_turn2 = "\
+- Clause 4: Enforce mechanical #![forbid(unsafe_code)] across cortex-core, cortex-admin, and cortex-cli.\n\
+- Clause 3: Isolate all forty POSIX FFI unsafe blocks strictly inside audited crates/cortex-sys wrappers.\n\
+- Clause 1: Enforce deterministic SHA-256 verification across every model artifact before tensor initialization.\n\
+- Clause 2: Bind backend-qualified model_id tags so distinct runtime snapshots never cross-pollinate.\n";
+        let env_r2_t1 = mk_slice(medium_body_turn1, 0);
+        let env_r2_t2 = mk_slice(medium_body_turn2, 0);
+        let (f1, n_r2, _) = cache.filter_envelope_scoped(Some("sess-r2-stage2"), env_r2_t1, &seqs);
+        let rep1 = crate::xml_envelope::render_cortex_context_xml_with_report_for_query(
+            n_r2.as_deref().unwrap(),
+            &f1,
+            160,
+            Some("SHA-256 model"),
+        )
+        .unwrap();
+        assert!(
+            rep1.rendered_partial_active_uids.contains("ADR-0006"),
+            "Stage-2 tight budget must record ADR-0006 as partially delivered: {:?}",
+            rep1
+        );
+        cache.record_rendered_scoped(Some("sess-r2-stage2"), &f1, &rep1, &seqs);
+
+        let (f2, _, _) = cache.filter_envelope_scoped(Some("sess-r2-stage2"), env_r2_t2, &seqs);
+        assert_eq!(
+            f2.active_nodes.len(),
+            1,
+            "R2-1: Stage-2-only partial delivery must NOT suppress Turn 2's re-ordered clauses"
+        );
+        assert!(f2.active_nodes[0].body.starts_with("- Clause 4:"));
     }
 }

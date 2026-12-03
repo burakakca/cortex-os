@@ -7,7 +7,7 @@ use crate::harnesses::guard_core::resolve_effective_cortex_home_with_override;
 use crate::harnesses::path_policy::PathContext;
 use crate::harnesses::stop_policy::{
     is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_with_policy,
-    load_stop_policy_for_baseline,
+    load_stop_policy_for_baseline, run_git_ls_files_ignored_for_stop,
 };
 use crate::ipc::current_euid;
 use cortex_core::RepoPathPolicy;
@@ -18,7 +18,6 @@ use std::fs::{self, DirBuilder, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// Maximum concise diagnostic items appended to a `Stop` / `AfterAgent` continuation reason.
 pub const MAX_STOP_DIAGNOSTIC_ITEMS: usize = 5;
@@ -377,27 +376,15 @@ fn record_stop_ignored_baseline_if_absent_inner(
         return;
     }
 
-    let Ok(ignored_out) = Command::new("git")
-        .current_dir(workspace_root)
-        .args([
-            "-c",
-            "core.quotePath=false",
-            "ls-files",
-            "-z",
-            "--others",
-            "--ignored",
-            "--exclude-standard",
-        ])
-        .output()
-    else {
+    let Some(policy) = load_stop_policy_for_baseline(workspace_root) else {
+        return;
+    };
+    let Ok(ignored_out) = run_git_ls_files_ignored_for_stop(workspace_root, &policy) else {
         return;
     };
     if !ignored_out.status.success() {
         return;
     }
-    let Some(policy) = load_stop_policy_for_baseline(workspace_root) else {
-        return;
-    };
     let path_ctx = PathContext::new_with_policy(workspace_root, home_dir_opt, policy);
 
     let mut files = BTreeMap::new();

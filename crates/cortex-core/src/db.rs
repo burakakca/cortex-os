@@ -6,6 +6,7 @@
 pub mod code_migrations;
 pub mod code_search;
 pub(crate) mod code_search_paths;
+pub(crate) mod code_search_store;
 pub mod edges_ops;
 pub mod events_store;
 pub mod maintenance;
@@ -21,8 +22,8 @@ pub use code_migrations::migrate_code_db_namespace_isolation;
 pub use code_search::{
     CodeContextSymbolHit, CodeDbCacheStamp, SCIP_SYMBOLS_FTS_DDL, bump_code_db_write_epoch,
     ensure_scip_symbols_fts, lookup_scip_symbol_exact_or_query, query_code_db_cache_stamp,
-    search_code_symbols, upsert_scip_relationship, upsert_scip_relationship_for_namespace,
-    upsert_scip_symbol, upsert_scip_symbol_for_namespace,
+    query_code_db_cache_stamp_for_pool, search_code_symbols, upsert_scip_relationship,
+    upsert_scip_relationship_for_namespace, upsert_scip_symbol, upsert_scip_symbol_for_namespace,
 };
 pub use edges_ops::{
     clear_pending_compaction_ops, enqueue_outbox_with_inherited_sensitivity, get_edge_by_id,
@@ -86,6 +87,11 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 static MEM_DB_COUNTER: AtomicU64 = AtomicU64::new(1);
+static POOL_CONN_ID_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn next_pool_conn_id() -> u64 {
+    POOL_CONN_ID_COUNTER.fetch_add(1, Ordering::Relaxed)
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConnectionPragmaState {
@@ -131,7 +137,7 @@ enum DbTarget {
 }
 
 struct PoolInner {
-    idle: Vec<Connection>,
+    idle: Vec<(u64, Connection)>,
     total_created: usize,
     max_size: usize,
 }
@@ -173,8 +179,22 @@ impl Drop for PoolSlotGuard {
 }
 
 pub struct PooledConnection {
+    conn_id: u64,
+    is_in_memory: bool,
     conn: Option<Connection>,
     state: Arc<(Mutex<PoolInner>, Condvar)>,
+}
+
+impl PooledConnection {
+    #[inline]
+    pub fn conn_id(&self) -> u64 {
+        self.conn_id
+    }
+
+    #[inline]
+    pub fn is_in_memory(&self) -> bool {
+        self.is_in_memory
+    }
 }
 
 impl Deref for PooledConnection {
@@ -196,7 +216,7 @@ impl Drop for PooledConnection {
         if let Some(conn) = self.conn.take() {
             let (lock, cvar) = &*self.state;
             if let Ok(mut guard) = lock.lock() {
-                guard.idle.push(conn);
+                guard.idle.push((self.conn_id, conn));
                 cvar.notify_one();
             }
         }
@@ -344,7 +364,7 @@ impl SqlitePool {
             target,
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![init_conn],
+                    idle: vec![(next_pool_conn_id(), init_conn)],
                     total_created: 1,
                     max_size,
                 }),
@@ -366,7 +386,7 @@ impl SqlitePool {
             target,
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![init_conn],
+                    idle: vec![(next_pool_conn_id(), init_conn)],
                     total_created: 1,
                     max_size,
                 }),
@@ -416,7 +436,7 @@ impl SqlitePool {
             target,
             state: Arc::new((
                 Mutex::new(PoolInner {
-                    idle: vec![init_conn],
+                    idle: vec![(next_pool_conn_id(), init_conn)],
                     total_created: 1,
                     max_size,
                 }),
@@ -453,10 +473,11 @@ impl SqlitePool {
     /// Wraps slot reservation in an RAII [`PoolSlotGuard`] so init-hook or open errors never leak
     /// pool permits (`M14`).
     pub fn acquire(&self) -> rusqlite::Result<PooledConnection> {
+        let is_in_memory = matches!(self.target, DbTarget::SharedMemoryUri(_));
         let (lock, cvar) = &*self.state;
         let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         loop {
-            if let Some(conn) = guard.idle.pop() {
+            if let Some((conn_id, conn)) = guard.idle.pop() {
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
                 match &self.target {
@@ -469,6 +490,8 @@ impl SqlitePool {
                 }
                 slot_guard.disarm();
                 return Ok(PooledConnection {
+                    conn_id,
+                    is_in_memory,
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
                 });
@@ -478,8 +501,11 @@ impl SqlitePool {
                 let mut slot_guard = PoolSlotGuard::new(Arc::clone(&self.state));
                 drop(guard);
                 let conn = Self::open_raw_connection(&self.target)?;
+                let conn_id = next_pool_conn_id();
                 slot_guard.disarm();
                 return Ok(PooledConnection {
+                    conn_id,
+                    is_in_memory,
                     conn: Some(conn),
                     state: Arc::clone(&self.state),
                 });

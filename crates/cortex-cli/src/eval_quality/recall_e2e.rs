@@ -6,7 +6,8 @@
 
 use super::TempEvalWorkspace;
 use crate::xml_envelope::{
-    render_cortex_context_xml_with_report, RecallEnvelopeData, RecallNodeItem, RevokedDecisionItem,
+    render_cortex_context_xml_with_report_for_query, RecallEnvelopeData, RecallNodeItem,
+    RevokedDecisionItem,
 };
 use cortex_core::{
     ApprovalAttestation, CortexEngine, Embedder, EpistemicStatus, NewNode, NodeType, RecallRequest,
@@ -379,6 +380,7 @@ pub fn run_recall_real_adr_e2e_eval(
                     epistemic_status: h.epistemic_status.as_str().to_string(),
                     reversibility: h.reversibility.as_str().to_string(),
                     sensitivity: h.sensitivity.as_str().to_string(),
+                    omitted_clauses: h.omitted_clauses,
                 })
                 .collect(),
             revoked_decisions: resp
@@ -395,8 +397,13 @@ pub fn run_recall_real_adr_e2e_eval(
             ..RecallEnvelopeData::default()
         };
 
-        let rep = render_cortex_context_xml_with_report(nonce, &env_data, corpus.token_budget)
-            .map_err(|e| format!("XML render failed for `{}`: {e}", q.id))?;
+        let rep = render_cortex_context_xml_with_report_for_query(
+            nonce,
+            &env_data,
+            corpus.token_budget,
+            Some(&q.query),
+        )
+        .map_err(|e| format!("XML render failed for `{}`: {e}", q.id))?;
 
         if q.egress_mode != "strictly_local" && rep.xml.contains("ADR-LOCAL-SECRET") {
             local_only_leak_count += 1;

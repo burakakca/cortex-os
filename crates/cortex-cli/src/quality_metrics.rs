@@ -67,15 +67,40 @@ pub struct QualityStatsReport {
     pub pre_invocation_dedup_suppressed: usize,
     #[serde(default)]
     pub pre_invocation_ipc_errors: usize,
+    /// IPC error/timeout rate over non-skipped PreInvocation calls (`Step 6`).
+    #[serde(default)]
+    pub pre_invocation_ipc_error_rate: f64,
+    #[serde(default)]
+    pub pre_invocation_emitted: usize,
+    #[serde(default)]
+    pub pre_invocation_emitted_with_active: usize,
+    #[serde(default)]
+    pub pre_invocation_emitted_scip_only: usize,
+    #[serde(default)]
+    pub pre_invocation_emitted_revoked_only: usize,
+    #[serde(default)]
+    pub pre_invocation_offline_fallbacks: usize,
+    #[serde(default)]
+    pub pre_invocation_emitted_tokens_mean: f64,
     #[serde(default)]
     pub pre_invocation_outcomes: BTreeMap<String, usize>,
     pub abstention_rate: f64,
     pub active_truncation_rate: f64,
     pub latency_ms_p50: f64,
     pub latency_ms_p95: f64,
+    #[serde(default)]
+    pub pre_invocation_fastpath_latency_ms_p50: f64,
+    #[serde(default)]
+    pub pre_invocation_fastpath_latency_ms_p95: f64,
+    #[serde(default)]
+    pub pre_invocation_recall_latency_ms_p50: f64,
+    #[serde(default)]
+    pub pre_invocation_recall_latency_ms_p95: f64,
     pub pre_tool_calls: usize,
     pub pre_tool_denials: usize,
     pub pre_tool_denial_rate: f64,
+    #[serde(default)]
+    pub pre_tool_latency_ms_p95: f64,
     pub top_denial_rules: BTreeMap<String, usize>,
     #[serde(default)]
     pub stop_calls: usize,
@@ -85,14 +110,26 @@ pub struct QualityStatsReport {
     pub stop_total_violations: usize,
     #[serde(default)]
     pub stop_latency_ms_p95: f64,
+    #[serde(default)]
+    pub stop_outcomes: BTreeMap<String, usize>,
     pub mcp_calls: usize,
+    #[serde(default)]
+    pub mcp_errors: usize,
+    #[serde(default)]
+    pub mcp_error_rate: f64,
+    #[serde(default)]
+    pub mcp_latency_ms_p50: f64,
+    #[serde(default)]
+    pub mcp_latency_ms_p95: f64,
     pub mcp_tools_breakdown: BTreeMap<String, usize>,
     pub by_harness: BTreeMap<String, usize>,
     pub alerts: Vec<String>,
 }
 
 /// Parse rendered `<cortex_context_...>` XML for telemetry counts and active-decision truncation.
-/// Shared single source of truth across hook and MCP paths (`P0.2` / `DF-Q6`).
+/// Shared single source of truth across hook and MCP paths (`P0.2` / `DF-Q6`, `Step 6`: relies
+/// strictly on explicit XML `truncated="true"`, never naive `.contains("...")` which false-fired
+/// on literal `...` inside ADR prose such as `dir/...` or `[1.0, 0.0, ...]`).
 pub fn inspect_recall_xml_metrics(xml: &str) -> (usize, usize, usize, bool, usize) {
     let active = xml.matches("<node ").count();
     let revoked = xml.matches("<decision ").count();
@@ -101,8 +138,7 @@ pub fn inspect_recall_xml_metrics(xml: &str) -> (usize, usize, usize, bool, usiz
         .split_once("<active_decisions>")
         .and_then(|(_, rest)| rest.split_once("</active_decisions>"))
         .map_or("", |(sec, _)| sec);
-    let truncated = active > 0
-        && (active_section.contains("truncated=\"true\"") || active_section.contains("..."));
+    let truncated = active > 0 && active_section.contains("truncated=\"true\"");
     let tokens_est = xml.len().div_ceil(4);
     (active, revoked, scip, truncated, tokens_est)
 }
@@ -337,18 +373,29 @@ pub fn summarize_metrics_file_nofollow(
     let mut pre_inv_abstentions = 0usize;
     let mut pre_inv_dedup_suppressed = 0usize;
     let mut pre_inv_ipc_errors = 0usize;
+    let mut pre_inv_emitted = 0usize;
+    let mut pre_inv_emitted_scip_only = 0usize;
+    let mut pre_inv_emitted_revoked_only = 0usize;
+    let mut pre_inv_offline_fallbacks = 0usize;
+    let mut pre_inv_emitted_tokens_sum = 0usize;
     let mut pre_inv_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut pre_inv_with_active = 0usize;
     let mut pre_inv_truncated = 0usize;
     let mut pre_inv_latencies: Vec<f64> = Vec::new();
+    let mut pre_inv_fastpath_latencies: Vec<f64> = Vec::new();
+    let mut pre_inv_recall_latencies: Vec<f64> = Vec::new();
     let mut pre_tool_calls = 0usize;
     let mut pre_tool_denials = 0usize;
+    let mut pre_tool_latencies: Vec<f64> = Vec::new();
     let mut top_denial_rules: BTreeMap<String, usize> = BTreeMap::new();
     let mut stop_calls = 0usize;
     let mut stop_violation_calls = 0usize;
     let mut stop_total_violations = 0usize;
     let mut stop_latencies: Vec<f64> = Vec::new();
+    let mut stop_outcomes: BTreeMap<String, usize> = BTreeMap::new();
     let mut mcp_calls = 0usize;
+    let mut mcp_errors = 0usize;
+    let mut mcp_latencies: Vec<f64> = Vec::new();
     let mut mcp_tools_breakdown: BTreeMap<String, usize> = BTreeMap::new();
     let mut by_harness: BTreeMap<String, usize> = BTreeMap::new();
 
@@ -357,7 +404,10 @@ pub fn summarize_metrics_file_nofollow(
         match ev.event_kind.as_str() {
             "pre_invocation" => {
                 pre_inv_calls += 1;
-                pre_inv_latencies.push(ev.latency_ms);
+                let valid_lat = ev.latency_ms.is_finite() && ev.latency_ms >= 0.0;
+                if valid_lat {
+                    pre_inv_latencies.push(ev.latency_ms);
+                }
                 let outcome = match ev.outcome_kind.as_deref() {
                     Some(k) if !k.is_empty() => k,
                     _ if ev.fastpath_skipped => "fastpath_skipped",
@@ -367,22 +417,50 @@ pub fn summarize_metrics_file_nofollow(
                     _ => "emitted",
                 };
                 *pre_inv_outcomes.entry(outcome.to_string()).or_insert(0) += 1;
-                match outcome {
-                    "fastpath_skipped" => pre_inv_skips += 1,
-                    "dedup_suppressed" => pre_inv_dedup_suppressed += 1,
-                    "ipc_error_or_timeout" => pre_inv_ipc_errors += 1,
-                    "ood_abstained" => pre_inv_abstentions += 1,
-                    _ => {}
-                }
-                if ev.active_count > 0 {
-                    pre_inv_with_active += 1;
-                    if ev.active_truncated {
-                        pre_inv_truncated += 1;
+                if outcome == "fastpath_skipped" {
+                    pre_inv_skips += 1;
+                    if valid_lat {
+                        pre_inv_fastpath_latencies.push(ev.latency_ms);
+                    }
+                } else {
+                    if valid_lat {
+                        pre_inv_recall_latencies.push(ev.latency_ms);
+                    }
+                    match outcome {
+                        "dedup_suppressed" => pre_inv_dedup_suppressed += 1,
+                        "ipc_error_or_timeout" => pre_inv_ipc_errors += 1,
+                        "ood_abstained" => pre_inv_abstentions += 1,
+                        "offline_fallback" => pre_inv_offline_fallbacks += 1,
+                        _ => {}
+                    }
+                    let has_payload =
+                        ev.active_count > 0 || ev.revoked_count > 0 || ev.scip_count > 0;
+                    // Only count `offline_fallback`/`emitted` when an actual payload was emitted
+                    // (excludes empty `NoLocalSnapshot` fallback events where `tokens_est == 0`).
+                    if has_payload
+                        || (ev.tokens_est > 0 && matches!(outcome, "emitted" | "offline_fallback"))
+                    {
+                        pre_inv_emitted += 1;
+                        pre_inv_emitted_tokens_sum =
+                            pre_inv_emitted_tokens_sum.saturating_add(ev.tokens_est);
+                        if ev.active_count > 0 {
+                            pre_inv_with_active += 1;
+                            if ev.active_truncated {
+                                pre_inv_truncated += 1;
+                            }
+                        } else if ev.revoked_count > 0 && ev.scip_count == 0 {
+                            pre_inv_emitted_revoked_only += 1;
+                        } else if ev.scip_count > 0 && ev.revoked_count == 0 {
+                            pre_inv_emitted_scip_only += 1;
+                        }
                     }
                 }
             }
             "pre_tool_use" => {
                 pre_tool_calls += 1;
+                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+                    pre_tool_latencies.push(ev.latency_ms);
+                }
                 if let Some(ref rule) = ev.denied_rule_id {
                     pre_tool_denials += 1;
                     *top_denial_rules.entry(rule.clone()).or_insert(0) += 1;
@@ -390,15 +468,29 @@ pub fn summarize_metrics_file_nofollow(
             }
             "stop" => {
                 stop_calls += 1;
-                stop_latencies.push(ev.latency_ms);
+                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+                    stop_latencies.push(ev.latency_ms);
+                }
                 let v = ev.stop_violations.unwrap_or(0);
                 if v > 0 {
                     stop_violation_calls += 1;
                     stop_total_violations += v;
                 }
+                let stop_outcome = match ev.outcome_kind.as_deref() {
+                    Some(k) if !k.is_empty() => k,
+                    _ if v > 0 => "stop_violation",
+                    _ => "stop_clean",
+                };
+                *stop_outcomes.entry(stop_outcome.to_string()).or_insert(0) += 1;
             }
             "mcp_tool" => {
                 mcp_calls += 1;
+                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+                    mcp_latencies.push(ev.latency_ms);
+                }
+                if ev.denied_rule_id.is_some() {
+                    mcp_errors += 1;
+                }
                 let name = ev
                     .mcp_tool_name
                     .as_deref()
@@ -411,7 +503,12 @@ pub fn summarize_metrics_file_nofollow(
     }
 
     pre_inv_latencies.sort_by(|a, b| a.total_cmp(b));
+    pre_inv_fastpath_latencies.sort_by(|a, b| a.total_cmp(b));
+    pre_inv_recall_latencies.sort_by(|a, b| a.total_cmp(b));
+    pre_tool_latencies.sort_by(|a, b| a.total_cmp(b));
     stop_latencies.sort_by(|a, b| a.total_cmp(b));
+    mcp_latencies.sort_by(|a, b| a.total_cmp(b));
+
     let fastpath_skip_rate = if pre_inv_calls == 0 {
         0.0
     } else {
@@ -423,6 +520,16 @@ pub fn summarize_metrics_file_nofollow(
     } else {
         (pre_inv_abstentions as f64) / (non_skipped as f64)
     };
+    let pre_invocation_ipc_error_rate = if non_skipped == 0 {
+        0.0
+    } else {
+        (pre_inv_ipc_errors as f64) / (non_skipped as f64)
+    };
+    let pre_invocation_emitted_tokens_mean = if pre_inv_emitted == 0 {
+        0.0
+    } else {
+        (pre_inv_emitted_tokens_sum as f64) / (pre_inv_emitted as f64)
+    };
     let active_truncation_rate = if pre_inv_with_active == 0 {
         0.0
     } else {
@@ -433,6 +540,21 @@ pub fn summarize_metrics_file_nofollow(
     } else {
         (pre_tool_denials as f64) / (pre_tool_calls as f64)
     };
+    let mcp_error_rate = if mcp_calls == 0 {
+        0.0
+    } else {
+        (mcp_errors as f64) / (mcp_calls as f64)
+    };
+
+    let p95 = percentile_sorted(&pre_inv_latencies, 0.95);
+    let fastpath_p50 = percentile_sorted(&pre_inv_fastpath_latencies, 0.50);
+    let fastpath_p95 = percentile_sorted(&pre_inv_fastpath_latencies, 0.95);
+    let recall_p50 = percentile_sorted(&pre_inv_recall_latencies, 0.50);
+    let recall_p95 = percentile_sorted(&pre_inv_recall_latencies, 0.95);
+    let pre_tool_p95 = percentile_sorted(&pre_tool_latencies, 0.95);
+    let stop_p95 = percentile_sorted(&stop_latencies, 0.95);
+    let mcp_p50 = percentile_sorted(&mcp_latencies, 0.50);
+    let mcp_p95 = percentile_sorted(&mcp_latencies, 0.95);
 
     let mut alerts = Vec::new();
     if pre_inv_calls >= 10 && mcp_calls == 0 {
@@ -440,10 +562,11 @@ pub fn summarize_metrics_file_nofollow(
             "0 MCP tool calls recorded while PreInvocation hooks are active (check IDE MCP connection / `cortex bootstrap --pin-bin`)".to_string(),
         );
     }
-    if pre_inv_calls >= 5 && (pre_inv_ipc_errors as f64) / (pre_inv_calls as f64) > 0.05 {
+    if non_skipped >= 5 && pre_invocation_ipc_error_rate > 0.05 {
         alerts.push(format!(
-            "Elevated PreInvocation IPC error/timeout rate ({:.1}%): check daemon health / BUILD_HASH_MISMATCH",
-            ((pre_inv_ipc_errors as f64) / (pre_inv_calls as f64)) * 100.0
+            "Elevated PreInvocation IPC error/timeout rate ({:.1}% of {} non-skipped calls): check daemon health / BUILD_HASH_MISMATCH",
+            pre_invocation_ipc_error_rate * 100.0,
+            non_skipped
         ));
     }
     if pre_inv_with_active >= 5 && active_truncation_rate > 0.50 {
@@ -458,10 +581,21 @@ pub fn summarize_metrics_file_nofollow(
             pre_tool_denial_rate * 100.0
         ));
     }
-    let p95 = percentile_sorted(&pre_inv_latencies, 0.95);
-    if pre_inv_calls >= 5 && p95 > 100.0 {
+    if non_skipped >= 5 && recall_p95 > 100.0 {
         alerts.push(format!(
-            "High PreInvocation p95 latency ({p95:.1} ms > 100 ms target)"
+            "High PreInvocation recall p95 latency ({recall_p95:.1} ms > 100 ms target)"
+        ));
+    }
+    if stop_calls >= 5 && stop_p95 > 500.0 {
+        alerts.push(format!(
+            "High Stop hook p95 latency ({stop_p95:.1} ms > 500 ms target)"
+        ));
+    }
+    if mcp_calls >= 5 && mcp_error_rate > 0.05 {
+        alerts.push(format!(
+            "Elevated MCP tool error rate ({:.1}% of {} calls)",
+            mcp_error_rate * 100.0,
+            mcp_calls
         ));
     }
 
@@ -475,20 +609,37 @@ pub fn summarize_metrics_file_nofollow(
         pre_invocation_abstentions: pre_inv_abstentions,
         pre_invocation_dedup_suppressed: pre_inv_dedup_suppressed,
         pre_invocation_ipc_errors: pre_inv_ipc_errors,
+        pre_invocation_ipc_error_rate,
+        pre_invocation_emitted: pre_inv_emitted,
+        pre_invocation_emitted_with_active: pre_inv_with_active,
+        pre_invocation_emitted_scip_only: pre_inv_emitted_scip_only,
+        pre_invocation_emitted_revoked_only: pre_inv_emitted_revoked_only,
+        pre_invocation_offline_fallbacks: pre_inv_offline_fallbacks,
+        pre_invocation_emitted_tokens_mean,
         pre_invocation_outcomes: pre_inv_outcomes,
         abstention_rate,
         active_truncation_rate,
         latency_ms_p50: percentile_sorted(&pre_inv_latencies, 0.50),
         latency_ms_p95: p95,
+        pre_invocation_fastpath_latency_ms_p50: fastpath_p50,
+        pre_invocation_fastpath_latency_ms_p95: fastpath_p95,
+        pre_invocation_recall_latency_ms_p50: recall_p50,
+        pre_invocation_recall_latency_ms_p95: recall_p95,
         pre_tool_calls,
         pre_tool_denials,
         pre_tool_denial_rate,
+        pre_tool_latency_ms_p95: pre_tool_p95,
         top_denial_rules,
         stop_calls,
         stop_violation_calls,
         stop_total_violations,
-        stop_latency_ms_p95: percentile_sorted(&stop_latencies, 0.95),
+        stop_latency_ms_p95: stop_p95,
+        stop_outcomes,
         mcp_calls,
+        mcp_errors,
+        mcp_error_rate,
+        mcp_latency_ms_p50: mcp_p50,
+        mcp_latency_ms_p95: mcp_p95,
         mcp_tools_breakdown,
         by_harness,
         alerts,
@@ -514,10 +665,25 @@ pub fn record_mcp_tool_metric(tool_name: &str, reply: &serde_json::Value, latenc
         };
     let denied_rule_id = reply
         .get("error")
-        .and_then(|e| e.get("data"))
-        .and_then(|d| d.get("code"))
-        .and_then(serde_json::Value::as_str)
-        .map(ToOwned::to_owned);
+        .filter(|e| !e.is_null())
+        .and_then(|e| {
+            e.pointer("/data/code")
+                .and_then(serde_json::Value::as_str)
+                .map(ToOwned::to_owned)
+                .or_else(|| {
+                    e.get("code")
+                        .and_then(serde_json::Value::as_i64)
+                        .map(|c| format!("jsonrpc_{c}"))
+                })
+                .or_else(|| Some("mcp_error".to_string()))
+        })
+        .or_else(|| {
+            reply
+                .pointer("/result/isError")
+                .and_then(serde_json::Value::as_bool)
+                .filter(|&is_err| is_err)
+                .map(|_| "mcp_tool_is_error".to_string())
+        });
     record_quality_metric_best_effort(QualityMetricEvent {
         ts_unix: current_unix_secs(),
         event_kind: "mcp_tool".to_string(),
@@ -639,8 +805,216 @@ mod tests {
         );
         assert!(inspect_recall_xml_metrics(&trunc_attr).3);
 
-        let trunc_dots = clean.replace("Complete clause.", "Cut mid-sentence...");
-        assert!(inspect_recall_xml_metrics(&trunc_dots).3);
+        // Step 6: Literal `...` inside ADR prose (e.g. `dir/...`, `[1.0, 0.0, ...]`) without an
+        // explicit XML `truncated="true"` attribute MUST NOT falsely flag truncation!
+        let literal_dots = clean.replace(
+            "Complete clause.",
+            "Keep dir/... and [1.0, 0.0, ...] out of scope.",
+        );
+        assert!(
+            !inspect_recall_xml_metrics(&literal_dots).3,
+            "literal `...` in ADR prose must not falsely mark active_decisions truncated"
+        );
+    }
+
+    #[test]
+    fn step6_telemetry_splits_fastpath_vs_recall_latency_non_skipped_ipc_rate_and_mcp_errors() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-qmetrics-s6-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let metrics_path = base.join("metrics.jsonl");
+        let now = current_unix_secs();
+
+        // 90 fast-path skips (~0.5ms) + 10 real recalls (1 IPC error = 10% of non-skipped,
+        // 180ms recall p95, 5 active emitted + 2 scip_only + 1 revoked_only + 1 ood_abstained).
+        for _ in 0..90 {
+            append_quality_metric_to_path(
+                &metrics_path,
+                &QualityMetricEvent {
+                    ts_unix: now,
+                    event_kind: "pre_invocation".to_string(),
+                    harness: "antigravity".to_string(),
+                    latency_ms: 0.5,
+                    fastpath_skipped: true,
+                    active_count: 0,
+                    revoked_count: 0,
+                    scip_count: 0,
+                    active_truncated: false,
+                    tokens_est: 0,
+                    denied_rule_id: None,
+                    mcp_tool_name: None,
+                    outcome_kind: Some("fastpath_skipped".to_string()),
+                    stop_violations: None,
+                    stop_continue: None,
+                },
+            )
+            .unwrap();
+        }
+        let real_events = [
+            ("emitted", 2, 0, 1, 400, 120.0),
+            ("emitted", 1, 0, 0, 200, 130.0),
+            ("emitted", 1, 0, 0, 300, 140.0),
+            ("emitted", 1, 0, 0, 250, 150.0),
+            ("offline_fallback", 1, 0, 0, 350, 160.0),
+            ("emitted", 0, 0, 3, 100, 170.0),
+            ("emitted", 0, 0, 2, 100, 175.0),
+            ("emitted", 0, 1, 0, 150, 180.0),
+            ("ood_abstained", 0, 0, 0, 0, 190.0),
+            ("ipc_error_or_timeout", 0, 0, 0, 0, 210.0),
+        ];
+        for (outcome, active, revoked, scip, tokens, lat) in real_events {
+            append_quality_metric_to_path(
+                &metrics_path,
+                &QualityMetricEvent {
+                    ts_unix: now,
+                    event_kind: "pre_invocation".to_string(),
+                    harness: "antigravity".to_string(),
+                    latency_ms: lat,
+                    fastpath_skipped: false,
+                    active_count: active,
+                    revoked_count: revoked,
+                    scip_count: scip,
+                    active_truncated: false,
+                    tokens_est: tokens,
+                    denied_rule_id: None,
+                    mcp_tool_name: None,
+                    outcome_kind: Some(outcome.to_string()),
+                    stop_violations: None,
+                    stop_continue: None,
+                },
+            )
+            .unwrap();
+        }
+        // 5 MCP tool calls with 1 error (20% error rate > 5%) and 5 slow Stop hooks (>500ms).
+        for i in 0..5 {
+            append_quality_metric_to_path(
+                &metrics_path,
+                &QualityMetricEvent {
+                    ts_unix: now,
+                    event_kind: "mcp_tool".to_string(),
+                    harness: "mcp-stdio".to_string(),
+                    latency_ms: 40.0 + (i as f64) * 20.0,
+                    fastpath_skipped: false,
+                    active_count: 0,
+                    revoked_count: 0,
+                    scip_count: 0,
+                    active_truncated: false,
+                    tokens_est: 0,
+                    denied_rule_id: (i == 0).then(|| "ERR_DAEMON_OFFLINE".to_string()),
+                    mcp_tool_name: Some("recall_context".to_string()),
+                    outcome_kind: None,
+                    stop_violations: None,
+                    stop_continue: None,
+                },
+            )
+            .unwrap();
+            append_quality_metric_to_path(
+                &metrics_path,
+                &QualityMetricEvent {
+                    ts_unix: now,
+                    event_kind: "stop".to_string(),
+                    harness: "antigravity".to_string(),
+                    latency_ms: 620.0,
+                    fastpath_skipped: false,
+                    active_count: 0,
+                    revoked_count: 0,
+                    scip_count: 0,
+                    active_truncated: false,
+                    tokens_est: 0,
+                    denied_rule_id: None,
+                    mcp_tool_name: None,
+                    outcome_kind: Some("stop_clean".to_string()),
+                    stop_violations: Some(0),
+                    stop_continue: Some(false),
+                },
+            )
+            .unwrap();
+        }
+
+        // Step 6 Round-2 regression: empty `NoLocalSnapshot` `offline_fallback` (tokens=0, counts=0)
+        // must increment `pre_invocation_offline_fallbacks` WITHOUT inflating `pre_invocation_emitted`
+        // or diluting `pre_invocation_emitted_tokens_mean`, and `revoked+scip` (no active) must not
+        // misclassify into `revoked_only` or `scip_only`.
+        append_quality_metric_to_path(
+            &metrics_path,
+            &QualityMetricEvent {
+                ts_unix: now,
+                event_kind: "pre_invocation".to_string(),
+                harness: "antigravity".to_string(),
+                latency_ms: 4.0,
+                fastpath_skipped: false,
+                active_count: 0,
+                revoked_count: 0,
+                scip_count: 0,
+                active_truncated: false,
+                tokens_est: 0,
+                denied_rule_id: None,
+                mcp_tool_name: None,
+                outcome_kind: Some("offline_fallback".to_string()),
+                stop_violations: None,
+                stop_continue: None,
+            },
+        )
+        .unwrap();
+        append_quality_metric_to_path(
+            &metrics_path,
+            &QualityMetricEvent {
+                ts_unix: now,
+                event_kind: "pre_invocation".to_string(),
+                harness: "antigravity".to_string(),
+                latency_ms: 15.0,
+                fastpath_skipped: false,
+                active_count: 0,
+                revoked_count: 1,
+                scip_count: 2,
+                active_truncated: false,
+                tokens_est: 150,
+                denied_rule_id: None,
+                mcp_tool_name: None,
+                outcome_kind: Some("emitted".to_string()),
+                stop_violations: None,
+                stop_continue: None,
+            },
+        )
+        .unwrap();
+
+        let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+        // IPC error rate MUST be 1/12 = 8.33% (non-skipped), NOT 1/102 < 1%!
+        assert!((rep.pre_invocation_ipc_error_rate - (1.0 / 12.0)).abs() < 1e-6);
+        assert!(
+            rep.alerts.iter().any(|a| a.contains("8.3% of 12 non-skipped")),
+            "8.3% non-skipped IPC error rate must alert despite fast-path skips: {:?}",
+            rep.alerts
+        );
+        // Split latencies: fastpath ~0.5ms vs recall p95 >= 190ms!
+        assert!(rep.pre_invocation_fastpath_latency_ms_p95 < 1.0);
+        assert!(rep.pre_invocation_recall_latency_ms_p95 >= 190.0);
+        assert!(
+            rep.alerts.iter().any(|a| a.contains("PreInvocation recall p95")),
+            "recall p95 > 100ms must alert: {:?}",
+            rep.alerts
+        );
+        // Emitted breakdown & mean tokens: empty `NoLocalSnapshot` excluded; `revoked+scip` counted in emitted only.
+        assert_eq!(rep.pre_invocation_emitted, 9);
+        assert_eq!(rep.pre_invocation_emitted_with_active, 5);
+        assert_eq!(rep.pre_invocation_emitted_scip_only, 2);
+        assert_eq!(rep.pre_invocation_emitted_revoked_only, 1);
+        assert_eq!(rep.pre_invocation_offline_fallbacks, 2);
+        assert!((rep.pre_invocation_emitted_tokens_mean - (2000.0 / 9.0)).abs() < 1e-6);
+        // MCP error & latency + Stop p95 alert + null `error` field non-error safety
+        let null_err_reply = serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": null, "result": {}});
+        assert!(
+            null_err_reply.get("error").filter(|e| !e.is_null()).is_none(),
+            "JSON-RPC explicit `error: null` must not classify as an MCP error"
+        );
+        assert_eq!(rep.mcp_errors, 1);
+        assert!((rep.mcp_error_rate - 0.20).abs() < 1e-6);
+        assert!(rep.mcp_latency_ms_p95 >= 100.0);
+        assert!(rep.alerts.iter().any(|a| a.contains("MCP tool error rate")));
+        assert!(rep.alerts.iter().any(|a| a.contains("Stop hook p95")));
+        assert_eq!(rep.stop_outcomes.get("stop_clean"), Some(&5));
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]

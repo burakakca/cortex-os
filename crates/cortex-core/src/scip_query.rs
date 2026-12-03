@@ -168,15 +168,44 @@ pub(crate) fn is_test_scip_symbol(file_path: &str, symbol: &str) -> bool {
     false
 }
 
+/// Returns `true` ONLY when `raw_query` explicitly names a code-shaped test file, test directory,
+/// or test module path (e.g. `tests/foo.rs`, `peer_process/tests.rs`, `auth.spec.ts`,
+/// `mod_a::tests::bar`, or trailing test module `peer_process::tests` / `adr_site_cmd::h11_tests`)
+/// — never flipping `allow_test_symbols = true` globally on casual prose like
+/// `"add unit tests for formatting durations"` (`Step 5`, `ADR-0008` zero static lexicons).
+/// Exact test symbol names (e.g. `df02c_dogfood_bugs_do_not_false_fire`) continue to pass via
+/// `direct_code_match` inside [`CodeSearchQuerySpec::candidate_passes_with_ubiquitous`].
 fn query_mentions_test_intent(raw_query: &str) -> bool {
-    raw_query
-        .split(|c: char| !c.is_alphanumeric())
-        .any(|tok| {
-            tok.eq_ignore_ascii_case("test")
-                || tok.eq_ignore_ascii_case("tests")
-                || tok.eq_ignore_ascii_case("spec")
-                || tok.eq_ignore_ascii_case("specs")
-        })
+    raw_query.split_whitespace().any(|raw_word| {
+        if !is_code_shaped_raw_word(raw_word) {
+            return false;
+        }
+        let core = trim_code_word_core(raw_word);
+        if core.is_empty() {
+            return false;
+        }
+        if is_test_scip_symbol(core, core) {
+            return true;
+        }
+        // Also recognize bare trailing test module paths (`peer_process::tests`,
+        // `adr_site_cmd::h11_tests`, `foo::__tests__`), while keeping `*_test` excluded so
+        // production helpers like `antigravity::run_hook_agy_self_test` stay false (`Step 5` Nit #1).
+        if core.contains("::") || core.contains('/') {
+            let last = core
+                .rsplit([':', '/'])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            if last == "tests"
+                || last == "test"
+                || last == "__tests__"
+                || last.ends_with("_tests")
+            {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 fn push_alnum_and_camel_segments(text: &str, out: &mut Vec<String>) {

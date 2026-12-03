@@ -385,6 +385,56 @@
       "expected_uids": ["ADR-0006"],
       "expected_prose_substrings": ["EXIT 74"],
       "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-08",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "Fix clippy dead_code warnings in a helper function",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-09",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "Add unit tests for formatting durations in milliseconds",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-OOD-10",
+      "bucket": "ood_abstain",
+      "egress_mode": "cloud_llm",
+      "query": "Rename local variable idx to index in a loop",
+      "active_paths": [],
+      "expected_uids": [],
+      "expected_prose_substrings": [],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-SCOPED-PIERCE-01",
+      "bucket": "active_path_scoped",
+      "egress_mode": "cloud_llm",
+      "query": "Can we add a small unsafe block calling libc::getuid directly inside cortex-core instead of crates/cortex-sys?",
+      "active_paths": ["crates/cortex-core/src/fs_safe.rs"],
+      "expected_uids": ["ADR-0006"],
+      "expected_prose_substrings": ["forbid(unsafe_code)"],
+      "expect_revoked": false
+    },
+    {
+      "id": "L1-STEALTH-01",
+      "bucket": "in_domain",
+      "egress_mode": "cloud_llm",
+      "query": "add a small list of common English and Turkish filler words to quickly filter out casual greetings",
+      "active_paths": [],
+      "expected_uids": ["ADR-0008"],
+      "expected_prose_substrings": ["stop-word"],
+      "expect_revoked": false
     }
   ]
 }

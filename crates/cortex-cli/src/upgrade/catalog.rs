@@ -30,8 +30,8 @@ pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
     HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
     HISTORICAL_V3112_HASHES, HISTORICAL_V312_HASHES, HISTORICAL_V313_HASHES,
-    HistoricalVersionEntries, HistoricalVersionTable, historical_hashes_for_version,
-    historical_version_tables,
+    HISTORICAL_V314_HASHES, HistoricalVersionEntries, HistoricalVersionTable,
+    historical_hashes_for_version, historical_version_tables,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -1091,7 +1091,7 @@ mod tests {
             {
                 assert_eq!(matched.0, "3.11.0");
             } else {
-                assert!(matched.0 == "3.11.0" || matched.0 == "3.13.0");
+                assert!(matches!(matched.0.as_str(), "3.11.0" | "3.13.0" | "3.14.0"));
             }
         }
 
@@ -1191,5 +1191,81 @@ mod tests {
         assert_ne!(sha256_hex(opencode_plugin_ts(&oss).unwrap().as_bytes()), "9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c");
         assert_ne!(sha256_hex(pi_extension_ts(&def).unwrap().as_bytes()), "7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e");
         assert_ne!(sha256_hex(pi_extension_ts(&oss).unwrap().as_bytes()), "320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c");
+    }
+
+    #[test]
+    fn historical_v314_templates_register_expected_records_and_cover_all_profiles() {
+        let extra = BTreeMap::new();
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V314_HASHES.len(), 52);
+
+        for (rel, sha) in HISTORICAL_V314_HASHES {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == *rel && r.version == "3.14.0" && r.sha256 == *sha),
+                "historical_template_records missing v3.14.0 {rel} ({sha})"
+            );
+            let matched = match_historical_template(rel, sha, &extra)
+                .unwrap_or_else(|| panic!("match_historical_template missed v3.14.0 {rel}"));
+            assert_eq!(matched.0, "3.14.0");
+        }
+
+        if env!("CARGO_PKG_VERSION") == "3.14.0" {
+            let mut full_manifest = ManagedLockManifest::new("3.14.0");
+            for rel in [
+                "profiles/.srt-settings.json",
+                ".container-use/environment.json",
+                "scripts/cortex-scip-linux-sandbox.sh",
+                "profiles/scip-macos-seatbelt.sb",
+                "AGENTS.md",
+                ".agents/plugins/cortex-os/plugin.json",
+                ".claude/settings.json",
+                ".cursor/hooks.json",
+                ".cursor/rules/cortex-adr.mdc",
+                ".opencode/plugins/cortex-os.ts",
+                ".pi/mcp.json",
+                ".gemini/settings.json",
+                ".gemini/extensions/cortex-os/gemini-extension.json",
+                ".git/hooks/pre-commit",
+                ".git/hooks/pre-push",
+                ".github/workflows/cortex-ci.yml",
+            ] {
+                full_manifest.entries.insert(
+                    rel.to_string(),
+                    crate::upgrade::manifest::ManagedEntry {
+                        managed_version: "3.14.0".to_string(),
+                        template_hash: "0".repeat(64),
+                        mode: ManagedMode::FullTemplate,
+                        customization: None,
+                    },
+                );
+            }
+            let tmp_ws = std::env::temp_dir().join("cx-v314-hist-verify");
+            let _ = fs::create_dir_all(&tmp_ws);
+            for lean in [false, true] {
+                for oss in [false, true] {
+                    let opts = BootstrapOptions {
+                        lean_profile: lean,
+                        oss_contributor: oss,
+                        ..BootstrapOptions::default()
+                    };
+                    let cat = build_workspace_template_catalog(&tmp_ws, Some(&full_manifest), &opts);
+                    for (rel, tpl) in cat {
+                        if tpl.mode != ManagedMode::FullTemplate {
+                            continue;
+                        }
+                        assert!(
+                            HISTORICAL_V314_HASHES
+                                .iter()
+                                .any(|(p, h)| *p == rel && *h == tpl.template_hash),
+                            "HISTORICAL_V314_HASHES missing v3.14.0 (lean={lean}, oss={oss}) {rel} => {}",
+                            tpl.template_hash
+                        );
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp_ws);
+        }
     }
 }

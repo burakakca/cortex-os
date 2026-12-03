@@ -11,6 +11,27 @@ use std::cmp::Ordering;
 /// Multiplicative RRF boost applied to recall hits whose `path_globs` match active paths.
 pub const PATH_GLOB_MATCH_BOOST: f64 = 1.25;
 
+/// Multiplicative RRF demotion applied to `PathGlobMatch::Excluded` hits rescued when a query
+/// explicitly cites the ADR's UID or strongly pierces its normative `## Decision` clauses (`Step 4`).
+pub const PATH_GLOB_EXCLUDED_RESCUE_PENALTY: f64 = 0.65;
+
+/// Maximum number of `PathGlobMatch::Excluded` hits that may be rescued per recall query.
+pub const MAX_RESCUED_EXCLUDED_HITS: usize = 2;
+
+/// Disposition for a `PathGlobMatch::Excluded` recall candidate during query-aware path scoping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExcludedRescueDecision {
+    /// Exclude the out-of-scope hit (default `ADR-0003` §4 behavior).
+    Exclude,
+    /// Rescue a dual-channel strongly pierced hit into Tier 2 (`0.65x` score penalty, strictly
+    /// below `Matched` and `RescueExplicitUid`, competing with `Unscoped` by score with `Unscoped`
+    /// winning exact ties).
+    RescuePierced,
+    /// Rescue an explicitly UID-cited hit into Tier 2 (strictly below `Matched`, prioritized above
+    /// `Unscoped` and inferred rescues so weak 2-hop `Unscoped` graph neighbors cannot evict it).
+    RescueExplicitUid,
+}
+
 /// Classification of a memory/ADR node's `path_globs` scope against active workspace paths.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PathGlobMatch {
@@ -188,6 +209,16 @@ pub fn extract_path_globs_from_text(body: &str) -> Vec<String> {
     globs
 }
 
+/// Returns `true` when `active_paths` contains at least one path that normalizes to a non-empty
+/// workspace-relative target (ignoring blank entries and bare `.`, `./`, or `/` roots).
+pub fn has_meaningful_active_paths(active_paths: &[String]) -> bool {
+    active_paths.iter().any(|p| {
+        let norm = p.trim().replace('\\', "/");
+        let stripped = norm.trim_start_matches("./").trim_matches('/');
+        !stripped.is_empty() && stripped != "."
+    })
+}
+
 /// Evaluate whether a node's `path_globs` (if any) match the provided active workspace paths.
 pub fn node_matches_active_paths(node_body: &str, active_paths: &[String]) -> PathGlobMatch {
     let globs = extract_path_globs_from_text(node_body);
@@ -197,7 +228,11 @@ pub fn node_matches_active_paths(node_body: &str, active_paths: &[String]) -> Pa
     let has_match = active_paths
         .iter()
         .map(|p| p.trim())
-        .filter(|p| !p.is_empty())
+        .filter(|p| {
+            let norm = p.replace('\\', "/");
+            let stripped = norm.trim_start_matches("./").trim_matches('/');
+            !stripped.is_empty() && stripped != "."
+        })
         .any(|active_path| globs.iter().any(|glob| glob_matches_path(glob, active_path)));
     if has_match {
         PathGlobMatch::Matched
@@ -207,7 +242,7 @@ pub fn node_matches_active_paths(node_body: &str, active_paths: &[String]) -> Pa
 }
 
 /// Filter and boost recall hits against `active_paths`:
-/// - When `active_paths.is_empty()`, returns `hits` unchanged.
+/// - When `active_paths` has no meaningful paths, returns `hits` unchanged.
 /// - Excludes hits classified as [`PathGlobMatch::Excluded`].
 /// - Boosts [`PathGlobMatch::Matched`] hits by `rrf_score *= 1.25`.
 /// - Leaves [`PathGlobMatch::Unscoped`] hits unchanged.
@@ -216,7 +251,7 @@ pub fn apply_path_globs_filter_and_boost(
     hits: Vec<RecallNodeHit>,
     active_paths: &[String],
 ) -> Vec<RecallNodeHit> {
-    if active_paths.is_empty() || active_paths.iter().all(|p| p.trim().is_empty()) {
+    if !has_meaningful_active_paths(active_paths) {
         return hits;
     }
 
@@ -243,6 +278,96 @@ pub fn apply_path_globs_filter_and_boost(
     out
 }
 
+/// Query-aware path-glob scoping preserving `ADR-0003` §4 prioritization:
+/// - Tier 1: `Matched` hits (boosted `1.25x`), strictly first.
+/// - Tier 2: `RescueExplicitUid` hits (user explicitly cited UID), followed by `Unscoped` and
+///   at most `max_rescued` `0.65x`-penalized `RescuePierced` hits competing by `rrf_score DESC`
+///   (with `Unscoped` winning exact score ties), so direct `Unscoped` hits still outrank penalized
+///   rescues while weak `0.35x` 2-hop `Unscoped` graph neighbors can never evict a Rank-1 rescued
+///   or explicitly UID-cited ADR (`Step 4` Round-2 Blocking #3).
+pub fn apply_path_globs_filter_and_boost_with_rescue<F>(
+    hits: Vec<RecallNodeHit>,
+    active_paths: &[String],
+    max_rescued: usize,
+    mut classify_excluded: F,
+) -> Vec<RecallNodeHit>
+where
+    F: FnMut(&RecallNodeHit) -> ExcludedRescueDecision,
+{
+    if !has_meaningful_active_paths(active_paths) {
+        return hits;
+    }
+
+    let mut matched: Vec<RecallNodeHit> = Vec::new();
+    let mut unscoped: Vec<RecallNodeHit> = Vec::new();
+    let mut rescued: Vec<(bool, RecallNodeHit)> = Vec::new();
+
+    for mut hit in hits {
+        match node_matches_active_paths(&hit.body, active_paths) {
+            PathGlobMatch::Matched => {
+                hit.rrf_score *= PATH_GLOB_MATCH_BOOST;
+                matched.push(hit);
+            }
+            PathGlobMatch::Unscoped => {
+                unscoped.push(hit);
+            }
+            PathGlobMatch::Excluded => {
+                if max_rescued == 0 {
+                    continue;
+                }
+                match classify_excluded(&hit) {
+                    ExcludedRescueDecision::Exclude => continue,
+                    ExcludedRescueDecision::RescuePierced => {
+                        hit.rrf_score *= PATH_GLOB_EXCLUDED_RESCUE_PENALTY;
+                        rescued.push((false, hit));
+                    }
+                    ExcludedRescueDecision::RescueExplicitUid => {
+                        hit.rrf_score *= PATH_GLOB_EXCLUDED_RESCUE_PENALTY;
+                        rescued.push((true, hit));
+                    }
+                }
+            }
+        }
+    }
+
+    let cmp_hit = |a: &RecallNodeHit, b: &RecallNodeHit| {
+        b.rrf_score
+            .total_cmp(&a.rrf_score)
+            .then_with(|| a.uid.cmp(&b.uid))
+    };
+    matched.sort_by(cmp_hit);
+    rescued.sort_by(|(a_uid, a_hit), (b_uid, b_hit)| {
+        b_uid
+            .cmp(a_uid)
+            .then_with(|| b_hit.rrf_score.total_cmp(&a_hit.rrf_score))
+            .then_with(|| a_hit.uid.cmp(&b_hit.uid))
+    });
+    rescued.truncate(max_rescued);
+
+    // Combine explicit-UID rescues, Unscoped hits, and score-penalized inferred rescues in Tier 2:
+    // `(is_explicit_uid DESC, rrf_score DESC, is_unscoped DESC, uid ASC)`.
+    let mut tier2: Vec<(bool, bool, RecallNodeHit)> =
+        Vec::with_capacity(unscoped.len() + rescued.len());
+    for h in unscoped {
+        tier2.push((false, true, h));
+    }
+    for (is_explicit_uid, h) in rescued {
+        tier2.push((is_explicit_uid, false, h));
+    }
+    tier2.sort_by(|(a_exp, a_unsc, a_hit), (b_exp, b_unsc, b_hit)| {
+        b_exp
+            .cmp(a_exp)
+            .then_with(|| b_hit.rrf_score.total_cmp(&a_hit.rrf_score))
+            .then_with(|| b_unsc.cmp(a_unsc))
+            .then_with(|| a_hit.uid.cmp(&b_hit.uid))
+    });
+
+    let mut out = Vec::with_capacity(matched.len() + tier2.len());
+    out.extend(matched);
+    out.extend(tier2.into_iter().map(|(_, _, h)| h));
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -261,6 +386,7 @@ mod tests {
             rrf_score,
             review_horizon_days: 90,
             review_due: false,
+            omitted_clauses: 0,
         }
     }
 
@@ -303,5 +429,112 @@ mod tests {
         assert_eq!(filtered[0].uid, "ADR-MATCHED");
         assert!((filtered[0].rrf_score - 0.1125).abs() < 1e-9);
         assert_eq!(filtered[1].uid, "ADR-UNSCOPED");
+    }
+
+    #[test]
+    fn step4_rescue_orders_matched_then_explicit_then_score_competing_tier2_and_caps_rescued() {
+        let hits = vec![
+            sample_hit("ADR-UNSCOPED", "General architecture rule", 0.15),
+            sample_hit(
+                "ADR-MATCHED",
+                "path_globs: [crates/cortex-core/src/ugate/**]\nU-Gate stop-word ban",
+                0.08,
+            ),
+            sample_hit(
+                "ADR-PIERCED-A",
+                "path_globs: [crates/cortex-sys/**]\nForbid unsafe_code",
+                0.30,
+            ),
+            sample_hit(
+                "ADR-EXPLICIT-UID",
+                "path_globs: [crates/other/**]\nExplicitly cited UID",
+                0.05,
+            ),
+            sample_hit(
+                "ADR-PIERCED-B",
+                "path_globs: [services/billing/**]\nSecond inferred rescue",
+                0.25,
+            ),
+            sample_hit(
+                "ADR-EXCLUDED-NOISE",
+                "path_globs: [services/unrelated/**]\nUnrelated",
+                0.90,
+            ),
+        ];
+        let active = vec!["crates/cortex-core/src/ugate/mod.rs".to_string()];
+        let out = apply_path_globs_filter_and_boost_with_rescue(hits, &active, 2, |h| {
+            match h.uid.as_str() {
+                "ADR-EXPLICIT-UID" => ExcludedRescueDecision::RescueExplicitUid,
+                "ADR-PIERCED-A" | "ADR-PIERCED-B" => ExcludedRescueDecision::RescuePierced,
+                _ => ExcludedRescueDecision::Exclude,
+            }
+        });
+        let uids: Vec<&str> = out.iter().map(|h| h.uid.as_str()).collect();
+        assert_eq!(
+            uids,
+            vec![
+                "ADR-MATCHED",
+                "ADR-EXPLICIT-UID",
+                "ADR-PIERCED-A",
+                "ADR-UNSCOPED",
+            ],
+            "Tier 1 Matched strictly leads; Tier 2 orders explicit UID first then score-competing penalized rescues (0.195) vs unscoped (0.15), capped at max_rescued=2"
+        );
+        assert!((out[0].rrf_score - 0.10).abs() < 1e-9);
+        assert!((out[1].rrf_score - 0.05 * PATH_GLOB_EXCLUDED_RESCUE_PENALTY).abs() < 1e-9);
+        assert!((out[2].rrf_score - 0.30 * PATH_GLOB_EXCLUDED_RESCUE_PENALTY).abs() < 1e-9);
+        assert!((out[3].rrf_score - 0.15).abs() < 1e-9);
+    }
+
+    #[test]
+    fn step4_direct_unscoped_beats_penalized_rescue_which_beats_weak_2hop_unscoped_graph_neighbor() {
+        // Real RRF magnitudes: Rank-1 Vec+FTS (~0.0328), 2-hop graph-only Unscoped (~0.0056).
+        let hits = vec![
+            sample_hit("ADR-UNSCOPED-DIRECT", "Direct unscoped rule", 0.0328),
+            sample_hit(
+                "ADR-PIERCED-RANK1",
+                "path_globs: [crates/cortex-sys/**]\nForbid unsafe_code",
+                0.0328,
+            ),
+            sample_hit("ADR-UNSCOPED-2HOP-1", "Weak 2-hop unscoped neighbor 1", 0.0056),
+            sample_hit("ADR-UNSCOPED-2HOP-2", "Weak 2-hop unscoped neighbor 2", 0.0055),
+            sample_hit("ADR-UNSCOPED-TIE", "Exact tie with penalized rescue", 0.0328 * PATH_GLOB_EXCLUDED_RESCUE_PENALTY),
+        ];
+        let active = vec!["crates/cortex-core/src/fs_safe.rs".to_string()];
+        let out = apply_path_globs_filter_and_boost_with_rescue(hits, &active, 2, |h| {
+            if h.uid == "ADR-PIERCED-RANK1" {
+                ExcludedRescueDecision::RescuePierced
+            } else {
+                ExcludedRescueDecision::Exclude
+            }
+        });
+        let uids: Vec<&str> = out.iter().map(|h| h.uid.as_str()).collect();
+        assert_eq!(
+            uids,
+            vec![
+                "ADR-UNSCOPED-DIRECT",
+                "ADR-UNSCOPED-TIE",
+                "ADR-PIERCED-RANK1",
+                "ADR-UNSCOPED-2HOP-1",
+                "ADR-UNSCOPED-2HOP-2",
+            ],
+            "Direct Unscoped > tie-breaking Unscoped > penalized Rank-1 RescuePierced > weak 2-hop Unscoped graph neighbors"
+        );
+    }
+
+    #[test]
+    fn has_meaningful_active_paths_ignores_root_placeholders_and_preserves_dotfiles() {
+        assert!(!has_meaningful_active_paths(&[]));
+        assert!(!has_meaningful_active_paths(&[
+            "".to_string(),
+            "   ".to_string(),
+            ".".to_string(),
+            "./".to_string(),
+            "/".to_string(),
+            "\\".to_string(),
+        ]));
+        assert!(has_meaningful_active_paths(&["src/lib.rs".to_string()]));
+        assert!(has_meaningful_active_paths(&["./src/lib.rs".to_string()]));
+        assert!(has_meaningful_active_paths(&[".env".to_string()]));
     }
 }

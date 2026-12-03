@@ -41,24 +41,24 @@ pub enum StatelessFallbackOutcome {
 
 static STATELESS_MARKER_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn normalize_session_id(opt: Option<&str>) -> Option<&str> {
+pub(super) fn normalize_session_id(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
-fn current_origin_trace_id() -> Option<String> {
+pub(super) fn current_origin_trace_id() -> Option<String> {
     std::env::var("CORTEX_ORIGIN_TRACE_ID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-fn current_unix_time() -> (u64, u32) {
+pub(super) fn current_unix_time() -> (u64, u32) {
     SystemTime::now().duration_since(UNIX_EPOCH).map_or((0, 0), |d| (d.as_secs(), d.subsec_nanos()))
 }
 
-fn is_timestamp_fresh(stored_ts: u64, now_secs: u64) -> bool {
+pub(super) fn is_timestamp_fresh(stored_ts: u64, now_secs: u64) -> bool {
     stored_ts <= now_secs.saturating_add(CLOCK_SKEW_TOLERANCE_SECS)
         && now_secs.saturating_sub(stored_ts) < STATELESS_DEDUP_TTL_SECS
 }
 
-fn normalize_compaction_epoch(opt: Option<&str>) -> Option<&str> {
+pub(super) fn normalize_compaction_epoch(opt: Option<&str>) -> Option<&str> {
     opt.map(str::trim).filter(|s| !s.is_empty())
 }
 
@@ -83,11 +83,11 @@ fn compute_session_scope_hex_with_epoch(
     h.finalize().to_hex().to_string()
 }
 
-fn compute_session_scope_hex(canonical_ws: &Path, sid: &str, origin_trace_opt: Option<&str>) -> String {
+pub(super) fn compute_session_scope_hex(canonical_ws: &Path, sid: &str, origin_trace_opt: Option<&str>) -> String {
     compute_session_scope_hex_with_epoch(canonical_ws, sid, origin_trace_opt, None)
 }
 
-fn compute_seen_entry_mac(key: &[u8; 32], scope_hex: &str, k: &str, h: &str, ts: u64) -> String {
+pub(super) fn compute_seen_entry_mac(key: &[u8; 32], scope_hex: &str, k: &str, h: &str, ts: u64) -> String {
     let msg = format!("{scope_hex}\0{k}\0{h}\0{ts}");
     blake3::keyed_hash(key, msg.as_bytes()).to_hex().as_str()[..32].to_string()
 }
@@ -178,7 +178,7 @@ fn ensure_private_dedup_chain(base: &Path, segments: &[&str], euid: u32) -> io::
     Ok(cur)
 }
 
-fn resolve_private_dedup_dir(euid: u32) -> Option<PathBuf> {
+pub(super) fn resolve_private_dedup_dir(euid: u32) -> Option<PathBuf> {
     let env_dir = |k: &str| std::env::var_os(k).filter(|v| !v.is_empty()).map(PathBuf::from);
     if let Some(ch) = env_dir("CORTEX_HOME") && let Ok(d) = ensure_private_dedup_chain(&ch, &["run", "dedup"], euid) {
         return Some(d);
@@ -204,7 +204,7 @@ fn read_verified_dedup_key(key_path: &Path, euid: u32) -> io::Result<[u8; 32]> {
     Ok(key)
 }
 
-fn load_or_create_dedup_key(dir: &Path, euid: u32) -> Option<[u8; 32]> {
+pub(super) fn load_or_create_dedup_key(dir: &Path, euid: u32) -> Option<[u8; 32]> {
     let key_path = dir.join(".dedup.key");
     match read_verified_dedup_key(&key_path, euid) {
         Ok(k) => return Some(k),
@@ -228,7 +228,7 @@ fn load_or_create_dedup_key(dir: &Path, euid: u32) -> Option<[u8; 32]> {
     }
 }
 
-fn read_verified_marker(path: &Path, max_bytes: u64, euid: u32) -> Option<String> {
+pub(super) fn read_verified_marker(path: &Path, max_bytes: u64, euid: u32) -> Option<String> {
     let f = OpenOptions::new().read(true).custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK).open(path).ok()?;
     let m = f.metadata().ok()?;
     if !m.file_type().is_file() || m.uid() != euid || (m.mode() & 0o077) != 0 || m.len() > max_bytes {
@@ -262,7 +262,7 @@ fn prune_dedup_dir(dir: &Path, now_secs: u64) {
     }
 }
 
-fn write_marker_atomic(dir: &Path, target: &Path, prefix: &str, payload: &[u8], now_secs: u64, now_nanos: u32) {
+pub(super) fn write_marker_atomic(dir: &Path, target: &Path, prefix: &str, payload: &[u8], now_secs: u64, now_nanos: u32) {
     let seq = STATELESS_MARKER_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = dir.join(format!(".{prefix}.{}.{seq}.{now_nanos}.tmp", std::process::id()));
     let opened = OpenOptions::new().write(true).create_new(true).mode(0o600).custom_flags(HARNESS_O_NOFOLLOW).open(&tmp);
@@ -375,6 +375,76 @@ pub fn format_drift_notice_once_for_workspace(ws: &Path, session_key_opt: Option
     Some(notice)
 }
 
+/// Return `true` at most once per `(workspace, session, origin_trace, code)` within
+/// [`STATELESS_DEDUP_TTL_SECS`] so `BUILD_HASH_MISMATCH` / `VERSION_MISMATCH` notices never spam
+/// stderr or standalone XML across repeated turns.
+pub fn should_emit_mismatch_notice_once_for_workspace(
+    ws: &Path,
+    session_key_opt: Option<&str>,
+    code: &str,
+) -> bool {
+    let code_clean = code.trim();
+    if code_clean.is_empty() {
+        return false;
+    }
+    let code_hash = blake3::hash(code_clean.as_bytes()).to_hex().as_str()[..24].to_string();
+    let Some(sid) = normalize_session_id(session_key_opt) else {
+        static SEEN_MISMATCH: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
+        let key = format!("{}::{code_hash}", ws.display());
+        let mut guard = SEEN_MISMATCH
+            .get_or_init(|| Mutex::new(HashSet::new()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.contains(&key) {
+            return false;
+        }
+        if guard.len() >= 256 {
+            guard.clear();
+        }
+        guard.insert(key);
+        return true;
+    };
+    let canonical_ws = fs::canonicalize(ws).unwrap_or_else(|_| ws.to_path_buf());
+    let trace_opt = current_origin_trace_id();
+    let scope_hex = compute_session_scope_hex(&canonical_ws, sid, trace_opt.as_deref());
+    let euid = current_euid();
+    let Some(dir) = resolve_private_dedup_dir(euid) else {
+        return true;
+    };
+    let Some(dk) = load_or_create_dedup_key(&dir, euid) else {
+        return true;
+    };
+    let (now_secs, now_nanos) = current_unix_time();
+    let prefix = format!("cortex-mismatch-notice-{}", &scope_hex[..24]);
+    let marker = dir.join(format!("{prefix}.seen"));
+    if let Some(raw) = read_verified_marker(&marker, 256, euid) {
+        let mut p = raw.trim().split('\t');
+        if let (Some(h_stored), Some(ts_s), Some(mac), None) =
+            (p.next(), p.next(), p.next(), p.next())
+            && let Ok(t) = ts_s.parse::<u64>()
+            && is_timestamp_fresh(t, now_secs)
+            && constant_time_eq(h_stored.as_bytes(), code_hash.as_bytes())
+            && constant_time_eq(
+                compute_seen_entry_mac(&dk, &scope_hex, "mismatch-notice", &code_hash, t)
+                    .as_bytes(),
+                mac.as_bytes(),
+            )
+        {
+            return false;
+        }
+    }
+    let mac = compute_seen_entry_mac(&dk, &scope_hex, "mismatch-notice", &code_hash, now_secs);
+    write_marker_atomic(
+        &dir,
+        &marker,
+        &prefix,
+        format!("{code_hash}\t{now_secs}\t{mac}\n").as_bytes(),
+        now_secs,
+        now_nanos,
+    );
+    true
+}
+
 /// Build a session-deduplicated `<cortex_context_<nonce>>` XML snapshot emitting only new or changed
 /// UIDs per `(workspace, session, origin_trace)` within [`STATELESS_DEDUP_TTL_SECS`].
 pub fn build_stateless_offline_xml_fallback_deduped(
@@ -450,7 +520,11 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
         if node_candidates.is_empty() && loaded_grants.active.is_empty() {
             return StatelessFallbackOutcome::NoLocalSnapshot;
         }
-        return render_stateless_fallback_xml_with_report(node_candidates, loaded_grants.active)
+        return render_stateless_fallback_xml_with_report(
+            node_candidates,
+            loaded_grants.active,
+            query,
+        )
             .map_or(StatelessFallbackOutcome::NoLocalSnapshot, |(xml, _, _)| {
                 StatelessFallbackOutcome::Emit(xml)
             });
@@ -562,7 +636,7 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     }
 
     let Some((rendered, rendered_active_uids, rendered_grant_ids)) =
-        render_stateless_fallback_xml_with_report(delta_items, delta_grants)
+        render_stateless_fallback_xml_with_report(delta_items, delta_grants, query)
     else {
         return if has_seen_active_grants {
             StatelessFallbackOutcome::AlreadyEmittedForSession
@@ -594,181 +668,13 @@ pub(crate) fn build_stateless_offline_xml_fallback_deduped_with_overrides(
     StatelessFallbackOutcome::Emit(rendered)
 }
 
-/// Fast-path decision for harnesses whose `PreInvocation` hook fires on every internal model
-/// invocation step (`invocationNum > 1` with identical `lastUserInput`, e.g., Google Antigravity)
-/// (`Wave 1 / Track 1C`).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum StepFastPathDecision {
-    /// Same session, monotonically advancing `invocationNum > prev`, identical prompt hash,
-    /// no explicit compaction epoch, and no new `active_paths` within TTL -> skip binary-hashing,
-    /// UDS IPC, and recall completely (`< 0.3 ms`).
-    SkipUnchangedStep,
-    /// Run full recall normally; `implicit_reset_epoch` is `Some(...)` when `invocationNum`
-    /// dropped/reset (`<= prev`), signaling an implicit context reset / compaction boundary.
-    RunRecall { implicit_reset_epoch: Option<String> },
-}
-
-struct StepFastPathInput<'a> {
-    ws: &'a Path,
-    session_id_opt: Option<&'a str>,
-    invocation_num_opt: Option<u64>,
-    query: &'a str,
-    compaction_epoch_opt: Option<&'a str>,
-    active_paths: &'a [String],
-}
-
-fn compute_active_paths_hash(active_paths: &[String]) -> String {
-    if active_paths.is_empty() {
-        return "0".to_string();
-    }
-    let mut sorted: Vec<&str> = active_paths
-        .iter()
-        .map(String::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .collect();
-    if sorted.is_empty() {
-        return "0".to_string();
-    }
-    sorted.sort_unstable();
-    sorted.dedup();
-    let mut h = blake3::Hasher::new();
-    for p in sorted {
-        h.update(p.as_bytes());
-        h.update(b"\0");
-    }
-    h.finalize().to_hex().as_str()[..16].to_string()
-}
-
-fn evaluate_pre_invocation_step_fast_path_in_dir(
-    dir: &Path,
-    euid: u32,
-    input: &StepFastPathInput<'_>,
-    now_secs: u64,
-    now_nanos: u32,
-) -> StepFastPathDecision {
-    let Some(sid) = normalize_session_id(input.session_id_opt) else {
-        return StepFastPathDecision::RunRecall {
-            implicit_reset_epoch: None,
-        };
-    };
-    let canonical_ws = fs::canonicalize(input.ws).unwrap_or_else(|_| input.ws.to_path_buf());
-    let trace_opt = current_origin_trace_id();
-    let scope_hex = compute_session_scope_hex(&canonical_ws, sid, trace_opt.as_deref());
-    let Some(dk) = load_or_create_dedup_key(dir, euid) else {
-        return StepFastPathDecision::RunRecall {
-            implicit_reset_epoch: None,
-        };
-    };
-    let prompt_hash = blake3::hash(input.query.trim().as_bytes()).to_hex().as_str()[..24].to_string();
-    let paths_hash = compute_active_paths_hash(input.active_paths);
-    let state_pair = format!("{prompt_hash}:{paths_hash}");
-    let prefix = format!("cortex-step-{}", &scope_hex[..24]);
-    let marker = dir.join(format!("{prefix}.seen"));
-
-    // `Wave 4 / DF-O`: When `invocationNum` is absent on Step 1 of a turn, still record
-    // `(0, prompt_hash, paths_hash)` so Step 2 (`invocationNum: Some(1)`) hits `SkipUnchangedStep`
-    // instead of comparing against a stale higher `prev_inv` from the previous turn!
-    let Some(inv_num) = input.invocation_num_opt else {
-        let mac = compute_seen_entry_mac(&dk, &scope_hex, "0", &state_pair, now_secs);
-        write_marker_atomic(
-            dir,
-            &marker,
-            &prefix,
-            format!("0\t{state_pair}\t{now_secs}\t{mac}\n").as_bytes(),
-            now_secs,
-            now_nanos,
-        );
-        return StepFastPathDecision::RunRecall {
-            implicit_reset_epoch: None,
-        };
-    };
-
-    let mut decision = StepFastPathDecision::RunRecall {
-        implicit_reset_epoch: None,
-    };
-    let has_explicit_epoch = normalize_compaction_epoch(input.compaction_epoch_opt).is_some();
-
-    if let Some(raw) = read_verified_marker(&marker, 256, euid) {
-        let mut parts = raw.trim().split('\t');
-        if let (Some(prev_inv_s), Some(prev_state), Some(ts_s), Some(mac), None) = (
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-            parts.next(),
-        ) && let (Ok(_prev_inv), Ok(prev_ts)) = (prev_inv_s.parse::<u64>(), ts_s.parse::<u64>())
-            && is_timestamp_fresh(prev_ts, now_secs)
-            && constant_time_eq(
-                compute_seen_entry_mac(&dk, &scope_hex, prev_inv_s, prev_state, prev_ts).as_bytes(),
-                mac.as_bytes(),
-            )
-        {
-            let (prev_prompt_hash, prev_paths_hash) = prev_state
-                .split_once(':')
-                .unwrap_or((prev_state, "0"));
-            if !has_explicit_epoch
-                && prev_prompt_hash == prompt_hash
-                && prev_paths_hash == paths_hash
-            {
-                // `DF-O`: Same prompt & same active_paths within TTL with no explicit compaction
-                // epoch -> skip unchanged step even if the host harness restarts per-turn
-                // `invocationNum` (e.g., `5 -> 1`) after a reactive background-task wakeup!
-                decision = StepFastPathDecision::SkipUnchangedStep;
-            }
-        }
-    }
-
-    let inv_str = inv_num.to_string();
-    let mac = compute_seen_entry_mac(&dk, &scope_hex, &inv_str, &state_pair, now_secs);
-    write_marker_atomic(
-        dir,
-        &marker,
-        &prefix,
-        format!("{inv_str}\t{state_pair}\t{now_secs}\t{mac}\n").as_bytes(),
-        now_secs,
-        now_nanos,
-    );
-    decision
-}
-
-/// Evaluate the per-step `PreInvocation` fast path using the user-private `0700` dedup directory.
-/// Fails open to `RunRecall { implicit_reset_epoch: None }` whenever `invocationNum` or session ID
-/// is absent or the dedup directory is unavailable.
-pub fn evaluate_pre_invocation_step_fast_path(
-    ws: &Path,
-    session_id_opt: Option<&str>,
-    invocation_num_opt: Option<u64>,
-    query: &str,
-    compaction_epoch_opt: Option<&str>,
-    active_paths: &[String],
-) -> StepFastPathDecision {
-    if normalize_session_id(session_id_opt).is_none() {
-        return StepFastPathDecision::RunRecall {
-            implicit_reset_epoch: None,
-        };
-    }
-    let euid = current_euid();
-    let Some(dir) = resolve_private_dedup_dir(euid) else {
-        return StepFastPathDecision::RunRecall {
-            implicit_reset_epoch: None,
-        };
-    };
-    let (now_secs, now_nanos) = current_unix_time();
-    let input = StepFastPathInput {
-        ws,
-        session_id_opt,
-        invocation_num_opt,
-        query,
-        compaction_epoch_opt,
-        active_paths,
-    };
-    evaluate_pre_invocation_step_fast_path_in_dir(&dir, euid, &input, now_secs, now_nanos)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::step_fast_path::{
+        check_pre_invocation_step_fast_path_in_dir, commit_pre_invocation_step_fast_path_in_dir,
+        evaluate_pre_invocation_step_fast_path_in_dir, StepFastPathDecision, StepFastPathInput,
+    };
     use cortex_core::grants::{
         GrantCapability, GrantDuration, GrantTarget, GrantTier, format_unix_to_rfc3339_utc,
     };
@@ -1198,6 +1104,136 @@ mod tests {
                 10,
             ),
             StepFastPathDecision::RunRecall { implicit_reset_epoch: None }
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn step1_deferred_commit_prevents_killed_step1_from_poisoning_step2() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-step1-defer-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let dedup_dir = base.join("dedup");
+        let ws = base.join("repo");
+        fs::create_dir_all(&ws).unwrap();
+        DirBuilder::new()
+            .mode(0o700)
+            .recursive(true)
+            .create(&dedup_dir)
+            .unwrap();
+        let _ = fs::set_permissions(&dedup_dir, fs::Permissions::from_mode(0o700));
+        let euid = current_euid();
+        let (now, _) = current_unix_time();
+        let sess = Some("conv-step1-defer");
+
+        // 1. Step 1 checks (returns RunRecall) and is killed before committing `.seen`.
+        let step1 = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: sess,
+            invocation_num_opt: None,
+            query: "Default code symbol indexing visibility to public",
+            compaction_epoch_opt: None,
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &step1, now),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
+        );
+
+        // 2. Step 2 with the exact same prompt MUST STILL run recall (not poisoned into skip!).
+        let step2 = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: sess,
+            invocation_num_opt: Some(1),
+            query: "Default code symbol indexing visibility to public",
+            compaction_epoch_opt: None,
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &step2, now + 1),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
+        );
+
+        // 3. After Step 2 completes and commits `.seen`, Step 3 skips cleanly!
+        commit_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &step2, now + 1, 1);
+        let step3 = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: sess,
+            invocation_num_opt: Some(2),
+            query: "Default code symbol indexing visibility to public",
+            compaction_epoch_opt: None,
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &step3, now + 2),
+            StepFastPathDecision::SkipUnchangedStep
+        );
+
+        // 4. Persistent compaction counter (`count=1`): runs once on bump, then skips on Step 2!
+        let c1_s1 = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: sess,
+            invocation_num_opt: Some(3),
+            query: "Default code symbol indexing visibility to public",
+            compaction_epoch_opt: Some("count=1"),
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &c1_s1, now + 3),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
+        );
+        commit_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &c1_s1, now + 3, 2);
+        let c1_s2 = StepFastPathInput {
+            invocation_num_opt: Some(4),
+            ..c1_s1
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &c1_s2, now + 4),
+            StepFastPathDecision::SkipUnchangedStep
+        );
+
+        // 5. One-shot `reset=1` invalidates prior marker immediately so a killed post-compaction
+        //    recall can never fall back to skipping via a stale pre-compaction `.seen` marker!
+        let reset_step = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: sess,
+            invocation_num_opt: Some(5),
+            query: "Default code symbol indexing visibility to public",
+            compaction_epoch_opt: Some("reset=1"),
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(&dedup_dir, euid, &reset_step, now + 5),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
+        );
+        // Simulate killed reset step (no commit); next step with `None` MUST still run recall!
+        let after_killed_reset = StepFastPathInput {
+            ws: &ws,
+            session_id_opt: sess,
+            invocation_num_opt: Some(6),
+            query: "Default code symbol indexing visibility to public",
+            compaction_epoch_opt: None,
+            active_paths: &[],
+        };
+        assert_eq!(
+            check_pre_invocation_step_fast_path_in_dir(
+                &dedup_dir,
+                euid,
+                &after_killed_reset,
+                now + 6
+            ),
+            StepFastPathDecision::RunRecall {
+                implicit_reset_epoch: None
+            }
         );
 
         let _ = fs::remove_dir_all(&base);

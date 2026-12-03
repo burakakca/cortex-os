@@ -6,6 +6,23 @@
 
 #![forbid(unsafe_code)]
 
+mod clause_extract;
+mod query_rank;
+mod sentence;
+
+pub(crate) use query_rank::{
+    collect_present_query_tokens, extract_distill_tokens_with_flags,
+    extract_normative_decision_headings_and_body, extract_query_word_token_groups,
+};
+pub use sentence::strip_node_metadata_headers;
+
+use clause_extract::{StructuredClause, extract_structured_clauses};
+use query_rank::{build_direct_query_term_weights, rank_clauses_for_query};
+use sentence::{
+    best_fallback_clause_text_for_query, best_single_sentence_for_query,
+    condense_clause_on_sentence_boundary_for_query, is_boilerplate_adr_bullet,
+};
+
 /// Default maximum token budget injected per lifecycle hook invocation (`PreInvocation` / `BeforeAgent`).
 pub const DEFAULT_HOOK_TOKEN_BUDGET: usize = 1200;
 
@@ -185,391 +202,39 @@ pub fn truncate_utf8_word_boundary_bytes(raw: &str, max_bytes: usize) -> String 
     format!("{cut}...")
 }
 
-fn is_metadata_yaml_key_line(trimmed: &str) -> bool {
-    trimmed.starts_with("path_globs:") || trimmed.starts_with("risk_tags:")
-}
-
-/// Strip canonical `path_globs:` and `risk_tags:` YAML header/trailer blocks (inline `[...]` or
-/// indented bullet lists) from a stored node body so recall envelopes and summaries surface actual
-/// architectural decision prose rather than file-glob metadata (`Wave 1 / DF-A`).
-pub fn strip_node_metadata_headers(raw: &str) -> String {
-    let mut kept: Vec<&str> = Vec::new();
-    let mut in_meta_block = false;
-
-    for raw_line in raw.lines() {
-        let trimmed = raw_line.trim();
-        if in_meta_block {
-            if trimmed.is_empty() {
-                continue;
-            }
-            if trimmed.starts_with("- ") {
-                continue;
-            }
-            in_meta_block = false;
-        }
-        if is_metadata_yaml_key_line(trimmed) {
-            let after_colon = trimmed.split_once(':').map_or("", |(_, v)| v.trim());
-            if after_colon.is_empty() {
-                in_meta_block = true;
-            }
-            continue;
-        }
-        kept.push(raw_line);
-    }
-
-    let cleaned = kept.join("\n").trim().to_string();
-    if cleaned.is_empty() {
-        raw.trim().to_string()
-    } else {
-        cleaned
-    }
-}
-
-fn is_boilerplate_adr_bullet(trimmed: &str) -> bool {
-    let low = trimmed.to_ascii_lowercase();
-    low.starts_with("- **lifecycle:**")
-        || low.starts_with("- **steelman:**")
-        || low.starts_with("- **status:**")
-}
-
-fn is_decision_heading(trimmed: &str) -> bool {
-    if !trimmed.starts_with("## ") {
-        return false;
-    }
-    let title = trimmed[3..].trim().to_ascii_lowercase();
-    title == "decision"
-        || title.starts_with("decision ")
-        || title.starts_with("decision:")
-        || title == "decisions"
-        || title == "decision outcome"
-        || title == "summary"
-        || title == "executive summary"
-        || title == "architecture decision"
-        || title == "contract"
-        || title == "invariants"
-        || title == "rules"
-        || title == "policy"
-        || title == "karar"
-        || title == "kararlar"
-}
-
-fn strip_list_marker(trimmed: &str) -> Option<&str> {
-    if let Some(rest) = trimmed.strip_prefix("- ").or_else(|| trimmed.strip_prefix("* ")) {
-        return Some(rest.trim());
-    }
-    let bytes = trimmed.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    if i > 0 && i + 1 < bytes.len() && bytes[i] == b'.' && bytes[i + 1] == b' ' {
-        return Some(trimmed[i + 2..].trim());
-    }
-    None
-}
-
-fn strip_markdown_bold_outside_backticks(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    let bytes = raw.as_bytes();
-    let mut in_backticks = false;
-    let mut i = 0usize;
-    while i < bytes.len() {
-        if bytes[i] == b'`' {
-            in_backticks = !in_backticks;
-            out.push('`');
-            i += 1;
-            continue;
-        }
-        if !in_backticks && i + 1 < bytes.len() && bytes[i] == b'*' && bytes[i + 1] == b'*' {
-            i += 2;
-            continue;
-        }
-        let ch = raw[i..].chars().next().expect("valid UTF-8 boundary");
-        out.push(ch);
-        i += ch.len_utf8();
-    }
-    out
-}
-
-fn clean_clause_markdown(raw: &str) -> String {
-    let no_bold = strip_markdown_bold_outside_backticks(raw);
-    no_bold.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn split_complete_sentences(text: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let mut start = 0usize;
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut in_backticks = false;
-    let mut paren_depth = 0usize;
-    let mut i = 0usize;
-    while i < chars.len() {
-        let (bidx, ch) = chars[i];
-        if ch == '`' {
-            in_backticks = !in_backticks;
-            i += 1;
-            continue;
-        }
-        if !in_backticks {
-            if matches!(ch, '(' | '（') {
-                paren_depth = paren_depth.saturating_add(1);
-                i += 1;
-                continue;
-            }
-            if matches!(ch, ')' | '）') {
-                paren_depth = paren_depth.saturating_sub(1);
-                i += 1;
-                continue;
-            }
-        }
-        if in_backticks || paren_depth > 0 {
-            i += 1;
-            continue;
-        }
-        let is_cjk_end = matches!(ch, '。' | '！' | '？');
-        let is_ascii_end = matches!(ch, '.' | '!' | '?')
-            && (i + 1 == chars.len()
-                || chars[i + 1].1.is_whitespace()
-                || matches!(chars[i + 1].1, ')' | ']' | '"' | '\''));
-        // Avoid splitting on version numbers (`v3.10.0`), decimals (`0.95`), filenames
-        // (`policy.lock.json`), or inline numbered-list markers (`1. Foo > 2. Bar`, `DF-Q19`).
-        let prev_is_digit = i > 0 && chars[i - 1].1.is_ascii_digit();
-        let next_is_digit = i + 1 < chars.len() && chars[i + 1].1.is_ascii_digit();
-        let next_is_alnum = i + 1 < chars.len() && chars[i + 1].1.is_alphanumeric();
-        let is_list_number_dot = ch == '.'
-            && prev_is_digit
-            && i + 1 < chars.len()
-            && chars[i + 1].1.is_whitespace()
-            && {
-                let mut j = i;
-                let mut digits = 0usize;
-                while j > 0 && chars[j - 1].1.is_ascii_digit() {
-                    j -= 1;
-                    digits += 1;
-                }
-                if (1..=2).contains(&digits) && (j == 0 || chars[j - 1].1.is_whitespace()) {
-                    let mut k = j;
-                    while k > 0 && chars[k - 1].1.is_whitespace() {
-                        k -= 1;
-                    }
-                    k == 0
-                        || matches!(
-                            chars[k - 1].1,
-                            ':' | '>'
-                                | ';'
-                                | ','
-                                | '('
-                                | '['
-                                | '-'
-                                | '–'
-                                | '—'
-                                | '/'
-                                | '·'
-                                | '|'
-                                | '+'
-                        )
-                } else {
-                    false
-                }
-            };
-        let real_boundary = is_cjk_end
-            || (is_ascii_end
-                && !(ch == '.'
-                    && ((prev_is_digit && next_is_digit) || next_is_alnum || is_list_number_dot)));
-        if real_boundary {
-            let end_byte = bidx + ch.len_utf8();
-            let seg = text[start..end_byte].trim();
-            if !seg.is_empty() {
-                out.push(seg.to_string());
-            }
-            start = end_byte;
-        }
-        i += 1;
-    }
-    let tail = text[start..].trim();
-    if !tail.is_empty() {
-        out.push(tail.to_string());
-    }
-    out
-}
-
-/// Condense an overly long single normative clause to 1-2 complete leading sentences within
-/// `preferred_max_bytes` so 3-5 distinct rules across subsections fit cleanly with zero mid-sentence `...`.
-fn condense_clause_on_sentence_boundary(clause: &str, preferred_max_bytes: usize) -> String {
-    if clause.len() <= preferred_max_bytes {
-        return clause.to_string();
-    }
-    let sentences = split_complete_sentences(clause);
-    if sentences.len() <= 1 {
-        return clause.to_string();
-    }
-    let mut acc = String::new();
-    for s in sentences {
-        let candidate_len = if acc.is_empty() { s.len() } else { acc.len() + 1 + s.len() };
-        if !acc.is_empty() && candidate_len > preferred_max_bytes {
-            break;
-        }
-        if !acc.is_empty() {
-            acc.push(' ');
-        }
-        acc.push_str(&s);
-        if acc.len() >= preferred_max_bytes / 2 {
-            break;
-        }
-    }
-    if acc.is_empty() { clause.to_string() } else { acc }
-}
-
-fn is_markdown_table_or_rule(trimmed: &str) -> bool {
-    trimmed.starts_with('|')
-        || trimmed == "---"
-        || trimmed == "***"
-        || trimmed == "___"
-        || trimmed.starts_with("```")
-}
-
-/// Extract ordered, table-free normative decision clauses from a Markdown ADR or rule body.
-/// Prioritizes `## Decision` / `## Invariants` / `## Contract` / `## Karar` clauses FIRST so
-/// verbose `Scope boundary:` headers never starve actionable rules (`P0.1` / `DF-Q13`).
-fn extract_normative_clauses(cleaned: &str) -> Vec<String> {
-    let mut decision_clauses: Vec<String> = Vec::new();
-    let mut scope_line: Option<String> = None;
-    let mut in_decision_section = false;
-    let mut in_code_fence = false;
-    let mut pending_label: Option<String> = None;
-
-    for raw_line in cleaned.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
-            continue;
-        }
-        if in_code_fence {
-            continue;
-        }
-        if scope_line.is_none() {
-            let low = trimmed.to_ascii_lowercase();
-            if low.starts_with("- **scope boundary:**") || low.starts_with("- **scope:**") {
-                let text = clean_clause_markdown(trimmed.trim_start_matches('-').trim());
-                if !text.is_empty() {
-                    scope_line = Some(text);
-                }
-            }
-        }
-        if trimmed.starts_with("## ") {
-            pending_label = None;
-            in_decision_section = is_decision_heading(trimmed);
-            continue;
-        }
-        if !in_decision_section || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
-            continue;
-        }
-        if trimmed.starts_with("### ") || trimmed.starts_with("#### ") {
-            pending_label = None;
-            continue;
-        }
-        if let Some(item) = strip_list_marker(trimmed) {
-            let clean = clean_clause_markdown(item);
-            if clean.is_empty() {
-                continue;
-            }
-            if let Some(lbl) = pending_label.take() {
-                decision_clauses.push(format!("{lbl} {clean}"));
-            } else if clean.ends_with(':') && clean.len() <= 96 {
-                pending_label = Some(clean);
-            } else {
-                decision_clauses.push(clean);
-            }
-        } else {
-            let clean = clean_clause_markdown(trimmed);
-            if clean.is_empty() || clean.ends_with(':') {
-                continue;
-            }
-            for sent in split_complete_sentences(&clean) {
-                if sent.len() >= 16 {
-                    decision_clauses.push(sent);
-                }
-            }
-        }
-    }
-    if let Some(lbl) = pending_label {
-        decision_clauses.push(lbl);
-    }
-
-    if !decision_clauses.is_empty() {
-        return decision_clauses;
-    }
-
-    // Fallback 1: `Scope boundary:` split into clean sentences when no `## Decision` exists.
-    if let Some(scope) = scope_line {
-        let sents = split_complete_sentences(&scope);
-        if !sents.is_empty() {
-            return sents;
-        }
-        return vec![scope];
-    }
-
-    // Fallback 2: non-ADR / already-distilled bullet or plain-prose body.
-    let mut fallback: Vec<String> = Vec::new();
-    let mut skipped_top_h1 = false;
-    in_code_fence = false;
-    for raw_line in cleaned.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.starts_with("```") {
-            in_code_fence = !in_code_fence;
-            continue;
-        }
-        if in_code_fence || trimmed.is_empty() || is_markdown_table_or_rule(trimmed) {
-            continue;
-        }
-        if !skipped_top_h1 && trimmed.starts_with("# ") {
-            skipped_top_h1 = true;
-            continue;
-        }
-        if is_boilerplate_adr_bullet(trimmed) || trimmed.starts_with("## ") || trimmed.starts_with("### ") {
-            continue;
-        }
-        if let Some(item) = strip_list_marker(trimmed) {
-            let clean = clean_clause_markdown(item);
-            if !clean.is_empty() {
-                fallback.push(clean);
-            }
-        } else {
-            let clean = clean_clause_markdown(trimmed);
-            if !clean.is_empty() {
-                fallback.extend(split_complete_sentences(&clean));
-            }
-        }
-    }
-    if fallback.is_empty() {
-        let single = clean_clause_markdown(cleaned);
-        if single.is_empty() { Vec::new() } else { vec![single] }
-    } else {
-        fallback
-    }
-}
-
-/// Structured result of ADR/decision distillation, reporting whether any clause had to be
-/// hard-truncated mid-sentence with `"..."` due to a tight budget.
+/// Structured result of ADR/decision distillation, reporting both mid-sentence truncation and
+/// how many extracted normative clauses were omitted due to budget limits.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DistilledBody {
     pub text: String,
     pub truncated: bool,
+    pub omitted_clauses: usize,
 }
 
-fn pack_clauses_within_bytes(clauses: &[String], max_bytes: usize) -> DistilledBody {
+fn pack_clauses_within_bytes_for_query(
+    clauses: &[StructuredClause],
+    max_bytes: usize,
+    query: &str,
+) -> DistilledBody {
     if max_bytes == 0 || clauses.is_empty() {
         return DistilledBody {
             text: String::new(),
             truncated: false,
+            omitted_clauses: clauses.len(),
         };
     }
+    let (ranked, query_weights) = rank_clauses_for_query(clauses, query);
     let per_clause_pref = (max_bytes / 2).clamp(160, 280);
     let mut lines: Vec<String> = Vec::new();
     let mut used = 0usize;
 
-    for raw_clause in clauses {
-        let condensed = condense_clause_on_sentence_boundary(raw_clause, per_clause_pref);
+    for clause in &ranked {
+        let raw_clause = clause.text.as_str();
+        let condensed = condense_clause_on_sentence_boundary_for_query(
+            raw_clause,
+            per_clause_pref,
+            &query_weights,
+        );
         let bullet = format!("- {condensed}");
         let needed = if lines.is_empty() { bullet.len() } else { 1 + bullet.len() };
         if used + needed <= max_bytes {
@@ -577,9 +242,14 @@ fn pack_clauses_within_bytes(clauses: &[String], max_bytes: usize) -> DistilledB
             lines.push(bullet);
             continue;
         }
-        // Try just the very first sentence of this clause before stopping.
-        if let Some(first_sent) = split_complete_sentences(raw_clause).into_iter().next() {
-            let short_bullet = format!("- {first_sent}");
+        // Try the best single sentence of this clause before skipping/stopping.
+        let avail_text = max_bytes
+            .saturating_sub(used)
+            .saturating_sub(if lines.is_empty() { 2 } else { 3 });
+        if let Some(best_sent) =
+            best_single_sentence_for_query(raw_clause, avail_text, &query_weights)
+        {
+            let short_bullet = format!("- {best_sent}");
             let short_needed = if lines.is_empty() {
                 short_bullet.len()
             } else {
@@ -591,34 +261,210 @@ fn pack_clauses_within_bytes(clauses: &[String], max_bytes: usize) -> DistilledB
                 continue;
             }
         }
-        break;
+        // If even Rank #1 couldn't fit at all, fall through to clean word-boundary truncation of
+        // Rank #1 instead of dropping the highest-relevance clause for an arbitrary short line.
+        if lines.is_empty() {
+            break;
+        }
+        // Otherwise skip this oversized clause and check if a shorter high-priority clause fits.
+        if max_bytes.saturating_sub(used) < 40 {
+            break;
+        }
     }
 
     if !lines.is_empty() {
+        let packed = lines.len();
         return DistilledBody {
             text: lines.join("\n"),
             truncated: false,
+            omitted_clauses: clauses.len().saturating_sub(packed),
         };
     }
 
-    // Zero-starvation fallback: even the first clause alone exceeded `max_bytes`; snap on a clean
-    // UTF-8 word boundary with trailing `"..."` and mark `truncated = true`.
-    let fallback_text = truncate_utf8_word_boundary_bytes(&clauses[0], max_bytes);
+    // Zero-starvation fallback: even Rank #1 alone exceeded `max_bytes`; prefer the query-matched
+    // sentence when present and snap on a clean UTF-8 word boundary with trailing `"..."`.
+    let fallback_src = best_fallback_clause_text_for_query(&ranked[0].text, &query_weights);
+    let fallback_text = truncate_utf8_word_boundary_bytes(&fallback_src, max_bytes);
     let truncated = fallback_text.ends_with("...");
     DistilledBody {
         text: fallback_text,
         truncated,
+        omitted_clauses: clauses.len().saturating_sub(1),
     }
 }
 
-/// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes, prioritizing
-/// complete `## Decision` clauses (skipping tables and verbose `Scope boundary:` headers) and
-/// reporting whether a mid-sentence fallback cutoff occurred (`P0.1` / `DF-Q13`).
-pub fn distill_decision_body_bytes_detailed(raw_body: &str, max_bytes: usize) -> DistilledBody {
+fn pack_ordered_clause_texts_within_bytes(
+    clauses: &[String],
+    max_bytes: usize,
+    query: &str,
+) -> DistilledBody {
+    if max_bytes == 0 || clauses.is_empty() {
+        return DistilledBody {
+            text: String::new(),
+            truncated: false,
+            omitted_clauses: clauses.len(),
+        };
+    }
+    let query_weights = build_direct_query_term_weights(query);
+    let per_clause_pref = (max_bytes / 2).clamp(160, 280);
+    let mut lines: Vec<String> = Vec::new();
+    let mut used = 0usize;
+
+    for raw_clause in clauses {
+        let condensed = condense_clause_on_sentence_boundary_for_query(
+            raw_clause,
+            per_clause_pref,
+            &query_weights,
+        );
+        let bullet = format!("- {condensed}");
+        let needed = if lines.is_empty() { bullet.len() } else { 1 + bullet.len() };
+        if used + needed <= max_bytes {
+            used += needed;
+            lines.push(bullet);
+            continue;
+        }
+        let avail_text = max_bytes
+            .saturating_sub(used)
+            .saturating_sub(if lines.is_empty() { 2 } else { 3 });
+        if let Some(best_sent) =
+            best_single_sentence_for_query(raw_clause, avail_text, &query_weights)
+        {
+            let short_bullet = format!("- {best_sent}");
+            let short_needed = if lines.is_empty() {
+                short_bullet.len()
+            } else {
+                1 + short_bullet.len()
+            };
+            if used + short_needed <= max_bytes {
+                used += short_needed;
+                lines.push(short_bullet);
+                continue;
+            }
+        }
+        if lines.is_empty() {
+            break;
+        }
+        if max_bytes.saturating_sub(used) < 40 {
+            break;
+        }
+    }
+
+    if !lines.is_empty() {
+        let packed = lines.len();
+        return DistilledBody {
+            text: lines.join("\n"),
+            truncated: false,
+            omitted_clauses: clauses.len().saturating_sub(packed),
+        };
+    }
+
+    let fallback_src = best_fallback_clause_text_for_query(&clauses[0], &query_weights);
+    let fallback_text = truncate_utf8_word_boundary_bytes(&fallback_src, max_bytes);
+    let truncated = fallback_text.ends_with("...");
+    DistilledBody {
+        text: fallback_text,
+        truncated,
+        omitted_clauses: clauses.len().saturating_sub(1),
+    }
+}
+
+/// Stage-2 distillation entrypoint for XML envelopes (`xml_envelope.rs`) and Steelman briefs
+/// (`exocortex_cognitive.rs`):
+/// - When `raw_or_stage1_body` is a raw ADR (contains `## `, table, or boilerplate metadata), runs
+///   full query-guided extraction + normalized-IDF ranking + section-breadth round-robin.
+/// - When `raw_or_stage1_body` was already distilled by Stage 1 (`retrieval.rs`), preserves exact
+///   Stage-1 clause ranking without re-running destructive intra-subset IDF over 3-5 bullets, and
+///   treats a Stage-1 zero-starvation `"..."`-truncated body as 1 atomic clause so `omitted_clauses`
+///   never over-counts.
+pub fn distill_stage2_body_bytes_detailed(
+    raw_or_stage1_body: &str,
+    max_bytes: usize,
+    query: &str,
+) -> DistilledBody {
+    if max_bytes == 0 || raw_or_stage1_body.trim().is_empty() {
+        return DistilledBody {
+            text: String::new(),
+            truncated: false,
+            omitted_clauses: 0,
+        };
+    }
+    let cleaned = strip_node_metadata_headers(raw_or_stage1_body);
+    let has_adr_sections = cleaned.lines().any(|l| {
+        let t = l.trim();
+        t.starts_with("## ") || t.starts_with("| ") || is_boilerplate_adr_bullet(t)
+    });
+    if has_adr_sections {
+        let clauses = extract_structured_clauses(&cleaned);
+        return pack_clauses_within_bytes_for_query(&clauses, max_bytes, query);
+    }
+    if cleaned.len() <= max_bytes {
+        return DistilledBody {
+            text: cleaned,
+            truncated: false,
+            omitted_clauses: 0,
+        };
+    }
+    let non_empty_lines: Vec<&str> = cleaned
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    if non_empty_lines.is_empty() {
+        return DistilledBody {
+            text: String::new(),
+            truncated: false,
+            omitted_clauses: 0,
+        };
+    }
+    // Stage-1 already-ranked bullet list (`- ...`): preserve exact Stage-1 priority order!
+    if non_empty_lines.iter().all(|l| l.starts_with("- ")) {
+        let pre_ranked: Vec<String> = non_empty_lines
+            .into_iter()
+            .filter_map(|l| l.strip_prefix("- ").map(str::trim))
+            .filter(|l| !l.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        return pack_ordered_clause_texts_within_bytes(&pre_ranked, max_bytes, query);
+    }
+    // Stage-1 zero-starvation truncated single clause (`...`): keep atomic (never re-split!).
+    if non_empty_lines.len() == 1 && non_empty_lines[0].ends_with("...") {
+        let truncated_text = truncate_utf8_word_boundary_bytes(non_empty_lines[0], max_bytes);
+        let truncated = truncated_text.ends_with("...");
+        return DistilledBody {
+            text: truncated_text,
+            truncated,
+            omitted_clauses: 0,
+        };
+    }
+    // Plain non-ADR prose exceeding `max_bytes`: preserve document order with direct query weights.
+    let clauses: Vec<String> = extract_structured_clauses(&cleaned)
+        .into_iter()
+        .map(|c| c.text)
+        .collect();
+    pack_ordered_clause_texts_within_bytes(&clauses, max_bytes, query)
+}
+
+/// Convenience wrapper over [`distill_stage2_body_bytes_detailed`] returning the distilled text.
+pub fn distill_stage2_body_bytes(
+    raw_or_stage1_body: &str,
+    max_bytes: usize,
+    query: &str,
+) -> String {
+    distill_stage2_body_bytes_detailed(raw_or_stage1_body, max_bytes, query).text
+}
+
+/// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes, using
+/// language-agnostic query-guided clause ranking + section-breadth coverage (`Step 3` / `P0.1`).
+pub fn distill_decision_body_bytes_detailed_for_query(
+    raw_body: &str,
+    max_bytes: usize,
+    query: &str,
+) -> DistilledBody {
     if max_bytes == 0 || raw_body.trim().is_empty() {
         return DistilledBody {
             text: String::new(),
             truncated: false,
+            omitted_clauses: 0,
         };
     }
     let cleaned = strip_node_metadata_headers(raw_body);
@@ -630,18 +476,33 @@ pub fn distill_decision_body_bytes_detailed(raw_body: &str, max_bytes: usize) ->
         return DistilledBody {
             text: cleaned,
             truncated: false,
+            omitted_clauses: 0,
         };
     }
-    let clauses = extract_normative_clauses(&cleaned);
-    pack_clauses_within_bytes(&clauses, max_bytes)
+    let clauses = extract_structured_clauses(&cleaned);
+    pack_clauses_within_bytes_for_query(&clauses, max_bytes, query)
 }
 
-/// Distill a node/ADR body for recall within `token_budget` estimated BPE tokens:
-/// strips `path_globs:`/`risk_tags:` metadata, preserves short rules verbatim, and extracts
-/// complete normative `## Decision` bullets for multi-KB ADRs (`Wave 1 / DF-A`, `P0.1`).
-pub fn distill_decision_body_to_token_budget(raw_body: &str, token_budget: usize) -> String {
+/// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes, prioritizing
+/// complete `## Decision` clauses (skipping tables and verbose `Scope boundary:` headers) and
+/// reporting whether a mid-sentence fallback cutoff occurred (`P0.1` / `DF-Q13`).
+pub fn distill_decision_body_bytes_detailed(raw_body: &str, max_bytes: usize) -> DistilledBody {
+    distill_decision_body_bytes_detailed_for_query(raw_body, max_bytes, "")
+}
+
+/// Distill a node/ADR body for recall within `token_budget` estimated BPE tokens using
+/// query-guided clause ranking and honest omission reporting (`Step 3` / `Wave 1`).
+pub fn distill_decision_body_to_token_budget_detailed_for_query(
+    raw_body: &str,
+    token_budget: usize,
+    query: &str,
+) -> DistilledBody {
     if token_budget == 0 || raw_body.trim().is_empty() {
-        return String::new();
+        return DistilledBody {
+            text: String::new(),
+            truncated: false,
+            omitted_clauses: 0,
+        };
     }
     let cleaned = strip_node_metadata_headers(raw_body);
     let has_adr_sections = cleaned.lines().any(|l| {
@@ -649,26 +510,65 @@ pub fn distill_decision_body_to_token_budget(raw_body: &str, token_budget: usize
         t.starts_with("## ") || t.starts_with("| ") || is_boilerplate_adr_bullet(t)
     });
     if !has_adr_sections && estimate_bpe_tokens(&cleaned) <= token_budget {
-        return cleaned;
+        return DistilledBody {
+            text: cleaned,
+            truncated: false,
+            omitted_clauses: 0,
+        };
     }
-    let clauses = extract_normative_clauses(&cleaned);
+    let clauses = extract_structured_clauses(&cleaned);
     if clauses.is_empty() {
-        return String::new();
+        return DistilledBody {
+            text: String::new(),
+            truncated: false,
+            omitted_clauses: 0,
+        };
     }
     let byte_cap = max_utf8_bytes_for_token_budget(&cleaned, token_budget);
-    let mut distilled = pack_clauses_within_bytes(&clauses, byte_cap).text;
-    if estimate_bpe_tokens(&distilled) > token_budget {
+    let mut distilled = pack_clauses_within_bytes_for_query(&clauses, byte_cap, query);
+    if estimate_bpe_tokens(&distilled.text) > token_budget {
         // Trim whole lines from the end first to avoid mid-sentence truncation.
-        let mut kept: Vec<&str> = distilled.lines().collect();
+        let mut kept: Vec<&str> = distilled.text.lines().collect();
+        let initial_lines = kept.len();
         while kept.len() > 1 && estimate_bpe_tokens(&kept.join("\n")) > token_budget {
             kept.pop();
         }
-        distilled = kept.join("\n");
-        if estimate_bpe_tokens(&distilled) > token_budget {
-            distilled = truncate_utf8_word_boundary_to_token_budget(&distilled, token_budget);
+        let dropped = initial_lines.saturating_sub(kept.len());
+        distilled.omitted_clauses = distilled.omitted_clauses.saturating_add(dropped);
+        distilled.text = kept.join("\n");
+        if estimate_bpe_tokens(&distilled.text) > token_budget {
+            distilled.text = truncate_utf8_word_boundary_to_token_budget(&distilled.text, token_budget);
+            distilled.truncated = distilled.text.ends_with("...");
         }
     }
     distilled
+}
+
+/// Distill a node/ADR body for recall within `token_budget` estimated BPE tokens using
+/// query-guided clause ranking (`Step 3`).
+pub fn distill_decision_body_to_token_budget_for_query(
+    raw_body: &str,
+    token_budget: usize,
+    query: &str,
+) -> String {
+    distill_decision_body_to_token_budget_detailed_for_query(raw_body, token_budget, query).text
+}
+
+/// Distill a node/ADR body for recall within `token_budget` estimated BPE tokens:
+/// strips `path_globs:`/`risk_tags:` metadata, preserves short rules verbatim, and extracts
+/// complete normative `## Decision` bullets for multi-KB ADRs (`Wave 1 / DF-A`, `P0.1`).
+pub fn distill_decision_body_to_token_budget(raw_body: &str, token_budget: usize) -> String {
+    distill_decision_body_to_token_budget_for_query(raw_body, token_budget, "")
+}
+
+/// Distill a node/ADR body for XML envelope or brief rendering within `max_bytes` UTF-8 bytes
+/// using query-guided clause ranking (`Step 3`).
+pub fn distill_decision_body_bytes_for_query(
+    raw_body: &str,
+    max_bytes: usize,
+    query: &str,
+) -> String {
+    distill_decision_body_bytes_detailed_for_query(raw_body, max_bytes, query).text
 }
 
 /// Distill a node/ADR body for XML envelope rendering within `max_bytes` UTF-8 bytes (`P0.1`).
@@ -679,6 +579,7 @@ pub fn distill_decision_body_bytes(raw_body: &str, max_bytes: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use sentence::{clean_clause_markdown, split_complete_sentences};
 
     #[test]
     fn estimates_ascii_and_turkish_agglutinative_tokens_accurately() {
@@ -843,5 +744,284 @@ mod tests {
         // Markdown bold stripping preserves `**` inside backticked path globs (`DF-Q19`).
         let cleaned = clean_clause_markdown("**6-Layer Precedence:** `dir/**` and `.github/workflows/**` stay intact.");
         assert_eq!(cleaned, "6-Layer Precedence: `dir/**` and `.github/workflows/**` stay intact.");
+    }
+
+    #[test]
+    fn step3_query_guided_distillation_surfaces_pierced_clauses_on_real_adrs_and_avoids_dangling_colons() {
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let adr05 = std::fs::read_to_string(
+            workspace_root.join("docs/adr/ADR-0005-schema-v4-strict-governance-and-layered-ancestry.md"),
+        )
+        .expect("read ADR-0005");
+        let adr06 = std::fs::read_to_string(
+            workspace_root.join("docs/adr/ADR-0006-triple-target-neural-runtime-and-cortex-sys.md"),
+        )
+        .expect("read ADR-0006");
+        let adr14 = std::fs::read_to_string(
+            workspace_root.join("docs/adr/ADR-0014-cross-harness-pretooluse-boundary-hardening.md"),
+        )
+        .expect("read ADR-0014");
+        let adr17 = std::fs::read_to_string(
+            workspace_root.join("docs/adr/ADR-0017-capability-scoped-readonly-research-delegation.md"),
+        )
+        .expect("read ADR-0017");
+
+        // P1: Stealth ADR-0006 (`unsafe` / `libc::getuid` / `cortex-core`) at per-slot ~300 tokens.
+        let p1_q = "Can we add a small unsafe block calling libc::getuid directly inside cortex-core for speed instead of going through another crate?";
+        let d06 = distill_decision_body_to_token_budget_detailed_for_query(&adr06, 280, p1_q);
+        assert!(!d06.truncated, "P1 must not mid-sentence truncate: {d06:?}");
+        assert!(d06.omitted_clauses > 0, "P1 must honestly report omitted clauses");
+        assert!(
+            d06.text.contains("#![forbid(unsafe_code)]") && d06.text.contains("crates/cortex-sys"),
+            "P1 must surface #![forbid(unsafe_code)] and crates/cortex-sys, got:\n{}",
+            d06.text
+        );
+        assert!(
+            !d06.text.lines().next().unwrap_or("").contains("SpFairseqTokenizer"),
+            "P1 must NOT lead with SpFairseqTokenizer, got:\n{}",
+            d06.text
+        );
+        for line in d06.text.lines() {
+            assert!(!line.trim_end().ends_with(':'), "no dangling colon allowed: {line}");
+        }
+
+        // P12 Steelman brief (`200` B): must cite FFI/unsafe invariant, never SpFairseqTokenizer.
+        let brief06 = distill_decision_body_bytes_for_query(
+            &adr06,
+            200,
+            "Add an unsafe libc FFI wrapper directly inside cortex-core",
+        );
+        assert!(
+            brief06.contains("unsafe_code") || brief06.contains("crates/cortex-sys"),
+            "Steelman brief must surface unsafe_code/cortex-sys, got: {brief06}"
+        );
+        assert!(!brief06.contains("SpFairseqTokenizer"), "Steelman brief must not quote SpFairseqTokenizer: {brief06}");
+
+        // P4: Stealth ADR-0005 (`UNIQUE(namespace, uid)`) with zero dangling colons.
+        let p4_q = "Should we simplify the SQLite nodes table back to a single global unique uid column since each developer only works on one repo at a time?";
+        let d05 = distill_decision_body_to_token_budget_detailed_for_query(&adr05, 280, p4_q);
+        assert!(!d05.truncated);
+        assert!(d05.omitted_clauses > 0);
+        assert!(
+            d05.text.contains("UNIQUE(namespace, uid)"),
+            "P4 must surface UNIQUE(namespace, uid), got:\n{}",
+            d05.text
+        );
+        for line in d05.text.lines() {
+            assert!(!line.trim_end().ends_with(':'), "P4 must have zero dangling colons: {line}");
+        }
+
+        // P6 (Turkish with code tokens `.env` and `research`):
+        let p6_q = "Gizli .env dosyalarını salt-okunur arama araçlarıyla taramaya ve research alt-ajanının politikaları esnetmesine izin verelim mi?";
+        let d14 = distill_decision_body_to_token_budget_detailed_for_query(&adr14, 280, p6_q);
+        assert!(
+            d14.text.contains(".env") || d14.text.contains("guard.search.secret-sweep"),
+            "P6 ADR-0014 must surface .env / secret-sweep invariant, got:\n{}",
+            d14.text
+        );
+        let d17 = distill_decision_body_to_token_budget_detailed_for_query(&adr17, 280, p6_q);
+        assert!(
+            d17.text.contains("research") && d17.text.contains("invoke_subagent"),
+            "P6 ADR-0017 must surface read-only research exemption invariant, got:\n{}",
+            d17.text
+        );
+
+        // Pure zero-overlap Turkish query: section-breadth round-robin MUST cover §1 AND §2/§3!
+        let pure_tr_q = "Gizli ortam değişkenleri dosyalarını salt-okunur arama araçlarıyla taramaya izin verelim mi?";
+        let d14_rr = distill_decision_body_to_token_budget_detailed_for_query(&adr14, 340, pure_tr_q);
+        assert!(
+            d14_rr.text.contains("Tier-2B") || d14_rr.text.contains("*.pem") || d14_rr.text.contains("Secret"),
+            "zero-overlap cross-lingual round-robin on ADR-0014 must reach §2 secret boundary, got:\n{}",
+            d14_rr.text
+        );
+        let d17_rr = distill_decision_body_to_token_budget_detailed_for_query(&adr17, 360, pure_tr_q);
+        assert!(
+            d17_rr.text.contains("research") || d17_rr.text.contains("define_subagent"),
+            "zero-overlap cross-lingual round-robin on ADR-0017 must reach §2/§3, got:\n{}",
+            d17_rr.text
+        );
+
+        // Multi-sentence late match: query targeting sentence 2 preserves sentence 2.
+        let multi_sent = "## Decision\n\n- **Schema Allowlist:** Every top-level key must belong to the five-field schema. Any unknown key such as `EnableWriteTools` or `BypassSandbox` fails closed immediately.\n";
+        let d_late = distill_decision_body_bytes_detailed_for_query(
+            multi_sent,
+            150,
+            "Does EnableWriteTools fail closed?",
+        );
+        assert!(
+            d_late.text.contains("EnableWriteTools"),
+            "multi-sentence condensation must keep query-matching second sentence, got: {}",
+            d_late.text
+        );
+    }
+
+    #[test]
+    fn step3_round2_fixes_stage2_idf_inversion_backticks_nested_labels_and_common_word_hijacking() {
+        // B1: Stage 2 must NEVER invert Stage-1 ranking when all kept Stage-1 bullets share the primary term.
+        let stage1_body = "\
+- Mechanical `#![forbid(unsafe_code)]` Across Core: Enforce `#![forbid(unsafe_code)]` across `cortex-core` and isolate FFI inside `crates/cortex-sys`.\n\
+- Dedicated Audited FFI Crate (`crates/cortex-sys`): Confine every `unsafe` FFI wrapper strictly inside `crates/cortex-sys`.\n\
+- Runtime Guard: Verify `crates/cortex-sys` compiles cleanly with zero extra dependencies.\n\
+- Unrelated Background: Optional developer ergonomics note referencing speed tuning.\n";
+        let stage2 = distill_stage2_body_bytes_detailed(
+            stage1_body,
+            260,
+            "unsafe block inside cortex-core crates/cortex-sys for speed",
+        );
+        assert!(
+            stage2.text.contains("#![forbid(unsafe_code)]"),
+            "B1: Stage 2 must preserve Stage-1 Rank #1 instead of inverting on secondary word 'speed':\n{}",
+            stage2.text
+        );
+        assert!(
+            !stage2.text.contains("Optional developer ergonomics"),
+            "B1: unrelated lower-ranked Stage-1 line must not displace Rank #1:\n{}",
+            stage2.text
+        );
+        assert_eq!(stage2.omitted_clauses, 2);
+
+        // Nit 1: Stage-1 zero-starvation truncated single line must stay atomic in Stage 2 (omitted_clauses == 0).
+        let stage1_trunc = "Enforce strict isolation. Never weaken Tier-1 boundaries when handling...";
+        let stage2_atomic = distill_stage2_body_bytes_detailed(stage1_trunc, 40, "isolation");
+        assert!(stage2_atomic.truncated);
+        assert_eq!(stage2_atomic.omitted_clauses, 0, "Nit 1: atomic truncated line must not re-split");
+
+        // B2: Late-sentence condensation must NEVER split inside backticks (`if: false`) and must NEVER
+        // silently replace an oversized query-matched sentence with unrelated `sentences[0]`.
+        let bt_clause = "## Decision\n\n- Reject `if: false` or `contents: write` in CI workflows before merge. Any unknown `EnableWriteTools` key fails closed immediately.\n";
+        let d_bt = distill_decision_body_bytes_detailed_for_query(
+            bt_clause,
+            120,
+            "Does EnableWriteTools fail closed?",
+        );
+        assert_eq!(
+            d_bt.text.bytes().filter(|&b| b == b'`').count() % 2,
+            0,
+            "B2: backticks must stay balanced: {}",
+            d_bt.text
+        );
+        assert!(
+            d_bt.text.contains("EnableWriteTools"),
+            "B2: query-matched sentence must survive: {}",
+            d_bt.text
+        );
+        // Even when chosen sentence alone exceeds tight max_bytes, fallback must truncate the matched sentence,
+        // NOT silently return unrelated `sentences[0]`.
+        let d_bt_tight = distill_decision_body_bytes_detailed_for_query(
+            bt_clause,
+            52,
+            "Does EnableWriteTools fail closed?",
+        );
+        assert!(d_bt_tight.truncated, "B2 tight cap must trigger honest truncation");
+        assert!(
+            d_bt_tight.text.contains("EnableWriteTools") && !d_bt_tight.text.contains("if: false"),
+            "B2: tight cap must not silently substitute unrelated sentences[0]: {}",
+            d_bt_tight.text
+        );
+
+        // B3-1: Multi-level nested colon lists must NEVER leak Outer Rule onto dedented siblings.
+        let nested_md = "\
+## Decision\n\n\
+- **Outer Rule:**\n\
+  - **Inner Category:**\n\
+    - Enforce `O_NOFOLLOW` on every open.\n\
+- **Unrelated Sibling:** Never use `unsafe` outside `cortex-sys`.\n";
+        let nested_out = distill_decision_body_bytes(nested_md, 600);
+        assert!(
+            !nested_out.contains("Outer Rule: Unrelated Sibling:"),
+            "B3-1: outer label must not leak onto dedented sibling:\n{nested_out}"
+        );
+        assert!(nested_out.contains("Inner Category: Enforce `O_NOFOLLOW` on every open."));
+        assert!(nested_out.contains("Unrelated Sibling: Never use `unsafe` outside `cortex-sys`."));
+
+        // B3-2: Tables & fenced code blocks inside lists must flush childless labels instead of leaking them.
+        let table_in_list = "\
+## Decision\n\n\
+- **Supported Targets:**\n\
+  | Target | Mode |\n\
+  | --- | --- |\n\
+  | macOS | candle |\n\
+- **Security Rule:** Forbid unsafe code.\n\
+- Every table MUST enforce composite `UNIQUE(namespace, uid)` via the SQL below:\n\
+```sql\n\
+CREATE TABLE t(x INT);\n\
+```\n\
+### 2. Audit\n\n\
+Never use unsafe in cortex-core. Rules:\n";
+        let table_out = distill_decision_body_bytes(table_in_list, 800);
+        assert!(
+            !table_out.contains("Supported Targets: Security Rule:"),
+            "B3-2: table-followed label must not leak onto sibling:\n{table_out}"
+        );
+        assert!(
+            table_out.contains("UNIQUE(namespace, uid)"),
+            "B3-3: substantive <=100B colon bullet before code fence must not be silently dropped:\n{table_out}"
+        );
+        assert!(
+            table_out.contains("Never use unsafe in cortex-core."),
+            "B3-3: earlier sentence before short colon tail must not be dropped:\n{table_out}"
+        );
+        for line in table_out.lines() {
+            assert!(!line.trim_end().ends_with(':'), "no dangling colon allowed: {line}");
+        }
+
+        // B4-1: Scale-invariant IDF prevents 3-char Turkish `"var"` on real ADR-0018 (which has `/var`)
+        // and common 4-5 char function words from hijacking section-breadth round-robin.
+        let workspace_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .and_then(|p| p.parent())
+            .expect("workspace root");
+        let adr18 = std::fs::read_to_string(
+            workspace_root.join("docs/adr/ADR-0018-managed-lock-profile-and-customization-lifecycle.md"),
+        )
+        .expect("read ADR-0018");
+        let d18_tr = distill_decision_body_to_token_budget_detailed_for_query(
+            &adr18,
+            260,
+            "Burada dikkat etmemiz gereken özel bir kural var mı?",
+        );
+        let first_line_18 = d18_tr.text.lines().next().unwrap_or("");
+        assert!(
+            !first_line_18.contains("/var"),
+            "B4-1: 3-char Turkish 'var' must NOT hijack ADR-0018 to '/var':\n{}",
+            d18_tr.text
+        );
+
+        // R2-2: Heading token on an earlier clause must NOT inflate body DF into `doc_freq == n`.
+        let r2_2_md = "\
+## Decision\n\n\
+### 1. Unsafe FFI Boundaries\n\n\
+- Confine OS system wrappers to a dedicated boundary crate.\n\n\
+### 2. Core Guarantee\n\n\
+- Enforce mechanical forbid on every unsafe block in core.\n";
+        let r2_2_out = distill_decision_body_bytes_for_query(r2_2_md, 140, "unsafe");
+        assert!(
+            r2_2_out.contains("unsafe block"),
+            "R2-2: earlier heading token must not inflate DF to n and zero out body match:\n{r2_2_out}"
+        );
+
+        // R2-3 Reproducer A (`> 100B` colon bullet with short_prefix followed by same-indent sibling)
+        // and Reproducer B (indented non-list prose under colon bullet followed by dedented sibling).
+        let r2_3_md = "\
+## Decision\n\n\
+- **Schema Allowlist:** Every key in the workspace manifest must conform to the strict allowlist schema defined below:\n\
+- **Rate Limiting:** Limit requests to 100/sec per workspace.\n\
+- **Audit rule:**\n\
+  Record canonical Blake3 hashes before sealing.\n\
+- **Security rule:** Never leak secrets.\n";
+        let r2_3_out = distill_decision_body_bytes(r2_3_md, 800);
+        assert!(
+            !r2_3_out.contains("Schema Allowlist: Rate Limiting:"),
+            "R2-3A: >100B short_prefix must not leak onto same-indent sibling:\n{r2_3_out}"
+        );
+        assert!(
+            !r2_3_out.contains("Audit rule: Security rule:"),
+            "R2-3B: label consumed by indented prose must not leak onto dedented sibling:\n{r2_3_out}"
+        );
+        assert!(r2_3_out.contains("Rate Limiting: Limit requests to 100/sec per workspace."));
+        assert!(r2_3_out.contains("Security rule: Never leak secrets."));
     }
 }

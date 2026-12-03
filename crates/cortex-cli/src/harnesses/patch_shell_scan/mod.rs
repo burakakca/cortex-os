@@ -11,6 +11,7 @@ mod git_local_inline;
 mod governance_bypass;
 mod governance_bypass_rules;
 mod home_env;
+mod host_readonly;
 mod payload_and_patch;
 pub(crate) mod protected_targets;
 mod search_wrappers;

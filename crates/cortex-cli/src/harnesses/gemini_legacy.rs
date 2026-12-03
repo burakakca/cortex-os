@@ -319,6 +319,7 @@ pub fn run_hook_gemini_self_test() -> Result<(), String> {
             epistemic_status: "HUMAN_VERIFIED".to_string(),
             reversibility: "TWO_WAY_DOOR".to_string(),
             sensitivity: "shareable".to_string(),
+            omitted_clauses: 0,
         }],
         ..RecallEnvelopeData::default()
     };

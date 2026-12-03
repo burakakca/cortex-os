@@ -944,14 +944,39 @@ mod tests {
             "route_args_have_auth_guard",
         ));
 
-        // Explicit test query or code-shaped test symbol name allows the test symbol.
-        let explicit_test = analyze_code_search_query("test dogfood bugs", &[]);
-        assert!(explicit_test.allow_test_symbols);
-        assert!(explicit_test.candidate_passes(
+        // Casual prose mentioning "unit tests" (`P8`) MUST NOT globally enable test symbols or
+        // leak unrelated `tests.rs` helpers; explicit test file paths, `active_paths`, or exact
+        // code-shaped test symbol names still allow the targeted test symbol (`Step 5`).
+        let casual_test_prose =
+            analyze_code_search_query("Add unit tests for formatting durations in milliseconds", &[]);
+        assert!(!casual_test_prose.allow_test_symbols);
+        assert!(!casual_test_prose.candidate_passes(
+            "crates/cortex-cli/src/ipc/peer_process/tests.rs",
+            "rust-analyzer cargo cortex-cli 3.14.0 ipc/peer_process/tests/c2_macos_return_clean().",
+            "c2_macos_return_clean",
+        ));
+
+        let explicit_test_path =
+            analyze_code_search_query("inspect tests/v311_dogfood.rs for dogfood bugs", &[]);
+        assert!(explicit_test_path.allow_test_symbols);
+        assert!(explicit_test_path.candidate_passes(
             "crates/cortex-cli/tests/v311_dogfood.rs",
             "rust-analyzer cargo cortex-cli 3.11.2 v311_dogfood/df02c_dogfood_bugs_do_not_false_fire().",
             "df02c_dogfood_bugs_do_not_false_fire",
         ));
+        let active_test_path = analyze_code_search_query(
+            "inspect dogfood bugs",
+            &["crates/cortex-cli/tests/v311_dogfood.rs".to_string()],
+        );
+        assert!(active_test_path.allow_test_symbols);
+        let bare_test_mod = analyze_code_search_query("inspect peer_process::tests", &[]);
+        assert!(bare_test_mod.allow_test_symbols);
+        let prod_self_test =
+            analyze_code_search_query("debug antigravity::run_hook_agy_self_test", &[]);
+        assert!(
+            !prod_self_test.allow_test_symbols,
+            "production *_self_test helper must not enable test symbols globally"
+        );
         let direct_code_test = analyze_code_search_query("df02c_dogfood_bugs_do_not_false_fire", &[]);
         assert!(direct_code_test.candidate_passes(
             "crates/cortex-cli/tests/v311_dogfood.rs",
