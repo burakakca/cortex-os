@@ -1,7 +1,7 @@
 # CORTEX-OS 4-Layer Versioning and Release Engineering Architecture
 
 - **Document Scope:** Two-Axis Single Source of Truth (`Two-Axis SSOT`), `build.rs` Compile-Time Git Provenance, English `cliff.toml` Conventional Commits Rules, Active `mise.toml` + `scripts/docs-ssot-check.py` + `scripts/check-historical-hashes.py` Local CI, Two-Stage Single-Commit Release, Anti-Drift Docs SSOT & Modularity Workflow (`ci-fast`, `test`, `ci-full`, `ci-docker`, `release-dry-run`, `target-prune`, `version-check`, `docs-ssot-check`, `check-historical-hashes`, `next-version`, `release-prep`, `release-finalize`, `check-modularity`), `.github/workflows/release.yml` + `Dockerfile.ci` Publishing, and Optional Manual `release-plz.toml` / `release.toml` Configs
-- **Product / Schema Version:** `v3.13.0` (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, `user_version = 5`, `policy.lock.json` `schema_version = "1.2"`)
+- **Product / Schema Version:** `v3.14.0` (`CORTEX_SCHEMA_VERSION = "3.5.0-FINAL"`, `user_version = 5`, `policy.lock.json` `schema_version = "1.2"`)
 - **Navigation:** [Home (`README.md`)](../README.md) · [Docs Index & ADR Registry](./README.md#sealed-architecture-decision-records) · [Changelog](../CHANGELOG.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Product Overview](./product-overview-and-getting-started.md) · [Features & CLI Reference](./features-and-cli-guide.md)
 
 ---
