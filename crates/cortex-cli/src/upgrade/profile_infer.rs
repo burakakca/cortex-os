@@ -222,26 +222,34 @@ pub fn infer_bootstrap_profile_from_workspace(
             oss_false = true;
             continue;
         }
-        let v312_oss_pair: Option<(&[u8], &[u8])> = match rel {
-            ".agents/plugins/cortex-os/hooks.json" => Some((
+        let hist_oss_pairs: &[(&[u8], &[u8])] = match rel {
+            ".agents/plugins/cortex-os/hooks.json" => &[(
                 b"a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271",
                 b"e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0",
-            )),
-            ".opencode/plugins/cortex-os.ts" => Some((
-                b"9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c",
-                b"463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891",
-            )),
-            ".pi/extensions/cortex-os.ts" => Some((
+            )],
+            ".opencode/plugins/cortex-os.ts" => &[
+                (
+                    b"9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c",
+                    b"463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891",
+                ),
+                (
+                    b"d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5",
+                    b"4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e",
+                ),
+            ],
+            ".pi/extensions/cortex-os.ts" => &[(
                 b"320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c",
                 b"7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e",
-            )),
-            _ => None,
+            )],
+            _ => &[],
         };
-        if let Some((hist_oss, hist_def)) = v312_oss_pair {
+        for &(hist_oss, hist_def) in hist_oss_pairs {
             if constant_time_eq(disk_hash.as_bytes(), hist_oss) {
                 oss_true = true;
+                break;
             } else if constant_time_eq(disk_hash.as_bytes(), hist_def) {
                 oss_false = true;
+                break;
             }
         }
     }

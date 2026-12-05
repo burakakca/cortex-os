@@ -63,7 +63,7 @@
     },
     ".opencode/plugins/cortex-os.ts": {
       "managed_version": "3.14.1",
-      "template_hash": "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e",
+      "template_hash": "c87c7c3cd987b457bf5aae6d8e93ca8e118081211cd71eb5f5da31ce0db6bc13",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-adr-and-decisions/SKILL.md": {

@@ -463,7 +463,7 @@ fn find_shell_args_cwd_str(val: &Value, depth: usize, is_top_level: bool) -> Opt
                 if let Some(s) = v.as_str() {
                     let trimmed = s.trim();
                     if !trimmed.is_empty()
-                        && (ks == "cwd_override"
+                        && (matches!(ks, "cwd_override" | "workdir")
                             || (matches!(ks, "cwd" | "Cwd" | "worktree")
                                 && !(is_top_level && depth == 0)))
                     {

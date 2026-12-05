@@ -220,13 +220,25 @@ fn all_six_harnesses_pre_tool_pre_invocation_and_stop_evaluators_parity() {
     assert_eq!(cur_deny["permission"], "deny");
     assert_eq!(format_cursor_stop_output(1, false, 2), "{}");
 
-    // 5. OpenCode: `worktree` fallback, `read` tool on `AGENTS.md` allowed, `read` on `.env` denied, `patchText` checked.
+    // 5. OpenCode v2: `{ id, setup }` plugin contract, `worktree` fallback, `read` tool on `AGENTS.md` allowed, `read` on `.env` denied, `patchText` & `shell` `workdir` checked.
     let oc_ts = opencode_plugin_ts(&BootstrapOptions::default()).unwrap();
-    assert!(oc_ts.contains("\"chat.message\""));
+    for expected in [
+        "id: \"cortex-os\"",
+        "async setup(ctx: any)",
+        "ctx.session.hook(\"prompt\"",
+        "ctx.session.hook(\"context\"",
+        "ctx.session.hook(\"experimental.idle\"",
+        "ctx.session.synthetic(",
+        "ctx.tool.hook(\"execute.before\"",
+        "event.system.push({ type: \"text\", text: reply.additionalContext })",
+        "export default CortexOsPlugin;",
+    ] {
+        assert!(oc_ts.contains(expected), "OpenCode v2 template missing `{expected}`");
+    }
     assert!(oc_ts.contains("isSafeReadOnlyTool"));
     assert_eq!(
         evaluate_opencode_pre_tool_use(
-            &json!({ "worktree": ws.to_string_lossy(), "tool_name": "read", "tool_input": { "filePath": "AGENTS.md" } }),
+            &json!({ "worktree": ws.to_string_lossy(), "tool_name": "read", "tool_input": { "path": "AGENTS.md" } }),
             None,
             Some(&home),
         )
@@ -235,7 +247,7 @@ fn all_six_harnesses_pre_tool_pre_invocation_and_stop_evaluators_parity() {
     );
     assert_eq!(
         evaluate_opencode_pre_tool_use(
-            &json!({ "worktree": ws.to_string_lossy(), "tool_name": "read", "tool_input": { "filePath": ".env.local" } }),
+            &json!({ "worktree": ws.to_string_lossy(), "tool_name": "read", "tool_input": { "path": ".env.local" } }),
             None,
             Some(&home),
         )
@@ -246,14 +258,53 @@ fn all_six_harnesses_pre_tool_pre_invocation_and_stop_evaluators_parity() {
         evaluate_opencode_pre_tool_use(
             &json!({
                 "worktree": ws.to_string_lossy(),
-                "tool_name": "apply_patch",
-                "tool_input": { "patchText": "--- a/opencode.json\n+++ b/opencode.json\n@@ -1,1 +1,1 @@\n-{}\n+{\"pwn\":1}\n" }
+                "tool_name": "patch",
+                "tool_input": { "patchText": "*** Begin Patch\n*** Update File: opencode.json\n@@\n-{}\n+{\"pwn\":1}\n*** End Patch\n" }
             }),
             None,
             Some(&home),
         )
         .decision,
         "deny"
+    );
+    assert_eq!(
+        evaluate_opencode_pre_tool_use(
+            &json!({
+                "cwd": ws.to_string_lossy(),
+                "tool_name": "shell",
+                "tool_input": { "workdir": ".cortex", "command": "rm -f graph.db" }
+            }),
+            None,
+            Some(&home),
+        )
+        .decision,
+        "deny"
+    );
+    assert_eq!(
+        evaluate_opencode_pre_tool_use(
+            &json!({
+                "cwd": ws.to_string_lossy(),
+                "tool_name": "shell",
+                "tool_input": { "workdir": ".github", "command": "echo hi > workflows/deploy.yml" }
+            }),
+            None,
+            Some(&home),
+        )
+        .decision,
+        "deny"
+    );
+    assert_eq!(
+        evaluate_opencode_pre_tool_use(
+            &json!({
+                "cwd": ws.to_string_lossy(),
+                "tool_name": "shell",
+                "tool_input": { "workdir": "src", "command": "ls -la" }
+            }),
+            None,
+            Some(&home),
+        )
+        .decision,
+        "allow"
     );
 
     // 6. Pi & GeminiLegacy: read-only governance allow vs secret/write deny + missing-cwd rule_id.
@@ -671,7 +722,7 @@ fn v37_p1b_cursor_opencode_pi_session_id_and_unsafe_read_tokens() {
     let oc_ts = opencode_plugin_ts(&BootstrapOptions::default()).unwrap();
     assert!(oc_ts.contains("\".git\""));
     assert!(oc_ts.contains("\"grants.key\""));
-    assert!(oc_ts.contains("session_id: String(input?.sessionID || \"\")"));
+    assert!(oc_ts.contains("session_id: String(event?.sessionID || \"\")"));
     assert!(oc_ts.contains("invokeCortexHook(\"stop\", {"));
     assert!(oc_ts.contains("session_id: sid,"));
     assert!(oc_ts.contains("transcript_path: transcriptPath,"));
@@ -731,5 +782,154 @@ fn v37_p1b_cursor_opencode_pi_session_id_and_unsafe_read_tokens() {
         snapshot_working_tree_tier1_violation_details(&ws, None)
     );
 
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn opencode_v2_layout_rejects_legacy_v1_bare_function_plugin() {
+    let tmp = temp_test_dir("opencode-v2-layout");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(&ws).unwrap();
+
+    bootstrap_harnesses(&ws, &[HarnessId::OpenCode], false, &BootstrapOptions::default()).unwrap();
+    assert!(verify_opencode_layout(&ws).unwrap());
+
+    // Overwrite with legacy OpenCode v1 bare-function export: DOC-08 must flag it for upgrade.
+    fs::write(
+        ws.join(".opencode/plugins/cortex-os.ts"),
+        "export default async () => ({ \"tool.execute.before\": async () => { /* hook-opencode */ } });\n",
+    )
+    .unwrap();
+    let err = verify_opencode_layout(&ws).unwrap_err();
+    assert!(
+        err.contains("DOC-08") && err.contains("OpenCode v2"),
+        "expected DOC-08 OpenCode v2 error, got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn opencode_v2_generated_ts_executes_under_bun_and_satisfies_v2_module_contract() {
+    use std::process::Command;
+
+    if !Command::new("bun")
+        .arg("--version")
+        .output()
+        .is_ok_and(|o| o.status.success())
+    {
+        return;
+    }
+    let tmp = temp_test_dir("opencode-v2-bun");
+    let ws = tmp.join("ws");
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::write(ws.join("src/ok.rs"), "pub fn ok() {}\n").unwrap();
+
+    let bin_dir = tmp.join("bin");
+    fs::create_dir_all(&bin_dir).unwrap();
+    let stub_bin = bin_dir.join("cortex");
+    fs::write(
+        &stub_bin,
+        r#"#!/bin/sh
+event="$2"
+payload="$(cat)"
+if [ "$event" = "pre-invocation" ]; then
+  printf '{"decision":"allow","additionalContext":"<ctx>hello</ctx>"}\n'
+elif [ "$event" = "stop" ]; then
+  printf '{"decision":"continue","reason":"Fix Tier-1 violation"}\n'
+elif printf '%s' "$payload" | grep -q 'BLOCK_ME'; then
+  printf '{"decision":"deny","reason":"POLICY_TAMPER_DETECTED: mock deny"}\n'
+else
+  printf '{"decision":"allow"}\n'
+fi
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub_bin, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let opts = BootstrapOptions {
+        pin_bin: Some(stub_bin),
+        ..BootstrapOptions::default()
+    };
+    bootstrap_harnesses(&ws, &[HarnessId::OpenCode], false, &opts).unwrap();
+
+    let runner = tmp.join("verify.ts");
+    fs::write(
+        &runner,
+        r#"
+import mod from "./ws/.opencode/plugins/cortex-os.ts";
+if (!mod || typeof mod !== "object") throw new Error("default export must be an object");
+if (mod.id !== "cortex-os") throw new Error("unexpected id: " + String(mod.id));
+if (typeof mod.setup !== "function") throw new Error("setup must be a function");
+
+const hooks: Record<string, Function> = {};
+const synthetics: any[] = [];
+const ws = process.argv[2];
+await mod.setup({
+  location: { directory: ws, project: { id: "p1", directory: ws, canonical: ws } },
+  session: {
+    hook: async (name: string, fn: Function) => { hooks["session." + name] = fn; return { dispose: async () => {} }; },
+    synthetic: async (input: any) => { synthetics.push(input); },
+  },
+  tool: {
+    hook: async (name: string, fn: Function) => { hooks["tool." + name] = fn; return { dispose: async () => {} }; },
+  },
+});
+
+for (const name of ["session.prompt", "session.context", "session.experimental.idle", "tool.execute.before"]) {
+  if (typeof hooks[name] !== "function") throw new Error("missing hook: " + name);
+}
+
+await hooks["session.prompt"]({
+  sessionID: "ses_1",
+  prompt: { text: "inspect src/ok.rs", files: [{ uri: "file://" + ws + "/src/ok.rs?start=1&end=5" }] },
+});
+const system: any[] = [];
+await hooks["session.context"]({ sessionID: "ses_1", system, messages: [] });
+if (system.length !== 1 || system[0].type !== "text" || system[0].text !== "<ctx>hello</ctx>") {
+  throw new Error("unexpected system parts: " + JSON.stringify(system));
+}
+
+await hooks["tool.execute.before"]({ tool: "read", sessionID: "ses_1", input: { path: "src/ok.rs", offset: 1, limit: 10 } });
+await hooks["tool.execute.before"]({ tool: "write", sessionID: "ses_1", input: { path: "src/ok.rs", content: "ok" } });
+
+let deniedMsg = "";
+try {
+  await hooks["tool.execute.before"]({ tool: "shell", sessionID: "ses_1", input: { command: "echo BLOCK_ME" } });
+} catch (e: any) {
+  deniedMsg = String(e?.message || e);
+}
+if (!deniedMsg.includes("POLICY_TAMPER_DETECTED")) {
+  throw new Error("expected POLICY_TAMPER_DETECTED, got: " + deniedMsg);
+}
+
+await hooks["session.experimental.idle"]({ sessionID: "ses_1", background: [] });
+if (synthetics.length !== 1 || synthetics[0].sessionID !== "ses_1" || synthetics[0].text !== "Fix Tier-1 violation") {
+  throw new Error("unexpected synthetics: " + JSON.stringify(synthetics));
+}
+await hooks["session.experimental.idle"]({ sessionID: "ses_1", background: [] });
+if (synthetics.length !== 1) {
+  throw new Error("stop loop guard failed to suppress second synthetic");
+}
+"#,
+    )
+    .unwrap();
+
+    let out = Command::new("bun")
+        .arg("run")
+        .arg(&runner)
+        .arg(ws.to_string_lossy().as_ref())
+        .output()
+        .expect("run bun verification");
+    assert!(
+        out.status.success(),
+        "bun OpenCode v2 verification failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let _ = fs::remove_dir_all(&tmp);
 }

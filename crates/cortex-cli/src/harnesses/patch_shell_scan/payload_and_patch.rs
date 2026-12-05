@@ -571,7 +571,7 @@ fn collect_inner<'a>(val: &'a Value, depth: usize, sink: &mut CollectSink<'a, '_
                     }
                     if matches!(
                         ks,
-                        "dir_path" | "directory" | "cwd_override" | "dirPath" | "folder"
+                        "dir_path" | "directory" | "cwd_override" | "workdir" | "dirPath" | "folder"
                             | "SearchPath" | "DirectoryPath"
                     ) {
                         matched_known = true;
