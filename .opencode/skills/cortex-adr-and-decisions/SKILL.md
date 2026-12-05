@@ -1,0 +1,39 @@
+---
+name: cortex-adr-and-decisions
+description: Workflow for irreversible (one_way_door) architectural decisions, running cortex_steelman_challenge, drafting atomic PROVISIONAL ADRs in docs/adr/ without modifying sealed HUMAN_VERIFIED ADRs, distinguishing narrow amendment from full supersession, and preparing human /dev/tty cortex decide and cortex adr stamp/veto/supersede commands.
+---
+
+# CORTEX-OS ADR & Architectural Decision Workflow
+
+## 1. Pre-Decision Recall & Steelman Gate
+1. Call `recall_context` with the subsystem/topic to inspect active `HUMAN_VERIFIED` / `CONSTITUTIONAL` rules and `<revoked_decisions>`.
+2. For any `one_way_door` decision (schema, auth, cryptography, public API, multi-tenancy), call `cortex_steelman_challenge` FIRST and address every returned blind spot explicitly.
+
+## 2. Sealed-ADR Immutability, Atomic Scope & Durable-Contract Hygiene
+- **Never Modify Sealed `HUMAN_VERIFIED` ADRs:** Already-sealed ADRs (`epistemic_status: HUMAN_VERIFIED` with `stamped_blake3` / `cortex_sig`) are append-only historical records. Never edit a sealed ADR's body or bound frontmatter (`path_globs`, `risk_tags`) to "update" it; draft a new `PROVISIONAL` ADR (`docs/adr/ADR-XXXX-<slug>.md`) instead.
+- **Single-Axis Atomic Scope (`one_way_door` Only):** Scope each ADR to one irreversible (`one_way_door`) decision axis. Never bundle unrelated features, multiple release themes, or reversible (`two_way_door`) tweaks into an umbrella ADR.
+- **Explicit `path_globs` & `risk_tags`:** Declare targeted `path_globs` in YAML frontmatter (enabling `recall_context`'s `1.25x` path-scope boost and domain-RBAC scoping) alongside accurate `risk_tags` (e.g., `security`, `governance`, `one_way_door`).
+- **Durable-Contract Principle:** Write ADRs as timeless, repo-agnostic architectural contracts. Omit volatile source line numbers, scratch/plan/board/dogfood IDs, implementation task checklists, and one-off sealing shell commands from ADR body prose.
+- **Never Write `_cortex/decisions/**`:** Protected by `EXIT 78`. Create `docs/adr/ADR-XXXX-<slug>.md` with `epistemic_status: "PROVISIONAL"` in YAML frontmatter. Track sealing status strictly via YAML frontmatter using `- **Lifecycle:** Authoritative sealing status is tracked in YAML frontmatter (epistemic_status, stamped_blake3, cortex_sig / cortex_sigs).` — never hardcode `- **Status:** Provisional` in body prose (`cortex adr lint` flags stale status prose and missing sections as non-blocking `[WARN]` hints).
+- **Hard Stop Before Coding (`one_way_door` Gate):** After drafting `docs/adr/ADR-XXXX-<slug>.md` (`PROVISIONAL`), **STOP** and obtain explicit human approval before writing implementation code. Unstamped `PROVISIONAL` ADRs are intentionally ignored by stateless recall and `md_sync` until sealed by a human.
+
+## 3. Full Supersession vs. Narrow Amendment
+- **Narrow Amendment (Refining Specific Clauses):** When modifying or narrowing specific clauses of prior ADR(s) while keeping the rest of those ADR(s) in force, **omit** `supersedes:` in YAML frontmatter, include a `## Relationship to Prior ADRs / Amended Clauses` table mapping each amended clause vs. clauses remaining in force, and list targeted `path_globs` so `recall_context` boosts the amending ADR.
+- **Full Supersession (`cortex adr supersede`):** Set `supersedes: [ADR-YYYY]` in frontmatter and record SQLite `SUPERSEDES` edges **ONLY** when retiring/replacing the entire prior ADR (use `cortex adr revoke` only when fully revoking an obsolete ADR):
+  ```sh
+  cortex adr supersede ADR-YYYY --by ADR-XXXX --file docs/adr/ADR-XXXX-<slug>.md
+  ```
+
+## 4. Git Lifecycle, Multi-Sig Co-Signing (`cortex_sigs`) & Veto
+- **Immediate Seal (default):** Recommend single-step stamping with `--db ~/.cortex/cortex.sqlite` (stamps Markdown frontmatter AND syncs the SQLite decision record in one command; pass a custom `--db <PATH>` if needed, and `--signer <HANDLE> --sign-key <SSH_KEY>` whenever `_genesis/maintainers.toml` is present — unsigned `/dev/tty` never satisfies quorum when `maintainers.toml` exists, even at quorum 1):
+  ```sh
+  git add docs/adr/ADR-XXXX-<slug>.md && cortex adr stamp --staged --db ~/.cortex/cortex.sqlite
+  git add docs/adr/ADR-XXXX-<slug>.md && git commit -m 'docs(adr): seal ADR-XXXX'
+  ```
+  Note: `cortex adr stamp --staged` only inspects staged ADR files and skips untracked or unstaged files. Only run `cortex decide --uid ADR-XXXX --title '<TITLE>' --body '<SUMMARY>' --reversibility one_way_door --sensitivity shareable` (single-quoted so shell backticks/variables never expand) if stamping without `--db` or recording a non-Markdown decision.
+- **Multi-Sig Co-Signing (`cortex_sigs`):** Additional maintainers co-sign an unchanged ADR by running `cortex adr stamp --staged --signer <HANDLE> --sign-key <SSH_KEY>`, which preserves existing valid signatures and idempotently upserts their entry in `cortex_sigs`. Modifying the body or bound frontmatter (`path_globs`, `risk_tags`) atomically clears stale signatures.
+- **Domain Veto (`cortex adr veto`):** Active, scope-eligible maintainers in an applicable policy's `veto_roles` can record a domain-separated `cortex-adr-veto-v1` veto (deny-overrides-allow):
+  ```sh
+  cortex adr veto docs/adr/ADR-XXXX-<slug>.md --signer <HANDLE> --sign-key <SSH_KEY> --reason '<REASON>'
+  ```
+- **Deferred Seal:** Only commit an unstamped `PROVISIONAL` ADR when the human explicitly approves deferring `/dev/tty` sealing (e.g., until post-release); `cortex doctor` (`DOC-10`) and `cortex status` will passively remind the human about pending `PROVISIONAL` ADRs.

@@ -1,0 +1,18 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "mcp": {
+    "cortex-os": {
+      "command": [
+        "cortex",
+        "mcp-stdio"
+      ],
+      "environment": {
+        "CORTEX_EGRESS_MODE": "cloud_llm"
+      },
+      "type": "local"
+    }
+  },
+  "plugin": [
+    "./.opencode/plugins/cortex-os.ts"
+  ]
+}
