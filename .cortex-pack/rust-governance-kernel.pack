@@ -1,0 +1,262 @@
+{
+  "schema_version": "3.3.0",
+  "pack_id": "rust-governance-kernel",
+  "version": "3.3.0",
+  "title": "Rust Governance Kernel, Fail-Closed Isolation & N-1 Compatibility Cartridge",
+  "description": "3-Hop adversarial critic for cortex-os path/symlink isolation, human-only epistemic authority, fail-closed cloud_llm egress, zero-unsafe runtime tiers, and N-1 lockfile/schema compatibility.",
+  "priority": 100,
+  "domain_tags": [
+    "governance",
+    "rust-kernel",
+    "policy-ratchet",
+    "path-isolation",
+    "symlink-safety",
+    "epistemic-quarantine",
+    "egress-control",
+    "zero-unsafe",
+    "harness-guards",
+    "scip-sandbox",
+    "upgrade-manifest",
+    "stateless-ci"
+  ],
+  "guardian_domains": [
+    "Fail-Closed Path Isolation, Symlink Safety & Harness Guardrails",
+    "Human-Only Epistemic Authority, Cryptography & Policy Ratchet",
+    "Zero-Leakage Cloud Egress, Sensitivity Filtering & Secret Containment",
+    "Unsafe FFI Boundary, Deterministic Runtime Tiers & N-1 Schema Compatibility"
+  ],
+  "path_globs": [
+    "**/crates/cortex-core/**",
+    "**/crates/cortex-cli/**",
+    "**/crates/cortex-sys/**",
+    "**/crates/cortex-admin/**",
+    "**/profiles/**",
+    "**/scripts/**"
+  ],
+  "symbol_keywords": [
+    "verify_no_symlink_chain",
+    "o_nofollow",
+    "evaluate_path_policy",
+    "evaluate_pre_tool_use_for_harness",
+    "merge_policy_ratchet",
+    "verify_policy_lock_nofollow",
+    "resolve_client_egress_mode",
+    "insert_node_attested",
+    "init_policy",
+    "open_local_cli_engine",
+    "plan_upgrade"
+  ],
+  "axiom_refs": [
+    "AX-001",
+    "AX-002",
+    "AX-003",
+    "AX-004",
+    "AX-005"
+  ],
+  "blind_spots": [
+    "Verify symlink ancestor chains, O_NOFOLLOW | O_NONBLOCK opens, fstat/UID checks, and parameterized SQL fail closed on error.",
+    "Verify agents/subagents cannot self-approve PROVISIONAL promotions, sealed ADRs, policy lockfiles, or access grants without /dev/tty or SSHSIG.",
+    "Verify cloud_llm remains fail-closed default and local_only memory, SCIP symbols, transcripts, and audit fields never leak.",
+    "Verify zero unsafe outside crates/cortex-sys, CommandInitPolicy zero-DB/zero-model tiers, bounded I/O/queues, and <= 500/800 non-test LOC modularity.",
+    "Verify N-1 compatibility across SQLite migrations, policy.lock.json v1.1/v1.2/v1.3 digests, managed.lock.json, and archived template hashes."
+  ],
+  "hop_templates": [],
+  "critic_rules": [
+    {
+      "id": "RGK-001",
+      "title": "Symlink Traversal, TOCTOU Open, or Path-Tier Bypass on Privileged Boundary",
+      "severity": "critical",
+      "match_path_globs": [
+        "**/crates/cortex-core/src/fs_safe.rs",
+        "**/crates/cortex-core/src/grants/**",
+        "**/crates/cortex-core/src/path_policy_glob/**",
+        "**/crates/cortex-core/src/policy_ratchet/**",
+        "**/crates/cortex-cli/src/harnesses/**",
+        "**/crates/cortex-cli/src/grants/**",
+        "**/crates/cortex-cli/src/ci_check/**",
+        "**/profiles/**",
+        "**/scripts/**"
+      ],
+      "match_keywords": [
+        "o_nofollow",
+        "symlink_metadata",
+        "canonicalize",
+        "path_policy",
+        "protected_target",
+        "pre_tool_use",
+        "tier1"
+      ],
+      "match_symbols": [
+        "verify_no_symlink_chain",
+        "open_read_nofollow",
+        "evaluate_path_policy",
+        "evaluate_pre_tool_use_for_harness",
+        "is_ci_protected_tamper_path"
+      ],
+      "hop_1_trigger": "Privileged loader or harness guard opens a workspace, grant, or policy path without full ancestor symlink verification, O_NOFOLLOW | O_NONBLOCK, or explicit HarnessId routing.",
+      "hop_2_propagation": "Symlink swap, unnormalized path casing, or harness-less payload dispatch bypasses Tier-1A/1B/2B path classification or redirects descriptor I/O to host secrets.",
+      "hop_3_blast_radius": "Agent modifies protected governance kernels, disables hooks/policy locks, or reads host credentials outside grantable boundaries.",
+      "falsifiable_if": "Every privileged I/O path enforces ancestor symlink_metadata checks, O_NOFOLLOW | O_NONBLOCK with fstat/UID validation, and harness-scoped PreToolUse evaluation.",
+      "confidence": 0.94,
+      "axiom_refs": [
+        "AX-001"
+      ]
+    },
+    {
+      "id": "RGK-002",
+      "title": "Agent Self-Approval, Unattested Promotion, or Policy Ratchet Weakening",
+      "severity": "critical",
+      "match_path_globs": [
+        "**/crates/cortex-core/src/exocortex*.rs",
+        "**/crates/cortex-core/src/db/**",
+        "**/crates/cortex-core/src/maintainers/**",
+        "**/crates/cortex-core/src/policy_ratchet/**",
+        "**/crates/cortex-cli/src/commands/**",
+        "**/crates/cortex-cli/src/mcp_stdio/**",
+        "**/crates/cortex-cli/src/ci_check/policy_lock.rs"
+      ],
+      "match_keywords": [
+        "human_verified",
+        "constitutional",
+        "provisional",
+        "sshsig",
+        "policy_ratchet",
+        "origin_trace_id",
+        "tty_pin",
+        "audit_ledger"
+      ],
+      "match_symbols": [
+        "insert_node_attested",
+        "execute_teach_rule",
+        "merge_policy_ratchet",
+        "verify_policy_lock_nofollow",
+        "ensure_human_non_subagent_process",
+        "append_entry"
+      ],
+      "hop_1_trigger": "Code path swallows verify_policy_lock_nofollow or audit_ledger errors, bypasses subagent ancestry checks, or promotes PROVISIONAL nodes without attested human approval.",
+      "hop_2_propagation": "Unverified agent mutations enter HUMAN_VERIFIED recall or silently weaken policy.lock.json floors and audit hash chains.",
+      "hop_3_blast_radius": "Complete collapse of epistemic quarantine and monotonic policy ratchet guarantees across local hooks and CI gates.",
+      "falsifiable_if": "All verified inserts require ApprovalAttestation, verify_policy_lock_nofollow and audit writes propagate errors fail-closed, and weakening requires /dev/tty PIN or SSHSIG quorum.",
+      "confidence": 0.93,
+      "axiom_refs": [
+        "AX-002"
+      ]
+    },
+    {
+      "id": "RGK-003",
+      "title": "Cloud LLM Egress Leakage of local_only Context or Host Secrets",
+      "severity": "critical",
+      "match_path_globs": [
+        "**/crates/cortex-core/src/retrieval/**",
+        "**/crates/cortex-core/src/scip_*.rs",
+        "**/crates/cortex-core/src/exocortex*.rs",
+        "**/crates/cortex-cli/src/serve/**",
+        "**/crates/cortex-cli/src/ipc/**",
+        "**/crates/cortex-cli/src/mcp_stdio/**",
+        "**/crates/cortex-cli/src/orchestrate/**",
+        "**/crates/cortex-admin/src/**"
+      ],
+      "match_keywords": [
+        "egress_mode",
+        "cloud_llm",
+        "strictly_local",
+        "local_only",
+        "scip_sensitivity",
+        "redact_secrets",
+        "credentials"
+      ],
+      "match_symbols": [
+        "resolve_client_egress_mode",
+        "normalize_retrieval_egress",
+        "execute_hybrid_recall_for_paths",
+        "query_three_hop_scip_neighbors_scoped",
+        "check_egress_allowed"
+      ],
+      "hop_1_trigger": "Retrieval, SCIP, MCP, critic, or audit query defaults to strictly_local without verified local endpoint checks or omits sensitivity != 'local_only' filtering.",
+      "hop_2_propagation": "Private local_only nodes, workspace symbols, revision reasons, or unredacted environment secrets are serialized into cloud harness XML or JSON responses.",
+      "hop_3_blast_radius": "Confidential local-only decisions, proprietary code graph metadata, or host credentials exfiltrate to external cloud LLM endpoints.",
+      "falsifiable_if": "Every recall, SCIP, critic, and audit path defaults fail-closed to cloud_llm and enforces sensitivity filtering at SQL/RRF/IPC boundaries.",
+      "confidence": 0.92,
+      "axiom_refs": [
+        "AX-003"
+      ]
+    },
+    {
+      "id": "RGK-004",
+      "title": "Unsafe FFI Boundary Escape, Init-Tier Violation, or Unbounded Resource Growth",
+      "severity": "high",
+      "match_path_globs": [
+        "**/crates/cortex-sys/**",
+        "**/crates/cortex-core/src/tensor.rs",
+        "**/crates/cortex-core/src/rcu/**",
+        "**/crates/cortex-core/src/bpe_budget/**",
+        "**/crates/cortex-cli/src/cli.rs",
+        "**/crates/cortex-cli/src/neural_embed/**",
+        "**/crates/cortex-cli/src/doctor/**",
+        "**/crates/cortex-cli/src/harnesses/stop_*.rs"
+      ],
+      "match_keywords": [
+        "unsafe",
+        "mmap",
+        "set_var",
+        "init_policy",
+        "stateless_zero_db",
+        "spawn_blocking",
+        "max_bytes",
+        "token_budget"
+      ],
+      "match_symbols": [
+        "init_policy",
+        "open_local_cli_engine",
+        "execute_doctor_checks",
+        "evaluate_tier1_snapshot_ast_diff",
+        "compute_binary_build_hash"
+      ],
+      "hop_1_trigger": "Code outside crates/cortex-sys introduces unsafe/mmap/process-global env mutation, opens SQLite or neural weights in a StatelessZeroDb hook, or reads unbounded blobs.",
+      "hop_2_propagation": "Data races, SIGBUS crashes, heavy cold-start model loads inside 5s harness hooks, or > 120 MB RSS spikes stall developer workflows and CI runners.",
+      "hop_3_blast_radius": "Memory corruption, silent Step-1 hook timeouts, or OOM termination of stateless CI gates and daemon workers.",
+      "falsifiable_if": "crates/cortex-{core,admin,cli} enforce #![forbid(unsafe_code)], CommandInitPolicy zero-DB/zero-model tiers pass DOC-12/ci-check tests, and I/O/queues stay strictly bounded.",
+      "confidence": 0.91,
+      "axiom_refs": [
+        "AX-004"
+      ]
+    },
+    {
+      "id": "RGK-005",
+      "title": "N-1 Lockfile, SQLite Schema, or Managed-Manifest Compatibility Regression",
+      "severity": "high",
+      "match_path_globs": [
+        "**/crates/cortex-core/src/policy_ratchet/**",
+        "**/crates/cortex-core/src/schema.rs",
+        "**/crates/cortex-core/src/db/migrations.rs",
+        "**/crates/cortex-cli/src/upgrade/**",
+        "**/crates/cortex-cli/assets/historical_template_hashes.json"
+      ],
+      "match_keywords": [
+        "schema_version",
+        "managed_lock",
+        "historical_template_hashes",
+        "policy_lock",
+        "migration",
+        "smuggle_keys",
+        "backward"
+      ],
+      "match_symbols": [
+        "verify_policy_lock_str_canonical",
+        "verify_policy_lock_for_upgrade",
+        "apply_pending_migrations",
+        "plan_upgrade",
+        "resolve_merge_verified"
+      ],
+      "hop_1_trigger": "Schema or template evolution alters frozen v1.1/v1.2 canonical lock payloads, edits embedded templates without archiving prior hashes, or adds non-additive SQLite DDL.",
+      "hop_2_propagation": "Existing N-1 workspaces fail policy.lock.json verification with false POLICY_TAMPER_DETECTED or fail non-destructive cortex upgrade adoption.",
+      "hop_3_blast_radius": "Upgrade lockout across existing repositories and broken rollback safety for rolling binary deployments.",
+      "falsifiable_if": "Frozen v1.1/v1.2 canonical hash views stay byte-identical, prior template hashes are archived in historical_template_hashes.json, and SQLite migrations remain additive.",
+      "confidence": 0.88,
+      "axiom_refs": [
+        "AX-005"
+      ]
+    }
+  ],
+  "blake3": "975ca6362dfe28477715e3673ed2ed86b4aa3c9695295fced631040eebb37f18"
+}

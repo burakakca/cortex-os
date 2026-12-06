@@ -13,23 +13,37 @@ expertise_map:
     - domain: "Neuro-Symbolic Agentic Systems, Rust Systems Programming & Protocol Design"
       target_level: "ARCHITECT"
   guardian_watch:
-    - domain: "Multi-Tenant Data Privacy, Cryptographic Lifecycle & Compliance"
+    - domain: "Fail-Closed Path Isolation, Symlink Safety & Harness Guardrails"
       sensitivity: "STRICT"
-    - domain: "Inference Token Economics, Cloud Egress & Runaway SaaS Costs"
+    - domain: "Human-Only Epistemic Authority, Cryptography & Policy Ratchet"
+      sensitivity: "STRICT"
+    - domain: "Zero-Leakage Cloud Egress, Sensitivity Filtering & Secret Containment"
+      sensitivity: "STRICT"
+    - domain: "Unsafe FFI Boundary, Deterministic Runtime Tiers & N-1 Schema Compatibility"
       sensitivity: "HIGH"
 axioms:
   - id: "AX-001"
-    statement: "Distributed side effects must enforce idempotency keys, explicit timeouts, and fault isolation; raw SQL string concatenation at payment and auth boundaries is forbidden."
+    statement: "Security, path-tier, SQL, and IPC boundaries must fail closed: reject symlink chains via O_NOFOLLOW | O_NONBLOCK and fstat/UID checks, enforce parameterized SQL with zero string interpolation, and never weaken PreToolUse, Stop, or CI tamper checks on parse or I/O errors."
+    reversibility: "one_way_door"
+    weight: 0.99
+    review_horizon_days: 180
+  - id: "AX-002"
+    statement: "AI agents and subagents may never self-approve epistemic promotions, constitutional axioms, sealed ADRs, policy lockfiles, or access grants: every agent-proposed rule or ADR stays quarantined as PROVISIONAL until verified human /dev/tty or maintainer SSHSIG approval."
     reversibility: "one_way_door"
     weight: 0.98
     review_horizon_days: 180
-  - id: "AX-002"
-    statement: "Prefer open protocols (MCP, OIDC, OpenTelemetry) over black-box dependencies; read tenant_id strictly from verified session context."
-    reversibility: "one_way_door"
-    weight: 0.92
-    review_horizon_days: 180
   - id: "AX-003"
-    statement: "Do not introduce premature abstractions or generic frameworks before proving three concrete production use cases."
+    statement: "Default fail-closed to cloud_llm egress unless strictly_local is verified, keep local_only memory, SCIP symbols, transcripts, and audit payloads isolated from cloud responses, and unconditionally deny host secret and credential access."
     reversibility: "one_way_door"
-    weight: 0.95
+    weight: 0.97
+    review_horizon_days: 180
+  - id: "AX-004"
+    statement: "Enforce #![forbid(unsafe_code)] outside crates/cortex-sys, preserve CommandInitPolicy zero-DB/zero-model tiers, zero static stop-word lexicons, bounded I/O, queues, and token budgets, and non-test modularity ceilings (<= 500/800 LOC)."
+    reversibility: "one_way_door"
+    weight: 0.96
+    review_horizon_days: 180
+  - id: "AX-005"
+    statement: "Do not introduce premature abstractions or generic frameworks before proving three concrete production use cases, and preserve N-1 backward compatibility across SQLite schemas, policy.lock.json lockfiles, managed manifests, and living-docs SSOT."
+    reversibility: "one_way_door"
+    weight: 0.94
     review_horizon_days: 180

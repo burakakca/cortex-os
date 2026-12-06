@@ -17,5 +17,6 @@
 /scripts/cortex-toolchain-install.sh   @burakakca
 /.github/workflows/     @burakakca
 /toolchains.lock.json   @burakakca
+/policy.lock.json       @burakakca
 /AGENTS.md              @burakakca
 /opencode.json          @burakakca

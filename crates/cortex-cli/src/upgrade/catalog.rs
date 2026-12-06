@@ -32,7 +32,8 @@ pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
     HISTORICAL_V3112_HASHES, HISTORICAL_V312_HASHES, HISTORICAL_V313_HASHES,
     HISTORICAL_V314_HASHES, HISTORICAL_V3141_HASHES, HISTORICAL_V3150_HASHES,
-    HistoricalVersionEntries, HistoricalVersionTable, historical_hashes_for_version,
+    HistoricalProfileTag, HistoricalVersionEntries, HistoricalVersionTable,
+    historical_hashes_for_version, historical_profile_entries_for_path, historical_profile_tag,
     historical_version_tables,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
@@ -696,7 +697,7 @@ pub fn workspace_has_any_cortex_templates(workspace_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::harnesses::git_hooks::PRE_PUSH_SCRIPT;
+    use crate::harnesses::git_hooks::{PRE_COMMIT_SCRIPT, PRE_PUSH_SCRIPT};
     use crate::harnesses::skills_templates::{SKILL_CORTEX_ADR_MD, SKILL_CORTEX_DIAGNOSTICS_MD};
     use crate::upgrade::manifest::parse_semver;
 
@@ -1421,7 +1422,6 @@ mod tests {
             let matched_ver = assert_newest_historical_match(rel, sha, "3.15.0");
             if *rel == ".agents/plugins/cortex-os/plugin.json"
                 || *rel == ".gemini/extensions/cortex-os/gemini-extension.json"
-                || *rel == ".opencode/plugins/cortex-os.ts"
             {
                 assert_eq!(matched_ver, "3.15.0");
             }
@@ -1478,5 +1478,166 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Compute all canonical `(path, sha256, optional_profile)` rows for `env!("CARGO_PKG_VERSION")`
+    /// across all 4 `(lean_profile, oss_contributor)` combinations plus managed Git hooks.
+    fn collect_current_version_template_rows() -> Vec<(String, String, Option<&'static str>)> {
+        let ver = env!("CARGO_PKG_VERSION");
+        let mut full_manifest = ManagedLockManifest::new(ver);
+        for rel in [
+            "profiles/.srt-settings.json",
+            ".container-use/environment.json",
+            "scripts/cortex-scip-linux-sandbox.sh",
+            "profiles/scip-macos-seatbelt.sb",
+            "AGENTS.md",
+            ".agents/plugins/cortex-os/plugin.json",
+            ".claude/settings.json",
+            ".cursor/hooks.json",
+            ".cursor/rules/cortex-adr.mdc",
+            ".opencode/plugins/cortex-os.ts",
+            ".pi/mcp.json",
+            ".gemini/settings.json",
+            ".gemini/extensions/cortex-os/gemini-extension.json",
+            ".github/workflows/cortex-ci.yml",
+        ] {
+            full_manifest.entries.insert(
+                rel.to_string(),
+                crate::upgrade::manifest::ManagedEntry {
+                    managed_version: ver.to_string(),
+                    template_hash: "0".repeat(64),
+                    mode: ManagedMode::FullTemplate,
+                    customization: None,
+                },
+            );
+        }
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let tmp_ws = std::env::temp_dir().join(format!("cx-tpl-archive-{}", &nonce[..12]));
+        fs::create_dir_all(tmp_ws.join(".git/hooks")).expect("create .git/hooks");
+        fs::write(tmp_ws.join(".git/hooks/pre-commit"), PRE_COMMIT_SCRIPT)
+            .expect("write pre-commit");
+        fs::write(tmp_ws.join(".git/hooks/pre-push"), PRE_PUSH_SCRIPT).expect("write pre-push");
+
+        let mut by_path: BTreeMap<String, [Option<String>; 4]> = BTreeMap::new();
+        for (idx, (lean, oss)) in [
+            (false, false),
+            (false, true),
+            (true, false),
+            (true, true),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let opts = BootstrapOptions {
+                lean_profile: lean,
+                oss_contributor: oss,
+                ..BootstrapOptions::default()
+            };
+            let cat = build_workspace_template_catalog(&tmp_ws, Some(&full_manifest), &opts);
+            for (rel, tpl) in cat {
+                if tpl.mode != ManagedMode::FullTemplate {
+                    continue;
+                }
+                by_path.entry(rel).or_default()[idx] = Some(tpl.template_hash);
+            }
+        }
+        let _ = fs::remove_dir_all(&tmp_ws);
+
+        let mut rows: Vec<(String, String, Option<&'static str>)> = Vec::new();
+        for (rel, slots) in by_path {
+            let h_ff = slots[0].clone().expect("missing (lean=false, oss=false)");
+            let h_ft = slots[1].clone().expect("missing (lean=false, oss=true)");
+            let h_tf = slots[2].clone().expect("missing (lean=true, oss=false)");
+            let h_tt = slots[3].clone().expect("missing (lean=true, oss=true)");
+            if h_ff == h_ft && h_ff == h_tf && h_ff == h_tt {
+                rows.push((rel, h_ff, None));
+            } else if h_ff == h_ft && h_tf == h_tt && h_ff != h_tf {
+                rows.push((rel.clone(), h_ff, Some("socratic")));
+                rows.push((rel, h_tf, Some("lean")));
+            } else if h_ff == h_tf && h_ft == h_tt && h_ff != h_ft {
+                rows.push((rel.clone(), h_ff, Some("default")));
+                rows.push((rel, h_ft, Some("oss")));
+            } else {
+                let mut seen: BTreeMap<String, &'static str> = BTreeMap::new();
+                for (h, tag) in [
+                    (h_ff, "socratic+default"),
+                    (h_ft, "socratic+oss"),
+                    (h_tf, "lean+default"),
+                    (h_tt, "lean+oss"),
+                ] {
+                    seen.entry(h).or_insert(tag);
+                }
+                for (h, tag) in seen {
+                    rows.push((rel.clone(), h, Some(tag)));
+                }
+            }
+        }
+        rows.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        rows
+    }
+
+    #[test]
+    fn historical_v3160_and_newer_versions_load_dynamically_without_rust_constants() {
+        let v3160 = historical_hashes_for_version("3.16.0");
+        assert_eq!(v3160.len(), 52);
+
+        let records = historical_template_records();
+        for &(rel, sha) in v3160 {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == rel && r.version == "3.16.0" && r.sha256 == sha),
+                "historical_template_records missing v3.16.0 {rel} ({sha})"
+            );
+            let matched_ver = assert_newest_historical_match(rel, sha, "3.16.0");
+            if rel == ".agents/plugins/cortex-os/plugin.json"
+                || rel == ".gemini/extensions/cortex-os/gemini-extension.json"
+            {
+                assert_eq!(matched_ver, "3.16.0");
+            }
+        }
+
+        // Exact version-stamped v3.16.0 manifests must resolve uniquely to 3.16.0.
+        assert_eq!(
+            assert_newest_historical_match(
+                ".agents/plugins/cortex-os/plugin.json",
+                "eb055ad4ef532bac02853e1f842c6b62792bba7063dac7ec3b04eda784ecbb54",
+                "3.16.0",
+            ),
+            "3.16.0"
+        );
+        assert_eq!(
+            assert_newest_historical_match(
+                ".gemini/extensions/cortex-os/gemini-extension.json",
+                "db85dd7fa3c59b7d8e5cfb48ea21500eb4d654cf401359905dcdbfc2a0ab7921",
+                "3.16.0",
+            ),
+            "3.16.0"
+        );
+
+        // Smoke-check the automated archiver row collector produces deterministic valid rows.
+        let current_rows = collect_current_version_template_rows();
+        assert_eq!(current_rows.len(), 52);
+        let tagged_count = current_rows.iter().filter(|(_, _, p)| p.is_some()).count();
+        assert_eq!(tagged_count, 22, "expected 22 profile-tagged rows (5 rule + 6 hook/plugin pairs)");
+    }
+
+    #[test]
+    #[ignore = "invoked by scripts/archive-template-hashes.py to archive canonical template SHA-256s"]
+    fn emit_current_version_template_hashes_json() {
+        let rows: Vec<serde_json::Value> = collect_current_version_template_rows()
+            .into_iter()
+            .map(|(path, sha256, profile)| match profile {
+                Some(p) => json!({ "path": path, "sha256": sha256, "profile": p }),
+                None => json!({ "path": path, "sha256": sha256 }),
+            })
+            .collect();
+        let payload = json!({
+            "version": env!("CARGO_PKG_VERSION"),
+            "rows": rows,
+        });
+        println!("CORTEX_TEMPLATE_HASHES_JSON_BEGIN");
+        println!("{}", serde_json::to_string(&payload).expect("serialize template hashes payload"));
+        println!("CORTEX_TEMPLATE_HASHES_JSON_END");
     }
 }

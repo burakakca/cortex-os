@@ -105,15 +105,22 @@ pub(crate) fn sync_verified_transcript_turn_classified(
             }
         } else if let Ok(rt) = build_tokio_runtime(1) {
             let local_endpoint_verified = crate::ipc::verify_local_endpoint_from_config(workspace);
-            let locked_strictly_local = cortex_core::verify_policy_lock_nofollow(workspace)
-                .ok()
-                .flatten()
-                .is_some_and(|lock| {
-                    lock.effective_controls
-                        .egress_mode
-                        .trim()
-                        .eq_ignore_ascii_case("strictly_local")
-                });
+            let locked_strictly_local = match cortex_core::verify_policy_lock_nofollow(workspace) {
+                Ok(Some(lock)) => lock
+                    .effective_controls
+                    .egress_mode
+                    .trim()
+                    .eq_ignore_ascii_case("strictly_local"),
+                Ok(None) => false,
+                Err(tamper_msg) => {
+                    let msg = if tamper_msg.contains("POLICY_TAMPER_DETECTED") {
+                        tamper_msg
+                    } else {
+                        format!("POLICY_TAMPER_DETECTED: {tamper_msg}")
+                    };
+                    return TranscriptSyncOutcome::ErrorOrTimeout(msg);
+                }
+            };
             let env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
             let effective_egress = if local_endpoint_verified
                 && (locked_strictly_local
@@ -857,5 +864,51 @@ mod m14_tests {
             true,
         );
         assert_eq!(offline_cli_fallback, None);
+    }
+
+    #[test]
+    fn adr0003_transcript_sync_fails_closed_on_tampered_policy_lock() {
+        let base = std::env::temp_dir().join(format!("cx_adr0003_mem_tamper_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let ws = base.join("ws");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        fs::write(ws.join("policy.lock.json"), "{ \"tampered\": true }\n").unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_str = ws_canon.to_string_lossy().to_string();
+        let claude_slug: String = ws_str
+            .chars()
+            .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
+            .collect();
+        let tpath = home.join(format!(".claude/projects/{claude_slug}/s1.jsonl"));
+        fs::create_dir_all(tpath.parent().unwrap()).unwrap();
+        fs::write(
+            &tpath,
+            format!("{{\"type\":\"user\",\"cwd\":\"{ws_str}\",\"message\":{{\"role\":\"user\",\"content\":\"Always enforce mTLS.\"}}}}\n"),
+        )
+        .unwrap();
+        let existing_sock = base.join("present.sock");
+        fs::write(&existing_sock, "placeholder").unwrap();
+
+        let outcome = sync_verified_transcript_turn_classified(
+            &ws,
+            &home,
+            &tpath,
+            "sess-tamper-1",
+            Some(HarnessId::Claude),
+            false,
+            Some(existing_sock),
+            None,
+            None,
+        );
+        match outcome {
+            TranscriptSyncOutcome::ErrorOrTimeout(msg) => {
+                assert!(msg.contains("POLICY_TAMPER_DETECTED"), "expected tamper error, got: {msg}");
+            }
+            other => panic!("tampered policy.lock.json must fail closed, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

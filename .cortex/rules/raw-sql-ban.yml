@@ -11,21 +11,28 @@ rules:
       - "**/*.ts"
       - "**/*.mts"
       - "**/*.cts"
+      - "**/*.tsx"
     rule:
       any:
         - pattern: "rawSqlQuery($$$ARGS)"
         - pattern: "query_raw($$$ARGS)"
         - pattern: "$CLIENT.$queryRawUnsafe($$$ARGS)"
         - pattern: "$CLIENT.$executeRawUnsafe($$$ARGS)"
-        - pattern: "$DB.query($LHS + $RHS)"
-        - pattern: "$DB.execute($LHS + $RHS)"
-        - all:
-            - any:
-                - pattern: "$DB.query($TPL)"
-                - pattern: "$DB.execute($TPL)"
-            - has:
-                kind: "template_substitution"
-                stopBy: "end"
+        - pattern: "$DB.query($SQL)"
+        - pattern: "$DB.query($SQL, $$$PARAMS)"
+        - pattern: "$DB.execute($SQL)"
+        - pattern: "$DB.execute($SQL, $$$PARAMS)"
+    constraints:
+      SQL:
+        any:
+          - pattern: "$LHS + $RHS"
+          - has:
+              pattern: "$LHS + $RHS"
+              stopBy: "end"
+          - kind: "template_substitution"
+          - has:
+              kind: "template_substitution"
+              stopBy: "end"
 
   - id: "AX-001-RAW-SQL-JS"
     language: "JavaScript"
@@ -35,51 +42,159 @@ rules:
       - "**/*.js"
       - "**/*.mjs"
       - "**/*.cjs"
+      - "**/*.jsx"
     rule:
       any:
         - pattern: "rawSqlQuery($$$ARGS)"
         - pattern: "query_raw($$$ARGS)"
-        - pattern: "$DB.query($LHS + $RHS)"
-        - pattern: "$DB.execute($LHS + $RHS)"
-        - all:
-            - any:
-                - pattern: "$DB.query($TPL)"
-                - pattern: "$DB.execute($TPL)"
-            - has:
-                kind: "template_substitution"
-                stopBy: "end"
+        - pattern: "$CLIENT.$queryRawUnsafe($$$ARGS)"
+        - pattern: "$CLIENT.$executeRawUnsafe($$$ARGS)"
+        - pattern: "$DB.query($SQL)"
+        - pattern: "$DB.query($SQL, $$$PARAMS)"
+        - pattern: "$DB.execute($SQL)"
+        - pattern: "$DB.execute($SQL, $$$PARAMS)"
+    constraints:
+      SQL:
+        any:
+          - pattern: "$LHS + $RHS"
+          - has:
+              pattern: "$LHS + $RHS"
+              stopBy: "end"
+          - kind: "template_substitution"
+          - has:
+              kind: "template_substitution"
+              stopBy: "end"
 
   - id: "AX-001-RAW-SQL-RS"
     language: "Rust"
     severity: "error"
-    message: "AX-001 violation: Formatted raw SQL string is forbidden; use bound SQLite/SQLx parameters."
+    message: "AX-001 violation: Formatted or concatenated raw SQL string is forbidden; use bound SQLite/SQLx parameters."
     files:
       - "**/*.rs"
     rule:
       any:
         - pattern: "raw_sql_query($$$ARGS)"
         - pattern: "query_raw($$$ARGS)"
-        - all:
-            - any:
-                - pattern: "sqlx::query($SQL)"
-                - pattern: "$DB.execute($SQL, $$$PARAMS)"
-                - pattern: "$DB.query_row($SQL, $$$PARAMS)"
-            - has:
-                pattern: "format!($$$FMT)"
-                stopBy: "end"
+        - pattern: "sqlx::raw_sql($SQL)"
+        - pattern: "sqlx::query($SQL)"
+        - pattern: "sqlx::query_with($SQL, $$$ARGS)"
+        - pattern: "sqlx::query_as($SQL)"
+        - pattern: "sqlx::query_as::<$$$TY>($SQL)"
+        - pattern: "sqlx::query_scalar($SQL)"
+        - pattern: "sqlx::query_scalar::<$$$TY>($SQL)"
+        - pattern: "$DB.execute($SQL, $$$PARAMS)"
+        - pattern: "$DB.query_row($SQL, $$$PARAMS)"
+        - pattern: "$DB.query_map($SQL, $$$PARAMS)"
+    constraints:
+      SQL:
+        any:
+          - pattern: "format!($$$FMT)"
+          - has:
+              pattern: "format!($$$FMT)"
+              stopBy: "end"
+          - pattern: "$LHS + $RHS"
+          - has:
+              pattern: "$LHS + $RHS"
+              stopBy: "end"
 
   - id: "AX-001-RAW-SQL-PY"
     language: "Python"
     severity: "error"
-    message: "AX-001 violation: Raw SQL concatenation or f-string interpolation is forbidden; use parameterized queries."
+    message: "AX-001 violation: Raw SQL concatenation, %, .format(), or f-string interpolation is forbidden; use parameterized queries."
     files:
       - "**/*.py"
+      - "**/*.pyi"
     rule:
       any:
         - pattern: "raw_sql_query($$$ARGS)"
-        - pattern: "$CUR.execute($LHS + $RHS)"
-        - all:
-            - pattern: "$CUR.execute($SQL)"
-            - has:
-                kind: "interpolation"
-                stopBy: "end"
+        - pattern: "query_raw($$$ARGS)"
+        - pattern: "$CUR.execute($SQL)"
+        - pattern: "$CUR.execute($SQL, $$$PARAMS)"
+        - pattern: "$CUR.executemany($SQL)"
+        - pattern: "$CUR.executemany($SQL, $$$PARAMS)"
+        - pattern: "$CUR.executescript($SQL)"
+    constraints:
+      SQL:
+        any:
+          - pattern: "$LHS + $RHS"
+          - has:
+              pattern: "$LHS + $RHS"
+              stopBy: "end"
+          - pattern: "$LHS % $RHS"
+          - has:
+              pattern: "$LHS % $RHS"
+              stopBy: "end"
+          - pattern: "$TPL.format($$$FMT_ARGS)"
+          - has:
+              pattern: "$TPL.format($$$FMT_ARGS)"
+              stopBy: "end"
+          - kind: "interpolation"
+          - has:
+              kind: "interpolation"
+              stopBy: "end"
+
+  - id: "AX-001-RAW-SQL-GO"
+    language: "Go"
+    severity: "error"
+    message: "AX-001 violation: Formatted or concatenated raw SQL string is forbidden; use parameterized database/sql placeholders."
+    files:
+      - "**/*.go"
+    rule:
+      any:
+        - pattern:
+            context: "func _() { rawSqlQuery($$$ARGS) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { raw_sql_query($$$ARGS) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.Query($SQL) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.Query($SQL, $$$ARGS) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.QueryRow($SQL) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.QueryRow($SQL, $$$ARGS) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.Exec($SQL) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.Exec($SQL, $$$ARGS) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.QueryContext($CTX, $SQL) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.QueryContext($CTX, $SQL, $$$ARGS) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.QueryRowContext($CTX, $SQL) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.QueryRowContext($CTX, $SQL, $$$ARGS) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.ExecContext($CTX, $SQL) }"
+            selector: "call_expression"
+        - pattern:
+            context: "func _() { $DB.ExecContext($CTX, $SQL, $$$ARGS) }"
+            selector: "call_expression"
+    constraints:
+      SQL:
+        any:
+          - pattern:
+              context: "func _() { fmt.Sprintf($$$FMT) }"
+              selector: "call_expression"
+          - has:
+              pattern:
+                context: "func _() { fmt.Sprintf($$$FMT) }"
+                selector: "call_expression"
+              stopBy: "end"
+          - pattern: "$LHS + $RHS"
+          - has:
+              pattern: "$LHS + $RHS"
+              stopBy: "end"

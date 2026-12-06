@@ -192,7 +192,7 @@ Existing 10-year-old repositories are never blocked by pre-existing technical de
    git add docs/adr/
    cortex adr stamp --staged
    ```
-   For multi-team repositories adopting domain-scoped RBAC/vetoes (`_genesis/maintainers.toml`), multi-sig ADRs (`cortex_sigs`), hierarchical `policy.lock.json` v1.2 ratchets (`cortex policy`), and non-destructive `cortex upgrade` rollouts (with automatic `--profile` / `--oss-contributor` / `--pin-bin` preservation, `--resolve <PATH> --accept-local|--accept-merged|--accept-template` merge reconciliation, and `--restart-service [--refresh-service-unit]`), follow [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) and [Features & Full CLI Reference](./features-and-cli-guide.md).
+   For multi-team repositories adopting domain-scoped RBAC/vetoes (`_genesis/maintainers.toml`), multi-sig ADRs (`cortex_sigs`), hierarchical `policy.lock.json` v1.3 ratchets (`cortex policy`), and non-destructive `cortex upgrade` rollouts (with automatic `--profile` / `--oss-contributor` / `--pin-bin` preservation, `--resolve <PATH> --accept-local|--accept-merged|--accept-template` merge reconciliation, and `--restart-service [--refresh-service-unit]`), follow [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) and [Features & Full CLI Reference](./features-and-cli-guide.md).
 3. **Only Net-New Violations Fail `ci-check`:** `4`-rule Kuhn-Munkres AST reconciliation exempts moved/renamed legacy code while blocking short-wrapper evasions.
 4. **Partial-Clone CI (`filter: blob:none`):** Runs `Tier 1` in `< 15s` and `< 120 MB` RSS in GitHub Actions without downloading full Git blob history.
 

@@ -322,6 +322,78 @@ jobs:
               sys.exit(f"ERROR: cortex doctor reported exit_code={report.get('exit_code')}")
           PY
 
+      - name: Run Tier 1 architectural & policy gate (cortex ci-check --tier 1)
+        shell: bash
+        env:
+          CORTEX_BIN: ${{ steps.build_bin.outputs.cortex_bin }}
+          CORTEX_DISABLE_LOCAL_METRICS: "1"
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+          GITHUB_SHA_VAL: ${{ github.sha }}
+          HAS_POLICY_APPROVAL: ${{ (github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:policy-approved')) || ((github.event_name == 'push' || github.event_name == 'workflow_dispatch') && (github.ref == 'refs/heads/main' || github.ref == 'refs/heads/master')) }}
+          HAS_SUPPRESSION_APPROVAL: ${{ github.event_name == 'pull_request' && contains(github.event.pull_request.labels.*.name, 'cortex:suppression-approved') }}
+        run: |
+          set -euo pipefail
+          if [ "${EVENT_NAME}" = "pull_request" ] && [ -n "${PR_BASE_SHA}" ]; then
+            HEAD_SHA="$(git rev-parse HEAD^2 2>/dev/null || echo "${PR_HEAD_SHA}")"
+            BASE_SHA="$(git merge-base "${PR_BASE_SHA}" "${HEAD_SHA}")"
+          else
+            HEAD_SHA="${GITHUB_SHA_VAL}"
+            BASE_SHA="${EVENT_BEFORE}"
+            if [ -z "${BASE_SHA}" ] || [ "${BASE_SHA}" = "0000000000000000000000000000000000000000" ] || ! git cat-file -e "${BASE_SHA}^{commit}" 2>/dev/null; then
+              BASE_SHA="$(git rev-parse "${HEAD_SHA}^1" 2>/dev/null || echo "${HEAD_SHA}")"
+            fi
+          fi
+
+          APPROVAL_FLAGS=()
+          if [ "${HAS_POLICY_APPROVAL}" = "true" ]; then
+            APPROVAL_FLAGS+=(--policy-approved)
+          fi
+          if [ "${HAS_SUPPRESSION_APPROVAL}" = "true" ]; then
+            APPROVAL_FLAGS+=(--suppression-approved)
+          fi
+
+          CI_CHECK_RC=0
+          "${CORTEX_BIN}" ci-check \
+            --tier 1 \
+            --workspace "${PWD}" \
+            --base "${BASE_SHA}" \
+            --head "${HEAD_SHA}" \
+            --no-ignore \
+            --offline \
+            ${APPROVAL_FLAGS[@]+"${APPROVAL_FLAGS[@]}"} \
+            --json > "${TMPDIR}/ci-check-tier1.json" || CI_CHECK_RC=$?
+
+          python3 - "${TMPDIR}/ci-check-tier1.json" "${CI_CHECK_RC}" <<'PY'
+          import json, sys
+          raw = open(sys.argv[1], encoding="utf-8").read().strip()
+          rc = int(sys.argv[2])
+          if not raw:
+              sys.stderr.write(f"::error::cortex ci-check --tier 1 produced no JSON output (rc={rc})\n")
+              sys.exit(rc or 1)
+          rep = json.loads(raw)
+          print(
+              f"cortex ci-check --tier 1: status={rep.get('status')} exit_code={rep.get('exit_code')} "
+              f"rules={rep.get('rules_loaded')} changed={rep.get('changed_files_count')} "
+              f"blocking={len(rep.get('tier1_blocking_violations', []))} "
+              f"advisory={len(rep.get('tier1_advisory_violations', []))} "
+              f"tampered={len(rep.get('tampered_paths', []))} heavy_inits={rep.get('heavy_inits')}"
+          )
+          if rc != 0 or rep.get("exit_code") != 0:
+              sys.stderr.write(
+                  f"::error::cortex ci-check --tier 1 failed (rc={rc}, exit_code={rep.get('exit_code')}, "
+                  f"symbol={rep.get('error_symbol')}): {rep.get('error_message')}\n"
+              )
+              for v in rep.get("tier1_blocking_violations", [])[:20]:
+                  sys.stderr.write(
+                      f"::error file={v.get('file_path')},line={v.get('start_line', 1)}::"
+                      f"[{v.get('rule_id')}] {v.get('message')}\n"
+                  )
+              sys.exit(rc or int(rep.get("exit_code") or 1))
+          PY
+
   rust-linux-musl:
     name: "Rust 1.100.0 (ubuntu-24.04, musl + tract)"
     needs: [changes]

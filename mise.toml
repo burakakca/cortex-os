@@ -144,8 +144,12 @@ description = "Fast zero-build 6-gate anti-drift SSOT verifier across 2-file ver
 run = "python3 scripts/docs-ssot-check.py"
 
 [tasks.check-historical-hashes]
-description = "Verify deterministic sorting, strict lowercase 64-hex SHA-256 digests, uniqueness, and workspace/tag coverage of crates/cortex-cli/assets/historical_template_hashes.json"
+description = "Verify deterministic sorting, strict lowercase 64-hex SHA-256 digests, uniqueness, profile tags, and workspace/tag coverage of crates/cortex-cli/assets/historical_template_hashes.json"
 run = "python3 scripts/check-historical-hashes.py"
+
+[tasks.archive-template-hashes]
+description = "Deterministically extract and archive canonical managed template SHA-256 hashes (with profile tags) into crates/cortex-cli/assets/historical_template_hashes.json"
+run = 'python3 scripts/archive-template-hashes.py "$@"'
 
 [tasks.ci-fast]
 description = "Fast local pre-PR gate: docs-ssot-check, check-historical-hashes, check-modularity, zero-unsafe boundary, workspace + slim (--no-default-features) check, and clippy -D warnings"
@@ -716,7 +720,8 @@ run_pre_release_gates()
 
 if dry_run:
     print("release-prep (--dry-run): Pre-release gates passed. Planned mutations (NOT applied):")
-    print("  Files  : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, README.md, docs/versioning-and-release-architecture.md")
+    print("  Files  : Cargo.toml, Cargo.lock, CHANGELOG.md, Dockerfile.ci, README.md, docs/versioning-and-release-architecture.md, crates/cortex-cli/assets/historical_template_hashes.json")
+    print("  Archive: ensure previous tag archived + archive v" + new_ver + " canonical template hashes (via scripts/archive-template-hashes.py)")
     print("  Build  : ./target/release/cortex (no premature commit or tag)")
     print(f"  Next   : install binary -> `cortex upgrade --restart-service` in /dev/tty -> `mise run release-finalize` (single DCO commit + single tag v{new_ver})")
     print("  Changelog section preview:")
@@ -748,12 +753,38 @@ if not m_policy:
     sys.exit("ERROR: Missing POLICY_LOCK_SCHEMA_VERSION in crates/cortex-core/src/policy_ratchet/lockfile.rs")
 policy_ver = m_policy.group(1)
 
+# Ensure previous release tag (if any) is archived before bumping Cargo.toml.
+if latest_tag:
+    prev_ver = latest_tag.removeprefix("v")
+    hist_asset = root / "crates" / "cortex-cli" / "assets" / "historical_template_hashes.json"
+    hist_versions = json.loads(hist_asset.read_text(encoding="utf-8")).get("versions", {})
+    if prev_ver not in hist_versions:
+        print(f"release-prep: Archiving prior release tag {latest_tag} ({prev_ver}) into historical_template_hashes.json...")
+        subprocess.run(
+            [sys.executable, "scripts/archive-template-hashes.py", "--git-ref", latest_tag, "--no-verify"],
+            cwd=root,
+            check=True,
+        )
+
 updated_cargo = cargo_toml[: m_ws.start(2)] + new_ver + cargo_toml[m_ws.end(2) :]
 atomic_write_text(cargo_path, updated_cargo)
 # Refresh workspace crate versions in Cargo.lock strictly offline (no external crate changes)
 subprocess.run(["cargo", "check", "--workspace", "--offline"], cwd=root, check=True)
 
-staged_paths: list[str] = ["Cargo.toml", "Cargo.lock", "CHANGELOG.md"]
+# Automatically archive canonical managed template SHA-256 hashes (with profile tags) for v{new_ver}
+# BEFORE building ./target/release/cortex so the release binary embeds the archived snapshot.
+subprocess.run(
+    [sys.executable, "scripts/archive-template-hashes.py", "--version", new_ver],
+    cwd=root,
+    check=True,
+)
+
+staged_paths: list[str] = [
+    "Cargo.toml",
+    "Cargo.lock",
+    "CHANGELOG.md",
+    "crates/cortex-cli/assets/historical_template_hashes.json",
+]
 
 # Atomically sync canonical Product / Schema Version banner in the 2 version-SSOT docs only
 canonical_banner = (
@@ -919,10 +950,15 @@ for dirpath, dirnames, filenames in os.walk(root, topdown=True, followlinks=Fals
 if sidecars:
     sys.exit(f"ERROR: Unresolved *.cortex-merge sidecar(s) present: {', '.join(sidecars)}")
 
-# Run 6/6 docs-ssot-check, historical hash catalog, and modularity ratchet BEFORE committing.
-print(f"release-finalize: Verifying 6/6 docs-ssot-check, check-historical-hashes, and check-modularity for {tag_name}...")
+# Run 6/6 docs-ssot-check, historical hash catalog + archive parity, and modularity ratchet BEFORE committing.
+print(f"release-finalize: Verifying 6/6 docs-ssot-check, check-historical-hashes, archive-template-hashes --check, and check-modularity for {tag_name}...")
 subprocess.run([sys.executable, "scripts/docs-ssot-check.py"], cwd=root, check=True)
 subprocess.run([sys.executable, "scripts/check-historical-hashes.py"], cwd=root, check=True)
+subprocess.run(
+    [sys.executable, "scripts/archive-template-hashes.py", "--check", "--version", ws_ver],
+    cwd=root,
+    check=True,
+)
 mod_script = tomllib.loads((root / "mise.toml").read_text(encoding="utf-8"))["tasks"]["check-modularity"]["run"]
 subprocess.run(["bash", "-euo", "pipefail", "-c", mod_script], cwd=root, check=True)
 

@@ -13,6 +13,19 @@ import tomllib
 ASSET_REL = "crates/cortex-cli/assets/historical_template_hashes.json"
 SEMVER_RE = re.compile(r"^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$")
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+PROFILE_TAG_MIN_SEMVER = (3, 12, 0)
+ALLOWED_PROFILE_TAGS = frozenset(
+    {
+        "lean",
+        "socratic",
+        "oss",
+        "default",
+        "lean+oss",
+        "lean+default",
+        "socratic+oss",
+        "socratic+default",
+    }
+)
 REQUIRED_BASELINE_VERSIONS = (
     "3.5.0",
     "3.6.0",
@@ -204,35 +217,76 @@ def main() -> int:
             errors.append(f"{ASSET_REL}: missing required baseline release version {req_ver!r}")
 
     all_hashes_by_path: dict[str, set[str]] = {}
+    profile_by_pair: dict[tuple[str, str], str] = {}
     total_rows = 0
     for ver, rows in versions.items():
         if not isinstance(rows, list) or not rows:
             errors.append(f"{ASSET_REL}: version {ver!r} must map to a non-empty array")
             continue
+        ver_sv = parse_semver(ver)
         seen_rows: set[tuple[str, str]] = set()
         row_keys: list[tuple[str, str]] = []
+        rows_by_path: dict[str, list[tuple[str, str | None]]] = {}
         for idx, row in enumerate(rows):
-            if not isinstance(row, dict) or list(row.keys()) != ["path", "sha256"]:
-                errors.append(f"{ASSET_REL}: {ver}[{idx}] must have exact keys ['path', 'sha256']")
+            if not isinstance(row, dict) or list(row.keys()) not in (
+                ["path", "sha256"],
+                ["path", "sha256", "profile"],
+            ):
+                errors.append(
+                    f"{ASSET_REL}: {ver}[{idx}] must have exact keys ['path', 'sha256'] or ['path', 'sha256', 'profile']"
+                )
                 continue
             rel = row["path"]
             digest = row["sha256"]
+            profile = row.get("profile")
             if not validate_rel_path(rel):
                 errors.append(f"{ASSET_REL}: {ver}[{idx}] invalid relative ASCII path {rel!r}")
                 continue
             if not isinstance(digest, str) or not SHA256_RE.fullmatch(digest):
                 errors.append(f"{ASSET_REL}: {ver}[{idx}] ({rel}) sha256 must match ^[0-9a-f]{{64}}$")
                 continue
+            if profile is not None:
+                if not isinstance(profile, str) or profile not in ALLOWED_PROFILE_TAGS:
+                    errors.append(
+                        f"{ASSET_REL}: {ver}[{idx}] ({rel}) invalid profile tag {profile!r}"
+                    )
+                    continue
             pair = (rel, digest)
             if pair in seen_rows:
                 errors.append(f"{ASSET_REL}: duplicate ({ver}, {rel}, {digest}) row")
                 continue
+            if profile is not None:
+                prev_profile = profile_by_pair.get(pair)
+                if prev_profile is not None and prev_profile != profile:
+                    errors.append(
+                        f"{ASSET_REL}: conflicting profile tags for ({rel}, {digest}): "
+                        f"{prev_profile!r} vs {profile!r} in {ver}"
+                    )
+                else:
+                    profile_by_pair[pair] = profile
             seen_rows.add(pair)
             row_keys.append(pair)
+            rows_by_path.setdefault(rel, []).append((digest, profile))
             all_hashes_by_path.setdefault(rel, set()).add(digest)
             total_rows += 1
         if row_keys != sorted(row_keys):
             errors.append(f"{ASSET_REL}: entries under version {ver!r} are not sorted by (path, sha256)")
+        if ver_sv is not None and ver_sv >= PROFILE_TAG_MIN_SEMVER:
+            for rel, items in sorted(rows_by_path.items()):
+                if len(items) <= 1:
+                    continue
+                seen_profiles: set[str] = set()
+                for digest, profile in items:
+                    if profile is None:
+                        errors.append(
+                            f"{ASSET_REL}: {ver} multi-variant path {rel!r} ({digest}) missing 'profile' tag"
+                        )
+                    elif profile in seen_profiles:
+                        errors.append(
+                            f"{ASSET_REL}: {ver} duplicate profile tag {profile!r} for {rel!r}"
+                        )
+                    else:
+                        seen_profiles.add(profile)
 
     canonical_text = json.dumps(parsed, indent=2) + "\n"
     if raw_text != canonical_text:

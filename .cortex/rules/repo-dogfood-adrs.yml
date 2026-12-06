@@ -1,0 +1,221 @@
+# File: .cortex/rules/repo-dogfood-adrs.yml
+id: "CORTEX-REPO-DOGFOOD-ADRS"
+tier: 1
+rules:
+  - id: "ADR-0002-NO-TMP-CORTEX-FALLBACK"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0002 (TM-29) violation: World-shared `/tmp/.cortex` fallback is forbidden; fail closed or use a UID-scoped private path."
+    files:
+      - "crates/**/*.rs"
+    rule:
+      any:
+        - kind: "string_literal"
+          regex: '^"(/private)?/tmp/\.cortex(/|")'
+        - kind: "raw_string_literal"
+          regex: '^r#*"(/private)?/tmp/\.cortex(/|")'
+        - pattern: 'std::env::temp_dir().join(".cortex")'
+        - pattern: 'env::temp_dir().join(".cortex")'
+        - pattern: 'temp_dir().join(".cortex")'
+        - pattern: 'Path::new("/tmp").join(".cortex")'
+        - pattern: 'PathBuf::from("/tmp").join(".cortex")'
+
+  - id: "ADR-0003-NO-POLICY-LOCK-ERROR-SWALLOW"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0003 violation: Never swallow `verify_policy_lock_nofollow` errors via `.ok()` or `.unwrap_or*`; propagate tamper errors fail-closed."
+    files:
+      - "crates/**/*.rs"
+    rule:
+      any:
+        - pattern: "verify_policy_lock_nofollow($$$ARGS).ok()"
+        - pattern: "$MOD::verify_policy_lock_nofollow($$$ARGS).ok()"
+        - pattern: "verify_policy_lock_nofollow($$$ARGS).unwrap_or($$$FALLBACK)"
+        - pattern: "$MOD::verify_policy_lock_nofollow($$$ARGS).unwrap_or($$$FALLBACK)"
+        - pattern: "verify_policy_lock_nofollow($$$ARGS).unwrap_or_else($$$FALLBACK)"
+        - pattern: "$MOD::verify_policy_lock_nofollow($$$ARGS).unwrap_or_else($$$FALLBACK)"
+        - pattern: "verify_policy_lock_nofollow($$$ARGS).unwrap_or_default()"
+        - pattern: "$MOD::verify_policy_lock_nofollow($$$ARGS).unwrap_or_default()"
+
+  - id: "ADR-0005-NO-FORGED-HITL-OR-SWALLOWED-AUDIT"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0005 (H13/M7) violation: Forged `cortex_engine_verified`/`cortex_engine_seed` reviewer IDs and `let _ =` swallowed audit-ledger appends are forbidden."
+    files:
+      - "crates/**/*.rs"
+    rule:
+      any:
+        - pattern: '"cortex_engine_verified"'
+        - pattern: '"cortex_engine_seed"'
+        - all:
+            - pattern: "let _ = $EXPR;"
+            - has:
+                any:
+                  - pattern: "$OBJ.append_entry($$$ARGS)"
+                  - pattern: "$OBJ.record_grant_audit_entry($$$ARGS)"
+                  - pattern: "append_entry_on_conn($$$ARGS)"
+                  - pattern: "$MOD::append_entry_on_conn($$$ARGS)"
+                stopBy: "end"
+
+  - id: "ADR-0006-NO-MMAP-OR-PROCESS-ENV-MUTATION"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0006 (P3) violation: Memory-mapped I/O (`mmap`/`Mmap*`) and process-global `std::env::{set_var,remove_var}` mutations are forbidden."
+    files:
+      - "crates/**/*.rs"
+    rule:
+      any:
+        - pattern: "libc::mmap($$$ARGS)"
+        - pattern: "Mmap::map($$$ARGS)"
+        - pattern: "$MOD::Mmap::map($$$ARGS)"
+        - pattern: "MmapMut::map_mut($$$ARGS)"
+        - pattern: "$MOD::MmapMut::map_mut($$$ARGS)"
+        - pattern: "MmapOptions::new()"
+        - pattern: "$MOD::MmapOptions::new()"
+        - pattern: "MmapedSafetensors::new($$$ARGS)"
+        - pattern: "$MOD::MmapedSafetensors::new($$$ARGS)"
+        - pattern: "MmapedSafetensors::multi($$$ARGS)"
+        - pattern: "$MOD::MmapedSafetensors::multi($$$ARGS)"
+        - pattern: "std::env::set_var($$$ARGS)"
+        - pattern: "env::set_var($$$ARGS)"
+        - pattern: "set_var($$$ARGS)"
+        - pattern: "std::env::remove_var($$$ARGS)"
+        - pattern: "env::remove_var($$$ARGS)"
+        - pattern: "remove_var($$$ARGS)"
+
+  - id: "ADR-0007-NO-CWD-TOOLCHAINS-LOCKFILE"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0007 violation: `neural_embed` must never fall back to untrusted CWD `toolchains.lock.json`."
+    files:
+      - "crates/cortex-cli/src/neural_embed/**/*.rs"
+    rule:
+      any:
+        - pattern: 'PathBuf::from("toolchains.lock.json")'
+        - pattern: 'PathBuf::from("./toolchains.lock.json")'
+        - pattern: 'std::path::PathBuf::from("toolchains.lock.json")'
+        - pattern: 'std::path::PathBuf::from("./toolchains.lock.json")'
+        - pattern: 'Path::new("toolchains.lock.json")'
+        - pattern: 'Path::new("./toolchains.lock.json")'
+        - pattern: 'std::path::Path::new("toolchains.lock.json")'
+        - pattern: 'std::path::Path::new("./toolchains.lock.json")'
+        - pattern: '"./toolchains.lock.json"'
+        - all:
+            - kind: "call_expression"
+            - has:
+                any:
+                  - pattern: "current_dir()"
+                  - pattern: "env::current_dir()"
+                  - pattern: "std::env::current_dir()"
+                stopBy: "end"
+            - has:
+                pattern: '"toolchains.lock.json"'
+                stopBy: "end"
+
+  - id: "ADR-0010-NO-CORTEX-OS-REPO-BACKDOOR"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0010 violation: Universal path classification forbids `is_cortex_os_repo` self-repo backdoors."
+    files:
+      - "crates/**/*.rs"
+    rule:
+      kind: "identifier"
+      regex: "^is_cortex_os_repo$"
+
+  - id: "ADR-0011-NO-REGEX-IN-PATH-POLICY-GLOB"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0011 violation: `path_policy_glob` must remain bounded linear DP with zero `Regex::new` / regex backtracking."
+    files:
+      - "crates/cortex-core/src/path_policy_glob/**/*.rs"
+    rule:
+      any:
+        - pattern: "Regex::new($$$ARGS)"
+        - pattern: "$MOD::Regex::new($$$ARGS)"
+        - pattern: "RegexSet::new($$$ARGS)"
+        - pattern: "$MOD::RegexSet::new($$$ARGS)"
+        - pattern: "RegexBuilder::new($$$ARGS)"
+        - pattern: "$MOD::RegexBuilder::new($$$ARGS)"
+
+  - id: "ADR-0014-HARNESS-SCOPED-PRETOOLUSE"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0014 violation: Production harness adapters must call `evaluate_pre_tool_use_for_harness(HarnessId::..., ...)` instead of harness-less `evaluate_pre_tool_use_payload`."
+    files:
+      - "crates/cortex-cli/src/harnesses/antigravity.rs"
+      - "crates/cortex-cli/src/harnesses/claude.rs"
+      - "crates/cortex-cli/src/harnesses/cursor.rs"
+      - "crates/cortex-cli/src/harnesses/gemini_legacy.rs"
+      - "crates/cortex-cli/src/harnesses/opencode.rs"
+      - "crates/cortex-cli/src/harnesses/pi.rs"
+    rule:
+      any:
+        - pattern: "evaluate_pre_tool_use_payload($$$ARGS)"
+        - pattern: "$MOD::evaluate_pre_tool_use_payload($$$ARGS)"
+
+  - id: "ADR-0014-NO-READ-DIR-IN-GUARD-CORE"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0014 violation: Zero-I/O `PreToolUse` guard modules (`guard_core*.rs`, `guard_search_sweep.rs`) must not perform `read_dir` directory walks."
+    files:
+      - "crates/cortex-cli/src/harnesses/guard_core*.rs"
+      - "crates/cortex-cli/src/harnesses/guard_search_sweep.rs"
+    rule:
+      any:
+        - pattern: "read_dir($$$ARGS)"
+        - pattern: "$MOD::read_dir($$$ARGS)"
+
+  - id: "ADR-0016-NO-LOCAL-ENGINE-IN-HOOKS-STOP"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0016 violation: Hook and `Stop`-gate modules must never call `open_local_cli_engine*` (zero in-process SQLite/E5 opens during hooks)."
+    files:
+      - "crates/cortex-cli/src/commands/hooks*.rs"
+      - "crates/cortex-cli/src/harnesses/stop_*.rs"
+      - "crates/cortex-cli/src/hook_*.rs"
+    rule:
+      any:
+        - pattern: "open_local_cli_engine($$$ARGS)"
+        - pattern: "$MOD::open_local_cli_engine($$$ARGS)"
+        - pattern: "open_local_cli_engine_with_code_db($$$ARGS)"
+        - pattern: "$MOD::open_local_cli_engine_with_code_db($$$ARGS)"
+        - pattern: "open_local_cli_engine_in_cortex_home($$$ARGS)"
+        - pattern: "$MOD::open_local_cli_engine_in_cortex_home($$$ARGS)"
+
+  - id: "ADR-0018-NO-LS-TREE-LONG-IN-UPGRADE"
+    language: "Rust"
+    severity: "error"
+    message: "ADR-0018 violation: Offline upgrade Git base lookup must use tree-only `ls-tree -z` without `-l`/`--long` (prevents partial-clone lazy blob fetch)."
+    files:
+      - "crates/cortex-cli/src/upgrade/**/*.rs"
+    rule:
+      any:
+        - all:
+            - kind: "call_expression"
+            - has:
+                pattern: '"ls-tree"'
+                stopBy: "end"
+            - has:
+                any:
+                  - pattern: '"-l"'
+                  - pattern: '"--long"'
+                  - kind: "string_literal"
+                    regex: '^"-[a-zA-Z]*l[a-zA-Z]*"$'
+                stopBy: "end"
+            - not:
+                has:
+                  all:
+                    - kind: "call_expression"
+                    - has:
+                        pattern: '"ls-tree"'
+                        stopBy: "end"
+                    - has:
+                        any:
+                          - pattern: '"-l"'
+                          - pattern: '"--long"'
+                          - kind: "string_literal"
+                            regex: '^"-[a-zA-Z]*l[a-zA-Z]*"$'
+                        stopBy: "end"
+                  stopBy: "end"
+        - kind: "string_literal"
+          regex: 'ls-tree\s+[^"]*(-[a-zA-Z]*l\b|--long\b)'

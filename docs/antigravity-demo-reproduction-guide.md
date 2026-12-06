@@ -270,7 +270,7 @@ rule:
   pattern: router.post($PATH, async ($$$ARGS) => $BODY)
 EOF
 
-cp "$CORTEX_REPO/.cortex-pack/security-stride.pack" .cortex-pack/security-stride.pack
+cp "$CORTEX_REPO/tests/fixtures/packs/security-stride.pack" .cortex-pack/security-stride.pack
 ```
 
 ### 1.3 Calibrate `_genesis/constitution.yaml`

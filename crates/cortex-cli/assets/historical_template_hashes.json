@@ -660,11 +660,13 @@
     "3.12.0": [
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271"
+        "sha256": "a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271",
+        "profile": "oss"
       },
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0"
+        "sha256": "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0",
+        "profile": "default"
       },
       {
         "path": ".agents/plugins/cortex-os/plugin.json",
@@ -672,37 +674,45 @@
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "14db2f96df7b7942749b16b992b313484d6de6ee7a169d5043a15cbc65374923"
+        "sha256": "14db2f96df7b7942749b16b992b313484d6de6ee7a169d5043a15cbc65374923",
+        "profile": "lean"
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec"
+        "sha256": "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec",
+        "profile": "socratic"
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891"
+        "sha256": "463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891",
+        "profile": "default"
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c"
+        "sha256": "9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c",
+        "profile": "oss"
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c"
+        "sha256": "320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c",
+        "profile": "oss"
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e"
+        "sha256": "7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e",
+        "profile": "default"
       }
     ],
     "3.13.0": [
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0"
+        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
+        "profile": "default"
       },
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87"
+        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87",
+        "profile": "oss"
       },
       {
         "path": ".agents/plugins/cortex-os/mcp_config.json",
@@ -714,11 +724,13 @@
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587"
+        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587",
+        "profile": "socratic"
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556"
+        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556",
+        "profile": "lean"
       },
       {
         "path": ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
@@ -734,19 +746,23 @@
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea"
+        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea",
+        "profile": "lean"
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf"
+        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf",
+        "profile": "socratic"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9"
+        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9",
+        "profile": "oss"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05"
+        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05",
+        "profile": "default"
       },
       {
         "path": ".claude/skills/cortex-adr-and-decisions/SKILL.md",
@@ -766,11 +782,13 @@
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581"
+        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581",
+        "profile": "default"
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2"
+        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2",
+        "profile": "oss"
       },
       {
         "path": ".cursor/mcp.json",
@@ -782,11 +800,13 @@
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8"
+        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8",
+        "profile": "lean"
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49"
+        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49",
+        "profile": "socratic"
       },
       {
         "path": ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
@@ -802,11 +822,13 @@
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0"
+        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0",
+        "profile": "socratic"
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d"
+        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d",
+        "profile": "lean"
       },
       {
         "path": ".gemini/extensions/cortex-os/gemini-extension.json",
@@ -814,11 +836,13 @@
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b"
+        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b",
+        "profile": "oss"
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2"
+        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2",
+        "profile": "default"
       },
       {
         "path": ".git/hooks/pre-commit",
@@ -838,11 +862,13 @@
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e"
+        "sha256": "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e",
+        "profile": "default"
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5"
+        "sha256": "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5",
+        "profile": "oss"
       },
       {
         "path": ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
@@ -858,11 +884,13 @@
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1"
+        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1",
+        "profile": "default"
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f"
+        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f",
+        "profile": "oss"
       },
       {
         "path": ".pi/mcp.json",
@@ -882,11 +910,13 @@
       },
       {
         "path": "AGENTS.md",
-        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a"
+        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a",
+        "profile": "lean"
       },
       {
         "path": "AGENTS.md",
-        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e"
+        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e",
+        "profile": "socratic"
       },
       {
         "path": "opencode.json",
@@ -908,11 +938,13 @@
     "3.14.0": [
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0"
+        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
+        "profile": "default"
       },
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87"
+        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87",
+        "profile": "oss"
       },
       {
         "path": ".agents/plugins/cortex-os/mcp_config.json",
@@ -924,11 +956,13 @@
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587"
+        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587",
+        "profile": "socratic"
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556"
+        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556",
+        "profile": "lean"
       },
       {
         "path": ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
@@ -944,19 +978,23 @@
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea"
+        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea",
+        "profile": "lean"
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf"
+        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf",
+        "profile": "socratic"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9"
+        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9",
+        "profile": "oss"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05"
+        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05",
+        "profile": "default"
       },
       {
         "path": ".claude/skills/cortex-adr-and-decisions/SKILL.md",
@@ -976,11 +1014,13 @@
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581"
+        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581",
+        "profile": "default"
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2"
+        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2",
+        "profile": "oss"
       },
       {
         "path": ".cursor/mcp.json",
@@ -992,11 +1032,13 @@
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8"
+        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8",
+        "profile": "lean"
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49"
+        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49",
+        "profile": "socratic"
       },
       {
         "path": ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1012,11 +1054,13 @@
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0"
+        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0",
+        "profile": "socratic"
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d"
+        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d",
+        "profile": "lean"
       },
       {
         "path": ".gemini/extensions/cortex-os/gemini-extension.json",
@@ -1024,11 +1068,13 @@
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b"
+        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b",
+        "profile": "oss"
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2"
+        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2",
+        "profile": "default"
       },
       {
         "path": ".git/hooks/pre-commit",
@@ -1048,11 +1094,13 @@
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e"
+        "sha256": "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e",
+        "profile": "default"
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5"
+        "sha256": "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5",
+        "profile": "oss"
       },
       {
         "path": ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1068,11 +1116,13 @@
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1"
+        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1",
+        "profile": "default"
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f"
+        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f",
+        "profile": "oss"
       },
       {
         "path": ".pi/mcp.json",
@@ -1092,11 +1142,13 @@
       },
       {
         "path": "AGENTS.md",
-        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a"
+        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a",
+        "profile": "lean"
       },
       {
         "path": "AGENTS.md",
-        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e"
+        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e",
+        "profile": "socratic"
       },
       {
         "path": "opencode.json",
@@ -1118,11 +1170,13 @@
     "3.14.1": [
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0"
+        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
+        "profile": "default"
       },
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87"
+        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87",
+        "profile": "oss"
       },
       {
         "path": ".agents/plugins/cortex-os/mcp_config.json",
@@ -1134,11 +1188,13 @@
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587"
+        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587",
+        "profile": "socratic"
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556"
+        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556",
+        "profile": "lean"
       },
       {
         "path": ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1154,19 +1210,23 @@
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea"
+        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea",
+        "profile": "lean"
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf"
+        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf",
+        "profile": "socratic"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9"
+        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9",
+        "profile": "oss"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05"
+        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05",
+        "profile": "default"
       },
       {
         "path": ".claude/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1186,11 +1246,13 @@
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581"
+        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581",
+        "profile": "default"
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2"
+        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2",
+        "profile": "oss"
       },
       {
         "path": ".cursor/mcp.json",
@@ -1202,11 +1264,13 @@
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8"
+        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8",
+        "profile": "lean"
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49"
+        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49",
+        "profile": "socratic"
       },
       {
         "path": ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1222,11 +1286,13 @@
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0"
+        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0",
+        "profile": "socratic"
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d"
+        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d",
+        "profile": "lean"
       },
       {
         "path": ".gemini/extensions/cortex-os/gemini-extension.json",
@@ -1234,11 +1300,13 @@
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b"
+        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b",
+        "profile": "oss"
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2"
+        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2",
+        "profile": "default"
       },
       {
         "path": ".git/hooks/pre-commit",
@@ -1258,11 +1326,13 @@
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e"
+        "sha256": "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e",
+        "profile": "default"
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5"
+        "sha256": "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5",
+        "profile": "oss"
       },
       {
         "path": ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1278,11 +1348,13 @@
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1"
+        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1",
+        "profile": "default"
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f"
+        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f",
+        "profile": "oss"
       },
       {
         "path": ".pi/mcp.json",
@@ -1302,11 +1374,13 @@
       },
       {
         "path": "AGENTS.md",
-        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a"
+        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a",
+        "profile": "lean"
       },
       {
         "path": "AGENTS.md",
-        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e"
+        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e",
+        "profile": "socratic"
       },
       {
         "path": "opencode.json",
@@ -1328,11 +1402,13 @@
     "3.15.0": [
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0"
+        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
+        "profile": "default"
       },
       {
         "path": ".agents/plugins/cortex-os/hooks.json",
-        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87"
+        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87",
+        "profile": "oss"
       },
       {
         "path": ".agents/plugins/cortex-os/mcp_config.json",
@@ -1344,11 +1420,13 @@
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587"
+        "sha256": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587",
+        "profile": "socratic"
       },
       {
         "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
-        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556"
+        "sha256": "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556",
+        "profile": "lean"
       },
       {
         "path": ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1364,19 +1442,23 @@
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea"
+        "sha256": "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea",
+        "profile": "lean"
       },
       {
         "path": ".claude/CLAUDE.md",
-        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf"
+        "sha256": "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf",
+        "profile": "socratic"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9"
+        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9",
+        "profile": "oss"
       },
       {
         "path": ".claude/settings.json",
-        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05"
+        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05",
+        "profile": "default"
       },
       {
         "path": ".claude/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1396,11 +1478,13 @@
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581"
+        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581",
+        "profile": "default"
       },
       {
         "path": ".cursor/hooks.json",
-        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2"
+        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2",
+        "profile": "oss"
       },
       {
         "path": ".cursor/mcp.json",
@@ -1412,11 +1496,13 @@
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8"
+        "sha256": "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8",
+        "profile": "lean"
       },
       {
         "path": ".cursor/rules/cortex-os.mdc",
-        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49"
+        "sha256": "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49",
+        "profile": "socratic"
       },
       {
         "path": ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1432,11 +1518,13 @@
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0"
+        "sha256": "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0",
+        "profile": "socratic"
       },
       {
         "path": ".gemini/GEMINI.md",
-        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d"
+        "sha256": "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d",
+        "profile": "lean"
       },
       {
         "path": ".gemini/extensions/cortex-os/gemini-extension.json",
@@ -1444,11 +1532,13 @@
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b"
+        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b",
+        "profile": "oss"
       },
       {
         "path": ".gemini/settings.json",
-        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2"
+        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2",
+        "profile": "default"
       },
       {
         "path": ".git/hooks/pre-commit",
@@ -1468,11 +1558,13 @@
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "189d63861407470a86e8771a61c596219c157e3e9380a67c13901e3919eb76f9"
+        "sha256": "189d63861407470a86e8771a61c596219c157e3e9380a67c13901e3919eb76f9",
+        "profile": "oss"
       },
       {
         "path": ".opencode/plugins/cortex-os.ts",
-        "sha256": "c87c7c3cd987b457bf5aae6d8e93ca8e118081211cd71eb5f5da31ce0db6bc13"
+        "sha256": "c87c7c3cd987b457bf5aae6d8e93ca8e118081211cd71eb5f5da31ce0db6bc13",
+        "profile": "default"
       },
       {
         "path": ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
@@ -1488,11 +1580,13 @@
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1"
+        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1",
+        "profile": "default"
       },
       {
         "path": ".pi/extensions/cortex-os.ts",
-        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f"
+        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f",
+        "profile": "oss"
       },
       {
         "path": ".pi/mcp.json",
@@ -1512,11 +1606,245 @@
       },
       {
         "path": "AGENTS.md",
-        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a"
+        "sha256": "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a",
+        "profile": "lean"
       },
       {
         "path": "AGENTS.md",
-        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e"
+        "sha256": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e",
+        "profile": "socratic"
+      },
+      {
+        "path": "opencode.json",
+        "sha256": "d6f5cbff92d68dab3731bbdb28ecde25bbef29283de97ddbb1bcdb02f6726fd5"
+      },
+      {
+        "path": "profiles/.srt-settings.json",
+        "sha256": "06ec0eb86a13e7de4156a6fd8247211cae1edf205f4185c9b9a768360025f461"
+      },
+      {
+        "path": "profiles/scip-macos-seatbelt.sb",
+        "sha256": "e05eea24858f12778cb74579b74ecda33a867d2b2c7df4ce95200a91a00542aa"
+      },
+      {
+        "path": "scripts/cortex-scip-linux-sandbox.sh",
+        "sha256": "41dd0728c4f8b71277d7fa5df1324f4b06557ed29cef6b6dd33f3bc77a47fa95"
+      }
+    ],
+    "3.16.0": [
+      {
+        "path": ".agents/plugins/cortex-os/hooks.json",
+        "sha256": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
+        "profile": "default"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/hooks.json",
+        "sha256": "470c9ddda3512ea351a22b70f1dc770820146677f195b1775d5c6364722ddb87",
+        "profile": "oss"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/mcp_config.json",
+        "sha256": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/plugin.json",
+        "sha256": "eb055ad4ef532bac02853e1f842c6b62792bba7063dac7ec3b04eda784ecbb54"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "sha256": "ba2c9ea490e20b6544043f72c3537b82bc5c5cbf5b7de4c069954c673e5a20e0",
+        "profile": "socratic"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "sha256": "d730a3a7c096da66d8e1bdcd4cfb1861e45ef43535462ca72ee02f90c6e22f6e",
+        "profile": "lean"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "fd92a0004cec89522ea12257eaf465b1d12fd2a028ae5d1b79e4dea535349e31"
+      },
+      {
+        "path": ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md",
+        "sha256": "db4129a819bfd56e26ec2101678311daa0715a1127ab89cde19411d53e1df457"
+      },
+      {
+        "path": ".claude/CLAUDE.md",
+        "sha256": "4252a8c1e4c1597ecc1c06871da6bec305fd843ec8a890f5239b82177d298407",
+        "profile": "lean"
+      },
+      {
+        "path": ".claude/CLAUDE.md",
+        "sha256": "f462f9e05a6eacf78b71b4738ec35d86efc4bccef5a00111272fa409f0c26229",
+        "profile": "socratic"
+      },
+      {
+        "path": ".claude/settings.json",
+        "sha256": "3b2944293c9a922a21f6dad98ae867f5ba7f2e7a5ac2c9947db33f17ce263cd9",
+        "profile": "oss"
+      },
+      {
+        "path": ".claude/settings.json",
+        "sha256": "ad17dbc3db393b197529641741caf3fddce649a59d9be3a1256efae342776b05",
+        "profile": "default"
+      },
+      {
+        "path": ".claude/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0"
+      },
+      {
+        "path": ".claude/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "fd92a0004cec89522ea12257eaf465b1d12fd2a028ae5d1b79e4dea535349e31"
+      },
+      {
+        "path": ".claude/skills/cortex-workflow/SKILL.md",
+        "sha256": "db4129a819bfd56e26ec2101678311daa0715a1127ab89cde19411d53e1df457"
+      },
+      {
+        "path": ".container-use/environment.json",
+        "sha256": "befa792973e5a08840fb11688baf50a5fd3a3a8d59c85baa4cae97be59b92759"
+      },
+      {
+        "path": ".cursor/hooks.json",
+        "sha256": "77898ecf82a3ee836a450d716215c44cfc42e6ebee209bb30889840509a52581",
+        "profile": "default"
+      },
+      {
+        "path": ".cursor/hooks.json",
+        "sha256": "a292a0c0bbc85cb2d4d52c5249d6cfb0faf253937890720088f82b5a6a1418f2",
+        "profile": "oss"
+      },
+      {
+        "path": ".cursor/mcp.json",
+        "sha256": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0"
+      },
+      {
+        "path": ".cursor/rules/cortex-adr.mdc",
+        "sha256": "e41c9aa4df1a5a2dc2e3f5ffc9cb4811b4ab0c0baea2a8eee352482b9182a414"
+      },
+      {
+        "path": ".cursor/rules/cortex-os.mdc",
+        "sha256": "164b71ad7438e33765d83f8cc52bd236a791fe707746f04ef2bfb62cc2a89ea4",
+        "profile": "lean"
+      },
+      {
+        "path": ".cursor/rules/cortex-os.mdc",
+        "sha256": "82891dbbd04a0df1b9e9793268f0201c3fccabc194a933a938fa1b40b9b61628",
+        "profile": "socratic"
+      },
+      {
+        "path": ".cursor/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0"
+      },
+      {
+        "path": ".cursor/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "fd92a0004cec89522ea12257eaf465b1d12fd2a028ae5d1b79e4dea535349e31"
+      },
+      {
+        "path": ".cursor/skills/cortex-workflow/SKILL.md",
+        "sha256": "db4129a819bfd56e26ec2101678311daa0715a1127ab89cde19411d53e1df457"
+      },
+      {
+        "path": ".gemini/GEMINI.md",
+        "sha256": "241889e0827f8cb4f419cc65ba5869b1abd70a539c275a36da3acb9c159699fa",
+        "profile": "socratic"
+      },
+      {
+        "path": ".gemini/GEMINI.md",
+        "sha256": "f5262c103e8ad7ce759ff2611227cc5f8209e2f521a45852870ec533391f5480",
+        "profile": "lean"
+      },
+      {
+        "path": ".gemini/extensions/cortex-os/gemini-extension.json",
+        "sha256": "db85dd7fa3c59b7d8e5cfb48ea21500eb4d654cf401359905dcdbfc2a0ab7921"
+      },
+      {
+        "path": ".gemini/settings.json",
+        "sha256": "3255aa2000f7571dc02da51dd4dde2d3c07dfe72fe1d80682011c80c1aef851b",
+        "profile": "oss"
+      },
+      {
+        "path": ".gemini/settings.json",
+        "sha256": "d9d37ba0588a41aee0104c3ad981f62461da47e626fd4eb5242b038fd5bc6df2",
+        "profile": "default"
+      },
+      {
+        "path": ".git/hooks/pre-commit",
+        "sha256": "3d5e0531c7d60f64bfa1081b48edfb197c0a85abc991a095809474e1736c5af1"
+      },
+      {
+        "path": ".git/hooks/pre-push",
+        "sha256": "4467433114c8db340ef1d77cedef130892ad2021138c1ac4f285d858efebdcbe"
+      },
+      {
+        "path": ".github/workflows/cortex-ci.yml",
+        "sha256": "4365983230ebc29e7714b53185cfd7dd0db81a193564244cdb5657fc73478271"
+      },
+      {
+        "path": ".mcp.json",
+        "sha256": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0"
+      },
+      {
+        "path": ".opencode/plugins/cortex-os.ts",
+        "sha256": "189d63861407470a86e8771a61c596219c157e3e9380a67c13901e3919eb76f9",
+        "profile": "oss"
+      },
+      {
+        "path": ".opencode/plugins/cortex-os.ts",
+        "sha256": "c87c7c3cd987b457bf5aae6d8e93ca8e118081211cd71eb5f5da31ce0db6bc13",
+        "profile": "default"
+      },
+      {
+        "path": ".opencode/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0"
+      },
+      {
+        "path": ".opencode/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "fd92a0004cec89522ea12257eaf465b1d12fd2a028ae5d1b79e4dea535349e31"
+      },
+      {
+        "path": ".opencode/skills/cortex-workflow/SKILL.md",
+        "sha256": "db4129a819bfd56e26ec2101678311daa0715a1127ab89cde19411d53e1df457"
+      },
+      {
+        "path": ".pi/extensions/cortex-os.ts",
+        "sha256": "4726fd24c0c485e68c49ea0673103b0bd9bdf3d96102bde6efeaa54bf10e73b1",
+        "profile": "default"
+      },
+      {
+        "path": ".pi/extensions/cortex-os.ts",
+        "sha256": "9ba3a3a6b59dd42ae99c234ff8b067a1d186fcc8e126b68bd13438eb1bdd719f",
+        "profile": "oss"
+      },
+      {
+        "path": ".pi/mcp.json",
+        "sha256": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0"
+      },
+      {
+        "path": ".pi/skills/cortex-adr-and-decisions/SKILL.md",
+        "sha256": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0"
+      },
+      {
+        "path": ".pi/skills/cortex-diagnostics/SKILL.md",
+        "sha256": "fd92a0004cec89522ea12257eaf465b1d12fd2a028ae5d1b79e4dea535349e31"
+      },
+      {
+        "path": ".pi/skills/cortex-workflow/SKILL.md",
+        "sha256": "db4129a819bfd56e26ec2101678311daa0715a1127ab89cde19411d53e1df457"
+      },
+      {
+        "path": "AGENTS.md",
+        "sha256": "06db76ca962b8030d935513b3f3ad2bf06818074a65bdd7d415612d84cbca0c1",
+        "profile": "socratic"
+      },
+      {
+        "path": "AGENTS.md",
+        "sha256": "133ccdaad4829fbeaeb6d4e215f4e3bb086f01f0817ca148c56db6d1bd04fdc1",
+        "profile": "lean"
       },
       {
         "path": "opencode.json",
