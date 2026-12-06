@@ -1,113 +1,103 @@
 {
   "manifest_schema": 1,
-  "cortex_version": "3.15.0",
+  "cortex_version": "3.16.0",
   "bootstrap_profile": {
     "lean_profile": false,
     "oss_contributor": false
   },
   "entries": {
     ".agents/plugins/cortex-os/hooks.json": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "322048b5efe79011a98da1a03b90722218c5b2c521e0e72adab7308f51bbc9d0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/mcp_config.json": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "97fb71268e1c5269ba17216b4cb01489c5d2b81f394596ad28bb8d571ea32fe0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/plugin.json": {
-      "managed_version": "3.15.0",
-      "template_hash": "3283cca20784c9997b9ba69277d4b4bb7aed13ec62480e220549ee35d9b92a82",
+      "managed_version": "3.16.0",
+      "template_hash": "eb055ad4ef532bac02853e1f842c6b62792bba7063dac7ec3b04eda784ecbb54",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/rules/AGENTS.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587",
+      "managed_version": "3.16.0",
+      "template_hash": "ba2c9ea490e20b6544043f72c3537b82bc5c5cbf5b7de4c069954c673e5a20e0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-adr-and-decisions/SKILL.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "775112bdf428b0fdec60671bc96afecc730215e59286408baa0e5941cc630527",
+      "managed_version": "3.16.0",
+      "template_hash": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-diagnostics/SKILL.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "43c7caae2f14477e2bc6205a5a0dbf4044b3253d8e67eeed6e753c4393ef6f68",
+      "managed_version": "3.16.0",
+      "template_hash": "fd92a0004cec89522ea12257eaf465b1d12fd2a028ae5d1b79e4dea535349e31",
       "mode": "FullTemplate"
     },
     ".agents/plugins/cortex-os/skills/cortex-workflow/SKILL.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "ba1dc78045185c1d087f826b912589004f6cf7b4e1f1995c0185ad14ac614dcb",
+      "managed_version": "3.16.0",
+      "template_hash": "db4129a819bfd56e26ec2101678311daa0715a1127ab89cde19411d53e1df457",
       "mode": "FullTemplate"
     },
     ".container-use/environment.json": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "befa792973e5a08840fb11688baf50a5fd3a3a8d59c85baa4cae97be59b92759",
       "mode": "FullTemplate"
     },
-    ".git/hooks/pre-commit": {
-      "managed_version": "3.15.0",
-      "template_hash": "3d5e0531c7d60f64bfa1081b48edfb197c0a85abc991a095809474e1736c5af1",
-      "mode": "FullTemplate"
-    },
-    ".git/hooks/pre-push": {
-      "managed_version": "3.15.0",
-      "template_hash": "15de0f0e04c65b4ad93b2f6b582837aa5d59ad641a1f65d67fcac992599052c5",
-      "mode": "FullTemplate"
-    },
     ".github/workflows/cortex-ci.yml": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "4365983230ebc29e7714b53185cfd7dd0db81a193564244cdb5657fc73478271",
       "mode": "FullTemplate"
     },
     ".opencode/plugins/cortex-os.ts": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "c87c7c3cd987b457bf5aae6d8e93ca8e118081211cd71eb5f5da31ce0db6bc13",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-adr-and-decisions/SKILL.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "775112bdf428b0fdec60671bc96afecc730215e59286408baa0e5941cc630527",
+      "managed_version": "3.16.0",
+      "template_hash": "915d2af101ee2d34b65c13613f5aff18d629b2a7e6346b88a59746548d9635c0",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-diagnostics/SKILL.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "43c7caae2f14477e2bc6205a5a0dbf4044b3253d8e67eeed6e753c4393ef6f68",
+      "managed_version": "3.16.0",
+      "template_hash": "fd92a0004cec89522ea12257eaf465b1d12fd2a028ae5d1b79e4dea535349e31",
       "mode": "FullTemplate"
     },
     ".opencode/skills/cortex-workflow/SKILL.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "ba1dc78045185c1d087f826b912589004f6cf7b4e1f1995c0185ad14ac614dcb",
+      "managed_version": "3.16.0",
+      "template_hash": "db4129a819bfd56e26ec2101678311daa0715a1127ab89cde19411d53e1df457",
       "mode": "FullTemplate"
     },
     "AGENTS.md": {
-      "managed_version": "3.15.0",
-      "template_hash": "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e",
+      "managed_version": "3.16.0",
+      "template_hash": "06db76ca962b8030d935513b3f3ad2bf06818074a65bdd7d415612d84cbca0c1",
       "mode": "FullTemplate"
     },
     "_genesis/constitution.yaml": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "6351c7c61946cd6bec8d4b5bf632b7239a4d809128fd41d4f1a963805fe33bf1",
       "mode": "KeyManagedConstitution"
     },
     "opencode.json": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "d6f5cbff92d68dab3731bbdb28ecde25bbef29283de97ddbb1bcdb02f6726fd5",
       "mode": "FullTemplate"
     },
     "profiles/.srt-settings.json": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "06ec0eb86a13e7de4156a6fd8247211cae1edf205f4185c9b9a768360025f461",
       "mode": "FullTemplate"
     },
     "profiles/scip-macos-seatbelt.sb": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "e05eea24858f12778cb74579b74ecda33a867d2b2c7df4ce95200a91a00542aa",
       "mode": "FullTemplate"
     },
     "scripts/cortex-scip-linux-sandbox.sh": {
-      "managed_version": "3.15.0",
+      "managed_version": "3.16.0",
       "template_hash": "41dd0728c4f8b71277d7fa5df1324f4b06557ed29cef6b6dd33f3bc77a47fa95",
       "mode": "FullTemplate"
     }
