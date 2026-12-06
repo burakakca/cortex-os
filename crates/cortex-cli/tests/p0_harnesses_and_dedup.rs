@@ -61,8 +61,14 @@ fn cortex_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cortex"))
 }
 
-fn cortex_cmd_isolated() -> Command {
+fn cortex_cmd() -> Command {
     let mut cmd = Command::new(cortex_bin());
+    cmd.env("CORTEX_DISABLE_LOCAL_METRICS", "1");
+    cmd
+}
+
+fn cortex_cmd_isolated() -> Command {
+    let mut cmd = cortex_cmd();
     cmd.env(
         "CORTEX_NEURAL_MODEL_DIR",
         std::env::temp_dir().join("cortex-test-absent-neural-model"),
@@ -85,7 +91,7 @@ fn init_git_repo(dir: &Path) {
 }
 
 fn run_hook_json(args: &[&str], payload: &Value, home: &Path, socket: Option<&Path>) -> Value {
-    let mut cmd = Command::new(cortex_bin());
+    let mut cmd = cortex_cmd();
     cmd.env("HOME", home)
         .env_remove("CORTEX_EGRESS_MODE")
         .args(args)
@@ -218,7 +224,7 @@ fn p0_b_hook_opencode_and_pi_self_test_and_stateless_offline_fallback() {
     init_git_repo(&cal_repo);
 
     for hook_cmd in ["hook-opencode", "hook-pi"] {
-        let out = Command::new(cortex_bin())
+        let out = cortex_cmd()
             .args([hook_cmd, "--self-test"])
             .output()
             .unwrap();

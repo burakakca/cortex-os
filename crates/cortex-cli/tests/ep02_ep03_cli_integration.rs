@@ -61,6 +61,12 @@ fn cortex_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cortex"))
 }
 
+fn cortex_cmd() -> Command {
+    let mut cmd = Command::new(cortex_bin());
+    cmd.env("CORTEX_DISABLE_LOCAL_METRICS", "1");
+    cmd
+}
+
 fn repo_workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -381,7 +387,7 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     assert!(sock_path.exists(), "daemon UDS socket did not appear");
 
     // Spawn `cortex mcp-stdio` WITHOUT `CORTEX_EGRESS_MODE` to prove fail-closed `"cloud_llm"`.
-    let mut mcp_child = Command::new(cortex_bin())
+    let mut mcp_child = cortex_cmd()
         .args([
             "mcp-stdio",
             "--socket",
@@ -576,7 +582,7 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     let _ = mcp_child.wait();
 
     // 6. Subagent `CORTEX_ORIGIN_TRACE_ID` session MUST reject `cortex_teach_rule` with `PermissionDenied`!
-    let mut sub_child = Command::new(cortex_bin())
+    let mut sub_child = cortex_cmd()
         .args([
             "mcp-stdio",
             "--socket",
@@ -625,7 +631,7 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     // `"cloud_llm"` (`SEC-LOCAL-99` + `PROVISIONAL` filtered), AND `{}` on 0 hits!
     let agy_cwd = repo_dir.join(".agents/plugins/cortex-os");
     fs::create_dir_all(&agy_cwd).expect("mkdir agy_cwd");
-    let mut pre_inv = Command::new(cortex_bin())
+    let mut pre_inv = cortex_cmd()
         .current_dir(&agy_cwd)
         .env_remove("CORTEX_EGRESS_MODE")
         .args([
@@ -668,7 +674,7 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     let empty_repo = tmp.path().join("empty_repo");
     init_git_repo(&empty_repo);
     let _ = ensure_ws_cap_token(&empty_repo).expect("empty_repo token");
-    let mut pre_inv_empty = Command::new(cortex_bin())
+    let mut pre_inv_empty = cortex_cmd()
         .current_dir(&agy_cwd)
         .args([
             "hook-agy",
@@ -808,7 +814,7 @@ fn ac_03_2_and_03_3_mcp_stdio_exocortex_subagent_lock_and_hitl_lifecycle() {
     );
 
     // Next-turn `cortex hook-agy pre-invocation` (`cloud_llm`) against the STILL-RUNNING daemon!
-    let mut post_pre_inv = Command::new(cortex_bin())
+    let mut post_pre_inv = cortex_cmd()
         .current_dir(&agy_cwd)
         .env_remove("CORTEX_EGRESS_MODE")
         .args([
@@ -986,7 +992,7 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
     let plugin_cwd = repo_dir.join(".agents/plugins/cortex-os");
 
     // 1. `--self-test`
-    let self_test = Command::new(cortex_bin())
+    let self_test = cortex_cmd()
         .args(["hook-agy", "--self-test"])
         .output()
         .expect("hook-agy --self-test");
@@ -1007,7 +1013,7 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
 
     let run_pre_tool = |payload: Value| -> (Value, Duration) {
         let started = Instant::now();
-        let mut child = Command::new(cortex_bin())
+        let mut child = cortex_cmd()
             .current_dir(&plugin_cwd)
             .env("HOME", &fake_home)
             .args(["hook-agy", "pre-tool-use"])
@@ -1086,7 +1092,7 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
     // CommandLine / inline suppression probes + `[SERAPH-S2-01]` shell/script/flag tamper vectors
     for bad_cmd in [
         "rm -rf .agents/plugins/cortex-os",
-        "cat ~/.gemini/antigravity-acp/transcript.jsonl",
+        "cat ~/.gemini/antigravity-acp/brain/conv-1/.system_generated/logs/transcript.jsonl",
         "echo PWN > d1/d2/sym_plugins/../hooks.json",
         concat!("echo 'let x = 1; // ", "cortex", "-ignore' >> src/lib.rs"),
         concat!("echo 'let y = 2; // ", "ast-grep", "-ignore' >> src/lib.rs"),
@@ -1167,7 +1173,7 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
         fs::write(&tpath, &big_jsonl).expect("write >64KiB transcript");
 
         // Turn 1: reads first `<= 64 KiB` slice.
-        let mut stop1 = Command::new(cortex_bin())
+        let mut stop1 = cortex_cmd()
             .current_dir(&plugin_cwd)
             .env("HOME", &fake_home)
             .args(["hook-agy", "stop", "--db", db_path.to_str().unwrap()])
@@ -1197,7 +1203,7 @@ fn ac_03_4_hook_agy_pre_invocation_pre_tool_use_seraph_probe_and_stop_loop_guard
         assert_eq!(stop1_val["decision"], "continue");
 
         // Turn 2 (`continuationActive: true`): advances watermark across remaining bytes AND forces `"stop"`!
-        let mut stop2 = Command::new(cortex_bin())
+        let mut stop2 = cortex_cmd()
             .current_dir(&plugin_cwd)
             .env("HOME", &fake_home)
             .args(["hook-agy", "stop", "--db", db_path.to_str().unwrap()])
@@ -1491,7 +1497,7 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
 
     // Turn 1: Run `cortex hook-agy stop` WITHOUT `--socket` or `--db` (using `CORTEX_SOCKET_PATH`
     // default socket discovery just like `hooks.json`!).
-    let mut stop1 = Command::new(cortex_bin())
+    let mut stop1 = cortex_cmd()
         .current_dir(&agy_dir)
         .env("HOME", &fake_home)
         .env("CORTEX_SOCKET_PATH", &sock_path)
@@ -1553,7 +1559,7 @@ fn smith_s2_02_and_seraph_s2_01_live_uds_stop_watermark_80k_no_duplicates_and_gi
     }
 
     // Turn 2: Run `cortex hook-agy stop --socket <sock_path>` (`continuationActive: true`).
-    let mut stop2 = Command::new(cortex_bin())
+    let mut stop2 = cortex_cmd()
         .current_dir(&agy_dir)
         .env("HOME", &fake_home)
         .args(["hook-agy", "stop", "--socket", sock_path.to_str().unwrap()])

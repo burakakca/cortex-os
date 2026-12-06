@@ -9,9 +9,8 @@ use super::{
 use crate::commands::common::{read_nofollow_utf8_with_tamper_code, resolve_home_dir_opt};
 use crate::commands::governance::ensure_registry_has_active_maintainers;
 use crate::exit_codes::CanonicalExitCode;
-use crate::grants::consume::{
-    canonical_workspace_root_str, classify_target_for_workspace_with_policy, collect_home_roots,
-};
+use crate::grants::classify::classify_target_for_workspace_with_policy_for_op;
+use crate::grants::consume::{canonical_workspace_root_str, collect_home_roots};
 use crate::grants::store::{
     acquire_grants_lock, load_or_create_grants_key, load_verified_workspace_grants,
     save_verified_workspace_grants_locked,
@@ -19,7 +18,7 @@ use crate::grants::store::{
 use cortex_core::fs_safe::{open_read_nofollow, write_atomic_nofollow_0600};
 use cortex_core::grants::{
     ActiveGrant, GrantCapability, GrantDuration, GrantStatus, GrantTarget, GrantTier,
-    STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS, format_unix_to_rfc3339_utc,
+    OperationKind, STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS, format_unix_to_rfc3339_utc,
     validate_canonical_target_scope, validate_grant_invariants,
 };
 use cortex_core::maintainers::{
@@ -516,12 +515,13 @@ pub(super) fn run_grant_review(opts: ReviewGrantOptions<'_>) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
         };
-        let classified = match classify_target_for_workspace_with_policy(
+        let classified = match classify_target_for_workspace_with_policy_for_op(
             canonical_path,
             &ctx.ws,
             home_opt.as_deref(),
             cortex_home_opt,
             &policy,
+            OperationKind::from_capability(existing.capability),
         ) {
             Ok(c) => c,
             Err(msg) => {

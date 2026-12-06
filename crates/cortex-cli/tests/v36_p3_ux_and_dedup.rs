@@ -56,6 +56,7 @@ fn cortex_bin() -> PathBuf {
 fn run_hook_json(args: &[&str], payload: &Value, home: &Path) -> Value {
     let mut cmd = Command::new(cortex_bin());
     cmd.env("HOME", home)
+        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
         .env_remove("CORTEX_HOME")
         .env_remove("CORTEX_EGRESS_MODE")
         .env_remove("CORTEX_ORIGIN_TRACE_ID")

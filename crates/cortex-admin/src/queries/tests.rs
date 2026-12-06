@@ -237,14 +237,18 @@ fn dc6_revision_history_reads_node_and_edge_revisions_with_namespace_and_redacti
     assert_eq!(revs_a[0].change_reason, "reweighted in dc6 test");
     assert_eq!(revs_a[1].entity_kind, "node");
     assert_eq!(revs_a[1].entity_id, "NODE-A1");
+    assert_eq!(revs_a[1].title_or_relation, REDACTED_LOCAL_ONLY_BODY);
     assert_eq!(revs_a[1].body_or_weight, REDACTED_LOCAL_ONLY_BODY);
+    assert_eq!(revs_a[1].change_reason, REDACTED_LOCAL_ONLY_BODY);
 
-    // Unredacted local query exposes archived node body.
+    // Unredacted local query exposes archived node title, body, and change_reason.
     let node_only = store
         .list_entity_revisions_for_namespace(Some("ws:ns_a"), Some("NODE-A1"), false, 50)
         .unwrap();
     assert_eq!(node_only.len(), 1);
+    assert_eq!(node_only[0].title_or_relation, "Original A1");
     assert_eq!(node_only[0].body_or_weight, "SECRET_LOCAL_REV1");
+    assert_eq!(node_only[0].change_reason, "superseded in dc6 test");
 
     // Different namespace sees 0 revisions (strict isolation).
     assert!(

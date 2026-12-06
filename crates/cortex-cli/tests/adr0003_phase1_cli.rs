@@ -191,10 +191,13 @@ fn write_legacy_v1_policy_lock(
     constitution_bytes: &[u8],
     rules_blake3: &BTreeMap<String, String>,
 ) -> String {
+    let mut legacy_controls = controls.clone();
+    legacy_controls.external_host_policy = None;
+    legacy_controls.git_local_write_policy = None;
     let constitution_blake3 = Some(blake3::hash(constitution_bytes).to_hex().to_string());
     let canonical = serde_json::to_vec(&LegacyV1CanonicalPayload {
         schema_version: "1.0",
-        effective_controls: controls,
+        effective_controls: &legacy_controls,
         hierarchy,
         constitution_blake3: &constitution_blake3,
         rules_blake3,
@@ -203,7 +206,7 @@ fn write_legacy_v1_policy_lock(
     let lock_blake3 = blake3::hash(&canonical).to_hex().to_string();
     let lock_json = json!({
         "schema_version": "1.0",
-        "effective_controls": controls,
+        "effective_controls": &legacy_controls,
         "hierarchy": hierarchy,
         "constitution_blake3": constitution_blake3,
         "rules_blake3": rules_blake3,
@@ -1469,7 +1472,7 @@ fn doctor_doc13_verifies_absent_valid_v11_drifted_legacy_v10_and_missing_axiom()
         .find(|c| c.id == "DOC-13")
         .expect("DOC-13 check present for v1.2");
     assert_eq!(doc13_valid.status, "ok", "detail={}", doc13_valid.detail);
-    assert!(doc13_valid.detail.contains("v1.2"));
+    assert!(doc13_valid.detail.contains("v1.3"));
 
     // 3. Drifted lockfile -> DOC-13 failed + EXIT 78
     fs::write(
@@ -1937,9 +1940,9 @@ fn upgrade_migrates_legacy_v1_policy_lock_to_v11_with_verified_rollback_and_tamp
     assert!(report.git_commit_guidance.contains(POLICY_LOCK_FILENAME));
 
     let verified = verify_policy_lock_nofollow(&ws)
-        .expect("verify upgraded v1.2 lock")
+        .expect("verify upgraded v1.3 lock")
         .expect("lock present");
-    assert_eq!(verified.schema_version, "1.2");
+    assert_eq!(verified.schema_version, "1.3");
     assert_eq!(verified.effective_controls, controls);
     assert_eq!(verified.hierarchy, hierarchy);
     assert!(verified.maintainers_blake3.is_some());

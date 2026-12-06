@@ -606,7 +606,7 @@ fn execute_unborn_head_ci_check(
                 &report.moved_symbol_candidates,
                 &report.custom_tier2a_audit_paths,
             );
-            if let Err((code, msg)) = write_sarif_checked(sarif_path, &log) {
+            if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &log) {
                 let sym = CanonicalExitCode::from_u8(code)
                     .map(CanonicalExitCode::symbol)
                     .unwrap_or("CI_ERROR");
@@ -723,7 +723,7 @@ fn execute_unborn_head_ci_check(
             &report.tier2_blocking_violations,
             &report.custom_tier2a_audit_paths,
         );
-        if let Err((code, msg)) = write_sarif_checked(sarif_path, &sarif_log) {
+        if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
             let sym = CanonicalExitCode::from_u8(code)
                 .map(CanonicalExitCode::symbol)
                 .unwrap_or("CI_ERROR");
@@ -1286,7 +1286,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
                 &report.moved_symbol_candidates,
                 &report.custom_tier2a_audit_paths,
             );
-            if let Err((code, msg)) = write_sarif_checked(sarif_path, &sarif_log) {
+            if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
                 let sym = CanonicalExitCode::from_u8(code)
                     .map(CanonicalExitCode::symbol)
                     .unwrap_or("CI_ERROR");
@@ -1457,7 +1457,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
                 &report.tier2_blocking_violations,
                 &report.custom_tier2a_audit_paths,
             );
-            if let Err((code, msg)) = write_sarif_checked(sarif_path, &sarif_log) {
+            if let Err((code, msg)) = write_sarif_checked(sarif_path, &opts.workspace, &sarif_log) {
                 let sym = CanonicalExitCode::from_u8(code)
                     .map(CanonicalExitCode::symbol)
                     .unwrap_or("CI_ERROR");

@@ -570,3 +570,202 @@ fn committed_ephemeral_ci_scratch_dirs_fail_closed_while_untracked_ignored_scrat
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn df314_39_git_batch_list_yaml_enforces_512_cap_depth_8_and_intermediate_dir_symlinks() {
+    use crate::exit_codes::POLICY_TAMPER_DETECTED;
+    use cortex_core::ast_synthesis::{MAX_POLICY_DIR_DEPTH, MAX_RULES_FILES_CAP};
+    use std::os::unix::fs::symlink;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let make_repo = |tag: &str| {
+        let dir = std::env::temp_dir().join(format!(
+            "cortex-df314-39-gb-{tag}-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+        for args in [
+            &["init", "-q"][..],
+            &["config", "user.email", "ci-test@cortex.local"][..],
+            &["config", "user.name", "CI Test"][..],
+        ] {
+            let out = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+            assert!(out.status.success(), "git {args:?} failed");
+        }
+        dir
+    };
+    let commit_all = |dir: &Path| {
+        for args in [&["add", "-A"][..], &["commit", "-q", "-m", "snap"][..]] {
+            let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+    };
+
+    // 1. Depth == MAX_POLICY_DIR_DEPTH (8 subdirs) passes; depth == 9 fails with POLICY_TAMPER_DETECTED.
+    {
+        let dir = make_repo("depth");
+        let mut d8 = dir.join(".cortex/rules");
+        for i in 1..=MAX_POLICY_DIR_DEPTH {
+            d8.push(format!("d{i}"));
+        }
+        fs::create_dir_all(&d8).unwrap();
+        fs::write(d8.join("ok.yml"), "id: ok\n").unwrap();
+        commit_all(&dir);
+
+        let mut reader = GitBatchBlobReader::new(&dir);
+        let listed = reader
+            .list_yaml_files("HEAD", ".cortex/rules")
+            .expect("depth == 8 must succeed");
+        assert_eq!(listed.len(), 1);
+
+        let d9 = d8.join("d9");
+        fs::create_dir_all(&d9).unwrap();
+        fs::write(d9.join("too_deep.yml"), "id: deep\n").unwrap();
+        commit_all(&dir);
+
+        let mut reader2 = GitBatchBlobReader::new(&dir);
+        let (code, msg) = reader2
+            .list_yaml_files("HEAD", ".cortex/rules")
+            .expect_err("depth == 9 must fail closed");
+        assert_eq!(code, POLICY_TAMPER_DETECTED);
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 2. Intermediate directory symlink inside `.cortex/rules/` fails with POLICY_TAMPER_DETECTED.
+    {
+        let dir = make_repo("symdir");
+        fs::create_dir_all(dir.join("outside")).unwrap();
+        fs::write(dir.join("outside/evil.yml"), "id: evil\n").unwrap();
+        symlink("../../outside", dir.join(".cortex/rules/linked_sub")).unwrap();
+        commit_all(&dir);
+
+        let mut reader = GitBatchBlobReader::new(&dir);
+        let (code, msg) = reader
+            .list_yaml_files("HEAD", ".cortex/rules")
+            .expect_err("intermediate dir symlink must fail closed");
+        assert_eq!(code, POLICY_TAMPER_DETECTED);
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    // 3. 512 YAML files pass; 513th YAML file fails with POLICY_TAMPER_DETECTED.
+    {
+        let dir = make_repo("cap512");
+        let rules_dir = dir.join(".cortex/rules");
+        for i in 0..MAX_RULES_FILES_CAP {
+            fs::write(rules_dir.join(format!("r_{i:04}.yml")), format!("id: r-{i}\n")).unwrap();
+        }
+        commit_all(&dir);
+
+        let mut reader = GitBatchBlobReader::new(&dir);
+        let listed = reader
+            .list_yaml_files("HEAD", ".cortex/rules")
+            .expect("512 YAML files must succeed");
+        assert_eq!(listed.len(), MAX_RULES_FILES_CAP);
+
+        fs::write(rules_dir.join("r_overflow.yml"), "id: overflow\n").unwrap();
+        commit_all(&dir);
+
+        let mut reader2 = GitBatchBlobReader::new(&dir);
+        let (code, msg) = reader2
+            .list_yaml_files("HEAD", ".cortex/rules")
+            .expect_err("513 YAML files must fail closed");
+        assert_eq!(code, POLICY_TAMPER_DETECTED);
+        assert!(msg.contains("POLICY_TAMPER_DETECTED"), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn df314_39_tier1_snapshot_enforces_head_union_worktree_policy_lock_weakening_and_deletion() {
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+        write_policy_lock_nofollow,
+    };
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let dir = std::env::temp_dir().join(format!(
+        "cortex-df314-39-head-lock-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "ci-test@cortex.local"]);
+    git(&["config", "user.name", "CI Test"]);
+
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("head-union"));
+    c.write_to_workspace_nofollow(&dir).unwrap();
+    fs::write(
+        dir.join(".cortex/rules/ban-todo.yml"),
+        "id: ban-todo\nlanguage: Rust\nseverity: error\nrule:\n  pattern: todo!()\n",
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    let mut strict_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    strict_controls.max_fanout_files = 1;
+    strict_controls.min_ast_nodes = 12;
+    strict_controls.rule_severities.clear();
+    strict_controls
+        .rule_severities
+        .insert("ban-todo".to_string(), "block".to_string());
+    let head_lock = compute_policy_lock(&dir, &strict_controls, &[]).expect("head lock");
+    write_policy_lock_nofollow(&dir, &head_lock).unwrap();
+
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base"]);
+    let head_tree = git(&["rev-parse", "HEAD^{tree}"]);
+
+    // 1. Clean HEAD + matching worktree passes.
+    evaluate_tier1_snapshot_ast_diff(&dir, "HEAD", &head_tree)
+        .expect("matching HEAD and worktree lock must pass");
+
+    // 2. Weakening worktree `policy.lock.json` (self-rehashed with looser max_fanout_files & dropped rule)
+    //    MUST still fail closed with POLICY_TAMPER_DETECTED!
+    let mut weak_controls = strict_controls.clone();
+    weak_controls.max_fanout_files = 200;
+    weak_controls.rule_severities.clear();
+    let weak_lock = compute_policy_lock(&dir, &weak_controls, &[]).expect("weak lock");
+    write_policy_lock_nofollow(&dir, &weak_lock).unwrap();
+    let weak_err = evaluate_tier1_snapshot_ast_diff(&dir, "HEAD", &head_tree)
+        .expect_err("weakened worktree policy.lock.json must fail closed");
+    assert!(
+        weak_err.contains("POLICY_TAMPER_DETECTED"),
+        "expected POLICY_TAMPER_DETECTED on weakened worktree lock: {weak_err}"
+    );
+
+    // 3. Deleting worktree `policy.lock.json` while HEAD has one MUST fail closed with POLICY_TAMPER_DETECTED!
+    fs::remove_file(dir.join(POLICY_LOCK_FILENAME)).unwrap();
+    let del_err = evaluate_tier1_snapshot_ast_diff(&dir, "HEAD", &head_tree)
+        .expect_err("deleted worktree policy.lock.json must fail closed");
+    assert!(
+        del_err.contains("POLICY_TAMPER_DETECTED"),
+        "expected POLICY_TAMPER_DETECTED on deleted worktree lock: {del_err}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -200,6 +200,21 @@ pub fn validate_hello_frame_with_peer(
     })
 }
 
+/// Returns `true` for CPU-, neural-, or I/O-heavy RPCs that MUST run on Tokio's blocking pool
+/// so concurrent lightweight frames (`HELLO`, `Status`, `Shutdown`) never starve on `--workers 2`.
+#[inline]
+fn should_offload_to_blocking(req: &IpcRequest) -> bool {
+    matches!(
+        req,
+        IpcRequest::RecallContext(_)
+            | IpcRequest::SteelmanChallenge(_)
+            | IpcRequest::TeachRule(_)
+            | IpcRequest::SocraticExplain(_)
+            | IpcRequest::IngestTranscript(_)
+            | IpcRequest::RunScip(_)
+    )
+}
+
 async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
     let Ok(peer_creds) = verify_stream_peer_credentials(&stream) else {
         return;
@@ -261,8 +276,31 @@ async fn handle_client_connection(stream: UnixStream, state: Arc<DaemonState>) {
                 return;
             }
             (Some(sess), req) => {
-                let (resp, close_after) =
-                    dispatch_authenticated_request(sess, &peer_creds, req, &state);
+                let (resp, close_after) = if should_offload_to_blocking(&req) {
+                    let sess_owned = sess.clone();
+                    let state_owned = Arc::clone(&state);
+                    match tokio::task::spawn_blocking(move || {
+                        dispatch_authenticated_request(
+                            &sess_owned,
+                            &peer_creds,
+                            req,
+                            &state_owned,
+                        )
+                    })
+                    .await
+                    {
+                        Ok(res) => res,
+                        Err(join_err) => (
+                            IpcResponse::Error {
+                                code: "RPC_WORKER_ERROR".to_string(),
+                                message: format!("blocking RPC worker failed: {join_err}"),
+                            },
+                            false,
+                        ),
+                    }
+                } else {
+                    dispatch_authenticated_request(sess, &peer_creds, req, &state)
+                };
                 if conn.send_frame(&resp).await.is_err() || close_after {
                     return;
                 }
@@ -313,4 +351,298 @@ pub async fn serve_with_listener(
 
     let _ = state.backend.on_graceful_shutdown();
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ipc::{
+        compute_binary_build_hash, ensure_ws_cap_token_at_path, ClientConnectOptions,
+        IngestTranscriptRequest, IngestTranscriptResponse, IpcClient, RecallContextRequest,
+        RequestAccessRequest, RunScipRequest, SocraticRequest, SteelmanRequest, TeachRuleRequest,
+        PROTOCOL_VERSION,
+    };
+    use crate::runtime_init::build_tokio_runtime;
+    use crate::serve::{BackendRecallOutput, BackendRecallParams, RecallBackend};
+    use std::os::unix::fs::DirBuilderExt;
+    use std::path::PathBuf;
+    use std::sync::{Condvar, Mutex};
+    use std::time::Instant;
+
+    struct BlockingGateBackend {
+        entered_tx: Mutex<std::sync::mpsc::Sender<&'static str>>,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+
+    impl BlockingGateBackend {
+        fn wait_gate(&self, op: &'static str) {
+            if let Ok(tx) = self.entered_tx.lock() {
+                let _ = tx.send(op);
+            }
+            let (lock, cvar) = &*self.gate;
+            let mut released = lock.lock().expect("gate lock");
+            while !*released {
+                let (guard, timeout) = cvar
+                    .wait_timeout(released, Duration::from_secs(3))
+                    .expect("gate wait");
+                released = guard;
+                if timeout.timed_out() {
+                    break;
+                }
+            }
+        }
+    }
+
+    impl RecallBackend for BlockingGateBackend {
+        fn recall(&self, _params: &BackendRecallParams) -> Result<BackendRecallOutput, String> {
+            self.wait_gate("recall");
+            Ok(BackendRecallOutput::default())
+        }
+
+        fn active_node_count(&self, _namespace: &str) -> Result<usize, String> {
+            Ok(7)
+        }
+
+        fn ingest_transcript(
+            &self,
+            _workspace_root: &Path,
+            _authorized_namespace: &str,
+            _origin_trace_id: Option<&str>,
+            _req: &IngestTranscriptRequest,
+        ) -> Result<IngestTranscriptResponse, String> {
+            self.wait_gate("ingest");
+            Ok(IngestTranscriptResponse {
+                accepted_count: 1,
+                dropped_count: 0,
+                watermarked_offset: 64,
+            })
+        }
+    }
+
+    #[test]
+    fn offload_classifier_routes_all_six_heavy_rpcs_to_spawn_blocking() {
+        assert!(should_offload_to_blocking(&IpcRequest::RecallContext(
+            RecallContextRequest {
+                query: "q".into(),
+                namespace: None,
+                token_budget: 256,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            }
+        )));
+        assert!(should_offload_to_blocking(&IpcRequest::SteelmanChallenge(
+            SteelmanRequest {
+                decision_summary: "d".into(),
+                reversibility: "one_way_door".into(),
+                namespace: None,
+                changed_files: Vec::new(),
+            }
+        )));
+        assert!(should_offload_to_blocking(&IpcRequest::TeachRule(
+            TeachRuleRequest {
+                title: "t".into(),
+                body: "b".into(),
+                reversibility: "two_way_door".into(),
+                namespace: None,
+                supersedes_uid: None,
+                polarity_hint: None,
+            }
+        )));
+        assert!(should_offload_to_blocking(&IpcRequest::SocraticExplain(
+            SocraticRequest {
+                concept: "c".into(),
+                scip_symbol_opt: None,
+                namespace: None,
+            }
+        )));
+        assert!(should_offload_to_blocking(&IpcRequest::IngestTranscript(
+            IngestTranscriptRequest {
+                conversation_id: "conv".into(),
+                transcript_path: "/tmp/t.jsonl".into(),
+                namespace: None,
+                harness: None,
+            }
+        )));
+        assert!(should_offload_to_blocking(&IpcRequest::RunScip(
+            RunScipRequest::default()
+        )));
+
+        assert!(!should_offload_to_blocking(&IpcRequest::Status));
+        assert!(!should_offload_to_blocking(&IpcRequest::Shutdown));
+        assert!(!should_offload_to_blocking(&IpcRequest::RequestAccess(
+            RequestAccessRequest {
+                target: "foo".into(),
+                capability: "read".into(),
+                recursive: false,
+                reason: "r".into(),
+                suggested_duration: None,
+                session_id: None,
+            }
+        )));
+        assert!(!should_offload_to_blocking(&IpcRequest::Hello(HelloFrame {
+            version: PROTOCOL_VERSION.into(),
+            build_hash: "0".into(),
+            schema_version: SCHEMA_VERSION.into(),
+            model_id: "m".into(),
+            canonical_workspace_root: "/tmp".into(),
+            ws_cap_token: "a".repeat(64),
+            egress_mode: None,
+            origin_trace_id: None,
+        })));
+    }
+
+    #[test]
+    fn concurrent_status_stays_under_10ms_while_recall_and_ingest_block_on_spawn_blocking() {
+        let base_tmp = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let base = base_tmp.join(format!("cx-sb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let git_cortex = ws.join(".git").join("cortex");
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&git_cortex)
+            .expect("mkdir git cortex");
+        let canon_ws = fs::canonicalize(&ws).expect("canon ws");
+        let token_path = canon_ws.join(".git").join("cortex").join("ws_cap.token");
+        let _ = ensure_ws_cap_token_at_path(&token_path).expect("provision token");
+        let sock_path = base.join("d.sock");
+
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<&'static str>();
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let backend = Arc::new(BlockingGateBackend {
+            entered_tx: Mutex::new(entered_tx),
+            gate: Arc::clone(&gate),
+        });
+
+        let resolver_ws = canon_ws.clone();
+        let resolver_tok = token_path.clone();
+        let git_resolver: Arc<crate::serve::GitTokenResolver> = Arc::new(move |_: &Path| {
+            Ok((resolver_ws.clone(), resolver_tok.clone()))
+        });
+
+        let cfg = DaemonConfig {
+            socket_path: sock_path.clone(),
+            expected_build_hash: compute_binary_build_hash().to_string(),
+            ..DaemonConfig::default()
+        };
+        let state = Arc::new(DaemonState::new(cfg, backend, git_resolver));
+
+        let rt = build_tokio_runtime(2).expect("build 2-worker tokio runtime");
+        rt.block_on(async move {
+            let listener = acquire_daemon_listener(&state.config).expect("bind uds listener");
+            let server_state = Arc::clone(&state);
+            let server_handle = tokio::spawn(async move {
+                serve_with_listener(listener, server_state)
+                    .await
+                    .expect("serve loop");
+            });
+
+            let make_opts = || ClientConnectOptions {
+                socket_path: sock_path.clone(),
+                workspace_dir: canon_ws.clone(),
+                requested_egress_mode: None,
+                local_endpoint_verified: false,
+                origin_trace_id: None,
+                timeout: Duration::from_secs(3),
+            };
+            let resolve_fn = |ws_p: PathBuf, tok_p: PathBuf| {
+                move |_: &Path| Ok((ws_p, tok_p))
+            };
+
+            let mut recall_client = IpcClient::connect_and_handshake(
+                &make_opts(),
+                resolve_fn(canon_ws.clone(), token_path.clone()),
+            )
+            .await
+            .expect("connect recall client");
+            let mut ingest_client = IpcClient::connect_and_handshake(
+                &make_opts(),
+                resolve_fn(canon_ws.clone(), token_path.clone()),
+            )
+            .await
+            .expect("connect ingest client");
+            let mut ping_client = IpcClient::connect_and_handshake(
+                &make_opts(),
+                resolve_fn(canon_ws.clone(), token_path.clone()),
+            )
+            .await
+            .expect("connect status client");
+
+            // Warm up ping_client before blocking RPCs start.
+            let warm = ping_client.status().await.expect("warmup status");
+            assert_eq!(warm.active_nodes, 7);
+
+            // Launch 2 concurrent blocking RPCs (equal to worker_threads=2; inline dispatch
+            // would starve every Tokio async worker and deadlock ping_client.status()).
+            let recall_task = tokio::spawn(async move {
+                recall_client
+                    .recall_context("blocking recall probe", None, 256)
+                    .await
+            });
+            let ingest_task = tokio::spawn(async move {
+                ingest_client
+                    .ingest_transcript(IngestTranscriptRequest {
+                        conversation_id: "conv-1".into(),
+                        transcript_path: "/tmp/nonexistent.jsonl".into(),
+                        namespace: None,
+                        harness: Some("antigravity".into()),
+                    })
+                    .await
+            });
+
+            // Wait until BOTH heavy RPCs are simultaneously inside BlockingGateBackend.
+            let mut seen = Vec::with_capacity(2);
+            for _ in 0..2 {
+                seen.push(
+                    entered_rx
+                        .recv_timeout(Duration::from_secs(2))
+                        .expect("blocking RPC must enter backend"),
+                );
+            }
+            seen.sort_unstable();
+            assert_eq!(seen, vec!["ingest", "recall"]);
+
+            // While BOTH blocking RPCs are stuck on the gate, Status must complete in < 10 ms.
+            let t0 = Instant::now();
+            let st = ping_client
+                .status()
+                .await
+                .expect("Status must not be blocked by spawn_blocking RPCs");
+            let status_elapsed = t0.elapsed();
+            assert_eq!(st.active_nodes, 7);
+            assert!(
+                status_elapsed < Duration::from_millis(10),
+                "concurrent Status took {status_elapsed:?} (>= 10 ms) while RecallContext + IngestTranscript blocked"
+            );
+
+            // Release blocking RPCs and verify both finish cleanly.
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().expect("release gate") = true;
+                cvar.notify_all();
+            }
+
+            let recall_resp = recall_task
+                .await
+                .expect("recall task join")
+                .expect("recall rpc ok");
+            assert_eq!(recall_resp.matched_nodes, 0);
+            let ingest_resp = ingest_task
+                .await
+                .expect("ingest task join")
+                .expect("ingest rpc ok");
+            assert_eq!(ingest_resp.accepted_count, 1);
+
+            state.shutdown_flag.store(true, Ordering::SeqCst);
+            server_handle.await.expect("server join");
+        });
+
+        let _ = fs::remove_dir_all(&base);
+    }
 }

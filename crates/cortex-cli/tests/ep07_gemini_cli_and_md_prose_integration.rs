@@ -59,6 +59,12 @@ fn cortex_bin() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_cortex"))
 }
 
+fn cortex_cmd() -> Command {
+    let mut cmd = Command::new(cortex_bin());
+    cmd.env("CORTEX_DISABLE_LOCAL_METRICS", "1");
+    cmd
+}
+
 fn repo_workspace_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .parent()
@@ -115,7 +121,7 @@ rule:
 }
 
 fn run_cortex_with_stdin(args: &[&str], stdin_json: &Value, envs: &[(&str, &Path)]) -> Output {
-    let mut cmd = Command::new(cortex_bin());
+    let mut cmd = cortex_cmd();
     cmd.args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -148,7 +154,7 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
     init_governed_git_repo(&ws_all);
 
     // 1. `--target gemini` materializes all 5 Gemini CLI files (`[SERAPH-P6-02]`).
-    let out_gem = Command::new(cortex_bin())
+    let out_gem = cortex_cmd()
         .args([
             "bootstrap",
             "--target",
@@ -189,7 +195,7 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
 
     // 2. `--target all` materializes the 5 modern harnesses (`Antigravity`, `Claude`, `Cursor`, `OpenCode`, `Pi`)
     //    plus universal root `AGENTS.md`, excluding retired consumer Gemini CLI (`D12`/`D13`).
-    let out_all = Command::new(cortex_bin())
+    let out_all = cortex_cmd()
         .args([
             "bootstrap",
             "--target",
@@ -219,7 +225,7 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
     assert!(mdc_text.contains("alwaysApply: true"));
 
     // 3. `cortex doctor --json` verifies all 5 modern harnesses with `heavy_inits == 0`.
-    let doc_out = Command::new(cortex_bin())
+    let doc_out = cortex_cmd()
         .args([
             "doctor",
             "--workspace",
@@ -253,7 +259,7 @@ fn p6_01_bootstrap_all_four_harnesses_and_doctor_doc08_plus_symlink_tamper() {
     fs::remove_file(&gem_settings_path).unwrap();
     symlink(&decoy, &gem_settings_path).unwrap();
 
-    let tampered_doc = Command::new(cortex_bin())
+    let tampered_doc = cortex_cmd()
         .args([
             "doctor",
             "--workspace",
@@ -282,7 +288,7 @@ fn p6_02_hook_self_tests_and_before_tool_stateless_guards_across_harnesses() {
 
     // 1. All 4 `--self-test` modes return EXIT 0 with `heavyInits == 0`.
     for subcmd in ["hook-agy", "hook-gemini", "hook-claude", "hook-cursor"] {
-        let out = Command::new(cortex_bin())
+        let out = cortex_cmd()
             .args([subcmd, "--self-test"])
             .output()
             .expect("run self-test");
@@ -815,7 +821,7 @@ fn p6_03_live_uds_hook_gemini_before_and_after_agent_session_json_watermarks_and
         "{\"messages\":[{\"type\":\"user\",\"content\":\"Must reject top-level oauth_creds.json\"}]}",
     )
     .unwrap();
-    let spoof_out = Command::new(cortex_bin())
+    let spoof_out = cortex_cmd()
         .env("HOME", &fake_home)
         .args([
             "ingest-hook",
@@ -920,7 +926,7 @@ fn p6_04_markdown_prose_suppression_exemption_and_tier1_stop_loop_guards_e2e() {
             .unwrap()
             .success());
     }
-    let ci_md = Command::new(cortex_bin())
+    let ci_md = cortex_cmd()
         .args([
             "ci-check",
             "--tier",
@@ -1018,7 +1024,7 @@ fn p6_04_markdown_prose_suppression_exemption_and_tier1_stop_loop_guards_e2e() {
             .unwrap()
             .success());
     }
-    let ci_sup = Command::new(cortex_bin())
+    let ci_sup = cortex_cmd()
         .args([
             "ci-check",
             "--tier",

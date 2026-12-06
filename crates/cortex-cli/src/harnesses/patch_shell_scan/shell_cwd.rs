@@ -5,11 +5,13 @@
 
 use super::cmd_classifier::{CmdMeta, is_null_device};
 use super::deobfuscate::{
-    deobfuscate_variants, expand_known_vars, glob_matches_protected_target_with_policy,
+    DeobfuscateVariant, deobfuscate_variants_detailed, expand_known_vars,
+    glob_matches_protected_target_with_policy,
 };
 use super::home_env::{
     check_home_env_path, has_inner_shell_delims, is_benign_system_token, is_http_url,
-    looks_like_shell_path, looks_like_shell_path_with_policy, strip_file_uri,
+    is_real_abs_in_script, looks_like_shell_path, looks_like_shell_path_with_policy,
+    strip_file_uri,
 };
 use super::protected_targets::{ScanIntent, ShellTargetHit};
 use super::shell_lexer::ShellWord;
@@ -22,6 +24,7 @@ use crate::harnesses::path_policy::{
     is_bare_backslash_escape, is_other_user_tilde_path, is_protected_ancestor_dir_ctx,
     is_protected_governance_path_ctx, is_secret_or_external_path_ctx, is_windows_drive_path,
 };
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 const MAX_DIR_STACK_DEPTH: usize = 64;
@@ -535,6 +538,35 @@ pub(super) fn push_unique_hit(hits: &mut Vec<ShellTargetHit>, hit: ShellTargetHi
     }
 }
 
+fn adjust_synthesized_root_variant<'a>(
+    orig_assembled: &str,
+    variant: &'a DeobfuscateVariant,
+    ctx: &PathContext<'_>,
+) -> Cow<'a, str> {
+    if !variant.stripped_leading_var_before_slash {
+        return Cow::Borrowed(&variant.text);
+    }
+    if let Some((orig_lhs, orig_rhs)) = orig_assembled.split_once('=')
+        && let Some((v_lhs, v_rhs)) = variant.text.split_once('=')
+        && orig_lhs == v_lhs
+        && !strip_file_uri(orig_rhs).starts_with(['/', '\\'])
+        && v_rhs.starts_with('/')
+    {
+        let rel = v_rhs.trim_start_matches('/');
+        if !rel.is_empty() && !is_real_abs_in_script(v_rhs, ctx) {
+            return Cow::Owned(format!("{v_lhs}={rel}"));
+        }
+        return Cow::Borrowed(&variant.text);
+    }
+    if !strip_file_uri(orig_assembled).starts_with(['/', '\\']) && variant.text.starts_with('/') {
+        let rel = variant.text.trim_start_matches('/');
+        if !rel.is_empty() && !is_real_abs_in_script(&variant.text, ctx) {
+            return Cow::Borrowed(rel);
+        }
+    }
+    Cow::Borrowed(&variant.text)
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn check_word_hits(
     word: &ShellWord,
@@ -613,7 +645,7 @@ pub(super) fn check_word_hits(
             push_unique_hit(&mut hits, prot(exp));
         }
     }
-    let deob = deobfuscate_variants(&word.assembled);
+    let deob = deobfuscate_variants_detailed(&word.assembled);
     if word.has_unquoted_brace && deob.overflow && !is_http_url(&word.assembled) {
         push_unique_hit(
             &mut hits,
@@ -631,15 +663,16 @@ pub(super) fn check_word_hits(
         );
     }
     for v in &deob.variants {
+        let eff_v = adjust_synthesized_root_variant(&word.assembled, v, ctx);
         if let Some(hit) =
-            check_token(v, word.is_cmd_pos, intent, allow_glob, ancestor_guard, cwd, ctx)
+            check_token(&eff_v, word.is_cmd_pos, intent, allow_glob, ancestor_guard, cwd, ctx)
         {
             push_unique_hit(&mut hits, to_hit(hit));
         }
         if cwd.cwd_home
             && !word.is_cmd_pos
-            && !v.starts_with(['-', '/'])
-            && is_secret_or_external_path_ctx(&format!("~/{}", v.trim_start_matches("./")), ctx)
+            && !eff_v.starts_with(['-', '/'])
+            && is_secret_or_external_path_ctx(&format!("~/{}", eff_v.trim_start_matches("./")), ctx)
         {
             push_unique_hit(&mut hits, prot(word.assembled.clone()));
         }

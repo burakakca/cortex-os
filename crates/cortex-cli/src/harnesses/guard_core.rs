@@ -4,8 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::grants::{
-    BatchGrantRequirement, GrantStoreError, canonical_workspace_root_str,
-    classify_target_for_workspace_with_policy, collect_home_roots,
+    BatchGrantRequirement, GrantStoreError, canonical_workspace_root_str, collect_home_roots,
     resolve_strict_cortex_home_with_env,
 };
 use crate::harnesses::HarnessId;
@@ -18,7 +17,10 @@ use crate::harnesses::guard_core_tools::{
     evaluate_delegation_or_schedule_tool, evaluate_manage_task_tool,
     evaluate_read_only_search_sweep, evaluate_read_resource_tool, evaluate_run_workflow_tool,
 };
-use crate::harnesses::guard_policy::{deny_tampered_policy_lock, load_guard_repo_path_policy};
+use crate::harnesses::guard_policy::{
+    apply_git_local_eval_outcome, classify_guard_target_for_capability, deny_tampered_policy_lock,
+    load_guard_repo_path_policy,
+};
 pub use crate::harnesses::guard_policy::is_protected_governance_path_with_policy;
 use crate::harnesses::harness_runtime_paths::{
     is_authorized_harness_runtime_target, is_suppression_exempt_runtime_artifact,
@@ -26,7 +28,7 @@ use crate::harnesses::harness_runtime_paths::{
 use crate::harnesses::patch_shell_scan::protected_targets::scan_shell_targets_and_checks_with_cwd;
 use crate::harnesses::patch_shell_scan::{
     ScanIntent, collect_file_targets_and_contents_with_cmds, detect_governance_bypass_parsed,
-    evaluate_git_local_write_command, extract_unified_patch_target_paths_for_ws,
+    evaluate_git_local_write_command_with_cwd, extract_unified_patch_target_paths_for_ws,
     parse_shell_command,
 };
 pub use crate::harnesses::patch_shell_scan::{
@@ -254,12 +256,11 @@ fn classify_protected_candidate(
     cortex_home_opt: Option<&Path>,
     candidates: &mut Vec<Tier2Candidate>,
 ) -> Option<PreToolUseDecision> {
-    let classified = match classify_target_for_workspace_with_policy(
+    let classified = match classify_guard_target_for_capability(
         raw_target,
-        ctx.ws_root,
-        ctx.home_dir,
+        capability,
+        ctx,
         cortex_home_opt,
-        &ctx.policy,
     ) {
         Ok(c) => c,
         Err(msg) => {
@@ -499,10 +500,7 @@ fn extract_shell_args_cwd(
                 != GrantTier::NormalWorkspace;
         (Some(segs), tainted)
     } else {
-        let dyn_or_esc = raw_cwd.contains(['$', '*', '?', '[', '{'])
-            || raw_cwd.contains("..")
-            || raw_cwd.starts_with('~');
-        (None, dyn_or_esc)
+        (None, true)
     }
 }
 
@@ -608,32 +606,23 @@ fn collect_shell_command_phase1(
         }
     }
 
-    // Bounded `GitLocalWrite` evaluation (`ADR-0002`, `TM-15`):
-    // - Unsafe global flags, `GIT_*` env overrides, destructive/remote/config/hook flags or subcommands -> Phase 1 DENY (0 grant consumption).
-    // - Safe local write subcommands (`add`, `commit`, mutating `branch`, mutating `stash`) -> Phase 2 `GitLocalWrite` grant check.
-    let git_eval = evaluate_git_local_write_command(&parsed, ctx);
-    if let Some(blk) = git_eval.blocked {
-        let shown = truncate_token(&blk.matched_token);
-        return Some(PreToolUseDecision::deny_with_diag(
-            blk.rule_id,
-            Some(blk.matched_token),
-            format!(
-                "POLICY_TAMPER_DETECTED: [rule={}] TIER1_CORTEX_INVARIANT (NON_GRANTABLE_INVARIANT): '{}' {}. Do NOT attempt workarounds; ask the human user to run the command in their terminal.",
-                blk.rule_id, shown, blk.reason
-            ),
-        ));
-    }
-    for action in git_eval.required_actions {
-        push_tier2_candidate(
-            candidates,
-            BatchGrantRequirement::GitLocal { action },
-            "guard.git.local-write",
-            format!("git_local:{}", action.as_str()),
-            GrantTier::Tier2Grantable,
-            GrantCapability::GitLocalWrite,
-        );
-    }
-    None
+    // Bounded `GitLocalWrite` evaluation (`ADR-0002`, `ADR-0011` §4, `ADR-0021`):
+    // - Unsafe global flags, `GIT_*` env overrides, out-of-workspace `cwd`, destructive/remote/config/hook flags or subcommands -> Phase 1 DENY (0 grant consumption).
+    // - Dirty/staged Tier-2A paths -> Phase 1C `FsWrite` batch conjunction; `GitLocalAction` grant required iff `git_local_write_policy == GrantRequired`.
+    let git_eval = evaluate_git_local_write_command_with_cwd(
+        &parsed,
+        ctx,
+        initial_cwd_rel,
+        initial_cwd_tainted,
+    );
+    apply_git_local_eval_outcome(
+        git_eval,
+        ctx,
+        ws_canon,
+        home_roots,
+        cortex_home_opt,
+        candidates,
+    )
 }
 
 /// Harness-scoped stateless `< 15 ms` two-phase multi-target `PreToolUse` evaluator (`H5`, `DF-01e`):
@@ -699,9 +688,9 @@ fn evaluate_pre_tool_use_inner(
     let has_explicit_args = explicit_args.is_some();
     let args = explicit_args.unwrap_or(tool_obj);
 
-    // ADR-0017 (amending ADR-0014 §1, ADR-0011 §3, ADR-0005 §4): Harness-scoped delegation &
-    // scheduling evaluation with reserved-name anti-shadowing, closed-world read-only research
-    // exemption, tamper-lock parity, and non-Antigravity defense-in-depth fallthrough.
+    // ADR-0019 (amending ADR-0014 §1 & ADR-0017 §3–§4): Execution-plane delegation boundary with
+    // reserved-name anti-shadowing, universal alias/exec-key/JSON-bounds structural checks,
+    // tamper-lock parity (closed-world read-only research diagnostics), and non-Antigravity fallthrough.
     if let Some(dec) = evaluate_delegation_or_schedule_tool(
         harness_opt,
         tool_name,

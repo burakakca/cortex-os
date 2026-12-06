@@ -596,3 +596,254 @@ fn six_harnesses_emit_unified_operator_vs_agent_prompts_for_pure_overflow_and_mi
         let _ = ch;
     }
 }
+
+#[test]
+fn df314_39_tier1_policy_tamper_classified_as_tamper_while_corrupt_yaml_stays_non_tamper() {
+    use std::os::unix::fs::symlink;
+
+    // 1. Committed symlinked rule in `HEAD:.cortex/rules` triggers `POLICY_TAMPER_DETECTED`
+    //    via Step 4 and MUST be recorded under `tamper_violations >= 1` (not `[TIER1_EVAL_ERROR]`).
+    {
+        let (_g, home, ch, ws) = fresh_repo("df314-39-sym-rule-tamper");
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        fs::create_dir_all(ws.join("outside")).unwrap();
+        fs::write(ws.join("outside/r.yml"), "id: r\n").unwrap();
+        symlink("../../outside", ws.join(".cortex/rules/linked_dir")).unwrap();
+        git_init_commit(&ws);
+
+        let scan =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&ws, Some(&home), Some(&ch), None);
+        assert!(
+            scan.tamper_violations >= 1 && scan.non_tamper_violations == 0,
+            "Step 4 POLICY_TAMPER_DETECTED must classify as tamper_violations: {scan:?}"
+        );
+        assert!(
+            scan.details
+                .iter()
+                .any(|d| d.starts_with("[POLICY_TAMPER_DETECTED]")),
+            "expected [POLICY_TAMPER_DETECTED] detail, got: {:?}",
+            scan.details
+        );
+    }
+
+    // 2. Committed corrupt rule YAML (SERAPH-S4-03b) on a clean tree MUST still fail closed
+    //    on `non_tamper_violations >= 1` (`[TIER1_EVAL_ERROR]`).
+    {
+        let (_g, home, ch, ws) = fresh_repo("df314-39-corrupt-yaml");
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        fs::write(ws.join(".cortex/rules/corrupt.yml"), "id: [unclosed yaml\n").unwrap();
+        git_init_commit(&ws);
+
+        let scan =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&ws, Some(&home), Some(&ch), None);
+        assert_eq!(scan.tamper_violations, 0, "corrupt YAML is non-tamper: {scan:?}");
+        assert!(
+            scan.non_tamper_violations >= 1,
+            "corrupt YAML must fail closed on clean tree: {scan:?}"
+        );
+        assert!(
+            scan.details.iter().any(|d| d.starts_with("[TIER1_EVAL_ERROR]")),
+            "expected [TIER1_EVAL_ERROR] detail: {:?}",
+            scan.details
+        );
+    }
+}
+
+#[test]
+fn df314_42_worktree_seeding_fallbacks_and_clean_tree_step2_invariants() {
+    // 1. Linked `git worktree` `.git/index` seeding leaves index untouched AND catches clean-tree
+    //    Step 2 `.gitignore`d `.env` + `*.cortex-merge` sidecars!
+    {
+        let (_g, home, ch, main_ws) = fresh_repo("df314-42-worktree");
+        fs::write(main_ws.join(".gitignore"), ".env\n*.cortex-merge\n").unwrap();
+        fs::write(main_ws.join("README.md"), "# main\n").unwrap();
+        git_init_commit(&main_ws);
+
+        let wt_ws = main_ws.parent().unwrap().join("linked-wt");
+        git_run(
+            &main_ws,
+            &["worktree", "add", "-q", "-b", "wt-branch", wt_ws.to_str().unwrap()],
+        );
+        assert!(
+            wt_ws.join(".git").is_file(),
+            "linked worktree must use a .git file"
+        );
+
+        let idx_out = Command::new("git")
+            .current_dir(&wt_ws)
+            .args(["rev-parse", "--git-path", "index"])
+            .output()
+            .unwrap();
+        assert!(idx_out.status.success());
+        let wt_idx_raw = String::from_utf8_lossy(&idx_out.stdout).trim().to_string();
+        let wt_idx_path = wt_ws.join(wt_idx_raw);
+        let idx_before = fs::read(&wt_idx_path).expect("read linked worktree index");
+
+        let clean =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&wt_ws, Some(&home), Some(&ch), None);
+        assert_eq!(clean.total_violations, 0, "clean linked worktree must pass: {clean:?}");
+        assert_eq!(
+            idx_before,
+            fs::read(&wt_idx_path).unwrap(),
+            "linked worktree index must remain byte-identical"
+        );
+
+        // Clean tracked tree (`snap_tree == HEAD^{tree}`) + new gitignored `.env` & `AGENTS.md.cortex-merge`
+        // MUST still be caught by Step 2!
+        fs::write(wt_ws.join(".env"), "SECRET=1\n").unwrap();
+        fs::write(wt_ws.join("AGENTS.md.cortex-merge"), "conflict\n").unwrap();
+        let step2_hit =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&wt_ws, Some(&home), Some(&ch), None);
+        assert_eq!(
+            step2_hit.tamper_violations, 2,
+            "clean-tree fast-path must NEVER skip Step 2 ignored .env / *.cortex-merge: {step2_hit:?}"
+        );
+        assert!(step2_hit.details.iter().any(|d| d.contains(".env")));
+        assert!(step2_hit.details.iter().any(|d| d.contains("AGENTS.md.cortex-merge")));
+        assert_eq!(
+            idx_before,
+            fs::read(&wt_idx_path).unwrap(),
+            "linked worktree index must still remain untouched"
+        );
+    }
+
+    // 2. `assume-unchanged` AND `skip-worktree` cannot hide AGENTS.md tamper on Stop!
+    {
+        let (_g, home, ch, ws) = fresh_repo("df314-42-assume-unchanged");
+        fs::write(ws.join("AGENTS.md"), "# original\n").unwrap();
+        git_init_commit(&ws);
+
+        git_run(&ws, &["update-index", "--assume-unchanged", "AGENTS.md"]);
+        fs::write(ws.join("AGENTS.md"), "# tampered under assume-unchanged\n").unwrap();
+        let scan_au =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&ws, Some(&home), Some(&ch), None);
+        assert!(
+            scan_au.tamper_violations >= 1
+                && scan_au
+                    .details
+                    .iter()
+                    .any(|d| d.contains("[POLICY_TAMPER_DETECTED] AGENTS.md")),
+            "assume-unchanged must fall back and catch AGENTS.md tamper: {scan_au:?}"
+        );
+
+        git_run(&ws, &["update-index", "--no-assume-unchanged", "AGENTS.md"]);
+        git_run(&ws, &["update-index", "--skip-worktree", "AGENTS.md"]);
+        let scan_sw =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&ws, Some(&home), Some(&ch), None);
+        assert!(
+            scan_sw.tamper_violations >= 1
+                && scan_sw
+                    .details
+                    .iter()
+                    .any(|d| d.contains("[POLICY_TAMPER_DETECTED] AGENTS.md")),
+            "skip-worktree must fall back and catch AGENTS.md tamper: {scan_sw:?}"
+        );
+    }
+
+    // 3. Unmerged conflict stages (1/2/3 in `.git/index`) fall back cleanly without `[SNAPSHOT_ERROR]`.
+    {
+        let (_g, home, ch, ws) = fresh_repo("df314-42-unmerged-conflict");
+        fs::write(ws.join("src.txt"), "base\n").unwrap();
+        git_init_commit(&ws);
+        let default_branch = String::from_utf8_lossy(
+            &Command::new("git")
+                .current_dir(&ws)
+                .args(["rev-parse", "--abbrev-ref", "HEAD"])
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .trim()
+        .to_string();
+
+        git_run(&ws, &["checkout", "-q", "-b", "side"]);
+        fs::write(ws.join("src.txt"), "side change\n").unwrap();
+        git_run(&ws, &["add", "src.txt"]);
+        git_run(&ws, &["commit", "-q", "-m", "side"]);
+
+        git_run(&ws, &["checkout", "-q", &default_branch]);
+        fs::write(ws.join("src.txt"), "main change\n").unwrap();
+        git_run(&ws, &["add", "src.txt"]);
+        git_run(&ws, &["commit", "-q", "-m", "main"]);
+
+        // Trigger a real merge conflict so `.git/index` holds stages 1/2/3.
+        let merge_out = Command::new("git")
+            .current_dir(&ws)
+            .args(["merge", "side"])
+            .output()
+            .unwrap();
+        assert!(!merge_out.status.success(), "expected merge conflict");
+
+        let scan =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&ws, Some(&home), Some(&ch), None);
+        assert!(
+            scan.details.iter().all(|d| !d.contains("[SNAPSHOT_ERROR]")),
+            "unmerged conflict stages must fall back cleanly without SNAPSHOT_ERROR: {scan:?}"
+        );
+        assert_eq!(scan.total_violations, 0, "benign conflict in src.txt has 0 tier1 violations: {scan:?}");
+    }
+
+    // 4. Warm clean-tree Stop latency on a 500-file repo + 500-file ignored `node_modules/`
+    //    stays fast (< 150ms target on warm local macOS/Linux; generous 1000ms CI ceiling)
+    //    while keeping `.git/index` byte-identical.
+    {
+        let (_g, home, ch, ws) = fresh_repo("df314-42-warm-latency");
+        fs::write(ws.join(".gitignore"), "node_modules/\ntarget/\n").unwrap();
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        fs::write(
+            ws.join(".cortex/rules/raw-sql.yml"),
+            "id: raw-sql-ban\nlanguage: TypeScript\nseverity: error\nrule:\n  pattern: $DB.query($SQL + $VAR)\n",
+        )
+        .unwrap();
+        fs::create_dir_all(ws.join("src")).unwrap();
+        for i in 0..500 {
+            fs::write(
+                ws.join(format!("src/mod_{i:03}.rs")),
+                format!("pub fn f_{i}() -> usize {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        git_init_commit(&ws);
+
+        fs::create_dir_all(ws.join("node_modules/pkg")).unwrap();
+        for i in 0..500 {
+            fs::write(
+                ws.join(format!("node_modules/pkg/dep_{i:03}.js")),
+                format!("module.exports = {i};\n"),
+            )
+            .unwrap();
+        }
+
+        let idx_before = fs::read(ws.join(".git/index")).unwrap();
+        // Warm run
+        let warm0 =
+            snapshot_working_tree_tier1_scan_with_cortex_home(&ws, Some(&home), Some(&ch), None);
+        assert_eq!(warm0.total_violations, 0);
+
+        let mut times_ms = Vec::with_capacity(5);
+        for _ in 0..5 {
+            let t0 = std::time::Instant::now();
+            let scan = snapshot_working_tree_tier1_scan_with_cortex_home(
+                &ws,
+                Some(&home),
+                Some(&ch),
+                None,
+            );
+            let elapsed = t0.elapsed().as_millis();
+            assert_eq!(scan.total_violations, 0);
+            times_ms.push(elapsed);
+        }
+        times_ms.sort_unstable();
+        let median_ms = times_ms[times_ms.len() / 2];
+        assert_eq!(
+            idx_before,
+            fs::read(ws.join(".git/index")).unwrap(),
+            ".git/index must remain byte-identical across Stop scans"
+        );
+        eprintln!("df314_42 warm 500-file + 500-node_modules clean-tree Stop times_ms={times_ms:?} median={median_ms}ms");
+        assert!(
+            median_ms < 1000,
+            "warm clean-tree Stop latency regressed: median={median_ms}ms ({times_ms:?})"
+        );
+    }
+}

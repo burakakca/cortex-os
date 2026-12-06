@@ -657,21 +657,16 @@ pub fn run_critic_cli(args: CriticArgs) -> ExitCode {
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
     let ns = resolve_workspace_namespace(&ws, None);
-    let raw_env_egress = std::env::var("CORTEX_EGRESS_MODE").ok();
-    let mut egress_mode = match raw_env_egress.as_deref().map(str::trim) {
-        Some(raw) if !raw.is_empty() => cortex_core::retrieval::normalize_retrieval_egress(raw),
-        _ => "strictly_local",
-    };
-    if let Some(ref lock) = policy_lock_opt {
-        if let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, egress_mode) {
-            eprintln!("POLICY_EGRESS_DENIED: {msg}");
-            return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
-        }
-        if cortex_core::retrieval::normalize_retrieval_egress(&lock.effective_controls.egress_mode)
-            == "strictly_local"
-        {
-            egress_mode = "strictly_local";
-        }
+    let local_verified = crate::ipc::verify_local_endpoint_from_config(&ws);
+    let egress_mode = crate::ipc::resolve_client_egress_mode(
+        std::env::var("CORTEX_EGRESS_MODE").ok().as_deref(),
+        local_verified,
+    );
+    if let Some(ref lock) = policy_lock_opt
+        && let Err(msg) = cortex_core::check_egress_allowed(&lock.effective_controls, egress_mode)
+    {
+        eprintln!("POLICY_EGRESS_DENIED: {msg}");
+        return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
     match engine.run_chess_critic_for_namespace_with_egress(
         &ns,

@@ -4,7 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::commands::common::{
-    resolve_cortex_home_dir, resolve_workspace_namespace, resolve_workspace_or_cwd,
+    compute_workspace_namespace_readonly, resolve_cortex_home_dir, resolve_workspace_or_cwd,
     validate_safe_cli_output_path,
 };
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
@@ -58,7 +58,7 @@ fn open_audit_store_cli(label: &str, events_db_opt: Option<PathBuf>, emit_json: 
             Ok(None)
         };
     }
-    match AuditLedgerStore::open(&ev_db) {
+    match AuditLedgerStore::open_readonly(&ev_db) {
         Ok(s) => Ok(Some(s)),
         Err(e) if e.to_string().contains("POLICY_TAMPER_DETECTED") => {
             Err(emit_tamper(label, &e.to_string(), emit_json))
@@ -195,7 +195,7 @@ pub fn run_audit_revisions_cli_impl(
         Ok(s) => s,
         Err(e) => return emit_usage("cortex audit revisions", &e.to_string(), emit_json),
     };
-    let ns = resolve_workspace_namespace(&ws, None);
+    let ns = compute_workspace_namespace_readonly(&ws);
     let revisions = match store.list_entity_revisions_for_namespace(
         Some(&ns),
         entity_id.as_deref(),

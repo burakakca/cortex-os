@@ -46,6 +46,9 @@ use cortex_core::grants::{
     ONCE_GRANT_MAX_IDLE_SECS, format_unix_to_rfc3339_utc,
 };
 use cortex_core::maintainers::trusted_ssh_keygen_command;
+use cortex_core::policy_ratchet::{
+    PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+};
 use serde_json::json;
 use std::fs;
 use std::io::Cursor;
@@ -501,7 +504,47 @@ fn git_local_write_positive_negative_and_zero_consumption_matrix_tm15() {
         );
     }
 
-    // 2. Local git write commands are DENIED by default (`ACCESS_GRANT_REQUIRED`) before any grant.
+    // 1b. ADR-0021: In an unlocked workspace (`git_local_write_policy = workspace_allowed`),
+    //     bounded local reversible Git writes ALLOW without any grant while forbidden commands
+    //     STILL DENY in Phase 1 (`NON_GRANTABLE_INVARIANT`).
+    for unlocked_ok in [
+        "git add src/lib.rs && git commit -m \"feat\"",
+        "git branch feat/unlocked",
+        "git stash",
+        "git stash push -m \"wip\"",
+    ] {
+        let dec = eval_cmd(unlocked_ok);
+        assert_eq!(
+            dec.decision, "allow",
+            "ADR-0021 unlocked workspace_allowed must allow: {unlocked_ok} (got {dec:?})"
+        );
+    }
+    for unlocked_blocked in [
+        "git commit --no-verify -m \"bypass\"",
+        "git push origin main",
+        "git branch -D main",
+        "git add .env",
+    ] {
+        let dec = eval_cmd(unlocked_blocked);
+        assert_eq!(
+            dec.decision, "deny",
+            "ADR-0021 unlocked workspace MUST still block: {unlocked_blocked} (got {dec:?})"
+        );
+        assert!(
+            dec.reason.unwrap_or_default().contains("NON_GRANTABLE_INVARIANT"),
+            "expected NON_GRANTABLE_INVARIANT for {unlocked_blocked}"
+        );
+    }
+
+    // Seed a `Strict` v1.3 `policy.lock.json` (`git_local_write_policy = grant_required`) to
+    // verify the full `ADR-0002` / `TM-15` grant-gating & `--once` consumption matrix verbatim.
+    let strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    let strict_lock = compute_policy_lock(&ws, &strict_controls, &[]).expect("compute strict lock");
+    write_policy_lock_nofollow(&ws, &strict_lock).expect("write strict lock");
+    git_run(&ws, &["add", "policy.lock.json"]);
+    git_run(&ws, &["commit", "-q", "-m", "seal strict policy lock"]);
+
+    // 2. Under `grant_required`, local git write commands are DENIED (`ACCESS_GRANT_REQUIRED`) before any grant.
     for write_cmd in [
         "git add src/lib.rs && git commit -m \"feat\"",
         "git branch feat/x",
@@ -714,9 +757,9 @@ fn doc12_doctor_check_status_summary_and_tm23_repo_committed_grants_defense() {
         Some(&cortex_home),
         &StageAccessRequestInput {
             target: ".github/workflows/rust-ci.yml".to_string(),
-            capability: "fs_read".to_string(),
+            capability: "fs_write".to_string(),
             recursive: false,
-            reason: "Inspect CI".to_string(),
+            reason: "Update CI".to_string(),
             suggested_duration: Some("once".to_string()),
             session_id: None,
         },

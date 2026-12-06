@@ -167,6 +167,7 @@ echo "ci-fast: OK"
 description = "Run workspace test suite (auto-detects cargo-nextest if installed, else cargo test --workspace --locked)"
 run = '''
 set -euo pipefail
+export CORTEX_DISABLE_LOCAL_METRICS=1
 if command -v cargo-nextest >/dev/null 2>&1; then
   echo "test: using cargo-nextest"
   cargo nextest run --workspace --locked "$@"

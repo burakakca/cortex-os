@@ -12,7 +12,8 @@
 //!   + residual + `LayerNorm`
 //! - Loads `"bert."`-prefixed and unprefixed safetensors checkpoints (and optional `"roberta."`
 //!   fallback only when `PositionIdScheme::RobertaPaddingOffset` is explicitly configured),
-//!   upcasting `F16`/`BF16` weights cleanly to `F32` on CPU Accelerate.
+//!   keeping `word_embeddings.weight` in native `F16`/`BF16` for lookup-time `F32` casting
+//!   (`-192 MiB` RSS, bit-identical) and upcasting encoder weights to `F32` on CPU Accelerate.
 //! - Attention-masked mean pooling over `last_hidden_state` followed by L2 normalization (`f32`).
 //!
 //! Weights are NEVER memory-mapped: bytes are read once via `read_file_verified_sha256_nofollow`
@@ -23,7 +24,7 @@
 use super::artifacts::{VerifiedNeuralArtifacts, MAX_MODEL_WEIGHTS_BYTES};
 use super::{
     bert_position_ids, masked_mean_pool_and_l2_normalize, roberta_position_ids, PositionIdScheme,
-    XlmrConfig,
+    XlmrConfig, E5_QUERY_MAX_SEQ_LEN,
 };
 use candle_core::{DType, Device, Module, Tensor, D};
 use candle_nn::{embedding, layer_norm, linear, Embedding, LayerNorm, Linear, VarBuilder};
@@ -47,8 +48,11 @@ struct XlmrEmbeddings {
 }
 
 impl XlmrEmbeddings {
-    fn load(vb: VarBuilder, cfg: &XlmrConfig) -> candle_core::Result<Self> {
-        let word_embeddings = embedding(cfg.vocab_size, cfg.hidden_size, vb.pp("word_embeddings"))?;
+    fn load(
+        vb: VarBuilder,
+        word_embeddings: Embedding,
+        cfg: &XlmrConfig,
+    ) -> candle_core::Result<Self> {
         let position_embeddings = embedding(
             cfg.max_position_embeddings,
             cfg.hidden_size,
@@ -88,6 +92,11 @@ impl XlmrEmbeddings {
         let type_t = Tensor::from_slice(&type_ids, (1, seq_len), device)?;
 
         let word = self.word_embeddings.forward(&input_t)?;
+        let word = if word.dtype() == DType::F32 {
+            word
+        } else {
+            word.to_dtype(DType::F32)?
+        };
         let pos = self.position_embeddings.forward(&pos_t)?;
         let tok_type = self.token_type_embeddings.forward(&type_t)?;
 
@@ -272,9 +281,49 @@ impl XlmrEncoderModel {
         config.validate()?;
         let device = Device::Cpu;
         // Zero-`mmap` buffer deserialization (preserves `P3` crash safety on macOS).
-        let raw_tensors = candle_core::safetensors::load_buffer(weights_bytes, &device)
+        let mut raw_tensors = candle_core::safetensors::load_buffer(weights_bytes, &device)
             .map_err(|e| format!("candle safetensors load_buffer failed: {e}"))?;
-        // Explicitly cast `F16`/`BF16` checkpoint weights to `F32` on CPU for native Accelerate SGEMM.
+        let prefix = if raw_tensors.contains_key("bert.embeddings.word_embeddings.weight") {
+            "bert."
+        } else if raw_tensors.contains_key("embeddings.word_embeddings.weight") {
+            ""
+        } else if config.position_id_scheme == PositionIdScheme::RobertaPaddingOffset
+            && raw_tensors.contains_key("roberta.embeddings.word_embeddings.weight")
+        {
+            "roberta."
+        } else {
+            ""
+        };
+        let word_emb_key = format!("{prefix}embeddings.word_embeddings.weight");
+        let word_emb_tensor = raw_tensors.remove(&word_emb_key).ok_or_else(|| {
+            format!("failed loading BertModel embeddings: missing tensor `{word_emb_key}`")
+        })?;
+        let (vocab_rows, emb_dim) = word_emb_tensor.dims2().map_err(|e| {
+            format!(
+                "failed loading BertModel embeddings: `{word_emb_key}` must be 2D [{}, {}]: {e}",
+                config.vocab_size, config.hidden_size
+            )
+        })?;
+        if vocab_rows != config.vocab_size || emb_dim != config.hidden_size {
+            return Err(format!(
+                "failed loading BertModel embeddings: `{word_emb_key}` shape mismatch: got [{vocab_rows}, {emb_dim}], expected [{}, {}]",
+                config.vocab_size, config.hidden_size
+            ));
+        }
+        if !matches!(
+            word_emb_tensor.dtype(),
+            DType::F16 | DType::BF16 | DType::F32
+        ) {
+            return Err(format!(
+                "failed loading BertModel embeddings: `{word_emb_key}` unsupported dtype {:?}",
+                word_emb_tensor.dtype()
+            ));
+        }
+        // Keep `word_embeddings.weight` (`250_037 x 384`, 81.4% of model weights) in native
+        // `F16`/`BF16` and cast only looked-up `(1, seq_len, hidden)` slices to `F32` (-192 MiB RSS).
+        let word_embeddings = Embedding::new(word_emb_tensor, config.hidden_size);
+
+        // Explicitly cast remaining `F16`/`BF16` weights to `F32` on CPU for native Accelerate SGEMM.
         let mut f32_tensors: HashMap<String, Tensor> = HashMap::with_capacity(raw_tensors.len());
         for (name, tensor) in raw_tensors {
             let casted = match tensor.dtype() {
@@ -287,19 +336,13 @@ impl XlmrEncoderModel {
             f32_tensors.insert(name, casted);
         }
         let root_vb = VarBuilder::from_tensors(f32_tensors, DType::F32, &device);
-        let vb = if root_vb.contains_tensor("bert.embeddings.word_embeddings.weight") {
-            root_vb.pp("bert")
-        } else if root_vb.contains_tensor("embeddings.word_embeddings.weight") {
-            root_vb
-        } else if config.position_id_scheme == PositionIdScheme::RobertaPaddingOffset
-            && root_vb.contains_tensor("roberta.embeddings.word_embeddings.weight")
-        {
-            root_vb.pp("roberta")
-        } else {
-            root_vb
+        let vb = match prefix {
+            "bert." => root_vb.pp("bert"),
+            "roberta." => root_vb.pp("roberta"),
+            _ => root_vb,
         };
 
-        let embeddings = XlmrEmbeddings::load(vb.pp("embeddings"), &config)
+        let embeddings = XlmrEmbeddings::load(vb.pp("embeddings"), word_embeddings, &config)
             .map_err(|e| format!("failed loading BertModel embeddings: {e}"))?;
         let encoder_vb = vb.pp("encoder").pp("layer");
         let mut layers = Vec::with_capacity(config.num_hidden_layers);
@@ -454,9 +497,8 @@ impl Embedder for CandleXlmrEmbedder {
     }
 
     fn try_embed_query(&self, query: &str) -> anyhow::Result<Vec<f32>> {
-        let seq = self
-            .tokenizer
-            .encode_e5_query(query, self.model.config.max_seq_len);
+        let query_max_len = self.model.config.max_seq_len.min(E5_QUERY_MAX_SEQ_LEN);
+        let seq = self.tokenizer.encode_e5_query(query, query_max_len);
         self.embed_encoded(&seq).map_err(anyhow::Error::msg)
     }
 
@@ -465,5 +507,320 @@ impl Embedder for CandleXlmrEmbedder {
             .tokenizer
             .encode_e5_passage_with_title(title, body, self.model.config.max_seq_len);
         self.embed_encoded(&seq).map_err(anyhow::Error::msg)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cortex_core::tensor::{f16_bits_to_f32, f32_to_f16_bits};
+    use cortex_core::{
+        cosine_similarity, encode_sentencepiece_model_proto, SP_PIECE_TYPE_CONTROL,
+        SP_PIECE_TYPE_NORMAL, SP_PIECE_TYPE_UNKNOWN,
+    };
+
+    fn test_sp_tokenizer() -> SpFairseqTokenizer {
+        let pieces: Vec<(&str, f32, u32)> = vec![
+            ("<unk>", 0.0, SP_PIECE_TYPE_UNKNOWN),
+            ("<s>", 0.0, SP_PIECE_TYPE_CONTROL),
+            ("</s>", 0.0, SP_PIECE_TYPE_CONTROL),
+            ("\u{2581}query", -1.0, SP_PIECE_TYPE_NORMAL),
+            (":", -1.1, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}passage", -1.0, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}alpha", -1.2, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}beta", -1.2, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}gamma", -1.2, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}sql", -1.3, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}auth", -1.3, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}guard", -1.3, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}rust", -1.3, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}cache", -1.3, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}ödeme", -1.4, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}zaman", -1.4, SP_PIECE_TYPE_NORMAL),
+            ("\u{2581}", -2.5, SP_PIECE_TYPE_NORMAL),
+        ];
+        let proto = encode_sentencepiece_model_proto(&pieces);
+        SpFairseqTokenizer::from_sentencepiece_model_bytes(&proto).expect("parse test sp model")
+    }
+
+    fn synth_safetensors(cfg: &XlmrConfig, seed: u64, as_f16: bool, quantize_f32_via_f16: bool) -> Vec<u8> {
+        let mut st = seed;
+        let mut next_vec = |len: usize, scale: f32, bias: f32| -> Vec<f32> {
+            (0..len)
+                .map(|_| {
+                    st = st.wrapping_add(0x9E37_79B9_7F4A_7C15);
+                    let mut z = st;
+                    z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+                    z ^= z >> 31;
+                    let u = ((z >> 40) as f32) / ((1u32 << 24) as f32);
+                    let v = bias + (u * 2.0 - 1.0) * scale;
+                    if quantize_f32_via_f16 {
+                        f16_bits_to_f32(f32_to_f16_bits(v))
+                    } else {
+                        v
+                    }
+                })
+                .collect()
+        };
+
+        let h = cfg.hidden_size;
+        let inter = cfg.intermediate_size;
+        let mut specs: Vec<(String, Vec<usize>, Vec<f32>)> = vec![
+            (
+                "bert.embeddings.word_embeddings.weight".into(),
+                vec![cfg.vocab_size, h],
+                next_vec(cfg.vocab_size * h, 0.25, 0.0),
+            ),
+            (
+                "bert.embeddings.position_embeddings.weight".into(),
+                vec![cfg.max_position_embeddings, h],
+                next_vec(cfg.max_position_embeddings * h, 0.15, 0.0),
+            ),
+            (
+                "bert.embeddings.token_type_embeddings.weight".into(),
+                vec![cfg.type_vocab_size, h],
+                next_vec(cfg.type_vocab_size * h, 0.05, 0.0),
+            ),
+            (
+                "bert.embeddings.LayerNorm.weight".into(),
+                vec![h],
+                next_vec(h, 0.08, 1.0),
+            ),
+            (
+                "bert.embeddings.LayerNorm.bias".into(),
+                vec![h],
+                next_vec(h, 0.03, 0.0),
+            ),
+        ];
+        for i in 0..cfg.num_hidden_layers {
+            let lp = format!("bert.encoder.layer.{i}");
+            specs.extend([
+                (format!("{lp}.attention.self.query.weight"), vec![h, h], next_vec(h * h, 0.2, 0.0)),
+                (format!("{lp}.attention.self.query.bias"), vec![h], next_vec(h, 0.04, 0.0)),
+                (format!("{lp}.attention.self.key.weight"), vec![h, h], next_vec(h * h, 0.2, 0.0)),
+                (format!("{lp}.attention.self.key.bias"), vec![h], next_vec(h, 0.04, 0.0)),
+                (format!("{lp}.attention.self.value.weight"), vec![h, h], next_vec(h * h, 0.2, 0.0)),
+                (format!("{lp}.attention.self.value.bias"), vec![h], next_vec(h, 0.04, 0.0)),
+                (format!("{lp}.attention.output.dense.weight"), vec![h, h], next_vec(h * h, 0.2, 0.0)),
+                (format!("{lp}.attention.output.dense.bias"), vec![h], next_vec(h, 0.04, 0.0)),
+                (format!("{lp}.attention.output.LayerNorm.weight"), vec![h], next_vec(h, 0.08, 1.0)),
+                (format!("{lp}.attention.output.LayerNorm.bias"), vec![h], next_vec(h, 0.03, 0.0)),
+                (format!("{lp}.intermediate.dense.weight"), vec![inter, h], next_vec(inter * h, 0.18, 0.0)),
+                (format!("{lp}.intermediate.dense.bias"), vec![inter], next_vec(inter, 0.04, 0.0)),
+                (format!("{lp}.output.dense.weight"), vec![h, inter], next_vec(h * inter, 0.18, 0.0)),
+                (format!("{lp}.output.dense.bias"), vec![h], next_vec(h, 0.04, 0.0)),
+                (format!("{lp}.output.LayerNorm.weight"), vec![h], next_vec(h, 0.08, 1.0)),
+                (format!("{lp}.output.LayerNorm.bias"), vec![h], next_vec(h, 0.03, 0.0)),
+            ]);
+        }
+
+        let dtype_tag = if as_f16 { "F16" } else { "F32" };
+        let mut header_map = serde_json::Map::new();
+        let mut data_buf = Vec::new();
+        for (name, shape, values) in specs {
+            let start = data_buf.len();
+            if as_f16 {
+                for v in values {
+                    data_buf.extend_from_slice(&f32_to_f16_bits(v).to_le_bytes());
+                }
+            } else {
+                for v in values {
+                    data_buf.extend_from_slice(&v.to_le_bytes());
+                }
+            }
+            let end = data_buf.len();
+            header_map.insert(
+                name,
+                serde_json::json!({
+                    "dtype": dtype_tag,
+                    "shape": shape,
+                    "data_offsets": [start, end],
+                }),
+            );
+        }
+        let header_bytes =
+            serde_json::to_vec(&serde_json::Value::Object(header_map)).expect("serialize header");
+        let mut out = Vec::with_capacity(8 + header_bytes.len() + data_buf.len());
+        out.extend_from_slice(&(header_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&header_bytes);
+        out.extend_from_slice(&data_buf);
+        out
+    }
+
+    #[test]
+    fn native_f16_word_embeddings_match_f32_reference_bit_identically_and_halve_table_bytes() {
+        let cfg = XlmrConfig {
+            vocab_size: 64,
+            hidden_size: 16,
+            num_hidden_layers: 2,
+            num_attention_heads: 2,
+            intermediate_size: 32,
+            max_position_embeddings: 64,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pad_token_id: 0,
+            max_seq_len: 64,
+            position_id_scheme: PositionIdScheme::BertZeroBased,
+        };
+        let f16_bytes = synth_safetensors(&cfg, 0xDF31_4009, true, false);
+        let f32_ref_bytes = synth_safetensors(&cfg, 0xDF31_4009, false, true);
+
+        let emb_f16 = CandleXlmrEmbedder::from_verified_buffers(
+            &f16_bytes,
+            test_sp_tokenizer(),
+            cfg.clone(),
+        )
+        .expect("load native F16 word_embeddings Candle model");
+        let emb_f32 = CandleXlmrEmbedder::from_verified_buffers(
+            &f32_ref_bytes,
+            test_sp_tokenizer(),
+            cfg.clone(),
+        )
+        .expect("load F32 reference Candle model");
+
+        assert!(emb_f16.model.device.is_cpu(), "Candle must stay on Device::Cpu");
+        let f16_table = emb_f16.model.embeddings.word_embeddings.embeddings();
+        let f32_table = emb_f32.model.embeddings.word_embeddings.embeddings();
+        assert_eq!(f16_table.dtype(), DType::F16, "word_embeddings must remain native F16");
+        assert_eq!(f32_table.dtype(), DType::F32);
+        assert_eq!(
+            emb_f16.model.embeddings.position_embeddings.embeddings().dtype(),
+            DType::F32,
+            "encoder/position weights must stay F32 for Accelerate SGEMM"
+        );
+        assert_eq!(
+            f16_table.elem_count() * f16_table.dtype().size_in_bytes() * 2,
+            f32_table.elem_count() * f32_table.dtype().size_in_bytes(),
+            "native F16 word_embeddings must occupy exactly half the memory of F32"
+        );
+
+        for sample in ["sql auth guard", "ödeme zaman", "rust cache alpha beta"] {
+            let v_f16 = emb_f16.try_embed_query(sample).expect("f16 query");
+            let v_f32 = emb_f32.try_embed_query(sample).expect("f32 query");
+            let cos = cosine_similarity(&v_f16, &v_f32);
+            let max_diff = v_f16
+                .iter()
+                .zip(v_f32.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            assert!(
+                cos >= 0.99999,
+                "F16 lookup vs F32 reference cosine parity failed for `{sample}`: cos={cos}"
+            );
+            assert!(
+                max_diff < 1e-6,
+                "F16 lookup vs F32 reference diverged for `{sample}`: max_diff={max_diff}"
+            );
+        }
+
+        // Wrong vocab_size shape must still fail closed.
+        let mut bad_cfg = cfg;
+        bad_cfg.vocab_size = 32;
+        let shape_err = CandleXlmrEmbedder::from_verified_buffers(
+            &f16_bytes,
+            test_sp_tokenizer(),
+            bad_cfg,
+        )
+        .err()
+        .expect("mismatched word_embeddings shape must fail closed");
+        assert!(shape_err.contains("shape mismatch"), "got: {shape_err}");
+    }
+
+    #[test]
+    fn query_embeddings_cap_at_256_tokens_while_passages_retain_512() {
+        let cfg = XlmrConfig {
+            vocab_size: 64,
+            hidden_size: 16,
+            num_hidden_layers: 1,
+            num_attention_heads: 2,
+            intermediate_size: 32,
+            max_position_embeddings: 512,
+            type_vocab_size: 2,
+            layer_norm_eps: 1e-12,
+            pad_token_id: 0,
+            max_seq_len: 512,
+            position_id_scheme: PositionIdScheme::BertZeroBased,
+        };
+        let bytes = synth_safetensors(&cfg, 0xDF31_4256, true, false);
+        let emb = CandleXlmrEmbedder::from_verified_buffers(
+            &bytes,
+            test_sp_tokenizer(),
+            cfg.clone(),
+        )
+        .expect("load 512-pos Candle model");
+
+        let shared_prefix = "alpha ".repeat(280);
+        let text_a = format!("{shared_prefix}sql auth guard rust cache");
+        let text_b = format!("{shared_prefix}ödeme zaman beta gamma");
+
+        let tok = test_sp_tokenizer();
+        let uncapped_seq_a = tok.encode_e5_query(&text_a, 512);
+        assert!(
+            uncapped_seq_a.input_ids.len() > E5_QUERY_MAX_SEQ_LEN,
+            "test input must exceed 256 tokens (got {})",
+            uncapped_seq_a.input_ids.len()
+        );
+
+        // Queries are capped at E5_QUERY_MAX_SEQ_LEN (256), so differences past token 256 are truncated.
+        let qa = emb.try_embed_query(&text_a).expect("query a");
+        let qb = emb.try_embed_query(&text_b).expect("query b");
+        let expected_q256 = emb
+            .embed_encoded(&tok.encode_e5_query(&text_a, E5_QUERY_MAX_SEQ_LEN))
+            .expect("explicit 256-token query");
+        let q_diff = qa
+            .iter()
+            .zip(qb.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        let q_expected_diff = qa
+            .iter()
+            .zip(expected_q256.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            q_diff < 1e-6 && cosine_similarity(&qa, &qb) >= 0.99999,
+            "queries diverging past token 256 must produce identical embeddings (diff={q_diff})"
+        );
+        assert!(
+            q_expected_diff < 1e-6,
+            "try_embed_query must match explicit 256-token encode (diff={q_expected_diff})"
+        );
+
+        // Passages retain full 512-token capacity, so differences past token 256 remain visible.
+        let pa = emb.try_embed_passage("", &text_a).expect("passage a");
+        let pb = emb.try_embed_passage("", &text_b).expect("passage b");
+        let p_diff = pa
+            .iter()
+            .zip(pb.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            p_diff > 1e-4,
+            "passages must retain full 512-token window so tail tokens differentiate embeddings (diff={p_diff})"
+        );
+
+        // Configs with max_seq_len < 256 continue to enforce the smaller config cap.
+        let mut small_cfg = cfg;
+        small_cfg.max_seq_len = 64;
+        let emb_small = CandleXlmrEmbedder::from_verified_buffers(
+            &bytes,
+            test_sp_tokenizer(),
+            small_cfg,
+        )
+        .expect("load 64-cap Candle model");
+        let q_small = emb_small.try_embed_query(&text_a).expect("query 64-cap");
+        let expected_q64 = emb_small
+            .embed_encoded(&tok.encode_e5_query(&text_a, 64))
+            .expect("explicit 64-token query");
+        let small_diff = q_small
+            .iter()
+            .zip(expected_q64.iter())
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        assert!(
+            small_diff < 1e-6,
+            "config.max_seq_len < 256 must remain respected (diff={small_diff})"
+        );
     }
 }

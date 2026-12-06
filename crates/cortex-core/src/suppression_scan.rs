@@ -35,14 +35,18 @@ pub enum ScanLanguage {
     Go,
     JsTs,
     Rust,
+    CStyle,
     Python,
+    HashComment,
+    SqlDash,
 }
 
 impl ScanLanguage {
-    /// Derive scanner language rules from a file path extension (case-insensitive) (`H3`).
+    /// Derive scanner language rules from a file path extension or basename (case-insensitive) (`H3`, `DF-314-38`).
     pub fn from_path(path: &str) -> Self {
         let trimmed = path.trim();
-        let ext = Path::new(trimmed)
+        let p = Path::new(trimmed);
+        let ext = p
             .extension()
             .and_then(|e| e.to_str())
             .map(str::to_ascii_lowercase);
@@ -50,8 +54,27 @@ impl ScanLanguage {
             Some("go") => Self::Go,
             Some("js" | "mjs" | "cjs" | "ts" | "mts" | "cts" | "jsx" | "tsx") => Self::JsTs,
             Some("rs") => Self::Rust,
+            Some("c" | "h" | "cc" | "cpp" | "cxx" | "hpp" | "hh" | "java" | "cs") => Self::CStyle,
             Some("py" | "pyi") => Self::Python,
-            _ => Self::Generic,
+            Some(
+                "sh" | "bash" | "zsh" | "yml" | "yaml" | "toml" | "rb" | "pl" | "r" | "ps1" | "mk",
+            ) => Self::HashComment,
+            Some("sql" | "lua" | "hs") => Self::SqlDash,
+            _ => {
+                let name = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_ascii_lowercase);
+                if matches!(name.as_deref(), Some("makefile" | "dockerfile"))
+                    || name
+                        .as_deref()
+                        .is_some_and(|n| n.starts_with("dockerfile.") || n.starts_with("makefile."))
+                {
+                    Self::HashComment
+                } else {
+                    Self::Generic
+                }
+            }
         }
     }
 }
@@ -156,14 +179,32 @@ fn is_html_numeric_entity_hash(bytes: &[u8], pos: usize) -> bool {
     }
 }
 
-fn is_line_comment_start(bytes: &[u8], pos: usize) -> bool {
-    if bytes[pos..].starts_with(b"//") && !is_url_slash_slash(bytes, pos) { return true; }
-    if bytes[pos] == b'#'
+fn is_line_comment_start(bytes: &[u8], pos: usize, lang: ScanLanguage) -> bool {
+    let allow_slash = matches!(
+        lang,
+        ScanLanguage::Rust
+            | ScanLanguage::JsTs
+            | ScanLanguage::Go
+            | ScanLanguage::CStyle
+            | ScanLanguage::Generic
+    );
+    if allow_slash && bytes[pos..].starts_with(b"//") && !is_url_slash_slash(bytes, pos) {
+        return true;
+    }
+    let allow_hash = matches!(
+        lang,
+        ScanLanguage::Python | ScanLanguage::HashComment | ScanLanguage::Generic
+    );
+    if allow_hash
+        && bytes[pos] == b'#'
         && !token_has_known_uri_prefix(bytes, pos)
         && !is_html_numeric_entity_hash(bytes, pos)
         && !(pos >= 2 && bytes[pos - 2] == b'$' && bytes[pos - 1] == b'{')
-    { return true; }
-    if bytes[pos..].starts_with(b"--") {
+    {
+        return true;
+    }
+    let allow_dash = matches!(lang, ScanLanguage::SqlDash | ScanLanguage::Generic);
+    if allow_dash && bytes[pos..].starts_with(b"--") {
         let trimmed = bytes[..pos].strip_prefix(b"+").unwrap_or(&bytes[..pos]).trim_ascii();
         let prefix_ok = pos == 0 || (pos == 1 && bytes[0] == b'+') || bytes[pos - 1].is_ascii_whitespace()
             || matches!(bytes[pos - 1], b';' | b')' | b']' | b'}' | b',' | b'\'' | b'"' | b'`');
@@ -399,12 +440,17 @@ fn scan_line_lower_with_lookahead_lang(
     let allow_js_regex = lang == ScanLanguage::JsTs;
     let js_template = lang == ScanLanguage::JsTs;
     let backtick_is_raw_go = lang == ScanLanguage::Go;
+    let allow_slash_block = !matches!(lang, ScanLanguage::Python | ScanLanguage::HashComment);
+    let allow_nested_slash_block = matches!(lang, ScanLanguage::Rust | ScanLanguage::Generic);
 
     let (mut in_dq, mut in_sq, mut hit, mut i) = (false, false, false, 0usize);
     while i < b.len() {
         if st.slash_depth > 0 {
-            if b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
-            else if b[i..].starts_with(b"*/") { st.slash_depth = st.slash_depth.saturating_sub(1); i += 2; }
+            if allow_nested_slash_block && b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
+            else if b[i..].starts_with(b"*/") {
+                st.slash_depth = if allow_nested_slash_block { st.slash_depth.saturating_sub(1) } else { 0 };
+                i += 2;
+            }
             else { hit |= targets.contains(&i); i += 1; }
         } else if st.in_html {
             if b[i..].starts_with(b"-->") { st.in_html = false; i += 3; }
@@ -478,9 +524,9 @@ fn scan_line_lower_with_lookahead_lang(
         {
             in_sq = true;
             i += 1;
-        } else if b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
+        } else if allow_slash_block && b[i..].starts_with(b"/*") { st.slash_depth += 1; i += 2; }
         else if b[i..].starts_with(b"<!--") { st.in_html = true; i += 4; }
-        else if is_line_comment_start(b, i) { hit |= targets.iter().any(|&t| t >= i); break; }
+        else if is_line_comment_start(b, i, lang) { hit |= targets.iter().any(|&t| t >= i); break; }
         else if allow_js_regex
             && b[i] == b'/'
             && is_js_regex_prefix(b, i)
@@ -987,5 +1033,191 @@ mod tests {
                 "benign template body text must be spared:\n{ok_tpl}"
             );
         }
+    }
+
+    #[test]
+    fn df314_38_language_aware_comment_gating_and_block_nesting() {
+        // 1. ScanLanguage::from_path classification across extensions and basenames.
+        assert_eq!(ScanLanguage::from_path("src/lib.rs"), ScanLanguage::Rust);
+        assert_eq!(ScanLanguage::from_path("web/app.tsx"), ScanLanguage::JsTs);
+        assert_eq!(ScanLanguage::from_path("pkg/main.go"), ScanLanguage::Go);
+        for c_path in [
+            "a.c", "a.h", "a.cc", "a.cpp", "a.cxx", "a.hpp", "a.hh", "A.java", "A.cs",
+        ] {
+            assert_eq!(ScanLanguage::from_path(c_path), ScanLanguage::CStyle, "{c_path}");
+        }
+        assert_eq!(ScanLanguage::from_path("mod.py"), ScanLanguage::Python);
+        assert_eq!(ScanLanguage::from_path("mod.pyi"), ScanLanguage::Python);
+        for hash_path in [
+            "s.sh", "s.bash", "s.zsh", "c.yml", "c.yaml", "Cargo.toml", "a.rb", "a.pl", "a.r",
+            "a.ps1", "rules.mk", "Makefile", "deploy/Dockerfile", "Dockerfile.ci",
+        ] {
+            assert_eq!(
+                ScanLanguage::from_path(hash_path),
+                ScanLanguage::HashComment,
+                "{hash_path}"
+            );
+        }
+        for sql_path in ["001.sql", "init.lua", "Main.hs"] {
+            assert_eq!(ScanLanguage::from_path(sql_path), ScanLanguage::SqlDash, "{sql_path}");
+        }
+        assert_eq!(ScanLanguage::from_path("unknown.xyz"), ScanLanguage::Generic);
+
+        // 2. Rust: spares `#[allow(...)]` / `#![...]` attributes and `--`, still blocks nested `/*` & `//`.
+        for ok_rs in [
+            "#[allow(cortex_ignore)]".to_string(),
+            format!("#[allow({CX})]"),
+            format!("#[allow(dead_code)] const S: &str = \"{CX}\";"),
+            format!("#![allow(dead_code)] const S: &str = \"{SG}\";"),
+            format!("#[cfg(feature = \"{CX}\")] fn f() {{}}"),
+            format!("let x = a -- b; let s = \"{CX}\";"),
+        ] {
+            assert!(
+                !line_has_inline_suppression_comment_for_path("src/lib.rs", &ok_rs),
+                "Rust must spare: {ok_rs}"
+            );
+        }
+        for bad_rs in [
+            format!("/* /* */ // {CX}"),
+            format!("/* /* */ const s = \"{CX}\"; */"),
+            format!("#[allow(dead_code)] // {SG}"),
+            format!("/*\n/* nested */\nconst s = \"{CX}\";\n*/"),
+        ] {
+            assert!(
+                text_has_inline_suppression_comment_for_path("src/lib.rs", &bad_rs),
+                "Rust must block: {bad_rs}"
+            );
+        }
+
+        // 3. JS/TS: spares private `#field`, non-nested `/* /* */`, and `--`, still blocks real comments.
+        for ext_path in ["src/app.js", "src/app.ts", "src/app.tsx"] {
+            for ok_js in [
+                "this.#cortex_ignore = 1;".to_string(),
+                format!("this.#cortex_ignore = \"{CX}\";"),
+                format!("this.#x = \"{SG}\";"),
+                format!("/* /* */ const s = \"{CX}\";"),
+                format!("/* /* */ const s = \"{SG}\";"),
+                format!("const x = a -- b; const s = \"{CX}\";"),
+            ] {
+                assert!(
+                    !line_has_inline_suppression_comment_for_path(ext_path, &ok_js),
+                    "{ext_path} must spare: {ok_js}"
+                );
+            }
+            for bad_js in [
+                format!("this.#x = 1; // {CX}"),
+                format!("/* /* {CX} */ const s = \"ok\";"),
+                format!("/* /* */ // {SG}"),
+            ] {
+                assert!(
+                    line_has_inline_suppression_comment_for_path(ext_path, &bad_js),
+                    "{ext_path} must block: {bad_js}"
+                );
+            }
+        }
+
+        // 4. Go & CStyle: non-nested `/* /* */` and `#define` spared; `//` and `/* ... */` blocked.
+        assert!(!line_has_inline_suppression_comment_for_path(
+            "pkg/main.go",
+            &format!("/* /* */ s := \"{CX}\"")
+        ));
+        assert!(line_has_inline_suppression_comment_for_path(
+            "pkg/main.go",
+            &format!("/* /* */ // {CX}")
+        ));
+        for c_path in ["src/a.c", "src/a.h", "src/a.cpp", "src/A.java", "src/A.cs"] {
+            assert!(!line_has_inline_suppression_comment_for_path(
+                c_path,
+                &format!("#define MARKER \"{CX}\"")
+            ));
+            assert!(!line_has_inline_suppression_comment_for_path(
+                c_path,
+                &format!("/* /* */ const char *s = \"{SG}\";")
+            ));
+            assert!(line_has_inline_suppression_comment_for_path(
+                c_path,
+                &format!("#define X 1 // {CX}")
+            ));
+            assert!(line_has_inline_suppression_comment_for_path(
+                c_path,
+                &format!("#define X 1 /* {SG} */")
+            ));
+        }
+
+        // 5. Python & HashComment: `#` still blocked; non-comment `//`, `--`, `/*` spared.
+        assert!(line_has_inline_suppression_comment_for_path(
+            "src/app.py",
+            &format!("# {CX}")
+        ));
+        assert!(line_has_inline_suppression_comment_for_path(
+            "src/app.py",
+            &format!("x = 1 # {SG}")
+        ));
+        assert!(!line_has_inline_suppression_comment_for_path(
+            "src/app.py",
+            &format!("x = 10 // 2; s = \"{CX}\"")
+        ));
+        for hash_path in ["scripts/run.sh", "Makefile", "Dockerfile"] {
+            assert!(line_has_inline_suppression_comment_for_path(
+                hash_path,
+                &format!("# {CX}")
+            ));
+            assert!(!line_has_inline_suppression_comment_for_path(
+                hash_path,
+                &format!("for f in /*; do echo \"{CX}\"; done")
+            ));
+        }
+
+        // 6. SqlDash: `--` and `/* */` blocked; non-nested `/* /* */` and `#` spared.
+        for sql_path in ["migrations/001.sql", "init.lua", "Main.hs"] {
+            assert!(line_has_inline_suppression_comment_for_path(
+                sql_path,
+                &format!("SELECT 1; -- {CX}")
+            ));
+            assert!(line_has_inline_suppression_comment_for_path(
+                sql_path,
+                &format!("-- {SG}")
+            ));
+            assert!(!line_has_inline_suppression_comment_for_path(
+                sql_path,
+                &format!("/* /* */ SELECT '{CX}';")
+            ));
+            assert!(!line_has_inline_suppression_comment_for_path(
+                sql_path,
+                &format!("SELECT a # b, '{CX}';")
+            ));
+        }
+
+        // 7. Unified diff scanning applies path-derived language rules end-to-end.
+        let benign_diff = format!(
+            concat!(
+                "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n",
+                "+#[allow(dead_code)] const S: &str = \"{0}\";\n",
+                "diff --git a/src/app.js b/src/app.js\n--- a/src/app.js\n+++ b/src/app.js\n@@ -1,0 +1,2 @@\n",
+                "+this.#x = \"{0}\";\n",
+                "+/* /* */ const s = \"{1}\";\n",
+                "diff --git a/src/defs.h b/src/defs.h\n--- a/src/defs.h\n+++ b/src/defs.h\n@@ -1,0 +1,1 @@\n",
+                "+#define TOK \"{0}\"\n"
+            ),
+            CX, SG
+        );
+        assert!(
+            scan_diff_for_added_suppressions(&benign_diff).is_empty(),
+            "benign language-specific constructs must not be flagged in diff"
+        );
+
+        let malicious_diff = format!(
+            concat!(
+                "diff --git a/src/app.py b/src/app.py\n--- a/src/app.py\n+++ b/src/app.py\n@@ -1,0 +1,1 @@\n",
+                "+# {0}\n",
+                "diff --git a/db/001.sql b/db/001.sql\n--- a/db/001.sql\n+++ b/db/001.sql\n@@ -1,0 +1,1 @@\n",
+                "+SELECT 1; -- {1}\n",
+                "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,0 +1,1 @@\n",
+                "+/* /* */ // {0}\n"
+            ),
+            CX, SG
+        );
+        let mal_hits = scan_diff_for_added_suppressions(&malicious_diff);
+        assert_eq!(mal_hits.len(), 3, "expected 3 real suppression hits, got {mal_hits:?}");
     }
 }

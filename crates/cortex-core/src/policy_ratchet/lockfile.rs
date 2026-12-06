@@ -1,5 +1,5 @@
-//! Cryptographic `policy.lock.json` computation, verification (`schema_version` `"1.1"` / `"1.2"`),
-//! raw-JSON anti-smuggling, and `< 0.2 ms` fast path-policy loader (`ADR-0003`, `ADR-0011`).
+//! Cryptographic `policy.lock.json` computation, verification (`schema_version` `"1.1"` / `"1.2"` / `"1.3"`),
+//! raw-JSON anti-smuggling, and `< 0.2 ms` fast path-policy loader (`ADR-0003`, `ADR-0011`, `ADR-0020`, `ADR-0021`).
 
 #![forbid(unsafe_code)]
 
@@ -21,7 +21,8 @@ use std::path::{Path, PathBuf};
 pub const POLICY_LOCK_FILENAME: &str = "policy.lock.json";
 pub const POLICY_LOCK_LEGACY_SCHEMA_VERSION: &str = "1.0";
 pub const POLICY_LOCK_V1_1_SCHEMA_VERSION: &str = "1.1";
-pub const POLICY_LOCK_SCHEMA_VERSION: &str = "1.2";
+pub const POLICY_LOCK_V1_2_SCHEMA_VERSION: &str = "1.2";
+pub const POLICY_LOCK_SCHEMA_VERSION: &str = "1.3";
 pub const MAX_POLICY_LOCK_BYTES: usize = 256 * 1024;
 
 const V1_2_SMUGGLE_KEYS: &[&str] = &[
@@ -31,6 +32,21 @@ const V1_2_SMUGGLE_KEYS: &[&str] = &[
     "ci_block_custom_tier2a",
     "parent_controls_floor",
 ];
+
+const V1_3_SMUGGLE_KEYS: &[&str] = &[
+    "external_host_policy",
+    "git_local_write_policy",
+];
+
+#[inline]
+fn is_false_bool(b: &bool) -> bool {
+    !*b
+}
+
+#[inline]
+fn is_empty_str_set(set: &&BTreeSet<String>) -> bool {
+    set.is_empty()
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PolicyLockfile {
@@ -99,8 +115,64 @@ struct CanonicalLockPayloadV1_1<'a> {
     packs_blake3: &'a BTreeMap<String, String>,
 }
 
+/// Frozen canonical 13-key representation of `PolicyControls` for `schema_version = "1.2"`
+/// preserving 100% byte-identical BLAKE3 digests across N-1 upgrades (`ADR-0020`, `ADR-0021`).
+#[derive(Serialize)]
+struct CanonicalPolicyControlsV1_2<'a> {
+    max_fanout_files: usize,
+    min_ast_nodes: usize,
+    min_normalized_tokens: usize,
+    quorum_two_way_door: usize,
+    quorum_one_way_door: usize,
+    allow_inline_suppressions: bool,
+    egress_mode: &'a str,
+    rule_severities: &'a BTreeMap<String, String>,
+    required_axiom_ids: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "is_empty_str_set")]
+    protected_paths_tier1: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "is_empty_str_set")]
+    protected_paths_tier2a: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "is_empty_str_set")]
+    relaxed_default_tier2a_paths: &'a BTreeSet<String>,
+    #[serde(skip_serializing_if = "is_false_bool")]
+    ci_block_custom_tier2a: bool,
+}
+
+impl<'a> From<&'a PolicyControls> for CanonicalPolicyControlsV1_2<'a> {
+    fn from(c: &'a PolicyControls) -> Self {
+        Self {
+            max_fanout_files: c.max_fanout_files,
+            min_ast_nodes: c.min_ast_nodes,
+            min_normalized_tokens: c.min_normalized_tokens,
+            quorum_two_way_door: c.quorum_two_way_door,
+            quorum_one_way_door: c.quorum_one_way_door,
+            allow_inline_suppressions: c.allow_inline_suppressions,
+            egress_mode: &c.egress_mode,
+            rule_severities: &c.rule_severities,
+            required_axiom_ids: &c.required_axiom_ids,
+            protected_paths_tier1: &c.protected_paths_tier1,
+            protected_paths_tier2a: &c.protected_paths_tier2a,
+            relaxed_default_tier2a_paths: &c.relaxed_default_tier2a_paths,
+            ci_block_custom_tier2a: c.ci_block_custom_tier2a,
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct CanonicalLockPayloadV1_2<'a> {
+    schema_version: &'a str,
+    effective_controls: CanonicalPolicyControlsV1_2<'a>,
+    hierarchy: &'a [String],
+    constitution_blake3: &'a Option<String>,
+    rules_blake3: &'a BTreeMap<String, String>,
+    maintainers_blake3: &'a Option<String>,
+    packs_blake3: &'a BTreeMap<String, String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    parent_controls_floor: Option<CanonicalPolicyControlsV1_2<'a>>,
+}
+
+#[derive(Serialize)]
+struct CanonicalLockPayloadV1_3<'a> {
     schema_version: &'a str,
     effective_controls: &'a PolicyControls,
     hierarchy: &'a [String],
@@ -113,7 +185,8 @@ struct CanonicalLockPayloadV1_2<'a> {
 }
 
 /// Verified pre-upgrade `policy.lock.json` state returned by [`verify_policy_lock_for_upgrade`] (`H10`).
-/// Keeps its 2-variant enum shape (`CurrentV1_1` holds verified `1.1` or `1.2` lockfiles; use [`Self::is_v1_2`]).
+/// Keeps its 2-variant enum shape (`CurrentV1_1` holds verified `1.1`, `1.2`, or `1.3` lockfiles;
+/// use [`Self::is_v1_2`] and [`Self::is_v1_3`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpgradePolicyLockState {
     LegacyV1(PolicyLockfile),
@@ -138,6 +211,17 @@ impl UpgradePolicyLockState {
     }
 
     pub fn is_v1_2(&self) -> bool {
+        matches!(
+            self,
+            Self::CurrentV1_1(lock)
+                if matches!(
+                    lock.schema_version.trim(),
+                    POLICY_LOCK_V1_2_SCHEMA_VERSION | POLICY_LOCK_SCHEMA_VERSION
+                )
+        )
+    }
+
+    pub fn is_v1_3(&self) -> bool {
         matches!(
             self,
             Self::CurrentV1_1(lock) if lock.schema_version.trim() == POLICY_LOCK_SCHEMA_VERSION
@@ -190,6 +274,33 @@ pub(super) fn compute_canonical_lock_blake3_v1_2(
 ) -> String {
     let bytes = serde_json::to_vec(&CanonicalLockPayloadV1_2 {
         schema_version,
+        effective_controls: CanonicalPolicyControlsV1_2::from(controls),
+        hierarchy,
+        constitution_blake3,
+        rules_blake3,
+        maintainers_blake3,
+        packs_blake3,
+        parent_controls_floor: parent_controls_floor
+            .as_ref()
+            .map(CanonicalPolicyControlsV1_2::from),
+    })
+    .unwrap_or_default();
+    blake3::hash(&bytes).to_hex().to_string()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn compute_canonical_lock_blake3_v1_3(
+    schema_version: &str,
+    controls: &PolicyControls,
+    hierarchy: &[String],
+    constitution_blake3: &Option<String>,
+    rules_blake3: &BTreeMap<String, String>,
+    maintainers_blake3: &Option<String>,
+    packs_blake3: &BTreeMap<String, String>,
+    parent_controls_floor: &Option<PolicyControls>,
+) -> String {
+    let bytes = serde_json::to_vec(&CanonicalLockPayloadV1_3 {
+        schema_version,
         effective_controls: controls,
         hierarchy,
         constitution_blake3,
@@ -202,25 +313,43 @@ pub(super) fn compute_canonical_lock_blake3_v1_2(
     blake3::hash(&bytes).to_hex().to_string()
 }
 
-fn reject_v12_keys_in_legacy_json(raw_val: &serde_json::Value, schema_version: &str) -> Result<(), String> {
+fn reject_smuggled_keys_in_json(
+    raw_val: &serde_json::Value,
+    schema_version: &str,
+    forbidden_keys: &[&str],
+    label: &str,
+) -> Result<(), String> {
     let Some(root) = raw_val.as_object() else {
         return Err("POLICY_TAMPER_DETECTED: policy.lock.json root must be a JSON object".to_string());
     };
-    for &key in V1_2_SMUGGLE_KEYS {
+    for &key in forbidden_keys {
         if root.contains_key(key) {
             return Err(format!(
-                "POLICY_TAMPER_DETECTED: v1.2 key `{key}` is forbidden in policy.lock.json schema_version `{schema_version}`"
+                "POLICY_TAMPER_DETECTED: {label} key `{key}` is forbidden in policy.lock.json schema_version `{schema_version}`"
             ));
         }
     }
-    if let Some(ctrl_obj) = root.get("effective_controls").and_then(serde_json::Value::as_object) {
-        for &key in V1_2_SMUGGLE_KEYS {
-            if ctrl_obj.contains_key(key) {
-                return Err(format!(
-                    "POLICY_TAMPER_DETECTED: v1.2 control `{key}` is forbidden in policy.lock.json schema_version `{schema_version}`"
-                ));
+    for (section, obj_label) in [
+        ("effective_controls", "control"),
+        ("parent_controls_floor", "parent_controls_floor control"),
+    ] {
+        if let Some(obj) = root.get(section).and_then(serde_json::Value::as_object) {
+            for &key in forbidden_keys {
+                if obj.contains_key(key) {
+                    return Err(format!(
+                        "POLICY_TAMPER_DETECTED: {label} {obj_label} `{key}` is forbidden in policy.lock.json schema_version `{schema_version}`"
+                    ));
+                }
             }
         }
+    }
+    Ok(())
+}
+
+fn reject_legacy_smuggled_keys(raw_val: &serde_json::Value, schema_version: &str) -> Result<(), String> {
+    reject_smuggled_keys_in_json(raw_val, schema_version, V1_3_SMUGGLE_KEYS, "v1.3")?;
+    if schema_version != POLICY_LOCK_V1_2_SCHEMA_VERSION {
+        reject_smuggled_keys_in_json(raw_val, schema_version, V1_2_SMUGGLE_KEYS, "v1.2")?;
     }
     Ok(())
 }
@@ -235,8 +364,8 @@ fn read_lock_str_nofollow_opt(ws_root: &Path) -> Result<Option<String>, String> 
     }
 }
 
-/// Compute a deterministic `PolicyLockfile` (`policy.lock.json`, `schema_version = "1.2"`) with an
-/// optional persisted `parent_controls_floor`. Validates all path controls fail-closed (`ADR-0011`).
+/// Compute a deterministic `PolicyLockfile` (`policy.lock.json`, `schema_version = "1.3"`) with an
+/// optional persisted `parent_controls_floor`. Validates all path controls fail-closed (`ADR-0011`, `ADR-0020`, `ADR-0021`).
 pub fn compute_policy_lock_with_parent_floor(
     workspace_root: &Path,
     controls: &PolicyControls,
@@ -254,7 +383,7 @@ pub fn compute_policy_lock_with_parent_floor(
     verify_no_symlink_chain(workspace_root)?;
     let digests = snapshot_workspace_policy_digests(workspace_root)?;
     let floor_owned = parent_controls_floor.cloned();
-    let lock_blake3 = compute_canonical_lock_blake3_v1_2(
+    let lock_blake3 = compute_canonical_lock_blake3_v1_3(
         POLICY_LOCK_SCHEMA_VERSION,
         controls,
         hierarchy,
@@ -277,7 +406,7 @@ pub fn compute_policy_lock_with_parent_floor(
     })
 }
 
-/// Compute a deterministic `PolicyLockfile` (`policy.lock.json`, `schema_version = "1.2"`).
+/// Compute a deterministic `PolicyLockfile` (`policy.lock.json`, `schema_version = "1.3"`).
 pub fn compute_policy_lock(
     workspace_root: &Path,
     controls: &PolicyControls,
@@ -303,9 +432,9 @@ pub fn write_policy_lock_nofollow(
     Ok(final_path)
 }
 
-/// Parse and cryptographically verify a serialized `policy.lock.json` string (`"1.1"` or `"1.2"`)
-/// without consulting the workspace filesystem. Strictly rejects `"1.0"` (`ADR-0003 §3`) and
-/// rejects any smuggled v1.2 key inside `"1.1"` (`ADR-0011` §1).
+/// Parse and cryptographically verify a serialized `policy.lock.json` string (`"1.1"`, `"1.2"`, or `"1.3"`)
+/// without consulting the workspace filesystem. Strictly rejects `"1.0"` (`ADR-0003` §3) and
+/// rejects any smuggled v1.2/v1.3 keys inside legacy schema versions (`ADR-0011` §1, `ADR-0020` §3, `ADR-0021` §3).
 pub fn verify_policy_lock_str_canonical(raw: &str) -> Result<PolicyLockfile, String> {
     if raw.len() > MAX_POLICY_LOCK_BYTES {
         return Err(format!(
@@ -319,18 +448,20 @@ pub fn verify_policy_lock_str_canonical(raw: &str) -> Result<PolicyLockfile, Str
     let ver = parsed.schema_version.trim();
     if ver == POLICY_LOCK_LEGACY_SCHEMA_VERSION {
         return Err(format!(
-            "POLICY_TAMPER_DETECTED: policy.lock.json uses legacy schema_version `{}` (expected `{}` or `{}` sealing maintainers_blake3 + packs_blake3); run `cortex upgrade` or `cortex init --write-policy-lock` to upgrade",
+            "POLICY_TAMPER_DETECTED: policy.lock.json uses legacy schema_version `{}` (expected `{}`, `{}`, or `{}` sealing maintainers_blake3 + packs_blake3); run `cortex upgrade` or `cortex init --write-policy-lock` to upgrade",
             POLICY_LOCK_LEGACY_SCHEMA_VERSION,
             POLICY_LOCK_V1_1_SCHEMA_VERSION,
+            POLICY_LOCK_V1_2_SCHEMA_VERSION,
             POLICY_LOCK_SCHEMA_VERSION
         ));
     }
     let expected = match ver {
         POLICY_LOCK_V1_1_SCHEMA_VERSION => {
-            reject_v12_keys_in_legacy_json(&raw_val, POLICY_LOCK_V1_1_SCHEMA_VERSION)?;
+            reject_legacy_smuggled_keys(&raw_val, POLICY_LOCK_V1_1_SCHEMA_VERSION)?;
             compute_canonical_lock_blake3_v1_1(&parsed)
         }
-        POLICY_LOCK_SCHEMA_VERSION => {
+        POLICY_LOCK_V1_2_SCHEMA_VERSION => {
+            reject_legacy_smuggled_keys(&raw_val, POLICY_LOCK_V1_2_SCHEMA_VERSION)?;
             if let Err(errs) = validate_policy_controls_paths(&parsed.effective_controls) {
                 return Err(format!("POLICY_TAMPER_DETECTED: {}", errs.join("; ")));
             }
@@ -353,10 +484,36 @@ pub fn verify_policy_lock_str_canonical(raw: &str) -> Result<PolicyLockfile, Str
                 &parsed.parent_controls_floor,
             )
         }
+        POLICY_LOCK_SCHEMA_VERSION => {
+            if let Err(errs) = validate_policy_controls_paths(&parsed.effective_controls) {
+                return Err(format!("POLICY_TAMPER_DETECTED: {}", errs.join("; ")));
+            }
+            if let Some(ref floor) = parsed.parent_controls_floor
+                && let Err(errs) = validate_policy_controls_paths(floor)
+            {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: invalid parent_controls_floor: {}",
+                    errs.join("; ")
+                ));
+            }
+            compute_canonical_lock_blake3_v1_3(
+                &parsed.schema_version,
+                &parsed.effective_controls,
+                &parsed.hierarchy,
+                &parsed.constitution_blake3,
+                &parsed.rules_blake3,
+                &parsed.maintainers_blake3,
+                &parsed.packs_blake3,
+                &parsed.parent_controls_floor,
+            )
+        }
         _ => {
             return Err(format!(
-                "POLICY_TAMPER_DETECTED: unsupported policy.lock.json schema_version `{}` (expected `{}` or `{}`)",
-                parsed.schema_version, POLICY_LOCK_V1_1_SCHEMA_VERSION, POLICY_LOCK_SCHEMA_VERSION
+                "POLICY_TAMPER_DETECTED: unsupported policy.lock.json schema_version `{}` (expected `{}`, `{}`, or `{}`)",
+                parsed.schema_version,
+                POLICY_LOCK_V1_1_SCHEMA_VERSION,
+                POLICY_LOCK_V1_2_SCHEMA_VERSION,
+                POLICY_LOCK_SCHEMA_VERSION
             ));
         }
     };
@@ -417,7 +574,12 @@ pub fn verify_policy_lock_for_upgrade(
     let parsed: PolicyLockfile = serde_json::from_value(raw_val.clone())
         .map_err(|e| format!("POLICY_TAMPER_DETECTED: malformed policy.lock.json: {e}"))?;
     let ver = parsed.schema_version.trim();
-    if ver == POLICY_LOCK_V1_1_SCHEMA_VERSION || ver == POLICY_LOCK_SCHEMA_VERSION {
+    if matches!(
+        ver,
+        POLICY_LOCK_V1_1_SCHEMA_VERSION
+            | POLICY_LOCK_V1_2_SCHEMA_VERSION
+            | POLICY_LOCK_SCHEMA_VERSION
+    ) {
         let verified = verify_policy_lock_nofollow(workspace_root)?.ok_or_else(|| {
             "POLICY_TAMPER_DETECTED: policy.lock.json disappeared during verification".to_string()
         })?;
@@ -429,7 +591,7 @@ pub fn verify_policy_lock_for_upgrade(
             parsed.schema_version
         ));
     }
-    reject_v12_keys_in_legacy_json(&raw_val, POLICY_LOCK_LEGACY_SCHEMA_VERSION)?;
+    reject_legacy_smuggled_keys(&raw_val, POLICY_LOCK_LEGACY_SCHEMA_VERSION)?;
     let expected = compute_canonical_lock_blake3_v1(
         &parsed.schema_version,
         &parsed.effective_controls,

@@ -382,26 +382,36 @@ impl AdminReadStore {
             let node_rows = stmt
                 .query_map(params![ns_opt, id_opt, cap_i64], |r| {
                     let sensitivity: String = r.get(7)?;
-                    let raw_body: String = r.get(4)?;
-                    let body = if redact_local_only_body && sensitivity == "local_only" {
+                    let redact = redact_local_only_body && sensitivity == "local_only";
+                    let title_or_relation: String = if redact {
                         REDACTED_LOCAL_ONLY_BODY.to_string()
                     } else {
-                        raw_body
+                        r.get(3)?
+                    };
+                    let body_or_weight: String = if redact {
+                        REDACTED_LOCAL_ONLY_BODY.to_string()
+                    } else {
+                        r.get(4)?
+                    };
+                    let change_reason: String = if redact {
+                        REDACTED_LOCAL_ONLY_BODY.to_string()
+                    } else {
+                        r.get(11)?
                     };
                     Ok(AdminEntityRevisionItem {
                         entity_kind: "node".to_string(),
                         entity_id: r.get(1)?,
                         namespace: r.get(0)?,
                         rev_seq: r.get(2)?,
-                        title_or_relation: r.get(3)?,
-                        body_or_weight: body,
+                        title_or_relation,
+                        body_or_weight,
                         epistemic_status: Some(r.get(5)?),
                         stage_status: r.get(6)?,
                         sensitivity: Some(sensitivity),
                         valid_from: r.get(8)?,
                         valid_until: r.get(9)?,
                         wal_seq: r.get(10)?,
-                        change_reason: r.get(11)?,
+                        change_reason,
                         archived_at: r.get(12)?,
                     })
                 })?

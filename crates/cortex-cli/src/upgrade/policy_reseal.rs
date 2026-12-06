@@ -1,5 +1,5 @@
-//! Step 4b `policy.lock.json` schema upgrade (`v1.0`/`v1.1` -> `v1.2`) and monotonic
-//! post-apply re-seal helper (`H10`, `ADR-0003`, `ADR-0011`, `ADR-0018`).
+//! Step 4b `policy.lock.json` schema upgrade (`v1.0`/`v1.1`/`v1.2` -> `v1.3`) and monotonic
+//! post-apply re-seal helper (`H10`, `ADR-0003`, `ADR-0011`, `ADR-0018`, `ADR-0020`, `ADR-0021`).
 
 #![forbid(unsafe_code)]
 
@@ -54,18 +54,22 @@ pub(super) fn apply_policy_lock_reseal_step4b(
         }
     }
 
-    let preserved_controls = cortex_core::merge_policy_ratchet(
-        &existing_lock.effective_controls,
-        &existing_lock.effective_controls,
-    )
-    .map_err(|v| {
+    let mut effective = existing_lock.effective_controls.clone();
+    let mut parent_floor = existing_lock.parent_controls_floor.clone();
+    if existing_lock.schema_version.trim() != cortex_core::POLICY_LOCK_SCHEMA_VERSION {
+        effective.materialize_v1_3_defaults();
+        if let Some(ref mut floor) = parent_floor {
+            floor.materialize_v1_3_defaults();
+        }
+    }
+    let preserved_controls = cortex_core::merge_policy_ratchet(&effective, &effective).map_err(|v| {
         UpgradeError::PolicyTamper(format!("POLICY_RATCHET_VIOLATION: {}", v.join("; ")))
     })?;
     let resealed_lock = cortex_core::compute_policy_lock_with_parent_floor(
         workspace,
         &preserved_controls,
         &existing_lock.hierarchy,
-        existing_lock.parent_controls_floor.as_ref(),
+        parent_floor.as_ref(),
     )
     .map_err(UpgradeError::PolicyTamper)?;
     cortex_core::write_policy_lock_nofollow(workspace, &resealed_lock)

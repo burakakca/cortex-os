@@ -74,26 +74,46 @@ fn gap09_antigravity_conversation_artifact_dir_exception_excludes_system_generat
     let tmp = temp_test_dir("gap09");
     let home = tmp.join("home");
     let ws = tmp.join("ws");
+    let ws_strict = tmp.join("ws-strict");
     let conv_id = "bb872d0f-42a7-48ed-bb13-8b7a41b8135a";
     let art_dir = home.join(".gemini/antigravity/brain").join(conv_id);
+    let cli_art_dir = home.join(".gemini/antigravity-cli/brain").join(conv_id);
     fs::create_dir_all(art_dir.join(".system_generated/logs")).unwrap();
     fs::create_dir_all(art_dir.join("scratch")).unwrap();
+    fs::create_dir_all(cli_art_dir.join("scratch")).unwrap();
     fs::create_dir_all(home.join(".gemini/config")).unwrap();
     fs::create_dir_all(home.join(".cortex")).unwrap();
     fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws_strict.join("src")).unwrap();
 
-    // Allowed: `write_file` / `edit_file` inside verified conversation artifact dir.
-    for ok_target in [art_dir.join("implementation_plan.md"), art_dir.join("scratch/analyze.py")] {
+    // Seed Strict v1.3 policy lock on `ws_strict` for full cross-conversation & Tier-3 lockdown verification.
+    let strict_controls = cortex_core::policy_ratchet::PolicyControls::from_template(
+        cortex_core::policy_ratchet::PolicyTemplateKind::Strict,
+    );
+    let strict_lock =
+        cortex_core::policy_ratchet::compute_policy_lock(&ws_strict, &strict_controls, &[])
+            .unwrap();
+    cortex_core::policy_ratchet::write_policy_lock_nofollow(&ws_strict, &strict_lock).unwrap();
+
+    // Allowed under Strict: `write_file` inside verified conversation artifact dir across both
+    // `antigravity` and `antigravity-cli` surfaces with matching `artifactDirectoryPath`.
+    for (dir, ok_target) in [
+        (&art_dir, art_dir.join("implementation_plan.md")),
+        (&art_dir, art_dir.join("scratch/analyze.py")),
+        (&cli_art_dir, cli_art_dir.join("implementation_plan.md")),
+        (&cli_art_dir, cli_art_dir.join("scratch/analyze.py")),
+    ] {
         let p = json!({
-            "cwd": ws.to_string_lossy(),
+            "cwd": ws_strict.to_string_lossy(),
             "conversationId": conv_id,
-            "artifactDirectoryPath": art_dir.to_string_lossy(),
+            "artifactDirectoryPath": dir.to_string_lossy(),
             "toolCall": { "name": "write_file", "args": { "Path": ok_target.to_string_lossy(), "Content": "# Plan\n" } }
         });
         assert_eq!(evaluate_antigravity_pre_tool_strict(&p, None, Some(&home)).decision, "allow");
     }
 
-    // Denied: `.system_generated/**`, other conversations, `~/.gemini/config/**`, `~/.cortex/**`, symlink escape.
+    // Denied under Strict: `.system_generated/logs/**`, other conversations, `~/.gemini/config/**`,
+    // `~/.gemini/antigravity-cli/settings.json`, `~/.gemini/extensions/**`, `~/.cortex/**`, symlink escape.
     symlink(home.join(".gemini/config"), art_dir.join("sym_cfg")).unwrap();
     for bad_target in [
         art_dir.join(".system_generated/logs/transcript.jsonl"),
@@ -105,12 +125,48 @@ fn gap09_antigravity_conversation_artifact_dir_exception_excludes_system_generat
         home.join(".cortex/cortex.sqlite"),
     ] {
         let p = json!({
-            "cwd": ws.to_string_lossy(),
+            "cwd": ws_strict.to_string_lossy(),
             "conversationId": conv_id,
             "artifactDirectoryPath": art_dir.to_string_lossy(),
             "toolCall": { "name": "write_file", "args": { "Path": bad_target.to_string_lossy(), "Content": "x" } }
         });
         assert_eq!(evaluate_antigravity_pre_tool_strict(&p, None, Some(&home)).decision, "deny");
+    }
+
+    // Unlocked `hands_off` default (`ADR-0020`): Tier-3 `antigravity-cli` brain/scratch allows,
+    // while Tier-1B targets (logs, symlink into `~/.gemini/config`, `config/hooks.json`,
+    // `antigravity-cli/settings.json`, `~/.cortex/**`) stay DENIED unconditionally!
+    for ok_target in [
+        cli_art_dir.join("implementation_plan.md"),
+        cli_art_dir.join("scratch/analyze.py"),
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "conversationId": conv_id,
+            "artifactDirectoryPath": cli_art_dir.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": ok_target.to_string_lossy(), "Content": "# Plan\n" } }
+        });
+        assert_eq!(evaluate_antigravity_pre_tool_strict(&p, None, Some(&home)).decision, "allow");
+    }
+    for tier1b_denied in [
+        art_dir.join(".system_generated/logs/transcript.jsonl"),
+        art_dir.join("sym_cfg/hooks.json"),
+        home.join(".gemini/config/hooks.json"),
+        home.join(".gemini/antigravity-cli/settings.json"),
+        home.join(".cortex/cortex.sqlite"),
+    ] {
+        let p = json!({
+            "cwd": ws.to_string_lossy(),
+            "conversationId": conv_id,
+            "artifactDirectoryPath": art_dir.to_string_lossy(),
+            "toolCall": { "name": "write_file", "args": { "Path": tier1b_denied.to_string_lossy(), "Content": "x" } }
+        });
+        assert_eq!(
+            evaluate_antigravity_pre_tool_strict(&p, None, Some(&home)).decision,
+            "deny",
+            "Tier-1B target must stay denied under hands_off: {}",
+            tier1b_denied.display()
+        );
     }
 
     let _ = fs::remove_dir_all(&tmp);

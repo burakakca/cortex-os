@@ -678,7 +678,15 @@ fn cortex_policy_cli_agent_isolation_solo_baseline_pin_gate_reseal_and_init_pres
     assert_eq!(pin_calls.get(), 0, "strengthening `protect add` must not prompt weakening PIN");
 
     let lock = verify_policy_lock_nofollow(&ws).unwrap().unwrap();
-    assert_eq!(lock.schema_version, "1.2");
+    assert_eq!(lock.schema_version, "1.3");
+    assert_eq!(
+        lock.effective_controls.external_host_policy,
+        Some(cortex_core::ExternalHostPolicy::HandsOff)
+    );
+    assert_eq!(
+        lock.effective_controls.git_local_write_policy,
+        Some(cortex_core::GitLocalWritePolicy::WorkspaceAllowed)
+    );
     assert!(lock.effective_controls.required_axiom_ids.is_empty());
     assert!(lock.effective_controls.rule_severities.is_empty());
     assert_eq!(lock.effective_controls.quorum_one_way_door, 1);

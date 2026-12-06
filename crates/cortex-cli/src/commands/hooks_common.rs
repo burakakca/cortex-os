@@ -3,21 +3,13 @@
 
 #![forbid(unsafe_code)]
 
-use super::common::{
-    read_stdin_json_checked, read_stdin_json_value, resolve_home_dir_opt, StdinJsonRead,
-};
-use super::memory::sync_verified_transcript_turn_for_harness;
-use crate::harnesses::HarnessId;
+use super::common::{read_stdin_json_value, resolve_home_dir_opt};
 use crate::exit_codes::{CanonicalExitCode, EXIT_OK};
 use crate::harnesses::stateless_fallback::{
     build_stateless_offline_xml_fallback_deduped_with_epoch, check_pre_invocation_step_fast_path,
     commit_pre_invocation_step_fast_path, format_drift_notice_once_for_workspace,
     format_offline_notice_once_for_workspace, should_emit_mismatch_notice_once_for_workspace,
     StatelessFallbackOutcome, StepFastPathDecision, STATELESS_OFFLINE_BANNER,
-};
-use crate::hook_agy::{
-    snapshot_working_tree_tier1_violation_details,
-    snapshot_working_tree_tier1_violation_details_with_session,
 };
 use crate::ipc::{
     resolve_client_egress_mode, resolve_default_socket_path, verify_local_endpoint_from_config,
@@ -55,6 +47,34 @@ pub use super::hooks_payload::{
 pub(super) use super::hooks_payload::{
     extract_hook_invocation_num, extract_hook_query, is_continuation_active,
 };
+pub(crate) use super::hooks_stop::{
+    fail_closed_stop_stdin_error, maybe_sync_transcript_turn, run_simple_stop_flow,
+    snapshot_tier1_if_active, stop_output_requests_continue,
+};
+#[cfg(test)]
+pub(crate) use super::hooks_stop::evaluate_simple_stop_stdin;
+
+/// Calibrated `PreInvocation` IPC & outer wall-clock timeouts (`DF-314-09`).
+/// Release stays well inside `hooks.json`'s `5000 ms` budget while giving cold/idle local E5
+/// neural recall room to finish on Step 1 instead of dropping context until Step 2.
+pub(crate) const PRE_INVOCATION_RPC_TIMEOUT_RELEASE_MS: u64 = 1500;
+pub(crate) const PRE_INVOCATION_OUTER_TIMEOUT_RELEASE_MS: u64 = 1800;
+pub(crate) const PRE_INVOCATION_RPC_TIMEOUT_DEBUG_MS: u64 = 3000;
+pub(crate) const PRE_INVOCATION_OUTER_TIMEOUT_DEBUG_MS: u64 = 3500;
+
+pub(crate) const fn pre_invocation_timeouts_ms(debug_assertions: bool) -> (u64, u64) {
+    if debug_assertions {
+        (
+            PRE_INVOCATION_RPC_TIMEOUT_DEBUG_MS,
+            PRE_INVOCATION_OUTER_TIMEOUT_DEBUG_MS,
+        )
+    } else {
+        (
+            PRE_INVOCATION_RPC_TIMEOUT_RELEASE_MS,
+            PRE_INVOCATION_OUTER_TIMEOUT_RELEASE_MS,
+        )
+    }
+}
 
 fn resolve_stateless_offline_fallback_classified(
     effective_ws: &Path,
@@ -212,23 +232,20 @@ fn fetch_hook_recall_classified(
     } else {
         resolve_client_egress_mode(env_egress.as_deref(), local_endpoint_verified)
     };
+    let (rpc_timeout_ms, outer_timeout_ms) = pre_invocation_timeouts_ms(cfg!(debug_assertions));
     let opts = ClientConnectOptions {
         socket_path,
         workspace_dir: effective_ws.to_path_buf(),
         requested_egress_mode: Some(requested_egress.to_string()),
         local_endpoint_verified,
         origin_trace_id: std::env::var("CORTEX_ORIGIN_TRACE_ID").ok(),
-        timeout: Duration::from_millis(500),
+        timeout: Duration::from_millis(rpc_timeout_ms),
     };
     let (query_owned, sid_for_ipc, epoch_for_ipc) =
         (query.to_string(), session_id.clone(), compaction_epoch.clone());
-    // Debug builds hash an unoptimized ~84 MiB binary in `compute_binary_build_hash()`, while
-    // `opts.timeout` still enforces strict `500ms` bounds on connect, HELLO, and RPC I/O.
-    let outer_timeout = if cfg!(debug_assertions) {
-        Duration::from_millis(3000)
-    } else {
-        Duration::from_millis(500)
-    };
+    // Release builds budget 1500ms RPC / 1800ms outer (inside hooks.json 5000ms) for cold/idle
+    // neural E5 recall; debug builds budget 3000ms RPC / 3500ms outer for unoptimized binary hashing.
+    let outer_timeout = Duration::from_millis(outer_timeout_ms);
     let ipc_outcome = rt.block_on(async move {
         tokio::time::timeout(outer_timeout, async move {
             let mut client =
@@ -585,185 +602,20 @@ pub(super) fn run_pre_invocation_flow(
     ExitCode::from(EXIT_OK)
 }
 
-pub(super) fn snapshot_tier1_if_active(
-    skip_scan: bool,
-    effective_ws: Option<&Path>,
-    home_dir: Option<&Path>,
-    session_id: Option<&str>,
-) -> (usize, Vec<String>) {
-    if skip_scan {
-        return (0, Vec::new());
-    }
-    effective_ws.map_or((0, Vec::new()), |ws| {
-        snapshot_working_tree_tier1_violation_details_with_session(ws, home_dir, session_id)
-    })
-}
-
-pub(crate) fn fail_closed_stop_stdin_error(
-    msg: &str,
-    home_dir: Option<&Path>,
-) -> (usize, Vec<String>) {
-    let mut violations = 1usize;
-    let mut details = vec![format!("[HOOK_STDIN_ERROR] {msg}")];
-    if let Ok(cwd) = std::env::current_dir() {
-        let (wt_violations, wt_details) =
-            snapshot_working_tree_tier1_violation_details(&cwd, home_dir);
-        violations = violations.saturating_add(wt_violations);
-        details.extend(wt_details);
-    }
-    (violations, details)
-}
-
-#[cfg(test)]
-pub(crate) fn evaluate_simple_stop_stdin(
-    read: StdinJsonRead,
-    home_opt: Option<&Path>,
-    resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
-    format_stop: impl FnOnce(bool, usize, &[String]) -> String,
-) -> String {
-    match read {
-        StdinJsonRead::OversizedOrMalformed(msg) => {
-            let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt);
-            format_stop(false, violations, &details)
-        }
-        StdinJsonRead::Empty => format_stop(false, 0, &[]),
-        StdinJsonRead::Ok(payload) => {
-            let ws_opt = resolve_ws(&payload);
-            let session_id = extract_verified_hook_session_id(&payload);
-            let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-            let (violations, details) = snapshot_tier1_if_active(
-                stop_active,
-                ws_opt.as_deref(),
-                home_opt,
-                session_id.as_deref(),
-            );
-            format_stop(stop_active, violations, &details)
-        }
-    }
-}
-
-fn harness_metric_label(harness: HarnessId) -> &'static str {
-    match harness {
-        HarnessId::Antigravity => "antigravity",
-        HarnessId::GeminiLegacy => "gemini-legacy",
-        HarnessId::Claude => "claude",
-        HarnessId::Cursor => "cursor",
-        HarnessId::OpenCode => "opencode",
-        HarnessId::Pi => "pi",
-    }
-}
-
-pub(super) fn stop_output_requests_continue(json_line: &str) -> bool {
-    json_line.contains("\"continue\":true")
-        || json_line.contains("\"decision\":\"block\"")
-        || json_line.contains("\"followup_message\"")
-}
-
-pub(super) fn run_simple_stop_flow(
-    harness: HarnessId,
-    socket: Option<PathBuf>,
-    resolve_ws: impl FnOnce(&Value) -> Option<PathBuf>,
-    format_stop: impl FnOnce(bool, usize, &[String]) -> String,
-) -> ExitCode {
-    let started = Instant::now();
-    let home_opt = resolve_home_dir_opt();
-    let (out, violations, outcome_kind) = match read_stdin_json_checked() {
-        StdinJsonRead::OversizedOrMalformed(msg) => {
-            let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-            (format_stop(false, violations, &details), violations, "stop_stdin_error")
-        }
-        StdinJsonRead::Empty => (format_stop(false, 0, &[]), 0, "stop_clean"),
-        StdinJsonRead::Ok(payload) => {
-            let ws_opt = resolve_ws(&payload);
-            let session_id = extract_verified_hook_session_id(&payload);
-            let stop_active = payload
-                .get("stop_hook_active")
-                .and_then(Value::as_bool)
-                .unwrap_or(false);
-            maybe_sync_transcript_turn(
-                harness,
-                stop_active,
-                &payload,
-                ws_opt.as_deref(),
-                home_opt.as_deref(),
-                socket,
-                None,
-            );
-            let (violations, details) = snapshot_tier1_if_active(
-                stop_active,
-                ws_opt.as_deref(),
-                home_opt.as_deref(),
-                session_id.as_deref(),
-            );
-            let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
-            (format_stop(stop_active, violations, &details), violations, kind)
-        }
-    };
-    crate::quality_metrics::record_stop_metric(
-        harness_metric_label(harness),
-        started.elapsed().as_secs_f64() * 1000.0,
-        violations,
-        stop_output_requests_continue(&out),
-        outcome_kind,
-    );
-    println!("{out}");
-    ExitCode::from(EXIT_OK)
-}
-
-pub(super) fn maybe_sync_transcript_turn(
-    harness: HarnessId,
-    skip_sync: bool,
-    payload: &Value,
-    ws_opt: Option<&Path>,
-    home_opt: Option<&Path>,
-    socket: Option<PathBuf>,
-    db: Option<PathBuf>,
-) {
-    if skip_sync
-        || payload
-            .get("stop_hook_active")
-            .and_then(Value::as_bool)
-            .unwrap_or(false)
-    {
-        return;
-    }
-    let (Some(ws), Some(home)) = (ws_opt, home_opt) else {
-        return;
-    };
-    let Some(raw_tp) = payload
-        .get("transcript_path")
-        .or_else(|| payload.get("transcriptPath"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    else {
-        return;
-    };
-    // ADR-0016 §3: require verified non-sentinel session_id so missing IDs never falsely corroborate.
-    let Some(sid) = extract_verified_hook_session_id(payload) else {
-        return;
-    };
-    let trace = std::env::var("CORTEX_ORIGIN_TRACE_ID").ok();
-    // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
-    // (0 in-process SQLite/E5 opens unless explicit `--db` was requested on CLI).
-    let allow_local_db_fallback = db.is_some();
-    let _ = sync_verified_transcript_turn_for_harness(
-        ws,
-        home,
-        Path::new(raw_tp),
-        &sid,
-        Some(harness),
-        allow_local_db_fallback,
-        socket,
-        db,
-        trace,
-    );
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ipc::RecallContextResponse;
+
+    #[test]
+    fn df314_09_pre_invocation_timeouts_match_release_and_debug_budgets() {
+        let (rel_rpc, rel_outer) = pre_invocation_timeouts_ms(false);
+        let (dbg_rpc, dbg_outer) = pre_invocation_timeouts_ms(true);
+        assert_eq!((rel_rpc, rel_outer), (1500, 1800));
+        assert_eq!((dbg_rpc, dbg_outer), (3000, 3500));
+        assert!(rel_rpc < rel_outer && rel_outer < 5000);
+        assert!(dbg_rpc < dbg_outer);
+    }
 
     #[test]
     fn hooks_common_returns_xml_when_matched_nodes_zero_and_active_grants_positive() {

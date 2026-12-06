@@ -4,8 +4,10 @@
 #![forbid(unsafe_code)]
 
 use super::cmd_flag_rules::{
-    ClusteredFlag, CmdState, classify_cut, classify_env, classify_flock_script, classify_git,
-    classify_grep, classify_inline, find_clustered_script_flag, short_flag_ends_with,
+    ClusteredFlag, CmdState, classify_cut, classify_env, classify_find, classify_flock_script,
+    classify_git, classify_grep, classify_inline, detect_unsafe_ro_indirect_flag,
+    evaluate_sed_command_ro_safe, find_clustered_script_flag, short_flag_ends_with,
+    targets_git_or_git_cortex_dir,
 };
 use super::shell_lexer::{ParsedShell, ShellWord};
 use super::shell_quotes::{is_long_abbrev, strip_long_abbrev_eq};
@@ -149,6 +151,7 @@ pub(super) struct CmdMeta {
     pub(super) cmd_base: Option<String>,
     pub(super) is_piped: bool,
     pub(super) pipe_has_interpreter: bool,
+    pub(super) pipe_has_non_sed_interp: bool,
     pub(super) pipe_has_shell_interp: bool,
     pub(super) pipe_has_inline_interp: bool,
     pub(super) pipe_has_reader_or_xargs: bool,
@@ -158,6 +161,8 @@ pub(super) struct CmdMeta {
     pub(super) has_find_exec: bool,
     pub(super) has_find_unsafe_ro_flag: bool,
     pub(super) has_find_symlink_follow: bool,
+    pub(super) sed_ro_safe: bool,
+    pub(super) unsafe_ro_indirect_flag: Option<&'static str>,
     pub(super) in_proc_subst: bool,
     pub(super) has_proc_subst_arg: bool,
     pub(super) is_link_op: bool,
@@ -220,9 +225,11 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
         .max()
         .map_or(0, |m| m + 1);
     let mut meta = vec![CmdMeta::default(); max_cmd];
+    let mut cmd_args: Vec<Vec<&ShellWord>> = vec![Vec::new(); max_cmd];
     let mut cp_saw_dd = vec![false; max_cmd];
     let (mut pg_min, mut pg_max) = (vec![usize::MAX; max_pg], vec![0; max_pg]);
-    let (mut pg_interp, mut pg_shell, mut pg_inline, mut pg_piped, mut pg_reader) = (
+    let (mut pg_interp, mut pg_non_sed_interp, mut pg_shell, mut pg_inline, mut pg_piped, mut pg_reader) = (
+        vec![false; max_pg],
         vec![false; max_pg],
         vec![false; max_pg],
         vec![false; max_pg],
@@ -244,15 +251,20 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
             let base = cmd_base_lower(&w.assembled);
             if is_shell_or_source_cmd(&base) { pg_shell[pg] = true; }
             if is_inline_code_interpreter(&base) || is_awk_cmd(&base) || is_sed_cmd(&base) { pg_inline[pg] = true; }
-            if is_bypass_interpreter(&base) || is_awk_cmd(&base) || is_sed_cmd(&base) || matches!(base.as_str(), "source" | ".") {
+            if is_bypass_interpreter(&base) || is_awk_cmd(&base) || matches!(base.as_str(), "source" | ".") {
+                pg_non_sed_interp[pg] = true;
+                pg_interp[pg] = true;
+            } else if is_sed_cmd(&base) {
                 pg_interp[pg] = true;
             }
             if is_file_reader_or_exec_pipe_cmd(&base) { pg_reader[pg] = true; }
             if matches!(base.as_str(), "ln" | "link") {
                 meta[w.cmd_idx].is_link_op = true;
             }
+            cmd_args[w.cmd_idx].clear();
             meta[w.cmd_idx].cmd_base = Some(base);
         } else if !w.is_redir_target && !w.is_fd_dup && !w.is_env_assign && !w.is_herestring_operand {
+            cmd_args[w.cmd_idx].push(w);
             if meta[w.cmd_idx].cmd_base.as_deref() == Some("cp") && !cp_saw_dd[w.cmd_idx] {
                 if w.assembled == "--" {
                     cp_saw_dd[w.cmd_idx] = true;
@@ -288,6 +300,14 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
             }
         }
     }
+    for (ci, m) in meta.iter_mut().enumerate() {
+        if let Some(base) = m.cmd_base.as_deref() {
+            if is_sed_cmd(base) {
+                m.sed_ro_safe = evaluate_sed_command_ro_safe(&cmd_args[ci]);
+            }
+            m.unsafe_ro_indirect_flag = detect_unsafe_ro_indirect_flag(base, &cmd_args[ci]);
+        }
+    }
     for hd in &parsed.heredoc_bodies {
         if let Some(m) = meta.get_mut(hd.cmd_idx) { m.has_heredoc = true; }
     }
@@ -298,7 +318,12 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
                 if let Some(base) = meta.get(ci).and_then(|m| m.cmd_base.as_deref()) {
                     if is_shell_or_source_cmd(base) { pg_shell[src_pg] = true; }
                     if is_inline_code_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) { pg_inline[src_pg] = true; }
-                    if is_bypass_interpreter(base) || is_awk_cmd(base) || is_sed_cmd(base) { pg_interp[src_pg] = true; }
+                    if is_bypass_interpreter(base) || is_awk_cmd(base) {
+                        pg_non_sed_interp[src_pg] = true;
+                        pg_interp[src_pg] = true;
+                    } else if is_sed_cmd(base) {
+                        pg_interp[src_pg] = true;
+                    }
                     if is_file_reader_or_exec_pipe_cmd(base) { pg_reader[src_pg] = true; }
                 }
             }
@@ -312,6 +337,7 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
         let piped = pg_piped[pg] || pg_min[pg] < pg_max[pg];
         meta[w.cmd_idx].is_piped |= piped;
         meta[w.cmd_idx].pipe_has_interpreter |= pg_interp[pg];
+        meta[w.cmd_idx].pipe_has_non_sed_interp |= pg_non_sed_interp[pg];
         meta[w.cmd_idx].pipe_has_shell_interp |= pg_shell[pg];
         meta[w.cmd_idx].pipe_has_inline_interp |= pg_inline[pg];
         if piped && pg_reader[pg] {
@@ -321,9 +347,9 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
     for edge in &parsed.group_edges {
         let post_redir = meta.get(edge.post_group_cmd_idx).is_some_and(|m| m.has_file_redir);
         let post_hd = meta.get(edge.post_group_cmd_idx).is_some_and(|m| m.has_heredoc);
-        let (has_pipe, p_interp, p_shell, p_inline, p_reader) = match edge.piped_to_pipe_group {
-            Some(pg) => (true, pg_interp[pg], pg_shell[pg], pg_inline[pg], pg_reader[pg]),
-            None => (false, false, false, false, false),
+        let (has_pipe, p_interp, p_non_sed, p_shell, p_inline, p_reader) = match edge.piped_to_pipe_group {
+            Some(pg) => (true, pg_interp[pg], pg_non_sed_interp[pg], pg_shell[pg], pg_inline[pg], pg_reader[pg]),
+            None => (false, false, false, false, false, false),
         };
         let (mut grp_shell, mut grp_interp, mut grp_inline) = (false, false, false);
         for ci in edge.start_cmd_idx..=edge.end_cmd_idx {
@@ -337,6 +363,7 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
                 m.has_heredoc |= post_hd;
                 m.is_piped |= has_pipe;
                 m.pipe_has_interpreter |= p_interp;
+                m.pipe_has_non_sed_interp |= p_non_sed;
                 m.pipe_has_shell_interp |= p_shell;
                 m.pipe_has_inline_interp |= p_inline;
                 m.pipe_has_reader_or_xargs |= p_reader;
@@ -400,6 +427,7 @@ pub(super) fn summarize_commands(parsed: &ParsedShell) -> Vec<CmdMeta> {
             exec_interp |= m.pipe_has_interpreter;
         } else if exec_interp {
             m.pipe_has_interpreter |= exec_interp;
+            m.pipe_has_non_sed_interp |= exec_interp;
             m.pipe_has_shell_interp |= exec_shell;
             m.pipe_has_inline_interp |= exec_inline;
             m.has_file_redir = true;
@@ -448,6 +476,16 @@ impl CommandCursor {
             || (self.st.active_cmd.as_deref().is_some_and(is_grep_cmd) && self.st.grep_recursive)
     }
 
+    /// Return `true` iff the active read-only command performs directory/recursive inspection
+    /// targeting `.git` or `.git/cortex` (`ADR-0020` §1–§2: denies `rg`, recursive `grep`, `find`,
+    /// and `ls` on `.git` / `.git/cortex` while keeping `cat .git/HEAD` allowed).
+    pub(super) fn denies_git_dir_inspection(&self, tok: &str) -> bool {
+        targets_git_or_git_cortex_dir(tok)
+            && (self.is_recursive_grep()
+                || self.st.active_cmd.as_deref() == Some("ls")
+                || (self.st.active_cmd.as_deref() == Some("find") && !self.st.find_seen_expr))
+    }
+
     pub(super) fn is_unrestricted_rg(&self) -> bool {
         self.st.active_cmd.as_deref() == Some("rg") && self.st.grep_unrestricted_or_hidden
     }
@@ -463,14 +501,28 @@ impl CommandCursor {
     pub(super) fn is_read_only_safe(&self, meta: &CmdMeta, shadowed: &[String], eval_tainted: bool) -> bool {
         if meta.has_file_redir
             || meta.has_heredoc
-            || meta.pipe_has_interpreter
             || self.st.unsafe_ro_flag
+            || meta.unsafe_ro_indirect_flag.is_some()
             || self.is_active_shadowed(shadowed, eval_tainted)
         {
             return false;
         }
+        if let Some("sed" | "gsed") = self.st.active_cmd.as_deref() {
+            return meta.sed_ro_safe
+                && !meta.pipe_has_non_sed_interp
+                && !meta.in_proc_subst
+                && !meta.has_proc_subst_arg;
+        }
+        if meta.pipe_has_interpreter {
+            return false;
+        }
         match self.st.active_cmd.as_deref() {
-            Some("ls" | "cat" | "head" | "tail" | "wc" | "stat" | "file" | "rg" | "grep" | "egrep" | "fgrep") => true,
+            Some(
+                "ls" | "cat" | "head" | "tail" | "wc" | "stat" | "file" | "rg" | "grep" | "egrep"
+                | "fgrep" | "shasum" | "sha256sum" | "sha512sum" | "sha1sum" | "md5" | "md5sum"
+                | "b3sum" | "cksum" | "diff" | "cmp" | "comm" | "test" | "[" | "[[" | "readlink"
+                | "realpath",
+            ) => true,
             Some("find") => {
                 !meta.has_find_exec
                     && !meta.has_find_unsafe_ro_flag
@@ -528,6 +580,9 @@ impl CommandCursor {
             ArgRole::MessageOrDelimOperand
         } else if cmd == "cut" {
             classify_cut(&mut self.st, tok)
+        } else if cmd == "find" {
+            let ro_safe = self.is_read_only_safe(meta, shadowed, eval_tainted);
+            classify_find(&mut self.st, tok, ro_safe)
         } else {
             if cmd == "cd" && !tok.starts_with('-') {
                 self.st.cd_saw_op = true;

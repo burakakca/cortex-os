@@ -3,15 +3,14 @@
 #![forbid(unsafe_code)]
 
 use super::{generate_audit_entry_id, generate_prefixed_id, is_events_store_tamper_error};
-use crate::grants::consume::{
-    canonical_workspace_root_str, classify_target_for_workspace_with_policy, collect_home_roots,
-};
+use crate::grants::classify::classify_target_for_workspace_with_policy_for_op;
+use crate::grants::consume::{canonical_workspace_root_str, collect_home_roots};
 use crate::grants::store::{GrantStoreError, stage_pending_request};
 use cortex_core::db::{EventsStore, grant_audit_action};
 use cortex_core::grants::{
-    GrantCapability, GrantTarget, GrantTier, PENDING_REQUEST_TTL_SECS, PendingGrantRequest,
-    format_unix_to_rfc3339_utc, is_valid_harness_session_id, parse_git_local_actions,
-    sanitize_grant_reason, validate_canonical_target_scope,
+    GrantCapability, GrantTarget, GrantTier, OperationKind, PENDING_REQUEST_TTL_SECS,
+    PendingGrantRequest, format_unix_to_rfc3339_utc, is_valid_harness_session_id,
+    parse_git_local_actions, sanitize_grant_reason, validate_canonical_target_scope,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -128,12 +127,14 @@ pub fn stage_access_request_for_workspace(
             let policy =
                 cortex_core::policy_ratchet::load_verified_repo_path_policy_fast(workspace_root)
                     .map_err(StageAccessRequestError::PermissionDenied)?;
-            let classified = classify_target_for_workspace_with_policy(
+            let op = OperationKind::from_capability(capability);
+            let classified = classify_target_for_workspace_with_policy_for_op(
                 &input.target,
                 workspace_root,
                 home_dir,
                 cortex_home,
                 &policy,
+                op,
             )
             .map_err(|msg| {
                 if msg.contains("POLICY_TAMPER_DETECTED") {
@@ -165,8 +166,9 @@ pub fn stage_access_request_for_workspace(
                 }
                 GrantTier::NormalWorkspace => {
                     return Err(StageAccessRequestError::InvalidParams(format!(
-                        "target `{}` is a normal workspace path and does not require a Tier-2 grant",
-                        input.target
+                        "target `{}` is already allowed for `{}` under the active policy and does not require a Tier-2 grant",
+                        input.target,
+                        capability.as_str()
                     )));
                 }
                 GrantTier::Tier2SensitiveBreakGlass => {

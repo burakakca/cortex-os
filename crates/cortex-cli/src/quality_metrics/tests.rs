@@ -1,0 +1,540 @@
+//! Unit tests for Layer 5 local quality telemetry (`DF-314-08`, `DF-314-09`, `DF-314-27`,
+//! `DF-314-32`, `DF-314-43`).
+
+#![forbid(unsafe_code)]
+
+use super::*;
+use std::ffi::OsStr;
+use std::io::Write as _;
+
+fn sample_event(now: u64, event_kind: &str, harness: &str, latency_ms: f64) -> QualityMetricEvent {
+    QualityMetricEvent {
+        ts_unix: now,
+        event_kind: event_kind.to_string(),
+        harness: harness.to_string(),
+        latency_ms,
+        fastpath_skipped: false,
+        active_count: 0,
+        revoked_count: 0,
+        scip_count: 0,
+        active_truncated: false,
+        tokens_est: 0,
+        denied_rule_id: None,
+        mcp_tool_name: None,
+        outcome_kind: None,
+        stop_violations: None,
+        stop_continue: None,
+        transcript_sync_outcome: None,
+        transcript_sync_accepted: None,
+    }
+}
+
+#[test]
+fn wave2_local_metrics_append_summarize_alerts_and_reject_symlinks() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    for i in 0..10u64 {
+        let mut ev = sample_event(now - i, "pre_invocation", "antigravity", if i < 6 { 0.4 } else { 18.0 });
+        ev.fastpath_skipped = i < 6;
+        ev.active_count = if i >= 8 { 2 } else { 0 };
+        ev.scip_count = if i == 9 { 3 } else { 0 };
+        ev.tokens_est = if i >= 8 { 420 } else { 0 };
+        append_quality_metric_to_path(&metrics_path, &ev).expect("append pre_inv");
+    }
+    let mut pt = sample_event(now, "pre_tool_use", "antigravity", 1.2);
+    pt.denied_rule_id = Some("guard.shell.max-depth-exceeded".to_string());
+    append_quality_metric_to_path(&metrics_path, &pt).expect("append pre_tool");
+
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(rep.total_events, 11);
+    assert_eq!(rep.pre_invocation_calls, 10);
+    assert_eq!(rep.pre_invocation_fastpath_skips, 6);
+    assert!((rep.fastpath_skip_rate - 0.6).abs() < 1e-6);
+    assert_eq!(rep.pre_invocation_abstentions, 2);
+    assert_eq!(rep.pre_tool_denials, 1);
+    assert_eq!(
+        rep.top_denial_rules.get("guard.shell.max-depth-exceeded"),
+        Some(&1)
+    );
+    assert!(
+        rep.alerts.iter().any(|a| a.contains("0 MCP tool calls")),
+        "expected 0-MCP alert when >=10 PreInvocation calls have 0 MCP calls: {:?}",
+        rep.alerts
+    );
+
+    // Symlink tamper must fail closed.
+    let sym = base.join("evil.jsonl");
+    std::os::unix::fs::symlink(&metrics_path, &sym).expect("symlink");
+    let err = summarize_metrics_file_nofollow(&sym, 7, now + 1)
+        .expect_err("symlink metrics file must fail closed");
+    assert!(err.contains("POLICY_TAMPER_DETECTED"));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p02_inspect_recall_xml_metrics_reads_active_decisions_and_detects_truncation() {
+    let clean = "<cortex_context_0123456789abcdef0123456789abcdef>\n\
+        <revoked_decisions>\n  <decision uid=\"REV-1\" title=\"Old\">Detail: truncated...</decision>\n</revoked_decisions>\n\
+        <active_decisions>\n  <node uid=\"ADR-1\" type=\"DECISION\">\n[ADR-1] Title\n- Complete clause.\n  </node>\n</active_decisions>\n\
+        <code_symbols>\n  <symbol file_path=\"src/a.rs\" symbol=\"s\" kind=\"Function\" display_name=\"f\">doc...</symbol>\n</code_symbols>\n\
+        </cortex_context_0123456789abcdef0123456789abcdef>";
+    let (active, revoked, scip, truncated, tokens) = inspect_recall_xml_metrics(clean);
+    assert_eq!((active, revoked, scip), (1, 1, 1));
+    assert!(!truncated, "revoked/symbol ellipsis must NOT mark active_decisions truncated");
+    assert!(tokens > 0);
+
+    let trunc_attr = clean.replace(
+        "<node uid=\"ADR-1\" type=\"DECISION\">",
+        "<node uid=\"ADR-1\" type=\"DECISION\" truncated=\"true\">",
+    );
+    assert!(inspect_recall_xml_metrics(&trunc_attr).3);
+
+    // Step 6: Literal `...` inside ADR prose (e.g. `dir/...`, `[1.0, 0.0, ...]`) without an
+    // explicit XML `truncated="true"` attribute MUST NOT falsely flag truncation!
+    let literal_dots = clean.replace(
+        "Complete clause.",
+        "Keep dir/... and [1.0, 0.0, ...] out of scope.",
+    );
+    assert!(
+        !inspect_recall_xml_metrics(&literal_dots).3,
+        "literal `...` in ADR prose must not falsely mark active_decisions truncated"
+    );
+}
+
+#[test]
+fn step6_telemetry_splits_fastpath_vs_recall_latency_non_skipped_ipc_rate_and_mcp_errors() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-s6-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    // 90 fast-path skips (~0.5ms) + 10 real recalls (1 IPC error = 10% of non-skipped,
+    // 420ms recall p95 > 400ms threshold, 5 active emitted + 2 scip_only + 1 revoked_only + 1 ood_abstained).
+    for _ in 0..90 {
+        let mut ev = sample_event(now, "pre_invocation", "antigravity", 0.5);
+        ev.fastpath_skipped = true;
+        ev.outcome_kind = Some("fastpath_skipped".to_string());
+        append_quality_metric_to_path(&metrics_path, &ev).unwrap();
+    }
+    let real_events = [
+        ("emitted", 2, 0, 1, 400, 120.0),
+        ("emitted", 1, 0, 0, 200, 130.0),
+        ("emitted", 1, 0, 0, 300, 140.0),
+        ("emitted", 1, 0, 0, 250, 150.0),
+        ("offline_fallback", 1, 0, 0, 350, 160.0),
+        ("emitted", 0, 0, 3, 100, 170.0),
+        ("emitted", 0, 0, 2, 100, 175.0),
+        ("emitted", 0, 1, 0, 150, 180.0),
+        ("ood_abstained", 0, 0, 0, 0, 420.0),
+        ("ipc_error_or_timeout", 0, 0, 0, 0, 450.0),
+    ];
+    for (outcome, active, revoked, scip, tokens, lat) in real_events {
+        let mut ev = sample_event(now, "pre_invocation", "antigravity", lat);
+        ev.active_count = active;
+        ev.revoked_count = revoked;
+        ev.scip_count = scip;
+        ev.tokens_est = tokens;
+        ev.outcome_kind = Some(outcome.to_string());
+        append_quality_metric_to_path(&metrics_path, &ev).unwrap();
+    }
+    // 5 MCP tool calls with 1 error (20% error rate > 5%) and 5 slow Stop hooks (>500ms).
+    for i in 0..5 {
+        let mut mcp = sample_event(now, "mcp_tool", "mcp-stdio", 40.0 + (i as f64) * 20.0);
+        mcp.denied_rule_id = (i == 0).then(|| "ERR_DAEMON_OFFLINE".to_string());
+        mcp.mcp_tool_name = Some("recall_context".to_string());
+        append_quality_metric_to_path(&metrics_path, &mcp).unwrap();
+
+        let mut st = sample_event(now, "stop", "antigravity", 620.0);
+        st.outcome_kind = Some("stop_clean".to_string());
+        st.stop_violations = Some(0);
+        st.stop_continue = Some(false);
+        append_quality_metric_to_path(&metrics_path, &st).unwrap();
+    }
+
+    // Step 6 Round-2 regression: empty `NoLocalSnapshot` `offline_fallback` (tokens=0, counts=0)
+    // must increment `pre_invocation_offline_fallbacks` WITHOUT inflating `pre_invocation_emitted`
+    // or diluting `pre_invocation_emitted_tokens_mean`, and `revoked+scip` (no active) must not
+    // misclassify into `revoked_only` or `scip_only`.
+    let mut empty_fb = sample_event(now, "pre_invocation", "antigravity", 4.0);
+    empty_fb.outcome_kind = Some("offline_fallback".to_string());
+    append_quality_metric_to_path(&metrics_path, &empty_fb).unwrap();
+
+    let mut rev_scip = sample_event(now, "pre_invocation", "antigravity", 15.0);
+    rev_scip.revoked_count = 1;
+    rev_scip.scip_count = 2;
+    rev_scip.tokens_est = 150;
+    rev_scip.outcome_kind = Some("emitted".to_string());
+    append_quality_metric_to_path(&metrics_path, &rev_scip).unwrap();
+
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    // IPC error rate MUST be 1/12 = 8.33% (non-skipped), NOT 1/102 < 1%!
+    assert!((rep.pre_invocation_ipc_error_rate - (1.0 / 12.0)).abs() < 1e-6);
+    assert!(
+        rep.alerts.iter().any(|a| a.contains("8.3% of 12 non-skipped")),
+        "8.3% non-skipped IPC error rate must alert despite fast-path skips: {:?}",
+        rep.alerts
+    );
+    // Split latencies: fastpath ~0.5ms vs recall p95 >= 420ms (> 400ms calibrated threshold)!
+    assert!(rep.pre_invocation_fastpath_latency_ms_p95 < 1.0);
+    assert!(rep.pre_invocation_recall_latency_ms_p95 >= 420.0);
+    assert!(
+        rep.alerts
+            .iter()
+            .any(|a| a.contains("PreInvocation recall p95") && a.contains("400 ms target")),
+        "recall p95 > 400ms must alert with 400 ms target: {:?}",
+        rep.alerts
+    );
+    // Emitted breakdown & mean tokens: empty `NoLocalSnapshot` excluded; `revoked+scip` counted in emitted only.
+    assert_eq!(rep.pre_invocation_emitted, 9);
+    assert_eq!(rep.pre_invocation_emitted_with_active, 5);
+    assert_eq!(rep.pre_invocation_emitted_scip_only, 2);
+    assert_eq!(rep.pre_invocation_emitted_revoked_only, 1);
+    assert_eq!(rep.pre_invocation_offline_fallbacks, 2);
+    assert!((rep.pre_invocation_emitted_tokens_mean - (2000.0 / 9.0)).abs() < 1e-6);
+    // MCP error & latency + Stop p95 alert + null `error` field non-error safety
+    let null_err_reply =
+        serde_json::json!({"jsonrpc": "2.0", "id": 1, "error": null, "result": {}});
+    assert!(
+        null_err_reply.get("error").filter(|e| !e.is_null()).is_none(),
+        "JSON-RPC explicit `error: null` must not classify as an MCP error"
+    );
+    assert_eq!(rep.mcp_errors, 1);
+    assert!((rep.mcp_error_rate - 0.20).abs() < 1e-6);
+    assert!(rep.mcp_latency_ms_p95 >= 100.0);
+    assert!(rep.alerts.iter().any(|a| a.contains("MCP tool error rate")));
+    assert!(rep.alerts.iter().any(|a| a.contains("Stop hook p95")));
+    assert_eq!(rep.stop_outcomes.get("stop_clean"), Some(&5));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn p02_summary_distinguishes_dedup_ood_ipc_errors_and_tracks_stop_events() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-p02-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    let mk_pre = |outcome: &str, active: usize, truncated: bool| {
+        let mut ev = sample_event(now, "pre_invocation", "antigravity", 8.5);
+        ev.fastpath_skipped = outcome == "fastpath_skipped";
+        ev.active_count = active;
+        ev.active_truncated = truncated;
+        ev.tokens_est = if active > 0 { 300 } else { 0 };
+        ev.outcome_kind = Some(outcome.to_string());
+        ev
+    };
+    for ev in [
+        mk_pre("emitted", 2, false),
+        mk_pre("emitted", 1, true),
+        mk_pre("dedup_suppressed", 0, false),
+        mk_pre("ood_abstained", 0, false),
+        mk_pre("ipc_error_or_timeout", 0, false),
+    ] {
+        append_quality_metric_to_path(&metrics_path, &ev).unwrap();
+    }
+    let mut stop_ev = sample_event(now, "stop", "antigravity", 14.2);
+    stop_ev.outcome_kind = Some("stop_violation".to_string());
+    stop_ev.stop_violations = Some(2);
+    stop_ev.stop_continue = Some(true);
+    append_quality_metric_to_path(&metrics_path, &stop_ev).unwrap();
+
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(rep.pre_invocation_calls, 5);
+    assert_eq!(rep.pre_invocation_abstentions, 1, "only true OOD counts as abstention");
+    assert_eq!(rep.pre_invocation_dedup_suppressed, 1);
+    assert_eq!(rep.pre_invocation_ipc_errors, 1);
+    assert!((rep.active_truncation_rate - 0.5).abs() < 1e-6);
+    assert_eq!(rep.stop_calls, 1);
+    assert_eq!(rep.stop_continue_calls, 1);
+    assert_eq!(rep.stop_violation_calls, 1);
+    assert_eq!(rep.stop_total_violations, 2);
+    assert!(
+        rep.alerts.iter().any(|a| a.contains("IPC error/timeout")),
+        "20% IPC error rate (>5%) must raise alert: {:?}",
+        rep.alerts
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn df314_09_recall_p95_alert_threshold_400ms_control_and_trigger() {
+    assert!((RECALL_P95_ALERT_THRESHOLD_MS - 400.0).abs() < 1e-9);
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-df09-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let control_path = base.join("control.jsonl");
+    let trigger_path = base.join("trigger.jsonl");
+    let now = current_unix_secs();
+
+    // Control: 6 recalls at 250ms must NOT fire recall_p95 alert under 400ms threshold.
+    for _ in 0..6 {
+        let mut ev = sample_event(now, "pre_invocation", "antigravity", 250.0);
+        ev.active_count = 1;
+        ev.tokens_est = 200;
+        ev.outcome_kind = Some("emitted".to_string());
+        append_quality_metric_to_path(&control_path, &ev).unwrap();
+    }
+    let ctrl_rep = summarize_metrics_file_nofollow(&control_path, 7, now + 1).expect("summarize ctrl");
+    assert!((ctrl_rep.pre_invocation_recall_latency_ms_p95 - 250.0).abs() < 1e-6);
+    assert!(
+        !ctrl_rep
+            .alerts
+            .iter()
+            .any(|a| a.contains("PreInvocation recall p95")),
+        "250ms recall p95 must NOT trigger 400ms alert: {:?}",
+        ctrl_rep.alerts
+    );
+
+    // Trigger: 6 recalls at 420ms MUST fire recall_p95 alert (> 400ms target).
+    for _ in 0..6 {
+        let mut ev = sample_event(now, "pre_invocation", "antigravity", 420.0);
+        ev.active_count = 1;
+        ev.tokens_est = 200;
+        ev.outcome_kind = Some("emitted".to_string());
+        append_quality_metric_to_path(&trigger_path, &ev).unwrap();
+    }
+    let trig_rep = summarize_metrics_file_nofollow(&trigger_path, 7, now + 1).expect("summarize trig");
+    assert!((trig_rep.pre_invocation_recall_latency_ms_p95 - 420.0).abs() < 1e-6);
+    assert!(
+        trig_rep
+            .alerts
+            .iter()
+            .any(|a| a.contains("PreInvocation recall p95") && a.contains("400 ms target")),
+        "420ms recall p95 must trigger 400ms alert: {:?}",
+        trig_rep.alerts
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn df314_08_debug_build_default_cortex_home_guard_and_canonicalization() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-df08-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    let fake_home = base.join("home");
+    let default_ch = fake_home.join(".cortex");
+    let isolated_ch = base.join("isolated-ch");
+    let sym_to_default = base.join("sym-ch");
+    fs::create_dir_all(&default_ch).unwrap();
+    fs::create_dir_all(&isolated_ch).unwrap();
+    std::os::unix::fs::symlink(&default_ch, &sym_to_default).unwrap();
+
+    // Unset or empty CORTEX_HOME is NEVER explicit non-default.
+    assert!(!is_explicit_non_default_cortex_home_with(
+        None,
+        Some(&fake_home),
+        &default_ch
+    ));
+    assert!(!is_explicit_non_default_cortex_home_with(
+        Some(OsStr::new("")),
+        Some(&fake_home),
+        &default_ch
+    ));
+    // Explicit CORTEX_HOME=$HOME/.cortex (or symlink/dot-alias resolving to it) is STILL default!
+    assert!(!is_explicit_non_default_cortex_home_with(
+        Some(default_ch.as_os_str()),
+        Some(&fake_home),
+        &default_ch
+    ));
+    let dot_alias = default_ch.join(".");
+    assert!(!is_explicit_non_default_cortex_home_with(
+        Some(dot_alias.as_os_str()),
+        Some(&fake_home),
+        &dot_alias
+    ));
+    assert!(!is_explicit_non_default_cortex_home_with(
+        Some(sym_to_default.as_os_str()),
+        Some(&fake_home),
+        &sym_to_default
+    ));
+    // Explicit isolated CORTEX_HOME=<tmp> IS non-default.
+    assert!(is_explicit_non_default_cortex_home_with(
+        Some(isolated_ch.as_os_str()),
+        Some(&fake_home),
+        &isolated_ch
+    ));
+
+    // Decision matrix:
+    // Debug build, default home, no opt-in -> SKIP even if initialized.
+    assert!(!should_record_local_metrics(true, false, false, false, true));
+    // Debug build, default home, explicit CORTEX_LOCAL_METRICS=1 -> ALLOW.
+    assert!(should_record_local_metrics(true, false, true, false, false));
+    // Debug build, isolated non-default CORTEX_HOME, initialized -> ALLOW.
+    assert!(should_record_local_metrics(true, false, false, true, true));
+    // Debug build, isolated non-default CORTEX_HOME, uninitialized, no opt-in -> SKIP (0 files created).
+    assert!(!should_record_local_metrics(true, false, false, true, false));
+    // CORTEX_DISABLE_LOCAL_METRICS=1 always wins over opt-in and non-default home.
+    assert!(!should_record_local_metrics(false, true, true, true, true));
+    assert!(!should_record_local_metrics(true, true, true, true, true));
+    // Release build, default home, initialized -> ALLOW.
+    assert!(should_record_local_metrics(false, false, false, false, true));
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn df314_32_prev_metrics_combined_aggregation_freshness_budget_and_symlink_rejection() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-df32-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let metrics_path = base.join("metrics.jsonl");
+    let prev_path = prev_metrics_path(&metrics_path);
+    assert_eq!(prev_path, base.join("metrics.jsonl.prev"));
+    let now = current_unix_secs();
+
+    // 1. Combined aggregation across `.jsonl.prev` (older) + `.jsonl` (newer).
+    let mut prev_ev = sample_event(now - 60, "pre_tool_use", "claude", 2.0);
+    prev_ev.denied_rule_id = Some("guard.prev.rule".to_string());
+    append_quality_metric_to_path(&prev_path, &prev_ev).unwrap();
+
+    let mut cur_ev = sample_event(now - 10, "pre_tool_use", "antigravity", 3.0);
+    cur_ev.denied_rule_id = Some("guard.cur.rule".to_string());
+    append_quality_metric_to_path(&metrics_path, &cur_ev).unwrap();
+
+    let combined = summarize_metrics_file_nofollow(&metrics_path, 7, now).expect("combined");
+    assert_eq!(combined.total_events, 2);
+    assert_eq!(combined.pre_tool_denials, 2);
+    assert_eq!(combined.top_denial_rules.get("guard.prev.rule"), Some(&1));
+    assert_eq!(combined.top_denial_rules.get("guard.cur.rule"), Some(&1));
+    assert_eq!(combined.by_harness.get("claude"), Some(&1));
+    assert_eq!(combined.by_harness.get("antigravity"), Some(&1));
+
+    // 2. 50,000-line freshness priority: 50,000 stale lines in `.jsonl.prev` must NOT starve
+    //    5 fresh lines in `.jsonl`!
+    let fresh_path = base.join("fresh.jsonl");
+    let fresh_prev = prev_metrics_path(&fresh_path);
+    let prev_line = format!(
+        "{}\n",
+        serde_json::to_string(&sample_event(now - 120, "pre_tool_use", "prev-harness", 1.0))
+            .unwrap()
+    );
+    {
+        let mut f = fs::File::create(&fresh_prev).unwrap();
+        let mut buf = String::with_capacity(prev_line.len() * 1000);
+        for _ in 0..1000 {
+            buf.push_str(&prev_line);
+        }
+        for _ in 0..50 {
+            f.write_all(buf.as_bytes()).unwrap();
+        }
+    }
+    for _ in 0..5 {
+        let mut fresh_ev = sample_event(now - 5, "pre_tool_use", "fresh-harness", 1.5);
+        fresh_ev.denied_rule_id = Some("guard.fresh.only".to_string());
+        append_quality_metric_to_path(&fresh_path, &fresh_ev).unwrap();
+    }
+    let prio = summarize_metrics_file_nofollow(&fresh_path, 7, now).expect("freshness budget");
+    assert_eq!(prio.total_events, MAX_READ_METRICS_LINES);
+    assert_eq!(
+        prio.by_harness.get("fresh-harness"),
+        Some(&5),
+        "all 5 fresh lines in metrics.jsonl must be preserved ahead of 50,000 lines in .jsonl.prev"
+    );
+    assert_eq!(
+        prio.by_harness.get("prev-harness"),
+        Some(&(MAX_READ_METRICS_LINES - 5))
+    );
+    assert_eq!(prio.top_denial_rules.get("guard.fresh.only"), Some(&5));
+
+    // 3. Symlink on `.jsonl.prev` MUST fail closed with POLICY_TAMPER_DETECTED!
+    let sym_base = base.join("sym_prev_test");
+    fs::create_dir_all(&sym_base).unwrap();
+    let real_cur = sym_base.join("metrics.jsonl");
+    append_quality_metric_to_path(&real_cur, &cur_ev).unwrap();
+    let target = sym_base.join("outside.txt");
+    fs::write(&target, "{}\n").unwrap();
+    std::os::unix::fs::symlink(&target, prev_metrics_path(&real_cur)).unwrap();
+    let err = summarize_metrics_file_nofollow(&real_cur, 7, now)
+        .expect_err("symlinked .jsonl.prev must fail closed");
+    assert!(
+        err.contains("POLICY_TAMPER_DETECTED"),
+        "expected POLICY_TAMPER_DETECTED on symlinked .jsonl.prev, got: {err}"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn df314_27_and_43_stop_continue_transcript_sync_outcomes_and_legacy_compat() {
+    let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+    let base = std::env::temp_dir().join(format!("cx-qmetrics-df43-{}", &nonce[..12]));
+    let _ = fs::remove_dir_all(&base);
+    fs::create_dir_all(&base).unwrap();
+    let metrics_path = base.join("metrics.jsonl");
+    let now = current_unix_secs();
+
+    // Legacy metrics.jsonl record lacking outcome_kind, stop_continue, and transcript_sync_* fields.
+    let legacy_line = format!(
+        "{{\"ts_unix\":{now},\"event_kind\":\"stop\",\"harness\":\"antigravity\",\"latency_ms\":12.5,\"stop_violations\":0}}\n"
+    );
+    fs::write(&metrics_path, legacy_line).unwrap();
+
+    // Append all 7 transcript sync outcomes plus stop_continue=true/false records.
+    let cases = [
+        ("synced", Some(3usize), true, 1usize, "stop_violation"),
+        ("synced", Some(2usize), false, 0usize, "stop_clean"),
+        ("skipped_stop_active", None, false, 0usize, "stop_clean"),
+        ("skipped_missing_workspace", None, false, 0usize, "stop_clean"),
+        ("skipped_missing_path", None, true, 1usize, "stop_violation"),
+        ("skipped_unverified_session", None, false, 0usize, "stop_clean"),
+        ("skipped_daemon_offline", None, true, 2usize, "stop_violation"),
+        ("error_or_timeout", None, false, 0usize, "stop_clean"),
+    ];
+    for (sync_out, accepted, cont, viols, kind) in cases {
+        let mut ev = sample_event(now, "stop", "antigravity", 15.0);
+        ev.outcome_kind = Some(kind.to_string());
+        ev.stop_violations = Some(viols);
+        ev.stop_continue = Some(cont);
+        ev.transcript_sync_outcome = Some(sync_out.to_string());
+        ev.transcript_sync_accepted = accepted;
+        append_quality_metric_to_path(&metrics_path, &ev).unwrap();
+    }
+
+    let rep = summarize_metrics_file_nofollow(&metrics_path, 7, now + 1).expect("summarize");
+    assert_eq!(rep.stop_calls, 9);
+    assert_eq!(rep.stop_continue_calls, 3);
+    assert_eq!(rep.stop_violation_calls, 3);
+    assert_eq!(rep.stop_total_violations, 4);
+    assert_eq!(rep.stop_transcript_sync_accepted_total, 5);
+    assert_eq!(rep.stop_transcript_sync_outcomes.get("synced"), Some(&2));
+    assert_eq!(
+        rep.stop_transcript_sync_outcomes.get("skipped_stop_active"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.stop_transcript_sync_outcomes
+            .get("skipped_missing_workspace"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.stop_transcript_sync_outcomes.get("skipped_missing_path"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.stop_transcript_sync_outcomes
+            .get("skipped_unverified_session"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.stop_transcript_sync_outcomes
+            .get("skipped_daemon_offline"),
+        Some(&1)
+    );
+    assert_eq!(
+        rep.stop_transcript_sync_outcomes.get("error_or_timeout"),
+        Some(&1)
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}

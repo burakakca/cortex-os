@@ -393,10 +393,10 @@ fn p0_policy_lock_v1_1_seals_all_four_artifacts_and_rejects_symlinks() {
 
     let controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
     let hierarchy = vec!["org-policy.yaml".to_string(), "workspace".to_string()];
-    let lock = compute_policy_lock(&ws, &controls, &hierarchy).expect("compute v1.2 lock");
+    let lock = compute_policy_lock(&ws, &controls, &hierarchy).expect("compute v1.3 lock");
 
     assert_eq!(lock.schema_version, POLICY_LOCK_SCHEMA_VERSION);
-    assert_eq!(lock.schema_version, "1.2");
+    assert_eq!(lock.schema_version, "1.3");
     assert_eq!(
         lock.constitution_blake3.as_deref(),
         Some(blake3::hash(const_bytes.as_bytes()).to_hex().as_str())
@@ -609,7 +609,9 @@ fn p0_policy_lock_rejects_legacy_v1_0_while_upgrade_helper_validates_v1_0_integr
             .is_none()
     );
 
-    let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    controls.external_host_policy = None;
+    controls.git_local_write_policy = None;
     let hierarchy = vec!["org-policy.yaml".to_string()];
     let const_hash = Some(blake3::hash(const_raw.as_bytes()).to_hex().to_string());
     let rules_map = BTreeMap::from([(

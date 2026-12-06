@@ -28,7 +28,27 @@ pub const STANDING_REVIEW_MAX_DAYS: u16 = 90;
 pub const MAX_GRANT_REASON_CHARS: usize = 200;
 pub const CLOCK_ROLLBACK_TOLERANCE_SECS: u64 = 5;
 
-/// 4-Tier Deny-Overrides-Allow path/action classification (`ADR-0002`).
+/// Read vs. Write/Mutate operation axis for the 4-Tier × Operation path classifier (`ADR-0020`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OperationKind {
+    /// Non-mutating read or inspection operation.
+    Read,
+    /// Mutating write, delete, rename, link, or execution operation.
+    Write,
+}
+
+impl OperationKind {
+    /// Map a [`GrantCapability`] to its corresponding [`OperationKind`].
+    #[inline]
+    pub const fn from_capability(cap: GrantCapability) -> Self {
+        match cap {
+            GrantCapability::FsRead => Self::Read,
+            GrantCapability::FsWrite | GrantCapability::GitLocalWrite => Self::Write,
+        }
+    }
+}
+
+/// 4-Tier Deny-Overrides-Allow path/action classification (`ADR-0002`, `ADR-0020`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GrantTier {

@@ -16,10 +16,10 @@ use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::serve::monotonic_iso8601_utc;
 use cortex_core::ipc_auth::ensure_ws_cap_token;
 use cortex_core::policy_ratchet::{
-    PersonalProfile, PolicyControls, PolicyTemplateKind, build_constitution_from_template,
-    check_required_axioms, compute_policy_lock_with_parent_floor,
-    merge_personal_profile_into_constitution, merge_policy_ratchet, verify_policy_lock_nofollow,
-    write_policy_lock_nofollow,
+    ExternalHostPolicy, GitLocalWritePolicy, POLICY_LOCK_SCHEMA_VERSION, PersonalProfile,
+    PolicyControls, PolicyTemplateKind, build_constitution_from_template, check_required_axioms,
+    compute_policy_lock_with_parent_floor, merge_personal_profile_into_constitution,
+    merge_policy_ratchet, verify_policy_lock_nofollow, write_policy_lock_nofollow,
 };
 use cortex_core::{Constitution, MAX_CONSTITUTION_BYTES, MaintainersRegistry};
 use serde_json::json;
@@ -70,6 +70,9 @@ pub fn run_init_with_template(
         None => None,
     };
 
+    let external_host_override = args.external_host.map(ExternalHostPolicy::from);
+    let git_local_write_override = args.git_local_write.map(GitLocalWritePolicy::from);
+
     let preserved_lock_opt = if write_policy_lock && template_opt.is_none() && !args.force_reset_policy
     {
         match verify_policy_lock_nofollow(&ws) {
@@ -84,19 +87,50 @@ pub fn run_init_with_template(
     };
 
     let (base_controls, mut base_hierarchy, existing_floor) = if let Some(existing) = preserved_lock_opt {
-        (
-            existing.effective_controls,
-            existing.hierarchy,
-            existing.parent_controls_floor,
-        )
+        let mut controls = existing.effective_controls;
+        let mut floor = existing.parent_controls_floor;
+        if existing.schema_version.trim() != POLICY_LOCK_SCHEMA_VERSION {
+            controls.materialize_v1_3_defaults();
+            if let Some(ref mut f) = floor {
+                f.materialize_v1_3_defaults();
+            }
+        }
+        if let Some(next_host) = external_host_override {
+            let prev_host = controls.effective_external_host_policy();
+            if next_host.rank() < prev_host.rank() {
+                eprintln!(
+                    "POLICY_RATCHET_VIOLATION: `--external-host {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
+                    next_host.as_str(),
+                    prev_host.as_str(),
+                );
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            controls.external_host_policy = Some(next_host);
+        }
+        if let Some(next_git) = git_local_write_override {
+            let prev_git = controls.effective_git_local_write_policy();
+            if next_git.rank() < prev_git.rank() {
+                eprintln!(
+                    "POLICY_RATCHET_VIOLATION: `--git-local-write {}` relaxes preserved policy.lock.json `{}` without `--force-reset-policy`",
+                    next_git.as_str(),
+                    prev_git.as_str(),
+                );
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
+            controls.git_local_write_policy = Some(next_git);
+        }
+        (controls, existing.hierarchy, floor)
     } else {
-        (
-            template_opt
-                .map(PolicyControls::from_template)
-                .unwrap_or_default(),
-            Vec::new(),
-            None,
-        )
+        let mut controls = template_opt
+            .map(PolicyControls::from_template)
+            .unwrap_or_default();
+        if let Some(next_host) = external_host_override {
+            controls.external_host_policy = Some(next_host);
+        }
+        if let Some(next_git) = git_local_write_override {
+            controls.git_local_write_policy = Some(next_git);
+        }
+        (controls, Vec::new(), None)
     };
 
     let (effective_controls, mut hierarchy, parent_controls_floor) =
@@ -146,6 +180,15 @@ pub fn run_init_with_template(
             };
             (merged, next_hierarchy, next_floor)
         } else {
+            if let Some(ref floor) = existing_floor
+                && let Err(violations) = merge_policy_ratchet(floor, &base_controls)
+            {
+                eprintln!(
+                    "POLICY_RATCHET_VIOLATION: controls violate recorded `parent_controls_floor`: {}",
+                    violations.join("; ")
+                );
+                return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
+            }
             (base_controls, base_hierarchy, existing_floor)
         };
     if hierarchy.is_empty() {
@@ -262,7 +305,7 @@ pub fn run_init_with_template(
         None => repo_constitution.clone(),
     };
 
-    if write_policy_lock {
+    let (active_external_host, active_git_local_write) = if write_policy_lock {
         let axiom_violations = check_required_axioms(&effective_controls, &repo_constitution);
         if !axiom_violations.is_empty() {
             eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
@@ -288,7 +331,16 @@ pub fn run_init_with_template(
             eprintln!("cortex init failed writing policy.lock.json: {e}");
             return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
         }
+        (
+            lock.effective_controls.effective_external_host_policy(),
+            lock.effective_controls.effective_git_local_write_policy(),
+        )
     } else {
+        if external_host_override.is_some() || git_local_write_override.is_some() {
+            eprintln!(
+                "note: `--external-host` / `--git-local-write` require `--write-policy-lock` (or `/dev/tty` `cortex policy external-host` / `cortex policy git-local-write`) to persist into `policy.lock.json`."
+            );
+        }
         match verify_policy_lock_nofollow(&ws) {
             Ok(Some(lock)) => {
                 let axiom_violations =
@@ -297,14 +349,21 @@ pub fn run_init_with_template(
                     eprintln!("POLICY_TAMPER_DETECTED: {}", axiom_violations.join("; "));
                     return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
                 }
+                (
+                    lock.effective_controls.effective_external_host_policy(),
+                    lock.effective_controls.effective_git_local_write_policy(),
+                )
             }
-            Ok(None) => {}
+            Ok(None) => (
+                ExternalHostPolicy::HandsOff,
+                GitLocalWritePolicy::WorkspaceAllowed,
+            ),
             Err(msg) => {
                 eprintln!("{msg}");
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
         }
-    }
+    };
 
     let maintainers_count = match MaintainersRegistry::load_from_workspace_nofollow(&ws) {
         Ok(Some(reg)) => reg.maintainers.len(),
@@ -378,6 +437,8 @@ pub fn run_init_with_template(
                 "constitution_loaded": constitution_on_disk,
                 "personal_profile_loaded": personal_profile_loaded,
                 "policy_lock_written": write_policy_lock,
+                "external_host_policy": active_external_host.as_str(),
+                "git_local_write_policy": active_git_local_write.as_str(),
                 "maintainers_loaded": maintainers_count,
                 "synced_axioms": synced_axioms,
                 "synced_adrs": synced_adrs,
@@ -385,7 +446,14 @@ pub fn run_init_with_template(
         );
     } else {
         println!(
-            "cortex init: OK (mode={mode_str}, namespace={ns}, constitution_loaded={constitution_on_disk}, maintainers={maintainers_count}, synced_axioms={synced_axioms}, synced_adrs={synced_adrs})"
+            "cortex init: OK (mode={mode_str}, namespace={ns}, constitution_loaded={constitution_on_disk}, maintainers={maintainers_count}, synced_axioms={synced_axioms}, synced_adrs={synced_adrs}, external_host_policy={}, git_local_write_policy={})",
+            active_external_host.as_str(),
+            active_git_local_write.as_str(),
+        );
+        println!(
+            "  posture: Tier 1 (CORTEX kernel/auth/OS trust) & Tier 2B (secrets) strictly enforced; Tier 3 external_host_policy={}; local Git git_local_write_policy={} (configurable at init time or via `/dev/tty` `cortex policy`)",
+            active_external_host.as_str(),
+            active_git_local_write.as_str(),
         );
     }
     ExitCode::from(EXIT_OK)

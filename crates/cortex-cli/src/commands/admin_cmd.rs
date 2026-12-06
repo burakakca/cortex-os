@@ -239,6 +239,113 @@ pub fn run_stats_tokens_cli_impl(
     ExitCode::from(EXIT_OK)
 }
 
+fn format_stats_quality_report(report: &crate::quality_metrics::QualityStatsReport) -> String {
+    use std::fmt::Write as _;
+
+    let non_skipped = report
+        .pre_invocation_calls
+        .saturating_sub(report.pre_invocation_fastpath_skips);
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "CORTEX-OS Local Quality Telemetry ({} days, {}):\n  \
+         Total events:       {}\n  \
+         PreInvocation:      {} calls ({:.1}% fast-path skip, {} real: {} emitted [active={}, scip_only={}, revoked_only={}, offline={}, mean_tok={:.0}], {:.1}% abstain, {} dedup, {} ipc-err [{:.1}%], {:.1}% active truncated)\n  \
+         PreInvocation lat:  overall p50={:.2}ms p95={:.2}ms | fastpath p50={:.2}ms p95={:.2}ms | recall p50={:.2}ms p95={:.2}ms\n  \
+         PreToolUse:         {} calls ({} denials, {:.1}% denial rate, p95={:.2}ms)\n  \
+         Stop hooks:         {} calls ({} continue, {} with violations, {} total violations, p95={:.2}ms)\n  \
+         MCP tool calls:     {} calls ({} errors [{:.1}%], p50={:.2}ms p95={:.2}ms)",
+        report.days,
+        report.metrics_path,
+        report.total_events,
+        report.pre_invocation_calls,
+        report.fastpath_skip_rate * 100.0,
+        non_skipped,
+        report.pre_invocation_emitted,
+        report.pre_invocation_emitted_with_active,
+        report.pre_invocation_emitted_scip_only,
+        report.pre_invocation_emitted_revoked_only,
+        report.pre_invocation_offline_fallbacks,
+        report.pre_invocation_emitted_tokens_mean,
+        report.abstention_rate * 100.0,
+        report.pre_invocation_dedup_suppressed,
+        report.pre_invocation_ipc_errors,
+        report.pre_invocation_ipc_error_rate * 100.0,
+        report.active_truncation_rate * 100.0,
+        report.latency_ms_p50,
+        report.latency_ms_p95,
+        report.pre_invocation_fastpath_latency_ms_p50,
+        report.pre_invocation_fastpath_latency_ms_p95,
+        report.pre_invocation_recall_latency_ms_p50,
+        report.pre_invocation_recall_latency_ms_p95,
+        report.pre_tool_calls,
+        report.pre_tool_denials,
+        report.pre_tool_denial_rate * 100.0,
+        report.pre_tool_latency_ms_p95,
+        report.stop_calls,
+        report.stop_continue_calls,
+        report.stop_violation_calls,
+        report.stop_total_violations,
+        report.stop_latency_ms_p95,
+        report.mcp_calls,
+        report.mcp_errors,
+        report.mcp_error_rate * 100.0,
+        report.mcp_latency_ms_p50,
+        report.mcp_latency_ms_p95,
+    );
+    if !report.stop_outcomes.is_empty() {
+        let stop_summary: Vec<String> = report
+            .stop_outcomes
+            .iter()
+            .map(|(k, c)| format!("{k}={c}"))
+            .collect();
+        let _ = writeln!(out, "  Stop outcomes:      {}", stop_summary.join(", "));
+    }
+    if !report.stop_transcript_sync_outcomes.is_empty()
+        || report.stop_transcript_sync_accepted_total > 0
+    {
+        let sync_summary: Vec<String> = report
+            .stop_transcript_sync_outcomes
+            .iter()
+            .map(|(k, c)| format!("{k}={c}"))
+            .collect();
+        let _ = writeln!(
+            out,
+            "  Stop transcript:    {} (accepted={})",
+            if sync_summary.is_empty() {
+                "none".to_string()
+            } else {
+                sync_summary.join(", ")
+            },
+            report.stop_transcript_sync_accepted_total,
+        );
+    }
+    if !report.by_harness.is_empty() {
+        let summary: Vec<String> = report
+            .by_harness
+            .iter()
+            .map(|(h, c)| format!("{h}={c}"))
+            .collect();
+        let _ = writeln!(out, "  By harness:         {}", summary.join(", "));
+    }
+    if !report.top_denial_rules.is_empty() {
+        let _ = writeln!(out, "  Top denial rules:");
+        for (rule, count) in &report.top_denial_rules {
+            let _ = writeln!(out, "    - {rule}: {count}");
+        }
+    }
+    if !report.mcp_tools_breakdown.is_empty() {
+        let _ = writeln!(out, "  MCP tool breakdown:");
+        for (tool, count) in &report.mcp_tools_breakdown {
+            let _ = writeln!(out, "    - {tool}: {count}");
+        }
+    }
+    for alert in &report.alerts {
+        let _ = writeln!(out, "  ALERT: {alert}");
+    }
+    out
+}
+
 pub fn run_stats_quality_cli_impl(
     days: u32,
     metrics_file: Option<PathBuf>,
@@ -267,85 +374,7 @@ pub fn run_stats_quality_cli_impl(
             }
         }
     } else {
-        let non_skipped = report
-            .pre_invocation_calls
-            .saturating_sub(report.pre_invocation_fastpath_skips);
-        println!(
-            "CORTEX-OS Local Quality Telemetry ({} days, {}):\n  \
-             Total events:       {}\n  \
-             PreInvocation:      {} calls ({:.1}% fast-path skip, {} real: {} emitted [active={}, scip_only={}, revoked_only={}, offline={}, mean_tok={:.0}], {:.1}% abstain, {} dedup, {} ipc-err [{:.1}%], {:.1}% active truncated)\n  \
-             PreInvocation lat:  overall p50={:.2}ms p95={:.2}ms | fastpath p50={:.2}ms p95={:.2}ms | recall p50={:.2}ms p95={:.2}ms\n  \
-             PreToolUse:         {} calls ({} denials, {:.1}% denial rate, p95={:.2}ms)\n  \
-             Stop hooks:         {} calls ({} with violations, {} total violations, p95={:.2}ms)\n  \
-             MCP tool calls:     {} calls ({} errors [{:.1}%], p50={:.2}ms p95={:.2}ms)",
-            report.days,
-            report.metrics_path,
-            report.total_events,
-            report.pre_invocation_calls,
-            report.fastpath_skip_rate * 100.0,
-            non_skipped,
-            report.pre_invocation_emitted,
-            report.pre_invocation_emitted_with_active,
-            report.pre_invocation_emitted_scip_only,
-            report.pre_invocation_emitted_revoked_only,
-            report.pre_invocation_offline_fallbacks,
-            report.pre_invocation_emitted_tokens_mean,
-            report.abstention_rate * 100.0,
-            report.pre_invocation_dedup_suppressed,
-            report.pre_invocation_ipc_errors,
-            report.pre_invocation_ipc_error_rate * 100.0,
-            report.active_truncation_rate * 100.0,
-            report.latency_ms_p50,
-            report.latency_ms_p95,
-            report.pre_invocation_fastpath_latency_ms_p50,
-            report.pre_invocation_fastpath_latency_ms_p95,
-            report.pre_invocation_recall_latency_ms_p50,
-            report.pre_invocation_recall_latency_ms_p95,
-            report.pre_tool_calls,
-            report.pre_tool_denials,
-            report.pre_tool_denial_rate * 100.0,
-            report.pre_tool_latency_ms_p95,
-            report.stop_calls,
-            report.stop_violation_calls,
-            report.stop_total_violations,
-            report.stop_latency_ms_p95,
-            report.mcp_calls,
-            report.mcp_errors,
-            report.mcp_error_rate * 100.0,
-            report.mcp_latency_ms_p50,
-            report.mcp_latency_ms_p95,
-        );
-        if !report.stop_outcomes.is_empty() {
-            let stop_summary: Vec<String> = report
-                .stop_outcomes
-                .iter()
-                .map(|(k, c)| format!("{k}={c}"))
-                .collect();
-            println!("  Stop outcomes:      {}", stop_summary.join(", "));
-        }
-        if !report.by_harness.is_empty() {
-            let summary: Vec<String> = report
-                .by_harness
-                .iter()
-                .map(|(h, c)| format!("{h}={c}"))
-                .collect();
-            println!("  By harness:         {}", summary.join(", "));
-        }
-        if !report.top_denial_rules.is_empty() {
-            println!("  Top denial rules:");
-            for (rule, count) in &report.top_denial_rules {
-                println!("    - {rule}: {count}");
-            }
-        }
-        if !report.mcp_tools_breakdown.is_empty() {
-            println!("  MCP tool breakdown:");
-            for (tool, count) in &report.mcp_tools_breakdown {
-                println!("    - {tool}: {count}");
-            }
-        }
-        for alert in &report.alerts {
-            println!("  ALERT: {alert}");
-        }
+        print!("{}", format_stats_quality_report(&report));
     }
     ExitCode::from(EXIT_OK)
 }
@@ -395,5 +424,61 @@ pub fn run_gc_cli_impl(
             eprintln!("cortex gc failed: {e}");
             ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::quality_metrics::{
+        append_quality_metric_to_path, current_unix_secs, summarize_metrics_file_nofollow,
+        QualityMetricEvent,
+    };
+    use std::fs;
+
+    #[test]
+    fn stats_quality_formatter_displays_stop_continue_and_transcript_sync_summary() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-admin-qfmt-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let path = base.join("metrics.jsonl");
+        let now = current_unix_secs();
+
+        append_quality_metric_to_path(
+            &path,
+            &QualityMetricEvent {
+                ts_unix: now,
+                event_kind: "stop".to_string(),
+                harness: "antigravity".to_string(),
+                latency_ms: 22.0,
+                fastpath_skipped: false,
+                active_count: 0,
+                revoked_count: 0,
+                scip_count: 0,
+                active_truncated: false,
+                tokens_est: 0,
+                denied_rule_id: None,
+                mcp_tool_name: None,
+                outcome_kind: Some("stop_violation".to_string()),
+                stop_violations: Some(1),
+                stop_continue: Some(true),
+                transcript_sync_outcome: Some("synced".to_string()),
+                transcript_sync_accepted: Some(4),
+            },
+        )
+        .unwrap();
+
+        let report = summarize_metrics_file_nofollow(&path, 7, now + 1).expect("summarize");
+        let rendered = format_stats_quality_report(&report);
+        assert!(
+            rendered.contains("Stop hooks:         1 calls (1 continue, 1 with violations"),
+            "missing stop_continue count in output:\n{rendered}"
+        );
+        assert!(
+            rendered.contains("Stop transcript:    synced=1 (accepted=4)"),
+            "missing stop transcript sync summary in output:\n{rendered}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

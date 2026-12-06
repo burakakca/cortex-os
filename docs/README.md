@@ -36,7 +36,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.2 (`13` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-0018`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-0022`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 ---
 
@@ -64,3 +64,7 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-im
 | [ADR-0016](./adr/ADR-0016-six-harness-verified-stop-transcript-sync.md) | `v3.13.0` | Six-harness verified, workspace-bound passive `Stop`-hook transcript synchronization & harness-scoped IPC contract |
 | [ADR-0017](./adr/ADR-0017-capability-scoped-readonly-research-delegation.md) | `v3.13.0` | Harness-scoped delegation hardening (`HarnessId::Antigravity` isolation, `policy.lock.json` tamper parity), closed-world read-only `research` exemption, strict ASCII `define_subagent` anti-shadowing & universal delegation prompt-scanner parity |
 | [ADR-0018](./adr/ADR-0018-managed-lock-profile-and-customization-lifecycle.md) | `v3.14.0` | N-1-safe `.cortex/managed.lock.json` `bootstrap_profile` persistence, tiered default-deny customization reconciliation (`--resolve`), strictly offline path-filtered 3-way merge bases & fail-closed conditional SQLite backup |
+| [ADR-0019](./adr/ADR-0019-execution-plane-delegation-boundary.md) | `v3.15.0` | Execution-plane delegation boundary retiring natural-language prose scanning on delegation tools while preserving structural anti-shadowing, alias-conflict & tamper-lock guards |
+| [ADR-0020](./adr/ADR-0020-workspace-first-path-tier-architecture.md) | `v3.15.0` | Workspace-first 4-tier `Tier × Operation` path architecture separating CORTEX kernel (1A/1B/1C), user secrets (2B), and opt-in Tier-3 external host controls (`policy.lock.json` v1.3 `external_host_policy`) |
+| [ADR-0021](./adr/ADR-0021-workspace-default-local-reversible-git.md) | `v3.15.0` | Workspace-default bounded local reversible Git writes (`add`/`commit`/`branch`/`switch -c`/`stash`) with hardened parser/worktree checks and opt-in `policy.lock.json` v1.3 `git_local_write_policy` lock |
+| [ADR-0022](./adr/ADR-0022-clap-derived-shell-cli-governance-boundary.md) | `v3.15.0` | Clap-derived multi-level shell CLI governance boundary permitting verified read-only `StatelessZeroDb` inspection subcommands while preserving fail-closed mutating CLI blocks |

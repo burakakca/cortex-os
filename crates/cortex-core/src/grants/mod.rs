@@ -6,6 +6,7 @@
 
 pub mod mac;
 pub mod tiers;
+pub mod tiers_host;
 pub mod types;
 
 #[cfg(test)]
@@ -20,8 +21,10 @@ pub use mac::{
     verify_snapshot_mac, verify_write_receipt_mac,
 };
 pub use tiers::{
-    classify_canonical_path, classify_canonical_path_with_policy, classify_raw_rel_segments,
-    classify_raw_rel_segments_with_policy, classify_ws_rel_segments,
+    TIER1B_SECRET_FILENAMES, classify_canonical_path, classify_canonical_path_for_op,
+    classify_canonical_path_with_policy, classify_raw_rel_segments,
+    classify_raw_rel_segments_for_op, classify_raw_rel_segments_with_policy,
+    classify_ws_rel_segments, classify_ws_rel_segments_for_op,
     classify_ws_rel_segments_with_policy, eq_path_ci, is_protected_ancestor_ws_segments,
     is_protected_ancestor_ws_segments_with_policy, strip_path_prefix_ci,
 };
@@ -30,7 +33,7 @@ pub use types::{
     GRANT_STORE_SCHEMA_VERSION, GitLocalAction, GrantCapability, GrantDuration, GrantStatus,
     GrantStoreSnapshot, GrantTarget, GrantTier, GrantWriteReceipt, MAX_ACTIVE_GRANTS_PER_WS,
     MAX_GRANT_REASON_CHARS, MAX_GRANT_STORE_BYTES, MAX_PENDING_REQUESTS_GLOBAL,
-    MAX_PENDING_REQUESTS_PER_WS, MAX_REVOKED_TOMBSTONES, ONCE_GRANT_MAX_IDLE_SECS,
+    MAX_PENDING_REQUESTS_PER_WS, MAX_REVOKED_TOMBSTONES, ONCE_GRANT_MAX_IDLE_SECS, OperationKind,
     PENDING_REQUEST_TTL_SECS, PendingGrantRequest, SESSION_GRANT_HARD_CAP_SECS,
     STANDING_REVIEW_DEFAULT_DAYS, STANDING_REVIEW_MAX_DAYS, STANDING_REVIEW_MIN_DAYS,
     TIER2B_TTL_MAX_SECS, TTL_GRANT_MAX_SECS, TTL_GRANT_MIN_SECS, format_unix_to_rfc3339_utc,

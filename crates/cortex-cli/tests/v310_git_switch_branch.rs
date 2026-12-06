@@ -16,6 +16,9 @@ use cortex_core::grants::{
     GitLocalAction, GrantCapability, GrantDuration, GrantTarget, GrantTier,
     ONCE_GRANT_MAX_IDLE_SECS, format_unix_to_rfc3339_utc,
 };
+use cortex_core::policy_ratchet::{
+    PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+};
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -156,8 +159,44 @@ fn adr0011_git_switch_allow_and_deny_matrix_with_and_without_grants() {
         )
     };
 
-    // 1. Without a grant, valid flag-free `git switch -c` / `--create` forms DENY as Tier-2A
-    //    `TIER2_GRANTABLE` (`ACCESS_GRANT_REQUIRED`), NEVER as `NON_GRANTABLE_INVARIANT`.
+    // 0. ADR-0021: In an unlocked workspace (`git_local_write_policy = workspace_allowed`),
+    //    flag-free `git switch -c` / `--create` forms ALLOW without a grant, while unsafe
+    //    forms STILL DENY as Tier-1 `NON_GRANTABLE_INVARIANT`.
+    for unlocked_ok in [
+        "git switch -c feat/foo",
+        "git switch --create feat/foo",
+        "git switch --create=feat/foo",
+        "git -C . switch -c feat/dash-c",
+    ] {
+        let dec = eval_cmd(unlocked_ok);
+        assert_eq!(
+            dec.decision, "allow",
+            "ADR-0021 unlocked workspace_allowed must allow `{unlocked_ok}`, got: {dec:?}"
+        );
+    }
+    for unlocked_bad in [
+        "git switch main",
+        "git switch -C feat/foo",
+        "git checkout -b feat/foo",
+    ] {
+        let dec = eval_cmd(unlocked_bad);
+        assert_eq!(dec.decision, "deny", "unsafe `{unlocked_bad}` must still deny when unlocked");
+        assert!(
+            dec.reason.unwrap_or_default().contains("NON_GRANTABLE_INVARIANT"),
+            "expected NON_GRANTABLE_INVARIANT for `{unlocked_bad}`"
+        );
+    }
+
+    // Pin a `Strict` v1.3 `policy.lock.json` (`git_local_write_policy = grant_required`) to
+    // verify the full `ADR-0011 §4` grant-gating & `--once` zero-consumption matrix verbatim.
+    let strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    let strict_lock = compute_policy_lock(&ws, &strict_controls, &[]).expect("compute strict lock");
+    write_policy_lock_nofollow(&ws, &strict_lock).expect("write strict lock");
+    git_run(&ws, &["add", "policy.lock.json"]);
+    git_run(&ws, &["commit", "-q", "-m", "seal strict policy lock"]);
+
+    // 1. Under `grant_required` without a grant, valid flag-free `git switch -c` / `--create`
+    //    forms DENY as Tier-2A `TIER2_GRANTABLE` (`ACCESS_GRANT_REQUIRED`), NEVER as `NON_GRANTABLE_INVARIANT`.
     for grantable_cmd in [
         "git switch -c feat/foo",
         "git switch --create feat/foo",

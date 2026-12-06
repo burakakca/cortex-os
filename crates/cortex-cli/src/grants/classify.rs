@@ -15,9 +15,9 @@ use crate::harnesses::path_namei::{
 use crate::upgrade::manifest::{ManifestError, load_manifest_nofollow};
 use cortex_core::RepoPathPolicy;
 use cortex_core::grants::{
-    GrantCapability, GrantDuration, GrantStatus, GrantTier, classify_canonical_path_with_policy,
-    classify_raw_rel_segments_with_policy, eq_path_ci, normalize_unicode_nfc_path,
-    strip_path_prefix_ci, validate_raw_grant_target,
+    GrantCapability, GrantDuration, GrantStatus, GrantTier, OperationKind,
+    classify_canonical_path_for_op, classify_raw_rel_segments_for_op, eq_path_ci,
+    normalize_unicode_nfc_path, strip_path_prefix_ci, validate_raw_grant_target,
 };
 use cortex_core::ipc_auth::constant_time_eq;
 use std::fs;
@@ -233,25 +233,60 @@ pub fn verify_no_materialized_symlink_components(
     Ok(())
 }
 
-/// Policy-aware counterpart of [`classify_target_for_workspace`] applying a verified
-/// [`RepoPathPolicy`] across Layers 4–6 (`ADR-0011` §2–§3) while preserving Layers 1–3 precedence.
-pub fn classify_target_for_workspace_with_policy(
+/// Operation- and policy-aware counterpart of [`classify_target_for_workspace`] applying
+/// [`OperationKind`] (`ADR-0020`) and a verified [`RepoPathPolicy`] (`ADR-0011` §2–§3) while
+/// combining `raw_tier.max_precedence(canon_tier)` to defeat symlink laundering across tiers.
+pub fn classify_target_for_workspace_with_policy_for_op(
     raw_target: &str,
     workspace_root: &Path,
     home_dir: Option<&Path>,
     cortex_home: Option<&Path>,
     policy: &RepoPathPolicy,
+    op: OperationKind,
 ) -> Result<ClassifiedTarget, String> {
     validate_raw_grant_target(raw_target)?;
     let managed_entries = load_managed_entries_strict(workspace_root)?;
 
     let ws_canon_path = fs::canonicalize(workspace_root).ok();
     let ws_canon = canonical_workspace_root_str(workspace_root);
+    let ws_abs_lex_path = if workspace_root.is_absolute() {
+        workspace_root.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(workspace_root)
+    } else {
+        workspace_root.to_path_buf()
+    };
+    let ws_lex = normalize_lexical_abs(&ws_abs_lex_path.to_string_lossy().replace('\\', "/"));
     let home_roots = collect_home_roots(home_dir);
     let cortex_home_roots = collect_cortex_home_roots(cortex_home, home_dir);
 
     let stripped = cortex_core::grants::strip_file_uri_prefix(raw_target);
     let norm = stripped.replace('\\', "/");
+
+    let classify_raw_abs = |raw_abs: &str| -> GrantTier {
+        let abs_lex = normalize_lexical_abs(raw_abs);
+        if let Some(rel) = strip_path_prefix_ci(&abs_lex, &ws_lex)
+            .or_else(|| strip_path_prefix_ci(&abs_lex, &ws_canon))
+        {
+            classify_raw_rel_segments_for_op(&rel, &managed_entries, policy, op)
+        } else if eq_path_ci(&abs_lex, &ws_lex) || eq_path_ci(&abs_lex, &ws_canon) {
+            if op == OperationKind::Read {
+                GrantTier::NormalWorkspace
+            } else {
+                GrantTier::Tier1CortexInvariant
+            }
+        } else {
+            classify_canonical_path_for_op(
+                &abs_lex,
+                &ws_canon,
+                &home_roots,
+                &cortex_home_roots,
+                &managed_entries,
+                policy,
+                op,
+            )
+        }
+    };
 
     let (abs_raw, raw_tier) = if let Some(after_tilde) = norm.strip_prefix("~/") {
         let Some(home) = home_dir.filter(|h| !h.as_os_str().is_empty()) else {
@@ -261,9 +296,11 @@ pub fn classify_target_for_workspace_with_policy(
         };
         let home_lex = normalize_lexical_abs(&home.to_string_lossy().replace('\\', "/"));
         let expanded = format!("{home_lex}/{after_tilde}");
-        (expanded, GrantTier::NormalWorkspace)
+        let r_tier = classify_raw_abs(&expanded);
+        (expanded, r_tier)
     } else if norm.starts_with('/') {
-        (norm.clone(), GrantTier::NormalWorkspace)
+        let r_tier = classify_raw_abs(&norm);
+        (norm.clone(), r_tier)
     } else {
         if rejects_raw_ancestor_symlinks_before_dotdot(
             workspace_root,
@@ -274,7 +311,7 @@ pub fn classify_target_for_workspace_with_policy(
                 "POLICY_TAMPER_DETECTED: raw ancestor symlink traversal rejected for `{raw_target}`"
             ));
         }
-        let r_tier = classify_raw_rel_segments_with_policy(&norm, &managed_entries, policy);
+        let r_tier = classify_raw_rel_segments_for_op(&norm, &managed_entries, policy, op);
         let joined = format!("{ws_canon}/{}", norm.trim_start_matches('/'));
         (joined, r_tier)
     };
@@ -294,13 +331,14 @@ pub fn classify_target_for_workspace_with_policy(
     })?;
     let canonical_path = normalize_unicode_nfc_path(&resolved);
 
-    let canon_tier = classify_canonical_path_with_policy(
+    let canon_tier = classify_canonical_path_for_op(
         &canonical_path,
         &ws_canon,
         &home_roots,
         &cortex_home_roots,
         &managed_entries,
         policy,
+        op,
     );
     let tier = raw_tier.max_precedence(canon_tier);
     let workspace_rel_path = strip_path_prefix_ci(&canonical_path, &ws_canon);
@@ -315,6 +353,26 @@ pub fn classify_target_for_workspace_with_policy(
         is_existing_file,
         saw_symlink,
     })
+}
+
+/// Policy-aware counterpart of [`classify_target_for_workspace`] applying a verified
+/// [`RepoPathPolicy`] across Layers 4–6 (`ADR-0011` §2–§3) while defaulting to
+/// [`OperationKind::Write`].
+pub fn classify_target_for_workspace_with_policy(
+    raw_target: &str,
+    workspace_root: &Path,
+    home_dir: Option<&Path>,
+    cortex_home: Option<&Path>,
+    policy: &RepoPathPolicy,
+) -> Result<ClassifiedTarget, String> {
+    classify_target_for_workspace_with_policy_for_op(
+        raw_target,
+        workspace_root,
+        home_dir,
+        cortex_home,
+        policy,
+        OperationKind::Write,
+    )
 }
 
 /// Resolve and classify `raw_target` for `workspace_root` using `path_namei.rs` ancestor-anchored

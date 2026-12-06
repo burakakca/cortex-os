@@ -14,10 +14,11 @@ use crate::ipc::peer_process::ensure_human_non_subagent_process;
 use crate::tty_challenge::{generate_csprng_4digit_pin, verify_tty_pin_exchange};
 use cortex_core::fs_safe::{read_to_string_nofollow, write_atomic_nofollow_mode};
 use cortex_core::policy_ratchet::{
-    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, PolicyControls, PolicyLockfile,
-    PolicyTemplateKind, check_required_axioms, compute_policy_lock_with_parent_floor,
-    merge_policy_ratchet, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
-    verify_workspace_target_no_symlink_chain, write_policy_lock_nofollow,
+    MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, POLICY_LOCK_SCHEMA_VERSION, PolicyControls,
+    PolicyLockfile, PolicyTemplateKind, check_required_axioms,
+    compute_policy_lock_with_parent_floor, merge_policy_ratchet, verify_policy_lock_nofollow,
+    verify_policy_lock_str_canonical, verify_workspace_target_no_symlink_chain,
+    write_policy_lock_nofollow,
 };
 use cortex_core::{Constitution, MaintainersRegistry};
 use serde_json::json;
@@ -127,13 +128,23 @@ pub(crate) fn load_or_init_controls_for_mutation(
     require_existing: bool,
 ) -> Result<LoadedMutationBase, (ExitCode, String)> {
     match verify_policy_lock_nofollow(ws) {
-        Ok(Some(lock)) => Ok(LoadedMutationBase {
-            controls: lock.effective_controls.clone(),
-            hierarchy: lock.hierarchy.clone(),
-            parent_floor: lock.parent_controls_floor.clone(),
-            pre_mutation_lock: Some(lock),
-            created_new: false,
-        }),
+        Ok(Some(lock)) => {
+            let mut controls = lock.effective_controls.clone();
+            let mut parent_floor = lock.parent_controls_floor.clone();
+            if lock.schema_version.trim() != POLICY_LOCK_SCHEMA_VERSION {
+                controls.materialize_v1_3_defaults();
+                if let Some(ref mut floor) = parent_floor {
+                    floor.materialize_v1_3_defaults();
+                }
+            }
+            Ok(LoadedMutationBase {
+                controls,
+                hierarchy: lock.hierarchy.clone(),
+                parent_floor,
+                pre_mutation_lock: Some(lock),
+                created_new: false,
+            })
+        }
         Err(msg) => Err((ExitCode::from(CanonicalExitCode::PolicyTamperDetected), msg)),
         Ok(None) => {
             if require_existing {

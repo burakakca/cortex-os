@@ -18,7 +18,8 @@ use crate::hook_agy::{
 };
 use crate::hook_gemini::open_verified_gemini_transcript;
 use crate::ipc::{
-    resolve_default_socket_path, ClientConnectOptions, IngestTranscriptRequest, IpcClient,
+    resolve_default_socket_path, ClientConnectOptions, HookConnectError, IngestTranscriptRequest,
+    IpcClient,
 };
 use crate::runtime_init::build_tokio_runtime;
 use crate::serve::monotonic_iso8601_utc;
@@ -29,8 +30,27 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
 
+/// Classified passive/CLI transcript sync outcome (`DF-314-43`).
+/// Distinguishes genuine offline daemon skips from `BUILD_HASH_MISMATCH`/auth/protocol/RPC/verify
+/// errors so Layer 5 `Stop` telemetry never masks real failures as offline skips.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TranscriptSyncOutcome {
+    Synced {
+        accepted_count: usize,
+        watermarked_offset: u64,
+    },
+    SkippedDaemonOffline,
+    ErrorOrTimeout(String),
+}
+
+enum VerifiedClientOpen {
+    SingleHarness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
+    LegacyAgy(std::fs::File),
+    LegacyGemini,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub fn sync_verified_transcript_turn_for_harness(
+pub(crate) fn sync_verified_transcript_turn_classified(
     workspace: &Path,
     home_dir: &Path,
     transcript_path: &Path,
@@ -40,35 +60,30 @@ pub fn sync_verified_transcript_turn_for_harness(
     explicit_socket: Option<PathBuf>,
     explicit_db: Option<PathBuf>,
     origin_trace_id: Option<String>,
-) -> Result<(usize, u64), String> {
-    enum VerifiedClientOpen {
-        SingleHarness(crate::harnesses::transcript_sync::VerifiedTranscriptHandle),
-        LegacyAgy(std::fs::File),
-        LegacyGemini,
-    }
-
+) -> TranscriptSyncOutcome {
     let verified_open = if let Some(h) = harness {
-        let handle = open_verified_harness_transcript(
+        match open_verified_harness_transcript(
             h,
             transcript_path,
             home_dir,
             Some(workspace),
             conversation_id,
-        )
-        .map_err(|e| {
-            format!(
-                "PermissionDenied: {} transcript verification failed: {e}",
-                h.as_str()
-            )
-        })?;
-        VerifiedClientOpen::SingleHarness(handle)
+        ) {
+            Ok(handle) => VerifiedClientOpen::SingleHarness(handle),
+            Err(e) => {
+                return TranscriptSyncOutcome::ErrorOrTimeout(format!(
+                    "PermissionDenied: {} transcript verification failed: {e}",
+                    h.as_str()
+                ));
+            }
+        }
     } else {
         match open_verified_antigravity_transcript(transcript_path, home_dir) {
             Ok(f) => VerifiedClientOpen::LegacyAgy(f),
             Err(agy_err) => match open_verified_gemini_transcript(transcript_path, home_dir) {
                 Ok(_f) => VerifiedClientOpen::LegacyGemini,
                 Err(gem_err) => {
-                    return Err(format!(
+                    return TranscriptSyncOutcome::ErrorOrTimeout(format!(
                         "transcript verification failed (agy: {agy_err}; gemini: {gem_err})"
                     ));
                 }
@@ -78,7 +93,17 @@ pub fn sync_verified_transcript_turn_for_harness(
 
     if explicit_db.is_none() {
         let sock = explicit_socket.unwrap_or_else(resolve_default_socket_path);
-        if let Ok(rt) = build_tokio_runtime(1) {
+        let socket_missing = matches!(
+            std::fs::symlink_metadata(&sock),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound
+        );
+        if socket_missing {
+            if !allow_local_db_fallback {
+                // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
+                // (0 in-process SQLite/E5 opens during Stop).
+                return TranscriptSyncOutcome::SkippedDaemonOffline;
+            }
+        } else if let Ok(rt) = build_tokio_runtime(1) {
             let local_endpoint_verified = crate::ipc::verify_local_endpoint_from_config(workspace);
             let locked_strictly_local = cortex_core::verify_policy_lock_nofollow(workspace)
                 .ok()
@@ -118,27 +143,81 @@ pub fn sync_verified_transcript_turn_for_harness(
                 harness: harness.map(|h| h.as_str().to_string()),
             };
             let ipc_outcome = rt.block_on(async move {
-                let mut client =
-                    IpcClient::connect_and_handshake(&opts, resolve_cortex_git_token_path).await?;
-                Ok::<_, std::io::Error>(client.ingest_transcript(req).await)
+                let mut client = IpcClient::connect_and_handshake_classified(
+                    &opts,
+                    resolve_cortex_git_token_path,
+                )
+                .await?;
+                Ok::<_, HookConnectError>(client.ingest_transcript(req).await)
             });
-            match ipc_outcome {
-                Ok(Ok(resp)) => return Ok((resp.accepted_count, resp.watermarked_offset)),
-                Ok(Err(rpc_err)) => return Err(rpc_err.to_string()),
-                Err(_daemon_offline) => {
-                    if !allow_local_db_fallback {
-                        // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
-                        // (0 in-process SQLite/E5 opens during Stop).
-                        return Ok((0, 0));
-                    }
-                }
+            if let Some(classified) =
+                classify_transcript_sync_ipc_outcome(ipc_outcome, allow_local_db_fallback)
+            {
+                return classified;
             }
         } else if !allow_local_db_fallback {
-            return Ok((0, 0));
+            return TranscriptSyncOutcome::ErrorOrTimeout(
+                "failed to initialize tokio runtime for transcript sync".to_string(),
+            );
         }
     } else if !allow_local_db_fallback {
-        return Ok((0, 0));
+        return TranscriptSyncOutcome::SkippedDaemonOffline;
     }
+
+    match sync_verified_transcript_local_db(
+        workspace,
+        home_dir,
+        transcript_path,
+        conversation_id,
+        verified_open,
+        explicit_db,
+        origin_trace_id,
+    ) {
+        Ok((accepted_count, watermarked_offset)) => TranscriptSyncOutcome::Synced {
+            accepted_count,
+            watermarked_offset,
+        },
+        Err(err) => TranscriptSyncOutcome::ErrorOrTimeout(err),
+    }
+}
+
+fn classify_transcript_sync_ipc_outcome(
+    ipc_outcome: Result<
+        Result<crate::ipc::IngestTranscriptResponse, std::io::Error>,
+        HookConnectError,
+    >,
+    allow_local_db_fallback: bool,
+) -> Option<TranscriptSyncOutcome> {
+    match ipc_outcome {
+        Ok(Ok(resp)) => Some(TranscriptSyncOutcome::Synced {
+            accepted_count: resp.accepted_count,
+            watermarked_offset: resp.watermarked_offset,
+        }),
+        Ok(Err(rpc_err)) => Some(TranscriptSyncOutcome::ErrorOrTimeout(rpc_err.to_string())),
+        Err(HookConnectError::AuthOrProtocol(auth_err)) => {
+            Some(TranscriptSyncOutcome::ErrorOrTimeout(auth_err.to_string()))
+        }
+        Err(HookConnectError::DaemonOffline(_)) => {
+            if allow_local_db_fallback {
+                None
+            } else {
+                // ADR-0016 §1: Stop hooks skip passive sync silently when daemon is offline
+                // (0 in-process SQLite/E5 opens during Stop).
+                Some(TranscriptSyncOutcome::SkippedDaemonOffline)
+            }
+        }
+    }
+}
+
+fn sync_verified_transcript_local_db(
+    workspace: &Path,
+    home_dir: &Path,
+    transcript_path: &Path,
+    conversation_id: &str,
+    verified_open: VerifiedClientOpen,
+    explicit_db: Option<PathBuf>,
+    origin_trace_id: Option<String>,
+) -> Result<(usize, u64), String> {
 
     let engine = open_local_cli_engine(explicit_db)?;
     let ns = resolve_workspace_namespace(workspace, None);
@@ -267,6 +346,38 @@ pub fn sync_verified_transcript_turn_for_harness(
             let _ = engine.persist_snapshot();
             Ok((accepted, next_offset))
         }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn sync_verified_transcript_turn_for_harness(
+    workspace: &Path,
+    home_dir: &Path,
+    transcript_path: &Path,
+    conversation_id: &str,
+    harness: Option<HarnessId>,
+    allow_local_db_fallback: bool,
+    explicit_socket: Option<PathBuf>,
+    explicit_db: Option<PathBuf>,
+    origin_trace_id: Option<String>,
+) -> Result<(usize, u64), String> {
+    match sync_verified_transcript_turn_classified(
+        workspace,
+        home_dir,
+        transcript_path,
+        conversation_id,
+        harness,
+        allow_local_db_fallback,
+        explicit_socket,
+        explicit_db,
+        origin_trace_id,
+    ) {
+        TranscriptSyncOutcome::Synced {
+            accepted_count,
+            watermarked_offset,
+        } => Ok((accepted_count, watermarked_offset)),
+        TranscriptSyncOutcome::SkippedDaemonOffline => Ok((0, 0)),
+        TranscriptSyncOutcome::ErrorOrTimeout(err) => Err(err),
     }
 }
 
@@ -620,6 +731,19 @@ mod m14_tests {
         .unwrap();
 
         let missing_sock = base.join("no-such-daemon.sock");
+        let classified_offline = sync_verified_transcript_turn_classified(
+            &ws,
+            &home,
+            &tpath,
+            "sess-offline-1",
+            Some(HarnessId::Claude),
+            false,
+            Some(missing_sock.clone()),
+            None,
+            None,
+        );
+        assert_eq!(classified_offline, TranscriptSyncOutcome::SkippedDaemonOffline);
+
         let res = sync_verified_transcript_turn_for_harness(
             &ws,
             &home,
@@ -633,6 +757,25 @@ mod m14_tests {
         )
         .expect("offline Stop hook must skip silently without error");
         assert_eq!(res, (0, 0));
+
+        // Non-socket UDS tamper must classify as ErrorOrTimeout (NEVER SkippedDaemonOffline!).
+        let fake_sock = base.join("fake-not-socket.sock");
+        fs::write(&fake_sock, "tamper").unwrap();
+        let auth_err = sync_verified_transcript_turn_classified(
+            &ws,
+            &home,
+            &tpath,
+            "sess-offline-1",
+            Some(HarnessId::Claude),
+            false,
+            Some(fake_sock),
+            None,
+            None,
+        );
+        assert!(
+            matches!(auth_err, TranscriptSyncOutcome::ErrorOrTimeout(_)),
+            "non-socket UDS must classify as ErrorOrTimeout, got {auth_err:?}"
+        );
 
         // Explicit `--db` with allow_local_db_fallback=false also skips cleanly,
         // and cross-harness mismatch fails closed even before touching UDS/DB.
@@ -651,5 +794,68 @@ mod m14_tests {
         assert!(wrong_harness.contains("PermissionDenied"), "{wrong_harness}");
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df314_43_classify_transcript_sync_ipc_distinguishes_offline_vs_build_hash_mismatch() {
+        let ok = classify_transcript_sync_ipc_outcome(
+            Ok(Ok(crate::ipc::IngestTranscriptResponse {
+                accepted_count: 3,
+                dropped_count: 0,
+                watermarked_offset: 512,
+            })),
+            false,
+        );
+        assert_eq!(
+            ok,
+            Some(TranscriptSyncOutcome::Synced {
+                accepted_count: 3,
+                watermarked_offset: 512,
+            })
+        );
+
+        let mismatch = classify_transcript_sync_ipc_outcome(
+            Err(HookConnectError::AuthOrProtocol(std::io::Error::new(
+                std::io::ErrorKind::PermissionDenied,
+                "HELLO rejected (BUILD_HASH_MISMATCH): daemon binary differs",
+            ))),
+            false,
+        );
+        match mismatch {
+            Some(TranscriptSyncOutcome::ErrorOrTimeout(msg)) => {
+                assert!(msg.contains("BUILD_HASH_MISMATCH"), "msg={msg}");
+            }
+            other => panic!("BUILD_HASH_MISMATCH must classify as ErrorOrTimeout, got {other:?}"),
+        }
+
+        let rpc_timeout = classify_transcript_sync_ipc_outcome(
+            Ok(Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "RPC timed out",
+            ))),
+            false,
+        );
+        assert!(matches!(
+            rpc_timeout,
+            Some(TranscriptSyncOutcome::ErrorOrTimeout(_))
+        ));
+
+        let offline_stop = classify_transcript_sync_ipc_outcome(
+            Err(HookConnectError::DaemonOffline(std::io::Error::new(
+                std::io::ErrorKind::ConnectionRefused,
+                "refused",
+            ))),
+            false,
+        );
+        assert_eq!(offline_stop, Some(TranscriptSyncOutcome::SkippedDaemonOffline));
+
+        let offline_cli_fallback = classify_transcript_sync_ipc_outcome(
+            Err(HookConnectError::DaemonOffline(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "missing",
+            ))),
+            true,
+        );
+        assert_eq!(offline_cli_fallback, None);
     }
 }

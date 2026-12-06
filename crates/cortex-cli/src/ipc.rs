@@ -25,6 +25,8 @@ pub const PROTOCOL_VERSION: &str = "3.3.0-FINAL";
 pub const SCHEMA_VERSION: &str = cortex_core::CORTEX_SCHEMA_VERSION;
 pub const MAX_IPC_FRAME_BYTES: usize = 1024 * 1024;
 pub const SD_LISTEN_FDS_START: RawFd = 3;
+/// Read chunk size (`256 KiB`) used when streaming the running binary into BLAKE3 (`HELLO.build_hash`).
+pub const BINARY_HASH_READ_BUFFER_BYTES: usize = 256 * 1024;
 
 static BINARY_BUILD_HASH: OnceLock<String> = OnceLock::new();
 
@@ -54,13 +56,14 @@ pub fn compute_binary_build_hash() -> &'static str {
             if let Ok(exe_path) = std::env::current_exe()
                 && let Ok(mut file) = File::open(&exe_path)
             {
-                let mut buf = [0u8; 65536];
+                let mut buf = vec![0u8; BINARY_HASH_READ_BUFFER_BYTES];
                 loop {
                     match file.read(&mut buf) {
                         Ok(0) => break,
                         Ok(n) => {
                             hasher.update(&buf[..n]);
                         }
+                        Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                         Err(_) => break,
                     }
                 }
@@ -606,5 +609,14 @@ mod tests {
         assert!(verify_local_endpoint_from_config(&ws));
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn binary_build_hash_uses_256kib_buffer_and_preserves_exact_blake3_digest() {
+        assert_eq!(BINARY_HASH_READ_BUFFER_BYTES, 256 * 1024);
+        let exe_path = std::env::current_exe().expect("resolve current_exe");
+        let exe_bytes = fs::read(&exe_path).expect("read current_exe");
+        let expected = blake3::hash(&exe_bytes).to_hex().to_string();
+        assert_eq!(compute_binary_build_hash(), expected.as_str());
     }
 }

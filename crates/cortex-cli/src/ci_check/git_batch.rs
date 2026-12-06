@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use crate::exit_codes::{CORTEX_ERR_SHALLOW_REPO, POLICY_TAMPER_DETECTED};
+use cortex_core::ast_synthesis::{MAX_POLICY_DIR_DEPTH, MAX_RULES_FILES_CAP};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -86,29 +87,29 @@ impl GitBatchBlobReader {
     }
 
     pub fn ensure_tree_index(&mut self, tree_or_commit: &str) -> Result<(), (u8, String)> {
+        self.ensure_scoped_tree_index(tree_or_commit, &[])
+    }
+
+    /// Cache `git ls-tree -r -z -l` for `tree_or_commit`, optionally scoped to `pathspecs`.
+    pub fn ensure_scoped_tree_index(
+        &mut self,
+        tree_or_commit: &str,
+        pathspecs: &[&str],
+    ) -> Result<(), (u8, String)> {
         if self.tree_indices.contains_key(tree_or_commit) {
             return Ok(());
         }
         self.ls_tree_calls += 1;
-        let ls_out = Command::new("git")
-            .arg("-C")
+        let mut cmd = Command::new("git");
+        cmd.arg("-C")
             .arg(&self.workspace)
-            .args([
-                "-c",
-                "core.quotePath=false",
-                "ls-tree",
-                "-r",
-                "-z",
-                "-l",
-                tree_or_commit,
-            ])
-            .output()
-            .map_err(|e| {
-                (
-                    CORTEX_ERR_SHALLOW_REPO,
-                    format!("git ls-tree -r -z -l `{tree_or_commit}` failed: {e}"),
-                )
-            })?;
+            .args(["-c", "core.quotePath=false", "ls-tree", "-r", "-z", "-l", tree_or_commit]);
+        if !pathspecs.is_empty() {
+            cmd.arg("--").args(pathspecs);
+        }
+        let ls_out = cmd.output().map_err(|e| {
+            (CORTEX_ERR_SHALLOW_REPO, format!("git ls-tree -r -z -l `{tree_or_commit}` failed: {e}"))
+        })?;
         if !ls_out.status.success() {
             return Err((
                 CORTEX_ERR_SHALLOW_REPO,
@@ -183,31 +184,45 @@ impl GitBatchBlobReader {
             return Ok(Vec::new());
         };
 
-        // Check if `.cortex` or `.cortex/rules` itself was replaced by a symlink in the tree.
-        for anc in [".cortex", clean_dir] {
-            if let Some(meta) = index.get(anc)
-                && meta.mode == "120000"
-            {
-                return Err((
-                    POLICY_TAMPER_DETECTED,
-                    format!(
-                        "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{tree_or_commit}:{anc}`"
-                    ),
-                ));
+        // Reject symlinked ancestor directories (e.g. `.cortex` or `.cortex/rules`).
+        let mut anc = String::new();
+        for seg in clean_dir.split('/').filter(|s| !s.is_empty()) {
+            if !anc.is_empty() {
+                anc.push('/');
+            }
+            anc.push_str(seg);
+            if index.get(&anc).is_some_and(|meta| meta.mode == "120000") {
+                return Err((POLICY_TAMPER_DETECTED, format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked policy directory `{tree_or_commit}:{anc}`"
+                )));
             }
         }
 
-        let mut paths: Vec<String> = index
-            .keys()
-            .filter(|p| {
-                p.starts_with(&prefix) && {
-                    let low = p.to_ascii_lowercase();
-                    low.ends_with(".yml") || low.ends_with(".yaml")
+        let mut paths = Vec::new();
+        for (path, meta) in index {
+            let Some(tail) = path.strip_prefix(&prefix) else {
+                continue;
+            };
+            if meta.mode == "120000" {
+                return Err((POLICY_TAMPER_DETECTED, format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlinked policy entry `{tree_or_commit}:{path}`"
+                )));
+            }
+            if tail.bytes().filter(|&b| b == b'/').count() > MAX_POLICY_DIR_DEPTH {
+                return Err((POLICY_TAMPER_DETECTED, format!(
+                    "POLICY_TAMPER_DETECTED: policy directory recursion depth exceeds max {MAX_POLICY_DIR_DEPTH} at `{tree_or_commit}:{path}`"
+                )));
+            }
+            let low = tail.to_ascii_lowercase();
+            if low.ends_with(".yml") || low.ends_with(".yaml") {
+                if paths.len() >= MAX_RULES_FILES_CAP {
+                    return Err((POLICY_TAMPER_DETECTED, format!(
+                        "POLICY_TAMPER_DETECTED: policy rule file count exceeds {MAX_RULES_FILES_CAP} cap at `{tree_or_commit}:{path}`"
+                    )));
                 }
-            })
-            .cloned()
-            .collect();
-        paths.sort();
+                paths.push(path.clone());
+            }
+        }
         Ok(paths)
     }
 

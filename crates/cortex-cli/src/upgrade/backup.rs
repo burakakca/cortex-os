@@ -747,6 +747,7 @@ pub(crate) fn verify_policy_lock_for_upgrade_or_resume(
                 serde_json::from_str(&raw_lock).map_err(|_| orig_err.clone())?;
             let ver = parsed.schema_version.trim();
             let state = if ver == cortex_core::POLICY_LOCK_SCHEMA_VERSION
+                || ver == cortex_core::POLICY_LOCK_V1_2_SCHEMA_VERSION
                 || ver == cortex_core::POLICY_LOCK_V1_1_SCHEMA_VERSION
             {
                 let verified = cortex_core::verify_policy_lock_str_canonical(&raw_lock)

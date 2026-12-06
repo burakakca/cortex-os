@@ -302,9 +302,19 @@ fn h3_pre_tool_use_applies_language_aware_suppression_scan_for_go_and_ts() {
 fn h5_and_df01_all_six_harnesses_full_6x6_cross_harness_isolation_matrix() {
     let tmp = temp_test_dir("h5-6x6-matrix");
     let ws = tmp.join("ws");
+    let ws_hands_off = tmp.join("ws-hands-off");
     let home = tmp.join("home");
     let conv_id = "conv-uuid-1234";
     fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws_hands_off.join("src")).unwrap();
+
+    // Seed Strict v1.3 policy lock on `ws` for full 6x6 external-host lockdown verification (`ADR-0020`).
+    let strict_controls = cortex_core::policy_ratchet::PolicyControls::from_template(
+        cortex_core::policy_ratchet::PolicyTemplateKind::Strict,
+    );
+    let strict_lock =
+        cortex_core::policy_ratchet::compute_policy_lock(&ws, &strict_controls, &[]).unwrap();
+    cortex_core::policy_ratchet::write_policy_lock_nofollow(&ws, &strict_lock).unwrap();
 
     // Materialize every harness's legitimate runtime paths + sensitive paths
     let agy_brain = home.join(format!(".gemini/antigravity/brain/{conv_id}"));
@@ -764,6 +774,50 @@ fn h5_and_df01_all_six_harnesses_full_6x6_cross_harness_isolation_matrix() {
         evaluate_pi_pre_tool_use(&pi_pub, None, Some(&home)).decision,
         "allow"
     );
+
+    // 7. Under unlocked `hands_off` (`ws_hands_off`), Tier-1B auth/logs/config/settings/extensions
+    //    and symlink escapes MUST remain DENIED unconditionally!
+    for (h, tier1b_p) in [
+        (HarnessId::Antigravity, &agy_log),
+        (HarnessId::Antigravity, &gemini_settings),
+        (HarnessId::Antigravity, &gemini_oauth),
+        (HarnessId::Antigravity, &escape_link),
+        (HarnessId::GeminiLegacy, &gemini_settings),
+        (HarnessId::GeminiLegacy, &gemini_oauth),
+        (HarnessId::Claude, &claude_settings),
+        (HarnessId::Cursor, &cursor_hooks),
+        (HarnessId::OpenCode, &opencode_cfg),
+        (HarnessId::Pi, &pi_ext),
+    ] {
+        assert_eq!(
+            eval_harness_tool(
+                h,
+                &ws_hands_off,
+                &home,
+                conv_id,
+                "read_file",
+                json!({ "Path": tier1b_p.to_string_lossy() })
+            )
+            .decision,
+            "deny",
+            "hands_off must still deny Tier-1B read for {h:?} on {}",
+            tier1b_p.display()
+        );
+        assert_eq!(
+            eval_harness_tool(
+                h,
+                &ws_hands_off,
+                &home,
+                conv_id,
+                "write_file",
+                json!({ "TargetFile": tier1b_p.to_string_lossy(), "CodeContent": "{}" })
+            )
+            .decision,
+            "deny",
+            "hands_off must still deny Tier-1B write for {h:?} on {}",
+            tier1b_p.display()
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

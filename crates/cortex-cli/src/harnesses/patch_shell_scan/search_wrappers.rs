@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 use super::cmd_classifier::{ArgRole, CmdMeta, CommandCursor, cmd_base_lower, is_grep_cmd};
+use super::cmd_flag_rules::detect_unsafe_ro_indirect_flag;
 use super::protected_targets::{ScanIntent, ShellTargetHit};
 use super::shell_lexer::{ParsedShell, ShellWord};
 use super::shell_quotes::is_long_abbrev;
@@ -59,6 +60,16 @@ pub(super) fn check_workspace_root_sweep(
         let base = cmd_base_lower(&cmd_word.assembled);
         let args = &words[unwrap.cmd_pos + 1..];
         let meta = &metas[cmd_idx];
+
+        if let Some(reason_tag) = meta.unsafe_ro_indirect_flag.or_else(|| detect_unsafe_ro_indirect_flag(&base, args)) {
+            extra_find_hits.push(ShellTargetHit {
+                rule_id: "guard.shell.protected-target",
+                matched_token: format!("{base} ({reason_tag})"),
+                intent: ScanIntent::WriteOrExec,
+                non_grantable_reason: Some(reason_tag),
+                is_dir_target: false,
+            });
+        }
 
         if is_grep_cmd(&base) {
             let mut cursor = CommandCursor::new();

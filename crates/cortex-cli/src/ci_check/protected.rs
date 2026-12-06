@@ -207,7 +207,30 @@ pub(crate) fn verify_policy_dir_no_intermediate_symlink(policy_dir: &Path) -> Re
     Ok(())
 }
 
-pub(crate) fn write_sarif_checked(sarif_out: &Path, log: &SarifLog) -> Result<(), (u8, String)> {
+pub(crate) fn write_sarif_checked(
+    sarif_out: &Path,
+    workspace: &Path,
+    log: &SarifLog,
+) -> Result<(), (u8, String)> {
+    if sarif_out.to_string_lossy().trim_start().starts_with('~') {
+        return Err((
+            POLICY_TAMPER_DETECTED,
+            format!(
+                "POLICY_TAMPER_DETECTED: refusing tilde-prefixed SARIF output path `{}`",
+                sarif_out.display()
+            ),
+        ));
+    }
+    if let Err((_exit, msg)) =
+        crate::commands::common::validate_safe_cli_output_path(sarif_out, Some(workspace))
+    {
+        let code = if msg.contains("POLICY_TAMPER_DETECTED") {
+            POLICY_TAMPER_DETECTED
+        } else {
+            CORTEX_ERR_SHALLOW_REPO
+        };
+        return Err((code, msg));
+    }
     if let Err(msg) = verify_nofollow_output_target(sarif_out) {
         return Err((POLICY_TAMPER_DETECTED, msg));
     }

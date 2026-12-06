@@ -15,9 +15,8 @@ use cortex_cli::commands::common::resolve_workspace_namespace;
 use cortex_cli::exit_codes::{EXIT_OK, POLICY_TAMPER_DETECTED};
 use cortex_cli::grants::{
     StageAccessRequestError, StageAccessRequestInput, check_and_consume_grants_for_batch,
-    classify_target_for_workspace, confirm_grant_on_tty_streams, current_unix_secs,
-    mint_grant_into_store, revoke_grants_in_store, stage_access_request_for_workspace,
-    workspace_snapshot_path,
+    confirm_grant_on_tty_streams, current_unix_secs, mint_grant_into_store,
+    revoke_grants_in_store, stage_access_request_for_workspace, workspace_snapshot_path,
 };
 use cortex_cli::harnesses::antigravity::evaluate_antigravity_pre_tool_strict;
 use cortex_cli::harnesses::guard_core::evaluate_pre_tool_use_payload;
@@ -146,9 +145,16 @@ fn mint_path_grant(
     expires_at_unix: Option<u64>,
     now_unix: u64,
 ) -> cortex_core::grants::ActiveGrant {
-    let classified =
-        classify_target_for_workspace(raw_target, ws, Some(home), Some(cortex_home))
-            .expect("classify target");
+    let policy = cortex_core::policy_ratchet::load_verified_repo_path_policy_fast(ws)
+        .expect("load repo policy");
+    let classified = cortex_cli::grants::classify_target_for_workspace_with_policy(
+        raw_target,
+        ws,
+        Some(home),
+        Some(cortex_home),
+        &policy,
+    )
+    .expect("classify target");
     let ws_ns = resolve_workspace_namespace(ws, None);
     let exp_iso = expires_at_unix.map(format_unix_to_rfc3339_utc);
     mint_grant_into_store(
@@ -553,11 +559,26 @@ fn tier2a_once_ttl_recursive_external_and_stop_head_receipt_lifecycle() {
         "allow"
     );
 
-    // External non-secret host directory `~/datasets/eval`:
+    // External non-secret host directory `~/datasets/eval` (`ADR-0020`):
+    // - Unlocked `hands_off` default allows Tier-3 reads & writes cleanly.
     let read_ext = json!({
         "cwd": ws.to_string_lossy(),
         "toolCall": { "name": "read_file", "args": { "Path": ext_file.to_string_lossy() } }
     });
+    assert_eq!(
+        evaluate_pre_tool_use_payload(&read_ext, None, Some(&home)).decision,
+        "allow",
+        "unlocked hands_off default must allow non-secret Tier-3 read"
+    );
+
+    // - Under `Strict` (`external_host_policy = strict_grant_required`), Tier-3 requires a scoped grant:
+    let strict_controls = cortex_core::policy_ratchet::PolicyControls::from_template(
+        cortex_core::policy_ratchet::PolicyTemplateKind::Strict,
+    );
+    let strict_lock =
+        cortex_core::policy_ratchet::compute_policy_lock(&ws, &strict_controls, &[]).unwrap();
+    cortex_core::policy_ratchet::write_policy_lock_nofollow(&ws, &strict_lock).unwrap();
+
     assert_eq!(
         evaluate_pre_tool_use_payload(&read_ext, None, Some(&home)).decision,
         "deny"

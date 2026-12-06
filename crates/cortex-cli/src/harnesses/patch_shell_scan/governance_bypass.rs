@@ -22,17 +22,19 @@ use super::shell_quotes::{extract_unquoted_heredoc_substs, scan_command_subtoken
 use super::wrappers::{collect_combined_emitter_streams, decode_printf_escapes};
 use std::collections::HashMap;
 
+use super::cortex_cli_policy::{
+    check_cortex_shell_words, cortex_args_look_mutating, find_unwrapped_cmd_word_idx,
+};
 use super::governance_bypass_rules::{
     check_multiplexer_cmd_words, contains_github_approval_label, detect_cortex_bypass_in_code,
-    github_approval_label_hit, is_allowed_safe_brokered_scip, is_critic_synthesize_flag,
-    is_multiplexer_cmd, is_read_only_cortex_subcmd, max_depth_hit, multiplexer_escape_hit,
+    github_approval_label_hit, is_multiplexer_cmd, max_depth_hit, multiplexer_escape_hit,
     mutating_cortex_hit,
 };
 #[cfg(test)]
-use super::governance_bypass_rules::READ_ONLY_CORTEX_SUBCOMMANDS;
-pub(crate) use super::governance_bypass_rules::{
-    GovBypassHit, detect_delegation_prompt_governance_bypass,
+use super::cortex_cli_policy::{
+    CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS, MUTATING_FORBIDDEN_CLI_PATHS, READ_ONLY_SAFE_SPECS,
 };
+pub(crate) use super::governance_bypass_rules::GovBypassHit;
 
 /// Extract quoted string literals (`'...'`, `"..."`, triple-quoted, and `` `...` ``) from
 /// host-language inline scripts (`python`, `node`, `ruby`, `perl`, etc.), capped at 256 literals.
@@ -139,8 +141,10 @@ fn scan_nested_shell_host_inline(
             if !literal_may_contain_shell_bypass(&lit) {
                 continue;
             }
+            let lit_is_compound = lit.contains(char::is_whitespace)
+                || lit.contains([';', '|', '&', '$', '`', '(', '{', '<', '>', '\n']);
             if let Some(hit) = scan_nested_shell_child(&lit, depth, shadowed, eval_tainted, vars)
-                .or_else(|| detect_cortex_bypass_in_code(&lit))
+                .or_else(|| lit_is_compound.then(|| detect_cortex_bypass_in_code(&lit)).flatten())
             {
                 return Some(hit);
             }
@@ -169,29 +173,46 @@ pub(super) fn resolve_simple_echo_subst_word(raw_word: &str) -> Option<String> {
     } else {
         return None;
     };
-    let mut parts = inner.split_whitespace();
-    let head = cmd_base_lower(parts.next()?);
-    fn trim_q(s: &str) -> &str { s.trim_matches('\'').trim_matches('"') }
+    if inner.contains("$(") || inner.contains('`') || inner.contains(')') {
+        return None;
+    }
+    let parsed_inner = parse_shell_command_no_shadow(inner);
+    let toks: Vec<&str> = parsed_inner
+        .words
+        .iter()
+        .filter(|w| !w.is_redir_target && !w.is_fd_dup && !w.is_env_assign)
+        .map(|w| w.assembled.as_str())
+        .collect();
+    let head = cmd_base_lower(toks.first()?);
+    let args = &toks[1..];
     let lit = match head.as_str() {
-        "which" | "command" | "type" => parts.find(|p| !p.starts_with('-')).map(trim_q)?.to_string(),
+        "which" | "command" | "type" => args.iter().find(|p| !p.starts_with('-'))?.to_string(),
         "echo" => {
-            let args: Vec<&str> = parts.skip_while(|p| matches!(*p, "-n" | "-e" | "-E")).map(trim_q).collect();
-            if args.is_empty() { return None; }
-            args.join("")
+            let rem: Vec<&str> = args
+                .iter()
+                .copied()
+                .skip_while(|p| matches!(*p, "-n" | "-e" | "-E" | "-ne" | "-en"))
+                .collect();
+            if rem.is_empty() { return None; }
+            let joined = rem.join("");
+            decode_printf_escapes(&joined).unwrap_or(joined)
         }
         "printf" => {
-            let mut rem: Vec<&str> = parts.skip_while(|p| *p == "--").map(trim_q).collect();
-            if rem.is_empty() { return None; }
-            let fmt = rem.remove(0);
-            if rem.is_empty() {
+            let rem: Vec<&str> = args.iter().copied().skip_while(|p| *p == "--").collect();
+            let (&fmt, vals) = rem.split_first()?;
+            let expanded = if vals.is_empty() {
                 fmt.to_string()
-            } else if fmt == "%s" {
-                rem.concat()
+            } else if matches!(fmt, "%s" | "%b") {
+                vals.concat()
             } else {
                 let mut out = fmt.to_string();
-                for a in rem { out = out.replacen("%s", a, 1); }
+                for a in vals {
+                    if out.contains("%s") { out = out.replacen("%s", a, 1); }
+                    else if out.contains("%b") { out = out.replacen("%b", a, 1); }
+                }
                 out
-            }
+            };
+            decode_printf_escapes(&expanded).unwrap_or(expanded)
         }
         _ => return None,
     };
@@ -230,72 +251,13 @@ fn scan_nested_shell_in_place(
     detect_governance_bypass_inner(&parse_shell_command(code), code, depth + 1, shadowed, eval_tainted, vars)
 }
 
-fn check_cortex_subcmd(words: &[ShellWord], idx: usize) -> Option<GovBypassHit> {
-    let word = &words[idx];
-    let mut saw_flag_before_sub = false;
-    for (offset, next) in words[idx + 1..].iter().enumerate() {
-        if next.is_cmd_pos || next.cmd_idx != word.cmd_idx { break; }
-        if next.is_redir_target || next.is_fd_dup { continue; }
-        if next.assembled.starts_with('-') {
-            saw_flag_before_sub = true;
-            continue;
-        }
-        if next.had_cmd_subst
-            || next.has_unquoted_glob
-            || next.has_unquoted_brace
-            || next.assembled.contains('$')
-        {
-            return Some(mutating_cortex_hit(&next.assembled));
-        }
-        let sub_low = next.assembled.to_ascii_lowercase();
-        if sub_low == "scip" {
-            let mut tail: Vec<&str> = Vec::new();
-            for arg in &words[idx + 1 + offset + 1..] {
-                if arg.is_cmd_pos || arg.cmd_idx != word.cmd_idx { break; }
-                if arg.is_redir_target || arg.is_fd_dup { continue; }
-                if arg.had_cmd_subst
-                    || arg.has_proc_subst_arg
-                    || arg.has_unquoted_glob
-                    || arg.has_unquoted_brace
-                    || arg.assembled.contains('$')
-                    || arg.assembled.contains('`')
-                    || arg.raw.contains('$')
-                    || arg.raw.contains('`')
-                {
-                    return Some(mutating_cortex_hit("scip"));
-                }
-                tail.push(arg.assembled.as_str());
-            }
-            if saw_flag_before_sub
-                || next.raw.contains('$')
-                || next.raw.contains('`')
-                || !is_allowed_safe_brokered_scip(&tail)
-            {
-                return Some(mutating_cortex_hit("scip"));
-            }
-            break;
-        }
-        if !is_read_only_cortex_subcmd(&sub_low) {
-            return Some(mutating_cortex_hit(&sub_low));
-        }
-        if sub_low == "critic" {
-            for arg in &words[idx + 1 + offset + 1..] {
-                if arg.is_cmd_pos || arg.cmd_idx != word.cmd_idx { break; }
-                if arg.is_redir_target { continue; }
-                if is_critic_synthesize_flag(&arg.assembled)
-                    || is_critic_synthesize_flag(&arg.raw)
-                    || deobfuscate_variants(&arg.assembled)
-                        .variants
-                        .iter()
-                        .any(|v| is_critic_synthesize_flag(v))
-                {
-                    return Some(mutating_cortex_hit("critic --synthesize-rule"));
-                }
-            }
-        }
-        break;
-    }
-    None
+fn check_cortex_subcmd(
+    words: &[ShellWord],
+    idx: usize,
+    meta: &super::cmd_classifier::CmdMeta,
+    exec_redir_tainted: bool,
+) -> Option<GovBypassHit> {
+    check_cortex_shell_words(words, idx, meta, exec_redir_tainted)
 }
 
 fn detect_governance_bypass_inner(
@@ -311,6 +273,8 @@ fn detect_governance_bypass_inner(
     let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
     let mut cursor = CommandCursor::new();
     let (mut cmd_has_interp, mut cmd_has_xargs) = (false, false);
+    let mut unwrapped_cmd_idx: Option<usize> = None;
+    let mut exec_redir_tainted = false;
 
     fn scan_env_rhs(
         tok: &str,
@@ -365,7 +329,21 @@ fn detect_governance_bypass_inner(
             cursor.current_cmd_idx = word.cmd_idx;
             cursor.reset_command_state();
             cmd_has_interp = false;
-            cmd_has_xargs = false;
+            let unwrapped = find_unwrapped_cmd_word_idx(&parsed.words, word.cmd_idx);
+            unwrapped_cmd_idx = unwrapped.map(|(gi, _)| gi);
+            cmd_has_xargs = unwrapped.is_some_and(|(_, saw_xargs)| saw_xargs);
+            let cur_meta = &metas[word.cmd_idx];
+            let is_exec_cmd = cur_meta.cmd_base.as_deref() == Some("exec")
+                || unwrapped_cmd_idx
+                    .is_some_and(|gi| cmd_base_lower(&parsed.words[gi].assembled) == "exec");
+            if is_exec_cmd
+                && (cur_meta.has_file_redir
+                    || cur_meta.has_heredoc
+                    || cur_meta.has_proc_subst_arg
+                    || cur_meta.has_custom_fd_dup)
+            {
+                exec_redir_tainted = true;
+            }
         }
         for nested in &word.nested_cmds {
             if let Some(hit) = scan_nested_shell_child(nested, depth, shadowed, *eval_tainted, vars) { return Some(hit); }
@@ -392,31 +370,38 @@ fn detect_governance_bypass_inner(
             cmd_has_xargs |= base_low == "xargs";
             cursor.enter_cmd_pos(base_low.clone());
         }
-        let var_expanded_cortex = word.is_cmd_pos
+        let effective_cmd_pos = word.is_cmd_pos || unwrapped_cmd_idx == Some(idx);
+        let var_expanded_cortex = effective_cmd_pos
             && expand_known_vars(&word.assembled, vars)
                 .is_some_and(|exp| cmd_base_lower(&exp) == "cortex");
+        let subst_resolved = word
+            .had_cmd_subst
+            .then(|| resolve_simple_echo_subst_word(&word.assembled))
+            .flatten();
+        let subst_is_known_other = subst_resolved
+            .as_deref()
+            .is_some_and(|s| cmd_base_lower(s) != "cortex" && !s.contains(['$', '`', '\'', '"', '\\']));
         let is_cortex = base_low == "cortex"
             || var_expanded_cortex
-            || (word.is_cmd_pos
+            || (effective_cmd_pos
                 && ((word.had_cmd_subst
                     && (word.nested_cmds.iter().any(|n| n.to_ascii_lowercase().contains("cortex"))
-                        || resolve_simple_echo_subst_word(&word.assembled)
-                            .is_some_and(|s| cmd_base_lower(&s) == "cortex")
-                        || check_cortex_subcmd(&parsed.words, idx).is_some()))
+                        || subst_resolved.as_deref().is_some_and(|s| cmd_base_lower(s) == "cortex")
+                        || (!subst_is_known_other && cortex_args_look_mutating(&parsed.words, idx))))
                     || (word.has_unquoted_glob && glob_matches_cortex(&word.assembled))
                     || deobfuscate_variants(&word.assembled).variants.iter().any(|v| {
                         cmd_base_lower(v) == "cortex" || (word.has_unquoted_glob && glob_matches_cortex(v))
                     })));
-        if is_cortex && (word.is_cmd_pos || cmd_has_interp) {
-            if let Some(hit) = check_cortex_subcmd(&parsed.words, idx) { return Some(hit); }
-            if word.is_cmd_pos && cmd_has_xargs {
+        if is_cortex && (effective_cmd_pos || cmd_has_interp) {
+            if let Some(hit) = check_cortex_subcmd(&parsed.words, idx, &metas[word.cmd_idx], exec_redir_tainted) { return Some(hit); }
+            if effective_cmd_pos && cmd_has_xargs {
                 return Some(mutating_cortex_hit("xargs"));
             }
         }
 
         let resolved_mux = if is_multiplexer_cmd(&base_low) {
             Some(base_low.clone())
-        } else if word.is_cmd_pos {
+        } else if effective_cmd_pos {
             expand_known_vars(&word.assembled, vars)
                 .map(|e| cmd_base_lower(&e))
                 .filter(|b| is_multiplexer_cmd(b))
@@ -430,8 +415,8 @@ fn detect_governance_bypass_inner(
         } else {
             None
         };
-        if let Some(mux_base) = resolved_mux && (word.is_cmd_pos || cmd_has_interp) {
-            if word.is_cmd_pos && cmd_has_xargs {
+        if let Some(mux_base) = resolved_mux && (effective_cmd_pos || cmd_has_interp) {
+            if effective_cmd_pos && cmd_has_xargs {
                 return Some(multiplexer_escape_hit(&mux_base));
             }
             if let Some(hit) = check_multiplexer_cmd_words(&mux_base, &parsed.words, idx) {
@@ -597,7 +582,7 @@ mod policy_isolation_tests {
 
     #[test]
     fn cortex_policy_subcommands_are_strictly_excluded_and_blocked_in_agent_shells() {
-        assert!(!READ_ONLY_CORTEX_SUBCOMMANDS.contains(&"policy"));
+        assert!(!READ_ONLY_SAFE_SPECS.iter().any(|s| s.path[0] == "policy"));
         for cmd in [
             "cortex policy show",
             "cortex policy verify",
@@ -621,7 +606,8 @@ mod policy_isolation_tests {
 
     #[test]
     fn cortex_scip_allows_only_safe_brokered_literals_and_blocks_all_overrides_and_ingest() {
-        assert!(!READ_ONLY_CORTEX_SUBCOMMANDS.contains(&"scip"));
+        assert!(CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS.contains(&"scip"));
+        assert!(MUTATING_FORBIDDEN_CLI_PATHS.contains(&&["scip", "ingest"][..]));
         for allowed in [
             "cortex scip",
             "cortex scip index",

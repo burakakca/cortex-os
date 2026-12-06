@@ -22,6 +22,7 @@ pub mod opencode;
 pub mod patch_shell_scan;
 pub mod path_namei;
 pub(crate) mod path_policy;
+pub(crate) mod path_policy_skills;
 pub mod pi;
 pub mod skills_templates;
 pub mod stateless_fallback;

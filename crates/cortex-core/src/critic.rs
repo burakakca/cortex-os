@@ -1496,7 +1496,7 @@ pub fn evaluate_chess_critic(
 ) -> rusqlite::Result<CriticEvaluationReport> {
     evaluate_chess_critic_scoped(ChessCriticContext {
         namespace: "",
-        egress_mode: "strictly_local",
+        egress_mode: "cloud_llm",
         packs,
         code_pool,
         constitution,

@@ -209,6 +209,11 @@ impl FromStr for EmbedderSelectionMode {
 
 /// Environment variable selecting the embedder backend (`auto`, `neural`, or `deterministic`).
 pub const CORTEX_EMBEDDER_ENV: &str = "CORTEX_EMBEDDER";
+/// Maximum sequence length for E5 `"query: "` recall embeddings (`DF-314-09`).
+/// Passages keep full `XlmrConfig::max_seq_len` (`E5_MAX_LENGTH = 512`) while queries cap at
+/// `256` tokens uniformly across `candle`, `ort`, and `tract` to avoid `O(L^2)` 512-token CPU
+/// attention stalls on pasted terminal logs while preserving `ADR-0006` cross-target parity.
+pub const E5_QUERY_MAX_SEQ_LEN: usize = 256;
 /// Canonical prefix shared by all neural `multilingual-e5-small` model IDs (`ADR-0006`).
 pub const NEURAL_E5_MODEL_ID_PREFIX: &str = "multilingual-e5-small-v1-";
 /// Explicit user-facing notice when running a non-neural embedder (`ADR-0008:63`).
@@ -608,5 +613,22 @@ fn instantiate_neural_backend(
             "neural embedding backend is not compiled into this binary (built with `--no-default-features` or unsupported target); rebuild with `--features embed-runtime` or pass `--embedder deterministic`."
                 .to_string(),
         )
+    }
+}
+
+#[cfg(test)]
+mod query_cap_tests {
+    use super::*;
+
+    #[test]
+    fn e5_query_max_seq_len_constant_is_256_and_bounded_by_passage_limit() {
+        const {
+            assert!(E5_QUERY_MAX_SEQ_LEN == 256);
+            assert!(E5_QUERY_MAX_SEQ_LEN < E5_MAX_LENGTH);
+        }
+        let cfg = XlmrConfig::multilingual_e5_small();
+        assert_eq!(cfg.max_seq_len, 512);
+        assert_eq!(cfg.max_seq_len.min(E5_QUERY_MAX_SEQ_LEN), 256);
+        assert_eq!(64usize.min(E5_QUERY_MAX_SEQ_LEN), 64);
     }
 }

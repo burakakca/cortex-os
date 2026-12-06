@@ -76,6 +76,12 @@ fn cortex_bin() -> &'static str {
     env!("CARGO_BIN_EXE_cortex")
 }
 
+fn cortex_cmd() -> Command {
+    let mut cmd = Command::new(cortex_bin());
+    cmd.env("CORTEX_DISABLE_LOCAL_METRICS", "1");
+    cmd
+}
+
 fn git_init_repo(dir: &Path) {
     fs::create_dir_all(dir).expect("mkdir repo");
     for args in [
@@ -175,7 +181,7 @@ fn t2_ancestry_9hop_and_oversized_env_and_scrubbed_cli_fail_closed() {
             &["orchestrate", "--runner", "srt", "--workspace", ws.to_str().unwrap(), "--cmd", "true"],
         ];
         for argv in cases {
-            let out = Command::new(cortex_bin())
+            let out = cortex_cmd()
                 .args(*argv)
                 .env_remove("CORTEX_ORIGIN_TRACE_ID")
                 .output()
@@ -235,7 +241,7 @@ fn t2_ancestry_9hop_and_oversized_env_and_scrubbed_cli_fail_closed() {
     assert!(scrubbed_st.success(), "scrubbed cli test subprocess failed");
 
     // Positive: clean caller succeeds on `spec to-adr` and `devcontainer init --dry-run`.
-    let spec_ok = Command::new(cortex_bin())
+    let spec_ok = cortex_cmd()
         .args([
             "spec",
             "to-adr",
@@ -252,7 +258,7 @@ fn t2_ancestry_9hop_and_oversized_env_and_scrubbed_cli_fail_closed() {
     assert_eq!(spec_ok.status.code(), Some(EXIT_OK as i32));
     assert!(ws.join("docs/adr/ADR-SPEC-OK.md").is_file());
 
-    let dev_ok = Command::new(cortex_bin())
+    let dev_ok = cortex_cmd()
         .args(["devcontainer", "init", "--dry-run", "--json"])
         .env_remove("CORTEX_ORIGIN_TRACE_ID")
         .output()
@@ -302,6 +308,7 @@ fn t2_rules_pack_allow_unsigned_requires_tty_and_refuses_overwrite_without_force
             "--allow-unsigned",
             "--json",
         ])
+        .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
         .env_remove("CORTEX_ORIGIN_TRACE_ID")
         .output()
         .expect("spawn detached unsigned pack install");
@@ -396,7 +403,7 @@ fn t2_audit_export_blocks_protected_paths_and_subagents() {
 
     // Negative 2: subagent rejected even for safe output path.
     let safe_out = tmp.0.join("audit_export.jsonl");
-    let sub_out = Command::new(cortex_bin())
+    let sub_out = cortex_cmd()
         .args(["audit", "export", "--out", safe_out.to_str().unwrap(), "--json"])
         .env("CORTEX_ORIGIN_TRACE_ID", "subagent-audit-export")
         .output()
@@ -514,7 +521,7 @@ fn t2_tui_snapshot_and_stats_tokens_scope_namespace_and_block_subagents() {
         vec!["tui", "--snapshot", "--json", "--workspace", ws_a.to_str().unwrap(), "--db", cortex_db.to_str().unwrap(), "--events-db", events_db.to_str().unwrap()],
         vec!["stats", "tokens", "--workspace", ws_a.to_str().unwrap(), "--db", cortex_db.to_str().unwrap(), "--events-db", events_db.to_str().unwrap(), "--json"],
     ] {
-        let out = Command::new(cortex_bin())
+        let out = cortex_cmd()
             .args(&argv)
             .env("CORTEX_ORIGIN_TRACE_ID", "subagent-tui-stats")
             .output()
@@ -529,7 +536,7 @@ fn t2_tui_snapshot_and_stats_tokens_scope_namespace_and_block_subagents() {
     assert!(payload_a.pending_hitl.is_empty());
     assert_eq!(payload_a.finops.token_stats.total_estimated_tokens, 100);
 
-    let tui_ok = Command::new(cortex_bin())
+    let tui_ok = cortex_cmd()
         .args([
             "tui", "--snapshot", "--json",
             "--workspace", ws_a.to_str().unwrap(),
@@ -544,7 +551,7 @@ fn t2_tui_snapshot_and_stats_tokens_scope_namespace_and_block_subagents() {
     assert!(!tui_stdout.contains("MUT-BETA-SECRET"));
     assert!(!tui_stdout.contains("beta_secret_surface"));
 
-    let stats_ok = Command::new(cortex_bin())
+    let stats_ok = cortex_cmd()
         .args([
             "stats", "tokens",
             "--workspace", ws_a.to_str().unwrap(),
@@ -1021,7 +1028,7 @@ fn t2_prod_orchestrate_rejects_direct_test_and_subagent_override() {
     let ch = tmp.0.join("ch");
 
     // Negative 1: production binary rejects `--runner direct-test`.
-    let dt_out = Command::new(cortex_bin())
+    let dt_out = cortex_cmd()
         .args([
             "orchestrate",
             "--runner",
@@ -1046,7 +1053,7 @@ fn t2_prod_orchestrate_rejects_direct_test_and_subagent_override() {
     assert!(combined.contains("unsupported `--runner direct-test`"), "got: {combined}");
 
     // Negative 2: quarantined subagent cannot run orchestrate or override trace ID.
-    let sub_out = Command::new(cortex_bin())
+    let sub_out = cortex_cmd()
         .args([
             "orchestrate",
             "--runner",

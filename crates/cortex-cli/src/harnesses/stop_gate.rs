@@ -35,7 +35,7 @@ pub use crate::harnesses::stop_policy::{
 };
 use crate::harnesses::stop_policy::{
     is_step2_ignored_protected_candidate_ctx, is_stop_protected_or_merge_sidecar_ctx,
-    run_git_ls_files_ignored_for_stop,
+    run_git_ls_files_ignored_for_stop, seed_stop_temp_index_from_git_index,
 };
 use crate::ipc::current_euid;
 use cortex_core::RepoPathPolicy;
@@ -148,11 +148,21 @@ pub(crate) fn create_private_stop_index_dir() -> io::Result<PathBuf> {
 // Unborn `HEAD` / Corrupt-Repo Detection (`M9`)
 // ============================================================================
 
+struct CommittedHeadInfo {
+    head_oid: String,
+    head_tree_oid: Option<String>,
+    git_index_path: Option<PathBuf>,
+}
+
 enum RepoHeadState {
-    Commit(String),
+    Commit(CommittedHeadInfo),
     Unborn,
     NonGitClean,
     FailClosed(String),
+}
+
+fn is_valid_git_oid_hex(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 fn workspace_has_governance_markers(workspace_root: &Path) -> bool {
@@ -162,8 +172,43 @@ fn workspace_has_governance_markers(workspace_root: &Path) -> bool {
 }
 
 fn detect_repo_head_state(workspace_root: &Path) -> RepoHeadState {
-    if let Some(head_oid) = resolve_git_head_oid(workspace_root) {
-        return RepoHeadState::Commit(head_oid);
+    if let Ok(out) = Command::new("git")
+        .current_dir(workspace_root)
+        .args(["rev-parse", "HEAD^{commit}", "HEAD^{tree}", "--git-path", "index"])
+        .output()
+        && out.status.success()
+    {
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut lines = text.lines();
+        if let (Some(head_oid), Some(head_tree_oid), Some(raw_index_path), None) = (
+            lines.next().map(str::trim),
+            lines.next().map(str::trim),
+            lines.next().map(str::trim),
+            lines.next(),
+        ) && is_valid_git_oid_hex(head_oid)
+            && is_valid_git_oid_hex(head_tree_oid)
+        {
+            let git_index_path = (!raw_index_path.is_empty()).then(|| {
+                let p = Path::new(raw_index_path);
+                if p.is_absolute() {
+                    p.to_path_buf()
+                } else {
+                    workspace_root.join(p)
+                }
+            });
+            return RepoHeadState::Commit(CommittedHeadInfo {
+                head_oid: head_oid.to_string(),
+                head_tree_oid: Some(head_tree_oid.to_string()),
+                git_index_path,
+            });
+        }
+        if let Some(head_oid) = resolve_git_head_oid(workspace_root) {
+            return RepoHeadState::Commit(CommittedHeadInfo {
+                head_oid,
+                head_tree_oid: None,
+                git_index_path: None,
+            });
+        }
     }
 
     let inside_worktree = Command::new("git")
@@ -322,19 +367,82 @@ fn non_tamper_error_scan(msg: impl Into<String>) -> Tier1StopScanResult {
     }
 }
 
+fn run_add_and_write_tree(workspace_root: &Path, tmp_index: &Path) -> Result<String, &'static str> {
+    let add_out = Command::new("git")
+        .current_dir(workspace_root)
+        .env("GIT_INDEX_FILE", tmp_index)
+        .args(["add", "-A"])
+        .output();
+    if add_out.map(|o| !o.status.success()).unwrap_or(true) {
+        return Err("[SNAPSHOT_ERROR] git add -A failed");
+    }
+    let tree_out = Command::new("git")
+        .current_dir(workspace_root)
+        .env("GIT_INDEX_FILE", tmp_index)
+        .args(["write-tree"])
+        .output()
+        .map_err(|_| "[SNAPSHOT_ERROR] git write-tree failed")?;
+    if !tree_out.status.success() {
+        return Err("[SNAPSHOT_ERROR] git write-tree exited non-zero");
+    }
+    let snap_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
+    if snap_tree.is_empty() {
+        return Err("[SNAPSHOT_ERROR] empty git snapshot tree");
+    }
+    Ok(snap_tree)
+}
+
+fn build_stop_snapshot_tree(
+    workspace_root: &Path,
+    tmp_index: &Path,
+    has_committed_head: bool,
+    head_oid: &str,
+    git_index_path: Option<&Path>,
+) -> Result<String, &'static str> {
+    if has_committed_head
+        && git_index_path
+            .is_some_and(|src| seed_stop_temp_index_from_git_index(src, tmp_index, head_oid.len()))
+    {
+        if let Ok(tree) = run_add_and_write_tree(workspace_root, tmp_index) {
+            return Ok(tree);
+        }
+        let _ = fs::remove_file(tmp_index);
+    }
+    if has_committed_head {
+        let _ = Command::new("git")
+            .current_dir(workspace_root)
+            .env("GIT_INDEX_FILE", tmp_index)
+            .args(["read-tree", "HEAD"])
+            .output();
+    }
+    run_add_and_write_tree(workspace_root, tmp_index)
+}
+
 fn snapshot_working_tree_tier1_scan_inner(
     workspace_root: &Path,
     home_dir_opt: Option<&Path>,
     cortex_home_override: Option<&Path>,
     session_id: Option<&str>,
 ) -> Tier1StopScanResult {
-    let (has_committed_head, base_tree_ref, head_oid) = match detect_repo_head_state(workspace_root)
-    {
-        RepoHeadState::Commit(oid) => (true, "HEAD", oid),
-        RepoHeadState::Unborn => (false, GIT_EMPTY_TREE_OID, GIT_EMPTY_TREE_OID.to_string()),
-        RepoHeadState::NonGitClean => return Tier1StopScanResult::default(),
-        RepoHeadState::FailClosed(msg) => return non_tamper_error_scan(msg),
-    };
+    let (has_committed_head, base_tree_ref, head_oid, head_tree_oid, git_index_path) =
+        match detect_repo_head_state(workspace_root) {
+            RepoHeadState::Commit(info) => (
+                true,
+                "HEAD",
+                info.head_oid,
+                info.head_tree_oid,
+                info.git_index_path,
+            ),
+            RepoHeadState::Unborn => (
+                false,
+                GIT_EMPTY_TREE_OID,
+                GIT_EMPTY_TREE_OID.to_string(),
+                None,
+                None,
+            ),
+            RepoHeadState::NonGitClean => return Tier1StopScanResult::default(),
+            RepoHeadState::FailClosed(msg) => return non_tamper_error_scan(msg),
+        };
 
     let strictest_policy =
         match load_stop_strictest_repo_path_policy(workspace_root, has_committed_head) {
@@ -369,38 +477,17 @@ fn snapshot_working_tree_tier1_scan_inner(
     );
 
     let out = (|| -> Tier1StopScanResult {
-        if has_committed_head {
-            let _ = Command::new("git")
-                .current_dir(workspace_root)
-                .env("GIT_INDEX_FILE", &tmp_index)
-                .args(["read-tree", "HEAD"])
-                .output();
-        }
-
-        let add_out = Command::new("git")
-            .current_dir(workspace_root)
-            .env("GIT_INDEX_FILE", &tmp_index)
-            .args(["add", "-A"])
-            .output();
-        if add_out.map(|o| !o.status.success()).unwrap_or(true) {
-            return non_tamper_error_scan("[SNAPSHOT_ERROR] git add -A failed");
-        }
-
-        let tree_out = Command::new("git")
-            .current_dir(workspace_root)
-            .env("GIT_INDEX_FILE", &tmp_index)
-            .args(["write-tree"])
-            .output();
-        let Ok(tree_out) = tree_out else {
-            return non_tamper_error_scan("[SNAPSHOT_ERROR] git write-tree failed");
+        let snap_tree = match build_stop_snapshot_tree(
+            workspace_root,
+            &tmp_index,
+            has_committed_head,
+            &head_oid,
+            git_index_path.as_deref(),
+        ) {
+            Ok(tree) => tree,
+            Err(msg) => return non_tamper_error_scan(msg),
         };
-        if !tree_out.status.success() {
-            return non_tamper_error_scan("[SNAPSHOT_ERROR] git write-tree exited non-zero");
-        }
-        let snap_tree = String::from_utf8_lossy(&tree_out.stdout).trim().to_string();
-        if snap_tree.is_empty() {
-            return non_tamper_error_scan("[SNAPSHOT_ERROR] empty git snapshot tree");
-        }
+        let is_clean_tree = head_tree_oid.as_deref() == Some(snap_tree.as_str());
 
         let mut tamper_violations = 0usize;
         let mut non_tamper_violations = 0usize;
@@ -432,70 +519,73 @@ fn snapshot_working_tree_tier1_scan_inner(
 
         // 1. Modified/added/deleted tracked + untracked paths in `<snap_tree>` vs `HEAD` (or empty tree).
         // `--no-renames` guarantees `git mv` of a protected file emits the deleted protected source path.
-        match Command::new("git")
-            .current_dir(workspace_root)
-            .args([
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "-z",
-                "--no-renames",
-                "--name-only",
-                base_tree_ref,
-                &snap_tree,
-            ])
-            .output()
-        {
-            Ok(diff_names) if diff_names.status.success() => {
-                let mut recs: Vec<&[u8]> = diff_names.stdout.split(|&b| b == 0).collect();
-                if recs.last().copied() == Some(&b""[..]) {
-                    recs.pop();
-                }
-                for raw in recs {
-                    if raw.is_empty() {
-                        continue;
+        // Skipped on clean tracked trees (`snap_tree == HEAD^{tree}`) where the diff is empty (`DF-314-42`).
+        if !is_clean_tree {
+            match Command::new("git")
+                .current_dir(workspace_root)
+                .args([
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "-z",
+                    "--no-renames",
+                    "--name-only",
+                    base_tree_ref,
+                    &snap_tree,
+                ])
+                .output()
+            {
+                Ok(diff_names) if diff_names.status.success() => {
+                    let mut recs: Vec<&[u8]> = diff_names.stdout.split(|&b| b == 0).collect();
+                    if recs.last().copied() == Some(&b""[..]) {
+                        recs.pop();
                     }
-                    match std::str::from_utf8(raw) {
-                        Ok(rel) => {
-                            let is_quoted = rel.starts_with('"') || rel.ends_with('"');
-                            let is_merge_sidecar =
-                                strip_cortex_merge_sidecar_suffix(rel).is_some();
-                            if is_quoted
-                                || (is_stop_protected_or_merge_sidecar_ctx(rel, &path_ctx)
-                                    && (is_merge_sidecar
-                                        || !is_tier2_stop_exempt(
-                                            workspace_root,
-                                            rel,
-                                            &head_oid,
-                                            session_id,
-                                            home_dir_opt,
-                                            cortex_home_override,
-                                            &path_ctx.policy,
-                                        )))
-                            {
+                    for raw in recs {
+                        if raw.is_empty() {
+                            continue;
+                        }
+                        match std::str::from_utf8(raw) {
+                            Ok(rel) => {
+                                let is_quoted = rel.starts_with('"') || rel.ends_with('"');
+                                let is_merge_sidecar =
+                                    strip_cortex_merge_sidecar_suffix(rel).is_some();
+                                if is_quoted
+                                    || (is_stop_protected_or_merge_sidecar_ctx(rel, &path_ctx)
+                                        && (is_merge_sidecar
+                                            || !is_tier2_stop_exempt(
+                                                workspace_root,
+                                                rel,
+                                                &head_oid,
+                                                session_id,
+                                                home_dir_opt,
+                                                cortex_home_override,
+                                                &path_ctx.policy,
+                                            )))
+                                {
+                                    record_tamper(
+                                        &mut tamper_violations,
+                                        &mut details,
+                                        format!("[POLICY_TAMPER_DETECTED] {rel}"),
+                                    );
+                                }
+                            }
+                            Err(_) => {
                                 record_tamper(
                                     &mut tamper_violations,
                                     &mut details,
-                                    format!("[POLICY_TAMPER_DETECTED] {rel}"),
+                                    "[POLICY_TAMPER_DETECTED] <non-utf8-path>".to_string(),
                                 );
                             }
                         }
-                        Err(_) => {
-                            record_tamper(
-                                &mut tamper_violations,
-                                &mut details,
-                                "[POLICY_TAMPER_DETECTED] <non-utf8-path>".to_string(),
-                            );
-                        }
                     }
                 }
-            }
-            _ => {
-                record_non_tamper(
-                    &mut non_tamper_violations,
-                    &mut details,
-                    "[SNAPSHOT_ERROR] git diff --no-renames --name-only failed".to_string(),
-                );
+                _ => {
+                    record_non_tamper(
+                        &mut non_tamper_violations,
+                        &mut details,
+                        "[SNAPSHOT_ERROR] git diff --no-renames --name-only failed".to_string(),
+                    );
+                }
             }
         }
 
@@ -567,53 +657,56 @@ fn snapshot_working_tree_tier1_scan_inner(
 
         // 3. Added `+` lines for inline suppression bypasses (keep rename detection active so
         // `git mv` of a normal source file never re-flags pre-existing lines as new additions).
-        match Command::new("git")
-            .current_dir(workspace_root)
-            .args([
-                "-c",
-                "core.quotePath=false",
-                "diff",
-                "--text",
-                "-U0",
-                base_tree_ref,
-                &snap_tree,
-            ])
-            .output()
-        {
-            Ok(diff_u0) if diff_u0.status.success() => {
-                let diff_str = String::from_utf8_lossy(&diff_u0.stdout);
-                for raw_line in diff_str.lines() {
-                    if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ")
-                        && rest.starts_with('"')
-                    {
-                        record_tamper(
-                            &mut tamper_violations,
+        // Skipped on clean tracked trees (`snap_tree == HEAD^{tree}`) where the diff is empty (`DF-314-42`).
+        if !is_clean_tree {
+            match Command::new("git")
+                .current_dir(workspace_root)
+                .args([
+                    "-c",
+                    "core.quotePath=false",
+                    "diff",
+                    "--text",
+                    "-U0",
+                    base_tree_ref,
+                    &snap_tree,
+                ])
+                .output()
+            {
+                Ok(diff_u0) if diff_u0.status.success() => {
+                    let diff_str = String::from_utf8_lossy(&diff_u0.stdout);
+                    for raw_line in diff_str.lines() {
+                        if let Some(rest) = raw_line.trim_end_matches('\r').strip_prefix("+++ ")
+                            && rest.starts_with('"')
+                        {
+                            record_tamper(
+                                &mut tamper_violations,
+                                &mut details,
+                                format!("[POLICY_TAMPER_DETECTED] {rest}"),
+                            );
+                        }
+                    }
+                    for sup in cortex_core::scan_git_diff_added_suppressions_with_head(
+                        workspace_root,
+                        &snap_tree,
+                        &diff_str,
+                    ) {
+                        if is_suppression_exempt_non_code_path(&sup.file_path, workspace_root) {
+                            continue;
+                        }
+                        record_non_tamper(
+                            &mut non_tamper_violations,
                             &mut details,
-                            format!("[POLICY_TAMPER_DETECTED] {rest}"),
+                            format!("[SUPPRESSION_BYPASS] {}", sup.file_path),
                         );
                     }
                 }
-                for sup in cortex_core::scan_git_diff_added_suppressions_with_head(
-                    workspace_root,
-                    &snap_tree,
-                    &diff_str,
-                ) {
-                    if is_suppression_exempt_non_code_path(&sup.file_path, workspace_root) {
-                        continue;
-                    }
+                _ => {
                     record_non_tamper(
                         &mut non_tamper_violations,
                         &mut details,
-                        format!("[SUPPRESSION_BYPASS] {}", sup.file_path),
+                        "[SNAPSHOT_ERROR] git diff -U0 failed".to_string(),
                     );
                 }
-            }
-            _ => {
-                record_non_tamper(
-                    &mut non_tamper_violations,
-                    &mut details,
-                    "[SNAPSHOT_ERROR] git diff -U0 failed".to_string(),
-                );
             }
         }
 
@@ -645,11 +738,22 @@ fn snapshot_working_tree_tier1_scan_inner(
                     }
                 }
                 Err(err_msg) => {
-                    record_non_tamper(
-                        &mut non_tamper_violations,
-                        &mut details,
-                        format!("[TIER1_EVAL_ERROR] {err_msg}"),
-                    );
+                    if err_msg.contains("POLICY_TAMPER_DETECTED") {
+                        let clean = err_msg
+                            .strip_prefix("POLICY_TAMPER_DETECTED: ")
+                            .unwrap_or(&err_msg);
+                        record_tamper(
+                            &mut tamper_violations,
+                            &mut details,
+                            format!("[POLICY_TAMPER_DETECTED] {clean}"),
+                        );
+                    } else {
+                        record_non_tamper(
+                            &mut non_tamper_violations,
+                            &mut details,
+                            format!("[TIER1_EVAL_ERROR] {err_msg}"),
+                        );
+                    }
                 }
             }
         }

@@ -10,7 +10,7 @@ use super::{
 };
 use crate::grants::normalize_unicode_nfc_path;
 use crate::grants::tiers::{TIER1_ANY_DEPTH_DIRS, TIER1_FILENAMES, is_tier1_exact_ws_path};
-use crate::policy_ratchet::PolicyControls;
+use crate::policy_ratchet::{ExternalHostPolicy, GitLocalWritePolicy, PolicyControls};
 use std::collections::BTreeSet;
 
 fn is_strict_proper_ancestor_of_pattern(pat: &str, clean_segs: &[&str]) -> bool {
@@ -159,22 +159,40 @@ fn shell_path_overlaps_policy_segs(shell_segs: &[&str], pol_segs: &[&str]) -> bo
     dp[0][0]
 }
 
-/// Validated repository-scoped path policy loaded from verified `policy.lock.json` (`ADR-0011`).
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// Validated repository-scoped path & posture policy loaded from verified `policy.lock.json`
+/// (`ADR-0011`, `ADR-0020`, `ADR-0021`).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepoPathPolicy {
     protected_paths_tier1: BTreeSet<String>,
     protected_paths_tier2a: BTreeSet<String>,
     relaxed_default_tier2a_groups: Vec<BTreeSet<String>>,
     ci_block_custom_tier2a: bool,
+    external_host_policy: ExternalHostPolicy,
+    git_local_write_policy: GitLocalWritePolicy,
+}
+
+impl Default for RepoPathPolicy {
+    fn default() -> Self {
+        Self {
+            protected_paths_tier1: BTreeSet::new(),
+            protected_paths_tier2a: BTreeSet::new(),
+            relaxed_default_tier2a_groups: Vec::new(),
+            ci_block_custom_tier2a: false,
+            external_host_policy: ExternalHostPolicy::HandsOff,
+            git_local_write_policy: GitLocalWritePolicy::WorkspaceAllowed,
+        }
+    }
 }
 
 impl RepoPathPolicy {
-    /// Return an empty default policy (zero custom locks, zero workflow relaxations).
+    /// Return an empty default policy for unlocked workspaces (zero custom locks, zero workflow
+    /// relaxations, `HandsOff` Tier-3 host posture, `WorkspaceAllowed` local Git posture).
     pub fn empty() -> Self {
         Self::default()
     }
 
-    /// Construct a validated [`RepoPathPolicy`] from [`PolicyControls`] (fail-closed on any bad pattern).
+    /// Construct a validated [`RepoPathPolicy`] from [`PolicyControls`] (fail-closed on any bad pattern,
+    /// resolving absent `None` v1.3 posture fields fail-closed to `StrictGrantRequired` / `GrantRequired`).
     pub fn from_controls(controls: &PolicyControls) -> Result<Self, String> {
         for (name, set) in [
             ("protected_paths_tier1", &controls.protected_paths_tier1),
@@ -204,9 +222,14 @@ impl RepoPathPolicy {
             protected_paths_tier2a: controls.protected_paths_tier2a.clone(),
             relaxed_default_tier2a_groups,
             ci_block_custom_tier2a: controls.ci_block_custom_tier2a,
+            external_host_policy: controls.effective_external_host_policy(),
+            git_local_write_policy: controls.effective_git_local_write_policy(),
         })
     }
 
+    /// Return `true` iff no custom path-policy globs, workflow relaxations, or CI Tier-2A
+    /// blocking flags are configured (intentionally independent of v1.3 posture fields so
+    /// N-1 v1.1 lockfiles continue to report empty custom path policy).
     pub fn is_empty(&self) -> bool {
         self.protected_paths_tier1.is_empty()
             && self.protected_paths_tier2a.is_empty()
@@ -234,9 +257,17 @@ impl RepoPathPolicy {
         self.ci_block_custom_tier2a
     }
 
+    pub fn external_host_policy(&self) -> ExternalHostPolicy {
+        self.external_host_policy
+    }
+
+    pub fn git_local_write_policy(&self) -> GitLocalWritePolicy {
+        self.git_local_write_policy
+    }
+
     /// Combine two policies (e.g. `HEAD` and worktree for `Stop` / `orchestrate`) taking the
-    /// strictest union of locks (`t1 ∪`, `t2a ∪`, `ci_block ||`) and exact logical AND of
-    /// workflow relaxations (empty if either side has no relaxations).
+    /// strictest union of locks (`t1 ∪`, `t2a ∪`, `ci_block ||`, monotonic `max` of v1.3 posture
+    /// policies) and exact logical AND of workflow relaxations (empty if either side has no relaxations).
     pub fn strictest_union(&self, other: &Self) -> Self {
         let relaxed_default_tier2a_groups = if self.relaxed_default_tier2a_groups.is_empty()
             || other.relaxed_default_tier2a_groups.is_empty()
@@ -252,6 +283,8 @@ impl RepoPathPolicy {
             protected_paths_tier2a: self.protected_paths_tier2a.union(&other.protected_paths_tier2a).cloned().collect(),
             relaxed_default_tier2a_groups,
             ci_block_custom_tier2a: self.ci_block_custom_tier2a || other.ci_block_custom_tier2a,
+            external_host_policy: self.external_host_policy.max(other.external_host_policy),
+            git_local_write_policy: self.git_local_write_policy.max(other.git_local_write_policy),
         }
     }
 

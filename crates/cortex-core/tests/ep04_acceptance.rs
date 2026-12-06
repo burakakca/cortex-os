@@ -564,8 +564,26 @@ fn ac_04_1_tag_router_strict_two_pack_cap_and_1hop_scip_routing() {
         .unwrap();
 
     let generic_change = vec!["src/handler.rs".to_string()];
-    let scip_routed = engine
+    // ADR-0022: `run_chess_critic` defaults fail-closed to `"cloud_llm"`, hiding `LocalOnly` SCIP
+    // symbols ingested by `ingest_scip_json` until an explicit verified `"strictly_local"` caller runs.
+    let cloud_default_routed = engine
         .run_chess_critic(&packs, &generic_change, None, Vec::new())
+        .unwrap();
+    assert!(
+        cloud_default_routed.one_hop_neighbors.is_empty(),
+        "default fail-closed cloud_llm egress must hide LocalOnly SCIP neighbors: {:?}",
+        cloud_default_routed.one_hop_neighbors
+    );
+
+    let scip_routed = engine
+        .run_chess_critic_for_namespace_with_egress(
+            "",
+            "strictly_local",
+            &packs,
+            &generic_change,
+            None,
+            Vec::new(),
+        )
         .unwrap();
     assert!(!scip_routed.selected_packs.is_empty());
     assert!(scip_routed.selected_packs.len() <= MAX_ACTIVE_PACKS);

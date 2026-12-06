@@ -303,15 +303,16 @@ fn v1_2_seals_controls_and_parent_controls_floor_and_fast_loader_skips_tree_walk
         &["org-policy.yaml".to_string()],
         Some(&parent_floor),
     )
-    .expect("compute v1.2 lock");
+    .expect("compute v1.3 lock");
     assert_eq!(lock.schema_version, POLICY_LOCK_SCHEMA_VERSION);
-    assert_eq!(lock.schema_version, "1.2");
+    assert_eq!(lock.schema_version, "1.3");
     assert_eq!(lock.parent_controls_floor.as_ref(), Some(&parent_floor));
 
     write_policy_lock_nofollow(&ws, &lock).unwrap();
     let upg = verify_policy_lock_for_upgrade(&ws).unwrap().unwrap();
     assert!(matches!(upg, UpgradePolicyLockState::CurrentV1_1(_)));
     assert!(upg.is_v1_2());
+    assert!(upg.is_v1_3());
 
     // Tampering `parent_controls_floor` or any v1.2 field triggers BLAKE3 mismatch.
     let raw = fs::read_to_string(ws.join(POLICY_LOCK_FILENAME)).unwrap();

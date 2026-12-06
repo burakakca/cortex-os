@@ -245,7 +245,7 @@ pub(crate) fn read_regular_nofollow(path: &Path, max_bytes: usize) -> io::Result
     crate::fs_safe::read_to_string_nofollow(path, max_bytes)
 }
 
-const MAX_POLICY_DIR_DEPTH: usize = 8;
+pub const MAX_POLICY_DIR_DEPTH: usize = 8;
 
 /// Hard upper bound on YAML policy files walked recursively from `.cortex/rules` (`L9`),
 /// matching `cortex rules lint`'s `MAX_RULES_FILES_CAP`.

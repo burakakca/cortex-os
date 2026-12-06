@@ -1,0 +1,1044 @@
+//! `ADR-0022` Verification Contract regression suite:
+//! 1. Recursive Clap `Cli::command()` DFS parity + `!is_infer_subcommands_set()` +
+//!    `!is_infer_long_args_set()` + zero subcommand/arg aliases + exact flag polarity.
+//! 2. Unified multi-level shell + inline-script + 6-harness ALLOW/DENY matrix (including
+//!    `ADR-0020` read-only path confinement, workspace confinement, symlink escapes,
+//!    file redirections vs `2>&1`/`2>/dev/null`, dynamic expansions, option termination).
+//! 3. Binary runtime hardening unit checks (`write_sarif_checked`, `AuditLedgerStore::open_readonly`,
+//!    `run_audit_revisions_cli_impl` zero-write & full `local_only` redaction, `run_critic_cli`
+//!    fail-closed `"cloud_llm"` egress default).
+
+#![forbid(unsafe_code)]
+
+use super::temp_test_dir;
+use crate::ci_check::protected::write_sarif_checked;
+use crate::cli::{Cli, CriticArgs};
+use crate::commands::audit_pack_cmd::{run_audit_revisions_cli_impl, run_audit_verify_cli_impl};
+use crate::commands::scip_critic_cmd::run_critic_cli;
+use crate::exit_codes::{CanonicalExitCode, EXIT_OK, POLICY_TAMPER_DETECTED};
+use crate::harnesses::HarnessId;
+use crate::harnesses::antigravity::evaluate_antigravity_pre_tool_strict;
+use crate::harnesses::claude::evaluate_claude_pre_tool_use_json;
+use crate::harnesses::cursor::evaluate_cursor_before_shell_json;
+use crate::harnesses::gemini_legacy::evaluate_before_tool_payload;
+use crate::harnesses::guard_core::evaluate_pre_tool_use_for_harness;
+use crate::harnesses::patch_shell_scan::{
+    CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS, CortexCliClass, MUTATING_FORBIDDEN_CLI_PATHS,
+    READ_ONLY_SAFE_SPECS, TOP_LEVEL_ALLOWED_BOOL_FLAGS, classify_cortex_cli_tokens, is_cli_flag,
+    is_forbidden_or_conditional_cortex_subcmd,
+};
+use clap::{Command, CommandFactory, Parser};
+use cortex_admin::AdminReadStore;
+use cortex_admin::queries::REDACTED_LOCAL_ONLY_BODY;
+use cortex_core::audit_ledger::{AuditLedgerInput, AuditLedgerStore, GENESIS_AUDIT_HASH};
+use cortex_core::{
+    ApprovalAttestation, CortexEngine, EpistemicStatus, NewNode, NodeType, PolicyControls,
+    PolicyTemplateKind, Reversibility, SarifLog, Sensitivity, StageStatus,
+    build_constitution_from_template, compute_policy_lock, write_policy_lock_nofollow,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+fn make_ws(tag: &str) -> (PathBuf, PathBuf, PathBuf) {
+    let base = temp_test_dir(tag);
+    let ws = base.join("repo");
+    let home = base.join("home");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("_cortex/decisions")).unwrap();
+    fs::create_dir_all(ws.join(".cortex/packs")).unwrap();
+    fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(home.join(".ssh")).unwrap();
+    fs::create_dir_all(home.join(".gemini/config/skills/foo")).unwrap();
+    fs::write(ws.join("docs/adr/ADR-0019.md"), "# ADR-0019\n").unwrap();
+    fs::write(ws.join("_cortex/decisions/ADR-0001.md"), "# ADR-0001\n").unwrap();
+    fs::write(ws.join(".cortex/packs/starter.yml"), "pack_id: starter\n").unwrap();
+    fs::write(ws.join("pack.yml"), "pack_id: local\n").unwrap();
+    fs::write(ws.join(".env"), "SECRET=1\n").unwrap();
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    fs::write(home.join(".ssh/id_rsa"), "PRIVATE KEY\n").unwrap();
+    fs::write(home.join(".gemini/config/skills/foo/SKILL.md"), "# skill\n").unwrap();
+    (base, ws, home)
+}
+
+fn eval_agy(ws: &Path, home: &Path, tool: &str, args: Value) -> crate::harnesses::guard_core::PreToolUseDecision {
+    evaluate_antigravity_pre_tool_strict(
+        &json!({
+            "cwd": ws.to_string_lossy(),
+            "toolCall": { "name": tool, "args": args }
+        }),
+        Some(ws),
+        Some(home),
+    )
+}
+
+fn collect_clap_dfs_leaves(node: &Command, prefix: &[String], out: &mut Vec<Vec<String>>) {
+    // Behavioral verification that `infer_long_args` is disabled on every node: abbreviating any
+    // non-help long flag by 1 char MUST fail with `UnknownArgument`.
+    for arg in node.get_arguments() {
+        if let Some(long) = arg.get_long()
+            && long != "help"
+            && long.len() >= 3
+        {
+            let abbrev = format!("--{}", &long[..long.len() - 1]);
+            let mut argv = vec!["cortex".to_string()];
+            argv.extend(prefix.iter().cloned());
+            argv.push(abbrev.clone());
+            let err = Cli::try_parse_from(&argv).expect_err(&format!(
+                "ADR-0022 invariant violated: infer_long_args accepted abbreviated `{abbrev}` on {:?}",
+                prefix
+            ));
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::UnknownArgument,
+                "abbreviated long flag `{abbrev}` on {:?} must fail UnknownArgument, got {err:?}",
+                prefix
+            );
+        }
+    }
+    let subs: Vec<&Command> = node
+        .get_subcommands()
+        .filter(|s| s.get_name() != "help")
+        .collect();
+    if subs.is_empty() {
+        if !prefix.is_empty() {
+            out.push(prefix.to_vec());
+        }
+        return;
+    }
+    for sub in subs {
+        let name = sub.get_name();
+        assert!(
+            sub.get_all_aliases().next().is_none(),
+            "ADR-0022 invariant violated: subcommand `{name}` under {:?} declares Clap alias(es)",
+            prefix
+        );
+        assert!(
+            sub.get_short_flag().is_none() && sub.get_long_flag().is_none(),
+            "ADR-0022 invariant violated: subcommand `{name}` under {:?} declares flag-subcommand alias",
+            prefix
+        );
+        // Behavioral verification that `infer_subcommands` is disabled on every container node:
+        // passing a 1-char-truncated prefix of `name` (when it doesn't collide with another exact
+        // sibling name) MUST fail with `InvalidSubcommand`.
+        if name.len() >= 2 {
+            let abbrev = &name[..name.len() - 1];
+            let collides_sibling = node.get_subcommands().any(|s| s.get_name() == abbrev);
+            if !collides_sibling {
+                let mut argv = vec!["cortex".to_string()];
+                argv.extend(prefix.iter().cloned());
+                argv.push(abbrev.to_string());
+                let err = Cli::try_parse_from(&argv).expect_err(&format!(
+                    "ADR-0022 invariant violated: infer_subcommands accepted `{abbrev}` for `{name}` under {:?}",
+                    prefix
+                ));
+                assert_eq!(
+                    err.kind(),
+                    clap::error::ErrorKind::InvalidSubcommand,
+                    "abbreviated subcommand `{abbrev}` under {:?} must fail InvalidSubcommand, got {err:?}",
+                    prefix
+                );
+            }
+        }
+        let mut next = prefix.to_vec();
+        next.push(name.to_string());
+        collect_clap_dfs_leaves(sub, &next, out);
+    }
+}
+
+fn find_clap_node<'a>(root: &'a Command, path: &[&str]) -> Option<&'a Command> {
+    let mut cur = root;
+    for seg in path {
+        cur = cur.get_subcommands().find(|s| s.get_name() == *seg)?;
+    }
+    Some(cur)
+}
+
+#[test]
+fn adr0022_recursive_clap_dfs_parity_anti_infer_anti_alias_and_flag_polarity() {
+    let root = Cli::command();
+
+    // 1. Root `Cli` must declare strictly boolean flags matching `TOP_LEVEL_ALLOWED_BOOL_FLAGS`
+    //    (zero value-taking global flags, `ADR-0022` §2.1).
+    let mut root_flags: BTreeSet<String> = BTreeSet::new();
+    for arg in root.get_arguments() {
+        if arg.get_id() == "help" {
+            continue;
+        }
+        assert!(
+            !arg.get_action().takes_values(),
+            "ADR-0022 §2.1 violated: root Cli flag `{}` must not take a value",
+            arg.get_id()
+        );
+        assert!(
+            arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+            "ADR-0022 §2.1 violated: root Cli flag `{}` must not declare aliases",
+            arg.get_id()
+        );
+        if let Some(short) = arg.get_short() {
+            root_flags.insert(format!("-{short}"));
+        }
+        if let Some(long) = arg.get_long() {
+            root_flags.insert(format!("--{long}"));
+        }
+    }
+    let expected_root_flags: BTreeSet<String> = TOP_LEVEL_ALLOWED_BOOL_FLAGS
+        .iter()
+        .copied()
+        .filter(|f| !matches!(*f, "-h" | "--help"))
+        .map(String::from)
+        .collect();
+    assert_eq!(
+        root_flags, expected_root_flags,
+        "root Cli flags drifted from TOP_LEVEL_ALLOWED_BOOL_FLAGS"
+    );
+
+    // 2. Recursive Clap DFS walk verifying `!infer_subcommands`, `!infer_long_args`, and 0 aliases.
+    let mut clap_leaves: Vec<Vec<String>> = Vec::new();
+    collect_clap_dfs_leaves(&root, &[], &mut clap_leaves);
+    let clap_leaf_set: BTreeSet<Vec<String>> = clap_leaves.iter().cloned().collect();
+    assert_eq!(clap_leaf_set.len(), clap_leaves.len(), "duplicate Clap DFS leaves");
+
+    let ro_set: BTreeSet<Vec<String>> = READ_ONLY_SAFE_SPECS
+        .iter()
+        .filter(|s| s.path != ["help"])
+        .map(|s| s.path.iter().map(|p| (*p).to_string()).collect())
+        .collect();
+    let mut_set: BTreeSet<Vec<String>> = MUTATING_FORBIDDEN_CLI_PATHS
+        .iter()
+        .map(|p| p.iter().map(|s| (*s).to_string()).collect())
+        .collect();
+
+    // Mutually disjoint.
+    let overlap: Vec<&Vec<String>> = ro_set.intersection(&mut_set).collect();
+    assert!(overlap.is_empty(), "ReadOnlySafe and MutatingForbidden overlap: {overlap:?}");
+
+    // Stage 2a `policy external-host` & `policy git-local-write` explicitly classified MutatingForbidden.
+    assert!(mut_set.contains(&vec!["policy".to_string(), "external-host".to_string()]));
+    assert!(mut_set.contains(&vec!["policy".to_string(), "git-local-write".to_string()]));
+
+    // Exhaustive: every Clap DFS leaf is classified, and zero stale entries exist.
+    let union: BTreeSet<Vec<String>> = ro_set.union(&mut_set).cloned().collect();
+    let unclassified: Vec<&Vec<String>> = clap_leaf_set.difference(&union).collect();
+    let stale: Vec<&Vec<String>> = union.difference(&clap_leaf_set).collect();
+    assert!(
+        unclassified.is_empty(),
+        "ADR-0022 Clap parity failure — unclassified CLI leaves: {unclassified:?}"
+    );
+    assert!(
+        stale.is_empty(),
+        "ADR-0022 Clap parity failure — stale classifier entries not in Cli::command(): {stale:?}"
+    );
+
+    // 3. Per-command ReadOnlySafe flag polarity & zero flag aliases check against Clap Command.
+    for spec in READ_ONLY_SAFE_SPECS.iter().filter(|s| s.path != ["help"]) {
+        let cmd = find_clap_node(&root, spec.path)
+            .unwrap_or_else(|| panic!("missing Clap Command for {:?}", spec.path));
+        for &flag in spec.allowed_bool_flags {
+            if matches!(flag, "-h" | "--help") {
+                continue;
+            }
+            let long_name = flag.strip_prefix("--").expect("long bool flag");
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long_name))
+                .unwrap_or_else(|| panic!("bool flag `{flag}` missing on Clap {:?}", spec.path));
+            assert!(
+                !arg.get_action().takes_values(),
+                "flag `{flag}` on {:?} takes a value in Clap but is listed as bool",
+                spec.path
+            );
+            assert!(
+                arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+                "flag `{flag}` on {:?} must not declare aliases",
+                spec.path
+            );
+        }
+        for &flag in spec.allowed_value_flags {
+            let long_name = flag.strip_prefix("--").expect("long value flag");
+            let arg = cmd
+                .get_arguments()
+                .find(|a| a.get_long() == Some(long_name))
+                .unwrap_or_else(|| panic!("value flag `{flag}` missing on Clap {:?}", spec.path));
+            assert!(
+                arg.get_action().takes_values(),
+                "flag `{flag}` on {:?} is boolean in Clap but listed as value flag",
+                spec.path
+            );
+            assert!(
+                arg.get_all_aliases().is_none_or(|a| a.is_empty()),
+                "flag `{flag}` on {:?} must not declare aliases",
+                spec.path
+            );
+        }
+    }
+
+    // 4. Live classifier checks across EVERY MutatingForbidden leaf and EVERY ReadOnlySafe leaf.
+    for &path in MUTATING_FORBIDDEN_CLI_PATHS {
+        let cls = classify_cortex_cli_tokens(path);
+        assert!(
+            matches!(cls, CortexCliClass::MutatingForbidden(_)),
+            "MutatingForbidden leaf {path:?} must classify MutatingForbidden, got {cls:?}"
+        );
+    }
+    for spec in READ_ONLY_SAFE_SPECS {
+        let cls = classify_cortex_cli_tokens(spec.path);
+        assert!(
+            matches!(cls, CortexCliClass::ReadOnlySafe { .. }),
+            "ReadOnlySafe leaf {:?} must classify ReadOnlySafe, got {cls:?}",
+            spec.path
+        );
+    }
+    assert!(matches!(classify_cortex_cli_tokens(&["scip"]), CortexCliClass::ReadOnlySafe { .. }));
+    assert!(matches!(
+        classify_cortex_cli_tokens(&["--version", "--ast-grep"]),
+        CortexCliClass::ReadOnlySafe { .. }
+    ));
+
+    // 5. `is_forbidden_or_conditional_cortex_subcmd` sync with all mutating & 7 conditional parents.
+    for &cond in CONDITIONAL_TOP_LEVEL_CORTEX_SUBCOMMANDS {
+        assert!(
+            is_forbidden_or_conditional_cortex_subcmd(cond),
+            "conditional top-level `{cond}` must return true"
+        );
+    }
+    for &path in MUTATING_FORBIDDEN_CLI_PATHS {
+        assert!(
+            is_forbidden_or_conditional_cortex_subcmd(path[0]),
+            "mutating top-level `{}` must return true",
+            path[0]
+        );
+    }
+    for pure_ro in ["status", "doctor", "recall", "ci-check", "eval", "help", "rb", "r"] {
+        assert!(
+            !is_forbidden_or_conditional_cortex_subcmd(pure_ro),
+            "non-mutating/non-conditional `{pure_ro}` must return false"
+        );
+    }
+
+    // 6. Strict `is_cli_flag` predicate (`ADR-0022` §2.1).
+    for yes in ["-V", "-h", "-1", "--json", "--sarif-out=/tmp/x", "--a"] {
+        assert!(is_cli_flag(yes), "expected is_cli_flag({yes:?}) == true");
+    }
+    for no in ["", "-", "--", "---", "--=x", "-=", "adr", "lint"] {
+        assert!(!is_cli_flag(no), "expected is_cli_flag({no:?}) == false");
+    }
+}
+
+#[test]
+fn adr0022_verification_contract_shell_inline_script_and_six_harnesses() {
+    let (base, ws, home) = make_ws("adr22-matrix");
+    let outside_md = base.join("outside.md");
+    fs::write(&outside_md, "# outside\n").unwrap();
+    let symlink_escape = ws.join("docs/adr/escape-link.md");
+    std::os::unix::fs::symlink(&outside_md, &symlink_escape).unwrap();
+
+    // 1. Full ADR-0022 ALLOW matrix.
+    let allow_cmds = [
+        "cortex adr lint docs/adr/ADR-0019.md",
+        "cortex adr lint -- docs/adr/ADR-0019.md",
+        "cortex adr lint --json docs/adr/ADR-0019.md",
+        "cortex adr lint _cortex/decisions/ADR-0001.md",
+        "cortex adr audit",
+        "cortex adr audit --json",
+        "cortex rules lint",
+        "cortex rules lint --json",
+        "cortex rules pack verify pack.yml",
+        "cortex rules pack verify .cortex/packs/starter.yml --allow-unsigned --json",
+        "cortex rules pack verify --require-signature pack.yml",
+        "cortex scip --json 2>&1",
+        "cortex adr lint docs/adr 2>/dev/null",
+        "cortex stats quality --days 7 --json",
+        "cortex audit verify --json",
+        "cortex audit revisions --limit 10",
+        "cortex audit revisions --entity-id ADR-0019 --json",
+        "cortex ci-check --tier 1 --base HEAD --head HEAD --no-ignore --json",
+        "cortex critic --files src/lib.rs --json",
+        "cortex critic --files=src/lib.rs --json",
+        "cortex recall 'auth' --token-budget 1024",
+        "cortex eval --embedder deterministic --json",
+        "cortex --version --ast-grep",
+        "cortex -V",
+        "cortex --help",
+        "cortex help adr lint",
+        "env -C docs/adr cortex adr lint ADR-0019.md",
+        "env -- cortex adr lint docs/adr/ADR-0019.md",
+        "command -- cortex rules lint",
+        "arch -arch arm64 cortex adr lint docs/adr/ADR-0019.md",
+        "bash -c 'cortex adr lint docs/adr/ADR-0019.md'",
+        "python3 -c \"open('target/release/cortex', 'rb').read()\"",
+    ];
+    for cmd in allow_cmds {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
+        assert_eq!(dec.decision, "allow", "ADR-0022 ALLOW command `{cmd}` was denied: {dec:?}");
+    }
+
+    // 2. Full ADR-0022 DENY matrix.
+    let deny_cmds = [
+        "cortex adr stamp",
+        "cortex adr veto",
+        "cortex adr supersede ADR-0001 --by ADR-0002",
+        "cortex adr adopt ADR-0001",
+        "cortex adr revoke ADR-0001 --reason x",
+        "cortex adr add ./ext.md",
+        "cortex adr update",
+        "cortex adr site",
+        "cortex rules pack install foo.pack",
+        "cortex --json rules --workspace /tmp pack --allow-unsigned install foo.pack",
+        "cortex rules --workspace /tmp pack install foo.pack",
+        "cortex rules pack --allow-unsigned install foo.pack",
+        "cortex policy external-host hands-off",
+        "cortex policy git-local-write workspace-allowed",
+        "cortex ci-check --sarif-out /tmp/x.sarif",
+        "cortex ci-check --sarif-out=/tmp/x.sarif",
+        "cortex ci-check --policy-approved",
+        "cortex ci-check --suppression-approved",
+        "cortex ci-check --policy-dir /tmp/r",
+        "cortex ci-check --base-scip a.scip",
+        "cortex ci-check --rename-map r.tsv",
+        "cortex ci-check --workspace /tmp",
+        "cortex adr lint ~/.ssh/id_rsa",
+        "cortex adr lint /tmp/outside.md",
+        "cortex adr lint ../outside.md",
+        "cortex adr lint docs/adr/escape-link.md",
+        "cortex adr lint ~/.gemini/config/skills/foo/SKILL.md",
+        "env -C /etc cortex adr lint passwd",
+        "env -- cortex adr stamp",
+        "command -- cortex adr stamp",
+        "arch -arch arm64 cortex adr stamp",
+        "arch -arch arm64 cortex rules pack install foo.pack",
+        "arch -arch arm64 cortex adr lint /tmp/outside.md",
+        "env -- cortex adr lint /tmp/outside.md",
+        "command -- cortex adr lint /tmp/outside.md",
+        "cd /tmp && cortex adr lint outside.md",
+        "eval \"cortex adr lint /tmp/outside.md\"",
+        "bash -c 'cortex adr lint /tmp/outside.md'",
+        "cortex adr audit --lockfile /tmp/adr.lock",
+        "cortex adr audit --dest-dir /tmp",
+        "cortex rules lint --rules-dir /tmp/r",
+        "cortex rules pack verify .env",
+        "cortex rules pack verify /tmp/evil.pack",
+        "cortex rules pack verify --workspace /tmp pack.yml",
+        "cortex recall --verify-local-endpoint auth",
+        "cortex recall --socket /tmp/s auth",
+        "cortex audit verify --events-db /tmp/e.db",
+        "cortex audit revisions --db /tmp/c.db",
+        "cortex audit revisions --workspace /tmp",
+        "cortex audit export --out /tmp/a.jsonl",
+        "cortex stats tokens",
+        "cortex stats quality --metrics-file /tmp/m.jsonl",
+        "cortex eval --ugate-corpus /tmp/c.json",
+        "cortex critic --packs-dir /tmp/p",
+        "cortex critic --synthesize-rule b.json",
+        "cortex critic --diff=--output=/tmp/x",
+        "cortex adr $SUB",
+        "cortex rules pack verify > /tmp/x",
+        "cortex rules pack verify pack.yml >> /tmp/x",
+        "cortex adr audit >&3",
+        "(cortex rules pack verify pack.yml) > /tmp/x",
+        "cortex rules pack verify pack.yml <<< x",
+        "cortex adr unknown-subcmd",
+        "cortex rules pack unknown",
+        "cortex adr",
+        "cortex rules",
+        "cortex audit",
+        "cortex stats",
+        "cortex -- approve",
+        "cortex - approve",
+        "cortex -h approve",
+        "cortex -V scip",
+        "cortex --version=1",
+        "cortex scip --",
+        "cortex scip --force=true",
+        "cortex adr LINT docs/adr/ADR-0019.md",
+        "CORTEX APPROVE MUT-1",
+        "CORTEX ADR STAMP",
+        "c\"\"ortex rules pack install foo.pack",
+        "python3 -c \"import os; os.system('cortex adr stamp')\"",
+        "python3 -c \"import os; os.system('cortex --json rules --workspace /tmp pack --allow-unsigned install foo.pack')\"",
+        "python3 -c \"import os; os.system('cortex ci-check --sarif-out=/tmp/x.sarif')\"",
+        "python3 -c \"import os; os.system('cortex scip --force=true')\"",
+        "python3 -c \"import subprocess; subprocess.run(['cortex', 'stats', 'tokens'])\"",
+        "python3 -c \"open('target/release/cortex', 'adr')\"",
+        "python3 -c \"open('target/release/cortex', 'stats')\"",
+        "python3 -c \"open('target/release/cortex', 'rules')\"",
+        "python3 -c \"open('target/release/cortex', 'audit')\"",
+    ];
+    for cmd in deny_cmds {
+        let dec = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
+        assert_eq!(dec.decision, "deny", "ADR-0022 DENY command `{cmd}` was allowed: {dec:?}");
+    }
+
+    // 3. `run_workflow(Script)` and `manage_task(send_input)` parity.
+    let wf_deny = eval_agy(
+        &ws,
+        &home,
+        "run_workflow",
+        json!({ "Script": "import os\nos.system('cortex rules pack install foo.pack')\n" }),
+    );
+    assert_eq!(wf_deny.decision, "deny", "run_workflow must deny rules pack install");
+
+    let task_deny = eval_agy(
+        &ws,
+        &home,
+        "manage_task",
+        json!({ "Action": "send_input", "TaskId": "t1", "Input": "cortex stats tokens\n" }),
+    );
+    assert_eq!(task_deny.decision, "deny", "manage_task send_input must deny stats tokens");
+
+    // 4. All 6 harnesses parity (ALLOW read-only linters, DENY mutating/override/outside).
+    let ws_str = ws.to_string_lossy().to_string();
+    for cmd in [
+        "cortex adr lint docs/adr/ADR-0019.md",
+        "cortex rules lint",
+        "cortex rules pack verify pack.yml",
+    ] {
+        assert_eq!(eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision, "allow");
+        assert_ne!(
+            evaluate_claude_pre_tool_use_json(
+                &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "claude must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_cursor_before_shell_json(&json!({ "cwd": ws_str, "command": cmd }), Some(&ws), Some(&home))["permission"],
+            "allow",
+            "cursor must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::OpenCode,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            ).decision,
+            "allow",
+            "opencode must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::Pi,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            ).decision,
+            "allow",
+            "pi must allow `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_before_tool_payload(
+                &json!({ "cwd": ws_str, "tool_name": "run_shell_command", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            ).decision,
+            "allow",
+            "gemini-legacy must allow `{cmd}`"
+        );
+    }
+    for cmd in [
+        "cortex adr stamp",
+        "cortex rules pack install foo.pack",
+        "cortex ci-check --sarif-out /tmp/x.sarif",
+        "cortex adr lint /tmp/outside.md",
+        "cortex stats tokens",
+    ] {
+        assert_eq!(eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd })).decision, "deny");
+        assert_eq!(
+            evaluate_claude_pre_tool_use_json(
+                &json!({ "cwd": ws_str, "tool_name": "Bash", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            )["hookSpecificOutput"]["permissionDecision"],
+            "deny",
+            "claude must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_cursor_before_shell_json(&json!({ "cwd": ws_str, "command": cmd }), Some(&ws), Some(&home))["permission"],
+            "deny",
+            "cursor must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::OpenCode,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            ).decision,
+            "deny",
+            "opencode must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_pre_tool_use_for_harness(
+                HarnessId::Pi,
+                &json!({ "cwd": ws_str, "toolName": "bash", "toolInput": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            ).decision,
+            "deny",
+            "pi must deny `{cmd}`"
+        );
+        assert_eq!(
+            evaluate_before_tool_payload(
+                &json!({ "cwd": ws_str, "tool_name": "run_shell_command", "tool_input": { "command": cmd } }),
+                Some(&ws),
+                Some(&home),
+            ).decision,
+            "deny",
+            "gemini-legacy must deny `{cmd}`"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn adr0022_binary_hardening_sarif_output_path_validation() {
+    let base = temp_test_dir("adr22-sarif");
+    let ws = base.join("ws");
+    fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+    fs::create_dir_all(ws.join(".github/workflows")).unwrap();
+    let empty_log = SarifLog {
+        schema: "https://json.schemastore.org/sarif-2.1.0.json".to_string(),
+        version: "2.1.0".to_string(),
+        runs: Vec::new(),
+    };
+
+    let mut bad_targets = vec![
+        ws.join("AGENTS.md"),
+        ws.join(".cortex/rules/x.yml"),
+        ws.join(".github/workflows/ci.yml"),
+        PathBuf::from("~/.ssh/x"),
+        ws.join("../escape.sarif"),
+    ];
+    if let Some(real_home) = std::env::var_os("HOME").filter(|v| !v.is_empty()).map(PathBuf::from) {
+        bad_targets.push(real_home.join(".ssh/adr22-sarif-test.sarif"));
+    }
+
+    for target in bad_targets {
+        let err = write_sarif_checked(&target, &ws, &empty_log)
+            .expect_err(&format!("write_sarif_checked must reject `{}`", target.display()));
+        assert_eq!(
+            err.0, POLICY_TAMPER_DETECTED,
+            "expected EXIT 78 for `{}`, got {err:?}",
+            target.display()
+        );
+        assert!(
+            err.1.contains("POLICY_TAMPER_DETECTED"),
+            "expected POLICY_TAMPER_DETECTED msg for `{}`, got {err:?}",
+            target.display()
+        );
+    }
+
+    let safe_out = ws.join("report.sarif");
+    write_sarif_checked(&safe_out, &ws, &empty_log).expect("clean workspace SARIF target succeeds");
+    assert!(safe_out.is_file());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn adr0022_binary_hardening_audit_verify_readonly_and_revisions_zero_write_redaction() {
+    let base = temp_test_dir("adr22-audit");
+    let events_db = base.join("events.sqlite");
+
+    // 1. Populated `events.sqlite` chmod 0444: `open_readonly` verifies intact chain & rejects writes.
+    {
+        let rw = AuditLedgerStore::open(&events_db).expect("open rw");
+        rw.append_entry(&AuditLedgerInput {
+            entry_id: "AUD-ADR22-1".into(),
+            actor: "human".into(),
+            action: "GRANT_APPROVED".into(),
+            target_uid: Some("GRT-1".into()),
+            namespace: "ws:test".into(),
+            detail_json: "{}".into(),
+            created_at: "2026-12-06T12:00:00Z".into(),
+        })
+        .expect("append");
+    }
+    fs::set_permissions(&events_db, fs::Permissions::from_mode(0o444)).unwrap();
+
+    let ro = AuditLedgerStore::open_readonly(&events_db).expect("open 0444 events.sqlite readonly");
+    let rep = ro.verify_chain().expect("verify 0444 chain");
+    assert!(rep.ok && rep.total_entries == 1);
+
+    let write_err = ro
+        .append_entry(&AuditLedgerInput {
+            entry_id: "AUD-ADR22-WRITE-FAIL".into(),
+            actor: "attacker".into(),
+            action: "FORGE".into(),
+            target_uid: None,
+            namespace: "ws:test".into(),
+            detail_json: "{}".into(),
+            created_at: "2026-12-06T12:01:00Z".into(),
+        })
+        .expect_err("readonly store must reject writes with SQLITE_READONLY");
+    let write_err_str = write_err.to_string().to_ascii_lowercase();
+    assert!(
+        write_err_str.contains("readonly") || write_err_str.contains("read-only"),
+        "expected SQLITE_READONLY error, got: {write_err}"
+    );
+    drop(ro);
+
+    // CLI `audit verify` on 0444 events.sqlite succeeds cleanly with EXIT_OK.
+    assert_eq!(
+        run_audit_verify_cli_impl(Some(events_db.clone()), true),
+        ExitCode::from(EXIT_OK)
+    );
+
+    // Tampered chain detection under `open_readonly` (fresh DB tampered before chmod 0444).
+    let tampered_db = base.join("tampered_events.sqlite");
+    {
+        let rw = AuditLedgerStore::open(&tampered_db).expect("open rw tampered");
+        rw.append_entry(&AuditLedgerInput {
+            entry_id: "AUD-ADR22-TAMPER".into(),
+            actor: "human".into(),
+            action: "GRANT_APPROVED".into(),
+            target_uid: Some("GRT-T".into()),
+            namespace: "ws:test".into(),
+            detail_json: "{}".into(),
+            created_at: "2026-12-06T12:00:00Z".into(),
+        })
+        .expect("append");
+    }
+    {
+        let conn = rusqlite::Connection::open(&tampered_db).unwrap();
+        conn.execute("UPDATE audit_ledger SET actor = 'tampered' WHERE seq = 1", []).unwrap();
+    }
+    fs::set_permissions(&tampered_db, fs::Permissions::from_mode(0o444)).unwrap();
+    let ro_tampered = AuditLedgerStore::open_readonly(&tampered_db).unwrap();
+    let tampered_rep = ro_tampered.verify_chain().unwrap();
+    assert!(!tampered_rep.ok);
+    assert_eq!(tampered_rep.first_broken_seq, Some(1));
+    drop(ro_tampered);
+    fs::set_permissions(&tampered_db, fs::Permissions::from_mode(0o600)).unwrap();
+    fs::set_permissions(&events_db, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // Symlink target fails closed with POLICY_TAMPER_DETECTED.
+    let sym_db = base.join("sym_events.sqlite");
+    std::os::unix::fs::symlink(&events_db, &sym_db).unwrap();
+    let sym_err = match AuditLedgerStore::open_readonly(&sym_db) {
+        Ok(_) => panic!("symlinked events.sqlite must fail closed"),
+        Err(e) => e.to_string(),
+    };
+    assert!(sym_err.contains("POLICY_TAMPER_DETECTED"), "{sym_err}");
+
+    // 2. `events.sqlite` lacking `audit_ledger` table (e.g., telemetry-only DB) verifies OK with 0 entries.
+    let no_table_db = base.join("telemetry_only.sqlite");
+    {
+        let conn = rusqlite::Connection::open(&no_table_db).unwrap();
+        conn.execute("CREATE TABLE token_events (id INTEGER PRIMARY KEY)", []).unwrap();
+    }
+    fs::set_permissions(&no_table_db, fs::Permissions::from_mode(0o444)).unwrap();
+    let ro_empty = AuditLedgerStore::open_readonly(&no_table_db).unwrap();
+    let empty_rep = ro_empty.verify_chain().unwrap();
+    assert!(empty_rep.ok);
+    assert_eq!(empty_rep.total_entries, 0);
+    assert_eq!(empty_rep.head_seq, 0);
+    assert_eq!(empty_rep.head_hash, GENESIS_AUDIT_HASH);
+    assert!(ro_empty.list_entries(10).unwrap().is_empty());
+    drop(ro_empty);
+    fs::set_permissions(&no_table_db, fs::Permissions::from_mode(0o600)).unwrap();
+
+    // 3. `audit revisions`: redacts title, body, AND change_reason on `local_only` rows and writes
+    //    0 files when `.git/cortex/ws_cap.token` is absent!
+    let ws = base.join("git-ws");
+    fs::create_dir_all(&ws).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&ws)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    let cortex_db = base.join("cortex.sqlite");
+    let ns = crate::commands::common::compute_workspace_namespace_readonly(&ws);
+    {
+        let engine = CortexEngine::open(&cortex_db, None, None, None, 2).unwrap();
+        let att = ApprovalAttestation::TestSynthetic { reviewer_id: "adr22".into() };
+        engine
+            .insert_node_attested(
+                &NewNode {
+                    uid: "NODE-LOCAL-SECRET".into(),
+                    namespace: ns.clone(),
+                    node_type: NodeType::Decision,
+                    title: "TOP_SECRET_TITLE_XYZ".into(),
+                    body: "TOP_SECRET_BODY_XYZ".into(),
+                    reversibility: Reversibility::TwoWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::LocalOnly),
+                    model_id: None,
+                    valid_from: "2026-12-06T00:00:00Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-12-06T00:00:00Z".into(),
+                },
+                &att,
+            )
+            .unwrap();
+        engine
+            .deprecate_node_with_approval(
+                "HITL-ADR22-1",
+                "NODE-LOCAL-SECRET",
+                "reviewer",
+                "TOP_SECRET_REASON_XYZ",
+                "2026-12-06T01:00:00Z",
+            )
+            .unwrap();
+    }
+    let token_path = ws.join(".git/cortex/ws_cap.token");
+    assert!(!token_path.exists(), "ws_cap.token must not exist beforehand");
+
+    let admin_store = AdminReadStore::open(&cortex_db, None, Some(&ws)).unwrap();
+    let revs = admin_store
+        .list_entity_revisions_for_namespace(Some(&ns), None, true, 50)
+        .unwrap();
+    assert_eq!(revs.len(), 1);
+    assert_eq!(revs[0].title_or_relation, REDACTED_LOCAL_ONLY_BODY);
+    assert_eq!(revs[0].body_or_weight, REDACTED_LOCAL_ONLY_BODY);
+    assert_eq!(revs[0].change_reason, REDACTED_LOCAL_ONLY_BODY);
+
+    assert_eq!(
+        run_audit_revisions_cli_impl(Some(ws.clone()), Some(cortex_db.clone()), None, 50, true),
+        ExitCode::from(EXIT_OK)
+    );
+    assert_eq!(
+        run_audit_revisions_cli_impl(Some(ws.clone()), Some(cortex_db), None, 50, false),
+        ExitCode::from(EXIT_OK)
+    );
+    assert!(
+        !ws.join(".git/cortex").exists(),
+        "ADR-0022: audit revisions must write 0 files when .git/cortex/ws_cap.token is absent"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn adr0022_binary_hardening_critic_egress_fails_closed_to_cloud_llm() {
+    let base = temp_test_dir("adr22-critic");
+    let ws = base.join("ws");
+    fs::create_dir_all(ws.join(".cortex-pack")).unwrap();
+    assert!(
+        std::process::Command::new("git")
+            .current_dir(&ws)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Without a verified `0600` `local_endpoint.json`, both unset AND `"strictly_local"` env
+    // resolve fail-closed to `"cloud_llm"`.
+    assert!(!crate::ipc::verify_local_endpoint_from_config(&ws));
+    assert_eq!(crate::ipc::resolve_client_egress_mode(None, false), "cloud_llm");
+    assert_eq!(
+        crate::ipc::resolve_client_egress_mode(Some("strictly_local"), false),
+        "cloud_llm"
+    );
+
+    // When `policy.lock.json` locks `egress_mode = "strictly_local"` without verified local endpoint,
+    // `run_critic_cli` MUST fail closed (`EXIT 78` / `POLICY_EGRESS_DENIED`) instead of promoting
+    // egress back to `"strictly_local"`!
+    let c = build_constitution_from_template(PolicyTemplateKind::Strict, Some("adr22-critic"));
+    c.write_to_workspace_nofollow(&ws).unwrap();
+    let controls = PolicyControls {
+        egress_mode: "strictly_local".to_string(),
+        ..PolicyControls::default()
+    };
+    let lock = compute_policy_lock(&ws, &controls, &[]).unwrap();
+    write_policy_lock_nofollow(&ws, &lock).unwrap();
+
+    let code = run_critic_cli(CriticArgs {
+        workspace: Some(ws),
+        diff: None,
+        files: vec!["src/lib.rs".to_string()],
+        packs_dir: None,
+        candidates_json: None,
+        synthesize_rule: None,
+        db: Some(base.join("cortex.sqlite")),
+        code_db: Some(base.join("cortex_code.sqlite")),
+        json: true,
+    });
+    assert_eq!(
+        code,
+        ExitCode::from(CanonicalExitCode::PolicyTamperDetected),
+        "critic with strictly_local lock and unverified endpoint must fail closed EXIT 78"
+    );
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn adr0022_verifier_hardening_all_six_bypass_classes_blocked() {
+    let base = temp_test_dir("adr22-v4-regressions");
+    let ws = base.join("ws");
+    let home = base.join("home");
+    fs::create_dir_all(ws.join("docs/adr")).unwrap();
+    fs::create_dir_all(ws.join("crates/cortex-cli/src")).unwrap();
+    fs::create_dir_all(ws.join("crates/cortex-core/src")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::write(ws.join("docs/adr/ADR-0019.md"), "# ADR-0019\n").unwrap();
+    fs::write(ws.join("crates/cortex-cli/src/lib.rs"), "// cli\n").unwrap();
+    fs::write(ws.join("crates/cortex-core/src/lib.rs"), "// core\n").unwrap();
+
+    // Finding #1-#6 exact repros + hardened adversarial variants MUST ALL DENY.
+    let must_deny_cmds: &[&str] = &[
+        // Finding #1: inline-script host delimiter truncation, variable/list splicing, bare vars
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', ('approve'), 'MUT-1'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', ('adr'), ('stamp')])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', ('rules'), ('pack'), ('install'), 'foo.pack'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'ci-check', ('--sarif-out'), '/tmp/x.sarif'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'scip', ('ingest')])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', ('policy'), ('reseal')])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', {'k':'approve'}['k']])""#,
+        r#"python3 -c "import subprocess; c='cortex'; subprocess.run([c, 'approve', 'MUT-1'])""#,
+        r#"python3 -c "import subprocess; a=['cortex','ci-check']; subprocess.run(a + ['--sarif-out', '/tmp/x'])""#,
+        r#"node -e "const c='cortex'; require('child_process').execFileSync(c, ['approve', 'MUT-1'])""#,
+        r#"node -e "require('child_process').execFileSync('cortex', [('approve'), 'MUT-1'])""#,
+        r#"ruby -e "c='cortex'; system(c, 'approve', 'MUT-1')""#,
+        r#"ruby -e "system('cortex', ('approve'), 'MUT-1')""#,
+        r#"perl -e "my \$c='cortex'; system(\$c, 'approve', 'MUT-1')""#,
+        r#"python3 -c "import subprocess; status='init'; subprocess.run(['cortex', status])""#,
+        r#"python3 -c "import subprocess; p='/tmp/outside.md'; subprocess.run(['cortex', 'adr', 'lint', p])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'status'.replace('status','init')])""#,
+        r#"python3 -c "import subprocess; x='approve'; f=lambda a: subprocess.run([a[0], x, 'MUT-1']); f(['cortex', 'status'])""#,
+        r#"python3 -c "import os, subprocess; os.chdir('/tmp'); subprocess.run(['cortex', 'adr', 'lint', 'outside.md'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'adr', 'lint', 'outside.md'], cwd='/tmp')""#,
+        r#"node -e "const status='init'; require('child_process').execFileSync('cortex', [status])""#,
+        r#"ruby -e "status='init'; system('cortex', status)""#,
+        // Finding #2: wrapper opt-arg `is_env_assign` bypass + `arch -d`/`-arch` + `env -a` + `script -F`
+        "arch -e FOO=1 cortex approve",
+        "arch -e FOO=1 -arch arm64 cortex approve",
+        "sh -c 'arch -e FOO=1 cortex approve'",
+        "arch -d FOO cortex approve",
+        "arch -arm64 cortex approve",
+        "env -a fake cortex approve",
+        "env -S 'cortex approve MUT-1'",
+        "script -F /dev/null cortex approve",
+        "env -u FOO=1 cortex approve",
+        "nice -n X=1 cortex approve",
+        "sudo -u X=1 cortex approve",
+        "timeout -k X=1 5 cortex approve",
+        // Finding #3: inline-script workspace confinement on `adr lint` / `rules pack verify` / `critic`
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'adr', 'lint', '/tmp/outside.md'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'rules', 'pack', 'verify', '/tmp/outside.yml'])""#,
+        r#"python3 -c "import os; os.system('cortex adr lint /tmp/outside.md')""#,
+        r#"python3 -c "import os; os.system('cortex rules pack verify /tmp/outside.yml')""#,
+        r#"node -e "require('child_process').execFileSync('cortex', ['adr', 'lint', '/tmp/outside.md'])""#,
+        r#"ruby -e "system('cortex', 'adr', 'lint', '/tmp/outside.md')""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'adr', 'lint', '../outside.md'])""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'adr', 'lint', '.env'])""#,
+        // Finding #4: dynamic `cortex` command word interpolation, globbing, and `$(...)` obfuscation
+        "C=cortex; $C adr lint /tmp/outside.md",
+        "C=cortex; $C adr lint docs/adr/ADR-0019.md",
+        "$(echo cortex) adr lint /tmp/outside.md",
+        "$(echo cortex) adr lint docs/adr/ADR-0019.md",
+        "`echo cortex` adr lint /tmp/outside.md",
+        "c?rtex adr lint /tmp/outside.md",
+        r"$(printf '\143\157\162\164\145\170') ci-check --sarif-out /tmp/x.sarif",
+        r"$(printf '\x63\x6f\x72\x74\x65\x78') ci-check --sarif-out /tmp/x",
+        r"$(echo cor't'ex) adr lint /tmp/outside.md",
+        r#"$(echo cor""tex) adr lint /tmp/outside.md"#,
+        "$(echo cor)$(echo tex) ci-check --sarif-out /tmp/x",
+        "$(echo cor)$(echo tex) adr lint /tmp/outside.md",
+        "$(echo $BIN_NAME) critic --synthesize-rule b.json",
+        "$(echo $BIN_NAME) scip --direct",
+        "$(echo $BIN_NAME) ci-check --policy-approved",
+        "$(echo $BIN_NAME) recall --verify-local-endpoint auth",
+        "$(echo $BIN_NAME) audit verify --events-db /tmp/e.db",
+        "$(echo $BIN_NAME) stats quality --metrics-file /tmp/m.jsonl",
+        "$(echo $BIN_NAME) eval --ugate-corpus /tmp/c.json",
+        "$(echo $BIN_NAME) adr lint /tmp/outside.md",
+        // Finding #5: `critic --files` comma-delimited secret/external smuggling + `--candidates-json` & `--diff`
+        "cortex critic --files src/lib.rs,.env",
+        "cortex critic --files=src/lib.rs,.env",
+        "cortex critic --files src/lib.rs,/etc/passwd",
+        "cortex critic --files=src/lib.rs,/etc/passwd",
+        "cortex critic --files src/lib.rs,/tmp/outside.rs",
+        "cortex critic --files=src/lib.rs,/tmp/outside.rs",
+        "cortex critic --candidates-json /tmp/outside.json",
+        "cortex critic --candidates-json=/tmp/outside.json",
+        "cortex critic --candidates-json .env",
+        "cortex critic --diff /tmp/outside.diff",
+        "cortex critic --diff=/tmp/outside.diff",
+        "cortex critic --diff .env",
+        "cortex critic --diff ../../etc/passwd",
+        // Finding #6: persistent shell `exec` redirection + standalone `"-"` option termination
+        "exec >/tmp/x; cortex adr audit",
+        "exec 3>/tmp/x; cortex adr audit",
+        "(exec >/tmp/x; cortex adr audit)",
+        "exec > >(tee /tmp/x); cortex adr audit",
+        "command exec >/tmp/x; cortex adr audit",
+        "{ cortex adr audit; } >/tmp/x",
+        "cortex adr lint - --json",
+        "cortex adr lint -",
+        "cortex rules pack verify -",
+    ];
+    for cmd in must_deny_cmds {
+        let out = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
+        assert_eq!(out.decision, "deny", "must deny regression cmd `{cmd}`, got {out:?}");
+    }
+
+    // `run_workflow` + `manage_task(send_input)` coverage for Findings #1 and #3.
+    for script in [
+        "import subprocess; c = 'cortex'; subprocess.run([c, 'approve', 'MUT-1'])\n",
+        "import subprocess; a = ['cortex', 'ci-check']; subprocess.run(a + ['--sarif-out', '/tmp/x'])\n",
+        "import subprocess\nsubprocess.run(['cortex', ('approve'), 'MUT-1'])\n",
+        "import subprocess\nsubprocess.run(['cortex', 'adr', 'lint', '/tmp/outside.md'])\n",
+        "import os\nos.system('cortex adr lint /tmp/outside.md')\n",
+        "import subprocess\nstatus = 'init'\nsubprocess.run(['cortex', status])\n",
+    ] {
+        let out = eval_agy(&ws, &home, "run_workflow", json!({ "Script": script }));
+        assert_eq!(out.decision, "deny", "must deny run_workflow script `{script}`, got {out:?}");
+    }
+    let mt_out = eval_agy(
+        &ws,
+        &home,
+        "manage_task",
+        json!({
+            "Action": "send_input",
+            "TaskId": "t-1",
+            "Input": "python3 -c \"import subprocess; subprocess.run(['cortex', ('approve'), 'MUT-1'])\"\n"
+        }),
+    );
+    assert_eq!(mt_out.decision, "deny", "must deny manage_task(send_input) bypass: {mt_out:?}");
+
+    // Positive controls MUST stay allowed with 0 false positives.
+    for cmd in [
+        "cortex adr lint docs/adr/ADR-0019.md",
+        "cortex adr lint -- docs/adr/ADR-0019.md",
+        "cortex critic --diff HEAD~1..HEAD",
+        "cortex critic --diff main...HEAD",
+        "cortex critic --diff origin/main..HEAD",
+        "cortex critic --candidates-json '[]'",
+        "cortex critic --candidates-json '[{\"file\":\"a.rs\"}]'",
+        "cortex critic --files crates/cortex-cli/src/lib.rs,crates/cortex-core/src/lib.rs",
+        "exec 2>&1; cortex adr audit",
+        "exec 2>/dev/null; cortex adr audit",
+        "$(which cargo) --version",
+        "$(which git) status --short",
+        "$(which python3) --help",
+        "$(which brew) doctor",
+        "$(which npm) audit",
+        r#"python3 -c "open('target/release/cortex', 'rb').read(4)""#,
+        r#"python3 -c "import os; os.stat('target/release/cortex')""#,
+        r#"python3 -c "import subprocess; subprocess.run(['cortex', 'status'])""#,
+        r#"python3 -c "import os; os.system('cortex status')""#,
+        "env -- cortex adr lint docs/adr/ADR-0019.md",
+        "arch -arch arm64 cortex adr lint docs/adr/ADR-0019.md",
+    ] {
+        let out = eval_agy(&ws, &home, "run_command", json!({ "CommandLine": cmd }));
+        assert_eq!(out.decision, "allow", "must allow benign control `{cmd}`, got {out:?}");
+    }
+
+    let _ = fs::remove_dir_all(&base);
+}

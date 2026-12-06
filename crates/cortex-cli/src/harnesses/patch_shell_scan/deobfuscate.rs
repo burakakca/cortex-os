@@ -27,6 +27,18 @@ const SECRET_PAIRS: &[(&str, &str)] = &[
 #[derive(Debug, Default, Clone)]
 pub(super) struct DeobfuscateResult { pub variants: Vec<String>, pub overflow: bool }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct DeobfuscateVariant {
+    pub text: String,
+    pub stripped_leading_var_before_slash: bool,
+}
+
+#[derive(Debug, Default, Clone)]
+pub(super) struct DeobfuscateDetailedResult {
+    pub variants: Vec<DeobfuscateVariant>,
+    pub overflow: bool,
+}
+
 fn is_preserved_env(name: &str) -> bool { matches!(name, "HOME" | "CORTEX_HOME" | "XDG_CONFIG_HOME") }
 
 fn find_matching_brace(chars: &[char], open_idx: usize) -> Option<usize> {
@@ -57,9 +69,15 @@ fn extract_param_expansion_rhs(body: &[char]) -> Option<String> {
     Some(body[rhs_start..].iter().collect())
 }
 
-fn strip_vars_and_single_brackets(tok: &str, use_rhs: bool, depth: usize) -> String {
-    if depth > MAX_VAR_EXPAND_DEPTH { return tok.to_string(); }
+fn is_var_strip_value_boundary(out: &str) -> bool {
+    out.is_empty() || out.strip_suffix('=').is_some_and(|lhs| !lhs.contains('='))
+}
+
+fn strip_vars_and_single_brackets(tok: &str, use_rhs: bool, depth: usize) -> (String, bool) {
+    if depth > MAX_VAR_EXPAND_DEPTH { return (tok.to_string(), false); }
     let (chars, mut out, mut i) = (tok.chars().collect::<Vec<_>>(), String::with_capacity(tok.len()), 0usize);
+    let mut just_stripped_var = false;
+    let mut stripped_leading_var_before_slash = false;
     while i < chars.len() {
         if chars[i] == '$' && chars.get(i + 1) == Some(&'{')
             && let Some(close) = find_matching_brace(&chars, i + 1)
@@ -68,31 +86,53 @@ fn strip_vars_and_single_brackets(tok: &str, use_rhs: bool, depth: usize) -> Str
             let var: String = body.iter().take_while(|c| c.is_ascii_alphanumeric() || **c == '_').collect();
             if is_preserved_env(&var) {
                 out.extend(&chars[i..=close]);
+                just_stripped_var = false;
             } else if use_rhs && let Some(rhs) = extract_param_expansion_rhs(body) {
-                out.push_str(&strip_vars_and_single_brackets(&rhs, true, depth + 1));
+                let (expanded_rhs, _) = strip_vars_and_single_brackets(&rhs, true, depth + 1);
+                out.push_str(&expanded_rhs);
+                just_stripped_var = false;
+            } else {
+                just_stripped_var = !use_rhs && is_var_strip_value_boundary(&out);
             }
             i = close + 1;
         } else if chars[i] == '$' && chars.get(i + 1) == Some(&'(') {
             let (mut j, mut d) = (i + 2, 1usize);
             while j < chars.len() && d > 0 { if chars[j] == '(' { d += 1; } else if chars[j] == ')' { d -= 1; } j += 1; }
             if d == 0 { i = j; } else { out.push(chars[i]); i += 1; }
+            just_stripped_var = false;
         } else if chars[i] == '$' && chars.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == '_') {
             let mut j = i + 1;
             while j < chars.len() && (chars[j].is_ascii_alphanumeric() || chars[j] == '_') { j += 1; }
             let ident: String = chars[i + 1..j].iter().collect();
-            if is_preserved_env(&ident) { out.extend(&chars[i..j]); }
+            if is_preserved_env(&ident) {
+                out.extend(&chars[i..j]);
+                just_stripped_var = false;
+            } else {
+                just_stripped_var = !use_rhs && is_var_strip_value_boundary(&out);
+            }
             i = j;
         } else if chars[i] == '$'
             && chars.get(i + 1).is_some_and(|c| {
                 c.is_ascii_digit() || matches!(*c, '@' | '*' | '!' | '?' | '-' | '$' | '#' | '_')
             })
         {
+            just_stripped_var =
+                !use_rhs && chars[i + 1].is_ascii_digit() && is_var_strip_value_boundary(&out);
             i += 2;
         } else if chars[i] == '[' && i + 2 < chars.len() && chars[i + 2] == ']' && !matches!(chars[i + 1], '!' | '^') {
-            out.push(chars[i + 1]); i += 3;
-        } else { out.push(chars[i]); i += 1; }
+            out.push(chars[i + 1]);
+            just_stripped_var = false;
+            i += 3;
+        } else {
+            if just_stripped_var && chars[i] == '/' {
+                stripped_leading_var_before_slash = true;
+            }
+            just_stripped_var = false;
+            out.push(chars[i]);
+            i += 1;
+        }
     }
-    out
+    (out, stripped_leading_var_before_slash)
 }
 
 fn expand_brace_range(inner: &str) -> Option<Result<Vec<String>, ()>> {
@@ -207,19 +247,42 @@ pub(super) fn expand_comma_braces(base: &str) -> (Vec<String>, bool) {
     (acc, false)
 }
 
-pub(super) fn deobfuscate_variants(tok: &str) -> DeobfuscateResult {
-    if !tok.contains(['$', '[', '{']) { return DeobfuscateResult::default(); }
-    let base_strip = strip_vars_and_single_brackets(tok, false, 0);
-    let base_rhs = strip_vars_and_single_brackets(tok, true, 0);
-    let mut variants = Vec::new();
+pub(super) fn deobfuscate_variants_detailed(tok: &str) -> DeobfuscateDetailedResult {
+    if !tok.contains(['$', '[', '{']) { return DeobfuscateDetailedResult::default(); }
+    let (base_strip, strip_leading_slash) = strip_vars_and_single_brackets(tok, false, 0);
+    let (base_rhs, _) = strip_vars_and_single_brackets(tok, true, 0);
+    let mut variants: Vec<DeobfuscateVariant> = Vec::new();
     let mut overflow = false;
-    for base in [base_strip, base_rhs] {
+    let mut push_variant = |text: String, stripped: bool| {
+        if text == tok { return; }
+        if let Some(existing) = variants.iter_mut().find(|v| v.text == text) {
+            existing.stripped_leading_var_before_slash &= stripped;
+        } else {
+            variants.push(DeobfuscateVariant {
+                text,
+                stripped_leading_var_before_slash: stripped,
+            });
+        }
+    };
+    let mut passes = vec![(base_strip.clone(), strip_leading_slash)];
+    if base_rhs != base_strip {
+        passes.push((base_rhs, false));
+    }
+    for (base, stripped) in passes {
         let (expanded, ov) = expand_comma_braces(&base);
         overflow |= ov;
-        for v in expanded { if v != tok && !variants.contains(&v) { variants.push(v); } }
-        if base != tok && !variants.contains(&base) { variants.push(base); }
+        for v in expanded { push_variant(v, stripped); }
+        push_variant(base, stripped);
     }
-    DeobfuscateResult { variants, overflow }
+    DeobfuscateDetailedResult { variants, overflow }
+}
+
+pub(super) fn deobfuscate_variants(tok: &str) -> DeobfuscateResult {
+    let detailed = deobfuscate_variants_detailed(tok);
+    DeobfuscateResult {
+        variants: detailed.variants.into_iter().map(|v| v.text).collect(),
+        overflow: detailed.overflow,
+    }
 }
 
 pub(super) fn expand_known_vars(tok: &str, vars: &HashMap<String, String>) -> Option<String> {

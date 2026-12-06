@@ -9,12 +9,14 @@ pub mod args_analysis;
 pub mod args_daemon;
 pub mod args_governance;
 pub mod args_hooks;
+pub mod args_policy;
 pub mod args_upgrade;
 
 pub use args_analysis::*;
 pub use args_daemon::*;
 pub use args_governance::*;
 pub use args_hooks::*;
+pub use args_policy::*;
 pub use args_upgrade::*;
 
 use crate::runtime_init::CommandInitPolicy;
@@ -334,6 +336,11 @@ mod tests {
             &["cortex", "policy", "protect", "add", "migrations/**", "--tier", "2a"][..],
             &["cortex", "policy", "relax-default", "add", ".github/workflows/dev-*.yml"][..],
             &["cortex", "policy", "ci-block-tier2a", "on"][..],
+            &["cortex", "policy", "external-host", "hands-off"][..],
+            &["cortex", "policy", "external-host", "readonly-allowed"][..],
+            &["cortex", "policy", "external-host", "strict-grant-required"][..],
+            &["cortex", "policy", "git-local-write", "workspace-allowed"][..],
+            &["cortex", "policy", "git-local-write", "grant-required"][..],
             &["cortex", "policy", "sign", "--base", "HEAD", "--sign-key", "/tmp/k"][..],
         ] {
             let parsed = Cli::try_parse_from(stateless_cmd).expect("parse stateless cmd");

@@ -58,10 +58,24 @@ pub fn init_cortex_runtimes(cpu_budget: usize) -> Result<(), String> {
     Ok(())
 }
 
-/// Build the Tokio multi-threaded runtime with explicit `2 MiB` thread stacks.
+/// Compute the bounded Tokio blocking-pool thread cap (`worker_threads.max(4) * 2`)
+/// for offloaded CPU/neural RPCs so daemon RAM stays bounded on `2 MiB` thread stacks.
+#[inline]
+pub const fn max_tokio_blocking_threads(worker_threads: usize) -> usize {
+    let base = if worker_threads > 4 {
+        worker_threads
+    } else {
+        4
+    };
+    base.saturating_mul(2)
+}
+
+/// Build the Tokio multi-threaded runtime with explicit `2 MiB` thread stacks and
+/// bounded blocking threads (`worker_threads.max(4) * 2`).
 pub fn build_tokio_runtime(worker_threads: usize) -> std::io::Result<tokio::runtime::Runtime> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(worker_threads.max(1))
+        .max_blocking_threads(max_tokio_blocking_threads(worker_threads))
         .thread_stack_size(THREAD_STACK_BYTES)
         .thread_name("cortex-tokio")
         .enable_all()
@@ -353,6 +367,75 @@ mod tests {
         let rt = build_tokio_runtime(2).expect("build tokio runtime");
         let out = rt.block_on(async { 7usize * 6 });
         assert_eq!(out, 42);
+    }
+
+    #[test]
+    fn tokio_runtime_bounds_max_blocking_threads() {
+        use std::sync::{Arc, Condvar, Mutex};
+        use std::time::Duration;
+
+        assert_eq!(max_tokio_blocking_threads(0), 8);
+        assert_eq!(max_tokio_blocking_threads(1), 8);
+        assert_eq!(max_tokio_blocking_threads(2), 8);
+        assert_eq!(max_tokio_blocking_threads(4), 8);
+        assert_eq!(max_tokio_blocking_threads(6), 12);
+
+        let cap = max_tokio_blocking_threads(2);
+        let rt = build_tokio_runtime(2).expect("build tokio runtime");
+        rt.block_on(async move {
+            let gate = Arc::new((Mutex::new(false), Condvar::new()));
+            let (entered_tx, entered_rx) = std::sync::mpsc::channel::<usize>();
+            let mut handles = Vec::with_capacity(cap + 1);
+
+            for idx in 0..cap {
+                let gate_c = Arc::clone(&gate);
+                let tx = entered_tx.clone();
+                handles.push(tokio::task::spawn_blocking(move || {
+                    let _ = tx.send(idx);
+                    let (lock, cvar) = &*gate_c;
+                    let mut released = lock.lock().expect("gate lock");
+                    while !*released {
+                        let (guard, timeout) = cvar
+                            .wait_timeout(released, Duration::from_secs(3))
+                            .expect("gate wait");
+                        released = guard;
+                        if timeout.timed_out() {
+                            break;
+                        }
+                    }
+                }));
+            }
+
+            for _ in 0..cap {
+                entered_rx
+                    .recv_timeout(Duration::from_secs(2))
+                    .expect("all capped blocking threads must run concurrently");
+            }
+
+            let overflow_started = Arc::new(AtomicUsize::new(0));
+            let overflow_c = Arc::clone(&overflow_started);
+            handles.push(tokio::task::spawn_blocking(move || {
+                overflow_c.fetch_add(1, Ordering::SeqCst);
+            }));
+
+            tokio::time::sleep(Duration::from_millis(30)).await;
+            assert_eq!(
+                overflow_started.load(Ordering::SeqCst),
+                0,
+                "9th blocking task must wait while all {cap} blocking threads are busy"
+            );
+
+            {
+                let (lock, cvar) = &*gate;
+                *lock.lock().expect("release lock") = true;
+                cvar.notify_all();
+            }
+
+            for handle in handles {
+                handle.await.expect("blocking task join");
+            }
+            assert_eq!(overflow_started.load(Ordering::SeqCst), 1);
+        });
     }
 
     #[test]

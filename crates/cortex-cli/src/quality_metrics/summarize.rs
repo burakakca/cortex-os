@@ -1,0 +1,407 @@
+//! Local quality telemetry (`metrics.jsonl` + `metrics.jsonl.prev`) `O_NOFOLLOW` reader,
+//! statistical aggregator, and calibrated alert evaluator.
+
+#![forbid(unsafe_code)]
+
+use super::{
+    prev_metrics_path, QualityMetricEvent, QualityStatsReport, MAX_READ_METRICS_LINES,
+};
+use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, ErrorKind};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
+
+/// Calibrated PreInvocation recall p95 latency alert threshold (`DF-314-09`).
+/// Accounts for cold/idle local neural E5 CPU inference without masking real regressions.
+pub const RECALL_P95_ALERT_THRESHOLD_MS: f64 = 400.0;
+
+fn percentile_sorted(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let idx = (((sorted.len() - 1) as f64) * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+fn read_metrics_file_nofollow(
+    path: &Path,
+    cutoff: u64,
+    max_lines: usize,
+    events: &mut Vec<QualityMetricEvent>,
+) -> Result<usize, String> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(format!("cannot stat `{}`: {e}", path.display())),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlink or non-regular metrics file `{}`",
+                    path.display()
+                ));
+            }
+            if max_lines == 0 {
+                return Ok(0);
+            }
+            let file = OpenOptions::new()
+                .read(true)
+                .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK)
+                .open(path)
+                .map_err(|e| {
+                    if e.raw_os_error() == Some(libc::ELOOP) {
+                        format!(
+                            "POLICY_TAMPER_DETECTED: refusing symlink metrics file `{}`: {e}",
+                            path.display()
+                        )
+                    } else {
+                        format!("failed opening `{}`: {e}", path.display())
+                    }
+                })?;
+            let opened_meta = file
+                .metadata()
+                .map_err(|e| format!("cannot fstat `{}`: {e}", path.display()))?;
+            if !opened_meta.file_type().is_file() {
+                return Err(format!(
+                    "POLICY_TAMPER_DETECTED: refusing non-regular metrics file `{}`",
+                    path.display()
+                ));
+            }
+            let reader = BufReader::new(file);
+            let mut lines_read = 0usize;
+            for line in reader.lines().take(max_lines).flatten() {
+                lines_read += 1;
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Ok(ev) = serde_json::from_str::<QualityMetricEvent>(trimmed)
+                    && ev.ts_unix >= cutoff
+                {
+                    events.push(ev);
+                }
+            }
+            Ok(lines_read)
+        }
+    }
+}
+
+/// Read and summarize local `metrics.jsonl` (and rotated `metrics.jsonl.prev` backfill) strictly
+/// via `O_NOFOLLOW` over the trailing `days`, prioritizing newest lines in `metrics.jsonl` first.
+pub fn summarize_metrics_file_nofollow(
+    path: &Path,
+    days: u32,
+    now_unix: u64,
+) -> Result<QualityStatsReport, String> {
+    let cutoff = now_unix.saturating_sub((days as u64).saturating_mul(86_400));
+    let mut events: Vec<QualityMetricEvent> = Vec::new();
+
+    let primary_lines =
+        read_metrics_file_nofollow(path, cutoff, MAX_READ_METRICS_LINES, &mut events)?;
+    let prev = prev_metrics_path(path);
+    if prev != path {
+        let remaining = MAX_READ_METRICS_LINES.saturating_sub(primary_lines);
+        let _ = read_metrics_file_nofollow(&prev, cutoff, remaining, &mut events)?;
+    }
+
+    let mut pre_inv_calls = 0usize;
+    let mut pre_inv_skips = 0usize;
+    let mut pre_inv_abstentions = 0usize;
+    let mut pre_inv_dedup_suppressed = 0usize;
+    let mut pre_inv_ipc_errors = 0usize;
+    let mut pre_inv_emitted = 0usize;
+    let mut pre_inv_emitted_scip_only = 0usize;
+    let mut pre_inv_emitted_revoked_only = 0usize;
+    let mut pre_inv_offline_fallbacks = 0usize;
+    let mut pre_inv_emitted_tokens_sum = 0usize;
+    let mut pre_inv_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut pre_inv_with_active = 0usize;
+    let mut pre_inv_truncated = 0usize;
+    let mut pre_inv_latencies: Vec<f64> = Vec::new();
+    let mut pre_inv_fastpath_latencies: Vec<f64> = Vec::new();
+    let mut pre_inv_recall_latencies: Vec<f64> = Vec::new();
+    let mut pre_tool_calls = 0usize;
+    let mut pre_tool_denials = 0usize;
+    let mut pre_tool_latencies: Vec<f64> = Vec::new();
+    let mut top_denial_rules: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stop_calls = 0usize;
+    let mut stop_continue_calls = 0usize;
+    let mut stop_violation_calls = 0usize;
+    let mut stop_total_violations = 0usize;
+    let mut stop_latencies: Vec<f64> = Vec::new();
+    let mut stop_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stop_transcript_sync_outcomes: BTreeMap<String, usize> = BTreeMap::new();
+    let mut stop_transcript_sync_accepted_total = 0usize;
+    let mut mcp_calls = 0usize;
+    let mut mcp_errors = 0usize;
+    let mut mcp_latencies: Vec<f64> = Vec::new();
+    let mut mcp_tools_breakdown: BTreeMap<String, usize> = BTreeMap::new();
+    let mut by_harness: BTreeMap<String, usize> = BTreeMap::new();
+
+    for ev in &events {
+        *by_harness.entry(ev.harness.clone()).or_insert(0) += 1;
+        match ev.event_kind.as_str() {
+            "pre_invocation" => {
+                pre_inv_calls += 1;
+                let valid_lat = ev.latency_ms.is_finite() && ev.latency_ms >= 0.0;
+                if valid_lat {
+                    pre_inv_latencies.push(ev.latency_ms);
+                }
+                let outcome = match ev.outcome_kind.as_deref() {
+                    Some(k) if !k.is_empty() => k,
+                    _ if ev.fastpath_skipped => "fastpath_skipped",
+                    _ if ev.active_count == 0 && ev.revoked_count == 0 && ev.scip_count == 0 => {
+                        "ood_abstained"
+                    }
+                    _ => "emitted",
+                };
+                *pre_inv_outcomes.entry(outcome.to_string()).or_insert(0) += 1;
+                if outcome == "fastpath_skipped" {
+                    pre_inv_skips += 1;
+                    if valid_lat {
+                        pre_inv_fastpath_latencies.push(ev.latency_ms);
+                    }
+                } else {
+                    if valid_lat {
+                        pre_inv_recall_latencies.push(ev.latency_ms);
+                    }
+                    match outcome {
+                        "dedup_suppressed" => pre_inv_dedup_suppressed += 1,
+                        "ipc_error_or_timeout" => pre_inv_ipc_errors += 1,
+                        "ood_abstained" => pre_inv_abstentions += 1,
+                        "offline_fallback" => pre_inv_offline_fallbacks += 1,
+                        _ => {}
+                    }
+                    let has_payload =
+                        ev.active_count > 0 || ev.revoked_count > 0 || ev.scip_count > 0;
+                    // Only count `offline_fallback`/`emitted` when an actual payload was emitted
+                    // (excludes empty `NoLocalSnapshot` fallback events where `tokens_est == 0`).
+                    if has_payload
+                        || (ev.tokens_est > 0 && matches!(outcome, "emitted" | "offline_fallback"))
+                    {
+                        pre_inv_emitted += 1;
+                        pre_inv_emitted_tokens_sum =
+                            pre_inv_emitted_tokens_sum.saturating_add(ev.tokens_est);
+                        if ev.active_count > 0 {
+                            pre_inv_with_active += 1;
+                            if ev.active_truncated {
+                                pre_inv_truncated += 1;
+                            }
+                        } else if ev.revoked_count > 0 && ev.scip_count == 0 {
+                            pre_inv_emitted_revoked_only += 1;
+                        } else if ev.scip_count > 0 && ev.revoked_count == 0 {
+                            pre_inv_emitted_scip_only += 1;
+                        }
+                    }
+                }
+            }
+            "pre_tool_use" => {
+                pre_tool_calls += 1;
+                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+                    pre_tool_latencies.push(ev.latency_ms);
+                }
+                if let Some(ref rule) = ev.denied_rule_id {
+                    pre_tool_denials += 1;
+                    *top_denial_rules.entry(rule.clone()).or_insert(0) += 1;
+                }
+            }
+            "stop" => {
+                stop_calls += 1;
+                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+                    stop_latencies.push(ev.latency_ms);
+                }
+                let v = ev.stop_violations.unwrap_or(0);
+                if v > 0 {
+                    stop_violation_calls += 1;
+                    stop_total_violations += v;
+                }
+                if ev.stop_continue == Some(true) {
+                    stop_continue_calls += 1;
+                }
+                let stop_outcome = match ev.outcome_kind.as_deref() {
+                    Some(k) if !k.is_empty() => k,
+                    _ if v > 0 => "stop_violation",
+                    _ => "stop_clean",
+                };
+                *stop_outcomes.entry(stop_outcome.to_string()).or_insert(0) += 1;
+                if let Some(sync_outcome) = ev
+                    .transcript_sync_outcome
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    *stop_transcript_sync_outcomes
+                        .entry(sync_outcome.to_string())
+                        .or_insert(0) += 1;
+                }
+                if let Some(accepted) = ev.transcript_sync_accepted {
+                    stop_transcript_sync_accepted_total =
+                        stop_transcript_sync_accepted_total.saturating_add(accepted);
+                }
+            }
+            "mcp_tool" => {
+                mcp_calls += 1;
+                if ev.latency_ms.is_finite() && ev.latency_ms >= 0.0 {
+                    mcp_latencies.push(ev.latency_ms);
+                }
+                if ev.denied_rule_id.is_some() {
+                    mcp_errors += 1;
+                }
+                let name = ev
+                    .mcp_tool_name
+                    .as_deref()
+                    .unwrap_or("unknown")
+                    .to_string();
+                *mcp_tools_breakdown.entry(name).or_insert(0) += 1;
+            }
+            _ => {}
+        }
+    }
+
+    pre_inv_latencies.sort_by(|a, b| a.total_cmp(b));
+    pre_inv_fastpath_latencies.sort_by(|a, b| a.total_cmp(b));
+    pre_inv_recall_latencies.sort_by(|a, b| a.total_cmp(b));
+    pre_tool_latencies.sort_by(|a, b| a.total_cmp(b));
+    stop_latencies.sort_by(|a, b| a.total_cmp(b));
+    mcp_latencies.sort_by(|a, b| a.total_cmp(b));
+
+    let fastpath_skip_rate = if pre_inv_calls == 0 {
+        0.0
+    } else {
+        (pre_inv_skips as f64) / (pre_inv_calls as f64)
+    };
+    let non_skipped = pre_inv_calls.saturating_sub(pre_inv_skips);
+    let abstention_rate = if non_skipped == 0 {
+        0.0
+    } else {
+        (pre_inv_abstentions as f64) / (non_skipped as f64)
+    };
+    let pre_invocation_ipc_error_rate = if non_skipped == 0 {
+        0.0
+    } else {
+        (pre_inv_ipc_errors as f64) / (non_skipped as f64)
+    };
+    let pre_invocation_emitted_tokens_mean = if pre_inv_emitted == 0 {
+        0.0
+    } else {
+        (pre_inv_emitted_tokens_sum as f64) / (pre_inv_emitted as f64)
+    };
+    let active_truncation_rate = if pre_inv_with_active == 0 {
+        0.0
+    } else {
+        (pre_inv_truncated as f64) / (pre_inv_with_active as f64)
+    };
+    let pre_tool_denial_rate = if pre_tool_calls == 0 {
+        0.0
+    } else {
+        (pre_tool_denials as f64) / (pre_tool_calls as f64)
+    };
+    let mcp_error_rate = if mcp_calls == 0 {
+        0.0
+    } else {
+        (mcp_errors as f64) / (mcp_calls as f64)
+    };
+
+    let p95 = percentile_sorted(&pre_inv_latencies, 0.95);
+    let fastpath_p50 = percentile_sorted(&pre_inv_fastpath_latencies, 0.50);
+    let fastpath_p95 = percentile_sorted(&pre_inv_fastpath_latencies, 0.95);
+    let recall_p50 = percentile_sorted(&pre_inv_recall_latencies, 0.50);
+    let recall_p95 = percentile_sorted(&pre_inv_recall_latencies, 0.95);
+    let pre_tool_p95 = percentile_sorted(&pre_tool_latencies, 0.95);
+    let stop_p95 = percentile_sorted(&stop_latencies, 0.95);
+    let mcp_p50 = percentile_sorted(&mcp_latencies, 0.50);
+    let mcp_p95 = percentile_sorted(&mcp_latencies, 0.95);
+
+    let mut alerts = Vec::new();
+    if pre_inv_calls >= 10 && mcp_calls == 0 {
+        alerts.push(
+            "0 MCP tool calls recorded while PreInvocation hooks are active (check IDE MCP connection / `cortex bootstrap --pin-bin`)".to_string(),
+        );
+    }
+    if non_skipped >= 5 && pre_invocation_ipc_error_rate > 0.05 {
+        alerts.push(format!(
+            "Elevated PreInvocation IPC error/timeout rate ({:.1}% of {} non-skipped calls): check daemon health / BUILD_HASH_MISMATCH",
+            pre_invocation_ipc_error_rate * 100.0,
+            non_skipped
+        ));
+    }
+    if pre_inv_with_active >= 5 && active_truncation_rate > 0.50 {
+        alerts.push(format!(
+            "High ADR truncation rate ({:.1}% of active PreInvocation envelopes truncated)",
+            active_truncation_rate * 100.0
+        ));
+    }
+    if pre_tool_calls >= 10 && pre_tool_denial_rate > 0.20 {
+        alerts.push(format!(
+            "Elevated PreToolUse denial rate ({:.1}%): inspect top_denial_rules for false positives",
+            pre_tool_denial_rate * 100.0
+        ));
+    }
+    if non_skipped >= 5 && recall_p95 > RECALL_P95_ALERT_THRESHOLD_MS {
+        alerts.push(format!(
+            "High PreInvocation recall p95 latency ({recall_p95:.1} ms > {:.0} ms target)",
+            RECALL_P95_ALERT_THRESHOLD_MS
+        ));
+    }
+    if stop_calls >= 5 && stop_p95 > 500.0 {
+        alerts.push(format!(
+            "High Stop hook p95 latency ({stop_p95:.1} ms > 500 ms target)"
+        ));
+    }
+    if mcp_calls >= 5 && mcp_error_rate > 0.05 {
+        alerts.push(format!(
+            "Elevated MCP tool error rate ({:.1}% of {} calls)",
+            mcp_error_rate * 100.0,
+            mcp_calls
+        ));
+    }
+
+    Ok(QualityStatsReport {
+        metrics_path: path.display().to_string(),
+        days,
+        total_events: events.len(),
+        pre_invocation_calls: pre_inv_calls,
+        pre_invocation_fastpath_skips: pre_inv_skips,
+        fastpath_skip_rate,
+        pre_invocation_abstentions: pre_inv_abstentions,
+        pre_invocation_dedup_suppressed: pre_inv_dedup_suppressed,
+        pre_invocation_ipc_errors: pre_inv_ipc_errors,
+        pre_invocation_ipc_error_rate,
+        pre_invocation_emitted: pre_inv_emitted,
+        pre_invocation_emitted_with_active: pre_inv_with_active,
+        pre_invocation_emitted_scip_only: pre_inv_emitted_scip_only,
+        pre_invocation_emitted_revoked_only: pre_inv_emitted_revoked_only,
+        pre_invocation_offline_fallbacks: pre_inv_offline_fallbacks,
+        pre_invocation_emitted_tokens_mean,
+        pre_invocation_outcomes: pre_inv_outcomes,
+        abstention_rate,
+        active_truncation_rate,
+        latency_ms_p50: percentile_sorted(&pre_inv_latencies, 0.50),
+        latency_ms_p95: p95,
+        pre_invocation_fastpath_latency_ms_p50: fastpath_p50,
+        pre_invocation_fastpath_latency_ms_p95: fastpath_p95,
+        pre_invocation_recall_latency_ms_p50: recall_p50,
+        pre_invocation_recall_latency_ms_p95: recall_p95,
+        pre_tool_calls,
+        pre_tool_denials,
+        pre_tool_denial_rate,
+        pre_tool_latency_ms_p95: pre_tool_p95,
+        top_denial_rules,
+        stop_calls,
+        stop_continue_calls,
+        stop_violation_calls,
+        stop_total_violations,
+        stop_latency_ms_p95: stop_p95,
+        stop_outcomes,
+        stop_transcript_sync_outcomes,
+        stop_transcript_sync_accepted_total,
+        mcp_calls,
+        mcp_errors,
+        mcp_error_rate,
+        mcp_latency_ms_p50: mcp_p50,
+        mcp_latency_ms_p95: mcp_p95,
+        mcp_tools_breakdown,
+        by_harness,
+        alerts,
+    })
+}

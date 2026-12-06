@@ -1,4 +1,4 @@
-//! Specialized `ADR-0014` §1 & §2 stateless `PreToolUse` evaluators:
+//! Specialized `ADR-0014` §1–§2 & `ADR-0019` stateless `PreToolUse` evaluators:
 //! - Antigravity execution/delegation tools (`run_workflow`, `manage_task`, `read_resource`,
 //!   `invoke_subagent`, `define_subagent`, `send_message`, `schedule`, `swarm`),
 //! - Zero-I/O fail-closed read-only search secret-sweep defense (`guard.search.secret-sweep`).
@@ -52,7 +52,7 @@ fn get_str_ci<'a>(map: &'a serde_json::Map<String, Value>, keys: &[&str]) -> Opt
     None
 }
 
-pub(crate) fn deny_suppression() -> PreToolUseDecision {
+fn deny_suppression() -> PreToolUseDecision {
     PreToolUseDecision::deny_with_diag(
         "guard.suppression.inline-comment",
         None,

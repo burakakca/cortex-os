@@ -336,14 +336,23 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
                         && is_policy_lock_sealed_path_norm(&e.path)
                 });
             if will_modify_sealed {
-                entries.push(PlanEntry {
-                    path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
-                    classification: UpgradeClass::AdditiveSchemaMigration,
-                    detail: format!(
+                let detail = if existing.schema_version.trim() != cortex_core::POLICY_LOCK_SCHEMA_VERSION {
+                    format!(
+                        "policy.lock.json v{} -> v{} schema upgrade & re-seal after managed policy artifact update (effective_controls, hierarchy, and parent_controls_floor preserved monotonically with fail-closed v1.3 defaults)",
+                        existing.schema_version,
+                        cortex_core::POLICY_LOCK_SCHEMA_VERSION
+                    )
+                } else {
+                    format!(
                         "policy.lock.json v{} -> v{} re-seal after managed policy artifact update (effective_controls, hierarchy, and parent_controls_floor preserved monotonically)",
                         existing.schema_version,
                         cortex_core::POLICY_LOCK_SCHEMA_VERSION
-                    ),
+                    )
+                };
+                entries.push(PlanEntry {
+                    path: cortex_core::POLICY_LOCK_FILENAME.to_string(),
+                    classification: UpgradeClass::AdditiveSchemaMigration,
+                    detail,
                     mode: None,
                 });
             }

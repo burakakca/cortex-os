@@ -10,7 +10,7 @@
 #![forbid(unsafe_code)]
 
 use super::artifacts::{VerifiedNeuralArtifacts, MAX_MODEL_WEIGHTS_BYTES};
-use super::{masked_mean_pool_and_l2_normalize, XlmrConfig};
+use super::{masked_mean_pool_and_l2_normalize, XlmrConfig, E5_QUERY_MAX_SEQ_LEN};
 use cortex_core::{
     read_file_verified_sha256_nofollow, verify_file_sha256_nofollow, Embedder, EncodedSequence,
     SpFairseqTokenizer, MAX_SENTENCEPIECE_MODEL_BYTES, MODEL_ID_ORT_QINT8, XLMR_UNK_TOKEN_ID,
@@ -247,7 +247,8 @@ impl Embedder for OrtXlmrEmbedder {
     }
 
     fn try_embed_query(&self, query: &str) -> anyhow::Result<Vec<f32>> {
-        let seq = self.tokenizer.encode_e5_query(query, self.config.max_seq_len);
+        let query_max_len = self.config.max_seq_len.min(E5_QUERY_MAX_SEQ_LEN);
+        let seq = self.tokenizer.encode_e5_query(query, query_max_len);
         self.embed_encoded(&seq).map_err(anyhow::Error::msg)
     }
 

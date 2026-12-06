@@ -841,6 +841,8 @@ fn init_with_template_ratchet_and_personal_profile_overlay_preserves_repo_axioms
             parent_policy: None,
             write_policy_lock: false,
             force_reset_policy: false,
+            external_host: None,
+            git_local_write: None,
             workspace: Some(ws.clone()),
             db: Some(db_path.clone()),
             json: true,

@@ -15,6 +15,16 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio::net::UnixStream;
 
+/// Hard upper bound on UDS `connect(2)` wait so offline or hung daemons fail fast even when
+/// callers pass a longer RPC timeout (e.g., `1500 ms` for cold neural recalls).
+pub const MAX_UDS_CONNECT_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// Compute the bounded UDS connect timeout (`rpc_timeout.min(200 ms)`).
+#[inline]
+pub fn effective_connect_timeout(rpc_timeout: Duration) -> Duration {
+    rpc_timeout.min(MAX_UDS_CONNECT_TIMEOUT)
+}
+
 #[derive(Debug, Clone)]
 pub struct ClientConnectOptions {
     pub socket_path: PathBuf,
@@ -80,7 +90,8 @@ impl IpcClient {
     where
         F: FnOnce(&Path) -> io::Result<(PathBuf, PathBuf)>,
     {
-        let connect_deadline = tokio::time::Instant::now() + opts.timeout;
+        let connect_deadline =
+            tokio::time::Instant::now() + effective_connect_timeout(opts.timeout);
         // Verify `socket_path` is a non-symlink Unix socket BEFORE calling `connect(2)`.
         // On Linux (`net/unix/af_unix.c`), `connect(AF_UNIX)` on a non-socket inode (`!S_ISSOCK`)
         // returns `ECONNREFUSED`, which would otherwise be misclassified as `DaemonOffline` and
@@ -136,9 +147,10 @@ impl IpcClient {
         hello: HelloFrame,
         timeout: Duration,
     ) -> io::Result<Self> {
-        let deadline = tokio::time::Instant::now() + timeout;
-        let stream = Self::connect_stream_before(socket_path, deadline).await?;
-        Self::handshake_on_stream(stream, hello, timeout, deadline).await
+        let connect_deadline = tokio::time::Instant::now() + effective_connect_timeout(timeout);
+        let handshake_deadline = tokio::time::Instant::now() + timeout;
+        let stream = Self::connect_stream_before(socket_path, connect_deadline).await?;
+        Self::handshake_on_stream(stream, hello, timeout, handshake_deadline).await
     }
 
     async fn connect_stream_before(
@@ -435,5 +447,121 @@ impl IpcClient {
             )),
             _ => Ok(()),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_init::build_tokio_runtime;
+    use std::os::unix::fs::DirBuilderExt;
+    use std::time::Instant;
+
+    #[test]
+    fn connect_deadline_caps_at_200ms_and_preserves_shorter_timeouts() {
+        assert_eq!(MAX_UDS_CONNECT_TIMEOUT, Duration::from_millis(200));
+        assert_eq!(
+            effective_connect_timeout(Duration::from_millis(1500)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            effective_connect_timeout(Duration::from_millis(200)),
+            Duration::from_millis(200)
+        );
+        assert_eq!(
+            effective_connect_timeout(Duration::from_millis(50)),
+            Duration::from_millis(50)
+        );
+    }
+
+    #[test]
+    fn offline_stale_and_hung_uds_connect_fail_within_250ms_despite_1500ms_rpc_timeout() {
+        let base_tmp = if Path::new("/tmp").is_dir() {
+            PathBuf::from("/tmp")
+        } else {
+            std::env::temp_dir()
+        };
+        let dir = base_tmp.join(format!("cx-c-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&dir)
+            .expect("mkdir temp dir");
+
+        let rt = build_tokio_runtime(1).expect("build tokio runtime");
+        rt.block_on(async {
+            // 1. Missing socket path fails fast as DaemonOffline well under 250 ms.
+            let missing_sock = dir.join("missing.sock");
+            let opts = ClientConnectOptions {
+                socket_path: missing_sock.clone(),
+                workspace_dir: dir.clone(),
+                requested_egress_mode: None,
+                local_endpoint_verified: false,
+                origin_trace_id: None,
+                timeout: Duration::from_millis(1500),
+            };
+            let t0 = Instant::now();
+            let err = IpcClient::connect_and_handshake_classified(&opts, |_| {
+                panic!("git token resolver must not run when daemon is offline")
+            })
+            .await
+            .err()
+            .expect("missing socket must fail");
+            assert!(
+                matches!(err, HookConnectError::DaemonOffline(_)),
+                "expected DaemonOffline, got {err:?}"
+            );
+            assert!(
+                t0.elapsed() <= Duration::from_millis(250),
+                "missing UDS connect exceeded 250 ms: {:?}",
+                t0.elapsed()
+            );
+
+            // 2. Stale unbound socket inode fails fast as DaemonOffline well under 250 ms
+            //    and leaves the socket path untouched.
+            let stale_sock = dir.join("stale.sock");
+            {
+                let listener = tokio::net::UnixListener::bind(&stale_sock).expect("bind listener");
+                drop(listener);
+            }
+            assert!(stale_sock.exists(), "dropped listener leaves stale socket inode");
+            let stale_opts = ClientConnectOptions {
+                socket_path: stale_sock.clone(),
+                ..opts.clone()
+            };
+            let t1 = Instant::now();
+            let stale_err = IpcClient::connect_and_handshake_classified(&stale_opts, |_| {
+                panic!("git token resolver must not run on ECONNREFUSED")
+            })
+            .await
+            .err()
+            .expect("stale socket must fail");
+            assert!(
+                matches!(stale_err, HookConnectError::DaemonOffline(_)),
+                "expected DaemonOffline on stale socket, got {stale_err:?}"
+            );
+            assert!(
+                t1.elapsed() <= Duration::from_millis(250),
+                "stale UDS connect exceeded 250 ms: {:?}",
+                t1.elapsed()
+            );
+            assert!(stale_sock.exists(), "client must never unlink stale socket");
+
+            // 3. Hung connect future capped by effective_connect_timeout(1500ms) times out in <= 250ms.
+            let deadline =
+                tokio::time::Instant::now() + effective_connect_timeout(Duration::from_millis(1500));
+            let t2 = Instant::now();
+            let res = tokio::time::timeout_at(deadline, std::future::pending::<io::Result<()>>())
+                .await;
+            let elapsed = t2.elapsed();
+            assert!(res.is_err(), "hung connect must time out at capped deadline");
+            assert!(
+                elapsed >= Duration::from_millis(180) && elapsed <= Duration::from_millis(250),
+                "capped connect deadline fired outside [180ms, 250ms]: {elapsed:?}"
+            );
+        });
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

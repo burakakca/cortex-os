@@ -1,6 +1,6 @@
-//! Policy lockfile (`policy.lock.json`) loading, monotonic ratchet verification (`H6`, `ADR-0003`,
-//! `ADR-0011`), 2-step `parent_controls_floor` defense, solo-vs-team maintainer quorum SSHSIG
-//! verification, and locked axiom checks for `ci-check`.
+//! Policy lockfile (`policy.lock.json` `v1.1`/`v1.2`/`v1.3`) loading, monotonic ratchet verification
+//! (`H6`, `ADR-0003`, `ADR-0011`, `ADR-0020`, `ADR-0021`), 2-step `parent_controls_floor` defense,
+//! solo-vs-team maintainer quorum SSHSIG verification, and locked axiom checks for `ci-check`.
 
 #![forbid(unsafe_code)]
 

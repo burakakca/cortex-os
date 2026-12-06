@@ -1,5 +1,5 @@
-//! `PolicyControls` (`v1.2`), template presets, solo-safe baseline, and monotonic
-//! glob-subsumption ratchet (`merge_policy_ratchet`, `ADR-0003`, `ADR-0011`).
+//! `PolicyControls` (`v1.3`), template presets, solo-safe baseline, and monotonic
+//! glob-subsumption + posture ratchet (`merge_policy_ratchet`, `ADR-0003`, `ADR-0011`, `ADR-0020`, `ADR-0021`).
 
 #![forbid(unsafe_code)]
 
@@ -65,6 +65,94 @@ impl FromStr for PolicyTemplateKind {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalHostPolicy {
+    HandsOff,
+    ReadonlyAllowed,
+    StrictGrantRequired,
+}
+
+impl ExternalHostPolicy {
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::HandsOff => 0,
+            Self::ReadonlyAllowed => 1,
+            Self::StrictGrantRequired => 2,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::HandsOff => "hands_off",
+            Self::ReadonlyAllowed => "readonly_allowed",
+            Self::StrictGrantRequired => "strict_grant_required",
+        }
+    }
+}
+
+impl fmt::Display for ExternalHostPolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for ExternalHostPolicy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "hands_off" | "hands-off" => Ok(Self::HandsOff),
+            "readonly_allowed" | "readonly-allowed" => Ok(Self::ReadonlyAllowed),
+            "strict_grant_required" | "strict-grant-required" => Ok(Self::StrictGrantRequired),
+            other => Err(format!(
+                "invalid external_host_policy `{other}` (expected `hands_off`, `readonly_allowed`, or `strict_grant_required`)"
+            )),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GitLocalWritePolicy {
+    WorkspaceAllowed,
+    GrantRequired,
+}
+
+impl GitLocalWritePolicy {
+    pub const fn rank(self) -> u8 {
+        match self {
+            Self::WorkspaceAllowed => 0,
+            Self::GrantRequired => 1,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::WorkspaceAllowed => "workspace_allowed",
+            Self::GrantRequired => "grant_required",
+        }
+    }
+}
+
+impl fmt::Display for GitLocalWritePolicy {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl FromStr for GitLocalWritePolicy {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "workspace_allowed" | "workspace-allowed" => Ok(Self::WorkspaceAllowed),
+            "grant_required" | "grant-required" => Ok(Self::GrantRequired),
+            other => Err(format!(
+                "invalid git_local_write_policy `{other}` (expected `workspace_allowed` or `grant_required`)"
+            )),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyControls {
@@ -85,6 +173,10 @@ pub struct PolicyControls {
     pub relaxed_default_tier2a_paths: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub ci_block_custom_tier2a: bool,
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+    pub external_host_policy: Option<ExternalHostPolicy>,
+    #[serde(default = "Option::default", skip_serializing_if = "Option::is_none")]
+    pub git_local_write_policy: Option<GitLocalWritePolicy>,
 }
 
 impl Default for PolicyControls {
@@ -114,6 +206,8 @@ impl PolicyControls {
                 protected_paths_tier2a: to_set(&["scripts/**"]),
                 relaxed_default_tier2a_paths: BTreeSet::new(),
                 ci_block_custom_tier2a: false,
+                external_host_policy: Some(ExternalHostPolicy::StrictGrantRequired),
+                git_local_write_policy: Some(GitLocalWritePolicy::GrantRequired),
             },
             PolicyTemplateKind::Balanced => Self {
                 max_fanout_files: DEFAULT_MAX_FANOUT_FILES,
@@ -132,6 +226,8 @@ impl PolicyControls {
                 protected_paths_tier2a: BTreeSet::new(),
                 relaxed_default_tier2a_paths: BTreeSet::new(),
                 ci_block_custom_tier2a: false,
+                external_host_policy: Some(ExternalHostPolicy::HandsOff),
+                git_local_write_policy: Some(GitLocalWritePolicy::WorkspaceAllowed),
             },
             PolicyTemplateKind::Startup => Self {
                 max_fanout_files: 500,
@@ -147,13 +243,16 @@ impl PolicyControls {
                 protected_paths_tier2a: BTreeSet::new(),
                 relaxed_default_tier2a_paths: BTreeSet::new(),
                 ci_block_custom_tier2a: false,
+                external_host_policy: Some(ExternalHostPolicy::HandsOff),
+                git_local_write_policy: Some(GitLocalWritePolicy::WorkspaceAllowed),
             },
         }
     }
 
     /// Solo-safe initial baseline when minting a repository's first `policy.lock.json` via
-    /// `cortex policy` (`ADR-0011` §4): leaves `required_axiom_ids` empty when
-    /// `_genesis/constitution.yaml` is absent on disk, and uses `quorum_one_way_door.max(1)`.
+    /// `cortex policy` (`ADR-0011` §4, `ADR-0020` §3, `ADR-0021` §3): leaves `required_axiom_ids`
+    /// empty when `_genesis/constitution.yaml` is absent on disk, uses `quorum_one_way_door.max(1)`,
+    /// and initializes v1.3 posture fields to `HandsOff` / `WorkspaceAllowed`.
     pub fn minimal_solo_baseline(
         constitution_on_disk: bool,
         required_axioms: BTreeSet<String>,
@@ -177,6 +276,36 @@ impl PolicyControls {
             protected_paths_tier2a: BTreeSet::new(),
             relaxed_default_tier2a_paths: BTreeSet::new(),
             ci_block_custom_tier2a: false,
+            external_host_policy: Some(ExternalHostPolicy::HandsOff),
+            git_local_write_policy: Some(GitLocalWritePolicy::WorkspaceAllowed),
+        }
+    }
+
+    /// Fail-closed resolution for `external_host_policy` (`ADR-0020` §3): absent `None`
+    /// (legacy `"1.0"`/`"1.1"`/`"1.2"` lockfiles or `--parent-policy` files omitting the key)
+    /// ALWAYS resolves to [`ExternalHostPolicy::StrictGrantRequired`].
+    pub fn effective_external_host_policy(&self) -> ExternalHostPolicy {
+        self.external_host_policy
+            .unwrap_or(ExternalHostPolicy::StrictGrantRequired)
+    }
+
+    /// Fail-closed resolution for `git_local_write_policy` (`ADR-0021` §3): absent `None`
+    /// (legacy `"1.0"`/`"1.1"`/`"1.2"` lockfiles or `--parent-policy` files omitting the key)
+    /// ALWAYS resolves to [`GitLocalWritePolicy::GrantRequired`].
+    pub fn effective_git_local_write_policy(&self) -> GitLocalWritePolicy {
+        self.git_local_write_policy
+            .unwrap_or(GitLocalWritePolicy::GrantRequired)
+    }
+
+    /// Explicitly materialize absent `None` v1.3 posture fields to their fail-closed legacy
+    /// equivalents (`StrictGrantRequired` / `GrantRequired`) when upgrading or resealing legacy
+    /// `"1.0"`/`"1.1"`/`"1.2"` lockfiles into `"1.3"` (`ADR-0020` §3, `ADR-0021` §3).
+    pub fn materialize_v1_3_defaults(&mut self) {
+        if self.external_host_policy.is_none() {
+            self.external_host_policy = Some(ExternalHostPolicy::StrictGrantRequired);
+        }
+        if self.git_local_write_policy.is_none() {
+            self.git_local_write_policy = Some(GitLocalWritePolicy::GrantRequired);
         }
     }
 
@@ -436,6 +565,24 @@ pub fn merge_policy_ratchet(
     if parent.ci_block_custom_tier2a && !child.ci_block_custom_tier2a {
         v.push("ci_block_custom_tier2a relaxed: parent requires CI blocking on custom Tier-2A paths".to_string());
     }
+    let parent_host = parent.effective_external_host_policy();
+    let child_host = child.effective_external_host_policy();
+    if child_host.rank() < parent_host.rank() {
+        v.push(format!(
+            "external_host_policy relaxed from `{}` to `{}`",
+            parent_host.as_str(),
+            child_host.as_str()
+        ));
+    }
+    let parent_git = parent.effective_git_local_write_policy();
+    let child_git = child.effective_git_local_write_policy();
+    if child_git.rank() < parent_git.rank() {
+        v.push(format!(
+            "git_local_write_policy relaxed from `{}` to `{}`",
+            parent_git.as_str(),
+            child_git.as_str()
+        ));
+    }
     if !v.is_empty() {
         return Err(v);
     }
@@ -466,5 +613,7 @@ pub fn merge_policy_ratchet(
         protected_paths_tier2a: merged_tier2a,
         relaxed_default_tier2a_paths: child.relaxed_default_tier2a_paths.clone(),
         ci_block_custom_tier2a: parent.ci_block_custom_tier2a || child.ci_block_custom_tier2a,
+        external_host_policy: child.external_host_policy,
+        git_local_write_policy: child.git_local_write_policy,
     })
 }

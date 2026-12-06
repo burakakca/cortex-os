@@ -78,55 +78,78 @@ pub fn run_hook_cursor_cli(args: HookCursorArgs, heavy_gate: &SubcommandLazyReso
         Some(HookCursorEvent::Stop) => {
             let started = Instant::now();
             let home_opt = resolve_home_dir_opt();
-            let (out, violations, outcome_kind) = match read_stdin_json_checked() {
-                StdinJsonRead::OversizedOrMalformed(msg) => {
-                    let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-                    (
-                        format_cursor_stop_output_with_details(0, false, violations, &details),
-                        violations,
-                        "stop_stdin_error",
-                    )
-                }
-                StdinJsonRead::Empty => (
-                    format_cursor_stop_output_with_details(0, false, 0, &[]),
-                    0,
-                    "stop_clean",
-                ),
-                StdinJsonRead::Ok(payload) => {
-                    let ws_opt = cursor_workspace_from_payload(&payload);
-                    let session_id = extract_verified_hook_session_id(&payload);
-                    let loop_count = payload.get("loop_count").and_then(Value::as_u64).unwrap_or(0);
-                    let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-                    let status_skip = payload.get("status").and_then(Value::as_str).is_some_and(|s| s != "completed");
-                    maybe_sync_transcript_turn(
-                        HarnessId::Cursor,
-                        loop_count > 0 || stop_active || status_skip,
-                        &payload,
-                        ws_opt.as_deref(),
-                        home_opt.as_deref(),
-                        args.socket,
+            let (out, violations, outcome_kind, sync_telemetry) =
+                match read_stdin_json_checked() {
+                    StdinJsonRead::OversizedOrMalformed(msg) => {
+                        let (violations, details) =
+                            fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
+                        (
+                            format_cursor_stop_output_with_details(0, false, violations, &details),
+                            violations,
+                            "stop_stdin_error",
+                            None,
+                        )
+                    }
+                    StdinJsonRead::Empty => (
+                        format_cursor_stop_output_with_details(0, false, 0, &[]),
+                        0,
+                        "stop_clean",
                         None,
-                    );
-                    let (violations, details) = snapshot_tier1_if_active(
-                        loop_count > 0 || stop_active || status_skip,
-                        ws_opt.as_deref(),
-                        home_opt.as_deref(),
-                        session_id.as_deref(),
-                    );
-                    let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
-                    (
-                        format_cursor_stop_output_with_details(loop_count, stop_active || status_skip, violations, &details),
-                        violations,
-                        kind,
-                    )
-                }
-            };
+                    ),
+                    StdinJsonRead::Ok(payload) => {
+                        let ws_opt = cursor_workspace_from_payload(&payload);
+                        let session_id = extract_verified_hook_session_id(&payload);
+                        let loop_count =
+                            payload.get("loop_count").and_then(Value::as_u64).unwrap_or(0);
+                        let stop_active = payload
+                            .get("stop_hook_active")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let status_skip = payload
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| s != "completed");
+                        let sync_telemetry = maybe_sync_transcript_turn(
+                            HarnessId::Cursor,
+                            loop_count > 0 || stop_active || status_skip,
+                            &payload,
+                            ws_opt.as_deref(),
+                            home_opt.as_deref(),
+                            args.socket,
+                            None,
+                        );
+                        let (violations, details) = snapshot_tier1_if_active(
+                            loop_count > 0 || stop_active || status_skip,
+                            ws_opt.as_deref(),
+                            home_opt.as_deref(),
+                            session_id.as_deref(),
+                        );
+                        let kind = if violations > 0 {
+                            "stop_violation"
+                        } else {
+                            "stop_clean"
+                        };
+                        (
+                            format_cursor_stop_output_with_details(
+                                loop_count,
+                                stop_active || status_skip,
+                                violations,
+                                &details,
+                            ),
+                            violations,
+                            kind,
+                            Some(sync_telemetry),
+                        )
+                    }
+                };
             crate::quality_metrics::record_stop_metric(
                 "cursor",
                 started.elapsed().as_secs_f64() * 1000.0,
                 violations,
                 stop_output_requests_continue(&out),
                 outcome_kind,
+                sync_telemetry.map(|s| s.outcome),
+                sync_telemetry.and_then(|s| s.accepted_count),
             );
             println!("{out}");
             ExitCode::from(EXIT_OK)

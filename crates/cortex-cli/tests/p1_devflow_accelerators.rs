@@ -282,6 +282,7 @@ fn p1_spec_and_devcontainer_block_subdir_cwd_and_symlink_alias_protected_targets
         alias_ws.join(".github/workflows"),
     ] {
         let out = Command::new(&bin)
+            .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
             .current_dir(&sub)
             .args([
                 "spec",
@@ -302,6 +303,7 @@ fn p1_spec_and_devcontainer_block_subdir_cwd_and_symlink_alias_protected_targets
         );
 
         let dev_out = Command::new(&bin)
+            .env("CORTEX_DISABLE_LOCAL_METRICS", "1")
             .current_dir(&sub)
             .args([
                 "devcontainer",

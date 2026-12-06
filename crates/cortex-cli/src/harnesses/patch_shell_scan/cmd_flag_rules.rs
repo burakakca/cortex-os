@@ -1,5 +1,6 @@
 //! Per-command CLI flag classification rules for `grep`/`rg`, `git`, `env`, `flock`/`script`,
-//! inline interpreters, `cut`, and clustered short options shared by [`super::cmd_classifier::CommandCursor`].
+//! inline interpreters, `cut`, hardened read-only utilities, and clustered short options shared
+//! by [`super::cmd_classifier::CommandCursor`].
 
 #![forbid(unsafe_code)]
 
@@ -92,6 +93,8 @@ pub(super) struct CmdState {
     pub(super) cut_delim: bool,
     pub(super) cd_saw_op: bool,
     pub(super) cd_to_home: bool,
+    pub(super) find_seen_expr: bool,
+    pub(super) find_expect_pat: bool,
 }
 
 /// Extract `-C <dir>` / `-C<dir>` / `--chdir <dir>` / `--chdir=<dir>` target from `env` arguments
@@ -453,6 +456,292 @@ pub(super) fn classify_cut<'a>(st: &mut CmdState, tok: &'a str) -> ArgRole<'a> {
         {
             return ArgRole::MessageOrDelimOperand;
         }
+    }
+    ArgRole::Operand
+}
+
+fn skip_sed_delimited(script: &str, start: usize, delim: char, allow_class: bool) -> Option<usize> {
+    let bytes = script.as_bytes();
+    let (mut i, mut in_class, mut class_start) = (start, false, 0usize);
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            let next_ch = script.get(i + 1..)?.chars().next()?;
+            i += 1 + next_ch.len_utf8();
+            continue;
+        }
+        let ch = script[i..].chars().next()?;
+        if allow_class {
+            if in_class {
+                if ch == ']' && i > class_start { in_class = false; }
+                i += ch.len_utf8();
+                continue;
+            }
+            if ch == '[' {
+                in_class = true;
+                class_start = i + 1 + usize::from(bytes.get(i + 1) == Some(&b'^'));
+                i += 1;
+                continue;
+            }
+        }
+        if ch == delim { return Some(i + ch.len_utf8()); }
+        i += ch.len_utf8();
+    }
+    None
+}
+
+/// Strictly validate a single inline `sed`/`gsed` script expression as read-only (`ADR-0020` §2):
+/// rejects `e`/`w`/`W`/`r`/`R` commands & substitution flags, unclosed delimiters/braces, and any
+/// unknown command (fail closed on ambiguity).
+pub(super) fn is_strict_ro_sed_script(script: &str) -> bool {
+    if script.trim().is_empty()
+        || script.bytes().any(|b| b < 0x20 && !matches!(b, b'\n' | b'\r' | b'\t'))
+    {
+        return false;
+    }
+    let bytes = script.as_bytes();
+    let (mut i, mut brace_depth, mut saw_cmd) = (0usize, 0usize, false);
+    let is_sep = |b: u8| matches!(b, b';' | b'\n' | b'\r' | b'}' | b'#');
+    while i < bytes.len() {
+        while i < bytes.len() && matches!(bytes[i], b' ' | b'\t' | b'\n' | b'\r' | b';') { i += 1; }
+        if i >= bytes.len() { break; }
+        if bytes[i] == b'}' {
+            if brace_depth == 0 { return false; }
+            brace_depth -= 1; i += 1; continue;
+        }
+        if bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' { i += 1; }
+            continue;
+        }
+        while i < bytes.len() {
+            match bytes[i] {
+                b'0'..=b'9' | b',' | b'$' | b'!' | b'+' | b'~' | b' ' | b'\t' => i += 1,
+                b'/' => { i = match skip_sed_delimited(script, i + 1, '/', true) { Some(n) => n, None => return false }; }
+                b'\\' => {
+                    let Some(d) = script.get(i + 1..).and_then(|s| s.chars().next()) else { return false };
+                    if matches!(d, '\n' | '\r') { return false; }
+                    i = match skip_sed_delimited(script, i + 1 + d.len_utf8(), d, true) { Some(n) => n, None => return false };
+                }
+                _ => break,
+            }
+        }
+        if i >= bytes.len() { break; }
+        match bytes[i] {
+            b'{' => { brace_depth += 1; i += 1; }
+            b'}' => { if brace_depth == 0 { return false; } brace_depth -= 1; i += 1; }
+            b';' | b'\n' | b'\r' => i += 1,
+            b'#' => { while i < bytes.len() && bytes[i] != b'\n' { i += 1; } }
+            b'e' | b'w' | b'W' | b'r' | b'R' => return false,
+            b's' => {
+                saw_cmd = true;
+                let Some(d) = script.get(i + 1..).and_then(|s| s.chars().next()) else { return false };
+                if d.is_ascii_whitespace() || d == '\\' { return false; }
+                let Some(r) = skip_sed_delimited(script, i + 1 + d.len_utf8(), d, true) else { return false };
+                let Some(mut f) = skip_sed_delimited(script, r, d, false) else { return false };
+                while f < bytes.len() && !is_sep(bytes[f]) {
+                    if !matches!(bytes[f], b'g' | b'p' | b'I' | b'i' | b'M' | b'm' | b'0'..=b'9' | b' ' | b'\t') {
+                        return false;
+                    }
+                    f += 1;
+                }
+                i = f;
+            }
+            b'y' => {
+                saw_cmd = true;
+                let Some(d) = script.get(i + 1..).and_then(|s| s.chars().next()) else { return false };
+                if d.is_ascii_whitespace() || d == '\\' { return false; }
+                let Some(dst) = skip_sed_delimited(script, i + 1 + d.len_utf8(), d, false) else { return false };
+                let Some(mut end) = skip_sed_delimited(script, dst, d, false) else { return false };
+                while end < bytes.len() && matches!(bytes[end], b' ' | b'\t') { end += 1; }
+                if end < bytes.len() && !is_sep(bytes[end]) { return false; }
+                i = end;
+            }
+            b'p' | b'P' | b'd' | b'D' | b'n' | b'N' | b'h' | b'H' | b'g' | b'G' | b'x' | b'=' | b'z' => {
+                saw_cmd = true; i += 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') { i += 1; }
+                if i < bytes.len() && !is_sep(bytes[i]) { return false; }
+            }
+            b'q' | b'Q' | b'l' => {
+                saw_cmd = true; i += 1;
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') { i += 1; }
+                while i < bytes.len() && bytes[i].is_ascii_digit() { i += 1; }
+                while i < bytes.len() && matches!(bytes[i], b' ' | b'\t') { i += 1; }
+                if i < bytes.len() && !is_sep(bytes[i]) { return false; }
+            }
+            b':' | b'b' | b't' | b'T' => {
+                saw_cmd = true; i += 1;
+                while i < bytes.len() && !is_sep(bytes[i]) { i += 1; }
+            }
+            _ => return false,
+        }
+    }
+    brace_depth == 0 && saw_cmd
+}
+
+/// Inspect all argument words of a `sed`/`gsed` invocation up front and return `true` ONLY when
+/// `-n`/`--quiet`/`--silent` is set, zero `-i`/`--in-place`/`-f`/`--file`/`--follow-symlinks`
+/// flags appear anywhere, zero dynamic/var flag expansions exist, and every script expression
+/// passes [`is_strict_ro_sed_script`].
+pub(super) fn evaluate_sed_command_ro_safe(args: &[&ShellWord]) -> bool {
+    let (mut saw_quiet, mut saw_dd, mut expect_expr, mut expect_len, mut explicit_expr) =
+        (false, false, false, false, false);
+    let mut scripts: Vec<&str> = Vec::new();
+    for w in args {
+        let tok = w.assembled.as_str();
+        if w.had_cmd_subst || w.has_unquoted_glob || w.has_unquoted_brace || !w.nested_cmds.is_empty() {
+            return false;
+        }
+        let is_script_slot = expect_expr || (!explicit_expr && scripts.is_empty());
+        if (!saw_dd || is_script_slot) && w.has_expandable_dollar {
+            return false;
+        }
+        if expect_expr {
+            expect_expr = false; explicit_expr = true; scripts.push(tok); continue;
+        }
+        if expect_len {
+            if tok.is_empty() || !tok.bytes().all(|b| b.is_ascii_digit()) { return false; }
+            expect_len = false; continue;
+        }
+        if !saw_dd && tok == "--" { saw_dd = true; continue; }
+        if !saw_dd && tok.starts_with("--") {
+            if matches!(tok, "--quiet" | "--silent") { saw_quiet = true; }
+            else if matches!(tok, "--regexp-extended" | "--unbuffered" | "--posix" | "--null-data" | "--separate") {}
+            else if is_long_abbrev(tok, "--expression", 2) { expect_expr = true; }
+            else if let Some(c) = strip_long_abbrev_eq(tok, "--expression", 2) { explicit_expr = true; scripts.push(c); }
+            else if tok == "--line-length" { expect_len = true; }
+            else if tok.strip_prefix("--line-length=").is_some_and(|v| !v.is_empty() && v.bytes().all(|b| b.is_ascii_digit())) {}
+            else { return false; }
+            continue;
+        }
+        if !saw_dd && tok.starts_with('-') && tok.len() >= 2 {
+            let rest = &tok[1..];
+            for (pos, &b) in rest.as_bytes().iter().enumerate() {
+                match b {
+                    b'n' => saw_quiet = true,
+                    b'E' | b'r' | b'u' | b'z' | b's' => {}
+                    b'e' => {
+                        if pos + 1 == rest.len() { expect_expr = true; }
+                        else { explicit_expr = true; scripts.push(&rest[pos + 1..]); }
+                        break;
+                    }
+                    b'l' => {
+                        if pos + 1 == rest.len() { expect_len = true; }
+                        else if !rest.as_bytes()[pos + 1..].iter().all(u8::is_ascii_digit) { return false; }
+                        break;
+                    }
+                    _ => return false,
+                }
+            }
+            continue;
+        }
+        if !explicit_expr && scripts.is_empty() {
+            scripts.push(tok);
+        }
+    }
+    saw_quiet && !expect_expr && !expect_len && !scripts.is_empty() && scripts.iter().all(|s| is_strict_ro_sed_script(s))
+}
+
+/// Detect indirect file-list, manifest, magic-file, or preprocessor-exec flags across hardened
+/// read-only shell utilities regardless of option ordering (`ADR-0020` §2).
+pub(super) fn detect_unsafe_ro_indirect_flag(base: &str, args: &[&ShellWord]) -> Option<&'static str> {
+    let (mut saw_dd, mut skip_next) = (false, false);
+    for w in args {
+        let t = w.assembled.as_str();
+        if skip_next { skip_next = false; continue; }
+        if !saw_dd && t == "--" { saw_dd = true; continue; }
+        if saw_dd { continue; }
+        match base {
+            "shasum" | "sha256sum" | "sha512sum" | "sha1sum" | "md5" | "md5sum" | "b3sum" => {
+                if t == "--check" || t.starts_with("--check=") || is_long_abbrev(t, "--check", 3) {
+                    return Some("shasum_check_indirect");
+                }
+                if matches!(t, "-a" | "--algorithm" | "-s") { skip_next = true; continue; }
+                if t.starts_with('-') && !t.starts_with("--") && t.len() >= 2 {
+                    for &b in &t.as_bytes()[1..] {
+                        if b == b'c' { return Some("shasum_check_indirect"); }
+                        if matches!(b, b'a' | b's') || !b.is_ascii_alphabetic() { break; }
+                    }
+                }
+            }
+            "file" => {
+                if t == "--files-from" || t.starts_with("--files-from=") || is_long_abbrev(t, "--files-from", 6)
+                    || t == "--magic-file" || t.starts_with("--magic-file=") || is_long_abbrev(t, "--magic-file", 4)
+                    || t == "--compile" || is_long_abbrev(t, "--compile", 4)
+                {
+                    return Some("file_indirect_flag");
+                }
+                if matches!(t, "-F" | "--separator" | "-P" | "--parameter" | "-e" | "--exclude") { skip_next = true; continue; }
+                if t.starts_with('-') && !t.starts_with("--") && t.len() >= 2 {
+                    for &b in &t.as_bytes()[1..] {
+                        if matches!(b, b'f' | b'm' | b'C') { return Some("file_indirect_flag"); }
+                        if matches!(b, b'F' | b'P' | b'e') || !b.is_ascii_alphabetic() { break; }
+                    }
+                }
+            }
+            "wc" if t == "--files0-from" || t.starts_with("--files0-from=") || is_long_abbrev(t, "--files0-from", 7) => {
+                return Some("wc_files0_from_indirect");
+            }
+            "rg" if matches!(t, "--pre" | "--pre-glob" | "--hostname-bin")
+                || t.starts_with("--pre=") || t.starts_with("--pre-glob=") || t.starts_with("--hostname-bin=") =>
+            {
+                return Some("rg_exec_flag");
+            }
+            "find" if t.eq_ignore_ascii_case("-files0-from")
+                || t.get(..13).is_some_and(|p| p.eq_ignore_ascii_case("-files0-from=")) =>
+            {
+                return Some("find_files0_from_indirect");
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Return `true` iff `tok` targets `.git` (bare `.git`, `./.git`, `<path>/.git`, or `..`-folded
+/// `.git`) or `.git/cortex` (`ADR-0020` §1–§2).
+pub(super) fn targets_git_or_git_cortex_dir(tok: &str) -> bool {
+    if super::shell_cwd::ends_with_git_dir(tok) {
+        return true;
+    }
+    let norm = tok.trim().replace('\\', "/");
+    let raw_segs: Vec<&str> = norm.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if raw_segs.windows(2).any(|w| w[0].eq_ignore_ascii_case(".git") && w[1].eq_ignore_ascii_case("cortex")) {
+        return true;
+    }
+    let mut folded: Vec<&str> = Vec::with_capacity(raw_segs.len());
+    for seg in raw_segs {
+        if seg == ".." && folded.last().is_some_and(|&s| s != "..") {
+            folded.pop();
+        } else {
+            folded.push(seg);
+        }
+    }
+    folded.last().is_some_and(|s| s.eq_ignore_ascii_case(".git"))
+        || folded.windows(2).any(|w| w[0].eq_ignore_ascii_case(".git") && w[1].eq_ignore_ascii_case("cortex"))
+}
+
+pub(super) fn classify_find<'a>(st: &mut CmdState, tok: &'a str, ro_safe: bool) -> ArgRole<'a> {
+    if st.find_expect_pat {
+        st.find_expect_pat = false;
+        return if ro_safe {
+            ArgRole::PatternOperand
+        } else {
+            ArgRole::Operand
+        };
+    }
+    if !st.find_seen_expr
+        && (matches!(tok, "!" | "(" | ")" | "\\(" | "\\)")
+            || (tok.starts_with('-')
+                && !matches!(tok, "-P" | "-E" | "-X" | "-d" | "-s")
+                && !tok.starts_with("-O")))
+    {
+        st.find_seen_expr = true;
+    }
+    if matches!(
+        tok.to_ascii_lowercase().as_str(),
+        "-name" | "-iname" | "-path" | "-ipath" | "-wholename" | "-iwholename" | "-regex" | "-iregex"
+    ) {
+        st.find_expect_pat = true;
+        return ArgRole::FlagOnly;
     }
     ArgRole::Operand
 }

@@ -7,44 +7,35 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::path_namei::{
-    MAX_PATH_SEGMENT_DEPTH, check_rel_with_ancestors, extract_abs_workspace_rel,
-    normalize_lexical_abs, normalize_lexical_rel, normalized_home_roots,
-    rejects_raw_ancestor_symlinks_before_dotdot, resolve_kernel_abs_preserving_tail,
-    strip_path_prefix,
+    check_rel_with_ancestors, extract_abs_workspace_rel, normalize_lexical_abs,
+    normalize_lexical_rel, normalized_home_roots, rejects_raw_ancestor_symlinks_before_dotdot,
+    resolve_kernel_abs_preserving_tail, strip_path_prefix,
+};
+pub(crate) use crate::harnesses::path_policy_skills::{
+    is_allowed_read_only_skill_path_ctx, is_allowed_skill_validator_script_ctx,
 };
 use cortex_core::RepoPathPolicy;
 use cortex_core::grants::tiers::{
-    classify_ws_rel_segments, classify_ws_rel_segments_with_policy,
-    is_protected_ancestor_ws_segments_with_policy,
+    classify_canonical_path_for_op, classify_home_rel_segments_for_op, classify_ws_rel_segments,
+    classify_ws_rel_segments_with_policy, is_protected_ancestor_ws_segments_with_policy,
+    is_tier1c_os_root,
 };
 use cortex_core::grants::{
-    GrantTier, contains_confusable_path_homoglyph, contains_forbidden_terminal_chars, eq_path_ci,
-    strip_path_prefix_ci,
+    GrantTier, OperationKind, contains_confusable_path_homoglyph,
+    contains_forbidden_terminal_chars, eq_path_ci, strip_path_prefix_ci,
 };
 use std::fs;
 use std::path::{Path, PathBuf};
 
 pub(crate) use cortex_core::grants::tiers::TIER1_ANY_DEPTH_DIRS as PROTECTED_ANYWHERE_DIRS;
 
-const ALLOWED_SKILL_ROOTS: &[&[&str]] = &[
-    &[".gemini", "config", "skills"],
-    &[".gemini", "antigravity", "builtin", "skills"],
-    &[".agents", "skills"],
-    &[".claude", "skills"],
-    &[".codex", "skills"],
-];
-
-const ALLOWED_VALIDATOR_PREFIXES: &[&str] = &[
-    "validate", "check", "lint", "verify", "audit", "inspect",
-];
-
 pub(crate) fn is_real_unix_root_first_seg(seg: &str) -> bool {
-    matches!(
-        seg,
-        "etc" | "Users" | "home" | "root" | "var" | "tmp" | "private" | "proc" | "sys"
-            | "dev" | "usr" | "bin" | "sbin" | "opt" | "lib" | "lib64" | "System"
-            | "Library" | "Volumes" | "mnt" | "run" | "boot" | "srv"
-    )
+    const ROOTS: &[&str] = &[
+        "etc", "users", "home", "root", "var", "tmp", "private", "proc", "sys", "dev", "usr",
+        "bin", "sbin", "opt", "lib", "lib64", "system", "library", "volumes", "mnt", "run",
+        "boot", "srv",
+    ];
+    ROOTS.iter().any(|r| seg.eq_ignore_ascii_case(r))
 }
 
 pub(crate) fn is_windows_drive_path(s: &str) -> bool {
@@ -68,6 +59,7 @@ pub(crate) fn is_bare_backslash_escape(raw: &str) -> bool {
     let segs: Vec<&str> = slash.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
     if (segs.is_empty() && slash != "/.")
         || is_protected_segments(&segs)
+        || is_tier1c_os_root(&segs)
         || segs.first().is_some_and(|f| is_real_unix_root_first_seg(f))
     {
         return false;
@@ -129,6 +121,7 @@ pub(crate) struct PathContext<'a> {
     pub(crate) ws_canon: Option<String>,
     pub(crate) home_dir: Option<&'a Path>,
     pub(crate) home_roots: Vec<String>,
+    pub(crate) cortex_home_roots: Vec<String>,
     pub(crate) managed_entries: Vec<String>,
     pub(crate) managed_lock_tampered: bool,
     pub(crate) policy: RepoPathPolicy,
@@ -146,13 +139,18 @@ impl<'a> PathContext<'a> {
             .as_ref()
             .map(|c| normalize_lexical_abs(&c.to_string_lossy().replace('\\', "/")));
         let home_roots = home_dir.map(normalized_home_roots).unwrap_or_default();
+        let cortex_home_env = std::env::var_os("CORTEX_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        let cortex_home_roots =
+            crate::grants::collect_cortex_home_roots(cortex_home_env.as_deref(), home_dir);
         let (managed_entries, managed_lock_tampered) =
             match crate::grants::load_managed_entries_strict(ws_root) {
                 Ok(entries) => (entries, false),
                 Err(_) => (Vec::new(), true),
             };
         Self {
-            ws_root, ws_lex, ws_canon_path, ws_canon, home_dir, home_roots,
+            ws_root, ws_lex, ws_canon_path, ws_canon, home_dir, home_roots, cortex_home_roots,
             managed_entries, managed_lock_tampered, policy,
         }
     }
@@ -352,36 +350,8 @@ pub(crate) fn is_protected_ancestor_dir_ctx(raw_target: &str, ctx: &PathContext<
     false
 }
 
-fn is_protected_home_rel_segments(segs: &[String]) -> bool {
-    let Some(first) = segs.first() else { return true };
-    let low = first.to_ascii_lowercase();
-    matches!(
-        low.as_str(),
-        ".gemini" | ".cortex" | ".pi" | ".ssh" | ".aws" | ".gnupg" | ".kube"
-            | ".netrc" | ".npmrc" | ".docker" | ".env" | ".git-credentials" | ".pypirc"
-    ) || (low.starts_with(".env.") && !is_env_template_filename(&low))
-        || (low == ".config"
-            && segs.get(1).is_some_and(|s| {
-                s.eq_ignore_ascii_case("opencode")
-                    || s.eq_ignore_ascii_case("gh")
-                    || s.eq_ignore_ascii_case("gcloud")
-            }))
-        || (low == "library" && segs.get(1).is_some_and(|s| s.eq_ignore_ascii_case("keychains")))
-}
-
 pub(crate) fn is_other_user_tilde_path(norm: &str) -> bool {
     norm.starts_with('~') && norm != "~" && !norm.starts_with("~/")
-}
-
-fn check_canon_abs_against_workspace<F: Fn(&[&str]) -> bool>(abs_canon: &str, ws_canon: &str, seg_pred: &F) -> bool {
-    if abs_canon == ws_canon {
-        return false;
-    }
-    let Some(segs) = strip_path_prefix(abs_canon, ws_canon).and_then(normalize_lexical_rel) else {
-        return true;
-    };
-    let refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    seg_pred(&refs)
 }
 
 pub(crate) fn has_percent_encoded_path_smuggling(s: &str) -> bool {
@@ -389,18 +359,24 @@ pub(crate) fn has_percent_encoded_path_smuggling(s: &str) -> bool {
     low.contains("%2e") || low.contains("%2f") || low.contains("%5c") || low.contains("%00")
 }
 
-fn evaluate_path_policy<F: Fn(&[&str]) -> bool>(raw_target: &str, ctx: &PathContext<'_>, seg_pred: &F) -> bool {
+fn evaluate_path_policy_for_op<F: Fn(&[&str]) -> bool>(
+    raw_target: &str,
+    ctx: &PathContext<'_>,
+    op: OperationKind,
+    seg_pred: &F,
+) -> bool {
     let trimmed = raw_target.trim();
     if trimmed.is_empty() || is_bare_backslash_escape(trimmed) {
         return false;
     }
     if has_percent_encoded_path_smuggling(trimmed)
-        || cortex_core::grants::contains_confusable_path_homoglyph(trimmed)
+        || contains_forbidden_terminal_chars(trimmed)
+        || contains_confusable_path_homoglyph(trimmed)
     {
         return true;
     }
     let stripped = cortex_core::grants::strip_file_uri_prefix(trimmed);
-    if is_windows_drive_path(stripped) {
+    if is_windows_drive_path(stripped) || stripped.starts_with("\\\\") {
         return true;
     }
     let norm = stripped.replace('\\', "/");
@@ -415,55 +391,120 @@ fn evaluate_path_policy<F: Fn(&[&str]) -> bool>(raw_target: &str, ctx: &PathCont
         let Some(segs) = (!after.is_empty()).then(|| normalize_lexical_rel(after)).flatten() else {
             return true;
         };
-        if is_protected_home_rel_segments(&segs) {
+        let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
+        if classify_home_rel_segments_for_op(&seg_refs, &ctx.policy, op)
+            != GrantTier::NormalWorkspace
+        {
             return true;
         }
         let Some(home) = ctx.home_dir else { return true };
-        let expanded = format!("{}/{after}", normalize_lexical_abs(&home.to_string_lossy().replace('\\', "/")));
-        return evaluate_path_policy(&expanded, ctx, seg_pred);
+        let expanded = format!(
+            "{}/{after}",
+            normalize_lexical_abs(&home.to_string_lossy().replace('\\', "/"))
+        );
+        return evaluate_path_policy_for_op(&expanded, ctx, op, seg_pred);
     }
 
+    let ws_ref = ctx.ws_resolved();
     if norm.starts_with('/') {
         let abs_lex = normalize_lexical_abs(&norm);
-        let Some(abs_canon) = resolve_kernel_abs_preserving_tail(&norm) else { return true };
-        for cand in [&abs_lex, &abs_canon] {
-            for hr in &ctx.home_roots {
-                if cand == hr { return true; }
-                if let Some(rest) = strip_path_prefix(cand, hr)
-                    && normalize_lexical_rel(rest).is_none_or(|s| is_protected_home_rel_segments(&s))
-                {
-                    return true;
-                }
-            }
-        }
-        if let Some(wc) = ctx.ws_canon.as_deref() && check_canon_abs_against_workspace(&abs_canon, wc, seg_pred) {
-            return true;
-        }
-        let Some((base_ws, rel_str)) = extract_abs_workspace_rel(
-            &norm, &abs_lex, Some(&abs_canon), ctx.ws_root, &ctx.ws_lex, ctx.ws_canon_path.as_deref(), ctx.ws_canon.as_deref(),
-        ) else {
+        let Some(abs_canon) = resolve_kernel_abs_preserving_tail(&norm) else {
             return true;
         };
-        let Some(segs) = normalize_lexical_rel(&rel_str) else { return true };
-        return check_rel_with_ancestors(base_ws, ctx.ws_canon_path.as_deref(), segs, 0, seg_pred);
+        let ws_raw_clean = ctx
+            .ws_root
+            .to_string_lossy()
+            .replace('\\', "/")
+            .trim_end_matches('/')
+            .to_string();
+        let ws_raw_base = if ws_raw_clean.is_empty() { "/" } else { ws_raw_clean.as_str() };
+        if let Some(raw_rel) = strip_path_prefix(&norm, ws_raw_base)
+            .or_else(|| ctx.ws_canon.as_deref().and_then(|wc| strip_path_prefix(&norm, wc)))
+            && rejects_raw_ancestor_symlinks_before_dotdot(
+                ctx.ws_root,
+                ctx.ws_canon_path.as_deref(),
+                raw_rel,
+            )
+        {
+            return true;
+        }
+        let is_ws_root_lex = eq_path_ci(&abs_lex, &ctx.ws_lex) || eq_path_ci(&abs_lex, &ws_ref);
+        if is_ws_root_lex && eq_path_ci(&abs_canon, &ws_ref) {
+            return false;
+        }
+        let ws_for_lex = if is_ws_root_lex || strip_path_prefix_ci(&abs_lex, &ctx.ws_lex).is_some() {
+            ctx.ws_lex.as_str()
+        } else {
+            ws_ref.as_str()
+        };
+        let lex_tier = classify_canonical_path_for_op(
+            &abs_lex,
+            ws_for_lex,
+            &ctx.home_roots,
+            &ctx.cortex_home_roots,
+            &ctx.managed_entries,
+            &ctx.policy,
+            op,
+        );
+        let canon_tier = classify_canonical_path_for_op(
+            &abs_canon,
+            &ws_ref,
+            &ctx.home_roots,
+            &ctx.cortex_home_roots,
+            &ctx.managed_entries,
+            &ctx.policy,
+            op,
+        );
+        if lex_tier.max_precedence(canon_tier) != GrantTier::NormalWorkspace {
+            return true;
+        }
+        if let Some((base_ws, rel_str)) = extract_abs_workspace_rel(
+            &norm,
+            &abs_lex,
+            Some(&abs_canon),
+            ctx.ws_root,
+            &ctx.ws_lex,
+            ctx.ws_canon_path.as_deref(),
+            ctx.ws_canon.as_deref(),
+        ) {
+            let Some(segs) = normalize_lexical_rel(&rel_str) else {
+                return true;
+            };
+            return check_rel_with_ancestors(base_ws, ctx.ws_canon_path.as_deref(), segs, 0, seg_pred);
+        }
+        return false;
     }
 
     if rejects_raw_ancestor_symlinks_before_dotdot(ctx.ws_root, ctx.ws_canon_path.as_deref(), &norm) {
         return true;
     }
+    let Some(segs) = normalize_lexical_rel(&norm) else {
+        return true;
+    };
     if let Some(wc) = ctx.ws_canon.as_deref() {
         let joined = format!("{wc}/{}", norm.trim_start_matches('/'));
-        let Some(ac) = resolve_kernel_abs_preserving_tail(&joined) else { return true };
-        if check_canon_abs_against_workspace(&ac, wc, seg_pred) {
+        let Some(ac) = resolve_kernel_abs_preserving_tail(&joined) else {
+            return true;
+        };
+        if !eq_path_ci(&ac, wc)
+            && classify_canonical_path_for_op(
+                &ac,
+                wc,
+                &ctx.home_roots,
+                &ctx.cortex_home_roots,
+                &ctx.managed_entries,
+                &ctx.policy,
+                op,
+            ) != GrantTier::NormalWorkspace
+        {
             return true;
         }
     }
-    let Some(segs) = normalize_lexical_rel(&norm) else { return true };
     check_rel_with_ancestors(ctx.ws_root, ctx.ws_canon_path.as_deref(), segs, 0, seg_pred)
 }
 
 pub(crate) fn is_protected_governance_path_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
-    evaluate_path_policy(raw_target, ctx, &|segs| {
+    evaluate_path_policy_for_op(raw_target, ctx, OperationKind::Write, &|segs| {
         classify_ws_rel_segments_with_policy(segs, &ctx.policy) != GrantTier::NormalWorkspace
             || ctx.matches_managed_segments(segs)
     })
@@ -537,9 +578,11 @@ pub(crate) fn is_workspace_root_or_sweep_root_ctx(raw_target: &str, ctx: &PathCo
     false
 }
 
-/// Return `true` iff `raw_target` is a secret/credential path or resolves outside `workspace_root`.
+/// Return `true` iff `raw_target` is a read-denied secret/key/OS-root path (Tier 1B, Tier 1C
+/// excluding closed macOS SDKs, Tier 2B) or a Tier-3 external path denied by `external_host_policy`
+/// (`StrictGrantRequired`).
 pub(crate) fn is_secret_or_external_path_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
-    evaluate_path_policy(raw_target, ctx, &is_secret_segments)
+    evaluate_path_policy_for_op(raw_target, ctx, OperationKind::Read, &is_secret_segments)
 }
 
 #[cfg(test)]
@@ -549,187 +592,6 @@ pub(crate) fn is_secret_or_external_path(
     home_dir_opt: Option<&Path>,
 ) -> bool {
     is_secret_or_external_path_ctx(raw_target, &PathContext::new(workspace_root, home_dir_opt))
-}
-
-struct VerifiedSkillTarget {
-    root_len: usize,
-    segs: Vec<String>,
-    home_abs: String,
-    canon_skill_dir: String,
-    canon_target: String,
-}
-
-fn verify_skill_target_canonical(raw_target: &str, ctx: &PathContext<'_>) -> Option<VerifiedSkillTarget> {
-    let trimmed = raw_target.trim();
-    if trimmed.is_empty()
-        || trimmed.contains('\0')
-        || is_other_user_tilde_path(trimmed)
-        || is_windows_drive_path(trimmed)
-    {
-        return None;
-    }
-    let home = ctx.home_dir?;
-    if fs::symlink_metadata(home).is_ok_and(|m| m.file_type().is_symlink() || !m.is_dir()) {
-        return None;
-    }
-    let norm = trimmed.replace('\\', "/");
-    if norm.split('/').any(|s| s == "..") {
-        return None;
-    }
-
-    let rel: String = if let Some(after) = norm.strip_prefix("~/") {
-        after.to_string()
-    } else if let Some(after) = norm
-        .strip_prefix("$HOME/")
-        .or_else(|| norm.strip_prefix("${HOME}/"))
-        .or_else(|| norm.strip_prefix("$home/"))
-        .or_else(|| norm.strip_prefix("${home}/"))
-    {
-        after.to_string()
-    } else if norm.starts_with('/') {
-        let abs_lex = normalize_lexical_abs(&norm);
-        ctx.home_roots
-            .iter()
-            .find_map(|hr| strip_path_prefix(&abs_lex, hr))?
-            .to_string()
-    } else {
-        return None;
-    };
-
-    let segs: Vec<String> = rel
-        .split('/')
-        .filter(|s| !s.is_empty() && *s != ".")
-        .map(str::to_string)
-        .collect();
-    if segs.is_empty() || segs.len() > MAX_PATH_SEGMENT_DEPTH {
-        return None;
-    }
-
-    let root = ALLOWED_SKILL_ROOTS.iter().copied().find(|root| {
-        segs.len() > root.len()
-            && segs[..root.len()]
-                .iter()
-                .zip(root.iter())
-                .all(|(a, b)| a.eq_ignore_ascii_case(b))
-    })?;
-
-    let skill_name = &segs[root.len()];
-    if skill_name.is_empty()
-        || skill_name.starts_with('.')
-        || skill_name.contains(['*', '?', '[', '{'])
-    {
-        return None;
-    }
-
-    let seg_refs: Vec<&str> = segs.iter().map(String::as_str).collect();
-    if is_secret_segments(&seg_refs)
-        || seg_refs[root.len()..]
-            .iter()
-            .any(|&s| is_secret_segments(&[s]) || s.eq_ignore_ascii_case(".git"))
-    {
-        return None;
-    }
-
-    let home_abs = normalize_lexical_abs(&home.to_string_lossy().replace('\\', "/"));
-    let canon_home = resolve_kernel_abs_preserving_tail(&home_abs)?;
-    let expected_canon_root = format!("{canon_home}/{}", root.join("/"));
-    let raw_skill_root = format!("{home_abs}/{}", segs[..root.len()].join("/"));
-    let canon_skill_root = resolve_kernel_abs_preserving_tail(&raw_skill_root)?;
-    if canon_skill_root != expected_canon_root {
-        return None;
-    }
-
-    let raw_skill_dir = format!("{home_abs}/{}", segs[..=root.len()].join("/"));
-    let canon_skill_dir = resolve_kernel_abs_preserving_tail(&raw_skill_dir)?;
-    let skill_rel = strip_path_prefix(&canon_skill_dir, &canon_skill_root)?;
-    if skill_rel.is_empty() || skill_rel.contains('/') {
-        return None;
-    }
-
-    let raw_target_abs = format!("{home_abs}/{}", segs.join("/"));
-    let canon_target = resolve_kernel_abs_preserving_tail(&raw_target_abs)?;
-    if canon_target != canon_skill_dir && strip_path_prefix(&canon_target, &canon_skill_dir).is_none() {
-        return None;
-    }
-    if let Some(canon_rel) = strip_path_prefix(&canon_target, &canon_skill_dir) {
-        let crefs: Vec<&str> = canon_rel.split('/').filter(|s| !s.is_empty()).collect();
-        if is_secret_segments(&crefs)
-            || crefs
-                .iter()
-                .any(|&s| is_secret_segments(&[s]) || s.eq_ignore_ascii_case(".git"))
-        {
-            return None;
-        }
-    }
-
-    Some(VerifiedSkillTarget {
-        root_len: root.len(),
-        segs,
-        home_abs,
-        canon_skill_dir,
-        canon_target,
-    })
-}
-
-/// Return `true` iff `raw_target` is a non-secret path strictly inside an allowlisted installed
-/// skill tree (`~/.gemini/config/skills/<skill>/**`, `~/.gemini/antigravity/builtin/skills/<skill>/**`,
-/// `~/.agents/skills/<skill>/**`, `~/.claude/skills/<skill>/**`, `~/.codex/skills/<skill>/**`)
-/// with canonical kernel resolution staying inside `<skill>` (no `..`, no symlink escape).
-pub(crate) fn is_allowed_read_only_skill_path_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
-    verify_skill_target_canonical(raw_target, ctx).is_some()
-}
-
-/// Return `true` iff `raw_target` canonically resolves inside an allowlisted skill `scripts/`
-/// directory, is not secret/symlink-escaped, and its basename starts with a read-only validator
-/// prefix (`validate`, `check`, `lint`, `verify`, `audit`, `inspect`).
-pub(crate) fn is_allowed_skill_validator_script_ctx(raw_target: &str, ctx: &PathContext<'_>) -> bool {
-    let Some(verified) = verify_skill_target_canonical(raw_target, ctx) else {
-        return false;
-    };
-    if verified.segs.len() < verified.root_len + 3 {
-        return false;
-    }
-    if !verified.segs[verified.root_len + 1].eq_ignore_ascii_case("scripts") {
-        return false;
-    }
-    let raw_scripts_dir = format!(
-        "{}/{}",
-        verified.home_abs,
-        verified.segs[..=verified.root_len + 1].join("/")
-    );
-    let Some(canon_scripts_dir) = resolve_kernel_abs_preserving_tail(&raw_scripts_dir) else {
-        return false;
-    };
-    let expected_scripts_dir = format!("{}/scripts", verified.canon_skill_dir);
-    if canon_scripts_dir != expected_scripts_dir {
-        return false;
-    }
-    if strip_path_prefix(&verified.canon_target, &canon_scripts_dir).is_none() {
-        return false;
-    }
-    let Some(raw_base) = verified.segs.last() else {
-        return false;
-    };
-    let Some(canon_base) = verified.canon_target.rsplit('/').next() else {
-        return false;
-    };
-    let has_validator_prefix = |name: &str| {
-        !name.contains(['*', '?', '[', '{']) && {
-            let low = name.to_ascii_lowercase();
-            ALLOWED_VALIDATOR_PREFIXES
-                .iter()
-                .any(|pfx| low.starts_with(pfx))
-        }
-    };
-    if !has_validator_prefix(raw_base) || !has_validator_prefix(canon_base) {
-        return false;
-    }
-    if let Ok(meta) = fs::symlink_metadata(&verified.canon_target)
-        && !meta.file_type().is_file()
-    {
-        return false;
-    }
-    true
 }
 
 fn has_safe_non_code_extension(rel_path: &str) -> bool {

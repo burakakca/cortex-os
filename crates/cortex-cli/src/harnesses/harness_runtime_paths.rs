@@ -12,6 +12,7 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::HarnessId;
+use crate::harnesses::agy_transcript::ALLOWED_ANTIGRAVITY_SURFACES;
 use crate::harnesses::guard_core::is_read_only_tool_name;
 use crate::harnesses::io_safe::{HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK};
 use crate::harnesses::path_namei::{
@@ -311,7 +312,10 @@ fn verify_antigravity_runtime_target(segs: &[String], v: &RuntimeVerifyCtx<'_>) 
         v.canon_home,
         v.euid,
     );
-    if segs.len() < 3 || segs[0] != ".gemini" || segs[1] != "antigravity" {
+    if segs.len() < 3
+        || segs[0] != ".gemini"
+        || !ALLOWED_ANTIGRAVITY_SURFACES.contains(&segs[1].as_str())
+    {
         return false;
     }
     match segs[2].as_str() {
@@ -350,7 +354,7 @@ fn verify_antigravity_runtime_target(segs: &[String], v: &RuntimeVerifyCtx<'_>) 
                 let mut opts = OpenOptions::new();
                 opts.read(true)
                     .custom_flags(HARNESS_O_NOFOLLOW | HARNESS_O_NONBLOCK);
-                let expected_brain = canon_home.join(".gemini/antigravity/brain");
+                let expected_brain = canon_home.join(".gemini").join(&segs[1]).join("brain");
                 let expected_canon = expected_brain.join(conv_id);
                 match opts.open(art_path) {
                     Ok(fd) => {
@@ -725,7 +729,12 @@ pub(crate) fn is_verified_antigravity_scratch_script_path(
     if harness_opt != Some(HarnessId::Antigravity) { return false; }
     let Some(home) = home_dir_opt else { return false; };
     let Some((euid, canon_home, segs)) = parse_home_relative_target(raw_target, home) else { return false; };
-    if segs.len() < 6 || segs[0] != ".gemini" || segs[1] != "antigravity" || segs[2] != "brain" || segs[4] != "scratch" {
+    if segs.len() < 6
+        || segs[0] != ".gemini"
+        || !ALLOWED_ANTIGRAVITY_SURFACES.contains(&segs[1].as_str())
+        || segs[2] != "brain"
+        || segs[4] != "scratch"
+    {
         return false;
     }
     let Some(conv_id) = payload

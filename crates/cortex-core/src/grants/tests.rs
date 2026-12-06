@@ -109,17 +109,37 @@ fn four_tier_precedence_and_exact_scope_classification() {
         );
     }
 
-    // Tier 2A: Grantable root-anchored repo workflows & non-secret external paths (`ADR-0010`)
+    // Tier 2A: Grantable root-anchored repo workflows (`ADR-0010`); external Tier-3 paths follow
+    // `external_host_policy` (`HandsOff` under empty policy -> `NormalWorkspace`, `Strict` -> `Tier2Grantable`).
     for p in [
         "/Users/alice/work/repo/.github/workflows/rust-ci.yml",
         "/Users/alice/work/repo/.github/workflows/release.yml",
-        "/Users/alice/datasets/eval/sample.json",
-        "/opt/datasets/bench.csv",
     ] {
         assert_eq!(
             classify_canonical_path(p, &ws, &homes, &ch, &managed),
             GrantTier::Tier2Grantable,
             "expected Tier2A for {p}"
+        );
+    }
+    let strict_policy = crate::path_policy_glob::RepoPathPolicy::from_controls(
+        &crate::policy_ratchet::PolicyControls::from_template(
+            crate::policy_ratchet::PolicyTemplateKind::Strict,
+        ),
+    )
+    .expect("strict policy");
+    for ext in [
+        "/Users/alice/datasets/eval/sample.json",
+        "/opt/datasets/bench.csv",
+    ] {
+        assert_eq!(
+            classify_canonical_path(ext, &ws, &homes, &ch, &managed),
+            GrantTier::NormalWorkspace,
+            "expected unlocked HandsOff Tier-3 allow for {ext}"
+        );
+        assert_eq!(
+            classify_canonical_path_with_policy(ext, &ws, &homes, &ch, &managed, &strict_policy),
+            GrantTier::Tier2Grantable,
+            "expected Strict Tier-3 grantable for {ext}"
         );
     }
 
@@ -629,4 +649,196 @@ fn adr0011_policy_aware_tiers_and_ancestor_reconciliation() {
     assert!(is_protected_ancestor_ws_segments_with_policy(&["infra"], None, &policy));
     assert!(!is_protected_ancestor_ws_segments_with_policy(&["migrations"], None, &policy));
     assert!(is_protected_ancestor_ws_segments_with_policy(&[".github"], None, &policy));
+}
+
+#[test]
+fn adr0020_four_tier_operation_matrix_tier1a_1b_1c_sdk_gemini_and_tier3() {
+    use crate::path_policy_glob::RepoPathPolicy;
+    use crate::policy_ratchet::{ExternalHostPolicy, PolicyControls, PolicyTemplateKind};
+
+    let (ws, homes, ch) = test_roots();
+    let managed = vec!["scripts/custom-managed.sh".to_string()];
+
+    let hands_off = RepoPathPolicy::empty();
+    let mut ro_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    ro_controls.external_host_policy = Some(ExternalHostPolicy::ReadonlyAllowed);
+    let readonly_allowed = RepoPathPolicy::from_controls(&ro_controls).unwrap();
+    let strict = RepoPathPolicy::from_controls(
+        &PolicyControls::from_template(PolicyTemplateKind::Strict),
+    )
+    .unwrap();
+
+    // 1. Tier 1A workspace governance kernel: Read -> NormalWorkspace, Write -> Tier1CortexInvariant.
+    for p in [
+        "/Users/alice/work/repo/AGENTS.md",
+        "/Users/alice/work/repo/policy.lock.json",
+        "/Users/alice/work/repo/_genesis/constitution.yaml",
+        "/Users/alice/work/repo/.cortex/rules/custom.yml",
+        "/Users/alice/work/repo/.github/workflows/cortex-ci.yml",
+        "/Users/alice/work/repo/.git/HEAD",
+        "/Users/alice/work/repo/.git/config",
+        "/Users/alice/work/repo/.git/hooks/pre-commit",
+        "/Users/alice/work/repo/packaging/com.cortex.serve.plist",
+    ] {
+        assert_eq!(
+            classify_canonical_path_for_op(p, &ws, &homes, &ch, &managed, &strict, OperationKind::Read),
+            GrantTier::NormalWorkspace,
+            "Tier 1A Read must allow {p}"
+        );
+        assert_eq!(
+            classify_canonical_path_for_op(p, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Write),
+            GrantTier::Tier1CortexInvariant,
+            "Tier 1A Write must deny {p}"
+        );
+    }
+
+    // 2. Tier 1B cryptographic keys, `.git/cortex/**`, `$CORTEX_HOME`, host auth/configs: Read+Write DENY.
+    for p in [
+        "/Users/alice/work/repo/.git/cortex/ws_cap.token",
+        "/Users/alice/work/repo/.git/cortex/other.bin",
+        "/Users/alice/work/repo/ws_cap.token",
+        "/Users/alice/work/repo/.cortex/snapshot.key",
+        "/Users/alice/work/repo/sub/dek_keyring.json",
+        "/Users/alice/work/repo/grants.key",
+        "/Users/alice/work/repo/webauthn_creds.json",
+        "/Users/alice/.cortex/cortex.sqlite",
+        "/Users/alice/.gemini",
+        "/Users/alice/.gemini/settings.json",
+        "/Users/alice/.gemini/oauth_creds.json",
+        "/Users/alice/.gemini/config/hooks.json",
+        "/Users/alice/.gemini/antigravity-cli/settings.json",
+        "/Users/alice/.gemini/antigravity/config/mcp.json",
+        "/Users/alice/.gemini/antigravity-cli/oauth_tokens.json",
+        "/Users/alice/.gemini/antigravity/brain/conv-1/.system_generated/logs/transcript.jsonl",
+        "/Users/alice/.gemini/antigravity-cli/brain/conv-1/.system_generated/logs/transcript.jsonl",
+        "/Users/alice/.config/opencode/opencode.json",
+        "/Users/alice/.pi/agent/settings.json",
+        "/Users/alice/.claude/settings.json",
+        "/Users/alice/.cursor/hooks.json",
+        "/Users/alice/Library/LaunchAgents/com.cortex.serve.plist",
+        "/Users/alice/.config/systemd/user/cortex-serve.service",
+        "/Users/alice/.config/systemd/user/cortex-serve.socket",
+    ] {
+        for op in [OperationKind::Read, OperationKind::Write] {
+            assert_eq!(
+                classify_canonical_path_for_op(p, &ws, &homes, &ch, &managed, &hands_off, op),
+                GrantTier::Tier1CortexInvariant,
+                "Tier 1B {op:?} must unconditionally deny {p}"
+            );
+        }
+    }
+
+    // `~/.gemini/config/skills/<skill>/**`: Read ALLOW (non-secret), Write DENY, secret file Tier 2B!
+    let skill_md = "/Users/alice/.gemini/config/skills/rust-tdd/SKILL.md";
+    assert_eq!(
+        classify_canonical_path_for_op(skill_md, &ws, &homes, &ch, &managed, &strict, OperationKind::Read),
+        GrantTier::NormalWorkspace
+    );
+    assert_eq!(
+        classify_canonical_path_for_op(skill_md, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Write),
+        GrantTier::Tier1CortexInvariant
+    );
+    let skill_env = "/Users/alice/.gemini/config/skills/rust-tdd/.env";
+    assert_eq!(
+        classify_canonical_path_for_op(skill_env, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Read),
+        GrantTier::Tier2SensitiveBreakGlass
+    );
+    assert_eq!(
+        classify_canonical_path_for_op(skill_env, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Write),
+        GrantTier::Tier1CortexInvariant
+    );
+
+    // `.system_generated/{steps,tasks}/**`: Write DENY even under HandsOff.
+    for sys_p in [
+        "/Users/alice/.gemini/antigravity/brain/conv-1/.system_generated/steps/42/output.txt",
+        "/Users/alice/.gemini/antigravity-cli/brain/conv-1/.system_generated/tasks/t1.log",
+    ] {
+        assert_eq!(
+            classify_canonical_path_for_op(sys_p, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Write),
+            GrantTier::Tier1CortexInvariant
+        );
+    }
+
+    // 3. Tier 1C OS trust roots: Read+Write DENY vs. closed macOS SDK Read-Only allowlist ONLY.
+    for os_root in [
+        "/etc/passwd",
+        "/private/etc/hosts",
+        "/root/.bashrc",
+        "/private/var/root/.ssh/id_rsa",
+        "/private/var/db/dslocal/nodes/Default",
+        "/var/db/dslocal/nodes/Default",
+        "/proc/self/environ",
+        "/sys/kernel/notes",
+        "/boot/vmlinuz",
+        "/var/run/docker.sock",
+        "/private/var/run/docker.sock",
+        "/run/secrets/db_password",
+        "/Library/Keychains/System.keychain",
+        "/Library/Preferences/com.apple.loginwindow.plist",
+        "/Library/LaunchDaemons/com.apple.example.plist",
+        "/System/Library/Keychains/SystemCACertificates.plist",
+    ] {
+        for op in [OperationKind::Read, OperationKind::Write] {
+            assert_eq!(
+                classify_canonical_path_for_op(os_root, &ws, &homes, &ch, &managed, &hands_off, op),
+                GrantTier::Tier1CortexInvariant,
+                "Tier 1C {op:?} must deny {os_root}"
+            );
+        }
+    }
+    for sdk_path in [
+        "/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/stdio.h",
+        "/System/Library/Frameworks/CoreFoundation.framework/Headers/CFBase.h",
+        "/System/Library/SDKs/MacOSX.sdk/usr/include/stdlib.h",
+        "/System/Library/PrivateFrameworks/CoreSymbolication.framework/Headers/CS.h",
+        "/System/Volumes/Preboot/Cryptexes/OS/System/Library/dyld/cache",
+    ] {
+        assert_eq!(
+            classify_canonical_path_for_op(sdk_path, &ws, &homes, &ch, &managed, &strict, OperationKind::Read),
+            GrantTier::NormalWorkspace,
+            "Tier 1C closed SDK allowlist Read must allow {sdk_path}"
+        );
+        assert_eq!(
+            classify_canonical_path_for_op(sdk_path, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Write),
+            GrantTier::Tier1CortexInvariant,
+            "Tier 1C closed SDK allowlist Write must deny {sdk_path}"
+        );
+    }
+
+    // 4. Tier 3 external non-secret host paths across all 3 `external_host_policy` modes.
+    for tier3 in [
+        "/Users/alice/.gemini/antigravity-cli/brain/conv-1/implementation_plan.md",
+        "/Users/alice/.gemini/antigravity-cli/brain/conv-1/scratch/check.py",
+        "/Users/alice/.cargo/registry/src/index.crates.io/serde/src/lib.rs",
+        "/Users/alice/.rustup/toolchains/stable/bin/rustc",
+        "/opt/homebrew/include/sqlite3.h",
+        "/tmp/build-scratch/out.txt",
+        "/usr/include/stdio.h",
+        "/usr/lib/x86_64-linux-gnu/libc.so",
+    ] {
+        assert_eq!(
+            classify_canonical_path_for_op(tier3, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Read),
+            GrantTier::NormalWorkspace
+        );
+        assert_eq!(
+            classify_canonical_path_for_op(tier3, &ws, &homes, &ch, &managed, &hands_off, OperationKind::Write),
+            GrantTier::NormalWorkspace
+        );
+        assert_eq!(
+            classify_canonical_path_for_op(tier3, &ws, &homes, &ch, &managed, &readonly_allowed, OperationKind::Read),
+            GrantTier::NormalWorkspace
+        );
+        assert_eq!(
+            classify_canonical_path_for_op(tier3, &ws, &homes, &ch, &managed, &readonly_allowed, OperationKind::Write),
+            GrantTier::Tier2Grantable
+        );
+        assert_eq!(
+            classify_canonical_path_for_op(tier3, &ws, &homes, &ch, &managed, &strict, OperationKind::Read),
+            GrantTier::Tier2Grantable
+        );
+        assert_eq!(
+            classify_canonical_path_for_op(tier3, &ws, &homes, &ch, &managed, &strict, OperationKind::Write),
+            GrantTier::Tier2Grantable
+        );
+    }
 }

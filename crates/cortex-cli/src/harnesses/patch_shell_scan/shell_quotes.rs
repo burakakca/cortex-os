@@ -75,7 +75,7 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
     if tok.contains('=') { return false; }
     match w {
         "env" => {
-            is_short_ending_any(tok, b"uCSP")
+            is_short_ending_any(tok, b"uCSPa")
                 || is_long_abbrev(tok, "--unset", 1)
                 || is_long_abbrev(tok, "--chdir", 1)
                 || is_long_abbrev(tok, "--split-string", 1)
@@ -104,7 +104,7 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
         }
         "caffeinate" => is_short_ending_any(tok, b"tw"),
         "exec" => is_short_ending_any(tok, b"a"),
-        "arch" => is_short_ending_any(tok, b"e"),
+        "arch" => tok == "-arch" || is_short_ending_any(tok, b"ed"),
         "stdbuf" => {
             is_short_ending_any(tok, b"ioe")
                 || is_long_abbrev(tok, "--input", 1)
@@ -131,7 +131,7 @@ pub(super) fn wrapper_flag_takes_arg(wrapper: Option<&str>, tok: &str) -> bool {
                 || is_long_abbrev(tok, "--command", 3)
         }
         "script" => {
-            is_short_ending_any(tok, b"ctTIOBmoF")
+            is_short_ending_any(tok, b"ctTIOBmo")
                 || is_long_abbrev(tok, "--command", 1)
                 || is_long_abbrev(tok, "--timing", 1)
                 || is_long_abbrev(tok, "--log-timing", 5)

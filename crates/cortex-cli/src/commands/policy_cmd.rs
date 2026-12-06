@@ -1,5 +1,6 @@
 //! Human-only `StatelessZeroDb` `cortex policy` CLI (`show`, `verify`, `reseal`, `protect`,
-//! `relax-default`, `ci-block-tier2a`, `sign`; `ADR-0011` §4, `D3=A`).
+//! `relax-default`, `ci-block-tier2a`, `external-host`, `git-local-write`, `sign`;
+//! `ADR-0011` §4, `ADR-0020` §3, `ADR-0021` §3, `D3=A`).
 
 #![forbid(unsafe_code)]
 
@@ -18,7 +19,8 @@ use cortex_core::path_policy_glob::{
     validate_path_policy_pattern, validate_relaxed_default_tier2a_pattern,
 };
 use cortex_core::policy_ratchet::{
-    PolicyControls, merge_policy_ratchet, verify_policy_lock_nofollow,
+    ExternalHostPolicy, GitLocalWritePolicy, POLICY_LOCK_SCHEMA_VERSION, PolicyControls,
+    merge_policy_ratchet, verify_policy_lock_nofollow,
 };
 use serde_json::json;
 use std::path::PathBuf;
@@ -58,6 +60,8 @@ where
             | PolicySubcommand::Protect { json: true, .. }
             | PolicySubcommand::RelaxDefault { json: true, .. }
             | PolicySubcommand::CiBlockTier2a { json: true, .. }
+            | PolicySubcommand::ExternalHost { json: true, .. }
+            | PolicySubcommand::GitLocalWrite { json: true, .. }
             | PolicySubcommand::Sign { json: true, .. }
     );
     if let Err(msg) = ensure_human_non_subagent_process("cortex policy") {
@@ -69,24 +73,59 @@ where
             let ws = match resolve_ws(workspace, json) { Ok(w) => w, Err(c) => return c };
             match verify_policy_lock_nofollow(&ws) {
                 Ok(Some(lock)) => {
+                    let host_pol = lock.effective_controls.effective_external_host_policy();
+                    let git_pol = lock.effective_controls.effective_git_local_write_policy();
                     if json {
-                        println!("{}", json!({ "status": "ok", "present": true, "lockfile": lock }));
+                        println!(
+                            "{}",
+                            json!({
+                                "status": "ok",
+                                "present": true,
+                                "external_host_policy": host_pol.as_str(),
+                                "git_local_write_policy": git_pol.as_str(),
+                                "lockfile": lock,
+                            })
+                        );
                     } else {
                         println!(
-                            "policy.lock.json: schema={} lock_blake3={} tier1_custom={} tier2a_custom={} relaxed_workflows={} ci_block_custom_tier2a={} has_parent_floor={}",
+                            "policy.lock.json: schema={} lock_blake3={} external_host_policy={} git_local_write_policy={} tier1_custom={} tier2a_custom={} relaxed_workflows={} ci_block_custom_tier2a={} has_parent_floor={}",
                             lock.schema_version, lock.lock_blake3,
+                            host_pol.as_str(),
+                            git_pol.as_str(),
                             lock.effective_controls.protected_paths_tier1.len(),
                             lock.effective_controls.protected_paths_tier2a.len(),
                             lock.effective_controls.relaxed_default_tier2a_paths.len(),
                             lock.effective_controls.ci_block_custom_tier2a,
                             lock.parent_controls_floor.is_some()
                         );
+                        println!(
+                            "  posture: Tier 1 (CORTEX kernel/auth/OS trust) & Tier 2B (secrets) strictly enforced; Tier 3 external_host_policy={}; local Git git_local_write_policy={} (configurable via `/dev/tty` `cortex policy`)",
+                            host_pol.as_str(),
+                            git_pol.as_str(),
+                        );
                     }
                     ExitCode::from(EXIT_OK)
                 }
                 Ok(None) => {
-                    if json { println!("{}", json!({ "status": "ok", "present": false })); }
-                    else { println!("policy.lock.json: absent (built-in CORTEX governance defaults active)"); }
+                    let host_pol = ExternalHostPolicy::HandsOff;
+                    let git_pol = GitLocalWritePolicy::WorkspaceAllowed;
+                    if json {
+                        println!(
+                            "{}",
+                            json!({
+                                "status": "ok",
+                                "present": false,
+                                "external_host_policy": host_pol.as_str(),
+                                "git_local_write_policy": git_pol.as_str(),
+                            })
+                        );
+                    } else {
+                        println!(
+                            "policy.lock.json: absent (built-in CORTEX defaults active: external_host_policy={}, git_local_write_policy={}; Tier 1 kernel/auth/OS trust & Tier 2B secrets strictly enforced; configurable via `/dev/tty` `cortex policy`)",
+                            host_pol.as_str(),
+                            git_pol.as_str(),
+                        );
+                    }
                     ExitCode::from(EXIT_OK)
                 }
                 Err(msg) => tamper_err(json, &msg),
@@ -135,10 +174,18 @@ where
                 Err((c, m)) => return emit_policy_err(json, c, &m),
             };
             let mut hierarchy = existing.hierarchy.clone();
+            let mut effective = existing.effective_controls.clone();
+            let mut existing_floor = existing.parent_controls_floor.clone();
+            if existing.schema_version.trim() != POLICY_LOCK_SCHEMA_VERSION {
+                effective.materialize_v1_3_defaults();
+                if let Some(ref mut floor) = existing_floor {
+                    floor.materialize_v1_3_defaults();
+                }
+            }
             let (controls, floor) = match apply_parent_floor_and_ratchet(
                 parent_policy.as_deref(),
-                existing.parent_controls_floor.clone(),
-                &existing.effective_controls,
+                existing_floor,
+                &effective,
                 &mut hierarchy,
                 false,
             ) {
@@ -367,6 +414,134 @@ where
             finish_policy_mutation(MutationFinishCtx {
                 ws: &ws,
                 action_desc: if next_val { "ci-block-tier2a on" } else { "ci-block-tier2a off" },
+                weakening,
+                created_new: st.created_new,
+                changed,
+                sign_key: sign_key.as_deref(),
+                base_ref: base.as_deref(),
+                pre_mutation_lock: st.pre_mutation_lock.as_ref(),
+                controls: &controls,
+                hierarchy: &st.hierarchy,
+                parent_floor: floor.as_ref(),
+                json,
+            })
+        }
+        PolicySubcommand::ExternalHost {
+            mode,
+            parent_policy,
+            sign_key,
+            base,
+            init_baseline,
+            workspace,
+            json,
+        } => {
+            let ws = match resolve_ws(workspace, json) {
+                Ok(w) => w,
+                Err(c) => return c,
+            };
+            let baseline = match parse_baseline(init_baseline.as_deref(), json) {
+                Ok(b) => b,
+                Err(c) => return c,
+            };
+            let mut st = match load_or_init_controls_for_mutation(&ws, baseline, false) {
+                Ok(s) => s,
+                Err((c, m)) => return emit_policy_err(json, c, &m),
+            };
+            let prev_mode = st.controls.effective_external_host_policy();
+            let new_mode = ExternalHostPolicy::from(mode);
+            let weakening = new_mode.rank() < prev_mode.rank();
+            let changed = st.controls.external_host_policy != Some(new_mode);
+            st.controls.external_host_policy = Some(new_mode);
+            let (controls, floor) = match apply_parent_floor_and_ratchet(
+                parent_policy.as_deref(),
+                st.parent_floor,
+                &st.controls,
+                &mut st.hierarchy,
+                false,
+            ) {
+                Ok(pair) => pair,
+                Err((c, m)) => return emit_policy_err(json, c, &m),
+            };
+            if weakening
+                && let Err(e) = tty_pin_gate(
+                    "cortex policy external-host",
+                    &format!(
+                        "relax external_host_policy from `{}` to `{}`",
+                        prev_mode.as_str(),
+                        new_mode.as_str()
+                    ),
+                )
+            {
+                return tamper_err(json, &format!("POLICY_TAMPER_DETECTED: {e}"));
+            }
+            let action_desc = format!("external-host {}", new_mode.as_str());
+            finish_policy_mutation(MutationFinishCtx {
+                ws: &ws,
+                action_desc: &action_desc,
+                weakening,
+                created_new: st.created_new,
+                changed,
+                sign_key: sign_key.as_deref(),
+                base_ref: base.as_deref(),
+                pre_mutation_lock: st.pre_mutation_lock.as_ref(),
+                controls: &controls,
+                hierarchy: &st.hierarchy,
+                parent_floor: floor.as_ref(),
+                json,
+            })
+        }
+        PolicySubcommand::GitLocalWrite {
+            mode,
+            parent_policy,
+            sign_key,
+            base,
+            init_baseline,
+            workspace,
+            json,
+        } => {
+            let ws = match resolve_ws(workspace, json) {
+                Ok(w) => w,
+                Err(c) => return c,
+            };
+            let baseline = match parse_baseline(init_baseline.as_deref(), json) {
+                Ok(b) => b,
+                Err(c) => return c,
+            };
+            let mut st = match load_or_init_controls_for_mutation(&ws, baseline, false) {
+                Ok(s) => s,
+                Err((c, m)) => return emit_policy_err(json, c, &m),
+            };
+            let prev_mode = st.controls.effective_git_local_write_policy();
+            let new_mode = GitLocalWritePolicy::from(mode);
+            let weakening = new_mode.rank() < prev_mode.rank();
+            let changed = st.controls.git_local_write_policy != Some(new_mode);
+            st.controls.git_local_write_policy = Some(new_mode);
+            let (controls, floor) = match apply_parent_floor_and_ratchet(
+                parent_policy.as_deref(),
+                st.parent_floor,
+                &st.controls,
+                &mut st.hierarchy,
+                false,
+            ) {
+                Ok(pair) => pair,
+                Err((c, m)) => return emit_policy_err(json, c, &m),
+            };
+            if weakening
+                && let Err(e) = tty_pin_gate(
+                    "cortex policy git-local-write",
+                    &format!(
+                        "relax git_local_write_policy from `{}` to `{}`",
+                        prev_mode.as_str(),
+                        new_mode.as_str()
+                    ),
+                )
+            {
+                return tamper_err(json, &format!("POLICY_TAMPER_DETECTED: {e}"));
+            }
+            let action_desc = format!("git-local-write {}", new_mode.as_str());
+            finish_policy_mutation(MutationFinishCtx {
+                ws: &ws,
+                action_desc: &action_desc,
                 weakening,
                 created_new: st.created_new,
                 changed,

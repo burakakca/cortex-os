@@ -250,6 +250,29 @@ impl AuditLedgerStore {
         Ok(Self { path_opt: Some(path.to_path_buf()), conn: Mutex::new(conn) })
     }
 
+    /// Strictly read-only opener (`ADR-0022` §1): performs zero directory creation, zero DDL,
+    /// zero WAL/auto_vacuum writes, rejects symlinks and non-regular files fail-closed, and locks
+    /// the SQLite connection with `SQLITE_OPEN_READ_ONLY` + `PRAGMA query_only = ON`.
+    pub fn open_readonly(path: &Path) -> rusqlite::Result<Self> {
+        check_no_symlink_parent_or_target(path, false)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let meta = std::fs::symlink_metadata(path)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                format!(
+                    "POLICY_TAMPER_DETECTED: refusing symlink or non-regular audit ledger `{}`",
+                    path.display()
+                ),
+            ))));
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(path, flags)?;
+        conn.execute_batch("PRAGMA query_only = ON; PRAGMA busy_timeout = 5000;")?;
+        Ok(Self { path_opt: Some(path.to_path_buf()), conn: Mutex::new(conn) })
+    }
+
     pub fn open_in_memory() -> rusqlite::Result<Self> {
         let id = AUDIT_MEM_SEQ.fetch_add(1, Ordering::Relaxed);
         let uri = format!("file:cortex_audit_mem_{id}?mode=memory&cache=shared");
@@ -271,7 +294,19 @@ impl AuditLedgerStore {
         append_entry_on_conn(&mut guard, input)
     }
 
+    fn audit_table_exists(guard: &Connection) -> rusqlite::Result<bool> {
+        let count: i64 = guard.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'audit_ledger'",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     fn fetch_all_ordered(&self, guard: &Connection) -> rusqlite::Result<Vec<AuditLedgerEntry>> {
+        if !Self::audit_table_exists(guard)? {
+            return Ok(Vec::new());
+        }
         let mut stmt = guard.prepare(
             "SELECT seq, entry_id, actor, action, target_uid, namespace, detail_json, prev_hash, entry_hash, created_at
              FROM audit_ledger ORDER BY seq ASC",
@@ -281,6 +316,16 @@ impl AuditLedgerStore {
 
     pub fn verify_chain(&self) -> rusqlite::Result<AuditVerifyReport> {
         let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if !Self::audit_table_exists(&guard)? {
+            return Ok(AuditVerifyReport {
+                ok: true,
+                total_entries: 0,
+                head_seq: 0,
+                head_hash: GENESIS_AUDIT_HASH.to_string(),
+                first_broken_seq: None,
+                failure_reason: None,
+            });
+        }
         let rows = self.fetch_all_ordered(&guard)?;
         let seq_hwm: i64 = guard
             .query_row("SELECT seq FROM sqlite_sequence WHERE name = 'audit_ledger'", [], |r| r.get(0))
@@ -341,6 +386,9 @@ impl AuditLedgerStore {
             return Ok(Vec::new());
         }
         let guard = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        if !Self::audit_table_exists(&guard)? {
+            return Ok(Vec::new());
+        }
         let capped = i64::try_from(limit).unwrap_or(i64::MAX);
         let mut stmt = guard.prepare(
             "SELECT seq, entry_id, actor, action, target_uid, namespace, detail_json, prev_hash, entry_hash, created_at

@@ -34,6 +34,7 @@ pub(crate) struct ShellWord {
     pub(crate) assembled: String, pub(crate) raw: String, pub(crate) is_cmd_pos: bool,
     pub(crate) is_redir_target: bool, pub(crate) is_herestring_operand: bool, pub(crate) is_fd_dup: bool,
     pub(crate) is_env_assign: bool, pub(crate) has_unquoted_brace: bool, pub(crate) has_unquoted_glob: bool,
+    pub(crate) has_expandable_dollar: bool, pub(crate) has_unquoted_dollar_or_subst: bool,
     pub(crate) cmd_idx: usize, pub(crate) pipe_group: usize, pub(crate) nested_cmds: Vec<String>,
     pub(crate) had_cmd_subst: bool, pub(crate) in_proc_subst: bool, pub(crate) has_proc_subst_arg: bool,
 }
@@ -81,7 +82,8 @@ struct ShellLexer {
     proc_subst_stack: Vec<ProcSubstFrame>, proc_subst_edges: Vec<ProcSubstEdge>,
     last_closed_groups: Vec<usize>, assembled: String, raw: String, nested_cmds: Vec<String>,
     had_cmd_subst: bool, has_proc_subst_arg: bool, word_had_quotes: bool, has_unquoted_brace: bool,
-    has_unquoted_glob: bool, in_word: bool, at_cmd_start: bool, after_cmd_wrapper: bool,
+    has_unquoted_glob: bool, has_expandable_dollar: bool, has_unquoted_dollar_or_subst: bool,
+    in_word: bool, at_cmd_start: bool, after_cmd_wrapper: bool,
     active_wrapper: Option<String>, wrapper_expect_opt_arg: bool, wrapper_expect_pos: bool,
     expect_func_name: bool, cur_cmd_base: Option<String>, next_is_redir: bool, next_is_herestring: bool,
     next_is_fd_dup_cand: bool, after_pipe: bool, cmd_idx: usize, max_cmd_idx: usize, pipe_group: usize,
@@ -149,6 +151,8 @@ impl ShellLexer {
                 is_env_assign: false,
                 has_unquoted_brace: false,
                 has_unquoted_glob: false,
+                has_expandable_dollar: false,
+                has_unquoted_dollar_or_subst: false,
                 cmd_idx: self.cmd_idx,
                 pipe_group: self.pipe_group,
                 nested_cmds: Vec::new(),
@@ -258,6 +262,8 @@ impl ShellLexer {
         let word_had_quotes = std::mem::take(&mut self.word_had_quotes);
         let has_unquoted_brace = std::mem::take(&mut self.has_unquoted_brace);
         let has_unquoted_glob = std::mem::take(&mut self.has_unquoted_glob);
+        let has_expandable_dollar = std::mem::take(&mut self.has_expandable_dollar);
+        let has_unquoted_dollar_or_subst = std::mem::take(&mut self.has_unquoted_dollar_or_subst);
         self.in_word = false; self.env_eq_valid = true;
         let was_after_pipe = std::mem::take(&mut self.after_pipe);
         let has_env = std::mem::take(&mut self.has_unquoted_env_assign);
@@ -270,7 +276,11 @@ impl ShellLexer {
         let is_herestring_operand = std::mem::take(&mut self.next_is_herestring);
         let fd_cand = std::mem::take(&mut self.next_is_fd_dup_cand);
         let is_fd_dup = fd_cand && !had_cmd_subst && !assembled.is_empty() && is_fd_dup_target(&assembled);
-        let is_env_assign = has_env && self.at_cmd_start && !is_redir_target;
+        let is_env_assign = has_env
+            && self.at_cmd_start
+            && !is_redir_target
+            && !self.wrapper_expect_opt_arg
+            && !self.wrapper_expect_pos;
         let mut is_cmd_pos = false;
 
         if self.expect_func_name && !is_redir_target {
@@ -333,7 +343,8 @@ impl ShellLexer {
         let in_proc_subst = !self.proc_subst_stack.is_empty();
         self.push_word(ShellWord {
             assembled, raw, is_cmd_pos, is_redir_target, is_herestring_operand, is_fd_dup,
-            is_env_assign, has_unquoted_brace, has_unquoted_glob, cmd_idx: self.cmd_idx,
+            is_env_assign, has_unquoted_brace, has_unquoted_glob, has_expandable_dollar,
+            has_unquoted_dollar_or_subst, cmd_idx: self.cmd_idx,
             pipe_group: self.pipe_group, nested_cmds, had_cmd_subst, in_proc_subst,
             has_proc_subst_arg,
         });
@@ -358,10 +369,12 @@ impl ShellLexer {
         for &c in &chars[start..end] { self.assembled.push(c); self.raw.push(c); }
     }
 
-    fn scan_arith(&mut self, chars: &[char], i: &mut usize) {
+    fn scan_arith(&mut self, chars: &[char], i: &mut usize, in_dq: bool) {
         let (nested, next_i, closed) = extract_arith_subst(chars, *i);
         if !closed { self.unclosed_quote = true; }
         self.in_word = true; self.env_eq_valid = false;
+        self.has_expandable_dollar = true;
+        if !in_dq { self.has_unquoted_dollar_or_subst = true; }
         if !nested.is_empty() { self.had_cmd_subst = true; self.nested_cmds.extend(nested); }
         self.push_span(chars, *i, next_i); *i = next_i;
     }
@@ -370,6 +383,8 @@ impl ShellLexer {
         let (inner, next_i, closed) = if backtick { extract_backtick(chars, *i, in_dq) } else { extract_dollar_paren(chars, *i) };
         if !closed { self.unclosed_quote = true; }
         self.in_word = true; self.env_eq_valid = false; self.had_cmd_subst = true;
+        self.has_expandable_dollar = true;
+        if !in_dq { self.has_unquoted_dollar_or_subst = true; }
         if !inner.trim().is_empty() { self.nested_cmds.push(inner); }
         self.push_span(chars, *i, next_i); *i = next_i;
     }
@@ -386,9 +401,12 @@ impl ShellLexer {
                     self.assembled.push(next); self.raw.push(next);
                 }
                 *i += 2;
-            } else if c == '$' && chars.get(*i + 1) == Some(&'(') && chars.get(*i + 2) == Some(&'(') { self.scan_arith(chars, i); }
+            } else if c == '$' && chars.get(*i + 1) == Some(&'(') && chars.get(*i + 2) == Some(&'(') { self.scan_arith(chars, i, true); }
             else if (c == '$' && chars.get(*i + 1) == Some(&'(')) || c == '`' { self.scan_cmd_subst(chars, i, c == '`', true); }
-            else { self.assembled.push(c); self.raw.push(c); *i += 1; }
+            else {
+                if c == '$' { self.has_expandable_dollar = true; }
+                self.assembled.push(c); self.raw.push(c); *i += 1;
+            }
         }
         self.unclosed_quote = true;
     }
@@ -399,7 +417,9 @@ impl ShellLexer {
             && self.assembled.bytes().all(|b| b.is_ascii_digit())
         {
             self.assembled.clear(); self.raw.clear(); self.nested_cmds.clear();
-            self.had_cmd_subst = false; self.in_word = false; self.env_eq_valid = true;
+            self.had_cmd_subst = false; self.has_expandable_dollar = false;
+            self.has_unquoted_dollar_or_subst = false;
+            self.in_word = false; self.env_eq_valid = true;
             self.has_unquoted_env_assign = false;
         } else { self.flush(); }
         let (next, next2) = (chars.get(*i + 1).copied(), chars.get(*i + 2).copied());
@@ -478,7 +498,7 @@ impl ShellLexer {
                 self.enter_proc_subst(ch == '>');
                 i += 2;
             } else if matches!(ch, '<' | '>') { self.scan_redir_op(&chars, &mut i); }
-            else if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') { self.scan_arith(&chars, &mut i); }
+            else if ch == '$' && chars.get(i + 1) == Some(&'(') && chars.get(i + 2) == Some(&'(') { self.scan_arith(&chars, &mut i, false); }
             else if (ch == '$' && chars.get(i + 1) == Some(&'(')) || ch == '`' { self.scan_cmd_subst(&chars, &mut i, ch == '`', false); }
             else if ch == '$' && chars.get(i + 1) == Some(&'\'') {
                 self.in_word = true; self.word_had_quotes = true; self.env_eq_valid = false;
@@ -503,6 +523,10 @@ impl ShellLexer {
                 self.in_word = true;
                 if ch == '{' && (i == 0 || chars[i - 1] != '$') { self.has_unquoted_brace = true; }
                 if matches!(ch, '*' | '?' | '[') { self.has_unquoted_glob = true; }
+                if ch == '$' {
+                    self.has_expandable_dollar = true;
+                    self.has_unquoted_dollar_or_subst = true;
+                }
                 if ch == '=' {
                     if self.env_eq_valid && !self.assembled.is_empty() && self.at_cmd_start && !self.next_is_redir { self.has_unquoted_env_assign = true; }
                     self.env_eq_valid = false;

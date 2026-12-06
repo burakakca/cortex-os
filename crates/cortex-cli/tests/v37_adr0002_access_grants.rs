@@ -73,6 +73,9 @@ use cortex_core::grants::{
     sanitize_grant_reason, validate_canonical_target_scope, validate_raw_grant_target,
 };
 use cortex_core::maintainers::trusted_ssh_keygen_command;
+use cortex_core::policy_ratchet::{
+    PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+};
 use cortex_core::{
     AuditLedgerStore, CORTEX_SCHEMA_VERSION, CortexEngine, RecallRequest, sha256_hex,
 };
@@ -1233,6 +1236,35 @@ fn tm15_git_local_write_policing_flags_env_subcommands_and_pathspecs() {
     let ws_s = ws.to_string_lossy().into_owned();
     let ws_ns = resolve_workspace_namespace(&ws, None);
     let now = current_unix_secs();
+
+    // ADR-0021: Unlocked workspace (`workspace_allowed`) permits bounded local `add`+`commit`
+    // without a grant while unconditionally blocking `--no-verify` and protected targets.
+    assert_eq!(
+        evaluate_pre_tool_use_payload(
+            &json!({ "cwd": ws_s, "tool_name": "Bash", "tool_input": { "command": "git add src/lib.rs && git commit -m \"unlocked\"" } }),
+            None,
+            Some(&home),
+        )
+        .decision,
+        "allow"
+    );
+    assert_eq!(
+        evaluate_pre_tool_use_payload(
+            &json!({ "cwd": ws_s, "tool_name": "Bash", "tool_input": { "command": "git commit --no-verify -m \"x\"" } }),
+            None,
+            Some(&home),
+        )
+        .decision,
+        "deny"
+    );
+
+    // Pin `Strict` v1.3 `policy.lock.json` (`git_local_write_policy = grant_required`) so
+    // `--once` grant consumption & 2nd-call denial remain verified verbatim.
+    let strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    let strict_lock = compute_policy_lock(&ws, &strict_controls, &[]).expect("compute strict lock");
+    write_policy_lock_nofollow(&ws, &strict_lock).expect("write strict lock");
+    git_run(&ws, &["add", "policy.lock.json"]);
+    git_run(&ws, &["commit", "-q", "-m", "seal strict policy lock"]);
 
     // `--permanent` disallowed for `GitLocalWrite`.
     assert_eq!(

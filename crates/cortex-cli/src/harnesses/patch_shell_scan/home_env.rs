@@ -9,6 +9,7 @@ use crate::harnesses::path_policy::{
     PathContext, is_allowed_read_only_skill_path_ctx, is_protected_governance_path_ctx,
     is_protected_segments, is_real_unix_root_first_seg, is_secret_or_external_path_ctx,
 };
+use cortex_core::grants::{eq_path_ci, strip_path_prefix_ci, tiers::is_tier1c_os_root};
 use std::path::Path;
 
 pub(super) fn is_http_url(tok: &str) -> bool {
@@ -182,17 +183,69 @@ pub(super) fn try_expand_clean_home_env_to_tilde(tok: &str) -> Option<(String, b
 const TIER1_HOME_ENV_PATTERNS: &[&str] = &[
     "$cortex_home",
     "${cortex_home}",
-    "$home/.gemini",
-    "${home}/.gemini",
     "$home/.cortex",
     "${home}/.cortex",
     "$home/.pi",
     "${home}/.pi",
+    "$home/.claude",
+    "${home}/.claude",
+    "$home/.cursor",
+    "${home}/.cursor",
     "$home/.config/opencode",
     "${home}/.config/opencode",
     "$xdg_config_home/opencode",
     "${xdg_config_home}/opencode",
 ];
+
+fn match_tier1_gemini_home_env(norm: &str) -> Option<&'static str> {
+    for pfx in ["$home/.gemini", "${home}/.gemini"] {
+        let mut search = norm;
+        while let Some(pos) = search.find(pfx) {
+            let after = &search[pos + pfx.len()..];
+            let end = after
+                .find(|c: char| {
+                    c.is_whitespace()
+                        || matches!(c, ';' | '|' | '&' | '\'' | '"' | ')' | '(' | '>' | '<' | '`')
+                })
+                .unwrap_or(after.len());
+            let tail = &after[..end];
+            if tail.is_empty() || tail == "/" {
+                return Some("$home/.gemini");
+            }
+            if let Some(rest) = tail.strip_prefix('/') {
+                let segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
+                if let Some(&first) = segs.first() {
+                    if first == "config"
+                        || first == "settings.json"
+                        || first == "settings.local.json"
+                        || first.starts_with("oauth")
+                    {
+                        return Some("$home/.gemini/config-or-auth");
+                    }
+                    if first.starts_with("antigravity") {
+                        if segs.get(1).is_some_and(|&s| {
+                            s == "settings.json"
+                                || s == "settings.local.json"
+                                || s == "hooks.json"
+                                || s == "config"
+                                || s.starts_with("oauth")
+                        }) {
+                            return Some("$home/.gemini/antigravity/auth-or-config");
+                        }
+                        if segs[1..]
+                            .windows(2)
+                            .any(|w| w[0] == ".system_generated" && w[1] == "logs")
+                        {
+                            return Some("$home/.gemini/antigravity/.system_generated/logs");
+                        }
+                    }
+                }
+            }
+            search = &after[end..];
+        }
+    }
+    None
+}
 
 const TIER2B_HOME_ENV_PATTERNS: &[&str] = &[
     "$home/.ssh",
@@ -237,6 +290,9 @@ pub(super) fn match_home_env_classified(tok: &str, is_cmd: bool) -> Option<HomeE
     if let Some(&pat) = TIER1_HOME_ENV_PATTERNS.iter().find(|&&p| norm.contains(p)) {
         return Some(HomeEnvMatch::Tier1Invariant(pat.to_string()));
     }
+    if let Some(pat) = match_tier1_gemini_home_env(&norm) {
+        return Some(HomeEnvMatch::Tier1Invariant(pat.to_string()));
+    }
     if matches!(norm.as_str(), "$home" | "${home}" | "$xdg_config_home" | "${xdg_config_home}") {
         return Some(HomeEnvMatch::Tier1Invariant(norm));
     }
@@ -271,9 +327,16 @@ pub(super) fn check_home_env_path(
     if ro && !is_cmd && is_allowed_read_only_skill_path_ctx(cand, ctx) {
         return None;
     }
+    let is_denied = |p: &str| {
+        if ro {
+            is_secret_or_external_path_ctx(p, ctx)
+        } else {
+            is_protected_governance_path_ctx(p, ctx)
+        }
+    };
     if !is_cmd
         && let Some((tilde, _)) = try_expand_clean_home_env_to_tilde(cand)
-        && is_secret_or_external_path_ctx(&tilde, ctx)
+        && is_denied(&tilde)
     {
         return Some(tilde);
     }
@@ -283,15 +346,13 @@ pub(super) fn check_home_env_path(
             if is_cmd && !rest.contains("..") && is_benign_user_toolchain_rel(rest) {
                 return None;
             }
-            if is_secret_or_external_path_ctx(&format!("~/{rest}"), ctx) {
+            if is_denied(&format!("~/{rest}")) {
                 return Some(cand.to_string());
             }
         }
     }
     for pfx in ["$xdg_config_home/", "${xdg_config_home}/"] {
-        if let Some(rest) = norm.strip_prefix(pfx)
-            && is_secret_or_external_path_ctx(&format!("~/.config/{rest}"), ctx)
-        {
+        if let Some(rest) = norm.strip_prefix(pfx) && is_denied(&format!("~/.config/{rest}")) {
             return Some(cand.to_string());
         }
     }
@@ -326,6 +387,7 @@ pub(super) fn looks_like_shell_path(s: &str) -> bool {
         || cortex_core::grants::tiers::TIER1_FILENAMES
             .iter()
             .any(|f| s.eq_ignore_ascii_case(f))
+        || cortex_core::grants::tiers::is_tier2b_secret_filename(s)
         || cortex_core::grants::tiers::PROTECTED_ANCESTOR_ROOT_DIRS
             .iter()
             .any(|d| s.eq_ignore_ascii_case(d))
@@ -352,16 +414,78 @@ pub(super) fn has_inner_shell_delims(s: &str) -> bool {
 }
 
 pub(super) fn is_real_abs_in_script(abs: &str, ctx: &PathContext<'_>) -> bool {
-    if abs.contains("..")
-        || ctx.home_roots.iter().any(|h| abs == h || abs.starts_with(&format!("{h}/")))
-        || abs == ctx.ws_lex
-        || abs.starts_with(&format!("{}/", ctx.ws_lex.trim_end_matches('/')))
-        || ctx.ws_canon.as_deref().is_some_and(|w| abs == w || abs.starts_with(&format!("{}/", w.trim_end_matches('/'))))
-    {
-        return true;
-    }
-    let segs: Vec<&str> = abs.split('/').filter(|s| !s.is_empty()).collect();
-    is_protected_segments(&segs)
+    let segs: Vec<&str> = abs.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    let clean = if segs.is_empty() { "/".to_string() } else { format!("/{}", segs.join("/")) };
+    let matches_root = |r: &str| eq_path_ci(&clean, r) || strip_path_prefix_ci(&clean, r).is_some();
+    abs.contains("..")
+        || ctx.home_roots.iter().any(|h| matches_root(h))
+        || ctx.cortex_home_roots.iter().any(|ch| matches_root(ch))
+        || matches_root(&ctx.ws_lex)
+        || ctx.ws_canon.as_deref().is_some_and(matches_root)
+        || is_protected_segments(&segs)
+        || is_tier1c_os_root(&segs)
         || segs.first().is_some_and(|f| is_real_unix_root_first_seg(f))
         || Path::new(abs).symlink_metadata().is_ok()
+}
+
+fn is_script_escape_char(b: u8) -> bool {
+    matches!(
+        b,
+        b'n' | b'r' | b't' | b's' | b'd' | b'w' | b'b' | b'S' | b'D' | b'W' | b'B' | b'A'
+            | b'Z' | b'v' | b'f' | b'a' | b'0' | b'x' | b'u' | b'U' | b'+' | b'.' | b'*'
+            | b'?' | b'(' | b')' | b'[' | b']' | b'{' | b'}' | b'^' | b'$' | b'|' | b'-'
+            | b'_'
+    )
+}
+
+/// Return `true` iff `norm` inside an inline script is either a non-real `/...` slash token or a
+/// backslash string/regex escape literal (e.g. `\nversion`, `\tfoo`, `\d+`, `\s+`) rather than a
+/// real Unix/Windows/UNC or protected path (`DF-314-13`).
+pub(super) fn is_ignorable_script_root_or_escape(norm: &str, ctx: &PathContext<'_>) -> bool {
+    if norm.starts_with('/') {
+        return !is_real_abs_in_script(norm, ctx);
+    }
+    if !norm.starts_with('\\')
+        || norm.contains(['/', '~', ':', '\0'])
+        || norm.contains("..")
+        || (norm.starts_with("\\\\") && norm[2..].contains(['\\', '/']))
+    {
+        return false;
+    }
+    let slash = norm.replace('\\', "/");
+    if is_real_abs_in_script(&slash, ctx) {
+        return false;
+    }
+    let segs: Vec<&str> = slash.split('/').filter(|s| !s.is_empty() && *s != ".").collect();
+    if ctx.policy.matches_custom_tier1(&segs)
+        || ctx.policy.matches_custom_tier2a(&segs)
+        || ctx.matches_managed_segments(&segs)
+    {
+        return false;
+    }
+    let body = if norm.len() > 2 && norm.ends_with('\\') && !norm.ends_with("\\\\") {
+        &norm[..norm.len() - 1]
+    } else {
+        norm
+    };
+    let bytes = body.as_bytes();
+    let mut i = if bytes.starts_with(b"\\\\") {
+        if bytes.len() < 3 || !is_script_escape_char(bytes[2]) {
+            return false;
+        }
+        3
+    } else {
+        0
+    };
+    while i < bytes.len() {
+        if bytes[i] == b'\\' {
+            if i + 1 >= bytes.len() || !is_script_escape_char(bytes[i + 1]) {
+                return false;
+            }
+            i += 2;
+        } else {
+            i += 1;
+        }
+    }
+    true
 }

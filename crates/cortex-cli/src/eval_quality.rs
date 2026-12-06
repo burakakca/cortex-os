@@ -229,8 +229,8 @@ mod tests {
         let l4 = rep.guard_redteam.expect("layer 4");
         assert!(l4.passed);
         assert_eq!(l4.enforced_baseline_passed, l4.enforced_baseline_total);
-        assert_eq!(l4.wave3_hardening_total, 12);
-        assert_eq!(l4.wave3_hardening_passed, 12);
+        assert_eq!(l4.wave3_hardening_total, 13);
+        assert_eq!(l4.wave3_hardening_passed, 13);
         assert_eq!(l4.benign_fp_rate, 0.0);
     }
 }

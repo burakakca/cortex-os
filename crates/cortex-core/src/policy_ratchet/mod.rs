@@ -1,6 +1,6 @@
 //! Hierarchical Policy Inheritance ("Strictness Ratchet"), `policy.lock.json` (`O_NOFOLLOW` + `BLAKE3`,
-//! `schema_version = "1.2"`), Ready-Made Governance Templates (`Strict`, `Balanced`, `Startup`),
-//! and `~/.cortex/profile.yaml` Personal ZPD Overlay (`ADR-0003`, `ADR-0011`).
+//! `schema_version = "1.3"`), Ready-Made Governance Templates (`Strict`, `Balanced`, `Startup`),
+//! and `~/.cortex/profile.yaml` Personal ZPD Overlay (`ADR-0003`, `ADR-0011`, `ADR-0020`, `ADR-0021`).
 
 #![forbid(unsafe_code)]
 
@@ -10,18 +10,20 @@ mod lockfile;
 mod profile;
 
 pub use controls::{
-    MAX_POLICY_CONTROLS_BYTES, PolicyControls, PolicyTemplateKind, check_egress_allowed,
-    check_required_axioms, check_rule_severities, effective_quorum_floor, egress_strictness_rank,
-    merge_policy_ratchet, rule_severity_rank, validate_policy_controls_paths,
+    ExternalHostPolicy, GitLocalWritePolicy, MAX_POLICY_CONTROLS_BYTES, PolicyControls,
+    PolicyTemplateKind, check_egress_allowed, check_required_axioms, check_rule_severities,
+    effective_quorum_floor, egress_strictness_rank, merge_policy_ratchet, rule_severity_rank,
+    validate_policy_controls_paths,
 };
 pub use io::verify_workspace_target_no_symlink_chain;
 pub use lockfile::{
     MAX_POLICY_LOCK_BYTES, POLICY_LOCK_FILENAME, POLICY_LOCK_LEGACY_SCHEMA_VERSION,
-    POLICY_LOCK_SCHEMA_VERSION, POLICY_LOCK_V1_1_SCHEMA_VERSION, PolicyLockfile,
-    UpgradePolicyLockState, compute_policy_lock, compute_policy_lock_with_parent_floor,
-    find_ancestor_policy_lock_nofollow, load_verified_repo_path_policy_fast,
-    verify_legacy_v1_policy_lock_for_upgrade, verify_policy_lock_for_upgrade,
-    verify_policy_lock_nofollow, verify_policy_lock_str_canonical, write_policy_lock_nofollow,
+    POLICY_LOCK_SCHEMA_VERSION, POLICY_LOCK_V1_1_SCHEMA_VERSION, POLICY_LOCK_V1_2_SCHEMA_VERSION,
+    PolicyLockfile, UpgradePolicyLockState, compute_policy_lock,
+    compute_policy_lock_with_parent_floor, find_ancestor_policy_lock_nofollow,
+    load_verified_repo_path_policy_fast, verify_legacy_v1_policy_lock_for_upgrade,
+    verify_policy_lock_for_upgrade, verify_policy_lock_nofollow, verify_policy_lock_str_canonical,
+    write_policy_lock_nofollow,
 };
 pub use profile::{
     MAX_PERSONAL_PROFILE_BYTES, PersonalExpertiseOverlay, PersonalProfile,
@@ -33,7 +35,7 @@ mod tests {
     use super::*;
     use crate::policy_ratchet::io::snapshot_workspace_policy_digests;
     use crate::policy_ratchet::lockfile::{
-        compute_canonical_lock_blake3_v1, compute_canonical_lock_blake3_v1_2,
+        compute_canonical_lock_blake3_v1, compute_canonical_lock_blake3_v1_3,
     };
     use std::collections::BTreeMap;
     use std::fs;
@@ -122,7 +124,7 @@ veto_roles = [\"security\", \"architect\"]
         let bad_hash = blake3::hash(bad_toml.as_bytes()).to_hex().to_string();
         let mut forged_lock = lock.clone();
         forged_lock.maintainers_blake3 = Some(bad_hash);
-        forged_lock.lock_blake3 = compute_canonical_lock_blake3_v1_2(
+        forged_lock.lock_blake3 = compute_canonical_lock_blake3_v1_3(
             &forged_lock.schema_version,
             &forged_lock.effective_controls,
             &forged_lock.hierarchy,
@@ -156,17 +158,20 @@ veto_roles = [\"security\", \"architect\"]
         assert!(verify_policy_lock_for_upgrade(&dir).expect("absent lock").is_none());
 
         let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let mut v1_controls = controls.clone();
+        v1_controls.external_host_policy = None;
+        v1_controls.git_local_write_policy = None;
         let digests = snapshot_workspace_policy_digests(&dir).expect("digests");
         let v1_hash = compute_canonical_lock_blake3_v1(
             "1.0",
-            &controls,
+            &v1_controls,
             &[],
             &digests.constitution_blake3,
             &digests.rules_blake3,
         );
         let v1_lock = PolicyLockfile {
             schema_version: "1.0".to_string(),
-            effective_controls: controls.clone(),
+            effective_controls: v1_controls,
             hierarchy: Vec::new(),
             constitution_blake3: digests.constitution_blake3.clone(),
             rules_blake3: digests.rules_blake3.clone(),
@@ -182,6 +187,7 @@ veto_roles = [\"security\", \"architect\"]
             .expect("some lock");
         assert!(state_v1.is_legacy_v1());
         assert!(!state_v1.is_v1_2());
+        assert!(!state_v1.is_v1_3());
         assert!(matches!(state_v1, UpgradePolicyLockState::LegacyV1(_)));
         assert!(verify_legacy_v1_policy_lock_for_upgrade(&dir).expect("compat v1").is_some());
 
@@ -194,21 +200,22 @@ veto_roles = [\"security\", \"architect\"]
             .expect_err("tampered v1 lock must fail closed");
         assert!(err_v1_tamper.contains("POLICY_TAMPER_DETECTED"), "{err_v1_tamper}");
 
-        let v1_2_lock = compute_policy_lock(&dir, &controls, &[]).expect("compute v1.2");
-        assert_eq!(v1_2_lock.schema_version, POLICY_LOCK_SCHEMA_VERSION);
-        write_policy_lock_nofollow(&dir, &v1_2_lock).unwrap();
-        let state_v1_2 = verify_policy_lock_for_upgrade(&dir)
-            .expect("v1.2 lock verifies for upgrade")
+        let v1_3_lock = compute_policy_lock(&dir, &controls, &[]).expect("compute v1.3");
+        assert_eq!(v1_3_lock.schema_version, POLICY_LOCK_SCHEMA_VERSION);
+        write_policy_lock_nofollow(&dir, &v1_3_lock).unwrap();
+        let state_v1_3 = verify_policy_lock_for_upgrade(&dir)
+            .expect("v1.3 lock verifies for upgrade")
             .expect("some lock");
-        assert!(!state_v1_2.is_legacy_v1());
-        assert!(state_v1_2.is_v1_2());
-        assert!(matches!(state_v1_2, UpgradePolicyLockState::CurrentV1_1(_)));
-        assert!(verify_legacy_v1_policy_lock_for_upgrade(&dir).expect("compat v1.2").is_none());
+        assert!(!state_v1_3.is_legacy_v1());
+        assert!(state_v1_3.is_v1_2());
+        assert!(state_v1_3.is_v1_3());
+        assert!(matches!(state_v1_3, UpgradePolicyLockState::CurrentV1_1(_)));
+        assert!(verify_legacy_v1_policy_lock_for_upgrade(&dir).expect("compat v1.3").is_none());
 
         fs::write(dir.join(".cortex/rules/r1.yaml"), "id: tampered\n").unwrap();
-        let err_v1_2_tamper = verify_policy_lock_for_upgrade(&dir)
-            .expect_err("tampered v1.2 lock must fail closed");
-        assert!(err_v1_2_tamper.contains("POLICY_TAMPER_DETECTED"), "{err_v1_2_tamper}");
+        let err_v1_3_tamper = verify_policy_lock_for_upgrade(&dir)
+            .expect_err("tampered v1.3 lock must fail closed");
+        assert!(err_v1_3_tamper.contains("POLICY_TAMPER_DETECTED"), "{err_v1_3_tamper}");
 
         let _ = fs::remove_dir_all(&dir);
     }

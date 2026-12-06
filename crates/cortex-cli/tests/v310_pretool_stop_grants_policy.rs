@@ -750,14 +750,35 @@ fn adr0011_stop_head_union_worktree_strictest_union_unborn_head_baseline_and_fas
         Some(&cortex_home),
         Some(sid),
     );
-    assert_eq!(stop_union.tamper_violations, 3, "got: {stop_union:?}");
-    assert!(stop_union.details.iter().any(|d| d.contains("policy.lock.json")));
-    assert!(stop_union.details.iter().any(|d| d.contains("billing/ledger.rs")));
+    assert_eq!(stop_union.tamper_violations, 4, "got: {stop_union:?}");
     assert!(
         stop_union
             .details
             .iter()
-            .any(|d| d.contains(".github/workflows/docs.yml"))
+            .any(|d| d == "[POLICY_TAMPER_DETECTED] policy.lock.json"),
+        "missing modified policy.lock.json violation: {stop_union:?}"
+    );
+    assert!(
+        stop_union
+            .details
+            .iter()
+            .any(|d| d == "[POLICY_TAMPER_DETECTED] billing/ledger.rs"),
+        "missing billing/ledger.rs violation: {stop_union:?}"
+    );
+    assert!(
+        stop_union
+            .details
+            .iter()
+            .any(|d| d == "[POLICY_TAMPER_DETECTED] .github/workflows/docs.yml"),
+        "missing .github/workflows/docs.yml violation: {stop_union:?}"
+    );
+    assert!(
+        stop_union.details.iter().any(|d| {
+            d.contains("working-tree policy.lock.json weakens committed base policy")
+                && d.contains("billing/**")
+                && d.contains(".github/workflows/docs.yml")
+        }),
+        "missing explicit working-tree policy weakening violation: {stop_union:?}"
     );
 
     // (B) Unborn `HEAD`: honors valid worktree custom locks AND fails closed on corrupt lockfile!

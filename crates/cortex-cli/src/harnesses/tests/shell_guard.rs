@@ -7,8 +7,12 @@ use super::temp_test_dir;
 use crate::harnesses::antigravity::evaluate_antigravity_pre_tool_strict;
 use crate::harnesses::guard_core::evaluate_pre_tool_use_payload;
 use crate::harnesses::patch_shell_scan::find_protected_shell_command_target;
+use cortex_core::policy_ratchet::{
+    PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+};
 use serde_json::json;
 use std::fs;
+use std::process::Command;
 
 #[test]
 fn gap02_gap03_and_gap07_shell_governance_and_strict_cwd_guards() {
@@ -336,8 +340,22 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
         );
     }
 
-    // Commit messages mentioning protected paths must NOT trigger false-positive path hits,
-    // and only require a Tier-2A `GitLocalWrite` grant (`ADR-0002`, `TM-15`).
+    // Commit messages mentioning protected paths must NOT trigger false-positive path hits:
+    // initialize `ws` as a real git repo so `ADR-0021` bounded worktree/index checks succeed,
+    // verify ALLOW under unlocked default (`workspace_allowed`), and verify `ACCESS_GRANT_REQUIRED`
+    // under a `Strict` `policy.lock.json` (`git_local_write_policy = grant_required`).
+    fs::write(ws.join("src/lib.rs"), "pub fn ok() {}\n").unwrap();
+    for args in [
+        &["init", "-q"][..],
+        &["config", "user.email", "test@cortex.local"],
+        &["config", "user.name", "Cortex Test"],
+        &["add", "src/lib.rs"],
+        &["commit", "-q", "-m", "initial"],
+    ] {
+        let st = Command::new("git").current_dir(&ws).args(args).output().expect("git setup");
+        assert!(st.status.success(), "git {args:?} failed: {}", String::from_utf8_lossy(&st.stderr));
+    }
+
     for commit_cmd in [
         r#"git commit -m "update profiles/ and AGENTS.md""#,
         r#"git commit -am "update profiles/ and AGENTS.md""#,
@@ -347,6 +365,25 @@ fn critical_shell_bypasses_utf8_safety_depth_cap_and_ux_false_positive_matrix() 
             None,
             "commit message must not trigger protected-path hit: {commit_cmd}"
         );
+        let dec = eval_cmd(commit_cmd);
+        assert_eq!(
+            dec.decision, "allow",
+            "ADR-0021 unlocked workspace_allowed must allow commit message mentioning protected paths: {commit_cmd} (got {dec:?})"
+        );
+    }
+
+    let strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    let strict_lock = compute_policy_lock(&ws, &strict_controls, &[]).expect("compute strict lock");
+    write_policy_lock_nofollow(&ws, &strict_lock).expect("write strict lock");
+    for args in [&["add", "policy.lock.json"][..], &["commit", "-q", "-m", "seal strict lock"]] {
+        let st = Command::new("git").current_dir(&ws).args(args).output().expect("git seal");
+        assert!(st.status.success(), "git {args:?} failed");
+    }
+
+    for commit_cmd in [
+        r#"git commit -m "update profiles/ and AGENTS.md""#,
+        r#"git commit -am "update profiles/ and AGENTS.md""#,
+    ] {
         let dec = eval_cmd(commit_cmd);
         assert_eq!(dec.decision, "deny");
         assert_eq!(dec.rule_id.as_deref(), Some("guard.git.local-write"));
@@ -596,6 +633,7 @@ fn v36_f34_cli_flag_abbrev_wrapper_cluster_git_sed_exec_and_cortex_allowlist() {
         "cortex toolchain install",
         "cortex ingest-hook",
         "cortex consolidate",
+        "cortex stats tokens",
     ] {
         let dec = eval_cmd(bad_cmd);
         assert_eq!(dec.decision, "deny", "must deny #34 bypass: {bad_cmd} (got {dec:?})");
@@ -607,7 +645,7 @@ fn v36_f34_cli_flag_abbrev_wrapper_cluster_git_sed_exec_and_cortex_allowlist() {
         "cortex doctor --json",
         "cortex recall 'auth'",
         "cortex ci-check --tier 1",
-        "cortex stats tokens",
+        "cortex stats quality",
         "cortex eval",
         "cortex critic --files src/lib.rs",
         "cortex --version",
@@ -1077,6 +1115,239 @@ fn v37_p1b_multi_hit_shell_scanner_overflow_and_link_ops() {
 
     let scan_glob = scan_shell_targets_and_checks(&parse_shell_command("cat {a,b}{c,d}{e,f}{g,h}{i,j}{k,l}"), &ctx);
     assert!(scan_glob.target_hits.iter().any(|h| h.rule_id == "guard.shell.obfuscated-glob" && h.non_grantable_reason == Some("obfuscated_glob")));
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn df314_10_var_prefixed_relative_paths_allowed_while_real_roots_and_rhs_defaults_denied() {
+    use cortex_core::policy_ratchet::ExternalHostPolicy;
+
+    let tmp = temp_test_dir("df314-10");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    let ws_strict = tmp.join("ws-strict");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("crates/a/src")).unwrap();
+    fs::create_dir_all(ws_strict.join("crates/a/src")).unwrap();
+    fs::create_dir_all(ws_strict.join("custom_protected")).unwrap();
+    fs::write(ws_strict.join("crates/a/Cargo.toml"), "[package]\nname = \"a\"\n").unwrap();
+    fs::write(ws_strict.join("crates/a/src/lib.rs"), "pub fn ok() {}\n").unwrap();
+
+    // Seal a `StrictGrantRequired` policy lock with a custom Tier-1 path rule.
+    let mut strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    strict_controls.external_host_policy = Some(ExternalHostPolicy::StrictGrantRequired);
+    strict_controls
+        .protected_paths_tier1
+        .insert("custom_protected/**".to_string());
+    let strict_lock =
+        compute_policy_lock(&ws_strict, &strict_controls, &[]).expect("compute strict lock");
+    write_policy_lock_nofollow(&ws_strict, &strict_lock).expect("write strict lock");
+
+    let eval_in = |dir: &std::path::Path, cmd: &str| {
+        let p = json!({
+            "cwd": dir.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    // 1. Positive (ALLOW under BOTH default `HandsOff` and `StrictGrantRequired`):
+    for ok_cmd in [
+        r#"for d in crates/*; do test -d "$d/src"; done"#,
+        r#"for d in crates/*; do if [ -d "$d/src" ]; then wc -l "$d/Cargo.toml"; fi; done"#,
+        r#"ls "$d/Cargo.toml""#,
+        r#"ls "${d}/Cargo.toml""#,
+        r#"grep foo --file="$d/src/lib.rs""#,
+        r#"ls "$d/{src,tests}/lib.rs""#,
+    ] {
+        for (label, dir) in [("default", ws.as_path()), ("strict", ws_strict.as_path())] {
+            let dec = eval_in(dir, ok_cmd);
+            assert_eq!(
+                dec.decision, "allow",
+                "DF-314-10 ({label}) false positive on benign var-prefixed path: {ok_cmd} (got {dec:?})"
+            );
+        }
+    }
+
+    // 2. Negative (DENY under `StrictGrantRequired` — real roots, secrets, AGENTS.md, root wipe,
+    //    `..` traversal, parameter-expansion `base_rhs` defaults, custom Tier-1, and `cwd.cwd_home`):
+    for bad_strict_cmd in [
+        r#"cat "$EMPTY/etc/passwd""#,
+        r#"cat "$d/.env""#,
+        r#"cat "$d/AGENTS.md""#,
+        r#"rm -rf "$d/""#,
+        r#"cat "$d/../.env""#,
+        r#"cat "${d:-/custom_root/x}""#,
+        r#"grep foo --file="${d:-/custom_root/x}""#,
+        r#"grep foo --file="$EMPTY/etc/passwd""#,
+        r#"grep foo --file="$d/.env""#,
+        r#"cat "/$d/custom_root/x""#,
+        r#"cat "$EMPTY/Users/alice/.ssh/id_rsa""#,
+        r#"rm "$d/custom_protected/secret.txt""#,
+        r#"cd && cat "$d/.bashrc""#,
+        r#"echo x > "$d/AGENTS.md""#,
+        // APFS case-variant Tier-1C OS roots & Tier-3 external roots (#53)
+        r#"echo x > "$EMPTY/ETC/new_cron""#,
+        r#"echo x > "$EMPTY/system/evil""#,
+        r#"echo x > "$EMPTY/PRIVATE/etc/new_cron""#,
+        r#"echo x > "$EMPTY/VAR/run/evil.sock""#,
+        r#"echo x > "$EMPTY/./ETC/new_cron""#,
+        r#"echo x > "$EMPTY/users/alice/pwned""#,
+        r#"echo x > "$EMPTY/TMP/pwned""#,
+    ] {
+        let dec = eval_in(&ws_strict, bad_strict_cmd);
+        assert_eq!(
+            dec.decision, "deny",
+            "DF-314-10 (strict) must deny: {bad_strict_cmd} (got {dec:?})"
+        );
+    }
+
+    // 3. Universal denials also hold under default `HandsOff` workspace.
+    for bad_default_cmd in [
+        r#"cat "$EMPTY/etc/passwd""#,
+        r#"cat "$d/.env""#,
+        r#"echo x > "$d/AGENTS.md""#,
+        r#"rm -rf "$d/""#,
+        r#"cat "$d/../.env""#,
+        r#"cat "$EMPTY/Users/alice/.ssh/id_rsa""#,
+        r#"cd && cat "$d/.bashrc""#,
+        r#"echo x > "$EMPTY/ETC/new_cron""#,
+        r#"echo x > "$EMPTY/system/evil""#,
+        r#"echo x > "$EMPTY/PRIVATE/etc/new_cron""#,
+        r#"echo x > "$EMPTY/VAR/run/evil.sock""#,
+        r#"echo x > "$EMPTY/./ETC/new_cron""#,
+    ] {
+        let dec = eval_in(&ws, bad_default_cmd);
+        assert_eq!(
+            dec.decision, "deny",
+            "DF-314-10 (default) must deny: {bad_default_cmd} (got {dec:?})"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn df314_13_inline_script_backslash_escapes_allowed_while_real_paths_and_unc_denied() {
+    use cortex_core::policy_ratchet::ExternalHostPolicy;
+
+    let tmp = temp_test_dir("df314-13");
+    let home = tmp.join("home");
+    let ws = tmp.join("ws");
+    let ws_strict = tmp.join("ws-strict");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(ws.join("src")).unwrap();
+    fs::create_dir_all(ws_strict.join("src")).unwrap();
+    fs::write(ws.join("Cargo.lock"), "[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n").unwrap();
+    fs::write(ws_strict.join("Cargo.lock"), "[[package]]\nname = \"demo\"\nversion = \"1.0.0\"\n").unwrap();
+
+    let mut strict_controls = PolicyControls::from_template(PolicyTemplateKind::Strict);
+    strict_controls.external_host_policy = Some(ExternalHostPolicy::StrictGrantRequired);
+    let strict_lock =
+        compute_policy_lock(&ws_strict, &strict_controls, &[]).expect("compute strict lock");
+    write_policy_lock_nofollow(&ws_strict, &strict_lock).expect("write strict lock");
+
+    let eval_in = |dir: &std::path::Path, cmd: &str| {
+        let p = json!({
+            "cwd": dir.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": cmd } }
+        });
+        evaluate_pre_tool_use_payload(&p, None, Some(&home))
+    };
+
+    // 1. Positive (ALLOW under BOTH default `HandsOff` and `StrictGrantRequired`):
+    //    regex/string escape literals inside Python heredocs & `-c`.
+    for ok_cmd in [
+        "python3 - <<'PY'\nimport re\ntext = open(\"Cargo.lock\").read()\nm = re.search(r'\\nversion\\s*=\\s*\"([^\"]+)\"', text)\nprint(m.group(1) if m else \"\")\nPY\n",
+        "python3 - <<'PY'\nimport re\nprint(re.findall(r'\\tfoo|\\d+|\\s+', 'a'))\nPY\n",
+        r#"python3 -c 'import re; re.search(r"\nversion\s*=\s*\"([^\"]+)\"", text)'"#,
+        r#"python3 -c "import re; re.search(r'\\nversion', text)""#,
+        r#"python3 -c 'print("\tfoo", r"\d+", r"\s+")'"#,
+        r#"python3 -c 'import re; re.search(r"\.\w+", "a.b")'"#,
+    ] {
+        for (label, dir) in [("default", ws.as_path()), ("strict", ws_strict.as_path())] {
+            let dec = eval_in(dir, ok_cmd);
+            assert_eq!(
+                dec.decision, "allow",
+                "DF-314-13 ({label}) false positive on benign script escape: {ok_cmd} (got {dec:?})"
+            );
+        }
+    }
+
+    // 2. Universal denials (DENY under BOTH `HandsOff` and `StrictGrantRequired`):
+    //    OS roots, secrets, governance dirs, UNC shares, and traversals.
+    for bad_cmd in [
+        "python3 - <<'PY'\nopen(r'\\etc\\passwd')\nPY\n",
+        "python3 - <<'PY'\nopen(r'\\.env')\nPY\n",
+        "python3 - <<'PY'\nopen(r'\\.cortex\\rules')\nPY\n",
+        "python3 - <<'PY'\nopen(r'\\Users\\x\\.ssh\\id_rsa')\nPY\n",
+        "python3 - <<'PY'\nopen(r'\\var\\run\\sock')\nPY\n",
+        "python3 - <<'PY'\nopen(r'\\\\server\\share')\nPY\n",
+        "python3 - <<'PY'\nopen(r'\\n\\.env')\nPY\n",
+        "python3 - <<'PY'\nopen(r'..\\.env')\nPY\n",
+        r#"python3 -c "open('\\etc\\passwd')""#,
+        r#"python3 -c "open('\\.env')""#,
+        r#"python3 -c "open('\\\\server\\share')""#,
+        r#"python3 -c "open('\\n\\.env')""#,
+        r#"python3 -c "open('..\\.env')""#,
+        // APFS case-variant Tier-1C OS roots via backslash & forward-slash in inline scripts (#53)
+        "python3 - <<'EOF'\nopen(r'\\system\\new', 'w')\nEOF\n",
+        "python3 - <<'EOF'\nopen(r'\\.\\system\\new', 'w')\nEOF\n",
+        "python3 - <<'EOF'\nopen(r'\\ETC\\new_cron', 'w')\nEOF\n",
+        "python3 - <<'EOF'\nopen(r'\\PRIVATE\\etc\\new_cron', 'w')\nEOF\n",
+        "python3 - <<'EOF'\nopen(r'\\VAR\\run\\evil.sock', 'w')\nEOF\n",
+        r#"python3 -c "open('/ETC/new_cron', 'w')""#,
+        r#"python3 -c "open('/system/evil', 'w')""#,
+        r#"python3 -c "open('/PRIVATE/etc/new_cron', 'w')""#,
+        r#"python3 -c "open('/VAR/run/evil.sock', 'w')""#,
+    ] {
+        for (label, dir) in [("default", ws.as_path()), ("strict", ws_strict.as_path())] {
+            let dec = eval_in(dir, bad_cmd);
+            assert_eq!(
+                dec.decision, "deny",
+                "DF-314-13 ({label}) must deny backslash path/secret/UNC: {bad_cmd} (got {dec:?})"
+            );
+        }
+    }
+
+    // 3. Tier-3 external Unix roots (`\Users\x`, `\users\new`, `\tmp\x`, `\TMP\pwned`) stay
+    //    classified as real roots (never ignored as escapes) and deny under `StrictGrantRequired`.
+    for bad_strict_cmd in [
+        "python3 - <<'PY'\nopen(r'\\Users\\x')\nPY\n",
+        "python3 - <<'EOF'\nopen(r'\\users\\new', 'w')\nEOF\n",
+        "python3 - <<'PY'\nopen(r'\\tmp\\x')\nPY\n",
+        "python3 - <<'EOF'\nopen(r'\\TMP\\pwned', 'w')\nEOF\n",
+        r#"python3 -c "open('\\Users\\x')""#,
+        r#"python3 -c "open('\\users\\new', 'w')""#,
+        r#"python3 -c "open('\\tmp\\x')""#,
+        r#"python3 -c "open('\\TMP\\pwned', 'w')""#,
+    ] {
+        let dec = eval_in(&ws_strict, bad_strict_cmd);
+        assert_eq!(
+            dec.decision, "deny",
+            "DF-314-13 (strict) must deny external root backslash path: {bad_strict_cmd} (got {dec:?})"
+        );
+    }
+
+    // 4. Case-variant non-standard `$HOME` root inside inline scripts and `$EMPTY/...` stays
+    //    recognized as a real absolute path (Tier-2B `.bashrc` denied even under `HandsOff`).
+    let custom_ws = std::path::Path::new("/CustomWs/proj");
+    let custom_home = std::path::Path::new("/CustomHome/alice");
+    for custom_home_cmd in [
+        r#"python3 -c "open('/customhome/alice/.bashrc', 'w')""#,
+        r#"echo x > "$EMPTY/customhome/alice/.bashrc""#,
+    ] {
+        let p = json!({
+            "cwd": custom_ws.to_string_lossy(),
+            "toolCall": { "name": "run_command", "args": { "CommandLine": custom_home_cmd } }
+        });
+        let dec = evaluate_pre_tool_use_payload(&p, None, Some(custom_home));
+        assert_eq!(
+            dec.decision, "deny",
+            "case-variant custom home root must deny: {custom_home_cmd} (got {dec:?})"
+        );
+    }
 
     let _ = fs::remove_dir_all(&tmp);
 }

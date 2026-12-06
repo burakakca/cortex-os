@@ -10,16 +10,17 @@ use super::cmd_classifier::{
     is_shell_interpreter, summarize_commands,
 };
 use super::cmd_flag_rules::parse_env_chdir_arg;
+use super::cortex_cli_policy::{CortexRoScanMode, check_cortex_ro_confined_arg, classify_cortex_cmd_for_scan};
 use super::deobfuscate::{collapse_script_string_concats, expand_ifs_splits, is_exec_env_var};
 use super::governance_bypass::outer_cmd_subst_span;
 use super::home_env::{
     HomeEnvMatch, detect_script_home_env_access, has_inner_shell_delims, is_http_url,
-    is_real_abs_in_script, is_safe_dev_env_assign, looks_like_shell_path, match_home_env,
+    is_ignorable_script_root_or_escape, is_safe_dev_env_assign, looks_like_shell_path, match_home_env,
     match_home_env_classified, strip_file_uri,
 };
 use super::payload_and_patch::contains_inline_suppression_comment;
 use super::shell_cwd::{
-    PendingCwdOp, ShellCwdState, SingleHit, check_single, check_word_hits, ends_with_git_dir,
+    PendingCwdOp, ShellCwdState, SingleHit, check_single, check_word_hits,
     is_ancestor_destructive_cmd, is_rfc3986_uri_prefix, push_unique_hit,
     script_contains_destructive_dir_op,
 };
@@ -123,7 +124,7 @@ fn check_inline_script_single(
         return None;
     }
     let norm = strip_file_uri(trimmed);
-    if norm.starts_with('/') && !is_real_abs_in_script(norm, ctx) {
+    if is_ignorable_script_root_or_escape(norm, ctx) {
         return None;
     }
     check_single(norm, false, ScanIntent::WriteOrExec, false, ancestor_guard, cwd, ctx)
@@ -271,7 +272,7 @@ fn scan_inline_script_paths(
                 continue;
             }
             let norm = strip_file_uri(&sub);
-            if norm.starts_with('/') && !is_real_abs_in_script(norm, ctx) { continue; }
+            if is_ignorable_script_root_or_escape(norm, ctx) { continue; }
             if cwd.cwd_home
                 && !norm.starts_with(['-', '/'])
                 && !is_bare_backslash_escape(norm)
@@ -480,6 +481,7 @@ fn scan_inner(
     let has_config_env = parsed.words.iter().any(|w| w.assembled == "--config-env" || w.assembled.starts_with("--config-env="));
     let mut cursor = CommandCursor::new();
     let mut active_validator_script_idx: Option<usize> = None;
+    let mut active_ro_cortex: Option<CortexRoScanMode> = None;
     let mut subshell_edges: Vec<(usize, usize)> = parsed
         .group_edges
         .iter()
@@ -625,6 +627,9 @@ fn scan_inner(
             } else {
                 None
             };
+            active_ro_cortex = (!shadowed.iter().any(|s| s == "cortex"))
+                .then(|| classify_cortex_cmd_for_scan(parsed, &metas[word.cmd_idx], word.cmd_idx))
+                .flatten();
         }
         let word_link_op = link_op_tainted || metas.get(word.cmd_idx).is_some_and(|m| m.is_link_op);
         for nested in &word.nested_cmds {
@@ -799,8 +804,10 @@ fn scan_inner(
                     out.suppression_hit = true;
                 }
                 if let Some(p) = match_home_env(code, false) { out.set_home(p); }
-                for hit in scan_inline_script_paths(code, raw, eff_cwd, word_link_op, ctx) {
-                    out.push_hit(hit);
+                if !(is_sed && meta.sed_ro_safe) {
+                    for hit in scan_inline_script_paths(code, raw, eff_cwd, word_link_op, ctx) {
+                        out.push_hit(hit);
+                    }
                 }
                 if is_sed {
                     for sed_cmd in extract_sed_exec_commands(code) {
@@ -828,8 +835,9 @@ fn scan_inner(
                     && !meta.pipe_has_interpreter
                     && !cursor.is_active_shadowed(shadowed, *eval_tainted)
                     && !word.had_cmd_subst;
-                let ro = (cursor.is_read_only_safe(meta, shadowed, *eval_tainted) || is_safe_dir_nav)
-                    && !(cursor.is_recursive_grep() && ends_with_git_dir(&word.assembled));
+                let ro_cortex = active_ro_cortex.as_ref().is_some_and(|m| m.is_ro_operand(word_idx, eff_cwd, *eval_tainted));
+                let ro = (cursor.is_read_only_safe(meta, shadowed, *eval_tainted) || is_safe_dir_nav || ro_cortex)
+                    && !cursor.denies_git_dir_inspection(&word.assembled);
                 let ancestor_guard = !ro && is_ancestor_destructive_cmd(cursor.active_cmd(), meta);
                 let is_safe_validator_arg = if let Some(script_idx) = active_validator_script_idx {
                     word_idx == script_idx
@@ -875,10 +883,15 @@ fn scan_inner(
                 if let Some(ifs) = expand_ifs_splits(&word.assembled) {
                     recurse_child(&ifs, ctx, depth, false, eff_cwd, shadowed, *eval_tainted, word_link_op, vars, out);
                 }
+                let mut had_word_hit = false;
                 if !skip_skill_arg {
                     for hit in check_word_hits(word, ro, ancestor_guard, eff_cwd, word_link_op, *eval_tainted, vars, ctx) {
+                        had_word_hit = true;
                         out.push_hit(hit);
                     }
+                }
+                if !had_word_hit && let Some(hit) = active_ro_cortex.as_ref().and_then(|m| check_cortex_ro_confined_arg(m, word_idx, word, eff_cwd, ctx)) {
+                    out.push_hit(hit);
                 }
                 if matches!(cursor.active_cmd(), Some("export" | "local" | "declare" | "typeset" | "readonly")) {
                     record_var_assign(&word.assembled, vars);

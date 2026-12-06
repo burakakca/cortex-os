@@ -1,13 +1,24 @@
-//! 4-Tier Deny-Overrides-Allow path/action classifier (`ADR-0002`, `ADR-0010` SSOT).
+//! 4-Tier × Operation (`Read` vs. `Write`) Deny-Overrides-Allow path classifier
+//! (`ADR-0002`, `ADR-0010`, `ADR-0020` SSOT).
 
 #![forbid(unsafe_code)]
 
-use super::types::GrantTier;
+use super::tiers_host::{
+    HomeTier1BDecision, classify_gemini_subpath_tier1b, classify_home_rel_tier1b,
+    is_external_non_gemini_tier1_write,
+};
+pub use super::tiers_host::{
+    TIER1B_HOST_SERVICE_FILENAMES, TIER1B_SECRET_FILENAMES, TIER2B_ANY_DEPTH_FILENAMES,
+    TIER2B_HOME_SECRET_DIRS, classify_home_rel_segments_for_op, classify_tier3_external_host,
+    contains_git_cortex_segments, is_tier1b_any_depth, is_tier1b_host_service_filename,
+    is_tier1b_secret_filename, is_tier1c_macos_sdk_ro_allowlisted, is_tier1c_os_root,
+    is_tier2b_any_depth, is_tier2b_home_rel_segments, is_tier2b_secret_filename,
+};
+use super::types::{GrantTier, OperationKind};
 use super::{
     contains_confusable_path_homoglyph, contains_forbidden_terminal_chars,
     normalize_unicode_nfc_path, normalize_unicode_nfc_segment,
 };
-use crate::orchestrate_core::is_env_template_filename;
 use crate::path_policy_glob::RepoPathPolicy;
 use std::borrow::Cow;
 use std::io;
@@ -80,27 +91,6 @@ pub const TIER1_EXACT_WS_PATHS: &[&[&str]] = &[
 /// Repository-root parent directories guarded against destructive/rename operations when they
 /// host protected CORTEX or workflow paths (`ADR-0010` Protected-Ancestor Guard).
 pub const PROTECTED_ANCESTOR_ROOT_DIRS: &[&str] = &[".github", "profiles", "scripts"];
-
-/// OS trust-root top-level directories unconditionally Tier-1 Non-Grantable.
-const TIER1_OS_ROOT_DIRS: &[&str] = &["etc", "system", "library", "proc", "sys", "root"];
-
-/// Filenames unconditionally Tier-2B Sensitive Break-Glass at ANY depth (after Tier-1/Tier-0 checks).
-pub const TIER2B_ANY_DEPTH_FILENAMES: &[&str] =
-    &[".netrc", ".npmrc", ".pypirc", ".git-credentials"];
-
-/// `$HOME` top-level secret directories classified as Tier-2B Sensitive Break-Glass.
-pub const TIER2B_HOME_SECRET_DIRS: &[&str] = &[".ssh", ".aws", ".gnupg", ".kube", ".docker"];
-
-/// `$HOME` top-level shell/git persistence files classified as Tier-2B Sensitive Break-Glass.
-const TIER2B_HOME_PERSISTENCE_FILES: &[&str] = &[
-    ".zshrc",
-    ".bashrc",
-    ".zprofile",
-    ".zshenv",
-    ".bash_profile",
-    ".profile",
-    ".gitconfig",
-];
 
 #[inline]
 pub fn eq_path_ci(a: &str, b: &str) -> bool {
@@ -204,139 +194,6 @@ fn is_tier1_segments(segs: &[&str], is_ws_relative: bool) -> bool {
     is_ws_relative && is_tier1_exact_ws_path(segs)
 }
 
-fn is_tier1_home_rel_segments(segs: &[&str]) -> bool {
-    let Some(first) = segs.first() else {
-        return true;
-    };
-    if first.eq_ignore_ascii_case(".cortex")
-        || first.eq_ignore_ascii_case(".gemini")
-        || first.eq_ignore_ascii_case(".pi")
-    {
-        return true;
-    }
-    if first.eq_ignore_ascii_case(".config")
-        && segs
-            .get(1)
-            .is_some_and(|s| s.eq_ignore_ascii_case("opencode"))
-    {
-        return true;
-    }
-    if let Some(leaf) = segs.last()
-        && TIER1_FILENAMES
-            .iter()
-            .any(|f| leaf.eq_ignore_ascii_case(f))
-    {
-        return true;
-    }
-    false
-}
-
-/// Return `true` iff `leaf` names a Tier-2B sensitive secret, private key/keystore, or exact
-/// non-code credential config filename at any depth (`ADR-0010` + `ADR-0014` §2 SSOT).
-///
-/// Deliberately excludes ordinary source-code filenames (e.g., `credentials_store.rs`,
-/// `key_manager.ts`), `.env` templates (`.env.example`, etc.), and public keys (`*.pub`).
-pub fn is_tier2b_secret_filename(leaf: &str) -> bool {
-    let low = leaf.trim().to_ascii_lowercase();
-    if low.is_empty() {
-        return false;
-    }
-    if low == ".env" || (low.starts_with(".env.") && !is_env_template_filename(&low)) {
-        return true;
-    }
-    if TIER2B_ANY_DEPTH_FILENAMES
-        .iter()
-        .any(|f| low == *f)
-    {
-        return true;
-    }
-    if low.ends_with(".pem")
-        || low.ends_with(".key")
-        || low.ends_with(".p12")
-        || low.ends_with(".pfx")
-    {
-        return true;
-    }
-    for stem in ["id_rsa", "id_ed25519", "id_ecdsa", "id_dsa"] {
-        if low == stem
-            || (low.starts_with(stem)
-                && low.as_bytes().get(stem.len()) == Some(&b'.')
-                && !low.ends_with(".pub"))
-        {
-            return true;
-        }
-    }
-    matches!(
-        low.as_str(),
-        "credentials"
-            | "credentials.json"
-            | "credentials.toml"
-            | "credentials.yaml"
-            | "credentials.yml"
-    ) || low.starts_with(".credentials")
-}
-
-fn is_tier2b_any_depth(segs: &[&str]) -> bool {
-    if segs.iter().any(|s| {
-        TIER2B_HOME_SECRET_DIRS
-            .iter()
-            .any(|d| s.eq_ignore_ascii_case(d))
-    }) {
-        return true;
-    }
-    segs.last().is_some_and(|leaf| is_tier2b_secret_filename(leaf))
-}
-
-fn is_tier2b_home_rel_segments(segs: &[&str]) -> bool {
-    let Some(first) = segs.first() else {
-        return false;
-    };
-    if TIER2B_HOME_SECRET_DIRS
-        .iter()
-        .any(|d| first.eq_ignore_ascii_case(d))
-    {
-        return true;
-    }
-    if segs.len() == 1
-        && TIER2B_HOME_PERSISTENCE_FILES
-            .iter()
-            .any(|f| first.eq_ignore_ascii_case(f))
-    {
-        return true;
-    }
-    if first.eq_ignore_ascii_case("library")
-        && segs.get(1).is_some_and(|s| {
-            s.eq_ignore_ascii_case("keychains") || s.eq_ignore_ascii_case("launchagents")
-        })
-    {
-        return true;
-    }
-    if first.eq_ignore_ascii_case(".config") {
-        if segs.get(1).is_some_and(|s| {
-            s.eq_ignore_ascii_case("gh")
-                || s.eq_ignore_ascii_case("gcloud")
-                || s.eq_ignore_ascii_case("fish")
-                || s.eq_ignore_ascii_case("git")
-        }) {
-            return true;
-        }
-        if segs.get(1).is_some_and(|s| s.eq_ignore_ascii_case("systemd"))
-            && segs.get(2).is_some_and(|s| s.eq_ignore_ascii_case("user"))
-        {
-            return true;
-        }
-    }
-    if first.eq_ignore_ascii_case(".cargo")
-        && let Some(second) = segs.get(1)
-    {
-        let low = second.to_ascii_lowercase();
-        if low == "config.toml" || low.starts_with("credentials") {
-            return true;
-        }
-    }
-    is_tier2b_any_depth(segs)
-}
-
 fn is_tier0_managed(ws_rel: &str, managed_entries: &[String]) -> bool {
     if ws_rel.is_empty() || managed_entries.is_empty() {
         return false;
@@ -354,11 +211,19 @@ fn is_tier2a_ws_segments(segs: &[&str]) -> bool {
         && segs[1].eq_ignore_ascii_case("workflows")
 }
 
-/// Policy-aware SSOT classifier for workspace-relative path segments (`ADR-0010`, `ADR-0011`).
+/// Operation- and policy-aware SSOT classifier for workspace-relative path segments
+/// (`ADR-0010`, `ADR-0011`, `ADR-0020`).
 ///
-/// Enforces exact 6-layer precedence:
-/// `Tier 1 (built-in) > Tier 2B (built-in) > Custom Tier 1 > Custom Tier 2A > Default Tier 2A (excl. relaxed) > NormalWorkspace`.
-pub fn classify_ws_rel_segments_with_policy(segs: &[&str], policy: &RepoPathPolicy) -> GrantTier {
+/// - For `OperationKind::Read`: Tier-1B secrets (`.git/cortex/**`, `TIER1B_SECRET_FILENAMES`)
+///   return `Tier1CortexInvariant`; Tier-2B secrets return `Tier2SensitiveBreakGlass`; Tier-1A
+///   workspace governance files, Tier-2A repo controls, and normal files return `NormalWorkspace`.
+/// - For `OperationKind::Write`: enforces exact 6-layer precedence:
+///   `Tier 1 (built-in) > Tier 2B (built-in) > Custom Tier 1 > Custom Tier 2A > Default Tier 2A (excl. relaxed) > NormalWorkspace`.
+pub fn classify_ws_rel_segments_for_op(
+    segs: &[&str],
+    policy: &RepoPathPolicy,
+    op: OperationKind,
+) -> GrantTier {
     if segs.iter().any(|s| seg_has_forbidden_or_homoglyph(s)) || segs.contains(&"..") {
         return GrantTier::Tier1CortexInvariant;
     }
@@ -371,6 +236,16 @@ pub fn classify_ws_rel_segments_with_policy(segs: &[&str], policy: &RepoPathPoli
         return GrantTier::NormalWorkspace;
     }
     let classify_clean = |parts: &[&str]| -> GrantTier {
+        if is_tier1b_any_depth(parts) {
+            return GrantTier::Tier1CortexInvariant;
+        }
+        if op == OperationKind::Read {
+            return if is_tier2b_any_depth(parts) {
+                GrantTier::Tier2SensitiveBreakGlass
+            } else {
+                GrantTier::NormalWorkspace
+            };
+        }
         if is_tier1_segments(parts, true) {
             GrantTier::Tier1CortexInvariant
         } else if is_tier2b_any_depth(parts) {
@@ -391,6 +266,12 @@ pub fn classify_ws_rel_segments_with_policy(segs: &[&str], policy: &RepoPathPoli
     let norm: Vec<Cow<'_, str>> = clean.iter().map(|s| nfc_seg_cow(s)).collect();
     let refs: Vec<&str> = norm.iter().map(Cow::as_ref).collect();
     classify_clean(&refs)
+}
+
+/// Policy-aware SSOT classifier for workspace-relative path segments (`ADR-0010`, `ADR-0011`),
+/// defaulting to [`OperationKind::Write`].
+pub fn classify_ws_rel_segments_with_policy(segs: &[&str], policy: &RepoPathPolicy) -> GrantTier {
+    classify_ws_rel_segments_for_op(segs, policy, OperationKind::Write)
 }
 
 /// Pure SSOT classifier for workspace-relative path segments (`ADR-0010`).
@@ -477,15 +358,21 @@ pub fn is_protected_ancestor_ws_segments_with_policy(
         || policy.is_strict_proper_ancestor_of_custom(segs)
 }
 
-/// Policy-aware 4-tier classifier over a canonicalized absolute path
-/// (`Tier 1 > Tier 0 > Tier 2B > Custom Tier 1 > Custom Tier 2A > Default Tier 2A (excl. relaxed) > NormalWorkspace`).
-pub fn classify_canonical_path_with_policy(
+/// Operation- and policy-aware 4-tier classifier over a canonicalized absolute path (`ADR-0020`).
+///
+/// Evaluates Tier 1B (keys/auth/`$CORTEX_HOME`/`.git/cortex`/narrowed `~/.gemini`), Tier 1C (OS trust
+/// roots + closed macOS SDK read-only allowlist), Tier 1A (workspace kernel: Read-Allow, Write-Deny),
+/// Tier 0 (managed templates: Read-Allow, Write-Deny), Tier 2B (user secrets & host persistence:
+/// Read+Write break-glass), Tier 2A (repo workflows & custom paths: Read-Allow, Write-Grantable),
+/// and Tier 3 (external non-secret host paths governed by `policy.external_host_policy()`).
+pub fn classify_canonical_path_for_op(
     canonical_abs: &str,
     workspace_canon: &str,
     home_roots: &[String],
     cortex_home_roots: &[String],
     managed_entries: &[String],
     policy: &RepoPathPolicy,
+    op: OperationKind,
 ) -> GrantTier {
     if canonical_abs.is_empty()
         || !canonical_abs.starts_with('/')
@@ -501,93 +388,141 @@ pub fn classify_canonical_path_with_policy(
         return GrantTier::Tier1CortexInvariant;
     }
 
-    // 1. Tier 1: $CORTEX_HOME/** unconditionally non-grantable.
+    // 1. Tier 1B: `$CORTEX_HOME/**` unconditionally Read+Write non-grantable.
     for ch in cortex_home_roots {
         if eq_path_ci(&nfc_abs, ch) || strip_path_prefix_ci(&nfc_abs, ch).is_some() {
             return GrantTier::Tier1CortexInvariant;
         }
     }
 
-    // 2. Tier 1: OS root directories (/etc, /System, /Library, /proc, /sys, /root)
-    //    and macOS /private/etc.
-    if TIER1_OS_ROOT_DIRS
-        .iter()
-        .any(|d| abs_segs[0].eq_ignore_ascii_case(d))
-        || (abs_segs.len() >= 2
-            && abs_segs[0].eq_ignore_ascii_case("private")
-            && abs_segs[1].eq_ignore_ascii_case("etc"))
+    // 2. Tier 1C: OS trust & system secret roots with closed macOS read-only SDK allowlist ONLY.
+    if is_tier1c_os_root(&abs_segs) {
+        if op == OperationKind::Read && is_tier1c_macos_sdk_ro_allowlisted(&abs_segs) {
+            if is_tier1b_any_depth(&abs_segs) {
+                return GrantTier::Tier1CortexInvariant;
+            }
+            if is_tier2b_any_depth(&abs_segs) {
+                return GrantTier::Tier2SensitiveBreakGlass;
+            }
+            return GrantTier::NormalWorkspace;
+        }
+        return GrantTier::Tier1CortexInvariant;
+    }
+
+    // 3. Inside workspace vs. workspace root vs. external host.
+    if let Some(ws_rel) = strip_path_prefix_ci(&nfc_abs, workspace_canon) {
+        let ws_rel_segs: Vec<&str> = ws_rel.split('/').filter(|s| !s.is_empty()).collect();
+        if is_tier1b_any_depth(&ws_rel_segs) {
+            return GrantTier::Tier1CortexInvariant;
+        }
+        if op == OperationKind::Read {
+            return if is_tier2b_any_depth(&ws_rel_segs) {
+                GrantTier::Tier2SensitiveBreakGlass
+            } else {
+                GrantTier::NormalWorkspace
+            };
+        }
+        if is_tier1_segments(&ws_rel_segs, true) {
+            return GrantTier::Tier1CortexInvariant;
+        }
+        if is_tier0_managed(&ws_rel, managed_entries) {
+            return GrantTier::Tier0ManagedTemplate;
+        }
+        if is_tier2b_any_depth(&ws_rel_segs) {
+            return GrantTier::Tier2SensitiveBreakGlass;
+        }
+        if policy.matches_custom_tier1(&ws_rel_segs) {
+            return GrantTier::Tier1CortexInvariant;
+        }
+        if policy.matches_custom_tier2a(&ws_rel_segs)
+            || (is_tier2a_ws_segments(&ws_rel_segs)
+                && !policy.is_relaxed_default_workflow(&ws_rel_segs))
+        {
+            return GrantTier::Tier2Grantable;
+        }
+        return GrantTier::NormalWorkspace;
+    }
+
+    if eq_path_ci(&nfc_abs, workspace_canon) {
+        return match op {
+            OperationKind::Read => GrantTier::NormalWorkspace,
+            OperationKind::Write => GrantTier::Tier1CortexInvariant,
+        };
+    }
+
+    // 4. External host Tier 1B: cryptographic keys, `.git/cortex/**`, host CORTEX service units.
+    if is_tier1b_any_depth(&abs_segs)
+        || abs_segs
+            .last()
+            .is_some_and(|leaf| is_tier1b_host_service_filename(leaf))
     {
         return GrantTier::Tier1CortexInvariant;
     }
 
-    // 3. Tier 1: Any-depth CORTEX trust roots / harness configs / `.git/**` / key filenames.
-    let ws_rel_opt = strip_path_prefix_ci(&nfc_abs, workspace_canon);
-    let ws_rel_segs: Vec<&str> = ws_rel_opt
-        .as_deref()
-        .map(|r| r.split('/').filter(|s| !s.is_empty()).collect())
-        .unwrap_or_default();
-
-    if is_tier1_segments(&abs_segs, false)
-        || (ws_rel_opt.is_some() && is_tier1_segments(&ws_rel_segs, true))
-    {
-        return GrantTier::Tier1CortexInvariant;
-    }
-
-    // 4. Tier 1 under `$HOME` (`~/.cortex`, `~/.gemini`, `~/.pi`, `~/.config/opencode`, service units).
+    // 5. External host `$HOME` Tier-1B & Tier-2B rules (incl. narrowed `~/.gemini` separation).
     for hr in home_roots {
         if eq_path_ci(&nfc_abs, hr) {
             return GrantTier::Tier1CortexInvariant;
         }
         if let Some(rest) = strip_path_prefix_ci(&nfc_abs, hr) {
             let h_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
-            if is_tier1_home_rel_segments(&h_segs) {
-                return GrantTier::Tier1CortexInvariant;
+            match classify_home_rel_tier1b(&h_segs, op) {
+                HomeTier1BDecision::Tier1BDeny => return GrantTier::Tier1CortexInvariant,
+                HomeTier1BDecision::AllowRoSkillCarveOut => return GrantTier::NormalWorkspace,
+                HomeTier1BDecision::NotTier1B => {}
             }
-        }
-    }
-
-    // 5. Tier 0: Dynamic `.cortex/managed.lock.json` entries (inside workspace).
-    if let Some(ws_rel) = ws_rel_opt.as_deref()
-        && is_tier0_managed(ws_rel, managed_entries)
-    {
-        return GrantTier::Tier0ManagedTemplate;
-    }
-
-    // 6. Tier 2B: Non-CORTEX user secrets & host persistence.
-    if is_tier2b_any_depth(&abs_segs) {
-        return GrantTier::Tier2SensitiveBreakGlass;
-    }
-    for hr in home_roots {
-        if let Some(rest) = strip_path_prefix_ci(&nfc_abs, hr) {
-            let h_segs: Vec<&str> = rest.split('/').filter(|s| !s.is_empty()).collect();
             if is_tier2b_home_rel_segments(&h_segs) {
                 return GrantTier::Tier2SensitiveBreakGlass;
             }
         }
     }
 
-    // 7. Workspace vs External classification (Layers 4, 5, 6 inside workspace):
-    if ws_rel_opt.is_some() {
-        if policy.matches_custom_tier1(&ws_rel_segs) {
-            GrantTier::Tier1CortexInvariant
-        } else if policy.matches_custom_tier2a(&ws_rel_segs)
-            || (is_tier2a_ws_segments(&ws_rel_segs)
-                && !policy.is_relaxed_default_workflow(&ws_rel_segs))
-        {
-            GrantTier::Tier2Grantable
-        } else {
-            GrantTier::NormalWorkspace
+    // Fallback narrowed `.gemini` protection even when `home_roots` is empty.
+    if let Some(idx) = abs_segs.iter().position(|s| s.eq_ignore_ascii_case(".gemini")) {
+        match classify_gemini_subpath_tier1b(&abs_segs[idx..], op) {
+            HomeTier1BDecision::Tier1BDeny => return GrantTier::Tier1CortexInvariant,
+            HomeTier1BDecision::AllowRoSkillCarveOut => return GrantTier::NormalWorkspace,
+            HomeTier1BDecision::NotTier1B => {}
         }
-    } else if eq_path_ci(&nfc_abs, workspace_canon) {
-        // Workspace root itself is never a grantable target.
-        GrantTier::Tier1CortexInvariant
-    } else {
-        // External non-secret host path.
-        GrantTier::Tier2Grantable
     }
+
+    // 6. Any-depth Tier 2B user secrets & keys.
+    if is_tier2b_any_depth(&abs_segs) {
+        return GrantTier::Tier2SensitiveBreakGlass;
+    }
+
+    // 7. External non-`.gemini` Tier-1 governance writes (cross-repo self-preservation).
+    if op == OperationKind::Write && is_external_non_gemini_tier1_write(&abs_segs) {
+        return GrantTier::Tier1CortexInvariant;
+    }
+
+    // 8. Tier 3: External non-secret host path governed by `external_host_policy`.
+    classify_tier3_external_host(policy, op)
 }
 
-/// Pure 4-tier classifier over a canonicalized absolute path (`Tier 1 > Tier 0 > Tier 2B > Tier 2A > NormalWorkspace`).
+/// Policy-aware 4-tier classifier over a canonicalized absolute path, defaulting to
+/// [`OperationKind::Write`] for backward compatibility with write-oriented callers.
+pub fn classify_canonical_path_with_policy(
+    canonical_abs: &str,
+    workspace_canon: &str,
+    home_roots: &[String],
+    cortex_home_roots: &[String],
+    managed_entries: &[String],
+    policy: &RepoPathPolicy,
+) -> GrantTier {
+    classify_canonical_path_for_op(
+        canonical_abs,
+        workspace_canon,
+        home_roots,
+        cortex_home_roots,
+        managed_entries,
+        policy,
+        OperationKind::Write,
+    )
+}
+
+/// Pure 4-tier classifier over a canonicalized absolute path (`OperationKind::Write`,
+/// unlocked `RepoPathPolicy::empty()` defaults).
 ///
 /// Callers with raw paths MUST ALSO pass raw segments/paths through this classifier or combine
 /// `raw_tier.max_precedence(canon_tier)` so neither lexical nor canonicalized forms can bypass a higher tier.
@@ -608,11 +543,13 @@ pub fn classify_canonical_path(
     )
 }
 
-/// Policy-aware lexical classifier over raw workspace-relative segments (before symlink resolution).
-pub fn classify_raw_rel_segments_with_policy(
+/// Operation- and policy-aware lexical classifier over raw workspace-relative segments
+/// (before symlink resolution).
+pub fn classify_raw_rel_segments_for_op(
     raw_rel: &str,
     managed_entries: &[String],
     policy: &RepoPathPolicy,
+    op: OperationKind,
 ) -> GrantTier {
     if contains_forbidden_terminal_chars(raw_rel)
         || contains_confusable_path_homoglyph(raw_rel)
@@ -626,6 +563,16 @@ pub fn classify_raw_rel_segments_with_policy(
         .collect();
     if segs.is_empty() {
         return GrantTier::NormalWorkspace;
+    }
+    if segs.contains(&"..") || is_tier1b_any_depth(&segs) {
+        return GrantTier::Tier1CortexInvariant;
+    }
+    if op == OperationKind::Read {
+        return if is_tier2b_any_depth(&segs) {
+            GrantTier::Tier2SensitiveBreakGlass
+        } else {
+            GrantTier::NormalWorkspace
+        };
     }
     if is_tier1_segments(&segs, true) {
         return GrantTier::Tier1CortexInvariant;
@@ -647,6 +594,16 @@ pub fn classify_raw_rel_segments_with_policy(
         return GrantTier::Tier2Grantable;
     }
     GrantTier::NormalWorkspace
+}
+
+/// Policy-aware lexical classifier over raw workspace-relative segments (before symlink resolution),
+/// defaulting to [`OperationKind::Write`].
+pub fn classify_raw_rel_segments_with_policy(
+    raw_rel: &str,
+    managed_entries: &[String],
+    policy: &RepoPathPolicy,
+) -> GrantTier {
+    classify_raw_rel_segments_for_op(raw_rel, managed_entries, policy, OperationKind::Write)
 }
 
 /// Classify raw workspace-relative segments (before symlink resolution) so lexical Tier-1/Tier-0/Tier-2B

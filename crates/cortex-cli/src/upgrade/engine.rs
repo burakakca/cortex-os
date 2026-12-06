@@ -415,11 +415,14 @@ mod tests {
         hierarchy: &[String],
         constitution_bytes: &[u8],
     ) -> String {
+        let mut legacy_controls = controls.clone();
+        legacy_controls.external_host_policy = None;
+        legacy_controls.git_local_write_policy = None;
         let constitution_blake3 = Some(blake3::hash(constitution_bytes).to_hex().to_string());
         let rules_blake3: BTreeMap<String, String> = BTreeMap::new();
         let canonical = serde_json::to_vec(&TestLegacyV1Payload {
             schema_version: "1.0",
-            effective_controls: controls,
+            effective_controls: &legacy_controls,
             hierarchy,
             constitution_blake3: &constitution_blake3,
             rules_blake3: &rules_blake3,
@@ -428,7 +431,7 @@ mod tests {
         let lock_blake3 = blake3::hash(&canonical).to_hex().to_string();
         let lock_json = serde_json::json!({
             "schema_version": "1.0",
-            "effective_controls": controls,
+            "effective_controls": &legacy_controls,
             "hierarchy": hierarchy,
             "constitution_blake3": constitution_blake3,
             "rules_blake3": rules_blake3,
@@ -517,7 +520,7 @@ mod tests {
         assert_eq!(lock_entry.classification, UpgradeClass::AdditiveSchemaMigration);
         assert_eq!(
             lock_entry.detail,
-            "legacy policy.lock.json schema_version 1.0 -> 1.2 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)"
+            "legacy policy.lock.json schema_version 1.0 -> 1.3 upgrade (adds maintainers_blake3 + packs_blake3; effective_controls preserved verbatim)"
         );
         assert_eq!(lock_entry.mode, None);
 
@@ -540,9 +543,9 @@ mod tests {
         assert!(report.git_commit_guidance.contains(cortex_core::POLICY_LOCK_FILENAME));
 
         let verified = verify_policy_lock_nofollow(&ws)
-            .expect("verify upgraded v1.2 policy.lock.json")
+            .expect("verify upgraded v1.3 policy.lock.json")
             .expect("lock present");
-        assert_eq!(verified.schema_version, "1.2");
+        assert_eq!(verified.schema_version, "1.3");
         assert_eq!(verified.effective_controls, controls);
         assert_eq!(verified.hierarchy, hierarchy);
         assert!(verified.maintainers_blake3.is_some());
@@ -740,9 +743,9 @@ axioms: []
 
         // 3. `verify_policy_lock_nofollow` and `DOC-13` BOTH PASS with preserved controls, parent floor & new digest!
         let resealed = verify_policy_lock_nofollow(&ws)
-            .expect("verify resealed v1.2 policy.lock.json")
+            .expect("verify resealed v1.3 policy.lock.json")
             .expect("lock present");
-        assert_eq!(resealed.schema_version, "1.2");
+        assert_eq!(resealed.schema_version, "1.3");
         assert_eq!(resealed.effective_controls, controls);
         assert_eq!(resealed.hierarchy, hierarchy);
         assert_eq!(resealed.parent_controls_floor.as_ref(), Some(&parent_floor));

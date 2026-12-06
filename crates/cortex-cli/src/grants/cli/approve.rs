@@ -10,9 +10,8 @@ use super::{
 };
 use crate::commands::common::resolve_home_dir_opt;
 use crate::exit_codes::CanonicalExitCode;
-use crate::grants::consume::{
-    canonical_workspace_root_str, classify_target_for_workspace_with_policy, collect_home_roots,
-};
+use crate::grants::classify::classify_target_for_workspace_with_policy_for_op;
+use crate::grants::consume::{canonical_workspace_root_str, collect_home_roots};
 use crate::grants::store::{
     GrantStoreError, acquire_grants_lock, find_pending_request, load_or_create_grants_key,
     load_verified_workspace_grants, remove_pending_request_locked,
@@ -21,7 +20,7 @@ use crate::grants::store::{
 use cortex_core::db::grant_audit_action;
 use cortex_core::grants::{
     ActiveGrant, GRANT_STORE_SCHEMA_VERSION, GrantCapability, GrantDuration, GrantStatus,
-    GrantStoreSnapshot, GrantTarget, GrantTier, format_unix_to_rfc3339_utc,
+    GrantStoreSnapshot, GrantTarget, GrantTier, OperationKind, format_unix_to_rfc3339_utc,
     parse_git_local_actions, sanitize_grant_reason, validate_canonical_target_scope,
     validate_grant_invariants,
 };
@@ -334,12 +333,13 @@ pub(super) fn run_grant_approve(opts: ApproveGrantOptions<'_>) -> ExitCode {
                 return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
             }
         };
-        let classified = match classify_target_for_workspace_with_policy(
+        let classified = match classify_target_for_workspace_with_policy_for_op(
             canonical_path,
             &ctx.ws,
             home_opt.as_deref(),
             cortex_home_opt,
             &policy,
+            OperationKind::from_capability(pending.capability),
         ) {
             Ok(c) => c,
             Err(msg) => {
@@ -475,12 +475,13 @@ pub(super) fn run_grant_add(opts: AddGrantOptions<'_>) -> ExitCode {
                         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
                     }
                 };
-            let classified = match classify_target_for_workspace_with_policy(
+            let classified = match classify_target_for_workspace_with_policy_for_op(
                 raw_path,
                 &ctx.ws,
                 home_opt.as_deref(),
                 cortex_home_opt,
                 &policy,
+                OperationKind::from_capability(cap),
             ) {
                 Ok(c) => c,
                 Err(msg) => {

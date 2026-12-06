@@ -90,48 +90,65 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
         Some(HookAgyEvent::Stop) => {
             let started = Instant::now();
             let home_opt = resolve_home_dir_opt();
-            let (decision, violations, outcome_kind) = match read_stdin_json_checked() {
-                StdinJsonRead::OversizedOrMalformed(msg) => {
-                    let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-                    (
-                        decide_stop_action_with_details("NO_TOOL_CALL", false, violations, &details),
-                        violations,
-                        "stop_stdin_error",
-                    )
-                }
-                StdinJsonRead::Empty => (
-                    decide_stop_action_with_details("", false, 0, &[]),
-                    0,
-                    "stop_clean",
-                ),
-                StdinJsonRead::Ok(payload) => {
-                    let ws_opt = agy_workspace_from_payload(&payload);
-                    let session_id = extract_verified_hook_session_id(&payload);
-                    maybe_sync_transcript_turn(
-                        HarnessId::Antigravity,
-                        false,
-                        &payload,
-                        ws_opt.as_deref(),
-                        home_opt.as_deref(),
-                        args.socket,
-                        args.db,
-                    );
-                    let term = payload.get("terminationReason").and_then(Value::as_str).unwrap_or("");
-                    let cont = is_continuation_active(&payload);
-                    let (violations, details) = snapshot_tier1_if_active(
-                        cont || term != "NO_TOOL_CALL",
-                        ws_opt.as_deref(),
-                        home_opt.as_deref(),
-                        session_id.as_deref(),
-                    );
-                    let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
-                    (
-                        decide_stop_action_with_details(term, cont, violations, &details),
-                        violations,
-                        kind,
-                    )
-                }
-            };
+            let (decision, violations, outcome_kind, sync_telemetry) =
+                match read_stdin_json_checked() {
+                    StdinJsonRead::OversizedOrMalformed(msg) => {
+                        let (violations, details) =
+                            fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
+                        (
+                            decide_stop_action_with_details(
+                                "NO_TOOL_CALL",
+                                false,
+                                violations,
+                                &details,
+                            ),
+                            violations,
+                            "stop_stdin_error",
+                            None,
+                        )
+                    }
+                    StdinJsonRead::Empty => (
+                        decide_stop_action_with_details("", false, 0, &[]),
+                        0,
+                        "stop_clean",
+                        None,
+                    ),
+                    StdinJsonRead::Ok(payload) => {
+                        let ws_opt = agy_workspace_from_payload(&payload);
+                        let session_id = extract_verified_hook_session_id(&payload);
+                        let sync_telemetry = maybe_sync_transcript_turn(
+                            HarnessId::Antigravity,
+                            false,
+                            &payload,
+                            ws_opt.as_deref(),
+                            home_opt.as_deref(),
+                            args.socket,
+                            args.db,
+                        );
+                        let term = payload
+                            .get("terminationReason")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        let cont = is_continuation_active(&payload);
+                        let (violations, details) = snapshot_tier1_if_active(
+                            cont || term != "NO_TOOL_CALL",
+                            ws_opt.as_deref(),
+                            home_opt.as_deref(),
+                            session_id.as_deref(),
+                        );
+                        let kind = if violations > 0 {
+                            "stop_violation"
+                        } else {
+                            "stop_clean"
+                        };
+                        (
+                            decide_stop_action_with_details(term, cont, violations, &details),
+                            violations,
+                            kind,
+                            Some(sync_telemetry),
+                        )
+                    }
+                };
             let json_line = decision.to_json_line();
             crate::quality_metrics::record_stop_metric(
                 "antigravity",
@@ -139,6 +156,8 @@ pub fn run_hook_agy_cli(args: HookAgyArgs, heavy_gate: &SubcommandLazyResource<(
                 violations,
                 stop_output_requests_continue(&json_line),
                 outcome_kind,
+                sync_telemetry.map(|s| s.outcome),
+                sync_telemetry.and_then(|s| s.accepted_count),
             );
             println!("{json_line}");
             ExitCode::from(EXIT_OK)
@@ -177,48 +196,73 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
         Some(HookGeminiEvent::AfterAgent) => {
             let started = Instant::now();
             let home_opt = resolve_home_dir_opt();
-            let (decision, violations, outcome_kind) = match read_stdin_json_checked() {
-                StdinJsonRead::OversizedOrMalformed(msg) => {
-                    let (violations, details) = fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
-                    (
-                        decide_after_agent_action_with_details(false, false, violations, &details),
-                        violations,
-                        "stop_stdin_error",
-                    )
-                }
-                StdinJsonRead::Empty => (
-                    decide_after_agent_action_with_details(false, false, 0, &[]),
-                    0,
-                    "stop_clean",
-                ),
-                StdinJsonRead::Ok(payload) => {
-                    let ws_opt = effective_gemini_workspace(payload.get("cwd").and_then(Value::as_str)).map(Path::to_path_buf);
-                    let session_id = extract_verified_hook_session_id(&payload);
-                    let stop_active = payload.get("stop_hook_active").and_then(Value::as_bool).unwrap_or(false);
-                    let cont = is_continuation_active(&payload);
-                    maybe_sync_transcript_turn(
-                        HarnessId::GeminiLegacy,
-                        stop_active,
-                        &payload,
-                        ws_opt.as_deref(),
-                        home_opt.as_deref(),
-                        args.socket,
-                        args.db,
-                    );
-                    let (violations, details) = snapshot_tier1_if_active(
-                        stop_active || cont,
-                        ws_opt.as_deref(),
-                        home_opt.as_deref(),
-                        session_id.as_deref(),
-                    );
-                    let kind = if violations > 0 { "stop_violation" } else { "stop_clean" };
-                    (
-                        decide_after_agent_action_with_details(stop_active, cont, violations, &details),
-                        violations,
-                        kind,
-                    )
-                }
-            };
+            let (decision, violations, outcome_kind, sync_telemetry) =
+                match read_stdin_json_checked() {
+                    StdinJsonRead::OversizedOrMalformed(msg) => {
+                        let (violations, details) =
+                            fail_closed_stop_stdin_error(&msg, home_opt.as_deref());
+                        (
+                            decide_after_agent_action_with_details(
+                                false,
+                                false,
+                                violations,
+                                &details,
+                            ),
+                            violations,
+                            "stop_stdin_error",
+                            None,
+                        )
+                    }
+                    StdinJsonRead::Empty => (
+                        decide_after_agent_action_with_details(false, false, 0, &[]),
+                        0,
+                        "stop_clean",
+                        None,
+                    ),
+                    StdinJsonRead::Ok(payload) => {
+                        let ws_opt = effective_gemini_workspace(
+                            payload.get("cwd").and_then(Value::as_str),
+                        )
+                        .map(Path::to_path_buf);
+                        let session_id = extract_verified_hook_session_id(&payload);
+                        let stop_active = payload
+                            .get("stop_hook_active")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let cont = is_continuation_active(&payload);
+                        let sync_telemetry = maybe_sync_transcript_turn(
+                            HarnessId::GeminiLegacy,
+                            stop_active,
+                            &payload,
+                            ws_opt.as_deref(),
+                            home_opt.as_deref(),
+                            args.socket,
+                            args.db,
+                        );
+                        let (violations, details) = snapshot_tier1_if_active(
+                            stop_active || cont,
+                            ws_opt.as_deref(),
+                            home_opt.as_deref(),
+                            session_id.as_deref(),
+                        );
+                        let kind = if violations > 0 {
+                            "stop_violation"
+                        } else {
+                            "stop_clean"
+                        };
+                        (
+                            decide_after_agent_action_with_details(
+                                stop_active,
+                                cont,
+                                violations,
+                                &details,
+                            ),
+                            violations,
+                            kind,
+                            Some(sync_telemetry),
+                        )
+                    }
+                };
             let json_line = decision.to_json_line();
             crate::quality_metrics::record_stop_metric(
                 "gemini-legacy",
@@ -226,6 +270,8 @@ pub fn run_hook_gemini_cli(args: HookGeminiArgs, heavy_gate: &SubcommandLazyReso
                 violations,
                 stop_output_requests_continue(&json_line),
                 outcome_kind,
+                sync_telemetry.map(|s| s.outcome),
+                sync_telemetry.and_then(|s| s.accepted_count),
             );
             println!("{json_line}");
             ExitCode::from(EXIT_OK)
