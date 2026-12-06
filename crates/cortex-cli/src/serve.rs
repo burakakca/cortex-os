@@ -211,7 +211,17 @@ pub(crate) struct CachedWorkspacePolicyBundle {
     pub fingerprint: WorkspacePolicyFingerprint,
     pub policy_lock: Option<cortex_core::PolicyLockfile>,
     pub effective_constitution: cortex_core::Constitution,
+    pub(crate) constitution_on_disk: bool,
+    pub(crate) repo_constitution_blake3: Option<String>,
     pub packs: Arc<Vec<cortex_core::CortexPack>>,
+}
+
+pub(crate) struct VerifiedWorkspaceBundle {
+    pub effective_constitution: cortex_core::Constitution,
+    pub policy_lock: Option<cortex_core::PolicyLockfile>,
+    pub packs: Arc<Vec<cortex_core::CortexPack>>,
+    pub constitution_on_disk: bool,
+    pub repo_constitution_blake3: Option<String>,
 }
 
 pub(crate) const MAX_POLICY_CACHE_WORKSPACES: usize = 64;
@@ -221,6 +231,7 @@ pub struct CortexCoreBackend {
     pub(crate) synced_wal_seq: Mutex<u64>,
     pub(crate) synced_wal_atomic: AtomicU64,
     pub(crate) policy_cache: Mutex<HashMap<(PathBuf, PathBuf), CachedWorkspacePolicyBundle>>,
+    pub(crate) synced_constitution_digests: Mutex<HashMap<String, String>>,
     pub(crate) now_iso_override: Option<String>,
     pub(crate) home_dir_override: Option<PathBuf>,
     pub(crate) cortex_home_override: Option<PathBuf>,
@@ -237,6 +248,7 @@ impl CortexCoreBackend {
             synced_wal_seq: Mutex::new(initial_wal),
             synced_wal_atomic: AtomicU64::new(initial_wal),
             policy_cache: Mutex::new(HashMap::new()),
+            synced_constitution_digests: Mutex::new(HashMap::new()),
             now_iso_override: None,
             home_dir_override: None,
             cortex_home_override: None,
@@ -428,6 +440,120 @@ impl CortexCoreBackend {
             .store(committed_head, Ordering::Release);
         Ok(())
     }
+
+    fn sync_workspace_constitution_with_digest(
+        &self,
+        authorized_namespace: &str,
+        repo_constitution: &cortex_core::Constitution,
+        from_disk: bool,
+        digest_override: Option<&str>,
+    ) -> Result<(), String> {
+        if !from_disk {
+            return Ok(());
+        }
+        let digest = match digest_override {
+            Some(d) => d.to_string(),
+            None => repo_constitution.canonical_blake3(),
+        };
+        let mut guard = self
+            .synced_constitution_digests
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if guard.get(authorized_namespace).map(String::as_str) == Some(digest.as_str()) {
+            return Ok(());
+        }
+
+        self.sync_external_sqlite_wal()?;
+        let now_iso = self
+            .now_iso_override
+            .clone()
+            .unwrap_or_else(monotonic_iso8601_utc);
+        cortex_core::sync_constitution_axioms_into_store(
+            self.engine.cortex_pool(),
+            self.engine.rcu(),
+            self.engine.embedder().as_ref(),
+            authorized_namespace,
+            repo_constitution,
+            &now_iso,
+        )
+        .map_err(|e| format!("constitution axiom sync failed: {e}"))?;
+
+        if guard.len() >= MAX_POLICY_CACHE_WORKSPACES
+            && !guard.contains_key(authorized_namespace)
+        {
+            guard.clear();
+        }
+        guard.insert(authorized_namespace.to_string(), digest);
+        Ok(())
+    }
+
+    /// Hot-sync verified `_genesis/constitution.yaml` axioms into SQLite + `RcuIndex` when
+    /// `from_disk` is true and the workspace constitution digest changed (`DF-314-16`).
+    #[allow(dead_code)]
+    pub(crate) fn sync_workspace_constitution_if_needed(
+        &self,
+        authorized_namespace: &str,
+        repo_constitution: &cortex_core::Constitution,
+        from_disk: bool,
+    ) -> Result<(), String> {
+        self.sync_workspace_constitution_with_digest(
+            authorized_namespace,
+            repo_constitution,
+            from_disk,
+            None,
+        )
+    }
+
+    pub(crate) fn sync_verified_bundle_constitution(
+        &self,
+        authorized_namespace: &str,
+        bundle: &VerifiedWorkspaceBundle,
+    ) -> Result<(), String> {
+        self.sync_workspace_constitution_with_digest(
+            authorized_namespace,
+            &bundle.effective_constitution,
+            bundle.constitution_on_disk,
+            bundle.repo_constitution_blake3.as_deref(),
+        )
+    }
+
+    /// Verify `policy.lock.json`, hot-sync `_genesis/constitution.yaml` if present on disk,
+    /// and compute the effective Tier-1 repository SCIP sensitivity ceiling (`ADR-0013`, `DF-314-16`).
+    pub(crate) fn resolve_verified_repo_scip_ceiling_and_sync_constitution(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+        egress_mode_opt: Option<&str>,
+    ) -> Result<cortex_core::Sensitivity, String> {
+        let bundle =
+            self.load_verified_workspace_bundle_full(workspace_root, egress_mode_opt, false)?;
+        self.sync_verified_bundle_constitution(authorized_namespace, &bundle)?;
+        Ok(cortex_core::effective_repo_scip_ceiling(
+            Some(&bundle.effective_constitution),
+            bundle
+                .policy_lock
+                .as_ref()
+                .map(|l| l.effective_controls.egress_mode.as_str()),
+        ))
+    }
+
+    /// Verify `policy.lock.json` and hot-sync `_genesis/constitution.yaml` into `authorized_namespace`
+    /// (failing closed if `policy.lock.json` verification fails, and no-oping when absent on disk).
+    pub(crate) fn sync_verified_workspace_constitution(
+        &self,
+        workspace_root: &Path,
+        authorized_namespace: &str,
+    ) -> Result<(), String> {
+        let bundle = self.load_verified_workspace_bundle_full(workspace_root, None, false)?;
+        self.sync_verified_bundle_constitution(authorized_namespace, &bundle)
+    }
+
+    /// Best-effort verified startup sync for the daemon's initial working directory (`DF-314-16`).
+    /// Never syncs if `policy.lock.json` verification fails or `_genesis/constitution.yaml` is absent.
+    pub(crate) fn maybe_sync_startup_workspace(&self, workspace_root: &Path) {
+        let ns = crate::commands::common::compute_workspace_namespace_readonly(workspace_root);
+        let _ = self.sync_verified_workspace_constitution(workspace_root, &ns);
+    }
 }
 
 pub type GitTokenResolver =
@@ -544,5 +670,83 @@ mod tests {
                 "Require explicit timeouts on IPC calls.",
             ]
         );
+    }
+
+    #[test]
+    fn df314_16_startup_steelman_and_socratic_hot_sync_constitution_and_respect_policy_lock() {
+        use cortex_core::policy_ratchet::{
+            PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+        };
+        use cortex_core::Constitution;
+        use std::fs;
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-serve-df314-16-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let startup_ns = crate::commands::common::compute_workspace_namespace_readonly(&ws_canon);
+
+        let mut c = Constitution::default_profile();
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("open in-memory engine"));
+        let backend = CortexCoreBackend::new(engine).with_cortex_home(&ch);
+
+        // 1. Startup sync seeds all 3 axioms from `_genesis/constitution.yaml` into computed workspace ns.
+        backend.maybe_sync_startup_workspace(&ws_canon);
+        assert_eq!(backend.active_node_count(&startup_ns).unwrap(), 3);
+
+        // 2. Remove `AX-002` on disk -> `exec_steelman` hot-syncs immediately (active_count=2).
+        c.axioms.retain(|a| a.id != "AX-002");
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let _ = backend
+            .exec_steelman(
+                &ws_canon,
+                &startup_ns,
+                "cloud_llm",
+                &SteelmanRequest {
+                    decision_summary: "Switch payment retries to async queue".to_string(),
+                    reversibility: "one_way_door".to_string(),
+                    namespace: None,
+                    changed_files: Vec::new(),
+                },
+            )
+            .expect("steelman hot-sync");
+        assert_eq!(backend.active_node_count(&startup_ns).unwrap(), 2);
+
+        // 3. Remove `AX-003` on disk -> `exec_socratic` hot-syncs immediately (active_count=1).
+        c.axioms.retain(|a| a.id != "AX-003");
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let _ = backend
+            .exec_socratic(
+                &ws_canon,
+                &startup_ns,
+                "strictly_local",
+                &SocraticRequest {
+                    concept: "Rust protocol design".to_string(),
+                    scip_symbol_opt: None,
+                    namespace: None,
+                },
+            )
+            .expect("socratic hot-sync");
+        assert_eq!(backend.active_node_count(&startup_ns).unwrap(), 1);
+
+        // 4. Tampered `policy.lock.json` blocks startup sync on a fresh backend (0 axioms synced).
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = compute_policy_lock(&ws_canon, &controls, &["org:test".into()]).unwrap();
+        write_policy_lock_nofollow(&ws_canon, &lock).unwrap();
+        c.axioms[0].statement = "Tampered unsealed statement.".to_string();
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let fresh_engine = Arc::new(CortexEngine::open_in_memory().expect("open fresh engine"));
+        let fresh_backend = CortexCoreBackend::new(fresh_engine).with_cortex_home(&ch);
+        fresh_backend.maybe_sync_startup_workspace(&ws_canon);
+        assert_eq!(fresh_backend.active_node_count(&startup_ns).unwrap(), 0);
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

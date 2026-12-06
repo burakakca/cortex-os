@@ -156,11 +156,17 @@ impl Commands {
             Self::CiCheck(_)
             | Self::SynthesizeRule(_)
             | Self::Doctor(_)
-            | Self::Calibrate(_)
             | Self::Policy(_)
             | Self::Toolchain(_)
             | Self::Spec(_)
             | Self::Devcontainer(_) => CommandInitPolicy::StatelessZeroDb,
+            Self::Calibrate(a) => {
+                if a.db.is_some() {
+                    CommandInitPolicy::LazyStatefulAllowed
+                } else {
+                    CommandInitPolicy::StatelessZeroDb
+                }
+            }
             Self::Upgrade(_)
             | Self::Grant(_)
             | Self::Audit(_)
@@ -825,6 +831,49 @@ mod tests {
                 assert!(json);
             }
             _ => panic!("expected Stats Quality subcommand"),
+        }
+    }
+
+    #[test]
+    fn df314_15_calibrate_reset_axioms_and_db_parse_with_exact_init_policies() {
+        let reset_stateless = Cli::try_parse_from([
+            "cortex",
+            "calibrate",
+            "--project",
+            "--force",
+            "--reset-axioms",
+            "--defaults",
+        ])
+        .expect("parse calibrate --reset-axioms");
+        let cmd1 = reset_stateless.command.expect("command present");
+        assert_eq!(cmd1.init_policy(), CommandInitPolicy::StatelessZeroDb);
+        match cmd1 {
+            Commands::Calibrate(a) => {
+                assert!(a.project);
+                assert!(a.force);
+                assert!(a.reset_axioms);
+                assert!(a.db.is_none());
+            }
+            _ => panic!("expected Calibrate"),
+        }
+
+        let with_db = Cli::try_parse_from([
+            "cortex",
+            "calibrate",
+            "--reset-axioms",
+            "--defaults",
+            "--db",
+            "/tmp/cortex.sqlite",
+        ])
+        .expect("parse calibrate --db");
+        let cmd2 = with_db.command.expect("command present");
+        assert_eq!(cmd2.init_policy(), CommandInitPolicy::LazyStatefulAllowed);
+        match cmd2 {
+            Commands::Calibrate(a) => {
+                assert!(a.reset_axioms);
+                assert_eq!(a.db, Some(PathBuf::from("/tmp/cortex.sqlite")));
+            }
+            _ => panic!("expected Calibrate"),
         }
     }
 }

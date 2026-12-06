@@ -20,7 +20,7 @@ use cortex_cli::commands::service_cmd::{
 };
 use cortex_cli::doctor::{
     DoctorOptions, execute_doctor_checks, run_doc10_template_drift_check,
-    run_doc11_path_shadowing_check,
+    run_doc11_path_shadowing_check, run_doc11_path_shadowing_check_with_timeout,
 };
 use cortex_cli::exit_codes::{CORTEX_ERR_CHECKSUM_MISMATCH, EXIT_OK, POLICY_TAMPER_DETECTED};
 use cortex_cli::harnesses::stateless_fallback::format_drift_notice_once_for_workspace;
@@ -819,7 +819,7 @@ fn doc10_template_drift_and_doc11_path_shadowing_cover_ok_warn_and_tamper() {
     write_fake_bin(&bin_a.join("cortex"), "#!/bin/sh\necho 'cortex 3.5.0'\n");
     write_fake_bin(&bin_b.join("cortex"), "#!/bin/sh\necho 'cortex 3.6.0'\n");
     std::os::unix::fs::symlink(bin_a.join("cortex"), bin_link.join("cortex")).unwrap();
-    write_fake_bin(&bin_slow.join("cortex"), "#!/bin/sh\nsleep 10\n");
+    write_fake_bin(&bin_slow.join("cortex"), "#!/bin/sh\nexec sleep 10\n");
 
     // Duplicate PATH entries + symlink pointing to the SAME canonical binary MUST be `ok`!
     let same_path = std::env::join_paths([&bin_a, &bin_a, &bin_link]).unwrap();
@@ -838,11 +838,14 @@ fn doc10_template_drift_and_doc11_path_shadowing_cover_ok_warn_and_tamper() {
     assert!(warn_doc11.check.detail.contains("cortex 3.6.0"));
     assert!(warn_doc11.check.remediation.is_some());
 
-    // Bounded 2s timeout on hanging `--version` binary.
+    // Bounded timeout on hanging `--version` binary (deterministic 500ms probe).
     let start = Instant::now();
     let slow_path = OsString::from(bin_slow.as_os_str());
-    let slow_doc11 = run_doc11_path_shadowing_check(Some(slow_path.as_os_str()));
-    assert!(start.elapsed() < Duration::from_secs(6));
+    let slow_doc11 = run_doc11_path_shadowing_check_with_timeout(
+        Some(slow_path.as_os_str()),
+        Duration::from_millis(500),
+    );
+    assert!(start.elapsed() < Duration::from_secs(4));
     assert!(slow_doc11.binaries[0].version_output.contains("timeout"));
 
     let _ = fs::remove_dir_all(&root);

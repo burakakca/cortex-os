@@ -8,10 +8,10 @@
 //!   - Commits ahead of tag, untagged commit, or dirty tree: `"<CARGO_PKG_VERSION>+<metadata>"`
 //!
 //! Incremental Build Hygiene:
-//! Emits `cargo:rerun-if-changed` strictly on `.git/HEAD`, `.git/packed-refs`, the active
-//! symbolic `ref:` target, and `.git/refs/tags` (supporting both standard `.git/` directories
+//! Emits `cargo:rerun-if-changed` strictly on `.git/HEAD`, `.git/index`, `.git/packed-refs`, the
+//! active symbolic `ref:` target, and `.git/refs/tags` (supporting both standard `.git/` directories
 //! and linked Git worktree `.git` gitdir files) so Rust source edits never trigger spurious
-//! workspace rebuilds while commits and `git tag` operations immediately refresh provenance.
+//! workspace rebuilds while staging, commits, and `git tag` operations immediately refresh provenance.
 
 #![forbid(unsafe_code)]
 
@@ -79,6 +79,11 @@ fn emit_git_rerun_directives(repo_root: &Path) {
                 }
             }
         }
+    }
+
+    let index_path = git_dir.join("index");
+    if index_path.exists() {
+        println!("cargo:rerun-if-changed={}", index_path.display());
     }
 
     let packed_refs = common_dir.join("packed-refs");

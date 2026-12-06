@@ -39,6 +39,7 @@ pub struct CalibrateOptions {
     pub personal: bool,
     pub project: bool,
     pub force: bool,
+    pub reset_axioms: bool,
     pub cortex_home: Option<PathBuf>,
 }
 
@@ -48,6 +49,8 @@ pub struct CalibrateOutcome {
     pub is_personal: bool,
     pub primary_language: String,
     pub axioms_count: usize,
+    pub preserved_existing_axioms: bool,
+    pub preserved_existing_guardians: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,6 +58,8 @@ pub struct ConstitutionDoc {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scip_sensitivity: Option<cortex_core::Sensitivity>,
     pub identity: ConstitutionIdentity,
     pub expertise_map: ConstitutionExpertiseMap,
     pub axioms: Vec<ConstitutionAxiom>,
@@ -119,6 +124,7 @@ fn constitution_doc_from_core(core: &cortex_core::Constitution) -> ConstitutionD
     ConstitutionDoc {
         version: core.version.clone(),
         project_id: core.project_id.clone(),
+        scip_sensitivity: core.scip_sensitivity,
         identity: ConstitutionIdentity {
             profile: core.identity.profile.clone(),
             primary_language: core.identity.primary_language.clone(),
@@ -170,7 +176,8 @@ fn constitution_doc_from_core(core: &cortex_core::Constitution) -> ConstitutionD
 fn preserve_existing_team_fields(
     existing: &cortex_core::Constitution,
     mut calibrated: cortex_core::Constitution,
-) -> cortex_core::Constitution {
+    reset_axioms: bool,
+) -> (cortex_core::Constitution, bool, bool) {
     if let Some(pid) = existing
         .project_id
         .as_deref()
@@ -179,13 +186,23 @@ fn preserve_existing_team_fields(
     {
         calibrated.project_id = Some(pid.to_string());
     }
-    if !existing.axioms.is_empty() {
-        calibrated.axioms = existing.axioms.clone();
+    if calibrated.scip_sensitivity.is_none() && existing.scip_sensitivity.is_some() {
+        calibrated.scip_sensitivity = existing.scip_sensitivity;
     }
-    if !existing.expertise_map.guardian_watch.is_empty() {
-        calibrated.expertise_map.guardian_watch = existing.expertise_map.guardian_watch.clone();
+    let mut preserved_axioms = false;
+    let mut preserved_guardians = false;
+    if !reset_axioms {
+        if !existing.axioms.is_empty() {
+            calibrated.axioms = existing.axioms.clone();
+            preserved_axioms = true;
+        }
+        if !existing.expertise_map.guardian_watch.is_empty() {
+            calibrated.expertise_map.guardian_watch =
+                existing.expertise_map.guardian_watch.clone();
+            preserved_guardians = true;
+        }
     }
-    calibrated
+    (calibrated, preserved_axioms, preserved_guardians)
 }
 
 /// Parse deterministic `--answers` input (`"A,A,B,..."` or `"AABA..."` of length 12).
@@ -500,13 +517,16 @@ pub fn write_personal_profile_yaml(
 /// Write `_genesis/constitution.yaml` safely (`O_NOFOLLOW`, `< 50 KB` cap, verified against both
 /// `serde_yaml` and `cortex_core::Constitution::from_yaml_str`).
 ///
-/// When `_genesis/constitution.yaml` already exists in `workspace_root`, existing `project_id`,
-/// `axioms`, and `guardian_watch` entries are preserved so team red lines and workspace identity
-/// are never clobbered.
-pub fn write_constitution_yaml(
+/// When `_genesis/constitution.yaml` already exists in `workspace_root`, existing `project_id` and
+/// `scip_sensitivity` are always preserved. Existing `axioms` and `guardian_watch` entries are
+/// preserved unless `reset_axioms` is explicitly enabled.
+///
+/// Returns `(written_path, preserved_existing_axioms, preserved_existing_guardians)`.
+pub fn write_constitution_yaml_with_options(
     workspace_root: &Path,
     doc: &ConstitutionDoc,
-) -> io::Result<PathBuf> {
+    reset_axioms: bool,
+) -> io::Result<(PathBuf, bool, bool)> {
     if let Err(msg) =
         crate::ipc::peer_process::ensure_human_non_subagent_process("write_constitution_yaml")
     {
@@ -519,10 +539,10 @@ pub fn write_constitution_yaml(
 
     let (existing_core, existed_on_disk) =
         cortex_core::Constitution::load_from_workspace(workspace_root)?;
-    let core_const = if existed_on_disk {
-        preserve_existing_team_fields(&existing_core, calibrated_core)
+    let (core_const, preserved_axioms, preserved_guardians) = if existed_on_disk {
+        preserve_existing_team_fields(&existing_core, calibrated_core, reset_axioms)
     } else {
-        calibrated_core
+        (calibrated_core, false, false)
     };
 
     let content = core_const.to_yaml_string();
@@ -591,6 +611,16 @@ pub fn write_constitution_yaml(
     }
     fs::set_permissions(&tmp_path, fs::Permissions::from_mode(0o644))?;
     fs::rename(&tmp_path, &out_path)?;
+    Ok((out_path, preserved_axioms, preserved_guardians))
+}
+
+/// Backward-compatible wrapper around [`write_constitution_yaml_with_options`] with
+/// `reset_axioms = false`.
+pub fn write_constitution_yaml(
+    workspace_root: &Path,
+    doc: &ConstitutionDoc,
+) -> io::Result<PathBuf> {
+    let (out_path, _, _) = write_constitution_yaml_with_options(workspace_root, doc, false)?;
     Ok(out_path)
 }
 
@@ -612,6 +642,12 @@ pub fn run_calibrate_with_options(
             "cannot combine `--personal` and `--project`; choose either `--personal` (writes $CORTEX_HOME/profile.yaml) or `--project` (writes _genesis/constitution.yaml)",
         ));
     }
+    if opts.personal && opts.reset_axioms {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "cannot combine `--personal` and `--reset-axioms`; `--personal` writes `$CORTEX_HOME/profile.yaml` which never contains `axioms` or `guardian_watch`",
+        ));
+    }
 
     if opts.personal {
         let cortex_home = resolve_personal_cortex_home(opts)?;
@@ -627,6 +663,8 @@ pub fn run_calibrate_with_options(
             is_personal: true,
             primary_language,
             axioms_count: 0,
+            preserved_existing_axioms: false,
+            preserved_existing_guardians: false,
         });
     }
 
@@ -645,7 +683,8 @@ pub fn run_calibrate_with_options(
     // is tampered or targets a newer Cortex version (`ADR-0018` §1).
     crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(workspace_root)?;
     let doc = build_constitution_from_choices(choices);
-    let written_path = write_constitution_yaml(workspace_root, &doc)?;
+    let (written_path, preserved_existing_axioms, preserved_existing_guardians) =
+        write_constitution_yaml_with_options(workspace_root, &doc, opts.reset_axioms)?;
     crate::upgrade::manifest::record_generated_managed_files_nofollow(
         workspace_root,
         std::slice::from_ref(&written_path),
@@ -656,6 +695,8 @@ pub fn run_calibrate_with_options(
         is_personal: false,
         primary_language: loaded.identity.primary_language,
         axioms_count: loaded.axioms.len(),
+        preserved_existing_axioms,
+        preserved_existing_guardians,
     })
 }
 
@@ -768,6 +809,7 @@ mod tests {
                 personal: true,
                 project: false,
                 force: false,
+                reset_axioms: false,
                 cortex_home: Some(home_dir.clone()),
             },
         )
@@ -808,6 +850,7 @@ mod tests {
                 personal: true,
                 project: false,
                 force: false,
+                reset_axioms: false,
                 cortex_home: Some(sym_home),
             },
         )
@@ -874,6 +917,7 @@ axioms:
                 personal: false,
                 project: true,
                 force: false,
+                reset_axioms: false,
                 cortex_home: None,
             },
         )
@@ -896,6 +940,7 @@ axioms:
                 personal: false,
                 project: true,
                 force: true,
+                reset_axioms: false,
                 cortex_home: None,
             },
         )
@@ -959,6 +1004,7 @@ axioms:
                 personal: true,
                 project: false,
                 force: false,
+                reset_axioms: false,
                 cortex_home: Some(ch),
             },
         )
@@ -969,6 +1015,175 @@ axioms:
                 .join(crate::upgrade::manifest::MANIFEST_REL_PATH)
                 .exists()
         );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df314_15_scip_sensitivity_preserved_blake3_stable_and_reset_axioms_enforced() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-df314-15-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join("_genesis")).unwrap();
+
+        // 1. `scip_sensitivity: None` keeps `Constitution::canonical_blake3()` byte-identical across
+        //    `ConstitutionDoc` conversion, while `Some(Public|Shareable|LocalOnly)` round-trips cleanly.
+        let base_core = cortex_core::Constitution::default_profile();
+        assert_eq!(base_core.scip_sensitivity, None);
+        let doc_none = constitution_doc_from_core(&base_core);
+        assert_eq!(doc_none.scip_sensitivity, None);
+        let core_roundtrip: cortex_core::Constitution =
+            serde_json::from_value(serde_json::to_value(&doc_none).unwrap()).unwrap();
+        assert_eq!(
+            core_roundtrip.canonical_blake3(),
+            base_core.canonical_blake3(),
+            "scip_sensitivity: None must keep canonical_blake3 byte-identical"
+        );
+        for sens in [
+            cortex_core::Sensitivity::Public,
+            cortex_core::Sensitivity::Shareable,
+            cortex_core::Sensitivity::LocalOnly,
+        ] {
+            let mut c = base_core.clone();
+            c.scip_sensitivity = Some(sens);
+            let yaml = c.to_yaml_string();
+            let parsed_doc: ConstitutionDoc = serde_yaml::from_str(&yaml).expect("parse doc yaml");
+            assert_eq!(parsed_doc.scip_sensitivity, Some(sens));
+            let parsed_core = cortex_core::Constitution::from_yaml_str(&yaml).expect("parse core");
+            assert_eq!(parsed_core.scip_sensitivity, Some(sens));
+        }
+
+        // 2. Seed existing workspace constitution with `project_id`, `scip_sensitivity: public`,
+        //    custom `axioms`, and custom `guardian_watch`.
+        let seeded_yaml = r#"version: "3.3"
+project_id: "acme-core"
+scip_sensitivity: "public"
+identity:
+  profile: "Baseline"
+  primary_language: "en"
+  preserve_english_terms: true
+expertise_map:
+  mastery:
+    - domain: "Legacy"
+      level: "SENIOR"
+  active_growth:
+    - domain: "Rust"
+      target_level: "ARCHITECT"
+  guardian_watch:
+    - domain: "Custom HIPAA Boundary"
+      sensitivity: "STRICT"
+axioms:
+  - id: "AX-CUSTOM-1"
+    statement: "Custom single axiom kept unless reset."
+    reversibility: "one_way_door"
+    weight: 0.99
+    review_horizon_days: 365
+"#;
+        fs::write(ws.join("_genesis/constitution.yaml"), seeded_yaml).unwrap();
+
+        let mut choices = default_dilemma_choices();
+        choices[8] = DilemmaChoice::B; // Turkish
+
+        // 3. Default recalibration preserves `project_id`, `scip_sensitivity`, `axioms`, and `guardian_watch`.
+        let kept = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: false,
+                project: false,
+                force: false,
+                reset_axioms: false,
+                cortex_home: None,
+            },
+        )
+        .expect("default calibrate preserves existing team fields");
+        assert!(kept.preserved_existing_axioms);
+        assert!(kept.preserved_existing_guardians);
+        assert_eq!(kept.axioms_count, 1);
+        let (after_keep, existed) = cortex_core::Constitution::load_from_workspace(&ws).unwrap();
+        assert!(existed);
+        assert_eq!(after_keep.project_id.as_deref(), Some("acme-core"));
+        assert_eq!(after_keep.scip_sensitivity, Some(cortex_core::Sensitivity::Public));
+        assert_eq!(after_keep.axioms.len(), 1);
+        assert_eq!(after_keep.axioms[0].id, "AX-CUSTOM-1");
+        assert_eq!(after_keep.expertise_map.guardian_watch[0].domain, "Custom HIPAA Boundary");
+
+        // 4. `--reset-axioms` replaces `axioms` & `guardian_watch`, while STILL preserving `project_id` & `scip_sensitivity`!
+        let reset = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: false,
+                project: false,
+                force: false,
+                reset_axioms: true,
+                cortex_home: None,
+            },
+        )
+        .expect("--reset-axioms succeeds in non-team repo");
+        assert!(!reset.preserved_existing_axioms);
+        assert!(!reset.preserved_existing_guardians);
+        assert_eq!(reset.axioms_count, 3);
+        let (after_reset, _) = cortex_core::Constitution::load_from_workspace(&ws).unwrap();
+        assert_eq!(after_reset.project_id.as_deref(), Some("acme-core"));
+        assert_eq!(after_reset.scip_sensitivity, Some(cortex_core::Sensitivity::Public));
+        assert_eq!(after_reset.axioms.len(), 3);
+        assert_eq!(after_reset.axioms[0].id, "AX-001");
+        assert_ne!(after_reset.expertise_map.guardian_watch[0].domain, "Custom HIPAA Boundary");
+
+        // 5. `--personal --reset-axioms` is rejected with `InvalidInput`.
+        let err_personal_reset = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: true,
+                project: false,
+                force: false,
+                reset_axioms: true,
+                cortex_home: Some(base.join("ch")),
+            },
+        )
+        .expect_err("--personal --reset-axioms must fail with InvalidInput");
+        assert_eq!(err_personal_reset.kind(), io::ErrorKind::InvalidInput);
+
+        // 6. Team repo (`maintainers.toml`) blocks `--reset-axioms` without `--project --force` (`PermissionDenied`),
+        //    and allows it with `--project --force --reset-axioms` while still preserving `project_id` & `scip_sensitivity`.
+        fs::write(ws.join("_genesis/constitution.yaml"), seeded_yaml).unwrap();
+        fs::write(ws.join("_genesis/maintainers.toml"), "version = \"1\"\n").unwrap();
+        let err_team_reset = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: false,
+                project: false,
+                force: false,
+                reset_axioms: true,
+                cortex_home: None,
+            },
+        )
+        .expect_err("team repo must block --reset-axioms without --project --force");
+        assert_eq!(err_team_reset.kind(), io::ErrorKind::PermissionDenied);
+
+        let team_reset_ok = run_calibrate_with_options(
+            &ws,
+            &choices,
+            &CalibrateOptions {
+                personal: false,
+                project: true,
+                force: true,
+                reset_axioms: true,
+                cortex_home: None,
+            },
+        )
+        .expect("team repo allows --project --force --reset-axioms");
+        assert!(!team_reset_ok.preserved_existing_axioms);
+        assert!(!team_reset_ok.preserved_existing_guardians);
+        let (team_after, _) = cortex_core::Constitution::load_from_workspace(&ws).unwrap();
+        assert_eq!(team_after.project_id.as_deref(), Some("acme-core"));
+        assert_eq!(team_after.scip_sensitivity, Some(cortex_core::Sensitivity::Public));
+        assert_eq!(team_after.axioms.len(), 3);
+        assert_eq!(team_after.axioms[0].id, "AX-001");
 
         let _ = fs::remove_dir_all(&base);
     }

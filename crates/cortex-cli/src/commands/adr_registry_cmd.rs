@@ -508,6 +508,17 @@ pub fn run_adr_update_impl(
     }
 }
 
+const ADR_LOCKFILE_MISSING_HINT: &str = "_cortex/adr.lock is created only when importing external ADRs via `cortex adr add`; to lint local ADRs in `docs/adr/`, run `cortex adr lint docs/adr`.";
+
+fn enrich_adr_audit_error(err: AdrRegistryError) -> AdrRegistryError {
+    match err {
+        AdrRegistryError::NotFound(msg) if msg.starts_with("ADR lockfile not found:") => {
+            AdrRegistryError::NotFound(format!("{msg} — {ADR_LOCKFILE_MISSING_HINT}"))
+        }
+        other => other,
+    }
+}
+
 pub fn run_adr_audit_impl(
     dest_dir: Option<PathBuf>,
     lockfile: Option<PathBuf>,
@@ -546,7 +557,7 @@ pub fn run_adr_audit_impl(
             }
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
         }
-        Err(err) => map_registry_err_to_exit("cortex adr audit", err, emit_json),
+        Err(err) => map_registry_err_to_exit("cortex adr audit", enrich_adr_audit_error(err), emit_json),
     }
 }
 
@@ -589,6 +600,41 @@ mod tests {
         assert!(lines2.iter().any(|l| l.contains("[WARN]")));
         assert_eq!(run_adr_lint_impl(bad, false), ExitCode::from(EXIT_CI_VIOLATION));
 
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn df31407_adr_audit_not_found_enriches_hint_and_preserves_usage_exit_64() {
+        let missing_err = AdrRegistryError::NotFound(
+            "ADR lockfile not found: /tmp/ws/_cortex/adr.lock".to_string(),
+        );
+        match enrich_adr_audit_error(missing_err) {
+            AdrRegistryError::NotFound(msg) => {
+                assert!(msg.starts_with("ADR lockfile not found: /tmp/ws/_cortex/adr.lock"));
+                assert!(msg.contains(ADR_LOCKFILE_MISSING_HINT));
+                assert!(!msg.contains('\n'), "hint must remain single-line");
+            }
+            other => panic!("expected NotFound, got {other:?}"),
+        }
+
+        // Unrelated NotFound / Tamper errors pass through untouched.
+        let other_not_found = AdrRegistryError::NotFound("ADR source not found: /nope".to_string());
+        match enrich_adr_audit_error(other_not_found) {
+            AdrRegistryError::NotFound(msg) => assert_eq!(msg, "ADR source not found: /nope"),
+            other => panic!("expected untouched NotFound, got {other:?}"),
+        }
+
+        // End-to-end `run_adr_audit_impl` with absent `_cortex/adr.lock` still exits USAGE_ERROR (64).
+        let tmp = std::env::temp_dir().join(format!("cx-adr-audit-df31407-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).expect("mkdir");
+        let code = run_adr_audit_impl(
+            Some(tmp.join("_cortex/decisions")),
+            Some(tmp.join("_cortex/adr.lock")),
+            Some(tmp.clone()),
+            true,
+        );
+        assert_eq!(code, ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

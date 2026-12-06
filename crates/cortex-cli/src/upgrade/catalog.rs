@@ -12,7 +12,8 @@ use crate::harnesses::gemini_legacy::{
     gemini_extension_json_with_options, gemini_settings_json_with_options,
 };
 use crate::harnesses::git_hooks::{
-    MANAGED_HOOK_MARKER, PRE_COMMIT_SCRIPT, PRE_PUSH_SCRIPT, render_cursor_adr_mdc,
+    CANONICAL_MANAGED_GIT_HOOKS, LocalGitHookState, inspect_local_git_hook_nofollow,
+    render_cursor_adr_mdc,
 };
 use crate::harnesses::io_safe::serialize_pretty_json;
 use crate::harnesses::opencode::{opencode_config_json_with_options, opencode_plugin_ts};
@@ -30,8 +31,9 @@ pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
     HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
     HISTORICAL_V3112_HASHES, HISTORICAL_V312_HASHES, HISTORICAL_V313_HASHES,
-    HISTORICAL_V314_HASHES, HISTORICAL_V3141_HASHES, HistoricalVersionEntries,
-    HistoricalVersionTable, historical_hashes_for_version, historical_version_tables,
+    HISTORICAL_V314_HASHES, HISTORICAL_V3141_HASHES, HISTORICAL_V3150_HASHES,
+    HistoricalVersionEntries, HistoricalVersionTable, historical_hashes_for_version,
+    historical_version_tables,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -533,16 +535,13 @@ pub fn build_workspace_template_catalog(
         );
     }
 
-    // 9. Managed Git hooks (ONLY when already managed with `MANAGED_HOOK_MARKER` or tracked).
-    for (rel, body) in [
-        (".git/hooks/pre-commit", PRE_COMMIT_SCRIPT),
-        (".git/hooks/pre-push", PRE_PUSH_SCRIPT),
-    ] {
-        let tracked = manifest_tracks_prefix(existing_manifest, rel);
-        let is_managed_on_disk = has_non_symlink_path(workspace_root, rel)
-            && fs::read_to_string(workspace_root.join(rel))
-                .is_ok_and(|s| s.contains(MANAGED_HOOK_MARKER));
-        if tracked || is_managed_on_disk {
+    // 9. Workstation-local managed Git hooks (`ADR-0023` §2, §4): include ONLY when already
+    //    installed on disk with `MANAGED_HOOK_MARKER` (never driven by legacy manifest keys).
+    for &(rel, body) in CANONICAL_MANAGED_GIT_HOOKS {
+        if matches!(
+            inspect_local_git_hook_nofollow(workspace_root, rel),
+            Ok(LocalGitHookState::Managed { .. })
+        ) {
             push_full(&mut catalog, rel, body.as_bytes().to_vec(), 0o755);
         }
     }
@@ -697,6 +696,7 @@ pub fn workspace_has_any_cortex_templates(workspace_root: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::harnesses::git_hooks::PRE_PUSH_SCRIPT;
     use crate::harnesses::skills_templates::{SKILL_CORTEX_ADR_MD, SKILL_CORTEX_DIAGNOSTICS_MD};
     use crate::upgrade::manifest::parse_semver;
 
@@ -1401,6 +1401,82 @@ mod tests {
                 }
             }
             let _ = fs::remove_dir_all(&tmp_ws);
+        }
+    }
+
+    #[test]
+    fn historical_v3150_templates_register_expected_records_and_match() {
+        use crate::harnesses::skills_templates::SKILL_CORTEX_WORKFLOW_MD;
+
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V3150_HASHES.len(), 52);
+
+        for (rel, sha) in HISTORICAL_V3150_HASHES {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == *rel && r.version == "3.15.0" && r.sha256 == *sha),
+                "historical_template_records missing v3.15.0 {rel} ({sha})"
+            );
+            let matched_ver = assert_newest_historical_match(rel, sha, "3.15.0");
+            if *rel == ".agents/plugins/cortex-os/plugin.json"
+                || *rel == ".gemini/extensions/cortex-os/gemini-extension.json"
+                || *rel == ".opencode/plugins/cortex-os.ts"
+            {
+                assert_eq!(matched_ver, "3.15.0");
+            }
+        }
+
+        // Templates intentionally evolved after archiving v3.15.0 must differ from archived v3.15.0
+        // digests so unmodified v3.15.0 workspaces classify cleanly as SAFE_TEMPLATE_UPDATE.
+        assert_ne!(
+            sha256_hex(PRE_PUSH_SCRIPT.as_bytes()),
+            "15de0f0e04c65b4ad93b2f6b582837aa5d59ad641a1f65d67fcac992599052c5"
+        );
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_WORKFLOW_MD.as_bytes()),
+            "ba1dc78045185c1d087f826b912589004f6cf7b4e1f1995c0185ad14ac614dcb"
+        );
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_ADR_MD.as_bytes()),
+            "775112bdf428b0fdec60671bc96afecc730215e59286408baa0e5941cc630527"
+        );
+        assert_ne!(
+            sha256_hex(SKILL_CORTEX_DIAGNOSTICS_MD.as_bytes()),
+            "43c7caae2f14477e2bc6205a5a0dbf4044b3253d8e67eeed6e753c4393ef6f68"
+        );
+        for lean in [false, true] {
+            let opts = BootstrapOptions {
+                lean_profile: lean,
+                ..BootstrapOptions::default()
+            };
+            for (rel, rendered) in [
+                ("AGENTS.md", render_root_agents_md(&opts)),
+                (
+                    ".agents/plugins/cortex-os/rules/AGENTS.md",
+                    render_harness_rules_md(HarnessId::Antigravity, &opts),
+                ),
+                (
+                    ".claude/CLAUDE.md",
+                    render_harness_rules_md(HarnessId::Claude, &opts),
+                ),
+                (
+                    ".cursor/rules/cortex-os.mdc",
+                    render_harness_rules_md(HarnessId::Cursor, &opts),
+                ),
+                (
+                    ".gemini/GEMINI.md",
+                    render_harness_rules_md(HarnessId::GeminiLegacy, &opts),
+                ),
+            ] {
+                let current_sha = sha256_hex(rendered.as_bytes());
+                assert!(
+                    !HISTORICAL_V3150_HASHES
+                        .iter()
+                        .any(|(p, h)| *p == rel && *h == current_sha),
+                    "updated {rel} (lean={lean}) unexpectedly still matches archived v3.15.0 hash"
+                );
+            }
         }
     }
 }

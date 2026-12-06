@@ -46,6 +46,7 @@ use crate::harnesses::opencode::OpenCodeAdapter;
 use crate::harnesses::pi::PiAdapter;
 use crate::harnesses::skills_templates::render_root_agents_md;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -103,6 +104,8 @@ pub struct BootstrapOptions {
     pub install_git_hooks: bool,
     /// When `true` alongside `install_git_hooks`, overwrites pre-existing non-CORTEX `.git/hooks/*`.
     pub force_git_hooks: bool,
+    /// When `true`, overwrites reconciled Category B/C customized managed files instead of preserving them.
+    pub force: bool,
 }
 
 impl BootstrapOptions {
@@ -155,6 +158,24 @@ impl BootstrapOptions {
     }
 }
 
+/// Write a canonical managed file via `O_NOFOLLOW`, unless `rel_path` is in the verified
+/// Category B/C `preserve` set (in which case disk is left untouched with zero overwrite window).
+pub(crate) fn write_managed_file_or_preserve(
+    workspace_root: &Path,
+    rel_path: &str,
+    content: &[u8],
+    preserve: &HashSet<String>,
+    written: &mut Vec<PathBuf>,
+) -> io::Result<()> {
+    if preserve.contains(rel_path) {
+        return Ok(());
+    }
+    let full = workspace_root.join(rel_path);
+    write_regular_nofollow(&full, content)?;
+    written.push(full);
+    Ok(())
+}
+
 /// Trait implemented by every CORTEX-OS agent harness integration (`D13`).
 pub trait HarnessAdapter {
     fn id(&self) -> HarnessId;
@@ -162,6 +183,14 @@ pub trait HarnessAdapter {
         &self,
         workspace_root: &Path,
         opts: &BootstrapOptions,
+    ) -> io::Result<Vec<PathBuf>> {
+        self.bootstrap_with_preserved(workspace_root, opts, &HashSet::new())
+    }
+    fn bootstrap_with_preserved(
+        &self,
+        workspace_root: &Path,
+        opts: &BootstrapOptions,
+        preserve: &HashSet<String>,
     ) -> io::Result<Vec<PathBuf>>;
     fn verify_layout(&self, workspace_root: &Path) -> Result<bool, String>;
     fn run_self_test(&self) -> Result<(), String>;
@@ -179,24 +208,30 @@ pub fn adapter_for_harness(id: HarnessId) -> Box<dyn HarnessAdapter> {
     }
 }
 
-/// Materialize requested harness layouts and optional universal root `AGENTS.md` via `O_NOFOLLOW`.
-pub fn bootstrap_harnesses(
+/// Materialize requested harness layouts and optional universal root `AGENTS.md` via `O_NOFOLLOW`,
+/// skipping any verified Category B/C customized files in `preserve`.
+pub fn bootstrap_harnesses_with_preserved(
     workspace_root: &Path,
     harnesses: &[HarnessId],
     write_root_agents_md: bool,
     opts: &BootstrapOptions,
+    preserve: &HashSet<String>,
 ) -> io::Result<Vec<PathBuf>> {
     ensure_real_dir(workspace_root)?;
     let _ = opts.resolve_cortex_bin_string_for_workspace(Some(workspace_root))?;
     let mut written = Vec::new();
     if write_root_agents_md {
-        let root_agents = workspace_root.join("AGENTS.md");
-        write_regular_nofollow(&root_agents, render_root_agents_md(opts).as_bytes())?;
-        written.push(root_agents);
+        write_managed_file_or_preserve(
+            workspace_root,
+            "AGENTS.md",
+            render_root_agents_md(opts).as_bytes(),
+            preserve,
+            &mut written,
+        )?;
     }
     for &id in harnesses {
         let adapter = adapter_for_harness(id);
-        written.extend(adapter.bootstrap(workspace_root, opts)?);
+        written.extend(adapter.bootstrap_with_preserved(workspace_root, opts, preserve)?);
     }
     if opts.install_git_hooks {
         written.extend(git_hooks::install_managed_git_hooks(
@@ -205,4 +240,26 @@ pub fn bootstrap_harnesses(
         )?);
     }
     Ok(written)
+}
+
+/// Materialize requested harness layouts and optional universal root `AGENTS.md` via `O_NOFOLLOW`.
+/// When `!opts.force`, preserves reconciled Category B/C customized files tracked in `.cortex/managed.lock.json`.
+pub fn bootstrap_harnesses(
+    workspace_root: &Path,
+    harnesses: &[HarnessId],
+    write_root_agents_md: bool,
+    opts: &BootstrapOptions,
+) -> io::Result<Vec<PathBuf>> {
+    let preserve = if opts.force {
+        HashSet::new()
+    } else {
+        crate::upgrade::manifest::collect_verified_customized_paths_nofollow(workspace_root)?
+    };
+    bootstrap_harnesses_with_preserved(
+        workspace_root,
+        harnesses,
+        write_root_agents_md,
+        opts,
+        &preserve,
+    )
 }

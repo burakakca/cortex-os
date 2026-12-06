@@ -4,7 +4,7 @@
 
 use super::{
     extract_utterances_from_jsonl_delta, monotonic_iso8601_utc, CachedWorkspacePolicyBundle,
-    CortexCoreBackend, FileStatFingerprint, WorkspacePolicyFingerprint,
+    CortexCoreBackend, FileStatFingerprint, VerifiedWorkspaceBundle, WorkspacePolicyFingerprint,
     MAX_POLICY_CACHE_WORKSPACES,
 };
 use crate::ipc::{
@@ -16,7 +16,7 @@ use cortex_core::{
     enrich_steelman_with_packs_scoped_bounded, execute_socratic_explain,
     execute_steelman_challenge_for_paths, load_packs_from_dir_nofollow,
     merge_personal_profile_into_constitution, verify_policy_lock_nofollow, Constitution,
-    CortexPack, IngestOrigin, PersonalProfile, PolicyLockfile, Reversibility, Sensitivity,
+    IngestOrigin, PersonalProfile, Reversibility, Sensitivity,
     SocraticExplainRequest, SteelmanRequest as CoreSteelmanRequest, TeachRuleError,
     TeachRuleOptions, TeachRuleRequest as CoreTeachRuleRequest, DEFAULT_STEELMAN_SCIP_DEADLINE,
     POLICY_LOCK_FILENAME,
@@ -29,8 +29,6 @@ use std::sync::Arc;
 use std::time::Instant;
 
 const MAX_STAT_WALK_ENTRIES: usize = 512;
-
-type VerifiedWorkspaceBundle = (Constitution, Option<PolicyLockfile>, Arc<Vec<CortexPack>>);
 
 fn stat_fingerprint_from_meta(meta: &fs::Metadata) -> FileStatFingerprint {
     FileStatFingerprint {
@@ -200,13 +198,13 @@ impl CortexCoreBackend {
         if let Some(home) = std::env::var_os("HOME").filter(|v| !v.is_empty()) {
             return PathBuf::from(home).join(".cortex");
         }
-        PathBuf::from("/tmp/.cortex")
+        crate::commands::common::uid_scoped_fallback_cortex_home()
     }
 
     /// Load stat-fingerprint-cached verified `policy.lock.json`, effective `Constitution`
     /// (with personal `$CORTEX_HOME/profile.yaml` ZPD overlay), and verified `.cortex-pack/*.pack`
     /// cartridges (`DF-02a`, `#100`, `ADR-0003`, `ADR-0013`).
-    fn load_verified_workspace_bundle_full(
+    pub(crate) fn load_verified_workspace_bundle_full(
         &self,
         workspace_root: &Path,
         egress_mode_opt: Option<&str>,
@@ -230,18 +228,21 @@ impl CortexCoreBackend {
                         }
                     })?;
                 }
-                return Ok((
-                    cached.effective_constitution.clone(),
-                    cached.policy_lock.clone(),
-                    Arc::clone(&cached.packs),
-                ));
+                return Ok(VerifiedWorkspaceBundle {
+                    effective_constitution: cached.effective_constitution.clone(),
+                    policy_lock: cached.policy_lock.clone(),
+                    packs: Arc::clone(&cached.packs),
+                    constitution_on_disk: cached.constitution_on_disk,
+                    repo_constitution_blake3: cached.repo_constitution_blake3.clone(),
+                });
             }
         }
 
         let lock_opt = verify_policy_lock_nofollow(workspace_root)
             .map_err(|e| format!("POLICY_TAMPER_DETECTED: {e}"))?;
-        let (repo_constitution, _) = Constitution::load_from_workspace(workspace_root)
+        let (repo_constitution, constitution_on_disk) = Constitution::load_from_workspace(workspace_root)
             .map_err(|e| format!("POLICY_TAMPER_DETECTED: constitution load failed: {e}"))?;
+        let repo_constitution_blake3 = constitution_on_disk.then(|| repo_constitution.canonical_blake3());
         if let Some(ref lock) = lock_opt {
             if let Some(egress_mode) = egress_mode_opt {
                 check_egress_allowed(&lock.effective_controls, egress_mode).map_err(|e| {
@@ -291,12 +292,20 @@ impl CortexCoreBackend {
                     fingerprint: fp_after,
                     policy_lock: lock_opt.clone(),
                     effective_constitution: effective_constitution.clone(),
+                    constitution_on_disk,
+                    repo_constitution_blake3: repo_constitution_blake3.clone(),
                     packs: Arc::clone(&packs),
                 },
             );
         }
 
-        Ok((effective_constitution, lock_opt, packs))
+        Ok(VerifiedWorkspaceBundle {
+            effective_constitution,
+            policy_lock: lock_opt,
+            packs,
+            constitution_on_disk,
+            repo_constitution_blake3,
+        })
     }
 
     /// Resolve the effective Tier-1 repository SCIP sensitivity ceiling (`ADR-0013` §1, §4).
@@ -305,11 +314,12 @@ impl CortexCoreBackend {
         workspace_root: &Path,
         egress_mode_opt: Option<&str>,
     ) -> Result<Sensitivity, String> {
-        let (constitution, policy_lock, _) =
+        let bundle =
             self.load_verified_workspace_bundle_full(workspace_root, egress_mode_opt, false)?;
         Ok(effective_repo_scip_ceiling(
-            Some(&constitution),
-            policy_lock
+            Some(&bundle.effective_constitution),
+            bundle
+                .policy_lock
                 .as_ref()
                 .map(|l| l.effective_controls.egress_mode.as_str()),
         ))
@@ -324,8 +334,11 @@ impl CortexCoreBackend {
     ) -> Result<SteelmanResponse, String> {
         run_blocking_safe(|| {
             self.sync_external_sqlite_wal()?;
-            let (constitution, policy_lock, packs) =
+            let bundle =
                 self.load_verified_workspace_bundle_full(workspace_root, Some(egress_mode), true)?;
+            self.sync_verified_bundle_constitution(authorized_namespace, &bundle)?;
+            let (constitution, policy_lock, packs) =
+                (bundle.effective_constitution, bundle.policy_lock, bundle.packs);
             let repo_ceiling = effective_repo_scip_ceiling(
                 Some(&constitution),
                 policy_lock
@@ -506,8 +519,10 @@ impl CortexCoreBackend {
                 );
             }
             self.sync_external_sqlite_wal()?;
-            let (constitution, policy_lock, _) =
+            let bundle =
                 self.load_verified_workspace_bundle_full(workspace_root, Some(egress_mode), false)?;
+            self.sync_verified_bundle_constitution(authorized_namespace, &bundle)?;
+            let (constitution, policy_lock) = (bundle.effective_constitution, bundle.policy_lock);
             let repo_ceiling = effective_repo_scip_ceiling(
                 Some(&constitution),
                 policy_lock

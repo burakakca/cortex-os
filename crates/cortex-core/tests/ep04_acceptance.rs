@@ -377,11 +377,15 @@ fn ac_04_1_workspace_packs_blake3_verification_and_tamper_rejection() {
         .parent()
         .and_then(Path::parent)
         .expect("workspace root");
-    let packs_dir = ws_root.join(".cortex-pack");
+    let packs_dir = ws_root.join("tests/fixtures/packs");
 
     let packs = load_packs_from_dir_nofollow(&packs_dir)
-        .expect("load and verify BLAKE3 digests on .cortex-pack/*.pack");
-    assert_eq!(packs.len(), 3, "expected 3 domain cartridges in .cortex-pack/");
+        .expect("load and verify BLAKE3 digests on tests/fixtures/packs/*.pack");
+    assert_eq!(
+        packs.len(),
+        3,
+        "expected 3 domain cartridges in tests/fixtures/packs/"
+    );
     let ids: Vec<&str> = packs.iter().map(|p| p.pack_id.as_str()).collect();
     assert!(ids.contains(&"security-stride"));
     assert!(ids.contains(&"distributed-sre"));
@@ -500,7 +504,7 @@ fn ac_04_1_tag_router_strict_two_pack_cap_and_1hop_scip_routing() {
         .parent()
         .and_then(Path::parent)
         .unwrap()
-        .join(".cortex-pack");
+        .join("tests/fixtures/packs");
     let packs = load_packs_from_dir_nofollow(&packs_dir).unwrap();
 
     let engine = CortexEngine::open_in_memory().unwrap();

@@ -97,11 +97,16 @@ pub fn dispatch_command(command: Commands, heavy_gate: &SubcommandLazyResource<(
             )
         }
         Commands::Calibrate(args) => {
-            debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            if heavy_gate.policy() == CommandInitPolicy::LazyStatefulAllowed {
+                let _ = heavy_gate.get_or_try_init(|| Ok(()));
+            } else {
+                debug_assert_eq!(heavy_gate.policy(), CommandInitPolicy::StatelessZeroDb);
+            }
             let opts = crate::calibrate::CalibrateOptions {
                 personal: args.personal,
                 project: args.project,
                 force: args.force,
+                reset_axioms: args.reset_axioms,
                 cortex_home: args.cortex_home.clone(),
             };
             governance::run_calibrate_cli_with_options(args, opts)

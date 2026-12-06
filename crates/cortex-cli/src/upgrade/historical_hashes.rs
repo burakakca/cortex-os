@@ -1,4 +1,4 @@
-//! Embedded historical (`3.5.0`..`3.14.1+`) template SHA-256 catalog loaded once from
+//! Embedded historical (`3.5.0`..`3.15.0+`) template SHA-256 catalog loaded once from
 //! `crates/cortex-cli/assets/historical_template_hashes.json` via `include_str!` + `OnceLock`
 //! for non-destructive `cortex upgrade` `SAFE_TEMPLATE_UPDATE` classification (`ADR-0001`).
 
@@ -130,6 +130,7 @@ pub const HISTORICAL_V312_HASHES: HistoricalVersionTable = HistoricalVersionTabl
 pub const HISTORICAL_V313_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.13.0");
 pub const HISTORICAL_V314_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.14.0");
 pub const HISTORICAL_V3141_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.14.1");
+pub const HISTORICAL_V3150_HASHES: HistoricalVersionTable = HistoricalVersionTable::new("3.15.0");
 
 #[cfg(test)]
 mod tests {
@@ -139,13 +140,14 @@ mod tests {
     #[test]
     fn historical_json_catalog_is_semver_ordered_unique_and_covers_all_versions() {
         let tables = historical_version_tables();
-        assert!(tables.len() >= 16, "expected at least 16 historical tables (3.5.0..3.14.1+)");
+        assert!(tables.len() >= 17, "expected at least 17 historical tables (3.5.0..3.15.0+)");
         assert!(tables.iter().any(|t| t.version == "3.13.0"), "missing 3.13.0 historical table");
         assert!(tables.iter().any(|t| t.version == "3.14.0"), "missing 3.14.0 historical table");
         assert!(tables.iter().any(|t| t.version == "3.14.1"), "missing 3.14.1 historical table");
+        assert!(tables.iter().any(|t| t.version == "3.15.0"), "missing 3.15.0 historical table");
         assert!(
-            parse_semver(tables[0].version) >= parse_semver("3.14.1"),
-            "newest historical table must be >= 3.14.1, got {}",
+            parse_semver(tables[0].version) >= parse_semver("3.15.0"),
+            "newest historical table must be >= 3.15.0, got {}",
             tables[0].version
         );
         assert_eq!(tables.last().map(|t| t.version), Some("3.5.0"));
@@ -181,5 +183,6 @@ mod tests {
         assert_eq!(HISTORICAL_V313_HASHES.len(), 52);
         assert_eq!(HISTORICAL_V314_HASHES.len(), 52);
         assert_eq!(HISTORICAL_V3141_HASHES.len(), 52);
+        assert_eq!(HISTORICAL_V3150_HASHES.len(), 52);
     }
 }

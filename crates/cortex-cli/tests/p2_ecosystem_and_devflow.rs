@@ -581,7 +581,9 @@ fn git_hooks_installs_managed_hooks_refuses_foreign_and_renders_templates() {
     assert!(pre_commit.contains(MANAGED_HOOK_MARKER));
     assert!(pre_commit.contains("cortex ci-check --tier 1 --no-ignore"));
     assert!(pre_push.contains(MANAGED_HOOK_MARKER));
-    assert!(pre_push.contains("cortex adr audit || true"));
+    assert!(pre_push.contains("if [ -e _cortex/adr.lock ] || [ -L _cortex/adr.lock ]; then"));
+    assert!(pre_push.contains("cortex adr audit"));
+    assert!(!pre_push.contains("cortex adr audit || true"));
     let pc_mode = fs::symlink_metadata(ws.join(".git/hooks/pre-commit"))
         .expect("stat")
         .permissions()

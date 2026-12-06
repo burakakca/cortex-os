@@ -32,8 +32,8 @@ pub use mcp_scan::{
     McpServerPin,
 };
 pub use upgrade_checks::{
-    run_doc10_template_drift_check, run_doc11_path_shadowing_check, Doc10Result, Doc11Result,
-    PathBinaryEntry,
+    run_doc10_template_drift_check, run_doc11_path_shadowing_check,
+    run_doc11_path_shadowing_check_with_timeout, Doc10Result, Doc11Result, PathBinaryEntry,
 };
 
 use crate::doctor::env_checks::run_env_checks_doc01_to_doc07;

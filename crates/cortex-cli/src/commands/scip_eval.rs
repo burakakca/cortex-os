@@ -154,6 +154,12 @@ pub fn run_ci_check_cli(args: CiCheckArgs, heavy_gate: &SubcommandLazyResource<(
     for mv in &report.moved_symbol_candidates {
         eprintln!("WARNING: {}", mv.warning_message);
     }
+    for v in &report.tier1_advisory_violations {
+        eprintln!(
+            "WARNING: [{} / {}] {}:{}:{}: {}",
+            v.rule_id, v.severity, v.file_path, v.start_line, v.start_col, v.message
+        );
+    }
     if args.json {
         if let Ok(s) = serde_json::to_string_pretty(&report) {
             println!("{s}");

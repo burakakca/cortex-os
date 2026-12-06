@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
+const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_DISTINCT_PATH_BINARIES: usize = 16;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -113,8 +113,7 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
             } else {
                 Ok(Vec::new())
             };
-            let same_version_updates = match same_version_res {
-                Ok(updates) => updates,
+            match same_version_res {
                 Err(UpgradeError::PolicyTamper(detail)) => {
                     if first_failure
                         .as_ref()
@@ -138,59 +137,99 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
                         },
                     };
                 }
-                Err(_) => Vec::new(),
-            };
-            if !same_version_updates.is_empty() {
-                let preview: Vec<&str> = same_version_updates
-                    .iter()
-                    .take(6)
-                    .map(String::as_str)
-                    .collect();
-                Doc10Result {
-                    summary_label: "warn_template_updates".to_string(),
-                    pending_provisional_adrs: Vec::new(),
-                    check: DoctorCheckResult {
-                        id: "DOC-10".to_string(),
-                        title: "Workspace Template Version & Drift".to_string(),
-                        status: "warn".to_string(),
-                        detail: format!(
-                            "same-version template updates available ({version}, safe_template_updates={}, managed_files={managed_count}) [{}]",
-                            same_version_updates.len(),
-                            preview.join(", ")
-                        ),
-                        remediation: Some(
-                            "Run `cortex upgrade --dry-run && cortex upgrade` from an interactive human terminal to apply updated binary templates"
-                                .to_string(),
-                        ),
-                    },
+                Err(err) => {
+                    let detail = err.to_string();
+                    if crate::doctor::is_os_sandbox_eperm_msg(&detail) {
+                        let msg = format!("SANDBOX_EPERM: {detail}");
+                        if first_failure.is_none() {
+                            *first_failure =
+                                Some((CanonicalExitCode::SandboxUnavailable, msg.clone()));
+                        }
+                        Doc10Result {
+                            summary_label: "sandbox_restricted".to_string(),
+                            pending_provisional_adrs: Vec::new(),
+                            check: DoctorCheckResult {
+                                id: "DOC-10".to_string(),
+                                title: "Workspace Template Version & Drift".to_string(),
+                                status: "sandbox_restricted".to_string(),
+                                detail: msg,
+                                remediation: Some(
+                                    crate::doctor::SANDBOX_EPERM_REMEDIATION.to_string(),
+                                ),
+                            },
+                        }
+                    } else {
+                        Doc10Result {
+                            summary_label: "warn_probe_error".to_string(),
+                            pending_provisional_adrs: Vec::new(),
+                            check: DoctorCheckResult {
+                                id: "DOC-10".to_string(),
+                                title: "Workspace Template Version & Drift".to_string(),
+                                status: "warn".to_string(),
+                                detail: format!(
+                                    "same-version template update inspection failed ({version}, managed_files={managed_count}): {detail}"
+                                ),
+                                remediation: Some(
+                                    "Inspect workspace files/permissions and run `cortex upgrade --dry-run` from a human terminal"
+                                        .to_string(),
+                                ),
+                            },
+                        }
+                    }
                 }
-            } else {
-                let custom_suffix = if customized_files.is_empty() {
-                    String::new()
-                } else {
-                    let preview: Vec<&str> = customized_files
+                Ok(same_version_updates) if !same_version_updates.is_empty() => {
+                    let preview: Vec<&str> = same_version_updates
                         .iter()
                         .take(6)
                         .map(String::as_str)
                         .collect();
-                    format!(
-                        ", customized_files={} [{}]",
-                        customized_files.len(),
-                        preview.join(", ")
-                    )
-                };
-                Doc10Result {
-                    summary_label: "ok".to_string(),
-                    pending_provisional_adrs: Vec::new(),
-                    check: DoctorCheckResult {
-                        id: "DOC-10".to_string(),
-                        title: "Workspace Template Version & Drift".to_string(),
-                        status: "ok".to_string(),
-                        detail: format!(
-                            "managed.lock.json up to date (version={version}, managed_files={managed_count}, drift=0{custom_suffix})"
-                        ),
-                        remediation: None,
-                    },
+                    Doc10Result {
+                        summary_label: "warn_template_updates".to_string(),
+                        pending_provisional_adrs: Vec::new(),
+                        check: DoctorCheckResult {
+                            id: "DOC-10".to_string(),
+                            title: "Workspace Template Version & Drift".to_string(),
+                            status: "warn".to_string(),
+                            detail: format!(
+                                "same-version template updates available ({version}, safe_template_updates={}, managed_files={managed_count}) [{}]",
+                                same_version_updates.len(),
+                                preview.join(", ")
+                            ),
+                            remediation: Some(
+                                "Run `cortex upgrade --dry-run && cortex upgrade` from an interactive human terminal to apply updated binary templates"
+                                    .to_string(),
+                            ),
+                        },
+                    }
+                }
+                Ok(_) => {
+                    let custom_suffix = if customized_files.is_empty() {
+                        String::new()
+                    } else {
+                        let preview: Vec<&str> = customized_files
+                            .iter()
+                            .take(6)
+                            .map(String::as_str)
+                            .collect();
+                        format!(
+                            ", customized_files={} [{}]",
+                            customized_files.len(),
+                            preview.join(", ")
+                        )
+                    };
+                    Doc10Result {
+                        summary_label: "ok".to_string(),
+                        pending_provisional_adrs: Vec::new(),
+                        check: DoctorCheckResult {
+                            id: "DOC-10".to_string(),
+                            title: "Workspace Template Version & Drift".to_string(),
+                            status: "ok".to_string(),
+                            detail: format!(
+                                "managed.lock.json up to date (version={version}, managed_files={managed_count}, drift=0{custom_suffix})"
+                            ),
+                            remediation: None,
+                        },
+                    }
                 }
             }
         }
@@ -325,7 +364,25 @@ pub fn run_doc10_template_drift_check_with_cortex_home(
     res
 }
 
-/// Probe `<binary> --version` with a strict bounded timeout (`2s`).
+fn current_binary_version_line() -> String {
+    format!(
+        "cortex {} (build={}, schema={}, profile={})",
+        crate::CORTEX_CLI_VERSION,
+        crate::CORTEX_BUILD_VERSION,
+        cortex_core::CORTEX_SCHEMA_VERSION,
+        crate::runtime_init::active_quant_profile_id()
+    )
+}
+
+fn format_version_probe_timeout(timeout: Duration) -> String {
+    if timeout.subsec_millis() == 0 && timeout.as_secs() > 0 {
+        format!("timeout(>{}s)", timeout.as_secs())
+    } else {
+        format!("timeout(>{}ms)", timeout.as_millis())
+    }
+}
+
+/// Probe `<binary> --version` with a strict bounded timeout.
 fn probe_binary_version_bounded(binary: &Path, timeout: Duration) -> String {
     let Ok(mut child) = Command::new(binary)
         .arg("--version")
@@ -337,30 +394,42 @@ fn probe_binary_version_bounded(binary: &Path, timeout: Duration) -> String {
         return "spawn_error".to_string();
     };
 
-    let deadline = Instant::now() + timeout;
+    let start = Instant::now();
+    let deadline = start + timeout;
+    let format_finished = |child: &mut std::process::Child, status: std::process::ExitStatus| {
+        let mut out = String::new();
+        if let Some(stdout) = child.stdout.take() {
+            let _ = stdout.take(512).read_to_string(&mut out);
+        }
+        let trimmed = out.lines().next().unwrap_or("").trim().to_string();
+        if status.success() && !trimmed.is_empty() {
+            return trimmed;
+        }
+        if trimmed.is_empty() {
+            return format!("exit({})", status.code().unwrap_or(-1));
+        }
+        trimmed
+    };
+
     loop {
         match child.try_wait() {
-            Ok(Some(status)) => {
-                let mut out = String::new();
-                if let Some(stdout) = child.stdout.take() {
-                    let _ = stdout.take(512).read_to_string(&mut out);
-                }
-                let trimmed = out.lines().next().unwrap_or("").trim().to_string();
-                if status.success() && !trimmed.is_empty() {
-                    return trimmed;
-                }
-                if trimmed.is_empty() {
-                    return format!("exit({})", status.code().unwrap_or(-1));
-                }
-                return trimmed;
-            }
+            Ok(Some(status)) => return format_finished(&mut child, status),
             Ok(None) => {
-                if Instant::now() >= deadline {
+                let now = Instant::now();
+                if now >= deadline {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        return format_finished(&mut child, status);
+                    }
                     let _ = child.kill();
                     let _ = child.wait();
-                    return format!("timeout(>{}s)", timeout.as_secs());
+                    return format_version_probe_timeout(timeout);
                 }
-                std::thread::sleep(Duration::from_millis(20));
+                let step = if now.saturating_duration_since(start) < Duration::from_millis(100) {
+                    Duration::from_millis(5)
+                } else {
+                    Duration::from_millis(20)
+                };
+                std::thread::sleep(step.min(deadline.saturating_duration_since(now)));
             }
             Err(_) => {
                 let _ = child.kill();
@@ -375,12 +444,24 @@ fn probe_binary_version_bounded(binary: &Path, timeout: Duration) -> String {
 /// canonicalizing & deduplicating strictly by canonical path so duplicate `PATH` entries or
 /// symlinks pointing to the same binary produce `status: "ok"`.
 pub fn run_doc11_path_shadowing_check(path_env_override: Option<&OsStr>) -> Doc11Result {
+    run_doc11_path_shadowing_check_with_timeout(path_env_override, VERSION_PROBE_TIMEOUT)
+}
+
+/// Scan `path_env` with an explicit per-binary `--version` probe timeout and an in-process
+/// fast path when a `PATH` candidate resolves to the currently running binary.
+pub fn run_doc11_path_shadowing_check_with_timeout(
+    path_env_override: Option<&OsStr>,
+    timeout: Duration,
+) -> Doc11Result {
     let owned_env = if path_env_override.is_none() {
         std::env::var_os("PATH")
     } else {
         None
     };
     let path_os_opt = path_env_override.or(owned_env.as_deref());
+    let self_canon = std::env::current_exe()
+        .ok()
+        .and_then(|p| fs::canonicalize(&p).ok().or(Some(p)));
 
     let mut seen_canonical: HashSet<PathBuf> = HashSet::new();
     let mut distinct: Vec<PathBinaryEntry> = Vec::new();
@@ -401,7 +482,11 @@ pub fn run_doc11_path_shadowing_check(path_env_override: Option<&OsStr>) -> Doc1
             if !seen_canonical.insert(canonical_path.clone()) {
                 continue;
             }
-            let version_output = probe_binary_version_bounded(&canonical_path, VERSION_PROBE_TIMEOUT);
+            let version_output = if self_canon.as_deref() == Some(canonical_path.as_path()) {
+                current_binary_version_line()
+            } else {
+                probe_binary_version_bounded(&canonical_path, timeout)
+            };
             distinct.push(PathBinaryEntry {
                 path: candidate,
                 canonical_path,
@@ -476,4 +561,124 @@ pub(crate) fn run_doc10_and_doc11(
     );
     let doc11 = run_doc11_path_shadowing_check(None);
     (doc10, doc11)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::harnesses::skills_templates::render_root_agents_md;
+    use crate::harnesses::BootstrapOptions;
+    use crate::upgrade::manifest::{ManagedEntry, ManagedLockManifest, ManagedMode};
+    use crate::upgrade::write_manifest_nofollow;
+    use crate::xml_envelope::generate_csprng_nonce_128;
+    use cortex_core::sha256_hex;
+
+    #[test]
+    fn df31428_doc10_surfaces_same_version_non_tamper_probe_error_as_warn() {
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let ws = std::env::temp_dir().join(format!("cx-doc10-probe-err-{}", &nonce[..12]));
+        let cortex_home = ws.join("cortex_home");
+        fs::create_dir_all(&cortex_home).expect("mkdir home");
+        fs::create_dir_all(ws.join(".claude")).expect("mkdir .claude");
+
+        // Up-to-date managed AGENTS.md so summarize_workspace_drift returns UpToDate at current version.
+        let agents_md = render_root_agents_md(&BootstrapOptions::default());
+        fs::write(ws.join("AGENTS.md"), &agents_md).expect("write AGENTS.md");
+        let mut manifest = ManagedLockManifest::new(crate::CORTEX_CLI_VERSION);
+        manifest.entries.insert(
+            "AGENTS.md".to_string(),
+            ManagedEntry {
+                managed_version: crate::CORTEX_CLI_VERSION.to_string(),
+                template_hash: sha256_hex(agents_md.as_bytes()),
+                mode: ManagedMode::FullTemplate,
+                customization: None,
+            },
+        );
+        write_manifest_nofollow(&ws, &manifest).expect("write manifest");
+
+        // Oversized untracked `.claude/CLAUDE.md` (> 8 MiB MAX_MANAGED_READ_BYTES) triggers a
+        // non-tamper UsageOrIo error inside `plan_upgrade` during same-version inspection.
+        let oversized = fs::File::create(ws.join(".claude/CLAUDE.md")).expect("create oversized CLAUDE.md");
+        oversized.set_len(8 * 1024 * 1024 + 64).expect("set_len oversized CLAUDE.md");
+
+        let mut first_failure = None;
+        let res = run_doc10_template_drift_check_with_cortex_home(
+            &ws,
+            Some(&cortex_home),
+            None,
+            &mut first_failure,
+        );
+        assert_eq!(res.check.status, "warn", "unexpected DOC-10 check: {:?}", res.check);
+        assert_eq!(res.summary_label, "warn_probe_error");
+        assert!(
+            res.check.detail.contains(".claude/CLAUDE.md"),
+            "detail should surface underlying error: {}",
+            res.check.detail
+        );
+        assert!(first_failure.is_none(), "warn_probe_error must not escalate to hard failure");
+
+        let _ = fs::remove_dir_all(&ws);
+    }
+
+    #[test]
+    fn doc11_self_binary_fast_path_and_bounded_timeout_formatting() {
+        assert_eq!(VERSION_PROBE_TIMEOUT, Duration::from_secs(5));
+        assert_eq!(format_version_probe_timeout(Duration::from_secs(5)), "timeout(>5s)");
+        assert_eq!(format_version_probe_timeout(Duration::from_secs(1)), "timeout(>1s)");
+        assert_eq!(
+            format_version_probe_timeout(Duration::from_millis(500)),
+            "timeout(>500ms)"
+        );
+        assert_eq!(
+            format_version_probe_timeout(Duration::from_millis(1500)),
+            "timeout(>1500ms)"
+        );
+        assert_eq!(
+            format_version_probe_timeout(Duration::from_millis(0)),
+            "timeout(>0ms)"
+        );
+
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let root = std::env::temp_dir().join(format!("cx-doc11-fastpath-{}", &nonce[..12]));
+        let bin_self = root.join("bin_self");
+        let bin_slow = root.join("bin_slow");
+        fs::create_dir_all(&bin_self).expect("mkdir bin_self");
+        fs::create_dir_all(&bin_slow).expect("mkdir bin_slow");
+
+        // Symlink `cortex` to the currently running executable: must hit the in-process fast path
+        // without fork+exec (if it executed the test binary with `--version`, it would fail!).
+        let current_exe = std::env::current_exe().expect("current_exe");
+        std::os::unix::fs::symlink(&current_exe, bin_self.join("cortex"))
+            .expect("symlink self binary");
+
+        let fast_res = run_doc11_path_shadowing_check_with_timeout(
+            Some(bin_self.as_os_str()),
+            Duration::from_millis(1),
+        );
+        assert_eq!(fast_res.check.status, "ok");
+        assert_eq!(fast_res.binaries.len(), 1);
+        assert_eq!(fast_res.binaries[0].version_output, current_binary_version_line());
+        assert!(fast_res.binaries[0].version_output.starts_with(&format!(
+            "cortex {} (build={}, schema={}, profile=",
+            crate::CORTEX_CLI_VERSION,
+            crate::CORTEX_BUILD_VERSION,
+            cortex_core::CORTEX_SCHEMA_VERSION,
+        )));
+
+        // Sub-second bounded timeout on hanging binary (`exec sleep 10` avoids orphan grandchild).
+        let slow_bin = bin_slow.join("cortex");
+        fs::write(&slow_bin, "#!/bin/sh\nexec sleep 10\n").expect("write slow fake binary");
+        fs::set_permissions(&slow_bin, fs::Permissions::from_mode(0o755))
+            .expect("chmod slow fake binary");
+        let start = Instant::now();
+        let slow_res = run_doc11_path_shadowing_check_with_timeout(
+            Some(bin_slow.as_os_str()),
+            Duration::from_millis(250),
+        );
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert_eq!(slow_res.binaries.len(), 1);
+        assert_eq!(slow_res.binaries[0].version_output, "timeout(>250ms)");
+
+        let _ = fs::remove_dir_all(&root);
+    }
 }

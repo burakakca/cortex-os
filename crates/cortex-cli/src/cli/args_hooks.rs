@@ -200,6 +200,9 @@ pub struct BootstrapArgs {
     /// Overwrite existing non-CORTEX `.git/hooks/*` scripts when `--git-hooks` is passed.
     #[arg(long = "force-git-hooks")]
     pub force_git_hooks: bool,
+    /// Overwrite reconciled Category B/C customized managed files instead of preserving them.
+    #[arg(long)]
+    pub force: bool,
     #[arg(long)]
     pub workspace: Option<PathBuf>,
     /// Explicit `$CORTEX_HOME` directory override (for out-of-tree `local_prefs.json` and base cache).

@@ -150,6 +150,18 @@ pub fn run_calibrate_cli_with_options(args: CalibrateArgs, opts: CalibrateOption
         eprintln!("{msg}");
         return ExitCode::from(CanonicalExitCode::PolicyTamperDetected);
     }
+    if (args.personal || opts.personal) && args.db.is_some() {
+        eprintln!(
+            "cortex calibrate error: cannot combine `--personal` and `--db`; `--personal` writes `$CORTEX_HOME/profile.yaml` without touching SQLite"
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
+    if (args.personal || opts.personal) && (args.reset_axioms || opts.reset_axioms) {
+        eprintln!(
+            "cortex calibrate error: cannot combine `--personal` and `--reset-axioms`; `--personal` writes `$CORTEX_HOME/profile.yaml` without team `axioms` or `guardian_watch`"
+        );
+        return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+    }
 
     let ws = match resolve_workspace_or_cwd(args.workspace) {
         Ok(w) => w,
@@ -162,7 +174,7 @@ pub fn run_calibrate_cli_with_options(args: CalibrateArgs, opts: CalibrateOption
     if let Err(msg) = verify_human_tty_presence_for_db(
         "cortex calibrate",
         &ws.display().to_string(),
-        None,
+        args.db.as_deref(),
         false,
     ) {
         eprintln!("{msg}");
@@ -206,6 +218,76 @@ pub fn run_calibrate_cli_with_options(args: CalibrateArgs, opts: CalibrateOption
                     outcome.primary_language,
                     outcome.axioms_count
                 );
+                if outcome.preserved_existing_axioms || outcome.preserved_existing_guardians {
+                    let preserved = match (
+                        outcome.preserved_existing_axioms,
+                        outcome.preserved_existing_guardians,
+                    ) {
+                        (true, true) => "axioms and guardian_watch",
+                        (true, false) => "axioms",
+                        (false, true) => "guardian_watch",
+                        (false, false) => "",
+                    };
+                    eprintln!(
+                        "cortex calibrate notice: preserved existing `{preserved}` from `_genesis/constitution.yaml`; pass `--reset-axioms` (with `--project --force` in team-governed repos) to replace them"
+                    );
+                }
+                let has_policy_lock =
+                    std::fs::symlink_metadata(ws.join(cortex_core::POLICY_LOCK_FILENAME)).is_ok();
+                if has_policy_lock && (args.reset_axioms || opts.reset_axioms) {
+                    eprintln!(
+                        "cortex calibrate notice: `policy.lock.json` is present; run `cortex policy reseal` to update the sealed constitution digest"
+                    );
+                }
+                if let Some(db_path) = args.db {
+                    match cortex_core::verify_policy_lock_nofollow(&ws) {
+                        Err(lock_err) => {
+                            eprintln!(
+                                "cortex calibrate warning: skipping SQLite axiom sync because `policy.lock.json` verification failed ({lock_err}); run `cortex policy reseal` to reseal before syncing"
+                            );
+                        }
+                        Ok(lock_opt) => {
+                            let engine = match open_local_cli_engine(Some(db_path)) {
+                                Ok(eng) => eng,
+                                Err(e) => {
+                                    eprintln!("cortex calibrate DB open failed: {e}");
+                                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+                                }
+                            };
+                            if let Err(e) = engine.reload_constitution_from_workspace(&ws) {
+                                eprintln!("cortex calibrate failed reloading constitution: {e}");
+                                return ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage);
+                            }
+                            if let Some(ref lock) = lock_opt {
+                                let violations = cortex_core::check_required_axioms(
+                                    &lock.effective_controls,
+                                    &engine.constitution(),
+                                );
+                                if !violations.is_empty() {
+                                    eprintln!(
+                                        "cortex calibrate warning: skipping SQLite axiom sync because required axioms failed ({}); run `cortex policy reseal`",
+                                        violations.join("; ")
+                                    );
+                                    return ExitCode::from(EXIT_OK);
+                                }
+                            }
+                            let ns = resolve_workspace_namespace(&ws, None);
+                            let now_iso = monotonic_iso8601_utc();
+                            match engine.sync_constitution_axioms(&ns, &now_iso) {
+                                Ok(synced) => {
+                                    let _ = engine.persist_snapshot();
+                                    println!(
+                                        "cortex calibrate: synced {synced} constitutional axiom change(s) into SQLite (namespace={ns})"
+                                    );
+                                }
+                                Err(e) => {
+                                    eprintln!("cortex calibrate DB sync failed: {e}");
+                                    return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
+                                }
+                            }
+                        }
+                    }
+                }
             }
             ExitCode::from(EXIT_OK)
         }
@@ -918,5 +1000,54 @@ mod tests {
         assert!(s_msg.contains("QUORUM_REQUIRED"), "{s_msg}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn df314_15_calibrate_cli_rejects_personal_with_db_or_reset_axioms_as_usage_error() {
+        let args_db = CalibrateArgs {
+            workspace: None,
+            defaults: true,
+            answers: None,
+            personal: true,
+            project: false,
+            force: false,
+            reset_axioms: false,
+            db: Some(PathBuf::from("/tmp/cortex.sqlite")),
+            cortex_home: None,
+        };
+        let opts_db = CalibrateOptions {
+            personal: true,
+            project: false,
+            force: false,
+            reset_axioms: false,
+            cortex_home: None,
+        };
+        assert_eq!(
+            run_calibrate_cli_with_options(args_db, opts_db),
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        );
+
+        let args_reset = CalibrateArgs {
+            workspace: None,
+            defaults: true,
+            answers: None,
+            personal: true,
+            project: false,
+            force: false,
+            reset_axioms: true,
+            db: None,
+            cortex_home: None,
+        };
+        let opts_reset = CalibrateOptions {
+            personal: true,
+            project: false,
+            force: false,
+            reset_axioms: true,
+            cortex_home: None,
+        };
+        assert_eq!(
+            run_calibrate_cli_with_options(args_reset, opts_reset),
+            ExitCode::from(CanonicalExitCode::ShallowRepoOrUsage)
+        );
     }
 }

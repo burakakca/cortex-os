@@ -219,6 +219,12 @@ pub(crate) fn dispatch_authenticated_request(
             (resp, false)
         }
         IpcRequest::Status => {
+            if let Some(cb) = state.backend.as_cortex_backend() {
+                let _ = cb.sync_verified_workspace_constitution(
+                    &sess.canonical_workspace_root,
+                    &sess.bound_namespace,
+                );
+            }
             let active_nodes = state.backend.active_node_count(&sess.bound_namespace).unwrap_or(0);
             let live_model_id: &str = match state.backend.as_cortex_backend() {
                 Some(backend) => backend.active_model_id(),
@@ -250,5 +256,82 @@ pub(crate) fn dispatch_authenticated_request(
             state.shutdown_flag.store(true, Ordering::SeqCst);
             (IpcResponse::ShuttingDown, true)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::serve::{CortexCoreBackend, DaemonConfig, RecallBackend};
+    use cortex_core::policy_ratchet::{
+        PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+    };
+    use cortex_core::{Constitution, CortexEngine};
+    use std::fs;
+
+    #[test]
+    fn df314_16_status_hot_syncs_removed_axioms_and_fails_closed_on_tampered_lock() {
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-disp-df314-16-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let ch = base.join("ch");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let ws_ns = "ws:df31416statustest00000000000000";
+
+        let mut c = Constitution::default_profile();
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let backend = Arc::new(CortexCoreBackend::new(engine).with_cortex_home(&ch));
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            Arc::clone(&backend) as Arc<dyn RecallBackend>,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+        let sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let creds = PeerCredentials {
+            uid: 0,
+            pid: Some(std::process::id()),
+        };
+
+        // 1. Initial `Status` hot-syncs all 3 axioms from disk.
+        let (resp1, _) = dispatch_authenticated_request(&sess, &creds, IpcRequest::Status, &state);
+        match resp1 {
+            IpcResponse::Status(s) => assert_eq!(s.active_nodes, 3),
+            other => panic!("expected Status, got {other:?}"),
+        }
+
+        // 2. Remove `AX-002` on disk -> next `Status` immediately reports `active_nodes == 2`.
+        c.axioms.retain(|a| a.id != "AX-002");
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let (resp2, _) = dispatch_authenticated_request(&sess, &creds, IpcRequest::Status, &state);
+        match resp2 {
+            IpcResponse::Status(s) => assert_eq!(s.active_nodes, 2),
+            other => panic!("expected Status, got {other:?}"),
+        }
+
+        // 3. Seal `policy.lock.json`, then remove `AX-003` WITHOUT resealing -> `Status` stays at 2 (fail-closed!).
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = compute_policy_lock(&ws_canon, &controls, &["org:test".into()]).unwrap();
+        write_policy_lock_nofollow(&ws_canon, &lock).unwrap();
+        c.axioms.retain(|a| a.id != "AX-003");
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let (resp3, _) = dispatch_authenticated_request(&sess, &creds, IpcRequest::Status, &state);
+        match resp3 {
+            IpcResponse::Status(s) => assert_eq!(s.active_nodes, 2),
+            other => panic!("expected Status, got {other:?}"),
+        }
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -9,15 +9,18 @@
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow,
 };
 use crate::harnesses::skills_templates::{
-    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle,
+    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle_with_preserved,
 };
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
-use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use crate::harnesses::{
+    BootstrapOptions, HarnessAdapter, HarnessId, write_managed_file_or_preserve,
+};
 use crate::ipc::resolve_client_egress_mode;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +31,13 @@ impl HarnessAdapter for OpenCodeAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::OpenCode
     }
-    fn bootstrap(&self, ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
-        bootstrap_opencode(ws, opts)
+    fn bootstrap_with_preserved(
+        &self,
+        ws: &Path,
+        opts: &BootstrapOptions,
+        preserve: &HashSet<String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        bootstrap_opencode_with_preserved(ws, opts, preserve)
     }
     fn verify_layout(&self, ws: &Path) -> Result<bool, String> {
         verify_opencode_layout(ws)
@@ -286,24 +294,41 @@ pub fn bootstrap_opencode(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    bootstrap_opencode_with_preserved(workspace_root, opts, &HashSet::new())
+}
+
+pub(crate) fn bootstrap_opencode_with_preserved(
+    workspace_root: &Path,
+    opts: &BootstrapOptions,
+    preserve: &HashSet<String>,
+) -> io::Result<Vec<PathBuf>> {
     verify_dir_chain_nofollow(workspace_root, &[".opencode", "plugins"])
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let mut written = Vec::new();
-    let cfg_path = workspace_root.join("opencode.json");
-    write_regular_nofollow(
-        &cfg_path,
+    write_managed_file_or_preserve(
+        workspace_root,
+        "opencode.json",
         &serialize_pretty_json(&opencode_config_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
     )?;
-    written.push(cfg_path);
 
     let opencode_dir = workspace_root.join(".opencode");
     ensure_real_dir(&opencode_dir)?;
 
-    let plugin_path = opencode_dir.join("plugins/cortex-os.ts");
-    write_regular_nofollow(&plugin_path, opencode_plugin_ts(opts)?.as_bytes())?;
-    written.push(plugin_path);
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".opencode/plugins/cortex-os.ts",
+        opencode_plugin_ts(opts)?.as_bytes(),
+        preserve,
+        &mut written,
+    )?;
 
-    written.extend(write_progressive_skills_bundle(&opencode_dir.join("skills"))?);
+    written.extend(write_progressive_skills_bundle_with_preserved(
+        workspace_root,
+        &opencode_dir.join("skills"),
+        preserve,
+    )?);
     verify_opencode_layout(workspace_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     Ok(written)

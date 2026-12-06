@@ -39,6 +39,7 @@
 
 pub mod adr_registry;
 pub mod ast_synthesis;
+mod ast_synthesis_blind_gate;
 pub mod audit_ledger;
 pub mod bpe_budget;
 pub mod ci_ast_diff;

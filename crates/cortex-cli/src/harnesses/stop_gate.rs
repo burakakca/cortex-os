@@ -729,6 +729,9 @@ fn snapshot_working_tree_tier1_scan_inner(
                         );
                     }
                     for v in &tier1_report.blocking_violations {
+                        if crate::ci_check::severity_rank_fail_closed(&v.severity) < 3 {
+                            continue;
+                        }
                         let summary = v.message.lines().next().unwrap_or(&v.message).trim();
                         record_non_tamper(
                             &mut non_tamper_violations,

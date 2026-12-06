@@ -736,15 +736,24 @@ fn p0_policy_controls_enforcement_helpers_behave_fail_closed() {
     assert!(check_required_axioms(&strict, &strict_const).is_empty());
 
     // 4. `check_rule_severities`
+    // Templates start with empty `rule_severities` (no dead/unprovided rule IDs); populate explicitly
+    // to verify locked rule-severity enforcement.
+    assert!(balanced.rule_severities.is_empty());
+    assert!(strict.rule_severities.is_empty());
+    let mut strict_rules = strict.clone();
+    strict_rules.rule_severities = BTreeMap::from([
+        ("no-raw-sql-concat".to_string(), "block".to_string()),
+        ("require-session-tenant-id".to_string(), "block".to_string()),
+    ]);
     let mut loaded_ok = BTreeMap::from([
         ("no-raw-sql-concat".to_string(), "error".to_string()),
         ("require-session-tenant-id".to_string(), "block".to_string()),
     ]);
-    assert!(check_rule_severities(&strict, &loaded_ok).is_empty());
+    assert!(check_rule_severities(&strict_rules, &loaded_ok).is_empty());
 
     // Missing required rule.
     loaded_ok.remove("require-session-tenant-id");
-    let miss_v = check_rule_severities(&strict, &loaded_ok);
+    let miss_v = check_rule_severities(&strict_rules, &loaded_ok);
     assert_eq!(miss_v.len(), 1);
     assert!(
         miss_v[0].contains("POLICY_RULE_MISSING") && miss_v[0].contains("require-session-tenant-id"),
@@ -756,7 +765,7 @@ fn p0_policy_controls_enforcement_helpers_behave_fail_closed() {
         ("no-raw-sql-concat".to_string(), "warn".to_string()),
         ("require-session-tenant-id".to_string(), "unknown_sev".to_string()),
     ]);
-    let bad_v = check_rule_severities(&strict, &loaded_bad);
+    let bad_v = check_rule_severities(&strict_rules, &loaded_bad);
     assert_eq!(bad_v.len(), 2);
     assert!(bad_v.iter().any(|m| m.contains("POLICY_RULE_DOWNGRADED")));
     assert!(bad_v.iter().any(|m| m.contains("POLICY_RULE_SEVERITY_INVALID")));

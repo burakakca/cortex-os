@@ -5,6 +5,7 @@
 
 #![forbid(unsafe_code)]
 
+use crate::harnesses::git_hooks::{LocalGitHookState, inspect_local_git_hook_nofollow};
 use crate::ipc::constant_time_eq;
 use crate::upgrade::base_cache::{resolve_merge_base_offline, store_canonical_base_nofollow};
 use crate::upgrade::catalog::{
@@ -13,6 +14,7 @@ use crate::upgrade::catalog::{
 use crate::upgrade::journal::UpgradeJournal;
 use crate::upgrade::manifest::{
     BootstrapProfileRecord, ManagedEntry, ManagedLockManifest, ManagedMode,
+    is_workstation_local_git_hook_path,
 };
 use crate::upgrade::merge::{
     ConstitutionMergeResult, format_no_base_conflict_preview, merge_constitution_yaml_keys,
@@ -28,6 +30,7 @@ use crate::upgrade::types::{
 use crate::upgrade::{read_regular_bytes_nofollow, write_file_nofollow_mode};
 use cortex_core::sha256_hex;
 use std::collections::BTreeMap;
+use std::io;
 use std::path::{Path, PathBuf};
 
 pub(super) struct StagedWrite {
@@ -63,6 +66,10 @@ pub(super) fn stage_upgrade_plan_entries(
         .unwrap_or_else(|| ManagedLockManifest::new(&plan.to_version));
     next_manifest.cortex_version = plan.to_version.clone();
     next_manifest.bootstrap_profile = Some(resolved_profile);
+    // Prune any legacy workstation-local `.git/hooks/*` entries idempotently (`ADR-0023` §3.2).
+    next_manifest
+        .entries
+        .retain(|rel, _| !is_workstation_local_git_hook_path(rel));
 
     for entry in &plan.entries {
         match entry.classification {
@@ -129,6 +136,24 @@ pub(super) fn stage_upgrade_plan_entries(
                         },
                     );
                 } else {
+                    let is_local_hook = is_workstation_local_git_hook_path(&entry.path);
+                    if is_local_hook {
+                        match inspect_local_git_hook_nofollow(&opts.workspace, &entry.path) {
+                            Ok(LocalGitHookState::Managed { .. }) => {}
+                            Ok(LocalGitHookState::Absent | LocalGitHookState::Foreign { .. }) => {
+                                continue;
+                            }
+                            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                                return Err(UpgradeError::PolicyTamper(e.to_string()));
+                            }
+                            Err(e) => {
+                                return Err(UpgradeError::UsageOrIo(format!(
+                                    "failed inspecting git hook `{}`: {e}",
+                                    entry.path
+                                )));
+                            }
+                        }
+                    }
                     let already_target = read_on_disk_template_hash(
                         &opts.workspace,
                         &entry.path,
@@ -150,20 +175,22 @@ pub(super) fn stage_upgrade_plan_entries(
                             target_sha256: tpl.template_hash.clone(),
                         });
                     }
-                    let _ = store_canonical_base_nofollow(
-                        &opts.cortex_home,
-                        &opts.workspace,
-                        &tpl.content,
-                    );
-                    next_manifest.entries.insert(
-                        entry.path.clone(),
-                        ManagedEntry {
-                            managed_version: plan.to_version.clone(),
-                            template_hash: tpl.template_hash.clone(),
-                            mode: ManagedMode::FullTemplate,
-                            customization: None,
-                        },
-                    );
+                    if !is_local_hook {
+                        let _ = store_canonical_base_nofollow(
+                            &opts.cortex_home,
+                            &opts.workspace,
+                            &tpl.content,
+                        );
+                        next_manifest.entries.insert(
+                            entry.path.clone(),
+                            ManagedEntry {
+                                managed_version: plan.to_version.clone(),
+                                template_hash: tpl.template_hash.clone(),
+                                mode: ManagedMode::FullTemplate,
+                                customization: None,
+                            },
+                        );
+                    }
                 }
             }
             UpgradeClass::ConflictNeedsMerge => {
@@ -274,9 +301,10 @@ pub(super) fn stage_upgrade_plan_entries(
         }
     }
 
-    // Converge EVERY catalog entry whose on-disk hash already equals `tpl.template_hash`.
+    // Converge EVERY Git-trackable catalog entry whose on-disk hash already equals `tpl.template_hash`.
     for (rel, tpl) in catalog {
         if is_explicit_user_data_path(rel)
+            || is_workstation_local_git_hook_path(rel)
             || merge_files.iter().any(|m| m.original_path == *rel)
         {
             continue;
@@ -335,6 +363,10 @@ pub(super) fn stage_upgrade_plan_entries(
             }
         }
     }
+
+    next_manifest
+        .entries
+        .retain(|rel, _| !is_workstation_local_git_hook_path(rel));
 
     Ok(StagedUpgradePayload {
         staged_writes,

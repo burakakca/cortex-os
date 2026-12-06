@@ -4,9 +4,10 @@
 #![forbid(unsafe_code)]
 
 pub use crate::upgrade::manifest_io::{
-    ensure_manifest_allows_write_for_current_cli, load_manifest_nofollow,
-    record_generated_managed_files_nofollow, record_generated_managed_files_with_profile_nofollow,
-    write_manifest_nofollow,
+    collect_verified_customized_paths_nofollow, ensure_manifest_allows_write_for_current_cli,
+    load_manifest_nofollow, record_generated_managed_files_nofollow,
+    record_generated_managed_files_with_profile_nofollow,
+    record_generated_managed_files_with_profile_preserving_nofollow, write_manifest_nofollow,
 };
 use crate::upgrade::validators::{
     CustomizationCategory, classify_customization_category, is_policy_lock_sealed_path_norm,
@@ -151,6 +152,19 @@ pub fn classify_semver_delta(workspace_ver: &str, target_binary_ver: &str) -> Op
     } else {
         Some(SemverDelta::Patch)
     }
+}
+
+/// Single source of truth for untracked, workstation-local Git hook paths excluded from
+/// Git-tracked `.cortex/managed.lock.json` (`ADR-0023` §1).
+pub(crate) fn is_workstation_local_git_hook_path(rel: &str) -> bool {
+    let norm = rel.trim().replace('\\', "/");
+    let mut trimmed = norm.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    low.strip_prefix(".git/hooks/")
+        .is_some_and(|rest| !rest.is_empty())
 }
 
 /// Validate a manifest relative path (strictly POSIX relative, zero `..`, zero absolute/NUL).
@@ -331,7 +345,21 @@ mod tests {
     }
 
     #[test]
-    fn record_generated_managed_files_skips_user_data_and_outside_paths() {
+    fn is_workstation_local_git_hook_path_matches_normalized_hook_paths_only() {
+        assert!(is_workstation_local_git_hook_path(".git/hooks/pre-commit"));
+        assert!(is_workstation_local_git_hook_path(".git/hooks/pre-push"));
+        assert!(is_workstation_local_git_hook_path("./.git/hooks/pre-commit"));
+        assert!(is_workstation_local_git_hook_path("././.git/hooks/post-checkout"));
+        assert!(is_workstation_local_git_hook_path(".GIT/Hooks/Pre-Commit"));
+        assert!(is_workstation_local_git_hook_path(".git\\hooks\\pre-push"));
+        assert!(!is_workstation_local_git_hook_path(".git/hooks/"));
+        assert!(!is_workstation_local_git_hook_path("/.git/hooks/pre-commit"));
+        assert!(!is_workstation_local_git_hook_path("subdir/.git/hooks/pre-commit"));
+        assert!(!is_workstation_local_git_hook_path(".agents/plugins/cortex-os/hooks.json"));
+    }
+
+    #[test]
+    fn record_generated_managed_files_skips_user_data_git_hooks_and_outside_paths() {
         let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
         let base = std::env::temp_dir().join(format!("cx-rec-manifest-{}", &nonce[..12]));
         let ws = base.join("ws");
@@ -343,6 +371,11 @@ mod tests {
         fs::write(ws.join("docs/adr/ADR-0001.md"), "# user adr\n").unwrap();
         fs::write(ws.join(".cortex/rules/custom.yml"), "id: user\n").unwrap();
         fs::write(ws.join(".git/hooks/pre-commit"), "#!/bin/sh\necho user-hook\n").unwrap();
+        fs::write(
+            ws.join(".git/hooks/pre-push"),
+            crate::harnesses::git_hooks::PRE_PUSH_SCRIPT,
+        )
+        .unwrap();
 
         let none = record_generated_managed_files_nofollow(
             &ws,
@@ -351,9 +384,10 @@ mod tests {
                 ws.join("docs/adr/ADR-0001.md"),
                 ws.join(".cortex/rules/custom.yml"),
                 ws.join(".git/hooks/pre-commit"),
+                ws.join(".git/hooks/pre-push"),
             ],
         )
-        .expect("skip user/outside files");
+        .expect("skip user/git-hook/outside files");
         assert!(none.is_none());
         assert!(!ws.join(MANIFEST_REL_PATH).exists());
 

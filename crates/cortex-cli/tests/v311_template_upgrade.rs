@@ -1383,15 +1383,17 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
     );
     assert_ne!(sha256_hex(CANONICAL_CORTEX_CI_YML.as_bytes()), v3110_ci_sha);
 
-    let seatbelt_v3110_sha = sha256_hex(EMBEDDED_MACOS_SEATBELT_PROFILE.as_bytes());
-    let linux_v3110_sha = sha256_hex(EMBEDDED_LINUX_SANDBOX_SCRIPT.as_bytes());
-    let adr_v3110_sha = sha256_hex(SKILL_CORTEX_ADR_MD.as_bytes());
+    // Pinned v3.11.0 SHA-256 digests from `historical_template_hashes.json` (never hash live
+    // templates here so later template evolutions do not break historical v3.11.0 coverage tests).
+    let seatbelt_v3110_sha = "e05eea24858f12778cb74579b74ecda33a867d2b2c7df4ce95200a91a00542aa";
+    let linux_v3110_sha = "41dd0728c4f8b71277d7fa5df1324f4b06557ed29cef6b6dd33f3bc77a47fa95";
+    let adr_v3110_sha = "775112bdf428b0fdec60671bc96afecc730215e59286408baa0e5941cc630527";
     let records = historical_template_records();
 
     for (rel, expected_sha) in [
         (".github/workflows/cortex-ci.yml", v3110_ci_sha.as_str()),
-        ("profiles/scip-macos-seatbelt.sb", seatbelt_v3110_sha.as_str()),
-        ("scripts/cortex-scip-linux-sandbox.sh", linux_v3110_sha.as_str()),
+        ("profiles/scip-macos-seatbelt.sb", seatbelt_v3110_sha),
+        ("scripts/cortex-scip-linux-sandbox.sh", linux_v3110_sha),
     ] {
         assert!(
             HISTORICAL_V3110_HASHES

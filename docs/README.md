@@ -36,7 +36,7 @@ To prevent documentation drift, each cross-cutting topic has **one canonical own
 | **`policy.lock.json` v1.2 (`13` Controls), `parent_controls_floor` & Team Schemas** | [Team & Multi-Discipline Governance](./team-and-multi-discipline-governance.md) |
 | **Epistemic Trust Tiers, U-Gate v2 Policy & Quantitative Eval Acceptance Gates** | [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) |
 | **Contributor DCO, Modularity Ratchet & PR Gates** | [Contributing Guide](../CONTRIBUTING.md) |
-| **Complete Sealed ADR Registry (`ADR-0001..ADR-0022`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
+| **Complete Sealed ADR Registry (`ADR-0001..ADR-0023`)** | [Sealed Architecture Decision Records](#sealed-architecture-decision-records) *(below)* |
 
 ---
 
@@ -68,3 +68,4 @@ Sealed `HUMAN_VERIFIED` ADRs in `docs/adr/` are strictly append-only and byte-im
 | [ADR-0020](./adr/ADR-0020-workspace-first-path-tier-architecture.md) | `v3.15.0` | Workspace-first 4-tier `Tier × Operation` path architecture separating CORTEX kernel (1A/1B/1C), user secrets (2B), and opt-in Tier-3 external host controls (`policy.lock.json` v1.3 `external_host_policy`) |
 | [ADR-0021](./adr/ADR-0021-workspace-default-local-reversible-git.md) | `v3.15.0` | Workspace-default bounded local reversible Git writes (`add`/`commit`/`branch`/`switch -c`/`stash`) with hardened parser/worktree checks and opt-in `policy.lock.json` v1.3 `git_local_write_policy` lock |
 | [ADR-0022](./adr/ADR-0022-clap-derived-shell-cli-governance-boundary.md) | `v3.15.0` | Clap-derived multi-level shell CLI governance boundary permitting verified read-only `StatelessZeroDb` inspection subcommands while preserving fail-closed mutating CLI blocks |
+| [ADR-0023](./adr/ADR-0023-workstation-local-git-hooks-manifest-boundary.md) | `v3.15.0` | Workstation-local `.git/hooks/*` excluded from Git-tracked `.cortex/managed.lock.json`, marker-driven local upgrades, N-1 legacy manifest tolerance/pruning & symlink-free linked `git worktree` hook resolution *(narrows `ADR-0001` / `ADR-0018`)* |

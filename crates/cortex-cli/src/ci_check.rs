@@ -84,8 +84,8 @@ pub(crate) fn severity_rank_fail_closed(raw: &str) -> u8 {
     match raw.trim().to_ascii_lowercase().as_str() {
         "error" | "block" | "critical" | "high" | "deny" => 3,
         "warn" | "warning" => 2,
-        "info" => 1,
-        "off" => 0,
+        "info" | "note" | "hint" => 1,
+        "off" | "none" | "disabled" => 0,
         _ => 0,
     }
 }
@@ -134,6 +134,47 @@ fn collect_combined_rule_severities(
         }
     }
     Ok(loaded_sevs)
+}
+
+pub(crate) fn apply_locked_ast_rule_severities(
+    ast_rules: &mut [cortex_core::CompiledAstPolicyRule],
+    lock_opt: Option<&PolicyLockfile>,
+) {
+    let Some(lock) = lock_opt else {
+        return;
+    };
+    for rule in ast_rules {
+        if let Some(locked_sev) = lock.effective_controls.rule_severities.get(&rule.id)
+            && severity_rank_fail_closed(locked_sev) > severity_rank_fail_closed(&rule.severity)
+        {
+            rule.severity = locked_sev.clone();
+        }
+    }
+}
+
+fn partition_tier1_violations(
+    violations: Vec<AstRuleViolation>,
+) -> (Vec<AstRuleViolation>, Vec<AstRuleViolation>) {
+    let mut blocking = Vec::new();
+    let mut advisory = Vec::new();
+    for v in violations {
+        match severity_rank_fail_closed(&v.severity) {
+            r if r >= 3 => blocking.push(v),
+            1 | 2 => advisory.push(v),
+            _ => {}
+        }
+    }
+    (blocking, advisory)
+}
+
+fn combine_tier1_sarif_violations(
+    blocking: &[AstRuleViolation],
+    advisory: &[AstRuleViolation],
+) -> Vec<AstRuleViolation> {
+    let mut all = Vec::with_capacity(blocking.len() + advisory.len());
+    all.extend(blocking.iter().cloned());
+    all.extend(advisory.iter().cloned());
+    all
 }
 
 fn apply_locked_scip_rule_severities(
@@ -453,7 +494,7 @@ fn execute_unborn_head_ci_check(
         };
 
     if opts.tier == 1 {
-        let (ast_rules, policy_src) =
+        let (mut ast_rules, policy_src) =
             match load_tier1_ast_policies(batch_reader, None, resolved_policy_dir.as_deref()) {
                 Ok(pair) => pair,
                 Err((code, msg)) => {
@@ -498,6 +539,7 @@ fn execute_unborn_head_ci_check(
                 );
             }
         }
+        apply_locked_ast_rule_severities(&mut ast_rules, unborn_lock.as_ref());
 
         let mut tier1_files = Vec::new();
         let mut unscannable_violations = Vec::new();
@@ -597,12 +639,18 @@ fn execute_unborn_head_ci_check(
         report.moved_symbol_candidates = tier1_out.moved_symbol_candidates;
         report.route_files_evaluated = tier1_out.route_files_evaluated;
         report.skipped_unrelated_files = tier1_out.skipped_unrelated_route_files;
-        report.tier1_blocking_violations = tier1_out.blocking_violations;
+        let (blocking, advisory) = partition_tier1_violations(tier1_out.blocking_violations);
+        report.tier1_blocking_violations = blocking;
+        report.tier1_advisory_violations = advisory;
 
         if let Some(ref sarif_path) = opts.sarif_out {
+            let sarif_violations = combine_tier1_sarif_violations(
+                &report.tier1_blocking_violations,
+                &report.tier1_advisory_violations,
+            );
             let log = build_tier1_sarif_log_with_audit(
                 "cortex-ci-tier1",
-                &report.tier1_blocking_violations,
+                &sarif_violations,
                 &report.moved_symbol_candidates,
                 &report.custom_tier2a_audit_paths,
             );
@@ -830,6 +878,8 @@ pub struct CiCheckReport {
     pub provisional_quarantine_warnings: Vec<String>,
     pub added_suppressions: Vec<AddedSuppressionHit>,
     pub tier1_blocking_violations: Vec<AstRuleViolation>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tier1_advisory_violations: Vec<AstRuleViolation>,
     pub tier1_exempted_legacy_count: usize,
     pub tier1_short_wrapper_blocks: usize,
     pub moved_symbol_candidates: Vec<MovedSymbolCandidate>,
@@ -863,6 +913,7 @@ impl CiCheckReport {
             provisional_quarantine_warnings: Vec::new(),
             added_suppressions: Vec::new(),
             tier1_blocking_violations: Vec::new(),
+            tier1_advisory_violations: Vec::new(),
             tier1_exempted_legacy_count: 0,
             tier1_short_wrapper_blocks: 0,
             moved_symbol_candidates: Vec::new(),
@@ -1174,7 +1225,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
 
     // 4. Execute `Tier 1` or `Tier 2` policy evaluation + SARIF `2.1.0` generation.
     if opts.tier == 1 {
-        let (ast_rules, policy_src) = match load_tier1_ast_policies(
+        let (mut ast_rules, policy_src) = match load_tier1_ast_policies(
             &mut batch_reader,
             Some(&effective_base),
             opts.policy_dir.as_deref(),
@@ -1220,6 +1271,7 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
                 );
             }
         }
+        apply_locked_ast_rule_severities(&mut ast_rules, effective_policy_lock.as_ref());
 
         let (tier1_files, unscannable_violations) = build_tier1_changed_files_strict(
             &mut batch_reader,
@@ -1277,12 +1329,18 @@ pub fn execute_ci_check(opts: &CiCheckOptions) -> CiCheckReport {
         report.moved_symbol_candidates = tier1_out.moved_symbol_candidates;
         report.route_files_evaluated = tier1_out.route_files_evaluated;
         report.skipped_unrelated_files = tier1_out.skipped_unrelated_route_files;
-        report.tier1_blocking_violations = tier1_out.blocking_violations;
+        let (blocking, advisory) = partition_tier1_violations(tier1_out.blocking_violations);
+        report.tier1_blocking_violations = blocking;
+        report.tier1_advisory_violations = advisory;
 
         if let Some(ref sarif_path) = opts.sarif_out {
+            let sarif_violations = combine_tier1_sarif_violations(
+                &report.tier1_blocking_violations,
+                &report.tier1_advisory_violations,
+            );
             let sarif_log = build_tier1_sarif_log_with_audit(
                 "cortex-ci-tier1",
-                &report.tier1_blocking_violations,
+                &sarif_violations,
                 &report.moved_symbol_candidates,
                 &report.custom_tier2a_audit_paths,
             );

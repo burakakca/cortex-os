@@ -8,16 +8,19 @@
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow,
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, verify_progressive_skills_bundle_if_present,
-    write_progressive_skills_bundle,
+    write_progressive_skills_bundle_with_preserved,
 };
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
-use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use crate::harnesses::{
+    BootstrapOptions, HarnessAdapter, HarnessId, write_managed_file_or_preserve,
+};
 use crate::ipc::resolve_client_egress_mode;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -28,8 +31,13 @@ impl HarnessAdapter for PiAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::Pi
     }
-    fn bootstrap(&self, ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
-        bootstrap_pi(ws, opts)
+    fn bootstrap_with_preserved(
+        &self,
+        ws: &Path,
+        opts: &BootstrapOptions,
+        preserve: &HashSet<String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        bootstrap_pi_with_preserved(ws, opts, preserve)
     }
     fn verify_layout(&self, ws: &Path) -> Result<bool, String> {
         verify_pi_layout(ws)
@@ -224,24 +232,40 @@ export default function cortexOsExtension(pi: any) {{
 }
 
 pub fn bootstrap_pi(workspace_root: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
+    bootstrap_pi_with_preserved(workspace_root, opts, &HashSet::new())
+}
+
+pub(crate) fn bootstrap_pi_with_preserved(
+    workspace_root: &Path,
+    opts: &BootstrapOptions,
+    preserve: &HashSet<String>,
+) -> io::Result<Vec<PathBuf>> {
     verify_dir_chain_nofollow(workspace_root, &[".pi", "extensions"])
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let pi_dir = workspace_root.join(".pi");
     ensure_real_dir(&pi_dir)?;
     let mut written = Vec::new();
 
-    let mcp_path = pi_dir.join("mcp.json");
-    write_regular_nofollow(
-        &mcp_path,
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".pi/mcp.json",
         &serialize_pretty_json(&pi_mcp_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
     )?;
-    written.push(mcp_path);
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".pi/extensions/cortex-os.ts",
+        pi_extension_ts(opts)?.as_bytes(),
+        preserve,
+        &mut written,
+    )?;
 
-    let ext_path = pi_dir.join("extensions/cortex-os.ts");
-    write_regular_nofollow(&ext_path, pi_extension_ts(opts)?.as_bytes())?;
-    written.push(ext_path);
-
-    written.extend(write_progressive_skills_bundle(&pi_dir.join("skills"))?);
+    written.extend(write_progressive_skills_bundle_with_preserved(
+        workspace_root,
+        &pi_dir.join("skills"),
+        preserve,
+    )?);
     verify_pi_layout(workspace_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     Ok(written)

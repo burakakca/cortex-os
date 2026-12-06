@@ -3,7 +3,7 @@
 //!
 //! Collects votes across all present rule & hook files so conflicting evidence falls back cleanly
 //! to `false` (ambiguous), extracts any existing pinned `/.../cortex` path from hook configs when
-//! `local_prefs.json` is not yet present, and recognizes historical `v3.12.0` lean/OSS hashes.
+//! `local_prefs.json` is not yet present, and recognizes historical `v3.12.0`..`v3.15.0` lean/OSS hashes.
 
 #![forbid(unsafe_code)]
 
@@ -22,6 +22,81 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 const MAX_INFER_READ_BYTES: u64 = 512 * 1024;
+
+/// Historical `(rel_path, lean_sha256, socratic_sha256)` rule-file digests across `v3.12.0`..`v3.15.0`
+/// so profile inference remains accurate after embedded rule templates evolve.
+const HIST_RULE_LEAN_SOCRATIC_PAIRS: &[(&str, &str, &str)] = &[
+    // v3.13.0..v3.15.0 root AGENTS.md
+    (
+        "AGENTS.md",
+        "777f7fc8afa65c7f895e0280bfc1f97342302add69ca9ab1d586c035cf3cff7a",
+        "e2467ff00475c01a2d3d421cfdbdac02275c21c76e55be77a93c49925ad9377e",
+    ),
+    // v3.12.0 Antigravity rules
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "14db2f96df7b7942749b16b992b313484d6de6ee7a169d5043a15cbc65374923",
+        "a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec",
+    ),
+    // v3.13.0..v3.15.0 Antigravity rules
+    (
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
+        "92baceda3ec0190df9678db4f4dd0c439155a43b06eb1711aab0dbc4189d0556",
+        "671e7f44460ef5931330e0b9845fbe4e96127125e0d5cccb5bbc0d6800327587",
+    ),
+    // v3.13.0..v3.15.0 Claude rules
+    (
+        ".claude/CLAUDE.md",
+        "325a7760dcb5b9b1a021d4318fdbf6646aa82024e74980dd67b8ace48ea255ea",
+        "8f516b0f1c7bb55d20747cc7ecd2c681b516719957da78ef154fe1cee09218bf",
+    ),
+    // v3.13.0..v3.15.0 Cursor rules
+    (
+        ".cursor/rules/cortex-os.mdc",
+        "0a31d59f81df2465d339e1f40bb262444d8207a8b3b63ca457228e599c9bece8",
+        "53724055dde859592d91a68b1795fdf0dbc8affaae0d82bd0eeb808876badf49",
+    ),
+    // v3.13.0..v3.15.0 Gemini Legacy rules
+    (
+        ".gemini/GEMINI.md",
+        "848967983299182e178cc191d98d1953f5a6dc744cb81bb3568d93e8d1f0fd7d",
+        "04415fc8493abbc637c1b63bd087c291687059711873e913731d25011d1e6be0",
+    ),
+];
+
+/// Historical `(rel_path, oss_sha256, default_sha256)` hook/plugin digests across `v3.12.0`..`v3.15.0`.
+const HIST_HOOK_OSS_DEFAULT_PAIRS: &[(&str, &str, &str)] = &[
+    // v3.12.0 Antigravity hooks.json
+    (
+        ".agents/plugins/cortex-os/hooks.json",
+        "a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271",
+        "e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0",
+    ),
+    // v3.12.0 OpenCode v1 plugin
+    (
+        ".opencode/plugins/cortex-os.ts",
+        "9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c",
+        "463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891",
+    ),
+    // v3.13.0..v3.14.1 OpenCode v1 plugin
+    (
+        ".opencode/plugins/cortex-os.ts",
+        "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5",
+        "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e",
+    ),
+    // v3.15.0 OpenCode v2 plugin
+    (
+        ".opencode/plugins/cortex-os.ts",
+        "189d63861407470a86e8771a61c596219c157e3e9380a67c13901e3919eb76f9",
+        "c87c7c3cd987b457bf5aae6d8e93ca8e118081211cd71eb5f5da31ce0db6bc13",
+    ),
+    // v3.12.0 Pi extension
+    (
+        ".pi/extensions/cortex-os.ts",
+        "320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c",
+        "7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e",
+    ),
+];
 
 fn read_opt_bytes(ws: &Path, rel: &str) -> Option<Vec<u8>> {
     let full = ws.join(rel);
@@ -89,6 +164,7 @@ pub fn infer_bootstrap_profile_from_workspace(
         lean_profile: lean,
         install_git_hooks: false,
         force_git_hooks: false,
+        ..BootstrapOptions::default()
     };
 
     // 1. Collect votes across ALL rule Markdown files for lean vs default (socratic).
@@ -121,18 +197,17 @@ pub fn infer_bootstrap_profile_from_workspace(
             lean_false = true;
             continue;
         }
-        // Fallback: recognize historical v3.12.0 Antigravity rules hashes across socratic & lean.
-        if rel == ".agents/plugins/cortex-os/rules/AGENTS.md" {
-            if constant_time_eq(
-                disk_hash.as_bytes(),
-                b"14db2f96df7b7942749b16b992b313484d6de6ee7a169d5043a15cbc65374923",
-            ) {
+        // Fallback: recognize historical v3.12.0..v3.15.0 rule hashes across socratic & lean.
+        for &(pair_rel, hist_lean, hist_soc) in HIST_RULE_LEAN_SOCRATIC_PAIRS {
+            if pair_rel != rel {
+                continue;
+            }
+            if constant_time_eq(disk_hash.as_bytes(), hist_lean.as_bytes()) {
                 lean_true = true;
-            } else if constant_time_eq(
-                disk_hash.as_bytes(),
-                b"a382deff1e48d223ba91765534fb5b29577ee30ac314808e96667f89714d6cec",
-            ) {
+                break;
+            } else if constant_time_eq(disk_hash.as_bytes(), hist_soc.as_bytes()) {
                 lean_false = true;
+                break;
             }
         }
     }
@@ -222,32 +297,14 @@ pub fn infer_bootstrap_profile_from_workspace(
             oss_false = true;
             continue;
         }
-        let hist_oss_pairs: &[(&[u8], &[u8])] = match rel {
-            ".agents/plugins/cortex-os/hooks.json" => &[(
-                b"a9341beb7138210e261ea8eb1e3534b5005a0741aebb7fe77966265eb676c271",
-                b"e97aa3f8e8ab00d2309a6d50ebfce829b0564092b000f308c5a690940a16ece0",
-            )],
-            ".opencode/plugins/cortex-os.ts" => &[
-                (
-                    b"9283f86c4d7bfbd3d598d276cd01f5a65e37f337338628b6332667a29370ef6c",
-                    b"463b823cea1a7f66e7b83d09f4f84f0e8b4fea75d7468d5bda3f8793ab3e1891",
-                ),
-                (
-                    b"d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5",
-                    b"4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e",
-                ),
-            ],
-            ".pi/extensions/cortex-os.ts" => &[(
-                b"320e549232e2f8f88e689fd62278abc1edc6706389d337e39431b2fa460b856c",
-                b"7644cbd8eb2617933d74609e5111777f04f935cd62edb5fa14f693b15eb6887e",
-            )],
-            _ => &[],
-        };
-        for &(hist_oss, hist_def) in hist_oss_pairs {
-            if constant_time_eq(disk_hash.as_bytes(), hist_oss) {
+        for &(pair_rel, hist_oss, hist_def) in HIST_HOOK_OSS_DEFAULT_PAIRS {
+            if pair_rel != rel {
+                continue;
+            }
+            if constant_time_eq(disk_hash.as_bytes(), hist_oss.as_bytes()) {
                 oss_true = true;
                 break;
-            } else if constant_time_eq(disk_hash.as_bytes(), hist_def) {
+            } else if constant_time_eq(disk_hash.as_bytes(), hist_def.as_bytes()) {
                 oss_false = true;
                 break;
             }
@@ -257,5 +314,64 @@ pub fn infer_bootstrap_profile_from_workspace(
     BootstrapProfileRecord {
         lean_profile: resolve_unanimous_votes(lean_true, lean_false),
         oss_contributor: resolve_unanimous_votes(oss_true, oss_false),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::upgrade::historical_hashes::historical_version_tables;
+
+    #[test]
+    fn df31428_all_profile_infer_fallback_hashes_exist_in_historical_catalog() {
+        let tables = historical_version_tables();
+        let has_entry = |rel: &str, sha: &str| {
+            tables
+                .iter()
+                .any(|t| t.entries.iter().any(|&(p, h)| p == rel && h == sha))
+        };
+
+        for &(rel, lean_sha, soc_sha) in HIST_RULE_LEAN_SOCRATIC_PAIRS {
+            assert_ne!(lean_sha, soc_sha, "duplicate lean/socratic hash for {rel}");
+            assert!(
+                has_entry(rel, lean_sha),
+                "stale fallback lean hash `{lean_sha}` for `{rel}` not found in historical_version_tables()"
+            );
+            assert!(
+                has_entry(rel, soc_sha),
+                "stale fallback socratic hash `{soc_sha}` for `{rel}` not found in historical_version_tables()"
+            );
+        }
+
+        for &(rel, oss_sha, def_sha) in HIST_HOOK_OSS_DEFAULT_PAIRS {
+            assert_ne!(oss_sha, def_sha, "duplicate oss/default hash for {rel}");
+            assert!(
+                has_entry(rel, oss_sha),
+                "stale fallback oss hash `{oss_sha}` for `{rel}` not found in historical_version_tables()"
+            );
+            assert!(
+                has_entry(rel, def_sha),
+                "stale fallback default hash `{def_sha}` for `{rel}` not found in historical_version_tables()"
+            );
+        }
+
+        // Verify v3.15.0 rule & OpenCode v2 pairs are present.
+        for rule_rel in [
+            "AGENTS.md",
+            ".agents/plugins/cortex-os/rules/AGENTS.md",
+            ".claude/CLAUDE.md",
+            ".cursor/rules/cortex-os.mdc",
+            ".gemini/GEMINI.md",
+        ] {
+            assert!(
+                HIST_RULE_LEAN_SOCRATIC_PAIRS.iter().any(|&(r, _, _)| r == rule_rel),
+                "missing rule fallback pair for {rule_rel}"
+            );
+        }
+        assert!(HIST_HOOK_OSS_DEFAULT_PAIRS.iter().any(|&(r, oss, def)| {
+            r == ".opencode/plugins/cortex-os.ts"
+                && oss == "189d63861407470a86e8771a61c596219c157e3e9380a67c13901e3919eb76f9"
+                && def == "c87c7c3cd987b457bf5aae6d8e93ca8e118081211cd71eb5f5da31ce0db6bc13"
+        }));
     }
 }

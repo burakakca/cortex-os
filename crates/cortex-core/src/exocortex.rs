@@ -13,6 +13,7 @@ use crate::tensor::Embedder;
 use crate::util::next_monotonic_iso;
 use crate::yaml_lite::{from_yaml_str, yaml_quote_string};
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
@@ -816,7 +817,9 @@ pub fn execute_human_decide(
 /// Seed or synchronize `Constitution.axioms` (`AX-*`) into `cortex.sqlite` + `RcuIndex`
 /// as `NodeType::Axiom` / `EpistemicStatus::Constitutional`, updating existing constitutional
 /// nodes idempotently whenever `title`, `body`, `weight`, `reversibility`, `review_horizon_days`,
-/// or `epistemic_status` changed in `_genesis/constitution.yaml` (no-op when unchanged).
+/// `epistemic_status`, or `stage_status` changed in `_genesis/constitution.yaml` (no-op when
+/// unchanged), and tombstoning (`DEPRECATED`) active `CONSTITUTIONAL` `AXIOM` nodes in
+/// `namespace` that were removed from `_genesis/constitution.yaml` (`DF-314-16`).
 pub fn sync_constitution_axioms_into_store(
     cortex_pool: &SqlitePool,
     rcu: &RcuIndex,
@@ -826,6 +829,11 @@ pub fn sync_constitution_axioms_into_store(
     valid_from_iso: &str,
 ) -> rusqlite::Result<usize> {
     let conn = cortex_pool.acquire()?;
+    let active_ids: HashSet<&str> = constitution
+        .axioms
+        .iter()
+        .map(|ax| ax.id.as_str())
+        .collect();
     let mut synced_count = 0usize;
 
     for ax in &constitution.axioms {
@@ -836,7 +844,8 @@ pub fn sync_constitution_axioms_into_store(
             let core_changed = existing.title != expected_title
                 || existing.body != ax.statement
                 || existing.reversibility != ax.reversibility
-                || existing.epistemic_status != EpistemicStatus::Constitutional;
+                || existing.epistemic_status != EpistemicStatus::Constitutional
+                || existing.stage_status != StageStatus::Active;
             let horizon_changed = existing.review_horizon_days != expected_horizon;
 
             if !core_changed && !horizon_changed {
@@ -879,6 +888,7 @@ pub fn sync_constitution_axioms_into_store(
                          body = ?4,
                          reversibility = ?5,
                          epistemic_status = 'CONSTITUTIONAL',
+                         stage_status = 'ACTIVE',
                          review_horizon_days = ?6,
                          valid_from = ?7,
                          change_reason = 'constitution_yaml_sync',
@@ -942,6 +952,91 @@ pub fn sync_constitution_axioms_into_store(
             IndexedNode::from_record(&rec),
             vec,
             valid_from_iso,
+        )?;
+        synced_count += 1;
+    }
+
+    // Tombstone pass: deprecate any active CONSTITUTIONAL AXIOM in `namespace` that was
+    // removed or renamed out of `_genesis/constitution.yaml` without weakening SQLite triggers.
+    let active_constitutional_uids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT uid FROM nodes
+             WHERE namespace = ?1
+               AND node_type = 'AXIOM'
+               AND epistemic_status = 'CONSTITUTIONAL'
+               AND stage_status = 'ACTIVE'
+             ORDER BY uid ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![namespace], |r| r.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+
+    for uid in active_constitutional_uids {
+        if active_ids.contains(uid.as_str()) {
+            continue;
+        }
+        let Some(existing) = db::get_node_by_namespace_and_uid(&conn, namespace, &uid)? else {
+            continue;
+        };
+        let next_ts = next_monotonic_iso(&existing.valid_from, valid_from_iso)
+            .max(next_monotonic_iso(&existing.updated_at, valid_from_iso));
+        let auth_mut_id = format!(
+            "CONST-DEPRECATE:{namespace}:{}:rev{}",
+            existing.uid, existing.rev_seq
+        );
+
+        let (begin_sql, commit_sql, rollback_sql) = if conn.is_autocommit() {
+            ("BEGIN IMMEDIATE;", "COMMIT;", "ROLLBACK;")
+        } else {
+            (
+                "SAVEPOINT cortex_deprecate_axiom;",
+                "RELEASE SAVEPOINT cortex_deprecate_axiom;",
+                "ROLLBACK TO SAVEPOINT cortex_deprecate_axiom; RELEASE SAVEPOINT cortex_deprecate_axiom;",
+            )
+        };
+        conn.execute_batch(begin_sql)?;
+        let step_res = (|| -> rusqlite::Result<NodeRecord> {
+            conn.execute(
+                "INSERT OR REPLACE INTO pending_hitl_mutations (
+                    mutation_id, target_namespace, target_uid, target_rev_seq, requested_action,
+                    status, actor, reason, created_at, resolved_at
+                ) VALUES (?1, ?2, ?3, ?4, 'DEPRECATE', 'APPROVED', 'constitution_sync', ?5, ?6, ?6)",
+                rusqlite::params![
+                    auth_mut_id,
+                    namespace,
+                    existing.uid,
+                    existing.rev_seq,
+                    "Deprecated removed constitutional axiom from _genesis/constitution.yaml",
+                    next_ts,
+                ],
+            )?;
+            db::nodes::deprecate_node_in_namespace(
+                &conn,
+                namespace,
+                &existing.uid,
+                &next_ts,
+                "constitution_yaml_removed",
+            )
+        })();
+
+        let updated = match step_res {
+            Ok(rec) => {
+                conn.execute_batch(commit_sql)?;
+                rec
+            }
+            Err(err) => {
+                let _ = conn.execute_batch(rollback_sql);
+                return Err(err);
+            }
+        };
+
+        rcu.mark_deprecated_in_namespace(
+            Some(&conn),
+            &updated.namespace,
+            &updated.uid,
+            updated.rowid_id,
+            updated.wal_seq.max(0) as u64,
+            &next_ts,
         )?;
         synced_count += 1;
     }
@@ -1433,5 +1528,194 @@ mod tests {
         assert!(snap.find_live_node_in_namespace("ws:alpha", "RULE-SHARED-C4").is_some());
         assert!(snap.find_live_node_in_namespace("ws:beta", "RULE-SHARED-C4").is_none());
         let _ = staged_b;
+    }
+
+    #[test]
+    fn df314_16_sync_constitution_tombstones_removed_axioms_reactivates_and_isolates_namespaces() {
+        use crate::retrieval::{RecallRequest, execute_hybrid_recall};
+
+        let pool = SqlitePool::open_cortex_in_memory(2).expect("pool");
+        let embedder = DeterministicEmbedder::default();
+        let rcu = RcuIndex::new(embedder.model_id());
+        let cache = QueryLruCache::new(64);
+
+        let mut c_alpha = Constitution::default_profile();
+        c_alpha.axioms[1].statement =
+            "Alpha tenant OIDC protocol boundary invariant zebra-alpha.".to_string();
+
+        let mut c_beta = Constitution::default_profile();
+        c_beta.axioms[1].statement =
+            "Beta tenant OIDC protocol boundary invariant quasar-removed.".to_string();
+        c_beta.axioms[2].statement =
+            "Beta premature framework abstraction invariant nebula-renamed.".to_string();
+
+        assert_eq!(
+            sync_constitution_axioms_into_store(
+                &pool, &rcu, &embedder, "ws:alpha", &c_alpha, "2026-01-01T00:00:00Z"
+            )
+            .expect("seed alpha"),
+            3
+        );
+        assert_eq!(
+            sync_constitution_axioms_into_store(
+                &pool, &rcu, &embedder, "ws:beta", &c_beta, "2026-01-01T00:00:01Z"
+            )
+            .expect("seed beta"),
+            3
+        );
+
+        // Seed a non-constitutional HUMAN_VERIFIED axiom in ws:beta; tombstoning must NEVER touch it!
+        {
+            let conn = pool.acquire().unwrap();
+            let hv = db::insert_node_attested(
+                &conn,
+                &NewNode {
+                    uid: "AX-HV-KEEP".into(),
+                    namespace: "ws:beta".into(),
+                    node_type: NodeType::Axiom,
+                    title: "Human Verified Local Axiom".into(),
+                    body: "Keep this non-constitutional human verified axiom active.".into(),
+                    reversibility: Reversibility::OneWayDoor,
+                    epistemic_status: EpistemicStatus::HumanVerified,
+                    stage_status: StageStatus::Active,
+                    sensitivity: Some(Sensitivity::Public),
+                    model_id: Some(embedder.model_id().to_string()),
+                    valid_from: "2026-01-01T00:00:02Z".into(),
+                    origin_trace_id: None,
+                    review_horizon_days: Some(180),
+                    created_at: "2026-01-01T00:00:02Z".into(),
+                },
+                &ApprovalAttestation::TestSynthetic {
+                    reviewer_id: "df314-16".into(),
+                },
+            )
+            .expect("insert hv axiom");
+            let v = embedder.embed_passage(&hv.title, &hv.body);
+            rcu.upsert_node(Some(&conn), IndexedNode::from_record(&hv), v, &hv.updated_at)
+                .unwrap();
+        }
+
+        // Prime QueryLruCache before removal to verify WAL advancement invalidates cached hits!
+        let before_recall = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "Beta tenant OIDC protocol boundary invariant quasar-removed",
+                namespace: "ws:beta",
+                egress_mode: "cloud_llm",
+                top_k: 8,
+                token_budget: 1200,
+                now_iso_opt: Some("2026-01-02T00:00:00Z"),
+            },
+        )
+        .expect("recall before removal");
+        assert!(
+            before_recall.active_hits.iter().any(|h| h.uid == "AX-002"),
+            "AX-002 must be live before removal"
+        );
+
+        // Remove AX-002 and rename AX-003 -> AX-099 in ws:beta, then re-sync.
+        let removed_ax2 = c_beta.axioms.remove(1);
+        c_beta.axioms[1].id = "AX-099".to_string();
+        let wal_before = rcu.load_snapshot().last_wal_seq;
+        let synced = sync_constitution_axioms_into_store(
+            &pool, &rcu, &embedder, "ws:beta", &c_beta, "2026-01-01T00:00:01Z"
+        )
+        .expect("tombstone sync beta");
+        assert_eq!(synced, 3, "expected 1 insert (AX-099) + 2 tombstones (AX-002, AX-003)");
+        assert!(
+            rcu.load_snapshot().last_wal_seq > wal_before,
+            "tombstoning must advance RcuIndex last_wal_seq"
+        );
+
+        // SQLite state: AX-002 & AX-003 DEPRECATED in ws:beta, AX-099 & AX-HV-KEEP ACTIVE, ws:alpha untouched.
+        {
+            let conn = pool.acquire().unwrap();
+            let b_ax2 = db::get_node_by_namespace_and_uid(&conn, "ws:beta", "AX-002").unwrap().unwrap();
+            let b_ax3 = db::get_node_by_namespace_and_uid(&conn, "ws:beta", "AX-003").unwrap().unwrap();
+            let b_ax99 = db::get_node_by_namespace_and_uid(&conn, "ws:beta", "AX-099").unwrap().unwrap();
+            let b_hv = db::get_node_by_namespace_and_uid(&conn, "ws:beta", "AX-HV-KEEP").unwrap().unwrap();
+            let a_ax2 = db::get_node_by_namespace_and_uid(&conn, "ws:alpha", "AX-002").unwrap().unwrap();
+            assert_eq!(b_ax2.stage_status, StageStatus::Deprecated);
+            assert_eq!(b_ax3.stage_status, StageStatus::Deprecated);
+            assert_eq!(b_ax99.stage_status, StageStatus::Active);
+            assert_eq!(b_hv.stage_status, StageStatus::Active);
+            assert_eq!(a_ax2.stage_status, StageStatus::Active);
+        }
+
+        // RcuIndex live snapshot & recall_context have ZERO zombies for AX-002 / AX-003 in ws:beta.
+        let snap = rcu.load_snapshot();
+        assert!(snap.find_live_node_in_namespace("ws:beta", "AX-002").is_none());
+        assert!(snap.find_live_node_in_namespace("ws:beta", "AX-003").is_none());
+        assert!(snap.find_live_node_in_namespace("ws:beta", "AX-099").is_some());
+        assert!(snap.find_live_node_in_namespace("ws:beta", "AX-HV-KEEP").is_some());
+        assert!(snap.find_live_node_in_namespace("ws:alpha", "AX-002").is_some());
+
+        let after_recall = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "Beta tenant OIDC protocol boundary invariant quasar-removed",
+                namespace: "ws:beta",
+                egress_mode: "cloud_llm",
+                top_k: 8,
+                token_budget: 1200,
+                now_iso_opt: Some("2026-01-02T00:00:00Z"),
+            },
+        )
+        .expect("recall after removal");
+        assert!(
+            !after_recall.active_hits.iter().any(|h| h.uid == "AX-002" || h.uid == "AX-003"),
+            "removed/renamed axioms must not appear as active zombies: {:?}",
+            after_recall.active_hits
+        );
+
+        // Idempotent re-sync is a strict 0-op.
+        let noop = sync_constitution_axioms_into_store(
+            &pool, &rcu, &embedder, "ws:beta", &c_beta, "2026-01-03T00:00:00Z"
+        )
+        .expect("noop resync");
+        assert_eq!(noop, 0);
+
+        // Re-adding AX-002 re-activates it cleanly back to ACTIVE in SQLite + RcuIndex + recall.
+        c_beta.axioms.push(removed_ax2);
+        let reactivated = sync_constitution_axioms_into_store(
+            &pool, &rcu, &embedder, "ws:beta", &c_beta, "2026-01-04T00:00:00Z"
+        )
+        .expect("reactivate AX-002");
+        assert_eq!(reactivated, 1);
+        {
+            let conn = pool.acquire().unwrap();
+            let b_ax2 = db::get_node_by_namespace_and_uid(&conn, "ws:beta", "AX-002").unwrap().unwrap();
+            assert_eq!(b_ax2.stage_status, StageStatus::Active);
+            assert_eq!(b_ax2.epistemic_status, EpistemicStatus::Constitutional);
+        }
+        assert!(rcu.load_snapshot().find_live_node_in_namespace("ws:beta", "AX-002").is_some());
+        let reactivated_recall = execute_hybrid_recall(
+            &pool,
+            None,
+            &rcu,
+            &embedder,
+            &cache,
+            &RecallRequest {
+                query: "Beta tenant OIDC protocol boundary invariant quasar-removed",
+                namespace: "ws:beta",
+                egress_mode: "cloud_llm",
+                top_k: 8,
+                token_budget: 1200,
+                now_iso_opt: Some("2026-01-05T00:00:00Z"),
+            },
+        )
+        .expect("recall after reactivation");
+        assert!(
+            reactivated_recall.active_hits.iter().any(|h| h.uid == "AX-002"),
+            "re-added AX-002 must be recallable again"
+        );
     }
 }

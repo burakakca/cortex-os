@@ -10,17 +10,20 @@ use crate::harnesses::guard_core::{
 };
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow,
 };
 use crate::harnesses::skills_templates::render_harness_rules_md;
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
-use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use crate::harnesses::{
+    BootstrapOptions, HarnessAdapter, HarnessId, write_managed_file_or_preserve,
+};
 use crate::ipc::resolve_client_egress_mode;
 use crate::xml_envelope::{
     generate_csprng_nonce_128, render_cortex_context_xml, RecallEnvelopeData, RecallNodeItem,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,8 +40,13 @@ impl HarnessAdapter for GeminiLegacyAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::GeminiLegacy
     }
-    fn bootstrap(&self, ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
-        bootstrap_gemini_legacy(ws, opts)
+    fn bootstrap_with_preserved(
+        &self,
+        ws: &Path,
+        opts: &BootstrapOptions,
+        preserve: &HashSet<String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        bootstrap_gemini_legacy_with_preserved(ws, opts, preserve)
     }
     fn verify_layout(&self, ws: &Path) -> Result<bool, String> {
         verify_gemini_cli_layout(ws)
@@ -119,25 +127,46 @@ pub fn gemini_extension_hooks_json() -> Value {
 }
 
 pub fn bootstrap_gemini_legacy(ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
+    bootstrap_gemini_legacy_with_preserved(ws, opts, &HashSet::new())
+}
+
+pub(crate) fn bootstrap_gemini_legacy_with_preserved(
+    ws: &Path,
+    opts: &BootstrapOptions,
+    preserve: &HashSet<String>,
+) -> io::Result<Vec<PathBuf>> {
     verify_dir_chain_nofollow(ws, &[".gemini", "extensions", "cortex-os"])
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let gemini_dir = ws.join(".gemini");
     ensure_real_dir(&gemini_dir)?;
-    let settings_path = gemini_dir.join("settings.json");
-    write_regular_nofollow(&settings_path, &serialize_pretty_json(&gemini_settings_json_with_options(opts)?)?)?;
-    let gemini_md_path = gemini_dir.join("GEMINI.md");
-    write_regular_nofollow(&gemini_md_path, render_harness_rules_md(HarnessId::GeminiLegacy, opts).as_bytes())?;
+    let mut written = Vec::new();
+    write_managed_file_or_preserve(
+        ws,
+        ".gemini/settings.json",
+        &serialize_pretty_json(&gemini_settings_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
+    )?;
+    write_managed_file_or_preserve(
+        ws,
+        ".gemini/GEMINI.md",
+        render_harness_rules_md(HarnessId::GeminiLegacy, opts).as_bytes(),
+        preserve,
+        &mut written,
+    )?;
     // Materialize `.gemini/extensions/cortex-os/gemini-extension.json` manifest cleanly WITHOUT
     // duplicate `hooks/hooks.json` so `BeforeAgent` never double-fires (`D12`, `M13`).
     let ext_dir = gemini_dir.join("extensions/cortex-os");
     ensure_real_dir(&ext_dir)?;
-    let ext_manifest_path = ext_dir.join("gemini-extension.json");
-    write_regular_nofollow(
-        &ext_manifest_path,
+    write_managed_file_or_preserve(
+        ws,
+        ".gemini/extensions/cortex-os/gemini-extension.json",
         &serialize_pretty_json(&gemini_extension_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
     )?;
     verify_gemini_cli_layout(ws).map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
-    Ok(vec![settings_path, gemini_md_path, ext_manifest_path])
+    Ok(written)
 }
 
 /// Pure-value `DOC-08` `.gemini/extensions/cortex-os/gemini-extension.json` validator (`ADR-0018` §3).

@@ -6,18 +6,24 @@
 
 #![forbid(unsafe_code)]
 
+use crate::harnesses::git_hooks::{
+    CANONICAL_MANAGED_GIT_HOOKS, LocalGitHookState, inspect_local_git_hook_nofollow,
+};
 use crate::ipc::{constant_time_eq, current_euid};
 use crate::upgrade::backup::verify_backups_dir_security;
 use crate::upgrade::catalog::workspace_has_any_cortex_templates;
 use crate::upgrade::engine::{UpgradeError, read_on_disk_template_hash};
 use crate::upgrade::local_prefs::load_local_prefs_nofollow;
 use crate::upgrade::manifest::{
-    ManifestError, SemverDelta, classify_semver_delta, load_manifest_nofollow,
+    ManifestError, SemverDelta, classify_semver_delta, is_workstation_local_git_hook_path,
+    load_manifest_nofollow,
 };
 use crate::upgrade::validators::{
     CustomizationCategory, classify_customization_category, validate_customized_managed_bytes,
 };
+use cortex_core::sha256_hex;
 use serde::{Deserialize, Serialize};
+use std::io;
 use std::path::Path;
 
 /// Read-only workspace drift status shared across `DOC-10`, `cortex status`, and `PreInvocation`.
@@ -134,6 +140,32 @@ fn summarize_workspace_drift_inner(
                 ),
             };
         }
+        if is_workstation_local_git_hook_path(rel) {
+            match inspect_local_git_hook_nofollow(workspace_root, rel) {
+                Ok(LocalGitHookState::Absent | LocalGitHookState::Foreign { .. }) => continue,
+                Ok(LocalGitHookState::Managed { bytes, .. }) => {
+                    let on_disk_hash = sha256_hex(&bytes);
+                    let expected_hash = CANONICAL_MANAGED_GIT_HOOKS
+                        .iter()
+                        .find(|(p, _)| *p == rel.as_str())
+                        .map(|(_, body)| sha256_hex(body.as_bytes()))
+                        .unwrap_or_else(|| entry.template_hash.clone());
+                    if !constant_time_eq(on_disk_hash.as_bytes(), expected_hash.as_bytes()) {
+                        drifted_files.push(rel.clone());
+                    }
+                    continue;
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    return WorkspaceDriftStatus::TamperedOrMalformed {
+                        detail: e.to_string(),
+                    };
+                }
+                Err(_) => {
+                    drifted_files.push(format!("{rel}(unreadable)"));
+                    continue;
+                }
+            }
+        }
         match read_on_disk_template_hash(workspace_root, rel, entry.mode) {
             Ok(Some((bytes, on_disk_hash))) => {
                 if constant_time_eq(
@@ -173,6 +205,32 @@ fn summarize_workspace_drift_inner(
             }
             Err(_) => {
                 drifted_files.push(format!("{rel}(unreadable)"));
+            }
+        }
+    }
+
+    // Inspect workstation-local canonical Git hooks directly on disk (`ADR-0023` §2–§4)
+    // even when `.git/hooks/*` is excluded from `.cortex/managed.lock.json`.
+    for &(hook_rel, canonical_body) in CANONICAL_MANAGED_GIT_HOOKS {
+        if manifest.entries.contains_key(hook_rel) {
+            continue;
+        }
+        match inspect_local_git_hook_nofollow(workspace_root, hook_rel) {
+            Ok(LocalGitHookState::Absent | LocalGitHookState::Foreign { .. }) => {}
+            Ok(LocalGitHookState::Managed { bytes, .. }) => {
+                let on_disk_hash = sha256_hex(&bytes);
+                let canonical_hash = sha256_hex(canonical_body.as_bytes());
+                if !constant_time_eq(on_disk_hash.as_bytes(), canonical_hash.as_bytes()) {
+                    drifted_files.push(hook_rel.to_string());
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                return WorkspaceDriftStatus::TamperedOrMalformed {
+                    detail: e.to_string(),
+                };
+            }
+            Err(_) => {
+                drifted_files.push(format!("{hook_rel}(unreadable)"));
             }
         }
     }

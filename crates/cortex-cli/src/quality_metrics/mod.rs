@@ -411,9 +411,9 @@ pub(crate) fn is_explicit_non_default_cortex_home_with(
     if cortex_home_env.is_none_or(OsStr::is_empty) {
         return false;
     }
-    let default_cortex_home = home_env
-        .map(|h| h.join(".cortex"))
-        .unwrap_or_else(|| PathBuf::from("/tmp/.cortex"));
+    let Some(default_cortex_home) = home_env.map(|h| h.join(".cortex")) else {
+        return true;
+    };
     canonical_dir_or_lexical(parent) != canonical_dir_or_lexical(&default_cortex_home)
 }
 
@@ -478,4 +478,27 @@ pub fn record_quality_metric_best_effort(event: QualityMetricEvent) {
         return;
     }
     let _ = append_quality_metric_to_path(&path, &event);
+}
+
+#[cfg(test)]
+mod df31441_fallback_tests {
+    use super::is_explicit_non_default_cortex_home_with;
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    #[test]
+    fn df31441_explicit_cortex_home_is_non_default_when_home_unset() {
+        let custom = Path::new("/var/tmp/cortex-isolated-home");
+        assert!(is_explicit_non_default_cortex_home_with(
+            Some(custom.as_os_str()),
+            None,
+            custom,
+        ));
+        assert!(!is_explicit_non_default_cortex_home_with(None, None, custom));
+        assert!(!is_explicit_non_default_cortex_home_with(
+            Some(OsStr::new("")),
+            None,
+            custom,
+        ));
+    }
 }

@@ -277,21 +277,26 @@ pub(crate) fn execute_recall_context(
     };
 
     let mut raw_out = if let Some(cb) = state.backend.as_cortex_backend() {
-        let suppress_code_db = if session.effective_egress_mode == "strictly_local" {
-            false
-        } else {
-            match cb.resolve_verified_repo_scip_ceiling(
-                &session.canonical_workspace_root,
-                Some(session.effective_egress_mode),
-            ) {
-                Ok(ceiling) => ceiling == Sensitivity::LocalOnly,
-                Err(msg) if msg.starts_with("POLICY_TAMPER_DETECTED") => {
-                    return Err(("POLICY_TAMPER_DETECTED".to_string(), msg));
+        let suppress_code_db = match cb.resolve_verified_repo_scip_ceiling_and_sync_constitution(
+            &session.canonical_workspace_root,
+            &params.namespace,
+            Some(session.effective_egress_mode),
+        ) {
+            Ok(ceiling) => {
+                if session.effective_egress_mode == "strictly_local" {
+                    false
+                } else {
+                    ceiling == Sensitivity::LocalOnly
                 }
-                Err(msg) if msg.starts_with("POLICY_EGRESS_DENIED") => {
-                    return Err(("POLICY_EGRESS_DENIED".to_string(), msg));
-                }
-                Err(_) => true,
+            }
+            Err(msg) if msg.starts_with("POLICY_TAMPER_DETECTED") => {
+                return Err(("POLICY_TAMPER_DETECTED".to_string(), msg));
+            }
+            Err(msg) if msg.starts_with("POLICY_EGRESS_DENIED") => {
+                return Err(("POLICY_EGRESS_DENIED".to_string(), msg));
+            }
+            Err(msg) => {
+                return Err(("RECALL_BACKEND_ERROR".to_string(), msg));
             }
         };
         cb.recall_with_code_db_policy(&params, suppress_code_db)
@@ -841,6 +846,202 @@ mod tests {
         };
         let local_out = execute_recall_context(&req, &local_sess, &state).expect("strictly_local");
         assert_eq!(local_out.code_symbols_count, 1);
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df314_16_hot_sync_constitution_across_recall_egress_modes_policy_tamper_and_absent_yaml() {
+        use cortex_core::policy_ratchet::{
+            PolicyControls, PolicyTemplateKind, compute_policy_lock, write_policy_lock_nofollow,
+        };
+        use cortex_core::{Constitution, ConstitutionAxiom, Reversibility};
+
+        let nonce = generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-rpc-df314-16-{}", &nonce[..12]));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        let empty_ws = base.join("empty_ws");
+        let ch = base.join("cortex-home");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&empty_ws).unwrap();
+        fs::create_dir_all(&ch).unwrap();
+        let ws_canon = fs::canonicalize(&ws).unwrap();
+        let empty_canon = fs::canonicalize(&empty_ws).unwrap();
+        let ws_ns = "ws:df31416hotsynctest0000000000000";
+        let empty_ns = "ws:df31416emptywstest0000000000000";
+
+        let mut c = Constitution::default_profile();
+        c.axioms[0].statement = "Payment ledger idempotency key invariant omega-one.".to_string();
+        c.axioms[1].statement = "Zero trust OIDC tenant isolation invariant omega-two.".to_string();
+        c.axioms[2].statement = "Defer premature framework abstraction invariant omega-three.".to_string();
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        let engine = Arc::new(CortexEngine::open_in_memory().expect("in-memory engine"));
+        let backend = Arc::new(CortexCoreBackend::new(engine).with_cortex_home(&ch));
+        let state = DaemonState::new(
+            DaemonConfig::default(),
+            Arc::clone(&backend) as Arc<dyn RecallBackend>,
+            Arc::new(cortex_core::ipc_auth::resolve_cortex_git_token_path),
+        );
+
+        // 1. Workspace WITHOUT `_genesis/constitution.yaml` must insert 0 default axioms across all surfaces.
+        backend.maybe_sync_startup_workspace(&empty_canon);
+        let empty_sess = AuthenticatedSession {
+            canonical_workspace_root: empty_canon.clone(),
+            bound_namespace: empty_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let empty_recall = execute_recall_context(
+            &RecallContextRequest {
+                query: "idempotency OIDC premature framework".to_string(),
+                namespace: None,
+                token_budget: 1200,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &empty_sess,
+            &state,
+        )
+        .expect("empty ws recall");
+        assert_eq!(empty_recall.matched_nodes, 0);
+        assert_eq!(backend.active_node_count(empty_ns).unwrap(), 0);
+
+        // 2. Initial `cloud_llm` recall hot-syncs `_genesis/constitution.yaml` (3 active axioms).
+        let cloud_sess = AuthenticatedSession {
+            canonical_workspace_root: ws_canon.clone(),
+            bound_namespace: ws_ns.to_string(),
+            effective_egress_mode: "cloud_llm",
+            origin_trace_id: None,
+            peer_pid: Some(std::process::id()),
+            peer_privilege_verified: true,
+        };
+        let local_sess = AuthenticatedSession {
+            effective_egress_mode: "strictly_local",
+            ..cloud_sess.clone()
+        };
+
+        let r1 = execute_recall_context(
+            &RecallContextRequest {
+                query: "Zero trust OIDC tenant isolation invariant omega-two".to_string(),
+                namespace: None,
+                token_budget: 1200,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &cloud_sess,
+            &state,
+        )
+        .expect("initial recall");
+        assert!(r1.xml_context.contains("AX-002"), "xml={}", r1.xml_context);
+        assert_eq!(backend.active_node_count(ws_ns).unwrap(), 3);
+
+        // 3. Remove `AX-002` on disk -> next `cloud_llm` recall immediately tombstones it (0 zombies, active_count=2).
+        c.axioms.retain(|a| a.id != "AX-002");
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let r2 = execute_recall_context(
+            &RecallContextRequest {
+                query: "Zero trust OIDC tenant isolation invariant omega-two".to_string(),
+                namespace: None,
+                token_budget: 1200,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &cloud_sess,
+            &state,
+        )
+        .expect("post-removal cloud recall");
+        assert_eq!(backend.active_node_count(ws_ns).unwrap(), 2);
+        assert!(
+            backend
+                .engine()
+                .rcu()
+                .load_snapshot()
+                .find_live_node_in_namespace(ws_ns, "AX-002")
+                .is_none()
+        );
+        assert!(
+            !r2.xml_context.contains("uid=\"AX-002\"")
+                || r2.xml_context.contains("<revoked_decisions>"),
+            "AX-002 must never appear as an active node: {}",
+            r2.xml_context
+        );
+        assert!(!r2.xml_context.contains("<node uid=\"AX-002\""));
+
+        // 4. Remove `AX-003` on disk -> next `strictly_local` recall immediately tombstones it too (active_count=1).
+        c.axioms.retain(|a| a.id != "AX-003");
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+        let r3 = execute_recall_context(
+            &RecallContextRequest {
+                query: "Defer premature framework abstraction invariant omega-three".to_string(),
+                namespace: None,
+                token_budget: 1200,
+                session_id: None,
+                active_paths: Vec::new(),
+                compaction_epoch: None,
+            },
+            &local_sess,
+            &state,
+        )
+        .expect("post-removal strictly_local recall");
+        assert_eq!(backend.active_node_count(ws_ns).unwrap(), 1);
+        assert!(
+            backend
+                .engine()
+                .rcu()
+                .load_snapshot()
+                .find_live_node_in_namespace(ws_ns, "AX-003")
+                .is_none()
+        );
+        assert!(!r3.xml_context.contains("<node uid=\"AX-003\""));
+
+        // 5. Seal `policy.lock.json`, then tamper `_genesis/constitution.yaml` -> fail-closed across
+        //    BOTH `cloud_llm` and `strictly_local`, and zero unsealed axioms synced!
+        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let lock = compute_policy_lock(&ws_canon, &controls, &["org:test".into()]).unwrap();
+        write_policy_lock_nofollow(&ws_canon, &lock).unwrap();
+
+        c.axioms.push(ConstitutionAxiom {
+            id: "AX-TAMPER".to_string(),
+            statement: "Unsealed tampered axiom must never enter SQLite.".to_string(),
+            reversibility: Reversibility::OneWayDoor,
+            weight: 0.99,
+            review_horizon_days: 180,
+        });
+        c.write_to_workspace_nofollow(&ws_canon).unwrap();
+
+        for sess in [&cloud_sess, &local_sess] {
+            let (code, _) = execute_recall_context(
+                &RecallContextRequest {
+                    query: "Unsealed tampered axiom".to_string(),
+                    namespace: None,
+                    token_budget: 1200,
+                    session_id: None,
+                    active_paths: Vec::new(),
+                    compaction_epoch: None,
+                },
+                sess,
+                &state,
+            )
+            .expect_err("tampered policy.lock.json must fail closed");
+            assert_eq!(code, "POLICY_TAMPER_DETECTED");
+        }
+        assert!(backend.sync_verified_workspace_constitution(&ws_canon, ws_ns).is_err());
+        assert_eq!(backend.active_node_count(ws_ns).unwrap(), 1);
+        assert!(
+            backend
+                .engine()
+                .rcu()
+                .load_snapshot()
+                .find_live_node_in_namespace(ws_ns, "AX-TAMPER")
+                .is_none()
+        );
 
         let _ = fs::remove_dir_all(&base);
     }

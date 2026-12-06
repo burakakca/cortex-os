@@ -60,6 +60,12 @@ pub struct CalibrateArgs {
     /// Override the team governance guard when updating `_genesis/constitution.yaml` with `--project`.
     #[arg(long)]
     pub force: bool,
+    /// Explicitly replace existing `_genesis/constitution.yaml` `axioms` and `guardian_watch` with calibrated values (preserving `project_id` and `scip_sensitivity`).
+    #[arg(long = "reset-axioms")]
+    pub reset_axioms: bool,
+    /// Optional `cortex.sqlite` path to immediately sync calibrated constitutional axioms into SQLite (disallowed with `--personal`).
+    #[arg(long = "db")]
+    pub db: Option<PathBuf>,
     /// Explicit `$CORTEX_HOME` directory override for `--personal` profile output.
     #[arg(long = "cortex-home")]
     pub cortex_home: Option<PathBuf>,

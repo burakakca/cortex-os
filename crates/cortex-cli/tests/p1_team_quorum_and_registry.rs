@@ -744,8 +744,18 @@ fn policy_strictness_ratchet_and_lockfile_verification_fail_closed() {
     assert_eq!(m2.egress_mode, "strictly_local");
     assert!(m2.required_axiom_ids.contains("AX-004"));
 
+    // Built-in templates must not pre-lock dead/unprovided rule IDs.
+    assert!(startup.rule_severities.is_empty());
+    assert!(balanced.rule_severities.is_empty());
+    assert!(strict.rule_severities.is_empty());
+
     // Relaxing bounds fails closed with specific violations across every dimension.
-    let mut bad_child = strict.clone();
+    let mut strict_parent = strict.clone();
+    strict_parent.rule_severities = BTreeMap::from([
+        ("no-raw-sql-concat".to_string(), "block".to_string()),
+        ("require-session-tenant-id".to_string(), "block".to_string()),
+    ]);
+    let mut bad_child = strict_parent.clone();
     bad_child.max_fanout_files = 50;
     bad_child.min_ast_nodes = 2;
     bad_child.min_normalized_tokens = 4;
@@ -760,7 +770,7 @@ fn policy_strictness_ratchet_and_lockfile_verification_fail_closed() {
     // dropped `require-session-tenant-id` and `AX-004`
     bad_child.required_axiom_ids = BTreeSet::from(["AX-001".to_string()]);
 
-    let errs = merge_policy_ratchet(&strict, &bad_child).expect_err("must reject relaxations");
+    let errs = merge_policy_ratchet(&strict_parent, &bad_child).expect_err("must reject relaxations");
     assert!(errs.len() >= 8, "expected all relaxation dimensions caught, got: {errs:?}");
     assert!(errs.iter().any(|e| e.contains("max_fanout_files")));
     assert!(errs.iter().any(|e| e.contains("min_ast_nodes")));

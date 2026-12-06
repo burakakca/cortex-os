@@ -3,7 +3,6 @@
 
 #![forbid(unsafe_code)]
 
-use crate::harnesses::git_hooks::MANAGED_HOOK_MARKER;
 use crate::harnesses::io_safe::{
     HARNESS_O_NOFOLLOW, HARNESS_O_NONBLOCK, verify_dir_chain_nofollow, write_regular_nofollow,
 };
@@ -11,12 +10,14 @@ use crate::upgrade::catalog::is_explicit_user_data_path;
 use crate::upgrade::manifest::{
     BootstrapProfileRecord, MANIFEST_REL_PATH, MAX_MANIFEST_BYTES, ManagedEntry,
     ManagedLockManifest, ManagedMode, ManifestError, SemverDelta, classify_semver_delta,
-    validate_manifest_rel_path,
+    is_workstation_local_git_hook_path, validate_manifest_rel_path,
 };
 use crate::upgrade::merge::constitution_managed_keys_hash;
 use crate::upgrade::read_regular_bytes_nofollow;
+use crate::upgrade::validators::{CustomizationCategory, classify_customization_category};
 use cortex_core::sha256_hex;
 use serde_json::Value as JsonValue;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read};
 use std::os::unix::fs::OpenOptionsExt;
@@ -213,32 +214,98 @@ pub fn ensure_manifest_allows_write_for_current_cli(workspace_root: &Path) -> io
     }
 }
 
+/// Collect workspace-relative paths of valid Category B/C customized entries in
+/// `.cortex/managed.lock.json` whose current on-disk regular file (`O_NOFOLLOW`) matches
+/// `customization.local_hash`.
+///
+/// Used by `cortex bootstrap` (when `!opts.force`) to avoid overwriting reconciled team
+/// customizations on disk or clobbering their `customization` metadata in `managed.lock.json`.
+/// Fails closed with `PermissionDenied` on tampered/symlinked manifests or symlinked targets;
+/// on-disk hash mismatches or missing files are NOT preserved so re-bootstrap refreshes safely.
+pub fn collect_verified_customized_paths_nofollow(
+    workspace_root: &Path,
+) -> io::Result<HashSet<String>> {
+    let manifest = match load_manifest_nofollow(workspace_root) {
+        Ok(Some(m)) => m,
+        Ok(None) => return Ok(HashSet::new()),
+        Err(ManifestError::TamperedOrMalformed(msg)) => {
+            return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
+        }
+        Err(ManifestError::Io(msg)) => return Err(io::Error::other(msg)),
+    };
+
+    let mut preserved = HashSet::new();
+    for (rel_path, entry) in &manifest.entries {
+        let Some(ref cust) = entry.customization else {
+            continue;
+        };
+        if entry.mode != ManagedMode::FullTemplate
+            || !matches!(
+                classify_customization_category(rel_path),
+                CustomizationCategory::CategoryB | CustomizationCategory::CategoryC
+            )
+        {
+            continue;
+        }
+        let parts: Vec<&str> = rel_path.split('/').collect();
+        if parts.len() > 1 {
+            let parent_dirs = &parts[..parts.len() - 1];
+            if !verify_dir_chain_nofollow(workspace_root, parent_dirs)
+                .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?
+            {
+                continue;
+            }
+        }
+        let full = workspace_root.join(rel_path);
+        match fs::symlink_metadata(&full) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(e),
+            Ok(m) if m.file_type().is_symlink() || !m.file_type().is_file() => {
+                return Err(io::Error::new(
+                    io::ErrorKind::PermissionDenied,
+                    format!(
+                        "POLICY_TAMPER_DETECTED: managed path `{rel_path}` must be a regular non-symlink file"
+                    ),
+                ));
+            }
+            Ok(_) => {}
+        }
+        let bytes = read_regular_bytes_nofollow(&full, MAX_RECORDED_MANAGED_FILE_BYTES)?;
+        let disk_hash = sha256_hex(&bytes);
+        if crate::ipc::constant_time_eq(disk_hash.as_bytes(), cust.local_hash.as_bytes()) {
+            preserved.insert(rel_path.clone());
+        }
+    }
+    Ok(preserved)
+}
+
 /// Upsert newly generated Cortex-managed files into `<workspace_root>/.cortex/managed.lock.json`
-/// via [`write_manifest_nofollow`] (`ADR-0001`, `M8`, `ADR-0018` §1).
+/// via [`write_manifest_nofollow`] (`ADR-0001`, `M8`, `ADR-0018` §1), explicitly keeping any
+/// reconciled `preserved_paths` entries (including `customization` metadata) untouched.
 ///
 /// - Enforces fail-closed `SemverDelta::Downgrade` refusal against existing `manifest.max_managed_version()`.
-/// - Preserves existing `bootstrap_profile` (when `bootstrap_profile` is `None`) and untouched
-///   `customization` entries on files not in `written_paths`.
-pub fn record_generated_managed_files_with_profile_nofollow(
+/// - Preserves existing `bootstrap_profile` (when `bootstrap_profile` is `None`), untouched
+///   `customization` entries on files not in `written_paths`, and all `preserved_paths`.
+pub fn record_generated_managed_files_with_profile_preserving_nofollow(
     workspace_root: &Path,
     written_paths: &[PathBuf],
     bootstrap_profile: Option<BootstrapProfileRecord>,
+    preserved_paths: &HashSet<String>,
 ) -> io::Result<Option<PathBuf>> {
     let mut updates: Vec<(String, ManagedMode, String)> = Vec::new();
     for path in written_paths {
         let Some(rel) = workspace_rel_posix(workspace_root, path) else {
             continue;
         };
-        if rel == MANIFEST_REL_PATH || is_explicit_user_data_path(&rel) {
+        if rel == MANIFEST_REL_PATH
+            || is_explicit_user_data_path(&rel)
+            || is_workstation_local_git_hook_path(&rel)
+            || preserved_paths.contains(&rel)
+        {
             continue;
         }
         let full = workspace_root.join(&rel);
         let bytes = read_regular_bytes_nofollow(&full, MAX_RECORDED_MANAGED_FILE_BYTES)?;
-        if rel.starts_with(".git/hooks/")
-            && !String::from_utf8_lossy(&bytes).contains(MANAGED_HOOK_MARKER)
-        {
-            continue;
-        }
         let (mode, template_hash) = if rel == "_genesis/constitution.yaml" {
             let text = String::from_utf8_lossy(&bytes);
             let h = constitution_managed_keys_hash(&text)
@@ -250,11 +317,11 @@ pub fn record_generated_managed_files_with_profile_nofollow(
         updates.push((rel, mode, template_hash));
     }
 
-    if updates.is_empty() {
+    if updates.is_empty() && (preserved_paths.is_empty() || bootstrap_profile.is_none()) {
         return Ok(None);
     }
 
-    let mut manifest = match load_manifest_nofollow(workspace_root) {
+    let existing_opt = match load_manifest_nofollow(workspace_root) {
         Ok(Some(existing)) => {
             let max_v = existing.max_managed_version();
             for candidate in [max_v.as_str(), existing.cortex_version.as_str()] {
@@ -270,14 +337,18 @@ pub fn record_generated_managed_files_with_profile_nofollow(
                     ));
                 }
             }
-            existing
+            Some(existing)
         }
-        Ok(None) => ManagedLockManifest::new(crate::CORTEX_CLI_VERSION),
+        Ok(None) if updates.is_empty() => return Ok(None),
+        Ok(None) => None,
         Err(ManifestError::TamperedOrMalformed(msg)) => {
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, msg));
         }
         Err(ManifestError::Io(msg)) => return Err(io::Error::other(msg)),
     };
+    let mut manifest = existing_opt
+        .clone()
+        .unwrap_or_else(|| ManagedLockManifest::new(crate::CORTEX_CLI_VERSION));
     manifest.cortex_version = crate::CORTEX_CLI_VERSION.to_string();
     if let Some(profile) = bootstrap_profile {
         manifest.bootstrap_profile = Some(profile);
@@ -294,7 +365,29 @@ pub fn record_generated_managed_files_with_profile_nofollow(
         );
     }
 
+    if existing_opt.as_ref() == Some(&manifest) {
+        return Ok(Some(workspace_root.join(MANIFEST_REL_PATH)));
+    }
     write_manifest_nofollow(workspace_root, &manifest).map(Some)
+}
+
+/// Upsert newly generated Cortex-managed files into `<workspace_root>/.cortex/managed.lock.json`
+/// via [`write_manifest_nofollow`] (`ADR-0001`, `M8`, `ADR-0018` §1).
+///
+/// - Enforces fail-closed `SemverDelta::Downgrade` refusal against existing `manifest.max_managed_version()`.
+/// - Preserves existing `bootstrap_profile` (when `bootstrap_profile` is `None`) and untouched
+///   `customization` entries on files not in `written_paths`.
+pub fn record_generated_managed_files_with_profile_nofollow(
+    workspace_root: &Path,
+    written_paths: &[PathBuf],
+    bootstrap_profile: Option<BootstrapProfileRecord>,
+) -> io::Result<Option<PathBuf>> {
+    record_generated_managed_files_with_profile_preserving_nofollow(
+        workspace_root,
+        written_paths,
+        bootstrap_profile,
+        &HashSet::new(),
+    )
 }
 
 /// Upsert newly generated Cortex-managed files into `<workspace_root>/.cortex/managed.lock.json`

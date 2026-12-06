@@ -6,16 +6,19 @@
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, matcher_covers_required};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow,
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, render_harness_rules_md,
-    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle,
+    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle_with_preserved,
 };
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
-use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use crate::harnesses::{
+    BootstrapOptions, HarnessAdapter, HarnessId, write_managed_file_or_preserve,
+};
 use crate::ipc::resolve_client_egress_mode;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -26,8 +29,13 @@ impl HarnessAdapter for ClaudeAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::Claude
     }
-    fn bootstrap(&self, ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
-        bootstrap_claude(ws, opts)
+    fn bootstrap_with_preserved(
+        &self,
+        ws: &Path,
+        opts: &BootstrapOptions,
+        preserve: &HashSet<String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        bootstrap_claude_with_preserved(ws, opts, preserve)
     }
     fn verify_layout(&self, ws: &Path) -> Result<bool, String> {
         verify_claude_code_layout(ws)
@@ -70,25 +78,48 @@ pub fn bootstrap_claude(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    bootstrap_claude_with_preserved(workspace_root, opts, &HashSet::new())
+}
+
+pub(crate) fn bootstrap_claude_with_preserved(
+    workspace_root: &Path,
+    opts: &BootstrapOptions,
+    preserve: &HashSet<String>,
+) -> io::Result<Vec<PathBuf>> {
     verify_dir_chain_nofollow(workspace_root, &[".claude"])
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let mut written = Vec::new();
-    let root_mcp = workspace_root.join(".mcp.json");
-    write_regular_nofollow(&root_mcp, &serialize_pretty_json(&canonical_mcp_config_json_with_options(opts)?)?)?;
-    written.push(root_mcp);
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".mcp.json",
+        &serialize_pretty_json(&canonical_mcp_config_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
+    )?;
 
     let claude_dir = workspace_root.join(".claude");
     ensure_real_dir(&claude_dir)?;
 
-    let settings_path = claude_dir.join("settings.json");
-    write_regular_nofollow(&settings_path, &serialize_pretty_json(&claude_settings_json_with_options(opts)?)?)?;
-    written.push(settings_path);
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".claude/settings.json",
+        &serialize_pretty_json(&claude_settings_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
+    )?;
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".claude/CLAUDE.md",
+        render_harness_rules_md(HarnessId::Claude, opts).as_bytes(),
+        preserve,
+        &mut written,
+    )?;
 
-    let rules_path = claude_dir.join("CLAUDE.md");
-    write_regular_nofollow(&rules_path, render_harness_rules_md(HarnessId::Claude, opts).as_bytes())?;
-    written.push(rules_path);
-
-    written.extend(write_progressive_skills_bundle(&claude_dir.join("skills"))?);
+    written.extend(write_progressive_skills_bundle_with_preserved(
+        workspace_root,
+        &claude_dir.join("skills"),
+        preserve,
+    )?);
     verify_claude_code_layout(workspace_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     Ok(written)

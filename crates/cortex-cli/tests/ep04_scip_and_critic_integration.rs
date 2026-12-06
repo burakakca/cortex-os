@@ -84,8 +84,8 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
     let ws = root.join("ws");
     init_temp_git_repo(&ws);
 
-    // Copy `.cortex-pack/*.pack` and `_genesis/constitution.yaml` into temporary workspace.
-    let src_packs_dir = repo_root_dir().join(".cortex-pack");
+    // Copy fixture `.pack` files and constitution into temporary workspace.
+    let src_packs_dir = repo_root_dir().join("tests/fixtures/packs");
     let dst_packs_dir = ws.join(".cortex-pack");
     fs::create_dir_all(&dst_packs_dir).unwrap();
     for name in [
@@ -99,7 +99,7 @@ async fn ac04_1_critic_cli_pack_routing_1hop_scip_postfilter_and_steelman_enrich
     let genesis_dir = ws.join("_genesis");
     fs::create_dir_all(&genesis_dir).unwrap();
     fs::copy(
-        repo_root_dir().join("_genesis/constitution.yaml"),
+        repo_root_dir().join("tests/fixtures/constitution/constitution-saas-v3.3.yaml"),
         genesis_dir.join("constitution.yaml"),
     )
     .unwrap();
@@ -1435,9 +1435,13 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
         "unsigned .pack missing blake3 must fail closed with exit 78"
     );
 
-    // 2. Symlinked `<ws>/.cortex-pack -> repo/.cortex-pack` MUST fail closed across BOTH `cortex critic` (`exit 78`)
+    // 2. Symlinked `<ws>/.cortex-pack -> repo/tests/fixtures/packs` MUST fail closed across BOTH `cortex critic` (`exit 78`)
     //    AND UDS `cortex_steelman_challenge` (`PermissionDenied` + `POLICY_TAMPER_DETECTED`)!
-    symlink(repo_root_dir().join(".cortex-pack"), ws.join(".cortex-pack")).unwrap();
+    symlink(
+        repo_root_dir().join("tests/fixtures/packs"),
+        ws.join(".cortex-pack"),
+    )
+    .unwrap();
     let sym_critic_cli = cortex_cmd_isolated()
         .args([
             "critic",
@@ -1469,8 +1473,10 @@ async fn seraph_s3_01_02_03_sandbox_poisoning_tworun_symlink_and_pack_tamper_reg
     // 3. Replace `<ws>/.cortex-pack` with a real directory containing a tampered `.pack` -> UDS `steelman_challenge` MUST reject!
     fs::remove_file(ws.join(".cortex-pack")).unwrap();
     fs::create_dir_all(ws.join(".cortex-pack")).unwrap();
-    let valid_pack_raw =
-        fs::read_to_string(repo_root_dir().join(".cortex-pack/security-stride.pack")).unwrap();
+    let valid_pack_raw = fs::read_to_string(
+        repo_root_dir().join("tests/fixtures/packs/security-stride.pack"),
+    )
+    .unwrap();
     fs::write(
         ws.join(".cortex-pack/security-stride.pack"),
         valid_pack_raw.replace("\"priority\": 100", "\"priority\": 999"),

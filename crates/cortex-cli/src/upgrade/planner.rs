@@ -4,6 +4,10 @@
 #![forbid(unsafe_code)]
 
 use crate::harnesses::BootstrapOptions;
+use crate::harnesses::git_hooks::{
+    CANONICAL_MANAGED_GIT_HOOKS, LocalGitHookState, inspect_local_git_hook_nofollow,
+    resolve_git_hook_path_nofollow,
+};
 use crate::ipc::{constant_time_eq, current_euid};
 use crate::upgrade::backup::{
     verify_backups_dir_security, verify_policy_lock_for_upgrade_or_resume,
@@ -16,7 +20,7 @@ use crate::upgrade::journal::compute_upgrade_id_with_profile;
 use crate::upgrade::local_prefs::resolve_effective_bootstrap_options;
 use crate::upgrade::manifest::{
     ManagedLockManifest, ManagedMode, ManifestError, SemverDelta, classify_semver_delta,
-    load_manifest_nofollow,
+    is_workstation_local_git_hook_path, load_manifest_nofollow,
 };
 use crate::upgrade::merge::{
     ConstitutionMergeResult, constitution_managed_keys_hash, merge_constitution_yaml_keys,
@@ -33,7 +37,7 @@ use cortex_core::{UpgradePolicyLockState, sha256_hex};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 pub(super) const MAX_MANAGED_READ_BYTES: u64 = 8 * 1024 * 1024;
 
@@ -48,12 +52,33 @@ pub(super) fn resolve_catalog(
     build_workspace_template_catalog(&opts.workspace, manifest, resolved_boot_opts)
 }
 
+/// Resolve the verified on-disk path for a managed relative path, transparently routing
+/// workstation-local `.git/hooks/*` paths through [`resolve_git_hook_path_nofollow`] so linked
+/// `git worktree` checkouts resolve the common hooks directory symlink-free (`ADR-0023` §4).
+pub(super) fn resolve_managed_disk_path_nofollow(
+    workspace_root: &Path,
+    rel_path: &str,
+) -> Result<Option<PathBuf>, UpgradeError> {
+    if is_workstation_local_git_hook_path(rel_path) {
+        return resolve_git_hook_path_nofollow(workspace_root, rel_path).map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                UpgradeError::PolicyTamper(e.to_string())
+            } else {
+                UpgradeError::UsageOrIo(format!("failed resolving git hook `{rel_path}`: {e}"))
+            }
+        });
+    }
+    Ok(Some(workspace_root.join(rel_path)))
+}
+
 pub(super) fn read_on_disk_template_hash(
     workspace_root: &Path,
     rel_path: &str,
     mode: ManagedMode,
 ) -> Result<Option<(Vec<u8>, String)>, UpgradeError> {
-    let full = workspace_root.join(rel_path);
+    let Some(full) = resolve_managed_disk_path_nofollow(workspace_root, rel_path)? else {
+        return Ok(None);
+    };
     match fs::symlink_metadata(&full) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(e) => {
@@ -106,6 +131,18 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
         &opts.profile_overrides,
     )
     .map_err(UpgradeError::PolicyTamper)?;
+    // Fail-closed symlink/tamper verification on workstation-local Git hooks (`ADR-0023` §4),
+    // even when `.git/hooks/*` is not present in `.cortex/managed.lock.json` or the active catalog.
+    for &(hook_rel, _) in CANONICAL_MANAGED_GIT_HOOKS {
+        if let Err(e) = inspect_local_git_hook_nofollow(&opts.workspace, hook_rel) {
+            return Err(if e.kind() == io::ErrorKind::PermissionDenied {
+                UpgradeError::PolicyTamper(e.to_string())
+            } else {
+                UpgradeError::UsageOrIo(format!("failed inspecting git hook `{hook_rel}`: {e}"))
+            });
+        }
+    }
+
     let catalog = resolve_catalog(opts, manifest_opt.as_ref(), &resolved_boot_opts);
 
     let (from_version, manifest_hash, manifest_present) = match manifest_opt.as_ref() {
@@ -154,6 +191,44 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
                 detail: "explicit user data boundary (never overwritten)".to_string(),
                 mode: None,
             });
+            continue;
+        }
+
+        if is_workstation_local_git_hook_path(rel) {
+            match inspect_local_git_hook_nofollow(&opts.workspace, rel) {
+                Ok(LocalGitHookState::Absent) => {
+                    // Never auto-install hooks unsolicitedly (`ADR-0023` §2.3).
+                }
+                Ok(LocalGitHookState::Foreign { .. }) => {
+                    entries.push(PlanEntry {
+                        path: rel.clone(),
+                        classification: UpgradeClass::UserDataPreserved,
+                        detail: "foreign custom git hook lacks `# CORTEX-OS MANAGED HOOK` marker; preserved untouched (pass `--force-git-hooks` with `cortex bootstrap --git-hooks` in /dev/tty to replace)".to_string(),
+                        mode: None,
+                    });
+                }
+                Ok(LocalGitHookState::Managed { bytes, .. }) => {
+                    let on_disk_hash = sha256_hex(&bytes);
+                    if constant_time_eq(on_disk_hash.as_bytes(), tpl.template_hash.as_bytes()) {
+                        up_to_date_managed_files += 1;
+                    } else {
+                        entries.push(PlanEntry {
+                            path: rel.clone(),
+                            classification: UpgradeClass::SafeTemplateUpdate,
+                            detail: "workstation-local managed git hook will be upgraded in-place (not recorded in .cortex/managed.lock.json)".to_string(),
+                            mode: Some(ManagedMode::FullTemplate),
+                        });
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::PermissionDenied => {
+                    return Err(UpgradeError::PolicyTamper(e.to_string()));
+                }
+                Err(e) => {
+                    return Err(UpgradeError::UsageOrIo(format!(
+                        "failed inspecting git hook `{rel}`: {e}"
+                    )));
+                }
+            }
             continue;
         }
 
@@ -278,6 +353,31 @@ pub fn plan_upgrade(opts: &UpgradeOptions) -> Result<UpgradePlan, UpgradeError> 
                         mode: Some(tpl.mode),
                     });
                 }
+            }
+        }
+    }
+
+    // Plan idempotent pruning of any legacy `.git/hooks/*` entries still present in
+    // `.cortex/managed.lock.json` without installing or overwriting local hooks (`ADR-0023` §3.2).
+    if let Some(ref m) = manifest_opt {
+        for rel in m.entries.keys() {
+            if !is_workstation_local_git_hook_path(rel) {
+                continue;
+            }
+            if let Err(e) = inspect_local_git_hook_nofollow(&opts.workspace, rel) {
+                return Err(if e.kind() == io::ErrorKind::PermissionDenied {
+                    UpgradeError::PolicyTamper(e.to_string())
+                } else {
+                    UpgradeError::UsageOrIo(format!("failed inspecting legacy git hook `{rel}`: {e}"))
+                });
+            }
+            if !entries.iter().any(|e| e.path == *rel) {
+                entries.push(PlanEntry {
+                    path: rel.clone(),
+                    classification: UpgradeClass::AdditiveSchemaMigration,
+                    detail: "legacy workstation-local git hook entry will be pruned from .cortex/managed.lock.json (ADR-0023; on-disk hooks untouched)".to_string(),
+                    mode: None,
+                });
             }
         }
     }

@@ -16,8 +16,8 @@ use crate::upgrade::journal::{JournalState, load_journal_nofollow};
 use crate::upgrade::local_prefs::resolve_effective_bootstrap_options;
 use crate::upgrade::manifest::{
     CustomizationRecord, MANIFEST_REL_PATH, ManagedEntry, ManagedMode, ManifestError, SemverDelta,
-    classify_semver_delta, load_manifest_nofollow, parse_semver, validate_manifest_rel_path,
-    write_manifest_nofollow,
+    classify_semver_delta, is_workstation_local_git_hook_path, load_manifest_nofollow,
+    parse_semver, validate_manifest_rel_path, write_manifest_nofollow,
 };
 use crate::upgrade::validators::{
     CustomizationCategory, ManagedValidationError, audit_manifest_customizations_nofollow,
@@ -195,9 +195,17 @@ pub fn resolve_merge_verified(
             "POLICY_TAMPER_DETECTED: `--resolve` is forbidden on `{rel_path}` (KeyManagedConstitution / policy.lock.json-sealed path); repair YAML manually and run standard `cortex upgrade` so Step 4b re-seals `policy.lock.json` monotonically"
         )));
     }
-    if is_explicit_category_a_kernel_norm(&rel_path) && mode != ResolveMode::AcceptTemplate {
+    if (is_explicit_category_a_kernel_norm(&rel_path)
+        || is_workstation_local_git_hook_path(&rel_path))
+        && mode != ResolveMode::AcceptTemplate
+    {
         return Err(UpgradeError::PolicyTamper(format!(
             "POLICY_TAMPER_DETECTED: `{rel_path}` is a Category A non-customizable security kernel; only `--accept-template` is permitted"
+        )));
+    }
+    if is_workstation_local_git_hook_path(&rel_path) {
+        return Err(UpgradeError::UsageOrIo(format!(
+            "`{rel_path}` is a workstation-local git hook excluded from `.cortex/managed.lock.json` (ADR-0023); run `cortex upgrade` to prune legacy manifest entries and upgrade managed hooks, or `cortex bootstrap --git-hooks` to install hooks"
         )));
     }
 

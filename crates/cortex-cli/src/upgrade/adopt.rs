@@ -3,6 +3,9 @@
 
 #![forbid(unsafe_code)]
 
+use crate::harnesses::git_hooks::{
+    CANONICAL_MANAGED_GIT_HOOKS, inspect_local_git_hook_nofollow,
+};
 use crate::ipc::{constant_time_eq, current_euid};
 use crate::upgrade::backup::{
     RollbackReport, restore_verified_backup, verify_backups_dir_security,
@@ -24,7 +27,7 @@ use crate::upgrade::local_prefs::{
 };
 use crate::upgrade::manifest::{
     MANIFEST_REL_PATH, ManagedEntry, ManagedLockManifest, ManagedMode, ManifestError,
-    load_manifest_nofollow, write_manifest_nofollow,
+    is_workstation_local_git_hook_path, load_manifest_nofollow, write_manifest_nofollow,
 };
 
 /// Preview or execute `--adopt` for a legacy workspace lacking `.cortex/managed.lock.json`.
@@ -46,6 +49,15 @@ pub fn adopt_workspace_plan(
         ManifestError::Io(msg) => UpgradeError::UsageOrIo(msg),
     })?;
     let current_ver = opts.effective_target_version();
+    for &(hook_rel, _) in CANONICAL_MANAGED_GIT_HOOKS {
+        if let Err(e) = inspect_local_git_hook_nofollow(&opts.workspace, hook_rel) {
+            return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+                UpgradeError::PolicyTamper(e.to_string())
+            } else {
+                UpgradeError::UsageOrIo(format!("failed inspecting git hook `{hook_rel}`: {e}"))
+            });
+        }
+    }
     let (resolved_boot_opts, resolved_profile) = resolve_effective_bootstrap_options(
         &opts.workspace,
         Some(&opts.cortex_home),
@@ -60,7 +72,7 @@ pub fn adopt_workspace_plan(
     let mut adopted_entries = Vec::new();
 
     for (rel, tpl) in &catalog {
-        if is_explicit_user_data_path(rel) {
+        if is_explicit_user_data_path(rel) || is_workstation_local_git_hook_path(rel) {
             continue;
         }
         let Some((_, on_disk_hash)) = read_on_disk_template_hash(&opts.workspace, rel, tpl.mode)?

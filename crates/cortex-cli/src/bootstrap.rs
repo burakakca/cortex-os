@@ -73,6 +73,11 @@ pub fn generate_bootstrap_packages_with_options_and_cortex_home(
     // targets a newer Cortex version than the running binary (`ADR-0018` §1).
     crate::upgrade::manifest::ensure_manifest_allows_write_for_current_cli(workspace_root)?;
     let _ = opts.resolve_cortex_bin_string_for_workspace(Some(workspace_root))?;
+    let preserved = if opts.force {
+        std::collections::HashSet::new()
+    } else {
+        crate::upgrade::manifest::collect_verified_customized_paths_nofollow(workspace_root)?
+    };
     let (harnesses, write_root_agents): (Vec<HarnessId>, bool) = match target {
         BootstrapTarget::Antigravity => (vec![HarnessId::Antigravity], false),
         BootstrapTarget::Gemini | BootstrapTarget::GeminiLegacy => {
@@ -84,15 +89,22 @@ pub fn generate_bootstrap_packages_with_options_and_cortex_home(
         BootstrapTarget::Pi => (vec![HarnessId::Pi], true),
         BootstrapTarget::All => (HarnessId::all_modern().to_vec(), true),
     };
-    let written_files = bootstrap_harnesses(workspace_root, &harnesses, write_root_agents, opts)?;
+    let written_files = crate::harnesses::bootstrap_harnesses_with_preserved(
+        workspace_root,
+        &harnesses,
+        write_root_agents,
+        opts,
+        &preserved,
+    )?;
     let profile_record = crate::upgrade::manifest::BootstrapProfileRecord {
         lean_profile: opts.lean_profile,
         oss_contributor: opts.oss_contributor,
     };
-    crate::upgrade::manifest::record_generated_managed_files_with_profile_nofollow(
+    crate::upgrade::manifest::record_generated_managed_files_with_profile_preserving_nofollow(
         workspace_root,
         &written_files,
         Some(profile_record),
+        &preserved,
     )?;
     if let Some(ch) = cortex_home {
         if let Some(ref pin_bin) = opts.pin_bin {
@@ -104,6 +116,16 @@ pub fn generate_bootstrap_packages_with_options_and_cortex_home(
             .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
         }
         for path in &written_files {
+            if let Ok(rel) = path.strip_prefix(workspace_root)
+                && crate::upgrade::manifest::is_workstation_local_git_hook_path(
+                    &rel.to_string_lossy(),
+                )
+            {
+                continue;
+            }
+            if !path.starts_with(workspace_root) {
+                continue;
+            }
             if let Ok(bytes) = crate::upgrade::read_regular_bytes_nofollow(path, 8 * 1024 * 1024) {
                 let _ = crate::upgrade::base_cache::store_canonical_base_nofollow(
                     ch,
@@ -224,5 +246,154 @@ mod tests {
         assert_eq!(err.kind(), io::ErrorKind::PermissionDenied);
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn df31428_rebootstrap_preserves_verified_cat_b_and_cat_c_customizations_until_force() {
+        use crate::upgrade::base_cache::load_verified_base_nofollow;
+        use crate::upgrade::manifest::{
+            CustomizationRecord, load_manifest_nofollow, write_manifest_nofollow,
+        };
+        use cortex_core::sha256_hex;
+
+        let nonce = crate::xml_envelope::generate_csprng_nonce_128().expect("nonce");
+        let base = std::env::temp_dir().join(format!("cx-reboot-preserve-{}", &nonce[..12]));
+        let ws = base.join("ws");
+        let ch = base.join("cortex-home");
+        fs::create_dir_all(&ws).expect("mkdir ws");
+        fs::create_dir_all(&ch).expect("mkdir ch");
+
+        // 1. Initial bootstrap for All (creates root AGENTS.md + .mcp.json + all 5 harnesses).
+        generate_bootstrap_packages_with_options_and_cortex_home(
+            &ws,
+            BootstrapTarget::All,
+            &BootstrapOptions::default(),
+            Some(&ch),
+        )
+        .expect("initial bootstrap");
+
+        // 2. Customize Category C `AGENTS.md` and Category B `.mcp.json` and record reconciled
+        //    customizations in `.cortex/managed.lock.json`.
+        let custom_agents = format!(
+            "{}\n## Team Local Note\nPreserved across non-force re-bootstrap.\n",
+            fs::read_to_string(ws.join("AGENTS.md")).expect("read AGENTS.md")
+        );
+        let custom_agents_hash = sha256_hex(custom_agents.as_bytes());
+        fs::write(ws.join("AGENTS.md"), &custom_agents).expect("write custom AGENTS.md");
+
+        let mut mcp_val: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(ws.join(".mcp.json")).expect("read .mcp.json"))
+                .expect("parse .mcp.json");
+        mcp_val["mcpServers"]["team-docs"] = serde_json::json!({
+            "command": "npx",
+            "args": ["-y", "@team/docs-mcp"]
+        });
+        let mut custom_mcp = serde_json::to_string_pretty(&mcp_val).expect("serialize .mcp.json");
+        custom_mcp.push('\n');
+        let custom_mcp_hash = sha256_hex(custom_mcp.as_bytes());
+        fs::write(ws.join(".mcp.json"), &custom_mcp).expect("write custom .mcp.json");
+
+        let mut manifest = load_manifest_nofollow(&ws).expect("load").expect("manifest");
+        let orig_agents_tpl_hash = manifest.entries["AGENTS.md"].template_hash.clone();
+        let orig_mcp_tpl_hash = manifest.entries[".mcp.json"].template_hash.clone();
+        manifest.entries.get_mut("AGENTS.md").unwrap().customization = Some(CustomizationRecord {
+            local_hash: custom_agents_hash.clone(),
+            acknowledged_version: crate::CORTEX_CLI_VERSION.to_string(),
+        });
+        manifest.entries.get_mut(".mcp.json").unwrap().customization = Some(CustomizationRecord {
+            local_hash: custom_mcp_hash.clone(),
+            acknowledged_version: crate::CORTEX_CLI_VERSION.to_string(),
+        });
+        write_manifest_nofollow(&ws, &manifest).expect("write manifest with customizations");
+
+        // 3. Re-bootstrap WITHOUT `--force`: customized files stay intact on disk, NOT in written_files,
+        //    NOT cached in base_cache, and manifest keeps their `customization` + canonical `template_hash`.
+        let rep_keep = generate_bootstrap_packages_with_options_and_cortex_home(
+            &ws,
+            BootstrapTarget::All,
+            &BootstrapOptions::default(),
+            Some(&ch),
+        )
+        .expect("re-bootstrap without force");
+        assert!(
+            !rep_keep.written_files.contains(&ws.join("AGENTS.md")),
+            "preserved AGENTS.md must not be overwritten"
+        );
+        assert!(
+            !rep_keep.written_files.contains(&ws.join(".mcp.json")),
+            "preserved .mcp.json must not be overwritten"
+        );
+        assert_eq!(fs::read_to_string(ws.join("AGENTS.md")).unwrap(), custom_agents);
+        assert_eq!(fs::read_to_string(ws.join(".mcp.json")).unwrap(), custom_mcp);
+        assert!(
+            load_verified_base_nofollow(&ch, &ws, &custom_agents_hash).expect("base cache lookup").is_none(),
+            "customized AGENTS.md bytes must NEVER be cached in base_cache"
+        );
+        assert!(
+            load_verified_base_nofollow(&ch, &ws, &custom_mcp_hash).expect("base cache lookup").is_none(),
+            "customized .mcp.json bytes must NEVER be cached in base_cache"
+        );
+        let m_after_keep = load_manifest_nofollow(&ws).expect("load").expect("manifest");
+        assert_eq!(m_after_keep.entries["AGENTS.md"].template_hash, orig_agents_tpl_hash);
+        assert_eq!(
+            m_after_keep.entries["AGENTS.md"].customization.as_ref().map(|c| c.local_hash.as_str()),
+            Some(custom_agents_hash.as_str())
+        );
+        assert_eq!(m_after_keep.entries[".mcp.json"].template_hash, orig_mcp_tpl_hash);
+        assert_eq!(
+            m_after_keep.entries[".mcp.json"].customization.as_ref().map(|c| c.local_hash.as_str()),
+            Some(custom_mcp_hash.as_str())
+        );
+
+        // 4. Symlink tamper on a customized path fails closed with PermissionDenied.
+        let outside = base.join("outside.md");
+        fs::write(&outside, "evil").unwrap();
+        fs::remove_file(ws.join("AGENTS.md")).unwrap();
+        std::os::unix::fs::symlink(&outside, ws.join("AGENTS.md")).unwrap();
+        let sym_err = generate_bootstrap_packages_with_options_and_cortex_home(
+            &ws,
+            BootstrapTarget::All,
+            &BootstrapOptions::default(),
+            Some(&ch),
+        )
+        .expect_err("symlinked customized file must fail closed");
+        assert_eq!(sym_err.kind(), io::ErrorKind::PermissionDenied);
+        fs::remove_file(ws.join("AGENTS.md")).unwrap();
+
+        // 5. Unreconciled hash mismatch on disk refreshes safely and clears stale customization.
+        fs::write(ws.join("AGENTS.md"), "# diverged unacknowledged edit\n").unwrap();
+        generate_bootstrap_packages_with_options_and_cortex_home(
+            &ws,
+            BootstrapTarget::All,
+            &BootstrapOptions::default(),
+            Some(&ch),
+        )
+        .expect("re-bootstrap refreshes diverged file safely");
+        let m_after_mismatch = load_manifest_nofollow(&ws).expect("load").expect("manifest");
+        assert!(
+            m_after_mismatch.entries["AGENTS.md"].customization.is_none(),
+            "diverged AGENTS.md should reset customization to None"
+        );
+        // Meanwhile intact customized `.mcp.json` is STILL preserved!
+        assert_eq!(fs::read_to_string(ws.join(".mcp.json")).unwrap(), custom_mcp);
+        assert!(m_after_mismatch.entries[".mcp.json"].customization.is_some());
+
+        // 6. Re-bootstrap WITH `force: true` overwrites customized `.mcp.json` and resets customization.
+        let rep_force = generate_bootstrap_packages_with_options_and_cortex_home(
+            &ws,
+            BootstrapTarget::Claude,
+            &BootstrapOptions {
+                force: true,
+                ..BootstrapOptions::default()
+            },
+            Some(&ch),
+        )
+        .expect("forced re-bootstrap");
+        assert!(rep_force.written_files.contains(&ws.join(".mcp.json")));
+        assert_ne!(fs::read_to_string(ws.join(".mcp.json")).unwrap(), custom_mcp);
+        let m_after_force = load_manifest_nofollow(&ws).expect("load").expect("manifest");
+        assert!(m_after_force.entries[".mcp.json"].customization.is_none());
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

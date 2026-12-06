@@ -227,7 +227,7 @@ fn minimal_ts_rule_yaml(rule_id: &str, severity: &str) -> String {
 }
 
 fn copy_builtin_packs(ws: &Path) {
-    let src_dir = repo_root_dir().join(".cortex-pack");
+    let src_dir = repo_root_dir().join("tests/fixtures/packs");
     let dst_dir = ws.join(".cortex-pack");
     fs::create_dir_all(&dst_dir).expect("mkdir .cortex-pack");
     for name in [
@@ -1193,8 +1193,11 @@ fn ci_check_enforces_locked_required_axiom_ids_and_rule_severities() {
         fs::create_dir_all(repo.join("src")).expect("mkdir src");
         fs::write(repo.join("src/app.ts"), "export const a = 1;\n").expect("write base");
 
-        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
-        assert!(controls.rule_severities.contains_key("no-raw-sql-concat"));
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        assert!(controls.rule_severities.is_empty());
+        controls
+            .rule_severities
+            .insert("no-raw-sql-concat".to_string(), "block".to_string());
         let lock = compute_policy_lock(&repo, &controls, &["template:balanced".to_string()])
             .expect("compute lock");
         write_policy_lock_nofollow(&repo, &lock).expect("write lock");
@@ -1246,7 +1249,10 @@ fn ci_check_enforces_locked_required_axiom_ids_and_rule_severities() {
         fs::create_dir_all(repo.join("src")).expect("mkdir src");
         fs::write(repo.join("src/app.ts"), "export const a = 1;\n").expect("write base");
 
-        let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+        controls
+            .rule_severities
+            .insert("no-raw-sql-concat".to_string(), "block".to_string());
         let lock = compute_policy_lock(&repo, &controls, &["template:balanced".to_string()])
             .expect("compute lock");
         write_policy_lock_nofollow(&repo, &lock).expect("write lock");
@@ -1345,10 +1351,10 @@ fn stop_gate_evaluate_tier1_snapshot_ast_diff_enforces_lock_tamper_and_locked_as
     .expect("write base route");
 
     // Lock `max_fanout_files = 1` in policy.lock.json so touching 2 route files triggers fanout cap
-    // (clear default `rule_severities` so this test isolates fanout enforcement without needing `no-raw-sql-concat`).
+    // (`Balanced` starts with empty `rule_severities` so fanout enforcement is isolated cleanly).
     let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
     controls.max_fanout_files = 1;
-    controls.rule_severities.clear();
+    assert!(controls.rule_severities.is_empty());
     let lock = compute_policy_lock(&repo, &controls, &["repo:fanout1".to_string()])
         .expect("compute lock");
     write_policy_lock_nofollow(&repo, &lock).expect("write lock");
@@ -1579,11 +1585,11 @@ fn rules_lint_enforces_locked_rule_severities_missing_downgraded_and_valid() {
     let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("rules-lint"));
     c.write_to_workspace_nofollow(&ws)
         .expect("write constitution");
-    let controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
-    assert_eq!(
-        controls.rule_severities.get("no-raw-sql-concat").map(String::as_str),
-        Some("block")
-    );
+    let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    assert!(controls.rule_severities.is_empty());
+    controls
+        .rule_severities
+        .insert("no-raw-sql-concat".to_string(), "block".to_string());
 
     // 1. Missing locked rule -> fails both via CLI binary and library `run_rules_cli`
     fs::write(

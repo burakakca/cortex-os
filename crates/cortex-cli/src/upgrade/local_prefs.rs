@@ -316,6 +316,7 @@ pub fn resolve_effective_bootstrap_options(
         lean_profile: effective_profile.lean_profile,
         install_git_hooks: base_opts.install_git_hooks,
         force_git_hooks: base_opts.force_git_hooks,
+        force: base_opts.force,
     };
     Ok((resolved_opts, effective_profile))
 }

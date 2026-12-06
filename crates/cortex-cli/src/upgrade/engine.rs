@@ -15,7 +15,9 @@ pub use crate::upgrade::drift::{
     summarize_workspace_drift_with_cortex_home,
 };
 pub use crate::upgrade::planner::plan_upgrade;
-pub(super) use crate::upgrade::planner::{read_on_disk_template_hash, resolve_catalog};
+pub(super) use crate::upgrade::planner::{
+    read_on_disk_template_hash, resolve_catalog, resolve_managed_disk_path_nofollow,
+};
 pub use crate::upgrade::preflight::{
     ensure_daemon_socket_not_listening, format_git_commit_guidance,
     scan_pending_provisional_adrs_nofollow,
@@ -36,7 +38,8 @@ use crate::upgrade::journal::{
 };
 use crate::upgrade::local_prefs::{resolve_effective_bootstrap_options, write_local_prefs_nofollow};
 use crate::upgrade::manifest::{
-    MANIFEST_REL_PATH, ManifestError, SemverDelta, load_manifest_nofollow, write_manifest_nofollow,
+    MANIFEST_REL_PATH, ManifestError, SemverDelta, is_workstation_local_git_hook_path,
+    load_manifest_nofollow, write_manifest_nofollow,
 };
 use crate::upgrade::policy_reseal::apply_policy_lock_reseal_step4b;
 use crate::upgrade::preflight::inspect_pending_db_migrations_readonly;
@@ -131,7 +134,15 @@ pub fn apply_upgrade_verified(
         _ => {
             // Step (1): Verified atomic backup out-of-tree under
             // `<cortex_home>/upgrades/<ws_stem>/backups/<from>-to-<to>-<ts>/` (`0700`).
-            let mut managed_paths: Vec<String> = catalog.keys().cloned().collect();
+            // In linked `git worktree` checkouts `<ws>/.git` is a regular gitfile (not a dir),
+            // so exclude workstation-local `.git/hooks/*` from `<ws>`-relative backup joins.
+            let standard_dot_git = fs::symlink_metadata(opts.workspace.join(".git"))
+                .is_ok_and(|m| m.is_dir() && !m.file_type().is_symlink());
+            let mut managed_paths: Vec<String> = catalog
+                .keys()
+                .filter(|rel| !is_workstation_local_git_hook_path(rel) || standard_dot_git)
+                .cloned()
+                .collect();
             let retired_decisions = evaluate_deprecated_managed_paths(
                 &opts.workspace,
                 existing_manifest.as_ref(),
@@ -244,14 +255,26 @@ pub fn apply_upgrade_verified(
         verify_policy_lock_for_upgrade_or_resume(&opts.workspace, &opts.cortex_home)
             .map_err(UpgradeError::PolicyTamper)?;
 
-    // Step (4): Atomic rename of staged files into workspace targets (`O_NOFOLLOW`).
+    // Step (4): Atomic rename of staged files into workspace targets (`O_NOFOLLOW`),
+    // routing workstation-local `.git/hooks/*` through worktree-safe resolution (`ADR-0023` §4).
     let mut updated_files = Vec::new();
     for sw in &staged_writes {
-        let dest = opts.workspace.join(&sw.rel_path);
+        let dest = resolve_managed_disk_path_nofollow(&opts.workspace, &sw.rel_path)?
+            .ok_or_else(|| {
+                UpgradeError::UsageOrIo(format!(
+                    "failed applying `{}`: repository git hooks directory unavailable",
+                    sw.rel_path
+                ))
+            })?;
         // Write atomically via sibling temp + rename to guarantee same-filesystem atomicity and
         // `O_NOFOLLOW` ancestor validation, then remove staging copy.
-        write_file_nofollow_mode(&dest, &sw.content, sw.file_mode)
-            .map_err(|e| UpgradeError::UsageOrIo(format!("failed applying `{}`: {e}", sw.rel_path)))?;
+        write_file_nofollow_mode(&dest, &sw.content, sw.file_mode).map_err(|e| {
+            if e.kind() == io::ErrorKind::PermissionDenied {
+                UpgradeError::PolicyTamper(e.to_string())
+            } else {
+                UpgradeError::UsageOrIo(format!("failed applying `{}`: {e}", sw.rel_path))
+            }
+        })?;
         let _ = fs::remove_file(&sw.staged_path);
         journal
             .applied_files
@@ -332,9 +355,16 @@ pub fn apply_upgrade_verified(
             .map_err(UpgradeError::PolicyTamper)?;
     }
 
-    // Step (6): Rewrite `.cortex/managed.lock.json` LAST, mark journal Completed, clean staging.
-    let manifest_path = write_manifest_nofollow(&opts.workspace, &next_manifest)
-        .map_err(|e| UpgradeError::UsageOrIo(format!("failed writing manifest: {e}")))?;
+    // Step (6): Rewrite `.cortex/managed.lock.json` LAST (skipping rewrite when unchanged so
+    // workstation-local hook-only upgrades and idempotent re-runs leave Git status clean),
+    // mark journal Completed, clean staging.
+    let manifest_changed = existing_manifest.as_ref() != Some(&next_manifest);
+    let manifest_path = if manifest_changed {
+        write_manifest_nofollow(&opts.workspace, &next_manifest)
+            .map_err(|e| UpgradeError::UsageOrIo(format!("failed writing manifest: {e}")))?
+    } else {
+        opts.workspace.join(MANIFEST_REL_PATH)
+    };
 
     journal.transition(JournalState::Completed);
     save_journal_nofollow(&opts.workspace, &opts.cortex_home, &journal)
@@ -357,10 +387,12 @@ pub fn apply_upgrade_verified(
 
     let mut modified_protected_paths: Vec<String> = updated_files
         .iter()
-        .filter(|p| is_ci_protected_tamper_path(p))
+        .filter(|p| is_ci_protected_tamper_path(p) && !is_workstation_local_git_hook_path(p))
         .cloned()
         .collect();
-    modified_protected_paths.push(MANIFEST_REL_PATH.to_string());
+    if manifest_changed {
+        modified_protected_paths.push(MANIFEST_REL_PATH.to_string());
+    }
     modified_protected_paths.sort();
     modified_protected_paths.dedup();
     let git_commit_guidance =

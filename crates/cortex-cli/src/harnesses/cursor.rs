@@ -8,15 +8,18 @@ use crate::harnesses::git_hooks::render_cursor_adr_mdc;
 use crate::harnesses::guard_core::{evaluate_pre_tool_use_for_harness, PreToolUseDecision};
 use crate::harnesses::io_safe::{
     check_optional_regular_file_nofollow, ensure_real_dir, read_regular_utf8_nofollow,
-    serialize_pretty_json, verify_dir_chain_nofollow, write_regular_nofollow,
+    serialize_pretty_json, verify_dir_chain_nofollow,
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, render_harness_rules_md,
-    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle,
+    verify_progressive_skills_bundle_if_present, write_progressive_skills_bundle_with_preserved,
 };
 use crate::harnesses::stop_gate::format_tier1_stop_reason_from_details;
-use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use crate::harnesses::{
+    BootstrapOptions, HarnessAdapter, HarnessId, write_managed_file_or_preserve,
+};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -27,8 +30,13 @@ impl HarnessAdapter for CursorAdapter {
     fn id(&self) -> HarnessId {
         HarnessId::Cursor
     }
-    fn bootstrap(&self, ws: &Path, opts: &BootstrapOptions) -> io::Result<Vec<PathBuf>> {
-        bootstrap_cursor(ws, opts)
+    fn bootstrap_with_preserved(
+        &self,
+        ws: &Path,
+        opts: &BootstrapOptions,
+        preserve: &HashSet<String>,
+    ) -> io::Result<Vec<PathBuf>> {
+        bootstrap_cursor_with_preserved(ws, opts, preserve)
     }
     fn verify_layout(&self, ws: &Path) -> Result<bool, String> {
         verify_cursor_layout(ws)
@@ -66,29 +74,54 @@ pub fn bootstrap_cursor(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    bootstrap_cursor_with_preserved(workspace_root, opts, &HashSet::new())
+}
+
+pub(crate) fn bootstrap_cursor_with_preserved(
+    workspace_root: &Path,
+    opts: &BootstrapOptions,
+    preserve: &HashSet<String>,
+) -> io::Result<Vec<PathBuf>> {
     verify_dir_chain_nofollow(workspace_root, &[".cursor", "rules"])
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let cursor_dir = workspace_root.join(".cursor");
     ensure_real_dir(&cursor_dir)?;
     let mut written = Vec::new();
 
-    let mcp_path = cursor_dir.join("mcp.json");
-    write_regular_nofollow(&mcp_path, &serialize_pretty_json(&canonical_mcp_config_json_with_options(opts)?)?)?;
-    written.push(mcp_path);
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".cursor/mcp.json",
+        &serialize_pretty_json(&canonical_mcp_config_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
+    )?;
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".cursor/hooks.json",
+        &serialize_pretty_json(&cursor_hooks_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
+    )?;
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".cursor/rules/cortex-os.mdc",
+        render_harness_rules_md(HarnessId::Cursor, opts).as_bytes(),
+        preserve,
+        &mut written,
+    )?;
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".cursor/rules/cortex-adr.mdc",
+        render_cursor_adr_mdc().as_bytes(),
+        preserve,
+        &mut written,
+    )?;
 
-    let hooks_path = cursor_dir.join("hooks.json");
-    write_regular_nofollow(&hooks_path, &serialize_pretty_json(&cursor_hooks_json_with_options(opts)?)?)?;
-    written.push(hooks_path);
-
-    let mdc_path = cursor_dir.join("rules/cortex-os.mdc");
-    write_regular_nofollow(&mdc_path, render_harness_rules_md(HarnessId::Cursor, opts).as_bytes())?;
-    written.push(mdc_path);
-
-    let adr_mdc_path = cursor_dir.join("rules/cortex-adr.mdc");
-    write_regular_nofollow(&adr_mdc_path, render_cursor_adr_mdc().as_bytes())?;
-    written.push(adr_mdc_path);
-
-    written.extend(write_progressive_skills_bundle(&cursor_dir.join("skills"))?);
+    written.extend(write_progressive_skills_bundle_with_preserved(
+        workspace_root,
+        &cursor_dir.join("skills"),
+        preserve,
+    )?);
     verify_cursor_layout(workspace_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     Ok(written)

@@ -581,6 +581,7 @@ pub fn run_bootstrap_cli(args: BootstrapArgs) -> ExitCode {
         lean_profile,
         install_git_hooks: args.git_hooks,
         force_git_hooks: args.force_git_hooks,
+        force: args.force,
     };
 
     let report = match generate_bootstrap_packages_with_options_and_cortex_home(

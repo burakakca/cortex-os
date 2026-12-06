@@ -769,3 +769,486 @@ fn df314_39_tier1_snapshot_enforces_head_union_worktree_policy_lock_weakening_an
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn df314_35_severity_rank_maps_note_and_hint_to_1_and_applies_monotone_ast_floors() {
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, compute_policy_lock, load_ast_rules_from_yaml_str,
+        rule_severity_rank,
+    };
+
+    // 1. Exact parity with `policy_ratchet::controls::rule_severity_rank` (`"note"`/`"hint"` => 1, not 0).
+    for (tok, expected) in [
+        ("error", 3u8),
+        ("block", 3),
+        ("critical", 3),
+        ("high", 3),
+        ("deny", 3),
+        ("warn", 2),
+        ("warning", 2),
+        ("info", 1),
+        ("note", 1),
+        ("hint", 1),
+        ("off", 0),
+        ("none", 0),
+        ("disabled", 0),
+        ("unknown", 0),
+        ("", 0),
+    ] {
+        assert_eq!(
+            severity_rank_fail_closed(tok),
+            expected,
+            "unexpected rank for `{tok}`"
+        );
+        if let Some(core_rank) = rule_severity_rank(tok) {
+            assert_eq!(
+                severity_rank_fail_closed(tok),
+                core_rank,
+                "parity drift with policy_ratchet::rule_severity_rank for `{tok}`"
+            );
+        }
+    }
+
+    // 2. `apply_locked_ast_rule_severities` strictly elevates and NEVER downgrades.
+    let tmp = std::env::temp_dir().join(format!("cortex-df314-35-floor-{}", std::process::id()));
+    let _ = fs::remove_dir_all(&tmp);
+    fs::create_dir_all(&tmp).unwrap();
+
+    let mut rules = load_ast_rules_from_yaml_str(
+        r#"rules:
+  - id: r-warn
+    language: Rust
+    severity: warning
+    rule:
+      pattern: todo!()
+  - id: r-info
+    language: Rust
+    severity: info
+    rule:
+      pattern: dbg!($X)
+  - id: r-hint
+    language: Rust
+    severity: hint
+    rule:
+      pattern: unimplemented!()
+  - id: r-err
+    language: Rust
+    severity: error
+    rule:
+      pattern: panic!($X)
+"#,
+        "rules.yml",
+    )
+    .expect("compile rules");
+    assert_eq!(rules[0].severity, "warning");
+    assert_eq!(rules[1].severity, "note");
+    assert_eq!(rules[2].severity, "note");
+    assert_eq!(rules[3].severity, "error");
+
+    let mut controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    controls.rule_severities.insert("r-warn".to_string(), "block".to_string());
+    controls.rule_severities.insert("r-info".to_string(), "error".to_string());
+    controls.rule_severities.insert("r-hint".to_string(), "warning".to_string());
+    controls.rule_severities.insert("r-err".to_string(), "info".to_string());
+    let lock = compute_policy_lock(&tmp, &controls, &[]).expect("compute lock");
+
+    apply_locked_ast_rule_severities(&mut rules, Some(&lock));
+    assert_eq!(rules[0].severity, "block");
+    assert_eq!(rules[1].severity, "error");
+    assert_eq!(rules[2].severity, "warning");
+    assert_eq!(
+        rules[3].severity, "error",
+        "locked lower severity must never downgrade an error rule"
+    );
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn df314_35_tier1_advisory_rules_emit_sarif_pass_ci_and_stop_until_elevated_by_policy_lock() {
+    use crate::exit_codes::{EXIT_CI_VIOLATION, EXIT_OK, POLICY_TAMPER_DETECTED};
+    use crate::harnesses::stop_gate::{
+        StopHookDecision, decide_stop_action_for_scan,
+        snapshot_working_tree_tier1_scan_with_cortex_home,
+    };
+    use cortex_core::{
+        PolicyControls, PolicyTemplateKind, build_constitution_from_template, compute_policy_lock,
+        write_policy_lock_nofollow,
+    };
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static SEQ: AtomicU64 = AtomicU64::new(1);
+    let base_tmp = std::env::temp_dir().join(format!(
+        "cortex-df314-35-e2e-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = fs::remove_dir_all(&base_tmp);
+    let home = base_tmp.join("home");
+    let cortex_home = home.join(".cortex");
+    let dir = base_tmp.join("repo");
+    fs::create_dir_all(&cortex_home).unwrap();
+    fs::create_dir_all(dir.join(".cortex/rules")).unwrap();
+    fs::create_dir_all(dir.join("src")).unwrap();
+
+    let git = |args: &[&str]| -> String {
+        let out = Command::new("git").arg("-C").arg(&dir).args(args).output().unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    git(&["init", "-q"]);
+    git(&["config", "user.email", "ci-test@cortex.local"]);
+    git(&["config", "user.name", "CI Test"]);
+
+    let c = build_constitution_from_template(PolicyTemplateKind::Balanced, Some("df314-35"));
+    c.write_to_workspace_nofollow(&dir).unwrap();
+    fs::write(
+        dir.join(".cortex/rules/advisory.yml"),
+        r#"rules:
+  - id: adv-warn-todo
+    language: Rust
+    severity: warning
+    message: Prefer resolving todo!() before release
+    rule:
+      pattern: todo!()
+  - id: adv-info-dbg
+    language: Rust
+    severity: info
+    message: Informational dbg!() diagnostic
+    rule:
+      pattern: dbg!($X)
+  - id: adv-hint-unimpl
+    language: Rust
+    severity: hint
+    message: Hint for unimplemented!() stub
+    rule:
+      pattern: unimplemented!()
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn demo(x: i32) { let _ = dbg!(x); if x > 0 { todo!() } else { unimplemented!() } }\n",
+    )
+    .unwrap();
+
+    // Lock `adv-info-dbg: "info"` and `adv-hint-unimpl: "hint"` to verify `"note"` (rank 1)
+    // satisfies `"info"`/`"hint"` floors without false `POLICY_TAMPER_DETECTED`.
+    let mut advisory_controls = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    advisory_controls
+        .rule_severities
+        .insert("adv-warn-todo".to_string(), "warning".to_string());
+    advisory_controls
+        .rule_severities
+        .insert("adv-info-dbg".to_string(), "info".to_string());
+    advisory_controls
+        .rule_severities
+        .insert("adv-hint-unimpl".to_string(), "hint".to_string());
+    let advisory_lock = compute_policy_lock(&dir, &advisory_controls, &[]).expect("advisory lock");
+    write_policy_lock_nofollow(&dir, &advisory_lock).unwrap();
+
+    // 1. Unborn-HEAD path: all 3 advisory rules emit in `tier1_advisory_violations` + SARIF at
+    //    `warning`/`note` levels while `ci-check` exits `0` (`EXIT_OK`) with 0 false tamper errors!
+    let unborn_sarif = base_tmp.join("unborn.sarif");
+    let unborn_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        sarif_out: Some(unborn_sarif.clone()),
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(unborn_rep.exit_code, EXIT_OK, "unborn advisory must exit 0: {unborn_rep:?}");
+    assert!(unborn_rep.tier1_blocking_violations.is_empty());
+    assert_eq!(unborn_rep.tier1_advisory_violations.len(), 3);
+    let unborn_sarif_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&unborn_sarif).unwrap()).unwrap();
+    let unborn_results = unborn_sarif_val["runs"][0]["results"].as_array().unwrap();
+    assert_eq!(unborn_results.len(), 3);
+    assert!(
+        unborn_results
+            .iter()
+            .any(|r| r["ruleId"] == "adv-warn-todo" && r["level"] == "warning"),
+        "expected SARIF warning level: {unborn_results:?}"
+    );
+    assert!(
+        unborn_results
+            .iter()
+            .any(|r| r["ruleId"] == "adv-info-dbg" && r["level"] == "note"),
+        "expected SARIF note level for info: {unborn_results:?}"
+    );
+    assert!(
+        unborn_results
+            .iter()
+            .any(|r| r["ruleId"] == "adv-hint-unimpl" && r["level"] == "note"),
+        "expected SARIF note level for hint: {unborn_results:?}"
+    );
+
+    // 2. Commit clean base, then add advisory violations in HEAD commit: diff path exits `0`,
+    //    emits SARIF `warning`/`note`, AND `Stop` gate does NOT loop (`Allow`).
+    fs::write(dir.join("src/lib.rs"), "pub fn clean() -> i32 { 1 }\n").unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "base-clean"]);
+    let base_oid = git(&["rev-parse", "HEAD"]);
+
+    // Dirty working tree with all 3 advisory findings -> `Stop` gate MUST NOT loop!
+    fs::write(
+        dir.join("src/lib.rs"),
+        "pub fn demo(x: i32) { let _ = dbg!(x); if x > 0 { todo!() } else { unimplemented!() } }\n",
+    )
+    .unwrap();
+    let stop_scan_adv = snapshot_working_tree_tier1_scan_with_cortex_home(
+        &dir,
+        Some(&home),
+        Some(&cortex_home),
+        None,
+    );
+    assert_eq!(
+        stop_scan_adv.total_violations, 0,
+        "advisory Tier-1 rules must not trigger Stop violations: {stop_scan_adv:?}"
+    );
+    assert_eq!(
+        decide_stop_action_for_scan("NO_TOOL_CALL", false, &stop_scan_adv),
+        StopHookDecision::Stop,
+        "advisory Tier-1 rules must not loop Stop"
+    );
+
+    git(&["add", "src/lib.rs"]);
+    git(&["commit", "-q", "-m", "head-advisory"]);
+    let head_oid = git(&["rev-parse", "HEAD"]);
+
+    let diff_sarif = base_tmp.join("diff.sarif");
+    let diff_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(base_oid.clone()),
+        head: Some(head_oid.clone()),
+        sarif_out: Some(diff_sarif.clone()),
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(diff_rep.exit_code, EXIT_OK, "diff advisory must exit 0: {diff_rep:?}");
+    assert!(diff_rep.tier1_blocking_violations.is_empty());
+    assert_eq!(diff_rep.tier1_advisory_violations.len(), 3);
+    let diff_sarif_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&diff_sarif).unwrap()).unwrap();
+    assert_eq!(diff_sarif_val["runs"][0]["results"].as_array().unwrap().len(), 3);
+
+    // 3. Elevate `adv-warn-todo` & `adv-info-dbg` to `"block"`/`"error"` in `policy.lock.json`:
+    //    - With `--policy-approved` (where `check_rule_severities` is bypassed), `apply_locked_ast_rule_severities`
+    //      elevates them to rank 3 -> moves into `tier1_blocking_violations`, emits SARIF `error`, fails `EXIT 1`!
+    //    - Without `--policy-approved` when committed in `HEAD` (or `base`), fails closed `EXIT 78`!
+    let mut strict_controls = advisory_controls.clone();
+    strict_controls
+        .rule_severities
+        .insert("adv-warn-todo".to_string(), "block".to_string());
+    strict_controls
+        .rule_severities
+        .insert("adv-info-dbg".to_string(), "error".to_string());
+    let strict_lock = compute_policy_lock(&dir, &strict_controls, &[]).expect("strict lock");
+    write_policy_lock_nofollow(&dir, &strict_lock).unwrap();
+
+    let elevated_sarif = base_tmp.join("elevated.sarif");
+    let elevated_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(base_oid.clone()),
+        head: Some(head_oid.clone()),
+        policy_approved: true,
+        sarif_out: Some(elevated_sarif.clone()),
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(
+        elevated_rep.exit_code, EXIT_CI_VIOLATION,
+        "policy.lock.json floor must elevate advisory rules to EXIT 1: {elevated_rep:?}"
+    );
+    assert_eq!(elevated_rep.tier1_blocking_violations.len(), 2);
+    assert_eq!(elevated_rep.tier1_advisory_violations.len(), 1);
+    assert_eq!(elevated_rep.tier1_advisory_violations[0].rule_id, "adv-hint-unimpl");
+    let elev_sarif_val: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&elevated_sarif).unwrap()).unwrap();
+    let elev_results = elev_sarif_val["runs"][0]["results"].as_array().unwrap();
+    assert!(
+        elev_results
+            .iter()
+            .any(|r| r["ruleId"] == "adv-warn-todo" && r["level"] == "error"),
+        "elevated warn rule must have SARIF error level: {elev_results:?}"
+    );
+    assert!(
+        elev_results
+            .iter()
+            .any(|r| r["ruleId"] == "adv-info-dbg" && r["level"] == "error"),
+        "elevated info rule must have SARIF error level: {elev_results:?}"
+    );
+
+    // Without `--policy-approved`, committing `strict_lock` while YAML stays `warning` fails `EXIT 78`.
+    git(&["add", "policy.lock.json"]);
+    git(&["commit", "-q", "-m", "head-strict-lock"]);
+    let head_strict_oid = git(&["rev-parse", "HEAD"]);
+    let tamper_rep = execute_ci_check(&CiCheckOptions {
+        workspace: dir.clone(),
+        tier: 1,
+        base: Some(head_strict_oid.clone()),
+        head: Some(head_strict_oid),
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(tamper_rep.exit_code, POLICY_TAMPER_DETECTED, "{tamper_rep:?}");
+
+    // Restore `HEAD` to `head_oid` (still `advisory_lock`) and write `strict_lock` only to worktree
+    // to exercise `HEAD ∪ worktree` snapshot tightening in `tier1.rs`.
+    git(&["reset", "--hard", "-q", &head_oid]);
+    write_policy_lock_nofollow(&dir, &strict_lock).unwrap();
+
+    // 4. `Stop` gate on `HEAD ∪ worktree` snapshot: tightening worktree `policy.lock.json`
+    //    to `"block"` blocks/loops `Stop` (fails closed via `POLICY_TAMPER_DETECTED`), AND once
+    //    committed as `severity: error` matching `policy.lock.json` `"block"`, loops `Stop` via
+    //    non-tamper Tier-1 blocking violation!
+    let stop_scan_wt_lock = snapshot_working_tree_tier1_scan_with_cortex_home(
+        &dir,
+        Some(&home),
+        Some(&cortex_home),
+        None,
+    );
+    assert!(
+        stop_scan_wt_lock.total_violations > 0,
+        "tightened worktree policy.lock.json must block Stop: {stop_scan_wt_lock:?}"
+    );
+    assert!(matches!(
+        decide_stop_action_for_scan("NO_TOOL_CALL", false, &stop_scan_wt_lock),
+        StopHookDecision::Continue { .. }
+    ));
+
+    // Commit elevated `severity: error` rule + strict lock on clean `src/lib.rs`, then introduce `todo!()` in worktree.
+    fs::write(
+        dir.join(".cortex/rules/advisory.yml"),
+        r#"rules:
+  - id: adv-warn-todo
+    language: Rust
+    severity: error
+    message: Blocking todo!() rule
+    rule:
+      pattern: todo!()
+  - id: adv-info-dbg
+    language: Rust
+    severity: error
+    message: Blocking dbg!() rule
+    rule:
+      pattern: dbg!($X)
+  - id: adv-hint-unimpl
+    language: Rust
+    severity: hint
+    message: Hint for unimplemented!() stub
+    rule:
+      pattern: unimplemented!()
+"#,
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.rs"), "pub fn clean() -> i32 { 1 }\n").unwrap();
+    let strict_lock_2 = compute_policy_lock(&dir, &strict_controls, &[]).expect("strict lock 2");
+    write_policy_lock_nofollow(&dir, &strict_lock_2).unwrap();
+    git(&["add", "-A"]);
+    git(&["commit", "-q", "-m", "elevated-rules-committed"]);
+
+    fs::write(dir.join("src/lib.rs"), "pub fn bad() { todo!() }\n").unwrap();
+    let stop_scan_block = snapshot_working_tree_tier1_scan_with_cortex_home(
+        &dir,
+        Some(&home),
+        Some(&cortex_home),
+        None,
+    );
+    assert_eq!(stop_scan_block.tamper_violations, 0, "{stop_scan_block:?}");
+    assert_eq!(stop_scan_block.non_tamper_violations, 1, "{stop_scan_block:?}");
+    assert!(matches!(
+        decide_stop_action_for_scan("NO_TOOL_CALL", false, &stop_scan_block),
+        StopHookDecision::Continue { .. }
+    ));
+
+    // Unborn-HEAD with elevated `--policy-approved` lock also blocks (`EXIT 1`).
+    let unborn_elev_dir = base_tmp.join("unborn-elev");
+    fs::create_dir_all(unborn_elev_dir.join(".cortex/rules")).unwrap();
+    fs::create_dir_all(unborn_elev_dir.join("src")).unwrap();
+    assert!(
+        Command::new("git")
+            .arg("-C")
+            .arg(&unborn_elev_dir)
+            .args(["init", "-q"])
+            .status()
+            .unwrap()
+            .success()
+    );
+    c.write_to_workspace_nofollow(&unborn_elev_dir).unwrap();
+    fs::write(
+        unborn_elev_dir.join(".cortex/rules/w.yml"),
+        "id: unborn-warn\nlanguage: Rust\nseverity: warning\nrule:\n  pattern: todo!()\n",
+    )
+    .unwrap();
+    fs::write(unborn_elev_dir.join("src/lib.rs"), "pub fn x() { todo!() }\n").unwrap();
+    let mut u_ctrl = PolicyControls::from_template(PolicyTemplateKind::Balanced);
+    u_ctrl
+        .rule_severities
+        .insert("unborn-warn".to_string(), "block".to_string());
+    let u_lock = compute_policy_lock(&unborn_elev_dir, &u_ctrl, &[]).expect("u_lock");
+    write_policy_lock_nofollow(&unborn_elev_dir, &u_lock).unwrap();
+    let u_rep = execute_ci_check(&CiCheckOptions {
+        workspace: unborn_elev_dir,
+        tier: 1,
+        policy_approved: true,
+        skip_worktree_ignored_probe: true,
+        ..Default::default()
+    });
+    assert_eq!(u_rep.exit_code, EXIT_CI_VIOLATION, "{u_rep:?}");
+    assert_eq!(u_rep.tier1_blocking_violations.len(), 1);
+    assert_eq!(u_rep.tier1_blocking_violations[0].severity, "block");
+    assert!(u_rep.tier1_advisory_violations.is_empty());
+
+    // Backward-compatible JSON serialization: `tier1_advisory_violations` is omitted when empty.
+    let u_json = serde_json::to_value(&u_rep).expect("serialize report");
+    assert!(
+        u_json.get("tier1_advisory_violations").is_none(),
+        "empty tier1_advisory_violations must be omitted from JSON: {u_json}"
+    );
+    let diff_json = serde_json::to_value(&diff_rep).expect("serialize diff report");
+    assert_eq!(
+        diff_json["tier1_advisory_violations"].as_array().map(Vec::len),
+        Some(3),
+        "populated tier1_advisory_violations must serialize in JSON: {diff_json}"
+    );
+
+    // Synthetic fail-closed findings (`error` rank 3) always stay blocking, never advisory or dropped.
+    let synthetic_unscannable = tier1::make_unscannable_ast_violation(
+        "TIER1_UNSCANNABLE_SOURCE",
+        "src/big.rs",
+        "oversize".to_string(),
+        "<oversize>".to_string(),
+    );
+    let synthetic_symlink = tier1::make_unscannable_ast_violation(
+        "TIER1_SYMLINK_SOURCE_FORBIDDEN",
+        "src/link.rs",
+        "symlink".to_string(),
+        "symlink".to_string(),
+    );
+    let off_finding = AstRuleViolation {
+        rule_id: "disabled-rule".to_string(),
+        severity: "off".to_string(),
+        message: "disabled".to_string(),
+        file_path: "src/lib.rs".to_string(),
+        start_line: 1,
+        start_col: 1,
+        end_line: 1,
+        end_col: 1,
+        matched_snippet: "x".to_string(),
+        enclosing_function: None,
+    };
+    let (part_block, part_adv) =
+        partition_tier1_violations(vec![synthetic_unscannable, synthetic_symlink, off_finding]);
+    assert_eq!(part_block.len(), 2);
+    assert!(part_adv.is_empty());
+
+    let _ = fs::remove_dir_all(&base_tmp);
+}

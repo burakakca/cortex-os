@@ -197,10 +197,7 @@ impl PolicyControls {
                 quorum_one_way_door: 2,
                 allow_inline_suppressions: false,
                 egress_mode: "strictly_local".to_string(),
-                rule_severities: BTreeMap::from([
-                    ("no-raw-sql-concat".to_string(), "block".to_string()),
-                    ("require-session-tenant-id".to_string(), "block".to_string()),
-                ]),
+                rule_severities: BTreeMap::new(),
                 required_axiom_ids: to_set(&["AX-001", "AX-002", "AX-003", "AX-004"]),
                 protected_paths_tier1: BTreeSet::new(),
                 protected_paths_tier2a: to_set(&["scripts/**"]),
@@ -217,10 +214,7 @@ impl PolicyControls {
                 quorum_one_way_door: 2,
                 allow_inline_suppressions: false,
                 egress_mode: "cloud_llm".to_string(),
-                rule_severities: BTreeMap::from([(
-                    "no-raw-sql-concat".to_string(),
-                    "block".to_string(),
-                )]),
+                rule_severities: BTreeMap::new(),
                 required_axiom_ids: to_set(&["AX-001", "AX-002", "AX-003"]),
                 protected_paths_tier1: BTreeSet::new(),
                 protected_paths_tier2a: BTreeSet::new(),
@@ -616,4 +610,25 @@ pub fn merge_policy_ratchet(
         external_host_policy: child.external_host_policy,
         git_local_write_policy: child.git_local_write_policy,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn df31428_from_template_emits_zero_dead_unprovided_rule_severities() {
+        for kind in [
+            PolicyTemplateKind::Strict,
+            PolicyTemplateKind::Balanced,
+            PolicyTemplateKind::Startup,
+        ] {
+            let controls = PolicyControls::from_template(kind);
+            assert!(
+                controls.rule_severities.is_empty(),
+                "template {kind:?} must not lock dead/unprovided rule_severities: {:?}",
+                controls.rule_severities
+            );
+        }
+    }
 }

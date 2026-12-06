@@ -575,7 +575,7 @@ fn validate_snapshot_policy_locks_head_union_worktree(
     workspace: &Path,
     batch: &mut GitBatchBlobReader,
     resolved_base: &str,
-    ast_rules: &[CompiledAstPolicyRule],
+    ast_rules: &mut [CompiledAstPolicyRule],
     head_rules_blake3: &BTreeMap<String, String>,
 ) -> Result<Tier1AstDiffConfig, String> {
     let head_lock = load_git_policy_lock_strict(batch, resolved_base)?;
@@ -627,7 +627,7 @@ fn validate_snapshot_policy_locks_head_union_worktree(
             super::tier2::load_tier2_scip_policies(batch, Some(resolved_base), None)
                 .map_err(|(_, msg)| msg)?;
         let mut loaded_sevs = BTreeMap::new();
-        for r in ast_rules {
+        for r in ast_rules.iter() {
             super::record_rule_severity_fail_closed(&mut loaded_sevs, &r.id, &r.severity);
         }
         for r in &scip_rules {
@@ -642,6 +642,9 @@ fn validate_snapshot_policy_locks_head_union_worktree(
                 }
             }
         }
+    }
+    for lock in [head_lock.as_ref(), wt_lock.as_ref()].into_iter().flatten() {
+        super::apply_locked_ast_rule_severities(ast_rules, Some(lock));
     }
 
     let mut diff_cfg = Tier1AstDiffConfig::default();
@@ -690,14 +693,14 @@ pub fn evaluate_tier1_snapshot_ast_diff(
                 ],
             )
             .map_err(|(_, msg)| msg)?;
-        let (ast_rules, head_rules_blake3) =
+        let (mut ast_rules, head_rules_blake3) =
             load_tier1_ast_policies_from_git_with_digests(&mut batch, &resolved_base)
                 .map_err(|(_, msg)| msg)?;
         let _diff_cfg = validate_snapshot_policy_locks_head_union_worktree(
             workspace,
             &mut batch,
             &resolved_base,
-            &ast_rules,
+            &mut ast_rules,
             &head_rules_blake3,
         )?;
         return Ok(Tier1AstDiffReport {
@@ -715,14 +718,14 @@ pub fn evaluate_tier1_snapshot_ast_diff(
     let (diff_entries, _) =
         collect_diff_entries_and_renames(workspace, &resolved_base, &resolved_tree, None)
             .map_err(|(_, msg)| msg)?;
-    let (ast_rules, head_rules_blake3) =
+    let (mut ast_rules, head_rules_blake3) =
         load_tier1_ast_policies_from_git_with_digests(&mut batch, &resolved_base)
             .map_err(|(_, msg)| msg)?;
     let diff_cfg = validate_snapshot_policy_locks_head_union_worktree(
         workspace,
         &mut batch,
         &resolved_base,
-        &ast_rules,
+        &mut ast_rules,
         &head_rules_blake3,
     )?;
     let (changed_files, unscannable_violations) = build_tier1_changed_files_strict(

@@ -4,7 +4,7 @@
 
 use super::common::{
     emit_cli_json_error, ensure_private_dir, resolve_cortex_home_dir, resolve_workspace_namespace,
-    resolve_workspace_or_cwd,
+    resolve_workspace_or_cwd, try_resolve_cortex_home_dir,
 };
 use crate::cli::{
     DoctorArgs, McpStdioArgs, RecallArgs, ServeArgs, StatusArgs, ToolchainArgs, ToolchainSubcommand,
@@ -127,11 +127,11 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
         }
     };
 
-    let cortex_home = resolve_cortex_home_dir();
-    if let Err(e) = ensure_private_dir(&cortex_home) {
-        eprintln!("failed to initialize {}: {e}", cortex_home.display());
+    let Ok(cortex_home) = try_resolve_cortex_home_dir().and_then(|h| {
+        ensure_private_dir(&h).map_err(|e| format!("failed to initialize {}: {e}", h.display())).map(|()| h)
+    }).inspect_err(|e| eprintln!("{e}")) else {
         return ExitCode::from(CanonicalExitCode::SandboxUnavailable);
-    }
+    };
 
     let db_path = args.db.unwrap_or_else(|| cortex_home.join("cortex.sqlite"));
     let code_db_path = args
@@ -195,6 +195,7 @@ pub fn run_serve_cli(args: ServeArgs) -> ExitCode {
             .with_cortex_home(&cortex_home)
             .with_embedder_mode(embedder_mode),
     );
+    if let Ok(cwd) = std::env::current_dir() { backend.maybe_sync_startup_workspace(&cwd); }
     let state = Arc::new(DaemonState::new(
         cfg.clone(),
         backend,

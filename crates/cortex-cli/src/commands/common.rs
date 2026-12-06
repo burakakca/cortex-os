@@ -29,16 +29,41 @@ pub fn resolve_home_dir_opt() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-pub fn resolve_cortex_home_dir() -> PathBuf {
-    if let Some(ch) = std::env::var_os("CORTEX_HOME")
-        && !ch.is_empty()
+pub fn try_resolve_cortex_home_dir_with_env(
+    cortex_home_env: Option<&std::ffi::OsStr>,
+    home_env: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf, String> {
+    if let Some(ch) = cortex_home_env.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(ch));
+    }
+    if let Some(home) = home_env.filter(|v| !v.is_empty()) {
+        return Ok(PathBuf::from(home).join(".cortex"));
+    }
+    Err(
+        "CORTEX_HOME and HOME are both unset; refusing world-shared /tmp/.cortex fallback (ADR-0002 TM-29)"
+            .to_string(),
+    )
+}
+
+pub fn try_resolve_cortex_home_dir() -> Result<PathBuf, String> {
+    let ch = std::env::var_os("CORTEX_HOME");
+    let home = std::env::var_os("HOME");
+    try_resolve_cortex_home_dir_with_env(ch.as_deref(), home.as_deref())
+}
+
+pub(crate) fn uid_scoped_fallback_cortex_home() -> PathBuf {
+    #[cfg(unix)]
     {
-        return PathBuf::from(ch);
+        std::env::temp_dir().join(format!("cortex-home-uid-{}", current_euid()))
     }
-    if let Some(home) = resolve_home_dir_opt() {
-        return home.join(".cortex");
+    #[cfg(not(unix))]
+    {
+        std::env::temp_dir().join("cortex-home")
     }
-    PathBuf::from("/tmp/.cortex")
+}
+
+pub fn resolve_cortex_home_dir() -> PathBuf {
+    try_resolve_cortex_home_dir().unwrap_or_else(|_| uid_scoped_fallback_cortex_home())
 }
 
 pub fn ensure_private_dir(dir: &Path) -> io::Result<()> {
@@ -447,7 +472,7 @@ pub fn resolve_cortex_db_path(explicit_db: Option<PathBuf>) -> Result<PathBuf, S
             Ok(p)
         }
         None => {
-            let home = resolve_cortex_home_dir();
+            let home = try_resolve_cortex_home_dir()?;
             ensure_private_dir(&home)
                 .map_err(|e| format!("failed creating {}: {e}", home.display()))?;
             Ok(home.join("cortex.sqlite"))
@@ -497,22 +522,19 @@ pub fn open_local_cli_engine_in_cortex_home(
     explicit_db: Option<PathBuf>,
     explicit_code_db: Option<PathBuf>,
 ) -> Result<CortexEngine, String> {
-    let default_cortex_home = resolve_cortex_home_dir();
-    let effective_cortex_home = match explicit_cortex_home {
+    let default_cortex_home = try_resolve_cortex_home_dir();
+    let (effective_cortex_home, targets_default_home) = match explicit_cortex_home {
         Some(h) => {
             ensure_private_dir(h)
                 .map_err(|e| format!("failed creating {}: {e}", h.display()))?;
-            h.to_path_buf()
+            let is_def = default_cortex_home.as_ref().is_ok_and(|def| {
+                let canon_h = fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
+                let canon_def = fs::canonicalize(def).unwrap_or_else(|_| def.clone());
+                canon_h == canon_def
+            });
+            (h.to_path_buf(), is_def)
         }
-        None => default_cortex_home.clone(),
-    };
-    let targets_default_home = match explicit_cortex_home {
-        None => true,
-        Some(h) => {
-            let canon_h = fs::canonicalize(h).unwrap_or_else(|_| h.to_path_buf());
-            let canon_def = fs::canonicalize(&default_cortex_home).unwrap_or(default_cortex_home);
-            canon_h == canon_def
-        }
+        None => (default_cortex_home?, true),
     };
     let is_default_db = explicit_db.is_none() && targets_default_home;
     let db_path = match explicit_db {
@@ -780,5 +802,57 @@ mod tests {
         assert!(iso_home.join("cortex_code.sqlite").is_file());
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df31441_try_resolve_cortex_home_dir_and_uid_scoped_fallback() {
+        use std::ffi::OsStr;
+
+        // Explicit CORTEX_HOME takes precedence over HOME.
+        assert_eq!(
+            super::try_resolve_cortex_home_dir_with_env(
+                Some(OsStr::new("/custom/cortex-home")),
+                Some(OsStr::new("/home/alice")),
+            )
+            .expect("explicit CORTEX_HOME"),
+            PathBuf::from("/custom/cortex-home")
+        );
+
+        // Empty or missing CORTEX_HOME falls back to $HOME/.cortex.
+        assert_eq!(
+            super::try_resolve_cortex_home_dir_with_env(
+                Some(OsStr::new("")),
+                Some(OsStr::new("/home/alice")),
+            )
+            .expect("empty CORTEX_HOME -> HOME/.cortex"),
+            PathBuf::from("/home/alice/.cortex")
+        );
+        assert_eq!(
+            super::try_resolve_cortex_home_dir_with_env(None, Some(OsStr::new("/home/alice")))
+                .expect("HOME/.cortex"),
+            PathBuf::from("/home/alice/.cortex")
+        );
+
+        // Both unset or empty -> fail closed (ADR-0002 TM-29).
+        let err_none = super::try_resolve_cortex_home_dir_with_env(None, None)
+            .expect_err("must fail closed when both CORTEX_HOME and HOME are unset");
+        assert!(err_none.contains("ADR-0002 TM-29"), "unexpected err: {err_none}");
+        let err_empty = super::try_resolve_cortex_home_dir_with_env(
+            Some(OsStr::new("")),
+            Some(OsStr::new("")),
+        )
+        .expect_err("must fail closed when both CORTEX_HOME and HOME are empty");
+        assert!(err_empty.contains("ADR-0002 TM-29"), "unexpected err: {err_empty}");
+
+        // UID-scoped infallible fallback lives under temp_dir with current EUID suffix.
+        let fallback = super::uid_scoped_fallback_cortex_home();
+        assert!(fallback.starts_with(std::env::temp_dir()));
+        #[cfg(unix)]
+        assert!(
+            fallback.ends_with(format!("cortex-home-uid-{}", crate::ipc::current_euid())),
+            "expected UID-scoped fallback, got {}",
+            fallback.display()
+        );
+        assert_ne!(fallback.file_name().and_then(|s| s.to_str()), Some(".cortex"));
     }
 }

@@ -9,11 +9,9 @@ use super::common::{read_nofollow_utf8_with_tamper_code, resolve_workspace_or_cw
 use crate::cli::{RulesArgs, RulesPackSubcommand, RulesSubcommand};
 use crate::exit_codes::{CanonicalExitCode, EXIT_CI_VIOLATION, EXIT_OK};
 use crate::runtime_init::verify_in_process_ast_engine;
-use ast_grep_config::{from_yaml_string, GlobalRules};
-use ast_grep_language::SupportLang;
 use cortex_core::{
-    load_scip_assertions_from_yaml_str, scip_symbol_matches_glob, MAX_POLICY_RULE_YAML_BYTES,
-    MAX_SCIP_ASSERTION_HOPS,
+    load_ast_rules_from_yaml_str, load_scip_assertions_from_yaml_str, scip_symbol_matches_glob,
+    MAX_POLICY_RULE_YAML_BYTES, MAX_SCIP_ASSERTION_HOPS,
 };
 use serde_json::json;
 use std::collections::HashMap;
@@ -237,9 +235,8 @@ fn lint_single_rule_mapping(
             ));
             return false;
         }
-        let globals = GlobalRules::<SupportLang>::default();
-        if let Err(e) = from_yaml_string::<SupportLang>(&doc_yaml, &globals) {
-            errors.push(format!("{file_label} (`{rule_id}`): invalid ast-grep rule: {e}"));
+        if let Err(e) = load_ast_rules_from_yaml_str(&doc_yaml, file_label) {
+            errors.push(format!("{file_label} (`{rule_id}`): {e}"));
             return false;
         }
     }
@@ -647,6 +644,34 @@ mod tests {
         assert_eq!(
             override_code,
             ExitCode::from(CanonicalExitCode::PolicyTamperDetected)
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn df314_35_rules_lint_catches_invalid_tsx_variant_for_typescript_rule() {
+        let base = std::env::temp_dir().join(format!("cx_rules_tsx_fail_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&base);
+        let ws = base.join("ws");
+        fs::create_dir_all(ws.join(".cortex/rules")).unwrap();
+        fs::write(
+            ws.join(".cortex/rules/ts-angle.yml"),
+            "id: ts-angle-lint\nlanguage: TypeScript\nseverity: error\nrule:\n  pattern: \"<string>$X\"\n",
+        )
+        .unwrap();
+
+        let code = run_rules_cli(RulesArgs {
+            action: RulesSubcommand::Lint {
+                workspace: Some(ws),
+                rules_dir: None,
+                json: true,
+            },
+        });
+        assert_eq!(
+            code,
+            ExitCode::from(EXIT_CI_VIOLATION),
+            "rules lint must fail closed on TSX-incompatible TypeScript rule"
         );
 
         let _ = fs::remove_dir_all(&base);

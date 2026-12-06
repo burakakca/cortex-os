@@ -33,6 +33,9 @@ use cortex_cli::doctor::validate_srt_settings_json_str;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
 use cortex_cli::grants::classify_target_for_workspace;
 use cortex_core::grants::GrantTier;
+use cortex_cli::harnesses::git_hooks::{
+    MANAGED_HOOK_MARKER, PRE_COMMIT_SCRIPT, PRE_PUSH_SCRIPT,
+};
 use cortex_cli::harnesses::io_safe::verify_cortex_bin_spec_for_workspace;
 use cortex_cli::harnesses::skills_templates::{
     render_harness_rules_md, render_root_agents_md,
@@ -64,7 +67,7 @@ use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -543,6 +546,7 @@ fn rt03_profile_preservation_bootstrap_upgrade_adopt_and_doc10() {
         lean_profile: true,
         install_git_hooks: false,
         force_git_hooks: false,
+        force: false,
     };
     generate_bootstrap_packages_with_options_and_cortex_home(
         &ws,
@@ -615,6 +619,7 @@ fn rt03_profile_preservation_bootstrap_upgrade_adopt_and_doc10() {
             lean_profile: true,
             install_git_hooks: false,
             force_git_hooks: false,
+            force: false,
         },
         Some(&adopt_ch),
     )
@@ -1748,6 +1753,715 @@ fn rt07_cli_resolve_gates_category_a_accept_template_and_base_cache_gc() {
         remaining_count <= 66,
         "GC must bound unreferenced bases to <= 64 (+ pinned bases), got {remaining_count}"
     );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+// ============================================================================
+// ADR-0023: Workstation-Local Git Hooks Outside Git-Tracked `managed.lock.json`
+// ============================================================================
+
+fn init_clean_git_repo(dir: &Path) {
+    let run = |args: &[&str]| {
+        let out = Command::new("git")
+            .args(args)
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_AUTHOR_NAME", "Cortex Test")
+            .env("GIT_AUTHOR_EMAIL", "test@cortex.invalid")
+            .env("GIT_COMMITTER_NAME", "Cortex Test")
+            .env("GIT_COMMITTER_EMAIL", "test@cortex.invalid")
+            .output()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {:?} failed: {}",
+            args,
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&["init", "-q", "-b", "main"]);
+    fs::write(dir.join("README.md"), "# test repo\n").unwrap();
+    run(&["add", "README.md"]);
+    run(&["commit", "-q", "-m", "init"]);
+}
+
+#[test]
+fn adr0023_bootstrap_git_hooks_excludes_manifest_and_leaves_bootstrapped_manifest_byte_identical() {
+    let root = fresh_temp_dir("adr0023-bootstrap");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+    init_clean_git_repo(&ws);
+
+    // 1. Initial bootstrap WITHOUT `--git-hooks` and commit everything cleanly.
+    generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions::default(),
+        Some(&ch),
+    )
+    .expect("initial bootstrap antigravity");
+    let add_out = Command::new("git")
+        .args(["add", "-A"])
+        .current_dir(&ws)
+        .output()
+        .expect("git add");
+    assert!(add_out.status.success());
+    let commit_out = Command::new("git")
+        .args(["commit", "-q", "-m", "bootstrap"])
+        .current_dir(&ws)
+        .env("GIT_AUTHOR_NAME", "Cortex Test")
+        .env("GIT_AUTHOR_EMAIL", "test@cortex.invalid")
+        .env("GIT_COMMITTER_NAME", "Cortex Test")
+        .env("GIT_COMMITTER_EMAIL", "test@cortex.invalid")
+        .output()
+        .expect("git commit");
+    assert!(commit_out.status.success());
+
+    let lock_path = ws.join(MANIFEST_REL_PATH);
+    let before_bytes = fs::read(&lock_path).expect("read initial managed.lock.json");
+    let before_ino = fs::symlink_metadata(&lock_path).expect("stat lock").ino();
+
+    // 2. Re-run `bootstrap --target antigravity --git-hooks` on the already-bootstrapped repo.
+    let rep = generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions {
+            install_git_hooks: true,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect("bootstrap --git-hooks");
+    assert!(rep.written_files.contains(&ws.join(".git/hooks/pre-commit")));
+    assert!(rep.written_files.contains(&ws.join(".git/hooks/pre-push")));
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/hooks/pre-commit")).unwrap(),
+        PRE_COMMIT_SCRIPT
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/hooks/pre-push")).unwrap(),
+        PRE_PUSH_SCRIPT
+    );
+    assert_eq!(
+        fs::symlink_metadata(ws.join(".git/hooks/pre-commit"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+
+    // `.cortex/managed.lock.json` MUST remain byte-identical, inode-identical, hook-free, and Git-clean!
+    let after_bytes = fs::read(&lock_path).expect("read post-hooks managed.lock.json");
+    let after_ino = fs::symlink_metadata(&lock_path).expect("stat lock after").ino();
+    assert_eq!(after_bytes, before_bytes, "managed.lock.json bytes must not change");
+    assert_eq!(after_ino, before_ino, "managed.lock.json must not be rewritten");
+    let manifest = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert_eq!(manifest.manifest_schema, MANIFEST_SCHEMA_VERSION);
+    assert!(
+        !manifest.entries.keys().any(|k| k.starts_with(".git/hooks/")),
+        "managed.lock.json must never contain .git/hooks/* entries"
+    );
+    let status_out = Command::new("git")
+        .args(["status", "--porcelain"])
+        .current_dir(&ws)
+        .output()
+        .expect("git status");
+    assert!(
+        status_out.stdout.is_empty(),
+        "git status must remain completely clean, got: {}",
+        String::from_utf8_lossy(&status_out.stdout)
+    );
+
+    let mut fail = None;
+    let doc10 = run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail);
+    assert!(fail.is_none());
+    assert_eq!(doc10.check.status, "ok", "DOC-10: {}", doc10.check.detail);
+    assert!(doc10.check.detail.contains("drift=0"));
+
+    // 3. `cortex upgrade --adopt` on a repo with managed hooks ALSO omits `.git/hooks/*`!
+    fs::remove_file(&lock_path).unwrap();
+    let mut adopt_opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    adopt_opts.skip_db = true;
+    adopt_opts.socket_override = Some(root.join("missing.sock"));
+    adopt_workspace_verified(&adopt_opts, HumanApproval::verified_tty("adr0023-adopt"))
+        .expect("adopt with managed hooks");
+    let adopted = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert!(
+        !adopted.entries.keys().any(|k| k.starts_with(".git/hooks/")),
+        "--adopt must never record .git/hooks/* in managed.lock.json"
+    );
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn adr0023_fresh_clone_without_git_hooks_passes_doc10_for_new_and_legacy_manifests() {
+    let root = fresh_temp_dir("adr0023-fresh-clone");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+    init_clean_git_repo(&ws);
+
+    // 1. Fresh clone with NEW manifest (no hooks on disk, no hooks in manifest) -> DOC-10 ok, drift=0.
+    generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions::default(),
+        Some(&ch),
+    )
+    .expect("bootstrap");
+    assert!(!ws.join(".git/hooks/pre-commit").exists());
+    assert!(!ws.join(".git/hooks/pre-push").exists());
+
+    let mut fail_new = None;
+    let doc10_new =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_new);
+    assert!(fail_new.is_none());
+    assert_eq!(doc10_new.check.status, "ok", "new manifest DOC-10: {}", doc10_new.check.detail);
+    assert!(doc10_new.check.detail.contains("drift=0"));
+
+    // 2. Inject LEGACY `.git/hooks/{pre-commit,pre-push}` entries into `.cortex/managed.lock.json`
+    //    while hooks remain ABSENT on disk -> DOC-10 MUST STILL pass with `status == "ok"` & `drift=0`!
+    let mut legacy = load_manifest_nofollow(&ws).unwrap().unwrap();
+    for (rel, body) in [
+        (".git/hooks/pre-commit", PRE_COMMIT_SCRIPT),
+        (".git/hooks/pre-push", PRE_PUSH_SCRIPT),
+    ] {
+        legacy.entries.insert(
+            rel.to_string(),
+            ManagedEntry {
+                managed_version: cortex_cli::CORTEX_CLI_VERSION.to_string(),
+                template_hash: sha256_hex(body.as_bytes()),
+                mode: ManagedMode::FullTemplate,
+                customization: None,
+            },
+        );
+    }
+    write_manifest_nofollow(&ws, &legacy).unwrap();
+
+    assert!(matches!(
+        summarize_workspace_drift_with_cortex_home(&ws, Some(&ch), None),
+        WorkspaceDriftStatus::UpToDate { .. }
+    ));
+    assert!(quick_drift_notice_line(&ws).is_none());
+
+    let mut fail_legacy = None;
+    let doc10_legacy =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_legacy);
+    assert!(fail_legacy.is_none(), "unexpected failure: {fail_legacy:?}");
+    assert_eq!(
+        doc10_legacy.check.status, "ok",
+        "legacy manifest on fresh clone must pass DOC-10 cleanly: {}",
+        doc10_legacy.check.detail
+    );
+    assert!(doc10_legacy.check.detail.contains("drift=0"));
+
+    // 3. Even a foreign custom hook (no marker) on disk stays clean against a legacy manifest.
+    fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+    fs::write(ws.join(".git/hooks/pre-commit"), "#!/bin/sh\necho husky-custom\n").unwrap();
+    let mut fail_foreign = None;
+    let doc10_foreign =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_foreign);
+    assert!(fail_foreign.is_none());
+    assert_eq!(doc10_foreign.check.status, "ok", "foreign hook DOC-10: {}", doc10_foreign.check.detail);
+
+    // 4. Source tarball / CI checkout without `.git` at all also stays clean against a legacy manifest.
+    fs::remove_dir_all(ws.join(".git")).unwrap();
+    let mut fail_nogit = None;
+    let doc10_nogit =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_nogit);
+    assert!(fail_nogit.is_none());
+    assert_eq!(doc10_nogit.check.status, "ok", "no-.git DOC-10: {}", doc10_nogit.check.detail);
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn adr0023_upgrade_prunes_legacy_hooks_idempotently_upgrades_managed_and_protects_foreign() {
+    let root = fresh_temp_dir("adr0023-upgrade");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+    init_clean_git_repo(&ws);
+
+    // Bootstrap OpenCode (writes root AGENTS.md + .opencode/*) with explicit profile.
+    generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::OpenCode,
+        &BootstrapOptions {
+            lean_profile: true,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect("bootstrap opencode");
+
+    // Customize Category C `AGENTS.md` and inject legacy `.git/hooks/*` entries into manifest.
+    let custom_agents = format!(
+        "{}\n## Team ADR-0023 Custom Section\nPreserved across legacy hook pruning.\n",
+        fs::read_to_string(ws.join("AGENTS.md")).unwrap()
+    );
+    let custom_agents_hash = sha256_hex(custom_agents.as_bytes());
+    fs::write(ws.join("AGENTS.md"), &custom_agents).unwrap();
+
+    let mut legacy = load_manifest_nofollow(&ws).unwrap().unwrap();
+    legacy.entries.get_mut("AGENTS.md").unwrap().customization = Some(CustomizationRecord {
+        local_hash: custom_agents_hash.clone(),
+        acknowledged_version: cortex_cli::CORTEX_CLI_VERSION.to_string(),
+    });
+    legacy.entries.insert(
+        ".git/hooks/pre-commit".to_string(),
+        ManagedEntry {
+            managed_version: cortex_cli::CORTEX_CLI_VERSION.to_string(),
+            template_hash: sha256_hex(PRE_COMMIT_SCRIPT.as_bytes()),
+            mode: ManagedMode::FullTemplate,
+            customization: None,
+        },
+    );
+    legacy.entries.insert(
+        ".git/hooks/pre-push".to_string(),
+        ManagedEntry {
+            managed_version: cortex_cli::CORTEX_CLI_VERSION.to_string(),
+            template_hash: sha256_hex(PRE_PUSH_SCRIPT.as_bytes()),
+            mode: ManagedMode::FullTemplate,
+            customization: None,
+        },
+    );
+    write_manifest_nofollow(&ws, &legacy).unwrap();
+
+    // Put a foreign custom `pre-commit` on disk, and leave `pre-push` ABSENT on disk.
+    let foreign_hook = "#!/bin/sh\necho user-owned-foreign-hook\n";
+    fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+    fs::write(ws.join(".git/hooks/pre-commit"), foreign_hook).unwrap();
+
+    let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    opts.skip_db = true;
+    opts.socket_override = Some(root.join("missing.sock"));
+
+    // 1. `plan_upgrade` plans pruning of legacy `.git/hooks/*` without auto-installing absent hook
+    //    or overwriting the foreign custom hook.
+    let plan1 = plan_upgrade(&opts).expect("plan legacy prune");
+    assert!(
+        !plan1.recommendation.contains("are up to date"),
+        "plan with legacy hook entries should recommend running upgrade: {}",
+        plan1.recommendation
+    );
+    assert!(
+        !plan1.entries.iter().any(|e| {
+            e.path.starts_with(".git/hooks/")
+                && e.classification == cortex_cli::upgrade::UpgradeClass::SafeTemplateUpdate
+        }),
+        "absent or foreign hooks must NEVER plan SafeTemplateUpdate: {:?}",
+        plan1.entries
+    );
+
+    // 2. First `apply_upgrade_verified` prunes legacy `.git/hooks/*` entries cleanly, preserves
+    //    `bootstrap_profile` + `AGENTS.md` customization + foreign `pre-commit`, and does NOT install `pre-push`!
+    let rep1 = apply_upgrade_verified(&opts, HumanApproval::verified_tty("adr0023-prune-1"))
+        .expect("apply legacy prune");
+    assert!(rep1.modified_protected_paths.contains(&MANIFEST_REL_PATH.to_string()));
+    assert!(!ws.join(".git/hooks/pre-push").exists(), "absent hook must not be installed");
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/hooks/pre-commit")).unwrap(),
+        foreign_hook,
+        "foreign hook must never be overwritten by cortex upgrade"
+    );
+    let after_prune = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert!(!after_prune.entries.keys().any(|k| k.starts_with(".git/hooks/")));
+    assert_eq!(
+        after_prune.bootstrap_profile,
+        Some(BootstrapProfileRecord {
+            lean_profile: true,
+            oss_contributor: false,
+        })
+    );
+    assert_eq!(
+        after_prune.entries["AGENTS.md"]
+            .customization
+            .as_ref()
+            .map(|c| c.local_hash.as_str()),
+        Some(custom_agents_hash.as_str())
+    );
+
+    // 3. Re-running `plan_upgrade` and `apply_upgrade_verified` is a strict 0-write idempotent no-op!
+    let plan2 = plan_upgrade(&opts).expect("plan after prune");
+    assert!(
+        plan2.recommendation.contains("up to date"),
+        "expected up-to-date recommendation after prune, got: {}",
+        plan2.recommendation
+    );
+    let lock_path = ws.join(MANIFEST_REL_PATH);
+    let bytes_before_noop = fs::read(&lock_path).unwrap();
+    let ino_before_noop = fs::symlink_metadata(&lock_path).unwrap().ino();
+    let rep2 = apply_upgrade_verified(&opts, HumanApproval::verified_tty("adr0023-prune-2"))
+        .expect("idempotent second upgrade");
+    assert!(rep2.updated_files.is_empty());
+    assert!(rep2.modified_protected_paths.is_empty());
+    assert_eq!(fs::read(&lock_path).unwrap(), bytes_before_noop);
+    assert_eq!(fs::symlink_metadata(&lock_path).unwrap().ino(), ino_before_noop);
+
+    // 4. Locally installed outdated `# CORTEX-OS MANAGED HOOK` `pre-push` is detected by DOC-10 and
+    //    upgraded atomically in-place WITHOUT adding `.git/hooks/pre-push` to `managed.lock.json`!
+    let old_managed_pre_push = format!("#!/bin/sh\n{MANAGED_HOOK_MARKER}\nset -eu\nexec cortex ci-check --tier 1\n");
+    fs::write(ws.join(".git/hooks/pre-push"), &old_managed_pre_push).unwrap();
+
+    let mut fail_drift = None;
+    let doc10_drift =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_drift);
+    assert!(fail_drift.is_none());
+    assert_eq!(doc10_drift.check.status, "warn", "outdated managed hook must warn in DOC-10");
+    assert!(doc10_drift.check.detail.contains(".git/hooks/pre-push"));
+
+    let rep_hook = apply_upgrade_verified(&opts, HumanApproval::verified_tty("adr0023-hook-upg"))
+        .expect("upgrade managed local hook");
+    assert!(rep_hook.updated_files.contains(&".git/hooks/pre-push".to_string()));
+    assert!(
+        !rep_hook.modified_protected_paths.contains(&".git/hooks/pre-push".to_string()),
+        "git_commit_guidance must never suggest `git add .git/hooks/*`"
+    );
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/hooks/pre-push")).unwrap(),
+        PRE_PUSH_SCRIPT
+    );
+    assert_eq!(
+        fs::symlink_metadata(ws.join(".git/hooks/pre-push"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777,
+        0o755
+    );
+    // Foreign `pre-commit` is STILL untouched, and `managed.lock.json` is STILL byte-identical & hook-free!
+    assert_eq!(fs::read_to_string(ws.join(".git/hooks/pre-commit")).unwrap(), foreign_hook);
+    assert_eq!(fs::read(&lock_path).unwrap(), bytes_before_noop);
+    assert_eq!(fs::symlink_metadata(&lock_path).unwrap().ino(), ino_before_noop);
+
+    let mut fail_clean = None;
+    let doc10_clean =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_clean);
+    assert!(fail_clean.is_none());
+    assert_eq!(doc10_clean.check.status, "ok", "post hook-upgrade DOC-10: {}", doc10_clean.check.detail);
+
+    // 5. `bootstrap --git-hooks` refuses overwriting foreign `pre-commit` without `--force-git-hooks`,
+    //    and succeeds with `--force-git-hooks` without recording hooks in `managed.lock.json`.
+    let refuse_err = generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::OpenCode,
+        &BootstrapOptions {
+            lean_profile: true,
+            install_git_hooks: true,
+            force_git_hooks: false,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect_err("must refuse overwriting foreign hook without --force-git-hooks");
+    assert_eq!(refuse_err.kind(), io::ErrorKind::AlreadyExists);
+
+    generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::OpenCode,
+        &BootstrapOptions {
+            lean_profile: true,
+            install_git_hooks: true,
+            force_git_hooks: true,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect("forced --git-hooks overwrites foreign hook");
+    assert_eq!(
+        fs::read_to_string(ws.join(".git/hooks/pre-commit")).unwrap(),
+        PRE_COMMIT_SCRIPT
+    );
+    let final_manifest = load_manifest_nofollow(&ws).unwrap().unwrap();
+    assert!(!final_manifest.entries.keys().any(|k| k.starts_with(".git/hooks/")));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn adr0023_symlinked_hooks_and_legacy_customization_fail_closed_exit_78() {
+    let root = fresh_temp_dir("adr0023-tamper");
+    let ws = root.join("ws");
+    let ch = root.join("ch");
+    fs::create_dir_all(&ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+    init_clean_git_repo(&ws);
+
+    generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions::default(),
+        Some(&ch),
+    )
+    .expect("bootstrap");
+
+    let mut opts = UpgradeOptions::new(ws.clone(), ch.clone());
+    opts.skip_db = true;
+    opts.socket_override = Some(root.join("missing.sock"));
+
+    // 1. Legacy manifest with `customization` attached to `.git/hooks/pre-commit` fails closed (`EXIT 78`).
+    let mut bad_json: Value =
+        serde_json::from_str(&fs::read_to_string(ws.join(MANIFEST_REL_PATH)).unwrap()).unwrap();
+    bad_json["entries"][".git/hooks/pre-commit"] = json!({
+        "managed_version": cortex_cli::CORTEX_CLI_VERSION,
+        "template_hash": sha256_hex(PRE_COMMIT_SCRIPT.as_bytes()),
+        "mode": "FullTemplate",
+        "customization": {
+            "local_hash": sha256_hex(b"#!/bin/sh\necho tampered\n"),
+            "acknowledged_version": cortex_cli::CORTEX_CLI_VERSION
+        }
+    });
+    let orig_manifest_raw = fs::read_to_string(ws.join(MANIFEST_REL_PATH)).unwrap();
+    fs::write(
+        ws.join(MANIFEST_REL_PATH),
+        format!("{}\n", serde_json::to_string_pretty(&bad_json).unwrap()),
+    )
+    .unwrap();
+    assert!(matches!(
+        load_manifest_nofollow(&ws),
+        Err(ManifestError::TamperedOrMalformed(_))
+    ));
+    let mut fail_cust = None;
+    let doc10_cust =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_cust);
+    assert_eq!(doc10_cust.check.status, "failed");
+    assert_eq!(fail_cust.map(|(c, _)| c), Some(CanonicalExitCode::PolicyTamperDetected));
+
+    // Restore clean manifest and verify `--resolve --accept-local/--accept-merged` on `.git/hooks/*` fails closed.
+    fs::write(ws.join(MANIFEST_REL_PATH), &orig_manifest_raw).unwrap();
+    for mode in [ResolveMode::AcceptLocal, ResolveMode::AcceptMerged] {
+        let err = resolve_merge_verified(
+            &opts,
+            ".git/hooks/pre-commit",
+            mode,
+            HumanApproval::verified_tty("adr0023-cat-a"),
+        )
+        .expect_err("Category A git hook --accept-local/--accept-merged must fail closed");
+        assert!(matches!(err, UpgradeError::PolicyTamper(_)));
+    }
+
+    // 2. Symlinked `.git/hooks/pre-commit` fails closed across DOC-10, plan_upgrade, and bootstrap --git-hooks.
+    let outside = root.join("outside.sh");
+    fs::write(&outside, "#!/bin/sh\necho outside\n").unwrap();
+    fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+    std::os::unix::fs::symlink(&outside, ws.join(".git/hooks/pre-commit")).unwrap();
+
+    let mut fail_sym_hook = None;
+    let doc10_sym_hook =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_sym_hook);
+    assert_eq!(doc10_sym_hook.check.status, "failed");
+    assert_eq!(
+        fail_sym_hook.map(|(c, _)| c),
+        Some(CanonicalExitCode::PolicyTamperDetected)
+    );
+    assert!(matches!(plan_upgrade(&opts), Err(UpgradeError::PolicyTamper(_))));
+    let boot_sym_hook = generate_bootstrap_packages_with_options_and_cortex_home(
+        &ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions {
+            install_git_hooks: true,
+            force_git_hooks: true,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect_err("symlinked hook must fail closed");
+    assert_eq!(boot_sym_hook.kind(), io::ErrorKind::PermissionDenied);
+
+    // 3. Symlinked `.git/hooks` directory fails closed.
+    let evil_hooks_dir = root.join("evil-hooks-dir");
+    fs::create_dir_all(&evil_hooks_dir).unwrap();
+    fs::remove_dir_all(ws.join(".git/hooks")).unwrap();
+    std::os::unix::fs::symlink(&evil_hooks_dir, ws.join(".git/hooks")).unwrap();
+
+    let mut fail_sym_dir = None;
+    let doc10_sym_dir =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_sym_dir);
+    assert_eq!(doc10_sym_dir.check.status, "failed");
+    assert_eq!(
+        fail_sym_dir.map(|(c, _)| c),
+        Some(CanonicalExitCode::PolicyTamperDetected)
+    );
+    assert!(matches!(plan_upgrade(&opts), Err(UpgradeError::PolicyTamper(_))));
+
+    // 4. Symlinked `.git` fails closed.
+    let real_git_elsewhere = root.join("real-git-elsewhere");
+    fs::rename(ws.join(".git"), &real_git_elsewhere).unwrap();
+    std::os::unix::fs::symlink(&real_git_elsewhere, ws.join(".git")).unwrap();
+
+    let mut fail_sym_git = None;
+    let doc10_sym_git =
+        run_doc10_template_drift_check_with_cortex_home(&ws, Some(&ch), None, &mut fail_sym_git);
+    assert_eq!(doc10_sym_git.check.status, "failed");
+    assert_eq!(
+        fail_sym_git.map(|(c, _)| c),
+        Some(CanonicalExitCode::PolicyTamperDetected)
+    );
+    assert!(matches!(plan_upgrade(&opts), Err(UpgradeError::PolicyTamper(_))));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn adr0023_linked_git_worktree_resolves_common_hooks_safely_and_rejects_symlinks() {
+    let root = fresh_temp_dir("adr0023-worktree");
+    let main_ws = root.join("main");
+    let wt_ws = root.join("wt-linked");
+    let ch = root.join("ch");
+    let evil_hooks = root.join("evil-core-hooks-path");
+    fs::create_dir_all(&main_ws).unwrap();
+    fs::create_dir_all(&ch).unwrap();
+    fs::create_dir_all(&evil_hooks).unwrap();
+    init_clean_git_repo(&main_ws);
+
+    // Configure an untrusted `core.hooksPath` in main repo config to prove ADR-0023 §4 ignores it.
+    let cfg_out = Command::new("git")
+        .args(["config", "core.hooksPath", evil_hooks.to_str().unwrap()])
+        .current_dir(&main_ws)
+        .output()
+        .expect("git config core.hooksPath");
+    assert!(cfg_out.status.success());
+
+    // Create a genuine linked git worktree (`.git` file with `gitdir:` + `commondir`).
+    let wt_out = Command::new("git")
+        .args(["worktree", "add", "-q", "-b", "adr0023-wt", wt_ws.to_str().unwrap()])
+        .current_dir(&main_ws)
+        .output()
+        .expect("git worktree add");
+    assert!(
+        wt_out.status.success(),
+        "git worktree add failed: {}",
+        String::from_utf8_lossy(&wt_out.stderr)
+    );
+    assert!(
+        fs::symlink_metadata(wt_ws.join(".git")).unwrap().is_file(),
+        "linked worktree .git must be a regular gitfile"
+    );
+
+    // 1. `bootstrap --target antigravity --git-hooks` inside the linked worktree installs hooks
+    //    into `<main>/.git/hooks/` (NOT `core.hooksPath`), excludes hooks from manifest, and is idempotent.
+    generate_bootstrap_packages_with_options_and_cortex_home(
+        &wt_ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions {
+            install_git_hooks: true,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect("bootstrap --git-hooks inside linked worktree");
+
+    assert_eq!(
+        fs::read_to_string(main_ws.join(".git/hooks/pre-commit")).unwrap(),
+        PRE_COMMIT_SCRIPT
+    );
+    assert_eq!(
+        fs::read_to_string(main_ws.join(".git/hooks/pre-push")).unwrap(),
+        PRE_PUSH_SCRIPT
+    );
+    assert!(
+        fs::read_dir(&evil_hooks).unwrap().next().is_none(),
+        "untrusted core.hooksPath must NEVER be written to"
+    );
+    let wt_manifest = load_manifest_nofollow(&wt_ws).unwrap().unwrap();
+    assert!(!wt_manifest.entries.keys().any(|k| k.starts_with(".git/hooks/")));
+
+    let wt_lock_path = wt_ws.join(MANIFEST_REL_PATH);
+    let wt_lock_before = fs::read(&wt_lock_path).unwrap();
+    let wt_lock_ino_before = fs::symlink_metadata(&wt_lock_path).unwrap().ino();
+    generate_bootstrap_packages_with_options_and_cortex_home(
+        &wt_ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions {
+            install_git_hooks: true,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect("re-bootstrap --git-hooks inside linked worktree");
+    assert_eq!(fs::read(&wt_lock_path).unwrap(), wt_lock_before);
+    assert_eq!(fs::symlink_metadata(&wt_lock_path).unwrap().ino(), wt_lock_ino_before);
+
+    let mut fail_ok = None;
+    let doc10_ok =
+        run_doc10_template_drift_check_with_cortex_home(&wt_ws, Some(&ch), None, &mut fail_ok);
+    assert!(fail_ok.is_none());
+    assert_eq!(doc10_ok.check.status, "ok", "worktree DOC-10: {}", doc10_ok.check.detail);
+
+    // 2. Outdated managed hook in `<main>/.git/hooks/pre-push` is detected by DOC-10 and upgraded
+    //    atomically from inside the linked worktree without mutating `<wt>/.cortex/managed.lock.json`!
+    fs::write(
+        main_ws.join(".git/hooks/pre-push"),
+        format!("#!/bin/sh\n{MANAGED_HOOK_MARKER}\nset -eu\nexec cortex ci-check --tier 1\n"),
+    )
+    .unwrap();
+    let mut fail_wt_drift = None;
+    let doc10_wt_drift = run_doc10_template_drift_check_with_cortex_home(
+        &wt_ws,
+        Some(&ch),
+        None,
+        &mut fail_wt_drift,
+    );
+    assert!(fail_wt_drift.is_none());
+    assert_eq!(doc10_wt_drift.check.status, "warn");
+    assert!(doc10_wt_drift.check.detail.contains(".git/hooks/pre-push"));
+
+    let mut wt_opts = UpgradeOptions::new(wt_ws.clone(), ch.clone());
+    wt_opts.skip_db = true;
+    wt_opts.socket_override = Some(root.join("missing.sock"));
+    let wt_rep = apply_upgrade_verified(&wt_opts, HumanApproval::verified_tty("adr0023-wt-upg"))
+        .expect("upgrade managed hook from linked worktree");
+    assert!(wt_rep.updated_files.contains(&".git/hooks/pre-push".to_string()));
+    assert_eq!(
+        fs::read_to_string(main_ws.join(".git/hooks/pre-push")).unwrap(),
+        PRE_PUSH_SCRIPT
+    );
+    assert_eq!(fs::read(&wt_lock_path).unwrap(), wt_lock_before);
+    assert_eq!(fs::symlink_metadata(&wt_lock_path).unwrap().ino(), wt_lock_ino_before);
+
+    let mut fail_wt_clean = None;
+    let doc10_wt_clean = run_doc10_template_drift_check_with_cortex_home(
+        &wt_ws,
+        Some(&ch),
+        None,
+        &mut fail_wt_clean,
+    );
+    assert!(fail_wt_clean.is_none());
+    assert_eq!(doc10_wt_clean.check.status, "ok", "post-upgrade worktree DOC-10: {}", doc10_wt_clean.check.detail);
+
+    // 3. Symlinked `<main>/.git/hooks` fails closed from inside the linked worktree (`EXIT 78`).
+    fs::remove_dir_all(main_ws.join(".git/hooks")).unwrap();
+    std::os::unix::fs::symlink(&evil_hooks, main_ws.join(".git/hooks")).unwrap();
+
+    let mut fail_wt_sym = None;
+    let doc10_wt_sym =
+        run_doc10_template_drift_check_with_cortex_home(&wt_ws, Some(&ch), None, &mut fail_wt_sym);
+    assert_eq!(doc10_wt_sym.check.status, "failed");
+    assert_eq!(
+        fail_wt_sym.map(|(c, _)| c),
+        Some(CanonicalExitCode::PolicyTamperDetected)
+    );
+    assert!(matches!(plan_upgrade(&wt_opts), Err(UpgradeError::PolicyTamper(_))));
+    let boot_wt_sym = generate_bootstrap_packages_with_options_and_cortex_home(
+        &wt_ws,
+        BootstrapTarget::Antigravity,
+        &BootstrapOptions {
+            install_git_hooks: true,
+            force_git_hooks: true,
+            ..BootstrapOptions::default()
+        },
+        Some(&ch),
+    )
+    .expect_err("symlinked worktree hooks dir must fail closed");
+    assert_eq!(boot_wt_sym.kind(), io::ErrorKind::PermissionDenied);
 
     let _ = fs::remove_dir_all(&root);
 }

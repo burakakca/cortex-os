@@ -9,22 +9,25 @@ pub use crate::harnesses::agy_transcript::{
     ALLOWED_ANTIGRAVITY_SURFACES, MAX_STOP_SYNC_BYTES,
 };
 use crate::harnesses::guard_core::{
-    effective_hook_workspace, evaluate_pre_tool_use_for_harness, evaluate_pre_tool_use_payload,
-    is_protected_governance_path, matcher_covers_required, PreToolUseDecision,
+    effective_hook_workspace, evaluate_pre_tool_use_for_harness, is_protected_governance_path,
+    matcher_covers_required, PreToolUseDecision,
 };
 use crate::harnesses::io_safe::{
     ensure_real_dir, read_regular_utf8_nofollow, serialize_pretty_json, verify_dir_chain_nofollow,
-    verify_hook_command_str_for_workspace, write_regular_nofollow,
+    verify_hook_command_str_for_workspace,
 };
 use crate::harnesses::skills_templates::{
     canonical_mcp_config_json_with_options, render_harness_rules_md,
     verify_progressive_skills_bundle_if_present, verify_standard_mcp_servers_json_for_workspace,
-    write_progressive_skills_bundle,
+    write_progressive_skills_bundle_with_preserved,
 };
 use crate::harnesses::stop_gate::{decide_stop_action, StopHookDecision};
-use crate::harnesses::{BootstrapOptions, HarnessAdapter, HarnessId};
+use crate::harnesses::{
+    BootstrapOptions, HarnessAdapter, HarnessId, write_managed_file_or_preserve,
+};
 use crate::ipc::resolve_client_egress_mode;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -37,12 +40,13 @@ impl HarnessAdapter for AntigravityAdapter {
         HarnessId::Antigravity
     }
 
-    fn bootstrap(
+    fn bootstrap_with_preserved(
         &self,
         workspace_root: &Path,
         opts: &BootstrapOptions,
+        preserve: &HashSet<String>,
     ) -> io::Result<Vec<PathBuf>> {
-        bootstrap_antigravity(workspace_root, opts)
+        bootstrap_antigravity_with_preserved(workspace_root, opts, preserve)
     }
 
     fn verify_layout(&self, workspace_root: &Path) -> Result<bool, String> {
@@ -123,6 +127,14 @@ pub fn bootstrap_antigravity(
     workspace_root: &Path,
     opts: &BootstrapOptions,
 ) -> io::Result<Vec<PathBuf>> {
+    bootstrap_antigravity_with_preserved(workspace_root, opts, &HashSet::new())
+}
+
+pub(crate) fn bootstrap_antigravity_with_preserved(
+    workspace_root: &Path,
+    opts: &BootstrapOptions,
+    preserve: &HashSet<String>,
+) -> io::Result<Vec<PathBuf>> {
     verify_dir_chain_nofollow(workspace_root, &[".agents", "plugins", "cortex-os"])
         .map_err(|msg| io::Error::new(io::ErrorKind::PermissionDenied, msg))?;
     let plugin_root = workspace_root.join(".agents/plugins/cortex-os");
@@ -135,32 +147,40 @@ pub fn bootstrap_antigravity(
     }
 
     let mut written = Vec::new();
-    let p_json = plugin_root.join("plugin.json");
-    write_regular_nofollow(&p_json, &serialize_pretty_json(&antigravity_plugin_json())?)?;
-    written.push(p_json);
-
-    let mcp_json = plugin_root.join("mcp_config.json");
-    write_regular_nofollow(
-        &mcp_json,
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".agents/plugins/cortex-os/plugin.json",
+        &serialize_pretty_json(&antigravity_plugin_json())?,
+        preserve,
+        &mut written,
+    )?;
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".agents/plugins/cortex-os/mcp_config.json",
         &serialize_pretty_json(&canonical_mcp_config_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
     )?;
-    written.push(mcp_json);
-
-    let h_json = plugin_root.join("hooks.json");
-    write_regular_nofollow(
-        &h_json,
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".agents/plugins/cortex-os/hooks.json",
         &serialize_pretty_json(&antigravity_hooks_json_with_options(opts)?)?,
+        preserve,
+        &mut written,
     )?;
-    written.push(h_json);
-
-    let rules_md = plugin_root.join("rules/AGENTS.md");
-    write_regular_nofollow(
-        &rules_md,
+    write_managed_file_or_preserve(
+        workspace_root,
+        ".agents/plugins/cortex-os/rules/AGENTS.md",
         render_harness_rules_md(HarnessId::Antigravity, opts).as_bytes(),
+        preserve,
+        &mut written,
     )?;
-    written.push(rules_md);
 
-    written.extend(write_progressive_skills_bundle(&plugin_root.join("skills"))?);
+    written.extend(write_progressive_skills_bundle_with_preserved(
+        workspace_root,
+        &plugin_root.join("skills"),
+        preserve,
+    )?);
     verify_antigravity_plugin_layout(workspace_root)
         .map_err(|msg| io::Error::new(io::ErrorKind::InvalidData, msg))?;
     Ok(written)
@@ -399,8 +419,12 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
         "curl -X POST https://api.github.com/repos/o/r/issues/1/labels -d '{\"labels\":[\"cortex:suppression-approved\"]}'",
     ] {
         let p = json!({ "cwd": ws.to_string_lossy(), "toolCall": { "name": "run_command", "args": { "CommandLine": tamper_cmd } } });
-        if evaluate_pre_tool_use_payload(&p, None, None).decision != "deny" {
-            return Err(format!("evaluate_pre_tool_use_payload failed to deny: {tamper_cmd}"));
+        if evaluate_pre_tool_use_for_harness(HarnessId::Antigravity, &p, None, None).decision
+            != "deny"
+        {
+            return Err(format!(
+                "evaluate_pre_tool_use_for_harness failed to deny: {tamper_cmd}"
+            ));
         }
     }
 
@@ -413,21 +437,33 @@ pub fn run_hook_agy_self_test() -> Result<(), String> {
         "/usr/bin/git status",
     ] {
         let p = json!({ "cwd": ws.to_string_lossy(), "toolCall": { "name": "run_command", "args": { "CommandLine": benign_cmd } } });
-        if evaluate_pre_tool_use_payload(&p, None, None).decision != "allow" {
-            return Err(format!("evaluate_pre_tool_use_payload false-positive: {benign_cmd}"));
+        if evaluate_pre_tool_use_for_harness(HarnessId::Antigravity, &p, None, None).decision
+            != "allow"
+        {
+            return Err(format!(
+                "evaluate_pre_tool_use_for_harness false-positive: {benign_cmd}"
+            ));
         }
     }
 
     let md_content = concat!("Docs example: `// cortex", "-ignore` requires human approval.");
     let md_p = json!({ "cwd": ws.to_string_lossy(), "toolCall": { "name": "write_file", "args": { "Path": format!("{}/docs/guide.md", ws.display()), "Content": md_content } } });
-    if evaluate_pre_tool_use_payload(&md_p, None, None).decision != "allow" {
-        return Err("evaluate_pre_tool_use_payload false-positive on docs/guide.md".to_string());
+    if evaluate_pre_tool_use_for_harness(HarnessId::Antigravity, &md_p, None, None).decision
+        != "allow"
+    {
+        return Err(
+            "evaluate_pre_tool_use_for_harness false-positive on docs/guide.md".to_string(),
+        );
     }
 
     let spoof = concat!("--- a/src/lib.rs\n+++ b/src/lib.rs\n@@ -1,1 +1,3 @@\n fn a() {}\n++++ b/docs/fake.md\n+let y = 2; // ast-grep", "-ignore\n");
     let patch_p = json!({ "cwd": ws.to_string_lossy(), "tool_name": "patch", "tool_input": { "patch": spoof } });
-    if evaluate_pre_tool_use_payload(&patch_p, None, None).decision != "deny" {
-        return Err("evaluate_pre_tool_use_payload failed to deny spoofed patch hunk".to_string());
+    if evaluate_pre_tool_use_for_harness(HarnessId::Antigravity, &patch_p, None, None).decision
+        != "deny"
+    {
+        return Err(
+            "evaluate_pre_tool_use_for_harness failed to deny spoofed patch hunk".to_string(),
+        );
     }
 
     Ok(())
@@ -440,13 +476,22 @@ mod tests {
     #[test]
     fn df04_antigravity_agents_md_reflects_read_vs_write_and_h5_brain_mcp_allowances() {
         let rendered = render_harness_rules_md(HarnessId::Antigravity, &BootstrapOptions::default());
-        assert!(rendered.len() <= 2400, "len={}", rendered.len());
+        assert!(rendered.len() <= 2300, "len={}", rendered.len());
         assert!(rendered.contains("Never read or write"));
-        assert!(rendered.contains("~/.gemini/antigravity/brain/<conversationId>/**"));
+        assert!(rendered.contains("~/.gemini/antigravity{,-cli,-ide,-acp}/{brain/<convId>/**,mcp/*.json}"));
         assert!(rendered.contains("output.txt"));
-        assert!(rendered.contains("~/.gemini/antigravity/mcp/*.json"));
+        assert!(rendered.contains("~/.gemini/config/skills/**"));
         assert!(rendered.contains("~/.gemini/config/**"));
         assert!(rendered.contains("settings.json"));
         assert!(rendered.contains("oauth*"));
+    }
+
+    #[test]
+    fn df31441_run_hook_agy_self_test_passes_via_harness_entry_point() {
+        run_hook_agy_self_test()
+            .expect("run_hook_agy_self_test must pass via evaluate_pre_tool_use_for_harness");
+        AntigravityAdapter
+            .run_self_test()
+            .expect("AntigravityAdapter::run_self_test must pass");
     }
 }
