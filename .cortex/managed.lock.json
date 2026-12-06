@@ -74,7 +74,11 @@
     "AGENTS.md": {
       "managed_version": "3.16.0",
       "template_hash": "06db76ca962b8030d935513b3f3ad2bf06818074a65bdd7d415612d84cbca0c1",
-      "mode": "FullTemplate"
+      "mode": "FullTemplate",
+      "customization": {
+        "local_hash": "8bb7d75e01dcfb1d2ea2591a11d15001217214d8cfa302b8414383a38b5468f6",
+        "acknowledged_version": "3.16.0"
+      }
     },
     "_genesis/constitution.yaml": {
       "managed_version": "3.16.0",
