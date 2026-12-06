@@ -22,11 +22,12 @@ use cortex_cli::harnesses::skills_templates::SKILL_CORTEX_ADR_MD;
 use cortex_cli::scip_runner::{EMBEDDED_LINUX_SANDBOX_SCRIPT, EMBEDDED_MACOS_SEATBELT_PROFILE};
 use cortex_cli::upgrade::catalog::{
     CANONICAL_CORTEX_CI_YML, HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES,
-    HISTORICAL_V3110_HASHES, historical_template_records,
+    HISTORICAL_V3110_HASHES, historical_template_records, historical_version_tables,
 };
 use cortex_cli::upgrade::{
     HumanApproval, ManagedEntry, ManagedLockManifest, ManagedMode, UpgradeClass, UpgradeOptions,
-    apply_upgrade_verified, match_historical_template, plan_upgrade, write_manifest_nofollow,
+    apply_upgrade_verified, match_historical_template, parse_semver, plan_upgrade,
+    write_manifest_nofollow,
 };
 use cortex_core::sha256_hex;
 use std::collections::BTreeMap;
@@ -54,6 +55,31 @@ impl Drop for ScopedTempDir {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.path);
     }
+}
+
+fn assert_newest_historical_match(rel: &str, sha: &str, min_version: &str) -> String {
+    let extra = BTreeMap::new();
+    let matched = match_historical_template(rel, sha, &extra)
+        .unwrap_or_else(|| panic!("match_historical_template missed v{min_version} {rel}"));
+    let expected_newest = historical_version_tables()
+        .iter()
+        .find(|tbl| tbl.entries.iter().any(|&(p, h)| p == rel && h == sha))
+        .map(|tbl| tbl.version)
+        .unwrap_or_else(|| panic!("historical_version_tables missing ({rel}, {sha})"));
+    assert_eq!(
+        matched.0, expected_newest,
+        "match_historical_template({rel}) must resolve newest-first to {expected_newest}"
+    );
+    let matched_sv = parse_semver(&matched.0)
+        .unwrap_or_else(|| panic!("invalid SemVer matched for {rel}: {}", matched.0));
+    let min_sv = parse_semver(min_version)
+        .unwrap_or_else(|| panic!("invalid min_version: {min_version}"));
+    assert!(
+        matched_sv >= min_sv,
+        "matched version {} for {rel} must be >= {min_version}",
+        matched.0
+    );
+    matched.0
 }
 
 const ADR_SKILL_PATHS: [&str; 5] = [
@@ -658,7 +684,6 @@ fn v3100_and_v3101_unmodified_templates_classify_as_safe_template_update_without
     let plugin_v3101_sha = sha256_hex(V3101_ANTIGRAVITY_PLUGIN_JSON.as_bytes());
 
     let records = historical_template_records();
-    let extra = BTreeMap::new();
 
     for (ver, table, plugin_sha) in [
         ("3.10.0", HISTORICAL_V3100_HASHES, plugin_v3100_sha.as_str()),
@@ -679,12 +704,9 @@ fn v3100_and_v3101_unmodified_templates_classify_as_safe_template_update_without
                     .any(|r| r.rel_path == rel && r.version == ver && r.sha256 == expected_sha),
                 "historical_template_records missing v{ver} {rel}"
             );
-            let matched = match_historical_template(rel, expected_sha, &extra)
-                .unwrap_or_else(|| panic!("match_historical_template missed v{ver} {rel}"));
+            let matched_ver = assert_newest_historical_match(rel, expected_sha, ver);
             if rel == ".agents/plugins/cortex-os/plugin.json" {
-                assert_eq!(matched.0, ver);
-            } else {
-                assert!(matched.0 == "3.10.0" || matched.0 == "3.10.1");
+                assert_eq!(matched_ver, ver);
             }
         }
         for rel in ADR_SKILL_PATHS {
@@ -1365,7 +1387,6 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
     let linux_v3110_sha = sha256_hex(EMBEDDED_LINUX_SANDBOX_SCRIPT.as_bytes());
     let adr_v3110_sha = sha256_hex(SKILL_CORTEX_ADR_MD.as_bytes());
     let records = historical_template_records();
-    let extra = BTreeMap::new();
 
     for (rel, expected_sha) in [
         (".github/workflows/cortex-ci.yml", v3110_ci_sha.as_str()),
@@ -1384,12 +1405,9 @@ fn v3110_cortex_ci_template_upgrades_cleanly_and_new_canonical_yaml_is_valid() {
                 .any(|r| r.rel_path == rel && r.version == "3.11.0" && r.sha256 == expected_sha),
             "historical_template_records missing v3.11.0 {rel}"
         );
-        let matched = match_historical_template(rel, expected_sha, &extra)
-            .unwrap_or_else(|| panic!("match_historical_template missed v3.11.0 {rel}"));
+        let matched_ver = assert_newest_historical_match(rel, expected_sha, "3.11.0");
         if rel == ".github/workflows/cortex-ci.yml" {
-            assert_eq!(matched.0, "3.11.0");
-        } else {
-            assert!(matches!(matched.0.as_str(), "3.11.0" | "3.13.0" | "3.14.0"));
+            assert_eq!(matched_ver, "3.11.0");
         }
     }
     for rel in ADR_SKILL_PATHS {

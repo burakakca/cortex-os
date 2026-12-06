@@ -30,8 +30,8 @@ pub use crate::upgrade::historical_hashes::{
     HISTORICAL_V380_HASHES, HISTORICAL_V381_HASHES, HISTORICAL_V390_HASHES, HISTORICAL_V391_HASHES,
     HISTORICAL_V3100_HASHES, HISTORICAL_V3101_HASHES, HISTORICAL_V3110_HASHES,
     HISTORICAL_V3112_HASHES, HISTORICAL_V312_HASHES, HISTORICAL_V313_HASHES,
-    HISTORICAL_V314_HASHES, HistoricalVersionEntries, HistoricalVersionTable,
-    historical_hashes_for_version, historical_version_tables,
+    HISTORICAL_V314_HASHES, HISTORICAL_V3141_HASHES, HistoricalVersionEntries,
+    HistoricalVersionTable, historical_hashes_for_version, historical_version_tables,
 };
 use crate::upgrade::manifest::{ManagedLockManifest, ManagedMode};
 use crate::upgrade::merge::constitution_managed_keys_hash;
@@ -698,6 +698,35 @@ pub fn workspace_has_any_cortex_templates(workspace_root: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::harnesses::skills_templates::{SKILL_CORTEX_ADR_MD, SKILL_CORTEX_DIAGNOSTICS_MD};
+    use crate::upgrade::manifest::parse_semver;
+
+    /// Assert `match_historical_template` resolves newest-first to the highest archived SemVer
+    /// containing `(rel, sha)` and that version is `>= min_version` (immune to future release
+    /// shadowing when unchanged templates carry forward across archived snapshots).
+    fn assert_newest_historical_match(rel: &str, sha: &str, min_version: &str) -> String {
+        let extra = BTreeMap::new();
+        let matched = match_historical_template(rel, sha, &extra)
+            .unwrap_or_else(|| panic!("match_historical_template missed v{min_version} {rel} ({sha})"));
+        let expected_newest = historical_version_tables()
+            .iter()
+            .find(|tbl| tbl.entries.iter().any(|&(p, h)| p == rel && h == sha))
+            .map(|tbl| tbl.version)
+            .unwrap_or_else(|| panic!("historical_version_tables missing ({rel}, {sha})"));
+        assert_eq!(
+            matched.0, expected_newest,
+            "match_historical_template({rel}) must resolve newest-first to {expected_newest}"
+        );
+        let matched_sv = parse_semver(&matched.0)
+            .unwrap_or_else(|| panic!("invalid SemVer matched for {rel}: {}", matched.0));
+        let min_sv = parse_semver(min_version)
+            .unwrap_or_else(|| panic!("invalid min_version: {min_version}"));
+        assert!(
+            matched_sv >= min_sv,
+            "matched version {} for {rel} must be >= {min_version}",
+            matched.0
+        );
+        matched.0
+    }
 
     #[test]
     fn v350_antigravity_hooks_hash_matches_catalog() {
@@ -1037,7 +1066,6 @@ mod tests {
 
     #[test]
     fn historical_v3100_and_v3101_templates_register_expected_records_and_match() {
-        let extra = BTreeMap::new();
         let records = historical_template_records();
         assert_eq!(HISTORICAL_V3100_HASHES.len(), 8);
         assert_eq!(HISTORICAL_V3101_HASHES.len(), 8);
@@ -1053,12 +1081,9 @@ mod tests {
                         .any(|r| r.rel_path == *rel && r.version == ver && r.sha256 == *sha),
                     "historical_template_records missing v{ver} {rel} ({sha})"
                 );
-                let matched = match_historical_template(rel, sha, &extra)
-                    .unwrap_or_else(|| panic!("match_historical_template missed v{ver} {rel}"));
+                let matched_ver = assert_newest_historical_match(rel, sha, ver);
                 if *rel == ".agents/plugins/cortex-os/plugin.json" {
-                    assert_eq!(matched.0, ver);
-                } else {
-                    assert!(matched.0 == "3.10.0" || matched.0 == "3.10.1");
+                    assert_eq!(matched_ver, ver);
                 }
             }
         }
@@ -1073,7 +1098,6 @@ mod tests {
 
     #[test]
     fn historical_v3110_templates_register_expected_records_and_match() {
-        let extra = BTreeMap::new();
         let records = historical_template_records();
         assert_eq!(HISTORICAL_V3110_HASHES.len(), 9);
 
@@ -1084,14 +1108,11 @@ mod tests {
                     .any(|r| r.rel_path == *rel && r.version == "3.11.0" && r.sha256 == *sha),
                 "historical_template_records missing v3.11.0 {rel} ({sha})"
             );
-            let matched = match_historical_template(rel, sha, &extra)
-                .unwrap_or_else(|| panic!("match_historical_template missed v3.11.0 {rel}"));
+            let matched_ver = assert_newest_historical_match(rel, sha, "3.11.0");
             if *rel == ".github/workflows/cortex-ci.yml"
                 || *rel == ".agents/plugins/cortex-os/plugin.json"
             {
-                assert_eq!(matched.0, "3.11.0");
-            } else {
-                assert!(matches!(matched.0.as_str(), "3.11.0" | "3.13.0" | "3.14.0"));
+                assert_eq!(matched_ver, "3.11.0");
             }
         }
 
@@ -1195,7 +1216,6 @@ mod tests {
 
     #[test]
     fn historical_v314_templates_register_expected_records_and_cover_all_profiles() {
-        let extra = BTreeMap::new();
         let records = historical_template_records();
         assert_eq!(HISTORICAL_V314_HASHES.len(), 52);
 
@@ -1206,9 +1226,12 @@ mod tests {
                     .any(|r| r.rel_path == *rel && r.version == "3.14.0" && r.sha256 == *sha),
                 "historical_template_records missing v3.14.0 {rel} ({sha})"
             );
-            let matched = match_historical_template(rel, sha, &extra)
-                .unwrap_or_else(|| panic!("match_historical_template missed v3.14.0 {rel}"));
-            assert_eq!(matched.0, "3.14.0");
+            let matched_ver = assert_newest_historical_match(rel, sha, "3.14.0");
+            if *rel == ".agents/plugins/cortex-os/plugin.json"
+                || *rel == ".gemini/extensions/cortex-os/gemini-extension.json"
+            {
+                assert_eq!(matched_ver, "3.14.0");
+            }
         }
 
         if env!("CARGO_PKG_VERSION") == "3.14.0" {
@@ -1260,6 +1283,118 @@ mod tests {
                                 .iter()
                                 .any(|(p, h)| *p == rel && *h == tpl.template_hash),
                             "HISTORICAL_V314_HASHES missing v3.14.0 (lean={lean}, oss={oss}) {rel} => {}",
+                            tpl.template_hash
+                        );
+                    }
+                }
+            }
+            let _ = fs::remove_dir_all(&tmp_ws);
+        }
+    }
+
+    #[test]
+    fn historical_v3141_templates_register_expected_records_and_cover_all_profiles() {
+        let records = historical_template_records();
+        assert_eq!(HISTORICAL_V3141_HASHES.len(), 52);
+
+        for (rel, sha) in HISTORICAL_V3141_HASHES {
+            assert!(
+                records
+                    .iter()
+                    .any(|r| r.rel_path == *rel && r.version == "3.14.1" && r.sha256 == *sha),
+                "historical_template_records missing v3.14.1 {rel} ({sha})"
+            );
+            let matched_ver = assert_newest_historical_match(rel, sha, "3.14.1");
+            if *rel == ".agents/plugins/cortex-os/plugin.json"
+                || *rel == ".gemini/extensions/cortex-os/gemini-extension.json"
+            {
+                assert_eq!(matched_ver, "3.14.1");
+            }
+        }
+
+        // Exact version-stamped v3.14.1 manifests must be archived and resolve uniquely to 3.14.1.
+        assert_eq!(
+            assert_newest_historical_match(
+                ".agents/plugins/cortex-os/plugin.json",
+                "baed7c008c72d3c665dacd8d38d1c5dd1684740ed4bc7c3fdc4acf2c227bc34a",
+                "3.14.1",
+            ),
+            "3.14.1"
+        );
+        assert_eq!(
+            assert_newest_historical_match(
+                ".gemini/extensions/cortex-os/gemini-extension.json",
+                "8e385ec8fc09f1339886ed5eb0e3530747b06441fa137e84d6ce30a3feae578b",
+                "3.14.1",
+            ),
+            "3.14.1"
+        );
+
+        // Current OpenCode v2 plugin templates (post-v3.14.1 commit 9523961) must differ from
+        // archived v3.14.1 v1 digests so unmodified v3.14.1 workspaces classify as SAFE_TEMPLATE_UPDATE.
+        let def = BootstrapOptions::default();
+        let oss = BootstrapOptions {
+            oss_contributor: true,
+            ..BootstrapOptions::default()
+        };
+        assert_ne!(
+            sha256_hex(opencode_plugin_ts(&def).unwrap().as_bytes()),
+            "4d76a49d8657e2323585e14e23c7d367225db3981bd685499302dd73a57db64e"
+        );
+        assert_ne!(
+            sha256_hex(opencode_plugin_ts(&oss).unwrap().as_bytes()),
+            "d18a74f9cb10af8d055a1ec2ec26e37239a0eac05edb302111180140c725dfd5"
+        );
+
+        if env!("CARGO_PKG_VERSION") == "3.14.1" {
+            let mut full_manifest = ManagedLockManifest::new("3.14.1");
+            for rel in [
+                "profiles/.srt-settings.json",
+                ".container-use/environment.json",
+                "scripts/cortex-scip-linux-sandbox.sh",
+                "profiles/scip-macos-seatbelt.sb",
+                "AGENTS.md",
+                ".agents/plugins/cortex-os/plugin.json",
+                ".claude/settings.json",
+                ".cursor/hooks.json",
+                ".cursor/rules/cortex-adr.mdc",
+                ".opencode/plugins/cortex-os.ts",
+                ".pi/mcp.json",
+                ".gemini/settings.json",
+                ".gemini/extensions/cortex-os/gemini-extension.json",
+                ".git/hooks/pre-commit",
+                ".git/hooks/pre-push",
+                ".github/workflows/cortex-ci.yml",
+            ] {
+                full_manifest.entries.insert(
+                    rel.to_string(),
+                    crate::upgrade::manifest::ManagedEntry {
+                        managed_version: "3.14.1".to_string(),
+                        template_hash: "0".repeat(64),
+                        mode: ManagedMode::FullTemplate,
+                        customization: None,
+                    },
+                );
+            }
+            let tmp_ws = std::env::temp_dir().join("cx-v3141-hist-verify");
+            let _ = fs::create_dir_all(&tmp_ws);
+            for lean in [false, true] {
+                for oss_flag in [false, true] {
+                    let opts = BootstrapOptions {
+                        lean_profile: lean,
+                        oss_contributor: oss_flag,
+                        ..BootstrapOptions::default()
+                    };
+                    let cat = build_workspace_template_catalog(&tmp_ws, Some(&full_manifest), &opts);
+                    for (rel, tpl) in cat {
+                        if tpl.mode != ManagedMode::FullTemplate {
+                            continue;
+                        }
+                        assert!(
+                            HISTORICAL_V3141_HASHES
+                                .iter()
+                                .any(|(p, h)| *p == rel && *h == tpl.template_hash),
+                            "HISTORICAL_V3141_HASHES missing v3.14.1 (lean={lean}, oss={oss_flag}) {rel} => {}",
                             tpl.template_hash
                         );
                     }
