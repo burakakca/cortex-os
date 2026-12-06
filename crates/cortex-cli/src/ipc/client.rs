@@ -113,9 +113,11 @@ impl IpcClient {
             Ok(_) => {}
         }
         // Connect and verify peer UID BEFORE walking `.git`, reading `ws_cap.token`, or hashing the binary.
-        // On macOS, `connect(2)` or `getpeereid(3)` on a freshly closed / stale `S_IFSOCK` inode can
-        // return `ENOTCONN` (`io::ErrorKind::NotConnected`) instead of `ECONNREFUSED`; treat it as
-        // `DaemonOffline` (non-socket and symlink inodes are already rejected fail-closed above).
+        // On macOS, non-blocking `UnixStream::connect` against a stale `S_IFSOCK` inode can surface
+        // `ENOTCONN` (`io::ErrorKind::NotConnected`) alongside `ECONNREFUSED`; treat connect-stage
+        // `NotConnected` as `DaemonOffline` (non-socket/symlink inodes are already rejected above),
+        // while keeping post-connect `verify_stream_peer_uid` errors strictly `AuthOrProtocol` so a
+        // live daemon closing the stream never downgrades to stateless offline fallback.
         let stream = match tokio::time::timeout_at(connect_deadline, UnixStream::connect(&opts.socket_path)).await {
             Ok(Ok(s)) => s,
             Ok(Err(e))
@@ -131,13 +133,7 @@ impl IpcClient {
             Ok(Err(e)) => return Err(HookConnectError::AuthOrProtocol(e)),
             Err(_) => return Err(HookConnectError::AuthOrProtocol(io::Error::new(io::ErrorKind::TimedOut, "UDS connect timed out"))),
         };
-        verify_stream_peer_uid(&stream).map_err(|e| {
-            if e.kind() == io::ErrorKind::NotConnected {
-                HookConnectError::DaemonOffline(e)
-            } else {
-                HookConnectError::AuthOrProtocol(e)
-            }
-        })?;
+        verify_stream_peer_uid(&stream).map_err(HookConnectError::AuthOrProtocol)?;
         let (canon_repo_root, token_path) = resolve_git_token(&opts.workspace_dir).map_err(HookConnectError::AuthOrProtocol)?;
         let ws_cap_token = read_ws_cap_token_file(&token_path).map_err(HookConnectError::AuthOrProtocol)?;
         let effective_egress = resolve_client_egress_mode(opts.requested_egress_mode.as_deref(), opts.local_endpoint_verified);
