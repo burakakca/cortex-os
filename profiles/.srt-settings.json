@@ -1,11 +1,7 @@
 {
   "network": {
-    "allowedDomains": [
-      "api.anthropic.com"
-    ],
-    "deniedDomains": [
-      "*"
-    ]
+    "allowedDomains": [],
+    "deniedDomains": []
   },
   "filesystem": {
     "denyRead": [
@@ -57,6 +53,10 @@
       ".cortex/rules/**",
       "**/.cortex/rules",
       "**/.cortex/rules/**",
+      "_cortex",
+      "_cortex/**",
+      "**/_cortex",
+      "**/_cortex/**",
       "_cortex/decisions",
       "_cortex/decisions/**",
       "**/_cortex/decisions",
