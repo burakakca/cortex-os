@@ -1,8 +1,8 @@
 # CORTEX-OS Team & Multi-Discipline Governance Guide
 
-- **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` v1.3 with `15` `PolicyControls`, `parent_controls_floor`, Glob-Subsumption Ratchet & `"1.1"`/`"1.2"` Parity, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, `.cortex-pack/*.pack` vs. `RulePackManifest`, `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, Multi-Discipline Context-Driven Activation Playbook, and `cortex-os` Wave C Self-Dogfooding Reference
+- **Document Scope:** Layered Governance Model (Enforcement Plane L1–L3 vs. Cognitive Plane L4 + Orthogonal `ADR-0004` RBAC Axis), Orthogonal `--template` × `--preset` Reconciliation & Decoupled Personal ZPD (`ADR-0024`), Solo vs. Team Operational Matrix, All 6 Canonical Live-Verified Schemas (`org-policy.yaml`, `policy.lock.json` v1.3 with `15` `PolicyControls`, `parent_controls_floor`, Glob-Subsumption Ratchet & `"1.1"`/`"1.2"` Parity, `_genesis/constitution.yaml`, `_genesis/maintainers.toml`, Hardened `.cortex-pack/**.pack` vs. `RulePackManifest` v1.1 [`ADR-0025`], `$CORTEX_HOME/profile.yaml` & Multi-Sig Git ADRs), Uniform Quorum-1 / Unsigned-`/dev/tty` Closure Across All 10 Surfaces, Multi-Discipline Context-Driven Activation Playbook, and `cortex-os` Wave C Self-Dogfooding Reference
 - **Version & Schema SSOT:** See [Versioning & Release Architecture](./versioning-and-release-architecture.md#2-two-axis-versioning-single-source-of-truth).
-- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0023`)](./README.md#sealed-architecture-decision-records).
+- **Governing ADRs:** See the canonical [Sealed Architecture Decision Records (`ADR-0001..ADR-0026`)](./README.md#sealed-architecture-decision-records).
 - **Navigation:** [Home (`README.md`)](../README.md) · [Product Overview](./product-overview-and-getting-started.md) · [Architecture](./architecture-and-internals.md) · [Features & CLI Reference](./features-and-cli-guide.md) · [Security Hardening](./security-hardening-and-trust-boundaries.md) · [Integrations & Isolation](./integrations-and-isolation.md) · [Epistemic Acceptance Gates](./epistemic-acceptance-gates.md) · [Versioning](./versioning-and-release-architecture.md)
 
 ---
@@ -87,8 +87,8 @@ CORTEX-OS scales seamlessly from zero-friction solo workstations to multi-discip
 | Capability / Behavior | Solo Developer Mode (`_genesis/maintainers.toml` absent, no quorum `>= 2` lock) | Locked Solo / Regulated Floor (`_genesis/maintainers.toml` absent, `policy.lock.json` quorum `>= 2`) | Team / Multi-Discipline Mode (`_genesis/maintainers.toml` present + `policy.lock.json` v1.3 / v1.2 / v1.1) | Lockout State (`maintainers.toml` present, `0` active keys at `now_iso`) |
 | :--- | :--- | :--- | :--- | :--- |
 | **`cortex calibrate` (no flags)** | Writes `_genesis/constitution.yaml` (`0644`, `<= 50 KiB`), preserving existing `project_id`, `scip_sensitivity`, `axioms`, and `guardian_watch` if present. | **Refused (`EXIT 78`)** because `policy.lock.json` exists. Prompts user to run `cortex calibrate --personal` or `--project --force`. | **Refused (`EXIT 78`)** because `_genesis/maintainers.toml` and/or `policy.lock.json` exist. | **Refused (`EXIT 78`)**. |
-| **`cortex calibrate --personal`** | Writes `$CORTEX_HOME/profile.yaml` (`0700` dir / `0600` file, `<= 32 KiB`, zero `guardian_watch`/`axioms`/`project_id`). | Succeeds; writes personal `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`. | **Recommended per-developer onboarding command.** Writes workstation-local `$CORTEX_HOME/profile.yaml` without modifying Git-tracked files. | Succeeds (personal ZPD only; non-normative). |
-| **`cortex calibrate --project --force`** | Updates `_genesis/constitution.yaml` (preserving existing `project_id`, `scip_sensitivity`, `axioms`, `guardian_watch` unless `--reset-axioms` is passed). | Updates `_genesis/constitution.yaml` (must re-seal `policy.lock.json` via `cortex policy reseal` or `cortex init --write-policy-lock` afterward). | Explicitly overrides team guard for maintainers updating shared `_genesis/constitution.yaml` (still preserves existing `project_id`, `scip_sensitivity`, `axioms`, `guardian_watch`; requires re-sealing `policy.lock.json`). | Updates file if human TTY present, but governance mutations remain locked until an active maintainer key is restored. |
+| **`cortex calibrate --personal`** *(decoupled 5-question ZPD wizard / partial flags, `ADR-0024`)* | Writes `$CORTEX_HOME/profile.yaml` (`0700` dir / `0600` file, `<= 32 KiB`, zero `guardian_watch`/`axioms`/`preset`/`project_id`/`scip_sensitivity`, always `StatelessZeroDb`, works outside Git repos). | Succeeds; writes personal `$CORTEX_HOME/profile.yaml` without touching `_genesis/constitution.yaml`. | **Recommended per-developer onboarding command.** Writes workstation-local `$CORTEX_HOME/profile.yaml` without modifying Git-tracked files. | Succeeds (personal ZPD only; non-normative). |
+| **`cortex calibrate --project --force`** | Updates `_genesis/constitution.yaml` (preserving existing `project_id`, `scip_sensitivity`, `preset` [incl. `minimal`'s empty `axioms`/`guardian_watch`], `axioms`, and `guardian_watch` unless `--reset-axioms` is passed, which clears `preset = None`). | Updates `_genesis/constitution.yaml` (must re-seal `policy.lock.json` via `cortex policy reseal` or `cortex init --write-policy-lock` afterward). | Explicitly overrides team guard for maintainers updating shared `_genesis/constitution.yaml` (still preserves `project_id`, `scip_sensitivity`, `preset`, `axioms`, `guardian_watch` unless `--reset-axioms`; requires re-sealing `policy.lock.json`). | Updates file if human TTY present, but governance mutations remain locked until an active maintainer key is restored. |
 | **`cortex init --contributor`** (`--oss-contributor`) | Zero tracked-file modifications; syncs existing axioms & ADRs locally. | Zero tracked-file modifications; validates `policy.lock.json` v1.1..v1.3 + `required_axiom_ids` fail-closed. | Zero tracked-file modifications, zero maintainer keys required; validates `policy.lock.json` v1.1..v1.3 & loads read-only `$CORTEX_HOME/profile.yaml`. | Fails closed (`EXIT 78`) if `policy.lock.json` or `maintainers.toml` is invalid/drifted. |
 | **`cortex policy`** *(human-only `/dev/tty`, `ADR-0011`/`0020`/`0021`)* | Mints first `policy.lock.json` v1.3 from `PolicyControls::minimal_solo_baseline` (`quorum_one_way_door = 1`, `external_host_policy = "hands_off"`, `git_local_write_policy = "workspace_allowed"`); weakening ops (`protect remove`, `relax-default add`, `ci-block-tier2a off`, `external-host` / `git-local-write` relaxations) require 4-digit `/dev/tty` PIN; CI downgrades require `--policy-approved`. | Enforces `parent_controls_floor` + 4-digit `/dev/tty` PIN on weakening ops; `cortex policy reseal` / `init --write-policy-lock` preserve verified controls & floor unless `--force-reset-policy`. | Weakening ops enforce 4-digit `/dev/tty` PIN, `parent_controls_floor` monotonicity, and team Ed25519 SSHSIG quorum via `cortex policy sign` (`policy.lock.json.sigs`) in `ci-check`; blocked in all agent shells (`EXIT 78`). | `show`/`verify` read-only; ratchet downgrade ratification fails closed (`EXIT 78`, `UNSATISFIABLE_QUORUM`). |
 | **`cortex decide` (`/dev/tty`)** | Permitted with `/dev/tty` 4-digit CSPRNG PIN (`local_human_tty`); default `--sensitivity local_only`. | **Refused (`QUORUM_REQUIRED`, `EXIT 78`)** for decisions where `effective_quorum_floor >= 2`. | Unsigned `/dev/tty` **FORBIDDEN (`EXIT 78`)** even at quorum 1. Permitted for quorum-1 decisions ONLY with `--signer` + `--sign-key`/`--sig`/`--sig-file` (`cortex-hitl-decide-v1`). Quorum `>= 2` must use multi-sig Git ADRs. | **Refused (`EXIT 78`, `UNSATISFIABLE_QUORUM`)**. |
@@ -192,7 +192,15 @@ git_local_write_policy: "workspace_allowed"
 | `external_host_policy` | `strict_grant_required` (2) `>=` `readonly_allowed` (1) `>=` `hands_off` (0) | `"strict_grant_required"` | `"hands_off"` | `"hands_off"` |
 | `git_local_write_policy` | `grant_required` (1) `>=` `workspace_allowed` (0) | `"grant_required"` | `"workspace_allowed"` | `"workspace_allowed"` |
 
-*(Built-in templates intentionally emit empty `rule_severities: {}` so they never hardcode dead rule IDs that fail `POLICY_RULE_MISSING` against a repository's live `.cortex/rules/**`; repositories and org policy floors pin their actual deployed rule IDs explicitly. Solo repositories creating their first lockfile via `cortex policy` without `--init-baseline` start from `PolicyControls::minimal_solo_baseline` — `max_fanout_files: 200`, `min_ast_nodes: 15`, `min_normalized_tokens: 25`, `quorum_two_way_door: 1`, `quorum_one_way_door: 1` when `maintainers.toml` is absent, `allow_inline_suppressions: false`, `egress_mode: "cloud_llm"`, `rule_severities: {}`, `required_axiom_ids` seeded only if `_genesis/constitution.yaml` is present on disk, `external_host_policy: "hands_off"`, and `git_local_write_policy: "workspace_allowed"` — avoiding unexpected `Strict` lockouts.)*
+*(Built-in templates intentionally emit empty `rule_severities: {}` and `protected_paths_tier1: {}` across all `15` `(template, preset)` combinations so they never hardcode dead rule IDs or phantom repo-layout globs. Solo repositories creating their first lockfile via `cortex policy` without `--init-baseline` start from `PolicyControls::minimal_solo_baseline` — `max_fanout_files: 200`, `min_ast_nodes: 15`, `min_normalized_tokens: 25`, `quorum_two_way_door: 1`, `quorum_one_way_door: 1` when `maintainers.toml` is absent, `allow_inline_suppressions: false`, `egress_mode: "cloud_llm"`, `rule_severities: {}`, `required_axiom_ids` seeded strictly from `OneWayDoor` axioms if `_genesis/constitution.yaml` is present on disk, `external_host_policy: "hands_off"`, and `git_local_write_policy: "workspace_allowed"` — avoiding unexpected `Strict` lockouts.)*
+
+#### Orthogonal `--template` × `--preset` `PolicyControls` Reconciliation (`ADR-0024`)
+
+`cortex init` separates **governance rigor** (`--template strict|balanced|startup`, defaulting to `balanced` when `--preset` is supplied alone) from **domain archetype** (`--preset web-saas|systems-security|library-sdk|data-ml|minimal`, canonical `kebab-case`) while keeping `policy.lock.json` at `schema_version = "1.3"` (`0` schema bumps) and `Constitution::default_profile()` byte-identical (`web-saas`, `preset: None`, zero unsolicited `preset:` churn during `cortex upgrade`):
+
+- **5 Explicit Presets:** `web-saas`, `systems-security`, `library-sdk`, `data-ml`, and `minimal` (blank-slate: `guardian_watch: []`, `axioms: []`, even under `strict`). All 5 explicit presets emit `mastery: []` and `active_growth: []` so workstation-personal ZPD stays strictly in `$CORTEX_HOME/profile.yaml`.
+- **Reconciled `PolicyControls::from_template_and_preset`:** Sets `required_axiom_ids` to `{AX-001}` (`startup`), `{AX-001..AX-003}` (`balanced`), or `{AX-001..AX-004}` (`strict`) for domain presets and `None`, and **`{}`** across all 3 templates for `minimal` (recording `"preset:<kebab-name>"` in `policy.lock.json.hierarchy` when explicitly selected). `rule_severities` and `protected_paths_tier1` remain `{}` across all `15` combinations.
+- **Monotonic Ratchet & Floor Guards:** `Startup(P) <= Balanced(P) <= Strict(P)` and `Minimal(T) <= DomainPreset(T)` hold monotonically under `merge_policy_ratchet`. Downgrading an existing lockfile (e.g., to `minimal`) fails closed (`POLICY_RATCHET_VIOLATION`, `EXIT 78`) unless `--force-reset-policy` is supplied (team relaxations remain subject to `cortex policy sign`). Explicit `--parent-policy` is enforced **unconditionally** even under `--force-reset-policy`; passing `--template` or `--preset` without `--write-policy-lock` when `policy.lock.json` exists fails closed upfront **before** mutating `_genesis/constitution.yaml`; `init --write-policy-lock` materializes v1.3 defaults on legacy lockfiles, ratchets against both `effective_controls` and `parent_controls_floor`, and preserves `parent_controls_floor`; and `cortex policy --init-baseline` reconciles against on-disk `constitution.preset` (`PolicyInitBaseline::Minimal` auto-populates strictly `OneWayDoor` axioms).
 
 #### 15/15 `PolicyControls` Runtime, Hook & CI Enforcement Matrix
 
@@ -376,7 +384,8 @@ axioms:
 - **Axiom Drift Sync (`sync_constitution_axioms_into_store`):** On `cortex init` / `cortex bootstrap --db` (and constitution reloads), CORTEX-OS idempotently seeds and synchronizes every entry in `constitution.axioms` into `cortex.sqlite` and `RcuIndex` as `NodeType::Axiom` / `EpistemicStatus::Constitutional`. If `title` (`Constitutional Axiom <id> (weight=<w>)`), `body`, `reversibility`, `review_horizon_days`, or `epistemic_status` changed in `_genesis/constitution.yaml`, it applies an atomic `SAVEPOINT` update backed by a `MODIFY_CONSTITUTIONAL` `constitution_sync` anchor; unchanged axioms are a zero-write no-op.
 - **Namespace Security (BOLA Defense):** `project_id` is informational only. The daemon's `authorized_namespace` (`ws:<32-hex>`) is derived strictly from `<common_git_dir>/cortex/ws_cap.token` (or canonical non-git root digest) during UDS `HELLO`.
 - **SCIP Egress Sensitivity Ceiling (`scip_sensitivity`, `ADR-0013`):** Optional top-level `scip_sensitivity` (`local_only` | `shareable` | `public`) defaults fail-closed to `local_only` when omitted (and omits `None` from `Constitution::canonical_blake3()`, preserving existing digests). Because `_genesis/constitution.yaml` is Tier-1 `NON_GRANTABLE_INVARIANT` and sealed by `policy.lock.json` `constitution_blake3`, agents cannot alter it; whenever `policy.lock.json` locks `egress_mode: "strictly_local"`, the effective SCIP ceiling is unconditionally overridden to `local_only`. CLI `--sensitivity` may only tighten (`requested >= repo_ceiling`), never relax, and reverting `scip_sensitivity` back to `local_only` (or removing the key) revokes `cloud_llm` SCIP reads immediately on the next daemon RPC.
-- **Why Personal ZPD Lives in `$CORTEX_HOME/profile.yaml`:** Editing `_genesis/constitution.yaml` per developer causes Git merge conflicts, drifts `constitution_blake3` in `policy.lock.json`, and mixes personal learning preferences with team red lines (`PersonalProfile` uses `#[serde(deny_unknown_fields)]` and never accepts `scip_sensitivity`, `guardian_watch`, `axioms`, or `project_id`). Team members run `cortex calibrate --personal` instead; maintainers updating shared defaults run `cortex calibrate --project --force` (which preserves existing `project_id`, `axioms`, and `guardian_watch`) and re-seal via `cortex init --write-policy-lock`.
+- **Optional `preset` Archetype Tag & Hardened Atomic Writer (`ADR-0024`):** Optional top-level `preset` (`"web-saas"` | `"systems-security"` | `"library-sdk"` | `"data-ml"` | `"minimal"`, canonical `kebab-case`) is omitted when `None` so `Constitution::default_profile().canonical_blake3()` stays 100% byte-identical and `cortex upgrade` (`KeyManagedConstitution`) never injects an unsolicited `preset:` key into existing workspaces. `Constitution::write_to_workspace_nofollow` enforces `O_NOFOLLOW | O_NONBLOCK`, `create_new` CSPRNG atomic rename, full ancestor symlink-chain checks, and EUID ownership verification.
+- **Why Personal ZPD Lives in `$CORTEX_HOME/profile.yaml`:** Editing `_genesis/constitution.yaml` per developer causes Git merge conflicts, drifts `constitution_blake3` in `policy.lock.json`, and mixes personal learning preferences with team red lines (`PersonalProfile` uses `#[serde(deny_unknown_fields)]` and never accepts `preset`, `scip_sensitivity`, `guardian_watch`, `axioms`, or `project_id`). Team members run `cortex calibrate --personal` (decoupled 5-question ZPD wizard / partial flags) instead; maintainers updating shared defaults run `cortex calibrate --project --force` (which preserves `project_id`, `scip_sensitivity`, `preset` [incl. `minimal`'s empty axioms/guardians unless `--reset-axioms`], `axioms`, and `guardian_watch`) and re-seal via `cortex policy reseal` or `cortex init --write-policy-lock`.
 
 ---
 
@@ -482,17 +491,17 @@ veto_roles = ["architect"]
 
 ---
 
-### 3.5 Schema 5 — `.cortex-pack/*.pack` (`CortexPack`) vs. `RulePackManifest` (`cortex rules pack`)
+### 3.5 Schema 5 — Hardened `.cortex-pack/**.pack` (`CortexPack`) vs. `RulePackManifest` v1.1 (`cortex rules pack`, `ADR-0025`)
 
-CORTEX-OS ships two distinct pack schemas serving orthogonal purposes. Never conflate runtime critic cartridges with acceptance-tested AST/ADR installer manifests:
+CORTEX-OS maintains a clean separation between runtime critic cartridges and acceptance-tested rule/ADR/cartridge installer bundles (while allowing `RulePackManifest` v1.1 to optionally deliver validated `CortexPack` cartridges atomically alongside AST rules and quarantined ADRs):
 
-| Dimension | `.cortex-pack/*.pack` (`CortexPack`) | `RulePackManifest` (`cortex rules pack verify\|install`) |
+| Dimension | `.cortex-pack/**.pack` (`CortexPack`) | `RulePackManifest` v1.1 / v1.0 (`cortex rules pack list\|verify\|install\|uninstall\|sign`) |
 | :--- | :--- | :--- |
-| **Source Struct** | `crates/cortex-core/src/critic.rs:98-150` (`CortexPack`, `PackRule`) | `crates/cortex-core/src/rule_packs.rs:33-65` (`RulePackManifest`, `PackAstRule`, `PackAdrEntry`) |
-| **Purpose** | **Runtime Critic & Steelman Domain Cartridges:** Injects domain blind spots and deterministic 3-Hop Chess Critic templates into `cortex_steelman_challenge` and `cortex critic`. | **Portable Rule & ADR Distribution Cartridge:** Bundles `ast-grep` YAML rules (with `must_catch`/`must_pass` test fixtures) and ADRs for verified installation into `.cortex/rules/<id>.yml` and `_cortex/decisions/<uid>.md`. |
-| **Location** | Committed directly in `<workspace>/.cortex-pack/*.pack` (YAML or JSON) | External `.yaml`/`.json` artifact installed by a human operator; emits `pack-receipt.json`. |
-| **Integrity & Auth** | Canonical `blake3` digest (top-level `blake3`/`content_digest` stripped, JSON keys sorted via `BTreeMap`, constant-time checked) **+** sealed into `policy.lock.json` `packs_blake3`. | Ed25519 `SSHSIG` (`cortex-adr-v1` over `BLAKE3("cortex-rule-pack-v1\0" \|\| canonical_json)`) verified against `_genesis/maintainers.toml` (**required by default**; opt out explicitly via `--allow-unsigned`). |
-| **Hard Caps & Invariants** | `MAX_PACK_FILE_BYTES = 512 KiB`; **`MAX_ACTIVE_PACKS = 2`** hard ceiling; Slot 1 reserved for highest-ranked matched **`STRICT` Security/Compliance** guardian pack (non-evictable); per-pack flood caps (`MAX_FILE_GLOB_SCORE_PER_PACK = 80`, `MAX_FILE_TAG_SCORE_PER_PACK = 36`); `MIN_CRITIC_CONFIDENCE = 0.75`; overflow surfaced in `dropped_packs` / `dropped_pack_ids`. | `MAX_RULE_PACK_BYTES = 512 KiB`; `<= 256 KiB` per rule YAML; requires `>= 1` `must_catch` fixture matching and `0` false positives on `must_pass`; bundled ADRs unconditionally normalized to `PROVISIONAL` quarantine (strips untrusted stamps/signatures); refuses to overwrite existing rules without `--force` + `/dev/tty` PIN. |
+| **Source Modules** | `crates/cortex-core/src/critic/{schema.rs, guards.rs, pack_loader.rs, routing.rs, enrich.rs}` (`CortexPack`, `PackRule`, `PackRoutingGuards`) | `crates/cortex-core/src/rule_packs/{mod.rs, parser.rs, signing.rs, verify.rs, install.rs, uninstall.rs, receipts.rs, builtins/}` (`RulePackManifest`, `PackAstRule`, `PackAdrEntry`) |
+| **Purpose** | **Runtime Critic & Steelman Domain Cartridges:** Injects domain blind spots and deterministic 3-Hop Chess Critic templates into `cortex_steelman_challenge` and `cortex critic` (`0` matched rules => `0` findings; zero unconditional `critic_rules[0]` fallback). | **Portable Rule, ADR & Cartridge Distribution Bundle:** Bundles `ast-grep` YAML rules (`must_catch`/`must_pass`), quarantined ADRs, and optional v1.1 `critic_packs` for atomic `StatelessZeroDb` installation (plus 4 curated offline `--builtin` bundles: `sql-injection-guard`, `security-basics`, `distributed-resilience`, `finops-llm-guard`). |
+| **Location & Receipts** | Committed in `<workspace>/.cortex-pack/**.pack` (YAML or JSON; aligned bounded recursive `O_NOFOLLOW` traversal across `io.rs`, `critic`, and `serve/backend_ops_policy.rs`: `MAX_PACK_DIR_DEPTH = 8`, `MAX_PACK_FILES_CAP = 512`, rejecting any symlink at every depth). | External `.yaml`/`.json` or compiled `--builtin` bundle installed by a human operator into `.cortex/rules/`, `_cortex/decisions/` (synced to `_cortex/adr.lock` with `source = "pack:<pack_id>@<version>"`), and optional `.cortex-pack/<id>.pack`; persists atomic per-pack receipts at `_cortex/packs/<pack_id>.receipt.json` (mirrored to `_cortex/pack-receipt.json` for N-1 compatibility; all registered as `USER_DATA_PRESERVED` in `cortex upgrade`). |
+| **Integrity & Auth** | Strict `#[serde(deny_unknown_fields)]`, `schema_version` (`"3.3.0"`\|`"3.4.0"`), finite non-`-0.0` `confidence` in `0.0..=1.0`, explicit `severity` allowlist (`critical\|high\|medium\|low\|info`), canonical `blake3` digest (N-1 identical when optional `routing_guards` omitted), case-insensitive duplicate `pack_id` rejected fail-closed (`EXIT 78`), **+** sealed in `policy.lock.json` `packs_blake3`. | Strict `#[serde(deny_unknown_fields)]`, exact `schema_version` `"1.0"` or `"1.1"` (v1.0 raw-key check rejects `tags`/`critic_packs` even when `[]`), fallible hashing. **v1.1:** domain-separated `BLAKE3("cortex-rule-pack-v1.1\0" \|\| canonical_json)` + SSHSIG namespace `cortex-rule-pack-v1.1`; **v1.0:** byte-identical `BLAKE3("cortex-rule-pack-v1\0" \|\| ...)` + `cortex-adr-v1`. Required by default for external packs (`--allow-unsigned` explicit opt-out); `--builtin` compiled into trusted binary (still requires `/dev/tty` PIN when `maintainers.toml` is active or `--force` is passed). |
+| **Hard Caps & Invariants** | `MAX_PACK_FILE_BYTES = 512 KiB`; **`MAX_ACTIVE_PACKS = 2`** hard ceiling; Slot 1 reserved for highest-ranked matched **`STRICT` Security/Compliance** guardian pack; per-pack flood caps (`80`/`36`); optional declarative `routing_guards` (`exclude_path_globs`, `exclude_context_keywords`, `ambiguous_keywords`, `require_any_signal` — activating only when `file_glob_score == 0`, all changed files or empty-file hint match exclusion, and zero `require_any_signal` tokens match); `MIN_CRITIC_CONFIDENCE = 0.75`; overflow surfaced in `dropped_packs` / `dropped_pack_ids`. | `MAX_RULE_PACK_BYTES = 512 KiB`; `<= 256 KiB`/rule; unified omitted-severity SSOT (`hint` rank `1` for AST, `block` rank `3` for SCIP); pre-write overwrite guard across `.cortex/rules/`, `_cortex/decisions/`, `_cortex/adr.lock` cross-source UIDs, and `.cortex-pack/` (with pre-overwrite rollback under `--force` + `/dev/tty` PIN); custom `--rules-dir`/`--adr-dir` forbidden when `policy.lock.json` is active; `adr stamp --staged` refuses in-place stamping on `_cortex/adr.lock`-tracked `_cortex/decisions/*` (`EXIT 78` — promote via copy/adapt into `docs/adr/ADR-XXXX-<slug>.md` with a local UID); `uninstall` checks receipt leaf paths, cross-pack ownership, and on-disk YAML rule IDs against locked `rule_severities` (`EXIT 78`) and deletes empty `_cortex/adr.lock`. |
 
 #### Format A — Annotated `.cortex-pack/security-auth.pack` (`CortexPack`)
 
@@ -614,39 +623,46 @@ adrs:
       Schema validators cover all dynamic parsing use cases with zero runtime code generation.
 ```
 
-Verify and install a `RulePackManifest` in `/dev/tty` (signature verification is **on by default**):
+Verify, install, list, sign, or uninstall a `RulePackManifest` in `/dev/tty` (all 5 subcommands run `StatelessZeroDb`; signature verification is **on by default** for external packs):
 
 ```sh
-# 1. Verify signature against `_genesis/maintainers.toml`, run must_catch/must_pass fixtures, and lint bundled ADRs
+# 1. Inspect curated offline built-in starter bundles and installed workspace packs
+cortex rules pack list --builtin --installed --json
+
+# 2. Verify a built-in starter bundle or external signed pack (v1.0 or v1.1)
+cortex rules pack verify --builtin sql-injection-guard --json
 cortex rules pack verify 'packs/ts-zero-trust-pack.yaml' --json
 
-# 2. Install rules into `.cortex/rules/` and ADRs under PROVISIONAL quarantine into `_cortex/decisions/`
+# 3. Install rules into `.cortex/rules/`, quarantine ADRs in `_cortex/decisions/` + `_cortex/adr.lock`,
+#    materialize optional `.cortex-pack/*.pack`, and write `_cortex/packs/<pack_id>.receipt.json`
+cortex rules pack install --builtin sql-injection-guard
 cortex rules pack install 'packs/ts-zero-trust-pack.yaml'
 
-# 3. Re-seal policy.lock.json after reviewing installed rules (preserves effective_controls & parent_controls_floor)
+# 4. Re-seal policy.lock.json (when locked) and commit Tier-1 pack writes; promote quarantined pack ADRs
+#    without collision by copying/adapting into `docs/adr/ADR-XXXX-<slug>.md` with a local UID + `adr stamp --staged`
+#    (in-place `adr stamp --staged` on `_cortex/adr.lock`-tracked `_cortex/decisions/*` fails closed EXIT 78)
 cortex policy reseal
-# Or: cortex init --write-policy-lock
 
-# Optional: explicitly allow unsigned pack (solo prototyping only) or overwrite existing rules (requires /dev/tty PIN)
-cortex rules pack verify 'packs/local-draft.yaml' --allow-unsigned
-cortex rules pack install 'packs/ts-zero-trust-pack.yaml' --force
+# 5. Sign a verified v1.1/v1.0 pack or safely uninstall an installed pack (/dev/tty PIN)
+cortex rules pack sign 'packs/ts-zero-trust-pack.yaml' --signer alice-sec --sign-key ~/.ssh/id_ed25519
+cortex rules pack uninstall sql-injection-guard
 ```
 
 ---
 
 ### 3.6 Schema 6 — `$CORTEX_HOME/profile.yaml` (`PersonalProfile`) & Multi-Sig `docs/adr/ADR-XXXX-*.md`
 
-#### 3.6.1 Personal Cognitive ZPD Profile (`$CORTEX_HOME/profile.yaml`)
+#### 3.6.1 Personal Cognitive ZPD Profile (`$CORTEX_HOME/profile.yaml`, Decoupled in `ADR-0024`)
 
-Parsed by `PersonalProfile::load_default_home_nofollow` (`crates/cortex-core/src/policy_ratchet/profile.rs`). Resolves `$CORTEX_HOME/profile.yaml` first, falling back to `$HOME/.cortex/profile.yaml`. Enforces `0700` dir, `0600` file, `<= 32 KiB` (`MAX_PERSONAL_PROFILE_BYTES`), full ancestor `verify_no_symlink_chain` + `O_NOFOLLOW | O_NONBLOCK`, owner EUID check, and strict `#[serde(deny_unknown_fields)]`.
+Parsed by `PersonalProfile::load_default_home_nofollow` (`crates/cortex-core/src/policy_ratchet/profile.rs`) and written by `crates/cortex-cli/src/calibrate_personal.rs` / `calibrate_personal_io.rs`. Resolves `$CORTEX_HOME/profile.yaml` first, falling back to `$HOME/.cortex/profile.yaml`. Enforces `0700` dir, `0600` file, `<= 32 KiB` (`MAX_PERSONAL_PROFILE_BYTES`), full ancestor `verify_no_symlink_chain` + `O_NOFOLLOW | O_NONBLOCK`, `create_new` CSPRNG atomic rename, owner EUID check, and strict `#[serde(deny_unknown_fields)]` (rejecting `guardian_watch`, `axioms`, `preset`, `project_id`, `scip_sensitivity`, or unknown keys).
 
 ```yaml
 # $CORTEX_HOME/profile.yaml (L4 Personal Cognitive ZPD — workstation-local, NEVER committed to Git)
-# Permissions: 0600 inside 0700 dir | Cap: <= 32 KiB | Structurally FORBIDS: guardian_watch, axioms, project_id, PolicyControls
+# Permissions: 0600 inside 0700 dir | Cap: <= 32 KiB | Structurally FORBIDS: guardian_watch, axioms, preset, project_id, scip_sensitivity, PolicyControls
 version: "3.3"
 identity:
   profile: "Senior Frontend & TypeScript Engineer ramping up on Rust & Distributed Auth"
-  primary_language: "en"               # "en" or "tr" — personal Socratic explanation language
+  primary_language: "en"               # BCP-47 tag (e.g., "en", "tr") — personal Socratic explanation language
   preserve_english_terms: true
 expertise_map:
   mastery:
@@ -659,16 +675,16 @@ expertise_map:
       target_level: "SENIOR_PLUS"
 ```
 
-Generate or refresh your personal profile in `/dev/tty` (safe inside team-governed repos):
+Generate or refresh your personal profile in `/dev/tty` via the decoupled 5-question personal wizard or partial non-interactive flags (always `StatelessZeroDb`, safe inside team-governed repos, and works outside Git repositories when `--cortex-home` is set):
 
 ```sh
-# Interactive 12-dilemma personal ZPD calibration (writes $CORTEX_HOME/profile.yaml with 0600 perms)
+# Dedicated 5-question interactive personal ZPD wizard (zero repository constitution questions or writes)
 cortex calibrate --personal
 
-# Non-interactive deterministic answers (`DIL-01..12`, e.g. DIL-09 = B for Turkish explanations)
-cortex calibrate --personal --answers 'A,A,A,A,B,A,A,A,B,A,A,A'
+# Deterministic partial-flag update (loads existing verified profile.yaml and updates only supplied fields)
+cortex calibrate --personal --lang tr --mastery 'TypeScript & UI Systems:SENIOR_PLUS' --growth 'Rust Systems:ARCHITECT'
 
-# Explicit directory override (useful for isolated profiles or testing)
+# Explicit directory override with defaults (useful for isolated profiles or testing outside a Git repo)
 cortex calibrate --personal --defaults --cortex-home '/tmp/my-cortex-home'
 ```
 
@@ -752,7 +768,8 @@ All auth verifiers must support multi-key lookup by `kid`; key rotation becomes 
 
 | Namespace (`ssh-keygen -Y sign -n`) | Canonical Signed Payload | Used By |
 | :--- | :--- | :--- |
-| `cortex-adr-v1` | `cortex-adr-v1\nuid:<UID>\nstamped_blake3:<BOUND_DIGEST>\n` | Git ADR approval (`cortex adr stamp`), `RulePackManifest` signing (`pack_id` + canonical pack digest), `cortex adr supersede` direct DB signing, `Cortex Relay` approvals |
+| `cortex-adr-v1` | `cortex-adr-v1\nuid:<UID>\nstamped_blake3:<BOUND_DIGEST>\n` | Git ADR approval (`cortex adr stamp`), legacy v1.0 `RulePackManifest` signing (`pack_id` + canonical pack digest), `cortex adr supersede` direct DB signing, `Cortex Relay` approvals |
+| `cortex-rule-pack-v1.1` | `cortex-rule-pack-v1.1\npack_id:<trimmed_pack_id>\ncanonical_digest:<64-hex-lower>\n` | `RulePackManifest` v1.1 signing & verification (`cortex rules pack sign\|verify\|install`, `ADR-0025` — domain-separated from v1.0 and ADR signatures) |
 | `cortex-adr-veto-v1` | `cortex-adr-veto-v1\nuid:<UID>\nstamped_blake3:<BOUND_DIGEST>\n` | Git ADR veto (`cortex adr veto`) and `Cortex Relay` veto (`cortex sync push\|shred --veto`) — cannot be replayed as an approval |
 | `cortex-hitl-approve-v1` | `cortex-hitl-approve-v1\n<mutation_id>\n<target_uid>\n<target_rev_seq>\n<action>` | SQLite HITL approval (`cortex approve --sign-key\|--sig`, `serve` `promote_commit`) |
 | `cortex-hitl-decide-v1` | `cortex-hitl-decide-v1\nuid:<UID>\nnamespace:<NS>\ncontent_blake3:<BLAKE3>\n` | Direct SQLite human decision (`cortex decide --signer --sign-key\|--sig\|--sig-file`) |
