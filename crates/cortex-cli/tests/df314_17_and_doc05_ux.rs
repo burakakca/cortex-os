@@ -67,6 +67,9 @@ mod df314_17_and_doc05_tests {
         let run_git = |args: &[&str]| {
             let status = Command::new("git")
                 .current_dir(workspace)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_TERMINAL_PROMPT", "0")
                 .args(args)
                 .status()
                 .expect("spawn git");
@@ -75,9 +78,23 @@ mod df314_17_and_doc05_tests {
         run_git(&["init", "-q"]);
         run_git(&["config", "user.name", "Cortex Test"]);
         run_git(&["config", "user.email", "cortex@example.com"]);
+        run_git(&["config", "gc.auto", "0"]);
+        run_git(&["config", "gc.autoDetach", "false"]);
+        run_git(&["config", "maintenance.auto", "false"]);
+        run_git(&["config", "maintenance.autoDetach", "false"]);
+        run_git(&["config", "commit.gpgsign", "false"]);
         fs::write(workspace.join("README.md"), "# test repo\n").expect("write README.md");
         run_git(&["add", "README.md"]);
-        run_git(&["commit", "-q", "-m", "initial commit"]);
+        run_git(&[
+            "-c",
+            "gc.auto=0",
+            "-c",
+            "maintenance.auto=false",
+            "commit",
+            "-q",
+            "-m",
+            "initial commit",
+        ]);
     }
 
     fn stage_provisional_rule(

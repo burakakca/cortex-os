@@ -8,7 +8,7 @@ use cortex_cli::exit_codes::{
 };
 use cortex_cli::harnesses::skills_templates::SKILL_CORTEX_WORKFLOW_MD;
 use cortex_cli::neural_embed::artifacts::{
-    target_weights_filename, DEFAULT_MODEL_SUBDIR, ORT_DYLIB_FILE,
+    target_ort_dylib_pin_key, target_weights_filename, DEFAULT_MODEL_SUBDIR, ORT_DYLIB_FILE,
     ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64, TOKENIZER_FILE_PRIMARY, WEIGHTS_FILE_ORT,
 };
 use cortex_cli::upgrade::catalog::HISTORICAL_V380_HASHES;
@@ -279,13 +279,14 @@ fn doc05_verified_models_corruption_unlisted_symlink_and_bad_permissions() {
     );
 
     // 2. Generic 2nd model with arch-qualified Linux GNU ORT pin -> verified_models=2, EXIT 0.
+    let ort_pin_key = target_ort_dylib_pin_key().unwrap_or(ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64);
     let second_model_dir = seed_valid_model_dir(
         &cortex_home,
         "nli-cross-encoder",
         &[
             (WEIGHTS_FILE_ORT, WEIGHTS_FILE_ORT, b"onnx-nli-bytes"),
             (TOKENIZER_FILE_PRIMARY, TOKENIZER_FILE_PRIMARY, b"sp-nli-bytes"),
-            (ORT_DYLIB_FILE, ORT_DYLIB_PIN_KEY_LINUX_GNU_X86_64, b"elf-ort-bytes"),
+            (ORT_DYLIB_FILE, ort_pin_key, b"elf-ort-bytes"),
         ],
     );
     let (code2, report2) = run_doctor_json(&repo, &cortex_home);

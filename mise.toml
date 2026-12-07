@@ -322,6 +322,181 @@ docker run --rm \
 echo "ci-docker: OK (${IMAGE_TAG})"
 '''
 
+[tasks.ci-linux-gnu]
+description = "Run full Rust CI (ubuntu-24.04, GNU + ORT) locally in Docker with cached toolchain/target volumes"
+run = '''
+set -euo pipefail
+if ! command -v docker >/dev/null 2>&1; then
+  echo "ERROR: docker CLI not found in PATH" >&2
+  exit 1
+fi
+if ! docker info >/dev/null 2>&1; then
+  echo "ERROR: Docker daemon is not reachable (start Docker Desktop / OrbStack / Colima first)" >&2
+  exit 1
+fi
+
+RUST_TOOLCHAIN="$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')"
+PLATFORM_ARG=()
+if [ -n "${CORTEX_LINUX_GNU_PLATFORM:-}" ]; then
+  PLATFORM_ARG=(--platform "${CORTEX_LINUX_GNU_PLATFORM}")
+  ARCH_TAG="$(printf '%s' "${CORTEX_LINUX_GNU_PLATFORM}" | tr '/:' '--')"
+else
+  ARCH_TAG="$(docker info --format json 2>/dev/null | python3 -c 'import json, sys; print(json.load(sys.stdin).get("Architecture") or "")' 2>/dev/null || true)"
+  if [ -z "${ARCH_TAG}" ]; then
+    ARCH_TAG="$(uname -m)"
+  fi
+fi
+
+IMAGE_TAG="${CORTEX_LINUX_GNU_IMAGE:-cortex-ci-linux-gnu:rust-${RUST_TOOLCHAIN}-${ARCH_TAG}}"
+TARGET_VOL="cortex-ci-linux-gnu-target-${ARCH_TAG}"
+
+if [ "${CORTEX_LINUX_GNU_REBUILD:-0}" = "1" ] || ! docker image inspect "${IMAGE_TAG}" >/dev/null 2>&1; then
+  echo "ci-linux-gnu: building cached Ubuntu 24.04 + Rust ${RUST_TOOLCHAIN} image (${IMAGE_TAG})..."
+  DOCKER_BUILDKIT=1 docker build \
+    ${PLATFORM_ARG[@]+"${PLATFORM_ARG[@]}"} \
+    --build-arg "RUST_TOOLCHAIN=${RUST_TOOLCHAIN}" \
+    -t "${IMAGE_TAG}" \
+    - <<'DOCKERFILE'
+FROM ubuntu:24.04
+ARG RUST_TOOLCHAIN
+ENV DEBIAN_FRONTEND=noninteractive \
+    RUSTUP_HOME=/usr/local/rustup \
+    CARGO_HOME=/usr/local/cargo \
+    PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+RUN apt-get update && apt-get install -y --no-install-recommends \
+      build-essential \
+      pkg-config \
+      ca-certificates \
+      curl \
+      git \
+      openssh-client \
+      python3 \
+      bubblewrap \
+      fuse-overlayfs \
+    && rm -rf /var/lib/apt/lists/* \
+    && curl -sSf https://sh.rustup.rs | sh -s -- -y \
+         --no-modify-path \
+         --default-toolchain "${RUST_TOOLCHAIN}" \
+         --profile minimal \
+         --component clippy \
+    && mkdir -p /usr/local/cargo/registry /usr/local/cargo/git /var/tmp/cortex-tmp \
+    && chown -R ubuntu:ubuntu /usr/local/cargo /usr/local/rustup /var/tmp/cortex-tmp
+DOCKERFILE
+fi
+
+mkdir -p "${PWD}/target"
+
+docker run --rm -i --init \
+  ${PLATFORM_ARG[@]+"${PLATFORM_ARG[@]}"} \
+  -v "${PWD}:/workspace:ro" \
+  -v "${TARGET_VOL}:/workspace/target" \
+  -v "cortex-ci-linux-gnu-cargo-registry:/usr/local/cargo/registry" \
+  -v "cortex-ci-linux-gnu-cargo-git:/usr/local/cargo/git" \
+  -w /workspace \
+  -e "RUST_TOOLCHAIN=${RUST_TOOLCHAIN}" \
+  -e "CORTEX_LINUX_GNU_RELEASE=${CORTEX_LINUX_GNU_RELEASE:-0}" \
+  -e "CORTEX_CI_BASE=${CORTEX_CI_BASE:-HEAD}" \
+  "${IMAGE_TAG}" \
+  bash -euo pipefail -s <<'CONTAINER_ROOT'
+set -euo pipefail
+chown ubuntu:ubuntu /workspace/target /usr/local/cargo/registry /usr/local/cargo/git
+TMP_RUN="/var/tmp/cortex-tmp/run-$$"
+mkdir -p -m 0700 "${TMP_RUN}"
+chown ubuntu:ubuntu "${TMP_RUN}"
+trap 'rm -rf "${TMP_RUN}"' EXIT
+
+runuser -u ubuntu -- env \
+  HOME=/home/ubuntu \
+  RUSTUP_HOME=/usr/local/rustup \
+  CARGO_HOME=/usr/local/cargo \
+  RUSTUP_TOOLCHAIN="${RUST_TOOLCHAIN}" \
+  PATH=/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+  TMPDIR="${TMP_RUN}" \
+  CARGO_INCREMENTAL=0 \
+  CARGO_TERM_COLOR=always \
+  RUST_BACKTRACE=1 \
+  CORTEX_DISABLE_LOCAL_METRICS=1 \
+  CORTEX_NO_BUILD=1 \
+  CORTEX_LINUX_GNU_RELEASE="${CORTEX_LINUX_GNU_RELEASE}" \
+  CORTEX_CI_BASE="${CORTEX_CI_BASE}" \
+  bash -euo pipefail -s <<'CONTAINER_USER'
+set -euo pipefail
+cd /workspace
+git config --global --add safe.directory /workspace
+rustc --version
+cargo --version
+
+echo "==> clippy (--workspace --all-targets -D warnings) + slim check"
+cargo clippy --workspace --all-targets --locked -- -D warnings
+cargo check -p cortex-cli --no-default-features --locked
+
+echo "==> cargo test --workspace --locked"
+cargo test --workspace --locked
+
+if [ "${CORTEX_LINUX_GNU_RELEASE}" = "1" ]; then
+  cargo build --release --locked --package cortex-cli --bin cortex
+  CORTEX_BIN="./target/release/cortex"
+else
+  cargo build --locked --package cortex-cli --bin cortex
+  CORTEX_BIN="./target/debug/cortex"
+fi
+export CORTEX_BIN
+
+echo "==> offline_smoke eval"
+CORTEX_EVAL_HOME="${TMPDIR}/cortex-home-offline"
+mkdir -p -m 0700 "${CORTEX_EVAL_HOME}"
+CORTEX_HOME="${CORTEX_EVAL_HOME}" "${CORTEX_BIN}" eval --embedder auto --json > "${TMPDIR}/eval-linux-gnu.json"
+python3 - "${TMPDIR}/eval-linux-gnu.json" <<'PY'
+import json, sys
+ev = json.loads(open(sys.argv[1], encoding="utf-8").read())
+assert ev.get("all_gates_passed") is True, f"offline_smoke eval failed: {ev.get('failures')}"
+assert ev.get("gate_profile") == "offline_smoke", f"expected offline_smoke gate_profile, got {ev.get('gate_profile')!r}"
+print(f"OK offline_smoke eval verified: model_id={ev.get('model_id')} embedder_kind={ev.get('embedder_kind')}")
+PY
+
+echo "==> version-check parity"
+python3 - <<'PY'
+import pathlib, subprocess, tomllib
+manifest = tomllib.loads(pathlib.Path("mise.toml").read_text(encoding="utf-8"))
+script = manifest["tasks"]["version-check"]["run"]
+subprocess.run(["bash", "-euo", "pipefail", "-c", script], check=True)
+PY
+
+echo "==> isolated cortex doctor"
+CORTEX_TEST_HOME="${TMPDIR}/cortex-home"
+mkdir -p -m 0700 "${CORTEX_TEST_HOME}"
+"${CORTEX_BIN}" doctor --workspace /workspace --cortex-home "${CORTEX_TEST_HOME}"
+"${CORTEX_BIN}" doctor --workspace /workspace --cortex-home "${CORTEX_TEST_HOME}" --json > "${TMPDIR}/doctor.json"
+python3 - "${TMPDIR}/doctor.json" <<'PY'
+import json, sys
+report = json.loads(open(sys.argv[1], encoding="utf-8").read())
+if report.get("exit_code") != 0:
+    sys.exit(f"ERROR: cortex doctor reported exit_code={report.get('exit_code')}")
+print("OK isolated cortex doctor verified")
+PY
+
+echo "==> Tier 1 cortex ci-check"
+"${CORTEX_BIN}" ci-check \
+  --tier 1 \
+  --workspace /workspace \
+  --base "${CORTEX_CI_BASE}" \
+  --head HEAD \
+  --no-ignore \
+  --offline \
+  --json > "${TMPDIR}/ci-check-tier1.json"
+python3 - "${TMPDIR}/ci-check-tier1.json" <<'PY'
+import json, sys
+rep = json.loads(open(sys.argv[1], encoding="utf-8").read())
+if rep.get("exit_code") != 0:
+    sys.exit(f"ERROR: cortex ci-check --tier 1 failed: {rep}")
+print(f"OK ci-check --tier 1 verified: status={rep.get('status')} rules={rep.get('rules_loaded')}")
+PY
+CONTAINER_USER
+CONTAINER_ROOT
+
+echo "ci-linux-gnu: OK (${IMAGE_TAG})"
+'''
+
 [tasks.release-dry-run]
 description = "Stage a local release tarball + SHA256SUMS.txt using --profile dist and verify doctor/version-check with zero git mutations"
 run = '''

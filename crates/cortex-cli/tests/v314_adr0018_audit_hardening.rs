@@ -6,6 +6,7 @@ use cortex_cli::bootstrap::generate_bootstrap_packages_with_options_and_cortex_h
 use cortex_cli::cli::BootstrapTarget;
 use cortex_cli::doctor::upgrade_checks::run_doc10_template_drift_check_with_cortex_home;
 use cortex_cli::exit_codes::{CanonicalExitCode, EXIT_OK};
+#[cfg(target_os = "macos")]
 use cortex_cli::harnesses::io_safe::verify_cortex_bin_spec_for_workspace;
 use cortex_cli::harnesses::BootstrapOptions;
 use cortex_cli::upgrade::{
